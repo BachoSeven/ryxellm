@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -13,15 +14,101 @@ static void on_sigint(int sig) { (void)sig; g_stop = 1; }
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-static void usage(void) {
-    fprintf(stderr,
-        "usage:\n"
-        "  lfmolith info  MODEL.gguf\n"
-        "  lfmolith run   MODEL.gguf (-p PROMPT | --ids 1,2,3) [-n 128] [--ctx 0] [-t THREADS] [--temp 0] [--topk 50] [--topp 0.95] [--seed 1]\n"
-        "  lfmolith chat  MODEL.gguf [-s SYSTEM] [--think] [--ctx 0] [-t THREADS] [--temp 0.1] [--topk 50] [--topp 0.95] [--seed 1]\n"
-        "  lfmolith bench MODEL.gguf [--pp 128] [--tg 32] [--depth 0,1024,4096] [--reps 3] [-t THREADS] [--batch 128]\n"
-        "Kernel override: LFMX_KERNEL=ref|avx2|vnni\n");
+static void usage_main(FILE *f) {
+    fprintf(f,
+        "lfmolith - minimal CPU inference engine for LiquidAI LFM3 GGUF models\n\n"
+        "Usage:\n"
+        "  lfmolith <command> MODEL.gguf [options]\n"
+        "  lfmolith <command> -h | --help\n\n"
+        "Commands:\n"
+        "  info    Inspect GGUF architecture, layer schedule, and tensor summary\n"
+        "  run     Single-shot text or token-ID completion\n"
+        "  chat    Interactive multi-turn ChatML REPL with /undo, /reset, /think\n"
+        "  bench   Measure prompt processing (pp) and token generation (tg) speed\n\n"
+        "Environment:\n"
+        "  LFMX_KERNEL=ref|avx2|vnni   Override quantized dot-product kernel\n");
 }
+
+static void usage_info(FILE *f) {
+    fprintf(f,
+        "Usage: lfmolith info MODEL.gguf\n\n"
+        "Print model hyperparameters, hybrid conv/attention layer schedule, and tensor sizes.\n");
+}
+
+static void usage_run(FILE *f) {
+    fprintf(f,
+        "Usage: lfmolith run MODEL.gguf (-p PROMPT | --ids ID,ID,...) [options]\n\n"
+        "Run single-shot completion from a text prompt or raw comma-separated token IDs.\n\n"
+        "Prompt Options:\n"
+        "  -p, --prompt TEXT    Input prompt string (tokenized with GGUF BPE vocabulary)\n"
+        "      --ids 1,2,3      Input raw token IDs (bypasses BPE tokenizer)\n"
+        "  -n TOKENS            Number of tokens to generate (default: 32)\n\n"
+        "Sampling Options:\n"
+        "      --temp FLOAT     Sampling temperature; 0 = greedy argmax (default: 0.0)\n"
+        "      --topk INT       Top-K sampling cutoff; 0 = disabled (default: 50)\n"
+        "      --topp FLOAT     Top-P (nucleus) cumulative probability (default: 0.95)\n"
+        "      --seed UINT64    RNG seed for stochastic sampling (default: 1)\n\n"
+        "Engine Options:\n"
+        "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
+        "      --pin            Pin worker threads to logical CPUs\n"
+        "      --fp16           Use unquantized float activations instead of Q8_0/Q8_K\n");
+}
+
+static void usage_chat(FILE *f) {
+    fprintf(f,
+        "Usage: lfmolith chat MODEL.gguf [options]\n\n"
+        "Start an interactive multi-turn ChatML REPL session.\n\n"
+        "Chat Options:\n"
+        "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
+        "      --think          Enable <think>...</think> reasoning traces by default\n\n"
+        "Sampling Options:\n"
+        "      --temp FLOAT     Sampling temperature; 0 = greedy argmax (default: 0.1)\n"
+        "      --topk INT       Top-K sampling cutoff; 0 = disabled (default: 50)\n"
+        "      --topp FLOAT     Top-P (nucleus) cumulative probability (default: 0.95)\n"
+        "      --seed UINT64    RNG seed for stochastic sampling (default: 1)\n\n"
+        "Engine Options:\n"
+        "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
+        "      --pin            Pin worker threads to logical CPUs\n"
+        "      --fp16           Use unquantized float activations instead of Q8_0/Q8_K\n\n"
+        "REPL Slash Commands:\n"
+        "  /reset               Clear conversation history back to system prompt\n"
+        "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
+        "  /think [on|off]      Toggle or set <think> reasoning mode\n"
+        "  /help                Show REPL commands\n"
+        "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n");
+}
+
+static void usage_bench(FILE *f) {
+    fprintf(f,
+        "Usage: lfmolith bench MODEL.gguf [options]\n\n"
+        "Benchmark prompt processing (pp) and token generation (tg) throughput.\n\n"
+        "Benchmark Options:\n"
+        "      --pp TOKENS      Prompt tokens per prefill pass; 0 = skip (default: 128)\n"
+        "      --tg TOKENS      Generated tokens per decode pass; 0 = skip (default: 32)\n"
+        "      --depth D1,D2    Comma-separated prior KV cache depths (default: 0)\n"
+        "      --reps N         Repetitions per depth; reports median (default: 3)\n\n"
+        "Engine Options:\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
+        "      --pin            Pin worker threads to logical CPUs\n"
+        "      --fp16           Use unquantized float activations instead of Q8_0/Q8_K\n");
+}
+
+static int usage_cmd(const char *cmd, FILE *f) {
+    if (!cmd) { usage_main(f); return 0; }
+    if (!strcmp(cmd, "info"))  { usage_info(f);  return 0; }
+    if (!strcmp(cmd, "run"))   { usage_run(f);   return 0; }
+    if (!strcmp(cmd, "chat"))  { usage_chat(f);  return 0; }
+    if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
+    usage_main(f);
+    return -1;
+}
+
+static int is_help(const char *s) { return s && (!strcmp(s, "-h") || !strcmp(s, "--help") || !strcmp(s, "help")); }
 
 static int parse_ids(const char *s, int32_t **out) {
     int cap = 16, n = 0; int32_t *v = malloc(sizeof(int32_t) * cap);
@@ -37,17 +124,18 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, has_temp;
+    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, fp16, has_temp;
     float temp, topp; uint64_t seed;
     const char *ids, *prompt, *system, *depth;
 } opts;
 
 static int parse_opts(int argc, char **argv, opts *o) {
-    *o = (opts){ 0, 0, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0" };
+    *o = (opts){ 0, 0, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0" };
     for (int i = 3; i < argc; i++) {
         const char *a = argv[i]; const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
         if (!strcmp(a, "--think")) { o->think = 1; continue; }
+        if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
         if (!v) return -1;
         if (!strcmp(a, "--ids")) o->ids = v;
         else if (!strcmp(a, "-p") || !strcmp(a, "--prompt")) o->prompt = v;
@@ -91,6 +179,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
     if (ctx < n + o->n) { fprintf(stderr, "--ctx %d too small for %d prompt + %d new tokens\n", ctx, n, o->n); free(ids); lfm_tok_free(tk); return 2; }
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine_set_fp16(e, o->fp16);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
@@ -142,6 +231,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     const int V = m->cfg.n_vocab;
 
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine_set_fp16(e, o->fp16);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory\n"); return 1; }
@@ -214,23 +304,63 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         if (n_hist < 128) history[n_hist++] = turn_ck; else lfm_ckpt_free(turn_ck);
 
-        if (think && tty) printf("\033[2m<think>");
+        struct winsize ws;
+        int cols = (tty && ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 1) ? (int)ws.ws_col : 80;
+        int col = 0;
+        if (tty) {
+            fputs("\n\033[A", stdout);
+            if (think) { fputs("\033[2m<think>", stdout); col = 7; }
+        }
         int gen = 0, in_think = think, hit_eos = 0;
+        double t_last_stat = 0.0;
         for (; !g_stop; gen++) {
             int32_t tok = lfm_sample(&sp, lg, V);
             if (lfm_tok_is_eos(tk, tok)) { gen++; hit_eos = 1; break; }
             char buf[256];
             int bl = lfm_tok_decode(tk, tok, 1, buf, sizeof buf);
             if (bl > 0) {
-                fwrite(buf, 1, (size_t)bl, stdout);
-                if (in_think && tty && !strcmp(buf, "</think>")) { printf("\033[0m"); in_think = 0; }
+                if (!tty) {
+                    fwrite(buf, 1, (size_t)bl, stdout);
+                } else {
+                    for (int i = 0; i < bl; i++) {
+                        unsigned char c = (unsigned char)buf[i];
+                        if (c == '\n') {
+                            fputs("\033[0m\n\033[2K\n\033[A", stdout);
+                            if (in_think) fputs("\033[2m", stdout);
+                            col = 0;
+                        } else {
+                            fputc(c, stdout);
+                            if (c >= 0x20 && (c & 0xc0) != 0x80 && ++col >= cols - 1) {
+                                fputs("\033[0m\n\033[2K\n\033[A", stdout);
+                                if (in_think) fputs("\033[2m", stdout);
+                                col = 0;
+                            }
+                        }
+                    }
+                    if (in_think && !strcmp(buf, "</think>")) { fputs("\033[0m", stdout); in_think = 0; }
+                }
                 fflush(stdout);
             }
             if (lfm_forward(s, &tok, 1, lg)) break;
+            if (tty) {
+                double tn = now();
+                if (gen == 0 || tn - t_last_stat >= 0.05) {
+                    int ntg = gen + 1;
+                    printf("\0337\033[0m\n\033[2K\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\0338%s",
+                           pp_toks, pp_toks / (t1 - t0), ntg, tn > t1 ? ntg / (tn - t1) : 0.0,
+                           lfm_session_pos(s), ctx, in_think ? "\033[2m" : "");
+                    fflush(stdout);
+                    t_last_stat = tn;
+                }
+            }
         }
-        if (in_think && tty) printf("\033[0m");
         double t2 = now();
-        fputc('\n', stdout);
+        if (tty) {
+            fputs("\033[0m\n\033[2K", stdout);
+            fflush(stdout);
+        } else {
+            fputc('\n', stdout);
+        }
         if (g_stop && tty) fprintf(stderr, "[interrupted]\n");
         else if (!hit_eos && tty) fprintf(stderr, "[stopped: context full (%d)]\n", ctx);
         feed_text(s, tk, "<|im_end|>\n", NULL);
@@ -250,6 +380,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
 static int cmd_bench(lfm_model *m, const opts *o) {
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine_set_fp16(e, o->fp16);
     if (!e) { fprintf(stderr, "engine init failed\n"); return 1; }
     const int V = m->cfg.n_vocab;
     float *lg = malloc(sizeof(float) * (size_t)V);
@@ -272,7 +403,8 @@ static int cmd_bench(lfm_model *m, const opts *o) {
             int32_t nt = 1;
             for (int i = 0; i < o->tg; i++) { lfm_forward(s, &nt, 1, lg); nt = (nt * 1103515245 + 12345) & 0x7fffffff; nt %= V; }
             double t2 = now();
-            pp[r] = o->pp / (t1 - t0); tg[r] = o->tg / (t2 - t1);
+            pp[r] = o->pp > 0 ? o->pp / (t1 - t0) : 0.0;
+            tg[r] = o->tg > 0 ? o->tg / (t2 - t1) : 0.0;
         }
         printf("depth %6d: pp%-4d %8.2f tok/s   tg%-3d %7.2f tok/s   (median of %d)\n", depth, o->pp, median(pp, reps), o->tg, median(tg, reps), reps);
         lfm_session_free(s);
@@ -282,9 +414,20 @@ static int cmd_bench(lfm_model *m, const opts *o) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) { usage(); return 2; }
+    if (argc < 2) { usage_main(stderr); return 2; }
+    if (is_help(argv[1])) {
+        if (argc >= 3) usage_cmd(argv[2], stdout);
+        else usage_main(stdout);
+        return 0;
+    }
+    for (int i = 2; i < argc; i++) {
+        if (is_help(argv[i])) {
+            return usage_cmd(argv[1], stdout) == 0 ? 0 : 2;
+        }
+    }
+    if (argc < 3) { usage_cmd(argv[1], stderr); return 2; }
     opts o;
-    if (parse_opts(argc, argv, &o)) { usage(); return 2; }
+    if (parse_opts(argc, argv, &o)) { usage_cmd(argv[1], stderr); return 2; }
     lfm_model m; char err[512];
     if (lfm_model_open(&m, argv[2], err, sizeof err)) { fprintf(stderr, "error: %s\n", err); return 1; }
     int rc;
@@ -292,7 +435,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "run")) rc = cmd_run(&m, &o);
     else if (!strcmp(argv[1], "chat")) rc = cmd_chat(&m, &o);
     else if (!strcmp(argv[1], "bench")) rc = cmd_bench(&m, &o);
-    else { usage(); rc = 2; }
+    else { usage_main(stderr); rc = 2; }
     lfm_model_close(&m);
     return rc;
 }

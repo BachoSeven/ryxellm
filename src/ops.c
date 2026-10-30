@@ -41,16 +41,25 @@ void ops_embed(fw_t *f, const int32_t *tok) {
 }
 
 static void job_norm_quant(fw_t *f, int t) {
-    float buf[MAXK]; const int E = f->c->n_embd;
-    rmsnorm(f->src + (size_t)t * f->ld_src, f->w, buf, E, f->c->eps);
-    quantize_q8(buf, f->e->qa + (size_t)t * f->e->qstride, E);
+    const int E = f->c->n_embd;
+    if (f->e->fp16) {
+        rmsnorm(f->src + (size_t)t * f->ld_src, f->w, f->e->fa + (size_t)t * f->e->maxk, E, f->c->eps);
+    } else {
+        float buf[MAXK];
+        rmsnorm(f->src + (size_t)t * f->ld_src, f->w, buf, E, f->c->eps);
+        quantize_q8(buf, f->e->qa + (size_t)t * f->e->qstride, E);
+    }
 }
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w) {
     f->src = src; f->ld_src = ld; f->w = w; run_tokens(f, job_norm_quant);
 }
 
 static void job_quant(fw_t *f, int t) {
-    quantize_q8(f->src + (size_t)t * f->ld_src, f->e->qa + (size_t)t * f->e->qstride, f->k);
+    if (f->e->fp16) {
+        memcpy(f->e->fa + (size_t)t * f->e->maxk, f->src + (size_t)t * f->ld_src, sizeof(float) * (size_t)f->k);
+    } else {
+        quantize_q8(f->src + (size_t)t * f->ld_src, f->e->qa + (size_t)t * f->e->qstride, f->k);
+    }
 }
 void ops_quant(fw_t *f, const float *src, int ld, int k) {
     f->src = src; f->ld_src = ld; f->k = k; run_tokens(f, job_quant);
@@ -67,10 +76,16 @@ void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w) {
 }
 
 static void job_silu_mul_quant(fw_t *f, int t) {
-    float buf[MAXK]; const int FF = f->c->n_ff;
+    const int FF = f->c->n_ff;
     const float *g = f->src + (size_t)t * f->ld_src, *u = f->src2 + (size_t)t * f->ld_src;
-    for (int i = 0; i < FF; i++) buf[i] = silu(g[i]) * u[i];
-    quantize_q8(buf, f->e->qa + (size_t)t * f->e->qstride, FF);
+    if (f->e->fp16) {
+        float *dst = f->e->fa + (size_t)t * f->e->maxk;
+        for (int i = 0; i < FF; i++) dst[i] = silu(g[i]) * u[i];
+    } else {
+        float buf[MAXK];
+        for (int i = 0; i < FF; i++) buf[i] = silu(g[i]) * u[i];
+        quantize_q8(buf, f->e->qa + (size_t)t * f->e->qstride, FF);
+    }
 }
 void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld) {
     f->src = g; f->src2 = u; f->ld_src = ld; run_tokens(f, job_silu_mul_quant);
@@ -92,7 +107,21 @@ static void mm_job(void *c, int tid, int nth) {
                 const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
                 const block_q4_0 *w = tk->m->w + (size_t)row * nb;
                 int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
-                if (avail >= 4) {                                    /* 4 rows at once: independent fma chains */
+                if (e->fp16) {
+                    if (avail >= 4) {
+                        for (int t = 0; t < nbt; t++) {
+                            float o[4];
+                            dot4_q4_0_f32(nb, w, nb, e->fa + (size_t)(tb + t) * e->maxk, o);
+                            float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
+                            y[0] = o[0]; y[1] = o[1]; y[2] = o[2]; y[3] = o[3];
+                        }
+                        r += 4;
+                    } else {
+                        for (int t = 0; t < nbt; t++)
+                            tk->y[(size_t)(tb + t) * tk->ld + row] = dot_q4_0_f32(nb, w, e->fa + (size_t)(tb + t) * e->maxk);
+                        r += 1;
+                    }
+                } else if (avail >= 4) {                             /* 4 rows at once: independent fma chains */
                     int t = 0;
                     for (; t + 4 <= nbt; t += 4) {
                         float o0[4][2], o1[4][2];
@@ -129,17 +158,25 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
 /* ---------- output head (tied Q6_K embedding) ---------- */
 typedef struct { fw_t *f; float *logits; } hj_t;
 static void head_job(void *c, int tid, int nth) {
-    (void)tid; (void)nth;
-    hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, nbk = j->f->c->n_embd / 256;
+    (void)nth;
+    hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, E = j->f->c->n_embd, nbk = E / 256;
+    float *row_tmp = e->tmp + (size_t)tid * E;
     int lo, hi;
     while (pool_next(e->pool, V, 64, &lo, &hi)) {
-        for (int r = lo; r < hi; r++) j->logits[r] = dot_q6_K_q8K(nbk, j->f->m->embd + (size_t)r * nbk, e->hq);
+        if (e->fp16) {
+            for (int r = lo; r < hi; r++) {
+                dequant_row_q6_K(j->f->m->embd + (size_t)r * nbk, row_tmp, E);
+                j->logits[r] = dot_f32(row_tmp, e->hlast, E);
+            }
+        } else {
+            for (int r = lo; r < hi; r++) j->logits[r] = dot_q6_K_q8K(nbk, j->f->m->embd + (size_t)r * nbk, e->hq);
+        }
     }
 }
 void ops_head(fw_t *f, float *logits) {
     const int E = f->c->n_embd;
     rmsnorm(f->e->x + (size_t)(f->n - 1) * E, f->m->out_norm, f->e->hlast, E, f->c->eps);
-    quantize_q8K(f->e->hlast, f->e->hq, E);
+    if (!f->e->fp16) quantize_q8K(f->e->hlast, f->e->hq, E);
     hj_t j = { f, logits };
     pool_run(f->e->pool, head_job, &j);
 }

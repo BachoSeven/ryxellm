@@ -144,6 +144,15 @@ int main(void) {
     printf("engine vs reference:      rel-RMS %.4f  cosine %.5f  argmax-match %d\n", rel, cs, top);
     CHECK_MSG(rel < 0.05 && cs > 0.998, "rel=%g cos=%g", rel, cs);   /* int8 activation quantization noise only */
 
+    lfm_session_reset(s);
+    lfm_engine_set_fp16(e, 1);
+    float lg_fp[V]; double rel_fp, cs_fp; int top_fp;
+    CHECK(lfm_forward(s, tok, T, lg_fp) == 0);
+    compare(lg_fp, ref, V, &rel_fp, &cs_fp, &top_fp);
+    printf("engine(--fp16) vs ref:    rel-RMS %.6f  cosine %.7f  argmax-match %d\n", rel_fp, cs_fp, top_fp);
+    CHECK_MSG(rel_fp < 1e-4 && cs_fp > 0.999999 && top_fp, "fp16 rel=%g cos=%g", rel_fp, cs_fp);
+    lfm_engine_set_fp16(e, 0);
+
     /* negative controls: the comparison must be able to see the mistakes it exists to catch */
     double r2, c2, r3, c3; int t2, t3; double ref2[V], ref3[V];
     reference_logits(&M, tok, T, (variant){ 1, 1.0, 0 }, ref2);       compare(lg, ref2, V, &r2, &c2, &t2);

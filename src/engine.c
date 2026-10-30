@@ -35,13 +35,14 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->qstride = e->maxk / QK;
     e->x = xalloc(sizeof(float) * (size_t)max_batch * E);
     e->qa = xalloc(sizeof(block_q8) * (size_t)max_batch * e->qstride);
+    e->fa = xalloc(sizeof(float) * (size_t)max_batch * e->maxk);
     for (int i = 0; i < 4; i++) e->b[i] = xalloc(sizeof(float) * (size_t)max_batch * e->maxout);
     e->hlast = xalloc(sizeof(float) * E);
     e->hq = xalloc(sizeof(block_q8K) * (size_t)(E / 256));
     e->tmp = xalloc(sizeof(float) * (size_t)nthreads * E);
     e->inv_freq = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
     e->inv_freq_swa = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
-    if (!e->x || !e->qa || !e->b[0] || !e->b[1] || !e->b[2] || !e->b[3] || !e->hlast || !e->hq || !e->tmp || !e->inv_freq || !e->inv_freq_swa) {
+    if (!e->x || !e->qa || !e->fa || !e->b[0] || !e->b[1] || !e->b[2] || !e->b[3] || !e->hlast || !e->hq || !e->tmp || !e->inv_freq || !e->inv_freq_swa) {
         lfm_engine_free(e); return NULL;
     }
     for (int j = 0; j < c->head_dim / 2; j++) {
@@ -58,12 +59,13 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
 void lfm_engine_free(lfm_engine *e) {
     if (!e) return;
     if (e->pool) pool_destroy(e->pool);
-    free(e->x); free(e->qa);
+    free(e->x); free(e->qa); free(e->fa);
     for (int i = 0; i < 4; i++) free(e->b[i]);
     free(e->hlast); free(e->hq); free(e->tmp); free(e->inv_freq); free(e->inv_freq_swa); free(e);
 }
-const char *lfm_engine_kernel(const lfm_engine *e) { return e->kernel; }
+const char *lfm_engine_kernel(const lfm_engine *e) { return e->fp16 ? "fp16" : e->kernel; }
 int lfm_engine_threads(const lfm_engine *e) { return e->nt; }
+void lfm_engine_set_fp16(lfm_engine *e, int fp16) { if (e) e->fp16 = fp16 != 0; }
 
 /* ---------- sessions ---------- */
 static int session_reserve(lfm_session *s, int need) {

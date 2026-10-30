@@ -365,6 +365,68 @@ float dot_f32(const float *a, const float *b, int n) {
 #endif
 }
 
+#if defined(__AVX2__)
+static inline __m256 q4_block_dot_f32(const block_q4_0 *wb, __m256 x0, __m256 x1, __m256 x2, __m256 x3) {
+    __m128i raw = _mm_loadu_si128((const __m128i *)wb->qs);
+    __m128i m = _mm_set1_epi8(15), b8 = _mm_set1_epi8(8);
+    __m128i lo = _mm_sub_epi8(_mm_and_si128(raw, m), b8);
+    __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m), b8);
+    __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+    __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(lo, 8)));
+    __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+    __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(hi, 8)));
+    __m256 s = _mm256_add_ps(_mm256_fmadd_ps(q0, x0, _mm256_mul_ps(q1, x1)),
+                             _mm256_fmadd_ps(q2, x2, _mm256_mul_ps(q3, x3)));
+    return _mm256_mul_ps(s, _mm256_set1_ps(lf_f16_to_f32(wb->d)));
+}
+#endif
+
+float dot_q4_0_f32(int nb, const block_q4_0 *w, const float *a) {
+#if defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        const float *x = a + (size_t)b * QK;
+        acc = _mm256_add_ps(acc, q4_block_dot_f32(&w[b], _mm256_loadu_ps(x), _mm256_loadu_ps(x + 8),
+                                                  _mm256_loadu_ps(x + 16), _mm256_loadu_ps(x + 24)));
+    }
+    return hsum256(acc);
+#else
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        float d = lf_f16_to_f32(w[b].d), s = 0.0f;
+        const float *x = a + (size_t)b * QK;
+        for (int j = 0; j < 16; j++) {
+            s = fmaf((float)((w[b].qs[j] & 15) - 8), x[j], s);
+            s = fmaf((float)((w[b].qs[j] >> 4) - 8), x[j + 16], s);
+        }
+        acc = fmaf(s, d, acc);
+    }
+    return acc;
+#endif
+}
+
+void dot4_q4_0_f32(int nb, const block_q4_0 *w, int stride, const float *a, float out[4]) {
+#if defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    const block_q4_0 *w0 = w, *w1 = w + stride, *w2 = w + 2 * (size_t)stride, *w3 = w + 3 * (size_t)stride;
+    for (int b = 0; b < nb; b++) {
+        const float *x = a + (size_t)b * QK;
+        __m256 x0 = _mm256_loadu_ps(x), x1 = _mm256_loadu_ps(x + 8), x2 = _mm256_loadu_ps(x + 16), x3 = _mm256_loadu_ps(x + 24);
+        _mm_prefetch((const char *)(w0 + b + Q4_PF_BLOCKS), _MM_HINT_T0);
+        _mm_prefetch((const char *)(w1 + b + Q4_PF_BLOCKS), _MM_HINT_T0);
+        _mm_prefetch((const char *)(w2 + b + Q4_PF_BLOCKS), _MM_HINT_T0);
+        _mm_prefetch((const char *)(w3 + b + Q4_PF_BLOCKS), _MM_HINT_T0);
+        acc0 = _mm256_add_ps(acc0, q4_block_dot_f32(&w0[b], x0, x1, x2, x3));
+        acc1 = _mm256_add_ps(acc1, q4_block_dot_f32(&w1[b], x0, x1, x2, x3));
+        acc2 = _mm256_add_ps(acc2, q4_block_dot_f32(&w2[b], x0, x1, x2, x3));
+        acc3 = _mm256_add_ps(acc3, q4_block_dot_f32(&w3[b], x0, x1, x2, x3));
+    }
+    out[0] = hsum256(acc0); out[1] = hsum256(acc1); out[2] = hsum256(acc2); out[3] = hsum256(acc3);
+#else
+    for (int r = 0; r < 4; r++) out[r] = dot_q4_0_f32(nb, w + (size_t)r * stride, a);
+#endif
+}
+
 /* ---------- Q6_K x Q8_K ---------- */
 void quantize_q8K(const float *x, block_q8K *y, int n) {
     for (int b = 0; b < n / 256; b++) {

@@ -56,7 +56,9 @@ void  quantize_q8K(const float *x, block_q8K *y, int n);
 float dot_q6_K_q8K_ref(int nb, const block_q6_K *w, const block_q8K *a);
 float dot_q6_K_q8K(int nb, const block_q6_K *w, const block_q8K *a);   /* best available */
 
-/* float dot, used by the Q6_K head after row dequantization */
+/* float dot, used by the Q6_K head after row dequantization, plus f16/f32 matmul kernels */
 float dot_f32(const float *a, const float *b, int n);
+float dot_q4_0_f32(int nb, const block_q4_0 *w, const float *a);
+void  dot4_q4_0_f32(int nb, const block_q4_0 *w, int stride, const float *a, float out[4]);
 
 #endif

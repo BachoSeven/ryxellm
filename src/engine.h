@@ -13,6 +13,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
 void        lfm_engine_free(lfm_engine *e);
 const char *lfm_engine_kernel(const lfm_engine *e);
 int         lfm_engine_threads(const lfm_engine *e);
+void        lfm_engine_set_fp16(lfm_engine *e, int fp16);
 
 lfm_session *lfm_session_new(lfm_engine *e, int ctx);
 void         lfm_session_free(lfm_session *s);

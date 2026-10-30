@@ -12,8 +12,10 @@ struct lfm_engine {
     dot2x4_q4_fn dot2x4;
     const char *kernel;
     int maxk, maxout, qstride; /* qstride = blocks per token row in qa */
+    int fp16;                  /* 1 = unquantized f16/f32 activations & f16-rounded KV cache */
     float *x;                  /* [B][E] residual stream */
     block_q8 *qa;              /* [B][qstride] quantized activations */
+    float *fa;                 /* [B][maxk] unquantized activations (for --fp16) */
     float *b[4];               /* [B][maxout] scratch */
     double *inv_freq;          /* [head_dim/2]: global layers: base^(-2j/D) / rope_freqs[j] */
     double *inv_freq_swa;      /* [head_dim/2]: SWA layers: base_swa^(-2j/D) */
