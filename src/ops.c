@@ -105,9 +105,9 @@ static void mm_job(void *c, int tid, int nth) {
             for (int r = lo; r < hi;) {
                 while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
                 const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
-                const block_q4_0 *w = tk->m->w + (size_t)row * nb;
                 int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
                 if (e->fp16) {
+                    const block_q4_0 *w = tk->m->w + (size_t)row * nb;
                     if (avail >= 4) {
                         for (int t = 0; t < nbt; t++) {
                             float o[4];
@@ -121,29 +121,30 @@ static void mm_job(void *c, int tid, int nth) {
                             tk->y[(size_t)(tb + t) * tk->ld + row] = dot_q4_0_f32(nb, w, e->fa + (size_t)(tb + t) * e->maxk);
                         r += 1;
                     }
-                } else if (avail >= 4) {                             /* 4 rows at once: independent fma chains */
-                    int t = 0;
-                    for (; t + 4 <= nbt; t += 4) {
-                        float o0[4][2], o1[4][2];
-                        const block_q8 *qa = e->qa + (size_t)(tb + t) * e->qstride;
-                        e->dot2x4(nb, w,                  nb, qa, e->qstride, o0);
-                        e->dot2x4(nb, w + 2 * (size_t)nb, nb, qa, e->qstride, o1);
-                        for (int dt = 0; dt < 4; dt++) {
-                            float *y = tk->y + (size_t)(tb + t + dt) * tk->ld + row;
-                            y[0] = o0[dt][0]; y[1] = o0[dt][1]; y[2] = o1[dt][0]; y[3] = o1[dt][1];
-                        }
-                    }
-                    for (; t < nbt; t++) {
-                        float o[4];
-                        e->dot4(nb, w, nb, e->qa + (size_t)(tb + t) * e->qstride, o);
-                        float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
-                        y[0] = o[0]; y[1] = o[1]; y[2] = o[2]; y[3] = o[3];
-                    }
-                    r += 4;
                 } else {
-                    for (int t = 0; t < nbt; t++)
-                        tk->y[(size_t)(tb + t) * tk->ld + row] = e->dot(nb, w, e->qa + (size_t)(tb + t) * e->qstride);
-                    r += 1;
+                    const int g = row >> 3;
+                    const uint8_t *wqs = tk->m->qs + (size_t)g * nb * 128;
+                    const uint16_t *wd = tk->m->d + (size_t)g * nb * 8;
+                    if ((row & 7) == 0 && avail >= 8) {
+                        int t = 0;
+                        for (; t + 4 <= nbt; t += 4) {
+                            float o[4][8];
+                            e->dot8x4(nb, wqs, wd, e->qa + (size_t)(tb + t) * e->qstride, e->qstride, o);
+                            for (int dt = 0; dt < 4; dt++)
+                                memcpy(tk->y + (size_t)(tb + t + dt) * tk->ld + row, o[dt], 8 * sizeof(float));
+                        }
+                        for (; t < nbt; t++)
+                            e->dot8(nb, wqs, wd, e->qa + (size_t)(tb + t) * e->qstride, tk->y + (size_t)(tb + t) * tk->ld + row);
+                        r += 8;
+                    } else {
+                        int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
+                        for (int t = 0; t < nbt; t++) {
+                            float o[8];
+                            e->dot8(nb, wqs, wd, e->qa + (size_t)(tb + t) * e->qstride, o);
+                            memcpy(tk->y + (size_t)(tb + t) * tk->ld + row, o + (row & 7), (size_t)take * sizeof(float));
+                        }
+                        r += take;
+                    }
                 }
             }
         }

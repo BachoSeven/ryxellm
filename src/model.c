@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "model.h"
 #include <stdlib.h>
 #include <string.h>
@@ -152,13 +153,23 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
 static qmat mk(const gguf_file *g, int l, const char *suffix) {
     char nm[96]; snprintf(nm, sizeof nm, "blk.%d.%s", l, suffix);
     const gguf_tensor *t = gguf_find_tensor(g, nm);
-    qmat m = { t ? (const block_q4_0 *)t->data : NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0 };
+    qmat m = { t ? (const block_q4_0 *)t->data : NULL, NULL, NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0 };
     return m;
 }
 static const float *vec(const gguf_file *g, int l, const char *suffix) {
     char nm[96]; snprintf(nm, sizeof nm, "blk.%d.%s", l, suffix);
     const gguf_tensor *t = gguf_find_tensor(g, nm);
     return t ? (const float *)t->data : NULL;
+}
+
+static size_t qmat_gb(const qmat *qm) { return qm->w ? (size_t)((qm->out + 7) / 8) * (size_t)(qm->in / QK) : 0; }
+static void qmat_bind_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p) {
+    if (!qm->w) return;
+    int nb = qm->in / QK, groups = (qm->out + 7) / 8;
+    repack_q4_0(qm->w, nb, qm->out, *qs_p, *d_p);
+    qm->qs = *qs_p; qm->d = *d_p;
+    *qs_p += (size_t)groups * nb * 128;
+    *d_p  += (size_t)groups * nb * 8;
 }
 
 int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
@@ -168,6 +179,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     if (lfm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
     lfm_config_apply_metadata(&m->cfg, &m->gguf);
     const gguf_file *g = &m->gguf;
+    size_t total_gb = 0;
     for (int l = 0; l < m->cfg.n_layer; l++) {
         lfm_layer *y = &m->layer[l];
         y->attn_norm = vec(g, l, "attn_norm.weight");
@@ -175,13 +187,39 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         y->ffn_norm = vec(g, l, "ffn_norm.weight");
         y->post_ffn_norm = vec(g, l, "post_ffw_norm.weight");
         y->ffn_gate = mk(g, l, "ffn_gate.weight"); y->ffn_up = mk(g, l, "ffn_up.weight"); y->ffn_down = mk(g, l, "ffn_down.weight");
+        total_gb += qmat_gb(&y->ffn_gate) + qmat_gb(&y->ffn_up) + qmat_gb(&y->ffn_down);
         if (m->cfg.kind[l] == L_CONV) {
             y->in_proj = mk(g, l, "shortconv.in_proj.weight"); y->out_proj = mk(g, l, "shortconv.out_proj.weight");
             y->conv = vec(g, l, "shortconv.conv.weight");
+            total_gb += qmat_gb(&y->in_proj) + qmat_gb(&y->out_proj);
         } else {
             y->q = mk(g, l, "attn_q.weight"); y->k = mk(g, l, "attn_k.weight"); y->v = mk(g, l, "attn_v.weight");
             y->o = mk(g, l, "attn_output.weight"); y->gate = mk(g, l, "attn_gate.weight");
             y->q_norm = vec(g, l, "attn_q_norm.weight"); y->k_norm = vec(g, l, "attn_k_norm.weight");
+            total_gb += qmat_gb(&y->q) + qmat_gb(&y->k) + qmat_gb(&y->v) + qmat_gb(&y->o) + qmat_gb(&y->gate);
+        }
+    }
+    void *p_qs = NULL, *p_d = NULL;
+    if (posix_memalign(&p_qs, 64, total_gb ? total_gb * 128 : 64) ||
+        posix_memalign(&p_d, 64, total_gb ? total_gb * 8 * sizeof(uint16_t) : 64)) {
+        free(p_qs); free(p_d); gguf_close(&m->gguf); ERR("out of memory repacking Q4_0 weights");
+    }
+    m->repack_qs = p_qs; m->repack_d = p_d;
+    uint8_t *qs_cur = m->repack_qs; uint16_t *d_cur = m->repack_d;
+    for (int l = 0; l < m->cfg.n_layer; l++) {
+        lfm_layer *y = &m->layer[l];
+        qmat_bind_repack(&y->ffn_gate, &qs_cur, &d_cur);
+        qmat_bind_repack(&y->ffn_up,   &qs_cur, &d_cur);
+        qmat_bind_repack(&y->ffn_down, &qs_cur, &d_cur);
+        if (m->cfg.kind[l] == L_CONV) {
+            qmat_bind_repack(&y->in_proj,  &qs_cur, &d_cur);
+            qmat_bind_repack(&y->out_proj, &qs_cur, &d_cur);
+        } else {
+            qmat_bind_repack(&y->q,    &qs_cur, &d_cur);
+            qmat_bind_repack(&y->k,    &qs_cur, &d_cur);
+            qmat_bind_repack(&y->v,    &qs_cur, &d_cur);
+            qmat_bind_repack(&y->o,    &qs_cur, &d_cur);
+            qmat_bind_repack(&y->gate, &qs_cur, &d_cur);
         }
     }
     m->embd = (const block_q6_K *)gguf_find_tensor(g, "token_embd.weight")->data;
@@ -190,7 +228,11 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     return 0;
 }
 
-void lfm_model_close(lfm_model *m) { if (m->owns_gguf) gguf_close(&m->gguf); memset(m, 0, sizeof *m); }
+void lfm_model_close(lfm_model *m) {
+    free(m->repack_qs); free(m->repack_d);
+    if (m->owns_gguf) gguf_close(&m->gguf);
+    memset(m, 0, sizeof *m);
+}
 
 size_t lfm_model_weight_bytes(const lfm_model *m) {
     size_t s = 0;

@@ -7,7 +7,7 @@
 #define QK 32
 
 typedef struct { uint16_t d; uint8_t qs[16]; } block_q4_0;           /* 18 bytes */
-typedef struct { float d; int8_t qs[QK]; } block_q8;                  /* 36 bytes, activations */
+typedef struct { float d; int16_t sigma; int8_t qs[QK]; } block_q8;  /* 40 bytes, activations */
 typedef struct { uint8_t ql[128], qh[64]; int8_t sc[16]; uint16_t d; } block_q6_K; /* 210 bytes */
 
 _Static_assert(sizeof(block_q4_0) == 18, "q4_0 size");
@@ -48,6 +48,24 @@ void dot2x4_q4_0_ref(int nb, const block_q4_0 *w, int wstride, const block_q8 *a
 void dot2x4_q4_0_avx2(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]);
 void dot2x4_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]);
 dot2x4_q4_fn quant_pick_q4_kernel2x4(void);
+
+/* Repack `out` rows of `nb` Q4_0 blocks into 8-row interleaved unsigned nibbles and scales.
+ * `qs_dst` holds ((out + 7) / 8) * nb * 128 bytes; `d_dst` holds ((out + 7) / 8) * nb * 8 uint16_t. */
+void repack_q4_0(const block_q4_0 *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst);
+
+/* Eight weight rows at once from 8-row repacked Q4_0 using unsigned nibbles + Q8 sigma correction. */
+typedef void (*dot8_q4_fn)(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
+void dot8_q4_0_ref(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
+void dot8_q4_0_avx2(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
+void dot8_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
+dot8_q4_fn quant_pick_q4_kernel8(void);
+
+/* Eight weight rows x four activation tokens at once from 8-row repacked Q4_0 for prefill. */
+typedef void (*dot8x4_q4_fn)(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, int astride, float out[4][8]);
+void dot8x4_q4_0_ref(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, int astride, float out[4][8]);
+void dot8x4_q4_0_avx2(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, int astride, float out[4][8]);
+void dot8x4_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, int astride, float out[4][8]);
+dot8x4_q4_fn quant_pick_q4_kernel8x4(void);
 
 /* Q6_K weights x Q8_K activations (one scale per 256 elements + 16-group sums), used by the output head.
  * Integer sums are exact, so the scalar and AVX2 kernels agree bit for bit. */

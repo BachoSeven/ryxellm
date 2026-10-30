@@ -23,7 +23,7 @@ typedef struct {
     int eps_from_meta, base_from_meta, base_swa_from_meta, window_from_meta, swa_pattern_from_meta, ctx_from_meta;
 } lfm_config;
 
-typedef struct { const block_q4_0 *w; int in, out; } qmat;
+typedef struct { const block_q4_0 *w; const uint8_t *qs; const uint16_t *d; int in, out; } qmat;
 
 typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
@@ -41,6 +41,8 @@ typedef struct {
     const float *out_norm, *rope_freqs;
     gguf_file gguf;
     int owns_gguf;
+    uint8_t *repack_qs;
+    uint16_t *repack_d;
 } lfm_model;
 
 /* Derive config from a tensor list and validate every expected tensor, shape and type.

@@ -30,6 +30,8 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
     e->dot2x4 = quant_pick_q4_kernel2x4();
+    e->dot8 = quant_pick_q4_kernel8();
+    e->dot8x4 = quant_pick_q4_kernel8x4();
     e->maxk = imax(imax(E, HD), FF);
     e->maxout = imax(imax(3 * E, FF), imax(HD, c->n_kv_head * c->head_dim));
     e->qstride = e->maxk / QK;

@@ -106,6 +106,45 @@ static void test_dot4(void) {
     }
 }
 
+static void test_dot8_repack(void) {
+    for (int nb = 1; nb <= 64; nb += (nb < 6 ? 1 : 13)) {
+        for (int trial = 0; trial < 15; trial++) {
+            block_q4_0 w[8 * 64]; uint8_t wqs[64 * 128]; uint16_t wd[64 * 8];
+            float x[4 * 64 * QK]; block_q8 a[4 * 64];
+            for (int i = 0; i < 8 * nb; i++) {
+                w[i].d = lf_f32_to_f16(frand() * 0.2f);
+                for (int j = 0; j < 16; j++) w[i].qs[j] = (uint8_t)rnd64();
+            }
+            for (int i = 0; i < 4 * nb * QK; i++) x[i] = frand() * 2.0f;
+            quantize_q8(x, a, 4 * nb * QK);
+            repack_q4_0(w, nb, 8, wqs, wd);
+            float o_ref[8], o2[8], o3[8];
+            dot8_q4_0_ref(nb, wqs, wd, a, o_ref);
+            dot8_q4_0_avx2(nb, wqs, wd, a, o2);
+            dot8_q4_0_vnni(nb, wqs, wd, a, o3);
+            for (int r = 0; r < 8; r++) {
+                CHECK_MSG(memcmp(&o_ref[r], &o2[r], 4) == 0, "dot8 avx2 row %d nb=%d", r, nb);
+                CHECK_MSG(memcmp(&o_ref[r], &o3[r], 4) == 0, "dot8 vnni row %d nb=%d", r, nb);
+                float s1 = dot_q4_0_ref(nb, w + (size_t)r * nb, a);
+                CHECK_MSG(fabsf(o_ref[r] - s1) <= fabsf(s1) * 1e-4f + 5e-5f, "dot8=%g s1=%g", o_ref[r], s1);
+            }
+            float m_ref[4][8], m2[4][8], m3[4][8];
+            dot8x4_q4_0_ref(nb, wqs, wd, a, nb, m_ref);
+            dot8x4_q4_0_avx2(nb, wqs, wd, a, nb, m2);
+            dot8x4_q4_0_vnni(nb, wqs, wd, a, nb, m3);
+            for (int t = 0; t < 4; t++) {
+                float ot[8];
+                dot8_q4_0_ref(nb, wqs, wd, a + (size_t)t * nb, ot);
+                for (int r = 0; r < 8; r++) {
+                    CHECK(memcmp(&ot[r], &m_ref[t][r], 4) == 0);
+                    CHECK(memcmp(&ot[r], &m2[t][r], 4) == 0);
+                    CHECK(memcmp(&ot[r], &m3[t][r], 4) == 0);
+                }
+            }
+        }
+    }
+}
+
 /* inverse of the Q6_K layout: pack chosen values (0..63 means q-32) and scales into a block */
 static void pack_q6(block_q6_K *b, const int v[256], const int8_t sc[16], float d) {
     memset(b, 0, sizeof *b);
@@ -192,6 +231,6 @@ static void test_pool(void) {
 }
 
 int main(void) {
-    test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
+    test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack(); test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     DONE("test_quant");
 }
