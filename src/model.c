@@ -112,6 +112,7 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
         }
     }
     /* Defaults for values that tensor shapes cannot tell us. */
+    c->n_ctx = 128000;
     c->eps = 1e-5f;
     c->rope_base = 1000000.0f;
     c->rope_base_swa = 10000.0f;
@@ -125,6 +126,8 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
     char arch[64] = "";
     if (!gguf_get_str(g, "general.architecture", arch, sizeof arch)) return;
     char key[160]; float f; uint32_t u = 256;
+    snprintf(key, sizeof key, "%s.context_length", arch);
+    if (gguf_get_u32(g, key, &u) && u > 0 && u <= (1u << 20)) { c->n_ctx = (int)u; c->ctx_from_meta = 1; }
     snprintf(key, sizeof key, "%s.attention.layer_norm_rms_epsilon", arch);
     if (gguf_get_f32(g, key, &f) && f > 0 && f < 1e-2f) { c->eps = f; c->eps_from_meta = 1; }
     snprintf(key, sizeof key, "%s.rope.freq_base", arch);
@@ -201,8 +204,8 @@ void lfm_model_describe(const lfm_model *m, FILE *out) {
     for (int l = 0; l < c->n_layer; l++) {
         if (c->kind[l] == L_CONV) nc++; else if (c->window[l]) ns++; else ng++;
     }
-    fprintf(out, "layers=%d (conv=%d swa=%d global=%d) embd=%d ff=%d vocab=%d heads=%d kv_heads=%d head_dim=%d conv_k=%d\n",
-            c->n_layer, nc, ns, ng, c->n_embd, c->n_ff, c->n_vocab, c->n_head, c->n_kv_head, c->head_dim, c->conv_k);
+    fprintf(out, "layers=%d (conv=%d swa=%d global=%d) embd=%d ff=%d vocab=%d ctx=%d heads=%d kv_heads=%d head_dim=%d conv_k=%d\n",
+            c->n_layer, nc, ns, ng, c->n_embd, c->n_ff, c->n_vocab, c->n_ctx, c->n_head, c->n_kv_head, c->head_dim, c->conv_k);
     fprintf(out, "weights: %.1f MiB\n", (double)lfm_model_weight_bytes(m) / 1048576.0);
     fprintf(out, "eps=%g (%s)  rope_base=%g (%s)  rope_base_swa=%g (%s)\n",
             c->eps, c->eps_from_meta ? "metadata" : "ASSUMED",

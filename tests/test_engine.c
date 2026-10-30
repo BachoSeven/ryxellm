@@ -116,7 +116,7 @@ static void test_errors(void) {
     CHECK(lfm_forward(s, ok, 1, lg) == -2 && lfm_session_pos(s) == 16);
     lfm_session_reset(s);
     CHECK(lfm_session_pos(s) == 0 && lfm_forward(s, toks, 16, lg) == 0);
-    CHECK(lfm_session_new(e, 0) == NULL);
+    CHECK(lfm_session_new(e, -1) == NULL);
     lfm_session_free(s); lfm_engine_free(e);
 }
 

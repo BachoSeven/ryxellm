@@ -65,8 +65,36 @@ const char *lfm_engine_kernel(const lfm_engine *e) { return e->kernel; }
 int lfm_engine_threads(const lfm_engine *e) { return e->nt; }
 
 /* ---------- sessions ---------- */
+static int session_reserve(lfm_session *s, int need) {
+    if (need <= s->cap) return 0;
+    const lfm_config *c = &s->e->m->cfg;
+    int ncap = s->cap ? s->cap : 256;
+    while (ncap < need) ncap = ncap < s->ctx / 2 ? ncap * 2 : s->ctx;
+    if (ncap > s->ctx) ncap = s->ctx;
+
+    const size_t kvd = (size_t)c->n_kv_head * c->head_dim;
+    for (int a = 0; a < s->n_attn; a++) {
+        float *nk = realloc(s->kc[a], (size_t)ncap * kvd * sizeof(float));
+        if (!nk) return -1;
+        s->kc[a] = nk;
+        float *nv = realloc(s->vc[a], (size_t)ncap * kvd * sizeof(float));
+        if (!nv) return -1;
+        s->vc[a] = nv;
+    }
+    float *nsc = realloc(s->scores, (size_t)s->e->nt * ncap * sizeof(float));
+    if (!nsc) return -1;
+    s->scores = nsc;
+    uint64_t *nph = realloc(s->ph, ((size_t)ncap + 1) * sizeof(uint64_t));
+    if (!nph) return -1;
+    s->ph = nph;
+    if (s->cap == 0) s->ph[0] = FNV_BASIS;
+    s->cap = ncap;
+    return 0;
+}
+
 lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
     const lfm_config *c = &e->m->cfg;
+    if (ctx == 0) ctx = c->n_ctx;
     if (ctx < 1 || ctx > (1 << 20)) return NULL;
     lfm_session *s = calloc(1, sizeof *s);
     if (!s) return NULL;
@@ -76,19 +104,13 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
     for (int l = 0; l < c->n_layer; l++) {
         if (c->kind[l] == L_CONV) s->conv_idx[l] = s->n_conv++; else s->attn_idx[l] = s->n_attn++;
     }
-    const size_t kvn = (size_t)ctx * c->n_kv_head * c->head_dim;
     s->conv = calloc((size_t)s->n_conv * (c->conv_k - 1) * c->n_embd, sizeof(float));
     s->kc = calloc((size_t)s->n_attn, sizeof(float *));
     s->vc = calloc((size_t)s->n_attn, sizeof(float *));
-    s->scores = calloc((size_t)e->nt * ctx, sizeof(float));
-    s->ph = calloc((size_t)ctx + 1, sizeof(uint64_t));
-    int ok = s->conv_idx && s->attn_idx && s->conv && s->kc && s->vc && s->scores && s->ph;
-    for (int a = 0; ok && a < s->n_attn; a++) {
-        s->kc[a] = calloc(kvn, sizeof(float)); s->vc[a] = calloc(kvn, sizeof(float));
-        ok = s->kc[a] && s->vc[a];
+    int init_cap = ctx < 256 ? ctx : 256;
+    if (!s->conv_idx || !s->attn_idx || !s->conv || !s->kc || !s->vc || session_reserve(s, init_cap)) {
+        lfm_session_free(s); return NULL;
     }
-    if (!ok) { lfm_session_free(s); return NULL; }
-    s->ph[0] = FNV_BASIS;
     return s;
 }
 void lfm_session_free(lfm_session *s) {
@@ -107,7 +129,7 @@ int lfm_session_ctx(const lfm_session *s) { return s->ctx; }
 size_t lfm_session_state_bytes(const lfm_session *s) {
     const lfm_config *c = &s->e->m->cfg;
     return sizeof(float) * ((size_t)s->n_conv * (c->conv_k - 1) * c->n_embd +
-                            (size_t)s->n_attn * 2 * s->ctx * c->n_kv_head * c->head_dim);
+                            (size_t)s->n_attn * 2 * s->cap * c->n_kv_head * c->head_dim);
 }
 
 /* ---------- forward ---------- */
@@ -154,6 +176,7 @@ int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
     if (n < 1 || !tokens) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= c->n_vocab) return -1;
     if (n > s->ctx - s->pos) return -2;
+    if (session_reserve(s, s->pos + n)) return -2;
     for (int off = 0; off < n; off += e->B) {
         int cn = n - off < e->B ? n - off : e->B;
         fw_t f = { 0 };
@@ -195,7 +218,7 @@ static float rnd(uint64_t *st) {
 }
 void lfm_session_fake_fill(lfm_session *s, int n, uint32_t seed) {
     const lfm_config *c = &s->e->m->cfg;
-    if (n < 0 || n > s->ctx) return;
+    if (n < 0 || n > s->ctx || session_reserve(s, n)) return;
     uint64_t st = 0x9e3779b97f4a7c15ull ^ seed;
     const size_t kvd = (size_t)c->n_kv_head * c->head_dim;
     for (int a = 0; a < s->n_attn; a++)

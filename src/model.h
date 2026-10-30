@@ -10,7 +10,7 @@
 typedef enum { L_CONV = 0, L_ATTN = 1 } lfm_kind;
 
 typedef struct {
-    int n_embd, n_vocab, n_ff, n_layer;
+    int n_embd, n_vocab, n_ff, n_layer, n_ctx;
     int n_head, n_kv_head, head_dim;
     int conv_k;                       /* short-conv kernel size (7) */
     int n_rope_freqs;                 /* length of rope_freqs.weight (head_dim/2) */
@@ -20,7 +20,7 @@ typedef struct {
     float rope_base;                  /* RoPE base frequency       [ASSUMED unless metadata present] */
     float rope_base_swa;              /* RoPE base for SWA layers  [ASSUMED unless metadata present] */
     /* provenance of unverified values: 1 = read from GGUF metadata, 0 = default guess */
-    int eps_from_meta, base_from_meta, base_swa_from_meta, window_from_meta, swa_pattern_from_meta;
+    int eps_from_meta, base_from_meta, base_swa_from_meta, window_from_meta, swa_pattern_from_meta, ctx_from_meta;
 } lfm_config;
 
 typedef struct { const block_q4_0 *w; int in, out; } qmat;

@@ -190,7 +190,7 @@ static void attn_job(void *c, int tid, int nth) {
     const int H = cf->n_head, KV = cf->n_kv_head, D = cf->head_dim, grp = H / KV, n = f->n;
     const int a = f->s->attn_idx[f->layer], win = cf->window[f->layer];
     const float scale = 1.0f / sqrtf((float)D);
-    float *sc = f->s->scores + (size_t)tid * f->s->ctx;
+    float *sc = f->s->scores + (size_t)tid * f->s->cap;
     const float *kc = f->s->kc[a], *vc = f->s->vc[a];
     int lo, hi; pool_range(n * H, tid, nth, 1, &lo, &hi);
     for (int idx = lo; idx < hi; idx++) {

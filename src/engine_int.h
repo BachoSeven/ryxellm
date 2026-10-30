@@ -23,13 +23,13 @@ struct lfm_engine {
 
 struct lfm_session {
     lfm_engine *e;
-    int ctx, pos;
+    int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated capacity */
     int n_conv, n_attn;
     float *conv;               /* [n_conv][(K-1)*E] */
-    float **kc, **vc;          /* per attention layer: [ctx][KV*D] */
+    float **kc, **vc;          /* per attention layer: [cap][KV*D] */
     int *conv_idx, *attn_idx;  /* layer -> index in conv[] / kc[] */
-    float *scores;             /* [nt][ctx] */
-    uint64_t *ph;              /* prefix hashes, ctx+1 */
+    float *scores;             /* [nt][cap] */
+    uint64_t *ph;              /* prefix hashes, cap+1 */
 };
 
 struct lfm_ckpt { int pos; uint64_t hash; size_t n; float conv[]; };

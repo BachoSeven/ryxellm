@@ -17,8 +17,8 @@ static void usage(void) {
     fprintf(stderr,
         "usage:\n"
         "  lfmolith info  MODEL.gguf\n"
-        "  lfmolith run   MODEL.gguf (-p PROMPT | --ids 1,2,3) [-n 128] [--ctx 4096] [-t THREADS] [--temp 0] [--topk 50] [--topp 0.95] [--seed 1]\n"
-        "  lfmolith chat  MODEL.gguf [-s SYSTEM] [--think] [-n 1024] [--ctx 8192] [-t THREADS] [--temp 0.1] [--topk 50] [--topp 0.95] [--seed 1]\n"
+        "  lfmolith run   MODEL.gguf (-p PROMPT | --ids 1,2,3) [-n 128] [--ctx 0] [-t THREADS] [--temp 0] [--topk 50] [--topp 0.95] [--seed 1]\n"
+        "  lfmolith chat  MODEL.gguf [-s SYSTEM] [--think] [--ctx 0] [-t THREADS] [--temp 0.1] [--topk 50] [--topp 0.95] [--seed 1]\n"
         "  lfmolith bench MODEL.gguf [--pp 128] [--tg 32] [--depth 0,1024,4096] [--reps 3] [-t THREADS] [--batch 128]\n"
         "Kernel override: LFMX_KERNEL=ref|avx2|vnni\n");
 }
@@ -37,13 +37,13 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, has_temp, has_n, has_ctx;
+    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, has_temp;
     float temp, topp; uint64_t seed;
     const char *ids, *prompt, *system, *depth;
 } opts;
 
 static int parse_opts(int argc, char **argv, opts *o) {
-    *o = (opts){ 0, 4096, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0" };
+    *o = (opts){ 0, 0, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0" };
     for (int i = 3; i < argc; i++) {
         const char *a = argv[i]; const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
@@ -52,8 +52,8 @@ static int parse_opts(int argc, char **argv, opts *o) {
         if (!strcmp(a, "--ids")) o->ids = v;
         else if (!strcmp(a, "-p") || !strcmp(a, "--prompt")) o->prompt = v;
         else if (!strcmp(a, "-s") || !strcmp(a, "--system")) o->system = v;
-        else if (!strcmp(a, "-n")) { o->n = atoi(v); o->has_n = 1; }
-        else if (!strcmp(a, "--ctx")) { o->ctx = atoi(v); o->has_ctx = 1; }
+        else if (!strcmp(a, "-n")) o->n = atoi(v);
+        else if (!strcmp(a, "--ctx")) o->ctx = atoi(v);
         else if (!strcmp(a, "-t")) o->threads = atoi(v);
         else if (!strcmp(a, "--batch")) o->batch = atoi(v);
         else if (!strcmp(a, "--pp")) o->pp = atoi(v);
@@ -88,9 +88,10 @@ static int cmd_run(lfm_model *m, const opts *o) {
     }
     if (n < 1) { fprintf(stderr, "run needs -p PROMPT or --ids a,b,c\n"); free(ids); lfm_tok_free(tk); return 2; }
     const int V = m->cfg.n_vocab;
-    if (o->ctx < n + o->n) { fprintf(stderr, "--ctx %d too small for %d prompt + %d new tokens\n", o->ctx, n, o->n); free(ids); lfm_tok_free(tk); return 2; }
+    int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
+    if (ctx < n + o->n) { fprintf(stderr, "--ctx %d too small for %d prompt + %d new tokens\n", ctx, n, o->n); free(ids); lfm_tok_free(tk); return 2; }
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
-    lfm_session *s = e ? lfm_session_new(e, o->ctx) : NULL;
+    lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
     lfm_sampler sp; lfm_sampler_init(&sp, o->temp, o->topk, o->topp, o->seed);
@@ -135,8 +136,7 @@ static int feed_text(lfm_session *s, const lfm_tok *tk, const char *str, float *
 static int cmd_chat(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
-    int ctx = o->has_ctx ? o->ctx : 8192;
-    int max_gen = o->has_n ? o->n : 1024;
+    int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
     float temp = o->has_temp ? o->temp : 0.1f;
     int think = o->think;
     const int V = m->cfg.n_vocab;
@@ -215,10 +215,10 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         if (n_hist < 128) history[n_hist++] = turn_ck; else lfm_ckpt_free(turn_ck);
 
         if (think && tty) printf("\033[2m<think>");
-        int gen = 0, in_think = think;
-        for (; gen < max_gen && !g_stop; gen++) {
+        int gen = 0, in_think = think, hit_eos = 0;
+        for (; !g_stop; gen++) {
             int32_t tok = lfm_sample(&sp, lg, V);
-            if (lfm_tok_is_eos(tk, tok)) { gen++; break; }
+            if (lfm_tok_is_eos(tk, tok)) { gen++; hit_eos = 1; break; }
             char buf[256];
             int bl = lfm_tok_decode(tk, tok, 1, buf, sizeof buf);
             if (bl > 0) {
@@ -231,6 +231,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         if (in_think && tty) printf("\033[0m");
         double t2 = now();
         fputc('\n', stdout);
+        if (g_stop && tty) fprintf(stderr, "[interrupted]\n");
+        else if (!hit_eos && tty) fprintf(stderr, "[stopped: context full (%d)]\n", ctx);
         feed_text(s, tk, "<|im_end|>\n", NULL);
         if (tty) {
             fprintf(stderr, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\n",
