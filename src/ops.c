@@ -80,29 +80,31 @@ void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld) {
 typedef struct { fw_t *f; const mm_task *t; int nt, total; } mmj_t;
 
 static void mm_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
     mmj_t *j = c; fw_t *f = j->f; lfm_engine *e = f->e;
-    int lo, hi; pool_range(j->total, tid, nth, 4, &lo, &hi);
-    if (lo >= hi) return;
-    for (int tb = 0; tb < f->n; tb += TB) {
-        int nbt = f->n - tb < TB ? f->n - tb : TB;
-        int base = 0, ti = 0;
-        for (int r = lo; r < hi;) {
-            while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
-            const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
-            const block_q4_0 *w = tk->m->w + (size_t)row * nb;
-            int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
-            if (avail >= 4) {                                    /* 4 rows at once: independent fma chains */
-                for (int t = 0; t < nbt; t++) {
-                    float o[4];
-                    e->dot4(nb, w, nb, e->qa + (size_t)(tb + t) * e->qstride, o);
-                    float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
-                    y[0] = o[0]; y[1] = o[1]; y[2] = o[2]; y[3] = o[3];
+    int lo, hi;
+    while (pool_next(e->pool, j->total, 16, &lo, &hi)) {
+        for (int tb = 0; tb < f->n; tb += TB) {
+            int nbt = f->n - tb < TB ? f->n - tb : TB;
+            int base = 0, ti = 0;
+            for (int r = lo; r < hi;) {
+                while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
+                const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
+                const block_q4_0 *w = tk->m->w + (size_t)row * nb;
+                int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
+                if (avail >= 4) {                                    /* 4 rows at once: independent fma chains */
+                    for (int t = 0; t < nbt; t++) {
+                        float o[4];
+                        e->dot4(nb, w, nb, e->qa + (size_t)(tb + t) * e->qstride, o);
+                        float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
+                        y[0] = o[0]; y[1] = o[1]; y[2] = o[2]; y[3] = o[3];
+                    }
+                    r += 4;
+                } else {
+                    for (int t = 0; t < nbt; t++)
+                        tk->y[(size_t)(tb + t) * tk->ld + row] = e->dot(nb, w, e->qa + (size_t)(tb + t) * e->qstride);
+                    r += 1;
                 }
-                r += 4;
-            } else {
-                for (int t = 0; t < nbt; t++)
-                    tk->y[(size_t)(tb + t) * tk->ld + row] = e->dot(nb, w, e->qa + (size_t)(tb + t) * e->qstride);
-                r += 1;
             }
         }
     }
@@ -116,9 +118,12 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
 /* ---------- output head (tied Q6_K embedding) ---------- */
 typedef struct { fw_t *f; float *logits; } hj_t;
 static void head_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
     hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, nbk = j->f->c->n_embd / 256;
-    int lo, hi; pool_range(V, tid, nth, 16, &lo, &hi);
-    for (int r = lo; r < hi; r++) j->logits[r] = dot_q6_K_q8K(nbk, j->f->m->embd + (size_t)r * nbk, e->hq);
+    int lo, hi;
+    while (pool_next(e->pool, V, 64, &lo, &hi)) {
+        for (int r = lo; r < hi; r++) j->logits[r] = dot_q6_K_q8K(nbk, j->f->m->embd + (size_t)r * nbk, e->hq);
+    }
 }
 void ops_head(fw_t *f, float *logits) {
     const int E = f->c->n_embd;
@@ -186,32 +191,35 @@ void ops_qk_prep(fw_t *f, float *q, float *k, const float *v) {
 
 typedef struct { fw_t *f; const float *q, *gate; float *out; } aj_t;
 static void attn_job(void *c, int tid, int nth) {
+    (void)nth;
     aj_t *j = c; fw_t *f = j->f; const lfm_config *cf = f->c;
     const int H = cf->n_head, KV = cf->n_kv_head, D = cf->head_dim, grp = H / KV, n = f->n;
     const int a = f->s->attn_idx[f->layer], win = cf->window[f->layer];
     const float scale = 1.0f / sqrtf((float)D);
     float *sc = f->s->scores + (size_t)tid * f->s->cap;
     const float *kc = f->s->kc[a], *vc = f->s->vc[a];
-    int lo, hi; pool_range(n * H, tid, nth, 1, &lo, &hi);
-    for (int idx = lo; idx < hi; idx++) {
-        const int t = idx / H, h = idx % H, kvh = h / grp, p = f->pos0 + t;
-        const int start = (win && p + 1 > win) ? p + 1 - win : 0, len = p + 1 - start;
-        const float *q = j->q + ((size_t)t * H + h) * D;
-        float mx = -INFINITY;
-        for (int i = 0; i < len; i++) {
-            float s = dot_f32(q, kc + ((size_t)(start + i) * KV + kvh) * D, D) * scale;
-            sc[i] = s; if (s > mx) mx = s;
+    int lo, hi;
+    while (pool_next(f->e->pool, n * H, 1, &lo, &hi)) {
+        for (int idx = lo; idx < hi; idx++) {
+            const int t = idx / H, h = idx % H, kvh = h / grp, p = f->pos0 + t;
+            const int start = (win && p + 1 > win) ? p + 1 - win : 0, len = p + 1 - start;
+            const float *q = j->q + ((size_t)t * H + h) * D;
+            float mx = -INFINITY;
+            for (int i = 0; i < len; i++) {
+                float s = dot_f32(q, kc + ((size_t)(start + i) * KV + kvh) * D, D) * scale;
+                sc[i] = s; if (s > mx) mx = s;
+            }
+            float sum = 0.0f;
+            for (int i = 0; i < len; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+            float acc[256] = { 0 };
+            for (int i = 0; i < len; i++) {
+                const float w = sc[i] / sum, *v = vc + ((size_t)(start + i) * KV + kvh) * D;
+                for (int d = 0; d < D; d++) acc[d] = fmaf(w, v[d], acc[d]);
+            }
+            const float g = 1.0f / (1.0f + expf(-j->gate[(size_t)t * H + h]));
+            float *o = j->out + ((size_t)t * H + h) * D;
+            for (int d = 0; d < D; d++) o[d] = acc[d] * g;
         }
-        float sum = 0.0f;
-        for (int i = 0; i < len; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
-        float acc[256] = { 0 };
-        for (int i = 0; i < len; i++) {
-            const float w = sc[i] / sum, *v = vc + ((size_t)(start + i) * KV + kvh) * D;
-            for (int d = 0; d < D; d++) acc[d] = fmaf(w, v[d], acc[d]);
-        }
-        const float g = 1.0f / (1.0f + expf(-j->gate[(size_t)t * H + h]));
-        float *o = j->out + ((size_t)t * H + h) * D;
-        for (int d = 0; d < D; d++) o[d] = acc[d] * g;
     }
 }
 void ops_attention(fw_t *f, const float *q, const float *gate, float *out) {

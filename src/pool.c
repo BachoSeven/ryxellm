@@ -3,8 +3,10 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
 #define CPU_RELAX() _mm_pause()
@@ -17,10 +19,31 @@ struct pool {
     pthread_t *th;
     struct warg { struct pool *p; int tid; } *args;
     _Atomic unsigned gen;
+    _Atomic int next;
     _Atomic int done;
     _Atomic int quit;
     pool_fn fn; void *ctx;
 };
+
+int pool_default_threads(void) {
+    int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu <= 1) return 1;
+    int max_perf = 0, perf[256] = { 0 };
+    int lim = ncpu < 256 ? ncpu : 256;
+    for (int i = 0; i < lim; i++) {
+        char path[128];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/acpi_cppc/highest_perf", i);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%d", &perf[i]) == 1 && perf[i] > max_perf) max_perf = perf[i];
+            fclose(f);
+        }
+    }
+    if (max_perf <= 0) return ncpu;
+    int fast = 0;
+    for (int i = 0; i < lim; i++) if (perf[i] * 2 >= max_perf) fast++;
+    return fast > 0 ? fast : ncpu;
+}
 
 static void wait_gen(struct pool *p, unsigned last) {
     int spins = 0;
@@ -77,8 +100,9 @@ void pool_destroy(pool *p) {
 int pool_size(const pool *p) { return p->nt; }
 
 void pool_run(pool *p, pool_fn fn, void *ctx) {
-    if (p->nt == 1) { fn(ctx, 0, 1); return; }
     p->fn = fn; p->ctx = ctx;
+    atomic_store_explicit(&p->next, 0, memory_order_relaxed);
+    if (p->nt == 1) { fn(ctx, 0, 1); return; }
     atomic_store_explicit(&p->done, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&p->gen, 1, memory_order_release);
     fn(ctx, 0, p->nt);
@@ -86,4 +110,12 @@ void pool_run(pool *p, pool_fn fn, void *ctx) {
     while (atomic_load_explicit(&p->done, memory_order_acquire) != p->nt - 1) {
         if (spins < 100000) { CPU_RELAX(); spins++; } else sched_yield();
     }
+}
+
+int pool_next(pool *p, int n, int grain, int *lo, int *hi) {
+    int i = atomic_fetch_add_explicit(&p->next, grain, memory_order_relaxed);
+    if (i >= n) return 0;
+    *lo = i;
+    *hi = i + grain < n ? i + grain : n;
+    return 1;
 }
