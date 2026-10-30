@@ -47,11 +47,35 @@ uint16_t lf_f32_to_f16(float f) {
 void quantize_q8(const float *x, block_q8 *y, int n) {
     for (int b = 0; b < n / QK; b++) {
         const float *p = x + b * QK;
+#if defined(__AVX2__)
+        const __m256 mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+        __m256 v0 = _mm256_loadu_ps(p), v1 = _mm256_loadu_ps(p + 8);
+        __m256 v2 = _mm256_loadu_ps(p + 16), v3 = _mm256_loadu_ps(p + 24);
+        __m256 m01 = _mm256_max_ps(_mm256_and_ps(v0, mask), _mm256_and_ps(v1, mask));
+        __m256 m23 = _mm256_max_ps(_mm256_and_ps(v2, mask), _mm256_and_ps(v3, mask));
+        __m256 m = _mm256_max_ps(m01, m23);
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+        float amax = _mm_cvtss_f32(m128);
+        float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        y[b].d = d;
+        __m256 vid = _mm256_set1_ps(id);
+        __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, vid));
+        __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, vid));
+        __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, vid));
+        __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, vid));
+        __m256i s0 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+        __m256i s1 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+        __m256i q = _mm256_permute4x64_epi64(_mm256_packs_epi16(s0, s1), 0xD8);
+        _mm256_storeu_si256((__m256i *)y[b].qs, q);
+#else
         float amax = 0;
         for (int j = 0; j < QK; j++) { float a = fabsf(p[j]); if (a > amax) amax = a; }
         float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
         y[b].d = d;
         for (int j = 0; j < QK; j++) y[b].qs[j] = (int8_t)lrintf(p[j] * id);
+#endif
     }
 }
 
@@ -225,6 +249,87 @@ void dot4_q4_0_vnni(int nb, const block_q4_0 *w, int stride, const block_q8 *a, 
 dot4_q4_fn quant_pick_q4_kernel4(void) {
     const char *nm; dot_q4_fn f = quant_pick_q4_kernel(&nm);
     return f == dot_q4_0_ref ? dot4_q4_0_ref : f == dot_q4_0_avx2 ? dot4_q4_0_avx2 : dot4_q4_0_vnni;
+}
+
+/* ---- 2-row x 4-token prefill kernels ---- */
+void dot2x4_q4_0_ref(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]) {
+    for (int t = 0; t < 4; t++)
+        for (int r = 0; r < 2; r++)
+            out[t][r] = dot_q4_0_ref(nb, w + (size_t)r * wstride, a + (size_t)t * astride);
+}
+#if defined(__AVX2__)
+static inline void unpack_q4(const block_q4_0 *w, __m256i *qx_out, __m256i *ax_out) {
+    __m128i raw = _mm_loadu_si128((const __m128i *)w->qs);
+    __m128i m = _mm_set1_epi8(15);
+    __m128i lo = _mm_and_si128(raw, m), hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m);
+    __m256i qx = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), _mm256_set1_epi8(8));
+    *qx_out = qx;
+    *ax_out = _mm256_sign_epi8(qx, qx);
+}
+#define X2X4_TOK(R, T, DP) do { \
+        __m256i sy = _mm256_sign_epi8(qy##T, qx); \
+        __m256i p = DP; \
+        acc##T##R = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(dw * da##T), acc##T##R); \
+    } while (0)
+#define X2X4_ROW(R, DP) do { \
+        const block_q4_0 *wr = w + (size_t)(R) * wstride + b; \
+        _mm_prefetch((const char *)(wr + Q4_PF_BLOCKS), _MM_HINT_T0); \
+        __m256i qx, ax; unpack_q4(wr, &qx, &ax); \
+        float dw = lf_f16_to_f32(wr->d); \
+        X2X4_TOK(R, 0, DP); X2X4_TOK(R, 1, DP); X2X4_TOK(R, 2, DP); X2X4_TOK(R, 3, DP); \
+    } while (0)
+void dot2x4_q4_0_avx2(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]) {
+    __m256 acc00 = _mm256_setzero_ps(), acc01 = acc00, acc10 = acc00, acc11 = acc00;
+    __m256 acc20 = acc00, acc21 = acc00, acc30 = acc00, acc31 = acc00;
+    const __m256i ones = _mm256_set1_epi16(1);
+    const block_q8 *a0 = a, *a1 = a + astride, *a2 = a + 2 * (size_t)astride, *a3 = a + 3 * (size_t)astride;
+    for (int b = 0; b < nb; b++) {
+        __m256i qy0 = _mm256_loadu_si256((const __m256i *)a0[b].qs);
+        __m256i qy1 = _mm256_loadu_si256((const __m256i *)a1[b].qs);
+        __m256i qy2 = _mm256_loadu_si256((const __m256i *)a2[b].qs);
+        __m256i qy3 = _mm256_loadu_si256((const __m256i *)a3[b].qs);
+        float da0 = a0[b].d, da1 = a1[b].d, da2 = a2[b].d, da3 = a3[b].d;
+        X2X4_ROW(0, MADD_DP);
+        X2X4_ROW(1, MADD_DP);
+    }
+    out[0][0] = hsum256(acc00); out[0][1] = hsum256(acc01);
+    out[1][0] = hsum256(acc10); out[1][1] = hsum256(acc11);
+    out[2][0] = hsum256(acc20); out[2][1] = hsum256(acc21);
+    out[3][0] = hsum256(acc30); out[3][1] = hsum256(acc31);
+}
+#else
+void dot2x4_q4_0_avx2(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]) {
+    dot2x4_q4_0_ref(nb, w, wstride, a, astride, out);
+}
+#endif
+#if defined(__AVX2__) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+void dot2x4_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]) {
+    __m256 acc00 = _mm256_setzero_ps(), acc01 = acc00, acc10 = acc00, acc11 = acc00;
+    __m256 acc20 = acc00, acc21 = acc00, acc30 = acc00, acc31 = acc00;
+    const block_q8 *a0 = a, *a1 = a + astride, *a2 = a + 2 * (size_t)astride, *a3 = a + 3 * (size_t)astride;
+    for (int b = 0; b < nb; b++) {
+        __m256i qy0 = _mm256_loadu_si256((const __m256i *)a0[b].qs);
+        __m256i qy1 = _mm256_loadu_si256((const __m256i *)a1[b].qs);
+        __m256i qy2 = _mm256_loadu_si256((const __m256i *)a2[b].qs);
+        __m256i qy3 = _mm256_loadu_si256((const __m256i *)a3[b].qs);
+        float da0 = a0[b].d, da1 = a1[b].d, da2 = a2[b].d, da3 = a3[b].d;
+        X2X4_ROW(0, VNNI_DP);
+        X2X4_ROW(1, VNNI_DP);
+    }
+    out[0][0] = hsum256(acc00); out[0][1] = hsum256(acc01);
+    out[1][0] = hsum256(acc10); out[1][1] = hsum256(acc11);
+    out[2][0] = hsum256(acc20); out[2][1] = hsum256(acc21);
+    out[3][0] = hsum256(acc30); out[3][1] = hsum256(acc31);
+}
+#else
+void dot2x4_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]) {
+    dot2x4_q4_0_avx2(nb, w, wstride, a, astride, out);
+}
+#endif
+
+dot2x4_q4_fn quant_pick_q4_kernel2x4(void) {
+    const char *nm; dot_q4_fn f = quant_pick_q4_kernel(&nm);
+    return f == dot_q4_0_ref ? dot2x4_q4_0_ref : f == dot_q4_0_avx2 ? dot2x4_q4_0_avx2 : dot2x4_q4_0_vnni;
 }
 
 dot_q4_fn quant_pick_q4_kernel(const char **name) {

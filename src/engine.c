@@ -22,13 +22,14 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     if (E > MAXK || HD > MAXK || FF > MAXK || c->head_dim > 256 || c->head_dim % QK || c->conv_k < 2 || c->conv_k > 16 || HD % QK)
         return NULL;
     if (max_batch < 1) max_batch = 1;
-    if (nthreads <= 0) nthreads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (nthreads <= 0) { nthreads = pool_default_threads(); pin = 1; }
     if (nthreads < 1) nthreads = 1;
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->m = m; e->nt = nthreads; e->B = max_batch;
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
+    e->dot2x4 = quant_pick_q4_kernel2x4();
     e->maxk = imax(imax(E, HD), FF);
     e->maxout = imax(imax(3 * E, FF), imax(HD, c->n_kv_head * c->head_dim));
     e->qstride = e->maxk / QK;
@@ -81,7 +82,7 @@ static int session_reserve(lfm_session *s, int need) {
         if (!nv) return -1;
         s->vc[a] = nv;
     }
-    float *nsc = realloc(s->scores, (size_t)s->e->nt * ncap * sizeof(float));
+    float *nsc = realloc(s->scores, 4 * (size_t)s->e->nt * ncap * sizeof(float));
     if (!nsc) return -1;
     s->scores = nsc;
     uint64_t *nph = realloc(s->ph, ((size_t)ncap + 1) * sizeof(uint64_t));

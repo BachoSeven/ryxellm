@@ -9,6 +9,7 @@ struct lfm_engine {
     int nt, B;                 /* threads, max batch */
     dot_q4_fn dot;
     dot4_q4_fn dot4;
+    dot2x4_q4_fn dot2x4;
     const char *kernel;
     int maxk, maxout, qstride; /* qstride = blocks per token row in qa */
     float *x;                  /* [B][E] residual stream */

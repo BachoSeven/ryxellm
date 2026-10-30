@@ -42,6 +42,13 @@ void dot4_q4_0_avx2(int nb, const block_q4_0 *w, int stride, const block_q8 *a, 
 void dot4_q4_0_vnni(int nb, const block_q4_0 *w, int stride, const block_q8 *a, float out[4]);
 dot4_q4_fn quant_pick_q4_kernel4(void);          /* same selection (and LFMX_KERNEL override) as above */
 
+/* Two weight rows x four activation tokens at once for prefill: unpacks each Q4_0 block once for 4 tokens. */
+typedef void (*dot2x4_q4_fn)(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]);
+void dot2x4_q4_0_ref(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]);
+void dot2x4_q4_0_avx2(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]);
+void dot2x4_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]);
+dot2x4_q4_fn quant_pick_q4_kernel2x4(void);
+
 /* Q6_K weights x Q8_K activations (one scale per 256 elements + 16-group sums), used by the output head.
  * Integer sums are exact, so the scalar and AVX2 kernels agree bit for bit. */
 typedef struct { float d; int8_t qs[256]; int16_t bsums[16]; } block_q8K;
