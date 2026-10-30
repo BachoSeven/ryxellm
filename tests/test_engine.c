@@ -1,0 +1,159 @@
+/* Engine invariants on the tiny synthetic model (real layout, small dims):
+ * bitwise determinism across threads / kernels / chunking, exact rewind, error handling, sampler. */
+#include "../src/engine.h"
+#include "../src/synth.h"
+#include "check.h"
+#include <math.h>
+#include <string.h>
+#include <sys/stat.h>
+
+static lfm_model M;
+static const char *PATH = "build/test-engine.gguf";
+#define V 512
+
+static int32_t toks[96];
+static void make_tokens(void) { for (int i = 0; i < 96; i++) toks[i] = (int32_t)((i * 7919u + 13u) % V); }
+
+static lfm_engine *mk_engine(int nt, int batch) {
+    lfm_engine *e = lfm_engine_new(&M, nt, batch, 0);
+    if (!e) { fprintf(stderr, "engine init failed\n"); exit(1); }
+    return e;
+}
+static int all_finite(const float *x, int n) { for (int i = 0; i < n; i++) if (!isfinite(x[i])) return 0; return 1; }
+static int same(const float *a, const float *b) { return memcmp(a, b, sizeof(float) * V) == 0; }
+static float lg_ref[V];
+
+static void feed_all(lfm_session *s, int n, float *out) { CHECK(lfm_forward(s, toks, n, out) == 0); }
+
+static void test_determinism(void) {
+    float a[V], b[V], c[V];
+    lfm_engine *e1 = mk_engine(1, 64); lfm_session *s1 = lfm_session_new(e1, 128);
+    feed_all(s1, 90, a);
+    CHECK(all_finite(a, V));
+    memcpy(lg_ref, a, sizeof a);
+    float mx = 0, mn = 0; for (int i = 0; i < V; i++) { if (a[i] > mx) mx = a[i]; if (a[i] < mn) mn = a[i]; }
+    CHECK_MSG(mx - mn > 1e-3f, "logits are degenerate (range %g)", mx - mn);
+
+    for (int nt = 2; nt <= 3; nt++) {                       /* thread count must not change a single bit */
+        lfm_engine *e = mk_engine(nt, 64); lfm_session *s = lfm_session_new(e, 128);
+        feed_all(s, 90, b);
+        CHECK_MSG(same(a, b), "threads=%d differs", nt);
+        lfm_session_free(s); lfm_engine_free(e);
+    }
+    lfm_session_free(s1); lfm_engine_free(e1);
+
+    const char *kernels[] = { "ref", "avx2", "vnni" };      /* neither may the dot kernel */
+    for (int k = 0; k < 3; k++) {
+        setenv("LFMX_KERNEL", kernels[k], 1);
+        lfm_engine *e = mk_engine(2, 64); lfm_session *s = lfm_session_new(e, 128);
+        feed_all(s, 90, c);
+        CHECK_MSG(same(a, c), "kernel=%s (picked %s) differs", kernels[k], lfm_engine_kernel(e));
+        lfm_session_free(s); lfm_engine_free(e);
+    }
+    unsetenv("LFMX_KERNEL");
+}
+
+static void test_chunking(void) {
+    float b[V];
+    /* token by token, odd chunk sizes, and a batch smaller than the prompt (internal chunking) */
+    const int sizes[] = { 1, 3, 7, 32, 90 };
+    for (unsigned k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+        int cs = sizes[k]; lfm_engine *e = mk_engine(2, 16); lfm_session *s = lfm_session_new(e, 128);
+        for (int off = 0; off < 90; off += cs) {
+            int n = 90 - off < cs ? 90 - off : cs;
+            CHECK(lfm_forward(s, toks + off, n, off + n == 90 ? b : NULL) == 0);
+        }
+        CHECK(lfm_session_pos(s) == 90);
+        CHECK_MSG(same(lg_ref, b), "chunk size %d differs from single prefill", cs);
+        lfm_session_free(s); lfm_engine_free(e);
+    }
+}
+
+static void test_checkpoint(void) {
+    lfm_engine *e = mk_engine(2, 32); lfm_session *s = lfm_session_new(e, 128);
+    float l1[V], l2[V], l3[V];
+    feed_all(s, 20, NULL);
+    lfm_ckpt *ck = lfm_ckpt_save(s);
+    CHECK(ck && lfm_ckpt_pos(ck) == 20);
+    printf("checkpoint size: %zu bytes (conv state only; KV is truncated by position)\n", lfm_ckpt_bytes(ck));
+    CHECK(lfm_forward(s, toks + 20, 40, l1) == 0);          /* run well past the SWA window */
+    CHECK(lfm_ckpt_restore(s, ck) == 0 && lfm_session_pos(s) == 20);
+    CHECK(lfm_forward(s, toks + 20, 40, l2) == 0);
+    CHECK_MSG(same(l1, l2), "replay after restore is not bit-identical");
+
+    /* diverge from the checkpoint's prefix, then a later checkpoint must be refused */
+    CHECK(lfm_ckpt_restore(s, ck) == 0);
+    int32_t other[5] = { 3, 4, 5, 6, 7 };
+    CHECK(lfm_forward(s, other, 5, NULL) == 0);
+    lfm_ckpt *late = lfm_ckpt_save(s);                       /* pos 25, prefix = toks[0..20) + other */
+    CHECK(lfm_ckpt_restore(s, ck) == 0);                     /* ck is still a valid prefix of this history */
+    CHECK(lfm_forward(s, toks + 20, 3, NULL) == 0);          /* different continuation: pos 23 */
+    CHECK_MSG(lfm_ckpt_restore(s, late) != 0, "stale checkpoint (pos beyond current) accepted");
+    CHECK(lfm_forward(s, toks + 23, 10, NULL) == 0);         /* pos 33 >= 25 but token prefix differs */
+    CHECK_MSG(lfm_ckpt_restore(s, late) != 0, "checkpoint with diverged prefix accepted");
+    CHECK(lfm_session_pos(s) == 33);                         /* failed restore leaves the session untouched */
+
+    /* restoring into a different session with the same prefix is allowed and exact */
+    lfm_session *s2 = lfm_session_new(e, 128);
+    feed_all(s2, 20, NULL);
+    lfm_ckpt *ck2 = lfm_ckpt_save(s2);
+    CHECK(lfm_forward(s2, toks + 20, 40, l3) == 0);
+    CHECK(same(l1, l3));
+    CHECK(lfm_ckpt_restore(s2, ck2) == 0 && lfm_ckpt_restore(s2, ck) == 0);
+    lfm_ckpt_free(ck); lfm_ckpt_free(ck2); lfm_ckpt_free(late);
+    lfm_session_free(s); lfm_session_free(s2); lfm_engine_free(e);
+}
+
+static void test_errors(void) {
+    lfm_engine *e = mk_engine(2, 8); lfm_session *s = lfm_session_new(e, 16);
+    float lg[V];
+    int32_t bad1[2] = { 1, V }, bad2[2] = { 1, -1 }, ok[4] = { 1, 2, 3, 4 };
+    CHECK(lfm_forward(s, bad1, 2, lg) == -1 && lfm_session_pos(s) == 0);
+    CHECK(lfm_forward(s, bad2, 2, lg) == -1 && lfm_session_pos(s) == 0);
+    CHECK(lfm_forward(s, ok, 0, lg) == -1 && lfm_forward(s, NULL, 1, lg) == -1);
+    CHECK(lfm_forward(s, toks, 17, lg) == -2 && lfm_session_pos(s) == 0);     /* ctx 16 */
+    CHECK(lfm_forward(s, toks, 16, lg) == 0 && lfm_session_pos(s) == 16);
+    CHECK(lfm_forward(s, ok, 1, lg) == -2 && lfm_session_pos(s) == 16);
+    lfm_session_reset(s);
+    CHECK(lfm_session_pos(s) == 0 && lfm_forward(s, toks, 16, lg) == 0);
+    CHECK(lfm_session_new(e, 0) == NULL);
+    lfm_session_free(s); lfm_engine_free(e);
+}
+
+static void test_fake_fill(void) {
+    lfm_engine *e = mk_engine(2, 32); lfm_session *s = lfm_session_new(e, 256);
+    float lg[V];
+    lfm_session_fake_fill(s, 200, 1);
+    CHECK(lfm_session_pos(s) == 200);
+    CHECK(lfm_forward(s, toks, 8, lg) == 0 && all_finite(lg, V));
+    CHECK(lfm_session_state_bytes(s) > 0);
+    lfm_session_free(s); lfm_engine_free(e);
+}
+
+static void test_sampler(void) {
+    float lg[V]; for (int i = 0; i < V; i++) lg[i] = (float)(i % 17) * 0.1f;
+    lg[300] = 9.0f;
+    lfm_sampler sp; lfm_sampler_init(&sp, 0.0f, 40, 0.95f, 1);
+    CHECK(lfm_sample(&sp, lg, V) == 300);
+    lfm_sampler_init(&sp, 1.0f, 1, 1.0f, 5);
+    for (int i = 0; i < 50; i++) CHECK(lfm_sample(&sp, lg, V) == 300);          /* top-k 1 */
+    lfm_sampler_init(&sp, 1.0f, 40, 0.01f, 5);
+    for (int i = 0; i < 50; i++) CHECK(lfm_sample(&sp, lg, V) == 300);          /* tiny top-p */
+    float two[V]; for (int i = 0; i < V; i++) two[i] = -50.0f; two[10] = 0.0f; two[20] = 0.0f;
+    int c10 = 0, c20 = 0, other = 0;
+    lfm_sampler_init(&sp, 1.0f, 0, 1.0f, 99);
+    for (int i = 0; i < 2000; i++) { int t = lfm_sample(&sp, two, V); if (t == 10) c10++; else if (t == 20) c20++; else other++; }
+    CHECK_MSG(c10 > 800 && c20 > 800 && other == 0, "c10=%d c20=%d other=%d", c10, c20, other);
+}
+
+int main(void) {
+    mkdir("build", 0777);
+    char err[256]; synth_spec sp = synth_spec_tiny();
+    if (synth_write(PATH, &sp, err, sizeof err) || lfm_model_open(&M, PATH, err, sizeof err)) { fprintf(stderr, "setup: %s\n", err); return 1; }
+    make_tokens();
+    /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
+    for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
+    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler();
+    lfm_model_close(&M); remove(PATH);
+    DONE("test_engine");
+}

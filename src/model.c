@@ -1,0 +1,216 @@
+#include "model.h"
+#include <stdlib.h>
+#include <string.h>
+
+#define ERR(...) do { snprintf(err, cap, __VA_ARGS__); return 1; } while (0)
+
+static const gguf_tensor *find(const gguf_tensor *t, int n, const char *name) {
+    for (int i = 0; i < n; i++) if (!strcmp(t[i].name, name)) return &t[i];
+    return NULL;
+}
+
+/* looks up blk.<l>.<suffix> and checks type and shape (ne0, ne1; ne1 == 0 means 1-D) */
+static const gguf_tensor *want(const gguf_tensor *t, int n, int l, const char *suffix, int type,
+                               int64_t ne0, int64_t ne1, char *err, size_t cap) {
+    char nm[96];
+    if (l >= 0) snprintf(nm, sizeof nm, "blk.%d.%s", l, suffix); else snprintf(nm, sizeof nm, "%s", suffix);
+    const gguf_tensor *x = find(t, n, nm);
+    if (!x) { snprintf(err, cap, "missing tensor %s", nm); return NULL; }
+    int nd = ne1 ? 2 : 1;
+    if (x->type != type || x->ne[0] != ne0 || (ne1 && x->ne[1] != ne1) || x->ne[2] != 1 || x->ne[3] != 1 ||
+        x->n_dims != nd) {
+        snprintf(err, cap, "tensor %s: expected %s [%lld%s%lld], got %s [%lld, %lld] (%d dims)", nm,
+                 gguf_type_name(type), (long long)ne0, ne1 ? ", " : "", (long long)ne1, gguf_type_name(x->type),
+                 (long long)x->ne[0], (long long)x->ne[1], x->n_dims);
+        return NULL;
+    }
+    return x;
+}
+
+int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+    memset(c, 0, sizeof *c);
+    const gguf_tensor *emb = find(t, n, "token_embd.weight");
+    if (!emb) ERR("missing tensor token_embd.weight");
+    if (emb->type != GT_Q6_K || emb->n_dims != 2) ERR("token_embd.weight must be 2-D Q6_K (got %s)", gguf_type_name(emb->type));
+    c->n_embd = (int)emb->ne[0]; c->n_vocab = (int)emb->ne[1];
+    if (c->n_embd % 256 || c->n_embd <= 0 || c->n_vocab <= 0) ERR("bad embedding shape");
+
+    int L = 0; char nm[96];
+    for (;; L++) {
+        snprintf(nm, sizeof nm, "blk.%d.ffn_norm.weight", L);
+        if (!find(t, n, nm)) break;
+    }
+    if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
+    c->n_layer = L;
+
+    snprintf(nm, sizeof nm, "blk.0.ffn_gate.weight");
+    const gguf_tensor *fg = find(t, n, nm);
+    if (!fg || fg->n_dims != 2) ERR("blk.0.ffn_gate.weight missing or not 2-D");
+    c->n_ff = (int)fg->ne[1];
+    if (c->n_ff % QK) ERR("n_ff %d not a multiple of %d", c->n_ff, QK);
+
+    const int E = c->n_embd, FF = c->n_ff;
+    int first_attn = -1;
+    for (int l = 0; l < L; l++) {
+        snprintf(nm, sizeof nm, "blk.%d.shortconv.in_proj.weight", l);
+        int is_conv = find(t, n, nm) != NULL;
+        snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", l);
+        int is_attn = find(t, n, nm) != NULL;
+        if (is_conv == is_attn) ERR("layer %d must be exactly one of conv/attention", l);
+        c->kind[l] = is_conv ? L_CONV : L_ATTN;
+        if (is_attn && first_attn < 0) first_attn = l;
+    }
+    if (first_attn < 0) ERR("model has no attention layers");
+    {
+        snprintf(nm, sizeof nm, "blk.%d.attn_q_norm.weight", first_attn);
+        const gguf_tensor *qn = find(t, n, nm);
+        if (!qn) ERR("missing %s", nm);
+        c->head_dim = (int)qn->ne[0];
+        snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", first_attn);
+        const gguf_tensor *q = find(t, n, nm);
+        snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", first_attn);
+        const gguf_tensor *k = find(t, n, nm);
+        if (!q || !k || c->head_dim <= 0 || q->ne[1] % c->head_dim || k->ne[1] % c->head_dim) ERR("bad attention shapes");
+        c->n_head = (int)(q->ne[1] / c->head_dim);
+        c->n_kv_head = (int)(k->ne[1] / c->head_dim);
+        if (c->n_kv_head < 1 || c->n_head % c->n_kv_head) ERR("n_head %d not a multiple of n_kv_head %d", c->n_head, c->n_kv_head);
+        if (c->head_dim % 2) ERR("odd head_dim");
+    }
+    for (int l = 0; l < L; l++)
+        if (c->kind[l] == L_CONV) {
+            const gguf_tensor *cv = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.shortconv.conv.weight", l), nm));
+            if (!cv) ERR("missing %s", nm);
+            c->conv_k = (int)cv->ne[0];
+            break;
+        }
+    const int H = c->n_head, KV = c->n_kv_head, D = c->head_dim, K = c->conv_k;
+    if (!want(t, n, -1, "output_norm.weight", GT_F32, E, 0, err, cap)) return 1;
+    const gguf_tensor *rf = want(t, n, -1, "rope_freqs.weight", GT_F32, D / 2, 0, err, cap);
+    if (!rf) return 1;
+    c->n_rope_freqs = (int)rf->ne[0];
+
+    for (int l = 0; l < L; l++) {
+        if (!want(t, n, l, "attn_norm.weight", GT_F32, E, 0, err, cap) ||
+            !want(t, n, l, "post_attention_norm.weight", GT_F32, E, 0, err, cap) ||
+            !want(t, n, l, "ffn_norm.weight", GT_F32, E, 0, err, cap) ||
+            !want(t, n, l, "post_ffw_norm.weight", GT_F32, E, 0, err, cap) ||
+            !want(t, n, l, "ffn_gate.weight", GT_Q4_0, E, FF, err, cap) ||
+            !want(t, n, l, "ffn_up.weight", GT_Q4_0, E, FF, err, cap) ||
+            !want(t, n, l, "ffn_down.weight", GT_Q4_0, FF, E, err, cap)) return 1;
+        if (c->kind[l] == L_CONV) {
+            if (!want(t, n, l, "shortconv.conv.weight", GT_F32, K, E, err, cap) ||
+                !want(t, n, l, "shortconv.in_proj.weight", GT_Q4_0, E, 3 * (int64_t)E, err, cap) ||
+                !want(t, n, l, "shortconv.out_proj.weight", GT_Q4_0, E, E, err, cap)) return 1;
+        } else {
+            if (!want(t, n, l, "attn_q.weight", GT_Q4_0, E, (int64_t)H * D, err, cap) ||
+                !want(t, n, l, "attn_k.weight", GT_Q4_0, E, (int64_t)KV * D, err, cap) ||
+                !want(t, n, l, "attn_v.weight", GT_Q4_0, E, (int64_t)KV * D, err, cap) ||
+                !want(t, n, l, "attn_output.weight", GT_Q4_0, (int64_t)H * D, E, err, cap) ||
+                !want(t, n, l, "attn_gate.weight", GT_Q4_0, E, H, err, cap) ||
+                !want(t, n, l, "attn_q_norm.weight", GT_F32, D, 0, err, cap) ||
+                !want(t, n, l, "attn_k_norm.weight", GT_F32, D, 0, err, cap)) return 1;
+        }
+    }
+    /* Defaults for values that tensor shapes cannot tell us. */
+    c->eps = 1e-5f;
+    c->rope_base = 1000000.0f;
+    c->rope_base_swa = 10000.0f;
+    int a = 0;
+    for (int l = 0; l < L; l++)
+        if (c->kind[l] == L_ATTN) { c->window[l] = (a % 2 == 1) ? 256 : 0; a++; }
+    return 0;
+}
+
+void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
+    char arch[64] = "";
+    if (!gguf_get_str(g, "general.architecture", arch, sizeof arch)) return;
+    char key[160]; float f; uint32_t u = 256;
+    snprintf(key, sizeof key, "%s.attention.layer_norm_rms_epsilon", arch);
+    if (gguf_get_f32(g, key, &f) && f > 0 && f < 1e-2f) { c->eps = f; c->eps_from_meta = 1; }
+    snprintf(key, sizeof key, "%s.rope.freq_base", arch);
+    if (gguf_get_f32(g, key, &f) && f > 1.0f) { c->rope_base = f; c->base_from_meta = 1; }
+    snprintf(key, sizeof key, "%s.rope.freq_base_swa", arch);
+    if (gguf_get_f32(g, key, &f) && f > 1.0f) { c->rope_base_swa = f; c->base_swa_from_meta = 1; }
+    snprintf(key, sizeof key, "%s.attention.sliding_window", arch);
+    if (gguf_get_u32(g, key, &u) && u > 0 && u < (1u << 20)) {
+        for (int l = 0; l < c->n_layer; l++) if (c->kind[l] == L_ATTN && c->window[l]) c->window[l] = (int)u;
+        c->window_from_meta = 1;
+    } else u = 256;
+    snprintf(key, sizeof key, "%s.attention.sliding_window_pattern", arch);
+    const gguf_kv *pat = gguf_find_kv(g, key);
+    if (pat && pat->type == GV_ARR && (pat->arr_type == GV_BOOL || pat->arr_type == GV_U8 || pat->arr_type == GV_I8) &&
+        pat->arr_n == (uint64_t)c->n_layer) {
+        for (int l = 0; l < c->n_layer; l++)
+            c->window[l] = (c->kind[l] == L_ATTN && pat->val[l]) ? (int)u : 0;
+        c->swa_pattern_from_meta = 1;
+    }
+}
+
+static qmat mk(const gguf_file *g, int l, const char *suffix) {
+    char nm[96]; snprintf(nm, sizeof nm, "blk.%d.%s", l, suffix);
+    const gguf_tensor *t = gguf_find_tensor(g, nm);
+    qmat m = { t ? (const block_q4_0 *)t->data : NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0 };
+    return m;
+}
+static const float *vec(const gguf_file *g, int l, const char *suffix) {
+    char nm[96]; snprintf(nm, sizeof nm, "blk.%d.%s", l, suffix);
+    const gguf_tensor *t = gguf_find_tensor(g, nm);
+    return t ? (const float *)t->data : NULL;
+}
+
+int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
+    memset(m, 0, sizeof *m);
+    if (gguf_open(&m->gguf, path, err, cap)) return 1;
+    m->owns_gguf = 1;
+    if (lfm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
+    lfm_config_apply_metadata(&m->cfg, &m->gguf);
+    const gguf_file *g = &m->gguf;
+    for (int l = 0; l < m->cfg.n_layer; l++) {
+        lfm_layer *y = &m->layer[l];
+        y->attn_norm = vec(g, l, "attn_norm.weight");
+        y->post_attn_norm = vec(g, l, "post_attention_norm.weight");
+        y->ffn_norm = vec(g, l, "ffn_norm.weight");
+        y->post_ffn_norm = vec(g, l, "post_ffw_norm.weight");
+        y->ffn_gate = mk(g, l, "ffn_gate.weight"); y->ffn_up = mk(g, l, "ffn_up.weight"); y->ffn_down = mk(g, l, "ffn_down.weight");
+        if (m->cfg.kind[l] == L_CONV) {
+            y->in_proj = mk(g, l, "shortconv.in_proj.weight"); y->out_proj = mk(g, l, "shortconv.out_proj.weight");
+            y->conv = vec(g, l, "shortconv.conv.weight");
+        } else {
+            y->q = mk(g, l, "attn_q.weight"); y->k = mk(g, l, "attn_k.weight"); y->v = mk(g, l, "attn_v.weight");
+            y->o = mk(g, l, "attn_output.weight"); y->gate = mk(g, l, "attn_gate.weight");
+            y->q_norm = vec(g, l, "attn_q_norm.weight"); y->k_norm = vec(g, l, "attn_k_norm.weight");
+        }
+    }
+    m->embd = (const block_q6_K *)gguf_find_tensor(g, "token_embd.weight")->data;
+    m->out_norm = (const float *)gguf_find_tensor(g, "output_norm.weight")->data;
+    m->rope_freqs = (const float *)gguf_find_tensor(g, "rope_freqs.weight")->data;
+    return 0;
+}
+
+void lfm_model_close(lfm_model *m) { if (m->owns_gguf) gguf_close(&m->gguf); memset(m, 0, sizeof *m); }
+
+size_t lfm_model_weight_bytes(const lfm_model *m) {
+    size_t s = 0;
+    for (uint64_t i = 0; i < m->gguf.n_tensors; i++) s += m->gguf.tensors[i].nbytes;
+    return s;
+}
+
+void lfm_model_describe(const lfm_model *m, FILE *out) {
+    const lfm_config *c = &m->cfg;
+    int nc = 0, ns = 0, ng = 0;
+    for (int l = 0; l < c->n_layer; l++) {
+        if (c->kind[l] == L_CONV) nc++; else if (c->window[l]) ns++; else ng++;
+    }
+    fprintf(out, "layers=%d (conv=%d swa=%d global=%d) embd=%d ff=%d vocab=%d heads=%d kv_heads=%d head_dim=%d conv_k=%d\n",
+            c->n_layer, nc, ns, ng, c->n_embd, c->n_ff, c->n_vocab, c->n_head, c->n_kv_head, c->head_dim, c->conv_k);
+    fprintf(out, "weights: %.1f MiB\n", (double)lfm_model_weight_bytes(m) / 1048576.0);
+    fprintf(out, "eps=%g (%s)  rope_base=%g (%s)  rope_base_swa=%g (%s)\n",
+            c->eps, c->eps_from_meta ? "metadata" : "ASSUMED",
+            c->rope_base, c->base_from_meta ? "metadata" : "ASSUMED",
+            c->rope_base_swa, c->base_swa_from_meta ? "metadata" : "ASSUMED");
+    fprintf(out, "swa/global layer assignment: %s\n  ",
+            c->swa_pattern_from_meta ? "metadata" : "ASSUMED (alternating global,swa over attention layers; not in tensor shapes)");
+    for (int l = 0; l < c->n_layer; l++)
+        fprintf(out, "%d:%s ", l, c->kind[l] == L_CONV ? "conv" : c->window[l] ? "swa" : "glob");
+    fputc('\n', out);
+}

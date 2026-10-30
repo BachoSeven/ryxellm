@@ -1,0 +1,55 @@
+/* Quantized block formats and kernels (Q4_0 weights, Q8 activations, Q6_K rows). */
+#ifndef LFMX_QUANT_H
+#define LFMX_QUANT_H
+#include <stddef.h>
+#include <stdint.h>
+
+#define QK 32
+
+typedef struct { uint16_t d; uint8_t qs[16]; } block_q4_0;           /* 18 bytes */
+typedef struct { float d; int8_t qs[QK]; } block_q8;                  /* 36 bytes, activations */
+typedef struct { uint8_t ql[128], qh[64]; int8_t sc[16]; uint16_t d; } block_q6_K; /* 210 bytes */
+
+_Static_assert(sizeof(block_q4_0) == 18, "q4_0 size");
+_Static_assert(sizeof(block_q6_K) == 210, "q6_K size");
+
+float  lf_f16_to_f32(uint16_t h);
+uint16_t lf_f32_to_f16(float f);
+
+/* activations: n must be a multiple of QK */
+void quantize_q8(const float *x, block_q8 *y, int n);
+
+/* reference quantizer / dequantizers */
+void quantize_row_q4_0(const float *x, block_q4_0 *y, int n);
+void dequant_row_q4_0(const block_q4_0 *x, float *y, int n);
+void dequant_row_q6_K(const block_q6_K *x, float *y, int n);
+
+/* dot of one Q4_0 weight row with one Q8 activation row, nb = n / QK blocks */
+typedef float (*dot_q4_fn)(int nb, const block_q4_0 *w, const block_q8 *a);
+float dot_q4_0_ref(int nb, const block_q4_0 *w, const block_q8 *a);
+float dot_q4_0_avx2(int nb, const block_q4_0 *w, const block_q8 *a);
+float dot_q4_0_vnni(int nb, const block_q4_0 *w, const block_q8 *a);
+int   quant_have_avx2(void);
+int   quant_have_vnni(void);
+/* best available kernel unless overridden by LFMX_KERNEL=ref|avx2|vnni */
+dot_q4_fn quant_pick_q4_kernel(const char **name);
+
+/* Four weight rows at once (rows are `stride` blocks apart) against one activation row. Gives each
+ * row exactly the result of the single-row kernel (independent chains hide the fma latency). */
+typedef void (*dot4_q4_fn)(int nb, const block_q4_0 *w, int stride, const block_q8 *a, float out[4]);
+void dot4_q4_0_ref(int nb, const block_q4_0 *w, int stride, const block_q8 *a, float out[4]);
+void dot4_q4_0_avx2(int nb, const block_q4_0 *w, int stride, const block_q8 *a, float out[4]);
+void dot4_q4_0_vnni(int nb, const block_q4_0 *w, int stride, const block_q8 *a, float out[4]);
+dot4_q4_fn quant_pick_q4_kernel4(void);          /* same selection (and LFMX_KERNEL override) as above */
+
+/* Q6_K weights x Q8_K activations (one scale per 256 elements + 16-group sums), used by the output head.
+ * Integer sums are exact, so the scalar and AVX2 kernels agree bit for bit. */
+typedef struct { float d; int8_t qs[256]; int16_t bsums[16]; } block_q8K;
+void  quantize_q8K(const float *x, block_q8K *y, int n);
+float dot_q6_K_q8K_ref(int nb, const block_q6_K *w, const block_q8K *a);
+float dot_q6_K_q8K(int nb, const block_q6_K *w, const block_q8K *a);   /* best available */
+
+/* float dot, used by the Q6_K head after row dequantization */
+float dot_f32(const float *a, const float *b, int n);
+
+#endif

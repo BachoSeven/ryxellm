@@ -1,0 +1,55 @@
+/* Minimal, bounds-checked GGUF v3 reader (mmap). Treats the file as untrusted. */
+#ifndef LFMX_GGUF_H
+#define LFMX_GGUF_H
+#include <stddef.h>
+#include <stdint.h>
+
+enum { GT_F32 = 0, GT_F16 = 1, GT_Q4_0 = 2, GT_Q6_K = 14 };
+enum { GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL,
+       GV_STR, GV_ARR, GV_U64, GV_I64, GV_F64 };
+
+#define GGUF_MAX_DIMS 4
+
+typedef struct {
+    char     name[96];
+    int      type;                 /* GT_* */
+    int      n_dims;
+    int64_t  ne[GGUF_MAX_DIMS];    /* ne[0] = contiguous (input) dimension */
+    uint64_t offset;               /* relative to data section */
+    const void *data;              /* absolute pointer into the mapping */
+    size_t   nbytes;
+} gguf_tensor;
+
+typedef struct {
+    const char *key; uint32_t key_len;
+    int type;                      /* GV_* */
+    int arr_type; uint64_t arr_n;  /* arrays only */
+    const uint8_t *val;            /* points at payload (after type / array header) */
+} gguf_kv;
+
+typedef struct {
+    const uint8_t *map; size_t size; int fd;
+    uint32_t version;
+    uint64_t n_tensors, n_kv;
+    gguf_kv *kv;
+    gguf_tensor *tensors;
+    size_t data_off;
+    uint32_t alignment;
+} gguf_file;
+
+/* Returns 0 on success; on failure fills err and returns nonzero. */
+int  gguf_open(gguf_file *g, const char *path, char *err, size_t errcap);
+void gguf_close(gguf_file *g);
+
+const gguf_kv *gguf_find_kv(const gguf_file *g, const char *key);
+int  gguf_get_u32(const gguf_file *g, const char *key, uint32_t *out);
+int  gguf_get_f32(const gguf_file *g, const char *key, float *out);
+int  gguf_get_str(const gguf_file *g, const char *key, char *out, size_t cap);
+const gguf_tensor *gguf_find_tensor(const gguf_file *g, const char *name);
+
+/* bytes for n elements (n must be a multiple of the block size) */
+size_t gguf_row_bytes(int type, int64_t n);
+int    gguf_type_block(int type);          /* elements per block, 0 if unsupported */
+const char *gguf_type_name(int type);
+
+#endif

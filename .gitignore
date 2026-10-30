@@ -1,0 +1,17 @@
+build/
+build-asan/
+bin/
+
+model
+
+tools/mkgguf
+
+tests/test_layout
+tests/test_quant
+tests/test_gguf
+tests/test_tok
+tests/test_engine
+tests/test_reference
+
+bench/bench_kernels
+*.gguf

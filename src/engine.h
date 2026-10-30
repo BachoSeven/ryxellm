@@ -1,0 +1,46 @@
+/* Public engine API: CPU inference for the LFM3 text model. */
+#ifndef LFMX_ENGINE_H
+#define LFMX_ENGINE_H
+#include "model.h"
+#include <stdint.h>
+
+typedef struct lfm_engine lfm_engine;
+typedef struct lfm_session lfm_session;
+typedef struct lfm_ckpt lfm_ckpt;
+
+/* max_batch: tokens per prefill chunk (scratch is sized for it). nthreads <= 0 -> online CPUs. */
+lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin);
+void        lfm_engine_free(lfm_engine *e);
+const char *lfm_engine_kernel(const lfm_engine *e);
+int         lfm_engine_threads(const lfm_engine *e);
+
+lfm_session *lfm_session_new(lfm_engine *e, int ctx);
+void         lfm_session_free(lfm_session *s);
+void         lfm_session_reset(lfm_session *s);
+int          lfm_session_pos(const lfm_session *s);
+int          lfm_session_ctx(const lfm_session *s);
+size_t       lfm_session_state_bytes(const lfm_session *s);   /* allocated KV + conv state */
+
+/* Feeds n >= 1 tokens at the current position. If logits != NULL it receives n_vocab floats for the
+ * last token. Returns 0, or negative: -1 bad argument/token id, -2 context overflow. On error the
+ * session is unchanged. */
+int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);
+
+/* Exact rewind support. Conv layers are recurrent, so truncating KV alone is not enough: a
+ * checkpoint holds their state (13 layers x 6 x 2048 floats ~ 640 KiB) plus a hash of the token
+ * prefix. Restore fails (-1) if the session's current prefix no longer matches. */
+lfm_ckpt *lfm_ckpt_save(const lfm_session *s);
+int       lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *c);
+int       lfm_ckpt_pos(const lfm_ckpt *c);
+size_t    lfm_ckpt_bytes(const lfm_ckpt *c);
+void      lfm_ckpt_free(lfm_ckpt *c);
+
+/* Benchmark helper: behave as if n tokens were already processed (deterministic pseudo-random KV). */
+void lfm_session_fake_fill(lfm_session *s, int n, uint32_t seed);
+
+/* Sampling */
+typedef struct { float temperature; int top_k; float top_p; uint64_t rng; } lfm_sampler;
+void lfm_sampler_init(lfm_sampler *sp, float temperature, int top_k, float top_p, uint64_t seed);
+int  lfm_sample(lfm_sampler *sp, const float *logits, int n_vocab);   /* temperature 0 => argmax */
+
+#endif

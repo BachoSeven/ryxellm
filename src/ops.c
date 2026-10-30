@@ -1,0 +1,220 @@
+#include "engine_int.h"
+#include <math.h>
+#include <string.h>
+
+#define MAXK 8192      /* stack scratch bound for any activation row (checked in engine_new) */
+#define TB 32          /* token tile in matmul */
+
+/* ---------- small helpers ---------- */
+static inline float sumsq(const float *x, int n) {
+    float a[8] = { 0 };
+    int i = 0;
+    for (; i + 8 <= n; i += 8) for (int j = 0; j < 8; j++) a[j] = fmaf(x[i + j], x[i + j], a[j]);
+    float s = ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]));
+    for (; i < n; i++) s = fmaf(x[i], x[i], s);
+    return s;
+}
+static inline void rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
+    float s = 1.0f / sqrtf(sumsq(x, n) / (float)n + eps);
+    for (int i = 0; i < n; i++) y[i] = (x[i] * s) * w[i];
+}
+static inline float silu(float v) { return v / (1.0f + expf(-v)); }
+
+typedef struct { fw_t *f; void (*fn)(fw_t *, int); } tj_t;
+static void tj_tramp(void *c, int tid, int nt) {
+    (void)tid;
+    tj_t *j = c; int lo, hi;
+    pool_range(j->f->n, tid, nt, 1, &lo, &hi);
+    for (int t = lo; t < hi; t++) j->fn(j->f, t);
+}
+static void run_tokens(fw_t *f, void (*fn)(fw_t *, int)) {
+    if (f->n <= 1 || pool_size(f->e->pool) == 1) { for (int t = 0; t < f->n; t++) fn(f, t); return; }
+    tj_t j = { f, fn };
+    pool_run(f->e->pool, tj_tramp, &j);
+}
+
+/* ---------- token jobs ---------- */
+void ops_embed(fw_t *f, const int32_t *tok) {
+    const int E = f->c->n_embd, nbk = E / 256;
+    for (int t = 0; t < f->n; t++)
+        dequant_row_q6_K(f->m->embd + (size_t)tok[t] * nbk, f->e->x + (size_t)t * E, E);
+}
+
+static void job_norm_quant(fw_t *f, int t) {
+    float buf[MAXK]; const int E = f->c->n_embd;
+    rmsnorm(f->src + (size_t)t * f->ld_src, f->w, buf, E, f->c->eps);
+    quantize_q8(buf, f->e->qa + (size_t)t * f->e->qstride, E);
+}
+void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w) {
+    f->src = src; f->ld_src = ld; f->w = w; run_tokens(f, job_norm_quant);
+}
+
+static void job_quant(fw_t *f, int t) {
+    quantize_q8(f->src + (size_t)t * f->ld_src, f->e->qa + (size_t)t * f->e->qstride, f->k);
+}
+void ops_quant(fw_t *f, const float *src, int ld, int k) {
+    f->src = src; f->ld_src = ld; f->k = k; run_tokens(f, job_quant);
+}
+
+static void job_postnorm_res(fw_t *f, int t) {
+    float buf[MAXK]; const int E = f->c->n_embd;
+    rmsnorm(f->src + (size_t)t * f->ld_src, f->w, buf, E, f->c->eps);
+    float *x = f->e->x + (size_t)t * E;
+    for (int i = 0; i < E; i++) x[i] += buf[i];
+}
+void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w) {
+    f->src = src; f->ld_src = ld; f->w = w; run_tokens(f, job_postnorm_res);
+}
+
+static void job_silu_mul_quant(fw_t *f, int t) {
+    float buf[MAXK]; const int FF = f->c->n_ff;
+    const float *g = f->src + (size_t)t * f->ld_src, *u = f->src2 + (size_t)t * f->ld_src;
+    for (int i = 0; i < FF; i++) buf[i] = silu(g[i]) * u[i];
+    quantize_q8(buf, f->e->qa + (size_t)t * f->e->qstride, FF);
+}
+void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld) {
+    f->src = g; f->src2 = u; f->ld_src = ld; run_tokens(f, job_silu_mul_quant);
+}
+
+/* ---------- matmul: Y[t][row] = dot(W[row], qa[t]) for several weight matrices sharing qa ---------- */
+typedef struct { fw_t *f; const mm_task *t; int nt, total; } mmj_t;
+
+static void mm_job(void *c, int tid, int nth) {
+    mmj_t *j = c; fw_t *f = j->f; lfm_engine *e = f->e;
+    int lo, hi; pool_range(j->total, tid, nth, 4, &lo, &hi);
+    if (lo >= hi) return;
+    for (int tb = 0; tb < f->n; tb += TB) {
+        int nbt = f->n - tb < TB ? f->n - tb : TB;
+        int base = 0, ti = 0;
+        for (int r = lo; r < hi;) {
+            while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
+            const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
+            const block_q4_0 *w = tk->m->w + (size_t)row * nb;
+            int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
+            if (avail >= 4) {                                    /* 4 rows at once: independent fma chains */
+                for (int t = 0; t < nbt; t++) {
+                    float o[4];
+                    e->dot4(nb, w, nb, e->qa + (size_t)(tb + t) * e->qstride, o);
+                    float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
+                    y[0] = o[0]; y[1] = o[1]; y[2] = o[2]; y[3] = o[3];
+                }
+                r += 4;
+            } else {
+                for (int t = 0; t < nbt; t++)
+                    tk->y[(size_t)(tb + t) * tk->ld + row] = e->dot(nb, w, e->qa + (size_t)(tb + t) * e->qstride);
+                r += 1;
+            }
+        }
+    }
+}
+void ops_mm(fw_t *f, const mm_task *t, int nt) {
+    mmj_t j = { f, t, nt, 0 };
+    for (int i = 0; i < nt; i++) j.total += t[i].m->out;
+    pool_run(f->e->pool, mm_job, &j);
+}
+
+/* ---------- output head (tied Q6_K embedding) ---------- */
+typedef struct { fw_t *f; float *logits; } hj_t;
+static void head_job(void *c, int tid, int nth) {
+    hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, nbk = j->f->c->n_embd / 256;
+    int lo, hi; pool_range(V, tid, nth, 16, &lo, &hi);
+    for (int r = lo; r < hi; r++) j->logits[r] = dot_q6_K_q8K(nbk, j->f->m->embd + (size_t)r * nbk, e->hq);
+}
+void ops_head(fw_t *f, float *logits) {
+    const int E = f->c->n_embd;
+    rmsnorm(f->e->x + (size_t)(f->n - 1) * E, f->m->out_norm, f->e->hlast, E, f->c->eps);
+    quantize_q8K(f->e->hlast, f->e->hq, E);
+    hj_t j = { f, logits };
+    pool_run(f->e->pool, head_job, &j);
+}
+
+/* ---------- gated short convolution ----------
+ * in_proj output per token is [B | C | X] (3E). Bx = B*X, conv is causal depthwise with kernel K
+ * over Bx, output = C * conv(Bx). State: the previous K-1 Bx rows per channel (time-major). */
+typedef struct { fw_t *f; const float *in; float *out; } cj_t;
+static void conv_job(void *c, int tid, int nth) {
+    cj_t *j = c; fw_t *f = j->f; const int E = f->c->n_embd, K = f->c->conv_k, n = f->n;
+    float *st = f->s->conv + (size_t)f->s->conv_idx[f->layer] * (K - 1) * E;
+    const float *cw = f->L->conv;
+    int lo, hi; pool_range(E, tid, nth, 16, &lo, &hi);
+    for (int ch = lo; ch < hi; ch++) {
+        float hist[16]; const float *w = cw + (size_t)ch * K;
+        for (int k = 0; k < K - 1; k++) hist[k] = st[(size_t)k * E + ch];
+        for (int t = 0; t < n; t++) {
+            const float *row = j->in + (size_t)t * 3 * E;
+            float cur = row[ch] * row[2 * E + ch], acc = 0.0f;
+            for (int k = 0; k < K - 1; k++) acc = fmaf(w[k], hist[k], acc);
+            acc = fmaf(w[K - 1], cur, acc);
+            j->out[(size_t)t * E + ch] = row[E + ch] * acc;
+            for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
+            hist[K - 2] = cur;
+        }
+        for (int k = 0; k < K - 1; k++) st[(size_t)k * E + ch] = hist[k];
+    }
+}
+void ops_conv(fw_t *f, const float *in, float *out) {
+    cj_t j = { f, in, out };
+    pool_run(f->e->pool, conv_job, &j);
+}
+
+/* ---------- attention ---------- */
+static void job_qk(fw_t *f, int t) {
+    const lfm_config *c = f->c; const lfm_layer *L = f->L;
+    const int H = c->n_head, KV = c->n_kv_head, D = c->head_dim, h2 = D / 2, p = f->pos0 + t;
+    float *q = (float *)f->src + (size_t)t * H * D, *k = f->dst + (size_t)t * KV * D;
+    const float *v = f->src2 + (size_t)t * KV * D;
+    const double *ifreq = c->window[f->layer] ? f->e->inv_freq_swa : f->e->inv_freq;
+    float cs[256], sn[256];
+    for (int j = 0; j < h2; j++) { double a = (double)p * ifreq[j]; cs[j] = (float)cos(a); sn[j] = (float)sin(a); }
+    for (int hh = 0; hh < H + KV; hh++) {
+        float *x = hh < H ? q + (size_t)hh * D : k + (size_t)(hh - H) * D;
+        rmsnorm(x, hh < H ? L->q_norm : L->k_norm, x, D, c->eps);
+        for (int j = 0; j < h2; j++) {
+            float x0 = x[j], x1 = x[j + h2];
+            x[j] = x0 * cs[j] - x1 * sn[j];
+            x[j + h2] = x0 * sn[j] + x1 * cs[j];
+        }
+    }
+    const int a = f->s->attn_idx[f->layer];
+    memcpy(f->s->kc[a] + (size_t)p * KV * D, k, sizeof(float) * (size_t)KV * D);
+    memcpy(f->s->vc[a] + (size_t)p * KV * D, v, sizeof(float) * (size_t)KV * D);
+}
+void ops_qk_prep(fw_t *f, float *q, float *k, const float *v) {
+    f->src = q; f->dst = k; f->src2 = v;
+    run_tokens(f, job_qk);
+}
+
+typedef struct { fw_t *f; const float *q, *gate; float *out; } aj_t;
+static void attn_job(void *c, int tid, int nth) {
+    aj_t *j = c; fw_t *f = j->f; const lfm_config *cf = f->c;
+    const int H = cf->n_head, KV = cf->n_kv_head, D = cf->head_dim, grp = H / KV, n = f->n;
+    const int a = f->s->attn_idx[f->layer], win = cf->window[f->layer];
+    const float scale = 1.0f / sqrtf((float)D);
+    float *sc = f->s->scores + (size_t)tid * f->s->ctx;
+    const float *kc = f->s->kc[a], *vc = f->s->vc[a];
+    int lo, hi; pool_range(n * H, tid, nth, 1, &lo, &hi);
+    for (int idx = lo; idx < hi; idx++) {
+        const int t = idx / H, h = idx % H, kvh = h / grp, p = f->pos0 + t;
+        const int start = (win && p + 1 > win) ? p + 1 - win : 0, len = p + 1 - start;
+        const float *q = j->q + ((size_t)t * H + h) * D;
+        float mx = -INFINITY;
+        for (int i = 0; i < len; i++) {
+            float s = dot_f32(q, kc + ((size_t)(start + i) * KV + kvh) * D, D) * scale;
+            sc[i] = s; if (s > mx) mx = s;
+        }
+        float sum = 0.0f;
+        for (int i = 0; i < len; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+        float acc[256] = { 0 };
+        for (int i = 0; i < len; i++) {
+            const float w = sc[i] / sum, *v = vc + ((size_t)(start + i) * KV + kvh) * D;
+            for (int d = 0; d < D; d++) acc[d] = fmaf(w, v[d], acc[d]);
+        }
+        const float g = 1.0f / (1.0f + expf(-j->gate[(size_t)t * H + h]));
+        float *o = j->out + ((size_t)t * H + h) * D;
+        for (int d = 0; d < D; d++) o[d] = acc[d] * g;
+    }
+}
+void ops_attention(fw_t *f, const float *q, const float *gate, float *out) {
+    aj_t j = { f, q, gate, out };
+    pool_run(f->e->pool, attn_job, &j);
+}

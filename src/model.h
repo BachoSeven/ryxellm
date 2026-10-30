@@ -1,0 +1,58 @@
+/* LFM3 text model: configuration derived from tensor shapes, weight binding. */
+#ifndef LFMX_MODEL_H
+#define LFMX_MODEL_H
+#include <stdio.h>
+#include "gguf.h"
+#include "quant.h"
+
+#define LFM_MAX_LAYERS 64
+
+typedef enum { L_CONV = 0, L_ATTN = 1 } lfm_kind;
+
+typedef struct {
+    int n_embd, n_vocab, n_ff, n_layer;
+    int n_head, n_kv_head, head_dim;
+    int conv_k;                       /* short-conv kernel size (7) */
+    int n_rope_freqs;                 /* length of rope_freqs.weight (head_dim/2) */
+    lfm_kind kind[LFM_MAX_LAYERS];
+    int window[LFM_MAX_LAYERS];       /* attention layers: 0 = global, else sliding window length */
+    float eps;                        /* RMSNorm epsilon           [ASSUMED unless metadata present] */
+    float rope_base;                  /* RoPE base frequency       [ASSUMED unless metadata present] */
+    float rope_base_swa;              /* RoPE base for SWA layers  [ASSUMED unless metadata present] */
+    /* provenance of unverified values: 1 = read from GGUF metadata, 0 = default guess */
+    int eps_from_meta, base_from_meta, base_swa_from_meta, window_from_meta, swa_pattern_from_meta;
+} lfm_config;
+
+typedef struct { const block_q4_0 *w; int in, out; } qmat;
+
+typedef struct {
+    const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
+    qmat ffn_gate, ffn_up, ffn_down;
+    /* conv layers */
+    qmat in_proj, out_proj; const float *conv;
+    /* attention layers */
+    qmat q, k, v, o, gate; const float *q_norm, *k_norm;
+} lfm_layer;
+
+typedef struct {
+    lfm_config cfg;
+    lfm_layer layer[LFM_MAX_LAYERS];
+    const block_q6_K *embd;           /* tied input embedding / output head, Q6_K */
+    const float *out_norm, *rope_freqs;
+    gguf_file gguf;
+    int owns_gguf;
+} lfm_model;
+
+/* Derive config from a tensor list and validate every expected tensor, shape and type.
+ * Does not touch file contents. Returns 0 or fills err. */
+int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *cfg, char *err, size_t cap);
+/* Optional metadata overrides (eps, rope base, window length). Which attention layers are
+ * sliding-window vs global is NOT stored in tensor shapes; see model.c for the guess. */
+void lfm_config_apply_metadata(lfm_config *cfg, const gguf_file *g);
+
+int  lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap);
+void lfm_model_close(lfm_model *m);
+void lfm_model_describe(const lfm_model *m, FILE *out);
+size_t lfm_model_weight_bytes(const lfm_model *m);
+
+#endif

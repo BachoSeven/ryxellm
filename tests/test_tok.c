@@ -1,0 +1,88 @@
+/* Tokenizer unit tests: GPT-2 byte-level BPE, special tokens, ignore_merges, round-trip UTF-8. */
+#include "../src/tok.h"
+#include "check.h"
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+
+static void w32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void w64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void wstr(FILE *f, const char *s) { w64(f, strlen(s)); fwrite(s, 1, strlen(s), f); }
+
+static void write_tok_gguf(const char *path) {
+    /* Build a minimal GGUF with all 256 single-byte GPT-2 tokens + a few merged tokens + specials */
+    uint16_t b2u[256]; int n = 0;
+    for (int b = 0; b < 256; b++) {
+        int ok = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        b2u[b] = ok ? (uint16_t)b : (uint16_t)(256 + n++);
+    }
+    const char *extra[] = {
+        "He", "ll", "llo", "Hello", "\xc4\xa0w", "\xc4\xa0wo", "rld", "\xc4\xa0world",
+        "'s", "123", "<|startoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"
+    };
+    const int n_extra = (int)(sizeof extra / sizeof *extra);
+    const int n_tok = 256 + n_extra;
+    const char *merges[] = {
+        "H e", "l l", "ll o", "He llo", "\xc4\xa0 w", "\xc4\xa0w o", "r l", "rl d", "\xc4\xa0wo rld",
+        "' s", "1 2", "12 3"
+    };
+    const int n_merges = (int)(sizeof merges / sizeof *merges);
+
+    FILE *f = fopen(path, "wb");
+    fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, 0); w64(f, 6);
+    wstr(f, "tokenizer.ggml.pre"); w32(f, GV_STR); wstr(f, "lfm2");
+    wstr(f, "tokenizer.ggml.bos_token_id"); w32(f, GV_U32); w32(f, 256 + 10);
+    wstr(f, "tokenizer.ggml.eos_token_id"); w32(f, GV_U32); w32(f, 256 + 12);
+    wstr(f, "tokenizer.ggml.tokens"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)n_tok);
+    for (int b = 0; b < 256; b++) {
+        char u[4] = { 0 }; uint16_t cp = b2u[b];
+        if (cp < 0x80) u[0] = (char)cp;
+        else { u[0] = (char)(0xC0 | (cp >> 6)); u[1] = (char)(0x80 | (cp & 0x3F)); }
+        wstr(f, u);
+    }
+    for (int i = 0; i < n_extra; i++) wstr(f, extra[i]);
+
+    wstr(f, "tokenizer.ggml.token_type"); w32(f, GV_ARR); w32(f, GV_I32); w64(f, (uint64_t)n_tok);
+    for (int i = 0; i < n_tok; i++) {
+        int32_t tp = (i >= 256 + 10 && i <= 256 + 12) ? 3 : (i >= 256 + 13) ? 4 : 1;
+        w32(f, (uint32_t)tp);
+    }
+    wstr(f, "tokenizer.ggml.merges"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)n_merges);
+    for (int i = 0; i < n_merges; i++) wstr(f, merges[i]);
+    char pad[32] = { 0 }; fwrite(pad, 1, sizeof pad, f);
+    fclose(f);
+}
+
+int main(void) {
+    mkdir("build", 0777);
+    const char *path = "build/test-tok.gguf";
+    write_tok_gguf(path);
+    gguf_file g; char err[256];
+    CHECK_MSG(gguf_open(&g, path, err, sizeof err) == 0, "%s", err);
+    lfm_tok *tk = lfm_tok_new(&g);
+    CHECK(tk != NULL);
+    CHECK(lfm_tok_bos(tk) == 266 && lfm_tok_eos(tk) == 268 && lfm_tok_im_start(tk) == 267 && lfm_tok_im_end(tk) == 268);
+
+    const char *msg = "<|im_start|>Hello world! It's 12345 \xf0\x9f\x9a\x80<think></think><|im_end|>";
+    int32_t ids[64];
+    int n = lfm_tok_encode(tk, msg, -1, 1, ids, 64);
+    CHECK(n > 5 && ids[0] == 267 && ids[1] == 259 /* Hello */ && ids[2] == 263 /* _world */ && ids[n - 1] == 268);
+
+    /* Round-trip decode (with skip_special=0) must reproduce msg byte-for-byte */
+    char out[256]; int pos = 0;
+    for (int i = 0; i < n; i++) {
+        int k = lfm_tok_decode(tk, ids[i], 0, out + pos, (int)sizeof out - pos);
+        CHECK(k >= 0);
+        pos += k;
+    }
+    out[pos] = 0;
+    CHECK_MSG(strcmp(out, msg) == 0, "got '%s' vs '%s'", out, msg);
+
+    /* skip_special=1 skips type 3 (<|im_start|>, <|im_end|>) but keeps type 4 (<think>, </think>) */
+    char sp[64];
+    CHECK(lfm_tok_decode(tk, 267, 1, sp, sizeof sp) == 0);
+    CHECK(lfm_tok_decode(tk, 269, 1, sp, sizeof sp) == 7 && !strcmp(sp, "<think>"));
+
+    lfm_tok_free(tk); gguf_close(&g); remove(path);
+    DONE("test_tok");
+}

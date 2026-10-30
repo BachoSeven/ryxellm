@@ -1,0 +1,60 @@
+#ifndef LFMX_ENGINE_INT_H
+#define LFMX_ENGINE_INT_H
+#include "engine.h"
+#include "pool.h"
+
+struct lfm_engine {
+    const lfm_model *m;
+    pool *pool;
+    int nt, B;                 /* threads, max batch */
+    dot_q4_fn dot;
+    dot4_q4_fn dot4;
+    const char *kernel;
+    int maxk, maxout, qstride; /* qstride = blocks per token row in qa */
+    float *x;                  /* [B][E] residual stream */
+    block_q8 *qa;              /* [B][qstride] quantized activations */
+    float *b[4];               /* [B][maxout] scratch */
+    double *inv_freq;          /* [head_dim/2]: global layers: base^(-2j/D) / rope_freqs[j] */
+    double *inv_freq_swa;      /* [head_dim/2]: SWA layers: base_swa^(-2j/D) */
+    float *hlast;              /* [E] final normed hidden */
+    block_q8K *hq;             /* [E/256] hlast quantized for the head */
+    float *tmp;                /* [nt][E] row dequant scratch for the head */
+};
+
+struct lfm_session {
+    lfm_engine *e;
+    int ctx, pos;
+    int n_conv, n_attn;
+    float *conv;               /* [n_conv][(K-1)*E] */
+    float **kc, **vc;          /* per attention layer: [ctx][KV*D] */
+    int *conv_idx, *attn_idx;  /* layer -> index in conv[] / kc[] */
+    float *scores;             /* [nt][ctx] */
+    uint64_t *ph;              /* prefix hashes, ctx+1 */
+};
+
+struct lfm_ckpt { int pos; uint64_t hash; size_t n; float conv[]; };
+
+/* one forward chunk (<= B tokens) */
+typedef struct {
+    lfm_engine *e; lfm_session *s; const lfm_model *m; const lfm_config *c;
+    int n, pos0;
+    const lfm_layer *L; int layer;
+    /* generic job parameters */
+    const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k;
+    const float *src2;
+} fw_t;
+
+typedef struct { const qmat *m; float *y; int ld; } mm_task;
+
+void ops_embed(fw_t *f, const int32_t *tok);
+void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */
+void ops_quant(fw_t *f, const float *src, int ld, int k);                       /* qa <- q8(src) */
+void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
+void ops_mm(fw_t *f, const mm_task *t, int nt);
+void ops_conv(fw_t *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
+void ops_qk_prep(fw_t *f, float *q, float *k, const float *v);                  /* norm+rope, write cache */
+void ops_attention(fw_t *f, const float *q, const float *gate, float *out);
+void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld);
+void ops_head(fw_t *f, float *logits);                                          /* last token of chunk */
+
+#endif
