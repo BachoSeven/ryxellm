@@ -93,7 +93,18 @@ static void mm_job(void *c, int tid, int nth) {
                 const block_q4_0 *w = tk->m->w + (size_t)row * nb;
                 int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
                 if (avail >= 4) {                                    /* 4 rows at once: independent fma chains */
-                    for (int t = 0; t < nbt; t++) {
+                    int t = 0;
+                    for (; t + 4 <= nbt; t += 4) {
+                        float o0[4][2], o1[4][2];
+                        const block_q8 *qa = e->qa + (size_t)(tb + t) * e->qstride;
+                        e->dot2x4(nb, w,                  nb, qa, e->qstride, o0);
+                        e->dot2x4(nb, w + 2 * (size_t)nb, nb, qa, e->qstride, o1);
+                        for (int dt = 0; dt < 4; dt++) {
+                            float *y = tk->y + (size_t)(tb + t + dt) * tk->ld + row;
+                            y[0] = o0[dt][0]; y[1] = o0[dt][1]; y[2] = o1[dt][0]; y[3] = o1[dt][1];
+                        }
+                    }
+                    for (; t < nbt; t++) {
                         float o[4];
                         e->dot4(nb, w, nb, e->qa + (size_t)(tb + t) * e->qstride, o);
                         float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
