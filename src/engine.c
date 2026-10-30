@@ -82,7 +82,7 @@ static int session_reserve(lfm_session *s, int need) {
         if (!nv) return -1;
         s->vc[a] = nv;
     }
-    float *nsc = realloc(s->scores, (size_t)s->e->nt * ncap * sizeof(float));
+    float *nsc = realloc(s->scores, 4 * (size_t)s->e->nt * ncap * sizeof(float));
     if (!nsc) return -1;
     s->scores = nsc;
     uint64_t *nph = realloc(s->ph, ((size_t)ncap + 1) * sizeof(uint64_t));

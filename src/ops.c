@@ -22,10 +22,10 @@ static inline float silu(float v) { return v / (1.0f + expf(-v)); }
 
 typedef struct { fw_t *f; void (*fn)(fw_t *, int); } tj_t;
 static void tj_tramp(void *c, int tid, int nt) {
-    (void)tid;
+    (void)tid; (void)nt;
     tj_t *j = c; int lo, hi;
-    pool_range(j->f->n, tid, nt, 1, &lo, &hi);
-    for (int t = lo; t < hi; t++) j->fn(j->f, t);
+    while (pool_next(j->f->e->pool, j->f->n, 2, &lo, &hi))
+        for (int t = lo; t < hi; t++) j->fn(j->f, t);
 }
 static void run_tokens(fw_t *f, void (*fn)(fw_t *, int)) {
     if (f->n <= 1 || pool_size(f->e->pool) == 1) { for (int t = 0; t < f->n; t++) fn(f, t); return; }
@@ -149,23 +149,26 @@ void ops_head(fw_t *f, float *logits) {
  * over Bx, output = C * conv(Bx). State: the previous K-1 Bx rows per channel (time-major). */
 typedef struct { fw_t *f; const float *in; float *out; } cj_t;
 static void conv_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
     cj_t *j = c; fw_t *f = j->f; const int E = f->c->n_embd, K = f->c->conv_k, n = f->n;
     float *st = f->s->conv + (size_t)f->s->conv_idx[f->layer] * (K - 1) * E;
     const float *cw = f->L->conv;
-    int lo, hi; pool_range(E, tid, nth, 16, &lo, &hi);
-    for (int ch = lo; ch < hi; ch++) {
-        float hist[16]; const float *w = cw + (size_t)ch * K;
-        for (int k = 0; k < K - 1; k++) hist[k] = st[(size_t)k * E + ch];
-        for (int t = 0; t < n; t++) {
-            const float *row = j->in + (size_t)t * 3 * E;
-            float cur = row[ch] * row[2 * E + ch], acc = 0.0f;
-            for (int k = 0; k < K - 1; k++) acc = fmaf(w[k], hist[k], acc);
-            acc = fmaf(w[K - 1], cur, acc);
-            j->out[(size_t)t * E + ch] = row[E + ch] * acc;
-            for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
-            hist[K - 2] = cur;
+    int lo, hi;
+    while (pool_next(f->e->pool, E, 64, &lo, &hi)) {
+        for (int ch = lo; ch < hi; ch++) {
+            float hist[16]; const float *w = cw + (size_t)ch * K;
+            for (int k = 0; k < K - 1; k++) hist[k] = st[(size_t)k * E + ch];
+            for (int t = 0; t < n; t++) {
+                const float *row = j->in + (size_t)t * 3 * E;
+                float cur = row[ch] * row[2 * E + ch], acc = 0.0f;
+                for (int k = 0; k < K - 1; k++) acc = fmaf(w[k], hist[k], acc);
+                acc = fmaf(w[K - 1], cur, acc);
+                j->out[(size_t)t * E + ch] = row[E + ch] * acc;
+                for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
+                hist[K - 2] = cur;
+            }
+            for (int k = 0; k < K - 1; k++) st[(size_t)k * E + ch] = hist[k];
         }
-        for (int k = 0; k < K - 1; k++) st[(size_t)k * E + ch] = hist[k];
     }
 }
 void ops_conv(fw_t *f, const float *in, float *out) {
@@ -207,29 +210,52 @@ static void attn_job(void *c, int tid, int nth) {
     const int H = cf->n_head, KV = cf->n_kv_head, D = cf->head_dim, grp = H / KV, n = f->n;
     const int a = f->s->attn_idx[f->layer], win = cf->window[f->layer];
     const float scale = 1.0f / sqrtf((float)D);
-    float *sc = f->s->scores + (size_t)tid * f->s->cap;
+    float *sc_base = f->s->scores + 4 * (size_t)tid * f->s->cap;
     const float *kc = f->s->kc[a], *vc = f->s->vc[a];
+    const int grain = (n > 1 && grp >= 4) ? 4 : (grp >= 2 && !(grp & 1) ? 2 : 1);
     int lo, hi;
-    while (pool_next(f->e->pool, n * H, 1, &lo, &hi)) {
-        for (int idx = lo; idx < hi; idx++) {
-            const int t = idx / H, h = idx % H, kvh = h / grp, p = f->pos0 + t;
+    while (pool_next(f->e->pool, n * H, grain, &lo, &hi)) {
+        for (int idx = lo; idx < hi;) {
+            const int t = idx / H, h0 = idx % H, kvh = h0 / grp, p = f->pos0 + t;
             const int start = (win && p + 1 > win) ? p + 1 - win : 0, len = p + 1 - start;
-            const float *q = j->q + ((size_t)t * H + h) * D;
-            float mx = -INFINITY;
-            for (int i = 0; i < len; i++) {
-                float s = dot_f32(q, kc + ((size_t)(start + i) * KV + kvh) * D, D) * scale;
-                sc[i] = s; if (s > mx) mx = s;
+            int nh = hi - idx;
+            if (nh > 4) nh = 4;
+            if ((h0 % grp) + nh > grp) nh = grp - (h0 % grp);
+
+            float mx[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+            const float *q[4];
+            float *sc[4];
+            for (int r = 0; r < nh; r++) {
+                q[r] = j->q + ((size_t)t * H + h0 + r) * D;
+                sc[r] = sc_base + (size_t)r * f->s->cap;
             }
-            float sum = 0.0f;
-            for (int i = 0; i < len; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
-            float acc[256] = { 0 };
             for (int i = 0; i < len; i++) {
-                const float w = sc[i] / sum, *v = vc + ((size_t)(start + i) * KV + kvh) * D;
-                for (int d = 0; d < D; d++) acc[d] = fmaf(w, v[d], acc[d]);
+                const float *k = kc + ((size_t)(start + i) * KV + kvh) * D;
+                for (int r = 0; r < nh; r++) {
+                    float s = dot_f32(q[r], k, D) * scale;
+                    sc[r][i] = s; if (s > mx[r]) mx[r] = s;
+                }
             }
-            const float g = 1.0f / (1.0f + expf(-j->gate[(size_t)t * H + h]));
-            float *o = j->out + ((size_t)t * H + h) * D;
-            for (int d = 0; d < D; d++) o[d] = acc[d] * g;
+            float inv_sum[4];
+            for (int r = 0; r < nh; r++) {
+                float sum = 0.0f;
+                for (int i = 0; i < len; i++) { sc[r][i] = expf(sc[r][i] - mx[r]); sum += sc[r][i]; }
+                inv_sum[r] = 1.0f / sum;
+            }
+            float acc[4][256] = { { 0 } };
+            for (int i = 0; i < len; i++) {
+                const float *v = vc + ((size_t)(start + i) * KV + kvh) * D;
+                for (int r = 0; r < nh; r++) {
+                    const float w = sc[r][i] * inv_sum[r];
+                    for (int d = 0; d < D; d++) acc[r][d] = fmaf(w, v[d], acc[r][d]);
+                }
+            }
+            for (int r = 0; r < nh; r++) {
+                const float g = 1.0f / (1.0f + expf(-j->gate[(size_t)t * H + h0 + r]));
+                float *o = j->out + ((size_t)t * H + h0 + r) * D;
+                for (int d = 0; d < D; d++) o[d] = acc[r][d] * g;
+            }
+            idx += nh;
         }
     }
 }
