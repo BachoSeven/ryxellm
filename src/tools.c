@@ -13,9 +13,9 @@
 
 static const char *READ_TOOLS_SCHEMA =
 "<tools>\n"
-"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+200)\"}}, \"required\": [\"path\"]}}\n"
+"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; prefer reading in ~20 lines top chunks)\"}}, \"required\": [\"path\"]}}\n"
 "{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\").\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"max_results\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
-"{\"name\": \"grep_files\", \"description\": \"Search for text or regex pattern across files in a directory or file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"max_matches\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"max_matches\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
 "</tools>";
 
 const char *tools_read_schema(void) {
@@ -109,7 +109,7 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     const char *e_line = tool_get_param(call, "end_line", "");
     int start = atoi(s_line);
     if (start < 1) start = 1;
-    int end = (*e_line) ? atoi(e_line) : (start + 200);
+    int end = (*e_line) ? atoi(e_line) : (start + 20);
     if (end < start) end = start;
 
     FILE *f = fopen(path, "rb");
@@ -264,13 +264,13 @@ static void grep_file(const char *path, grep_ctx *gc) {
     int line_no = 0;
     while ((len = getline(&line, &lcap, f)) >= 0 && gc->count < gc->max) {
         line_no++;
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = 0;
         int match = 0;
         if (gc->re) match = (regexec(gc->re, line, 0, NULL, 0) == 0);
         else match = (strstr(line, gc->lit_pat) != NULL);
 
         if (match) {
             gc->count++;
-            while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = 0;
             int n = snprintf(gc->out + gc->pos, gc->cap > gc->pos ? gc->cap - gc->pos : 0,
                              "%s:%d: %s\n", path, line_no, line);
             if (n > 0) gc->pos += (size_t)n;

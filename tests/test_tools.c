@@ -96,6 +96,19 @@ static void test_exec_grep(void) {
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "src/tools.h:") != NULL);
     CHECK(strstr(out, "tools_read_schema") != NULL);
+
+    /* Regex test: outline markdown headers with ^#+ */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "grep_files");
+    strcpy(tc.params[0].name, "pattern");
+    strcpy(tc.params[0].value, "^#+");
+    strcpy(tc.params[1].name, "path");
+    strcpy(tc.params[1].value, "docs/NOTES.md");
+    tc.n_params = 2;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "docs/NOTES.md:1: # lfmx notes") != NULL);
+    CHECK(strstr(out, "## Verified") != NULL);
 }
 
 int main(void) {
