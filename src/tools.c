@@ -1,0 +1,359 @@
+#define _GNU_SOURCE
+#include "tools.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <fnmatch.h>
+#include <glob.h>
+#include <regex.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const char *READ_TOOLS_SCHEMA =
+"<tools>\n"
+"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+200)\"}}, \"required\": [\"path\"]}}\n"
+"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\").\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"max_results\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"grep_files\", \"description\": \"Search for text or regex pattern across files in a directory or file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"max_matches\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
+"</tools>";
+
+const char *tools_read_schema(void) {
+    return READ_TOOLS_SCHEMA;
+}
+
+static void trim_quotes(char *s) {
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n'))
+        s[--len] = 0;
+    size_t start = 0;
+    while (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') start++;
+    if (start > 0) {
+        memmove(s, s + start, len - start + 1);
+        len -= start;
+    }
+    if (len >= 2 && ((s[0] == '"' && s[len - 1] == '"') || (s[0] == '\'' && s[len - 1] == '\''))) {
+        s[len - 1] = 0;
+        memmove(s, s + 1, len - 1);
+    }
+}
+
+int tools_parse_call(const char *text, tool_call *call) {
+    memset(call, 0, sizeof *call);
+    const char *tc_start = strstr(text, "<tool_call>");
+    if (!tc_start) return 0;
+    const char *tc_end = strstr(tc_start, "</tool_call>");
+    if (!tc_end) return 0;
+
+    const char *fn_start = strstr(tc_start, "<function=");
+    if (!fn_start || fn_start > tc_end) return 0;
+    const char *fn_close = strstr(fn_start, "</function>");
+    if (!fn_close || fn_close > tc_end) return 0;
+    fn_start += 10;
+    while (*fn_start == ' ' || *fn_start == '"' || *fn_start == '\'') fn_start++;
+    const char *fn_end = fn_start;
+    while (*fn_end && *fn_end != '>' && *fn_end != ' ' && *fn_end != '"' && *fn_end != '\'') fn_end++;
+    size_t fn_len = (size_t)(fn_end - fn_start);
+    if (fn_len == 0 || fn_len >= sizeof call->func_name) return 0;
+    memcpy(call->func_name, fn_start, fn_len);
+    call->func_name[fn_len] = 0;
+
+    const char *p = strchr(fn_end, '>');
+    if (!p || p > tc_end) return 0;
+    p++;
+
+    while (p < tc_end) {
+        const char *param_tag = strstr(p, "<parameter=");
+        if (!param_tag || param_tag > tc_end) break;
+        param_tag += 11;
+        while (*param_tag == ' ' || *param_tag == '"' || *param_tag == '\'') param_tag++;
+        const char *pname_end = param_tag;
+        while (*pname_end && *pname_end != '>' && *pname_end != ' ' && *pname_end != '"' && *pname_end != '\'') pname_end++;
+        size_t pname_len = (size_t)(pname_end - param_tag);
+        const char *val_start = strchr(pname_end, '>');
+        if (!val_start || val_start > tc_end) break;
+        val_start++;
+        const char *val_end = strstr(val_start, "</parameter>");
+        if (!val_end || val_end > tc_end) break;
+
+        if (call->n_params < LFMX_MAX_TOOL_PARAMS && pname_len < sizeof call->params[0].name) {
+            tool_param *tp = &call->params[call->n_params++];
+            memcpy(tp->name, param_tag, pname_len);
+            tp->name[pname_len] = 0;
+            size_t val_len = (size_t)(val_end - val_start);
+            if (val_len >= sizeof tp->value) val_len = sizeof tp->value - 1;
+            memcpy(tp->value, val_start, val_len);
+            tp->value[val_len] = 0;
+            trim_quotes(tp->value);
+        }
+        p = val_end + 12;
+    }
+    return 1;
+}
+
+const char *tool_get_param(const tool_call *call, const char *param_name, const char *default_val) {
+    for (int i = 0; i < call->n_params; i++) {
+        if (!strcmp(call->params[i].name, param_name)) return call->params[i].value;
+    }
+    return default_val;
+}
+
+/* ---------- tool: read_file ---------- */
+static int exec_read_file(const tool_call *call, char *out, size_t cap) {
+    const char *path = tool_get_param(call, "path", "");
+    if (!path || !*path) {
+        snprintf(out, cap, "error: missing required parameter 'path'");
+        return 1;
+    }
+    const char *s_line = tool_get_param(call, "start_line", "1");
+    const char *e_line = tool_get_param(call, "end_line", "");
+    int start = atoi(s_line);
+    if (start < 1) start = 1;
+    int end = (*e_line) ? atoi(e_line) : (start + 200);
+    if (end < start) end = start;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        snprintf(out, cap, "error: cannot open file '%s'", path);
+        return 1;
+    }
+    /* check for binary file */
+    char head[1024];
+    size_t nr = fread(head, 1, sizeof head, f);
+    for (size_t i = 0; i < nr; i++) {
+        if (head[i] == 0) {
+            fclose(f);
+            snprintf(out, cap, "error: '%s' appears to be a binary file", path);
+            return 1;
+        }
+    }
+    fseek(f, 0, SEEK_SET);
+
+    size_t pos = 0;
+    int line_no = 0;
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t len;
+    while ((len = getline(&line, &lcap, f)) >= 0) {
+        line_no++;
+        if (line_no < start) continue;
+        if (line_no > end) break;
+        int n = snprintf(out + pos, cap > pos ? cap - pos : 0, "%6d | %s", line_no, line);
+        if (n > 0) pos += (size_t)n;
+        if (pos >= cap - 128) {
+            snprintf(out + pos, cap > pos ? cap - pos : 0, "... [output truncated]\n");
+            break;
+        }
+    }
+    free(line);
+    fclose(f);
+    if (pos == 0) {
+        snprintf(out, cap, "[empty file or start_line %d beyond end of file (%d lines)]\n", start, line_no);
+    }
+    return 0;
+}
+
+/* ---------- tool: glob_files ---------- */
+typedef struct {
+    char **paths;
+    int count, cap, max;
+} glob_walk_ctx;
+
+static void recursive_walk(const char *dir_path, const char *pattern, glob_walk_ctx *ctx) {
+    if (ctx->count >= ctx->max) return;
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (!strcmp(de->d_name, ".git") || !strcmp(de->d_name, "build")) continue;
+        char sub[1024];
+        if (!strcmp(dir_path, ".")) snprintf(sub, sizeof sub, "%s", de->d_name);
+        else snprintf(sub, sizeof sub, "%s/%s", dir_path, de->d_name);
+
+        struct stat st;
+        if (lstat(sub, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            recursive_walk(sub, pattern, ctx);
+        } else if (S_ISREG(st.st_mode)) {
+            if (fnmatch(pattern, sub, FNM_PATHNAME) == 0 || fnmatch(pattern, de->d_name, 0) == 0) {
+                if (ctx->count < ctx->cap) {
+                    ctx->paths[ctx->count++] = strdup(sub);
+                    if (ctx->count >= ctx->max) break;
+                }
+            }
+        }
+    }
+    closedir(d);
+}
+
+static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
+    const char *pattern = tool_get_param(call, "pattern", "");
+    if (!pattern || !*pattern) {
+        snprintf(out, cap, "error: missing required parameter 'pattern'");
+        return 1;
+    }
+    const char *base_dir = tool_get_param(call, "path", ".");
+    if (!*base_dir) base_dir = ".";
+    const char *max_str = tool_get_param(call, "max_results", "50");
+    int max_results = atoi(max_str);
+    if (max_results < 1) max_results = 50;
+    if (max_results > 200) max_results = 200;
+
+    glob_walk_ctx ctx;
+    ctx.cap = max_results;
+    ctx.max = max_results;
+    ctx.count = 0;
+    ctx.paths = calloc((size_t)max_results, sizeof(char *));
+
+    if (strcmp(base_dir, ".") != 0 || strstr(pattern, "**")) {
+        recursive_walk(base_dir, pattern, &ctx);
+    } else {
+        glob_t gb;
+        int flags = GLOB_TILDE;
+        if (glob(pattern, flags, NULL, &gb) == 0) {
+            for (size_t i = 0; i < gb.gl_pathc && ctx.count < max_results; i++) {
+                ctx.paths[ctx.count++] = strdup(gb.gl_pathv[i]);
+            }
+            globfree(&gb);
+        } else {
+            recursive_walk(base_dir, pattern, &ctx);
+        }
+    }
+
+    size_t pos = 0;
+    if (ctx.count == 0) {
+        snprintf(out, cap, "No files matching pattern '%s'\n", pattern);
+    } else {
+        for (int i = 0; i < ctx.count; i++) {
+            int n = snprintf(out + pos, cap > pos ? cap - pos : 0, "%s\n", ctx.paths[i]);
+            if (n > 0) pos += (size_t)n;
+            free(ctx.paths[i]);
+        }
+        if (ctx.count >= max_results) {
+            snprintf(out + pos, cap > pos ? cap - pos : 0, "... [reached max_results %d]\n", max_results);
+        }
+    }
+    free(ctx.paths);
+    return 0;
+}
+
+/* ---------- tool: grep_files ---------- */
+typedef struct {
+    regex_t *re;
+    const char *lit_pat;
+    int count, max;
+    char *out;
+    size_t pos, cap;
+} grep_ctx;
+
+static void grep_file(const char *path, grep_ctx *gc) {
+    if (gc->count >= gc->max) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    char head[512];
+    size_t nr = fread(head, 1, sizeof head, f);
+    for (size_t i = 0; i < nr; i++) {
+        if (head[i] == 0) { fclose(f); return; }
+    }
+    fseek(f, 0, SEEK_SET);
+
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t len;
+    int line_no = 0;
+    while ((len = getline(&line, &lcap, f)) >= 0 && gc->count < gc->max) {
+        line_no++;
+        int match = 0;
+        if (gc->re) match = (regexec(gc->re, line, 0, NULL, 0) == 0);
+        else match = (strstr(line, gc->lit_pat) != NULL);
+
+        if (match) {
+            gc->count++;
+            while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = 0;
+            int n = snprintf(gc->out + gc->pos, gc->cap > gc->pos ? gc->cap - gc->pos : 0,
+                             "%s:%d: %s\n", path, line_no, line);
+            if (n > 0) gc->pos += (size_t)n;
+            if (gc->pos >= gc->cap - 256) {
+                gc->count = gc->max;
+                break;
+            }
+        }
+    }
+    free(line);
+    fclose(f);
+}
+
+static void grep_walk(const char *path, grep_ctx *gc) {
+    if (gc->count >= gc->max) return;
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISREG(st.st_mode)) {
+        grep_file(path, gc);
+    } else if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (!d) return;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && gc->count < gc->max) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (!strcmp(de->d_name, ".git") || !strcmp(de->d_name, "build") || !strcmp(de->d_name, "bin")) continue;
+            char sub[1024];
+            if (!strcmp(path, ".")) snprintf(sub, sizeof sub, "%s", de->d_name);
+            else snprintf(sub, sizeof sub, "%s/%s", path, de->d_name);
+            grep_walk(sub, gc);
+        }
+        closedir(d);
+    }
+}
+
+static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
+    const char *pattern = tool_get_param(call, "pattern", "");
+    if (!pattern || !*pattern) {
+        snprintf(out, cap, "error: missing required parameter 'pattern'");
+        return 1;
+    }
+    const char *path = tool_get_param(call, "path", ".");
+    if (!path || !*path) path = ".";
+    const char *max_str = tool_get_param(call, "max_matches", "50");
+    int max_matches = atoi(max_str);
+    if (max_matches < 1) max_matches = 50;
+    if (max_matches > 200) max_matches = 200;
+
+    grep_ctx gc;
+    gc.count = 0;
+    gc.max = max_matches;
+    gc.out = out;
+    gc.pos = 0;
+    gc.cap = cap;
+    gc.lit_pat = pattern;
+
+    regex_t re;
+    if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) == 0) {
+        gc.re = &re;
+        grep_walk(path, &gc);
+        regfree(&re);
+    } else {
+        gc.re = NULL;
+        grep_walk(path, &gc);
+    }
+
+    if (gc.count == 0) {
+        snprintf(out, cap, "No matches found for '%s' in %s\n", pattern, path);
+    } else if (gc.count >= max_matches) {
+        snprintf(out + gc.pos, cap > gc.pos ? cap - gc.pos : 0, "... [reached max_matches %d]\n", max_matches);
+    }
+    return 0;
+}
+
+int tools_execute(const tool_call *call, char *out, size_t cap) {
+    if (!strcmp(call->func_name, "read_file")) {
+        return exec_read_file(call, out, cap);
+    } else if (!strcmp(call->func_name, "glob_files")) {
+        return exec_glob_files(call, out, cap);
+    } else if (!strcmp(call->func_name, "grep_files")) {
+        return exec_grep_files(call, out, cap);
+    } else {
+        snprintf(out, cap, "error: unknown function '%s'", call->func_name);
+        return 1;
+    }
+}

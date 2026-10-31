@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "engine.h"
 #include "tok.h"
+#include "tools.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,6 +63,7 @@ static void usage_chat(FILE *f) {
         "Start an interactive multi-turn ChatML REPL session.\n\n"
         "Chat Options:\n"
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
+        "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
         "      --think          Enable <think>...</think> reasoning traces by default\n\n"
         "Sampling Options:\n"
         "      --temp FLOAT     Sampling temperature; 0 = greedy argmax (default: 0.1)\n"
@@ -126,18 +128,25 @@ static int parse_ids(const char *s, int32_t **out) {
 typedef struct {
     int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, fp16, has_temp;
     float temp, topp; uint64_t seed;
-    const char *ids, *prompt, *system, *depth;
+    const char *ids, *prompt, *system, *depth, *tools;
 } opts;
 
 static int parse_opts(int argc, char **argv, opts *o) {
-    *o = (opts){ 0, 0, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0" };
+    *o = (opts){ 0, 0, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0", NULL };
     for (int i = 3; i < argc; i++) {
         const char *a = argv[i]; const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
         if (!strcmp(a, "--think")) { o->think = 1; continue; }
         if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
         if (!v) return -1;
-        if (!strcmp(a, "--ids")) o->ids = v;
+        if (!strcmp(a, "--tools")) {
+            if (strcmp(v, "read") != 0) {
+                fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read)\n", v);
+                return -1;
+            }
+            o->tools = v;
+        }
+        else if (!strcmp(a, "--ids")) o->ids = v;
         else if (!strcmp(a, "-p") || !strcmp(a, "--prompt")) o->prompt = v;
         else if (!strcmp(a, "-s") || !strcmp(a, "--system")) o->system = v;
         else if (!strcmp(a, "-n")) o->n = atoi(v);
@@ -245,16 +254,30 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
     int32_t bos = lfm_tok_bos(tk);
     if (bos >= 0) lfm_forward(s, &bos, 1, NULL);
-    if (o->system && *o->system) {
+    int has_tools = (o->tools && !strcmp(o->tools, "read"));
+    if (has_tools || (o->system && *o->system)) {
         feed_text(s, tk, "<|im_start|>system\n", NULL);
-        feed_text(s, tk, o->system, NULL);
+        if (has_tools) {
+            feed_text(s, tk, tools_read_schema(), NULL);
+            feed_text(s, tk, "\n", NULL);
+        }
+        if (o->system && *o->system) {
+            feed_text(s, tk, o->system, NULL);
+        }
         feed_text(s, tk, "<|im_end|>\n", NULL);
     }
     lfm_ckpt *base_ckpt = lfm_ckpt_save(s);
 
     if (tty) {
-        fprintf(stderr, "lfmolith chat [%s, %d threads, ctx %d, temp %g, think %s] — /undo /reset /think /quit\n",
-                lfm_engine_kernel(e), lfm_engine_threads(e), ctx, temp, think ? "on" : "off");
+        fprintf(stderr, "lfmolith chat [%s, %d threads, ctx %d, temp %g, think %s%s] — /undo /reset /think /quit\n",
+                lfm_engine_kernel(e), lfm_engine_threads(e), ctx, temp, think ? "on" : "off",
+                has_tools ? ", tools: read" : "");
+    }
+
+    int32_t tc_start_tok = -1, tc_end_tok = -1;
+    if (has_tools) {
+        lfm_tok_encode(tk, "<tool_call>", 11, 1, &tc_start_tok, 1);
+        lfm_tok_encode(tk, "</tool_call>", 12, 1, &tc_end_tok, 1);
     }
 
     char *line = NULL; size_t lcap = 0;
@@ -313,11 +336,97 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         int gen = 0, in_think = think, hit_eos = 0;
         double t_last_stat = 0.0;
+        int in_tool_call = 0;
+        char tc_buf[4096];
+        int tc_len = 0;
+        tc_buf[0] = 0;
+        int n_tool_calls = 0;
         for (; !g_stop; gen++) {
             int32_t tok = lfm_sample(&sp, lg, V);
-            if (lfm_tok_is_eos(tk, tok)) { gen++; hit_eos = 1; break; }
+            if (lfm_tok_is_eos(tk, tok)) {
+                if (in_tool_call) {
+                    in_tool_call = 0;
+                } else {
+                    gen++; hit_eos = 1; break;
+                }
+            }
             char buf[256];
             int bl = lfm_tok_decode(tk, tok, 1, buf, sizeof buf);
+            if (bl < 0) bl = 0;
+            buf[bl] = 0;
+
+            if (has_tools && !in_tool_call) {
+                if (tok == tc_start_tok || strstr(buf, "<tool_call>") != NULL) {
+                    in_tool_call = 1;
+                    tc_len = 0;
+                    tc_buf[0] = 0;
+                }
+            }
+
+            if (in_tool_call) {
+                if (tc_len + bl < (int)sizeof(tc_buf) - 1) {
+                    memcpy(tc_buf + tc_len, buf, (size_t)bl);
+                    tc_len += bl;
+                    tc_buf[tc_len] = 0;
+                }
+                if (lfm_forward(s, &tok, 1, lg)) break;
+
+                if (tok == tc_end_tok || strstr(tc_buf, "</tool_call>") != NULL) {
+                    in_tool_call = 0;
+                    tool_call tc;
+                    if (tools_parse_call(tc_buf, &tc) && n_tool_calls < 16) {
+                        n_tool_calls++;
+                        if (tty) {
+                            if (in_think) { fputs("\033[0m\n", stdout); in_think = 0; }
+                            else if (col > 0) { fputc('\n', stdout); col = 0; }
+                            fprintf(stderr, "\033[36m[tool: %s", tc.func_name);
+                            for (int p = 0; p < tc.n_params; p++) {
+                                fprintf(stderr, " %s=\"%s\"", tc.params[p].name, tc.params[p].value);
+                            }
+                            fprintf(stderr, "]\033[0m\n");
+                            fflush(stderr);
+                        } else {
+                            fprintf(stderr, "[tool: %s", tc.func_name);
+                            for (int p = 0; p < tc.n_params; p++) {
+                                fprintf(stderr, " %s=\"%s\"", tc.params[p].name, tc.params[p].value);
+                            }
+                            fprintf(stderr, "]\n");
+                            fflush(stderr);
+                        }
+                        char *res = malloc(65536);
+                        if (res) {
+                            tools_execute(&tc, res, 65536);
+                            if (tty) {
+                                size_t rlen = strlen(res);
+                                int rlines = 0;
+                                for (size_t k = 0; k < rlen; k++) if (res[k] == '\n') rlines++;
+                                fprintf(stderr, "\033[2m[tool returned %d lines, %zu bytes]\033[0m\n", rlines, rlen);
+                                fflush(stderr);
+                            }
+                            int trc = feed_text(s, tk, "<|im_end|>\n", NULL);
+                            if (!trc) trc = feed_text(s, tk, "<|im_start|>tool\n<tool_response>\n", NULL);
+                            if (!trc) trc = feed_text(s, tk, res, NULL);
+                            if (!trc) trc = feed_text(s, tk, "\n</tool_response><|im_end|>\n", NULL);
+                            if (!trc) trc = feed_text(s, tk, think ? "<|im_start|>assistant\n<think>"
+                                                                   : "<|im_start|>assistant\n<think></think>", lg);
+                            free(res);
+                            if (trc) {
+                                if (tty) fprintf(stderr, "[context overflow during tool response]\n");
+                                break;
+                            }
+                            if (think) {
+                                in_think = 1;
+                                if (tty) { fputs("\033[2m<think>", stdout); col = 7; fflush(stdout); }
+                            }
+                            tc_len = 0;
+                            tc_buf[0] = 0;
+                            continue;
+                        }
+                    }
+                }
+                continue;
+            }
+
             if (bl > 0) {
                 if (!tty) {
                     fwrite(buf, 1, (size_t)bl, stdout);
@@ -337,7 +446,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                             }
                         }
                     }
-                    if (in_think && !strcmp(buf, "</think>")) { fputs("\033[0m", stdout); in_think = 0; }
+                    if (in_think && strstr(buf, "</think>")) { fputs("\033[0m", stdout); in_think = 0; }
                 }
                 fflush(stdout);
             }
