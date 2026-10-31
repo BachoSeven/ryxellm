@@ -435,13 +435,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         if (n_hist < 128) history[n_hist++] = turn_ck; else lfm_ckpt_free(turn_ck);
 
-        struct winsize ws;
-        int cols = (tty && ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 1) ? (int)ws.ws_col : 80;
-        int col = 0;
-        if (tty) {
-            fputs("\n\033[A", stdout);
-            if (think) { fputs("\033[2m<think>", stdout); col = 7; }
-        }
+        if (tty && think) fputs("\033[2m<think>", stdout);
         int gen = 0, in_think = think, hit_eos = 0, think_just_ended = 0;
         double t_last_stat = 0.0;
         int in_tool_call = 0;
@@ -526,7 +520,6 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                             size_t rlen = strlen(res);
                             if (rlen == 0 || res[rlen - 1] != '\n') fputc('\n', stdout);
                             fflush(stdout);
-                            col = 0;
 
                             free(res);
                             if (trc) {
@@ -535,7 +528,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                             }
                             if (think) {
                                 in_think = 1;
-                                if (tty) { fputs("\033[2m<think>", stdout); col = 7; fflush(stdout); }
+                                if (tty) { fputs("\033[2m<think>", stdout); fflush(stdout); }
                             }
                             tc_len = 0;
                             tc_buf[0] = 0;
@@ -548,78 +541,42 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
             if (bl > 0) {
                 if (think_just_ended) {
-                    if (buf[0] != '\n') {
-                        if (tty) {
-                            fputs("\033[0m\n\033[2K\n\033[A", stdout);
-                            col = 0;
-                        } else {
-                            fputc('\n', stdout);
-                        }
-                    }
+                    if (buf[0] != '\n') fputc('\n', stdout);
                     think_just_ended = 0;
                 }
-                if (!tty) {
-                    const char *tp = strstr(buf, "</think>");
-                    if (tp) {
-                        size_t pfx = (size_t)(tp - buf) + 8;
-                        fwrite(buf, 1, pfx, stdout);
-                        if (pfx < (size_t)bl) {
-                            if (buf[pfx] != '\n') fputc('\n', stdout);
-                            fwrite(buf + pfx, 1, (size_t)bl - pfx, stdout);
-                        } else {
-                            think_just_ended = 1;
-                        }
-                        in_think = 0;
+                const char *tp = in_think ? strstr(buf, "</think>") : NULL;
+                if (tp) {
+                    size_t pfx = (size_t)(tp - buf) + 8;
+                    fwrite(buf, 1, pfx, stdout);
+                    if (tty) fputs("\033[0m", stdout);
+                    in_think = 0;
+                    if (pfx < (size_t)bl) {
+                        if (buf[pfx] != '\n') fputc('\n', stdout);
+                        fwrite(buf + pfx, 1, (size_t)bl - pfx, stdout);
                     } else {
-                        fwrite(buf, 1, (size_t)bl, stdout);
+                        think_just_ended = 1;
                     }
                 } else {
-                    for (int i = 0; i < bl; i++) {
-                        unsigned char c = (unsigned char)buf[i];
-                        if (c == '\n') {
-                            fputs("\033[0m\n\033[2K\n\033[A", stdout);
-                            if (in_think) fputs("\033[2m", stdout);
-                            col = 0;
-                        } else {
-                            fputc(c, stdout);
-                            if (c >= 0x20 && (c & 0xc0) != 0x80 && ++col >= cols - 1) {
-                                fputs("\033[0m\n\033[2K\n\033[A", stdout);
-                                if (in_think) fputs("\033[2m", stdout);
-                                col = 0;
-                            }
-                        }
-                        if (in_think && i >= 7 && !memcmp(buf + i - 7, "</think>", 8)) {
-                            fputs("\033[0m", stdout);
-                            in_think = 0;
-                            if (i + 1 < bl) {
-                                if (buf[i + 1] != '\n') {
-                                    fputs("\n\033[2K\n\033[A", stdout);
-                                    col = 0;
-                                }
-                            } else {
-                                think_just_ended = 1;
-                            }
-                        }
-                    }
+                    fwrite(buf, 1, (size_t)bl, stdout);
                 }
                 fflush(stdout);
             }
             if (lfm_forward(s, &tok, 1, lg)) break;
             if (tty) {
                 double tn = now();
-                if (gen == 0 || tn - t_last_stat >= 0.05) {
+                if (gen == 0 || tn - t_last_stat >= 0.1) {
                     int ntg = gen + 1;
-                    printf("\0337\033[0m\n\033[2K\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\0338%s",
-                           pp_toks, pp_toks / (t1 - t0), ntg, tn > t1 ? ntg / (tn - t1) : 0.0,
-                           lfm_session_pos(s), ctx, in_think ? "\033[2m" : "");
-                    fflush(stdout);
+                    double tps = (tn > t1) ? ntg / (tn - t1) : 0.0;
+                    fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007",
+                            tps, lfm_session_pos(s), ctx);
                     t_last_stat = tn;
                 }
             }
         }
         double t2 = now();
         if (tty) {
-            fputs("\033[0m\n\033[2K", stdout);
+            fputs("\033[0m\n", stdout);
+            fprintf(stderr, "\033]0;lfmolith chat\007");
             fflush(stdout);
         } else {
             fputc('\n', stdout);
@@ -641,6 +598,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     }
     while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
     lfm_ckpt_free(base_ckpt);
+    if (tty) fprintf(stderr, "\033]0;\007");
     free(lg); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
     return 0;
 }
