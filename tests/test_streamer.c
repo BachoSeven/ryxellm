@@ -1,0 +1,85 @@
+#include "../src/streamer.h"
+#include "check.h"
+#include <string.h>
+
+static int mock_session_pos(const void *p) {
+    (void)p;
+    return 100;
+}
+
+static void test_markdown_formatting(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+
+    /* Test bold */
+    const char *s_bold = "Here is **bold text** done.\n";
+    streamer_write(&st, s_bold, (int)strlen(s_bold));
+    fflush(mem);
+    CHECK(strstr(buf, "\033[1mbold text\033[22m") != NULL);
+
+    /* Test italic */
+    const char *s_italic = "Here is *italic text* done.\n";
+    streamer_write(&st, s_italic, (int)strlen(s_italic));
+    fflush(mem);
+    CHECK(strstr(buf, "\033[3mitalic text\033[23m") != NULL);
+
+    /* Test inline code */
+    const char *s_code = "Here is `some_code()` inline.\n";
+    streamer_write(&st, s_code, (int)strlen(s_code));
+    fflush(mem);
+    CHECK(strstr(buf, "\033[48;2;136;136;136;38;2;0;0;0msome_code()\033[49;39m") != NULL);
+
+    /* Test heading */
+    const char *s_head = "# Section Title\n";
+    streamer_write(&st, s_head, (int)strlen(s_head));
+    fflush(mem);
+    CHECK(strstr(buf, "\033[1;4mSection Title\033[22;24m") != NULL);
+
+    /* Test code block */
+    const char *s_block = "```c\nint x = 42;\n```\n";
+    streamer_write(&st, s_block, (int)strlen(s_block));
+    fflush(mem);
+    CHECK(strstr(buf, "\033[48;2;136;136;136;38;2;0;0;0mint x = 42;\033[49;39m") != NULL);
+
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+}
+
+static void test_soft_wrapping(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.cols = 30; // small terminal width to test wrapping
+
+    const char *words[] = {
+        "This", " is", " a", " test", " of", " the", " streaming", " word",
+        " wrapper", " to", " make", " sure", " words", " do", " not",
+        " overflow", " columns.", "\n", NULL
+    };
+    for (int i = 0; words[i]; i++) {
+        streamer_write(&st, words[i], (int)strlen(words[i]));
+    }
+
+    streamer_finish(&st);
+    fclose(mem);
+
+    /* Check that wrap newline was emitted at least once */
+    CHECK(strstr(buf, "\033[0m\r\n\033[2K\r\n\033[A\r") != NULL);
+    free(buf);
+}
+
+int main(void) {
+    test_markdown_formatting();
+    test_soft_wrapping();
+    DONE("test_streamer");
+}

@@ -1,0 +1,347 @@
+/* Minimal streaming markdown renderer and live status line for lfmolith chat */
+#ifndef LFMX_STREAMER_H
+#define LFMX_STREAMER_H
+
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    FILE *out;
+    int tty;
+    int cols;
+    int col;
+    int in_think;
+    int in_code_block;
+    int in_inline_code;
+    int is_bold;
+    int is_italic;
+    int is_heading;
+    int at_line_start;
+    double t_last_stat;
+    int pp_toks;
+    double pp_speed;
+    int ctx;
+    double t_start;
+    int gen;
+    int (*get_pos_fn)(const void *);
+    const void *session_ptr;
+    char pending[8];
+    int n_pending;
+} chat_streamer;
+
+static inline int streamer_get_terminal_cols(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 10) {
+        return (int)ws.ws_col;
+    }
+    return 80;
+}
+
+static inline void streamer_update_cols(chat_streamer *st) {
+    if (st->tty && st->out == stdout) {
+        st->cols = streamer_get_terminal_cols();
+    }
+}
+
+static inline void streamer_reapply_styles(chat_streamer *st) {
+    if (!st->tty) return;
+    if (st->in_think) fputs("\033[2m", st->out);
+    if (st->is_heading) fputs("\033[1;4m", st->out);
+    if (st->is_bold) fputs("\033[1m", st->out);
+    if (st->is_italic) fputs("\033[3m", st->out);
+    if (st->in_inline_code || st->in_code_block) fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+}
+
+static inline void streamer_newline(chat_streamer *st) {
+    if (st->tty) {
+        fputs("\033[0m\r\n\033[2K\r\n\033[A\r", st->out);
+        streamer_reapply_styles(st);
+    } else {
+        fputc('\n', st->out);
+    }
+    st->col = 0;
+    st->at_line_start = 1;
+    st->is_heading = 0;
+}
+
+static inline double streamer_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static inline void streamer_draw_footer(chat_streamer *st, int gen) {
+    if (!st->tty) return;
+    double tn = streamer_now();
+    double tps = (tn > st->t_start && gen > 0) ? gen / (tn - st->t_start) : 0.0;
+    int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\0338",
+            st->pp_toks, st->pp_speed, gen, tps, pos, st->ctx);
+    streamer_reapply_styles(st);
+    fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
+    fflush(st->out);
+    st->t_last_stat = tn;
+}
+
+static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int think, int pp_toks, double pp_speed,
+                                 int ctx, int (*get_pos_fn)(const void *), const void *session_ptr, double t_start) {
+    memset(st, 0, sizeof *st);
+    st->out = out ? out : stdout;
+    st->tty = tty;
+    st->cols = streamer_get_terminal_cols();
+    st->at_line_start = 1;
+    st->pp_toks = pp_toks;
+    st->pp_speed = pp_speed;
+    st->ctx = ctx;
+    st->get_pos_fn = get_pos_fn;
+    st->session_ptr = session_ptr;
+    st->t_start = t_start;
+    if (tty) {
+        fputs("\r\n\033[A\r", st->out);
+        if (think) {
+            st->in_think = 1;
+            fputs("\033[2m<think>", st->out);
+            st->col = 7;
+            st->at_line_start = 0;
+        }
+        fflush(st->out);
+        streamer_draw_footer(st, 0);
+    }
+}
+
+static inline void streamer_on_tool_call_start(chat_streamer *st) {
+    if (!st->tty) return;
+    fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
+    fflush(st->out);
+}
+
+static inline void streamer_on_tool_call_end(chat_streamer *st, int think, int pp_res_toks, double pp_speed) {
+    st->pp_toks = pp_res_toks;
+    st->pp_speed = pp_speed;
+    if (st->tty) {
+        fputs("\r\n\033[A\r", st->out);
+        if (think) {
+            st->in_think = 1;
+            fputs("\033[2m<think>", st->out);
+            st->col = 7;
+            st->at_line_start = 0;
+        } else {
+            st->in_think = 0;
+            st->col = 0;
+            st->at_line_start = 1;
+        }
+        fflush(st->out);
+        streamer_draw_footer(st, st->gen);
+    }
+}
+
+static inline void streamer_finish(chat_streamer *st) {
+    if (st->tty) {
+        if (st->n_pending > 0) {
+            for (int i = 0; i < st->n_pending; i++) fputc(st->pending[i], st->out);
+            st->n_pending = 0;
+        }
+        fputs("\033[0m\r\n\033[2K\r", st->out);
+        fprintf(stderr, "\033]0;lfmolith chat\007");
+        fflush(st->out);
+    } else {
+        fputc('\n', st->out);
+    }
+}
+
+static inline void streamer_write(chat_streamer *st, const char *raw_buf, int raw_len) {
+    if (raw_len <= 0) return;
+    if (!st->tty) {
+        fwrite(raw_buf, 1, (size_t)raw_len, st->out);
+        return;
+    }
+
+    streamer_update_cols(st);
+
+    char combined[1024];
+    int len = 0;
+    if (st->n_pending > 0) {
+        memcpy(combined, st->pending, (size_t)st->n_pending);
+        len += st->n_pending;
+        st->n_pending = 0;
+    }
+    if ((size_t)(len + raw_len) >= sizeof(combined)) {
+        raw_len = (int)sizeof(combined) - len - 1;
+    }
+    memcpy(combined + len, raw_buf, (size_t)raw_len);
+    len += raw_len;
+    combined[len] = 0;
+
+    const char *p = combined;
+    const char *end = combined + len;
+
+    while (p < end) {
+        /* Check for <think> and </think> tags */
+        if (!st->in_think && (end - p >= 7) && !strncmp(p, "<think>", 7)) {
+            p += 7;
+            st->in_think = 1;
+            fputs("\033[2m<think>", st->out);
+            st->col += 7;
+            st->at_line_start = 0;
+            continue;
+        }
+        if (st->in_think && (end - p >= 8) && !strncmp(p, "</think>", 8)) {
+            p += 8;
+            fputs("</think>\033[0m", st->out);
+            st->in_think = 0;
+            streamer_newline(st);
+            continue;
+        }
+
+        /* Defer incomplete tokens at very end of chunk */
+        if (p == end - 1 && (*p == '*' || *p == '_' || *p == '`' || *p == '<')) {
+            st->pending[st->n_pending++] = *p;
+            p++;
+            break;
+        }
+        if (p == end - 2 && (*p == '<' || (*p == '`' && p[1] == '`'))) {
+            st->pending[0] = p[0];
+            st->pending[1] = p[1];
+            st->n_pending = 2;
+            p += 2;
+            break;
+        }
+
+        /* Code block: ``` */
+        if (!strncmp(p, "```", 3)) {
+            p += 3;
+            if (st->in_code_block) {
+                st->in_code_block = 0;
+                fputs("\033[49;39m", st->out);
+                streamer_newline(st);
+            } else {
+                while (p < end && *p != '\n') p++;
+                if (p < end && *p == '\n') p++;
+                st->in_code_block = 1;
+                streamer_newline(st);
+                fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+            }
+            continue;
+        }
+
+        /* Inline code: ` */
+        if (*p == '`' && !st->in_code_block) {
+            p++;
+            st->in_inline_code = !st->in_inline_code;
+            if (st->in_inline_code) {
+                fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+            } else {
+                fputs("\033[49;39m", st->out);
+                streamer_reapply_styles(st);
+            }
+            continue;
+        }
+
+        /* Verbatim mode inside code blocks or inline code */
+        if (st->in_code_block || st->in_inline_code) {
+            char c = *p++;
+            if (c == '\n') {
+                fputs("\033[49;39m", st->out);
+                streamer_newline(st);
+                if (st->in_code_block) fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+            } else {
+                if (st->col >= st->cols - 2) {
+                    fputs("\033[49;39m", st->out);
+                    streamer_newline(st);
+                    fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+                }
+                fputc(c, st->out);
+                if ((c & 0xc0) != 0x80) st->col++;
+                st->at_line_start = 0;
+            }
+            continue;
+        }
+
+        /* Headings at line start: #, ##, ### */
+        if (st->at_line_start && *p == '#') {
+            const char *hp = p;
+            while (hp < end && *hp == '#') hp++;
+            if (hp < end && *hp == ' ') {
+                hp++;
+                p = hp;
+                st->is_heading = 1;
+                fputs("\033[1;4m", st->out);
+                st->at_line_start = 0;
+                continue;
+            }
+        }
+
+        /* Bold: ** */
+        if (!strncmp(p, "**", 2)) {
+            p += 2;
+            st->is_bold = !st->is_bold;
+            if (st->is_bold) fputs("\033[1m", st->out);
+            else {
+                fputs("\033[22m", st->out);
+                streamer_reapply_styles(st);
+            }
+            continue;
+        }
+
+        /* Bullet at line start: * item */
+        if (st->at_line_start && (end - p >= 2) && p[0] == '*' && p[1] == ' ') {
+            p += 2;
+            fputs("  • ", st->out);
+            st->col += 4;
+            st->at_line_start = 0;
+            continue;
+        }
+
+        /* Italic: * or _ (avoid matching inside snake_case identifiers) */
+        if (*p == '*' || (*p == '_' && !(p > combined && isalnum((unsigned char)*(p - 1)) && p + 1 < end && isalnum((unsigned char)*(p + 1))))) {
+            p++;
+            st->is_italic = !st->is_italic;
+            if (st->is_italic) fputs("\033[3m", st->out);
+            else fputs("\033[23m", st->out);
+            continue;
+        }
+
+        /* Word soft-wrapping on whitespace */
+        if (*p == ' ' || *p == '\t') {
+            const char *w = p + 1;
+            int wlen = 0;
+            while (w < end && *w != ' ' && *w != '\t' && *w != '\n' && *w != '*' && *w != '`') {
+                if ((*w & 0xc0) != 0x80) wlen++;
+                w++;
+            }
+            if (st->col > 0 && st->col + 1 + wlen > st->cols - 2) {
+                streamer_newline(st);
+                p++;
+                continue;
+            }
+        }
+
+        /* Explicit newline */
+        if (*p == '\n') {
+            p++;
+            if (st->is_heading) {
+                fputs("\033[22;24m", st->out);
+                st->is_heading = 0;
+            }
+            streamer_newline(st);
+            continue;
+        }
+
+        /* Character output */
+        char c = *p++;
+        if (st->col >= st->cols - 2) {
+            streamer_newline(st);
+        }
+        fputc(c, st->out);
+        if ((c & 0xc0) != 0x80) st->col++;
+        st->at_line_start = 0;
+    }
+}
+
+#endif

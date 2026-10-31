@@ -2,6 +2,7 @@
 #include "engine.h"
 #include "tok.h"
 #include "tools.h"
+#include "streamer.h"
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <signal.h>
@@ -435,15 +436,18 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         if (n_hist < 128) history[n_hist++] = turn_ck; else lfm_ckpt_free(turn_ck);
 
-        if (tty && think) fputs("\033[2m<think>", stdout);
-        int gen = 0, in_think = think, hit_eos = 0, think_just_ended = 0;
-        double t_last_stat = 0.0;
+        chat_streamer st;
+        double pp_speed0 = (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0;
+        streamer_init(&st, stdout, tty, think, pp_toks, pp_speed0, ctx, (int (*)(const void *))lfm_session_pos, s, t1);
+
+        int gen = 0, hit_eos = 0;
         int in_tool_call = 0;
         char tc_buf[4096];
         int tc_len = 0;
         tc_buf[0] = 0;
         int n_tool_calls = 0;
         for (; !g_stop; gen++) {
+            st.gen = gen;
             int32_t tok = lfm_sample(&sp, lg, V);
             if (lfm_tok_is_eos(tk, tok)) {
                 if (in_tool_call) {
@@ -460,13 +464,13 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             if (has_tools && !in_tool_call) {
                 if (tok == tc_start_tok || strstr(buf, "<tool_call>") != NULL) {
                     in_tool_call = 1;
-                    think_just_ended = 0;
                     tc_len = 0;
                     tc_buf[0] = 0;
-                    if (in_think) {
-                        if (tty) fputs("\033[0m\n", stdout);
-                        else fputc('\n', stdout);
-                        in_think = 0;
+                    streamer_on_tool_call_start(&st);
+                    if (st.in_think) {
+                        if (tty) fputs("</think>\033[0m\n", stdout);
+                        else fputs("</think>\n", stdout);
+                        st.in_think = 0;
                     }
                 }
             }
@@ -527,10 +531,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                                 if (tty) fprintf(stderr, "[context overflow during tool response]\n");
                                 break;
                             }
-                            if (think) {
-                                in_think = 1;
-                                if (tty) { fputs("\033[2m<think>", stdout); fflush(stdout); }
-                            }
+                            streamer_on_tool_call_end(&st, think, pp_res_toks, pp_speed);
                             tc_len = 0;
                             tc_buf[0] = 0;
                             continue;
@@ -541,47 +542,19 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             }
 
             if (bl > 0) {
-                if (think_just_ended) {
-                    if (buf[0] != '\n') fputc('\n', stdout);
-                    think_just_ended = 0;
-                }
-                const char *tp = in_think ? strstr(buf, "</think>") : NULL;
-                if (tp) {
-                    size_t pfx = (size_t)(tp - buf) + 8;
-                    fwrite(buf, 1, pfx, stdout);
-                    if (tty) fputs("\033[0m", stdout);
-                    in_think = 0;
-                    if (pfx < (size_t)bl) {
-                        if (buf[pfx] != '\n') fputc('\n', stdout);
-                        fwrite(buf + pfx, 1, (size_t)bl - pfx, stdout);
-                    } else {
-                        think_just_ended = 1;
-                    }
-                } else {
-                    fwrite(buf, 1, (size_t)bl, stdout);
-                }
+                streamer_write(&st, buf, bl);
                 fflush(stdout);
             }
             if (lfm_forward(s, &tok, 1, lg)) break;
             if (tty) {
                 double tn = now();
-                if (gen == 0 || tn - t_last_stat >= 0.1) {
-                    int ntg = gen + 1;
-                    double tps = (tn > t1) ? ntg / (tn - t1) : 0.0;
-                    fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007",
-                            tps, lfm_session_pos(s), ctx);
-                    t_last_stat = tn;
+                if (gen == 0 || tn - st.t_last_stat >= 0.08) {
+                    streamer_draw_footer(&st, gen + 1);
                 }
             }
         }
         double t2 = now();
-        if (tty) {
-            fputs("\033[0m\n", stdout);
-            fprintf(stderr, "\033]0;lfmolith chat\007");
-            fflush(stdout);
-        } else {
-            fputc('\n', stdout);
-        }
+        streamer_finish(&st);
         if (g_stop && tty) fprintf(stderr, "[interrupted]\n");
         else if (!hit_eos && tty) fprintf(stderr, "[stopped: context full (%d)]\n", ctx);
         feed_text(s, tk, "<|im_end|>\n", NULL);
