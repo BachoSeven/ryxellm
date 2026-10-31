@@ -1,7 +1,7 @@
 CC      ?= gcc
 # -ffp-contract=off: fma only where written explicitly (fmaf / intrinsics), so results are reproducible
 CFLAGS  ?= -O3 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread
-LDLIBS  = -lm -pthread
+LDLIBS  = -lm -pthread -lreadline
 SRC     = src/gguf.c src/quant.c src/pool.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c
 OBJ     = $(SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools

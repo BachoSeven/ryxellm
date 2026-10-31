@@ -2,6 +2,8 @@
 #include "engine.h"
 #include "tok.h"
 #include "tools.h"
+#include <readline/readline.h>
+#include <readline/history.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +21,7 @@ static void usage_main(FILE *f) {
     fprintf(f,
         "lfmolith - minimal CPU inference engine for LiquidAI LFM3 GGUF models\n\n"
         "Usage:\n"
+        "  lfmolith <command> [options] MODEL.gguf\n"
         "  lfmolith <command> MODEL.gguf [options]\n"
         "  lfmolith <command> -h | --help\n\n"
         "Commands:\n"
@@ -32,13 +35,13 @@ static void usage_main(FILE *f) {
 
 static void usage_info(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith info MODEL.gguf\n\n"
+        "Usage: lfmolith info [options] MODEL.gguf\n\n"
         "Print model hyperparameters, hybrid conv/attention layer schedule, and tensor sizes.\n");
 }
 
 static void usage_run(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith run MODEL.gguf (-p PROMPT | --ids ID,ID,...) [options]\n\n"
+        "Usage: lfmolith run [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
         "Run single-shot completion from a text prompt or raw comma-separated token IDs.\n\n"
         "Prompt Options:\n"
         "  -p, --prompt TEXT    Input prompt string (tokenized with GGUF BPE vocabulary)\n"
@@ -59,7 +62,7 @@ static void usage_run(FILE *f) {
 
 static void usage_chat(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith chat MODEL.gguf [options]\n\n"
+        "Usage: lfmolith chat [options] MODEL.gguf\n\n"
         "Start an interactive multi-turn ChatML REPL session.\n\n"
         "Chat Options:\n"
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
@@ -77,7 +80,7 @@ static void usage_chat(FILE *f) {
         "      --pin            Pin worker threads to logical CPUs\n"
         "      --fp16           Use unquantized float activations instead of Q8_0/Q8_K\n\n"
         "REPL Slash Commands:\n"
-        "  /reset               Clear conversation history back to system prompt\n"
+        "  /reset, /clear       Clear conversation history back to system prompt\n"
         "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
         "  /think [on|off]      Toggle or set <think> reasoning mode\n"
         "  /help                Show REPL commands\n"
@@ -86,7 +89,7 @@ static void usage_chat(FILE *f) {
 
 static void usage_bench(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith bench MODEL.gguf [options]\n\n"
+        "Usage: lfmolith bench [options] MODEL.gguf\n\n"
         "Benchmark prompt processing (pp) and token generation (tg) throughput.\n\n"
         "Benchmark Options:\n"
         "      --pp TOKENS      Prompt tokens per prefill pass; 0 = skip (default: 128)\n"
@@ -128,41 +131,75 @@ static int parse_ids(const char *s, int32_t **out) {
 typedef struct {
     int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, fp16, has_temp;
     float temp, topp; uint64_t seed;
-    const char *ids, *prompt, *system, *depth, *tools;
+    const char *ids, *prompt, *system, *depth, *tools, *model_path;
 } opts;
 
 static int parse_opts(int argc, char **argv, opts *o) {
-    *o = (opts){ 0, 0, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0", NULL };
-    for (int i = 3; i < argc; i++) {
-        const char *a = argv[i]; const char *v = i + 1 < argc ? argv[i + 1] : NULL;
+    *o = (opts){ 0, 0, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0", NULL, NULL };
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] != '-') {
+            if (!o->model_path) {
+                o->model_path = a;
+                continue;
+            } else {
+                fprintf(stderr, "error: unexpected extra argument '%s'\n", a);
+                return -1;
+            }
+        }
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
         if (!strcmp(a, "--think")) { o->think = 1; continue; }
         if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
-        if (!v) return -1;
-        if (!strcmp(a, "--tools")) {
+
+        const char *eq = strchr(a, '=');
+        char opt_buf[64];
+        const char *opt = a;
+        const char *v = NULL;
+        if (eq) {
+            size_t n = (size_t)(eq - a);
+            if (n >= sizeof(opt_buf)) n = sizeof(opt_buf) - 1;
+            memcpy(opt_buf, a, n);
+            opt_buf[n] = 0;
+            opt = opt_buf;
+            v = eq + 1;
+        } else {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: option '%s' requires a value\n", a);
+                return -1;
+            }
+            v = argv[++i];
+        }
+
+        if (!strcmp(opt, "--tools")) {
             if (strcmp(v, "read") != 0) {
                 fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read)\n", v);
                 return -1;
             }
             o->tools = v;
         }
-        else if (!strcmp(a, "--ids")) o->ids = v;
-        else if (!strcmp(a, "-p") || !strcmp(a, "--prompt")) o->prompt = v;
-        else if (!strcmp(a, "-s") || !strcmp(a, "--system")) o->system = v;
-        else if (!strcmp(a, "-n")) o->n = atoi(v);
-        else if (!strcmp(a, "--ctx")) o->ctx = atoi(v);
-        else if (!strcmp(a, "-t")) o->threads = atoi(v);
-        else if (!strcmp(a, "--batch")) o->batch = atoi(v);
-        else if (!strcmp(a, "--pp")) o->pp = atoi(v);
-        else if (!strcmp(a, "--tg")) o->tg = atoi(v);
-        else if (!strcmp(a, "--reps")) o->reps = atoi(v);
-        else if (!strcmp(a, "--depth")) o->depth = v;
-        else if (!strcmp(a, "--temp")) { o->temp = (float)atof(v); o->has_temp = 1; }
-        else if (!strcmp(a, "--topk")) o->topk = atoi(v);
-        else if (!strcmp(a, "--topp")) o->topp = (float)atof(v);
-        else if (!strcmp(a, "--seed")) o->seed = strtoull(v, NULL, 10);
-        else return -1;
-        i++;
+        else if (!strcmp(opt, "--ids")) o->ids = v;
+        else if (!strcmp(opt, "-p") || !strcmp(opt, "--prompt")) o->prompt = v;
+        else if (!strcmp(opt, "-s") || !strcmp(opt, "--system")) o->system = v;
+        else if (!strcmp(opt, "-n")) o->n = atoi(v);
+        else if (!strcmp(opt, "--ctx")) o->ctx = atoi(v);
+        else if (!strcmp(opt, "-t")) o->threads = atoi(v);
+        else if (!strcmp(opt, "--batch")) o->batch = atoi(v);
+        else if (!strcmp(opt, "--pp")) o->pp = atoi(v);
+        else if (!strcmp(opt, "--tg")) o->tg = atoi(v);
+        else if (!strcmp(opt, "--reps")) o->reps = atoi(v);
+        else if (!strcmp(opt, "--depth")) o->depth = v;
+        else if (!strcmp(opt, "--temp")) { o->temp = (float)atof(v); o->has_temp = 1; }
+        else if (!strcmp(opt, "--topk")) o->topk = atoi(v);
+        else if (!strcmp(opt, "--topp")) o->topp = (float)atof(v);
+        else if (!strcmp(opt, "--seed")) o->seed = strtoull(v, NULL, 10);
+        else {
+            fprintf(stderr, "error: unknown option '%s'\n", opt);
+            return -1;
+        }
+    }
+    if (!o->model_path) {
+        fprintf(stderr, "error: missing required MODEL.gguf argument\n");
+        return -1;
     }
     return 0;
 }
@@ -231,6 +268,32 @@ static int feed_text(lfm_session *s, const lfm_tok *tk, const char *str, float *
     return rc;
 }
 
+static char *chat_cmd_generator(const char *text, int state) {
+    static const char *cmds[] = {
+        "/reset", "/undo", "/think", "/quit", "/exit", "/help", "/clear", NULL
+    };
+    static int idx, len;
+    if (!state) {
+        idx = 0;
+        len = (int)strlen(text);
+    }
+    while (cmds[idx]) {
+        const char *name = cmds[idx++];
+        if (strncmp(name, text, (size_t)len) == 0) {
+            return strdup(name);
+        }
+    }
+    return NULL;
+}
+
+static char **chat_completion(const char *text, int start, int end) {
+    (void)end;
+    if (start == 0 && text[0] == '/') {
+        return rl_completion_matches(text, chat_cmd_generator);
+    }
+    return NULL;
+}
+
 static int cmd_chat(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
@@ -280,23 +343,41 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         lfm_tok_encode(tk, "</tool_call>", 12, 1, &tc_end_tok, 1);
     }
 
-    char *line = NULL; size_t lcap = 0;
+    char hist_path[1024] = { 0 };
+    const char *home = getenv("HOME");
+    if (tty && home && *home) {
+        snprintf(hist_path, sizeof hist_path, "%s/.lfmolith_history", home);
+        read_history(hist_path);
+    }
+    if (tty) {
+        rl_attempted_completion_function = chat_completion;
+    }
+
     for (;;) {
         g_stop = 0;
-        if (tty) { printf("\033[1;32m> \033[0m"); fflush(stdout); }
-        ssize_t ll = getline(&line, &lcap, stdin);
-        if (ll < 0) { if (tty) fputc('\n', stdout); break; }
-        while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
-        if (ll == 0) continue;
+        char *line = NULL;
+        if (tty) {
+            line = readline("\001\033[1;32m\002> \001\033[0m\002");
+            if (!line) { fputc('\n', stdout); break; }
+        } else {
+            size_t lcap = 0;
+            ssize_t ll = getline(&line, &lcap, stdin);
+            if (ll < 0) { free(line); break; }
+            while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
+        }
+        if (line[0] == 0) { free(line); continue; }
+        if (tty) add_history(line);
 
-        if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
+        if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) { free(line); break; }
         if (!strcmp(line, "/reset") || !strcmp(line, "/clear")) {
+            free(line);
             while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
             lfm_ckpt_restore(s, base_ckpt);
             if (tty) fprintf(stderr, "[reset to pos %d]\n", lfm_session_pos(s));
             continue;
         }
         if (!strcmp(line, "/undo")) {
+            free(line);
             if (n_hist > 0) {
                 lfm_ckpt *ck = history[--n_hist];
                 lfm_ckpt_restore(s, ck);
@@ -306,8 +387,22 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/think")) {
+            free(line);
             think = !think;
             if (tty) fprintf(stderr, "[thinking %s]\n", think ? "on" : "off");
+            continue;
+        }
+        if (!strcmp(line, "/help")) {
+            free(line);
+            if (tty) {
+                fprintf(stderr,
+                    "REPL Commands:\n"
+                    "  /reset, /clear       Clear conversation history back to system prompt\n"
+                    "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
+                    "  /think [on|off]      Toggle or set <think> reasoning mode\n"
+                    "  /help                Show REPL commands\n"
+                    "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n");
+            }
             continue;
         }
 
@@ -316,6 +411,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         double t0 = now();
         int rc = feed_text(s, tk, "<|im_start|>user\n", NULL);
         if (!rc) rc = feed_text(s, tk, line, NULL);
+        free(line);
         if (!rc) rc = feed_text(s, tk, think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
                                              : "<|im_end|>\n<|im_start|>assistant\n<think></think>", lg);
         double t1 = now();
@@ -480,7 +576,10 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
     }
 
-    free(line);
+    if (hist_path[0]) {
+        write_history(hist_path);
+        history_truncate_file(hist_path, 1000);
+    }
     while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
     lfm_ckpt_free(base_ckpt);
     free(lg); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
@@ -538,7 +637,7 @@ int main(int argc, char **argv) {
     opts o;
     if (parse_opts(argc, argv, &o)) { usage_cmd(argv[1], stderr); return 2; }
     lfm_model m; char err[512];
-    if (lfm_model_open(&m, argv[2], err, sizeof err)) { fprintf(stderr, "error: %s\n", err); return 1; }
+    if (lfm_model_open(&m, o.model_path, err, sizeof err)) { fprintf(stderr, "error: %s\n", err); return 1; }
     int rc;
     if (!strcmp(argv[1], "info")) { lfm_model_describe(&m, stdout); rc = 0; }
     else if (!strcmp(argv[1], "run")) rc = cmd_run(&m, &o);
