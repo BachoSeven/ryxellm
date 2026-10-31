@@ -294,6 +294,13 @@ static char **chat_completion(const char *text, int start, int end) {
     return NULL;
 }
 
+static int check_sigint(void) {
+    if (g_stop) {
+        rl_done = 1;
+    }
+    return 0;
+}
+
 static int cmd_chat(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
@@ -351,6 +358,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     }
     if (tty) {
         rl_attempted_completion_function = chat_completion;
+        rl_event_hook = check_sigint;
     }
 
     for (;;) {
@@ -358,11 +366,15 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         char *line = NULL;
         if (tty) {
             line = readline("\001\033[1;32m\002> \001\033[0m\002");
-            if (!line) { fputc('\n', stdout); break; }
+            if (g_stop || !line) {
+                free(line);
+                fputc('\n', stdout);
+                break;
+            }
         } else {
             size_t lcap = 0;
             ssize_t ll = getline(&line, &lcap, stdin);
-            if (ll < 0) { free(line); break; }
+            if (g_stop || ll < 0) { free(line); break; }
             while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
         }
         if (line[0] == 0) { free(line); continue; }
@@ -430,7 +442,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             fputs("\n\033[A", stdout);
             if (think) { fputs("\033[2m<think>", stdout); col = 7; }
         }
-        int gen = 0, in_think = think, hit_eos = 0;
+        int gen = 0, in_think = think, hit_eos = 0, think_just_ended = 0;
         double t_last_stat = 0.0;
         int in_tool_call = 0;
         char tc_buf[4096];
@@ -454,6 +466,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             if (has_tools && !in_tool_call) {
                 if (tok == tc_start_tok || strstr(buf, "<tool_call>") != NULL) {
                     in_tool_call = 1;
+                    think_just_ended = 0;
                     tc_len = 0;
                     tc_buf[0] = 0;
                 }
@@ -524,8 +537,32 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             }
 
             if (bl > 0) {
+                if (think_just_ended) {
+                    if (buf[0] != '\n') {
+                        if (tty) {
+                            fputs("\033[0m\n\033[2K\n\033[A", stdout);
+                            col = 0;
+                        } else {
+                            fputc('\n', stdout);
+                        }
+                    }
+                    think_just_ended = 0;
+                }
                 if (!tty) {
-                    fwrite(buf, 1, (size_t)bl, stdout);
+                    const char *tp = strstr(buf, "</think>");
+                    if (tp) {
+                        size_t pfx = (size_t)(tp - buf) + 8;
+                        fwrite(buf, 1, pfx, stdout);
+                        if (pfx < (size_t)bl) {
+                            if (buf[pfx] != '\n') fputc('\n', stdout);
+                            fwrite(buf + pfx, 1, (size_t)bl - pfx, stdout);
+                        } else {
+                            think_just_ended = 1;
+                        }
+                        in_think = 0;
+                    } else {
+                        fwrite(buf, 1, (size_t)bl, stdout);
+                    }
                 } else {
                     for (int i = 0; i < bl; i++) {
                         unsigned char c = (unsigned char)buf[i];
@@ -541,8 +578,19 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                                 col = 0;
                             }
                         }
+                        if (in_think && i >= 7 && !memcmp(buf + i - 7, "</think>", 8)) {
+                            fputs("\033[0m", stdout);
+                            in_think = 0;
+                            if (i + 1 < bl) {
+                                if (buf[i + 1] != '\n') {
+                                    fputs("\n\033[2K\n\033[A", stdout);
+                                    col = 0;
+                                }
+                            } else {
+                                think_just_ended = 1;
+                            }
+                        }
                     }
-                    if (in_think && strstr(buf, "</think>")) { fputs("\033[0m", stdout); in_think = 0; }
                 }
                 fflush(stdout);
             }
@@ -574,6 +622,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     pp_toks, pp_toks / (t1 - t0), gen, gen > 0 ? gen / (t2 - t1) : 0.0,
                     lfm_session_pos(s), ctx);
         }
+        if (g_stop) break;
     }
 
     if (hist_path[0]) {
