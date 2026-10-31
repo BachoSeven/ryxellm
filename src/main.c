@@ -496,6 +496,12 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                         char *res = malloc(65536);
                         if (res) {
                             tools_execute(&tc, res, 65536);
+                            if (tc_len > 0 && tc_buf[tc_len - 1] != '\n') fputc('\n', stdout);
+                            fputs(res, stdout);
+                            size_t rlen = strlen(res);
+                            if (rlen == 0 || res[rlen - 1] != '\n') fputc('\n', stdout);
+                            fflush(stdout);
+
                             double t_pp0 = now();
                             int pos_pp0 = lfm_session_pos(s);
                             int trc = feed_text(s, tk, "<|im_end|>\n", NULL);
@@ -509,16 +515,11 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                             double pp_dt = t_pp1 - t_pp0;
                             double pp_speed = (pp_dt > 0.0) ? pp_res_toks / pp_dt : 0.0;
 
-                            int has_nl = (tc_len > 0 && tc_buf[tc_len - 1] == '\n');
                             if (tty) {
-                                printf("%s\033[2m[pp %d @ %.1f tok/s]\033[0m\n", has_nl ? "" : " ", pp_res_toks, pp_speed);
-                                fputs("\033[0m", stdout);
+                                printf("\033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_res_toks, pp_speed);
                             } else {
-                                printf("%s[pp %d @ %.1f tok/s]\n", has_nl ? "" : " ", pp_res_toks, pp_speed);
+                                printf("[pp %d @ %.1f tok/s]\n", pp_res_toks, pp_speed);
                             }
-                            fputs(res, stdout);
-                            size_t rlen = strlen(res);
-                            if (rlen == 0 || res[rlen - 1] != '\n') fputc('\n', stdout);
                             fflush(stdout);
 
                             free(res);
