@@ -469,6 +469,11 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     think_just_ended = 0;
                     tc_len = 0;
                     tc_buf[0] = 0;
+                    if (in_think) {
+                        if (tty) fputs("\033[0m\n", stdout);
+                        else fputc('\n', stdout);
+                        in_think = 0;
+                    }
                 }
             }
 
@@ -478,6 +483,15 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     tc_len += bl;
                     tc_buf[tc_len] = 0;
                 }
+                if (tty) {
+                    fputs("\033[36m", stdout);
+                    fwrite(buf, 1, (size_t)bl, stdout);
+                    fputs("\033[0m", stdout);
+                    fflush(stdout);
+                } else {
+                    fwrite(buf, 1, (size_t)bl, stdout);
+                    fflush(stdout);
+                }
                 if (lfm_forward(s, &tok, 1, lg)) break;
 
                 if (tok == tc_end_tok || strstr(tc_buf, "</tool_call>") != NULL) {
@@ -485,39 +499,35 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     tool_call tc;
                     if (tools_parse_call(tc_buf, &tc) && n_tool_calls < 16) {
                         n_tool_calls++;
-                        if (tty) {
-                            if (in_think) { fputs("\033[0m\n", stdout); in_think = 0; }
-                            else if (col > 0) { fputc('\n', stdout); col = 0; }
-                            fprintf(stderr, "\033[36m[tool: %s", tc.func_name);
-                            for (int p = 0; p < tc.n_params; p++) {
-                                fprintf(stderr, " %s=\"%s\"", tc.params[p].name, tc.params[p].value);
-                            }
-                            fprintf(stderr, "]\033[0m\n");
-                            fflush(stderr);
-                        } else {
-                            fprintf(stderr, "[tool: %s", tc.func_name);
-                            for (int p = 0; p < tc.n_params; p++) {
-                                fprintf(stderr, " %s=\"%s\"", tc.params[p].name, tc.params[p].value);
-                            }
-                            fprintf(stderr, "]\n");
-                            fflush(stderr);
-                        }
                         char *res = malloc(65536);
                         if (res) {
                             tools_execute(&tc, res, 65536);
-                            if (tty) {
-                                size_t rlen = strlen(res);
-                                int rlines = 0;
-                                for (size_t k = 0; k < rlen; k++) if (res[k] == '\n') rlines++;
-                                fprintf(stderr, "\033[2m[tool returned %d lines, %zu bytes]\033[0m\n", rlines, rlen);
-                                fflush(stderr);
-                            }
+                            double t_pp0 = now();
+                            int pos_pp0 = lfm_session_pos(s);
                             int trc = feed_text(s, tk, "<|im_end|>\n", NULL);
                             if (!trc) trc = feed_text(s, tk, "<|im_start|>tool\n<tool_response>\n", NULL);
                             if (!trc) trc = feed_text(s, tk, res, NULL);
                             if (!trc) trc = feed_text(s, tk, "\n</tool_response><|im_end|>\n", NULL);
                             if (!trc) trc = feed_text(s, tk, think ? "<|im_start|>assistant\n<think>"
                                                                    : "<|im_start|>assistant\n<think></think>", lg);
+                            double t_pp1 = now();
+                            int pp_res_toks = lfm_session_pos(s) - pos_pp0;
+                            double pp_dt = t_pp1 - t_pp0;
+                            double pp_speed = (pp_dt > 0.0) ? pp_res_toks / pp_dt : 0.0;
+
+                            int has_nl = (tc_len > 0 && tc_buf[tc_len - 1] == '\n');
+                            if (tty) {
+                                printf("%s\033[2m[pp %d @ %.1f tok/s]\033[0m\n", has_nl ? "" : " ", pp_res_toks, pp_speed);
+                                fputs("\033[0m", stdout);
+                            } else {
+                                printf("%s[pp %d @ %.1f tok/s]\n", has_nl ? "" : " ", pp_res_toks, pp_speed);
+                            }
+                            fputs(res, stdout);
+                            size_t rlen = strlen(res);
+                            if (rlen == 0 || res[rlen - 1] != '\n') fputc('\n', stdout);
+                            fflush(stdout);
+                            col = 0;
+
                             free(res);
                             if (trc) {
                                 if (tty) fprintf(stderr, "[context overflow during tool response]\n");
