@@ -55,10 +55,10 @@ static void usage_run(FILE *f) {
         "      --seed UINT64    RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
-        "      --pin            Pin worker threads to logical CPUs\n"
-        "      --fp16           Use unquantized float activations instead of Q8_0/Q8_K\n");
+        "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K\n");
 }
 
 static void usage_chat(FILE *f) {
@@ -68,7 +68,7 @@ static void usage_chat(FILE *f) {
         "Chat Options:\n"
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
         "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
-        "      --think          Enable <think>...</think> reasoning traces by default\n\n"
+        "      --think, --no-think Enable <think> reasoning traces by default (default: --no-think)\n\n"
         "Sampling Options:\n"
         "      --temp FLOAT     Sampling temperature; 0 = greedy argmax (default: 0.1)\n"
         "      --topk INT       Top-K sampling cutoff; 0 = disabled (default: 50)\n"
@@ -76,10 +76,10 @@ static void usage_chat(FILE *f) {
         "      --seed UINT64    RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
-        "      --pin            Pin worker threads to logical CPUs\n"
-        "      --fp16           Use unquantized float activations instead of Q8_0/Q8_K\n\n"
+        "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K\n\n"
         "REPL Slash Commands:\n"
         "  /reset, /clear       Clear conversation history back to system prompt\n"
         "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
@@ -98,10 +98,10 @@ static void usage_bench(FILE *f) {
         "      --depth D1,D2    Comma-separated prior KV cache depths (default: 0)\n"
         "      --reps N         Repetitions per depth; reports median (default: 3)\n\n"
         "Engine Options:\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
-        "      --pin            Pin worker threads to logical CPUs\n"
-        "      --fp16           Use unquantized float activations instead of Q8_0/Q8_K\n");
+        "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K\n");
 }
 
 static int usage_cmd(const char *cmd, FILE *f) {
@@ -135,8 +135,37 @@ typedef struct {
     const char *ids, *prompt, *system, *depth, *tools, *model_path;
 } opts;
 
+static int parse_bool(const char *v) {
+    if (!v) return 1;
+    if (!strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcasecmp(v, "on")) return 1;
+    if (!strcmp(v, "0") || !strcasecmp(v, "false") || !strcasecmp(v, "no") || !strcasecmp(v, "off")) return 0;
+    return atoi(v) != 0;
+}
+
 static int parse_opts(int argc, char **argv, opts *o) {
-    *o = (opts){ 0, 0, 32, 128, 128, 32, 3, 50, 0, 0, 0, 0, 0.0f, 0.95f, 1, NULL, NULL, NULL, "0", NULL, NULL };
+    *o = (opts){
+        .threads = 14,
+        .ctx = 0,
+        .n = 32,
+        .batch = 128,
+        .pp = 128,
+        .tg = 32,
+        .reps = 3,
+        .topk = 50,
+        .pin = 1,
+        .think = 0,
+        .fp16 = 0,
+        .has_temp = 0,
+        .temp = 0.0f,
+        .topp = 0.95f,
+        .seed = 1,
+        .ids = NULL,
+        .prompt = NULL,
+        .system = NULL,
+        .depth = "0",
+        .tools = NULL,
+        .model_path = NULL
+    };
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] != '-') {
@@ -149,8 +178,11 @@ static int parse_opts(int argc, char **argv, opts *o) {
             }
         }
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
+        if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
         if (!strcmp(a, "--think")) { o->think = 1; continue; }
+        if (!strcmp(a, "--no-think")) { o->think = 0; continue; }
         if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
+        if (!strcmp(a, "--no-fp16")) { o->fp16 = 0; continue; }
 
         const char *eq = strchr(a, '=');
         char opt_buf[64];
@@ -171,7 +203,13 @@ static int parse_opts(int argc, char **argv, opts *o) {
             v = argv[++i];
         }
 
-        if (!strcmp(opt, "--tools")) {
+        if (!strcmp(opt, "--pin")) o->pin = parse_bool(v);
+        else if (!strcmp(opt, "--no-pin")) o->pin = !parse_bool(v);
+        else if (!strcmp(opt, "--think")) o->think = parse_bool(v);
+        else if (!strcmp(opt, "--no-think")) o->think = !parse_bool(v);
+        else if (!strcmp(opt, "--fp16")) o->fp16 = parse_bool(v);
+        else if (!strcmp(opt, "--no-fp16")) o->fp16 = !parse_bool(v);
+        else if (!strcmp(opt, "--tools")) {
             if (strcmp(v, "read") != 0) {
                 fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read)\n", v);
                 return -1;

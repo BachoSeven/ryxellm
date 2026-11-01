@@ -22,7 +22,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     if (E > MAXK || HD > MAXK || FF > MAXK || c->head_dim > 256 || c->head_dim % QK || c->conv_k < 2 || c->conv_k > 16 || HD % QK)
         return NULL;
     if (max_batch < 1) max_batch = 1;
-    if (nthreads <= 0) { nthreads = pool_default_threads(); pin = 1; }
+    if (nthreads <= 0) nthreads = pool_default_threads();
     if (nthreads < 1) nthreads = 1;
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
