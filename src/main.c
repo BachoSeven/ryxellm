@@ -1217,39 +1217,99 @@ static int cmd_debug_tool_renderer(display_mode mode) {
     streamer_init(&st, stdout, tty, 1, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
     st.disp_mode = mode;
 
-    /* Step 1: Reasoning before tool call */
+    /* Step 1: Reasoning before first tool call */
     const char *think1 =
-        "Let me see what tools are available to inspect the files.\n"
-        "We have read_file, glob_files, and grep_files.\n"
-        "I need to read the streamer header to check function prototypes.\n"
-        "Let me call read_file with path src/streamer.h and line range 1 to 25.\n";
-    debug_stream_text(&st, think1, 5, 6000000);
+        "The user is asking to inspect the streamer implementation and verify tool calling behavior.\n"
+        "First, let's explore the repository structure to locate where tool rendering is handled.\n"
+        "We have several tools at our disposal:\n"
+        "- glob_files: find matching source files across subdirectories\n"
+        "- grep_files: search for identifiers and pattern occurrences\n"
+        "- read_file: inspect specific file contents within bounded line ranges\n"
+        "Before reading function bodies, let's list the relevant header files in src/.\n"
+        "Let's invoke glob_files for pattern 'src/*.h' to discover the available interfaces.\n";
+    debug_stream_text(&st, think1, 5, 3000000);
 
-    /* Step 2: In-flight tool call (read_file) */
+    /* Step 2: First tool call (glob_files) */
     streamer_on_tool_call_start(&st);
     tool_renderer tr1;
     tool_renderer_init(&tr1, &st);
     tr1.in_flight = 1;
 
     const char *chunks1[] = {
-        "<tool_call>\n<function=read",
-        "_file>\n<parameter=path>src/st",
-        "reamer.h</parameter>\n<parameter=start_line>1</parameter>\n",
-        "<parameter=end_line>25</parameter>\n</tool_call>"
+        "<tool_call>\n<function=glob",
+        "_files>\n<parameter=pattern>src/*.h",
+        "</parameter>\n</tool_call>"
     };
     char tc_buf1[512] = { 0 };
     for (size_t i = 0; i < sizeof(chunks1) / sizeof(chunks1[0]); i++) {
         strcat(tc_buf1, chunks1[i]);
         if (tty) {
             tool_renderer_update_stream(&tr1, tc_buf1);
-            struct timespec ts = { 0, 40000000 }; /* 40ms */
+            struct timespec ts = { 0, 30000000 };
             nanosleep(&ts, NULL);
         }
     }
     if (!tty) tool_renderer_update_stream(&tr1, tc_buf1);
 
-    /* Step 3: Tool response preview */
-    const char *mock_res1 =
+    const char *res1 =
+        "src/engine.h\n"
+        "src/gguf.h\n"
+        "src/model.h\n"
+        "src/ops.h\n"
+        "src/pool.h\n"
+        "src/quant.h\n"
+        "src/streamer.h\n"
+        "src/synth.h\n"
+        "src/tok.h\n"
+        "src/tools.h\n";
+    tool_renderer_set_response(&tr1, res1);
+    if (tty) { struct timespec ts = { 0, 40000000 }; nanosleep(&ts, NULL); }
+
+    if (tty) {
+        for (int p = 1; p <= 3; p++) {
+            tool_call_pp_callback(&tr1, p * 32, 96, streamer_now() - 0.05, 0, 4096);
+            struct timespec ts = { 0, 30000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    tool_renderer_finish(&tr1, 96, 2150.0);
+
+    /* Step 3: Reasoning before second tool call */
+    streamer_on_tool_call_end(&st, 1, 96, 2150.0);
+    const char *think2 =
+        "From the header list, src/streamer.h and src/tools.h are the core components.\n"
+        "Let's inspect src/streamer.h to see how tool call rendering and display modes are implemented.\n"
+        "Specifically, I want to verify:\n"
+        "1. The display_mode enumeration (compact, standard, full)\n"
+        "2. How tool parameters are extracted and formatted inline\n"
+        "3. The progress callback and status line integration\n"
+        "Let's read lines 1 through 35 of src/streamer.h to examine the definitions.\n";
+    debug_stream_text(&st, think2, 5, 3000000);
+
+    /* Step 4: Second tool call (read_file) */
+    streamer_on_tool_call_start(&st);
+    tool_renderer tr2;
+    tool_renderer_init(&tr2, &st);
+    tr2.in_flight = 1;
+
+    const char *chunks2[] = {
+        "<tool_call>\n<function=read",
+        "_file>\n<parameter=path>src/st",
+        "reamer.h</parameter>\n<parameter=start_line>1</parameter>\n",
+        "<parameter=end_line>35</parameter>\n</tool_call>"
+    };
+    char tc_buf2[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks2) / sizeof(chunks2[0]); i++) {
+        strcat(tc_buf2, chunks2[i]);
+        if (tty) {
+            tool_renderer_update_stream(&tr2, tc_buf2);
+            struct timespec ts = { 0, 30000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!tty) tool_renderer_update_stream(&tr2, tc_buf2);
+
+    const char *res2 =
         "1: /* Minimal streaming markdown renderer and live status line */\n"
         "2: #ifndef LFMX_STREAMER_H\n"
         "3: #define LFMX_STREAMER_H\n"
@@ -1260,92 +1320,154 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "8: #include <time.h>\n"
         "9: #include <unistd.h>\n"
         "10: #include <sys/ioctl.h>\n"
-        "22: static inline void tool_renderer_init(...) {\n"
-        "23: typedef struct {\n"
-        "24:     FILE *out;\n"
-        "25:     int tty;\n"
-        "26: } tool_renderer;\n";
-    tool_renderer_set_response(&tr1, mock_res1);
-    if (tty) { struct timespec ts = { 0, 50000000 }; nanosleep(&ts, NULL); }
+        "24: typedef enum {\n"
+        "25:     DISPLAY_MODE_STANDARD = 0,\n"
+        "26:     DISPLAY_MODE_FULL,\n"
+        "27:     DISPLAY_MODE_COMPACT,\n"
+        "28:     DISPLAY_MODE_COUNT\n"
+        "29: } display_mode;\n"
+        "30: \n"
+        "31: static inline const char *display_mode_name(display_mode mode);\n"
+        "32: static inline int display_mode_parse(const char *str, display_mode *out);\n";
+    tool_renderer_set_response(&tr2, res2);
+    if (tty) { struct timespec ts = { 0, 40000000 }; nanosleep(&ts, NULL); }
 
-    /* Step 4: Prefill progress bar */
     if (tty) {
         for (int p = 1; p <= 4; p++) {
-            tool_call_pp_callback(&tr1, p * 64, 256, streamer_now() - 0.1, 0, 4096);
-            struct timespec ts = { 0, 40000000 };
+            tool_call_pp_callback(&tr2, p * 64, 256, streamer_now() - 0.1, 0, 4096);
+            struct timespec ts = { 0, 30000000 };
             nanosleep(&ts, NULL);
         }
     }
+    tool_renderer_finish(&tr2, 256, 1920.4);
 
-    /* Step 5: Tool call completed */
-    tool_renderer_finish(&tr1, 256, 1920.4);
-
-    /* Step 6: Post-tool reasoning */
+    /* Step 5: Reasoning before third tool call */
     streamer_on_tool_call_end(&st, 1, 256, 1920.4);
-    const char *think2 =
-        "Now let's search for references to tool_param_val_color across the codebase.\n"
-        "We can use grep_files to locate all call sites.\n";
-    debug_stream_text(&st, think2, 5, 6000000);
+    const char *think3 =
+        "Now that we see the display_mode definitions and structs, let's search for\n"
+        "where tool_param_val_color is implemented and how short parameters are handled.\n"
+        "I need to locate the definition of tool_param_val_color and all its call sites.\n"
+        "Let's use grep_files with pattern 'tool_param_val_color' in src/.\n"
+        "This will confirm whether numbers and strings are styled consistently.\n";
+    debug_stream_text(&st, think3, 5, 3000000);
 
-    /* Step 7: Second in-flight tool call (grep_files) */
+    /* Step 6: Third tool call (grep_files) */
     streamer_on_tool_call_start(&st);
-    tool_renderer tr2;
-    tool_renderer_init(&tr2, &st);
-    tr2.in_flight = 1;
+    tool_renderer tr3;
+    tool_renderer_init(&tr3, &st);
+    tr3.in_flight = 1;
 
-    const char *chunks2[] = {
+    const char *chunks3[] = {
         "<tool_call>\n<function=grep",
         "_files>\n<parameter=pattern>tool_param_val_color",
         "</parameter>\n<parameter=path>src",
         "</parameter>\n</tool_call>"
     };
-    char tc_buf2[512] = { 0 };
-    for (size_t i = 0; i < sizeof(chunks2) / sizeof(chunks2[0]); i++) {
-        strcat(tc_buf2, chunks2[i]);
+    char tc_buf3[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks3) / sizeof(chunks3[0]); i++) {
+        strcat(tc_buf3, chunks3[i]);
         if (tty) {
-            tool_renderer_update_stream(&tr2, tc_buf2);
-            struct timespec ts = { 0, 40000000 };
+            tool_renderer_update_stream(&tr3, tc_buf3);
+            struct timespec ts = { 0, 30000000 };
             nanosleep(&ts, NULL);
         }
     }
-    if (!tty) tool_renderer_update_stream(&tr2, tc_buf2);
+    if (!tty) tool_renderer_update_stream(&tr3, tc_buf3);
 
-    /* Step 8: Second tool response */
-    const char *mock_res2 =
+    const char *res3 =
         "src/streamer.h:880: static inline const char *tool_param_val_color(const char *val)\n"
         "src/streamer.h:933:                 tool_param_val_color(val_buf),\n"
         "src/streamer.h:1037:                 tool_param_val_color(val_buf),\n";
-    tool_renderer_set_response(&tr2, mock_res2);
-    if (tty) { struct timespec ts = { 0, 50000000 }; nanosleep(&ts, NULL); }
+    tool_renderer_set_response(&tr3, res3);
+    if (tty) { struct timespec ts = { 0, 40000000 }; nanosleep(&ts, NULL); }
 
-    /* Step 9: Prefill progress bar for second tool */
     if (tty) {
         for (int p = 1; p <= 3; p++) {
-            tool_call_pp_callback(&tr2, p * 42, 128, streamer_now() - 0.1, 0, 4096);
-            struct timespec ts = { 0, 40000000 };
+            tool_call_pp_callback(&tr3, p * 42, 128, streamer_now() - 0.1, 0, 4096);
+            struct timespec ts = { 0, 30000000 };
             nanosleep(&ts, NULL);
         }
     }
+    tool_renderer_finish(&tr3, 128, 2240.0);
 
-    /* Step 10: Second tool call completed */
-    tool_renderer_finish(&tr2, 128, 2240.0);
-
-    /* Step 11: Final reasoning */
+    /* Step 7: Reasoning before fourth tool call */
     streamer_on_tool_call_end(&st, 1, 128, 2240.0);
-    const char *think3 =
-        "Both files and search results have been analyzed.\n"
-        "Now I can synthesize a complete summary for the user.\n"
-        "</think>\n";
-    debug_stream_text(&st, think3, 5, 6000000);
+    const char *think4 =
+        "The grep results show that tool_param_val_color is defined at line 880 of src/streamer.h\n"
+        "and referenced in tool_renderer_render and streamer_render_tool_call.\n"
+        "Let's read the implementation around line 880 to verify color codes.\n"
+        "Specifically, numbers should use blue escape sequences (\\033[34m).\n"
+        "Let's call read_file on src/streamer.h with line range 878 to 898.\n";
+    debug_stream_text(&st, think4, 5, 3000000);
 
-    /* Step 12: Final markdown output */
+    /* Step 8: Fourth tool call (read_file) */
+    streamer_on_tool_call_start(&st);
+    tool_renderer tr4;
+    tool_renderer_init(&tr4, &st);
+    tr4.in_flight = 1;
+
+    const char *chunks4[] = {
+        "<tool_call>\n<function=read",
+        "_file>\n<parameter=path>src/streamer.h",
+        "</parameter>\n<parameter=start_line>878</parameter>\n",
+        "<parameter=end_line>898</parameter>\n</tool_call>"
+    };
+    char tc_buf4[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks4) / sizeof(chunks4[0]); i++) {
+        strcat(tc_buf4, chunks4[i]);
+        if (tty) {
+            tool_renderer_update_stream(&tr4, tc_buf4);
+            struct timespec ts = { 0, 30000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!tty) tool_renderer_update_stream(&tr4, tc_buf4);
+
+    const char *res4 =
+        "878: static inline const char *tool_param_val_color(const char *val) {\n"
+        "879:     if (!val || !*val) return \"\\033[0m\";\n"
+        "880:     char *end = NULL;\n"
+        "881:     (void)strtod(val, &end);\n"
+        "882:     if (end && *end == '\\0') return \"\\033[34m\"; /* numbers in blue */\n"
+        "883:     return \"\\033[32m\"; /* default strings in green */\n"
+        "884: }\n";
+    tool_renderer_set_response(&tr4, res4);
+    if (tty) { struct timespec ts = { 0, 40000000 }; nanosleep(&ts, NULL); }
+
+    if (tty) {
+        for (int p = 1; p <= 3; p++) {
+            tool_call_pp_callback(&tr4, p * 40, 120, streamer_now() - 0.05, 0, 4096);
+            struct timespec ts = { 0, 30000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    tool_renderer_finish(&tr4, 120, 2400.0);
+
+    /* Step 9: Final reasoning */
+    streamer_on_tool_call_end(&st, 1, 120, 2400.0);
+    const char *think5 =
+        "All components have been thoroughly inspected and verified:\n"
+        "- glob_files revealed all available header files in src/\n"
+        "- read_file confirmed display_mode enum and structure declarations\n"
+        "- grep_files tracked down all parameter styling call sites\n"
+        "- Second read_file confirmed numbers are highlighted in blue (\\033[34m)\n"
+        "I have sufficient information to provide a comprehensive response.\n"
+        "</think>\n";
+    debug_stream_text(&st, think5, 5, 3000000);
+
+    /* Step 10: Final markdown output */
     const char *resp =
         "# Analysis of streamer.h\n\n"
-        "The file defines the streaming markdown renderer:\n"
-        "* Minimal tool call display with `○` in flight and `●` completed\n"
-        "* Hourglass `⧖` displaying reasoning traces in black\n"
-        "* Verified `tool_param_val_color` references in `src/streamer.h`\n\n";
-    debug_stream_text(&st, resp, 4, 4000000);
+        "The streaming tool renderer is configured with the following characteristics:\n\n"
+        "* **Display Modes**: Supports `compact`, `standard`, and `full` rendering.\n"
+        "* **Thinking Traces**: Rendered with black hourglass icons `⧖`/`⧗`, with rolling 5-line previews.\n"
+        "* **Tool Calling**: `○` in flight and `●` completed, with inline short parameters and blue numbers.\n"
+        "* **Verification**: Verified across `glob_files`, `grep_files`, and `read_file`.\n\n"
+        "```c\n"
+        "/* tool_param_val_color: returns blue for numbers, green for strings */\n"
+        "if (end && *end == '\\0') return \"\\033[34m\";\n"
+        "```\n";
+    debug_stream_text(&st, resp, 4, 2000000);
 
     streamer_finish(&st);
     return 0;
