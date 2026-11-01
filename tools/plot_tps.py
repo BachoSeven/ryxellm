@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import shutil
 import statistics
 import subprocess
 import sys
@@ -90,6 +91,7 @@ def parse_csv_trace(path: Path, task_label: str) -> list[TelemetryRow]:
 
 def run_task_spec(spec: TaskSpec) -> None:
     spec.csv_path.parent.mkdir(parents=True, exist_ok=True)
+    is_tty = sys.stderr.isatty()
     sys.stderr.write(f"[{spec.slug}] running: {' '.join(spec.cmd)}\n")
     sys.stderr.flush()
 
@@ -111,23 +113,40 @@ def run_task_spec(spec: TaskSpec) -> None:
             if line.startswith("pp,"):
                 parts = line.rstrip("\n").split(",")
                 if len(parts) >= 11:
+                    prefix = "\r\033[2K" if is_tty else ""
+                    label = f"{parts[9]}:{parts[10]}" if parts[10] else parts[9]
                     sys.stderr.write(
-                        f"\r[{spec.slug}] pp {parts[9]}:{parts[10]} "
-                        f"({parts[4]} tok @ {parts[6]} tok/s, ctx {parts[3]})          \n"
+                        f"{prefix}[{spec.slug}] pp {label} "
+                        f"({parts[4]} tok @ {parts[6]} tok/s, ctx {parts[3]})\n"
                     )
                     sys.stderr.flush()
             elif line.startswith("tg,"):
                 tg_count += 1
-                if tg_count == 1 or tg_count % 64 == 0:
+                if is_tty and (tg_count == 1 or tg_count % 64 == 0):
+                    parts = line.rstrip("\n").split(",")
+                    if len(parts) >= 10:
+                        cols = shutil.get_terminal_size((100, 24)).columns
+                        msg = (
+                            f"[{spec.slug}] tg {parts[2]} tok | ctx {parts[3]} | "
+                            f"inst {parts[6]} tok/s | avg {parts[7]} tok/s ({parts[9]})"
+                        )
+                        if cols > 10 and len(msg) >= cols:
+                            msg = msg[: cols - 1]
+                        sys.stderr.write(f"\r\033[2K{msg}")
+                        sys.stderr.flush()
+                elif not is_tty and tg_count % 512 == 0:
                     parts = line.rstrip("\n").split(",")
                     if len(parts) >= 10:
                         sys.stderr.write(
-                            f"\r[{spec.slug}] tg {parts[2]} tok | ctx {parts[3]} | "
-                            f"inst {parts[6]} tok/s | avg {parts[7]} tok/s ({parts[9]})   "
+                            f"[{spec.slug}] tg {parts[2]} tok | ctx {parts[3]} | "
+                            f"inst {parts[6]} tok/s | avg {parts[7]} tok/s ({parts[9]})\n"
                         )
                         sys.stderr.flush()
         rc = proc.wait()
-    sys.stderr.write(f"\n[{spec.slug}] saved {spec.csv_path} ({tg_count} tg tokens)\n")
+    end_prefix = "\r\033[2K" if is_tty else ""
+    sys.stderr.write(
+        f"{end_prefix}[{spec.slug}] saved {spec.csv_path} ({tg_count} tg tokens)\n"
+    )
     sys.stderr.flush()
     if rc != 0:
         raise SystemExit(
@@ -140,16 +159,16 @@ def build_example_specs(
     model: Path,
     out_dir: Path,
     which: str,
-    think_tokens: int,
+    min_think_tokens: int,
+    max_think_tokens: int,
     extra_args: list[str],
 ) -> list[TaskSpec]:
-    min_think = max(0, think_tokens - 192)
     specs: list[TaskSpec] = []
     if which in ("think", "both"):
         specs.append(
             TaskSpec(
                 slug="think_8k",
-                label=f"Thinking (~{think_tokens // 1000}K tok)",
+                label=f"Thinking (~{min_think_tokens // 1000}K think)",
                 csv_path=out_dir / "think_8k.csv",
                 cmd=[
                     str(binary),
@@ -158,11 +177,11 @@ def build_example_specs(
                     str(model),
                     "--think",
                     "--ctx",
-                    str(max(16384, think_tokens + 2048)),
+                    str(max(32768, max_think_tokens + 2048)),
                     "-n",
-                    str(think_tokens),
+                    str(max_think_tokens),
                     "--min-think",
-                    str(min_think),
+                    str(min_think_tokens),
                     "-p",
                     THINK_8K_PROMPT,
                     *extra_args,
@@ -429,10 +448,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Built-in example workload(s) to run when no CSV inputs are given (default: both)",
     )
     p.add_argument(
-        "--think-tokens",
+        "--min-think",
+        dest="min_think_tokens",
         type=int,
-        default=8192,
-        help="Target token count for the thinking-only example (default: 8192)",
+        default=8000,
+        help="Minimum <think> token floor for the thinking example (default: 8000)",
+    )
+    p.add_argument(
+        "--max-tokens",
+        "--think-tokens",
+        dest="max_think_tokens",
+        type=int,
+        default=16384,
+        help="Max generated tokens (-n) for the thinking example (default: 16384)",
     )
     p.add_argument(
         "--out-dir",
@@ -499,7 +527,8 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             out_dir=args.out_dir,
             which=args.example,
-            think_tokens=args.think_tokens,
+            min_think_tokens=args.min_think_tokens,
+            max_think_tokens=args.max_think_tokens,
             extra_args=list(args.engine_arg),
         )
         for spec in specs:
