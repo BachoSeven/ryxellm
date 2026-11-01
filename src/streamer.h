@@ -542,11 +542,11 @@ static inline void streamer_render_think(chat_streamer *st) {
         if (i == 0) {
             if (total_rows >= 6) {
                 int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
-                fprintf(st->out, "\033[2m%s ...", hg);
+                fprintf(st->out, "\033[30m%s\033[0m\033[2m ...", hg);
                 streamer_render_markdown_slice(st->out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
                 fputs("\033[0m\n", st->out);
             } else {
-                fprintf(st->out, "\033[2m%s ", hg);
+                fprintf(st->out, "\033[30m%s\033[0m ", hg);
                 streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &pal, 1);
                 fputs("\033[0m\n", st->out);
             }
@@ -577,7 +577,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
 
     while (p < end) {
         if (*p == '\n') {
-            if (line_idx == 0) fputs("\033[2m⧖ \033[0m\n", out);
+            if (line_idx == 0) fputs("\033[30m⧖\033[0m \n", out);
             else fputs("\033[2m  \033[0m\n", out);
             line_idx++;
             p++;
@@ -588,7 +588,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
         int line_len = nl ? (int)(nl - p) : (int)(end - p);
 
         if (line_len <= max_w) {
-            if (line_idx == 0) fputs("\033[2m⧖ ", out);
+            if (line_idx == 0) fputs("\033[30m⧖\033[0m ", out);
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, line_len, pal, 1);
             fputs("\033[0m\n", out);
@@ -603,7 +603,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
                     break;
                 }
             }
-            if (line_idx == 0) fputs("\033[2m⧖ ", out);
+            if (line_idx == 0) fputs("\033[30m⧖\033[0m ", out);
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, break_at, pal, 1);
             fputs("\033[0m\n", out);
@@ -617,7 +617,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
 
 static inline int streamer_render_think_block(FILE *out, int cols, int is_light, display_mode mode, const char *think_text, int think_len, double duration) {
     if (mode == DISPLAY_MODE_COMPACT) {
-        fprintf(out, "\033[2m⧖ Thought for %.1fs\033[0m\n", duration > 0.0 ? duration : 0.0);
+        fprintf(out, "\033[30m⧖ Thought for %.1fs\033[0m\n", duration > 0.0 ? duration : 0.0);
         return 1;
     }
     markdown_palette pal = streamer_get_palette(is_light, 1);
@@ -634,11 +634,11 @@ static inline int streamer_render_think_block(FILE *out, int cols, int is_light,
         if (i == 0) {
             if (total_rows >= 6) {
                 int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
-                fprintf(out, "\033[2m⧖ ...");
+                fprintf(out, "\033[30m⧖\033[0m\033[2m ...");
                 streamer_render_markdown_slice(out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
                 fputs("\033[0m\n", out);
             } else {
-                fputs("\033[2m⧖ ", out);
+                fputs("\033[30m⧖\033[0m ", out);
                 streamer_render_markdown_slice(out, rows[i].p, rows[i].len, &pal, 1);
                 fputs("\033[0m\n", out);
             }
@@ -1172,6 +1172,9 @@ static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int thin
 }
 
 static inline void streamer_on_tool_call_start(chat_streamer *st) {
+    if (st->in_think) {
+        streamer_finish_think(st);
+    }
     if (!st->tty) return;
     fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
     fflush(st->out);

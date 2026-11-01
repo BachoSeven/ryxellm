@@ -210,9 +210,9 @@ static void test_streaming_reasoning(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* Should contain "⧖ ...e 3" (replacing "lin" with "...") */
-    CHECK(strstr(buf, "⧖ ...") != NULL);
-    CHECK(strstr(buf, "⧖ ...e 3") != NULL);
+    /* Should contain "⧖" in black and "...e 3" (replacing "lin" with "...") */
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m ...") != NULL);
+    CHECK(strstr(buf, "...e 3") != NULL);
     fclose(mem);
     free(buf);
 

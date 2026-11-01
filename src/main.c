@@ -1197,54 +1197,59 @@ static int cmd_debug_markdown_renderer(void) {
     return 0;
 }
 
+static void debug_stream_text(chat_streamer *st, const char *text, int chunk_max, long delay_ns) {
+    int tty = st->tty;
+    size_t len = strlen(text);
+    for (size_t i = 0; i < len; ) {
+        size_t c = 1 + (rand() % (chunk_max > 1 ? chunk_max : 1));
+        if (i + c > len) c = len - i;
+        st->gen++;
+        streamer_write(st, text + i, (int)c);
+        i += c;
+        streamer_draw_footer(st, st->gen);
+        if (tty && delay_ns > 0) { struct timespec ts = { 0, delay_ns }; nanosleep(&ts, NULL); }
+    }
+}
+
 static int cmd_debug_tool_renderer(display_mode mode) {
     int tty = isatty(STDOUT_FILENO);
     chat_streamer st;
     streamer_init(&st, stdout, tty, 1, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
     st.disp_mode = mode;
 
-    /* Phase 1: Reasoning before tool call */
+    /* Step 1: Reasoning before tool call */
     const char *think1 =
         "Let me see what tools are available to inspect the files.\n"
         "We have read_file, glob_files, and grep_files.\n"
         "I need to read the streamer header to check function prototypes.\n"
         "Let me call read_file with path src/streamer.h and line range 1 to 25.\n";
+    debug_stream_text(&st, think1, 5, 6000000);
 
-    size_t tlen1 = strlen(think1);
-    for (size_t i = 0; i < tlen1; ) {
-        size_t c = 1 + (rand() % 5);
-        if (i + c > tlen1) c = tlen1 - i;
-        st.gen++;
-        streamer_write(&st, think1 + i, (int)c);
-        i += c;
-        streamer_draw_footer(&st, st.gen);
-        if (tty) { struct timespec ts = { 0, 6000000 }; nanosleep(&ts, NULL); }
-    }
+    /* Step 2: In-flight tool call (read_file) */
+    streamer_on_tool_call_start(&st);
+    tool_renderer tr1;
+    tool_renderer_init(&tr1, &st);
+    tr1.in_flight = 1;
 
-    /* Phase 2: In-flight tool call */
-    tool_renderer tr;
-    tool_renderer_init(&tr, &st);
-    tr.in_flight = 1;
-
-    const char *streamed_chunks[] = {
+    const char *chunks1[] = {
         "<tool_call>\n<function=read",
         "_file>\n<parameter=path>src/st",
         "reamer.h</parameter>\n<parameter=start_line>1</parameter>\n",
         "<parameter=end_line>25</parameter>\n</tool_call>"
     };
-    char tc_buf[512] = { 0 };
-    for (size_t i = 0; i < sizeof(streamed_chunks) / sizeof(streamed_chunks[0]); i++) {
-        strcat(tc_buf, streamed_chunks[i]);
+    char tc_buf1[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks1) / sizeof(chunks1[0]); i++) {
+        strcat(tc_buf1, chunks1[i]);
         if (tty) {
-            tool_renderer_update_stream(&tr, tc_buf);
+            tool_renderer_update_stream(&tr1, tc_buf1);
             struct timespec ts = { 0, 40000000 }; /* 40ms */
             nanosleep(&ts, NULL);
         }
     }
-    if (!tty) tool_renderer_update_stream(&tr, tc_buf);
+    if (!tty) tool_renderer_update_stream(&tr1, tc_buf1);
 
-    /* Phase 3: Tool response preview */
-    const char *mock_res =
+    /* Step 3: Tool response preview */
+    const char *mock_res1 =
         "1: /* Minimal streaming markdown renderer and live status line */\n"
         "2: #ifndef LFMX_STREAMER_H\n"
         "3: #define LFMX_STREAMER_H\n"
@@ -1260,55 +1265,88 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "24:     FILE *out;\n"
         "25:     int tty;\n"
         "26: } tool_renderer;\n";
-    tool_renderer_set_response(&tr, mock_res);
+    tool_renderer_set_response(&tr1, mock_res1);
     if (tty) { struct timespec ts = { 0, 50000000 }; nanosleep(&ts, NULL); }
 
-    /* Phase 4: Prefill progress bar */
+    /* Step 4: Prefill progress bar */
     if (tty) {
         for (int p = 1; p <= 4; p++) {
-            tool_call_pp_callback(&tr, p * 64, 256, streamer_now() - 0.1, 0, 4096);
+            tool_call_pp_callback(&tr1, p * 64, 256, streamer_now() - 0.1, 0, 4096);
             struct timespec ts = { 0, 40000000 };
             nanosleep(&ts, NULL);
         }
     }
 
-    /* Phase 5: Tool call completed */
-    tool_renderer_finish(&tr, 256, 1920.4);
+    /* Step 5: Tool call completed */
+    tool_renderer_finish(&tr1, 256, 1920.4);
 
-    /* Phase 6: Post-tool reasoning */
+    /* Step 6: Post-tool reasoning */
     streamer_on_tool_call_end(&st, 1, 256, 1920.4);
     const char *think2 =
-        "Now that I inspected src/streamer.h, I see the chat_streamer struct\n"
-        "and the functions for streaming markdown and tool calling.\n"
-        "I can answer the user's question clearly.\n"
-        "</think>\n";
-    size_t tlen2 = strlen(think2);
-    for (size_t i = 0; i < tlen2; ) {
-        size_t c = 1 + (rand() % 5);
-        if (i + c > tlen2) c = tlen2 - i;
-        st.gen++;
-        streamer_write(&st, think2 + i, (int)c);
-        i += c;
-        streamer_draw_footer(&st, st.gen);
-        if (tty) { struct timespec ts = { 0, 6000000 }; nanosleep(&ts, NULL); }
+        "Now let's search for references to tool_param_val_color across the codebase.\n"
+        "We can use grep_files to locate all call sites.\n";
+    debug_stream_text(&st, think2, 5, 6000000);
+
+    /* Step 7: Second in-flight tool call (grep_files) */
+    streamer_on_tool_call_start(&st);
+    tool_renderer tr2;
+    tool_renderer_init(&tr2, &st);
+    tr2.in_flight = 1;
+
+    const char *chunks2[] = {
+        "<tool_call>\n<function=grep",
+        "_files>\n<parameter=pattern>tool_param_val_color",
+        "</parameter>\n<parameter=path>src",
+        "</parameter>\n</tool_call>"
+    };
+    char tc_buf2[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks2) / sizeof(chunks2[0]); i++) {
+        strcat(tc_buf2, chunks2[i]);
+        if (tty) {
+            tool_renderer_update_stream(&tr2, tc_buf2);
+            struct timespec ts = { 0, 40000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!tty) tool_renderer_update_stream(&tr2, tc_buf2);
+
+    /* Step 8: Second tool response */
+    const char *mock_res2 =
+        "src/streamer.h:880: static inline const char *tool_param_val_color(const char *val)\n"
+        "src/streamer.h:933:                 tool_param_val_color(val_buf),\n"
+        "src/streamer.h:1037:                 tool_param_val_color(val_buf),\n";
+    tool_renderer_set_response(&tr2, mock_res2);
+    if (tty) { struct timespec ts = { 0, 50000000 }; nanosleep(&ts, NULL); }
+
+    /* Step 9: Prefill progress bar for second tool */
+    if (tty) {
+        for (int p = 1; p <= 3; p++) {
+            tool_call_pp_callback(&tr2, p * 42, 128, streamer_now() - 0.1, 0, 4096);
+            struct timespec ts = { 0, 40000000 };
+            nanosleep(&ts, NULL);
+        }
     }
 
-    /* Phase 7: Final markdown output */
+    /* Step 10: Second tool call completed */
+    tool_renderer_finish(&tr2, 128, 2240.0);
+
+    /* Step 11: Final reasoning */
+    streamer_on_tool_call_end(&st, 1, 128, 2240.0);
+    const char *think3 =
+        "Both files and search results have been analyzed.\n"
+        "Now I can synthesize a complete summary for the user.\n"
+        "</think>\n";
+    debug_stream_text(&st, think3, 5, 6000000);
+
+    /* Step 12: Final markdown output */
     const char *resp =
         "# Analysis of streamer.h\n\n"
         "The file defines the streaming markdown renderer:\n"
         "* Minimal tool call display with `○` in flight and `●` completed\n"
-        "* Hourglass `⧖` displaying the latest reasoning lines\n\n";
-    size_t rlen = strlen(resp);
-    for (size_t i = 0; i < rlen; ) {
-        size_t c = 1 + (rand() % 4);
-        if (i + c > rlen) c = rlen - i;
-        st.gen++;
-        streamer_write(&st, resp + i, (int)c);
-        i += c;
-        streamer_draw_footer(&st, st.gen);
-        if (tty) { struct timespec ts = { 0, 4000000 }; nanosleep(&ts, NULL); }
-    }
+        "* Hourglass `⧖` displaying reasoning traces in black\n"
+        "* Verified `tool_param_val_color` references in `src/streamer.h`\n\n";
+    debug_stream_text(&st, resp, 4, 4000000);
+
     streamer_finish(&st);
     return 0;
 }
