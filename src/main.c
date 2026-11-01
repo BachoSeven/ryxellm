@@ -58,7 +58,7 @@ static void usage_run(FILE *f) {
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K\n");
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
 
 static void usage_chat(FILE *f) {
@@ -68,7 +68,7 @@ static void usage_chat(FILE *f) {
         "Chat Options:\n"
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
         "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
-        "      --think, --no-think Enable <think> reasoning traces by default (default: --no-think)\n\n"
+        "      --think, --no-think Enable <think> reasoning traces by default (default: --think)\n\n"
         "Sampling Options:\n"
         "      --temp FLOAT     Sampling temperature; 0 = greedy argmax (default: 0.1)\n"
         "      --topk INT       Top-K sampling cutoff; 0 = disabled (default: 50)\n"
@@ -79,7 +79,7 @@ static void usage_chat(FILE *f) {
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K\n\n"
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n\n"
         "REPL Slash Commands:\n"
         "  /reset, /clear       Clear conversation history back to system prompt\n"
         "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
@@ -101,7 +101,7 @@ static void usage_bench(FILE *f) {
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K\n");
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
 
 static int usage_cmd(const char *cmd, FILE *f) {
@@ -153,7 +153,7 @@ static int parse_opts(int argc, char **argv, opts *o) {
         .reps = 3,
         .topk = 50,
         .pin = 1,
-        .think = 0,
+        .think = 1,
         .fp16 = 0,
         .has_temp = 0,
         .temp = 0.0f,
