@@ -546,6 +546,7 @@ static void chat_redraw_conversation(chat_state *cs) {
     cs->cols = cols;
 
     /* Use stored line count to clear up and redraw whole conversation */
+    fputs("\r\033[2K", stdout);
     if (cs->conv_lines > 0) {
         int term_rows = 24;
         struct winsize ws;
@@ -554,9 +555,11 @@ static void chat_redraw_conversation(chat_state *cs) {
         }
         int up = cs->conv_lines;
         if (up >= term_rows) up = term_rows - 1;
-        fprintf(stdout, "\r\033[2K\033[%dA\r\033[J", up);
-        fflush(stdout);
+        fprintf(stdout, "\033[%dA\r\033[J", up);
+    } else {
+        fputs("\r\033[J", stdout);
     }
+    fflush(stdout);
 
     int new_lines = 0;
     for (int t = 0; t < cs->n_turns; t++) {
@@ -606,7 +609,12 @@ static void chat_redraw_conversation(chat_state *cs) {
             new_lines++;
         }
     }
+
+    /* 4. Display mode log line */
+    fprintf(stdout, "\033[2m⚙ display mode changed to %s\033[0m\n", display_mode_name(cs->mode));
+    new_lines++;
     fflush(stdout);
+
     cs->conv_lines = new_lines;
 }
 
@@ -615,7 +623,8 @@ static int on_ctrl_o(int count, int key) {
     if (g_chat_ctx) {
         g_chat_ctx->mode = (g_chat_ctx->mode + 1) % DISPLAY_MODE_COUNT;
         chat_redraw_conversation(g_chat_ctx);
-        rl_forced_update_display();
+        rl_on_new_line();
+        rl_redisplay();
     }
     return 0;
 }
@@ -739,8 +748,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 }
             }
             free(line);
+            if (tty) fputs("\033[1A\r\033[2K", stdout);
             chat_redraw_conversation(&cs);
-            if (tty) fprintf(stderr, "[display: %s]\n", display_mode_name(cs.mode));
             continue;
         }
         if (!strcmp(line, "/lines")) {
