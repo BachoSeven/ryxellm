@@ -649,7 +649,7 @@ static void chat_redraw_conversation(chat_state *cs) {
                 int n = streamer_render_think_block(stdout, cols, cs->is_light, cs->mode, it->text, tlen, it->duration);
                 new_lines += n;
             } else if (it->type == ITEM_TOOL) {
-                int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp, it->pp_toks, it->pp_speed);
+                int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp);
                 new_lines += n;
             } else if (it->type == ITEM_TEXT) {
                 chat_streamer st_r;
@@ -813,7 +813,7 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
                 int n = streamer_render_think_block(stdout, cols, cs->is_light, cs->mode, it->text, tlen, it->duration);
                 new_lines += n;
             } else if (it->type == ITEM_TOOL) {
-                int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp, it->pp_toks, it->pp_speed);
+                int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp);
                 new_lines += n;
             } else if (it->type == ITEM_TEXT) {
                 chat_streamer st_r;
@@ -861,7 +861,7 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
                 int n = streamer_render_think_block(stdout, cols, cs->is_light, cs->mode, it->text, tlen, it->duration);
                 new_lines += n;
             } else if (it->type == ITEM_TOOL) {
-                int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp, it->pp_toks, it->pp_speed);
+                int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp);
                 new_lines += n;
             } else if (it->type == ITEM_TEXT) {
                 text_idx = i;
@@ -1349,15 +1349,15 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
                             if (st.raw || !tty) {
                                 if (tty) {
+                                    /* Clear the live footer; no persistent pp line */
                                     fputs("\0337\r\n\033[2K\0338", stdout);
-                                    printf("\033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_res_toks, pp_speed);
                                 } else {
                                     printf("[pp %d @ %.1f tok/s]\n", pp_res_toks, pp_speed);
+                                    st.total_lines++; st.conv_lines++;
                                 }
-                                st.total_lines++; st.conv_lines++;
                                 fflush(stdout);
                             } else {
-                                tool_renderer_finish(&tr, pp_res_toks, pp_speed);
+                                tool_renderer_finish(&tr);
                             }
 
                             turn_add_tool(&cur_turn, &tc, res, pp_res_toks, pp_speed);
@@ -1376,7 +1376,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                         }
                     } else {
                         if (!st.raw && tty && tr.in_flight) {
-                            tool_renderer_finish(&tr, 0, 0.0);
+                            tool_renderer_finish(&tr);
                         }
                         tc_len = 0;
                         tc_buf[0] = 0;
@@ -1621,7 +1621,7 @@ static int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_over
             nanosleep(&ts, NULL);
         }
     }
-    tool_renderer_finish(&tr1, 96, 2150.0);
+    tool_renderer_finish(&tr1);
 
     /* Step 3: Reasoning before second tool call */
     streamer_on_tool_call_end(&st, 1, 96, 2150.0);
@@ -1688,7 +1688,7 @@ static int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_over
             nanosleep(&ts, NULL);
         }
     }
-    tool_renderer_finish(&tr2, 256, 1920.4);
+    tool_renderer_finish(&tr2);
 
     /* Step 5: Reasoning before third tool call */
     streamer_on_tool_call_end(&st, 1, 256, 1920.4);
@@ -1737,7 +1737,7 @@ static int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_over
             nanosleep(&ts, NULL);
         }
     }
-    tool_renderer_finish(&tr3, 128, 2240.0);
+    tool_renderer_finish(&tr3);
 
     /* Step 7: Reasoning before fourth tool call */
     streamer_on_tool_call_end(&st, 1, 128, 2240.0);
@@ -1790,7 +1790,7 @@ static int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_over
             nanosleep(&ts, NULL);
         }
     }
-    tool_renderer_finish(&tr4, 120, 2400.0);
+    tool_renderer_finish(&tr4);
 
     /* Step 9: Final reasoning */
     streamer_on_tool_call_end(&st, 1, 120, 2400.0);

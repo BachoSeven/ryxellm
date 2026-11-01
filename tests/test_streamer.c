@@ -289,10 +289,11 @@ static void test_streaming_tool_call(void) {
     CHECK(strstr(buf, "\033[34m1\033[0m") != NULL);
 
     tool_renderer_set_response(&tr, long_res);
-    tool_renderer_finish(&tr, 64, 1800.0);
+    tool_renderer_finish(&tr);
     fflush(mem);
     CHECK(strstr(buf, "●") != NULL); /* finished filled circle */
-    CHECK(strstr(buf, "[pp 64 @ 1800.0 tok/s]") != NULL);
+    /* Live pp progress is ephemeral: nothing persistent after finish */
+    CHECK(tr.progress_line[0] == 0);
 
     streamer_finish(&st);
     fclose(mem);
@@ -554,7 +555,7 @@ static void test_display_modes(void) {
     /* COMPACT */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_COMPACT, &tc, long_res, 0, 0.0);
+    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_COMPACT, &tc, long_res);
     fflush(mem);
     CHECK(lines == 1);
     CHECK(strstr(buf, "read_file") != NULL);
@@ -565,7 +566,7 @@ static void test_display_modes(void) {
     /* STANDARD: 1 name+param + 9 preview lines (4 head + 1 omitted + 4 tail) = 10 lines */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_STANDARD, &tc, long_res, 0, 0.0);
+    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_STANDARD, &tc, long_res);
     fflush(mem);
     CHECK(lines == 10);
     CHECK(strstr(buf, "4 lines omitted") != NULL);
@@ -575,7 +576,7 @@ static void test_display_modes(void) {
     /* FULL: 1 name+param + 12 response lines = 13 lines */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_FULL, &tc, long_res, 0, 0.0);
+    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_FULL, &tc, long_res);
     fflush(mem);
     CHECK(lines == 13);
     CHECK(strstr(buf, "4 lines omitted") == NULL);

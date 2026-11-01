@@ -1079,15 +1079,10 @@ static inline void tool_renderer_set_response(tool_renderer *tr, const char *res
     tool_renderer_render(tr);
 }
 
-static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res, int pp_toks, double pp_speed) {
+static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res) {
     if (mode == DISPLAY_MODE_COMPACT) {
         render_compact_tool_line(out, tc, res);
-        int lines = 1;
-        if (pp_toks > 0 || pp_speed > 0.0) {
-            fprintf(out, "  \033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_toks, pp_speed);
-            lines++;
-        }
-        return lines;
+        return 1;
     }
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;
@@ -1159,17 +1154,12 @@ static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mo
             if (*p == 0) break;
         }
     }
-    if (pp_toks > 0 || pp_speed > 0.0) {
-        fprintf(out, "  \033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_toks, pp_speed);
-        lines++;
-    }
     return lines;
 }
 
-static inline void tool_renderer_finish(tool_renderer *tr, int pp_toks, double pp_speed) {
+static inline void tool_renderer_finish(tool_renderer *tr) {
     tr->in_flight = 0;
-    snprintf(tr->progress_line, sizeof(tr->progress_line),
-             "\033[2m[pp %d @ %.1f tok/s]\033[0m", pp_toks, pp_speed);
+    tr->progress_line[0] = 0; /* Live pp progress is ephemeral: drop it once done */
     int lines = tool_renderer_render(tr);
     tr->rendered_lines = 0; /* Finalize: do not erase in future renders */
     if (tr->st) {
