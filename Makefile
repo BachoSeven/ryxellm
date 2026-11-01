@@ -26,7 +26,7 @@ tests/%: tests/%.c tests/check.h $(OBJ)
 bench/%: bench/%.c $(OBJ)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(OBJ) $(LDLIBS)
 
-check: $(TESTS)
+check: all $(TESTS)
 	@set -e; for t in $(TESTS); do ./$$t; done
 
 # Same tests under ASan+UBSan (slower; uses the tiny synthetic model)

@@ -123,10 +123,11 @@ static int usage_cmd(const char *cmd, FILE *f) {
     if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
     if (!strcmp(cmd, "debug")) {
         fprintf(f,
-            "Usage: lfmolith debug (markdown-renderer | tool-renderer [--display MODE])\n\n"
+            "Usage: lfmolith debug (markdown-renderer | tool-renderer [--display MODE] [--tps N])\n\n"
             "Display sample markdown or tool calls through the streaming terminal renderer.\n\n"
             "Options:\n"
-            "      --display MODE   Display mode: compact, standard, full (default: standard)\n");
+            "      --display MODE   Display mode: compact, standard, full (default: standard)\n"
+            "      --tps, --tg-tps N Token generation speed in tokens/s (default: 15)\n");
         return 0;
     }
     usage_main(f);
@@ -1151,7 +1152,7 @@ static int cmd_bench(lfm_model *m, const opts *o) {
     return 0;
 }
 
-static int cmd_debug_markdown_renderer(void) {
+static int cmd_debug_markdown_renderer(double tps) {
     int tty = isatty(STDOUT_FILENO);
     chat_streamer st;
     streamer_init(&st, stdout, tty, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
@@ -1181,6 +1182,7 @@ static int cmd_debug_markdown_renderer(void) {
         "* Full-width code block rectangles with right-aligned language badges\n"
         "* Blue background with pure white text for headings\n\n";
 
+    long delay_ns = (tps > 0.1) ? (long)(1e9 / tps) : 3000000;
     size_t slen = strlen(sample);
     for (size_t i = 0; i < slen; ) {
         size_t chunk = 1 + (rand() % 4);
@@ -1189,7 +1191,7 @@ static int cmd_debug_markdown_renderer(void) {
         i += chunk;
         if (tty) {
             fflush(stdout);
-            struct timespec ts = { 0, 3000000 }; /* 3ms per chunk */
+            struct timespec ts = { 0, delay_ns };
             nanosleep(&ts, NULL);
         }
     }
@@ -1211,11 +1213,20 @@ static void debug_stream_text(chat_streamer *st, const char *text, int chunk_max
     }
 }
 
-static int cmd_debug_tool_renderer(display_mode mode) {
+static int cmd_debug_tool_renderer(display_mode mode, double tps) {
     int tty = isatty(STDOUT_FILENO);
     chat_streamer st;
     streamer_init(&st, stdout, tty, 1, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
     st.disp_mode = mode;
+
+    if (tps <= 0.1) tps = 15.0;
+    long delay_tok = (long)(1e9 / tps);
+    long delay_tc = delay_tok / 2;
+    if (delay_tc > 40000000) delay_tc = 40000000;
+    if (delay_tc < 5000000) delay_tc = 5000000;
+    long delay_pp = delay_tok / 2;
+    if (delay_pp > 30000000) delay_pp = 30000000;
+    if (delay_pp < 5000000) delay_pp = 5000000;
 
     /* Step 1: Reasoning before first tool call */
     const char *think1 =
@@ -1227,7 +1238,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "- read_file: inspect specific file contents within bounded line ranges\n"
         "Before reading function bodies, let's list the relevant header files in src/.\n"
         "Let's invoke glob_files for pattern 'src/*.h' to discover the available interfaces.\n";
-    debug_stream_text(&st, think1, 5, 3000000);
+    debug_stream_text(&st, think1, 5, delay_tok);
 
     /* Step 2: First tool call (glob_files) */
     streamer_on_tool_call_start(&st);
@@ -1245,7 +1256,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         strcat(tc_buf1, chunks1[i]);
         if (tty) {
             tool_renderer_update_stream(&tr1, tc_buf1);
-            struct timespec ts = { 0, 30000000 };
+            struct timespec ts = { 0, delay_tc };
             nanosleep(&ts, NULL);
         }
     }
@@ -1263,12 +1274,12 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "src/tok.h\n"
         "src/tools.h\n";
     tool_renderer_set_response(&tr1, res1);
-    if (tty) { struct timespec ts = { 0, 40000000 }; nanosleep(&ts, NULL); }
+    if (tty) { struct timespec ts = { 0, delay_tok }; nanosleep(&ts, NULL); }
 
     if (tty) {
         for (int p = 1; p <= 3; p++) {
             tool_call_pp_callback(&tr1, p * 32, 96, streamer_now() - 0.05, 0, 4096);
-            struct timespec ts = { 0, 30000000 };
+            struct timespec ts = { 0, delay_pp };
             nanosleep(&ts, NULL);
         }
     }
@@ -1284,7 +1295,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "2. How tool parameters are extracted and formatted inline\n"
         "3. The progress callback and status line integration\n"
         "Let's read lines 1 through 35 of src/streamer.h to examine the definitions.\n";
-    debug_stream_text(&st, think2, 5, 3000000);
+    debug_stream_text(&st, think2, 5, delay_tok);
 
     /* Step 4: Second tool call (read_file) */
     streamer_on_tool_call_start(&st);
@@ -1303,7 +1314,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         strcat(tc_buf2, chunks2[i]);
         if (tty) {
             tool_renderer_update_stream(&tr2, tc_buf2);
-            struct timespec ts = { 0, 30000000 };
+            struct timespec ts = { 0, delay_tc };
             nanosleep(&ts, NULL);
         }
     }
@@ -1330,12 +1341,12 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "31: static inline const char *display_mode_name(display_mode mode);\n"
         "32: static inline int display_mode_parse(const char *str, display_mode *out);\n";
     tool_renderer_set_response(&tr2, res2);
-    if (tty) { struct timespec ts = { 0, 40000000 }; nanosleep(&ts, NULL); }
+    if (tty) { struct timespec ts = { 0, delay_tok }; nanosleep(&ts, NULL); }
 
     if (tty) {
         for (int p = 1; p <= 4; p++) {
             tool_call_pp_callback(&tr2, p * 64, 256, streamer_now() - 0.1, 0, 4096);
-            struct timespec ts = { 0, 30000000 };
+            struct timespec ts = { 0, delay_pp };
             nanosleep(&ts, NULL);
         }
     }
@@ -1349,7 +1360,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "I need to locate the definition of tool_param_val_color and all its call sites.\n"
         "Let's use grep_files with pattern 'tool_param_val_color' in src/.\n"
         "This will confirm whether numbers and strings are styled consistently.\n";
-    debug_stream_text(&st, think3, 5, 3000000);
+    debug_stream_text(&st, think3, 5, delay_tok);
 
     /* Step 6: Third tool call (grep_files) */
     streamer_on_tool_call_start(&st);
@@ -1368,7 +1379,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         strcat(tc_buf3, chunks3[i]);
         if (tty) {
             tool_renderer_update_stream(&tr3, tc_buf3);
-            struct timespec ts = { 0, 30000000 };
+            struct timespec ts = { 0, delay_tc };
             nanosleep(&ts, NULL);
         }
     }
@@ -1379,12 +1390,12 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "src/streamer.h:933:                 tool_param_val_color(val_buf),\n"
         "src/streamer.h:1037:                 tool_param_val_color(val_buf),\n";
     tool_renderer_set_response(&tr3, res3);
-    if (tty) { struct timespec ts = { 0, 40000000 }; nanosleep(&ts, NULL); }
+    if (tty) { struct timespec ts = { 0, delay_tok }; nanosleep(&ts, NULL); }
 
     if (tty) {
         for (int p = 1; p <= 3; p++) {
             tool_call_pp_callback(&tr3, p * 42, 128, streamer_now() - 0.1, 0, 4096);
-            struct timespec ts = { 0, 30000000 };
+            struct timespec ts = { 0, delay_pp };
             nanosleep(&ts, NULL);
         }
     }
@@ -1398,7 +1409,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "Let's read the implementation around line 880 to verify color codes.\n"
         "Specifically, numbers should use blue escape sequences (\\033[34m).\n"
         "Let's call read_file on src/streamer.h with line range 878 to 898.\n";
-    debug_stream_text(&st, think4, 5, 3000000);
+    debug_stream_text(&st, think4, 5, delay_tok);
 
     /* Step 8: Fourth tool call (read_file) */
     streamer_on_tool_call_start(&st);
@@ -1417,7 +1428,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         strcat(tc_buf4, chunks4[i]);
         if (tty) {
             tool_renderer_update_stream(&tr4, tc_buf4);
-            struct timespec ts = { 0, 30000000 };
+            struct timespec ts = { 0, delay_tc };
             nanosleep(&ts, NULL);
         }
     }
@@ -1432,12 +1443,12 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "883:     return \"\\033[32m\"; /* default strings in green */\n"
         "884: }\n";
     tool_renderer_set_response(&tr4, res4);
-    if (tty) { struct timespec ts = { 0, 40000000 }; nanosleep(&ts, NULL); }
+    if (tty) { struct timespec ts = { 0, delay_tok }; nanosleep(&ts, NULL); }
 
     if (tty) {
         for (int p = 1; p <= 3; p++) {
             tool_call_pp_callback(&tr4, p * 40, 120, streamer_now() - 0.05, 0, 4096);
-            struct timespec ts = { 0, 30000000 };
+            struct timespec ts = { 0, delay_pp };
             nanosleep(&ts, NULL);
         }
     }
@@ -1453,7 +1464,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "- Second read_file confirmed numbers are highlighted in blue (\\033[34m)\n"
         "I have sufficient information to provide a comprehensive response.\n"
         "</think>\n";
-    debug_stream_text(&st, think5, 5, 3000000);
+    debug_stream_text(&st, think5, 5, delay_tok);
 
     /* Step 10: Final markdown output */
     const char *resp =
@@ -1467,7 +1478,7 @@ static int cmd_debug_tool_renderer(display_mode mode) {
         "/* tool_param_val_color: returns blue for numbers, green for strings */\n"
         "if (end && *end == '\\0') return \"\\033[34m\";\n"
         "```\n";
-    debug_stream_text(&st, resp, 4, 2000000);
+    debug_stream_text(&st, resp, 4, delay_tok);
 
     streamer_finish(&st);
     return 0;
@@ -1484,6 +1495,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "debug")) {
         const char *sub = NULL;
         display_mode disp = DISPLAY_MODE_STANDARD;
+        double tps = 15.0;
+        int tps_set = 0;
         for (int i = 2; i < argc; i++) {
             const char *a = argv[i];
             if (is_help(a)) {
@@ -1506,6 +1519,31 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "error: unsupported --display mode '%s' (supported: compact, standard, full)\n", v);
                     return 2;
                 }
+            } else if (!strcmp(a, "--tps") || !strcmp(a, "--tg-tps")) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "error: %s requires a value\n", a);
+                    return 2;
+                }
+                tps = atof(argv[++i]);
+                if (tps <= 0.0) {
+                    fprintf(stderr, "error: invalid tps value '%s'\n", argv[i]);
+                    return 2;
+                }
+                tps_set = 1;
+            } else if (!strncmp(a, "--tps=", 6)) {
+                tps = atof(a + 6);
+                if (tps <= 0.0) {
+                    fprintf(stderr, "error: invalid tps value '%s'\n", a + 6);
+                    return 2;
+                }
+                tps_set = 1;
+            } else if (!strncmp(a, "--tg-tps=", 9)) {
+                tps = atof(a + 9);
+                if (tps <= 0.0) {
+                    fprintf(stderr, "error: invalid tps value '%s'\n", a + 9);
+                    return 2;
+                }
+                tps_set = 1;
             } else if (a[0] == '-') {
                 fprintf(stderr, "error: unknown debug option '%s'\n", a);
                 return 2;
@@ -1518,10 +1556,10 @@ int main(int argc, char **argv) {
             }
         }
         if (sub && !strcmp(sub, "markdown-renderer")) {
-            return cmd_debug_markdown_renderer();
+            return cmd_debug_markdown_renderer(tps_set ? tps : 0.0);
         }
         if (sub && !strcmp(sub, "tool-renderer")) {
-            return cmd_debug_tool_renderer(disp);
+            return cmd_debug_tool_renderer(disp, tps);
         }
         usage_cmd("debug", stderr);
         return 2;
