@@ -569,6 +569,25 @@ static void test_display_modes(void) {
 
     fclose(mem);
     free(buf);
+
+    /* 6. Streaming in FULL mode: thinking blocks are NOT collapsed to 5 lines */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.disp_mode = DISPLAY_MODE_FULL;
+    const char *full_think = "<think>\nstep 1\nstep 2\nstep 3\nstep 4\nstep 5\nstep 6\nstep 7\nstep 8\n</think>\nDone.\n";
+    streamer_write(&st, full_think, (int)strlen(full_think));
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* In full mode: 9 lines for thinking (empty first line + 8 steps) + 1 newline after think + 1 "Done.\n" = 11 lines */
+    CHECK(streamer_total_lines(&st) == 11);
+    CHECK(strstr(buf, "step 1") != NULL);
+    CHECK(strstr(buf, "step 8") != NULL);
+    CHECK(strstr(buf, "Thought for") == NULL);
+    CHECK(strstr(buf, "...") == NULL);
+    fclose(mem);
+    free(buf);
 }
 
 int main(void) {

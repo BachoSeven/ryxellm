@@ -520,10 +520,39 @@ static inline void streamer_append_think(chat_streamer *st, const char *p, int l
     st->think_buf[st->think_len] = 0;
 }
 
+static inline int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg);
+
 static inline void streamer_render_think(chat_streamer *st) {
     if (!st->tty || st->raw) return;
     int max_w = st->cols - 4;
     if (max_w < 10) max_w = 10;
+
+    double tn = streamer_now();
+    double frac = tn - (long long)tn;
+    const char *hg = (frac < 0.25) ? "⧗" : "⧖";
+    markdown_palette pal = streamer_get_palette(st->is_light, 1);
+
+    if (st->disp_mode == DISPLAY_MODE_FULL) {
+        if (st->think_rendered_lines > 0) {
+            fprintf(st->out, "\033[%dA\r\033[J", st->think_rendered_lines);
+        } else {
+            fprintf(st->out, "\r\033[J");
+        }
+        int n = streamer_render_full_think(st->out, st->think_buf, st->think_len, max_w, &pal, hg);
+
+        /* Render live footer on the line below the thinking lines without trailing \n */
+        double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
+        int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+        fprintf(st->out, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m",
+                st->pp_toks, st->pp_speed, st->gen, tps, pos, st->ctx);
+        fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
+        fflush(st->out);
+        st->t_last_stat = tn;
+
+        st->think_rendered_lines = n;
+        return;
+    }
+
     think_text_row rows[5];
     int total_rows = 0;
     int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, 5, &total_rows);
@@ -533,10 +562,6 @@ static inline void streamer_render_think(chat_streamer *st) {
     } else {
         fprintf(st->out, "\r\033[J");
     }
-    double tn = streamer_now();
-    double frac = tn - (long long)tn;
-    const char *hg = (frac < 0.25) ? "⧗" : "⧖";
-    markdown_palette pal = streamer_get_palette(st->is_light, 1);
 
     for (int i = 0; i < n; i++) {
         if (i == 0) {
@@ -569,15 +594,16 @@ static inline void streamer_render_think(chat_streamer *st) {
     st->think_rendered_lines = n;
 }
 
-static inline int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal) {
+static inline int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg) {
     if (text_len <= 0 || max_w <= 0) return 0;
+    const char *icon = (hg && *hg) ? hg : "⧖";
     const char *p = text;
     const char *end = text + text_len;
     int line_idx = 0;
 
     while (p < end) {
         if (*p == '\n') {
-            if (line_idx == 0) fputs("\033[30m⧖\033[0m \n", out);
+            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m \n", icon);
             else fputs("\033[2m  \033[0m\n", out);
             line_idx++;
             p++;
@@ -588,7 +614,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
         int line_len = nl ? (int)(nl - p) : (int)(end - p);
 
         if (line_len <= max_w) {
-            if (line_idx == 0) fputs("\033[30m⧖\033[0m ", out);
+            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m ", icon);
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, line_len, pal, 1);
             fputs("\033[0m\n", out);
@@ -603,7 +629,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
                     break;
                 }
             }
-            if (line_idx == 0) fputs("\033[30m⧖\033[0m ", out);
+            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m ", icon);
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, break_at, pal, 1);
             fputs("\033[0m\n", out);
@@ -624,7 +650,7 @@ static inline int streamer_render_think_block(FILE *out, int cols, int is_light,
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;
     if (mode == DISPLAY_MODE_FULL) {
-        return streamer_render_full_think(out, think_text, think_len, max_w, &pal);
+        return streamer_render_full_think(out, think_text, think_len, max_w, &pal, NULL);
     }
     /* DISPLAY_MODE_STANDARD */
     think_text_row rows[5];
