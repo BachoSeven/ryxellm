@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "model.h"
+#include "pool.h"
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define ERR(...) do { snprintf(err, cap, __VA_ARGS__); return 1; } while (0)
 
@@ -163,11 +165,38 @@ static const float *vec(const gguf_file *g, int l, const char *suffix) {
 }
 
 static size_t qmat_gb(const qmat *qm) { return qm->w ? (size_t)((qm->out + 7) / 8) * (size_t)(qm->in / QK) : 0; }
-static void qmat_bind_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p) {
+
+typedef struct { qmat *qm; uint8_t *qs; uint16_t *d; int groups; } rp_entry;
+typedef struct { rp_entry *ent; int n_ent, total_groups; pool *p; } rp_ctx;
+
+static void repack_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    rp_ctx *rc = c;
+    int lo, hi;
+    while (pool_next_guided(rc->p, rc->total_groups, 64, 8, &lo, &hi)) {
+        int base = 0, ei = 0;
+        for (int g = lo; g < hi;) {
+            while (g >= base + rc->ent[ei].groups) { base += rc->ent[ei].groups; ei++; }
+            const rp_entry *e = &rc->ent[ei];
+            const qmat *qm = e->qm;
+            int g0 = g - base, take = e->groups - g0;
+            if (hi - g < take) take = hi - g;
+            int nb = qm->in / QK, row0 = g0 * 8, rows = qm->out - row0;
+            if (rows > take * 8) rows = take * 8;
+            repack_q4_0(qm->w + (size_t)row0 * nb, nb, rows,
+                        e->qs + (size_t)g0 * nb * 128, e->d + (size_t)g0 * nb * 8);
+            g += take;
+        }
+    }
+}
+
+static void qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, rp_entry *ent, int *n_ent, int *tot_grp) {
     if (!qm->w) return;
     int nb = qm->in / QK, groups = (qm->out + 7) / 8;
-    repack_q4_0(qm->w, nb, qm->out, *qs_p, *d_p);
     qm->qs = *qs_p; qm->d = *d_p;
+    ent[*n_ent] = (rp_entry){ qm, *qs_p, *d_p, groups };
+    (*n_ent)++;
+    *tot_grp += groups;
     *qs_p += (size_t)groups * nb * 128;
     *d_p  += (size_t)groups * nb * 8;
 }
@@ -178,8 +207,10 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     m->owns_gguf = 1;
     if (lfm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
     lfm_config_apply_metadata(&m->cfg, &m->gguf);
+    if (m->gguf.size >= (1u << 20)) madvise((void *)m->gguf.map, m->gguf.size, MADV_WILLNEED);
     const gguf_file *g = &m->gguf;
     size_t total_gb = 0;
+    int n_conv = 0;
     for (int l = 0; l < m->cfg.n_layer; l++) {
         lfm_layer *y = &m->layer[l];
         y->attn_norm = vec(g, l, "attn_norm.weight");
@@ -192,6 +223,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             y->in_proj = mk(g, l, "shortconv.in_proj.weight"); y->out_proj = mk(g, l, "shortconv.out_proj.weight");
             y->conv = vec(g, l, "shortconv.conv.weight");
             total_gb += qmat_gb(&y->in_proj) + qmat_gb(&y->out_proj);
+            n_conv++;
         } else {
             y->q = mk(g, l, "attn_q.weight"); y->k = mk(g, l, "attn_k.weight"); y->v = mk(g, l, "attn_v.weight");
             y->o = mk(g, l, "attn_output.weight"); y->gate = mk(g, l, "attn_gate.weight");
@@ -199,29 +231,73 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             total_gb += qmat_gb(&y->q) + qmat_gb(&y->k) + qmat_gb(&y->v) + qmat_gb(&y->o) + qmat_gb(&y->gate);
         }
     }
-    void *p_qs = NULL, *p_d = NULL;
-    if (posix_memalign(&p_qs, 64, total_gb ? total_gb * 128 : 64) ||
-        posix_memalign(&p_d, 64, total_gb ? total_gb * 8 * sizeof(uint16_t) : 64)) {
-        free(p_qs); free(p_d); gguf_close(&m->gguf); ERR("out of memory repacking Q4_0 weights");
+    size_t qs_bytes = ((total_gb ? total_gb * 128 : 64) + 4095) & ~(size_t)4095;
+    size_t d_bytes  = ((total_gb ? total_gb * 8 * sizeof(uint16_t) : 64) + 4095) & ~(size_t)4095;
+    size_t raw_bytes = qs_bytes + d_bytes;
+    size_t align = raw_bytes >= (1u << 21) ? (1u << 21) : 64;
+    size_t alloc_bytes = align == (1u << 21) ? ((raw_bytes + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_bytes;
+    void *slab = NULL;
+    if (posix_memalign(&slab, align, alloc_bytes)) {
+        gguf_close(&m->gguf); ERR("out of memory repacking Q4_0 weights");
     }
-    m->repack_qs = p_qs; m->repack_d = p_d;
+    if (align == (1u << 21)) madvise(slab, alloc_bytes, MADV_HUGEPAGE);
+    m->repack_buf = slab;
+    m->repack_bytes = alloc_bytes;
+    m->repack_qs = (uint8_t *)slab;
+    m->repack_d  = (uint16_t *)((uint8_t *)slab + qs_bytes);
+
+    if (n_conv > 0) {
+        const int E = m->cfg.n_embd, K = m->cfg.conv_k;
+        void *cb = NULL;
+        if (posix_memalign(&cb, 64, (size_t)n_conv * K * E * sizeof(float))) {
+            lfm_model_close(m); ERR("out of memory transposing conv weights");
+        }
+        m->conv_buf = cb;
+        int ci = 0;
+        for (int l = 0; l < m->cfg.n_layer; l++) {
+            if (m->cfg.kind[l] != L_CONV) continue;
+            float *dst = m->conv_buf + (size_t)ci * K * E;
+            const float *src = m->layer[l].conv;
+            for (int ch = 0; ch < E; ch++)
+                for (int k = 0; k < K; k++)
+                    dst[(size_t)k * E + ch] = src[(size_t)ch * K + k];
+            m->layer[l].conv_t = dst;
+            ci++;
+        }
+    }
+
+    rp_entry *ent = malloc(sizeof(rp_entry) * (size_t)(m->cfg.n_layer * 8 + 1));
+    if (!ent) { lfm_model_close(m); ERR("out of memory"); }
+    int n_ent = 0, tot_grp = 0;
     uint8_t *qs_cur = m->repack_qs; uint16_t *d_cur = m->repack_d;
     for (int l = 0; l < m->cfg.n_layer; l++) {
         lfm_layer *y = &m->layer[l];
-        qmat_bind_repack(&y->ffn_gate, &qs_cur, &d_cur);
-        qmat_bind_repack(&y->ffn_up,   &qs_cur, &d_cur);
-        qmat_bind_repack(&y->ffn_down, &qs_cur, &d_cur);
+        qmat_plan_repack(&y->ffn_gate, &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+        qmat_plan_repack(&y->ffn_up,   &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+        qmat_plan_repack(&y->ffn_down, &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
         if (m->cfg.kind[l] == L_CONV) {
-            qmat_bind_repack(&y->in_proj,  &qs_cur, &d_cur);
-            qmat_bind_repack(&y->out_proj, &qs_cur, &d_cur);
+            qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
         } else {
-            qmat_bind_repack(&y->q,    &qs_cur, &d_cur);
-            qmat_bind_repack(&y->k,    &qs_cur, &d_cur);
-            qmat_bind_repack(&y->v,    &qs_cur, &d_cur);
-            qmat_bind_repack(&y->o,    &qs_cur, &d_cur);
-            qmat_bind_repack(&y->gate, &qs_cur, &d_cur);
+            qmat_plan_repack(&y->q,    &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->k,    &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->v,    &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->o,    &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->gate, &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
         }
     }
+    int rth = total_gb >= 65536 ? pool_default_threads() : 1;
+    pool *rp = pool_create(rth, 0);
+    if (rp) {
+        rp_ctx rc = { ent, n_ent, tot_grp, rp };
+        pool_run(rp, repack_job, &rc);
+        pool_destroy(rp);
+    } else {
+        for (int i = 0; i < n_ent; i++)
+            repack_q4_0(ent[i].qm->w, ent[i].qm->in / QK, ent[i].qm->out, ent[i].qs, ent[i].d);
+    }
+    free(ent);
+
     m->embd = (const block_q6_K *)gguf_find_tensor(g, "token_embd.weight")->data;
     m->out_norm = (const float *)gguf_find_tensor(g, "output_norm.weight")->data;
     m->rope_freqs = (const float *)gguf_find_tensor(g, "rope_freqs.weight")->data;
@@ -229,7 +305,8 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
 }
 
 void lfm_model_close(lfm_model *m) {
-    free(m->repack_qs); free(m->repack_d);
+    free(m->repack_buf);
+    free(m->conv_buf);
     if (m->owns_gguf) gguf_close(&m->gguf);
     memset(m, 0, sizeof *m);
 }

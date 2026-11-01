@@ -11,7 +11,10 @@ struct lfm_engine {
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;
     dot8_q4_fn dot8;
+    dot16_q4_fn dot16;
     dot8x4_q4_fn dot8x4;
+    gemm8_q4_fn gemm8;
+    gemm16_q4_fn gemm16;
     const char *kernel;
     int maxk, maxout, qstride; /* qstride = blocks per token row in qa */
     int fp16;                  /* 1 = unquantized f16/f32 activations & f16-rounded KV cache */
@@ -50,7 +53,7 @@ typedef struct {
     int n, pos0;
     const lfm_layer *L; int layer;
     /* generic job parameters */
-    const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k;
+    const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k, qstride;
     const float *src2;
 } fw_t;
 

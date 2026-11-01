@@ -141,6 +141,42 @@ static void test_dot8_repack(void) {
                     CHECK(memcmp(&ot[r], &m3[t][r], 4) == 0);
                 }
             }
+            /* test gemm8 across odd token count (ntok=9 -> exercises 6-tok + 2-tok + 1-tok paths) */
+            {
+                float xg[9 * 64 * QK]; block_q8 ag[9 * 64];
+                for (int i = 0; i < 9 * nb * QK; i++) xg[i] = frand() * 2.0f;
+                quantize_q8(xg, ag, 9 * nb * QK);
+                float g_ref[9][8], g2[9][8], g3[9][8];
+                gemm8_q4_0_ref(nb, wqs, wd, ag, nb, 9, &g_ref[0][0], 8, 0, 8);
+                gemm8_q4_0_avx2(nb, wqs, wd, ag, nb, 9, &g2[0][0], 8, 0, 8);
+                gemm8_q4_0_vnni(nb, wqs, wd, ag, nb, 9, &g3[0][0], 8, 0, 8);
+                for (int t = 0; t < 9; t++) {
+                    float ot[8];
+                    dot8_q4_0_ref(nb, wqs, wd, ag + (size_t)t * nb, ot);
+                    for (int r = 0; r < 8; r++) {
+                        CHECK(memcmp(&ot[r], &g_ref[t][r], 4) == 0);
+                        CHECK(memcmp(&ot[r], &g2[t][r], 4) == 0);
+                        CHECK(memcmp(&ot[r], &g3[t][r], 4) == 0);
+                    }
+                }
+            }
+            /* test dot16 */
+            {
+                block_q4_0 w16[16 * 64]; uint8_t wqs16[2 * 64 * 128]; uint16_t wd16[2 * 64 * 8];
+                for (int i = 0; i < 16 * nb; i++) {
+                    w16[i].d = lf_f32_to_f16(frand() * 0.2f);
+                    for (int j = 0; j < 16; j++) w16[i].qs[j] = (uint8_t)rnd64();
+                }
+                repack_q4_0(w16, nb, 16, wqs16, wd16);
+                float d16_ref[16], d16_2[16], d16_3[16];
+                dot16_q4_0_ref(nb, wqs16, wd16, wqs16 + nb * 128, wd16 + nb * 8, a, d16_ref);
+                dot16_q4_0_avx2(nb, wqs16, wd16, wqs16 + nb * 128, wd16 + nb * 8, a, d16_2);
+                dot16_q4_0_vnni(nb, wqs16, wd16, wqs16 + nb * 128, wd16 + nb * 8, a, d16_3);
+                for (int r = 0; r < 16; r++) {
+                    CHECK(memcmp(&d16_ref[r], &d16_2[r], 4) == 0);
+                    CHECK(memcmp(&d16_ref[r], &d16_3[r], 4) == 0);
+                }
+            }
         }
     }
 }
@@ -192,6 +228,19 @@ static void test_q6k_dot(void) {
         quantize_q8K(x, a, nb * 256);
         float r = dot_q6_K_q8K_ref(nb, w, a), f = dot_q6_K_q8K(nb, w, a);
         CHECK_MSG(memcmp(&r, &f, 4) == 0, "ref=%a simd=%a nb=%d trial=%d", r, f, nb, trial);
+        if (nb <= 2) {
+            block_q6_K w4[4 * 2];
+            for (int rr = 0; rr < 4; rr++) for (int b = 0; b < nb; b++) {
+                w4[rr * nb + b] = w[b];
+                w4[rr * nb + b].sc[0] = (int8_t)(w[b].sc[0] ^ rr);
+            }
+            float o4[4];
+            dot4_q6_K_q8K(nb, w4, nb, a, o4);
+            for (int rr = 0; rr < 4; rr++) {
+                float r1 = dot_q6_K_q8K_ref(nb, w4 + rr * nb, a);
+                CHECK(memcmp(&r1, &o4[rr], 4) == 0);
+            }
+        }
         double ex = 0, mag = 0; float row[256];
         for (int b = 0; b < nb; b++) {
             dequant_row_q6_K(&w[b], row, 256);

@@ -47,22 +47,24 @@ static void job_norm_quant(fw_t *f, int t) {
     } else {
         float buf[MAXK];
         rmsnorm(f->src + (size_t)t * f->ld_src, f->w, buf, E, f->c->eps);
-        quantize_q8(buf, f->e->qa + (size_t)t * f->e->qstride, E);
+        quantize_q8(buf, f->e->qa + (size_t)t * f->qstride, E);
     }
 }
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w) {
-    f->src = src; f->ld_src = ld; f->w = w; run_tokens(f, job_norm_quant);
+    f->src = src; f->ld_src = ld; f->w = w; f->qstride = f->c->n_embd / QK;
+    run_tokens(f, job_norm_quant);
 }
 
 static void job_quant(fw_t *f, int t) {
     if (f->e->fp16) {
         memcpy(f->e->fa + (size_t)t * f->e->maxk, f->src + (size_t)t * f->ld_src, sizeof(float) * (size_t)f->k);
     } else {
-        quantize_q8(f->src + (size_t)t * f->ld_src, f->e->qa + (size_t)t * f->e->qstride, f->k);
+        quantize_q8(f->src + (size_t)t * f->ld_src, f->e->qa + (size_t)t * f->qstride, f->k);
     }
 }
 void ops_quant(fw_t *f, const float *src, int ld, int k) {
-    f->src = src; f->ld_src = ld; f->k = k; run_tokens(f, job_quant);
+    f->src = src; f->ld_src = ld; f->k = k; f->qstride = k / QK;
+    run_tokens(f, job_quant);
 }
 
 static void job_postnorm_res(fw_t *f, int t) {
@@ -84,11 +86,12 @@ static void job_silu_mul_quant(fw_t *f, int t) {
     } else {
         float buf[MAXK];
         for (int i = 0; i < FF; i++) buf[i] = silu(g[i]) * u[i];
-        quantize_q8(buf, f->e->qa + (size_t)t * f->e->qstride, FF);
+        quantize_q8(buf, f->e->qa + (size_t)t * f->qstride, FF);
     }
 }
 void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld) {
-    f->src = g; f->src2 = u; f->ld_src = ld; run_tokens(f, job_silu_mul_quant);
+    f->src = g; f->src2 = u; f->ld_src = ld; f->qstride = f->c->n_ff / QK;
+    run_tokens(f, job_silu_mul_quant);
 }
 
 /* ---------- matmul: Y[t][row] = dot(W[row], qa[t]) for several weight matrices sharing qa ---------- */
@@ -97,16 +100,18 @@ typedef struct { fw_t *f; const mm_task *t; int nt, total; } mmj_t;
 static void mm_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     mmj_t *j = c; fw_t *f = j->f; lfm_engine *e = f->e;
+    const int is_tg = (f->n == 1);
+    const int max_g = 64, min_g = 16;
     int lo, hi;
-    while (pool_next(e->pool, j->total, 16, &lo, &hi)) {
-        for (int tb = 0; tb < f->n; tb += TB) {
-            int nbt = f->n - tb < TB ? f->n - tb : TB;
-            int base = 0, ti = 0;
-            for (int r = lo; r < hi;) {
-                while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
-                const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
-                int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
-                if (e->fp16) {
+    while (pool_next_guided(e->pool, j->total, max_g, min_g, &lo, &hi)) {
+        if (e->fp16) {
+            for (int tb = 0; tb < f->n; tb += TB) {
+                int nbt = f->n - tb < TB ? f->n - tb : TB;
+                int base = 0, ti = 0;
+                for (int r = lo; r < hi;) {
+                    while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
+                    const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
+                    int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
                     const block_q4_0 *w = tk->m->w + (size_t)row * nb;
                     if (avail >= 4) {
                         for (int t = 0; t < nbt; t++) {
@@ -121,28 +126,53 @@ static void mm_job(void *c, int tid, int nth) {
                             tk->y[(size_t)(tb + t) * tk->ld + row] = dot_q4_0_f32(nb, w, e->fa + (size_t)(tb + t) * e->maxk);
                         r += 1;
                     }
+                }
+            }
+        } else if (is_tg) {
+            int base = 0, ti = 0;
+            for (int r = lo; r < hi;) {
+                while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
+                const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
+                int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
+                const int g = row >> 3;
+                const uint8_t *wqs = tk->m->qs + (size_t)g * nb * 128;
+                const uint16_t *wd = tk->m->d + (size_t)g * nb * 8;
+                if ((row & 7) == 0 && avail >= 16) {
+                    e->dot16(nb, wqs, wd, wqs + (size_t)nb * 128, wd + (size_t)nb * 8, e->qa, tk->y + row);
+                    r += 16;
+                } else if ((row & 7) == 0 && avail >= 8) {
+                    e->dot8(nb, wqs, wd, e->qa, tk->y + row);
+                    r += 8;
                 } else {
+                    int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
+                    float o[8];
+                    e->dot8(nb, wqs, wd, e->qa, o);
+                    memcpy(tk->y + row, o + (row & 7), (size_t)take * sizeof(float));
+                    r += take;
+                }
+            }
+        } else {
+            for (int tb = 0; tb < f->n; tb += 32) {
+                int nbt = f->n - tb < 32 ? f->n - tb : 32;
+                const block_q8 *aq = e->qa + (size_t)tb * f->qstride;
+                int base = 0, ti = 0;
+                for (int r = lo; r < hi;) {
+                    while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
+                    const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
+                    int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
                     const int g = row >> 3;
                     const uint8_t *wqs = tk->m->qs + (size_t)g * nb * 128;
                     const uint16_t *wd = tk->m->d + (size_t)g * nb * 8;
-                    if ((row & 7) == 0 && avail >= 8) {
-                        int t = 0;
-                        for (; t + 4 <= nbt; t += 4) {
-                            float o[4][8];
-                            e->dot8x4(nb, wqs, wd, e->qa + (size_t)(tb + t) * e->qstride, e->qstride, o);
-                            for (int dt = 0; dt < 4; dt++)
-                                memcpy(tk->y + (size_t)(tb + t + dt) * tk->ld + row, o[dt], 8 * sizeof(float));
-                        }
-                        for (; t < nbt; t++)
-                            e->dot8(nb, wqs, wd, e->qa + (size_t)(tb + t) * e->qstride, tk->y + (size_t)(tb + t) * tk->ld + row);
+                    float *yt = tk->y + (size_t)tb * tk->ld + row;
+                    if ((row & 7) == 0 && avail >= 16) {
+                        e->gemm16(nb, wqs, wd, wqs + (size_t)nb * 128, wd + (size_t)nb * 8, aq, f->qstride, nbt, yt, tk->ld);
+                        r += 16;
+                    } else if ((row & 7) == 0 && avail >= 8) {
+                        e->gemm8(nb, wqs, wd, aq, f->qstride, nbt, yt, tk->ld, 0, 8);
                         r += 8;
                     } else {
                         int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
-                        for (int t = 0; t < nbt; t++) {
-                            float o[8];
-                            e->dot8(nb, wqs, wd, e->qa + (size_t)(tb + t) * e->qstride, o);
-                            memcpy(tk->y + (size_t)(tb + t) * tk->ld + row, o + (row & 7), (size_t)take * sizeof(float));
-                        }
+                        e->gemm8(nb, wqs, wd, aq, f->qstride, nbt, yt, tk->ld, row & 7, take);
                         r += take;
                     }
                 }
@@ -163,14 +193,15 @@ static void head_job(void *c, int tid, int nth) {
     hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, E = j->f->c->n_embd, nbk = E / 256;
     float *row_tmp = e->tmp + (size_t)tid * E;
     int lo, hi;
-    while (pool_next(e->pool, V, 64, &lo, &hi)) {
+    while (pool_next_guided(e->pool, V, 256, 16, &lo, &hi)) {
         if (e->fp16) {
             for (int r = lo; r < hi; r++) {
                 dequant_row_q6_K(j->f->m->embd + (size_t)r * nbk, row_tmp, E);
                 j->logits[r] = dot_f32(row_tmp, e->hlast, E);
             }
         } else {
-            for (int r = lo; r < hi; r++) j->logits[r] = dot_q6_K_q8K(nbk, j->f->m->embd + (size_t)r * nbk, e->hq);
+            for (int r = lo; r < hi; r++)
+                j->logits[r] = dot_q6_K_q8K(nbk, j->f->m->embd + (size_t)r * nbk, e->hq);
         }
     }
 }

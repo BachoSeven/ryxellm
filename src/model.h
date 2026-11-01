@@ -29,7 +29,7 @@ typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
     qmat ffn_gate, ffn_up, ffn_down;
     /* conv layers */
-    qmat in_proj, out_proj; const float *conv;
+    qmat in_proj, out_proj; const float *conv, *conv_t;
     /* attention layers */
     qmat q, k, v, o, gate; const float *q_norm, *k_norm;
 } lfm_layer;
@@ -43,6 +43,9 @@ typedef struct {
     int owns_gguf;
     uint8_t *repack_qs;
     uint16_t *repack_d;
+    void *repack_buf;
+    size_t repack_bytes;
+    float *conv_buf;
 } lfm_model;
 
 /* Derive config from a tensor list and validate every expected tensor, shape and type.

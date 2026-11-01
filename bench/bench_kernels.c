@@ -107,6 +107,21 @@ static void bench_dot_cached(void) {
         printf("  q4_0 dot8x4 (repack), L1-res:     best  %7.1f ns/mac8 %6.2f GMAC/s\n",
                dt / iters * 1e9, (double)iters * 4 * 8 * 2048 / dt / 1e9);
     }
+    {   /* L1 K-tiled pre-unpacked gemm16 across 128 tokens */
+        block_q8 *a128 = aligned_alloc(64, 128 * NB * sizeof(block_q8));
+        uint8_t *wqs2 = aligned_alloc(64, 2 * NB * 128);
+        uint16_t *wd2 = aligned_alloc(64, 2 * NB * 8 * sizeof(uint16_t));
+        float *y128 = aligned_alloc(64, 128 * 16 * sizeof(float));
+        fill(w, NB, a128, 128 * NB);
+        memcpy(wqs2, wqs, NB * 128); memcpy(wqs2 + NB * 128, wqs, NB * 128);
+        memcpy(wd2, wd, NB * 16);    memcpy(wd2 + NB * 8, wd, NB * 16);
+        const int iters = 10000; float acc = 0; gemm16_q4_fn fg = quant_pick_q4_gemm16(); double t0 = now();
+        for (int r = 0; r < iters; r++) { fg(NB, wqs2, wd2, wqs2 + NB * 128, wd2 + NB * 8, a128, NB, 128, y128, 16); acc += y128[0] + y128[127 * 16 + 15]; a128[r & 7].qs[0] ^= 1; }
+        double dt = now() - t0; sink = acc;
+        printf("  q4_0 gemm16 (ntok=128), L1-tiled: best  %7.1f ns/row  %6.2f GMAC/s\n",
+               dt / iters / 128 / 16 * 1e9, (double)iters * 128 * 16 * 2048 / dt / 1e9);
+        free(y128); free(wd2); free(wqs2); free(a128);
+    }
     free(wqs); free(wd); free(w); free(a);
 }
 

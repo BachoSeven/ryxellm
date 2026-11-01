@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include "pool.h"
+#include <limits.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -18,12 +20,21 @@ struct pool {
     int nt;
     pthread_t *th;
     struct warg { struct pool *p; int tid; } *args;
-    _Atomic unsigned gen;
-    _Atomic int next;
-    _Atomic int done;
+    pool_fn fn;
+    void *ctx;
     _Atomic int quit;
-    pool_fn fn; void *ctx;
+    _Alignas(64) _Atomic unsigned gen;
+    _Atomic int sleepers;
+    _Alignas(64) _Atomic int next;
+    _Alignas(64) _Atomic int done;
 };
+
+static inline void futex_wait(_Atomic unsigned *addr, unsigned val) {
+    syscall(SYS_futex, (unsigned *)addr, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0);
+}
+static inline void futex_wake(_Atomic unsigned *addr) {
+    syscall(SYS_futex, (unsigned *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
 
 int pool_default_threads(void) {
     int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
@@ -45,12 +56,21 @@ int pool_default_threads(void) {
     return fast > 0 ? fast : ncpu;
 }
 
+/* Spin ~2.5 ms in user space across active inference operators; park on futex only when genuinely idle. */
+#define WORKER_SPIN_ITERS 250000
+
 static void wait_gen(struct pool *p, unsigned last) {
     int spins = 0;
     while (atomic_load_explicit(&p->gen, memory_order_acquire) == last) {
-        if (spins < 4000) { CPU_RELAX(); spins++; }
-        else if (spins < 4200) { sched_yield(); spins++; }
-        else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
+        if (spins < WORKER_SPIN_ITERS) {
+            CPU_RELAX();
+            spins++;
+        } else {
+            atomic_fetch_add_explicit(&p->sleepers, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&p->gen, memory_order_acquire) == last)
+                futex_wait(&p->gen, last);
+            atomic_fetch_sub_explicit(&p->sleepers, 1, memory_order_relaxed);
+        }
     }
 }
 
@@ -68,8 +88,9 @@ static void *worker(void *v) {
 
 pool *pool_create(int nt, int pin) {
     if (nt < 1) nt = 1;
-    struct pool *p = calloc(1, sizeof *p);
-    if (!p) return NULL;
+    struct pool *p = NULL;
+    if (posix_memalign((void **)&p, 64, sizeof *p)) return NULL;
+    __builtin_memset(p, 0, sizeof *p);
     p->nt = nt;
     p->th = calloc((size_t)nt, sizeof(pthread_t));
     p->args = calloc((size_t)nt, sizeof *p->args);
@@ -92,7 +113,9 @@ pool *pool_create(int nt, int pin) {
 void pool_destroy(pool *p) {
     if (!p) return;
     atomic_store(&p->quit, 1);
-    atomic_fetch_add_explicit(&p->gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&p->gen, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&p->sleepers, memory_order_seq_cst) > 0)
+        futex_wake(&p->gen);
     for (int i = 1; i < p->nt; i++) pthread_join(p->th[i], NULL);
     free(p->th); free(p->args); free(p);
 }
@@ -104,11 +127,13 @@ void pool_run(pool *p, pool_fn fn, void *ctx) {
     atomic_store_explicit(&p->next, 0, memory_order_relaxed);
     if (p->nt == 1) { fn(ctx, 0, 1); return; }
     atomic_store_explicit(&p->done, 0, memory_order_relaxed);
-    atomic_fetch_add_explicit(&p->gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&p->gen, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&p->sleepers, memory_order_relaxed) > 0)
+        futex_wake(&p->gen);
     fn(ctx, 0, p->nt);
     int spins = 0;
     while (atomic_load_explicit(&p->done, memory_order_acquire) != p->nt - 1) {
-        if (spins < 100000) { CPU_RELAX(); spins++; } else sched_yield();
+        if (spins < 1000000) { CPU_RELAX(); spins++; } else sched_yield();
     }
 }
 
@@ -118,4 +143,23 @@ int pool_next(pool *p, int n, int grain, int *lo, int *hi) {
     *lo = i;
     *hi = i + grain < n ? i + grain : n;
     return 1;
+}
+
+int pool_next_guided(pool *p, int n, int max_grain, int min_grain, int *lo, int *hi) {
+    int cur = atomic_load_explicit(&p->next, memory_order_relaxed);
+    for (;;) {
+        if (cur >= n) return 0;
+        int rem = n - cur;
+        int g = rem / (4 * p->nt);
+        if (min_grain > 1) g = (g / min_grain) * min_grain;
+        if (g < min_grain) g = min_grain;
+        if (g > max_grain) g = max_grain;
+        if (g > rem) g = rem;
+        if (atomic_compare_exchange_weak_explicit(&p->next, &cur, cur + g,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            *lo = cur;
+            *hi = cur + g;
+            return 1;
+        }
+    }
 }

@@ -1,4 +1,4 @@
-/* Tiny fork-join thread pool: the caller is worker 0; others spin, then yield. */
+/* Tiny fork-join thread pool: the caller is worker 0; others spin, then park on futex when idle. */
 #ifndef LFMX_POOL_H
 #define LFMX_POOL_H
 
@@ -14,6 +14,9 @@ void  pool_run(pool *p, pool_fn fn, void *ctx);
 /* Dynamic work stealing within a pool_run callback: atomically claims [lo, hi) of size <= grain from [0, n).
  * Returns 1 if a chunk was claimed, 0 when all [0, n) have been claimed. */
 int   pool_next(pool *p, int n, int grain, int *lo, int *hi);
+/* Guided work stealing for hybrid P+E CPUs: claims larger chunks (up to max_grain) early for L2 prefetcher
+ * efficiency and fewer atomic steals, tapering down to min_grain near the end to prevent E-core tail stalls. */
+int   pool_next_guided(pool *p, int n, int max_grain, int min_grain, int *lo, int *hi);
 
 /* static split of [0,n) into nt contiguous ranges, in units of `grain` */
 static inline void pool_range(int n, int tid, int nt, int grain, int *lo, int *hi) {
