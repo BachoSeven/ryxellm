@@ -729,6 +729,44 @@ static void test_unclosed_thinking_finish(void) {
     free(buf);
 }
 
+static void test_multi_tool_and_intermediate_text(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+
+    /* 1. Intermediate chat message */
+    const char *msg = "I will inspect both files to compare them:\n";
+    streamer_write(&st, msg, (int)strlen(msg));
+
+    /* 2. Tool 1 */
+    tool_renderer tr1;
+    tool_renderer_init(&tr1, &st);
+    tool_renderer_update_stream(&tr1, "<tool_call>\n<function=read_file>\n<parameter=path>src/model.c</parameter>\n</tool_call>");
+    tool_renderer_set_response(&tr1, "1: #include \"model.h\"\n");
+    tool_renderer_finish(&tr1);
+
+    /* 3. Tool 2 */
+    tool_renderer tr2;
+    tool_renderer_init(&tr2, &st);
+    tool_renderer_update_stream(&tr2, "<tool_call>\n<function=read_file>\n<parameter=path>src/tools.h</parameter>\n</tool_call>");
+    tool_renderer_set_response(&tr2, "1: #include \"tools.h\"\n");
+    tool_renderer_finish(&tr2);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    CHECK(strstr(buf, "I will inspect both files") != NULL);
+    CHECK(strstr(buf, "src/model.c") != NULL);
+    CHECK(strstr(buf, "src/tools.h") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -742,5 +780,6 @@ int main(void) {
     test_display_modes();
     test_live_display_mode_toggle();
     test_unclosed_thinking_finish();
+    test_multi_tool_and_intermediate_text();
     DONE("test_streamer");
 }

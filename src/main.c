@@ -564,6 +564,13 @@ static void turn_add_tool(chat_turn *t, const tool_call *tc, const char *resp, i
     it->pp_speed = pp_speed;
 }
 
+static int is_all_whitespace(const char *s, int len) {
+    for (int i = 0; i < len; i++) {
+        if (!isspace((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
 static void turn_add_text(chat_turn *t, const char *text, int len) {
     if (len <= 0) return;
     if (t->n_items > 0 && t->items[t->n_items - 1].type == ITEM_TEXT) {
@@ -864,7 +871,20 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
                 int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp);
                 new_lines += n;
             } else if (it->type == ITEM_TEXT) {
-                text_idx = i;
+                if (i < cur_turn->n_items - 1) {
+                    chat_streamer st_r;
+                    streamer_init(&st_r, stdout, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+                    st_r.disp_mode = cs->mode;
+                    st_r.cols = cols;
+                    st_r.is_light = cs->is_light;
+                    if (it->text) {
+                        streamer_write(&st_r, it->text, (int)strlen(it->text));
+                    }
+                    streamer_finish(&st_r);
+                    new_lines += st_r.total_lines;
+                } else {
+                    text_idx = i;
+                }
             }
         }
 
@@ -1204,11 +1224,16 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
         int gen = 0, hit_eos = 0;
         int in_tool_call = 0;
+        typedef struct {
+            tool_call tc;
+            char *raw_xml;
+            tool_renderer tr;
+        } pending_call_t;
+        pending_call_t pending_calls[16];
+        int n_pending_calls = 0;
         char tc_buf[4096];
         int tc_len = 0;
         tc_buf[0] = 0;
-        tool_renderer tr;
-        if (!st.raw && tty) tool_renderer_init(&tr, &st);
         for (; !g_stop; gen++) {
             if (tty && !raw) {
                 int n_toggle = check_ctrl_o();
@@ -1219,8 +1244,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     st.disp_mode = cs.mode;
                     if (st.in_think) {
                         streamer_render_think(&st);
-                    } else if (in_tool_call) {
-                        tool_renderer_render(&tr);
+                    } else if (in_tool_call && n_pending_calls < 16) {
+                        tool_renderer_render(&pending_calls[n_pending_calls].tr);
                     } else {
                         if (chat_has_dynamic_items(&cs, &cur_turn)) {
                             chat_redraw_during_gen(&cs, &cur_turn, &st, think, raw, pp_toks,
@@ -1245,6 +1270,90 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     }
                     continue;
                 }
+                if (n_pending_calls > 0) {
+                    /* Process pending tool calls one by one and feed responses in correct order */
+                    char *pending_res[16] = { 0 };
+                    int trc = 0;
+                    for (int pi = 0; pi < n_pending_calls; pi++) {
+                        pending_res[pi] = malloc(65536);
+                        if (!pending_res[pi]) { trc = -1; break; }
+                        tools_execute(&pending_calls[pi].tc, pending_res[pi], 65536);
+                        turn_add_tool(&cur_turn, &pending_calls[pi].tc, pending_res[pi], 0, 0.0);
+                    }
+
+                    if (!trc && tty && !raw) {
+                        /* Redraw so in-flight ○ tool lines are updated to completed ● with previews */
+                        chat_redraw_during_gen(&cs, &cur_turn, &st, think, raw, pp_toks,
+                                               (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0, ctx,
+                                               (int (*)(const void *))lfm_session_pos, s, t1, gen);
+                    } else if (st.raw || !tty) {
+                        for (int pi = 0; pi < n_pending_calls; pi++) {
+                            if (pending_res[pi]) {
+                                fputs(pending_res[pi], stdout);
+                                for (const char *cp = pending_res[pi]; *cp; cp++) {
+                                    if (*cp == '\n') { st.total_lines++; st.conv_lines++; }
+                                }
+                                size_t rlen = strlen(pending_res[pi]);
+                                if (rlen == 0 || pending_res[pi][rlen - 1] != '\n') {
+                                    fputc('\n', stdout);
+                                    st.total_lines++; st.conv_lines++;
+                                }
+                            }
+                        }
+                        fflush(stdout);
+                    }
+
+                    /* Feed each tool response back to the model in order */
+                    int total_pp_toks = 0;
+                    double t_pp_start = now();
+                    for (int pi = 0; pi < n_pending_calls && !trc; pi++) {
+                        const char *t_texts[4];
+                        int n_texts = 0;
+                        if (pi == 0) {
+                            t_texts[n_texts++] = "<|im_end|>\n<|im_start|>tool\n<tool_response>\n";
+                        } else {
+                            t_texts[n_texts++] = "<|im_start|>tool\n<tool_response>\n";
+                        }
+                        t_texts[n_texts++] = pending_res[pi] ? pending_res[pi] : "";
+                        t_texts[n_texts++] = "\n</tool_response><|im_end|>\n";
+
+                        int pos_pp0 = lfm_session_pos(s);
+                        trc = feed_prompt_progress(s, tk, t_texts, n_texts, lg, &st, ctx, &sp);
+                        int pos_pp1 = lfm_session_pos(s);
+                        total_pp_toks += (pos_pp1 - pos_pp0);
+                    }
+
+                    /* Feed assistant continuation prompt */
+                    if (!trc) {
+                        const char *asst_start = think ? "<|im_start|>assistant\n<think>"
+                                                       : "<|im_start|>assistant\n<think></think>";
+                        int pos_pp0 = lfm_session_pos(s);
+                        trc = feed_prompt_progress(s, tk, &asst_start, 1, lg, &st, ctx, &sp);
+                        int pos_pp1 = lfm_session_pos(s);
+                        total_pp_toks += (pos_pp1 - pos_pp0);
+                    }
+
+                    double t_pp_end = now();
+                    double pp_dt = t_pp_end - t_pp_start;
+                    double pp_speed = (pp_dt > 0.0) ? total_pp_toks / pp_dt : 0.0;
+
+                    for (int pi = 0; pi < n_pending_calls; pi++) {
+                        free(pending_res[pi]);
+                        free(pending_calls[pi].raw_xml);
+                    }
+                    n_pending_calls = 0;
+
+                    if (trc) {
+                        if (tty) {
+                            fputs("\0337\r\n\033[2K\0338", stdout);
+                            fprintf(stderr, "[context overflow during tool response]\n");
+                        }
+                        break;
+                    }
+
+                    streamer_on_tool_call_end(&st, think, total_pp_toks, pp_speed);
+                    continue;
+                }
                 gen++; hit_eos = 1; break;
             }
             char buf[256];
@@ -1260,6 +1369,10 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     const char *tc_in_buf = strstr(buf, "<tool_call>");
                     if (tc_in_buf) {
                         size_t offset = (size_t)(tc_in_buf - buf);
+                        if (offset > 0 && !st.in_think) {
+                            turn_add_text(&cur_turn, buf, (int)offset);
+                            streamer_write(&st, buf, (int)offset);
+                        }
                         if (bl > (int)offset) {
                             memcpy(tc_buf, tc_in_buf, (size_t)(bl - offset));
                             tc_len = bl - (int)offset;
@@ -1271,9 +1384,11 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     }
                     streamer_on_tool_call_start(&st);
                     if (!st.raw && tty) {
-                        tool_renderer_init(&tr, &st);
-                        tr.in_flight = 1;
-                        if (tc_len > 0) tool_renderer_update_stream(&tr, tc_buf);
+                        if (n_pending_calls < 16) {
+                            tool_renderer_init(&pending_calls[n_pending_calls].tr, &st);
+                            pending_calls[n_pending_calls].tr.in_flight = 1;
+                            if (tc_len > 0) tool_renderer_update_stream(&pending_calls[n_pending_calls].tr, tc_buf);
+                        }
                     }
                 }
             }
@@ -1285,7 +1400,9 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     tc_buf[tc_len] = 0;
                 }
                 if (!st.raw && tty) {
-                    tool_renderer_update_stream(&tr, tc_buf);
+                    if (n_pending_calls < 16) {
+                        tool_renderer_update_stream(&pending_calls[n_pending_calls].tr, tc_buf);
+                    }
                 } else if (tty) {
                     for (int i = 0; i < bl; i++) {
                         if (buf[i] == '\n') { st.total_lines++; st.conv_lines++; }
@@ -1311,95 +1428,30 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
                         parsed = 1;
                     }
-                    if (parsed) {
-                        char *res = malloc(65536);
-                        if (res) {
-                            tools_execute(&tc, res, 65536);
-                            if (st.raw || !tty) {
-                                if (tc_len > 0 && tc_buf[tc_len - 1] != '\n') {
-                                    fputc('\n', stdout);
-                                    st.total_lines++; st.conv_lines++;
-                                }
-                                fputs(res, stdout);
-                                for (const char *cp = res; *cp; cp++) {
-                                    if (*cp == '\n') { st.total_lines++; st.conv_lines++; }
-                                }
-                                size_t rlen = strlen(res);
-                                if (rlen == 0 || res[rlen - 1] != '\n') {
-                                    fputc('\n', stdout);
-                                    st.total_lines++; st.conv_lines++;
-                                }
-                                fflush(stdout);
-                            } else {
-                                tool_renderer_set_response(&tr, res);
-                            }
-
-                            if (tty && (st.raw || !tty)) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
-                            const char *t_texts[4] = {
-                                "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
-                                res,
-                                "\n</tool_response><|im_end|>\n",
-                                think ? "<|im_start|>assistant\n<think>"
-                                      : "<|im_start|>assistant\n<think></think>"
-                            };
-                            if (!st.raw && tty) {
-                                st.pp_cb = tool_call_pp_callback;
-                                st.pp_user = &tr;
-                            }
-                            double t_pp0 = now();
-                            int pos_pp0 = lfm_session_pos(s);
-                            int trc = feed_prompt_progress(s, tk, t_texts, 4, lg, &st, ctx, &sp);
-                            st.pp_cb = NULL;
-                            st.pp_user = NULL;
-                            double t_pp1 = now();
-                            int pp_res_toks = lfm_session_pos(s) - pos_pp0;
-                            double pp_dt = t_pp1 - t_pp0;
-                            double pp_speed = (pp_dt > 0.0) ? pp_res_toks / pp_dt : 0.0;
-
-                            if (st.raw || !tty) {
-                                if (tty) {
-                                    /* Clear the live footer; no persistent pp line */
-                                    fputs("\0337\r\n\033[2K\0338", stdout);
-                                } else {
-                                    printf("[pp %d @ %.1f tok/s]\n", pp_res_toks, pp_speed);
-                                    st.total_lines++; st.conv_lines++;
-                                }
-                                fflush(stdout);
-                            } else {
-                                tool_renderer_finish(&tr);
-                            }
-
-                            turn_add_tool(&cur_turn, &tc, res, pp_res_toks, pp_speed);
-                            free(res);
-                            if (trc) {
-                                if (tty) {
-                                    fputs("\0337\r\n\033[2K\0338", stdout);
-                                    fprintf(stderr, "[context overflow during tool response]\n");
-                                }
-                                break;
-                            }
-                            streamer_on_tool_call_end(&st, think, pp_res_toks, pp_speed);
-                            tc_len = 0;
-                            tc_buf[0] = 0;
-                            continue;
+                    if (parsed && n_pending_calls < 16) {
+                        pending_calls[n_pending_calls].tc = tc;
+                        pending_calls[n_pending_calls].raw_xml = strdup(tc_buf);
+                        if (!st.raw && tty) {
+                            tool_renderer_render(&pending_calls[n_pending_calls].tr);
+                            st.total_lines += pending_calls[n_pending_calls].tr.rendered_lines;
+                            st.conv_lines += pending_calls[n_pending_calls].tr.rendered_lines;
+                            pending_calls[n_pending_calls].tr.rendered_lines = 0;
                         }
-                    } else {
-                        if (!st.raw && tty && tr.in_flight) {
-                            tool_renderer_finish(&tr);
-                        }
-                        tc_len = 0;
-                        tc_buf[0] = 0;
-                        if (is_eos) {
-                            gen++; hit_eos = 1; break;
-                        }
+                        n_pending_calls++;
+                    } else if (!st.raw && tty && n_pending_calls < 16 && pending_calls[n_pending_calls].tr.in_flight) {
+                        tool_renderer_finish(&pending_calls[n_pending_calls].tr);
                     }
+                    tc_len = 0;
+                    tc_buf[0] = 0;
                 }
                 continue;
             }
 
             if (bl > 0) {
                 if (!st.in_think && !in_tool_call) {
-                    turn_add_text(&cur_turn, buf, bl);
+                    if (!(n_pending_calls > 0 && is_all_whitespace(buf, bl))) {
+                        turn_add_text(&cur_turn, buf, bl);
+                    }
                 }
                 streamer_write(&st, buf, bl);
                 fflush(stdout);
@@ -1411,6 +1463,9 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     streamer_draw_footer(&st, gen + 1);
                 }
             }
+        }
+        for (int pi = 0; pi < n_pending_calls; pi++) {
+            free(pending_calls[pi].raw_xml);
         }
         double t2 = now();
         streamer_finish(&st);

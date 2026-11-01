@@ -54,6 +54,17 @@ static void test_parse(void) {
     CHECK(tools_parse_call(xml_attrs, &tc) == 1);
     CHECK(!strcmp(tc.func_name, "read_file"));
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/engine_int.h"));
+
+    /* Multiple sequential tool calls */
+    const char *xml_multi =
+        "<tool_call>\n<function=read_file>\n<parameter=path>src/model.c</parameter>\n</tool_call>\n"
+        "<tool_call>\n<function=read_file>\n<parameter=path>src/tools.h</parameter>\n</tool_call>";
+    tool_call tc1, tc2;
+    CHECK(tools_parse_call(xml_multi, &tc1) == 1);
+    CHECK(!strcmp(tool_get_param(&tc1, "path", ""), "src/model.c"));
+    const char *second = strstr(xml_multi, "</tool_call>") + 12;
+    CHECK(tools_parse_call(second, &tc2) == 1);
+    CHECK(!strcmp(tool_get_param(&tc2, "path", ""), "src/tools.h"));
 }
 
 static void test_exec_read_file(void) {
