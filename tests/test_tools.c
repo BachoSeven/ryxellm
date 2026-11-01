@@ -97,6 +97,94 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "only 21 lines were returned") != NULL);
     CHECK(strstr(out, "not the whole file") != NULL);
 
+    /* end_line = -1 reads whole file (both with start_line omitted and start_line = 1) */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "read_file");
+    strcpy(tc.params[0].name, "path");
+    strcpy(tc.params[0].value, "src/tools.h");
+    strcpy(tc.params[1].name, "end_line");
+    strcpy(tc.params[1].value, "-1");
+    tc.n_params = 2;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "     1 |") != NULL);
+    CHECK(strstr(out, "    36 | #endif") != NULL);
+    CHECK(strstr(out, "total lines") == NULL);
+
+    /* Negative start_line and end_line: last 5 lines (-5..-1) of 36-line src/tools.h -> lines 32..36 */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "read_file");
+    strcpy(tc.params[0].name, "path");
+    strcpy(tc.params[0].value, "src/tools.h");
+    strcpy(tc.params[1].name, "start_line");
+    strcpy(tc.params[1].value, "-5");
+    strcpy(tc.params[2].name, "end_line");
+    strcpy(tc.params[2].value, "-1");
+    tc.n_params = 3;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "    31 |") == NULL);
+    CHECK(strstr(out, "    32 |") != NULL);
+    CHECK(strstr(out, "    36 | #endif") != NULL);
+    CHECK(strstr(out, "total lines") == NULL);
+
+    /* Negative slice excluding last line (-5..-2) -> lines 32..35 with has_more notice */
+    strcpy(tc.params[2].value, "-2");
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "    32 |") != NULL);
+    CHECK(strstr(out, "    35 |") != NULL);
+    CHECK(strstr(out, "    36 |") == NULL);
+    CHECK(strstr(out, "lines 32-35 of 36 total lines") != NULL);
+
+    /* Negative start_line with omitted end_line (-4 -> 33..36) */
+    tc.n_params = 2;
+    strcpy(tc.params[1].value, "-4");
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "    32 |") == NULL);
+    CHECK(strstr(out, "    33 |") != NULL);
+    CHECK(strstr(out, "    36 | #endif") != NULL);
+
+    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..36) */
+    tc.n_params = 3;
+    strcpy(tc.params[1].value, "-100");
+    strcpy(tc.params[2].value, "-1");
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "     1 |") != NULL);
+    CHECK(strstr(out, "    36 | #endif") != NULL);
+
+    /* Inverted negative range (-2..-5 -> empty range) */
+    strcpy(tc.params[1].value, "-2");
+    strcpy(tc.params[2].value, "-5");
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "empty range") != NULL);
+
+    /* File without trailing newline with negative indices */
+    const char *tmp_notrail = "/tmp/test_lfmolith_notrail.txt";
+    FILE *f_nt = fopen(tmp_notrail, "wb");
+    if (f_nt) {
+        fputs("alpha\nbeta\ngamma", f_nt);
+        fclose(f_nt);
+        memset(&tc, 0, sizeof tc);
+        strcpy(tc.func_name, "read_file");
+        strcpy(tc.params[0].name, "path");
+        strcpy(tc.params[0].value, tmp_notrail);
+        strcpy(tc.params[1].name, "start_line");
+        strcpy(tc.params[1].value, "-2");
+        strcpy(tc.params[2].name, "end_line");
+        strcpy(tc.params[2].value, "-1");
+        tc.n_params = 3;
+        memset(out, 0, sizeof out);
+        CHECK(tools_execute(&tc, out, sizeof out) == 0);
+        CHECK(strstr(out, "     1 | alpha") == NULL);
+        CHECK(strstr(out, "     2 | beta") != NULL);
+        CHECK(strstr(out, "     3 | gamma") != NULL);
+        unlink(tmp_notrail);
+    }
+
     /* Binary file: ELF binary */
     memset(&tc, 0, sizeof tc);
     strcpy(tc.func_name, "read_file");

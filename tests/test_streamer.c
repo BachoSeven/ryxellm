@@ -413,6 +413,27 @@ static void test_display_modes(void) {
     fclose(mem);
     free(buf);
 
+    /* read_file with end_line=-1 (whole file and negative slice) */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    strcpy(tc.params[1].value, "1");
+    strcpy(tc.params[2].value, "-1");
+    render_compact_tool_line(mem, &tc, "line 1\nline 2\n");
+    fflush(mem);
+    CHECK(strstr(buf, "src/main.c\033[0m \033[2m(2 lines)") != NULL);
+    fclose(mem);
+    free(buf);
+
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    strcpy(tc.params[1].value, "-10");
+    strcpy(tc.params[2].value, "-1");
+    render_compact_tool_line(mem, &tc, "line 1\nline 2\n");
+    fflush(mem);
+    CHECK(strstr(buf, ":-10..EOF") != NULL);
+    fclose(mem);
+    free(buf);
+
     /* glob_files */
     buf = NULL;
     mem = open_memstream(&buf, &sz);

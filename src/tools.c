@@ -16,7 +16,7 @@
 
 static const char *READ_TOOLS_SCHEMA =
 "<tools>\n"
-"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
+"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
 "{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\").\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"max_results\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
 "{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"max_matches\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
 "</tools>";
@@ -367,6 +367,25 @@ static void get_binary_info(const char *path, const unsigned char *buf, size_t l
 }
 
 /* ---------- tool: read_file ---------- */
+static int count_file_lines(FILE *f) {
+    if (fseek(f, 0, SEEK_SET) != 0) return 0;
+    unsigned char buf[16384];
+    int lines = 0;
+    int has_bytes = 0;
+    unsigned char last = '\n';
+    size_t nr;
+    while ((nr = fread(buf, 1, sizeof buf, f)) > 0) {
+        has_bytes = 1;
+        for (size_t i = 0; i < nr; i++) {
+            if (buf[i] == '\n') lines++;
+        }
+        last = buf[nr - 1];
+    }
+    if (has_bytes && last != '\n') lines++;
+    fseek(f, 0, SEEK_SET);
+    return lines;
+}
+
 static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {
@@ -375,11 +394,10 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     }
     const char *s_line = tool_get_param(call, "start_line", "1");
     const char *e_line = tool_get_param(call, "end_line", "");
+    int start_line_omitted = (!s_line || !*s_line);
     int end_line_omitted = (!e_line || !*e_line);
-    int start = atoi(s_line);
-    if (start < 1) start = 1;
-    int end = (!end_line_omitted) ? atoi(e_line) : (start + 20);
-    if (end < start) end = start;
+    int raw_start = start_line_omitted ? 1 : atoi(s_line);
+    int raw_end = end_line_omitted ? 0 : atoi(e_line);
 
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -396,7 +414,35 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
         snprintf(out, cap, "error: '%s' appears to be a binary file (magic: %s, mime: %s)", path, desc, mime);
         return 1;
     }
-    fseek(f, 0, SEEK_SET);
+
+    int known_total = -1;
+    if (raw_start < 0 || (!end_line_omitted && raw_end < 0)) {
+        known_total = count_file_lines(f);
+    } else {
+        fseek(f, 0, SEEK_SET);
+    }
+
+    int start = (raw_start < 0) ? (known_total + raw_start + 1) : raw_start;
+    if (start < 1) start = 1;
+    int end;
+    if (end_line_omitted) {
+        end = start + 20;
+    } else if (raw_end < 0) {
+        end = known_total + raw_end + 1;
+    } else {
+        end = raw_end;
+    }
+
+    if (!end_line_omitted && end < start) {
+        int total_lines = (known_total >= 0) ? known_total : count_file_lines(f);
+        fclose(f);
+        if (total_lines == 0 || start > total_lines) {
+            snprintf(out, cap, "[empty file or start_line %d beyond end of file (%d lines)]\n", start, total_lines);
+        } else {
+            snprintf(out, cap, "[empty range: start_line %d > end_line %d (%d total lines)]\n", start, end, total_lines);
+        }
+        return 0;
+    }
 
     size_t pos = 0;
     int line_no = 0;
@@ -412,17 +458,41 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
             has_more = 1;
             break;
         }
-        int n = snprintf(out + pos, cap > pos ? cap - pos : 0, "%6d | %s", line_no, line);
-        if (n > 0) pos += (size_t)n;
-        lines_returned++;
-        if (pos >= cap - 256) {
+        size_t reserve = (cap > 512) ? 256 : 0;
+        size_t avail = (cap > pos + reserve) ? (cap - pos - reserve) : 0;
+        if (avail <= 1) {
             has_more = 1;
+            break;
+        }
+        int n = snprintf(out + pos, avail, "%6d | %s", line_no, line);
+        if (n > 0) {
+            if ((size_t)n >= avail) {
+                pos += avail - 1;
+                if (pos > 0 && out[pos - 1] != '\n' && pos + 1 < cap) {
+                    out[pos++] = '\n';
+                    out[pos] = '\0';
+                }
+                lines_returned++;
+                has_more = 1;
+                break;
+            }
+            pos += (size_t)n;
+        }
+        lines_returned++;
+        if (reserve > 0 && pos >= cap - reserve) {
+            /* Check if any lines remain in file */
+            if (getline(&line, &lcap, f) >= 0) {
+                line_no++;
+                has_more = 1;
+            }
             break;
         }
     }
 
     int total_lines = line_no;
-    if (has_more) {
+    if (known_total >= 0) {
+        total_lines = known_total;
+    } else if (has_more) {
         while ((len = getline(&line, &lcap, f)) >= 0) {
             total_lines++;
         }
@@ -437,7 +507,7 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
 
     if (end_line_omitted && has_more) {
         snprintf(out + pos, cap > pos ? cap - pos : 0,
-                 "\n... [end_line omitted: only %d lines were returned (lines %d-%d), not the whole file (%d total lines). Specify start_line and end_line to read more]\n",
+                 "\n... [end_line omitted: only %d lines were returned (lines %d-%d), not the whole file (%d total lines). Specify start_line and end_line (or end_line=-1 for whole file) to read more]\n",
                  lines_returned, start, start + lines_returned - 1, total_lines);
     } else if (has_more) {
         snprintf(out + pos, cap > pos ? cap - pos : 0,

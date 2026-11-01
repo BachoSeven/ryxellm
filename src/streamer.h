@@ -764,11 +764,18 @@ static inline void render_compact_tool_line(FILE *out, const tool_call *tc, cons
         if (path && *path) {
             fprintf(out, " \033[36m%s\033[0m", path);
         }
-        if (start && *start) {
-            if (end && *end) {
-                fprintf(out, "\033[34m:%s-%s\033[0m", start, end);
+        int has_s = (start && *start);
+        int has_e = (end && *end);
+        if (has_s || has_e) {
+            const char *s_disp = has_s ? start : "1";
+            if (has_e && !strcmp(end, "-1") && !strcmp(s_disp, "1")) {
+                /* Whole file: no range suffix needed */
+            } else if (has_e && !strcmp(end, "-1")) {
+                fprintf(out, s_disp[0] == '-' ? "\033[34m:%s..EOF\033[0m" : "\033[34m:%s-EOF\033[0m", s_disp);
+            } else if (has_e) {
+                fprintf(out, (s_disp[0] == '-' || end[0] == '-') ? "\033[34m:%s..%s\033[0m" : "\033[34m:%s-%s\033[0m", s_disp, end);
             } else {
-                fprintf(out, "\033[34m:%s+\033[0m", start);
+                fprintf(out, "\033[34m:%s+\033[0m", s_disp);
             }
         }
         int lcnt = 0;
