@@ -288,7 +288,9 @@ def main():
     parser.add_argument("--fps", type=int, default=20, help="Video framerate (default: 20)")
     parser.add_argument("--cols", type=int, default=100, help="Terminal columns (default: 100)")
     parser.add_argument("--rows", type=int, default=36, help="Terminal rows (default: 36)")
-    parser.add_argument("--theme", choices=["dark", "light"], default="dark", help="Color theme (default: dark)")
+    parser.add_argument("--theme", choices=["dark", "light"], default="light", help="Color theme (default: light)")
+    parser.add_argument("--dark", action="store_const", const="dark", dest="theme", help="Shorthand for --theme dark")
+    parser.add_argument("--light", action="store_const", const="light", dest="theme", help="Shorthand for --theme light")
     parser.add_argument("--hold", type=float, default=2.0, help="Seconds to hold final screen (default: 2.0)")
     parser.add_argument("--title", default=None, help="Window title text")
     parser.add_argument("--no-decor", action="store_true", help="Omit window chrome top bar")
@@ -305,6 +307,11 @@ def main():
         cmd = cmd[1:]
     if not cmd:
         parser.error("No command specified to run. Usage: tools/record.py [options] -- <command> [args...]")
+
+    # Forward theme to lfmolith debug if not explicitly provided
+    if len(cmd) >= 2 and os.path.basename(cmd[0]) == "lfmolith" and cmd[1] == "debug":
+        if not any(arg.startswith("--theme") or arg in ("--light", "--dark", "--no-light") for arg in cmd):
+            cmd = list(cmd) + [f"--theme={args.theme}"]
 
     # Resolve fonts
     font_reg, font_bld, font_fb = find_default_fonts()

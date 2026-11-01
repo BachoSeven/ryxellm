@@ -123,11 +123,14 @@ static int usage_cmd(const char *cmd, FILE *f) {
     if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
     if (!strcmp(cmd, "debug")) {
         fprintf(f,
-            "Usage: lfmolith debug (markdown-renderer | tool-renderer [--display MODE] [--tps N])\n\n"
+            "Usage: lfmolith debug (markdown-renderer | tool-renderer [--display MODE] [--tps N] [--theme THEME])\n\n"
             "Display sample markdown or tool calls through the streaming terminal renderer.\n\n"
             "Options:\n"
             "      --display MODE   Display mode: compact, standard, full (default: standard)\n"
-            "      --tps, --tg-tps N Token generation speed in tokens/s (default: 25)\n");
+            "      --tps, --tg-tps N Token generation speed in tokens/s (default: 25)\n"
+            "      --theme THEME    Theme override: light, dark (default: auto-detected)\n"
+            "      --light, --dark  Shorthand for --theme light / --theme dark\n"
+            "      --no-light       Shorthand for --theme dark\n");
         return 0;
     }
     usage_main(f);
@@ -1152,10 +1155,11 @@ static int cmd_bench(lfm_model *m, const opts *o) {
     return 0;
 }
 
-static int cmd_debug_markdown_renderer(double tps) {
+static int cmd_debug_markdown_renderer(double tps, int theme_override) {
     int tty = isatty(STDOUT_FILENO);
     chat_streamer st;
     streamer_init(&st, stdout, tty, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+    if (theme_override >= 0) st.is_light = theme_override;
 
     const char *sample =
         "# Overview of lfmolith\n\n"
@@ -1216,11 +1220,12 @@ static void debug_stream_text(chat_streamer *st, const char *text, int chunk_max
     }
 }
 
-static int cmd_debug_tool_renderer(display_mode mode, double tps) {
+static int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
     int tty = isatty(STDOUT_FILENO);
     chat_streamer st;
     streamer_init(&st, stdout, tty, 1, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
     st.disp_mode = mode;
+    if (theme_override >= 0) st.is_light = theme_override;
 
     if (tps <= 0.1) tps = 25.0;
     long delay_tok = (long)(1e9 / tps);
@@ -1500,6 +1505,7 @@ int main(int argc, char **argv) {
         display_mode disp = DISPLAY_MODE_STANDARD;
         double tps = 25.0;
         int tps_set = 0;
+        int theme_override = -1;
         for (int i = 2; i < argc; i++) {
             const char *a = argv[i];
             if (is_help(a)) {
@@ -1522,6 +1528,30 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "error: unsupported --display mode '%s' (supported: compact, standard, full)\n", v);
                     return 2;
                 }
+            } else if (!strcmp(a, "--theme")) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "error: --theme requires a value (light, dark)\n");
+                    return 2;
+                }
+                const char *v = argv[++i];
+                if (!strcmp(v, "light")) theme_override = 1;
+                else if (!strcmp(v, "dark")) theme_override = 0;
+                else {
+                    fprintf(stderr, "error: unsupported --theme '%s' (supported: light, dark)\n", v);
+                    return 2;
+                }
+            } else if (!strncmp(a, "--theme=", 8)) {
+                const char *v = a + 8;
+                if (!strcmp(v, "light")) theme_override = 1;
+                else if (!strcmp(v, "dark")) theme_override = 0;
+                else {
+                    fprintf(stderr, "error: unsupported --theme '%s' (supported: light, dark)\n", v);
+                    return 2;
+                }
+            } else if (!strcmp(a, "--light")) {
+                theme_override = 1;
+            } else if (!strcmp(a, "--dark") || !strcmp(a, "--no-light")) {
+                theme_override = 0;
             } else if (!strcmp(a, "--tps") || !strcmp(a, "--tg-tps")) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "error: %s requires a value\n", a);
@@ -1559,10 +1589,10 @@ int main(int argc, char **argv) {
             }
         }
         if (sub && !strcmp(sub, "markdown-renderer")) {
-            return cmd_debug_markdown_renderer(tps_set ? tps : 0.0);
+            return cmd_debug_markdown_renderer(tps_set ? tps : 0.0, theme_override);
         }
         if (sub && !strcmp(sub, "tool-renderer")) {
-            return cmd_debug_tool_renderer(disp, tps);
+            return cmd_debug_tool_renderer(disp, tps, theme_override);
         }
         usage_cmd("debug", stderr);
         return 2;
