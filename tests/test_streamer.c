@@ -32,19 +32,19 @@ static void test_markdown_formatting(void) {
     const char *s_code = "Here is `some_code()` inline.\n";
     streamer_write(&st, s_code, (int)strlen(s_code));
     fflush(mem);
-    CHECK(strstr(buf, "\033[48;2;136;136;136;38;2;0;0;0msome_code()\033[49;39m") != NULL);
+    CHECK(strstr(buf, "\033[47;30msome_code()\033[49;39m") != NULL);
 
     /* Test heading */
     const char *s_head = "# Section Title\n";
     streamer_write(&st, s_head, (int)strlen(s_head));
     fflush(mem);
-    CHECK(strstr(buf, "\033[1;4mSection Title\033[22;24m") != NULL);
+    CHECK(strstr(buf, "\033[1;94mSection Title\033[22;39m") != NULL);
 
     /* Test code block */
     const char *s_block = "```c\nint x = 42;\n```\n";
     streamer_write(&st, s_block, (int)strlen(s_block));
     fflush(mem);
-    CHECK(strstr(buf, "\033[48;2;136;136;136;38;2;0;0;0mint x = 42;\033[49;39m") != NULL);
+    CHECK(strstr(buf, "\033[47;30mint x = 42;\033[49;39m") != NULL);
 
     streamer_finish(&st);
     fclose(mem);

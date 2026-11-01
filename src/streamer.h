@@ -52,10 +52,10 @@ static inline void streamer_update_cols(chat_streamer *st) {
 static inline void streamer_reapply_styles(chat_streamer *st) {
     if (!st->tty) return;
     if (st->in_think) fputs("\033[2m", st->out);
-    if (st->is_heading) fputs("\033[1;4m", st->out);
+    if (st->is_heading) fputs("\033[1;94m", st->out);
     if (st->is_bold) fputs("\033[1m", st->out);
     if (st->is_italic) fputs("\033[3m", st->out);
-    if (st->in_inline_code || st->in_code_block) fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+    if (st->in_inline_code || st->in_code_block) fputs("\033[47;30m", st->out);
 }
 
 static inline void streamer_newline(chat_streamer *st) {
@@ -259,7 +259,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 if (p < end && *p == '\n') p++;
                 st->in_code_block = 1;
                 streamer_newline(st);
-                fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+                fputs("\033[47;30m", st->out);
             }
             continue;
         }
@@ -269,7 +269,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             p++;
             st->in_inline_code = !st->in_inline_code;
             if (st->in_inline_code) {
-                fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+                fputs("\033[47;30m", st->out);
             } else {
                 fputs("\033[49;39m", st->out);
                 streamer_reapply_styles(st);
@@ -283,12 +283,12 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             if (c == '\n') {
                 fputs("\033[49;39m", st->out);
                 streamer_newline(st);
-                if (st->in_code_block) fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+                if (st->in_code_block) fputs("\033[47;30m", st->out);
             } else {
                 if (st->col >= st->cols - 2) {
                     fputs("\033[49;39m", st->out);
                     streamer_newline(st);
-                    fputs("\033[48;2;136;136;136;38;2;0;0;0m", st->out);
+                    fputs("\033[47;30m", st->out);
                 }
                 fputc(c, st->out);
                 if ((c & 0xc0) != 0x80) st->col++;
@@ -305,7 +305,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 hp++;
                 p = hp;
                 st->is_heading = 1;
-                fputs("\033[1;4m", st->out);
+                fputs("\033[1;94m", st->out);
                 st->at_line_start = 0;
                 continue;
             }
@@ -360,7 +360,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         if (*p == '\n') {
             p++;
             if (st->is_heading) {
-                fputs("\033[22;24m", st->out);
+                fputs("\033[22;39m", st->out);
                 st->is_heading = 0;
             }
             streamer_newline(st);
