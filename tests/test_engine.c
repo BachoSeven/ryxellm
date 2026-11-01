@@ -133,17 +133,37 @@ static void test_fake_fill(void) {
 static void test_sampler(void) {
     float lg[V]; for (int i = 0; i < V; i++) lg[i] = (float)(i % 17) * 0.1f;
     lg[300] = 9.0f;
-    lfm_sampler sp; lfm_sampler_init(&sp, 0.0f, 40, 0.95f, 1);
+    lfm_sampler sp; lfm_sampler_init(&sp, 0.0f, 40, 0.95f, 0.0f, 1.0f, 64, 1);
     CHECK(lfm_sample(&sp, lg, V) == 300);
-    lfm_sampler_init(&sp, 1.0f, 1, 1.0f, 5);
+    lfm_sampler_init(&sp, 1.0f, 1, 1.0f, 0.0f, 1.0f, 64, 5);
     for (int i = 0; i < 50; i++) CHECK(lfm_sample(&sp, lg, V) == 300);          /* top-k 1 */
-    lfm_sampler_init(&sp, 1.0f, 40, 0.01f, 5);
+    lfm_sampler_init(&sp, 1.0f, 40, 0.01f, 0.0f, 1.0f, 64, 5);
     for (int i = 0; i < 50; i++) CHECK(lfm_sample(&sp, lg, V) == 300);          /* tiny top-p */
     float two[V]; for (int i = 0; i < V; i++) two[i] = -50.0f; two[10] = 0.0f; two[20] = 0.0f;
     int c10 = 0, c20 = 0, other = 0;
-    lfm_sampler_init(&sp, 1.0f, 0, 1.0f, 99);
+    lfm_sampler_init(&sp, 1.0f, 0, 1.0f, 0.0f, 1.0f, 64, 99);
     for (int i = 0; i < 2000; i++) { int t = lfm_sample(&sp, two, V); if (t == 10) c10++; else if (t == 20) c20++; else other++; }
     CHECK_MSG(c10 > 800 && c20 > 800 && other == 0, "c10=%d c20=%d other=%d", c10, c20, other);
+
+    /* Test min-p cutoff */
+    float mp_lg[V]; for (int i = 0; i < V; i++) mp_lg[i] = -100.0f;
+    mp_lg[100] = 10.0f;
+    mp_lg[200] = 9.0f; /* 9.0 < 10.0 + log(0.5) ≈ 9.307 */
+    lfm_sampler_init(&sp, 1.0f, 50, 1.0f, 0.5f, 1.0f, 64, 1);
+    for (int i = 0; i < 50; i++) CHECK(lfm_sample(&sp, mp_lg, V) == 100);
+
+    /* Test repeat penalty */
+    float rp_lg[V]; for (int i = 0; i < V; i++) rp_lg[i] = -100.0f;
+    rp_lg[50] = 10.0f;
+    rp_lg[60] = 9.2f;
+    lfm_sampler_init(&sp, 0.0f, 50, 1.0f, 0.0f, 1.2f, 64, 1);
+    lfm_sampler_accept(&sp, 50); /* 50 penalized: 10.0 / 1.2 ≈ 8.33 < 9.2 */
+    CHECK(lfm_sample(&sp, rp_lg, V) == 60);
+
+    /* After reset, 50 wins again */
+    rp_lg[50] = 10.0f; rp_lg[60] = 9.2f;
+    lfm_sampler_reset(&sp);
+    CHECK(lfm_sample(&sp, rp_lg, V) == 50);
 }
 
 int main(void) {

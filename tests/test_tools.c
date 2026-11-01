@@ -1,6 +1,7 @@
 #include "../src/tools.h"
 #include "check.h"
 #include <string.h>
+#include <unistd.h>
 
 static void test_schema(void) {
     const char *s = tools_read_schema();
@@ -41,6 +42,18 @@ static void test_parse(void) {
     /* Incomplete / invalid XML */
     CHECK(tools_parse_call("<tool_call>", &tc) == 0);
     CHECK(tools_parse_call("<tool_call><function=foo></tool_call>", &tc) == 0);
+
+    /* Tool call omitting </function> */
+    const char *xml_no_fn_close = "<tool_call>\n<function=read_file>\n<parameter=path>src/engine_int.h</parameter>\n</tool_call>";
+    CHECK(tools_parse_call(xml_no_fn_close, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/engine_int.h"));
+
+    /* Tool call with name attributes */
+    const char *xml_attrs = "<tool_call>\n<function name=\"read_file\">\n<parameter name=\"path\">src/engine_int.h</parameter>\n</tool_call>";
+    CHECK(tools_parse_call(xml_attrs, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/engine_int.h"));
 }
 
 static void test_exec_read_file(void) {
@@ -66,6 +79,55 @@ static void test_exec_read_file(void) {
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "error") != NULL);
+
+    /* end_line omitted on file with >20 lines (src/tools.h has 36 lines) */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "read_file");
+    strcpy(tc.params[0].name, "path");
+    strcpy(tc.params[0].value, "src/tools.h");
+    strcpy(tc.params[1].name, "start_line");
+    strcpy(tc.params[1].value, "1");
+    tc.n_params = 2;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "1 |") != NULL);
+    CHECK(strstr(out, "21 |") != NULL);
+    CHECK(strstr(out, "22 |") == NULL);
+    CHECK(strstr(out, "end_line omitted") != NULL);
+    CHECK(strstr(out, "only 21 lines were returned") != NULL);
+    CHECK(strstr(out, "not the whole file") != NULL);
+
+    /* Binary file: ELF binary */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "read_file");
+    strcpy(tc.params[0].name, "path");
+    strcpy(tc.params[0].value, "bin/lfmolith");
+    tc.n_params = 1;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) != 0);
+    CHECK(strstr(out, "binary file") != NULL);
+    CHECK(strstr(out, "magic:") != NULL);
+    CHECK(strstr(out, "mime:") != NULL);
+    CHECK(strstr(out, "ELF") != NULL);
+
+    /* Synthetic PNG file */
+    const char *tmp_png = "/tmp/test_lfmolith_sample.png";
+    FILE *f_png = fopen(tmp_png, "wb");
+    if (f_png) {
+        const unsigned char png_hdr[] = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
+        fwrite(png_hdr, 1, sizeof(png_hdr) - 1, f_png);
+        fclose(f_png);
+        memset(&tc, 0, sizeof tc);
+        strcpy(tc.func_name, "read_file");
+        strcpy(tc.params[0].name, "path");
+        strcpy(tc.params[0].value, tmp_png);
+        tc.n_params = 1;
+        memset(out, 0, sizeof out);
+        CHECK(tools_execute(&tc, out, sizeof out) != 0);
+        CHECK(strstr(out, "binary file") != NULL);
+        CHECK(strstr(out, "image/png") != NULL);
+        unlink(tmp_png);
+    }
 }
 
 static void test_exec_glob(void) {

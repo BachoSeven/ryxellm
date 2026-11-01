@@ -21,6 +21,63 @@
 #define HEADING_STYLE    "\033[1;38;2;255;255;255;48;2;30;100;210m"
 #define HEADING_RESET    "\033[22;39;49m"
 
+typedef enum {
+    DISPLAY_MODE_STANDARD = 0,
+    DISPLAY_MODE_FULL,
+    DISPLAY_MODE_COMPACT,
+    DISPLAY_MODE_COUNT
+} display_mode;
+
+static inline const char *display_mode_name(display_mode mode) {
+    switch (mode) {
+        case DISPLAY_MODE_STANDARD: return "standard";
+        case DISPLAY_MODE_FULL:     return "full";
+        case DISPLAY_MODE_COMPACT:  return "compact";
+        default:                    return "standard";
+    }
+}
+
+typedef struct {
+    int is_dim;
+    const char *base_style;     /* e.g. "\033[2m" for dim, "" for normal */
+    const char *heading_style;  /* e.g. muted blue for dim, bright blue for normal */
+    const char *heading_reset;
+    const char *code_style;     /* e.g. dimmed code bg for dim, normal code bg for normal */
+    const char *code_reset;
+    const char *bold_style;     /* "\033[1m" */
+    const char *bold_reset;     /* "\033[22;2m" for dim, "\033[22m" for normal */
+    const char *italic_style;   /* "\033[3m" */
+    const char *italic_reset;   /* "\033[23;2m" for dim, "\033[23m" for normal */
+} markdown_palette;
+
+static inline markdown_palette streamer_get_palette(int is_light, int is_dim) {
+    markdown_palette pal;
+    pal.is_dim = is_dim;
+    if (is_dim) {
+        pal.base_style    = "\033[2m";
+        pal.heading_style = "\033[2;1;38;2;230;230;230;48;2;45;75;130m";
+        pal.heading_reset = "\033[22;39;49;2m";
+        pal.code_style    = is_light ? "\033[2;48;2;230;230;230;38;2;60;60;60m"
+                                     : "\033[2;48;2;40;44;52;38;2;190;190;190m";
+        pal.code_reset    = "\033[49;39;2m";
+        pal.bold_style    = "\033[1m";
+        pal.bold_reset    = "\033[22;2m";
+        pal.italic_style  = "\033[3m";
+        pal.italic_reset  = "\033[23;2m";
+    } else {
+        pal.base_style    = "";
+        pal.heading_style = HEADING_STYLE;
+        pal.heading_reset = HEADING_RESET;
+        pal.code_style    = is_light ? CODE_STYLE_LIGHT : CODE_STYLE_DARK;
+        pal.code_reset    = CODE_RESET;
+        pal.bold_style    = "\033[1m";
+        pal.bold_reset    = "\033[22m";
+        pal.italic_style  = "\033[3m";
+        pal.italic_reset  = "\033[23m";
+    }
+    return pal;
+}
+
 typedef struct {
     FILE *out;
     int tty;
@@ -30,8 +87,9 @@ typedef struct {
     int is_light;
     int in_think;
     int think_rendered_lines;
-    char think_buf[8192];
+    char *think_buf;
     int think_len;
+    int think_cap;
     void (*pp_cb)(void *user, int cur, int total, double t0, int ctx_pos, int max_ctx);
     void *pp_user;
     int in_code_block;
@@ -53,7 +111,22 @@ typedef struct {
     const void *session_ptr;
     char pending[32];
     int n_pending;
+    int total_lines; /* lines committed by this streamer */
+    int conv_lines;  /* full conversation lines count */
+    display_mode disp_mode;
+    double t_think_start;
+    double think_duration;
+    void (*on_think_finish_cb)(void *user, const char *think_text, int len, double duration);
+    void *think_finish_user;
 } chat_streamer;
+
+static inline int streamer_total_lines(const chat_streamer *st) {
+    return st ? st->total_lines : 0;
+}
+
+static inline int streamer_conv_lines(const chat_streamer *st) {
+    return st ? st->conv_lines : 0;
+}
 
 static inline int streamer_get_terminal_cols(void) {
     struct winsize ws;
@@ -138,20 +211,29 @@ static inline const char *streamer_code_style(const chat_streamer *st) {
 
 static inline void streamer_reapply_styles(chat_streamer *st) {
     if (!st->tty) return;
-    if (st->in_think) fputs("\033[2m", st->out);
-    if (st->is_heading) fputs(HEADING_STYLE, st->out);
-    if (st->is_bold) fputs("\033[1m", st->out);
-    if (st->is_italic) fputs("\033[3m", st->out);
-    if (st->in_inline_code || st->in_code_block) fputs(streamer_code_style(st), st->out);
+    markdown_palette pal = streamer_get_palette(st->is_light, st->in_think);
+    if (pal.base_style[0]) fputs(pal.base_style, st->out);
+    if (st->is_heading) fputs(pal.heading_style, st->out);
+    if (st->is_bold) fputs(pal.bold_style, st->out);
+    if (st->is_italic) fputs(pal.italic_style, st->out);
+    if (st->in_inline_code || st->in_code_block) fputs(pal.code_style, st->out);
 }
 
 static inline void streamer_newline(chat_streamer *st) {
     if (st->tty) {
+        if (st->is_heading) {
+            markdown_palette pal = streamer_get_palette(st->is_light, st->in_think);
+            fputc(' ', st->out);
+            fputs(pal.heading_reset, st->out);
+            st->is_heading = 0;
+        }
         fputs("\033[0m\r\n\033[2K\r\n\033[A\r", st->out);
         streamer_reapply_styles(st);
     } else {
         fputc('\n', st->out);
     }
+    st->total_lines++;
+    st->conv_lines++;
     st->col = 0;
     st->at_line_start = 1;
     st->is_heading = 0;
@@ -226,14 +308,38 @@ typedef struct {
     int len;
 } think_text_row;
 
-static inline int streamer_wrap_rows(const char *text, int text_len, int max_w, think_text_row *rows, int max_rows) {
+static inline int utf8_char_len(unsigned char c) {
+    if ((c & 0x80) == 0) return 1;
+    if ((c & 0xe0) == 0xc0) return 2;
+    if ((c & 0xf0) == 0xe0) return 3;
+    if ((c & 0xf8) == 0xf0) return 4;
+    return 1;
+}
+
+static inline int utf8_skip_chars(const char *p, int len, int n_chars) {
+    int off = 0;
+    for (int i = 0; i < n_chars && off < len; i++) {
+        int clen = utf8_char_len((unsigned char)p[off]);
+        if (off + clen > len) {
+            off = len;
+            break;
+        }
+        off += clen;
+    }
+    return off;
+}
+
+static inline int streamer_wrap_rows(const char *text, int text_len, int max_w, think_text_row *rows, int max_rows, int *total_rows_out) {
+    if (total_rows_out) *total_rows_out = 0;
     if (text_len <= 0 || max_w <= 0) return 0;
     int n = 0;
+    int total = 0;
     const char *p = text;
     const char *end = text + text_len;
 
     while (p < end) {
         if (*p == '\n') {
+            total++;
             if (n < max_rows) {
                 rows[n].p = p;
                 rows[n].len = 0;
@@ -251,6 +357,7 @@ static inline int streamer_wrap_rows(const char *text, int text_len, int max_w, 
         int line_len = nl ? (int)(nl - p) : (int)(end - p);
 
         if (line_len <= max_w) {
+            total++;
             if (n < max_rows) {
                 rows[n].p = p;
                 rows[n].len = line_len;
@@ -270,6 +377,7 @@ static inline int streamer_wrap_rows(const char *text, int text_len, int max_w, 
                     break;
                 }
             }
+            total++;
             if (n < max_rows) {
                 rows[n].p = p;
                 rows[n].len = break_at;
@@ -283,7 +391,125 @@ static inline int streamer_wrap_rows(const char *text, int text_len, int max_w, 
             while (p < end && (*p == ' ' || *p == '\t')) p++;
         }
     }
+    if (total_rows_out) *total_rows_out = total;
     return n;
+}
+
+static inline void streamer_render_markdown_slice(FILE *out, const char *p, int len, const markdown_palette *pal, int at_line_start) {
+    if (len <= 0) return;
+    const char *orig_p = p;
+    const char *end = p + len;
+    int in_code = 0;
+    int in_bold = 0;
+    int in_italic = 0;
+    int in_heading = 0;
+
+    /* Check for heading at line start (allow up to 3 leading spaces) */
+    if (at_line_start) {
+        const char *sp = p;
+        while (sp < end && (*sp == ' ' || *sp == '\t') && (sp - p) < 4) sp++;
+        if (sp < end && *sp == '#') {
+            const char *hp = sp;
+            while (hp < end && *hp == '#') hp++;
+            if (hp < end && *hp == ' ') {
+                in_heading = 1;
+                while (p < sp) fputc(*p++, out);
+                fputs(pal->heading_style, out);
+                fputc(' ', out);
+                while (p <= hp) fputc(*p++, out);
+            }
+        } else if (sp < end && (*sp == '*' || *sp == '-') && sp + 1 < end && sp[1] == ' ') {
+            /* Bullet at start of line */
+            while (p < sp) fputc(*p++, out);
+            fputs("• ", out);
+            p = sp + 2;
+        }
+    }
+
+    while (p < end) {
+        /* Inline code: ` */
+        if (*p == '`' && !in_heading) {
+            p++;
+            in_code = !in_code;
+            if (in_code) {
+                fputs(pal->code_style, out);
+            } else {
+                fputs(pal->code_reset, out);
+            }
+            continue;
+        }
+
+        if (in_code) {
+            fputc(*p++, out);
+            continue;
+        }
+
+        /* Bold: ** */
+        if (end - p >= 2 && p[0] == '*' && p[1] == '*') {
+            p += 2;
+            in_bold = !in_bold;
+            if (in_bold) {
+                fputs(pal->bold_style, out);
+            } else {
+                fputs(pal->bold_reset, out);
+            }
+            continue;
+        }
+
+        /* Italic: * or _ (avoid matching inside snake_case) */
+        if (*p == '*' || (*p == '_' && !(p > orig_p && isalnum((unsigned char)*(p - 1)) && p + 1 < end && isalnum((unsigned char)*(p + 1))))) {
+            p++;
+            in_italic = !in_italic;
+            if (in_italic) {
+                fputs(pal->italic_style, out);
+            } else {
+                fputs(pal->italic_reset, out);
+            }
+            continue;
+        }
+
+        fputc(*p++, out);
+    }
+
+    if (in_code) fputs(pal->code_reset, out);
+    if (in_bold) fputs(pal->bold_reset, out);
+    if (in_italic) fputs(pal->italic_reset, out);
+    if (in_heading) {
+        fputc(' ', out);
+        fputs(pal->heading_reset, out);
+    }
+}
+
+static inline void streamer_append_think(chat_streamer *st, const char *p, int len) {
+    if (!st || len <= 0) return;
+    if (st->think_len + len + 1 > st->think_cap) {
+        int new_cap = st->think_cap ? st->think_cap * 2 : 8192;
+        while (new_cap < st->think_len + len + 1) {
+            new_cap *= 2;
+        }
+        char *nb = (char *)realloc(st->think_buf, (size_t)new_cap);
+        if (!nb) {
+            /* Fallback if realloc fails: slide window preserving recent lines */
+            int keep = (st->think_cap > 4096) ? 4096 : st->think_cap;
+            if (st->think_buf && keep > 0 && st->think_len > keep) {
+                int drop = st->think_len - keep;
+                memmove(st->think_buf, st->think_buf + drop, (size_t)keep);
+                st->think_len = keep;
+                st->think_buf[st->think_len] = 0;
+            }
+            if (st->think_buf && st->think_len + len + 1 <= st->think_cap) {
+                memcpy(st->think_buf + st->think_len, p, (size_t)len);
+                st->think_len += len;
+                st->think_buf[st->think_len] = 0;
+            }
+            return;
+        }
+        st->think_buf = nb;
+        st->think_cap = new_cap;
+    }
+    memcpy(st->think_buf + st->think_len, p, (size_t)len);
+    st->think_len += len;
+    st->think_buf[st->think_len] = 0;
 }
 
 static inline void streamer_render_think(chat_streamer *st) {
@@ -291,7 +517,8 @@ static inline void streamer_render_think(chat_streamer *st) {
     int max_w = st->cols - 4;
     if (max_w < 10) max_w = 10;
     think_text_row rows[5];
-    int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, 5);
+    int total_rows = 0;
+    int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, 5, &total_rows);
 
     if (st->think_rendered_lines > 0) {
         fprintf(st->out, "\033[%dA\r\033[J", st->think_rendered_lines);
@@ -301,12 +528,24 @@ static inline void streamer_render_think(chat_streamer *st) {
     double tn = streamer_now();
     double frac = tn - (long long)tn;
     const char *hg = (frac < 0.25) ? "⧗" : "⧖";
+    markdown_palette pal = streamer_get_palette(st->is_light, 1);
 
     for (int i = 0; i < n; i++) {
         if (i == 0) {
-            fprintf(st->out, "\033[2m%s %.*s\033[0m\n", hg, rows[i].len, rows[i].p);
+            if (total_rows >= 6) {
+                int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
+                fprintf(st->out, "\033[2m%s ...", hg);
+                streamer_render_markdown_slice(st->out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
+                fputs("\033[0m\n", st->out);
+            } else {
+                fprintf(st->out, "\033[2m%s ", hg);
+                streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &pal, 1);
+                fputs("\033[0m\n", st->out);
+            }
         } else {
-            fprintf(st->out, "\033[2m  %.*s\033[0m\n", rows[i].len, rows[i].p);
+            fputs("\033[2m  ", st->out);
+            streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &pal, 1);
+            fputs("\033[0m\n", st->out);
         }
     }
 
@@ -322,25 +561,105 @@ static inline void streamer_render_think(chat_streamer *st) {
     st->think_rendered_lines = n;
 }
 
+static inline int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal) {
+    if (text_len <= 0 || max_w <= 0) return 0;
+    const char *p = text;
+    const char *end = text + text_len;
+    int line_idx = 0;
+
+    while (p < end) {
+        if (*p == '\n') {
+            if (line_idx == 0) fputs("\033[2m⧖ \033[0m\n", out);
+            else fputs("\033[2m  \033[0m\n", out);
+            line_idx++;
+            p++;
+            continue;
+        }
+
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        int line_len = nl ? (int)(nl - p) : (int)(end - p);
+
+        if (line_len <= max_w) {
+            if (line_idx == 0) fputs("\033[2m⧖ ", out);
+            else fputs("\033[2m  ", out);
+            streamer_render_markdown_slice(out, p, line_len, pal, 1);
+            fputs("\033[0m\n", out);
+            line_idx++;
+            p += line_len;
+            if (p < end && *p == '\n') p++;
+        } else {
+            int break_at = max_w;
+            for (int i = max_w; i >= max_w / 2; i--) {
+                if (p[i] == ' ' || p[i] == '\t') {
+                    break_at = i;
+                    break;
+                }
+            }
+            if (line_idx == 0) fputs("\033[2m⧖ ", out);
+            else fputs("\033[2m  ", out);
+            streamer_render_markdown_slice(out, p, break_at, pal, 1);
+            fputs("\033[0m\n", out);
+            line_idx++;
+            p += break_at;
+            while (p < end && (*p == ' ' || *p == '\t')) p++;
+        }
+    }
+    return line_idx;
+}
+
+static inline int streamer_render_think_block(FILE *out, int cols, int is_light, display_mode mode, const char *think_text, int think_len, double duration) {
+    if (mode == DISPLAY_MODE_COMPACT) {
+        fprintf(out, "\033[2m⧖ Thought for %.1fs\033[0m\n", duration > 0.0 ? duration : 0.0);
+        return 1;
+    }
+    markdown_palette pal = streamer_get_palette(is_light, 1);
+    int max_w = cols - 4;
+    if (max_w < 10) max_w = 10;
+    if (mode == DISPLAY_MODE_FULL) {
+        return streamer_render_full_think(out, think_text, think_len, max_w, &pal);
+    }
+    /* DISPLAY_MODE_STANDARD */
+    think_text_row rows[5];
+    int total_rows = 0;
+    int n = streamer_wrap_rows(think_text, think_len, max_w, rows, 5, &total_rows);
+    for (int i = 0; i < n; i++) {
+        if (i == 0) {
+            if (total_rows >= 6) {
+                int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
+                fprintf(out, "\033[2m⧖ ...");
+                streamer_render_markdown_slice(out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
+                fputs("\033[0m\n", out);
+            } else {
+                fputs("\033[2m⧖ ", out);
+                streamer_render_markdown_slice(out, rows[i].p, rows[i].len, &pal, 1);
+                fputs("\033[0m\n", out);
+            }
+        } else {
+            fputs("\033[2m  ", out);
+            streamer_render_markdown_slice(out, rows[i].p, rows[i].len, &pal, 1);
+            fputs("\033[0m\n", out);
+        }
+    }
+    return n;
+}
+
 static inline void streamer_finish_think(chat_streamer *st) {
     if (st->in_think) {
+        double dur = streamer_now() - st->t_think_start;
+        st->think_duration = dur;
+        if (st->on_think_finish_cb) {
+            st->on_think_finish_cb(st->think_finish_user, st->think_buf, st->think_len, dur);
+        }
         if (!st->raw && st->tty) {
             if (st->think_rendered_lines > 0) {
                 fprintf(st->out, "\033[%dA\r\033[J", st->think_rendered_lines);
             } else {
                 fprintf(st->out, "\r\033[J");
             }
-            int max_w = st->cols - 4;
-            if (max_w < 10) max_w = 10;
-            think_text_row rows[5];
-            int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, 5);
-            for (int i = 0; i < n; i++) {
-                if (i == 0) {
-                    fprintf(st->out, "\033[2m⧖ %.*s\033[0m\n", rows[i].len, rows[i].p);
-                } else {
-                    fprintf(st->out, "\033[2m  %.*s\033[0m\n", rows[i].len, rows[i].p);
-                }
-            }
+            int n = streamer_render_think_block(st->out, st->cols, st->is_light, st->disp_mode,
+                                               st->think_buf, st->think_len, dur);
+            st->total_lines += n;
+            st->conv_lines += n;
             st->think_rendered_lines = 0;
             st->think_len = 0;
             st->in_think = 0;
@@ -351,11 +670,19 @@ static inline void streamer_finish_think(chat_streamer *st) {
             streamer_draw_footer(st, st->gen);
         } else if (st->tty) {
             fputs("</think>\033[0m\n", st->out);
+            st->total_lines++;
+            st->conv_lines++;
+            st->think_rendered_lines = 0;
+            st->think_len = 0;
             st->in_think = 0;
             st->col = 0;
             st->at_line_start = 1;
         } else {
             fputs("</think>\n", st->out);
+            st->total_lines++;
+            st->conv_lines++;
+            st->think_rendered_lines = 0;
+            st->think_len = 0;
             st->in_think = 0;
             st->col = 0;
             st->at_line_start = 1;
@@ -367,10 +694,81 @@ typedef struct {
     chat_streamer *st;
     tool_call tc;
     char resp_preview[2048];
+    const char *full_resp;
     char progress_line[128];
     int rendered_lines;
     int in_flight;
 } tool_renderer;
+
+static inline void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
+    const char *fn = tc->func_name[0] ? tc->func_name : "tool";
+    fputs("\033[32m●\033[0m \033[1m", out);
+    fputs(fn, out);
+    fputs("\033[0m", out);
+
+    if (!strcmp(fn, "read_file")) {
+        const char *path = tool_get_param(tc, "path", "");
+        const char *start = tool_get_param(tc, "start_line", NULL);
+        const char *end = tool_get_param(tc, "end_line", NULL);
+        if (path && *path) {
+            fprintf(out, " \033[36m%s\033[0m", path);
+        }
+        if (start && *start) {
+            if (end && *end) {
+                fprintf(out, "\033[33m:%s-%s\033[0m", start, end);
+            } else {
+                fprintf(out, "\033[33m:%s+\033[0m", start);
+            }
+        }
+        int lcnt = 0;
+        if (res) {
+            for (const char *cp = res; *cp; cp++) if (*cp == '\n') lcnt++;
+        }
+        fprintf(out, " \033[2m(%d lines)\033[0m\n", lcnt);
+    } else if (!strcmp(fn, "glob_files")) {
+        const char *pat = tool_get_param(tc, "pattern", "*");
+        const char *path = tool_get_param(tc, "path", ".");
+        fprintf(out, " \033[32m\"%s\"\033[0m", pat);
+        if (path && strcmp(path, ".")) {
+            fprintf(out, " in \033[36m%s\033[0m", path);
+        }
+        int cnt = 0;
+        if (res) {
+            const char *cp = res;
+            while (*cp) {
+                const char *nl = strchr(cp, '\n');
+                if (nl != cp) cnt++;
+                if (!nl) break;
+                cp = nl + 1;
+            }
+        }
+        fprintf(out, " \033[2m(%d files)\033[0m\n", cnt);
+    } else if (!strcmp(fn, "grep_files")) {
+        const char *pat = tool_get_param(tc, "pattern", "");
+        const char *path = tool_get_param(tc, "path", ".");
+        fprintf(out, " \033[32m\"%s\"\033[0m", pat);
+        if (path && strcmp(path, ".")) {
+            fprintf(out, " in \033[36m%s\033[0m", path);
+        }
+        int cnt = 0;
+        if (res) {
+            const char *cp = res;
+            while (*cp) {
+                const char *nl = strchr(cp, '\n');
+                if (nl != cp) cnt++;
+                if (!nl) break;
+                cp = nl + 1;
+            }
+        }
+        fprintf(out, " \033[2m(%d matches)\033[0m\n", cnt);
+    } else {
+        for (int i = 0; i < tc->n_params && i < 2; i++) {
+            fprintf(out, " %s=%s", tc->params[i].name, tc->params[i].value);
+        }
+        size_t sz = res ? strlen(res) : 0;
+        fprintf(out, " \033[2m(%zu bytes)\033[0m\n", sz);
+    }
+}
 
 static inline void tool_renderer_init(tool_renderer *tr, chat_streamer *st) {
     memset(tr, 0, sizeof *tr);
@@ -481,6 +879,25 @@ static inline int tool_renderer_render(tool_renderer *tr) {
         fprintf(out, "\033[%dA\r\033[J", tr->rendered_lines);
     }
 
+    display_mode mode = tr->st ? tr->st->disp_mode : DISPLAY_MODE_STANDARD;
+
+    if (mode == DISPLAY_MODE_COMPACT) {
+        if (tr->in_flight) {
+            const char *fn = tr->tc.func_name[0] ? tr->tc.func_name : "...";
+            fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
+            const char *path = tool_get_param(&tr->tc, "path", NULL);
+            const char *pat = tool_get_param(&tr->tc, "pattern", NULL);
+            if (path && *path) fprintf(out, " \033[36m%s\033[0m", path);
+            else if (pat && *pat) fprintf(out, " \033[32m\"%s\"\033[0m", pat);
+            fputs(" ...\n", out);
+        } else {
+            render_compact_tool_line(out, &tr->tc, tr->full_resp);
+        }
+        fflush(out);
+        tr->rendered_lines = 1;
+        return 1;
+    }
+
     int lines = 0;
 
     /* Line 1: circle + tool name */
@@ -512,8 +929,19 @@ static inline int tool_renderer_render(tool_renderer *tr) {
         lines++;
     }
 
-    /* Response preview lines (if any) */
-    if (tr->resp_preview[0]) {
+    /* Response lines */
+    if (mode == DISPLAY_MODE_FULL && tr->full_resp && tr->full_resp[0]) {
+        const char *p = tr->full_resp;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            int len = nl ? (int)(nl - p) : (int)strlen(p);
+            fprintf(out, "  %.*s\n", len, p);
+            lines++;
+            if (!nl) break;
+            p = nl + 1;
+            if (*p == 0) break;
+        }
+    } else if (tr->resp_preview[0]) {
         const char *p = tr->resp_preview;
         while (*p) {
             const char *nl = strchr(p, '\n');
@@ -543,18 +971,84 @@ static inline void tool_renderer_update_stream(tool_renderer *tr, const char *tc
 }
 
 static inline void tool_renderer_set_response(tool_renderer *tr, const char *res) {
+    tr->full_resp = res;
     int max_w = tr->st ? (tr->st->cols - 4) : 76;
     if (max_w < 10) max_w = 10;
     format_response_preview(res, max_w, tr->resp_preview, sizeof(tr->resp_preview));
     tool_renderer_render(tr);
 }
 
+static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res, int pp_toks, double pp_speed) {
+    if (mode == DISPLAY_MODE_COMPACT) {
+        render_compact_tool_line(out, tc, res);
+        return 1;
+    }
+    int max_w = cols - 4;
+    if (max_w < 10) max_w = 10;
+    int lines = 0;
+    const char *fn = tc->func_name[0] ? tc->func_name : "tool";
+    fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m\n", fn);
+    lines++;
+    for (int i = 0; i < tc->n_params; i++) {
+        char val_buf[256];
+        int vlen = (int)strlen(tc->params[i].value);
+        int avail = max_w - (int)strlen(tc->params[i].name) - 1;
+        if (avail < 5) avail = 5;
+        if (avail >= (int)sizeof(val_buf)) avail = (int)sizeof(val_buf) - 1;
+        if (vlen > avail) {
+            int clip = avail - 3 > 0 ? avail - 3 : 1;
+            snprintf(val_buf, sizeof(val_buf), "%.*s...", clip, tc->params[i].value);
+        } else {
+            snprintf(val_buf, sizeof(val_buf), "%.*s", (int)sizeof(val_buf) - 1, tc->params[i].value);
+        }
+        fprintf(out, "  \033[36m%s\033[0m %s%s\033[0m\n",
+                tc->params[i].name,
+                tool_param_val_color(val_buf),
+                val_buf);
+        lines++;
+    }
+    if (mode == DISPLAY_MODE_FULL && res && res[0]) {
+        const char *p = res;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            int len = nl ? (int)(nl - p) : (int)strlen(p);
+            fprintf(out, "  %.*s\n", len, p);
+            lines++;
+            if (!nl) break;
+            p = nl + 1;
+            if (*p == 0) break;
+        }
+    } else {
+        char preview[2048];
+        format_response_preview(res, max_w, preview, sizeof(preview));
+        const char *p = preview;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            int len = nl ? (int)(nl - p) : (int)strlen(p);
+            fprintf(out, "%.*s\n", len, p);
+            lines++;
+            if (!nl) break;
+            p = nl + 1;
+            if (*p == 0) break;
+        }
+    }
+    if (pp_toks > 0 || pp_speed > 0.0) {
+        fprintf(out, "  \033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_toks, pp_speed);
+        lines++;
+    }
+    return lines;
+}
+
 static inline void tool_renderer_finish(tool_renderer *tr, int pp_toks, double pp_speed) {
     tr->in_flight = 0;
     snprintf(tr->progress_line, sizeof(tr->progress_line),
              "\033[2m[pp %d @ %.1f tok/s]\033[0m", pp_toks, pp_speed);
-    tool_renderer_render(tr);
+    int lines = tool_renderer_render(tr);
     tr->rendered_lines = 0; /* Finalize: do not erase in future renders */
+    if (tr->st) {
+        tr->st->total_lines += lines;
+        tr->st->conv_lines += lines;
+    }
 }
 
 static inline void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_pos, int max_ctx) {
@@ -600,6 +1094,7 @@ static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int thin
     if (tty) {
         if (think) {
             st->in_think = 1;
+            st->t_think_start = streamer_now();
             if (raw) {
                 fputs("\r\n\033[A\r", st->out);
                 fputs("\033[2m<think>", st->out);
@@ -631,6 +1126,7 @@ static inline void streamer_on_tool_call_end(chat_streamer *st, int think, int p
     if (st->tty) {
         if (think) {
             st->in_think = 1;
+            st->t_think_start = streamer_now();
             if (st->raw) {
                 fputs("\r\n\033[A\r", st->out);
                 fputs("\033[2m<think>", st->out);
@@ -688,111 +1184,138 @@ static inline void streamer_finish(chat_streamer *st) {
             st->code_lang[0] = 0;
         }
         if (st->n_pending > 0) {
-            for (int i = 0; i < st->n_pending; i++) fputc(st->pending[i], st->out);
+            for (int i = 0; i < st->n_pending; i++) {
+                char c = st->pending[i];
+                if (c == '\n') streamer_newline(st);
+                else {
+                    fputc(c, st->out);
+                    st->col++;
+                }
+            }
             st->n_pending = 0;
+        }
+        if (st->col > 0) {
+            st->total_lines++;
+            st->conv_lines++;
+            st->col = 0;
         }
         fputs("\033[0m\r\n\033[2K\r", st->out);
         fprintf(stderr, "\033]0;lfmolith chat\007");
         fflush(st->out);
     } else {
+        if (st->col > 0 || st->at_line_start == 0) {
+            st->total_lines++;
+            st->conv_lines++;
+        }
         fputc('\n', st->out);
+    }
+    if (st->think_buf) {
+        free(st->think_buf);
+        st->think_buf = NULL;
+        st->think_len = 0;
+        st->think_cap = 0;
     }
 }
 
 static inline void streamer_write(chat_streamer *st, const char *raw_buf, int raw_len) {
     if (raw_len <= 0) return;
     if (!st->tty) {
+        for (int i = 0; i < raw_len; i++) {
+            if (raw_buf[i] == '\n') {
+                st->total_lines++;
+                st->conv_lines++;
+            }
+        }
         fwrite(raw_buf, 1, (size_t)raw_len, st->out);
         return;
     }
 
     streamer_update_cols(st);
 
-    char combined[1024];
-    int len = 0;
-    if (st->n_pending > 0) {
-        memcpy(combined, st->pending, (size_t)st->n_pending);
-        len += st->n_pending;
-        st->n_pending = 0;
-    }
-    if ((size_t)(len + raw_len) >= sizeof(combined)) {
-        raw_len = (int)sizeof(combined) - len - 1;
-    }
-    memcpy(combined + len, raw_buf, (size_t)raw_len);
-    len += raw_len;
-    combined[len] = 0;
-
-    const char *p = combined;
-    const char *end = combined + len;
-
-    while (p < end) {
-        /* Check for <think> and </think> tags */
-        if (!st->in_think && (end - p >= 7) && !strncmp(p, "<think>", 7)) {
-            p += 7;
-            st->in_think = 1;
-            if (st->raw || !st->tty) {
-                fputs("\033[2m<think>", st->out);
-                st->col += 7;
-                st->at_line_start = 0;
-            } else {
-                st->think_len = 0;
-                st->think_rendered_lines = 0;
-            }
-            continue;
+    while (raw_len > 0) {
+        char combined[1024];
+        int len = 0;
+        if (st->n_pending > 0) {
+            memcpy(combined, st->pending, (size_t)st->n_pending);
+            len += st->n_pending;
+            st->n_pending = 0;
         }
-        if (st->in_think && (end - p >= 8) && !strncmp(p, "</think>", 8)) {
-            p += 8;
-            if (st->raw || !st->tty) {
-                fputs("</think>\033[0m", st->out);
-                streamer_newline(st);
-            } else {
-                streamer_finish_think(st);
-            }
-            st->in_think = 0;
-            continue;
+        int take = raw_len;
+        if ((size_t)(len + take) >= sizeof(combined)) {
+            take = (int)sizeof(combined) - len - 1;
         }
+        memcpy(combined + len, raw_buf, (size_t)take);
+        len += take;
+        combined[len] = 0;
+        raw_buf += take;
+        raw_len -= take;
 
-        /* If inside thinking and !raw */
-        if (st->in_think && !st->raw && st->tty) {
-            const char *ct = strstr(p, "</think>");
-            if (ct) {
-                int pre = (int)(ct - p);
-                if (pre > 0) {
-                    if (st->think_len + pre < (int)sizeof(st->think_buf) - 1) {
-                        memcpy(st->think_buf + st->think_len, p, (size_t)pre);
-                        st->think_len += pre;
-                        st->think_buf[st->think_len] = 0;
-                    }
+        const char *p = combined;
+        const char *end = combined + len;
+
+        while (p < end) {
+            /* Check for <think> and </think> tags */
+            if (!st->in_think && (end - p >= 7) && !strncmp(p, "<think>", 7)) {
+                p += 7;
+                st->in_think = 1;
+                st->t_think_start = streamer_now();
+                if (st->raw || !st->tty) {
+                    fputs("\033[2m<think>", st->out);
+                    st->col += 7;
+                    st->at_line_start = 0;
+                } else {
+                    st->think_len = 0;
+                    st->think_rendered_lines = 0;
                 }
-                streamer_finish_think(st);
-                p = ct + 8;
                 continue;
-            } else {
-                int rem = (int)(end - p);
-                int defer = 0;
-                for (int d = 1; d <= 7 && d <= rem; d++) {
-                    if (!strncmp(end - d, "</think>", (size_t)d)) {
-                        defer = d;
-                        break;
-                    }
-                }
-                if (defer > 0) {
-                    memcpy(st->pending, end - defer, (size_t)defer);
-                    st->n_pending = defer;
-                    rem -= defer;
-                }
-                if (rem > 0) {
-                    if (st->think_len + rem < (int)sizeof(st->think_buf) - 1) {
-                        memcpy(st->think_buf + st->think_len, p, (size_t)rem);
-                        st->think_len += rem;
-                        st->think_buf[st->think_len] = 0;
-                    }
-                    p += rem;
-                    streamer_render_think(st);
-                }
-                break;
             }
-        }
+            if (st->in_think && (end - p >= 8) && !strncmp(p, "</think>", 8)) {
+                p += 8;
+                if (st->raw || !st->tty) {
+                    fputs("</think>\033[0m", st->out);
+                    streamer_newline(st);
+                } else {
+                    streamer_finish_think(st);
+                }
+                st->in_think = 0;
+                continue;
+            }
+
+            /* If inside thinking and !raw */
+            if (st->in_think && !st->raw && st->tty) {
+                const char *ct = strstr(p, "</think>");
+                if (ct) {
+                    int pre = (int)(ct - p);
+                    if (pre > 0) {
+                        streamer_append_think(st, p, pre);
+                    }
+                    streamer_finish_think(st);
+                    p = ct + 8;
+                    continue;
+                } else {
+                    int rem = (int)(end - p);
+                    int defer = 0;
+                    for (int d = 1; d <= 7 && d <= rem; d++) {
+                        if (!strncmp(end - d, "</think>", (size_t)d)) {
+                            defer = d;
+                            break;
+                        }
+                    }
+                    if (defer > 0) {
+                        memcpy(st->pending, end - defer, (size_t)defer);
+                        st->n_pending = defer;
+                        rem -= defer;
+                    }
+                    if (rem > 0) {
+                        streamer_append_think(st, p, rem);
+                        p += rem;
+                        streamer_render_think(st);
+                    }
+                    break;
+                }
+            }
+
+        markdown_palette pal = streamer_get_palette(st->is_light, st->in_think);
 
         /* Check for markdown heading at line start (allow up to 3 leading spaces) */
         if (st->at_line_start) {
@@ -811,7 +1334,8 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 if (hp < end && *hp == ' ') {
                     p = sp;
                     st->is_heading = 1;
-                    fputs(HEADING_STYLE " ", st->out);
+                    fputs(pal.heading_style, st->out);
+                    fputc(' ', st->out);
                     st->col += 1;
                     st->at_line_start = 0;
                     continue;
@@ -866,7 +1390,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             /* If there was a partially written line without newline */
             if (st->col > 0 || (st->is_first_code_line && st->code_lang[0])) {
                 if (st->code_line_start) {
-                    fputs(streamer_code_style(st), st->out);
+                    fputs(pal.code_style, st->out);
                 }
                 if (st->is_first_code_line && st->code_lang[0]) {
                     int tag_len = (int)strlen(st->code_lang) + 2;
@@ -880,7 +1404,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                     }
                 }
                 while (st->col < st->cols) { fputc(' ', st->out); st->col++; }
-                fputs(CODE_RESET, st->out);
+                fputs(pal.code_reset, st->out);
                 streamer_newline(st);
             }
 
@@ -896,9 +1420,9 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             p++;
             st->in_inline_code = !st->in_inline_code;
             if (st->in_inline_code) {
-                fputs(streamer_code_style(st), st->out);
+                fputs(pal.code_style, st->out);
             } else {
-                fputs(CODE_RESET, st->out);
+                fputs(pal.code_reset, st->out);
                 streamer_reapply_styles(st);
             }
             continue;
@@ -907,7 +1431,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         /* Inside code block */
         if (st->in_code_block) {
             if (st->code_line_start) {
-                fputs(streamer_code_style(st), st->out);
+                fputs(pal.code_style, st->out);
                 st->col = 0;
                 st->code_line_start = 0;
             }
@@ -929,7 +1453,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                     fputc(' ', st->out);
                     st->col++;
                 }
-                fputs(CODE_RESET, st->out);
+                fputs(pal.code_reset, st->out);
                 streamer_newline(st);
                 st->code_line_start = 1;
             } else {
@@ -938,9 +1462,9 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                         fputc(' ', st->out);
                         st->col++;
                     }
-                    fputs(CODE_RESET, st->out);
+                    fputs(pal.code_reset, st->out);
                     streamer_newline(st);
-                    fputs(streamer_code_style(st), st->out);
+                    fputs(pal.code_style, st->out);
                     st->col = 0;
                     st->is_first_code_line = 0;
                 }
@@ -954,13 +1478,13 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         if (st->in_inline_code) {
             char c = *p++;
             if (c == '\n') {
-                fputs(CODE_RESET, st->out);
+                fputs(pal.code_reset, st->out);
                 streamer_newline(st);
             } else {
                 if (st->col >= st->cols - 2) {
-                    fputs(CODE_RESET, st->out);
+                    fputs(pal.code_reset, st->out);
                     streamer_newline(st);
-                    fputs(streamer_code_style(st), st->out);
+                    fputs(pal.code_style, st->out);
                 }
                 fputc(c, st->out);
                 if ((c & 0xc0) != 0x80) st->col++;
@@ -973,9 +1497,9 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         if (!strncmp(p, "**", 2)) {
             p += 2;
             st->is_bold = !st->is_bold;
-            if (st->is_bold) fputs("\033[1m", st->out);
+            if (st->is_bold) fputs(pal.bold_style, st->out);
             else {
-                fputs("\033[22m", st->out);
+                fputs(pal.bold_reset, st->out);
                 streamer_reapply_styles(st);
             }
             continue;
@@ -994,8 +1518,8 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         if (*p == '*' || (*p == '_' && !(p > combined && isalnum((unsigned char)*(p - 1)) && p + 1 < end && isalnum((unsigned char)*(p + 1))))) {
             p++;
             st->is_italic = !st->is_italic;
-            if (st->is_italic) fputs("\033[3m", st->out);
-            else fputs("\033[23m", st->out);
+            if (st->is_italic) fputs(pal.italic_style, st->out);
+            else fputs(pal.italic_reset, st->out);
             continue;
         }
 
@@ -1033,6 +1557,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         fputc(c, st->out);
         if ((c & 0xc0) != 0x80) st->col++;
         st->at_line_start = 0;
+    }
     }
 }
 

@@ -2,6 +2,7 @@
 #include "tools.h"
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fnmatch.h>
 #include <glob.h>
 #include <regex.h>
@@ -9,11 +10,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const char *READ_TOOLS_SCHEMA =
 "<tools>\n"
-"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; prefer reading in ~20 lines top chunks)\"}}, \"required\": [\"path\"]}}\n"
+"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
 "{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\").\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"max_results\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
 "{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"max_matches\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
 "</tools>";
@@ -45,36 +48,56 @@ int tools_parse_call(const char *text, tool_call *call) {
     const char *tc_end = strstr(tc_start, "</tool_call>");
     if (!tc_end) return 0;
 
-    const char *fn_start = strstr(tc_start, "<function=");
-    if (!fn_start || fn_start > tc_end) return 0;
-    const char *fn_close = strstr(fn_start, "</function>");
-    if (!fn_close || fn_close > tc_end) return 0;
-    fn_start += 10;
-    while (*fn_start == ' ' || *fn_start == '"' || *fn_start == '\'') fn_start++;
+    const char *fn_tag = strstr(tc_start, "<function");
+    if (!fn_tag || fn_tag > tc_end) return 0;
+    const char *fn_start = fn_tag + 9;
+    while (*fn_start == ' ' || *fn_start == '\t') fn_start++;
+    if (!strncmp(fn_start, "name", 4)) {
+        fn_start += 4;
+        while (*fn_start == ' ' || *fn_start == '\t') fn_start++;
+    }
+    if (*fn_start == '=') fn_start++;
+    while (*fn_start == ' ' || *fn_start == '\t' || *fn_start == '"' || *fn_start == '\'') fn_start++;
     const char *fn_end = fn_start;
-    while (*fn_end && *fn_end != '>' && *fn_end != ' ' && *fn_end != '"' && *fn_end != '\'') fn_end++;
+    while (*fn_end && *fn_end != '>' && *fn_end != ' ' && *fn_end != '"' && *fn_end != '\'' && *fn_end != '\n') fn_end++;
     size_t fn_len = (size_t)(fn_end - fn_start);
     if (fn_len == 0 || fn_len >= sizeof call->func_name) return 0;
     memcpy(call->func_name, fn_start, fn_len);
     call->func_name[fn_len] = 0;
+
+    const char *fn_close = strstr(fn_start, "</function>");
+    int has_fn_close = (fn_close && fn_close <= tc_end);
+    if (!has_fn_close) fn_close = tc_end;
 
     const char *p = strchr(fn_end, '>');
     if (!p || p > tc_end) return 0;
     p++;
 
     while (p < tc_end) {
-        const char *param_tag = strstr(p, "<parameter=");
+        const char *param_tag = strstr(p, "<parameter");
         if (!param_tag || param_tag > tc_end) break;
-        param_tag += 11;
-        while (*param_tag == ' ' || *param_tag == '"' || *param_tag == '\'') param_tag++;
+        param_tag += 10;
+        while (*param_tag == ' ' || *param_tag == '\t') param_tag++;
+        if (!strncmp(param_tag, "name", 4)) {
+            param_tag += 4;
+            while (*param_tag == ' ' || *param_tag == '\t') param_tag++;
+        }
+        if (*param_tag == '=') param_tag++;
+        while (*param_tag == ' ' || *param_tag == '\t' || *param_tag == '"' || *param_tag == '\'') param_tag++;
         const char *pname_end = param_tag;
-        while (*pname_end && *pname_end != '>' && *pname_end != ' ' && *pname_end != '"' && *pname_end != '\'') pname_end++;
+        while (*pname_end && *pname_end != '>' && *pname_end != ' ' && *pname_end != '"' && *pname_end != '\'' && *pname_end != '\n') pname_end++;
         size_t pname_len = (size_t)(pname_end - param_tag);
         const char *val_start = strchr(pname_end, '>');
         if (!val_start || val_start > tc_end) break;
         val_start++;
         const char *val_end = strstr(val_start, "</parameter>");
-        if (!val_end || val_end > tc_end) break;
+        int has_param_close = (val_end && val_end <= tc_end);
+        if (!has_param_close) {
+            const char *next_param = strstr(val_start, "<parameter");
+            if (next_param && next_param <= tc_end) val_end = next_param;
+            else if (has_fn_close && fn_close >= val_start) val_end = fn_close;
+            else val_end = tc_end;
+        }
 
         if (call->n_params < LFMX_MAX_TOOL_PARAMS && pname_len < sizeof call->params[0].name) {
             tool_param *tp = &call->params[call->n_params++];
@@ -86,8 +109,9 @@ int tools_parse_call(const char *text, tool_call *call) {
             tp->value[val_len] = 0;
             trim_quotes(tp->value);
         }
-        p = val_end + 12;
+        p = has_param_close ? val_end + 12 : val_end;
     }
+    if (!has_fn_close && call->n_params == 0) return 0;
     return 1;
 }
 
@@ -96,10 +120,16 @@ int tools_parse_streaming(const char *text, tool_call *call) {
     const char *tc_start = strstr(text, "<tool_call>");
     if (!tc_start) tc_start = text;
 
-    const char *fn_start = strstr(tc_start, "<function=");
-    if (fn_start) {
-        fn_start += 10;
-        while (*fn_start == ' ' || *fn_start == '"' || *fn_start == '\'') fn_start++;
+    const char *fn_tag = strstr(tc_start, "<function");
+    if (fn_tag) {
+        const char *fn_start = fn_tag + 9;
+        while (*fn_start == ' ' || *fn_start == '\t') fn_start++;
+        if (!strncmp(fn_start, "name", 4)) {
+            fn_start += 4;
+            while (*fn_start == ' ' || *fn_start == '\t') fn_start++;
+        }
+        if (*fn_start == '=') fn_start++;
+        while (*fn_start == ' ' || *fn_start == '\t' || *fn_start == '"' || *fn_start == '\'') fn_start++;
         const char *fn_end = fn_start;
         while (*fn_end && *fn_end != '>' && *fn_end != ' ' && *fn_end != '"' && *fn_end != '\'' && *fn_end != '\n') fn_end++;
         size_t fn_len = (size_t)(fn_end - fn_start);
@@ -110,10 +140,16 @@ int tools_parse_streaming(const char *text, tool_call *call) {
 
     const char *p = tc_start;
     while (*p) {
-        const char *param_tag = strstr(p, "<parameter=");
+        const char *param_tag = strstr(p, "<parameter");
         if (!param_tag) break;
-        param_tag += 11;
-        while (*param_tag == ' ' || *param_tag == '"' || *param_tag == '\'') param_tag++;
+        param_tag += 10;
+        while (*param_tag == ' ' || *param_tag == '\t') param_tag++;
+        if (!strncmp(param_tag, "name", 4)) {
+            param_tag += 4;
+            while (*param_tag == ' ' || *param_tag == '\t') param_tag++;
+        }
+        if (*param_tag == '=') param_tag++;
+        while (*param_tag == ' ' || *param_tag == '\t' || *param_tag == '"' || *param_tag == '\'') param_tag++;
         const char *pname_end = param_tag;
         while (*pname_end && *pname_end != '>' && *pname_end != ' ' && *pname_end != '"' && *pname_end != '\'' && *pname_end != '\n') pname_end++;
         size_t pname_len = (size_t)(pname_end - param_tag);
@@ -163,6 +199,173 @@ const char *tool_get_param(const tool_call *call, const char *param_name, const 
     return default_val;
 }
 
+/* ---------- file type & binary detection helpers ---------- */
+static int is_binary_buffer(const unsigned char *buf, size_t len) {
+    if (len >= 4 && memcmp(buf, "\x7f\x45\x4c\x46", 4) == 0) return 1; /* ELF */
+    if (len >= 4 && memcmp(buf, "GGUF", 4) == 0) return 1;             /* GGUF */
+    if (len >= 4 && memcmp(buf, "\x89PNG", 4) == 0) return 1;          /* PNG */
+    if (len >= 3 && memcmp(buf, "\xff\xd8\xff", 3) == 0) return 1;     /* JPEG */
+    if (len >= 4 && memcmp(buf, "GIF8", 4) == 0) return 1;             /* GIF */
+    if (len >= 4 && memcmp(buf, "PK\x03\x04", 4) == 0) return 1;       /* ZIP */
+    if (len >= 4 && memcmp(buf, "\x00asm", 4) == 0) return 1;          /* WASM */
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == 0) return 1;
+    }
+    return 0;
+}
+
+static void detect_builtin_magic(const unsigned char *buf, size_t len,
+                                 char *mime, size_t mime_cap,
+                                 char *desc, size_t desc_cap) {
+    if (len >= 4 && memcmp(buf, "\x7f\x45\x4c\x46", 4) == 0) {
+        snprintf(mime, mime_cap, "application/x-executable");
+        snprintf(desc, desc_cap, "ELF binary executable/library");
+        return;
+    }
+    if (len >= 4 && memcmp(buf, "GGUF", 4) == 0) {
+        snprintf(mime, mime_cap, "application/x-gguf");
+        snprintf(desc, desc_cap, "GGUF model file");
+        return;
+    }
+    if (len >= 8 && memcmp(buf, "\x89PNG\r\n\x1a\n", 8) == 0) {
+        snprintf(mime, mime_cap, "image/png");
+        snprintf(desc, desc_cap, "PNG image");
+        return;
+    }
+    if (len >= 3 && memcmp(buf, "\xff\xd8\xff", 3) == 0) {
+        snprintf(mime, mime_cap, "image/jpeg");
+        snprintf(desc, desc_cap, "JPEG image");
+        return;
+    }
+    if (len >= 4 && memcmp(buf, "GIF8", 4) == 0) {
+        snprintf(mime, mime_cap, "image/gif");
+        snprintf(desc, desc_cap, "GIF image");
+        return;
+    }
+    if (len >= 4 && memcmp(buf, "%PDF", 4) == 0) {
+        snprintf(mime, mime_cap, "application/pdf");
+        snprintf(desc, desc_cap, "PDF document");
+        return;
+    }
+    if (len >= 4 && memcmp(buf, "PK\x03\x04", 4) == 0) {
+        snprintf(mime, mime_cap, "application/zip");
+        snprintf(desc, desc_cap, "Zip archive");
+        return;
+    }
+    if (len >= 2 && memcmp(buf, "\x1f\x8b", 2) == 0) {
+        snprintf(mime, mime_cap, "application/gzip");
+        snprintf(desc, desc_cap, "gzip compressed data");
+        return;
+    }
+    if (len >= 3 && memcmp(buf, "BZh", 3) == 0) {
+        snprintf(mime, mime_cap, "application/x-bzip2");
+        snprintf(desc, desc_cap, "bzip2 compressed data");
+        return;
+    }
+    if (len >= 6 && memcmp(buf, "\xfd" "7zXZ\x00", 6) == 0) {
+        snprintf(mime, mime_cap, "application/x-xz");
+        snprintf(desc, desc_cap, "xz compressed data");
+        return;
+    }
+    if (len >= 6 && memcmp(buf, "7z\xbc\xaf\x27\x1c", 6) == 0) {
+        snprintf(mime, mime_cap, "application/x-7z-compressed");
+        snprintf(desc, desc_cap, "7-zip archive data");
+        return;
+    }
+    if (len >= 4 && memcmp(buf, "\x00asm", 4) == 0) {
+        snprintf(mime, mime_cap, "application/wasm");
+        snprintf(desc, desc_cap, "WebAssembly binary");
+        return;
+    }
+    if (len >= 16 && memcmp(buf, "SQLite format 3\0", 16) == 0) {
+        snprintf(mime, mime_cap, "application/vnd.sqlite3");
+        snprintf(desc, desc_cap, "SQLite 3 database");
+        return;
+    }
+    if (len >= 2 && memcmp(buf, "MZ", 2) == 0) {
+        snprintf(mime, mime_cap, "application/x-dosexec");
+        snprintf(desc, desc_cap, "DOS/Windows executable");
+        return;
+    }
+    if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WAVE", 4) == 0) {
+        snprintf(mime, mime_cap, "audio/wav");
+        snprintf(desc, desc_cap, "WAV audio");
+        return;
+    }
+    if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) {
+        snprintf(mime, mime_cap, "image/webp");
+        snprintf(desc, desc_cap, "WebP image");
+        return;
+    }
+    if (len >= 3 && memcmp(buf, "ID3", 3) == 0) {
+        snprintf(mime, mime_cap, "audio/mpeg");
+        snprintf(desc, desc_cap, "MP3 audio");
+        return;
+    }
+    snprintf(mime, mime_cap, "application/octet-stream");
+    snprintf(desc, desc_cap, "binary data");
+}
+
+static int run_file_cmd(const char *path, const char *flag, char *out, size_t cap) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return 0;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(pfd[1]);
+        if (flag) {
+            execlp("file", "file", "-b", flag, path, (char *)NULL);
+        } else {
+            execlp("file", "file", "-b", path, (char *)NULL);
+        }
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t n = 0;
+    ssize_t rd;
+    while ((rd = read(pfd[0], out + n, cap > n + 1 ? cap - 1 - n : 0)) > 0) {
+        n += (size_t)rd;
+    }
+    close(pfd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (n > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        out[n] = '\0';
+        while (n > 0 && (out[n - 1] == '\r' || out[n - 1] == '\n')) {
+            out[--n] = '\0';
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void get_binary_info(const char *path, const unsigned char *buf, size_t len,
+                            char *mime, size_t mime_cap,
+                            char *desc, size_t desc_cap) {
+    detect_builtin_magic(buf, len, mime, mime_cap, desc, desc_cap);
+    char sys_mime[128] = {0};
+    if (run_file_cmd(path, "--mime-type", sys_mime, sizeof sys_mime) && sys_mime[0]) {
+        if (strcmp(sys_mime, "application/octet-stream") != 0 || strcmp(mime, "application/octet-stream") == 0) {
+            snprintf(mime, mime_cap, "%s", sys_mime);
+        }
+    }
+    char sys_desc[256] = {0};
+    if (run_file_cmd(path, NULL, sys_desc, sizeof sys_desc) && sys_desc[0]) {
+        snprintf(desc, desc_cap, "%s", sys_desc);
+    }
+}
+
 /* ---------- tool: read_file ---------- */
 static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     const char *path = tool_get_param(call, "path", "");
@@ -172,9 +375,10 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     }
     const char *s_line = tool_get_param(call, "start_line", "1");
     const char *e_line = tool_get_param(call, "end_line", "");
+    int end_line_omitted = (!e_line || !*e_line);
     int start = atoi(s_line);
     if (start < 1) start = 1;
-    int end = (*e_line) ? atoi(e_line) : (start + 20);
+    int end = (!end_line_omitted) ? atoi(e_line) : (start + 20);
     if (end < start) end = start;
 
     FILE *f = fopen(path, "rb");
@@ -183,14 +387,14 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
         return 1;
     }
     /* check for binary file */
-    char head[1024];
+    unsigned char head[1024];
     size_t nr = fread(head, 1, sizeof head, f);
-    for (size_t i = 0; i < nr; i++) {
-        if (head[i] == 0) {
-            fclose(f);
-            snprintf(out, cap, "error: '%s' appears to be a binary file", path);
-            return 1;
-        }
+    if (is_binary_buffer(head, nr)) {
+        char mime[128] = {0}, desc[256] = {0};
+        get_binary_info(path, head, nr, mime, sizeof mime, desc, sizeof desc);
+        fclose(f);
+        snprintf(out, cap, "error: '%s' appears to be a binary file (magic: %s, mime: %s)", path, desc, mime);
+        return 1;
     }
     fseek(f, 0, SEEK_SET);
 
@@ -199,21 +403,46 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     char *line = NULL;
     size_t lcap = 0;
     ssize_t len;
+    int lines_returned = 0;
+    int has_more = 0;
     while ((len = getline(&line, &lcap, f)) >= 0) {
         line_no++;
         if (line_no < start) continue;
-        if (line_no > end) break;
+        if (line_no > end) {
+            has_more = 1;
+            break;
+        }
         int n = snprintf(out + pos, cap > pos ? cap - pos : 0, "%6d | %s", line_no, line);
         if (n > 0) pos += (size_t)n;
-        if (pos >= cap - 128) {
-            snprintf(out + pos, cap > pos ? cap - pos : 0, "... [output truncated]\n");
+        lines_returned++;
+        if (pos >= cap - 256) {
+            has_more = 1;
             break;
+        }
+    }
+
+    int total_lines = line_no;
+    if (has_more) {
+        while ((len = getline(&line, &lcap, f)) >= 0) {
+            total_lines++;
         }
     }
     free(line);
     fclose(f);
+
     if (pos == 0) {
-        snprintf(out, cap, "[empty file or start_line %d beyond end of file (%d lines)]\n", start, line_no);
+        snprintf(out, cap, "[empty file or start_line %d beyond end of file (%d lines)]\n", start, total_lines);
+        return 0;
+    }
+
+    if (end_line_omitted && has_more) {
+        snprintf(out + pos, cap > pos ? cap - pos : 0,
+                 "\n... [end_line omitted: only %d lines were returned (lines %d-%d), not the whole file (%d total lines). Specify start_line and end_line to read more]\n",
+                 lines_returned, start, start + lines_returned - 1, total_lines);
+    } else if (has_more) {
+        snprintf(out + pos, cap > pos ? cap - pos : 0,
+                 "\n... [lines %d-%d of %d total lines. Specify start_line and end_line to read more]\n",
+                 start, start + lines_returned - 1, total_lines);
     }
     return 0;
 }

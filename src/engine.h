@@ -41,8 +41,27 @@ void      lfm_ckpt_free(lfm_ckpt *c);
 void lfm_session_fake_fill(lfm_session *s, int n, uint32_t seed);
 
 /* Sampling */
-typedef struct { float temperature; int top_k; float top_p; uint64_t rng; } lfm_sampler;
-void lfm_sampler_init(lfm_sampler *sp, float temperature, int top_k, float top_p, uint64_t seed);
-int  lfm_sample(lfm_sampler *sp, const float *logits, int n_vocab);   /* temperature 0 => argmax */
+#define LFM_SAMPLER_MAX_PREV 512
+
+typedef struct {
+    float temperature;
+    int   top_k;
+    float top_p;
+    float min_p;
+    float repeat_penalty;
+    int   penalty_last_n;
+    uint64_t rng;
+
+    int32_t prev[LFM_SAMPLER_MAX_PREV];
+    int n_prev;
+    int prev_head;
+} lfm_sampler;
+
+void lfm_sampler_init(lfm_sampler *sp, float temperature, int top_k, float top_p, float min_p,
+                      float repeat_penalty, int penalty_last_n, uint64_t seed);
+void lfm_sampler_accept(lfm_sampler *sp, int32_t token);
+void lfm_sampler_accept_many(lfm_sampler *sp, const int32_t *tokens, int n);
+void lfm_sampler_reset(lfm_sampler *sp);
+int  lfm_sample(lfm_sampler *sp, float *logits, int n_vocab);   /* temperature 0 => argmax */
 
 #endif

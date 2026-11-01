@@ -182,12 +182,63 @@ static void test_streaming_reasoning(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* Verify hourglass symbol ⧖ and dim gray reasoning */
+    /* Verify hourglass symbol ⧖ and dim gray reasoning (no scrolling since <= 5 lines) */
     CHECK(strstr(buf, "⧖") != NULL);
+    CHECK(strstr(buf, "⧖ ...") == NULL);
     CHECK(strstr(buf, "\033[2m") != NULL);
     CHECK(strstr(buf, "Finding best solution") != NULL);
     CHECK(strstr(buf, "Now here is the answer.") != NULL);
 
+    fclose(mem);
+    free(buf);
+
+    /* Test scrolling reasoning (>= 6 lines) replaces first 3 chars with "..." */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    const char *scroll_toks[] = {
+        "line 1\n", "line 2\n", "line 3\n", "line 4\n",
+        "line 5\n", "line 6\n", "line 7\n", "</think>\nDone.\n"
+    };
+    for (size_t i = 0; i < sizeof(scroll_toks) / sizeof(scroll_toks[0]); i++) {
+        streamer_write(&st, scroll_toks[i], (int)strlen(scroll_toks[i]));
+        streamer_draw_footer(&st, (int)i + 1);
+    }
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* Should contain "⧖ ...e 3" (replacing "lin" with "...") */
+    CHECK(strstr(buf, "⧖ ...") != NULL);
+    CHECK(strstr(buf, "⧖ ...e 3") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* Test markdown inside thinking rendered dimmed */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    const char *think_md[] = {
+        "Let's test `inline_code()` and **bold_idea**\n",
+        "# Header in thought\n",
+        "</think>\nDone.\n"
+    };
+    for (size_t i = 0; i < sizeof(think_md) / sizeof(think_md[0]); i++) {
+        streamer_write(&st, think_md[i], (int)strlen(think_md[i]));
+    }
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* Verify dimmed inline code, bold, and heading in thinking output */
+    markdown_palette dpal = streamer_get_palette(1, 1);
+    CHECK(strstr(buf, dpal.code_style) != NULL);
+    CHECK(strstr(buf, dpal.bold_style) != NULL);
+    CHECK(strstr(buf, dpal.heading_style) != NULL);
     fclose(mem);
     free(buf);
 }
@@ -248,6 +299,271 @@ static void test_streaming_tool_call(void) {
     free(buf);
 }
 
+static void test_long_thinking_trace(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+
+    /* Generate >20KB of reasoning to exceed the old 8KB static buffer */
+    char chunk[256];
+    for (int i = 0; i < 200; i++) {
+        snprintf(chunk, sizeof(chunk), "Step %03d: Let's consider another angle for this complex algorithm derivation.\n", i);
+        streamer_write(&st, chunk, (int)strlen(chunk));
+    }
+
+    CHECK(st.think_len > 15000);
+    CHECK(st.think_cap >= 16384);
+
+    const char *close_tag = "</think>\nFinal answer ready.\n";
+    streamer_write(&st, close_tag, (int)strlen(close_tag));
+    fflush(mem);
+
+    /* The final rendered thinking lines must contain the late steps, not frozen at early steps */
+    CHECK(strstr(buf, "Step 199") != NULL);
+    CHECK(strstr(buf, "Final answer ready.") != NULL);
+
+    streamer_finish(&st);
+    CHECK(st.think_buf == NULL);
+    fclose(mem);
+    free(buf);
+}
+
+static void test_line_count_tracking(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.conv_lines = 10; /* simulate starting turn at conversation line 10 */
+
+    /* 3 lines of assistant text with newlines */
+    const char *text = "Line 1\nLine 2\nLine 3\n";
+    streamer_write(&st, text, (int)strlen(text));
+    CHECK(streamer_total_lines(&st) == 3);
+    CHECK(streamer_conv_lines(&st) == 13);
+
+    /* Text ending without newline */
+    const char *tail = "Line 4 partial";
+    streamer_write(&st, tail, (int)strlen(tail));
+    CHECK(streamer_total_lines(&st) == 3);
+
+    /* Finish should finalize the open line */
+    streamer_finish(&st);
+    CHECK(streamer_total_lines(&st) == 4);
+    CHECK(streamer_conv_lines(&st) == 14);
+    fclose(mem);
+    free(buf);
+
+    /* Test thinking block line tracking */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.conv_lines = 20;
+
+    const char *think_text = "think 1\nthink 2\nthink 3\nthink 4\nthink 5\nthink 6\n</think>\nDone.\n";
+    streamer_write(&st, think_text, (int)strlen(think_text));
+    streamer_finish(&st);
+
+    /* 5 finalized thinking rows + 1 newline after </think> + 1 "Done.\n" = 7 lines */
+    CHECK(streamer_total_lines(&st) == 7);
+    CHECK(streamer_conv_lines(&st) == 27);
+    fclose(mem);
+    free(buf);
+}
+
+static void test_display_modes(void) {
+    /* 1. Enum names */
+    CHECK(!strcmp(display_mode_name(DISPLAY_MODE_STANDARD), "standard"));
+    CHECK(!strcmp(display_mode_name(DISPLAY_MODE_FULL), "full"));
+    CHECK(!strcmp(display_mode_name(DISPLAY_MODE_COMPACT), "compact"));
+
+    /* 2. Compact tool rendering (render_compact_tool_line) */
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    tool_call tc;
+    memset(&tc, 0, sizeof tc);
+    strncpy(tc.func_name, "read_file", sizeof(tc.func_name) - 1);
+    strcpy(tc.params[0].name, "path");
+    strcpy(tc.params[0].value, "src/main.c");
+    strcpy(tc.params[1].name, "start_line");
+    strcpy(tc.params[1].value, "10");
+    strcpy(tc.params[2].name, "end_line");
+    strcpy(tc.params[2].value, "25");
+    tc.n_params = 3;
+
+    render_compact_tool_line(mem, &tc, "line 1\nline 2\nline 3\n");
+    fflush(mem);
+    CHECK(strstr(buf, "●") != NULL);
+    CHECK(strstr(buf, "read_file") != NULL);
+    CHECK(strstr(buf, "src/main.c") != NULL);
+    CHECK(strstr(buf, ":10-25") != NULL);
+    CHECK(strstr(buf, "(3 lines)") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* glob_files */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    memset(&tc, 0, sizeof tc);
+    strncpy(tc.func_name, "glob_files", sizeof(tc.func_name) - 1);
+    strcpy(tc.params[0].name, "pattern");
+    strcpy(tc.params[0].value, "*.c");
+    strcpy(tc.params[1].name, "path");
+    strcpy(tc.params[1].value, "src");
+    tc.n_params = 2;
+    render_compact_tool_line(mem, &tc, "src/main.c\nsrc/engine.c\n");
+    fflush(mem);
+    CHECK(strstr(buf, "glob_files") != NULL);
+    CHECK(strstr(buf, "\"*.c\"") != NULL);
+    CHECK(strstr(buf, "src") != NULL);
+    CHECK(strstr(buf, "(2 files)") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* grep_files */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    memset(&tc, 0, sizeof tc);
+    strncpy(tc.func_name, "grep_files", sizeof(tc.func_name) - 1);
+    strcpy(tc.params[0].name, "pattern");
+    strcpy(tc.params[0].value, "streamer");
+    strcpy(tc.params[1].name, "path");
+    strcpy(tc.params[1].value, "src");
+    tc.n_params = 2;
+    render_compact_tool_line(mem, &tc, "line1\nline2\nline3\nline4\n");
+    fflush(mem);
+    CHECK(strstr(buf, "grep_files") != NULL);
+    CHECK(strstr(buf, "\"streamer\"") != NULL);
+    CHECK(strstr(buf, "src") != NULL);
+    CHECK(strstr(buf, "(4 matches)") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* Generic tool */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    memset(&tc, 0, sizeof tc);
+    strncpy(tc.func_name, "bash", sizeof(tc.func_name) - 1);
+    strcpy(tc.params[0].name, "command");
+    strcpy(tc.params[0].value, "echo hi");
+    tc.n_params = 1;
+    render_compact_tool_line(mem, &tc, "hi\n");
+    fflush(mem);
+    CHECK(strstr(buf, "bash") != NULL);
+    CHECK(strstr(buf, "command=echo hi") != NULL);
+    CHECK(strstr(buf, "(3 bytes)") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 3. streamer_render_think_block */
+    const char *think_text = "think 1\nthink 2\nthink 3\nthink 4\nthink 5\nthink 6\nthink 7\n";
+    int think_len = (int)strlen(think_text);
+
+    /* COMPACT mode: single line with duration */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    int lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_COMPACT, think_text, think_len, 2.34);
+    fflush(mem);
+    CHECK(lines == 1);
+    CHECK(strstr(buf, "⧖ Thought for 2.3s") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* STANDARD mode: tail 5 lines with "..." indicator */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_STANDARD, think_text, think_len, 2.34);
+    fflush(mem);
+    CHECK(lines == 5);
+    CHECK(strstr(buf, "...") != NULL);
+    CHECK(strstr(buf, "think 7") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* FULL mode: all 7 lines */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_FULL, think_text, think_len, 2.34);
+    fflush(mem);
+    CHECK(lines == 7);
+    CHECK(strstr(buf, "think 1") != NULL);
+    CHECK(strstr(buf, "think 7") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 4. streamer_render_tool_call across modes */
+    const char *long_res = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
+    memset(&tc, 0, sizeof tc);
+    strncpy(tc.func_name, "read_file", sizeof(tc.func_name) - 1);
+    strcpy(tc.params[0].name, "path");
+    strcpy(tc.params[0].value, "src/foo.c");
+    tc.n_params = 1;
+
+    /* COMPACT */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_COMPACT, &tc, long_res, 0, 0.0);
+    fflush(mem);
+    CHECK(lines == 1);
+    CHECK(strstr(buf, "read_file") != NULL);
+    CHECK(strstr(buf, "(12 lines)") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* STANDARD: 1 name + 1 param + 9 preview lines (4 head + 1 omitted + 4 tail) = 11 lines */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_STANDARD, &tc, long_res, 0, 0.0);
+    fflush(mem);
+    CHECK(lines == 11);
+    CHECK(strstr(buf, "4 lines omitted") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* FULL: 1 name + 1 param + 12 response lines = 14 lines */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_FULL, &tc, long_res, 0, 0.0);
+    fflush(mem);
+    CHECK(lines == 14);
+    CHECK(strstr(buf, "4 lines omitted") == NULL);
+    CHECK(strstr(buf, "  l1\n") != NULL);
+    CHECK(strstr(buf, "  l12\n") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 5. Streaming in COMPACT mode: in-flight preview collapses into 1 line */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.disp_mode = DISPLAY_MODE_COMPACT;
+    const char *stream_text = "<think>\nstep 1\nstep 2\nstep 3\nstep 4\nstep 5\nstep 6\n</think>\nDone.\n";
+    streamer_write(&st, stream_text, (int)strlen(stream_text));
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* In compact mode: 1 line for "Thought for" + 1 newline after think + 1 "Done.\n" = 3 lines */
+    CHECK(streamer_total_lines(&st) == 3);
+    CHECK(strstr(buf, "Thought for") != NULL);
+    CHECK(strstr(buf, "Done.") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -256,5 +572,8 @@ int main(void) {
     test_pp_progress();
     test_streaming_reasoning();
     test_streaming_tool_call();
+    test_long_thinking_trace();
+    test_line_count_tracking();
+    test_display_modes();
     DONE("test_streamer");
 }

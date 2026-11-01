@@ -235,32 +235,144 @@ void lfm_session_fake_fill(lfm_session *s, int n, uint32_t seed) {
 }
 
 /* ---------- sampling ---------- */
-void lfm_sampler_init(lfm_sampler *sp, float temperature, int top_k, float top_p, uint64_t seed) {
-    sp->temperature = temperature; sp->top_k = top_k; sp->top_p = top_p;
+void lfm_sampler_init(lfm_sampler *sp, float temperature, int top_k, float top_p, float min_p,
+                      float repeat_penalty, int penalty_last_n, uint64_t seed) {
+    sp->temperature = temperature;
+    sp->top_k = top_k;
+    sp->top_p = top_p;
+    sp->min_p = min_p;
+    sp->repeat_penalty = repeat_penalty > 0.0f ? repeat_penalty : 1.0f;
+    sp->penalty_last_n = penalty_last_n > 0 ? (penalty_last_n > LFM_SAMPLER_MAX_PREV ? LFM_SAMPLER_MAX_PREV : penalty_last_n) : 0;
     sp->rng = seed ? seed : 0x2545F4914F6CDD1Dull;
+    sp->n_prev = 0;
+    sp->prev_head = 0;
 }
-int lfm_sample(lfm_sampler *sp, const float *lg, int V) {
+
+void lfm_sampler_accept(lfm_sampler *sp, int32_t token) {
+    if (!sp || sp->penalty_last_n <= 0) return;
+    sp->prev[sp->prev_head] = token;
+    sp->prev_head = (sp->prev_head + 1) % LFM_SAMPLER_MAX_PREV;
+    if (sp->n_prev < LFM_SAMPLER_MAX_PREV) sp->n_prev++;
+}
+
+void lfm_sampler_accept_many(lfm_sampler *sp, const int32_t *tokens, int n) {
+    if (!sp || !tokens || n <= 0) return;
+    for (int i = 0; i < n; i++) lfm_sampler_accept(sp, tokens[i]);
+}
+
+void lfm_sampler_reset(lfm_sampler *sp) {
+    if (!sp) return;
+    sp->n_prev = 0;
+    sp->prev_head = 0;
+}
+
+int lfm_sample(lfm_sampler *sp, float *lg, int V) {
+    /* 1. Apply repetition penalty on recent tokens */
+    if (sp->repeat_penalty != 1.0f && sp->penalty_last_n > 0 && sp->n_prev > 0) {
+        int n_check = sp->n_prev < sp->penalty_last_n ? sp->n_prev : sp->penalty_last_n;
+        for (int i = 0; i < n_check; i++) {
+            int idx = (sp->prev_head - 1 - i + LFM_SAMPLER_MAX_PREV) % LFM_SAMPLER_MAX_PREV;
+            int32_t tok = sp->prev[idx];
+            if (tok < 0 || tok >= V) continue;
+            int seen = 0;
+            for (int j = 0; j < i; j++) {
+                int j_idx = (sp->prev_head - 1 - j + LFM_SAMPLER_MAX_PREV) % LFM_SAMPLER_MAX_PREV;
+                if (sp->prev[j_idx] == tok) { seen = 1; break; }
+            }
+            if (seen) continue;
+            if (lg[tok] <= 0.0f) {
+                lg[tok] *= sp->repeat_penalty;
+            } else {
+                lg[tok] /= sp->repeat_penalty;
+            }
+        }
+    }
+
+    /* 2. Greedy sampling (temperature <= 0) */
     if (sp->temperature <= 0.0f) {
-        int b = 0; for (int i = 1; i < V; i++) if (lg[i] > lg[b]) b = i;
+        int b = 0;
+        for (int i = 1; i < V; i++) {
+            if (lg[i] > lg[b]) b = i;
+        }
+        lfm_sampler_accept(sp, b);
         return b;
     }
-    int K = sp->top_k > 0 ? sp->top_k : 1024; if (K > 1024) K = 1024; if (K > V) K = V;
-    int id[1024]; float val[1024]; int cnt = 0;
+
+    /* 3. Top-K candidate collection */
+    int K = sp->top_k > 0 ? sp->top_k : 1024;
+    if (K > 1024) K = 1024;
+    if (K > V) K = V;
+    int id[1024];
+    float val[1024];
+    int cnt = 0;
     for (int i = 0; i < V; i++) {
         float v = lg[i];
         if (cnt == K && v <= val[K - 1]) continue;
         int p = cnt < K ? cnt++ : K - 1;
-        while (p > 0 && val[p - 1] < v) { val[p] = val[p - 1]; id[p] = id[p - 1]; p--; }
-        val[p] = v; id[p] = i;
+        while (p > 0 && val[p - 1] < v) {
+            val[p] = val[p - 1];
+            id[p] = id[p - 1];
+            p--;
+        }
+        val[p] = v;
+        id[p] = i;
     }
-    float mx = val[0], sum = 0; float pr[1024];
-    for (int i = 0; i < cnt; i++) { pr[i] = expf((val[i] - mx) / sp->temperature); sum += pr[i]; }
-    int lim = cnt; float acc = 0;
-    if (sp->top_p > 0.0f && sp->top_p < 1.0f)
-        for (int i = 0; i < cnt; i++) { acc += pr[i] / sum; if (acc >= sp->top_p) { lim = i + 1; break; } }
-    float tot = 0; for (int i = 0; i < lim; i++) tot += pr[i];
+
+    /* 4. Top-P (nucleus) cutoff */
+    if (sp->top_p > 0.0f && sp->top_p < 1.0f && cnt > 1) {
+        float mx = val[0], sum = 0.0f;
+        float pr[1024];
+        for (int i = 0; i < cnt; i++) {
+            pr[i] = expf(val[i] - mx);
+            sum += pr[i];
+        }
+        float acc = 0.0f;
+        int lim = cnt;
+        for (int i = 0; i < cnt; i++) {
+            acc += pr[i] / sum;
+            if (acc >= sp->top_p) {
+                lim = i + 1;
+                break;
+            }
+        }
+        cnt = lim;
+    }
+
+    /* 5. Min-P cutoff */
+    if (sp->min_p > 0.0f && cnt > 1) {
+        float max_logit = val[0];
+        float min_logit = max_logit + logf(sp->min_p);
+        int lim = 1;
+        while (lim < cnt && val[lim] >= min_logit) {
+            lim++;
+        }
+        cnt = lim;
+    }
+
+    if (cnt == 1) {
+        lfm_sampler_accept(sp, id[0]);
+        return id[0];
+    }
+
+    /* 6. Temperature scaling & categorical sampling */
+    float mx = val[0] / sp->temperature;
+    float sum = 0.0f;
+    float pr[1024];
+    for (int i = 0; i < cnt; i++) {
+        pr[i] = expf((val[i] / sp->temperature) - mx);
+        sum += pr[i];
+    }
     sp->rng ^= sp->rng >> 12; sp->rng ^= sp->rng << 25; sp->rng ^= sp->rng >> 27;
-    float r = (float)((sp->rng * 0x2545F4914F6CDD1Dull) >> 40) / 16777216.0f * tot, a2 = 0;
-    for (int i = 0; i < lim; i++) { a2 += pr[i]; if (r < a2) return id[i]; }
-    return id[lim - 1];
+    float r = (float)((sp->rng * 0x2545F4914F6CDD1Dull) >> 40) / 16777216.0f * sum;
+    float a2 = 0.0f;
+    int chosen = id[cnt - 1];
+    for (int i = 0; i < cnt; i++) {
+        a2 += pr[i];
+        if (r < a2) {
+            chosen = id[i];
+            break;
+        }
+    }
+    lfm_sampler_accept(sp, chosen);
+    return chosen;
 }
