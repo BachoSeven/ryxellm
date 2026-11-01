@@ -17,7 +17,7 @@
 #define CODE_STYLE_DARK  "\033[48;2;48;52;60;38;2;235;235;235m"
 #define CODE_RESET       "\033[49;39m"
 
-#define HEADING_STYLE    "\033[1;34;107m"
+#define HEADING_STYLE    "\033[1;38;2;255;255;255;48;2;30;100;210m"
 #define HEADING_RESET    "\033[22;39;49m"
 
 typedef struct {
@@ -28,6 +28,7 @@ typedef struct {
     int is_light;
     int in_think;
     int in_code_block;
+    int code_line_start;
     int in_inline_code;
     int is_bold;
     int is_italic;
@@ -256,8 +257,18 @@ static inline void streamer_on_tool_call_end(chat_streamer *st, int think, int p
 static inline void streamer_finish(chat_streamer *st) {
     if (st->tty) {
         if (st->is_heading) {
-            fputs(HEADING_RESET, st->out);
+            fputs(" " HEADING_RESET, st->out);
             st->is_heading = 0;
+        }
+        if (st->in_code_block) {
+            while (st->col < st->cols) { fputc(' ', st->out); st->col++; }
+            fputs(CODE_RESET, st->out);
+            streamer_newline(st);
+            fputs(streamer_code_style(st), st->out);
+            for (int i = 0; i < st->cols; i++) fputc(' ', st->out);
+            fputs(CODE_RESET, st->out);
+            streamer_newline(st);
+            st->in_code_block = 0;
         }
         if (st->n_pending > 0) {
             for (int i = 0; i < st->n_pending; i++) fputc(st->pending[i], st->out);
@@ -333,7 +344,8 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                     while (hp < end && *hp == ' ') hp++;
                     p = hp;
                     st->is_heading = 1;
-                    fputs(HEADING_STYLE, st->out);
+                    fputs(HEADING_STYLE " ", st->out);
+                    st->col += 1;
                     st->at_line_start = 0;
                     continue;
                 }
@@ -354,24 +366,60 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             break;
         }
 
-        /* Code block: ``` */
-        if (!strncmp(p, "```", 3)) {
-            p += 3;
-            if (st->in_code_block) {
-                st->in_code_block = 0;
-                fputs(CODE_RESET, st->out);
-                streamer_newline(st);
-            } else {
-                while (p < end && *p != '\n') p++;
-                if (p < end && *p == '\n') p++;
-                st->in_code_block = 1;
-                streamer_newline(st);
-                fputs(streamer_code_style(st), st->out);
+        /* Code block start: ``` */
+        if (!st->in_code_block && !strncmp(p, "```", 3)) {
+            const char *nl = memchr(p + 3, '\n', (size_t)(end - (p + 3)));
+            if (!nl) {
+                while (p < end && st->n_pending < (int)sizeof(st->pending) - 1) {
+                    st->pending[st->n_pending++] = *p++;
+                }
+                break;
             }
+            char lang[32];
+            int lang_len = (int)(nl - (p + 3));
+            while (lang_len > 0 && isspace((unsigned char)p[3 + lang_len - 1])) lang_len--;
+            if (lang_len >= (int)sizeof(lang)) lang_len = (int)sizeof(lang) - 1;
+            memcpy(lang, p + 3, (size_t)lang_len);
+            lang[lang_len] = 0;
+            p = nl + 1;
+
+            if (st->col > 0) streamer_newline(st);
+
+            /* Top header line of code block rect with right-aligned language */
+            fputs(streamer_code_style(st), st->out);
+            int tag_len = (lang_len > 0) ? (lang_len + 2) : 0;
+            int pad = st->cols - tag_len;
+            if (pad < 0) pad = 0;
+            for (int i = 0; i < pad; i++) fputc(' ', st->out);
+            if (lang_len > 0) {
+                fprintf(st->out, " %s ", lang);
+            }
+            fputs(CODE_RESET, st->out);
+            streamer_newline(st);
+
+            st->in_code_block = 1;
+            st->code_line_start = 1;
             continue;
         }
 
-        /* Inline code: ` */
+        /* Code block end: ``` */
+        if (st->in_code_block && !strncmp(p, "```", 3)) {
+            p += 3;
+            while (p < end && *p != '\n') p++;
+            if (p < end && *p == '\n') p++;
+
+            /* Bottom border line of code block rect */
+            fputs(streamer_code_style(st), st->out);
+            for (int i = 0; i < st->cols; i++) fputc(' ', st->out);
+            fputs(CODE_RESET, st->out);
+            streamer_newline(st);
+
+            st->in_code_block = 0;
+            st->code_line_start = 0;
+            continue;
+        }
+
+        /* Inline code toggle: ` */
         if (*p == '`' && !st->in_code_block) {
             p++;
             st->in_inline_code = !st->in_inline_code;
@@ -384,13 +432,47 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             continue;
         }
 
-        /* Verbatim mode inside code blocks or inline code */
-        if (st->in_code_block || st->in_inline_code) {
+        /* Inside code block */
+        if (st->in_code_block) {
+            if (st->code_line_start) {
+                fputs(streamer_code_style(st), st->out);
+                fputs("  ", st->out);
+                st->col = 2;
+                st->code_line_start = 0;
+            }
+            char c = *p++;
+            if (c == '\n') {
+                while (st->col < st->cols) {
+                    fputc(' ', st->out);
+                    st->col++;
+                }
+                fputs(CODE_RESET, st->out);
+                streamer_newline(st);
+                st->code_line_start = 1;
+            } else {
+                if (st->col >= st->cols - 1) {
+                    while (st->col < st->cols) {
+                        fputc(' ', st->out);
+                        st->col++;
+                    }
+                    fputs(CODE_RESET, st->out);
+                    streamer_newline(st);
+                    fputs(streamer_code_style(st), st->out);
+                    fputs("  ", st->out);
+                    st->col = 2;
+                }
+                fputc(c, st->out);
+                if ((c & 0xc0) != 0x80) st->col++;
+            }
+            continue;
+        }
+
+        /* Inside inline code */
+        if (st->in_inline_code) {
             char c = *p++;
             if (c == '\n') {
                 fputs(CODE_RESET, st->out);
                 streamer_newline(st);
-                if (st->in_code_block) fputs(streamer_code_style(st), st->out);
             } else {
                 if (st->col >= st->cols - 2) {
                     fputs(CODE_RESET, st->out);
@@ -453,7 +535,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         if (*p == '\n') {
             p++;
             if (st->is_heading) {
-                fputs(HEADING_RESET, st->out);
+                fputs(" " HEADING_RESET, st->out);
                 st->is_heading = 0;
             }
             streamer_newline(st);

@@ -29,7 +29,8 @@ static void usage_main(FILE *f) {
         "  info    Inspect GGUF architecture, layer schedule, and tensor summary\n"
         "  run     Single-shot text or token-ID completion\n"
         "  chat    Interactive multi-turn ChatML REPL with /undo, /reset, /think\n"
-        "  bench   Measure prompt processing (pp) and token generation (tg) speed\n\n"
+        "  bench   Measure prompt processing (pp) and token generation (tg) speed\n"
+        "  debug   Development/debug tools (e.g. debug markdown-renderer)\n\n"
         "Environment:\n"
         "  LFMX_KERNEL=ref|avx2|vnni   Override quantized dot-product kernel\n");
 }
@@ -110,6 +111,12 @@ static int usage_cmd(const char *cmd, FILE *f) {
     if (!strcmp(cmd, "run"))   { usage_run(f);   return 0; }
     if (!strcmp(cmd, "chat"))  { usage_chat(f);  return 0; }
     if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
+    if (!strcmp(cmd, "debug")) {
+        fprintf(f,
+            "Usage: lfmolith debug markdown-renderer\n\n"
+            "Display sample markdown through the streaming terminal renderer.\n");
+        return 0;
+    }
     usage_main(f);
     return -1;
 }
@@ -711,12 +718,65 @@ static int cmd_bench(lfm_model *m, const opts *o) {
     return 0;
 }
 
+static int cmd_debug_markdown_renderer(void) {
+    int tty = isatty(STDOUT_FILENO);
+    chat_streamer st;
+    streamer_init(&st, stdout, tty, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+
+    const char *sample =
+        "# Overview of lfmolith\n\n"
+        "This is a demonstration of the streaming **markdown renderer** with *italic emphasis*, "
+        "and inline code `lfm_forward(session, tokens, n, logits)`.\n\n"
+        "## C Inference Kernel\n\n"
+        "```c\n"
+        "#include <stdio.h>\n"
+        "#include \"engine.h\"\n\n"
+        "int main(void) {\n"
+        "    printf(\"Fast quantized inference ready!\\n\");\n"
+        "    return 0;\n"
+        "}\n"
+        "```\n\n"
+        "And a Python example:\n\n"
+        "```python\n"
+        "def benchmark(model, tokens=64):\n"
+        "    print(f\"Running decode benchmark for {tokens} tokens...\")\n"
+        "    return 62.04\n"
+        "```\n\n"
+        "### Key Capabilities\n\n"
+        "* AVX2 and AVX-VNNI quantized matrix multiplication\n"
+        "* Automatic light/dark terminal detection via OSC 11 and COLORFGBG\n"
+        "* Full-width code block rectangles with right-aligned language badges\n"
+        "* Blue background with pure white text for headings\n\n";
+
+    size_t slen = strlen(sample);
+    for (size_t i = 0; i < slen; ) {
+        size_t chunk = 1 + (rand() % 4);
+        if (i + chunk > slen) chunk = slen - i;
+        streamer_write(&st, sample + i, (int)chunk);
+        i += chunk;
+        if (tty) {
+            fflush(stdout);
+            struct timespec ts = { 0, 3000000 }; /* 3ms per chunk */
+            nanosleep(&ts, NULL);
+        }
+    }
+    streamer_finish(&st);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { usage_main(stderr); return 2; }
     if (is_help(argv[1])) {
         if (argc >= 3) usage_cmd(argv[2], stdout);
         else usage_main(stdout);
         return 0;
+    }
+    if (!strcmp(argv[1], "debug")) {
+        if (argc >= 3 && !strcmp(argv[2], "markdown-renderer")) {
+            return cmd_debug_markdown_renderer();
+        }
+        fprintf(stderr, "Usage: lfmolith debug markdown-renderer\n");
+        return 2;
     }
     for (int i = 2; i < argc; i++) {
         if (is_help(argv[i])) {
