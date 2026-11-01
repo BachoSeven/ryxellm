@@ -1,20 +1,29 @@
 #ifndef LFMX_ENGINE_INT_H
 #define LFMX_ENGINE_INT_H
 #include "engine.h"
+#include "gpu.h"
 #include "pool.h"
 
 struct lfm_engine {
     const lfm_model *m;
     pool *pool;
+    lfm_gpu *gpu;
     int nt, B;                 /* threads, max batch */
+    int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
     dot_q4_fn dot;
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;
     dot8_q4_fn dot8;
+    dot16_q4_fn dot16;
     dot8x4_q4_fn dot8x4;
+    gemm8_q4_fn gemm8;
+    gemm16_q4_fn gemm16;
     const char *kernel;
+    char kernel_desc[32];
     int maxk, maxout, qstride; /* qstride = blocks per token row in qa */
-    int fp16;                  /* 1 = unquantized f16/f32 activations & f16-rounded KV cache */
+    int fp16;                  /* 1 = unquantized f32 activations (precision oracle) */
+    int kv_f16, kv_f16_set;    /* 1 = FP16 attention KV cache (default, matching llama.cpp) */
+    int qa_is_gpu, b_is_gpu[4];
     float *x;                  /* [B][E] residual stream */
     block_q8 *qa;              /* [B][qstride] quantized activations */
     float *fa;                 /* [B][maxk] unquantized activations (for --fp16) */
@@ -24,20 +33,35 @@ struct lfm_engine {
     float *hlast;              /* [E] final normed hidden */
     block_q8K *hq;             /* [E/256] hlast quantized for the head */
     float *tmp;                /* [nt][E] row dequant scratch for the head */
+    int prof_on;
+    struct {
+        double embed, norm_q, mm_conv, conv, mm_attn, qk_prep, attn_swa, attn_glob, mm_ffn, silu_q, postnorm, head;
+        int calls, toks;
+    } prof[2];                 /* [0] = tg (n == 1), [1] = pp (n > 1) */
 };
+
+#define LFM_KV_CHUNK 256
 
 struct lfm_session {
     lfm_engine *e;
-    int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated capacity */
+    int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
+    int kv_eb;                 /* bytes per KV element: 2 (FP16) or 4 (FP32) */
     int n_conv, n_attn;
     float *conv;               /* [n_conv][(K-1)*E] */
-    float **kc, **vc;          /* per attention layer: [cap][KV*D] */
+    void **kc, **vc;           /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */
+    int *cap_a, *win_a;        /* per attention layer: ring/global slot capacity & window size */
     int *conv_idx, *attn_idx;  /* layer -> index in conv[] / kc[] */
-    float *scores;             /* [nt][cap] */
+    float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
+    int max_chunks;
     uint64_t *ph;              /* prefix hashes, cap+1 */
 };
 
-struct lfm_ckpt { int pos; uint64_t hash; size_t n; float conv[]; };
+struct lfm_ckpt {
+    int pos, kv_eb;
+    uint64_t hash;
+    size_t conv_bytes, swa_bytes;
+    uint8_t data[];
+};
 
 /* one forward chunk (<= B tokens) */
 typedef struct {
@@ -45,11 +69,9 @@ typedef struct {
     int n, pos0;
     const lfm_layer *L; int layer;
     /* generic job parameters */
-    const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k;
+    const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k, qstride;
     const float *src2;
 } fw_t;
-
-typedef struct { const qmat *m; float *y; int ld; } mm_task;
 
 void ops_embed(fw_t *f, const int32_t *tok);
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */

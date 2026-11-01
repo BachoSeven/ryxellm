@@ -1,13 +1,35 @@
 CC      ?= gcc
 # -ffp-contract=off: fma only where written explicitly (fmaf / intrinsics), so results are reproducible
 CFLAGS  ?= -O3 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread
-LDLIBS  = -lm -pthread -lreadline
-SRC     = src/gguf.c src/quant.c src/pool.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c
+LDLIBS  = -lm -pthread -lreadline -ldl
+GPU     ?= auto
+HAVE_GPU_SDK := $(shell command -v ocloc >/dev/null 2>&1 && test -f /usr/include/level_zero/ze_api.h && echo 1 || echo 0)
+ifeq ($(GPU),1)
+  USE_GPU := 1
+else ifeq ($(GPU),auto)
+  USE_GPU := $(HAVE_GPU_SDK)
+else
+  USE_GPU := 0
+endif
+SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c
 OBJ     = $(SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_streamer
 BENCHES = bench/bench_kernels
 
 all: bin/lfmolith tools/mkgguf
+
+ifeq ($(USE_GPU),1)
+build/gpu.spv: src/gpu.cl
+	@mkdir -p build
+	ocloc compile -file src/gpu.cl -device 0x7d51 -spv_only -options "-cl-std=CL2.0" -out_dir build -output gpu -output_no_suffix >/dev/null
+
+build/gpu_spv.h: build/gpu.spv
+	python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"w").write("static const unsigned char lfm_gpu_spv[] = {" + ",".join(str(b) for b in d) + "};\n")' $< $@
+
+build/gpu.o: src/gpu.c build/gpu_spv.h $(wildcard src/*.h)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c src/gpu.c -o $@
+endif
 
 build/%.o: src/%.c $(wildcard src/*.h)
 	@mkdir -p build
@@ -34,7 +56,7 @@ check-asan:
 	@mkdir -p build-asan
 	@set -e; for t in $(notdir $(TESTS)); do \
 		$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -march=native -ffp-contract=off \
-		  -std=gnu11 -Wall -Wextra -pthread -o build-asan/$$t tests/$$t.c $(SRC) -lm; \
+		  -std=gnu11 -Wall -Wextra -pthread -o build-asan/$$t tests/$$t.c $(SRC) -lm -ldl; \
 		./build-asan/$$t; done
 
 bench: $(BENCHES) bin/lfmolith tools/mkgguf

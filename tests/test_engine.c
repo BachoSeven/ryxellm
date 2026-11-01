@@ -51,14 +51,31 @@ static void test_determinism(void) {
         lfm_session_free(s); lfm_engine_free(e);
     }
     unsetenv("LFMX_KERNEL");
+
+    {   /* Intel Level Zero XMX GPU DPAS (forced across all batch sizes, if present) must also match bit-for-bit */
+        lfm_engine *e = mk_engine(2, 64);
+        lfm_engine_set_gpu(e, 2);
+        if (lfm_engine_gpu_active(e)) {
+            lfm_session *s = lfm_session_new(e, 128);
+            feed_all(s, 90, c);
+            CHECK_MSG(same(a, c), "gpu xmx (%s) batch=64 differs", lfm_engine_kernel(e));
+            lfm_session_reset(s);
+            for (int i = 0; i < 90; i++)
+                CHECK(lfm_forward(s, toks + i, 1, i == 89 ? c : NULL) == 0);
+            CHECK_MSG(same(a, c), "gpu xmx (%s) batch=1 differs", lfm_engine_kernel(e));
+            lfm_session_free(s);
+        }
+        lfm_engine_free(e);
+    }
 }
 
 static void test_chunking(void) {
     float b[V];
-    /* token by token, odd chunk sizes, and a batch smaller than the prompt (internal chunking) */
-    const int sizes[] = { 1, 3, 7, 32, 90 };
+    /* token by token, odd chunk sizes, and a batch smaller than the prompt (internal chunking,
+     * including 90 = 24+24+24+18 which transitions from GPU XMX chunks to a CPU tail chunk) */
+    const int sizes[] = { 1, 3, 7, 24, 90 };
     for (unsigned k = 0; k < sizeof sizes / sizeof *sizes; k++) {
-        int cs = sizes[k]; lfm_engine *e = mk_engine(2, 16); lfm_session *s = lfm_session_new(e, 128);
+        int cs = sizes[k]; lfm_engine *e = mk_engine(2, 24); lfm_session *s = lfm_session_new(e, 128);
         for (int off = 0; off < 90; off += cs) {
             int n = 90 - off < cs ? 90 - off : cs;
             CHECK(lfm_forward(s, toks + off, n, off + n == 90 ? b : NULL) == 0);
@@ -166,6 +183,23 @@ static void test_sampler(void) {
     CHECK(lfm_sample(&sp, rp_lg, V) == 50);
 }
 
+static void test_long_flash_decoding(void) {
+    /* 300 tokens crosses LFM_KV_CHUNK=256, testing multi-chunk Flash-Decoding (n=1) vs PP FlashAttention */
+    int32_t lt[300];
+    for (int i = 0; i < 300; i++) lt[i] = (int32_t)((i * 7919u + 13u) % V);
+    float ref[V], got[V];
+    lfm_engine *e1 = mk_engine(1, 300); lfm_session *s1 = lfm_session_new(e1, 320);
+    CHECK(lfm_forward(s1, lt, 300, ref) == 0);
+    lfm_session_free(s1); lfm_engine_free(e1);
+
+    lfm_engine *e3 = mk_engine(3, 128); lfm_session *s3 = lfm_session_new(e3, 320);
+    CHECK(lfm_forward(s3, lt, 290, NULL) == 0);
+    for (int i = 290; i < 300; i++)
+        CHECK(lfm_forward(s3, &lt[i], 1, i == 299 ? got : NULL) == 0);
+    CHECK_MSG(same(ref, got), "multi-chunk Flash-Decoding (T=300, nt=3) differs from single-thread prefill");
+    lfm_session_free(s3); lfm_engine_free(e3);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -173,7 +207,7 @@ int main(void) {
     make_tokens();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
-    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler();
+    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding();
     lfm_model_close(&M); remove(PATH);
     DONE("test_engine");
 }
