@@ -770,7 +770,7 @@ static int chat_has_dynamic_items(const chat_state *cs, const chat_turn *cur) {
 }
 
 static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_streamer *st,
-                                   int think, int raw, int pp_toks, double pp_speed, int ctx,
+                                   int raw, int pp_toks, double pp_speed, int ctx,
                                    int (*get_pos_fn)(const void *), void *session_ptr, double t1,
                                    int gen) {
     if (!cs || !st || !st->tty || st->raw) return;
@@ -894,7 +894,7 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
             st->think_buf = NULL;
         }
         chat_streamer new_st;
-        streamer_init(&new_st, stdout, 1, think, raw, pp_toks, pp_speed, ctx, get_pos_fn, session_ptr, t1);
+        streamer_init(&new_st, stdout, 1, 0, raw, pp_toks, pp_speed, ctx, get_pos_fn, session_ptr, t1);
         new_st.disp_mode = cs->mode;
         new_st.cols = cols;
         new_st.is_light = cs->is_light;
@@ -1248,7 +1248,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                         tool_renderer_render(&pending_calls[n_pending_calls].tr);
                     } else {
                         if (chat_has_dynamic_items(&cs, &cur_turn)) {
-                            chat_redraw_during_gen(&cs, &cur_turn, &st, think, raw, pp_toks,
+                            chat_redraw_during_gen(&cs, &cur_turn, &st, raw, pp_toks,
                                                    (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0, ctx,
                                                    (int (*)(const void *))lfm_session_pos, s, t1, gen);
                         } else {
@@ -1283,7 +1283,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
                     if (!trc && tty && !raw) {
                         /* Redraw so in-flight ○ tool lines are updated to completed ● with previews */
-                        chat_redraw_during_gen(&cs, &cur_turn, &st, think, raw, pp_toks,
+                        chat_redraw_during_gen(&cs, &cur_turn, &st, raw, pp_toks,
                                                (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0, ctx,
                                                (int (*)(const void *))lfm_session_pos, s, t1, gen);
                     } else if (st.raw || !tty) {
@@ -1325,8 +1325,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
                     /* Feed assistant continuation prompt */
                     if (!trc) {
-                        const char *asst_start = think ? "<|im_start|>assistant\n<think>"
-                                                       : "<|im_start|>assistant\n<think></think>";
+                        const char *asst_start = "<|im_start|>assistant\n";
                         int pos_pp0 = lfm_session_pos(s);
                         trc = feed_prompt_progress(s, tk, &asst_start, 1, lg, &st, ctx, &sp);
                         int pos_pp1 = lfm_session_pos(s);
@@ -1351,7 +1350,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                         break;
                     }
 
-                    streamer_on_tool_call_end(&st, think, total_pp_toks, pp_speed);
+                    streamer_on_tool_call_end(&st, 0, total_pp_toks, pp_speed);
                     continue;
                 }
                 gen++; hit_eos = 1; break;
@@ -1500,13 +1499,15 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         else if (!hit_eos && tty) fprintf(stderr, "[stopped: context full (%d)]\n", ctx);
         feed_text(s, tk, "<|im_end|>\n", NULL, &sp);
         if (tty) {
+            int stat_pp_toks = (st.pp_toks > 0) ? st.pp_toks : pp_toks;
+            double stat_pp_speed = (st.pp_toks > 0) ? st.pp_speed : ((t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0);
             fprintf(stderr, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\n",
-                    pp_toks, pp_toks / (t1 - t0), gen, gen > 0 ? gen / (t2 - t1) : 0.0,
+                    stat_pp_toks, stat_pp_speed, gen, gen > 0 ? gen / (t2 - t1) : 0.0,
                     lfm_session_pos(s), ctx);
             cs.conv_lines++;
         }
-        cur_turn.pp_toks = pp_toks;
-        cur_turn.pp_speed = (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0;
+        cur_turn.pp_toks = (st.pp_toks > 0) ? st.pp_toks : pp_toks;
+        cur_turn.pp_speed = (st.pp_toks > 0) ? st.pp_speed : ((t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0);
         cur_turn.gen_toks = gen;
         cur_turn.tg_speed = gen > 0 ? gen / (t2 - t1) : 0.0;
         cur_turn.ctx_pos = lfm_session_pos(s);

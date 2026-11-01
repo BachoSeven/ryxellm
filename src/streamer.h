@@ -1261,11 +1261,19 @@ static inline void streamer_on_tool_call_end(chat_streamer *st, int think, int p
         } else {
             fputs("\r\n\033[A\r", st->out);
             st->in_think = 0;
+            st->think_len = 0;
+            st->think_rendered_lines = 0;
             st->col = 0;
             st->at_line_start = 1;
             streamer_draw_footer(st, st->gen);
         }
         fflush(st->out);
+    } else {
+        st->in_think = think ? 1 : 0;
+        st->think_len = 0;
+        st->think_rendered_lines = 0;
+        st->col = 0;
+        st->at_line_start = 1;
     }
 }
 

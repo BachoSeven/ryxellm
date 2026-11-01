@@ -767,6 +767,39 @@ static void test_multi_tool_and_intermediate_text(void) {
     free(buf);
 }
 
+static void test_tool_call_end_footer_and_answer(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+
+    /* Simulate tool call end */
+    streamer_on_tool_call_end(&st, 0, 80, 450.0);
+    CHECK(st.in_think == 0);
+    CHECK(st.pp_toks == 80);
+    CHECK(st.pp_speed == 450.0);
+
+    /* Model streams markdown response */
+    const char *ans = "Based on the tool results, here is the answer.\n";
+    streamer_write(&st, ans, (int)strlen(ans));
+    CHECK(st.in_think == 0);
+
+    /* Live footer update */
+    streamer_draw_footer(&st, 25);
+    CHECK(st.gen == 25);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    CHECK(strstr(buf, "Based on the tool results, here is the answer.") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -781,5 +814,6 @@ int main(void) {
     test_live_display_mode_toggle();
     test_unclosed_thinking_finish();
     test_multi_tool_and_intermediate_text();
+    test_tool_call_end_footer_and_answer();
     DONE("test_streamer");
 }
