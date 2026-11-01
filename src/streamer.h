@@ -565,13 +565,30 @@ static inline void streamer_render_think(chat_streamer *st) {
 
     for (int i = 0; i < n; i++) {
         if (i == 0) {
-            if (total_rows >= 6) {
+            if (st->disp_mode == DISPLAY_MODE_COMPACT) {
+                markdown_palette cpal = streamer_get_palette(st->is_light, 0);
+                cpal.base_style    = "\033[30m";
+                cpal.heading_reset = "\033[22;30;49m";
+                cpal.code_reset    = "\033[49;30m";
+                cpal.bold_reset    = "\033[22;30m";
+                cpal.italic_reset  = "\033[23;30m";
+                if (total_rows >= 6) {
+                    int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
+                    fprintf(st->out, "\033[30m%s ...", hg);
+                    streamer_render_markdown_slice(st->out, rows[0].p + skip, rows[0].len - skip, &cpal, 0);
+                    fputs("\033[0m\n", st->out);
+                } else {
+                    fprintf(st->out, "\033[30m%s ", hg);
+                    streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &cpal, 1);
+                    fputs("\033[0m\n", st->out);
+                }
+            } else if (total_rows >= 6) {
                 int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
                 fprintf(st->out, "\033[30m%s\033[0m\033[2m ...", hg);
                 streamer_render_markdown_slice(st->out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
                 fputs("\033[0m\n", st->out);
             } else {
-                fprintf(st->out, "\033[30m%s\033[0m ", hg);
+                fprintf(st->out, "\033[30m%s\033[0m\033[2m ", hg);
                 streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &pal, 1);
                 fputs("\033[0m\n", st->out);
             }
@@ -603,7 +620,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
 
     while (p < end) {
         if (*p == '\n') {
-            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m \n", icon);
+            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m\033[2m \033[0m\n", icon);
             else fputs("\033[2m  \033[0m\n", out);
             line_idx++;
             p++;
@@ -614,7 +631,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
         int line_len = nl ? (int)(nl - p) : (int)(end - p);
 
         if (line_len <= max_w) {
-            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m ", icon);
+            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m\033[2m ", icon);
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, line_len, pal, 1);
             fputs("\033[0m\n", out);
@@ -629,7 +646,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
                     break;
                 }
             }
-            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m ", icon);
+            if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m\033[2m ", icon);
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, break_at, pal, 1);
             fputs("\033[0m\n", out);
@@ -664,7 +681,7 @@ static inline int streamer_render_think_block(FILE *out, int cols, int is_light,
                 streamer_render_markdown_slice(out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
                 fputs("\033[0m\n", out);
             } else {
-                fputs("\033[30m⧖\033[0m ", out);
+                fputs("\033[30m⧖\033[0m\033[2m ", out);
                 streamer_render_markdown_slice(out, rows[i].p, rows[i].len, &pal, 1);
                 fputs("\033[0m\n", out);
             }

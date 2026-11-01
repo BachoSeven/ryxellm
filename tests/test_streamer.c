@@ -182,8 +182,8 @@ static void test_streaming_reasoning(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* Verify hourglass symbol ⧖ and dim gray reasoning (no scrolling since <= 5 lines) */
-    CHECK(strstr(buf, "⧖") != NULL);
+    /* Verify hourglass symbol ⧖ in black and all reasoning lines dimmed (including line 0) */
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m Analyzing request\033[0m\n") != NULL);
     CHECK(strstr(buf, "⧖ ...") == NULL);
     CHECK(strstr(buf, "\033[2m") != NULL);
     CHECK(strstr(buf, "Finding best solution") != NULL);
@@ -471,35 +471,47 @@ static void test_display_modes(void) {
     const char *think_text = "think 1\nthink 2\nthink 3\nthink 4\nthink 5\nthink 6\nthink 7\n";
     int think_len = (int)strlen(think_text);
 
-    /* COMPACT mode: single line with duration */
+    /* COMPACT mode: single line with duration, whole first line black */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     int lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_COMPACT, think_text, think_len, 2.34);
     fflush(mem);
     CHECK(lines == 1);
-    CHECK(strstr(buf, "⧖ Thought for 2.3s") != NULL);
+    CHECK(strstr(buf, "\033[30m⧖ Thought for 2.3s\033[0m\n") != NULL);
     fclose(mem);
     free(buf);
 
-    /* STANDARD mode: tail 5 lines with "..." indicator */
+    /* STANDARD mode (< 6 lines): icon black, first line dimmed */
+    const char *short_think = "short 1\nshort 2\n";
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_STANDARD, short_think, (int)strlen(short_think), 1.0);
+    fflush(mem);
+    CHECK(lines == 2);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m short 1\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  short 2\033[0m\n") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* STANDARD mode (>= 6 lines): tail 5 lines with "..." indicator, icon black, text dimmed */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_STANDARD, think_text, think_len, 2.34);
     fflush(mem);
     CHECK(lines == 5);
-    CHECK(strstr(buf, "...") != NULL);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m ...") != NULL);
     CHECK(strstr(buf, "think 7") != NULL);
     fclose(mem);
     free(buf);
 
-    /* FULL mode: all 7 lines */
+    /* FULL mode: all 7 lines, only icon black, line 0 and rest dimmed */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_FULL, think_text, think_len, 2.34);
     fflush(mem);
     CHECK(lines == 7);
-    CHECK(strstr(buf, "think 1") != NULL);
-    CHECK(strstr(buf, "think 7") != NULL);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m think 1\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  think 7\033[0m\n") != NULL);
     fclose(mem);
     free(buf);
 
@@ -551,20 +563,26 @@ static void test_display_modes(void) {
     fclose(mem);
     free(buf);
 
-    /* 5. Streaming in COMPACT mode: in-flight preview collapses into 1 line */
+    /* 5. Streaming in COMPACT mode: live first line is whole black, then collapses into 1 black line */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     chat_streamer st;
-    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     st.disp_mode = DISPLAY_MODE_COMPACT;
-    const char *stream_text = "<think>\nstep 1\nstep 2\nstep 3\nstep 4\nstep 5\nstep 6\n</think>\nDone.\n";
-    streamer_write(&st, stream_text, (int)strlen(stream_text));
+    streamer_write(&st, "first compact **bold** line\nsecond dim line\n", 44);
+    fflush(mem);
+    /* Whole first line is rendered black (\033[30m without \033[0m\033[2m after icon), second line dimmed */
+    CHECK((strstr(buf, "\033[30m⧖ first compact ") != NULL) ||
+          (strstr(buf, "\033[30m⧗ first compact ") != NULL));
+    CHECK(strstr(buf, "\033[22;30m line\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  second dim line\033[0m\n") != NULL);
+    streamer_write(&st, "step 3\nstep 4\nstep 5\nstep 6\n</think>\nDone.\n", 43);
     streamer_finish(&st);
     fflush(mem);
 
     /* In compact mode: 1 line for "Thought for" + 1 newline after think + 1 "Done.\n" = 3 lines */
     CHECK(streamer_total_lines(&st) == 3);
-    CHECK(strstr(buf, "Thought for") != NULL);
+    CHECK(strstr(buf, "\033[30m⧖ Thought for") != NULL);
     CHECK(strstr(buf, "Done.") != NULL);
 
     fclose(mem);
@@ -582,10 +600,23 @@ static void test_display_modes(void) {
 
     /* In full mode: 9 lines for thinking (empty first line + 8 steps) + 1 newline after think + 1 "Done.\n" = 11 lines */
     CHECK(streamer_total_lines(&st) == 11);
-    CHECK(strstr(buf, "step 1") != NULL);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m \033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  step 1\033[0m\n") != NULL);
     CHECK(strstr(buf, "step 8") != NULL);
     CHECK(strstr(buf, "Thought for") == NULL);
     CHECK(strstr(buf, "...") == NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 7. Wrapped first line in FULL mode: icon black, first line and continuation dimmed */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    lines = streamer_render_think_block(mem, 24, 0, DISPLAY_MODE_FULL,
+                                        "This gives environment details for the engine", 45, 1.2);
+    fflush(mem);
+    CHECK(lines >= 2);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m This gives") != NULL);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m This gives") == NULL);
     fclose(mem);
     free(buf);
 }
