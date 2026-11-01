@@ -937,7 +937,6 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         char tc_buf[4096];
         int tc_len = 0;
         tc_buf[0] = 0;
-        int n_tool_calls = 0;
         tool_renderer tr;
         if (!st.raw && tty) tool_renderer_init(&tr, &st);
         for (; !g_stop; gen++) {
@@ -1011,8 +1010,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
                         parsed = 1;
                     }
-                    if (parsed && n_tool_calls < 16) {
-                        n_tool_calls++;
+                    if (parsed) {
                         char *res = malloc(65536);
                         if (res) {
                             tools_execute(&tc, res, 65536);
