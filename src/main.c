@@ -107,7 +107,8 @@ static void usage_bench(FILE *f) {
         "      --pp TOKENS      Prompt tokens per prefill pass; 0 = skip (default: 128)\n"
         "      --tg TOKENS      Generated tokens per decode pass; 0 = skip (default: 32)\n"
         "      --depth D1,D2    Comma-separated prior KV cache depths (default: 0)\n"
-        "      --reps N         Repetitions per depth; reports median (default: 3)\n\n"
+        "      --reps N         Repetitions per depth; reports median (default: 3)\n"
+        "      --profile, --no-profile Print per-operator timing breakdown (default: --no-profile)\n\n"
         "Engine Options:\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
@@ -149,7 +150,7 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, raw, fp16, has_temp, penalty_last_n;
+    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, raw, fp16, profile, has_temp, penalty_last_n;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
     const char *ids, *prompt, *system, *depth, *tools, *model_path, *display;
 } opts;
@@ -209,6 +210,8 @@ static int parse_opts(int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-raw")) { o->raw = 0; continue; }
         if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
         if (!strcmp(a, "--no-fp16")) { o->fp16 = 0; continue; }
+        if (!strcmp(a, "--profile")) { o->profile = 1; continue; }
+        if (!strcmp(a, "--no-profile")) { o->profile = 0; continue; }
 
         const char *eq = strchr(a, '=');
         char opt_buf[64];
@@ -237,6 +240,8 @@ static int parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-raw")) o->raw = !parse_bool(v);
         else if (!strcmp(opt, "--fp16")) o->fp16 = parse_bool(v);
         else if (!strcmp(opt, "--no-fp16")) o->fp16 = !parse_bool(v);
+        else if (!strcmp(opt, "--profile")) o->profile = parse_bool(v);
+        else if (!strcmp(opt, "--no-profile")) o->profile = !parse_bool(v);
         else if (!strcmp(opt, "--tools")) {
             if (strcmp(v, "read") != 0) {
                 fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read)\n", v);
@@ -1119,6 +1124,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 static int cmd_bench(lfm_model *m, const opts *o) {
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_profile(e, o->profile);
     if (!e) { fprintf(stderr, "engine init failed\n"); return 1; }
     const int V = m->cfg.n_vocab;
     float *lg = malloc(sizeof(float) * (size_t)V);
@@ -1132,6 +1138,7 @@ static int cmd_bench(lfm_model *m, const opts *o) {
         int ctx = depth + o->pp + o->tg + 8;
         lfm_session *s = lfm_session_new(e, ctx);
         if (!s) { fprintf(stderr, "session alloc failed for ctx %d\n", ctx); break; }
+        lfm_engine_reset_profile(e);
         double pp[16], tg[16]; int reps = o->reps > 16 ? 16 : o->reps < 1 ? 1 : o->reps;
         for (int r = 0; r < reps; r++) {
             lfm_session_reset(s); lfm_session_fake_fill(s, depth, 7);
@@ -1145,6 +1152,7 @@ static int cmd_bench(lfm_model *m, const opts *o) {
             tg[r] = o->tg > 0 ? o->tg / (t2 - t1) : 0.0;
         }
         printf("depth %6d: pp%-4d %8.2f tok/s   tg%-3d %7.2f tok/s   (median of %d)\n", depth, o->pp, median(pp, reps), o->tg, median(tg, reps), reps);
+        if (o->profile) lfm_engine_print_profile(e, stdout);
         lfm_session_free(s);
     }
     free(lg); free(tok); lfm_engine_free(e);

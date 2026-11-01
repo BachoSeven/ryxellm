@@ -24,6 +24,11 @@ struct lfm_engine {
     float *hlast;              /* [E] final normed hidden */
     block_q8K *hq;             /* [E/256] hlast quantized for the head */
     float *tmp;                /* [nt][E] row dequant scratch for the head */
+    int prof_on;
+    struct {
+        double embed, norm_q, mm_conv, conv, mm_attn, qk_prep, attn_swa, attn_glob, mm_ffn, silu_q, postnorm, head;
+        int calls, toks;
+    } prof[2];                 /* [0] = tg (n == 1), [1] = pp (n > 1) */
 };
 
 struct lfm_session {

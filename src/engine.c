@@ -3,7 +3,12 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static inline double prof_now(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9;
+}
 
 #define MAXK 8192
 #define FNV_BASIS 0xcbf29ce484222325ull
@@ -68,6 +73,30 @@ void lfm_engine_free(lfm_engine *e) {
 const char *lfm_engine_kernel(const lfm_engine *e) { return e->fp16 ? "fp16" : e->kernel; }
 int lfm_engine_threads(const lfm_engine *e) { return e->nt; }
 void lfm_engine_set_fp16(lfm_engine *e, int fp16) { if (e) e->fp16 = fp16 != 0; }
+void lfm_engine_set_profile(lfm_engine *e, int enable) { if (e) e->prof_on = enable != 0; }
+void lfm_engine_reset_profile(lfm_engine *e) { if (e) memset(e->prof, 0, sizeof e->prof); }
+void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
+    if (!e || !out) return;
+    for (int m = 1; m >= 0; m--) {
+        if (!e->prof[m].calls) continue;
+        const double inv = 1000.0 / e->prof[m].calls;
+        const double tot = (e->prof[m].embed + e->prof[m].norm_q + e->prof[m].mm_conv + e->prof[m].conv +
+                            e->prof[m].mm_attn + e->prof[m].qk_prep + e->prof[m].attn_swa + e->prof[m].attn_glob +
+                            e->prof[m].mm_ffn + e->prof[m].silu_q + e->prof[m].postnorm + e->prof[m].head) * inv;
+        fprintf(out, "  profile %s (%d calls, %d toks, %.2f ms/call):\n",
+                m ? "pp" : "tg", e->prof[m].calls, e->prof[m].toks, tot);
+        fprintf(out, "    mm_ffn=%6.2f ms (%4.1f%%)  mm_conv=%5.2f ms (%4.1f%%)  mm_attn=%5.2f ms (%4.1f%%)  head=%5.2f ms (%4.1f%%)\n",
+                e->prof[m].mm_ffn * inv, 100.0 * e->prof[m].mm_ffn * inv / tot,
+                e->prof[m].mm_conv * inv, 100.0 * e->prof[m].mm_conv * inv / tot,
+                e->prof[m].mm_attn * inv, 100.0 * e->prof[m].mm_attn * inv / tot,
+                e->prof[m].head * inv, 100.0 * e->prof[m].head * inv / tot);
+        fprintf(out, "    attn_g=%6.2f ms (%4.1f%%)  attn_sw=%5.2f ms (%4.1f%%)  conv=%5.2f ms    qk=%5.2f ms  elem=%5.2f ms\n",
+                e->prof[m].attn_glob * inv, 100.0 * e->prof[m].attn_glob * inv / tot,
+                e->prof[m].attn_swa * inv, 100.0 * e->prof[m].attn_swa * inv / tot,
+                e->prof[m].conv * inv, e->prof[m].qk_prep * inv,
+                (e->prof[m].embed + e->prof[m].norm_q + e->prof[m].silu_q + e->prof[m].postnorm) * inv);
+    }
+}
 
 /* ---------- sessions ---------- */
 static int session_reserve(lfm_session *s, int need) {
@@ -143,38 +172,44 @@ static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
     lfm_engine *e = f->e; const lfm_config *c = f->c;
     const int E = c->n_embd, FF = c->n_ff, HD = c->n_head * c->head_dim, KVD = c->n_kv_head * c->head_dim;
     float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
-    ops_embed(f, tok);
+    const int pr = e->prof_on, pm = f->n > 1 ? 1 : 0;
+    double pt = pr ? prof_now() : 0.0;
+#define PT(fld) do { if (pr) { double _n = prof_now(); e->prof[pm].fld += _n - pt; pt = _n; } } while (0)
+    if (pr) { e->prof[pm].calls++; e->prof[pm].toks += f->n; }
+    ops_embed(f, tok); PT(embed);
     for (int l = 0; l < c->n_layer; l++) {
         const lfm_layer *L = &f->m->layer[l];
         f->L = L; f->layer = l;
-        ops_norm_quant(f, e->x, E, L->attn_norm);
+        ops_norm_quant(f, e->x, E, L->attn_norm); PT(norm_q);
         if (c->kind[l] == L_CONV) {
             mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
-            ops_mm(f, t1, 1);
-            ops_conv(f, b0, b1);
-            ops_quant(f, b1, E, E);
+            ops_mm(f, t1, 1); PT(mm_conv);
+            ops_conv(f, b0, b1); PT(conv);
+            ops_quant(f, b1, E, E); PT(norm_q);
             mm_task t2[] = { { &L->out_proj, b2, E } };
-            ops_mm(f, t2, 1);
-            ops_postnorm_res(f, b2, E, L->post_attn_norm);
+            ops_mm(f, t2, 1); PT(mm_conv);
+            ops_postnorm_res(f, b2, E, L->post_attn_norm); PT(postnorm);
         } else {
             mm_task t1[] = { { &L->q, b0, HD }, { &L->k, b1, KVD }, { &L->v, b2, KVD }, { &L->gate, b3, c->n_head } };
-            ops_mm(f, t1, 4);
-            ops_qk_prep(f, b0, b1, b2);
+            ops_mm(f, t1, 4); PT(mm_attn);
+            ops_qk_prep(f, b0, b1, b2); PT(qk_prep);
             ops_attention(f, b0, b3, b2);                 /* out -> b2 [n][HD] (v already cached) */
-            ops_quant(f, b2, HD, HD);
+            if (c->window[l]) PT(attn_swa); else PT(attn_glob);
+            ops_quant(f, b2, HD, HD); PT(norm_q);
             mm_task t2[] = { { &L->o, b0, E } };
-            ops_mm(f, t2, 1);
-            ops_postnorm_res(f, b0, E, L->post_attn_norm);
+            ops_mm(f, t2, 1); PT(mm_attn);
+            ops_postnorm_res(f, b0, E, L->post_attn_norm); PT(postnorm);
         }
-        ops_norm_quant(f, e->x, E, L->ffn_norm);
+        ops_norm_quant(f, e->x, E, L->ffn_norm); PT(norm_q);
         mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
-        ops_mm(f, t3, 2);
-        ops_silu_mul_quant(f, b0, b1, FF);
+        ops_mm(f, t3, 2); PT(mm_ffn);
+        ops_silu_mul_quant(f, b0, b1, FF); PT(silu_q);
         mm_task t4[] = { { &L->ffn_down, b2, E } };
-        ops_mm(f, t4, 1);
-        ops_postnorm_res(f, b2, E, L->post_ffn_norm);
+        ops_mm(f, t4, 1); PT(mm_ffn);
+        ops_postnorm_res(f, b2, E, L->post_ffn_norm); PT(postnorm);
     }
-    if (logits) ops_head(f, logits);
+    if (logits) { ops_head(f, logits); PT(head); }
+#undef PT
 }
 
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
