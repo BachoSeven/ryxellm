@@ -38,21 +38,17 @@ THINK_8K_PROMPT = (
 AGENTIC_PROMPTS: tuple[str, ...] = (
     "explore this project",
     (
-        "now inspect all CPU and GPU kernels in src/quant.c, src/ops.c, src/gpu.c, "
-        "and src/gpu.cl and write a deep technical walkthrough"
+        "dig deeper into the engine, ShortConv/attention layers, and tokenizer "
+        "(reading ~80-line sections with start_line and end_line) and explain the "
+        "forward pass in detail"
     ),
     (
-        "now inspect src/engine.c, src/gguf.c, and src/tokenizer.c and explain "
-        "session state management, ShortConv/KV caches, GGUF loading, and BPE "
-        "tokenization in detail"
+        "now explore tests/, tools/, and src/streamer.h (reading ~80-line sections "
+        "with start_line and end_line) and audit the streaming renderer and test suite"
     ),
     (
-        "now inspect src/streamer.h, src/tools.c, and tests/ to audit streaming "
-        "markdown/tool rendering, tool execution, and unit test coverage"
-    ),
-    (
-        "finally inspect src/main.c, Makefile, and tools/ and write a comprehensive "
-        "architectural guide covering every CLI subcommand and benchmark workflow"
+        "finally explore src/quant.c and src/gpu.c (reading ~80-line sections with "
+        "start_line and end_line) and compare the quantized CPU and GPU kernels"
     ),
 )
 

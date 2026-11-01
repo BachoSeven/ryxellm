@@ -1828,6 +1828,7 @@ typedef struct {
     double total_pp_s;
     long total_tg_toks;
     double total_tg_s;
+    int max_pos;
 } tps_tracker;
 
 static void emit_tps_csv(const char *event, int turn_step, int gen_tok, int ctx_pos,
@@ -1854,11 +1855,16 @@ static void emit_tps_csv(const char *event, int turn_step, int gen_tok, int ctx_
 static int feed_ids_tps(lfm_session *s, const int32_t *all_ids, int total_toks,
                         float *lg, lfm_sampler *sp, tps_tracker *trk,
                         int turn_step, int gen_tok, const char *phase, const char *detail) {
+    int pos0 = lfm_session_pos(s);
+    if (trk->max_pos > 0) {
+        int rem = trk->max_pos - pos0;
+        if (rem <= 0) return 0;
+        if (total_toks > rem) total_toks = rem;
+    }
     if (total_toks <= 0) return 0;
     if (sp) lfm_sampler_accept_many(sp, all_ids, total_toks);
     int chunk_size = lfm_session_batch(s);
     if (chunk_size < 1) chunk_size = 256;
-    int pos0 = lfm_session_pos(s);
     double t0 = now();
     int rc = 0;
     for (int off = 0; off < total_toks; off += chunk_size) {
@@ -1955,7 +1961,7 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
         fflush(stdout);
     }
 
-    tps_tracker trk = { .t_run0 = now() };
+    tps_tracker trk = { .t_run0 = now(), .max_pos = o->max_pos };
     int rc = 0;
 
     if (o->ids) {
