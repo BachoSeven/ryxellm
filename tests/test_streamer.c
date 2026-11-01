@@ -709,6 +709,26 @@ static void test_live_display_mode_toggle(void) {
     free(buf);
 }
 
+static void test_unclosed_thinking_finish(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    const char *toks = "Analyzing request\nStill thinking...\n";
+    streamer_write(&st, toks, (int)strlen(toks));
+    CHECK(st.in_think == 1);
+
+    /* When streamer_finish is called without </think>, it finalizes thinking cleanly */
+    streamer_finish(&st);
+    CHECK(st.in_think == 0);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -721,5 +741,6 @@ int main(void) {
     test_line_count_tracking();
     test_display_modes();
     test_live_display_mode_toggle();
+    test_unclosed_thinking_finish();
     DONE("test_streamer");
 }

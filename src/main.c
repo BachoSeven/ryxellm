@@ -1236,6 +1236,15 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             int32_t tok = lfm_sample(&sp, lg, V);
             int is_eos = lfm_tok_is_eos(tk, tok);
             if (is_eos && !in_tool_call) {
+                if (st.in_think) {
+                    /* If model hits EOS while still inside <think>, close the think block
+                     * and feed </think>\n to give the model a chance to generate its answer. */
+                    streamer_finish_think(&st);
+                    if (feed_text(s, tk, "</think>\n", lg, &sp) != 0) {
+                        gen++; hit_eos = 1; break;
+                    }
+                    continue;
+                }
                 gen++; hit_eos = 1; break;
             }
             char buf[256];
@@ -1406,6 +1415,31 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         double t2 = now();
         streamer_finish(&st);
         if (tty) chat_term_restore();
+
+        int has_text = 0;
+        for (int i = 0; i < cur_turn.n_items; i++) {
+            if (cur_turn.items[i].type == ITEM_TEXT && cur_turn.items[i].text && cur_turn.items[i].text[0]) {
+                has_text = 1;
+                break;
+            }
+        }
+        if (!has_text && cur_turn.n_items > 0 && cur_turn.items[cur_turn.n_items - 1].type == ITEM_THINK) {
+            turn_item *last_it = &cur_turn.items[cur_turn.n_items - 1];
+            if (last_it->text && last_it->text[0]) {
+                last_it->type = ITEM_TEXT;
+                if (tty && !raw) {
+                    if (cs.n_turns < 128) {
+                        cs.turns[cs.n_turns] = cur_turn;
+                        cs.n_turns++;
+                        cs.conv_lines = st.conv_lines;
+                        chat_redraw_conversation(&cs);
+                        cs.n_turns--;
+                        st.conv_lines = cs.conv_lines;
+                    }
+                }
+            }
+        }
+
         cs.conv_lines = st.conv_lines;
         if (g_stop && tty) fprintf(stderr, "[interrupted]\n");
         else if (!hit_eos && tty) fprintf(stderr, "[stopped: context full (%d)]\n", ctx);
