@@ -123,24 +123,65 @@ static void usage_bench(FILE *f) {
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
 
+static void usage_debug(FILE *f) {
+    fprintf(f,
+        "Usage:\n"
+        "  lfmolith debug markdown-renderer [--tps N] [--theme THEME]\n"
+        "  lfmolith debug tool-renderer [--display MODE] [--tps N] [--theme THEME]\n"
+        "  lfmolith debug tps [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
+        "Subcommands:\n"
+        "  markdown-renderer  Stream sample markdown through the terminal renderer\n"
+        "  tool-renderer      Stream sample thinking + tool calls through the renderer\n"
+        "  tps                Run inference/agentic loop printing only pp and tg CSV speed data\n\n"
+        "Renderer Options:\n"
+        "      --display MODE   Display mode: compact, standard, full (default: standard)\n"
+        "      --tps, --tg-tps N Token generation speed in tokens/s (default: 25)\n"
+        "      --theme THEME    Theme override: light, dark (default: auto-detected)\n"
+        "      --light, --dark  Shorthand for --theme light / --theme dark\n"
+        "      --no-light       Shorthand for --theme dark\n\n"
+        "Run 'lfmolith debug tps --help' for tps telemetry options.\n");
+}
+
+static void usage_debug_tps(FILE *f) {
+    fprintf(f,
+        "Usage: lfmolith debug tps [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
+        "Run single-turn or agentic (--tools read) generation while printing ONLY CSV\n"
+        "prompt-processing (pp) and token-generation (tg) throughput telemetry to stdout.\n\n"
+        "Prompt & Task Options:\n"
+        "  -p, --prompt TEXT        User prompt string (ChatML formatted)\n"
+        "  -s, --system TEXT        Optional system prompt prepended to conversation\n"
+        "      --ids 1,2,3          Raw comma-separated token IDs (bypasses ChatML/BPE)\n"
+        "      --tools read         Enable read-only agentic tool loop (read_file, glob_files, grep_files)\n"
+        "      --think, --no-think  Enable <think> reasoning trace (default: --think)\n"
+        "  -n, --max-tokens TOKENS  Max generated tokens; 0 = until EOS/completion (default: 0)\n"
+        "      --min-think TOKENS   Minimum <think> tokens before allowing </think> or EOS (default: 0)\n"
+        "      --no-min-think       Disable minimum thinking token floor\n"
+        "      --header, --no-header Print CSV header row on stdout (default: --header)\n\n"
+        "Sampling Options:\n"
+        "      --temp FLOAT          Sampling temperature; 0 = greedy argmax (default: 0.1)\n"
+        "      --top-k, --topk INT   Top-K sampling cutoff; 0 = disabled (default: 50)\n"
+        "      --top-p, --topp FLOAT Top-P cumulative probability; 1.0 = disabled (default: 1.0)\n"
+        "      --min-p, --minp FLOAT Min-P probability threshold; 0.0 = disabled (default: 0.0)\n"
+        "      --repeat-penalty FLOAT Repetition penalty; 1.0 = disabled (default: 1.1)\n"
+        "      --repeat-last-n INT   Window of recent tokens to penalize (default: 64)\n"
+        "      --seed UINT64         RNG seed for stochastic sampling (default: 1)\n\n"
+        "Engine Options:\n"
+        "      --ctx TOKENS         Max context length; 0 = full model context (default: 0)\n"
+        "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "      --batch TOKENS       Prefill micro-batch chunk size (default: 256)\n"
+        "      --pin, --no-pin      Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
+        "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
+        "      --fp16, --no-fp16    Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
+}
+
 static int usage_cmd(const char *cmd, FILE *f) {
     if (!cmd) { usage_main(f); return 0; }
     if (!strcmp(cmd, "info"))  { usage_info(f);  return 0; }
     if (!strcmp(cmd, "run"))   { usage_run(f);   return 0; }
     if (!strcmp(cmd, "chat"))  { usage_chat(f);  return 0; }
     if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
-    if (!strcmp(cmd, "debug")) {
-        fprintf(f,
-            "Usage: lfmolith debug (markdown-renderer | tool-renderer [--display MODE] [--tps N] [--theme THEME])\n\n"
-            "Display sample markdown or tool calls through the streaming terminal renderer.\n\n"
-            "Options:\n"
-            "      --display MODE   Display mode: compact, standard, full (default: standard)\n"
-            "      --tps, --tg-tps N Token generation speed in tokens/s (default: 25)\n"
-            "      --theme THEME    Theme override: light, dark (default: auto-detected)\n"
-            "      --light, --dark  Shorthand for --theme light / --theme dark\n"
-            "      --no-light       Shorthand for --theme dark\n");
-        return 0;
-    }
+    if (!strcmp(cmd, "debug")) { usage_debug(f); return 0; }
     usage_main(f);
     return -1;
 }
@@ -161,7 +202,7 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, batch, pp, tg, reps, topk, pin, gpu, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n;
+    int threads, ctx, n, has_n, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
     const char *ids, *prompt, *system, *depth, *tools, *model_path, *display;
 } opts;
@@ -179,11 +220,14 @@ static int parse_gpu_mode(const char *v) {
     return parse_bool(v);
 }
 
-static int parse_opts(int argc, char **argv, opts *o) {
+static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
     *o = (opts){
         .threads = 14,
         .ctx = 0,
         .n = 32,
+        .has_n = 0,
+        .min_think = 0,
+        .header = 1,
         .batch = 256,
         .pp = 128,
         .tg = 32,
@@ -210,7 +254,7 @@ static int parse_opts(int argc, char **argv, opts *o) {
         .display = NULL,
         .model_path = NULL
     };
-    for (int i = 2; i < argc; i++) {
+    for (int i = start_idx; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] != '-') {
             if (!o->model_path) {
@@ -235,6 +279,9 @@ static int parse_opts(int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-kv-f16")) { o->kv_f16 = 0; continue; }
         if (!strcmp(a, "--profile")) { o->profile = 1; continue; }
         if (!strcmp(a, "--no-profile")) { o->profile = 0; continue; }
+        if (!strcmp(a, "--header")) { o->header = 1; continue; }
+        if (!strcmp(a, "--no-header")) { o->header = 0; continue; }
+        if (!strcmp(a, "--no-min-think")) { o->min_think = 0; continue; }
 
         const char *eq = strchr(a, '=');
         char opt_buf[64];
@@ -269,6 +316,10 @@ static int parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-kv-f16")) o->kv_f16 = !parse_bool(v);
         else if (!strcmp(opt, "--profile")) o->profile = parse_bool(v);
         else if (!strcmp(opt, "--no-profile")) o->profile = !parse_bool(v);
+        else if (!strcmp(opt, "--header")) o->header = parse_bool(v);
+        else if (!strcmp(opt, "--no-header")) o->header = !parse_bool(v);
+        else if (!strcmp(opt, "--min-think")) o->min_think = atoi(v);
+        else if (!strcmp(opt, "--no-min-think")) { if (parse_bool(v)) o->min_think = 0; }
         else if (!strcmp(opt, "--tools")) {
             if (strcmp(v, "read") != 0) {
                 fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read)\n", v);
@@ -287,7 +338,7 @@ static int parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--ids")) o->ids = v;
         else if (!strcmp(opt, "-p") || !strcmp(opt, "--prompt")) o->prompt = v;
         else if (!strcmp(opt, "-s") || !strcmp(opt, "--system")) o->system = v;
-        else if (!strcmp(opt, "-n")) o->n = atoi(v);
+        else if (!strcmp(opt, "-n") || !strcmp(opt, "--max-tokens")) { o->n = atoi(v); o->has_n = 1; }
         else if (!strcmp(opt, "--ctx")) o->ctx = atoi(v);
         else if (!strcmp(opt, "-t")) o->threads = atoi(v);
         else if (!strcmp(opt, "--batch")) o->batch = atoi(v);
@@ -312,6 +363,10 @@ static int parse_opts(int argc, char **argv, opts *o) {
         return -1;
     }
     return 0;
+}
+
+static int parse_opts(int argc, char **argv, opts *o) {
+    return parse_opts_from(2, argc, argv, o);
 }
 
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
@@ -1759,15 +1814,401 @@ static int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_over
     return 0;
 }
 
+typedef struct {
+    double t_run0;
+    long total_pp_toks;
+    double total_pp_s;
+    long total_tg_toks;
+    double total_tg_s;
+} tps_tracker;
+
+static void emit_tps_csv(const char *event, int turn_step, int gen_tok, int ctx_pos,
+                         int tokens, double dt_s, double avg_tps, double elapsed_s,
+                         const char *phase, const char *detail) {
+    char clean_detail[64] = { 0 };
+    if (detail && *detail) {
+        size_t j = 0;
+        for (size_t i = 0; detail[i] && j + 1 < sizeof(clean_detail); i++) {
+            char c = detail[i];
+            if (c == ',' || c == '\r' || c == '\n') c = '_';
+            clean_detail[j++] = c;
+        }
+        clean_detail[j] = 0;
+    }
+    double tps = (dt_s > 0.0) ? ((double)tokens / dt_s) : 0.0;
+    printf("%s,%d,%d,%d,%d,%.3f,%.2f,%.2f,%.4f,%s,%s\n",
+           event, turn_step, gen_tok, ctx_pos, tokens,
+           dt_s * 1e3, tps, avg_tps, elapsed_s,
+           phase ? phase : "", clean_detail);
+    fflush(stdout);
+}
+
+static int feed_ids_tps(lfm_session *s, const int32_t *all_ids, int total_toks,
+                        float *lg, lfm_sampler *sp, tps_tracker *trk,
+                        int turn_step, int gen_tok, const char *phase, const char *detail) {
+    if (total_toks <= 0) return 0;
+    if (sp) lfm_sampler_accept_many(sp, all_ids, total_toks);
+    int chunk_size = lfm_session_batch(s);
+    if (chunk_size < 1) chunk_size = 256;
+    int pos0 = lfm_session_pos(s);
+    double t0 = now();
+    int rc = 0;
+    for (int off = 0; off < total_toks; off += chunk_size) {
+        if (g_stop) { rc = -1; break; }
+        int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
+        float *cur_lg = (off + cn == total_toks) ? lg : NULL;
+        rc = lfm_forward(s, all_ids + off, cn, cur_lg);
+        if (rc) break;
+    }
+    double t1 = now();
+    int pp_toks = lfm_session_pos(s) - pos0;
+    if (pp_toks > 0) {
+        double dt = t1 - t0;
+        trk->total_pp_toks += pp_toks;
+        trk->total_pp_s += dt;
+        double avg_pp = (trk->total_pp_s > 0.0) ? ((double)trk->total_pp_toks / trk->total_pp_s) : 0.0;
+        emit_tps_csv("pp", turn_step, gen_tok, lfm_session_pos(s),
+                     pp_toks, dt, avg_pp, t1 - trk->t_run0, phase, detail);
+    }
+    return rc;
+}
+
+static int feed_texts_tps(lfm_session *s, const lfm_tok *tk, int32_t prepend_bos,
+                          const char **texts, int n_texts, float *lg, lfm_sampler *sp,
+                          tps_tracker *trk, int turn_step, int gen_tok,
+                          const char *phase, const char *detail) {
+    size_t total_chars = 0;
+    for (int i = 0; i < n_texts; i++) {
+        if (texts[i]) total_chars += strlen(texts[i]);
+    }
+    int cap = (int)total_chars + 32;
+    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)cap);
+    if (!all_ids) return -1;
+    int total_toks = 0;
+    if (prepend_bos >= 0) {
+        all_ids[total_toks++] = prepend_bos;
+    }
+    for (int i = 0; i < n_texts; i++) {
+        if (!texts[i] || !*texts[i]) continue;
+        int n = lfm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, cap - total_toks);
+        if (n > 0) total_toks += n;
+    }
+    int rc = feed_ids_tps(s, all_ids, total_toks, lg, sp, trk, turn_step, gen_tok, phase, detail);
+    free(all_ids);
+    return rc;
+}
+
+static void mask_logit_id(float *lg, int V, int32_t id) {
+    if (id >= 0 && id < V) lg[id] = -1e30f;
+}
+
+static int cmd_debug_tps(lfm_model *m, const opts *o) {
+    if (!o->prompt && !o->ids) {
+        fprintf(stderr, "error: debug tps requires -p PROMPT or --ids ID,...\n");
+        return 2;
+    }
+    lfm_tok *tk = o->prompt ? lfm_tok_new(&m->gguf) : NULL;
+    if (o->prompt && !tk) {
+        fprintf(stderr, "error: model has no BPE tokenizer in GGUF metadata (use --ids)\n");
+        return 1;
+    }
+
+    int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
+    int max_tokens = o->has_n ? o->n : (o->ids ? 32 : 0);
+    float temp = o->has_temp ? o->temp : 0.1f;
+    int think = o->think;
+    int has_tools = (tk && o->tools && !strcmp(o->tools, "read"));
+    const int V = m->cfg.n_vocab;
+
+    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    if (!e) { lfm_tok_free(tk); fprintf(stderr, "error: engine init failed\n"); return 1; }
+    lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_kv_f16(e, o->kv_f16);
+    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
+
+    lfm_session *s = lfm_session_new(e, ctx);
+    float *lg = malloc(sizeof(float) * (size_t)V);
+    if (!s || !lg) {
+        free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+        fprintf(stderr, "error: out of memory allocating session (ctx=%d)\n", ctx);
+        return 1;
+    }
+
+    lfm_sampler sp;
+    lfm_sampler_init(&sp, temp, o->topk, o->topp, o->minp, o->repeat_penalty, o->penalty_last_n, o->seed);
+
+    struct sigaction sa = { 0 };
+    sa.sa_handler = on_sigint;
+    sigaction(SIGINT, &sa, NULL);
+    g_stop = 0;
+
+    if (o->header) {
+        printf("event,turn_step,gen_tok,ctx_pos,tokens,dt_ms,tps,avg_tps,elapsed_s,phase,detail\n");
+        fflush(stdout);
+    }
+
+    tps_tracker trk = { .t_run0 = now() };
+    int rc = 0;
+
+    if (o->ids) {
+        int32_t *ids = NULL;
+        int n_ids = parse_ids(o->ids, &ids);
+        if (n_ids < 1) {
+            fprintf(stderr, "error: invalid --ids '%s'\n", o->ids);
+            free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+            return 2;
+        }
+        rc = feed_ids_tps(s, ids, n_ids, lg, &sp, &trk, 0, 0, "user", "ids");
+        free(ids);
+    } else {
+        int32_t bos = lfm_tok_bos(tk);
+        if (has_tools || (o->system && *o->system)) {
+            const char *sys_texts[5];
+            int ns = 0;
+            sys_texts[ns++] = "<|im_start|>system\n";
+            if (has_tools) {
+                sys_texts[ns++] = tools_read_schema();
+                sys_texts[ns++] = "\n";
+            }
+            if (o->system && *o->system) {
+                sys_texts[ns++] = o->system;
+            }
+            sys_texts[ns++] = "<|im_end|>\n";
+            rc = feed_texts_tps(s, tk, bos, sys_texts, ns, NULL, &sp, &trk, 0, 0, "system", "init");
+            bos = -1;
+        }
+        if (!rc) {
+            const char *p_texts[3] = {
+                "<|im_start|>user\n",
+                o->prompt,
+                think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
+                      : "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            };
+            rc = feed_texts_tps(s, tk, bos, p_texts, 3, lg, &sp, &trk, 0, 0, "user", "prompt");
+        }
+    }
+
+    if (rc) {
+        fprintf(stderr, "error: prompt prefill failed (%d)\n", rc);
+        free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+        return 1;
+    }
+
+    int32_t tc_start_tok = -1, tc_end_tok = -1;
+    int32_t think_end_ids[8];
+    int n_think_end = 0;
+    if (tk) {
+        if (has_tools) {
+            if (lfm_tok_encode(tk, "<tool_call>", 11, 1, &tc_start_tok, 1) != 1) tc_start_tok = -1;
+            if (lfm_tok_encode(tk, "</tool_call>", 12, 1, &tc_end_tok, 1) != 1) tc_end_tok = -1;
+        }
+        n_think_end = lfm_tok_encode(tk, "</think>", 8, 1, think_end_ids, 8);
+    }
+
+    int in_think = (tk && think) ? 1 : 0;
+    int think_toks = 0;
+    int in_tool_call = 0;
+    int turn_step = 0;
+    int gen = 0;
+    char tc_buf[4096];
+    int tc_len = 0;
+    tc_buf[0] = 0;
+    char think_tail[96];
+    int tail_len = 0;
+    think_tail[0] = 0;
+
+    while (!g_stop && (max_tokens <= 0 || gen < max_tokens)) {
+        double ts0 = now();
+
+        if (tk && o->min_think > 0 && in_think && !in_tool_call && think_toks < o->min_think) {
+            mask_logit_id(lg, V, lfm_tok_eos(tk));
+            mask_logit_id(lg, V, lfm_tok_im_end(tk));
+            mask_logit_id(lg, V, lfm_tok_eot(tk));
+            if (tc_start_tok >= 0) mask_logit_id(lg, V, tc_start_tok);
+            if (n_think_end == 1) {
+                mask_logit_id(lg, V, think_end_ids[0]);
+            } else if (n_think_end > 1 && tail_len >= 2 && strstr(think_tail, "</") != NULL) {
+                for (int k = 0; k < n_think_end; k++) mask_logit_id(lg, V, think_end_ids[k]);
+            }
+        }
+
+        int32_t tok = lfm_sample(&sp, lg, V);
+        int is_eos = tk ? lfm_tok_is_eos(tk, tok) : 0;
+        if (is_eos && !in_tool_call) break;
+
+        char raw_str[256] = { 0 };
+        int raw_len = 0;
+        char buf[256] = { 0 };
+        int bl = 0;
+        if (tk) {
+            raw_len = lfm_tok_decode(tk, tok, 0, raw_str, sizeof raw_str);
+            if (raw_len < 0) raw_len = 0;
+            raw_str[raw_len] = 0;
+            bl = lfm_tok_decode(tk, tok, 1, buf, sizeof buf);
+            if (bl < 0) bl = 0;
+            buf[bl] = 0;
+        }
+
+        if (has_tools && !in_tool_call) {
+            if (tok == tc_start_tok || strstr(raw_str, "<tool_call>") != NULL || strstr(buf, "<tool_call>") != NULL) {
+                in_tool_call = 1;
+                in_think = 0;
+                tc_len = 0;
+                tc_buf[0] = 0;
+                const char *src = strstr(buf, "<tool_call>") ? buf : raw_str;
+                int src_len = (src == buf) ? bl : raw_len;
+                const char *tc_in_src = strstr(src, "<tool_call>");
+                if (tc_in_src) {
+                    size_t offset = (size_t)(tc_in_src - src);
+                    if (src_len > (int)offset) {
+                        memcpy(tc_buf, tc_in_src, (size_t)(src_len - (int)offset));
+                        tc_len = src_len - (int)offset;
+                        tc_buf[tc_len] = 0;
+                    }
+                } else {
+                    memcpy(tc_buf, "<tool_call>", 11);
+                    tc_len = 11;
+                    tc_buf[tc_len] = 0;
+                }
+            }
+        } else if (in_tool_call && !is_eos) {
+            const char *chunk = (bl > 0) ? buf : raw_str;
+            int clen = (bl > 0) ? bl : raw_len;
+            if (clen > 0 && tc_len + clen < (int)sizeof(tc_buf) - 1) {
+                memcpy(tc_buf + tc_len, chunk, (size_t)clen);
+                tc_len += clen;
+                tc_buf[tc_len] = 0;
+            }
+        }
+
+        const char *phase = in_tool_call ? "tool_call" : (in_think ? "think" : "text");
+
+        if (tk && !in_tool_call && raw_len > 0) {
+            if (tail_len + raw_len >= (int)sizeof(think_tail)) {
+                int keep = 24;
+                if (keep > tail_len) keep = tail_len;
+                memmove(think_tail, think_tail + tail_len - keep, (size_t)keep);
+                tail_len = keep;
+            }
+            int copy_n = raw_len;
+            if (tail_len + copy_n >= (int)sizeof(think_tail)) {
+                copy_n = (int)sizeof(think_tail) - tail_len - 1;
+            }
+            if (copy_n > 0) {
+                memcpy(think_tail + tail_len, raw_str, (size_t)copy_n);
+                tail_len += copy_n;
+                think_tail[tail_len] = 0;
+            }
+            if (in_think) {
+                think_toks++;
+                if ((n_think_end == 1 && tok == think_end_ids[0]) || strstr(think_tail, "</think>") != NULL) {
+                    in_think = 0;
+                    tail_len = 0;
+                    think_tail[0] = 0;
+                }
+            } else if (strstr(think_tail, "<think>") != NULL) {
+                in_think = 1;
+                tail_len = 0;
+                think_tail[0] = 0;
+            }
+        } else if (in_think) {
+            think_toks++;
+        }
+
+        if (lfm_forward(s, &tok, 1, lg)) break;
+        double ts1 = now();
+        double dt = ts1 - ts0;
+        gen++;
+        trk.total_tg_toks++;
+        trk.total_tg_s += dt;
+        double avg_tg = (trk.total_tg_s > 0.0) ? ((double)trk.total_tg_toks / trk.total_tg_s) : 0.0;
+        emit_tps_csv("tg", turn_step, gen, lfm_session_pos(s),
+                     1, dt, avg_tg, ts1 - trk.t_run0, phase, "");
+
+        if (in_tool_call) {
+            int tool_ended = (is_eos || tok == tc_end_tok || strstr(tc_buf, "</tool_call>") != NULL);
+            if (tool_ended) {
+                in_tool_call = 0;
+                tool_call tc;
+                int parsed = tools_parse_call(tc_buf, &tc);
+                if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
+                    parsed = 1;
+                }
+                tc_len = 0;
+                tc_buf[0] = 0;
+                if (parsed) {
+                    char *res = malloc(65536);
+                    if (!res) break;
+                    tools_execute(&tc, res, 65536);
+                    turn_step++;
+                    const char *t_texts[4] = {
+                        "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
+                        res,
+                        "\n</tool_response><|im_end|>\n",
+                        think ? "<|im_start|>assistant\n<think>"
+                              : "<|im_start|>assistant\n<think></think>"
+                    };
+                    int trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
+                                             turn_step, gen, "tool", tc.func_name);
+                    free(res);
+                    if (trc) break;
+                    in_think = think ? 1 : 0;
+                    tail_len = 0;
+                    think_tail[0] = 0;
+                } else if (is_eos) {
+                    break;
+                }
+            }
+        }
+    }
+
+    free(lg);
+    lfm_session_free(s);
+    lfm_engine_free(e);
+    lfm_tok_free(tk);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     if (argc < 2) { usage_main(stderr); return 2; }
     if (is_help(argv[1])) {
-        if (argc >= 3) usage_cmd(argv[2], stdout);
-        else usage_main(stdout);
+        if (argc >= 4 && !strcmp(argv[2], "debug") && (!strcmp(argv[3], "tps") || !strcmp(argv[3], "speed"))) {
+            usage_debug_tps(stdout);
+        } else if (argc >= 3) {
+            usage_cmd(argv[2], stdout);
+        } else {
+            usage_main(stdout);
+        }
         return 0;
     }
     if (!strcmp(argv[1], "debug")) {
+        if (argc >= 3 && (!strcmp(argv[2], "tps") || !strcmp(argv[2], "speed"))) {
+            for (int i = 3; i < argc; i++) {
+                if (is_help(argv[i])) {
+                    usage_debug_tps(stdout);
+                    return 0;
+                }
+            }
+            if (argc < 4) {
+                usage_debug_tps(stderr);
+                return 2;
+            }
+            opts o;
+            if (parse_opts_from(3, argc, argv, &o)) {
+                usage_debug_tps(stderr);
+                return 2;
+            }
+            if (o.gpu == 0) setenv("LFMX_GPU", "0", 0);
+            lfm_model m; char err[512];
+            if (lfm_model_open(&m, o.model_path, err, sizeof err)) {
+                fprintf(stderr, "error: %s\n", err);
+                return 1;
+            }
+            int rc = cmd_debug_tps(&m, &o);
+            lfm_model_close(&m);
+            return rc;
+        }
         const char *sub = NULL;
         display_mode disp = DISPLAY_MODE_STANDARD;
         double tps = 25.0;
