@@ -91,6 +91,71 @@ int tools_parse_call(const char *text, tool_call *call) {
     return 1;
 }
 
+int tools_parse_streaming(const char *text, tool_call *call) {
+    memset(call, 0, sizeof *call);
+    const char *tc_start = strstr(text, "<tool_call>");
+    if (!tc_start) tc_start = text;
+
+    const char *fn_start = strstr(tc_start, "<function=");
+    if (fn_start) {
+        fn_start += 10;
+        while (*fn_start == ' ' || *fn_start == '"' || *fn_start == '\'') fn_start++;
+        const char *fn_end = fn_start;
+        while (*fn_end && *fn_end != '>' && *fn_end != ' ' && *fn_end != '"' && *fn_end != '\'' && *fn_end != '\n') fn_end++;
+        size_t fn_len = (size_t)(fn_end - fn_start);
+        if (fn_len >= sizeof call->func_name) fn_len = sizeof call->func_name - 1;
+        memcpy(call->func_name, fn_start, fn_len);
+        call->func_name[fn_len] = 0;
+    }
+
+    const char *p = tc_start;
+    while (*p) {
+        const char *param_tag = strstr(p, "<parameter=");
+        if (!param_tag) break;
+        param_tag += 11;
+        while (*param_tag == ' ' || *param_tag == '"' || *param_tag == '\'') param_tag++;
+        const char *pname_end = param_tag;
+        while (*pname_end && *pname_end != '>' && *pname_end != ' ' && *pname_end != '"' && *pname_end != '\'' && *pname_end != '\n') pname_end++;
+        size_t pname_len = (size_t)(pname_end - param_tag);
+        if (pname_len >= sizeof call->params[0].name) pname_len = sizeof call->params[0].name - 1;
+
+        if (call->n_params < LFMX_MAX_TOOL_PARAMS) {
+            tool_param *tp = &call->params[call->n_params++];
+            memcpy(tp->name, param_tag, pname_len);
+            tp->name[pname_len] = 0;
+
+            const char *val_start = strchr(pname_end, '>');
+            if (val_start) {
+                val_start++;
+                const char *val_end = strstr(val_start, "</parameter>");
+                if (val_end) {
+                    size_t val_len = (size_t)(val_end - val_start);
+                    if (val_len >= sizeof tp->value) val_len = sizeof tp->value - 1;
+                    memcpy(tp->value, val_start, val_len);
+                    tp->value[val_len] = 0;
+                    trim_quotes(tp->value);
+                    p = val_end + 12;
+                    continue;
+                } else {
+                    const char *tc_end = strstr(val_start, "</tool_call>");
+                    size_t val_len = tc_end ? (size_t)(tc_end - val_start) : strlen(val_start);
+                    if (val_len >= sizeof tp->value) val_len = sizeof tp->value - 1;
+                    memcpy(tp->value, val_start, val_len);
+                    tp->value[val_len] = 0;
+                    trim_quotes(tp->value);
+                    break;
+                }
+            } else {
+                tp->value[0] = 0;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    return call->func_name[0] != 0;
+}
+
 const char *tool_get_param(const tool_call *call, const char *param_name, const char *default_val) {
     for (int i = 0; i < call->n_params; i++) {
         if (!strcmp(call->params[i].name, param_name)) return call->params[i].value;

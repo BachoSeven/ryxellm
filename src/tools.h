@@ -23,6 +23,10 @@ const char *tools_read_schema(void);
  * Returns 1 on success and fills call, 0 if not a valid tool call. */
 int tools_parse_call(const char *text, tool_call *call);
 
+/* Parse partial / in-flight <tool_call> stream to extract current function and params.
+ * Returns 1 if at least function name is identified, 0 otherwise. */
+int tools_parse_streaming(const char *text, tool_call *call);
+
 /* Find the parameter value by name, or default_val if missing. */
 const char *tool_get_param(const tool_call *call, const char *param_name, const char *default_val);
 

@@ -69,7 +69,8 @@ static void usage_chat(FILE *f) {
         "Chat Options:\n"
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
         "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
-        "      --think, --no-think Enable <think> reasoning traces by default (default: --think)\n\n"
+        "      --think, --no-think Enable <think> reasoning traces by default (default: --think)\n"
+        "      --raw, --no-raw  Output raw tool calls and responses without minimal UI (default: --no-raw)\n\n"
         "Sampling Options:\n"
         "      --temp FLOAT     Sampling temperature; 0 = greedy argmax (default: 0.1)\n"
         "      --topk INT       Top-K sampling cutoff; 0 = disabled (default: 50)\n"
@@ -85,6 +86,7 @@ static void usage_chat(FILE *f) {
         "  /reset, /clear       Clear conversation history back to system prompt\n"
         "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
         "  /think [on|off]      Toggle or set <think> reasoning mode\n"
+        "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
         "  /help                Show REPL commands\n"
         "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n");
 }
@@ -113,8 +115,8 @@ static int usage_cmd(const char *cmd, FILE *f) {
     if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
     if (!strcmp(cmd, "debug")) {
         fprintf(f,
-            "Usage: lfmolith debug markdown-renderer\n\n"
-            "Display sample markdown through the streaming terminal renderer.\n");
+            "Usage: lfmolith debug (markdown-renderer | tool-renderer)\n\n"
+            "Display sample markdown or tool calls through the streaming terminal renderer.\n");
         return 0;
     }
     usage_main(f);
@@ -137,7 +139,7 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, fp16, has_temp;
+    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, raw, fp16, has_temp;
     float temp, topp; uint64_t seed;
     const char *ids, *prompt, *system, *depth, *tools, *model_path;
 } opts;
@@ -161,6 +163,7 @@ static int parse_opts(int argc, char **argv, opts *o) {
         .topk = 50,
         .pin = 1,
         .think = 1,
+        .raw = 0,
         .fp16 = 0,
         .has_temp = 0,
         .temp = 0.0f,
@@ -188,6 +191,8 @@ static int parse_opts(int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
         if (!strcmp(a, "--think")) { o->think = 1; continue; }
         if (!strcmp(a, "--no-think")) { o->think = 0; continue; }
+        if (!strcmp(a, "--raw")) { o->raw = 1; continue; }
+        if (!strcmp(a, "--no-raw")) { o->raw = 0; continue; }
         if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
         if (!strcmp(a, "--no-fp16")) { o->fp16 = 0; continue; }
 
@@ -214,6 +219,8 @@ static int parse_opts(int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-pin")) o->pin = !parse_bool(v);
         else if (!strcmp(opt, "--think")) o->think = parse_bool(v);
         else if (!strcmp(opt, "--no-think")) o->think = !parse_bool(v);
+        else if (!strcmp(opt, "--raw")) o->raw = parse_bool(v);
+        else if (!strcmp(opt, "--no-raw")) o->raw = !parse_bool(v);
         else if (!strcmp(opt, "--fp16")) o->fp16 = parse_bool(v);
         else if (!strcmp(opt, "--no-fp16")) o->fp16 = !parse_bool(v);
         else if (!strcmp(opt, "--tools")) {
@@ -361,7 +368,7 @@ static int feed_prompt_progress(lfm_session *s, const lfm_tok *tk, const char **
 
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
-        "/reset", "/undo", "/think", "/quit", "/exit", "/help", "/clear", NULL
+        "/reset", "/undo", "/think", "/raw", "/quit", "/exit", "/help", "/clear", NULL
     };
     static int idx, len;
     if (!state) {
@@ -398,6 +405,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
     float temp = o->has_temp ? o->temp : 0.1f;
     int think = o->think;
+    int raw = o->raw;
     const int V = m->cfg.n_vocab;
 
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
@@ -495,6 +503,19 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             if (tty) fprintf(stderr, "[thinking %s]\n", think ? "on" : "off");
             continue;
         }
+        if (!strcmp(line, "/raw")) {
+            free(line);
+            raw = !raw;
+            if (tty) fprintf(stderr, "[raw output %s]\n", raw ? "on" : "off");
+            continue;
+        }
+        if (!strncmp(line, "/raw ", 5)) {
+            int val = parse_bool(line + 5);
+            free(line);
+            raw = val;
+            if (tty) fprintf(stderr, "[raw output %s]\n", raw ? "on" : "off");
+            continue;
+        }
         if (!strcmp(line, "/help")) {
             free(line);
             if (tty) {
@@ -503,6 +524,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     "  /reset, /clear       Clear conversation history back to system prompt\n"
                     "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
                     "  /think [on|off]      Toggle or set <think> reasoning mode\n"
+                    "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
                     "  /help                Show REPL commands\n"
                     "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n");
             }
@@ -515,6 +537,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         memset(&st_pp, 0, sizeof st_pp);
         st_pp.out = stdout;
         st_pp.tty = tty;
+        st_pp.raw = raw;
         if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
         const char *p_texts[3] = {
             "<|im_start|>user\n",
@@ -537,7 +560,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
         chat_streamer st;
         double pp_speed0 = (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0;
-        streamer_init(&st, stdout, tty, think, pp_toks, pp_speed0, ctx, (int (*)(const void *))lfm_session_pos, s, t1);
+        streamer_init(&st, stdout, tty, think, raw, pp_toks, pp_speed0, ctx, (int (*)(const void *))lfm_session_pos, s, t1);
 
         int gen = 0, hit_eos = 0;
         int in_tool_call = 0;
@@ -545,6 +568,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         int tc_len = 0;
         tc_buf[0] = 0;
         int n_tool_calls = 0;
+        tool_renderer tr;
+        if (!st.raw && tty) tool_renderer_init(&tr, &st);
         for (; !g_stop; gen++) {
             st.gen = gen;
             int32_t tok = lfm_sample(&sp, lg, V);
@@ -567,9 +592,11 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     tc_buf[0] = 0;
                     streamer_on_tool_call_start(&st);
                     if (st.in_think) {
-                        if (tty) fputs("</think>\033[0m\n", stdout);
-                        else fputs("</think>\n", stdout);
-                        st.in_think = 0;
+                        streamer_finish_think(&st);
+                    }
+                    if (!st.raw && tty) {
+                        tool_renderer_init(&tr, &st);
+                        tr.in_flight = 1;
                     }
                 }
             }
@@ -580,7 +607,9 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     tc_len += bl;
                     tc_buf[tc_len] = 0;
                 }
-                if (tty) {
+                if (!st.raw && tty) {
+                    tool_renderer_update_stream(&tr, tc_buf);
+                } else if (tty) {
                     fputs("\033[36m", stdout);
                     fwrite(buf, 1, (size_t)bl, stdout);
                     fputs("\033[0m", stdout);
@@ -599,13 +628,17 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                         char *res = malloc(65536);
                         if (res) {
                             tools_execute(&tc, res, 65536);
-                            if (tc_len > 0 && tc_buf[tc_len - 1] != '\n') fputc('\n', stdout);
-                            fputs(res, stdout);
-                            size_t rlen = strlen(res);
-                            if (rlen == 0 || res[rlen - 1] != '\n') fputc('\n', stdout);
-                            fflush(stdout);
+                            if (st.raw || !tty) {
+                                if (tc_len > 0 && tc_buf[tc_len - 1] != '\n') fputc('\n', stdout);
+                                fputs(res, stdout);
+                                size_t rlen = strlen(res);
+                                if (rlen == 0 || res[rlen - 1] != '\n') fputc('\n', stdout);
+                                fflush(stdout);
+                            } else {
+                                tool_renderer_set_response(&tr, res);
+                            }
 
-                            if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
+                            if (tty && (st.raw || !tty)) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
                             const char *t_texts[4] = {
                                 "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
                                 res,
@@ -613,21 +646,31 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                                 think ? "<|im_start|>assistant\n<think>"
                                       : "<|im_start|>assistant\n<think></think>"
                             };
+                            if (!st.raw && tty) {
+                                st.pp_cb = tool_call_pp_callback;
+                                st.pp_user = &tr;
+                            }
                             double t_pp0 = now();
                             int pos_pp0 = lfm_session_pos(s);
                             int trc = feed_prompt_progress(s, tk, t_texts, 4, lg, &st, ctx);
+                            st.pp_cb = NULL;
+                            st.pp_user = NULL;
                             double t_pp1 = now();
                             int pp_res_toks = lfm_session_pos(s) - pos_pp0;
                             double pp_dt = t_pp1 - t_pp0;
                             double pp_speed = (pp_dt > 0.0) ? pp_res_toks / pp_dt : 0.0;
 
-                            if (tty) {
-                                fputs("\0337\r\n\033[2K\0338", stdout);
-                                printf("\033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_res_toks, pp_speed);
+                            if (st.raw || !tty) {
+                                if (tty) {
+                                    fputs("\0337\r\n\033[2K\0338", stdout);
+                                    printf("\033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_res_toks, pp_speed);
+                                } else {
+                                    printf("[pp %d @ %.1f tok/s]\n", pp_res_toks, pp_speed);
+                                }
+                                fflush(stdout);
                             } else {
-                                printf("[pp %d @ %.1f tok/s]\n", pp_res_toks, pp_speed);
+                                tool_renderer_finish(&tr, pp_res_toks, pp_speed);
                             }
-                            fflush(stdout);
 
                             free(res);
                             if (trc) {
@@ -721,7 +764,7 @@ static int cmd_bench(lfm_model *m, const opts *o) {
 static int cmd_debug_markdown_renderer(void) {
     int tty = isatty(STDOUT_FILENO);
     chat_streamer st;
-    streamer_init(&st, stdout, tty, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+    streamer_init(&st, stdout, tty, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
 
     const char *sample =
         "# Overview of lfmolith\n\n"
@@ -764,6 +807,109 @@ static int cmd_debug_markdown_renderer(void) {
     return 0;
 }
 
+static int cmd_debug_tool_renderer(void) {
+    int tty = isatty(STDOUT_FILENO);
+    chat_streamer st;
+    streamer_init(&st, stdout, tty, 1, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+
+    /* Phase 1: Reasoning before tool call */
+    const char *think1 =
+        "Let me see what tools are available to inspect the files.\n"
+        "We have read_file, glob_files, and grep_files.\n"
+        "I need to read the streamer header to check function prototypes.\n"
+        "Let me call read_file with path src/streamer.h and line range 1 to 25.\n";
+
+    size_t tlen1 = strlen(think1);
+    for (size_t i = 0; i < tlen1; ) {
+        size_t c = 1 + (rand() % 5);
+        if (i + c > tlen1) c = tlen1 - i;
+        streamer_write(&st, think1 + i, (int)c);
+        i += c;
+        if (tty) { struct timespec ts = { 0, 6000000 }; nanosleep(&ts, NULL); }
+    }
+
+    /* Phase 2: In-flight tool call */
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+    tr.in_flight = 1;
+
+    const char *streamed_chunks[] = {
+        "<tool_call>\n<function=read",
+        "_file>\n<parameter=path>src/st",
+        "reamer.h</parameter>\n<parameter=start_line>1</parameter>\n",
+        "<parameter=end_line>25</parameter>\n</tool_call>"
+    };
+    char tc_buf[512] = { 0 };
+    for (size_t i = 0; i < sizeof(streamed_chunks) / sizeof(streamed_chunks[0]); i++) {
+        strcat(tc_buf, streamed_chunks[i]);
+        if (tty) {
+            tool_renderer_update_stream(&tr, tc_buf);
+            struct timespec ts = { 0, 40000000 }; /* 40ms */
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    /* Phase 3: Tool response preview */
+    const char *mock_res =
+        "1: /* Minimal streaming markdown renderer and live status line */\n"
+        "2: #ifndef LFMX_STREAMER_H\n"
+        "3: #define LFMX_STREAMER_H\n"
+        "4: #include <stdio.h>\n"
+        "5: #include <stdlib.h>\n"
+        "6: #include \"tools.h\"\n"
+        "...\n"
+        "23: typedef struct {\n"
+        "24:     FILE *out;\n"
+        "25:     int tty;\n";
+    tool_renderer_set_response(&tr, mock_res);
+    if (tty) { struct timespec ts = { 0, 50000000 }; nanosleep(&ts, NULL); }
+
+    /* Phase 4: Prefill progress bar */
+    if (tty) {
+        for (int p = 1; p <= 4; p++) {
+            tool_call_pp_callback(&tr, p * 64, 256, streamer_now() - 0.1, 0, 4096);
+            struct timespec ts = { 0, 40000000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    /* Phase 5: Tool call completed */
+    tool_renderer_finish(&tr, 256, 1920.4);
+
+    /* Phase 6: Post-tool reasoning */
+    streamer_on_tool_call_end(&st, 1, 256, 1920.4);
+    const char *think2 =
+        "Now that I inspected src/streamer.h, I see the chat_streamer struct\n"
+        "and the functions for streaming markdown and tool calling.\n"
+        "I can answer the user's question clearly.\n"
+        "</think>\n";
+    size_t tlen2 = strlen(think2);
+    for (size_t i = 0; i < tlen2; ) {
+        size_t c = 1 + (rand() % 5);
+        if (i + c > tlen2) c = tlen2 - i;
+        streamer_write(&st, think2 + i, (int)c);
+        i += c;
+        if (tty) { struct timespec ts = { 0, 6000000 }; nanosleep(&ts, NULL); }
+    }
+
+    /* Phase 7: Final markdown output */
+    const char *resp =
+        "# Analysis of streamer.h\n\n"
+        "The file defines the streaming markdown renderer:\n"
+        "* Minimal tool call display with `○` in flight and `●` completed\n"
+        "* Hourglass `⧖` displaying the latest reasoning lines\n\n";
+    size_t rlen = strlen(resp);
+    for (size_t i = 0; i < rlen; ) {
+        size_t c = 1 + (rand() % 4);
+        if (i + c > rlen) c = rlen - i;
+        streamer_write(&st, resp + i, (int)c);
+        i += c;
+        if (tty) { struct timespec ts = { 0, 4000000 }; nanosleep(&ts, NULL); }
+    }
+    streamer_finish(&st);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { usage_main(stderr); return 2; }
     if (is_help(argv[1])) {
@@ -775,7 +921,10 @@ int main(int argc, char **argv) {
         if (argc >= 3 && !strcmp(argv[2], "markdown-renderer")) {
             return cmd_debug_markdown_renderer();
         }
-        fprintf(stderr, "Usage: lfmolith debug markdown-renderer\n");
+        if (argc >= 3 && !strcmp(argv[2], "tool-renderer")) {
+            return cmd_debug_tool_renderer();
+        }
+        fprintf(stderr, "Usage: lfmolith debug (markdown-renderer | tool-renderer)\n");
         return 2;
     }
     for (int i = 2; i < argc; i++) {

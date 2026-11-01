@@ -14,7 +14,7 @@ static void test_markdown_formatting(void) {
     CHECK(mem != NULL);
 
     chat_streamer st;
-    streamer_init(&st, mem, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
 
     /* Test bold */
     const char *s_bold = "Here is **bold text** done.\n";
@@ -60,7 +60,7 @@ static void test_soft_wrapping(void) {
     CHECK(mem != NULL);
 
     chat_streamer st;
-    streamer_init(&st, mem, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     st.cols = 30; // small terminal width to test wrapping
 
     const char *words[] = {
@@ -108,7 +108,7 @@ static void test_dark_code_style(void) {
     CHECK(mem != NULL);
 
     chat_streamer st;
-    streamer_init(&st, mem, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     st.is_light = 0; /* Force dark mode */
 
     const char *s_code = "`test`\n";
@@ -128,7 +128,7 @@ static void test_streaming_headings(void) {
     CHECK(mem != NULL);
 
     chat_streamer st;
-    streamer_init(&st, mem, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
 
     /* Test 1: '#' split across token boundary */
     streamer_write(&st, "\n", 1);
@@ -159,11 +159,86 @@ static void test_streaming_headings(void) {
     free(buf);
 }
 
+static void test_streaming_reasoning(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    /* init with think=1, raw=0 */
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+
+    const char *reasoning = "Analyzing request\nFinding best solution\nDone thinking\n</think>\nNow here is the answer.\n";
+    streamer_write(&st, reasoning, (int)strlen(reasoning));
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* Verify hourglass symbol ⧖ and dim gray reasoning */
+    CHECK(strstr(buf, "⧖") != NULL);
+    CHECK(strstr(buf, "\033[2m") != NULL);
+    CHECK(strstr(buf, "Finding best solution") != NULL);
+    CHECK(strstr(buf, "Now here is the answer.") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
+static void test_streaming_tool_call(void) {
+    /* Test streaming XML parsing */
+    const char *tc_xml = "<tool_call>\n<function=read_file>\n<parameter=path>src/main.c</parameter>\n<parameter=start_line>1</parameter>\n</tool_call>";
+    tool_call tc;
+    int ok = tools_parse_streaming(tc_xml, &tc);
+    CHECK(ok == 1);
+    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(tc.n_params == 2);
+    CHECK(!strcmp(tc.params[0].name, "path"));
+    CHECK(!strcmp(tc.params[0].value, "src/main.c"));
+    CHECK(!strcmp(tc.params[1].name, "start_line"));
+    CHECK(!strcmp(tc.params[1].value, "1"));
+
+    /* Test response preview formatting */
+    char preview[512];
+    const char *long_res = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n";
+    format_response_preview(long_res, 76, preview, sizeof(preview));
+    CHECK(strstr(preview, "line 1") != NULL);
+    CHECK(strstr(preview, "omitted") != NULL);
+    CHECK(strstr(preview, "line 7") != NULL);
+
+    /* Test tool renderer rendering */
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+    tool_renderer_update_stream(&tr, tc_xml);
+    fflush(mem);
+    CHECK(strstr(buf, "○") != NULL); /* in-flight unfilled circle */
+    CHECK(strstr(buf, "read_file") != NULL);
+
+    tool_renderer_set_response(&tr, long_res);
+    tool_renderer_finish(&tr, 64, 1800.0);
+    fflush(mem);
+    CHECK(strstr(buf, "●") != NULL); /* finished filled circle */
+    CHECK(strstr(buf, "[pp 64 @ 1800.0 tok/s]") != NULL);
+
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
     test_streaming_headings();
     test_soft_wrapping();
     test_pp_progress();
+    test_streaming_reasoning();
+    test_streaming_tool_call();
     DONE("test_streamer");
 }
