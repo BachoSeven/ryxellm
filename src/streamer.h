@@ -4,18 +4,28 @@
 
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+#define CODE_STYLE_LIGHT "\033[48;2;235;235;235;38;2;16;16;16m"
+#define CODE_STYLE_DARK  "\033[48;2;48;52;60;38;2;235;235;235m"
+#define CODE_RESET       "\033[49;39m"
+
+#define HEADING_STYLE    "\033[1;38;2;255;255;255;48;2;33;115;210m"
+#define HEADING_RESET    "\033[22;39;49m"
 
 typedef struct {
     FILE *out;
     int tty;
     int cols;
     int col;
+    int is_light;
     int in_think;
     int in_code_block;
     int in_inline_code;
@@ -49,13 +59,80 @@ static inline void streamer_update_cols(chat_streamer *st) {
     }
 }
 
+static inline int streamer_detect_light_theme(void) {
+    static int cached = -1;
+    if (cached != -1) return cached;
+
+    /* Method 1: OSC 11 terminal background query */
+    if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        struct termios oldt, raw;
+        if (tcgetattr(STDIN_FILENO, &oldt) == 0) {
+            raw = oldt;
+            raw.c_lflag &= ~(ICANON | ECHO);
+            raw.c_cc[VMIN] = 0;
+            raw.c_cc[VTIME] = 0;
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+                ssize_t w = write(STDOUT_FILENO, "\033]11;?\033\\", 8);
+                (void)w;
+
+                char resp[64];
+                int rlen = 0;
+                struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+                while (rlen < (int)sizeof(resp) - 1) {
+                    if (poll(&pfd, 1, 30) <= 0 || !(pfd.revents & POLLIN)) break;
+                    ssize_t k = read(STDIN_FILENO, resp + rlen, (size_t)(sizeof(resp) - 1 - rlen));
+                    if (k <= 0) break;
+                    rlen += (int)k;
+                    resp[rlen] = 0;
+                    if (resp[rlen - 1] == '\\' || resp[rlen - 1] == '\a') break;
+                }
+                tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+
+                if (rlen > 0) {
+                    const char *rgb = strstr(resp, "rgb:");
+                    if (rgb) {
+                        unsigned int r = 0, g = 0, b = 0;
+                        if (sscanf(rgb + 4, "%x/%x/%x", &r, &g, &b) == 3) {
+                            if (r > 255 || g > 255 || b > 255) {
+                                r >>= 8; g >>= 8; b >>= 8;
+                            }
+                            int lum = (int)(299 * r + 587 * g + 114 * b) / 1000;
+                            cached = (lum >= 128);
+                            return cached;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Method 2: COLORFGBG environment variable */
+    const char *cfg = getenv("COLORFGBG");
+    if (cfg) {
+        const char *semi = strrchr(cfg, ';');
+        if (semi) {
+            int bg = atoi(semi + 1);
+            if (bg == 7 || bg == 15) { cached = 1; return cached; }
+            if (bg >= 0 && bg <= 8)  { cached = 0; return cached; }
+        }
+    }
+
+    /* Default fallback: light theme */
+    cached = 1;
+    return cached;
+}
+
+static inline const char *streamer_code_style(const chat_streamer *st) {
+    return (st && !st->is_light) ? CODE_STYLE_DARK : CODE_STYLE_LIGHT;
+}
+
 static inline void streamer_reapply_styles(chat_streamer *st) {
     if (!st->tty) return;
     if (st->in_think) fputs("\033[2m", st->out);
-    if (st->is_heading) fputs("\033[1;94m", st->out);
+    if (st->is_heading) fputs(HEADING_STYLE, st->out);
     if (st->is_bold) fputs("\033[1m", st->out);
     if (st->is_italic) fputs("\033[3m", st->out);
-    if (st->in_inline_code || st->in_code_block) fputs("\033[47;30m", st->out);
+    if (st->in_inline_code || st->in_code_block) fputs(streamer_code_style(st), st->out);
 }
 
 static inline void streamer_newline(chat_streamer *st) {
@@ -128,6 +205,7 @@ static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int thin
     memset(st, 0, sizeof *st);
     st->out = out ? out : stdout;
     st->tty = tty;
+    st->is_light = streamer_detect_light_theme();
     st->cols = streamer_get_terminal_cols();
     st->at_line_start = 1;
     st->pp_toks = pp_toks;
@@ -252,14 +330,14 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             p += 3;
             if (st->in_code_block) {
                 st->in_code_block = 0;
-                fputs("\033[49;39m", st->out);
+                fputs(CODE_RESET, st->out);
                 streamer_newline(st);
             } else {
                 while (p < end && *p != '\n') p++;
                 if (p < end && *p == '\n') p++;
                 st->in_code_block = 1;
                 streamer_newline(st);
-                fputs("\033[47;30m", st->out);
+                fputs(streamer_code_style(st), st->out);
             }
             continue;
         }
@@ -269,9 +347,9 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             p++;
             st->in_inline_code = !st->in_inline_code;
             if (st->in_inline_code) {
-                fputs("\033[47;30m", st->out);
+                fputs(streamer_code_style(st), st->out);
             } else {
-                fputs("\033[49;39m", st->out);
+                fputs(CODE_RESET, st->out);
                 streamer_reapply_styles(st);
             }
             continue;
@@ -281,14 +359,14 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         if (st->in_code_block || st->in_inline_code) {
             char c = *p++;
             if (c == '\n') {
-                fputs("\033[49;39m", st->out);
+                fputs(CODE_RESET, st->out);
                 streamer_newline(st);
-                if (st->in_code_block) fputs("\033[47;30m", st->out);
+                if (st->in_code_block) fputs(streamer_code_style(st), st->out);
             } else {
                 if (st->col >= st->cols - 2) {
-                    fputs("\033[49;39m", st->out);
+                    fputs(CODE_RESET, st->out);
                     streamer_newline(st);
-                    fputs("\033[47;30m", st->out);
+                    fputs(streamer_code_style(st), st->out);
                 }
                 fputc(c, st->out);
                 if ((c & 0xc0) != 0x80) st->col++;
@@ -305,7 +383,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 hp++;
                 p = hp;
                 st->is_heading = 1;
-                fputs("\033[1;94m", st->out);
+                fputs(HEADING_STYLE, st->out);
                 st->at_line_start = 0;
                 continue;
             }
@@ -360,7 +438,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         if (*p == '\n') {
             p++;
             if (st->is_heading) {
-                fputs("\033[22;39m", st->out);
+                fputs(HEADING_RESET, st->out);
                 st->is_heading = 0;
             }
             streamer_newline(st);

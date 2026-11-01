@@ -32,19 +32,19 @@ static void test_markdown_formatting(void) {
     const char *s_code = "Here is `some_code()` inline.\n";
     streamer_write(&st, s_code, (int)strlen(s_code));
     fflush(mem);
-    CHECK(strstr(buf, "\033[47;30msome_code()\033[49;39m") != NULL);
+    CHECK(strstr(buf, CODE_STYLE_LIGHT "some_code()" CODE_RESET) != NULL);
 
     /* Test heading */
     const char *s_head = "# Section Title\n";
     streamer_write(&st, s_head, (int)strlen(s_head));
     fflush(mem);
-    CHECK(strstr(buf, "\033[1;94mSection Title\033[22;39m") != NULL);
+    CHECK(strstr(buf, HEADING_STYLE "Section Title" HEADING_RESET) != NULL);
 
     /* Test code block */
     const char *s_block = "```c\nint x = 42;\n```\n";
     streamer_write(&st, s_block, (int)strlen(s_block));
     fflush(mem);
-    CHECK(strstr(buf, "\033[47;30mint x = 42;\033[49;39m") != NULL);
+    CHECK(strstr(buf, CODE_STYLE_LIGHT "int x = 42;" CODE_RESET) != NULL);
 
     streamer_finish(&st);
     fclose(mem);
@@ -99,8 +99,29 @@ static void test_pp_progress(void) {
     free(buf);
 }
 
+static void test_dark_code_style(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.is_light = 0; /* Force dark mode */
+
+    const char *s_code = "`test`\n";
+    streamer_write(&st, s_code, (int)strlen(s_code));
+    fflush(mem);
+    CHECK(strstr(buf, CODE_STYLE_DARK "test" CODE_RESET) != NULL);
+
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
+    test_dark_code_style();
     test_soft_wrapping();
     test_pp_progress();
     DONE("test_streamer");
