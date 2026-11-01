@@ -37,6 +37,14 @@ static inline const char *display_mode_name(display_mode mode) {
     }
 }
 
+static inline int display_mode_parse(const char *str, display_mode *out) {
+    if (!str) return -1;
+    if (!strcasecmp(str, "standard")) { if (out) *out = DISPLAY_MODE_STANDARD; return 0; }
+    if (!strcasecmp(str, "full"))     { if (out) *out = DISPLAY_MODE_FULL; return 0; }
+    if (!strcasecmp(str, "compact"))  { if (out) *out = DISPLAY_MODE_COMPACT; return 0; }
+    return -1;
+}
+
 typedef struct {
     int is_dim;
     const char *base_style;     /* e.g. "\033[2m" for dim, "" for normal */
@@ -715,9 +723,9 @@ static inline void render_compact_tool_line(FILE *out, const tool_call *tc, cons
         }
         if (start && *start) {
             if (end && *end) {
-                fprintf(out, "\033[33m:%s-%s\033[0m", start, end);
+                fprintf(out, "\033[34m:%s-%s\033[0m", start, end);
             } else {
-                fprintf(out, "\033[33m:%s+\033[0m", start);
+                fprintf(out, "\033[34m:%s+\033[0m", start);
             }
         }
         int lcnt = 0;
@@ -776,6 +784,14 @@ static inline void tool_renderer_init(tool_renderer *tr, chat_streamer *st) {
     tr->in_flight = 1;
 }
 
+static inline int tool_param_is_short(const char *fn, const char *param_name) {
+    if (!param_name) return 1;
+    if (fn && !strcmp(fn, "edit_file") && !strcmp(param_name, "content")) {
+        return 0;
+    }
+    return 1;
+}
+
 static inline const char *tool_param_val_color(const char *v) {
     if (!v || !*v) return "\033[32m";
     if (!strcmp(v, "true") || !strcmp(v, "false")) return "\033[35m";
@@ -787,7 +803,7 @@ static inline const char *tool_param_val_color(const char *v) {
         p++;
         while (*p >= '0' && *p <= '9') p++;
     }
-    if (has_digit && (*p == 0 || !strcmp(p, "..."))) return "\033[33m";
+    if (has_digit && (*p == 0 || !strcmp(p, "..."))) return "\033[34m";
     return "\033[32m";
 }
 
@@ -900,17 +916,37 @@ static inline int tool_renderer_render(tool_renderer *tr) {
 
     int lines = 0;
 
-    /* Line 1: circle + tool name */
+    /* Line 1: circle + tool name + short parameters inline */
     const char *fn = tr->tc.func_name[0] ? tr->tc.func_name : "...";
     if (tr->in_flight) {
-        fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m\n", fn);
+        fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
     } else {
-        fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m\n", fn);
+        fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
     }
+    for (int i = 0; i < tr->tc.n_params; i++) {
+        if (!tool_param_is_short(fn, tr->tc.params[i].name)) continue;
+        char val_buf[256];
+        int vlen = (int)strlen(tr->tc.params[i].value);
+        int avail = max_w - (int)strlen(tr->tc.params[i].name) - 1;
+        if (avail < 5) avail = 5;
+        if (avail >= (int)sizeof(val_buf)) avail = (int)sizeof(val_buf) - 1;
+        if (vlen > avail) {
+            int clip = avail - 3 > 0 ? avail - 3 : 1;
+            snprintf(val_buf, sizeof(val_buf), "%.*s...", clip, tr->tc.params[i].value);
+        } else {
+            snprintf(val_buf, sizeof(val_buf), "%.*s", (int)sizeof(val_buf) - 1, tr->tc.params[i].value);
+        }
+        fprintf(out, " \033[36m%s\033[0m %s%s\033[0m",
+                tr->tc.params[i].name,
+                tool_param_val_color(val_buf),
+                val_buf);
+    }
+    fputc('\n', out);
     lines++;
 
-    /* Parameters */
+    /* Non-short parameters (if any) */
     for (int i = 0; i < tr->tc.n_params; i++) {
+        if (tool_param_is_short(fn, tr->tc.params[i].name)) continue;
         char val_buf[256];
         int vlen = (int)strlen(tr->tc.params[i].value);
         int avail = max_w - (int)strlen(tr->tc.params[i].name) - 1;
@@ -987,9 +1023,30 @@ static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mo
     if (max_w < 10) max_w = 10;
     int lines = 0;
     const char *fn = tc->func_name[0] ? tc->func_name : "tool";
-    fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m\n", fn);
-    lines++;
+    fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
     for (int i = 0; i < tc->n_params; i++) {
+        if (!tool_param_is_short(fn, tc->params[i].name)) continue;
+        char val_buf[256];
+        int vlen = (int)strlen(tc->params[i].value);
+        int avail = max_w - (int)strlen(tc->params[i].name) - 1;
+        if (avail < 5) avail = 5;
+        if (avail >= (int)sizeof(val_buf)) avail = (int)sizeof(val_buf) - 1;
+        if (vlen > avail) {
+            int clip = avail - 3 > 0 ? avail - 3 : 1;
+            snprintf(val_buf, sizeof(val_buf), "%.*s...", clip, tc->params[i].value);
+        } else {
+            snprintf(val_buf, sizeof(val_buf), "%.*s", (int)sizeof(val_buf) - 1, tc->params[i].value);
+        }
+        fprintf(out, " \033[36m%s\033[0m %s%s\033[0m",
+                tc->params[i].name,
+                tool_param_val_color(val_buf),
+                val_buf);
+    }
+    fputc('\n', out);
+    lines++;
+
+    for (int i = 0; i < tc->n_params; i++) {
+        if (tool_param_is_short(fn, tc->params[i].name)) continue;
         char val_buf[256];
         int vlen = (int)strlen(tc->params[i].value);
         int avail = max_w - (int)strlen(tc->params[i].name) - 1;

@@ -73,6 +73,7 @@ static void usage_chat(FILE *f) {
         "Chat Options:\n"
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
         "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
+        "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
         "      --think, --no-think Enable <think> reasoning traces by default (default: --think)\n"
         "      --raw, --no-raw  Output raw tool calls and responses without minimal UI (default: --no-raw)\n\n"
         "Sampling Options:\n"
@@ -122,8 +123,10 @@ static int usage_cmd(const char *cmd, FILE *f) {
     if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
     if (!strcmp(cmd, "debug")) {
         fprintf(f,
-            "Usage: lfmolith debug (markdown-renderer | tool-renderer)\n\n"
-            "Display sample markdown or tool calls through the streaming terminal renderer.\n");
+            "Usage: lfmolith debug (markdown-renderer | tool-renderer [--display MODE])\n\n"
+            "Display sample markdown or tool calls through the streaming terminal renderer.\n\n"
+            "Options:\n"
+            "      --display MODE   Display mode: compact, standard, full (default: standard)\n");
         return 0;
     }
     usage_main(f);
@@ -148,7 +151,7 @@ static int parse_ids(const char *s, int32_t **out) {
 typedef struct {
     int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, raw, fp16, has_temp, penalty_last_n;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
-    const char *ids, *prompt, *system, *depth, *tools, *model_path;
+    const char *ids, *prompt, *system, *depth, *tools, *model_path, *display;
 } opts;
 
 static int parse_bool(const char *v) {
@@ -184,6 +187,7 @@ static int parse_opts(int argc, char **argv, opts *o) {
         .system = NULL,
         .depth = "0",
         .tools = NULL,
+        .display = NULL,
         .model_path = NULL
     };
     for (int i = 2; i < argc; i++) {
@@ -239,6 +243,14 @@ static int parse_opts(int argc, char **argv, opts *o) {
                 return -1;
             }
             o->tools = v;
+        }
+        else if (!strcmp(opt, "--display")) {
+            display_mode dm;
+            if (display_mode_parse(v, &dm) != 0) {
+                fprintf(stderr, "error: unsupported --display mode '%s' (supported: compact, standard, full)\n", v);
+                return -1;
+            }
+            o->display = v;
         }
         else if (!strcmp(opt, "--ids")) o->ids = v;
         else if (!strcmp(opt, "-p") || !strcmp(opt, "--prompt")) o->prompt = v;
@@ -664,6 +676,9 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     chat_state cs;
     memset(&cs, 0, sizeof cs);
     cs.mode = DISPLAY_MODE_STANDARD;
+    if (o->display) {
+        display_mode_parse(o->display, &cs.mode);
+    }
     cs.is_light = streamer_detect_light_theme();
     cs.cols = streamer_get_terminal_cols();
     g_chat_ctx = &cs;
@@ -1182,10 +1197,11 @@ static int cmd_debug_markdown_renderer(void) {
     return 0;
 }
 
-static int cmd_debug_tool_renderer(void) {
+static int cmd_debug_tool_renderer(display_mode mode) {
     int tty = isatty(STDOUT_FILENO);
     chat_streamer st;
     streamer_init(&st, stdout, tty, 1, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+    st.disp_mode = mode;
 
     /* Phase 1: Reasoning before tool call */
     const char *think1 =
@@ -1225,6 +1241,7 @@ static int cmd_debug_tool_renderer(void) {
             nanosleep(&ts, NULL);
         }
     }
+    if (!tty) tool_renderer_update_stream(&tr, tc_buf);
 
     /* Phase 3: Tool response preview */
     const char *mock_res =
@@ -1305,13 +1322,48 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(argv[1], "debug")) {
-        if (argc >= 3 && !strcmp(argv[2], "markdown-renderer")) {
+        const char *sub = NULL;
+        display_mode disp = DISPLAY_MODE_STANDARD;
+        for (int i = 2; i < argc; i++) {
+            const char *a = argv[i];
+            if (is_help(a)) {
+                usage_cmd("debug", stdout);
+                return 0;
+            }
+            if (!strcmp(a, "--display")) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "error: --display requires a value (compact, standard, full)\n");
+                    return 2;
+                }
+                const char *v = argv[++i];
+                if (display_mode_parse(v, &disp) != 0) {
+                    fprintf(stderr, "error: unsupported --display mode '%s' (supported: compact, standard, full)\n", v);
+                    return 2;
+                }
+            } else if (!strncmp(a, "--display=", 10)) {
+                const char *v = a + 10;
+                if (display_mode_parse(v, &disp) != 0) {
+                    fprintf(stderr, "error: unsupported --display mode '%s' (supported: compact, standard, full)\n", v);
+                    return 2;
+                }
+            } else if (a[0] == '-') {
+                fprintf(stderr, "error: unknown debug option '%s'\n", a);
+                return 2;
+            } else {
+                if (!sub) sub = a;
+                else {
+                    fprintf(stderr, "error: unexpected extra argument '%s'\n", a);
+                    return 2;
+                }
+            }
+        }
+        if (sub && !strcmp(sub, "markdown-renderer")) {
             return cmd_debug_markdown_renderer();
         }
-        if (argc >= 3 && !strcmp(argv[2], "tool-renderer")) {
-            return cmd_debug_tool_renderer();
+        if (sub && !strcmp(sub, "tool-renderer")) {
+            return cmd_debug_tool_renderer(disp);
         }
-        fprintf(stderr, "Usage: lfmolith debug (markdown-renderer | tool-renderer)\n");
+        usage_cmd("debug", stderr);
         return 2;
     }
     for (int i = 2; i < argc; i++) {

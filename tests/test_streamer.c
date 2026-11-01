@@ -286,7 +286,7 @@ static void test_streaming_tool_call(void) {
     CHECK(strstr(buf, "\033[36mpath\033[0m") != NULL);
     CHECK(strstr(buf, "\033[32msrc/main.c\033[0m") != NULL);
     CHECK(strstr(buf, "\033[36mstart_line\033[0m") != NULL);
-    CHECK(strstr(buf, "\033[33m1\033[0m") != NULL);
+    CHECK(strstr(buf, "\033[34m1\033[0m") != NULL);
 
     tool_renderer_set_response(&tr, long_res);
     tool_renderer_finish(&tr, 64, 1800.0);
@@ -511,6 +511,13 @@ static void test_display_modes(void) {
     strcpy(tc.params[0].value, "src/foo.c");
     tc.n_params = 1;
 
+    display_mode dm;
+    CHECK(display_mode_parse("compact", &dm) == 0 && dm == DISPLAY_MODE_COMPACT);
+    CHECK(display_mode_parse("STANDARD", &dm) == 0 && dm == DISPLAY_MODE_STANDARD);
+    CHECK(display_mode_parse("Full", &dm) == 0 && dm == DISPLAY_MODE_FULL);
+    CHECK(display_mode_parse("invalid", &dm) == -1);
+    CHECK(display_mode_parse(NULL, &dm) == -1);
+
     /* COMPACT */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
@@ -522,22 +529,22 @@ static void test_display_modes(void) {
     fclose(mem);
     free(buf);
 
-    /* STANDARD: 1 name + 1 param + 9 preview lines (4 head + 1 omitted + 4 tail) = 11 lines */
+    /* STANDARD: 1 name+param + 9 preview lines (4 head + 1 omitted + 4 tail) = 10 lines */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_STANDARD, &tc, long_res, 0, 0.0);
     fflush(mem);
-    CHECK(lines == 11);
+    CHECK(lines == 10);
     CHECK(strstr(buf, "4 lines omitted") != NULL);
     fclose(mem);
     free(buf);
 
-    /* FULL: 1 name + 1 param + 12 response lines = 14 lines */
+    /* FULL: 1 name+param + 12 response lines = 13 lines */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_FULL, &tc, long_res, 0, 0.0);
     fflush(mem);
-    CHECK(lines == 14);
+    CHECK(lines == 13);
     CHECK(strstr(buf, "4 lines omitted") == NULL);
     CHECK(strstr(buf, "  l1\n") != NULL);
     CHECK(strstr(buf, "  l12\n") != NULL);
