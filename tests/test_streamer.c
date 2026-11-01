@@ -584,24 +584,23 @@ static void test_display_modes(void) {
     fclose(mem);
     free(buf);
 
-    /* 5. Streaming in COMPACT mode: live first line is whole black, then collapses into 1 black line */
+    /* 5. Streaming in COMPACT mode: live line is dimmed with black icon while reasoning, only black when done showing duration */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     chat_streamer st;
     streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     st.disp_mode = DISPLAY_MODE_COMPACT;
-    streamer_write(&st, "first compact **bold** line\nsecond dim line\n", 44);
+    streamer_write(&st, "first compact **bold** line\n", 28);
     fflush(mem);
-    /* Whole first line is rendered black (\033[30m without \033[0m\033[2m after icon), second line dimmed */
-    CHECK((strstr(buf, "\033[30m⧖ first compact ") != NULL) ||
-          (strstr(buf, "\033[30m⧗ first compact ") != NULL));
-    CHECK(strstr(buf, "\033[22;30m line\033[0m\n") != NULL);
-    CHECK(strstr(buf, "\033[2m  second dim line\033[0m\n") != NULL);
-    streamer_write(&st, "step 3\nstep 4\nstep 5\nstep 6\n</think>\nDone.\n", 43);
+    /* In compact mode, live line has black icon and dimmed reasoning text */
+    CHECK((strstr(buf, "\033[30m⧖\033[0m\033[2m first compact ") != NULL) ||
+          (strstr(buf, "\033[30m⧗\033[0m\033[2m first compact ") != NULL));
+    CHECK(strstr(buf, "\033[22;2m line\033[0m\n") != NULL);
+    streamer_write(&st, "step 2\nstep 3\n</think>\nDone.\n", 28);
     streamer_finish(&st);
     fflush(mem);
 
-    /* In compact mode: 1 line for "Thought for" + 1 newline after think + 1 "Done.\n" = 3 lines */
+    /* In compact mode: 1 line for "Thought for" (colored black) + 1 newline after think + 1 "Done.\n" = 3 lines */
     CHECK(streamer_total_lines(&st) == 3);
     CHECK(strstr(buf, "\033[30m⧖ Thought for") != NULL);
     CHECK(strstr(buf, "Done.") != NULL);
@@ -657,6 +656,58 @@ static void test_display_modes(void) {
     free(buf);
 }
 
+static void test_live_display_mode_toggle(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+
+    /* Start thinking */
+    streamer_write(&st, "<think>step 1\nstep 2\nstep 3\nstep 4\nstep 5\nstep 6\nstep 7\n", 56);
+    CHECK(st.in_think == 1);
+    CHECK(st.think_rendered_lines == 5);
+
+    /* Live toggle to FULL */
+    st.disp_mode = DISPLAY_MODE_FULL;
+    streamer_render_think(&st);
+    CHECK(st.think_rendered_lines == 7);
+
+    /* Live toggle to COMPACT */
+    st.disp_mode = DISPLAY_MODE_COMPACT;
+    streamer_render_think(&st);
+    CHECK(st.think_rendered_lines == 1);
+
+    /* Live toggle back to STANDARD */
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+    streamer_render_think(&st);
+    CHECK(st.think_rendered_lines == 5);
+
+    /* Live toggle tool renderer during flight and response */
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+    tool_renderer_update_stream(&tr, "<tool_call>\n<function=read_file>\n<parameter=path>main.c</parameter>\n");
+    tool_renderer_set_response(&tr, "line 1\nline 2\nline 3\nline 4\nline 5\n");
+    CHECK(tr.rendered_lines > 1);
+
+    /* Switch to compact */
+    st.disp_mode = DISPLAY_MODE_COMPACT;
+    tool_renderer_render(&tr);
+    CHECK(tr.rendered_lines == 1);
+
+    /* Switch back to standard */
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+    tool_renderer_render(&tr);
+    CHECK(tr.rendered_lines > 1);
+
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -668,5 +719,6 @@ int main(void) {
     test_long_thinking_trace();
     test_line_count_tracking();
     test_display_modes();
+    test_live_display_mode_toggle();
     DONE("test_streamer");
 }

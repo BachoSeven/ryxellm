@@ -534,7 +534,13 @@ static inline void streamer_render_think(chat_streamer *st) {
 
     if (st->disp_mode == DISPLAY_MODE_FULL) {
         if (st->think_rendered_lines > 0) {
-            fprintf(st->out, "\033[%dA\r\033[J", st->think_rendered_lines);
+            int up = st->think_rendered_lines;
+            struct winsize ws;
+            if (ioctl(fileno(st->out), TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+                if (up >= ws.ws_row) up = ws.ws_row - 1;
+            }
+            if (up > 0) fprintf(st->out, "\033[%dA\r\033[J", up);
+            else fputs("\r\033[J", st->out);
         } else {
             fprintf(st->out, "\r\033[J");
         }
@@ -553,36 +559,26 @@ static inline void streamer_render_think(chat_streamer *st) {
         return;
     }
 
+    int max_rows = (st->disp_mode == DISPLAY_MODE_COMPACT) ? 1 : 5;
     think_text_row rows[5];
     int total_rows = 0;
-    int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, 5, &total_rows);
+    int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, max_rows, &total_rows);
 
     if (st->think_rendered_lines > 0) {
-        fprintf(st->out, "\033[%dA\r\033[J", st->think_rendered_lines);
+        int up = st->think_rendered_lines;
+        struct winsize ws;
+        if (ioctl(fileno(st->out), TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+            if (up >= ws.ws_row) up = ws.ws_row - 1;
+        }
+        if (up > 0) fprintf(st->out, "\033[%dA\r\033[J", up);
+        else fputs("\r\033[J", st->out);
     } else {
         fprintf(st->out, "\r\033[J");
     }
 
     for (int i = 0; i < n; i++) {
         if (i == 0) {
-            if (st->disp_mode == DISPLAY_MODE_COMPACT) {
-                markdown_palette cpal = streamer_get_palette(st->is_light, 0);
-                cpal.base_style    = "\033[30m";
-                cpal.heading_reset = "\033[22;30;49m";
-                cpal.code_reset    = "\033[49;30m";
-                cpal.bold_reset    = "\033[22;30m";
-                cpal.italic_reset  = "\033[23;30m";
-                if (total_rows >= 6) {
-                    int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
-                    fprintf(st->out, "\033[30m%s ...", hg);
-                    streamer_render_markdown_slice(st->out, rows[0].p + skip, rows[0].len - skip, &cpal, 0);
-                    fputs("\033[0m\n", st->out);
-                } else {
-                    fprintf(st->out, "\033[30m%s ", hg);
-                    streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &cpal, 1);
-                    fputs("\033[0m\n", st->out);
-                }
-            } else if (total_rows >= 6) {
+            if (total_rows >= 6) {
                 int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
                 fprintf(st->out, "\033[30m%s\033[0m\033[2m ...", hg);
                 streamer_render_markdown_slice(st->out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
@@ -703,7 +699,13 @@ static inline void streamer_finish_think(chat_streamer *st) {
         }
         if (!st->raw && st->tty) {
             if (st->think_rendered_lines > 0) {
-                fprintf(st->out, "\033[%dA\r\033[J", st->think_rendered_lines);
+                int up = st->think_rendered_lines;
+                struct winsize ws;
+                if (ioctl(fileno(st->out), TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+                    if (up >= ws.ws_row) up = ws.ws_row - 1;
+                }
+                if (up > 0) fprintf(st->out, "\033[%dA\r\033[J", up);
+                else fputs("\r\033[J", st->out);
             } else {
                 fprintf(st->out, "\r\033[J");
             }
@@ -942,7 +944,13 @@ static inline int tool_renderer_render(tool_renderer *tr) {
     if (max_w < 10) max_w = 10;
 
     if (tr->rendered_lines > 0) {
-        fprintf(out, "\033[%dA\r\033[J", tr->rendered_lines);
+        int up = tr->rendered_lines;
+        struct winsize ws;
+        if (ioctl(fileno(out), TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+            if (up >= ws.ws_row) up = ws.ws_row - 1;
+        }
+        if (up > 0) fprintf(out, "\033[%dA\r\033[J", up);
+        else fputs("\r\033[J", out);
     }
 
     display_mode mode = tr->st ? tr->st->disp_mode : DISPLAY_MODE_STANDARD;

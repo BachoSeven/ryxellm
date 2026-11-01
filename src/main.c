@@ -383,53 +383,6 @@ static int feed_text(lfm_session *s, const lfm_tok *tk, const char *str, float *
     return rc;
 }
 
-static int feed_prompt_progress(lfm_session *s, const lfm_tok *tk, const char **texts, int n_texts,
-                                float *lg, chat_streamer *st, int max_ctx, lfm_sampler *sp) {
-    int total_cap = 64;
-    for (int i = 0; i < n_texts; i++) {
-        if (texts[i]) total_cap += (int)strlen(texts[i]) + 16;
-    }
-    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)total_cap);
-    if (!all_ids) return -1;
-
-    int total_toks = 0;
-    for (int i = 0; i < n_texts; i++) {
-        if (!texts[i] || !*texts[i]) continue;
-        int n = lfm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, total_cap - total_toks);
-        if (n > 0) total_toks += n;
-    }
-
-    if (total_toks <= 0) {
-        free(all_ids);
-        return 0;
-    }
-
-    if (sp) lfm_sampler_accept_many(sp, all_ids, total_toks);
-
-    int chunk_size = lfm_session_batch(s);
-    double t0 = streamer_now();
-
-    if (st && st->tty && total_toks > chunk_size) {
-        streamer_draw_pp_progress(st, 0, total_toks, t0, lfm_session_pos(s), max_ctx);
-    }
-
-    int rc = 0;
-    for (int off = 0; off < total_toks; off += chunk_size) {
-        if (g_stop) { rc = -1; break; }
-        int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
-        float *cur_lg = (off + cn == total_toks) ? lg : NULL;
-        rc = lfm_forward(s, all_ids + off, cn, cur_lg);
-        if (rc) break;
-
-        if (st && st->tty) {
-            int cur = off + cn;
-            streamer_draw_pp_progress(st, cur, total_toks, t0, lfm_session_pos(s), max_ctx);
-        }
-    }
-    free(all_ids);
-    return rc;
-}
-
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
         "/reset", "/undo", "/think", "/raw", "/display", "/lines", "/quit", "/exit", "/help", "/clear", NULL
@@ -688,6 +641,256 @@ static int check_sigint(void) {
     return 0;
 }
 
+static struct termios g_orig_termios;
+static int g_term_raw_active = 0;
+
+static void chat_term_restore(void) {
+    if (g_term_raw_active) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
+        g_term_raw_active = 0;
+    }
+}
+
+static void chat_term_enter_raw(void) {
+    if (!isatty(STDIN_FILENO)) return;
+    if (g_term_raw_active) return;
+    if (tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
+        struct termios raw_t = g_orig_termios;
+        raw_t.c_lflag &= ~(ICANON | ECHO);
+        raw_t.c_cc[VMIN] = 0;
+        raw_t.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw_t) == 0) {
+            g_term_raw_active = 1;
+        }
+    }
+}
+
+static int check_ctrl_o(void) {
+    if (!isatty(STDIN_FILENO)) return 0;
+    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+    int count = 0;
+    while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        unsigned char c = 0;
+        if (read(STDIN_FILENO, &c, 1) <= 0) break;
+        if (c == 15) { /* 0x0F = Ctrl+O */
+            count++;
+        }
+    }
+    return count;
+}
+
+static int chat_has_dynamic_items(const chat_state *cs, const chat_turn *cur) {
+    if (cs) {
+        for (int t = 0; t < cs->n_turns; t++) {
+            for (int i = 0; i < cs->turns[t].n_items; i++) {
+                if (cs->turns[t].items[i].type == ITEM_THINK || cs->turns[t].items[i].type == ITEM_TOOL) {
+                    return 1;
+                }
+            }
+        }
+    }
+    if (cur) {
+        for (int i = 0; i < cur->n_items; i++) {
+            if (cur->items[i].type == ITEM_THINK || cur->items[i].type == ITEM_TOOL) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_streamer *st,
+                                   int think, int raw, int pp_toks, double pp_speed, int ctx,
+                                   int (*get_pos_fn)(const void *), void *session_ptr, double t1,
+                                   int gen) {
+    if (!cs || !st || !st->tty || st->raw) return;
+    int cols = streamer_get_terminal_cols();
+    if (cols < 10) cols = 80;
+    cs->cols = cols;
+
+    /* Use stored conversation line count to clear up and redraw */
+    fputs("\r\033[2K", stdout);
+    if (st->conv_lines > 0) {
+        int term_rows = 24;
+        struct winsize ws;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+            term_rows = ws.ws_row;
+        }
+        int up = st->conv_lines;
+        if (up >= term_rows) up = term_rows - 1;
+        fprintf(stdout, "\033[%dA\r\033[J", up);
+    } else {
+        fputs("\r\033[J", stdout);
+    }
+    fflush(stdout);
+
+    int new_lines = 0;
+    /* 1. Redraw previous turns */
+    for (int t = 0; t < cs->n_turns; t++) {
+        chat_turn *turn = &cs->turns[t];
+
+        /* Prompt */
+        fputs("\033[1;32m▶ \033[0m", stdout);
+        if (turn->user_prompt) fputs(turn->user_prompt, stdout);
+        fputc('\n', stdout);
+        int plines = 1;
+        if (turn->user_prompt) {
+            for (const char *cp = turn->user_prompt; *cp; cp++) if (*cp == '\n') plines++;
+            if (plines == 1 && (int)strlen(turn->user_prompt) + 2 > cols) {
+                plines = ((int)strlen(turn->user_prompt) + 2 + cols - 1) / cols;
+            }
+        }
+        new_lines += plines;
+
+        /* Items */
+        for (int i = 0; i < turn->n_items; i++) {
+            turn_item *it = &turn->items[i];
+            if (it->type == ITEM_THINK) {
+                int tlen = it->text ? (int)strlen(it->text) : 0;
+                int n = streamer_render_think_block(stdout, cols, cs->is_light, cs->mode, it->text, tlen, it->duration);
+                new_lines += n;
+            } else if (it->type == ITEM_TOOL) {
+                int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp, it->pp_toks, it->pp_speed);
+                new_lines += n;
+            } else if (it->type == ITEM_TEXT) {
+                chat_streamer st_r;
+                streamer_init(&st_r, stdout, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+                st_r.disp_mode = cs->mode;
+                st_r.cols = cols;
+                st_r.is_light = cs->is_light;
+                if (it->text) {
+                    streamer_write(&st_r, it->text, (int)strlen(it->text));
+                }
+                streamer_finish(&st_r);
+                new_lines += st_r.total_lines;
+            }
+        }
+
+        /* Stats */
+        if (turn->valid_stats) {
+            fprintf(stderr, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\n",
+                    turn->pp_toks, turn->pp_speed, turn->gen_toks, turn->tg_speed, turn->ctx_pos, turn->max_ctx);
+            new_lines++;
+        }
+    }
+
+    /* 2. Redraw current turn */
+    if (cur_turn) {
+        /* Prompt */
+        fputs("\033[1;32m▶ \033[0m", stdout);
+        if (cur_turn->user_prompt) fputs(cur_turn->user_prompt, stdout);
+        fputc('\n', stdout);
+        int plines = 1;
+        if (cur_turn->user_prompt) {
+            for (const char *cp = cur_turn->user_prompt; *cp; cp++) if (*cp == '\n') plines++;
+            if (plines == 1 && (int)strlen(cur_turn->user_prompt) + 2 > cols) {
+                plines = ((int)strlen(cur_turn->user_prompt) + 2 + cols - 1) / cols;
+            }
+        }
+        new_lines += plines;
+
+        /* Finished items in current turn */
+        int text_idx = -1;
+        for (int i = 0; i < cur_turn->n_items; i++) {
+            turn_item *it = &cur_turn->items[i];
+            if (it->type == ITEM_THINK) {
+                int tlen = it->text ? (int)strlen(it->text) : 0;
+                int n = streamer_render_think_block(stdout, cols, cs->is_light, cs->mode, it->text, tlen, it->duration);
+                new_lines += n;
+            } else if (it->type == ITEM_TOOL) {
+                int n = streamer_render_tool_call(stdout, cols, cs->mode, &it->tc, it->tool_resp, it->pp_toks, it->pp_speed);
+                new_lines += n;
+            } else if (it->type == ITEM_TEXT) {
+                text_idx = i;
+            }
+        }
+
+        /* Re-initialize active streamer st */
+        if (st->think_buf) {
+            free(st->think_buf);
+            st->think_buf = NULL;
+        }
+        chat_streamer new_st;
+        streamer_init(&new_st, stdout, 1, think, raw, pp_toks, pp_speed, ctx, get_pos_fn, session_ptr, t1);
+        new_st.disp_mode = cs->mode;
+        new_st.cols = cols;
+        new_st.is_light = cs->is_light;
+        new_st.conv_lines = new_lines;
+        new_st.total_lines = 0;
+        new_st.gen = gen;
+        new_st.on_think_finish_cb = st->on_think_finish_cb;
+        new_st.think_finish_user = st->think_finish_user;
+        if (text_idx >= 0 && cur_turn->items[text_idx].text) {
+            streamer_write(&new_st, cur_turn->items[text_idx].text, (int)strlen(cur_turn->items[text_idx].text));
+            fflush(stdout);
+        }
+        *st = new_st;
+        streamer_draw_footer(st, gen);
+    }
+}
+
+static int feed_prompt_progress(lfm_session *s, const lfm_tok *tk, const char **texts, int n_texts,
+                                float *lg, chat_streamer *st, int max_ctx, lfm_sampler *sp) {
+    int total_cap = 64;
+    for (int i = 0; i < n_texts; i++) {
+        if (texts[i]) total_cap += (int)strlen(texts[i]) + 16;
+    }
+    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)total_cap);
+    if (!all_ids) return -1;
+
+    int total_toks = 0;
+    for (int i = 0; i < n_texts; i++) {
+        if (!texts[i] || !*texts[i]) continue;
+        int n = lfm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, total_cap - total_toks);
+        if (n > 0) total_toks += n;
+    }
+
+    if (total_toks <= 0) {
+        free(all_ids);
+        return 0;
+    }
+
+    if (sp) lfm_sampler_accept_many(sp, all_ids, total_toks);
+
+    int chunk_size = lfm_session_batch(s);
+    double t0 = streamer_now();
+
+    if (st && st->tty && total_toks > chunk_size) {
+        streamer_draw_pp_progress(st, 0, total_toks, t0, lfm_session_pos(s), max_ctx);
+    }
+
+    int rc = 0;
+    for (int off = 0; off < total_toks; off += chunk_size) {
+        if (g_stop) { rc = -1; break; }
+        if (g_chat_ctx) {
+            int n_toggle = check_ctrl_o();
+            if (n_toggle > 0) {
+                for (int k = 0; k < n_toggle; k++) {
+                    g_chat_ctx->mode = (g_chat_ctx->mode + 1) % DISPLAY_MODE_COUNT;
+                }
+                if (st) {
+                    st->disp_mode = g_chat_ctx->mode;
+                    if (st->pp_cb) {
+                        int cur = off + ((total_toks - off < chunk_size) ? (total_toks - off) : chunk_size);
+                        st->pp_cb(st->pp_user, cur, total_toks, t0, lfm_session_pos(s), max_ctx);
+                    }
+                }
+            }
+        }
+        int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
+        float *cur_lg = (off + cn == total_toks) ? lg : NULL;
+        rc = lfm_forward(s, all_ids + off, cn, cur_lg);
+        if (rc) break;
+
+        if (st && st->tty) {
+            int cur = off + cn;
+            streamer_draw_pp_progress(st, cur, total_toks, t0, lfm_session_pos(s), max_ctx);
+        }
+    }
+    free(all_ids);
+    return rc;
+}
+
 static int cmd_chat(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
@@ -719,6 +922,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     cs.is_light = streamer_detect_light_theme();
     cs.cols = streamer_get_terminal_cols();
     g_chat_ctx = &cs;
+    atexit(chat_term_restore);
 
     lfm_ckpt * history[128] = { 0 };
     int hist_lines[128] = { 0 };
@@ -897,6 +1101,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         st_pp.out = stdout;
         st_pp.tty = tty;
         st_pp.raw = raw;
+        st_pp.disp_mode = cs.mode;
         if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
         const char *p_texts[3] = {
             "<|im_start|>user\n",
@@ -904,12 +1109,14 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
                   : "<|im_end|>\n<|im_start|>assistant\n<think></think>"
         };
+        if (tty) chat_term_enter_raw();
         double t0 = now();
         int rc = feed_prompt_progress(s, tk, p_texts, 3, lg, &st_pp, ctx, &sp);
         free(line);
         double t1 = now();
         int pp_toks = lfm_session_pos(s) - pos0;
         if (rc) {
+            if (tty) chat_term_restore();
             if (tty) fputs("\0337\r\n\033[2K\0338", stdout);
             fprintf(stderr, "[context overflow or error (%d); use /reset or /undo]\n", rc);
             cs.conv_lines = conv_lines_pre;
@@ -940,6 +1147,28 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         tool_renderer tr;
         if (!st.raw && tty) tool_renderer_init(&tr, &st);
         for (; !g_stop; gen++) {
+            if (tty && !raw) {
+                int n_toggle = check_ctrl_o();
+                if (n_toggle > 0) {
+                    for (int k = 0; k < n_toggle; k++) {
+                        cs.mode = (cs.mode + 1) % DISPLAY_MODE_COUNT;
+                    }
+                    st.disp_mode = cs.mode;
+                    if (st.in_think) {
+                        streamer_render_think(&st);
+                    } else if (in_tool_call) {
+                        tool_renderer_render(&tr);
+                    } else {
+                        if (chat_has_dynamic_items(&cs, &cur_turn)) {
+                            chat_redraw_during_gen(&cs, &cur_turn, &st, think, raw, pp_toks,
+                                                   (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0, ctx,
+                                                   (int (*)(const void *))lfm_session_pos, s, t1, gen);
+                        } else {
+                            streamer_draw_footer(&st, gen);
+                        }
+                    }
+                }
+            }
             st.gen = gen;
             int32_t tok = lfm_sample(&sp, lg, V);
             int is_eos = lfm_tok_is_eos(tk, tok);
@@ -1113,6 +1342,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         double t2 = now();
         streamer_finish(&st);
+        if (tty) chat_term_restore();
         cs.conv_lines = st.conv_lines;
         if (g_stop && tty) fprintf(stderr, "[interrupted]\n");
         else if (!hit_eos && tty) fprintf(stderr, "[stopped: context full (%d)]\n", ctx);
