@@ -17,7 +17,7 @@
 #define CODE_STYLE_DARK  "\033[48;2;48;52;60;38;2;235;235;235m"
 #define CODE_RESET       "\033[49;39m"
 
-#define HEADING_STYLE    "\033[1;97;44m"
+#define HEADING_STYLE    "\033[1;34;107m"
 #define HEADING_RESET    "\033[22;39;49m"
 
 typedef struct {
