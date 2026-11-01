@@ -464,7 +464,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         g_stop = 0;
         char *line = NULL;
         if (tty) {
-            line = readline("\001\033[1;32m\002> \001\033[0m\002");
+            line = readline("\001\033[1;32m\002▶ \001\033[0m\002");
             if (g_stop || !line) {
                 free(line);
                 fputc('\n', stdout);
@@ -590,10 +590,10 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     in_tool_call = 1;
                     tc_len = 0;
                     tc_buf[0] = 0;
-                    streamer_on_tool_call_start(&st);
                     if (st.in_think) {
                         streamer_finish_think(&st);
                     }
+                    streamer_on_tool_call_start(&st);
                     if (!st.raw && tty) {
                         tool_renderer_init(&tr, &st);
                         tr.in_flight = 1;
@@ -823,8 +823,10 @@ static int cmd_debug_tool_renderer(void) {
     for (size_t i = 0; i < tlen1; ) {
         size_t c = 1 + (rand() % 5);
         if (i + c > tlen1) c = tlen1 - i;
+        st.gen++;
         streamer_write(&st, think1 + i, (int)c);
         i += c;
+        streamer_draw_footer(&st, st.gen);
         if (tty) { struct timespec ts = { 0, 6000000 }; nanosleep(&ts, NULL); }
     }
 
@@ -857,10 +859,15 @@ static int cmd_debug_tool_renderer(void) {
         "4: #include <stdio.h>\n"
         "5: #include <stdlib.h>\n"
         "6: #include \"tools.h\"\n"
-        "...\n"
+        "7: #include <string.h>\n"
+        "8: #include <time.h>\n"
+        "9: #include <unistd.h>\n"
+        "10: #include <sys/ioctl.h>\n"
+        "22: static inline void tool_renderer_init(...) {\n"
         "23: typedef struct {\n"
         "24:     FILE *out;\n"
-        "25:     int tty;\n";
+        "25:     int tty;\n"
+        "26: } tool_renderer;\n";
     tool_renderer_set_response(&tr, mock_res);
     if (tty) { struct timespec ts = { 0, 50000000 }; nanosleep(&ts, NULL); }
 
@@ -887,8 +894,10 @@ static int cmd_debug_tool_renderer(void) {
     for (size_t i = 0; i < tlen2; ) {
         size_t c = 1 + (rand() % 5);
         if (i + c > tlen2) c = tlen2 - i;
+        st.gen++;
         streamer_write(&st, think2 + i, (int)c);
         i += c;
+        streamer_draw_footer(&st, st.gen);
         if (tty) { struct timespec ts = { 0, 6000000 }; nanosleep(&ts, NULL); }
     }
 
@@ -902,8 +911,10 @@ static int cmd_debug_tool_renderer(void) {
     for (size_t i = 0; i < rlen; ) {
         size_t c = 1 + (rand() % 4);
         if (i + c > rlen) c = rlen - i;
+        st.gen++;
         streamer_write(&st, resp + i, (int)c);
         i += c;
+        streamer_draw_footer(&st, st.gen);
         if (tty) { struct timespec ts = { 0, 4000000 }; nanosleep(&ts, NULL); }
     }
     streamer_finish(&st);

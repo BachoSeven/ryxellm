@@ -169,8 +169,16 @@ static void test_streaming_reasoning(void) {
     /* init with think=1, raw=0 */
     streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
 
-    const char *reasoning = "Analyzing request\nFinding best solution\nDone thinking\n</think>\nNow here is the answer.\n";
-    streamer_write(&st, reasoning, (int)strlen(reasoning));
+    const char *toks[] = {
+        "Analyzing", " request\n",
+        "Finding", " best", " solution\n",
+        "Done", " thinking\n",
+        "</think>\nNow here is the answer.\n"
+    };
+    for (size_t i = 0; i < sizeof(toks) / sizeof(toks[0]); i++) {
+        streamer_write(&st, toks[i], (int)strlen(toks[i]));
+        streamer_draw_footer(&st, (int)i + 1);
+    }
     streamer_finish(&st);
     fflush(mem);
 
@@ -197,13 +205,17 @@ static void test_streaming_tool_call(void) {
     CHECK(!strcmp(tc.params[1].name, "start_line"));
     CHECK(!strcmp(tc.params[1].value, "1"));
 
-    /* Test response preview formatting */
-    char preview[512];
-    const char *long_res = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n";
+    /* Test response preview formatting (4+4 lines, not dimmed) */
+    char preview[1024];
+    const char *long_res =
+        "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n";
     format_response_preview(long_res, 76, preview, sizeof(preview));
     CHECK(strstr(preview, "line 1") != NULL);
-    CHECK(strstr(preview, "omitted") != NULL);
-    CHECK(strstr(preview, "line 7") != NULL);
+    CHECK(strstr(preview, "line 4") != NULL);
+    CHECK(strstr(preview, "4 lines omitted") != NULL);
+    CHECK(strstr(preview, "line 9") != NULL);
+    CHECK(strstr(preview, "line 12") != NULL);
+    CHECK(strstr(preview, "\033[2m") == NULL); /* verify not dimmed */
 
     /* Test tool renderer rendering */
     char *buf = NULL;
@@ -220,6 +232,10 @@ static void test_streaming_tool_call(void) {
     fflush(mem);
     CHECK(strstr(buf, "○") != NULL); /* in-flight unfilled circle */
     CHECK(strstr(buf, "read_file") != NULL);
+    CHECK(strstr(buf, "\033[36mpath\033[0m") != NULL);
+    CHECK(strstr(buf, "\033[32msrc/main.c\033[0m") != NULL);
+    CHECK(strstr(buf, "\033[36mstart_line\033[0m") != NULL);
+    CHECK(strstr(buf, "\033[33m1\033[0m") != NULL);
 
     tool_renderer_set_response(&tr, long_res);
     tool_renderer_finish(&tr, 64, 1800.0);

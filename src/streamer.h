@@ -201,8 +201,15 @@ static inline void streamer_draw_pp_progress(chat_streamer *st, int cur, int tot
     st->t_last_stat = tn;
 }
 
+static inline void streamer_render_think(chat_streamer *st);
+
 static inline void streamer_draw_footer(chat_streamer *st, int gen) {
     if (!st->tty) return;
+    st->gen = gen;
+    if (st->in_think && !st->raw) {
+        streamer_render_think(st);
+        return;
+    }
     double tn = streamer_now();
     double tps = (tn > st->t_start && gen > 0) ? gen / (tn - st->t_start) : 0.0;
     int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
@@ -285,43 +292,81 @@ static inline void streamer_render_think(chat_streamer *st) {
     if (max_w < 10) max_w = 10;
     think_text_row rows[5];
     int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, 5);
-    if (n <= 0) return;
 
     if (st->think_rendered_lines > 0) {
         fprintf(st->out, "\033[%dA\r\033[J", st->think_rendered_lines);
+    } else {
+        fprintf(st->out, "\r\033[J");
     }
+    double tn = streamer_now();
+    double frac = tn - (long long)tn;
+    const char *hg = (frac < 0.25) ? "⧗" : "⧖";
+
     for (int i = 0; i < n; i++) {
         if (i == 0) {
-            fprintf(st->out, "\033[2m⧖ %.*s\033[0m\n", rows[i].len, rows[i].p);
+            fprintf(st->out, "\033[2m%s %.*s\033[0m\n", hg, rows[i].len, rows[i].p);
         } else {
             fprintf(st->out, "\033[2m  %.*s\033[0m\n", rows[i].len, rows[i].p);
         }
     }
+
+    /* Render live footer on the line below the thinking lines without trailing \n */
+    double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
+    int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+    fprintf(st->out, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m",
+            st->pp_toks, st->pp_speed, st->gen, tps, pos, st->ctx);
+    fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
     fflush(st->out);
+    st->t_last_stat = tn;
+
     st->think_rendered_lines = n;
 }
 
 static inline void streamer_finish_think(chat_streamer *st) {
     if (st->in_think) {
         if (!st->raw && st->tty) {
-            streamer_render_think(st);
+            if (st->think_rendered_lines > 0) {
+                fprintf(st->out, "\033[%dA\r\033[J", st->think_rendered_lines);
+            } else {
+                fprintf(st->out, "\r\033[J");
+            }
+            int max_w = st->cols - 4;
+            if (max_w < 10) max_w = 10;
+            think_text_row rows[5];
+            int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, 5);
+            for (int i = 0; i < n; i++) {
+                if (i == 0) {
+                    fprintf(st->out, "\033[2m⧖ %.*s\033[0m\n", rows[i].len, rows[i].p);
+                } else {
+                    fprintf(st->out, "\033[2m  %.*s\033[0m\n", rows[i].len, rows[i].p);
+                }
+            }
             st->think_rendered_lines = 0;
             st->think_len = 0;
+            st->in_think = 0;
+            st->col = 0;
+            st->at_line_start = 1;
+            fputs("\r\n\033[A\r", st->out);
+            fflush(st->out);
+            streamer_draw_footer(st, st->gen);
         } else if (st->tty) {
             fputs("</think>\033[0m\n", st->out);
+            st->in_think = 0;
+            st->col = 0;
+            st->at_line_start = 1;
         } else {
             fputs("</think>\n", st->out);
+            st->in_think = 0;
+            st->col = 0;
+            st->at_line_start = 1;
         }
-        st->in_think = 0;
-        st->col = 0;
-        st->at_line_start = 1;
     }
 }
 
 typedef struct {
     chat_streamer *st;
     tool_call tc;
-    char resp_preview[1024];
+    char resp_preview[2048];
     char progress_line[128];
     int rendered_lines;
     int in_flight;
@@ -333,10 +378,25 @@ static inline void tool_renderer_init(tool_renderer *tr, chat_streamer *st) {
     tr->in_flight = 1;
 }
 
+static inline const char *tool_param_val_color(const char *v) {
+    if (!v || !*v) return "\033[32m";
+    if (!strcmp(v, "true") || !strcmp(v, "false")) return "\033[35m";
+    const char *p = v;
+    if (*p == '-' || *p == '+') p++;
+    int has_digit = 0;
+    while (*p >= '0' && *p <= '9') { p++; has_digit = 1; }
+    if (*p == '.' && has_digit) {
+        p++;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+    if (has_digit && (*p == 0 || !strcmp(p, "..."))) return "\033[33m";
+    return "\033[32m";
+}
+
 static inline void format_response_preview(const char *res, int max_w, char *out, size_t out_sz) {
     out[0] = 0;
     if (!res || !*res) {
-        snprintf(out, out_sz, "  \033[2m(empty response)\033[0m\n");
+        snprintf(out, out_sz, "  (empty response)\n");
         return;
     }
 
@@ -350,14 +410,14 @@ static inline void format_response_preview(const char *res, int max_w, char *out
         if (*p == 0) break;
     }
 
-    if (n_lines <= 4) {
+    if (n_lines <= 8) {
         p = res;
         size_t off = 0;
         while (*p && off < out_sz - 1) {
             const char *nl = strchr(p, '\n');
             int len = nl ? (int)(nl - p) : (int)strlen(p);
             if (len > max_w) len = max_w;
-            int w = snprintf(out + off, out_sz - off, "  \033[2m%.*s\033[0m\n", len, p);
+            int w = snprintf(out + off, out_sz - off, "  %.*s\n", len, p);
             if (w < 0 || (size_t)w >= out_sz - off) break;
             off += (size_t)w;
             if (!nl) break;
@@ -367,39 +427,43 @@ static inline void format_response_preview(const char *res, int max_w, char *out
     } else {
         size_t off = 0;
         p = res;
-        for (int i = 0; i < 2 && *p; i++) {
+        for (int i = 0; i < 4 && *p; i++) {
             const char *nl = strchr(p, '\n');
             int len = nl ? (int)(nl - p) : (int)strlen(p);
             if (len > max_w) len = max_w;
-            int w = snprintf(out + off, out_sz - off, "  \033[2m%.*s\033[0m\n", len, p);
+            int w = snprintf(out + off, out_sz - off, "  %.*s\n", len, p);
             if (w < 0 || (size_t)w >= out_sz - off) break;
             off += (size_t)w;
             if (!nl) break;
             p = nl + 1;
         }
-        int omitted = n_lines - 4;
-        int w = snprintf(out + off, out_sz - off, "  \033[2m... (%d lines omitted) ...\033[0m\n", omitted > 0 ? omitted : 1);
+        int omitted = n_lines - 8;
+        int w = snprintf(out + off, out_sz - off, "  ... (%d lines omitted) ...\n", omitted > 0 ? omitted : 1);
         if (w > 0 && (size_t)w < out_sz - off) off += (size_t)w;
 
-        const char *last2[2] = { NULL, NULL };
-        int last2_len[2] = { 0, 0 };
+        const char *last4[4] = { NULL, NULL, NULL, NULL };
+        int last4_len[4] = { 0, 0, 0, 0 };
         p = res;
         int cur = 0;
         while (*p) {
             const char *nl = strchr(p, '\n');
             int len = nl ? (int)(nl - p) : (int)strlen(p);
-            if (cur == n_lines - 2) { last2[0] = p; last2_len[0] = len; }
-            if (cur == n_lines - 1) { last2[1] = p; last2_len[1] = len; }
+            for (int k = 0; k < 4; k++) {
+                if (cur == n_lines - (4 - k)) {
+                    last4[k] = p;
+                    last4_len[k] = len;
+                }
+            }
             cur++;
             if (!nl) break;
             p = nl + 1;
             if (*p == 0) break;
         }
-        for (int i = 0; i < 2; i++) {
-            if (last2[i]) {
-                int len = last2_len[i];
+        for (int i = 0; i < 4; i++) {
+            if (last4[i]) {
+                int len = last4_len[i];
                 if (len > max_w) len = max_w;
-                w = snprintf(out + off, out_sz - off, "  \033[2m%.*s\033[0m\n", len, last2[i]);
+                w = snprintf(out + off, out_sz - off, "  %.*s\n", len, last4[i]);
                 if (w > 0 && (size_t)w < out_sz - off) off += (size_t)w;
             }
         }
@@ -441,7 +505,10 @@ static inline int tool_renderer_render(tool_renderer *tr) {
         } else {
             snprintf(val_buf, sizeof(val_buf), "%.*s", (int)sizeof(val_buf) - 1, tr->tc.params[i].value);
         }
-        fprintf(out, "  \033[2m%s\033[0m %s\n", tr->tc.params[i].name, val_buf);
+        fprintf(out, "  \033[36m%s\033[0m %s%s\033[0m\n",
+                tr->tc.params[i].name,
+                tool_param_val_color(val_buf),
+                val_buf);
         lines++;
     }
 
@@ -531,20 +598,24 @@ static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int thin
     st->session_ptr = session_ptr;
     st->t_start = t_start;
     if (tty) {
-        fputs("\r\n\033[A\r", st->out);
         if (think) {
             st->in_think = 1;
             if (raw) {
+                fputs("\r\n\033[A\r", st->out);
                 fputs("\033[2m<think>", st->out);
                 st->col = 7;
                 st->at_line_start = 0;
+                streamer_draw_footer(st, 0);
             } else {
                 st->think_len = 0;
                 st->think_rendered_lines = 0;
+                streamer_render_think(st);
             }
+        } else {
+            fputs("\r\n\033[A\r", st->out);
+            fflush(st->out);
+            streamer_draw_footer(st, 0);
         }
-        fflush(st->out);
-        streamer_draw_footer(st, 0);
     }
 }
 
@@ -558,24 +629,27 @@ static inline void streamer_on_tool_call_end(chat_streamer *st, int think, int p
     st->pp_toks = pp_res_toks;
     st->pp_speed = pp_speed;
     if (st->tty) {
-        fputs("\r\n\033[A\r", st->out);
         if (think) {
             st->in_think = 1;
             if (st->raw) {
+                fputs("\r\n\033[A\r", st->out);
                 fputs("\033[2m<think>", st->out);
                 st->col = 7;
                 st->at_line_start = 0;
+                streamer_draw_footer(st, st->gen);
             } else {
                 st->think_len = 0;
                 st->think_rendered_lines = 0;
+                streamer_render_think(st);
             }
         } else {
+            fputs("\r\n\033[A\r", st->out);
             st->in_think = 0;
             st->col = 0;
             st->at_line_start = 1;
+            streamer_draw_footer(st, st->gen);
         }
         fflush(st->out);
-        streamer_draw_footer(st, st->gen);
     }
 }
 
