@@ -78,8 +78,30 @@ static void test_soft_wrapping(void) {
     free(buf);
 }
 
+static void test_pp_progress(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    memset(&st, 0, sizeof st);
+    st.out = mem;
+    st.tty = 1;
+
+    streamer_draw_pp_progress(&st, 50, 100, streamer_now() - 0.5, 150, 1024);
+    fflush(mem);
+    CHECK(strstr(buf, "[pp [") != NULL);
+    CHECK(strstr(buf, "50/100") != NULL);
+    CHECK(strstr(buf, "ctx 150/1024") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_soft_wrapping();
+    test_pp_progress();
     DONE("test_streamer");
 }

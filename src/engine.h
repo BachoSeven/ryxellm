@@ -20,6 +20,7 @@ void         lfm_session_free(lfm_session *s);
 void         lfm_session_reset(lfm_session *s);
 int          lfm_session_pos(const lfm_session *s);
 int          lfm_session_ctx(const lfm_session *s);
+int          lfm_session_batch(const lfm_session *s);
 size_t       lfm_session_state_bytes(const lfm_session *s);   /* allocated KV + conv state */
 
 /* Feeds n >= 1 tokens at the current position. If logits != NULL it receives n_vocab floats for the

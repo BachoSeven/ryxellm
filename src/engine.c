@@ -131,6 +131,7 @@ void lfm_session_reset(lfm_session *s) {
 }
 int lfm_session_pos(const lfm_session *s) { return s->pos; }
 int lfm_session_ctx(const lfm_session *s) { return s->ctx; }
+int lfm_session_batch(const lfm_session *s) { return s && s->e ? s->e->B : 128; }
 size_t lfm_session_state_bytes(const lfm_session *s) {
     const lfm_config *c = &s->e->m->cfg;
     return sizeof(float) * ((size_t)s->n_conv * (c->conv_k - 1) * c->n_embd +

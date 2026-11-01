@@ -269,6 +269,51 @@ static int feed_text(lfm_session *s, const lfm_tok *tk, const char *str, float *
     return rc;
 }
 
+static int feed_prompt_progress(lfm_session *s, const lfm_tok *tk, const char **texts, int n_texts,
+                                float *lg, chat_streamer *st, int max_ctx) {
+    int total_cap = 64;
+    for (int i = 0; i < n_texts; i++) {
+        if (texts[i]) total_cap += (int)strlen(texts[i]) + 16;
+    }
+    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)total_cap);
+    if (!all_ids) return -1;
+
+    int total_toks = 0;
+    for (int i = 0; i < n_texts; i++) {
+        if (!texts[i] || !*texts[i]) continue;
+        int n = lfm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, total_cap - total_toks);
+        if (n > 0) total_toks += n;
+    }
+
+    if (total_toks <= 0) {
+        free(all_ids);
+        return 0;
+    }
+
+    int chunk_size = lfm_session_batch(s);
+    double t0 = streamer_now();
+
+    if (st && st->tty && total_toks > chunk_size) {
+        streamer_draw_pp_progress(st, 0, total_toks, t0, lfm_session_pos(s), max_ctx);
+    }
+
+    int rc = 0;
+    for (int off = 0; off < total_toks; off += chunk_size) {
+        if (g_stop) { rc = -1; break; }
+        int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
+        float *cur_lg = (off + cn == total_toks) ? lg : NULL;
+        rc = lfm_forward(s, all_ids + off, cn, cur_lg);
+        if (rc) break;
+
+        if (st && st->tty) {
+            int cur = off + cn;
+            streamer_draw_pp_progress(st, cur, total_toks, t0, lfm_session_pos(s), max_ctx);
+        }
+    }
+    free(all_ids);
+    return rc;
+}
+
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
         "/reset", "/undo", "/think", "/quit", "/exit", "/help", "/clear", NULL
@@ -421,15 +466,24 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
         lfm_ckpt *turn_ck = lfm_ckpt_save(s);
         int pos0 = lfm_session_pos(s);
+        chat_streamer st_pp;
+        memset(&st_pp, 0, sizeof st_pp);
+        st_pp.out = stdout;
+        st_pp.tty = tty;
+        if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
+        const char *p_texts[3] = {
+            "<|im_start|>user\n",
+            line,
+            think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
+                  : "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        };
         double t0 = now();
-        int rc = feed_text(s, tk, "<|im_start|>user\n", NULL);
-        if (!rc) rc = feed_text(s, tk, line, NULL);
+        int rc = feed_prompt_progress(s, tk, p_texts, 3, lg, &st_pp, ctx);
         free(line);
-        if (!rc) rc = feed_text(s, tk, think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
-                                             : "<|im_end|>\n<|im_start|>assistant\n<think></think>", lg);
         double t1 = now();
         int pp_toks = lfm_session_pos(s) - pos0;
         if (rc) {
+            if (tty) fputs("\0337\r\n\033[2K\0338", stdout);
             fprintf(stderr, "[context overflow or error (%d); use /reset or /undo]\n", rc);
             lfm_ckpt_restore(s, turn_ck); lfm_ckpt_free(turn_ck);
             continue;
@@ -506,20 +560,24 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                             if (rlen == 0 || res[rlen - 1] != '\n') fputc('\n', stdout);
                             fflush(stdout);
 
+                            if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
+                            const char *t_texts[4] = {
+                                "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
+                                res,
+                                "\n</tool_response><|im_end|>\n",
+                                think ? "<|im_start|>assistant\n<think>"
+                                      : "<|im_start|>assistant\n<think></think>"
+                            };
                             double t_pp0 = now();
                             int pos_pp0 = lfm_session_pos(s);
-                            int trc = feed_text(s, tk, "<|im_end|>\n", NULL);
-                            if (!trc) trc = feed_text(s, tk, "<|im_start|>tool\n<tool_response>\n", NULL);
-                            if (!trc) trc = feed_text(s, tk, res, NULL);
-                            if (!trc) trc = feed_text(s, tk, "\n</tool_response><|im_end|>\n", NULL);
-                            if (!trc) trc = feed_text(s, tk, think ? "<|im_start|>assistant\n<think>"
-                                                                   : "<|im_start|>assistant\n<think></think>", lg);
+                            int trc = feed_prompt_progress(s, tk, t_texts, 4, lg, &st, ctx);
                             double t_pp1 = now();
                             int pp_res_toks = lfm_session_pos(s) - pos_pp0;
                             double pp_dt = t_pp1 - t_pp0;
                             double pp_speed = (pp_dt > 0.0) ? pp_res_toks / pp_dt : 0.0;
 
                             if (tty) {
+                                fputs("\0337\r\n\033[2K\0338", stdout);
                                 printf("\033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_res_toks, pp_speed);
                             } else {
                                 printf("[pp %d @ %.1f tok/s]\n", pp_res_toks, pp_speed);
@@ -528,7 +586,10 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
                             free(res);
                             if (trc) {
-                                if (tty) fprintf(stderr, "[context overflow during tool response]\n");
+                                if (tty) {
+                                    fputs("\0337\r\n\033[2K\0338", stdout);
+                                    fprintf(stderr, "[context overflow during tool response]\n");
+                                }
                                 break;
                             }
                             streamer_on_tool_call_end(&st, think, pp_res_toks, pp_speed);

@@ -76,6 +76,40 @@ static inline double streamer_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+static inline void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx) {
+    if (!st->tty) return;
+    double tn = streamer_now();
+    double dt = tn - t0;
+    double speed = (dt > 0.0 && cur > 0) ? cur / dt : 0.0;
+
+    /* 10-step progress bar */
+    int bar_width = 10;
+    int filled = (total > 0) ? (cur * bar_width) / total : 0;
+    if (filled > bar_width) filled = bar_width;
+    if (filled < 0) filled = 0;
+
+    char bar[64];
+    int bpos = 0;
+    for (int i = 0; i < filled; i++) {
+        bar[bpos++] = (char)0xe2;
+        bar[bpos++] = (char)0x96;
+        bar[bpos++] = (char)0x88; // █
+    }
+    for (int i = filled; i < bar_width; i++) {
+        bar[bpos++] = (char)0xe2;
+        bar[bpos++] = (char)0x96;
+        bar[bpos++] = (char)0x91; // ░
+    }
+    bar[bpos] = 0;
+
+    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s] %d/%d @ %.1f tok/s | ctx %d/%d]\033[0m\0338",
+            bar, cur, total, speed, ctx_pos, max_ctx);
+    streamer_reapply_styles(st);
+    fprintf(stderr, "\033]0;lfmolith chat [pp %d/%d | %.1f tok/s]\007", cur, total, speed);
+    fflush(st->out);
+    st->t_last_stat = tn;
+}
+
 static inline void streamer_draw_footer(chat_streamer *st, int gen) {
     if (!st->tty) return;
     double tn = streamer_now();
