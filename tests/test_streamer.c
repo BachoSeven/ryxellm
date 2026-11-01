@@ -38,7 +38,7 @@ static void test_markdown_formatting(void) {
     const char *s_head = "# Section Title\n";
     streamer_write(&st, s_head, (int)strlen(s_head));
     fflush(mem);
-    CHECK(strstr(buf, HEADING_STYLE " Section Title " HEADING_RESET) != NULL);
+    CHECK(strstr(buf, HEADING_STYLE " # Section Title " HEADING_RESET) != NULL);
 
     /* Test code block */
     const char *s_block = "```c\nint x = 42;\n```\n";
@@ -46,6 +46,7 @@ static void test_markdown_formatting(void) {
     fflush(mem);
     CHECK(strstr(buf, " c ") != NULL);
     CHECK(strstr(buf, "int x = 42;") != NULL);
+    CHECK(strstr(buf, "  int x = 42;") == NULL);
 
     streamer_finish(&st);
     fclose(mem);
@@ -134,19 +135,19 @@ static void test_streaming_headings(void) {
     streamer_write(&st, "###", 3);
     streamer_write(&st, " Streamed Title\n", 16);
     fflush(mem);
-    CHECK(strstr(buf, HEADING_STYLE " Streamed Title " HEADING_RESET) != NULL);
+    CHECK(strstr(buf, HEADING_STYLE " ### Streamed Title " HEADING_RESET) != NULL);
 
     /* Test 2: multiple consecutive '#' tokens */
     streamer_write(&st, "##", 2);
     streamer_write(&st, "#", 1);
     streamer_write(&st, " Multi Chunk Title\n", 19);
     fflush(mem);
-    CHECK(strstr(buf, HEADING_STYLE " Multi Chunk Title " HEADING_RESET) != NULL);
+    CHECK(strstr(buf, HEADING_STYLE " ### Multi Chunk Title " HEADING_RESET) != NULL);
 
     /* Test 3: indented heading */
     streamer_write(&st, "  ## Indented Title\n", 20);
     fflush(mem);
-    CHECK(strstr(buf, HEADING_STYLE " Indented Title " HEADING_RESET) != NULL);
+    CHECK(strstr(buf, HEADING_STYLE " ## Indented Title " HEADING_RESET) != NULL);
 
     /* Test 4: non-heading #include should NOT have heading style */
     streamer_write(&st, "#include <stdio.h>\n", 19);
