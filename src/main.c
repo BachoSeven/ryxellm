@@ -127,7 +127,7 @@ static int usage_cmd(const char *cmd, FILE *f) {
             "Display sample markdown or tool calls through the streaming terminal renderer.\n\n"
             "Options:\n"
             "      --display MODE   Display mode: compact, standard, full (default: standard)\n"
-            "      --tps, --tg-tps N Token generation speed in tokens/s (default: 15)\n");
+            "      --tps, --tg-tps N Token generation speed in tokens/s (default: 25)\n");
         return 0;
     }
     usage_main(f);
@@ -1187,6 +1187,7 @@ static int cmd_debug_markdown_renderer(double tps) {
     for (size_t i = 0; i < slen; ) {
         size_t chunk = 1 + (rand() % 4);
         if (i + chunk > slen) chunk = slen - i;
+        while (i + chunk < slen && ((unsigned char)sample[i + chunk] & 0xc0) == 0x80) chunk++;
         streamer_write(&st, sample + i, (int)chunk);
         i += chunk;
         if (tty) {
@@ -1205,6 +1206,8 @@ static void debug_stream_text(chat_streamer *st, const char *text, int chunk_max
     for (size_t i = 0; i < len; ) {
         size_t c = 1 + (rand() % (chunk_max > 1 ? chunk_max : 1));
         if (i + c > len) c = len - i;
+        /* Never split a multibyte UTF-8 codepoint across streaming chunks */
+        while (i + c < len && ((unsigned char)text[i + c] & 0xc0) == 0x80) c++;
         st->gen++;
         streamer_write(st, text + i, (int)c);
         i += c;
@@ -1219,7 +1222,7 @@ static int cmd_debug_tool_renderer(display_mode mode, double tps) {
     streamer_init(&st, stdout, tty, 1, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
     st.disp_mode = mode;
 
-    if (tps <= 0.1) tps = 15.0;
+    if (tps <= 0.1) tps = 25.0;
     long delay_tok = (long)(1e9 / tps);
     long delay_tc = delay_tok / 2;
     if (delay_tc > 40000000) delay_tc = 40000000;
@@ -1495,7 +1498,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "debug")) {
         const char *sub = NULL;
         display_mode disp = DISPLAY_MODE_STANDARD;
-        double tps = 15.0;
+        double tps = 25.0;
         int tps_set = 0;
         for (int i = 2; i < argc; i++) {
             const char *a = argv[i];

@@ -31,6 +31,7 @@ except ImportError:
         sys.exit(1)
 
 import argparse
+import codecs
 import fcntl
 import math
 import pty
@@ -188,7 +189,7 @@ def record_pty(cmd, cols, rows, theme_name):
     return events
 
 
-def render_screen(screen, theme, font, font_bold, font_title, char_w, char_h,
+def render_screen(screen, theme, font, font_bold, font_fallback, font_title, char_w, char_h,
                   cols, rows, pad_x, pad_y, top_bar, decor, title_text, width, height):
     """Render a single pyte screen into an RGB Pillow Image."""
     img = Image.new("RGB", (width, height), theme["bg"])
@@ -233,6 +234,8 @@ def render_screen(screen, theme, font, font_bold, font_title, char_w, char_h,
             data = char.data
             if data and data != ' ':
                 chosen_font = font_bold if char.bold else font
+                if font_fallback and data in ("⧖", "⧗"):
+                    chosen_font = font_fallback
                 draw.text((rx, ry + 1), data, font=chosen_font, fill=fg_col)
 
             if char.underscore:
@@ -257,10 +260,24 @@ def find_default_fonts():
         ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"),
         ("/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf"),
     ]
+    reg, bld = None, None
     for regular, bold in candidates:
         if os.path.isfile(regular) and os.path.isfile(bold):
-            return regular, bold
-    return None, None
+            reg, bld = regular, bold
+            break
+
+    fallback_candidates = [
+        "/usr/share/fonts/noto/NotoSansMath-Regular.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+    ]
+    fb = None
+    for p in fallback_candidates:
+        if os.path.isfile(p):
+            fb = p
+            break
+
+    return reg, bld, fb
 
 
 def main():
@@ -268,7 +285,7 @@ def main():
         description="Record a terminal command output into an MP4 video headlessly."
     )
     parser.add_argument("-o", "--out", default="output.mp4", help="Output MP4 file path")
-    parser.add_argument("--fps", type=int, default=30, help="Video framerate (default: 30)")
+    parser.add_argument("--fps", type=int, default=20, help="Video framerate (default: 20)")
     parser.add_argument("--cols", type=int, default=100, help="Terminal columns (default: 100)")
     parser.add_argument("--rows", type=int, default=36, help="Terminal rows (default: 36)")
     parser.add_argument("--theme", choices=["dark", "light"], default="dark", help="Color theme (default: dark)")
@@ -290,7 +307,7 @@ def main():
         parser.error("No command specified to run. Usage: tools/record.py [options] -- <command> [args...]")
 
     # Resolve fonts
-    font_reg, font_bld = find_default_fonts()
+    font_reg, font_bld, font_fb = find_default_fonts()
     font_path = args.font or font_reg
     font_bold_path = args.font_bold or font_bld
     if not font_path or not os.path.isfile(font_path):
@@ -301,6 +318,7 @@ def main():
     pt = args.font_size
     font = ImageFont.truetype(font_path, pt)
     font_bold = ImageFont.truetype(font_bold_path, pt)
+    font_fallback = ImageFont.truetype(font_fb, pt) if font_fb else None
     font_title = ImageFont.truetype(font_path, max(12, int(pt * 0.72)))
 
     # Metrics
@@ -351,7 +369,7 @@ def main():
         "-i", "-",
         "-c:v", "libx264",
         "-preset", "fast",
-        "-crf", "18",
+        "-crf", "24",
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
         args.out
@@ -362,6 +380,7 @@ def main():
     # Pyte terminal screen simulation
     screen = pyte.Screen(args.cols, args.rows)
     stream = pyte.Stream(screen)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     event_idx = 0
     cached_frame_bytes = None
@@ -373,13 +392,21 @@ def main():
 
         # Feed events up to current simulation time
         while event_idx < len(events) and events[event_idx][0] <= current_sim_time:
-            stream.feed(events[event_idx][1].decode("utf-8", errors="replace"))
+            text = decoder.decode(events[event_idx][1])
+            if text:
+                stream.feed(text)
+                screen_dirty = True
             event_idx += 1
-            screen_dirty = True
+
+        if frame_i == total_frames - 1:
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                stream.feed(tail)
+                screen_dirty = True
 
         if screen_dirty or cached_frame_bytes is None:
             img = render_screen(
-                screen, theme, font, font_bold, font_title,
+                screen, theme, font, font_bold, font_fallback, font_title,
                 char_w, char_h, args.cols, args.rows,
                 pad_x, pad_y, top_bar, decor, title_text,
                 width, height
@@ -398,6 +425,29 @@ def main():
         sys.exit(f"Error: ffmpeg exited with code {ffmpeg_proc.returncode}")
 
     t_elapsed = time.time() - t_start
+    size_bytes = os.path.getsize(args.out)
+    max_bytes = int(1.90 * 1024 * 1024)  # Strictly under 2MB
+
+    if size_bytes > max_bytes:
+        tmp_out = args.out + ".opt.mp4"
+        target_kbps = max(100, int((1.65 * 8 * 1024) / total_time))
+        opt_cmd = [
+            "ffmpeg", "-y", "-i", args.out,
+            "-vf", "scale='min(iw,960)':-2:flags=lanczos",
+            "-c:v", "libx264",
+            "-crf", "25",
+            "-b:v", f"{target_kbps}k",
+            "-maxrate", f"{int(target_kbps * 1.3)}k",
+            "-bufsize", f"{int(target_kbps * 2)}k",
+            "-preset", "fast",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            tmp_out
+        ]
+        res = subprocess.run(opt_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0 and os.path.exists(tmp_out):
+            os.replace(tmp_out, args.out)
+
     size_mb = os.path.getsize(args.out) / (1024 * 1024)
     print(f"[record] Encoded: {args.out} ({size_mb:.2f} MiB in {t_elapsed:.2f}s, {total_frames / t_elapsed:.1f} fps)")
 

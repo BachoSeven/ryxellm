@@ -1429,6 +1429,23 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             }
         }
 
+        /* Defer incomplete multibyte UTF-8 codepoints at very end of chunk */
+        int utf8_trail = 0;
+        for (int k = 1; k <= 3 && k <= (int)(end - p); k++) {
+            unsigned char b = (unsigned char)*(end - k);
+            if ((b & 0x80) == 0) break;
+            if ((b & 0xc0) == 0xc0) {
+                int expected = ((b & 0xe0) == 0xc0) ? 2 : (((b & 0xf0) == 0xe0) ? 3 : 4);
+                if (k < expected) utf8_trail = k;
+                break;
+            }
+        }
+        if (utf8_trail > 0 && st->n_pending + utf8_trail < (int)sizeof(st->pending)) {
+            memcpy(st->pending + st->n_pending, end - utf8_trail, (size_t)utf8_trail);
+            st->n_pending += utf8_trail;
+            end -= utf8_trail;
+        }
+
         /* Defer incomplete tokens at very end of chunk */
         if (p == end - 1 && (*p == '*' || *p == '_' || *p == '`' || *p == '<')) {
             st->pending[st->n_pending++] = *p;
