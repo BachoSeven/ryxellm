@@ -11,8 +11,8 @@ Generate an Altair throughput (tg & pp tok/s) plot from `lfmolith debug tps` tra
 
 Supports either plotting existing CSV traces or running the built-in long-running
 example workloads directly via `./bin/lfmolith debug tps`:
-  1. `think`   — ~8K-token pure `<think>` reasoning trace
-  2. `agentic` — `--tools read` agentic exploration with prompt "explore this project"
+  1. `think`   — ~16K-token `<think>` reasoning trace (--min-think 8000)
+  2. `agentic` — ~16K-context multi-turn `--tools read` agentic exploration
 """
 
 from __future__ import annotations
@@ -35,7 +35,26 @@ THINK_8K_PROMPT = (
     "every algebraic step carefully."
 )
 
-AGENTIC_PROMPT = "explore this project"
+AGENTIC_PROMPTS: tuple[str, ...] = (
+    "explore this project",
+    (
+        "now inspect all CPU and GPU kernels in src/quant.c, src/ops.c, src/gpu.c, "
+        "and src/gpu.cl and write a deep technical walkthrough"
+    ),
+    (
+        "now inspect src/engine.c, src/gguf.c, and src/tokenizer.c and explain "
+        "session state management, ShortConv/KV caches, GGUF loading, and BPE "
+        "tokenization in detail"
+    ),
+    (
+        "now inspect src/streamer.h, src/tools.c, and tests/ to audit streaming "
+        "markdown/tool rendering, tool execution, and unit test coverage"
+    ),
+    (
+        "finally inspect src/main.c, Makefile, and tools/ and write a comprehensive "
+        "architectural guide covering every CLI subcommand and benchmark workflow"
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -189,6 +208,7 @@ def build_example_specs(
             )
         )
     if which in ("agentic", "both"):
+        prompt_args = [arg for prompt in AGENTIC_PROMPTS for arg in ("-p", prompt)]
         specs.append(
             TaskSpec(
                 slug="agentic_explore",
@@ -203,9 +223,10 @@ def build_example_specs(
                     "read",
                     "--think",
                     "--ctx",
-                    "32768",
-                    "-p",
-                    AGENTIC_PROMPT,
+                    str(max(32768, max_think_tokens + 4096)),
+                    "--max-pos",
+                    str(max_think_tokens),
+                    *prompt_args,
                     *extra_args,
                 ],
             )
@@ -320,9 +341,11 @@ def build_chart(
     )
 
     tg_layers: list[alt.Chart] = [raw_layer, smooth_layer]
-    tool_pp_values = [p for p in pp_values if p["phase"] == "tool"]
-    if tool_pp_values:
-        rule_data = alt.InlineData(values=tool_pp_values)
+    jump_pp_values = [
+        p for p in pp_values if p["phase"] == "tool" or int(p["turn_step"]) > 0
+    ]
+    if jump_pp_values:
+        rule_data = alt.InlineData(values=jump_pp_values)
         rule_color = (
             alt.Color("task:N", title="Workload")
             if multi_task
@@ -460,7 +483,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="max_think_tokens",
         type=int,
         default=16384,
-        help="Max generated tokens (-n) for the thinking example (default: 16384)",
+        help="Target token/context cap for built-in examples (-n for think, --max-pos for agentic; default: 16384)",
     )
     p.add_argument(
         "--out-dir",

@@ -148,12 +148,14 @@ static void usage_debug_tps(FILE *f) {
         "Run single-turn or agentic (--tools read) generation while printing ONLY CSV\n"
         "prompt-processing (pp) and token-generation (tg) throughput telemetry to stdout.\n\n"
         "Prompt & Task Options:\n"
-        "  -p, --prompt TEXT        User prompt string (ChatML formatted)\n"
+        "  -p, --prompt TEXT        User prompt string (repeatable for multi-turn sessions)\n"
         "  -s, --system TEXT        Optional system prompt prepended to conversation\n"
         "      --ids 1,2,3          Raw comma-separated token IDs (bypasses ChatML/BPE)\n"
         "      --tools read         Enable read-only agentic tool loop (read_file, glob_files, grep_files)\n"
         "      --think, --no-think  Enable <think> reasoning trace (default: --think)\n"
         "  -n, --max-tokens TOKENS  Max generated tokens; 0 = until EOS/completion (default: 0)\n"
+        "      --max-pos TOKENS     Stop once KV context position reaches TOKENS; 0 = disabled (default: 0)\n"
+        "      --no-max-pos         Disable KV context position stop limit\n"
         "      --min-think TOKENS   Minimum <think> tokens before allowing </think> or EOS (default: 0)\n"
         "      --no-min-think       Disable minimum thinking token floor\n"
         "      --header, --no-header Print CSV header row on stdout (default: --header)\n\n"
@@ -202,9 +204,9 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, has_n, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n;
+    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
-    const char *ids, *prompt, *system, *depth, *tools, *model_path, *display;
+    const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display;
 } opts;
 
 static int parse_bool(const char *v) {
@@ -282,6 +284,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--header")) { o->header = 1; continue; }
         if (!strcmp(a, "--no-header")) { o->header = 0; continue; }
         if (!strcmp(a, "--no-min-think")) { o->min_think = 0; continue; }
+        if (!strcmp(a, "--no-max-pos")) { o->max_pos = 0; continue; }
 
         const char *eq = strchr(a, '=');
         char opt_buf[64];
@@ -320,6 +323,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-header")) o->header = !parse_bool(v);
         else if (!strcmp(opt, "--min-think")) o->min_think = atoi(v);
         else if (!strcmp(opt, "--no-min-think")) { if (parse_bool(v)) o->min_think = 0; }
+        else if (!strcmp(opt, "--max-pos")) o->max_pos = atoi(v);
+        else if (!strcmp(opt, "--no-max-pos")) { if (parse_bool(v)) o->max_pos = 0; }
         else if (!strcmp(opt, "--tools")) {
             if (strcmp(v, "read") != 0) {
                 fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read)\n", v);
@@ -336,7 +341,10 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
             o->display = v;
         }
         else if (!strcmp(opt, "--ids")) o->ids = v;
-        else if (!strcmp(opt, "-p") || !strcmp(opt, "--prompt")) o->prompt = v;
+        else if (!strcmp(opt, "-p") || !strcmp(opt, "--prompt")) {
+            o->prompt = v;
+            if (o->n_prompts < 64) o->prompts[o->n_prompts++] = v;
+        }
         else if (!strcmp(opt, "-s") || !strcmp(opt, "--system")) o->system = v;
         else if (!strcmp(opt, "-n") || !strcmp(opt, "--max-tokens")) { o->n = atoi(v); o->has_n = 1; }
         else if (!strcmp(opt, "--ctx")) o->ctx = atoi(v);
@@ -1980,7 +1988,7 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
         if (!rc) {
             const char *p_texts[3] = {
                 "<|im_start|>user\n",
-                o->prompt,
+                o->prompts[0],
                 think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
                       : "<|im_end|>\n<|im_start|>assistant\n<think></think>"
             };
@@ -2005,158 +2013,191 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
         n_think_end = lfm_tok_encode(tk, "</think>", 8, 1, think_end_ids, 8);
     }
 
-    int in_think = (tk && think) ? 1 : 0;
-    int think_toks = 0;
-    int in_tool_call = 0;
+    int n_turns = o->ids ? 1 : (o->n_prompts > 0 ? o->n_prompts : 1);
     int turn_step = 0;
     int gen = 0;
-    char tc_buf[4096];
-    int tc_len = 0;
-    tc_buf[0] = 0;
-    char think_tail[96];
-    int tail_len = 0;
-    think_tail[0] = 0;
+    int hit_eos = 0;
 
-    while (!g_stop && (max_tokens <= 0 || gen < max_tokens)) {
-        double ts0 = now();
-
-        if (tk && o->min_think > 0 && in_think && !in_tool_call && think_toks < o->min_think) {
-            mask_logit_id(lg, V, lfm_tok_eos(tk));
-            mask_logit_id(lg, V, lfm_tok_im_end(tk));
-            mask_logit_id(lg, V, lfm_tok_eot(tk));
-            if (tc_start_tok >= 0) mask_logit_id(lg, V, tc_start_tok);
-            if (n_think_end == 1) {
-                mask_logit_id(lg, V, think_end_ids[0]);
-            } else if (n_think_end > 1 && tail_len >= 2 && strstr(think_tail, "</") != NULL) {
-                for (int k = 0; k < n_think_end; k++) mask_logit_id(lg, V, think_end_ids[k]);
+    for (int p_idx = 0; p_idx < n_turns; p_idx++) {
+        if (p_idx > 0) {
+            if (g_stop || !hit_eos) break;
+            if (max_tokens > 0 && gen >= max_tokens) break;
+            if (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos) break;
+            turn_step++;
+            const char *p_texts[3] = {
+                "<|im_end|>\n<|im_start|>user\n",
+                o->prompts[p_idx],
+                think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
+                      : "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            };
+            if (feed_texts_tps(s, tk, -1, p_texts, 3, lg, &sp, &trk,
+                               turn_step, gen, "user", "prompt") != 0) {
+                break;
             }
         }
 
-        int32_t tok = lfm_sample(&sp, lg, V);
-        int is_eos = tk ? lfm_tok_is_eos(tk, tok) : 0;
-        if (is_eos && !in_tool_call) break;
+        int in_think = (tk && think) ? 1 : 0;
+        int think_toks = 0;
+        int in_tool_call = 0;
+        char tc_buf[4096];
+        int tc_len = 0;
+        tc_buf[0] = 0;
+        char think_tail[96];
+        int tail_len = 0;
+        think_tail[0] = 0;
+        hit_eos = 0;
 
-        char raw_str[256] = { 0 };
-        int raw_len = 0;
-        char buf[256] = { 0 };
-        int bl = 0;
-        if (tk) {
-            raw_len = lfm_tok_decode(tk, tok, 0, raw_str, sizeof raw_str);
-            if (raw_len < 0) raw_len = 0;
-            raw_str[raw_len] = 0;
-            bl = lfm_tok_decode(tk, tok, 1, buf, sizeof buf);
-            if (bl < 0) bl = 0;
-            buf[bl] = 0;
-        }
+        while (!g_stop &&
+               (max_tokens <= 0 || gen < max_tokens) &&
+               (o->max_pos <= 0 || lfm_session_pos(s) < o->max_pos)) {
+            double ts0 = now();
 
-        if (has_tools && !in_tool_call) {
-            if (tok == tc_start_tok || strstr(raw_str, "<tool_call>") != NULL || strstr(buf, "<tool_call>") != NULL) {
-                in_tool_call = 1;
-                in_think = 0;
-                tc_len = 0;
-                tc_buf[0] = 0;
-                const char *src = strstr(buf, "<tool_call>") ? buf : raw_str;
-                int src_len = (src == buf) ? bl : raw_len;
-                const char *tc_in_src = strstr(src, "<tool_call>");
-                if (tc_in_src) {
-                    size_t offset = (size_t)(tc_in_src - src);
-                    if (src_len > (int)offset) {
-                        memcpy(tc_buf, tc_in_src, (size_t)(src_len - (int)offset));
-                        tc_len = src_len - (int)offset;
+            if (tk && o->min_think > 0 && in_think && !in_tool_call && think_toks < o->min_think) {
+                mask_logit_id(lg, V, lfm_tok_eos(tk));
+                mask_logit_id(lg, V, lfm_tok_im_end(tk));
+                mask_logit_id(lg, V, lfm_tok_eot(tk));
+                if (tc_start_tok >= 0) mask_logit_id(lg, V, tc_start_tok);
+                if (n_think_end == 1) {
+                    mask_logit_id(lg, V, think_end_ids[0]);
+                } else if (n_think_end > 1 && tail_len >= 2 && strstr(think_tail, "</") != NULL) {
+                    for (int k = 0; k < n_think_end; k++) mask_logit_id(lg, V, think_end_ids[k]);
+                }
+            }
+
+            int32_t tok = lfm_sample(&sp, lg, V);
+            int is_eos = tk ? lfm_tok_is_eos(tk, tok) : 0;
+            if (is_eos && !in_tool_call) {
+                hit_eos = 1;
+                break;
+            }
+
+            char raw_str[256] = { 0 };
+            int raw_len = 0;
+            char buf[256] = { 0 };
+            int bl = 0;
+            if (tk) {
+                raw_len = lfm_tok_decode(tk, tok, 0, raw_str, sizeof raw_str);
+                if (raw_len < 0) raw_len = 0;
+                raw_str[raw_len] = 0;
+                bl = lfm_tok_decode(tk, tok, 1, buf, sizeof buf);
+                if (bl < 0) bl = 0;
+                buf[bl] = 0;
+            }
+
+            if (has_tools && !in_tool_call) {
+                if (tok == tc_start_tok || strstr(raw_str, "<tool_call>") != NULL || strstr(buf, "<tool_call>") != NULL) {
+                    in_tool_call = 1;
+                    in_think = 0;
+                    tc_len = 0;
+                    tc_buf[0] = 0;
+                    const char *src = strstr(buf, "<tool_call>") ? buf : raw_str;
+                    int src_len = (src == buf) ? bl : raw_len;
+                    const char *tc_in_src = strstr(src, "<tool_call>");
+                    if (tc_in_src) {
+                        size_t offset = (size_t)(tc_in_src - src);
+                        if (src_len > (int)offset) {
+                            memcpy(tc_buf, tc_in_src, (size_t)(src_len - (int)offset));
+                            tc_len = src_len - (int)offset;
+                            tc_buf[tc_len] = 0;
+                        }
+                    } else {
+                        memcpy(tc_buf, "<tool_call>", 11);
+                        tc_len = 11;
                         tc_buf[tc_len] = 0;
                     }
-                } else {
-                    memcpy(tc_buf, "<tool_call>", 11);
-                    tc_len = 11;
+                }
+            } else if (in_tool_call && !is_eos) {
+                const char *chunk = (bl > 0) ? buf : raw_str;
+                int clen = (bl > 0) ? bl : raw_len;
+                if (clen > 0 && tc_len + clen < (int)sizeof(tc_buf) - 1) {
+                    memcpy(tc_buf + tc_len, chunk, (size_t)clen);
+                    tc_len += clen;
                     tc_buf[tc_len] = 0;
                 }
             }
-        } else if (in_tool_call && !is_eos) {
-            const char *chunk = (bl > 0) ? buf : raw_str;
-            int clen = (bl > 0) ? bl : raw_len;
-            if (clen > 0 && tc_len + clen < (int)sizeof(tc_buf) - 1) {
-                memcpy(tc_buf + tc_len, chunk, (size_t)clen);
-                tc_len += clen;
-                tc_buf[tc_len] = 0;
-            }
-        }
 
-        const char *phase = in_tool_call ? "tool_call" : (in_think ? "think" : "text");
+            const char *phase = in_tool_call ? "tool_call" : (in_think ? "think" : "text");
 
-        if (tk && !in_tool_call && raw_len > 0) {
-            if (tail_len + raw_len >= (int)sizeof(think_tail)) {
-                int keep = 24;
-                if (keep > tail_len) keep = tail_len;
-                memmove(think_tail, think_tail + tail_len - keep, (size_t)keep);
-                tail_len = keep;
-            }
-            int copy_n = raw_len;
-            if (tail_len + copy_n >= (int)sizeof(think_tail)) {
-                copy_n = (int)sizeof(think_tail) - tail_len - 1;
-            }
-            if (copy_n > 0) {
-                memcpy(think_tail + tail_len, raw_str, (size_t)copy_n);
-                tail_len += copy_n;
-                think_tail[tail_len] = 0;
-            }
-            if (in_think) {
+            if (tk && !in_tool_call && raw_len > 0) {
+                if (tail_len + raw_len >= (int)sizeof(think_tail)) {
+                    int keep = 24;
+                    if (keep > tail_len) keep = tail_len;
+                    memmove(think_tail, think_tail + tail_len - keep, (size_t)keep);
+                    tail_len = keep;
+                }
+                int copy_n = raw_len;
+                if (tail_len + copy_n >= (int)sizeof(think_tail)) {
+                    copy_n = (int)sizeof(think_tail) - tail_len - 1;
+                }
+                if (copy_n > 0) {
+                    memcpy(think_tail + tail_len, raw_str, (size_t)copy_n);
+                    tail_len += copy_n;
+                    think_tail[tail_len] = 0;
+                }
+                if (in_think) {
+                    think_toks++;
+                    if ((n_think_end == 1 && tok == think_end_ids[0]) || strstr(think_tail, "</think>") != NULL) {
+                        in_think = 0;
+                        tail_len = 0;
+                        think_tail[0] = 0;
+                    }
+                } else if (strstr(think_tail, "<think>") != NULL) {
+                    in_think = 1;
+                    tail_len = 0;
+                    think_tail[0] = 0;
+                }
+            } else if (in_think) {
                 think_toks++;
-                if ((n_think_end == 1 && tok == think_end_ids[0]) || strstr(think_tail, "</think>") != NULL) {
-                    in_think = 0;
-                    tail_len = 0;
-                    think_tail[0] = 0;
-                }
-            } else if (strstr(think_tail, "<think>") != NULL) {
-                in_think = 1;
-                tail_len = 0;
-                think_tail[0] = 0;
             }
-        } else if (in_think) {
-            think_toks++;
-        }
 
-        if (lfm_forward(s, &tok, 1, lg)) break;
-        double ts1 = now();
-        double dt = ts1 - ts0;
-        gen++;
-        trk.total_tg_toks++;
-        trk.total_tg_s += dt;
-        double avg_tg = (trk.total_tg_s > 0.0) ? ((double)trk.total_tg_toks / trk.total_tg_s) : 0.0;
-        emit_tps_csv("tg", turn_step, gen, lfm_session_pos(s),
-                     1, dt, avg_tg, ts1 - trk.t_run0, phase, "");
+            if (lfm_forward(s, &tok, 1, lg)) break;
+            double ts1 = now();
+            double dt = ts1 - ts0;
+            gen++;
+            trk.total_tg_toks++;
+            trk.total_tg_s += dt;
+            double avg_tg = (trk.total_tg_s > 0.0) ? ((double)trk.total_tg_toks / trk.total_tg_s) : 0.0;
+            emit_tps_csv("tg", turn_step, gen, lfm_session_pos(s),
+                         1, dt, avg_tg, ts1 - trk.t_run0, phase, "");
 
-        if (in_tool_call) {
-            int tool_ended = (is_eos || tok == tc_end_tok || strstr(tc_buf, "</tool_call>") != NULL);
-            if (tool_ended) {
-                in_tool_call = 0;
-                tool_call tc;
-                int parsed = tools_parse_call(tc_buf, &tc);
-                if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
-                    parsed = 1;
-                }
-                tc_len = 0;
-                tc_buf[0] = 0;
-                if (parsed) {
-                    char *res = malloc(65536);
-                    if (!res) break;
-                    tools_execute(&tc, res, 65536);
-                    turn_step++;
-                    const char *t_texts[4] = {
-                        "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
-                        res,
-                        "\n</tool_response><|im_end|>\n",
-                        think ? "<|im_start|>assistant\n<think>"
-                              : "<|im_start|>assistant\n<think></think>"
-                    };
-                    int trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
-                                             turn_step, gen, "tool", tc.func_name);
-                    free(res);
-                    if (trc) break;
-                    in_think = think ? 1 : 0;
-                    tail_len = 0;
-                    think_tail[0] = 0;
-                } else if (is_eos) {
-                    break;
+            if (in_tool_call) {
+                int tool_ended = (is_eos || tok == tc_end_tok || strstr(tc_buf, "</tool_call>") != NULL);
+                if (tool_ended) {
+                    in_tool_call = 0;
+                    if ((max_tokens > 0 && gen >= max_tokens) ||
+                        (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos)) {
+                        break;
+                    }
+                    tool_call tc;
+                    int parsed = tools_parse_call(tc_buf, &tc);
+                    if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
+                        parsed = 1;
+                    }
+                    tc_len = 0;
+                    tc_buf[0] = 0;
+                    if (parsed) {
+                        char *res = malloc(65536);
+                        if (!res) break;
+                        tools_execute(&tc, res, 65536);
+                        turn_step++;
+                        const char *t_texts[4] = {
+                            "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
+                            res,
+                            "\n</tool_response><|im_end|>\n",
+                            think ? "<|im_start|>assistant\n<think>"
+                                  : "<|im_start|>assistant\n<think></think>"
+                        };
+                        int trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
+                                                 turn_step, gen, "tool", tc.func_name);
+                        free(res);
+                        if (trc) break;
+                        in_think = think ? 1 : 0;
+                        tail_len = 0;
+                        think_tail[0] = 0;
+                    } else if (is_eos) {
+                        hit_eos = 1;
+                        break;
+                    }
                 }
             }
         }
