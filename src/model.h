@@ -45,6 +45,7 @@ typedef struct {
     uint16_t *repack_d;
     void *repack_buf;
     size_t repack_bytes;
+    int repack_is_gpu;
     float *conv_buf;
 } lfm_model;
 

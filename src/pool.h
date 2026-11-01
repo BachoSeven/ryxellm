@@ -8,6 +8,7 @@ typedef struct pool pool;
 pool *pool_create(int nthreads, int pin);   /* nthreads >= 1; pin != 0 pins worker i to CPU i (best effort) */
 void  pool_destroy(pool *p);
 int   pool_size(const pool *p);
+void  pool_set_spin(pool *p, int enable);   /* 1 = user-space spin for CPU ops, 0 = immediate futex park for iGPU TDP */
 int   pool_default_threads(void);           /* online fast cores (skips LP-E island cores on hybrid CPUs) */
 /* Runs fn on every worker and returns when all are done. Not re-entrant, one caller thread only. */
 void  pool_run(pool *p, pool_fn fn, void *ctx);

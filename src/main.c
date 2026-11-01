@@ -33,7 +33,8 @@ static void usage_main(FILE *f) {
         "  bench   Measure prompt processing (pp) and token generation (tg) speed\n"
         "  debug   Development/debug tools (e.g. debug markdown-renderer)\n\n"
         "Environment:\n"
-        "  LFMX_KERNEL=ref|avx2|vnni   Override quantized dot-product kernel\n");
+        "  LFMX_KERNEL=ref|avx2|vnni   Override quantized CPU dot-product kernel\n"
+        "  LFMX_GPU=auto|0|1|force     Control Intel Level Zero XMX GPU acceleration\n");
 }
 
 static void usage_info(FILE *f) {
@@ -61,8 +62,9 @@ static void usage_run(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 256)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
@@ -88,8 +90,9 @@ static void usage_chat(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 256)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n\n"
         "REPL Slash Commands:\n"
@@ -113,8 +116,9 @@ static void usage_bench(FILE *f) {
         "      --profile, --no-profile Print per-operator timing breakdown (default: --no-profile)\n\n"
         "Engine Options:\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 128)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 256)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
@@ -153,7 +157,7 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, batch, pp, tg, reps, topk, pin, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n;
+    int threads, ctx, n, batch, pp, tg, reps, topk, pin, gpu, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
     const char *ids, *prompt, *system, *depth, *tools, *model_path, *display;
 } opts;
@@ -165,17 +169,24 @@ static int parse_bool(const char *v) {
     return atoi(v) != 0;
 }
 
+static int parse_gpu_mode(const char *v) {
+    if (!v || !*v || !strcasecmp(v, "auto")) return 1;
+    if (!strcasecmp(v, "force") || !strcasecmp(v, "always") || !strcmp(v, "2")) return 2;
+    return parse_bool(v);
+}
+
 static int parse_opts(int argc, char **argv, opts *o) {
     *o = (opts){
         .threads = 14,
         .ctx = 0,
         .n = 32,
-        .batch = 128,
+        .batch = 256,
         .pp = 128,
         .tg = 32,
         .reps = 3,
         .topk = 50,
         .pin = 1,
+        .gpu = -1,
         .think = 1,
         .raw = 0,
         .fp16 = 0,
@@ -208,6 +219,8 @@ static int parse_opts(int argc, char **argv, opts *o) {
         }
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
         if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
+        if (!strcmp(a, "--gpu")) { o->gpu = 1; continue; }
+        if (!strcmp(a, "--no-gpu")) { o->gpu = 0; continue; }
         if (!strcmp(a, "--think")) { o->think = 1; continue; }
         if (!strcmp(a, "--no-think")) { o->think = 0; continue; }
         if (!strcmp(a, "--raw")) { o->raw = 1; continue; }
@@ -240,6 +253,8 @@ static int parse_opts(int argc, char **argv, opts *o) {
 
         if (!strcmp(opt, "--pin")) o->pin = parse_bool(v);
         else if (!strcmp(opt, "--no-pin")) o->pin = !parse_bool(v);
+        else if (!strcmp(opt, "--gpu")) o->gpu = parse_gpu_mode(v);
+        else if (!strcmp(opt, "--no-gpu")) o->gpu = !parse_bool(v);
         else if (!strcmp(opt, "--think")) o->think = parse_bool(v);
         else if (!strcmp(opt, "--no-think")) o->think = !parse_bool(v);
         else if (!strcmp(opt, "--raw")) o->raw = parse_bool(v);
@@ -318,6 +333,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_kv_f16(e, o->kv_f16);
+    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
@@ -680,6 +696,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_kv_f16(e, o->kv_f16);
+    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory\n"); return 1; }
@@ -1137,6 +1154,7 @@ static int cmd_bench(lfm_model *m, const opts *o) {
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_kv_f16(e, o->kv_f16);
+    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_profile(e, o->profile);
     if (!e) { fprintf(stderr, "engine init failed\n"); return 1; }
     const int V = m->cfg.n_vocab;
@@ -1555,6 +1573,7 @@ int main(int argc, char **argv) {
     if (argc < 3) { usage_cmd(argv[1], stderr); return 2; }
     opts o;
     if (parse_opts(argc, argv, &o)) { usage_cmd(argv[1], stderr); return 2; }
+    if (o.gpu == 0) setenv("LFMX_GPU", "0", 0);
     lfm_model m; char err[512];
     if (lfm_model_open(&m, o.model_path, err, sizeof err)) { fprintf(stderr, "error: %s\n", err); return 1; }
     int rc;

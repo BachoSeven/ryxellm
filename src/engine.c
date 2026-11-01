@@ -21,6 +21,13 @@ static void *xalloc(size_t n) {
 }
 static int imax(int a, int b) { return a > b ? a : b; }
 
+static void refresh_kernel_desc(lfm_engine *e) {
+    if (!e) return;
+    if (e->fp16) snprintf(e->kernel_desc, sizeof e->kernel_desc, "fp16");
+    else if (lfm_engine_gpu_active(e)) snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s+xmx", e->kernel);
+    else snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s", e->kernel);
+}
+
 lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin) {
     const lfm_config *c = &m->cfg;
     const int E = c->n_embd, HD = c->n_head * c->head_dim, FF = c->n_ff;
@@ -32,6 +39,9 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->m = m; e->nt = nthreads; e->B = max_batch; e->kv_f16 = 1;
+    e->gpu_mode = lfm_gpu_env_mode();
+    e->gpu_min_n = lfm_gpu_min_n();
+    if (m->repack_is_gpu && lfm_gpu_available()) e->gpu = lfm_gpu_new();
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
     e->dot2x4 = quant_pick_q4_kernel2x4();
@@ -44,9 +54,15 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->maxout = imax(imax(3 * E, FF), imax(HD, c->n_kv_head * c->head_dim));
     e->qstride = e->maxk / QK;
     e->x = xalloc(sizeof(float) * (size_t)max_batch * E);
-    e->qa = xalloc(sizeof(block_q8) * (size_t)max_batch * e->qstride);
+    if (e->gpu) {
+        e->qa = lfm_gpu_alloc_host(sizeof(block_q8) * (size_t)max_batch * e->qstride, 4096, &e->qa_is_gpu);
+        for (int i = 0; i < 4; i++)
+            e->b[i] = lfm_gpu_alloc_host(sizeof(float) * (size_t)max_batch * e->maxout, 4096, &e->b_is_gpu[i]);
+    } else {
+        e->qa = xalloc(sizeof(block_q8) * (size_t)max_batch * e->qstride);
+        for (int i = 0; i < 4; i++) e->b[i] = xalloc(sizeof(float) * (size_t)max_batch * e->maxout);
+    }
     e->fa = xalloc(sizeof(float) * (size_t)max_batch * e->maxk);
-    for (int i = 0; i < 4; i++) e->b[i] = xalloc(sizeof(float) * (size_t)max_batch * e->maxout);
     e->hlast = xalloc(sizeof(float) * E);
     e->hq = xalloc(sizeof(block_q8K) * (size_t)(E / 256));
     e->tmp = xalloc(sizeof(float) * (size_t)nthreads * E);
@@ -55,6 +71,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     if (!e->x || !e->qa || !e->fa || !e->b[0] || !e->b[1] || !e->b[2] || !e->b[3] || !e->hlast || !e->hq || !e->tmp || !e->inv_freq || !e->inv_freq_swa) {
         lfm_engine_free(e); return NULL;
     }
+    refresh_kernel_desc(e);
     for (int j = 0; j < c->head_dim / 2; j++) {
         float f = m->rope_freqs[j];
         if (!(f > 0.0f)) f = 1.0f;                       /* guards NaN / non-positive factors */
@@ -69,13 +86,28 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
 void lfm_engine_free(lfm_engine *e) {
     if (!e) return;
     if (e->pool) pool_destroy(e->pool);
-    free(e->x); free(e->qa); free(e->fa);
-    for (int i = 0; i < 4; i++) free(e->b[i]);
+    lfm_gpu_free_host(e->qa, e->qa_is_gpu);
+    for (int i = 0; i < 4; i++) lfm_gpu_free_host(e->b[i], e->b_is_gpu[i]);
+    if (e->gpu) lfm_gpu_free(e->gpu);
+    free(e->x); free(e->fa);
     free(e->hlast); free(e->hq); free(e->tmp); free(e->inv_freq); free(e->inv_freq_swa); free(e);
 }
-const char *lfm_engine_kernel(const lfm_engine *e) { return e->fp16 ? "fp16" : e->kernel; }
+int lfm_engine_gpu_active(const lfm_engine *e) {
+    return e && !e->fp16 && e->gpu && e->gpu_mode > 0 && e->m->repack_is_gpu && e->qa_is_gpu &&
+           e->b_is_gpu[0] && e->b_is_gpu[1] && e->b_is_gpu[2] && e->b_is_gpu[3];
+}
+const char *lfm_engine_kernel(const lfm_engine *e) { return e ? e->kernel_desc : ""; }
 int lfm_engine_threads(const lfm_engine *e) { return e->nt; }
-void lfm_engine_set_fp16(lfm_engine *e, int fp16) { if (e) e->fp16 = fp16 != 0; }
+void lfm_engine_set_fp16(lfm_engine *e, int fp16) {
+    if (!e) return;
+    e->fp16 = fp16 != 0;
+    refresh_kernel_desc(e);
+}
+void lfm_engine_set_gpu(lfm_engine *e, int mode) {
+    if (!e) return;
+    e->gpu_mode = mode < 0 ? lfm_gpu_env_mode() : mode;
+    refresh_kernel_desc(e);
+}
 void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
     if (!e) return;
     if (kv_f16 < 0) { e->kv_f16 = 1; e->kv_f16_set = 0; }
@@ -213,6 +245,8 @@ size_t lfm_session_state_bytes(const lfm_session *s) {
 /* ---------- forward ---------- */
 static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
     lfm_engine *e = f->e; const lfm_config *c = f->c;
+    const int gpu_chunk = lfm_engine_gpu_active(e) && (e->gpu_mode >= 2 || f->n >= e->gpu_min_n);
+    pool_set_spin(e->pool, !gpu_chunk);
     const int E = c->n_embd, FF = c->n_ff, HD = c->n_head * c->head_dim, KVD = c->n_kv_head * c->head_dim;
     float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
     const int pr = e->prof_on, pm = f->n > 1 ? 1 : 0;

@@ -15,6 +15,8 @@ const char *lfm_engine_kernel(const lfm_engine *e);
 int         lfm_engine_threads(const lfm_engine *e);
 void        lfm_engine_set_fp16(lfm_engine *e, int fp16);
 void        lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16);
+void        lfm_engine_set_gpu(lfm_engine *e, int mode);        /* -1=env/auto, 0=off, 1=auto, 2=force */
+int         lfm_engine_gpu_active(const lfm_engine *e);
 void        lfm_engine_set_profile(lfm_engine *e, int enable);
 void        lfm_engine_reset_profile(lfm_engine *e);
 void        lfm_engine_print_profile(const lfm_engine *e, FILE *out);

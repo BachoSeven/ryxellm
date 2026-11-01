@@ -1,12 +1,15 @@
 #ifndef LFMX_ENGINE_INT_H
 #define LFMX_ENGINE_INT_H
 #include "engine.h"
+#include "gpu.h"
 #include "pool.h"
 
 struct lfm_engine {
     const lfm_model *m;
     pool *pool;
+    lfm_gpu *gpu;
     int nt, B;                 /* threads, max batch */
+    int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
     dot_q4_fn dot;
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;
@@ -16,9 +19,11 @@ struct lfm_engine {
     gemm8_q4_fn gemm8;
     gemm16_q4_fn gemm16;
     const char *kernel;
+    char kernel_desc[32];
     int maxk, maxout, qstride; /* qstride = blocks per token row in qa */
     int fp16;                  /* 1 = unquantized f32 activations (precision oracle) */
     int kv_f16, kv_f16_set;    /* 1 = FP16 attention KV cache (default, matching llama.cpp) */
+    int qa_is_gpu, b_is_gpu[4];
     float *x;                  /* [B][E] residual stream */
     block_q8 *qa;              /* [B][qstride] quantized activations */
     float *fa;                 /* [B][maxk] unquantized activations (for --fp16) */
@@ -67,8 +72,6 @@ typedef struct {
     const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k, qstride;
     const float *src2;
 } fw_t;
-
-typedef struct { const qmat *m; float *y; int ld; } mm_task;
 
 void ops_embed(fw_t *f, const int32_t *tok);
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */

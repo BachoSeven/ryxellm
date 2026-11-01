@@ -319,9 +319,14 @@ static void mm_job(void *c, int tid, int nth) {
     }
 }
 void ops_mm(fw_t *f, const mm_task *t, int nt) {
+    lfm_engine *e = f->e;
+    if (lfm_engine_gpu_active(e) && (e->gpu_mode >= 2 || f->n >= e->gpu_min_n)) {
+        if (lfm_gpu_mm(e->gpu, t, nt, e->qa, f->qstride, f->n) == 0)
+            return;
+    }
     mmj_t j = { f, t, nt, 0 };
     for (int i = 0; i < nt; i++) j.total += t[i].m->out;
-    pool_run(f->e->pool, mm_job, &j);
+    pool_run(e->pool, mm_job, &j);
 }
 
 /* ---------- output head (tied Q6_K embedding) ---------- */

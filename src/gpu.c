@@ -1,0 +1,303 @@
+#define _GNU_SOURCE
+#include "gpu.h"
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+
+#if defined(LFMX_HAVE_GPU)
+#include <dlfcn.h>
+#include <level_zero/ze_api.h>
+#include "gpu_spv.h"
+
+typedef ze_result_t (*pfn_zeInit)(ze_init_flags_t);
+typedef ze_result_t (*pfn_zeDriverGet)(uint32_t *, ze_driver_handle_t *);
+typedef ze_result_t (*pfn_zeDeviceGet)(ze_driver_handle_t, uint32_t *, ze_device_handle_t *);
+typedef ze_result_t (*pfn_zeDeviceGetProperties)(ze_device_handle_t, ze_device_properties_t *);
+typedef ze_result_t (*pfn_zeContextCreate)(ze_driver_handle_t, const ze_context_desc_t *, ze_context_handle_t *);
+typedef ze_result_t (*pfn_zeContextMakeMemoryResident)(ze_context_handle_t, ze_device_handle_t, void *, size_t);
+typedef ze_result_t (*pfn_zeMemAllocHost)(ze_context_handle_t, const ze_host_mem_alloc_desc_t *, size_t, size_t, void **);
+typedef ze_result_t (*pfn_zeMemFree)(ze_context_handle_t, void *);
+typedef ze_result_t (*pfn_zeModuleCreate)(ze_context_handle_t, ze_device_handle_t, const ze_module_desc_t *, ze_module_handle_t *, ze_module_build_log_handle_t *);
+typedef ze_result_t (*pfn_zeCommandListCreateImmediate)(ze_context_handle_t, ze_device_handle_t, const ze_command_queue_desc_t *, ze_command_list_handle_t *);
+typedef ze_result_t (*pfn_zeCommandListDestroy)(ze_command_list_handle_t);
+typedef ze_result_t (*pfn_zeCommandListAppendLaunchKernel)(ze_command_list_handle_t, ze_kernel_handle_t, const ze_group_count_t *, ze_event_handle_t, uint32_t, ze_event_handle_t *);
+typedef ze_result_t (*pfn_zeCommandListHostSynchronize)(ze_command_list_handle_t, uint64_t);
+typedef ze_result_t (*pfn_zeKernelCreate)(ze_module_handle_t, const ze_kernel_desc_t *, ze_kernel_handle_t *);
+typedef ze_result_t (*pfn_zeKernelDestroy)(ze_kernel_handle_t);
+typedef ze_result_t (*pfn_zeKernelSetGroupSize)(ze_kernel_handle_t, uint32_t, uint32_t, uint32_t);
+typedef ze_result_t (*pfn_zeKernelSetArgumentValue)(ze_kernel_handle_t, uint32_t, size_t, const void *);
+
+static struct {
+    int ok;
+    void *lib;
+    ze_driver_handle_t drv;
+    ze_device_handle_t dev;
+    ze_context_handle_t ctx;
+    ze_module_handle_t mod;
+    pfn_zeInit Init;
+    pfn_zeDriverGet DriverGet;
+    pfn_zeDeviceGet DeviceGet;
+    pfn_zeDeviceGetProperties DeviceGetProperties;
+    pfn_zeContextCreate ContextCreate;
+    pfn_zeContextMakeMemoryResident ContextMakeMemoryResident;
+    pfn_zeMemAllocHost MemAllocHost;
+    pfn_zeMemFree MemFree;
+    pfn_zeModuleCreate ModuleCreate;
+    pfn_zeCommandListCreateImmediate CommandListCreateImmediate;
+    pfn_zeCommandListDestroy CommandListDestroy;
+    pfn_zeCommandListAppendLaunchKernel CommandListAppendLaunchKernel;
+    pfn_zeCommandListHostSynchronize CommandListHostSynchronize;
+    pfn_zeKernelCreate KernelCreate;
+    pfn_zeKernelDestroy KernelDestroy;
+    pfn_zeKernelSetGroupSize KernelSetGroupSize;
+    pfn_zeKernelSetArgumentValue KernelSetArgumentValue;
+} g_ze;
+
+static pthread_once_t g_ze_once = PTHREAD_ONCE_INIT;
+
+struct lfm_gpu {
+    ze_command_list_handle_t cl;
+    ze_kernel_handle_t krn8, krn16, krn32;
+};
+
+static int env_explicitly_off(void) {
+    const char *s = getenv("LFMX_GPU");
+    if (!s || !*s) return 0;
+    return !strcmp(s, "0") || !strcasecmp(s, "off") || !strcasecmp(s, "false") || !strcasecmp(s, "no");
+}
+
+static void ze_global_init(void) {
+    if (env_explicitly_off()) return;
+#if defined(__SANITIZE_ADDRESS__)
+    const char *s = getenv("LFMX_GPU");
+    if (!s || strcasecmp(s, "force") != 0) return;
+#endif
+    void *lib = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return;
+    g_ze.lib = lib;
+#define LOAD(fn) do { *(void **)(&g_ze.fn) = dlsym(lib, "ze" #fn); if (!g_ze.fn) return; } while (0)
+    LOAD(Init); LOAD(DriverGet); LOAD(DeviceGet); LOAD(DeviceGetProperties);
+    LOAD(ContextCreate); LOAD(ContextMakeMemoryResident); LOAD(MemAllocHost); LOAD(MemFree);
+    LOAD(ModuleCreate); LOAD(CommandListCreateImmediate); LOAD(CommandListDestroy);
+    LOAD(CommandListAppendLaunchKernel); LOAD(CommandListHostSynchronize);
+    LOAD(KernelCreate); LOAD(KernelDestroy); LOAD(KernelSetGroupSize); LOAD(KernelSetArgumentValue);
+#undef LOAD
+
+    if (g_ze.Init(ZE_INIT_FLAG_GPU_ONLY) != ZE_RESULT_SUCCESS) return;
+    uint32_t ndrv = 0;
+    if (g_ze.DriverGet(&ndrv, NULL) != ZE_RESULT_SUCCESS || ndrv == 0) return;
+    if (ndrv > 8) ndrv = 8;
+    ze_driver_handle_t drvs[8];
+    if (g_ze.DriverGet(&ndrv, drvs) != ZE_RESULT_SUCCESS) return;
+
+    ze_driver_handle_t picked_drv = NULL;
+    ze_device_handle_t picked_dev = NULL;
+    for (uint32_t d = 0; d < ndrv && !picked_dev; d++) {
+        uint32_t ndev = 0;
+        if (g_ze.DeviceGet(drvs[d], &ndev, NULL) != ZE_RESULT_SUCCESS || ndev == 0) continue;
+        if (ndev > 8) ndev = 8;
+        ze_device_handle_t devs[8];
+        if (g_ze.DeviceGet(drvs[d], &ndev, devs) != ZE_RESULT_SUCCESS) continue;
+        for (uint32_t i = 0; i < ndev; i++) {
+            ze_device_properties_t prop = { .stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES };
+            if (g_ze.DeviceGetProperties(devs[i], &prop) != ZE_RESULT_SUCCESS) continue;
+            if (prop.type == ZE_DEVICE_TYPE_GPU && prop.vendorId == 0x8086) {
+                picked_drv = drvs[d];
+                picked_dev = devs[i];
+                break;
+            }
+        }
+    }
+    if (!picked_dev) return;
+
+    ze_context_desc_t cdesc = { .stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC };
+    ze_context_handle_t ctx = NULL;
+    if (g_ze.ContextCreate(picked_drv, &cdesc, &ctx) != ZE_RESULT_SUCCESS) return;
+
+    ze_module_desc_t mdesc = {
+        .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
+        .format = ZE_MODULE_FORMAT_IL_SPIRV,
+        .inputSize = sizeof(lfm_gpu_spv),
+        .pInputModule = lfm_gpu_spv
+    };
+    ze_module_handle_t mod = NULL;
+    if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc, &mod, NULL) != ZE_RESULT_SUCCESS) return;
+
+    g_ze.drv = picked_drv;
+    g_ze.dev = picked_dev;
+    g_ze.ctx = ctx;
+    g_ze.mod = mod;
+    g_ze.ok  = 1;
+}
+
+int lfm_gpu_available(void) {
+    pthread_once(&g_ze_once, ze_global_init);
+    return g_ze.ok;
+}
+
+void *lfm_gpu_alloc_host(size_t size, size_t align, int *is_gpu) {
+    if (is_gpu) *is_gpu = 0;
+    size_t sz = size ? size : 64;
+    if (lfm_gpu_available()) {
+        size_t ze_align = align < 64 ? 64 : (align > 65536 ? 65536 : align);
+        ze_host_mem_alloc_desc_t hd = {
+            .stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
+            .flags = ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED
+        };
+        void *p = NULL;
+        if (g_ze.MemAllocHost(g_ze.ctx, &hd, sz, ze_align, &p) == ZE_RESULT_SUCCESS && p) {
+            if (sz >= (2u << 20)) madvise(p, sz, MADV_HUGEPAGE);
+            if (sz >= (1u << 20)) (void)g_ze.ContextMakeMemoryResident(g_ze.ctx, g_ze.dev, p, sz);
+            if (is_gpu) *is_gpu = 1;
+            return p;
+        }
+    }
+    void *p = NULL;
+    size_t ca = align < 64 ? 64 : align;
+    if (posix_memalign(&p, ca, sz)) return NULL;
+    if (ca >= (2u << 20)) madvise(p, sz, MADV_HUGEPAGE);
+    return p;
+}
+
+void lfm_gpu_free_host(void *ptr, int is_gpu) {
+    if (!ptr) return;
+    if (is_gpu && g_ze.ok) {
+        (void)g_ze.MemFree(g_ze.ctx, ptr);
+    } else {
+        free(ptr);
+    }
+}
+
+lfm_gpu *lfm_gpu_new(void) {
+    if (!lfm_gpu_available()) return NULL;
+    lfm_gpu *g = calloc(1, sizeof *g);
+    if (!g) return NULL;
+    ze_command_queue_desc_t qd = {
+        .stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
+        .mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS
+    };
+    if (g_ze.CommandListCreateImmediate(g_ze.ctx, g_ze.dev, &qd, &g->cl) != ZE_RESULT_SUCCESS) {
+        free(g); return NULL;
+    }
+    ze_kernel_desc_t kd8  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm8" };
+    ze_kernel_desc_t kd16 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm16" };
+    ze_kernel_desc_t kd32 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm32" };
+    if (g_ze.KernelCreate(g_ze.mod, &kd8,  &g->krn8)  != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &kd16, &g->krn16) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &kd32, &g->krn32) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn8,  32, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn16, 64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn32, 64, 1, 1) != ZE_RESULT_SUCCESS) {
+        lfm_gpu_free(g);
+        return NULL;
+    }
+    return g;
+}
+
+void lfm_gpu_free(lfm_gpu *g) {
+    if (!g) return;
+    if (g->krn8)  g_ze.KernelDestroy(g->krn8);
+    if (g->krn16) g_ze.KernelDestroy(g->krn16);
+    if (g->krn32) g_ze.KernelDestroy(g->krn32);
+    if (g->cl)    g_ze.CommandListDestroy(g->cl);
+    free(g);
+}
+
+int lfm_gpu_mm(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+               const block_q8 *qa, int qstride, int n_tok) {
+    if (!g || n_tasks < 1 || n_tasks > 4 || n_tok < 1) return -1;
+    ze_kernel_handle_t krn;
+    int rtile, ttile;
+    if (n_tok <= 8) {
+        krn = g->krn8; rtile = 64; ttile = 8;
+    } else if (n_tok <= 16) {
+        krn = g->krn16; rtile = 128; ttile = 16;
+    } else {
+        krn = g->krn32; rtile = 128; ttile = 32;
+    }
+
+    const void *wqs[4], *wd[4];
+    void *y[4];
+    int32_t wg_end[4], out_rows[4], ldy[4];
+    int32_t cum_wg = 0;
+    for (int i = 0; i < 4; i++) {
+        const mm_task *t = &tasks[i < n_tasks ? i : 0];
+        wqs[i] = t->m->qs;
+        wd[i]  = t->m->d;
+        y[i]   = t->y;
+        out_rows[i] = i < n_tasks ? t->m->out : 0;
+        ldy[i]      = t->ld;
+        if (i < n_tasks) cum_wg += (t->m->out + rtile - 1) / rtile;
+        wg_end[i] = cum_wg;
+    }
+    if (cum_wg <= 0) return 0;
+
+    int32_t nb = tasks[0].m->in / QK;
+    int32_t qsb = qstride * (int32_t)sizeof(block_q8);
+    int32_t nt = n_tok;
+
+    for (uint32_t i = 0; i < 4; i++) {
+        g_ze.KernelSetArgumentValue(krn, i * 3 + 0, sizeof(void *), &wqs[i]);
+        g_ze.KernelSetArgumentValue(krn, i * 3 + 1, sizeof(void *), &wd[i]);
+        g_ze.KernelSetArgumentValue(krn, i * 3 + 2, sizeof(void *), &y[i]);
+    }
+    g_ze.KernelSetArgumentValue(krn, 12, sizeof(void *), &qa);
+    g_ze.KernelSetArgumentValue(krn, 13, sizeof(wg_end), wg_end);
+    g_ze.KernelSetArgumentValue(krn, 14, sizeof(out_rows), out_rows);
+    g_ze.KernelSetArgumentValue(krn, 15, sizeof(ldy), ldy);
+    g_ze.KernelSetArgumentValue(krn, 16, sizeof(nb), &nb);
+    g_ze.KernelSetArgumentValue(krn, 17, sizeof(qsb), &qsb);
+    g_ze.KernelSetArgumentValue(krn, 18, sizeof(nt), &nt);
+
+    ze_group_count_t gc = { (uint32_t)cum_wg, (uint32_t)((n_tok + ttile - 1) / ttile), 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    if (g_ze.CommandListHostSynchronize(g->cl, UINT64_MAX) != ZE_RESULT_SUCCESS)
+        return -1;
+    return 0;
+}
+
+#else /* !LFMX_HAVE_GPU */
+
+int lfm_gpu_available(void) { return 0; }
+void *lfm_gpu_alloc_host(size_t size, size_t align, int *is_gpu) {
+    if (is_gpu) *is_gpu = 0;
+    void *p = NULL;
+    size_t sz = size ? size : 64, ca = align < 64 ? 64 : align;
+    if (posix_memalign(&p, ca, sz)) return NULL;
+    if (ca >= (2u << 20)) madvise(p, sz, MADV_HUGEPAGE);
+    return p;
+}
+void lfm_gpu_free_host(void *ptr, int is_gpu) { (void)is_gpu; free(ptr); }
+lfm_gpu *lfm_gpu_new(void) { return NULL; }
+void lfm_gpu_free(lfm_gpu *g) { (void)g; }
+int lfm_gpu_mm(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+               const block_q8 *qa, int qstride, int n_tok) {
+    (void)g; (void)tasks; (void)n_tasks; (void)qa; (void)qstride; (void)n_tok;
+    return -1;
+}
+
+#endif /* LFMX_HAVE_GPU */
+
+int lfm_gpu_env_mode(void) {
+    const char *s = getenv("LFMX_GPU");
+    if (s && *s) {
+        if (!strcmp(s, "0") || !strcasecmp(s, "off") || !strcasecmp(s, "false") || !strcasecmp(s, "no")) return 0;
+        if (!strcmp(s, "2") || !strcasecmp(s, "force") || !strcasecmp(s, "always")) return 2;
+        return 1;
+    }
+    if (getenv("LFMX_KERNEL")) return 0;
+    return 1;
+}
+
+int lfm_gpu_min_n(void) {
+    const char *s = getenv("LFMX_GPU_MIN_N");
+    if (s && *s) {
+        int v = atoi(s);
+        if (v >= 1) return v;
+    }
+    return LFM_GPU_MIN_N;
+}

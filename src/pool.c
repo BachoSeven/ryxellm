@@ -23,6 +23,7 @@ struct pool {
     pool_fn fn;
     void *ctx;
     _Atomic int quit;
+    _Atomic int spin_iters;
     _Alignas(64) _Atomic unsigned gen;
     _Atomic int sleepers;
     _Alignas(64) _Atomic int next;
@@ -56,13 +57,15 @@ int pool_default_threads(void) {
     return fast > 0 ? fast : ncpu;
 }
 
-/* Spin ~2.5 ms in user space across active inference operators; park on futex only when genuinely idle. */
-#define WORKER_SPIN_ITERS 250000
+/* Spin ~2.5 ms in user space across CPU operators; during GPU chunks spin ~10 us so back-to-back
+ * CPU ops avoid futex syscalls while workers still sleep for >99% of each GPU XMX launch. */
+#define WORKER_SPIN_ITERS     250000
+#define WORKER_GPU_SPIN_ITERS 2500
 
 static void wait_gen(struct pool *p, unsigned last) {
     int spins = 0;
     while (atomic_load_explicit(&p->gen, memory_order_acquire) == last) {
-        if (spins < WORKER_SPIN_ITERS) {
+        if (spins < atomic_load_explicit(&p->spin_iters, memory_order_relaxed)) {
             CPU_RELAX();
             spins++;
         } else {
@@ -92,6 +95,7 @@ pool *pool_create(int nt, int pin) {
     if (posix_memalign((void **)&p, 64, sizeof *p)) return NULL;
     __builtin_memset(p, 0, sizeof *p);
     p->nt = nt;
+    atomic_store_explicit(&p->spin_iters, WORKER_SPIN_ITERS, memory_order_relaxed);
     p->th = calloc((size_t)nt, sizeof(pthread_t));
     p->args = calloc((size_t)nt, sizeof *p->args);
     if (!p->th || !p->args) { free(p->th); free(p->args); free(p); return NULL; }
@@ -121,6 +125,9 @@ void pool_destroy(pool *p) {
 }
 
 int pool_size(const pool *p) { return p->nt; }
+void pool_set_spin(pool *p, int enable) {
+    if (p) atomic_store_explicit(&p->spin_iters, enable ? WORKER_SPIN_ITERS : WORKER_GPU_SPIN_ITERS, memory_order_relaxed);
+}
 
 void pool_run(pool *p, pool_fn fn, void *ctx) {
     p->fn = fn; p->ctx = ctx;
@@ -128,7 +135,7 @@ void pool_run(pool *p, pool_fn fn, void *ctx) {
     if (p->nt == 1) { fn(ctx, 0, 1); return; }
     atomic_store_explicit(&p->done, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&p->gen, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&p->sleepers, memory_order_relaxed) > 0)
+    if (atomic_load_explicit(&p->sleepers, memory_order_seq_cst) > 0)
         futex_wake(&p->gen);
     fn(ctx, 0, p->nt);
     int spins = 0;

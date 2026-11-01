@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "model.h"
+#include "gpu.h"
 #include "pool.h"
 #include <stdlib.h>
 #include <string.h>
@@ -236,11 +237,10 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     size_t raw_bytes = qs_bytes + d_bytes;
     size_t align = raw_bytes >= (1u << 21) ? (1u << 21) : 64;
     size_t alloc_bytes = align == (1u << 21) ? ((raw_bytes + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_bytes;
-    void *slab = NULL;
-    if (posix_memalign(&slab, align, alloc_bytes)) {
+    void *slab = lfm_gpu_alloc_host(alloc_bytes, align, &m->repack_is_gpu);
+    if (!slab) {
         gguf_close(&m->gguf); ERR("out of memory repacking Q4_0 weights");
     }
-    if (align == (1u << 21)) madvise(slab, alloc_bytes, MADV_HUGEPAGE);
     m->repack_buf = slab;
     m->repack_bytes = alloc_bytes;
     m->repack_qs = (uint8_t *)slab;
@@ -305,7 +305,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
 }
 
 void lfm_model_close(lfm_model *m) {
-    free(m->repack_buf);
+    lfm_gpu_free_host(m->repack_buf, m->repack_is_gpu);
     free(m->conv_buf);
     if (m->owns_gguf) gguf_close(&m->gguf);
     memset(m, 0, sizeof *m);
