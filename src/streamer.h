@@ -528,8 +528,8 @@ static inline void streamer_render_think(chat_streamer *st) {
     if (max_w < 10) max_w = 10;
 
     double tn = streamer_now();
-    double frac = tn - (long long)tn;
-    const char *hg = (frac < 0.25) ? "⧗" : "⧖";
+    double frac = tn * 2.0 - (long long)(tn * 2.0);
+    const char *hg = (frac < 0.5) ? "⧗" : "⧖";
     markdown_palette pal = streamer_get_palette(st->is_light, 1);
 
     if (st->disp_mode == DISPLAY_MODE_FULL) {
@@ -948,7 +948,8 @@ static inline int tool_renderer_render(tool_renderer *tr) {
     display_mode mode = tr->st ? tr->st->disp_mode : DISPLAY_MODE_STANDARD;
 
     if (mode == DISPLAY_MODE_COMPACT) {
-        if (tr->in_flight) {
+        int lines = 0;
+        if (tr->in_flight && !tr->full_resp) {
             const char *fn = tr->tc.func_name[0] ? tr->tc.func_name : "...";
             fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
             const char *path = tool_get_param(&tr->tc, "path", NULL);
@@ -956,12 +957,18 @@ static inline int tool_renderer_render(tool_renderer *tr) {
             if (path && *path) fprintf(out, " \033[36m%s\033[0m", path);
             else if (pat && *pat) fprintf(out, " \033[32m\"%s\"\033[0m", pat);
             fputs(" ...\n", out);
+            lines = 1;
         } else {
             render_compact_tool_line(out, &tr->tc, tr->full_resp);
+            lines = 1;
+        }
+        if (tr->progress_line[0]) {
+            fprintf(out, "  %s\n", tr->progress_line);
+            lines++;
         }
         fflush(out);
-        tr->rendered_lines = 1;
-        return 1;
+        tr->rendered_lines = lines;
+        return lines;
     }
 
     int lines = 0;
@@ -1067,7 +1074,12 @@ static inline void tool_renderer_set_response(tool_renderer *tr, const char *res
 static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res, int pp_toks, double pp_speed) {
     if (mode == DISPLAY_MODE_COMPACT) {
         render_compact_tool_line(out, tc, res);
-        return 1;
+        int lines = 1;
+        if (pp_toks > 0 || pp_speed > 0.0) {
+            fprintf(out, "  \033[2m[pp %d @ %.1f tok/s]\033[0m\n", pp_toks, pp_speed);
+            lines++;
+        }
+        return lines;
     }
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;

@@ -640,6 +640,21 @@ static void test_display_modes(void) {
     CHECK(strstr(buf, "\033[30m⧖\033[0m This gives") == NULL);
     fclose(mem);
     free(buf);
+
+    /* 8. Compact mode tool prompt processing progress */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    st.disp_mode = DISPLAY_MODE_COMPACT;
+    tool_renderer tr_c;
+    tool_renderer_init(&tr_c, &st);
+    tool_renderer_update_stream(&tr_c, "<tool_call>\n<function=read_file>\n<parameter=path>foo.c</parameter>\n</tool_call>");
+    tool_renderer_set_response(&tr_c, "int main(){}\n");
+    tool_call_pp_callback(&tr_c, 50, 100, streamer_now() - 0.1, 0, 4096);
+    fflush(mem);
+    CHECK(strstr(buf, "[pp [") != NULL);
+    CHECK(strstr(buf, "50/100") != NULL);
+    fclose(mem);
+    free(buf);
 }
 
 int main(void) {
