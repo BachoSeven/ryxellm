@@ -17,7 +17,7 @@
 #define CODE_STYLE_DARK  "\033[48;2;48;52;60;38;2;235;235;235m"
 #define CODE_RESET       "\033[49;39m"
 
-#define HEADING_STYLE    "\033[1;38;2;255;255;255;48;2;33;115;210m"
+#define HEADING_STYLE    "\033[1;97;44m"
 #define HEADING_RESET    "\033[22;39;49m"
 
 typedef struct {
@@ -41,7 +41,7 @@ typedef struct {
     int gen;
     int (*get_pos_fn)(const void *);
     const void *session_ptr;
-    char pending[8];
+    char pending[32];
     int n_pending;
 } chat_streamer;
 
@@ -255,6 +255,10 @@ static inline void streamer_on_tool_call_end(chat_streamer *st, int think, int p
 
 static inline void streamer_finish(chat_streamer *st) {
     if (st->tty) {
+        if (st->is_heading) {
+            fputs(HEADING_RESET, st->out);
+            st->is_heading = 0;
+        }
         if (st->n_pending > 0) {
             for (int i = 0; i < st->n_pending; i++) fputc(st->pending[i], st->out);
             st->n_pending = 0;
@@ -309,6 +313,31 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             st->in_think = 0;
             streamer_newline(st);
             continue;
+        }
+
+        /* Check for markdown heading at line start (allow up to 3 leading spaces) */
+        if (st->at_line_start) {
+            const char *sp = p;
+            while (sp < end && (*sp == ' ' || *sp == '\t') && (sp - p) < 4) sp++;
+            if (sp < end && *sp == '#') {
+                const char *hp = sp;
+                while (hp < end && *hp == '#') hp++;
+                if (hp == end && (end - sp) <= 6) {
+                    /* Incomplete heading prefix at end of chunk: defer to pending */
+                    while (p < end && st->n_pending < (int)sizeof(st->pending) - 1) {
+                        st->pending[st->n_pending++] = *p++;
+                    }
+                    break;
+                }
+                if (hp < end && *hp == ' ') {
+                    while (hp < end && *hp == ' ') hp++;
+                    p = hp;
+                    st->is_heading = 1;
+                    fputs(HEADING_STYLE, st->out);
+                    st->at_line_start = 0;
+                    continue;
+                }
+            }
         }
 
         /* Defer incomplete tokens at very end of chunk */
@@ -373,20 +402,6 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 st->at_line_start = 0;
             }
             continue;
-        }
-
-        /* Headings at line start: #, ##, ### */
-        if (st->at_line_start && *p == '#') {
-            const char *hp = p;
-            while (hp < end && *hp == '#') hp++;
-            if (hp < end && *hp == ' ') {
-                hp++;
-                p = hp;
-                st->is_heading = 1;
-                fputs(HEADING_STYLE, st->out);
-                st->at_line_start = 0;
-                continue;
-            }
         }
 
         /* Bold: ** */

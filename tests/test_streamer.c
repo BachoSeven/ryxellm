@@ -119,9 +119,48 @@ static void test_dark_code_style(void) {
     free(buf);
 }
 
+static void test_streaming_headings(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+
+    /* Test 1: '#' split across token boundary */
+    streamer_write(&st, "\n", 1);
+    streamer_write(&st, "###", 3);
+    streamer_write(&st, " Streamed Title\n", 16);
+    fflush(mem);
+    CHECK(strstr(buf, HEADING_STYLE "Streamed Title" HEADING_RESET) != NULL);
+
+    /* Test 2: multiple consecutive '#' tokens */
+    streamer_write(&st, "##", 2);
+    streamer_write(&st, "#", 1);
+    streamer_write(&st, " Multi Chunk Title\n", 19);
+    fflush(mem);
+    CHECK(strstr(buf, HEADING_STYLE "Multi Chunk Title" HEADING_RESET) != NULL);
+
+    /* Test 3: indented heading */
+    streamer_write(&st, "  ## Indented Title\n", 20);
+    fflush(mem);
+    CHECK(strstr(buf, HEADING_STYLE "Indented Title" HEADING_RESET) != NULL);
+
+    /* Test 4: non-heading #include should NOT have heading style */
+    streamer_write(&st, "#include <stdio.h>\n", 19);
+    fflush(mem);
+    CHECK(strstr(buf, "#include <stdio.h>") != NULL);
+
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
+    test_streaming_headings();
     test_soft_wrapping();
     test_pp_progress();
     DONE("test_streamer");
