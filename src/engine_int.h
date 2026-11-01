@@ -17,7 +17,8 @@ struct lfm_engine {
     gemm16_q4_fn gemm16;
     const char *kernel;
     int maxk, maxout, qstride; /* qstride = blocks per token row in qa */
-    int fp16;                  /* 1 = unquantized f16/f32 activations & f16-rounded KV cache */
+    int fp16;                  /* 1 = unquantized f32 activations (precision oracle) */
+    int kv_f16, kv_f16_set;    /* 1 = FP16 attention KV cache (default, matching llama.cpp) */
     float *x;                  /* [B][E] residual stream */
     block_q8 *qa;              /* [B][qstride] quantized activations */
     float *fa;                 /* [B][maxk] unquantized activations (for --fp16) */
@@ -34,18 +35,28 @@ struct lfm_engine {
     } prof[2];                 /* [0] = tg (n == 1), [1] = pp (n > 1) */
 };
 
+#define LFM_KV_CHUNK 256
+
 struct lfm_session {
     lfm_engine *e;
-    int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated capacity */
+    int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
+    int kv_eb;                 /* bytes per KV element: 2 (FP16) or 4 (FP32) */
     int n_conv, n_attn;
     float *conv;               /* [n_conv][(K-1)*E] */
-    float **kc, **vc;          /* per attention layer: [cap][KV*D] */
+    void **kc, **vc;           /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */
+    int *cap_a, *win_a;        /* per attention layer: ring/global slot capacity & window size */
     int *conv_idx, *attn_idx;  /* layer -> index in conv[] / kc[] */
-    float *scores;             /* [nt][cap] */
+    float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
+    int max_chunks;
     uint64_t *ph;              /* prefix hashes, cap+1 */
 };
 
-struct lfm_ckpt { int pos; uint64_t hash; size_t n; float conv[]; };
+struct lfm_ckpt {
+    int pos, kv_eb;
+    uint64_t hash;
+    size_t conv_bytes, swa_bytes;
+    uint8_t data[];
+};
 
 /* one forward chunk (<= B tokens) */
 typedef struct {

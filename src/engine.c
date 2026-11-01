@@ -31,7 +31,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     if (nthreads < 1) nthreads = 1;
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
-    e->m = m; e->nt = nthreads; e->B = max_batch;
+    e->m = m; e->nt = nthreads; e->B = max_batch; e->kv_f16 = 1;
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
     e->dot2x4 = quant_pick_q4_kernel2x4();
@@ -76,6 +76,11 @@ void lfm_engine_free(lfm_engine *e) {
 const char *lfm_engine_kernel(const lfm_engine *e) { return e->fp16 ? "fp16" : e->kernel; }
 int lfm_engine_threads(const lfm_engine *e) { return e->nt; }
 void lfm_engine_set_fp16(lfm_engine *e, int fp16) { if (e) e->fp16 = fp16 != 0; }
+void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
+    if (!e) return;
+    if (kv_f16 < 0) { e->kv_f16 = 1; e->kv_f16_set = 0; }
+    else { e->kv_f16 = kv_f16 != 0; e->kv_f16_set = 1; }
+}
 void lfm_engine_set_profile(lfm_engine *e, int enable) { if (e) e->prof_on = enable != 0; }
 void lfm_engine_reset_profile(lfm_engine *e) { if (e) memset(e->prof, 0, sizeof e->prof); }
 void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
@@ -102,30 +107,56 @@ void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
 }
 
 /* ---------- sessions ---------- */
+static int engine_want_kv_eb(const lfm_engine *e) {
+    int f16 = e->kv_f16 && (!e->fp16 || e->kv_f16_set);
+    return f16 ? 2 : 4;
+}
+
 static int session_reserve(lfm_session *s, int need) {
-    if (need <= s->cap) return 0;
+    const int want_eb = engine_want_kv_eb(s->e);
+    const int eb_changed = (s->pos == 0 && s->kv_eb != want_eb);
+    if (need <= s->cap && !eb_changed) return 0;
     const lfm_config *c = &s->e->m->cfg;
     int ncap = s->cap ? s->cap : 256;
     while (ncap < need) ncap = ncap < s->ctx / 2 ? ncap * 2 : s->ctx;
     if (ncap > s->ctx) ncap = s->ctx;
 
+    const int eb = eb_changed ? want_eb : (s->kv_eb ? s->kv_eb : want_eb);
     const size_t kvd = (size_t)c->n_kv_head * c->head_dim;
     for (int a = 0; a < s->n_attn; a++) {
-        float *nk = realloc(s->kc[a], (size_t)ncap * kvd * sizeof(float));
-        if (!nk) return -1;
-        s->kc[a] = nk;
-        float *nv = realloc(s->vc[a], (size_t)ncap * kvd * sizeof(float));
-        if (!nv) return -1;
-        s->vc[a] = nv;
+        int acap = ncap;
+        if (s->win_a[a] > 0) {
+            int ring = s->win_a[a] + s->e->B;
+            if (ring > s->ctx) ring = s->ctx;
+            acap = ring;
+        }
+        if (acap != s->cap_a[a] || eb != s->kv_eb || !s->kc[a] || !s->vc[a]) {
+            void *nk = realloc(s->kc[a], (size_t)acap * kvd * (size_t)eb);
+            if (!nk) return -1;
+            s->kc[a] = nk;
+            void *nv = realloc(s->vc[a], (size_t)acap * kvd * (size_t)eb);
+            if (!nv) return -1;
+            s->vc[a] = nv;
+            s->cap_a[a] = acap;
+        }
     }
-    float *nsc = realloc(s->scores, 4 * (size_t)s->e->nt * ncap * sizeof(float));
-    if (!nsc) return -1;
-    s->scores = nsc;
-    uint64_t *nph = realloc(s->ph, ((size_t)ncap + 1) * sizeof(uint64_t));
-    if (!nph) return -1;
-    s->ph = nph;
-    if (s->cap == 0) s->ph[0] = FNV_BASIS;
+    int mch = (ncap + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
+    if (mch < 1) mch = 1;
+    if (mch > s->max_chunks || !s->attn_part) {
+        size_t pbytes = (size_t)mch * c->n_head * (c->head_dim + 2) * sizeof(float);
+        float *np = realloc(s->attn_part, pbytes ? pbytes : 64);
+        if (!np) return -1;
+        s->attn_part = np;
+        s->max_chunks = mch;
+    }
+    if (ncap > s->cap || !s->ph) {
+        uint64_t *nph = realloc(s->ph, ((size_t)ncap + 1) * sizeof(uint64_t));
+        if (!nph) return -1;
+        s->ph = nph;
+        if (s->cap == 0) s->ph[0] = FNV_BASIS;
+    }
     s->cap = ncap;
+    s->kv_eb = eb;
     return 0;
 }
 
@@ -142,10 +173,16 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
         if (c->kind[l] == L_CONV) s->conv_idx[l] = s->n_conv++; else s->attn_idx[l] = s->n_attn++;
     }
     s->conv = calloc((size_t)s->n_conv * (c->conv_k - 1) * c->n_embd, sizeof(float));
-    s->kc = calloc((size_t)s->n_attn, sizeof(float *));
-    s->vc = calloc((size_t)s->n_attn, sizeof(float *));
+    s->kc = calloc((size_t)s->n_attn, sizeof(void *));
+    s->vc = calloc((size_t)s->n_attn, sizeof(void *));
+    s->cap_a = calloc((size_t)s->n_attn, sizeof(int));
+    s->win_a = calloc((size_t)s->n_attn, sizeof(int));
+    if (s->win_a && s->attn_idx) {
+        for (int l = 0; l < c->n_layer; l++)
+            if (c->kind[l] == L_ATTN) s->win_a[s->attn_idx[l]] = c->window[l];
+    }
     int init_cap = ctx < 256 ? ctx : 256;
-    if (!s->conv_idx || !s->attn_idx || !s->conv || !s->kc || !s->vc || session_reserve(s, init_cap)) {
+    if (!s->conv_idx || !s->attn_idx || !s->conv || !s->kc || !s->vc || !s->cap_a || !s->win_a || session_reserve(s, init_cap)) {
         lfm_session_free(s); return NULL;
     }
     return s;
@@ -153,7 +190,8 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
 void lfm_session_free(lfm_session *s) {
     if (!s) return;
     for (int a = 0; s->kc && s->vc && a < s->n_attn; a++) { free(s->kc[a]); free(s->vc[a]); }
-    free(s->kc); free(s->vc); free(s->conv); free(s->conv_idx); free(s->attn_idx); free(s->scores); free(s->ph);
+    free(s->kc); free(s->vc); free(s->cap_a); free(s->win_a);
+    free(s->conv); free(s->conv_idx); free(s->attn_idx); free(s->attn_part); free(s->ph);
     free(s);
 }
 void lfm_session_reset(lfm_session *s) {
@@ -166,8 +204,10 @@ int lfm_session_ctx(const lfm_session *s) { return s->ctx; }
 int lfm_session_batch(const lfm_session *s) { return s && s->e ? s->e->B : 128; }
 size_t lfm_session_state_bytes(const lfm_session *s) {
     const lfm_config *c = &s->e->m->cfg;
-    return sizeof(float) * ((size_t)s->n_conv * (c->conv_k - 1) * c->n_embd +
-                            (size_t)s->n_attn * 2 * s->cap * c->n_kv_head * c->head_dim);
+    const size_t kvd = (size_t)c->n_kv_head * c->head_dim;
+    size_t kv_bytes = 0;
+    for (int a = 0; a < s->n_attn; a++) kv_bytes += 2 * (size_t)s->cap_a[a] * kvd * (size_t)s->kv_eb;
+    return sizeof(float) * (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd + kv_bytes;
 }
 
 /* ---------- forward ---------- */
@@ -236,23 +276,60 @@ int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
 /* ---------- checkpoints ---------- */
 lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
     const lfm_config *c = &s->e->m->cfg;
-    size_t n = (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd;
-    lfm_ckpt *k = malloc(sizeof *k + n * sizeof(float));
+    const size_t conv_bytes = (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd * sizeof(float);
+    const size_t row_bytes = (size_t)c->n_kv_head * c->head_dim * (size_t)s->kv_eb;
+    size_t swa_bytes = 0;
+    for (int a = 0; a < s->n_attn; a++) {
+        if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
+            int cnt = s->pos < s->win_a[a] ? s->pos : s->win_a[a];
+            swa_bytes += 2 * (size_t)cnt * row_bytes;
+        }
+    }
+    lfm_ckpt *k = malloc(sizeof *k + conv_bytes + swa_bytes);
     if (!k) return NULL;
-    k->pos = s->pos; k->hash = s->ph[s->pos]; k->n = n;
-    memcpy(k->conv, s->conv, n * sizeof(float));
+    k->pos = s->pos; k->kv_eb = s->kv_eb; k->hash = s->ph[s->pos];
+    k->conv_bytes = conv_bytes; k->swa_bytes = swa_bytes;
+    memcpy(k->data, s->conv, conv_bytes);
+    uint8_t *dst = k->data + conv_bytes;
+    for (int a = 0; a < s->n_attn; a++) {
+        if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
+            int cnt = s->pos < s->win_a[a] ? s->pos : s->win_a[a];
+            int q0 = s->pos - cnt, cap_a = s->cap_a[a];
+            const uint8_t *kc = s->kc[a], *vc = s->vc[a];
+            for (int q = q0; q < s->pos; q++) {
+                size_t off = (size_t)(q % cap_a) * row_bytes;
+                memcpy(dst, kc + off, row_bytes); dst += row_bytes;
+                memcpy(dst, vc + off, row_bytes); dst += row_bytes;
+            }
+        }
+    }
     return k;
 }
 int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
     const lfm_config *c = &s->e->m->cfg;
-    size_t n = (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd;
-    if (!k || k->n != n || k->pos > s->pos || s->ph[k->pos] != k->hash) return -1;
-    memcpy(s->conv, k->conv, n * sizeof(float));
+    const size_t conv_bytes = (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd * sizeof(float);
+    const size_t row_bytes = (size_t)c->n_kv_head * c->head_dim * (size_t)s->kv_eb;
+    if (!k || k->conv_bytes != conv_bytes || k->kv_eb != s->kv_eb || k->pos > s->pos || s->ph[k->pos] != k->hash)
+        return -1;
+    memcpy(s->conv, k->data, conv_bytes);
+    const uint8_t *src = k->data + conv_bytes;
+    for (int a = 0; a < s->n_attn; a++) {
+        if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
+            int cnt = k->pos < s->win_a[a] ? k->pos : s->win_a[a];
+            int q0 = k->pos - cnt, cap_a = s->cap_a[a];
+            uint8_t *kc = s->kc[a], *vc = s->vc[a];
+            for (int q = q0; q < k->pos; q++) {
+                size_t off = (size_t)(q % cap_a) * row_bytes;
+                memcpy(kc + off, src, row_bytes); src += row_bytes;
+                memcpy(vc + off, src, row_bytes); src += row_bytes;
+            }
+        }
+    }
     s->pos = k->pos;
     return 0;
 }
 int lfm_ckpt_pos(const lfm_ckpt *k) { return k->pos; }
-size_t lfm_ckpt_bytes(const lfm_ckpt *k) { return sizeof *k + k->n * sizeof(float); }
+size_t lfm_ckpt_bytes(const lfm_ckpt *k) { return sizeof *k + k->conv_bytes + k->swa_bytes; }
 void lfm_ckpt_free(lfm_ckpt *k) { free(k); }
 
 /* ---------- benchmark helper ---------- */
@@ -265,8 +342,22 @@ void lfm_session_fake_fill(lfm_session *s, int n, uint32_t seed) {
     if (n < 0 || n > s->ctx || session_reserve(s, n)) return;
     uint64_t st = 0x9e3779b97f4a7c15ull ^ seed;
     const size_t kvd = (size_t)c->n_kv_head * c->head_dim;
-    for (int a = 0; a < s->n_attn; a++)
-        for (size_t i = 0; i < (size_t)n * kvd; i++) { s->kc[a][i] = rnd(&st); s->vc[a][i] = rnd(&st); }
+    for (int a = 0; a < s->n_attn; a++) {
+        int slots = n < s->cap_a[a] ? n : s->cap_a[a];
+        if (s->kv_eb == 2) {
+            uint16_t *kc = s->kc[a], *vc = s->vc[a];
+            for (size_t i = 0; i < (size_t)slots * kvd; i++) {
+                kc[i] = lf_f32_to_f16(rnd(&st));
+                vc[i] = lf_f32_to_f16(rnd(&st));
+            }
+        } else {
+            float *kc = s->kc[a], *vc = s->vc[a];
+            for (size_t i = 0; i < (size_t)slots * kvd; i++) {
+                kc[i] = rnd(&st);
+                vc[i] = rnd(&st);
+            }
+        }
+    }
     for (size_t i = 0; i < (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd; i++) s->conv[i] = rnd(&st) * 0.1f;
     for (int i = 0; i < n; i++) s->ph[i + 1] = (s->ph[i] ^ (uint64_t)(i + 1 + seed)) * FNV_PRIME;
     s->pos = n;

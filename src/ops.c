@@ -476,72 +476,419 @@ static void job_qk(fw_t *f, int t) {
             x[j + h2] = x0 * sn[j] + x1 * cs[j];
         }
     }
-    const int a = f->s->attn_idx[f->layer];
-    memcpy(f->s->kc[a] + (size_t)p * KV * D, k, sizeof(float) * (size_t)KV * D);
-    memcpy(f->s->vc[a] + (size_t)p * KV * D, v, sizeof(float) * (size_t)KV * D);
+    const int a = f->s->attn_idx[f->layer], win = c->window[f->layer], cap_a = f->s->cap_a[a];
+    const int slot = win ? (p % cap_a) : p;
+    const size_t kvd = (size_t)KV * D;
+    if (f->s->kv_eb == 2) {
+        uint16_t *kd = (uint16_t *)f->s->kc[a] + (size_t)slot * kvd;
+        uint16_t *vd = (uint16_t *)f->s->vc[a] + (size_t)slot * kvd;
+        size_t i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+        for (; i + 8 <= kvd; i += 8) {
+            _mm_storeu_si128((__m128i *)(kd + i), _mm256_cvtps_ph(_mm256_loadu_ps(k + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            _mm_storeu_si128((__m128i *)(vd + i), _mm256_cvtps_ph(_mm256_loadu_ps(v + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        }
+#endif
+        for (; i < kvd; i++) { kd[i] = lf_f32_to_f16(k[i]); vd[i] = lf_f32_to_f16(v[i]); }
+    } else {
+        memcpy((float *)f->s->kc[a] + (size_t)slot * kvd, k, sizeof(float) * kvd);
+        memcpy((float *)f->s->vc[a] + (size_t)slot * kvd, v, sizeof(float) * kvd);
+    }
 }
 void ops_qk_prep(fw_t *f, float *q, float *k, const float *v) {
     f->src = q; f->dst = k; f->src2 = v;
     run_tokens(f, job_qk);
 }
 
-typedef struct { fw_t *f; const float *q, *gate; float *out; } aj_t;
-static void attn_job(void *c, int tid, int nth) {
-    (void)nth;
-    aj_t *j = c; fw_t *f = j->f; const lfm_config *cf = f->c;
-    const int H = cf->n_head, KV = cf->n_kv_head, D = cf->head_dim, grp = H / KV, n = f->n;
-    const int a = f->s->attn_idx[f->layer], win = cf->window[f->layer];
-    const float scale = 1.0f / sqrtf((float)D);
-    float *sc_base = f->s->scores + 4 * (size_t)tid * f->s->cap;
-    const float *kc = f->s->kc[a], *vc = f->s->vc[a];
-    const int grain = (n > 1 && grp >= 4) ? 4 : (grp >= 2 && !(grp & 1) ? 2 : 1);
-    int lo, hi;
-    while (pool_next(f->e->pool, n * H, grain, &lo, &hi)) {
-        for (int idx = lo; idx < hi;) {
-            const int t = idx / H, h0 = idx % H, kvh = h0 / grp, p = f->pos0 + t;
-            const int start = (win && p + 1 > win) ? p + 1 - win : 0, len = p + 1 - start;
-            int nh = hi - idx;
-            if (nh > 4) nh = 4;
-            if ((h0 % grp) + nh > grp) nh = grp - (h0 % grp);
+/* ---------- 1-pass Online Softmax FlashAttention & Flash-Decoding ---------- */
+#define ATTN_BT 8
 
-            float mx[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-            const float *q[4];
-            float *sc[4];
-            for (int r = 0; r < nh; r++) {
-                q[r] = j->q + ((size_t)t * H + h0 + r) * D;
-                sc[r] = sc_base + (size_t)r * f->s->cap;
+#if defined(__AVX2__)
+static inline __m128 hsum4_256_ps(__m256 s0, __m256 s1, __m256 s2, __m256 s3) {
+    __m128 t0 = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
+    __m128 t1 = _mm_add_ps(_mm256_castps256_ps128(s1), _mm256_extractf128_ps(s1, 1));
+    __m128 t2 = _mm_add_ps(_mm256_castps256_ps128(s2), _mm256_extractf128_ps(s2, 1));
+    __m128 t3 = _mm_add_ps(_mm256_castps256_ps128(s3), _mm256_extractf128_ps(s3, 1));
+    _MM_TRANSPOSE4_PS(t0, t1, t2, t3);
+    return _mm_add_ps(_mm_add_ps(t0, t2), _mm_add_ps(t1, t3));
+}
+#endif
+
+static inline const float *unpack_kv_f32(const void *base, size_t off, int D, int kv_eb, float *buf) {
+    if (kv_eb == 4) return (const float *)base + off;
+    const uint16_t *h = (const uint16_t *)base + off;
+    int d = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+    for (; d + 8 <= D; d += 8)
+        _mm256_storeu_ps(buf + d, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(h + d))));
+#endif
+    for (; d < D; d++) buf[d] = lf_f16_to_f32(h[d]);
+    return buf;
+}
+
+static inline float exp_fast1(float x) {
+#if defined(__AVX2__)
+    return _mm256_cvtss_f32(exp256_ps(_mm256_set1_ps(x)));
+#else
+    return expf(x);
+#endif
+}
+
+/* Computes 256-key L1-tiled FlashAttention-2 chunk [kp_lo, kp_hi) for bt tokens (1..ATTN_BT) and nh heads (1..4). */
+static void attn_chunk_tile(const fw_t *f, int a, int win, int cap_a, int kvh, int h0, int nh,
+                            int tb, int bt, int kp_lo, int kp_hi, const float *q_all, float scale,
+                            float m_out[][4], float l_out[][4], float acc_out[][4][256], int has_out[]) {
+    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, kv_eb = f->s->kv_eb;
+    const void *kc = f->s->kc[a], *vc = f->s->vc[a];
+    const int clen = kp_hi - kp_lo;
+    int vlen[ATTN_BT];
+    const float *qp[ATTN_BT][4];
+    for (int u = 0; u < bt; u++) {
+        int lim = f->pos0 + tb + u + 1;
+        if (lim > kp_hi) lim = kp_hi;
+        vlen[u] = lim > kp_lo ? lim - kp_lo : 0;
+        has_out[u] = vlen[u] > 0;
+        for (int r = 0; r < 4; r++) {
+            int hr = r < nh ? r : 0;
+            qp[u][r] = q_all + ((size_t)(tb + u) * H + h0 + hr) * D;
+        }
+    }
+
+    /* 1. Q @ K^T -> sc[u][r][0..clen-1], reading & unpacking each K row once across all bt * nh queries */
+    _Alignas(32) float sc[ATTN_BT][4][LFM_KV_CHUNK];
+    float kf_buf[256];
+    for (int i = 0; i < clen; i++) {
+        const int kp = kp_lo + i, slot = win ? (kp % cap_a) : kp;
+        const float *kf = unpack_kv_f32(kc, ((size_t)slot * KV + kvh) * D, D, kv_eb, kf_buf);
+#if defined(__AVX2__)
+        const __m128 vscale = _mm_set1_ps(scale);
+        for (int u = 0; u < bt; u++) {
+            if (i >= vlen[u]) continue;
+            const float *q0 = qp[u][0], *q1 = qp[u][1], *q2 = qp[u][2], *q3 = qp[u][3];
+            __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+            __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+            for (int d = 0; d < D; d += 8) {
+                __m256 kv = _mm256_loadu_ps(kf + d);
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), kv, s0);
+                s1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), kv, s1);
+                s2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), kv, s2);
+                s3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), kv, s3);
             }
-            for (int i = 0; i < len; i++) {
-                const float *k = kc + ((size_t)(start + i) * KV + kvh) * D;
-                for (int r = 0; r < nh; r++) {
-                    float s = dot_f32(q[r], k, D) * scale;
-                    sc[r][i] = s; if (s > mx[r]) mx[r] = s;
+            __m128 vs = _mm_mul_ps(hsum4_256_ps(s0, s1, s2, s3), vscale);
+            float tmp[4]; _mm_storeu_ps(tmp, vs);
+            for (int r = 0; r < nh; r++) sc[u][r][i] = tmp[r];
+        }
+#else
+        for (int u = 0; u < bt; u++) {
+            if (i >= vlen[u]) continue;
+            for (int r = 0; r < nh; r++) sc[u][r][i] = dot_f32(qp[u][r], kf, D) * scale;
+        }
+#endif
+    }
+
+    /* 2. Vectorized block softmax: m_out, sc <- exp(sc - m_out), l_out = sum(sc) */
+    for (int u = 0; u < bt; u++) {
+        const int vl = vlen[u];
+        if (vl <= 0) continue;
+        for (int r = 0; r < nh; r++) {
+            float *sr = sc[u][r];
+#if defined(__AVX2__)
+            __m256 vmax = _mm256_set1_ps(-INFINITY);
+            int i = 0;
+            for (; i + 8 <= vl; i += 8) vmax = _mm256_max_ps(vmax, _mm256_load_ps(sr + i));
+            __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+            m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+            m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+            float mx = _mm_cvtss_f32(m128);
+            for (; i < vl; i++) if (sr[i] > mx) mx = sr[i];
+            for (int pad = vl; pad < ((vl + 7) & ~7); pad++) sr[pad] = -INFINITY;
+            __m256 vmx = _mm256_set1_ps(mx), vsum = _mm256_setzero_ps();
+            for (i = 0; i < vl; i += 8) {
+                __m256 p = exp256_ps(_mm256_sub_ps(_mm256_load_ps(sr + i), vmx));
+                _mm256_store_ps(sr + i, p);
+                vsum = _mm256_add_ps(vsum, p);
+            }
+            m_out[u][r] = mx;
+            l_out[u][r] = hsum256_ps(vsum);
+#else
+            float mx = -INFINITY;
+            for (int i = 0; i < vl; i++) if (sr[i] > mx) mx = sr[i];
+            float sum = 0.0f;
+            for (int i = 0; i < vl; i++) { sr[i] = exp_fast1(sr[i] - mx); sum += sr[i]; }
+            m_out[u][r] = mx;
+            l_out[u][r] = sum;
+#endif
+        }
+    }
+
+    /* 3. Register-resident P @ V: unpack V in 64-row sub-tiles (16 KiB for D=64) so each query keeps 8 YMMs in regs */
+#if defined(__AVX2__)
+    float vf_tile[64][256];
+    for (int u = 0; u < bt; u++)
+        if (has_out[u])
+            for (int r = 0; r < nh; r++)
+                memset(acc_out[u][r], 0, sizeof(float) * (size_t)D);
+    for (int i0 = 0; i0 < clen; i0 += 64) {
+        const int ilim = clen - i0 < 64 ? clen - i0 : 64;
+        for (int ii = 0; ii < ilim; ii++) {
+            const int kp = kp_lo + i0 + ii, slot = win ? (kp % cap_a) : kp;
+            const size_t off = ((size_t)slot * KV + kvh) * D;
+            if (kv_eb == 4) memcpy(vf_tile[ii], (const float *)vc + off, sizeof(float) * (size_t)D);
+            else unpack_kv_f32(vc, off, D, kv_eb, vf_tile[ii]);
+        }
+        for (int u = 0; u < bt; u++) {
+            int ulim = vlen[u] - i0;
+            if (ulim <= 0) continue;
+            if (ulim > ilim) ulim = ilim;
+            for (int r = 0; r < nh; r++) {
+                const float *sr = sc[u][r] + i0;
+                for (int d0 = 0; d0 < D; d0 += 64) {
+                    const int drem = D - d0;
+                    if (drem >= 64) {
+                        __m256 a0 = _mm256_loadu_ps(acc_out[u][r] + d0);
+                        __m256 a1 = _mm256_loadu_ps(acc_out[u][r] + d0 + 8);
+                        __m256 a2 = _mm256_loadu_ps(acc_out[u][r] + d0 + 16);
+                        __m256 a3 = _mm256_loadu_ps(acc_out[u][r] + d0 + 24);
+                        __m256 a4 = _mm256_loadu_ps(acc_out[u][r] + d0 + 32);
+                        __m256 a5 = _mm256_loadu_ps(acc_out[u][r] + d0 + 40);
+                        __m256 a6 = _mm256_loadu_ps(acc_out[u][r] + d0 + 48);
+                        __m256 a7 = _mm256_loadu_ps(acc_out[u][r] + d0 + 56);
+                        for (int ii = 0; ii < ulim; ii++) {
+                            float w = sr[ii];
+                            if (w == 0.0f) continue;
+                            __m256 vw = _mm256_set1_ps(w);
+                            const float *vp = vf_tile[ii] + d0;
+                            a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp),      a0);
+                            a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 8),  a1);
+                            a2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 16), a2);
+                            a3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 24), a3);
+                            a4 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 32), a4);
+                            a5 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 40), a5);
+                            a6 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 48), a6);
+                            a7 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 56), a7);
+                        }
+                        _mm256_storeu_ps(acc_out[u][r] + d0,      a0);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 8,  a1);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 16, a2);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 24, a3);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 32, a4);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 40, a5);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 48, a6);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 56, a7);
+                    } else {
+                        /* D == 32 tail */
+                        __m256 a0 = _mm256_loadu_ps(acc_out[u][r] + d0);
+                        __m256 a1 = _mm256_loadu_ps(acc_out[u][r] + d0 + 8);
+                        __m256 a2 = _mm256_loadu_ps(acc_out[u][r] + d0 + 16);
+                        __m256 a3 = _mm256_loadu_ps(acc_out[u][r] + d0 + 24);
+                        for (int ii = 0; ii < ulim; ii++) {
+                            float w = sr[ii];
+                            if (w == 0.0f) continue;
+                            __m256 vw = _mm256_set1_ps(w);
+                            const float *vp = vf_tile[ii] + d0;
+                            a0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp),      a0);
+                            a1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 8),  a1);
+                            a2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 16), a2);
+                            a3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 24), a3);
+                        }
+                        _mm256_storeu_ps(acc_out[u][r] + d0,      a0);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 8,  a1);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 16, a2);
+                        _mm256_storeu_ps(acc_out[u][r] + d0 + 24, a3);
+                    }
                 }
             }
-            float inv_sum[4];
+        }
+    }
+#else
+    float vf_buf[256];
+    for (int u = 0; u < bt; u++)
+        if (has_out[u])
+            for (int r = 0; r < nh; r++)
+                memset(acc_out[u][r], 0, sizeof(float) * (size_t)D);
+    for (int i = 0; i < clen; i++) {
+        const int kp = kp_lo + i, slot = win ? (kp % cap_a) : kp;
+        const float *vf = unpack_kv_f32(vc, ((size_t)slot * KV + kvh) * D, D, kv_eb, vf_buf);
+        for (int u = 0; u < bt; u++) {
+            if (i >= vlen[u]) continue;
             for (int r = 0; r < nh; r++) {
-                float sum = 0.0f;
-                for (int i = 0; i < len; i++) { sc[r][i] = expf(sc[r][i] - mx[r]); sum += sc[r][i]; }
-                inv_sum[r] = 1.0f / sum;
+                float w = sc[u][r][i];
+                if (w == 0.0f) continue;
+                for (int d = 0; d < D; d++) acc_out[u][r][d] = fmaf(w, vf[d], acc_out[u][r][d]);
             }
-            float acc[4][256] = { { 0 } };
-            for (int i = 0; i < len; i++) {
-                const float *v = vc + ((size_t)(start + i) * KV + kvh) * D;
-                for (int r = 0; r < nh; r++) {
-                    const float w = sc[r][i] * inv_sum[r];
-                    for (int d = 0; d < D; d++) acc[r][d] = fmaf(w, v[d], acc[r][d]);
-                }
-            }
+        }
+    }
+#endif
+}
+
+static inline void attn_merge_4h(int nh, int D, float *m_tot, float *l_tot, float acc_tot[][256],
+                                 const float *m_c, const float *l_c, float acc_c[][256], int *init) {
+    if (!*init) {
+        *init = 1;
+        for (int r = 0; r < nh; r++) {
+            m_tot[r] = m_c[r]; l_tot[r] = l_c[r];
+            memcpy(acc_tot[r], acc_c[r], sizeof(float) * (size_t)D);
+        }
+        return;
+    }
+    for (int r = 0; r < nh; r++) {
+        float mo = m_tot[r], mc = m_c[r], mn = mo > mc ? mo : mc;
+        float sp = exp_fast1(mo - mn), sc = exp_fast1(mc - mn);
+        m_tot[r] = mn;
+        l_tot[r] = l_tot[r] * sp + l_c[r] * sc;
+        int d = 0;
+#if defined(__AVX2__)
+        __m256 vsp = _mm256_set1_ps(sp), vsc = _mm256_set1_ps(sc);
+        for (; d + 8 <= D; d += 8) {
+            __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(acc_tot[r] + d), vsp);
+            _mm256_storeu_ps(acc_tot[r] + d, _mm256_fmadd_ps(_mm256_loadu_ps(acc_c[r] + d), vsc, a0));
+        }
+#endif
+        for (; d < D; d++) acc_tot[r][d] = fmaf(acc_c[r][d], sc, acc_tot[r][d] * sp);
+    }
+}
+
+static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const float *gate,
+                                     const float *l_tot, float acc_tot[][256], float *out) {
+    for (int r = 0; r < nh; r++) {
+        const float g = 1.0f / (1.0f + expf(-gate[(size_t)t * H + h0 + r]));
+        const float sc = g / l_tot[r];
+        float *o = out + ((size_t)t * H + h0 + r) * D;
+        int d = 0;
+#if defined(__AVX2__)
+        __m256 vsc = _mm256_set1_ps(sc);
+        for (; d + 8 <= D; d += 8)
+            _mm256_storeu_ps(o + d, _mm256_mul_ps(_mm256_loadu_ps(acc_tot[r] + d), vsc));
+#endif
+        for (; d < D; d++) o[d] = acc_tot[r][d] * sc;
+    }
+}
+
+typedef struct {
+    fw_t *f; const float *q, *gate; float *out;
+    int a, win, cap_a, gpk, NG, n_chunks, n_tb;
+    float scale;
+} aj_t;
+
+/* Mode 1: TG long-context Flash-Decoding across (hg, chunk) on all fast cores */
+static void attn_tg_decode_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
+    aj_t *j = c; fw_t *f = j->f;
+    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, grp = H / KV;
+    const int p = f->pos0, stride_p = D + 2, total = j->NG * j->n_chunks;
+    int lo, hi;
+    while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
+        for (int idx = lo; idx < hi; idx++) {
+            const int hg = idx / j->n_chunks, ch = idx % j->n_chunks;
+            const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
+            const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
+            const int kp_lo = ch * LFM_KV_CHUNK;
+            const int kp_hi = kp_lo + LFM_KV_CHUNK < p + 1 ? kp_lo + LFM_KV_CHUNK : p + 1;
+            float mc[1][4], lc[1][4], acc_c[1][4][256]; int has[1];
+            attn_chunk_tile(f, j->a, 0, j->cap_a, kvh, h0, nh, 0, 1, kp_lo, kp_hi, j->q, j->scale, mc, lc, acc_c, has);
             for (int r = 0; r < nh; r++) {
-                const float g = 1.0f / (1.0f + expf(-j->gate[(size_t)t * H + h0 + r]));
-                float *o = j->out + ((size_t)t * H + h0 + r) * D;
-                for (int d = 0; d < D; d++) o[d] = acc[r][d] * g;
+                float *dst = f->s->attn_part + ((size_t)ch * H + h0 + r) * stride_p;
+                dst[0] = mc[0][r]; dst[1] = lc[0][r];
+                memcpy(dst + 2, acc_c[0][r], sizeof(float) * (size_t)D);
             }
-            idx += nh;
         }
     }
 }
+
+/* Mode 2: PP global attention tiled across [ATTN_BT tokens x 4 GQA heads] per KV pass */
+static void attn_pp_global_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
+    aj_t *j = c; fw_t *f = j->f;
+    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, grp = H / KV, n = f->n;
+    const int total = j->n_tb * j->NG;
+    int lo, hi;
+    while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
+        for (int idx = lo; idx < hi; idx++) {
+            const int tb = (idx % j->n_tb) * ATTN_BT, hg = idx / j->n_tb;
+            const int bt = n - tb < ATTN_BT ? n - tb : ATTN_BT;
+            const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
+            const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
+            const int p_max = f->pos0 + tb + bt - 1;
+            const int nch = (p_max + 1 + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
+            float m_tot[ATTN_BT][4], l_tot[ATTN_BT][4], acc_tot[ATTN_BT][4][256];
+            float m_c[ATTN_BT][4], l_c[ATTN_BT][4], acc_c[ATTN_BT][4][256];
+            int init[ATTN_BT] = { 0 }, has[ATTN_BT];
+            for (int ch = 0; ch < nch; ch++) {
+                const int kp_lo = ch * LFM_KV_CHUNK;
+                const int kp_hi = kp_lo + LFM_KV_CHUNK < p_max + 1 ? kp_lo + LFM_KV_CHUNK : p_max + 1;
+                attn_chunk_tile(f, j->a, 0, j->cap_a, kvh, h0, nh, tb, bt, kp_lo, kp_hi, j->q, j->scale, m_c, l_c, acc_c, has);
+                for (int u = 0; u < bt; u++)
+                    if (has[u]) attn_merge_4h(nh, D, m_tot[u], l_tot[u], acc_tot[u], m_c[u], l_c[u], acc_c[u], &init[u]);
+            }
+            for (int u = 0; u < bt; u++)
+                attn_write_out_4h(H, D, tb + u, h0, nh, j->gate, l_tot[u], acc_tot[u], j->out);
+        }
+    }
+}
+
+/* Mode 3: SWA layers (all n) & short global TG (n == 1, n_chunks == 1), ordered hg-outer for L1/L2 reuse */
+static void attn_local_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
+    aj_t *j = c; fw_t *f = j->f;
+    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, grp = H / KV, n = f->n;
+    const int total = j->NG * n, grain = n > 1 ? 8 : 1;
+    int lo, hi;
+    while (pool_next(f->e->pool, total, grain, &lo, &hi)) {
+        for (int idx = lo; idx < hi; idx++) {
+            const int hg = idx / n, t = idx % n;
+            const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
+            const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
+            const int p = f->pos0 + t;
+            const int start = (j->win && p + 1 > j->win) ? p + 1 - j->win : 0;
+            const int len = p + 1 - start, nch = (len + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
+            float m_tot[4], l_tot[4], acc_tot[4][256];
+            float m_c[1][4], l_c[1][4], acc_c[1][4][256];
+            int init = 0, has[1];
+            for (int ch = 0; ch < nch; ch++) {
+                const int kp_lo = start + ch * LFM_KV_CHUNK;
+                const int kp_hi = kp_lo + LFM_KV_CHUNK < p + 1 ? kp_lo + LFM_KV_CHUNK : p + 1;
+                attn_chunk_tile(f, j->a, j->win, j->cap_a, kvh, h0, nh, t, 1, kp_lo, kp_hi, j->q, j->scale, m_c, l_c, acc_c, has);
+                if (has[0]) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, m_c[0], l_c[0], acc_c[0], &init);
+            }
+            attn_write_out_4h(H, D, t, h0, nh, j->gate, l_tot, acc_tot, j->out);
+        }
+    }
+}
+
 void ops_attention(fw_t *f, const float *q, const float *gate, float *out) {
-    aj_t j = { f, q, gate, out };
-    pool_run(f->e->pool, attn_job, &j);
+    const lfm_config *cf = f->c;
+    const int H = cf->n_head, KV = cf->n_kv_head, D = cf->head_dim, grp = H / KV;
+    const int a = f->s->attn_idx[f->layer], win = cf->window[f->layer], cap_a = f->s->cap_a[a];
+    const int gpk = (grp + 3) / 4, NG = KV * gpk;
+    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, 1.0f / sqrtf((float)D) };
+    if (win == 0 && f->n == 1) {
+        const int nch = (f->pos0 + 1 + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
+        if (nch > 1 && pool_size(f->e->pool) > 1) {
+            j.n_chunks = nch;
+            pool_run(f->e->pool, attn_tg_decode_job, &j);
+            const int stride_p = D + 2;
+            for (int hg = 0; hg < NG; hg++) {
+                const int kvh = hg / gpk, g0 = (hg % gpk) * 4;
+                const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
+                float m_tot[4], l_tot[4], acc_tot[4][256], m_c[4], l_c[4], acc_c[4][256];
+                int init = 0;
+                for (int ch = 0; ch < nch; ch++) {
+                    for (int r = 0; r < nh; r++) {
+                        const float *src = f->s->attn_part + ((size_t)ch * H + h0 + r) * stride_p;
+                        m_c[r] = src[0]; l_c[r] = src[1];
+                        memcpy(acc_c[r], src + 2, sizeof(float) * (size_t)D);
+                    }
+                    attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, m_c, l_c, acc_c, &init);
+                }
+                attn_write_out_4h(H, D, 0, h0, nh, gate, l_tot, acc_tot, out);
+            }
+            return;
+        }
+    }
+    if (win == 0 && f->n > 1) {
+        j.n_tb = (f->n + ATTN_BT - 1) / ATTN_BT;
+        pool_run(f->e->pool, attn_pp_global_job, &j);
+        return;
+    }
+    pool_run(f->e->pool, attn_local_job, &j);
 }

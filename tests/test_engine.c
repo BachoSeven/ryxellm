@@ -166,6 +166,23 @@ static void test_sampler(void) {
     CHECK(lfm_sample(&sp, rp_lg, V) == 50);
 }
 
+static void test_long_flash_decoding(void) {
+    /* 300 tokens crosses LFM_KV_CHUNK=256, testing multi-chunk Flash-Decoding (n=1) vs PP FlashAttention */
+    int32_t lt[300];
+    for (int i = 0; i < 300; i++) lt[i] = (int32_t)((i * 7919u + 13u) % V);
+    float ref[V], got[V];
+    lfm_engine *e1 = mk_engine(1, 300); lfm_session *s1 = lfm_session_new(e1, 320);
+    CHECK(lfm_forward(s1, lt, 300, ref) == 0);
+    lfm_session_free(s1); lfm_engine_free(e1);
+
+    lfm_engine *e3 = mk_engine(3, 128); lfm_session *s3 = lfm_session_new(e3, 320);
+    CHECK(lfm_forward(s3, lt, 290, NULL) == 0);
+    for (int i = 290; i < 300; i++)
+        CHECK(lfm_forward(s3, &lt[i], 1, i == 299 ? got : NULL) == 0);
+    CHECK_MSG(same(ref, got), "multi-chunk Flash-Decoding (T=300, nt=3) differs from single-thread prefill");
+    lfm_session_free(s3); lfm_engine_free(e3);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -173,7 +190,7 @@ int main(void) {
     make_tokens();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
-    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler();
+    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding();
     lfm_model_close(&M); remove(PATH);
     DONE("test_engine");
 }
