@@ -18,3 +18,5 @@ tests/test_streamer
 
 bench/bench_kernels
 *.gguf
+__pycache__/
+*.pyc

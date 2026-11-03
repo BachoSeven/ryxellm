@@ -50,6 +50,7 @@ bench/%: bench/%.c $(OBJ)
 
 check: all $(TESTS)
 	@set -e; for t in $(TESTS); do ./$$t; done
+	@python3 -m unittest tests/test_review_chat.py
 
 # Same tests under ASan+UBSan (slower; uses the tiny synthetic model)
 check-asan:

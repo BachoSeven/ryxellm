@@ -1397,15 +1397,17 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 }
                 continue;
             }
-            if (st->in_think && (end - p >= 8) && !strncmp(p, "</think>", 8)) {
+            if ((end - p >= 8) && !strncmp(p, "</think>", 8)) {
                 p += 8;
-                if (st->raw || !st->tty) {
-                    fputs("</think>\033[0m", st->out);
-                    streamer_newline(st);
-                } else {
-                    streamer_finish_think(st);
+                if (st->in_think) {
+                    if (st->raw || !st->tty) {
+                        fputs("</think>\033[0m", st->out);
+                        streamer_newline(st);
+                    } else {
+                        streamer_finish_think(st);
+                    }
+                    st->in_think = 0;
                 }
-                st->in_think = 0;
                 continue;
             }
 

@@ -800,6 +800,85 @@ static void test_tool_call_end_footer_and_answer(void) {
     free(buf);
 }
 
+static void test_thinking_multi_turn_tool_flow(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    CHECK(st.in_think == 1);
+
+    /* 1. Reasoning before tool 1 */
+    const char *th1 = "The user wants me to read the readme. Let's use glob_files to find README files.\n";
+    streamer_write(&st, th1, (int)strlen(th1));
+    CHECK(st.in_think == 1);
+
+    /* 2. Tool 1 start closes reasoning in streamer */
+    streamer_on_tool_call_start(&st);
+    CHECK(st.in_think == 0);
+
+    /* Tool 1 runs and ends with think continuation enabled */
+    streamer_on_tool_call_end(&st, 1, 40, 500.0);
+    CHECK(st.in_think == 1);
+
+    /* 3. Tool 2 start without reasoning closes think state */
+    streamer_on_tool_call_start(&st);
+    CHECK(st.in_think == 0);
+
+    /* Tool 2 runs and ends with think continuation enabled */
+    streamer_on_tool_call_end(&st, 1, 90, 550.0);
+    CHECK(st.in_think == 1);
+
+    /* 4. Post-tool reasoning ending with </think> */
+    const char *th2 = "The user asked read the readme. I have read README.md.\n</think>\n";
+    streamer_write(&st, th2, (int)strlen(th2));
+    CHECK(st.in_think == 0);
+
+    /* 5. Final markdown answer */
+    const char *ans = "## lfmx\n\nA self-contained C inference engine.\n";
+    streamer_write(&st, ans, (int)strlen(ans));
+    CHECK(st.in_think == 0);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* Ensure </think> tag never leaked into terminal output */
+    CHECK(strstr(buf, "</think>") == NULL);
+    /* Ensure answer text rendered cleanly */
+    CHECK(strstr(buf, "A self-contained C inference engine.") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
+static void test_stray_think_end_ignored(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    CHECK(st.in_think == 0);
+
+    /* Text contains a stray </think> while st.in_think == 0 */
+    const char *txt = "Here is the summary.</think>And continuation.\n";
+    streamer_write(&st, txt, (int)strlen(txt));
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* </think> tag must be swallowed, never printed to output */
+    CHECK(strstr(buf, "</think>") == NULL);
+    CHECK(strstr(buf, "Here is the summary.") != NULL);
+    CHECK(strstr(buf, "And continuation.") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -815,5 +894,7 @@ int main(void) {
     test_unclosed_thinking_finish();
     test_multi_tool_and_intermediate_text();
     test_tool_call_end_footer_and_answer();
+    test_thinking_multi_turn_tool_flow();
+    test_stray_think_end_ignored();
     DONE("test_streamer");
 }

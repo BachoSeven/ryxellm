@@ -120,12 +120,16 @@ def parse_text_stream(raw_text: str) -> List[ChatTurn]:
                 pos = 0
                 while pos < len(body):
                     think_start = body.find("<think>", pos)
+                    think_end = body.find("</think>", pos)
                     tc_start = body.find("<tool_call>", pos)
 
                     # Determine next construct
                     candidates = []
                     if think_start != -1:
-                        candidates.append((think_start, "think"))
+                        candidates.append((think_start, "think_open"))
+                    elif think_end != -1 and (tc_start == -1 or think_end < tc_start):
+                        # Thinking prefilled in prefix, closed in body
+                        candidates.append((pos, "think_implicit"))
                     if tc_start != -1:
                         candidates.append((tc_start, "tool"))
 
@@ -144,14 +148,19 @@ def parse_text_stream(raw_text: str) -> List[ChatTurn]:
                         if interm:
                             current_turn.items.append(TurnItem(item_type="intermediate_text", content=interm))
 
-                    if next_type == "think":
-                        think_end = body.find("</think>", next_pos + 7)
-                        if think_end != -1:
-                            th_content = body[next_pos + 7 : think_end].strip()
-                            pos = think_end + 8
+                    if next_type == "think_open":
+                        tend = body.find("</think>", next_pos + 7)
+                        if tend != -1:
+                            th_content = body[next_pos + 7 : tend].strip()
+                            pos = tend + 8
                         else:
                             th_content = body[next_pos + 7 :].strip()
                             pos = len(body)
+                        current_turn.items.append(TurnItem(item_type="think", content=th_content))
+                    elif next_type == "think_implicit":
+                        tend = body.find("</think>", next_pos)
+                        th_content = body[next_pos:tend].strip()
+                        pos = tend + 8
                         current_turn.items.append(TurnItem(item_type="think", content=th_content))
                     elif next_type == "tool":
                         tc_end = body.find("</tool_call>", next_pos)
@@ -168,12 +177,20 @@ def parse_text_stream(raw_text: str) -> List[ChatTurn]:
     else:
         # Plain terminal transcript or REPL output
         lines = clean.splitlines()
-        for line in lines:
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+            if not stripped:
+                i += 1
+                continue
+
             if line.startswith("▶ "):
                 if current_turn.user_prompt or current_turn.items:
                     turns.append(current_turn)
                     current_turn = ChatTurn(index=len(turns) + 1)
                 current_turn.user_prompt = line[2:].strip()
+                i += 1
                 continue
 
             fm = FOOTER_RE.search(line)
@@ -184,17 +201,82 @@ def parse_text_stream(raw_text: str) -> List[ChatTurn]:
                 current_turn.tg_speed = float(fm.group(4))
                 current_turn.ctx_pos = int(fm.group(5))
                 current_turn.max_ctx = int(fm.group(6))
+                i += 1
                 continue
 
-            if "⧖ Thought for" in line:
-                current_turn.items.append(TurnItem(item_type="think", content=line.strip()))
-            elif "● " in line or "○ " in line:
-                current_turn.items.append(TurnItem(item_type="tool", content=line.strip()))
-            elif line.strip():
+            if "⧖" in line:
+                th_lines = [line.replace("⧖", "").strip()]
+                i += 1
+                while i < len(lines):
+                    nxt = lines[i]
+                    if nxt.startswith("● ") or nxt.startswith("○ ") or nxt.startswith("▶ ") or FOOTER_RE.search(nxt):
+                        break
+                    th_lines.append(nxt.strip())
+                    i += 1
+                current_turn.items.append(TurnItem(item_type="think", content=" ".join(th_lines).strip()))
+                continue
+
+            if line.startswith("● ") or line.startswith("○ "):
+                fn_parts = line[2:].strip().split()
+                fn_name = fn_parts[0] if fn_parts else "unknown"
+                params = {}
+                p_idx = 1
+                while p_idx < len(fn_parts):
+                    k = fn_parts[p_idx]
+                    if p_idx + 1 < len(fn_parts) and not fn_parts[p_idx + 1].startswith("-"):
+                        params[k] = fn_parts[p_idx + 1]
+                        p_idx += 2
+                    else:
+                        params[k] = "true"
+                        p_idx += 1
+                tc = ToolCall(name=fn_name, params=params, raw=line.strip())
+                resp_lines = []
+                i += 1
+                while i < len(lines):
+                    nxt = lines[i]
+                    if nxt.startswith("● ") or nxt.startswith("○ ") or nxt.startswith("▶ ") or "⧖" in nxt or FOOTER_RE.search(nxt):
+                        break
+                    if "</think>" in nxt:
+                        break
+                    if nxt.startswith(" ") or "..." in nxt or "|" in nxt:
+                        resp_lines.append(nxt.strip())
+                        i += 1
+                    else:
+                        break
+                tc.response = "\n".join(resp_lines) if resp_lines else None
+                current_turn.items.append(TurnItem(item_type="tool", content=line.strip(), tool_call=tc))
+                continue
+
+            if "</think>" in line:
+                parts = line.split("</think>", 1)
+                if parts[0].strip():
+                    current_turn.items.append(TurnItem(item_type="think", content=parts[0].strip()))
+                if parts[1].strip():
+                    current_turn.items.append(TurnItem(item_type="text", content=parts[1].strip()))
+                i += 1
+                continue
+
+            txt_lines = [line]
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if nxt.startswith("▶ ") or FOOTER_RE.search(nxt) or nxt.startswith("● ") or nxt.startswith("○ ") or "⧖" in nxt:
+                    break
+                if "</think>" in nxt:
+                    parts = nxt.split("</think>", 1)
+                    txt_lines.append(parts[0])
+                    current_turn.items.append(TurnItem(item_type="think", content="\n".join(txt_lines).strip()))
+                    txt_lines = [parts[1]] if parts[1].strip() else []
+                    i += 1
+                    continue
+                txt_lines.append(nxt)
+                i += 1
+            rem = "\n".join(txt_lines).strip()
+            if rem:
                 if current_turn.items and current_turn.items[-1].item_type == "text":
-                    current_turn.items[-1].content += "\n" + line
+                    current_turn.items[-1].content += "\n\n" + rem
                 else:
-                    current_turn.items.append(TurnItem(item_type="text", content=line))
+                    current_turn.items.append(TurnItem(item_type="text", content=rem))
 
     if current_turn.user_prompt or current_turn.items:
         turns.append(current_turn)

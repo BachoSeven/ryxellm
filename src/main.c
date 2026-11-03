@@ -1288,17 +1288,24 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                                                (int (*)(const void *))lfm_session_pos, s, t1, gen);
                     } else if (st.raw || !tty) {
                         for (int pi = 0; pi < n_pending_calls; pi++) {
+                            if (pi == 0) {
+                                fputs("<|im_end|>\n<|im_start|>tool\n<tool_response>\n", stdout);
+                            } else {
+                                fputs("<|im_start|>tool\n<tool_response>\n", stdout);
+                            }
                             if (pending_res[pi]) {
                                 fputs(pending_res[pi], stdout);
-                                for (const char *cp = pending_res[pi]; *cp; cp++) {
-                                    if (*cp == '\n') { st.total_lines++; st.conv_lines++; }
-                                }
                                 size_t rlen = strlen(pending_res[pi]);
                                 if (rlen == 0 || pending_res[pi][rlen - 1] != '\n') {
                                     fputc('\n', stdout);
-                                    st.total_lines++; st.conv_lines++;
                                 }
                             }
+                            fputs("</tool_response><|im_end|>\n", stdout);
+                        }
+                        if (think) {
+                            fputs("<|im_start|>assistant\n\033[2m<think>", stdout);
+                        } else {
+                            fputs("<|im_start|>assistant\n<think></think>", stdout);
                         }
                         fflush(stdout);
                     }
@@ -1325,7 +1332,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
                     /* Feed assistant continuation prompt */
                     if (!trc) {
-                        const char *asst_start = "<|im_start|>assistant\n";
+                        const char *asst_start = think ? "<|im_start|>assistant\n<think>"
+                                                       : "<|im_start|>assistant\n<think></think>";
                         int pos_pp0 = lfm_session_pos(s);
                         trc = feed_prompt_progress(s, tk, &asst_start, 1, lg, &st, ctx, &sp);
                         int pos_pp1 = lfm_session_pos(s);
@@ -1350,7 +1358,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                         break;
                     }
 
-                    streamer_on_tool_call_end(&st, 0, total_pp_toks, pp_speed);
+                    streamer_on_tool_call_end(&st, think, total_pp_toks, pp_speed);
                     continue;
                 }
                 gen++; hit_eos = 1; break;
@@ -1379,6 +1387,10 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                         }
                     }
                     if (st.in_think) {
+                        if (st.raw || !tty) {
+                            fputs("</think>\033[0m\n", stdout);
+                            fflush(stdout);
+                        }
                         streamer_finish_think(&st);
                     }
                     streamer_on_tool_call_start(&st);
