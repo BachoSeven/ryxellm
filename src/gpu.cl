@@ -319,6 +319,97 @@ __kernel void gemm_q4_xmx_slm32(
     if (nt_tiles > 3) WRITE_TILE8(24, s03, s13);
 }
 
+/* Prefill high-throughput kernel (n_tok >= 33): local_size = 64 (8 subgroups), 128 rows x 64 tokens per WG. */
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemm_q4_xmx_slm64(
+    __global const uchar *wqs0, __global const half *wd0, __global float *y0,
+    __global const uchar *wqs1, __global const half *wd1, __global float *y1,
+    __global const uchar *wqs2, __global const half *wd2, __global float *y2,
+    __global const uchar *wqs3, __global const half *wd3, __global float *y3,
+    __global const uchar * restrict qa_bytes,
+    int4 wg_end, int4 out_rows4, int4 ldy4,
+    int nb, int qstride_bytes, int n_tok)
+{
+    __local uint  slm_q[8][8][8][8];
+    __local float slm_d[8][64];
+    __local int   slm_bias[8][64];
+
+    SELECT_TASK((int)get_group_id(0));
+
+    const int sg_id = get_sub_group_id();       /* 0..7 */
+    const int lane  = get_sub_group_local_id(); /* 0..7 */
+    const int lid   = sg_id * 8 + lane;         /* 0..63 */
+    const int g0    = (local_wg * 8 + sg_id) * 2;
+    const int tb    = (int)get_group_id(1) * 64;
+    const int valid_g0 = (g0 * 8 < out_rows);
+    const int valid_g1 = (g0 * 8 + 8 < out_rows);
+    const int nbt = n_tok - tb < 64 ? n_tok - tb : 64;
+    const int nt_tiles = (nbt + 7) >> 3;
+
+    __global const uint *wp0 = (__global const uint *)(wqs + (size_t)g0 * nb * 128);
+    __global const uint *wp1 = wp0 + (size_t)nb * 32;
+    __global const half *dp0 = wd + (size_t)g0 * nb * 8;
+    __global const half *dp1 = dp0 + (size_t)nb * 8;
+
+    float8 s0[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float8 s1[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int bk = nb - b0 < 8 ? nb - b0 : 8;
+        for (int idx = lid; idx < bk * 64; idx += 64) {
+            int bi = idx & 7, ti = idx >> 3;
+            int tile = ti >> 3, tm = ti & 7;
+            if (bi < bk && ti < nbt) {
+                __global const uchar *ab = qa_bytes + (size_t)(tb + ti) * qstride_bytes + (size_t)(b0 + bi) * 40;
+                slm_d[bi][ti]    = *(__global const float *)ab;
+                slm_bias[bi][ti] = -8 * (int)(*(__global const short *)(ab + 4));
+                uint8 qu = as_uint8(vload16(0, (__global const ushort *)(ab + 6)));
+                slm_q[bi][tile][0][tm] = qu.s0; slm_q[bi][tile][1][tm] = qu.s1;
+                slm_q[bi][tile][2][tm] = qu.s2; slm_q[bi][tile][3][tm] = qu.s3;
+                slm_q[bi][tile][4][tm] = qu.s4; slm_q[bi][tile][5][tm] = qu.s5;
+                slm_q[bi][tile][6][tm] = qu.s6; slm_q[bi][tile][7][tm] = qu.s7;
+            } else if (bi < bk) {
+                slm_d[bi][ti] = 0.0f; slm_bias[bi][ti] = 0;
+                for (int lk = 0; lk < 8; lk++) slm_q[bi][tile][lk][tm] = 0;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (valid_g0) {
+            for (int bi = 0; bi < bk; bi++) {
+                const int b = b0 + bi;
+                uint4 pk0 = intel_sub_group_block_read4(wp0 + (size_t)b * 32);
+                uint8 wb0 = (uint8)(pk0 & 0x0f0f0f0fu, (pk0 >> 4) & 0x0f0f0f0fu);
+                ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
+                float ws0 = (float)as_half(raw_s0);
+                uint8 wb1; float ws1 = 0.0f;
+                if (valid_g1) {
+                    uint4 pk1 = intel_sub_group_block_read4(wp1 + (size_t)b * 32);
+                    wb1 = (uint8)(pk1 & 0x0f0f0f0fu, (pk1 >> 4) & 0x0f0f0f0fu);
+                    ushort raw_s1 = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)b * 8));
+                    ws1 = (float)as_half(raw_s1);
+                }
+                #pragma unroll
+                for (int t = 0; t < 8; t++) {
+                    if (t < nt_tiles) {
+                        int8 qa = as_int8(vload8(0, &slm_q[bi][t][lane][0]));
+                        int8 bz = vload8(0, &slm_bias[bi][t * 8]);
+                        float8 da = vload8(0, &slm_d[bi][t * 8]);
+                        s0[t] = fma(convert_float8(intel_sub_group_i8_u8_matrix_mad_k32(qa, wb0, bz)), da * ws0, s0[t]);
+                        if (valid_g1)
+                            s1[t] = fma(convert_float8(intel_sub_group_i8_u8_matrix_mad_k32(qa, wb1, bz)), da * ws1, s1[t]);
+                    }
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (!valid_g0) return;
+    const int row0 = g0 * 8 + lane, row1 = row0 + 8;
+    for (int t = 0; t < nt_tiles; t++) {
+        WRITE_TILE8(t * 8, s0[t], s1[t]);
+    }
+}
+
 /* =========================================================================
  * Full-Pipeline Level Zero Elementwise & Activation Kernels
  * ========================================================================= */

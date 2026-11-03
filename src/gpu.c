@@ -62,7 +62,7 @@ static pthread_once_t g_ze_once = PTHREAD_ONCE_INIT;
 
 struct lfm_gpu {
     ze_command_list_handle_t cl;
-    ze_kernel_handle_t krn8, krn16, krn32;
+    ze_kernel_handle_t krn8, krn16, krn32, krn64;
     ze_kernel_handle_t krn_norm_quant;
     ze_kernel_handle_t krn_silu_mul_quant;
     ze_kernel_handle_t krn_postnorm_res;
@@ -130,7 +130,8 @@ static void ze_global_init(void) {
         .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
         .format = ZE_MODULE_FORMAT_IL_SPIRV,
         .inputSize = sizeof(lfm_gpu_spv),
-        .pInputModule = lfm_gpu_spv
+        .pInputModule = lfm_gpu_spv,
+        .pBuildFlags = "-cl-std=CL2.0 -ze-opt-large-register-file"
     };
     ze_module_handle_t mod = NULL;
     if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc, &mod, NULL) != ZE_RESULT_SUCCESS) return;
@@ -191,9 +192,10 @@ lfm_gpu *lfm_gpu_new(void) {
     if (g_ze.CommandListCreateImmediate(g_ze.ctx, g_ze.dev, &qd, &g->cl) != ZE_RESULT_SUCCESS) {
         free(g); return NULL;
     }
-    ze_kernel_desc_t kd8  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm8" };
-    ze_kernel_desc_t kd16 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm16" };
-    ze_kernel_desc_t kd32 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm32" };
+    ze_kernel_desc_t kd8   = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm8" };
+    ze_kernel_desc_t kd16  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm16" };
+    ze_kernel_desc_t kd32  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm32" };
+    ze_kernel_desc_t kd64  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm64" };
     ze_kernel_desc_t k_norm  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "rmsnorm_quant" };
     ze_kernel_desc_t k_silu  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "silu_mul_quant" };
     ze_kernel_desc_t k_post  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "postnorm_res" };
@@ -202,9 +204,10 @@ lfm_gpu *lfm_gpu_new(void) {
     ze_kernel_desc_t k_qk    = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "attn_qk_prep" };
     ze_kernel_desc_t k_fa    = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "attn_flash" };
 
-    if (g_ze.KernelCreate(g_ze.mod, &kd8,  &g->krn8)  != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &kd16, &g->krn16) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &kd32, &g->krn32) != ZE_RESULT_SUCCESS ||
+    if (g_ze.KernelCreate(g_ze.mod, &kd8,   &g->krn8)  != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &kd16,  &g->krn16) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &kd32,  &g->krn32) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &kd64,  &g->krn64) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_norm,  &g->krn_norm_quant)  != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_silu,  &g->krn_silu_mul_quant) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_post,  &g->krn_postnorm_res) != ZE_RESULT_SUCCESS ||
@@ -215,6 +218,7 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelSetGroupSize(g->krn8,  32, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn16, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn32, 64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn64, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_norm_quant,  64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_silu_mul_quant, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_postnorm_res, 64, 1, 1) != ZE_RESULT_SUCCESS ||
@@ -233,6 +237,7 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn8)  g_ze.KernelDestroy(g->krn8);
     if (g->krn16) g_ze.KernelDestroy(g->krn16);
     if (g->krn32) g_ze.KernelDestroy(g->krn32);
+    if (g->krn64) g_ze.KernelDestroy(g->krn64);
     if (g->krn_norm_quant)     g_ze.KernelDestroy(g->krn_norm_quant);
     if (g->krn_silu_mul_quant) g_ze.KernelDestroy(g->krn_silu_mul_quant);
     if (g->krn_postnorm_res)   g_ze.KernelDestroy(g->krn_postnorm_res);
@@ -263,8 +268,10 @@ int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
         krn = g->krn8; rtile = 64; ttile = 8;
     } else if (n_tok <= 16) {
         krn = g->krn16; rtile = 128; ttile = 16;
-    } else {
+    } else if (n_tok <= 32) {
         krn = g->krn32; rtile = 128; ttile = 32;
+    } else {
+        krn = g->krn64; rtile = 128; ttile = 64;
     }
 
     const void *wqs[4], *wd[4];
