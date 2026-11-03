@@ -165,13 +165,37 @@ static int session_reserve(lfm_session *s, int need) {
             acap = ring;
         }
         if (acap != s->cap_a[a] || eb != s->kv_eb || !s->kc[a] || !s->vc[a]) {
-            void *nk = realloc(s->kc[a], (size_t)acap * kvd * (size_t)eb);
-            if (!nk) return -1;
-            s->kc[a] = nk;
-            void *nv = realloc(s->vc[a], (size_t)acap * kvd * (size_t)eb);
-            if (!nv) return -1;
-            s->vc[a] = nv;
-            s->cap_a[a] = acap;
+            size_t new_sz = (size_t)acap * kvd * (size_t)eb;
+            if (s->e->gpu) {
+                int nk_gpu = 0, nv_gpu = 0;
+                void *nk = lfm_gpu_alloc_host(new_sz, 4096, &nk_gpu);
+                void *nv = lfm_gpu_alloc_host(new_sz, 4096, &nv_gpu);
+                if (!nk || !nv) {
+                    lfm_gpu_free_host(nk, nk_gpu);
+                    lfm_gpu_free_host(nv, nv_gpu);
+                    return -1;
+                }
+                if (s->kc[a] && s->cap_a[a] > 0 && eb == s->kv_eb) {
+                    int copy_cnt = s->pos < acap ? s->pos : acap;
+                    if (s->win_a[a] > 0 && copy_cnt > s->cap_a[a]) copy_cnt = s->cap_a[a];
+                    memcpy(nk, s->kc[a], (size_t)copy_cnt * kvd * (size_t)eb);
+                    memcpy(nv, s->vc[a], (size_t)copy_cnt * kvd * (size_t)eb);
+                }
+                lfm_gpu_free_host(s->kc[a], s->kc_is_gpu ? s->kc_is_gpu[a] : 0);
+                lfm_gpu_free_host(s->vc[a], s->vc_is_gpu ? s->vc_is_gpu[a] : 0);
+                s->kc[a] = nk; s->vc[a] = nv;
+                if (s->kc_is_gpu) s->kc_is_gpu[a] = nk_gpu;
+                if (s->vc_is_gpu) s->vc_is_gpu[a] = nv_gpu;
+                s->cap_a[a] = acap;
+            } else {
+                void *nk = realloc(s->kc[a], new_sz);
+                if (!nk) return -1;
+                s->kc[a] = nk;
+                void *nv = realloc(s->vc[a], new_sz);
+                if (!nv) return -1;
+                s->vc[a] = nv;
+                s->cap_a[a] = acap;
+            }
         }
     }
     int mch = (ncap + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
@@ -214,6 +238,8 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
     }
     s->kc = calloc((size_t)s->n_attn, sizeof(void *));
     s->vc = calloc((size_t)s->n_attn, sizeof(void *));
+    s->kc_is_gpu = calloc((size_t)s->n_attn, sizeof(int));
+    s->vc_is_gpu = calloc((size_t)s->n_attn, sizeof(int));
     s->cap_a = calloc((size_t)s->n_attn, sizeof(int));
     s->win_a = calloc((size_t)s->n_attn, sizeof(int));
     if (s->win_a && s->attn_idx) {
@@ -221,15 +247,20 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
             if (c->kind[l] == L_ATTN) s->win_a[s->attn_idx[l]] = c->window[l];
     }
     int init_cap = ctx < 256 ? ctx : 256;
-    if (!s->conv_idx || !s->attn_idx || !s->conv || !s->kc || !s->vc || !s->cap_a || !s->win_a || session_reserve(s, init_cap)) {
+    if (!s->conv_idx || !s->attn_idx || !s->conv || !s->kc || !s->vc ||
+        !s->kc_is_gpu || !s->vc_is_gpu || !s->cap_a || !s->win_a || session_reserve(s, init_cap)) {
         lfm_session_free(s); return NULL;
     }
     return s;
 }
 void lfm_session_free(lfm_session *s) {
     if (!s) return;
-    for (int a = 0; s->kc && s->vc && a < s->n_attn; a++) { free(s->kc[a]); free(s->vc[a]); }
-    free(s->kc); free(s->vc); free(s->cap_a); free(s->win_a);
+    for (int a = 0; s->kc && s->vc && a < s->n_attn; a++) {
+        lfm_gpu_free_host(s->kc[a], s->kc_is_gpu ? s->kc_is_gpu[a] : 0);
+        lfm_gpu_free_host(s->vc[a], s->vc_is_gpu ? s->vc_is_gpu[a] : 0);
+    }
+    free(s->kc); free(s->vc); free(s->kc_is_gpu); free(s->vc_is_gpu);
+    free(s->cap_a); free(s->win_a);
     lfm_gpu_free_host(s->conv, s->conv_is_gpu);
     free(s->conv_idx); free(s->attn_idx); free(s->attn_part); free(s->ph);
     free(s);

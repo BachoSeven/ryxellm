@@ -49,6 +49,7 @@ struct lfm_session {
     int n_conv, n_attn, conv_is_gpu;
     float *conv;               /* [n_conv][(K-1)*E] */
     void **kc, **vc;           /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */
+    int *kc_is_gpu, *vc_is_gpu;/* USM tracking per attention layer */
     int *cap_a, *win_a;        /* per attention layer: ring/global slot capacity & window size */
     int *conv_idx, *attn_idx;  /* layer -> index in conv[] / kc[] */
     float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
