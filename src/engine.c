@@ -69,6 +69,11 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->tmp = xalloc(sizeof(float) * (size_t)nthreads * E);
     e->inv_freq = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
     e->inv_freq_swa = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
+    if (e->gpu) {
+        size_t if_sz = sizeof(float) * (size_t)(c->head_dim / 2);
+        e->inv_freq_f32 = lfm_gpu_alloc_host(if_sz, 64, &e->inv_freq_is_gpu);
+        e->inv_freq_swa_f32 = lfm_gpu_alloc_host(if_sz, 64, &e->inv_freq_is_gpu);
+    }
     if (!e->x || !e->qa || !e->fa || !e->b[0] || !e->b[1] || !e->b[2] || !e->b[3] || !e->hlast || !e->hq || !e->tmp || !e->inv_freq || !e->inv_freq_swa) {
         lfm_engine_free(e); return NULL;
     }
@@ -78,6 +83,8 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
         if (!(f > 0.0f)) f = 1.0f;                       /* guards NaN / non-positive factors */
         e->inv_freq[j] = pow((double)c->rope_base, -2.0 * j / c->head_dim) / (double)f;
         e->inv_freq_swa[j] = pow((double)c->rope_base_swa, -2.0 * j / c->head_dim);
+        if (e->inv_freq_f32) e->inv_freq_f32[j] = (float)e->inv_freq[j];
+        if (e->inv_freq_swa_f32) e->inv_freq_swa_f32[j] = (float)e->inv_freq_swa[j];
     }
     e->pool = pool_create(nthreads, pin);
     if (!e->pool) { lfm_engine_free(e); return NULL; }
@@ -92,6 +99,8 @@ void lfm_engine_free(lfm_engine *e) {
     for (int i = 0; i < 4; i++) lfm_gpu_free_host(e->b[i], e->b_is_gpu[i]);
     if (e->gpu) lfm_gpu_free(e->gpu);
     free(e->fa);
+    lfm_gpu_free_host(e->inv_freq_f32, e->inv_freq_is_gpu);
+    lfm_gpu_free_host(e->inv_freq_swa_f32, e->inv_freq_is_gpu);
     free(e->hlast); free(e->hq); free(e->tmp); free(e->inv_freq); free(e->inv_freq_swa); free(e);
 }
 int lfm_engine_gpu_active(const lfm_engine *e) {
@@ -309,11 +318,25 @@ static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
         } else {
             mm_task t1[] = { { &L->q, b0, HD }, { &L->k, b1, KVD }, { &L->v, b2, KVD }, { &L->gate, b3, c->n_head } };
             ops_mm(f, t1, 4);
-            if (gpu_pipe) lfm_gpu_sync(e->gpu);
-            PT(mm_attn);
-            ops_qk_prep(f, b0, b1, b2); PT(qk_prep);
-            ops_attention(f, b0, b3, b2);                 /* out -> b2 [n][HD] (v already cached) */
-            if (c->window[l]) PT(attn_swa); else PT(attn_glob);
+            if (gpu_pipe) {
+                int a = f->s->attn_idx[l];
+                const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
+                lfm_gpu_attn_qk_prep(e->gpu, b0, HD, b1, KVD, b2, KVD, L->q_norm, L->k_norm,
+                                     ifreq, f->s->kc[a], f->s->vc[a],
+                                     f->pos0, c->window[l], f->s->cap_a[a],
+                                     f->n, c->n_head, c->n_kv_head, c->head_dim, c->eps);
+                PT(qk_prep);
+                float sc = 1.0f / sqrtf((float)c->head_dim);
+                lfm_gpu_attn_flash(e->gpu, b0, HD, f->s->kc[a], f->s->vc[a], b3, c->n_head,
+                                   b2, HD, f->pos0, c->window[l], f->s->cap_a[a], sc,
+                                   f->n, c->n_head, c->n_kv_head, c->head_dim);
+                if (c->window[l]) PT(attn_swa); else PT(attn_glob);
+            } else {
+                PT(mm_attn);
+                ops_qk_prep(f, b0, b1, b2); PT(qk_prep);
+                ops_attention(f, b0, b3, b2);                 /* out -> b2 [n][HD] (v already cached) */
+                if (c->window[l]) PT(attn_swa); else PT(attn_glob);
+            }
             ops_quant(f, b2, HD, HD); PT(norm_q);
             mm_task t2[] = { { &L->o, b0, E } };
             ops_mm(f, t2, 1); PT(mm_attn);
@@ -327,7 +350,7 @@ static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
         ops_mm(f, t4, 1); PT(mm_ffn);
         ops_postnorm_res(f, b2, E, L->post_ffn_norm); PT(postnorm);
     }
-    if (gpu_pipe) lfm_gpu_sync(e->gpu);
+    if (gpu_pipe) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
     if (logits) { ops_head(f, logits); PT(head); }
 #undef PT
 }

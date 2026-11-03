@@ -51,5 +51,16 @@ int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
                   block_q8 *qa, int qstride, int n_tok, int K);
 int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, float *out, int ld_out,
                        float *conv_state, const float *conv_w, int n_tok, int E, int K);
+int lfm_gpu_attn_qk_prep(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
+                         const float *v, int ld_v, const float *q_norm, const float *k_norm,
+                         const float *ifreq, void *kc, void *vc,
+                         int pos0, int win, int cap_a,
+                         int n_tok, int H, int KV, int D, float eps);
+int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
+                       const void *kc, const void *vc,
+                       const float *gate, int ld_gate,
+                       float *out, int ld_out,
+                       int pos0, int win, int cap_a, float scale,
+                       int n_tok, int H, int KV, int D);
 
 #endif

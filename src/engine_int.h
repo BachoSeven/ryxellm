@@ -30,6 +30,9 @@ struct lfm_engine {
     float *b[4];               /* [B][maxout] scratch */
     double *inv_freq;          /* [head_dim/2]: global layers: base^(-2j/D) / rope_freqs[j] */
     double *inv_freq_swa;      /* [head_dim/2]: SWA layers: base_swa^(-2j/D) */
+    float *inv_freq_f32;       /* GPU USM float copy */
+    float *inv_freq_swa_f32;   /* GPU USM float copy */
+    int inv_freq_is_gpu;
     float *hlast;              /* [E] final normed hidden */
     block_q8K *hq;             /* [E/256] hlast quantized for the head */
     float *tmp;                /* [nt][E] row dequant scratch for the head */
