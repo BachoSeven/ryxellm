@@ -72,8 +72,8 @@ __kernel void gemm_q4_xmx_slm8(
     for (int b0 = 0; b0 < nb; b0 += 16) {
         const int bk = nb - b0 < 16 ? nb - b0 : 16;
         for (int idx = lid; idx < bk * 8; idx += 32) {
-            int bi = idx >> 3, tm = idx & 7;
-            if (tm < nbt) {
+            int bi = idx & 15, tm = idx >> 4;
+            if (bi < bk && tm < nbt) {
                 __global const uchar *ab = qa_bytes + (size_t)(tb + tm) * qstride_bytes + (size_t)(b0 + bi) * 40;
                 slm_d[bi][tm]    = *(__global const float *)ab;
                 slm_bias[bi][tm] = -8 * (int)(*(__global const short *)(ab + 4));
@@ -82,7 +82,7 @@ __kernel void gemm_q4_xmx_slm8(
                 slm_q[bi][2][tm] = qu.s2; slm_q[bi][3][tm] = qu.s3;
                 slm_q[bi][4][tm] = qu.s4; slm_q[bi][5][tm] = qu.s5;
                 slm_q[bi][6][tm] = qu.s6; slm_q[bi][7][tm] = qu.s7;
-            } else {
+            } else if (bi < bk) {
                 slm_d[bi][tm] = 0.0f; slm_bias[bi][tm] = 0;
                 for (int lk = 0; lk < 8; lk++) slm_q[bi][lk][tm] = 0;
             }
@@ -151,9 +151,9 @@ __kernel void gemm_q4_xmx_slm16(
     for (int b0 = 0; b0 < nb; b0 += 16) {
         const int bk = nb - b0 < 16 ? nb - b0 : 16;
         for (int idx = lid; idx < bk * 16; idx += 64) {
-            int bi = idx >> 4, ti = idx & 15;
+            int bi = idx & 15, ti = idx >> 4;
             int tile = ti >> 3, tm = ti & 7;
-            if (ti < nbt) {
+            if (bi < bk && ti < nbt) {
                 __global const uchar *ab = qa_bytes + (size_t)(tb + ti) * qstride_bytes + (size_t)(b0 + bi) * 40;
                 slm_d[bi][ti]    = *(__global const float *)ab;
                 slm_bias[bi][ti] = -8 * (int)(*(__global const short *)(ab + 4));
@@ -162,7 +162,7 @@ __kernel void gemm_q4_xmx_slm16(
                 slm_q[bi][tile][2][tm] = qu.s2; slm_q[bi][tile][3][tm] = qu.s3;
                 slm_q[bi][tile][4][tm] = qu.s4; slm_q[bi][tile][5][tm] = qu.s5;
                 slm_q[bi][tile][6][tm] = qu.s6; slm_q[bi][tile][7][tm] = qu.s7;
-            } else {
+            } else if (bi < bk) {
                 slm_d[bi][ti] = 0.0f; slm_bias[bi][ti] = 0;
                 for (int lk = 0; lk < 8; lk++) slm_q[bi][tile][lk][tm] = 0;
             }
@@ -244,9 +244,9 @@ __kernel void gemm_q4_xmx_slm32(
     for (int b0 = 0; b0 < nb; b0 += 8) {
         const int bk = nb - b0 < 8 ? nb - b0 : 8;
         for (int idx = lid; idx < bk * 32; idx += 64) {
-            int bi = idx >> 5, ti = idx & 31;
+            int bi = idx & 7, ti = idx >> 3;
             int tile = ti >> 3, tm = ti & 7;
-            if (ti < nbt) {
+            if (bi < bk && ti < nbt) {
                 __global const uchar *ab = qa_bytes + (size_t)(tb + ti) * qstride_bytes + (size_t)(b0 + bi) * 40;
                 slm_d[bi][ti]    = *(__global const float *)ab;
                 slm_bias[bi][ti] = -8 * (int)(*(__global const short *)(ab + 4));
@@ -255,7 +255,7 @@ __kernel void gemm_q4_xmx_slm32(
                 slm_q[bi][tile][2][tm] = qu.s2; slm_q[bi][tile][3][tm] = qu.s3;
                 slm_q[bi][tile][4][tm] = qu.s4; slm_q[bi][tile][5][tm] = qu.s5;
                 slm_q[bi][tile][6][tm] = qu.s6; slm_q[bi][tile][7][tm] = qu.s7;
-            } else {
+            } else if (bi < bk) {
                 slm_d[bi][ti] = 0.0f; slm_bias[bi][ti] = 0;
                 for (int lk = 0; lk < 8; lk++) slm_q[bi][tile][lk][tm] = 0;
             }

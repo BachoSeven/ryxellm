@@ -277,8 +277,9 @@ static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
             ops_postnorm_res(f, b2, E, L->post_attn_norm); PT(postnorm);
         } else {
             mm_task t1[] = { { &L->q, b0, HD }, { &L->k, b1, KVD }, { &L->v, b2, KVD }, { &L->gate, b3, c->n_head } };
-            ops_mm(f, t1, 4); PT(mm_attn);
+            ops_mm(f, t1, 4);
             if (gpu_pipe) lfm_gpu_sync(e->gpu);
+            PT(mm_attn);
             ops_qk_prep(f, b0, b1, b2); PT(qk_prep);
             ops_attention(f, b0, b3, b2);                 /* out -> b2 [n][HD] (v already cached) */
             if (c->window[l]) PT(attn_swa); else PT(attn_glob);
