@@ -163,6 +163,13 @@ static void job_norm_quant(fw_t *f, int t) {
     }
 }
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w) {
+    lfm_engine *e = f->e;
+    if (lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && !e->fp16) {
+        if (lfm_gpu_rmsnorm_quant(e->gpu, src, ld, w, e->qa, f->c->n_embd / QK, f->n, f->c->n_embd, f->c->eps) == 0) {
+            f->qstride = f->c->n_embd / QK;
+            return;
+        }
+    }
     f->src = src; f->ld_src = ld; f->w = w; f->qstride = f->c->n_embd / QK;
     run_tokens(f, job_norm_quant);
 }
@@ -175,6 +182,13 @@ static void job_quant(fw_t *f, int t) {
     }
 }
 void ops_quant(fw_t *f, const float *src, int ld, int k) {
+    lfm_engine *e = f->e;
+    if (lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && !e->fp16) {
+        if (lfm_gpu_quant(e->gpu, src, ld, e->qa, k / QK, f->n, k) == 0) {
+            f->qstride = k / QK;
+            return;
+        }
+    }
     f->src = src; f->ld_src = ld; f->k = k; f->qstride = k / QK;
     run_tokens(f, job_quant);
 }
@@ -195,6 +209,12 @@ static void job_postnorm_res(fw_t *f, int t) {
     for (; i < E; i++) x[i] += (src[i] * s) * w[i];
 }
 void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w) {
+    lfm_engine *e = f->e;
+    if (lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && !e->fp16) {
+        if (lfm_gpu_postnorm_res(e->gpu, e->x, f->c->n_embd, src, ld, w, f->n, f->c->n_embd, f->c->eps) == 0) {
+            return;
+        }
+    }
     f->src = src; f->ld_src = ld; f->w = w; run_tokens(f, job_postnorm_res);
 }
 
@@ -228,6 +248,13 @@ static void job_silu_mul_quant(fw_t *f, int t) {
     }
 }
 void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld) {
+    lfm_engine *e = f->e;
+    if (lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && !e->fp16) {
+        if (lfm_gpu_silu_mul_quant(e->gpu, g, ld, u, ld, e->qa, f->c->n_ff / QK, f->n, f->c->n_ff) == 0) {
+            f->qstride = f->c->n_ff / QK;
+            return;
+        }
+    }
     f->src = g; f->src2 = u; f->ld_src = ld; f->qstride = f->c->n_ff / QK;
     run_tokens(f, job_silu_mul_quant);
 }

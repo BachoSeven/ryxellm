@@ -312,3 +312,205 @@ __kernel void gemm_q4_xmx_slm32(
     if (nt_tiles > 2) WRITE_TILE8(16, s02, s12);
     if (nt_tiles > 3) WRITE_TILE8(24, s03, s13);
 }
+
+/* =========================================================================
+ * Full-Pipeline Level Zero Elementwise & Activation Kernels
+ * ========================================================================= */
+typedef struct __attribute__((packed)) {
+    float d;
+    short sigma;
+    char  qs[32];
+} gpu_block_q8;
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void rmsnorm_quant(
+    __global const float *x, int ldx,
+    __global const float *w,
+    __global uchar *qa_bytes, int qstride_bytes,
+    int n_tok, int E, float eps)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    __local float slm_sum[64];
+    const int lid = (int)get_local_id(0);
+    __global const float *xt = x + (size_t)tok * ldx;
+
+    float sum = 0.0f;
+    for (int i = lid; i < E; i += 64) {
+        float v = xt[i];
+        sum += v * v;
+    }
+    slm_sum[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int s = 32; s > 0; s >>= 1) {
+        if (lid < s) slm_sum[lid] += slm_sum[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_rms = rsqrt(slm_sum[0] / (float)E + eps);
+
+    const int nb = E >> 5;
+    for (int b = lid; b < nb; b += 64) {
+        int i0 = b << 5;
+        float norm_buf[32];
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float v = xt[i0 + j] * inv_rms * w[i0 + j];
+            norm_buf[j] = v;
+            float av = fabs(v);
+            if (av > amax) amax = av;
+        }
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        __global gpu_block_q8 *out_b = (__global gpu_block_q8 *)(qa_bytes + (size_t)tok * qstride_bytes + (size_t)b * 40);
+        out_b->d = d;
+        int sig = 0;
+        for (int j = 0; j < 32; j++) {
+            char q = convert_char_rte(norm_buf[j] * id);
+            out_b->qs[j] = q;
+            sig += (int)q;
+        }
+        out_b->sigma = (short)sig;
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void silu_mul_quant(
+    __global const float *gate, int ld_gate,
+    __global const float *up,   int ld_up,
+    __global uchar *qa_bytes,   int qstride_bytes,
+    int n_tok, int FF)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    const int lid = (int)get_local_id(0);
+    __global const float *gt = gate + (size_t)tok * ld_gate;
+    __global const float *ut = up   + (size_t)tok * ld_up;
+
+    const int nb = FF >> 5;
+    for (int b = lid; b < nb; b += 64) {
+        int i0 = b << 5;
+        float act_buf[32];
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float g = gt[i0 + j];
+            float u = ut[i0 + j];
+            float silu_g = g / (1.0f + exp(-g));
+            float v = silu_g * u;
+            act_buf[j] = v;
+            float av = fabs(v);
+            if (av > amax) amax = av;
+        }
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        __global gpu_block_q8 *out_b = (__global gpu_block_q8 *)(qa_bytes + (size_t)tok * qstride_bytes + (size_t)b * 40);
+        out_b->d = d;
+        int sig = 0;
+        for (int j = 0; j < 32; j++) {
+            char q = convert_char_rte(act_buf[j] * id);
+            out_b->qs[j] = q;
+            sig += (int)q;
+        }
+        out_b->sigma = (short)sig;
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void postnorm_res(
+    __global float *x, int ldx,
+    __global const float *res, int ld_res,
+    __global const float *w,
+    int n_tok, int E, float eps)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    __local float slm_sum[64];
+    const int lid = (int)get_local_id(0);
+    __global float *xt = x + (size_t)tok * ldx;
+    __global const float *rt = res + (size_t)tok * ld_res;
+
+    float sum = 0.0f;
+    for (int i = lid; i < E; i += 64) {
+        float v = rt[i];
+        sum += v * v;
+    }
+    slm_sum[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int s = 32; s > 0; s >>= 1) {
+        if (lid < s) slm_sum[lid] += slm_sum[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_rms = rsqrt(slm_sum[0] / (float)E + eps);
+
+    for (int i = lid; i < E; i += 64) {
+        xt[i] += (rt[i] * inv_rms) * w[i];
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void quant_q8(
+    __global const float *src, int ld_src,
+    __global uchar *qa_bytes, int qstride_bytes,
+    int n_tok, int K)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    const int lid = (int)get_local_id(0);
+    __global const float *st = src + (size_t)tok * ld_src;
+
+    const int nb = K >> 5;
+    for (int b = lid; b < nb; b += 64) {
+        int i0 = b << 5;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float av = fabs(st[i0 + j]);
+            if (av > amax) amax = av;
+        }
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        __global gpu_block_q8 *out_b = (__global gpu_block_q8 *)(qa_bytes + (size_t)tok * qstride_bytes + (size_t)b * 40);
+        out_b->d = d;
+        int sig = 0;
+        for (int j = 0; j < 32; j++) {
+            char q = convert_char_rte(st[i0 + j] * id);
+            out_b->qs[j] = q;
+            sig += (int)q;
+        }
+        out_b->sigma = (short)sig;
+    }
+}
+
+__kernel void short_conv_1d(
+    __global const float *in, int ld_in,
+    __global float *out, int ld_out,
+    __global float *conv_state,
+    __global const float *conv_w,
+    int n_tok, int E, int K)
+{
+    const int ch = (int)get_global_id(0);
+    if (ch >= E) return;
+
+    __global float *st = conv_state;
+    __global const float *w = conv_w + (size_t)ch * K;
+    float hist[16];
+    for (int k = 0; k < K - 1; k++) hist[k] = st[(size_t)k * E + ch];
+
+    for (int t = 0; t < n_tok; t++) {
+        __global const float *row = in + (size_t)t * ld_in;
+        float cur = row[ch] * row[2 * E + ch];
+        float acc = 0.0f;
+        for (int k = 0; k < K - 1; k++) acc = fma(w[k], hist[k], acc);
+        acc = fma(w[K - 1], cur, acc);
+        out[(size_t)t * ld_out + ch] = row[E + ch] * acc;
+        for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
+        hist[K - 2] = cur;
+    }
+    for (int k = 0; k < K - 1; k++) st[(size_t)k * E + ch] = hist[k];
+}

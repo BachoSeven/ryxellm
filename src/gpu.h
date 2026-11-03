@@ -21,6 +21,12 @@ int      lfm_gpu_available(void);
 lfm_gpu *lfm_gpu_new(void);
 void     lfm_gpu_free(lfm_gpu *g);
 
+/* Synchronize host with GPU command list (blocks until pending commands finish). */
+int lfm_gpu_sync(lfm_gpu *g);
+
+/* Insert an execution & cache barrier into the GPU command list. */
+int lfm_gpu_barrier(lfm_gpu *g);
+
 /* Parse LFMX_GPU environment default: 0 = off, 1 = auto, 2 = force. */
 int lfm_gpu_env_mode(void);
 int lfm_gpu_min_n(void);
@@ -29,5 +35,21 @@ int lfm_gpu_min_n(void);
  * Returns 0 on success, non-zero on error. */
 int lfm_gpu_mm(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                const block_q8 *qa, int qstride, int n_tok);
+
+/* Asynchronous variant: appends GEMM kernel + barrier without blocking host. */
+int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                     const block_q8 *qa, int qstride, int n_tok);
+
+/* Elementwise and activation pipeline kernels on Level Zero: */
+int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
+                          block_q8 *qa, int qstride, int n_tok, int E, float eps);
+int lfm_gpu_silu_mul_quant(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
+                           block_q8 *qa, int qstride, int n_tok, int FF);
+int lfm_gpu_postnorm_res(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
+                         const float *w, int n_tok, int E, float eps);
+int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
+                  block_q8 *qa, int qstride, int n_tok, int K);
+int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, float *out, int ld_out,
+                       float *conv_state, const float *conv_w, int n_tok, int E, int K);
 
 #endif

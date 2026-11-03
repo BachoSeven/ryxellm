@@ -53,12 +53,13 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->maxk = imax(imax(E, HD), FF);
     e->maxout = imax(imax(3 * E, FF), imax(HD, c->n_kv_head * c->head_dim));
     e->qstride = e->maxk / QK;
-    e->x = xalloc(sizeof(float) * (size_t)max_batch * E);
     if (e->gpu) {
+        e->x  = lfm_gpu_alloc_host(sizeof(float) * (size_t)max_batch * E, 4096, &e->x_is_gpu);
         e->qa = lfm_gpu_alloc_host(sizeof(block_q8) * (size_t)max_batch * e->qstride, 4096, &e->qa_is_gpu);
         for (int i = 0; i < 4; i++)
             e->b[i] = lfm_gpu_alloc_host(sizeof(float) * (size_t)max_batch * e->maxout, 4096, &e->b_is_gpu[i]);
     } else {
+        e->x  = xalloc(sizeof(float) * (size_t)max_batch * E);
         e->qa = xalloc(sizeof(block_q8) * (size_t)max_batch * e->qstride);
         for (int i = 0; i < 4; i++) e->b[i] = xalloc(sizeof(float) * (size_t)max_batch * e->maxout);
     }
@@ -86,10 +87,11 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
 void lfm_engine_free(lfm_engine *e) {
     if (!e) return;
     if (e->pool) pool_destroy(e->pool);
+    lfm_gpu_free_host(e->x, e->x_is_gpu);
     lfm_gpu_free_host(e->qa, e->qa_is_gpu);
     for (int i = 0; i < 4; i++) lfm_gpu_free_host(e->b[i], e->b_is_gpu[i]);
     if (e->gpu) lfm_gpu_free(e->gpu);
-    free(e->x); free(e->fa);
+    free(e->fa);
     free(e->hlast); free(e->hq); free(e->tmp); free(e->inv_freq); free(e->inv_freq_swa); free(e);
 }
 int lfm_engine_gpu_active(const lfm_engine *e) {
