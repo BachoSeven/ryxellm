@@ -879,6 +879,55 @@ static void test_stray_think_end_ignored(void) {
     free(buf);
 }
 
+static void test_markdown_line_width_and_code_block_comments(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 100, 50.0, 1000, NULL, NULL, 0.0);
+    st.cols = 120;
+
+    const char *md =
+        "## Build, test, run\n\n"
+        "```sh\n"
+        "# Download the GGUF model (~1 GB)\n"
+        "hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf --local-dir ./model\n\n"
+        "make                       # ./bin/lfmolith, ./tools/mkgguf\n"
+        "make check                 # 6 test suites (needs no model)\n"
+        "```\n"
+        "After building, run `#1` or `make check`.\n";
+
+    int len = (int)strlen(md);
+    for (int i = 0; i < len; ) {
+        int take = 1 + (i % 5);
+        if (i + take > len) take = len - i;
+        streamer_write(&st, md + i, take);
+        i += take;
+    }
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* 1. Actual heading must be present */
+    CHECK(strstr(buf, "Build, test, run") != NULL);
+
+    /* 2. Code comments inside code block must NOT have heading style */
+    const char *heading_s = "\033[1;38;2;255;255;255;48;2;30;100;210m";
+    const char *first_h = strstr(buf, heading_s);
+    CHECK(first_h != NULL);
+    /* There should be only 1 heading in the entire output */
+    const char *second_h = strstr(first_h + strlen(heading_s), heading_s);
+    CHECK(second_h == NULL);
+
+    /* 3. Code content must be present */
+    CHECK(strstr(buf, "make check") != NULL);
+    CHECK(strstr(buf, "# ./bin/lfmolith") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -896,5 +945,6 @@ int main(void) {
     test_tool_call_end_footer_and_answer();
     test_thinking_multi_turn_tool_flow();
     test_stray_think_end_ignored();
+    test_markdown_line_width_and_code_block_comments();
     DONE("test_streamer");
 }

@@ -1448,7 +1448,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         markdown_palette pal = streamer_get_palette(st->is_light, st->in_think);
 
         /* Check for markdown heading at line start (allow up to 3 leading spaces) */
-        if (st->at_line_start) {
+        if (st->at_line_start && !st->in_code_block) {
             const char *sp = p;
             while (sp < end && (*sp == ' ' || *sp == '\t') && (sp - p) < 4) sp++;
             if (sp < end && *sp == '#') {
@@ -1541,8 +1541,8 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 }
                 if (st->is_first_code_line && st->code_lang[0]) {
                     int tag_len = (int)strlen(st->code_lang) + 2;
-                    if (st->col + tag_len <= st->cols) {
-                        while (st->col < st->cols - tag_len) {
+                    if (st->col + tag_len <= st->cols - 2) {
+                        while (st->col < st->cols - tag_len - 2) {
                             fputc(' ', st->out);
                             st->col++;
                         }
@@ -1550,7 +1550,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                         st->col += tag_len;
                     }
                 }
-                while (st->col < st->cols) { fputc(' ', st->out); st->col++; }
+                fputs("\033[K", st->out);
                 fputs(pal.code_reset, st->out);
                 streamer_newline(st);
             }
@@ -1586,8 +1586,8 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             if (c == '\n') {
                 if (st->is_first_code_line && st->code_lang[0]) {
                     int tag_len = (int)strlen(st->code_lang) + 2;
-                    if (st->col + tag_len <= st->cols) {
-                        while (st->col < st->cols - tag_len) {
+                    if (st->col + tag_len <= st->cols - 2) {
+                        while (st->col < st->cols - tag_len - 2) {
                             fputc(' ', st->out);
                             st->col++;
                         }
@@ -1596,19 +1596,14 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                     }
                     st->is_first_code_line = 0;
                 }
-                while (st->col < st->cols) {
-                    fputc(' ', st->out);
-                    st->col++;
-                }
+                fputs("\033[K", st->out);
                 fputs(pal.code_reset, st->out);
                 streamer_newline(st);
                 st->code_line_start = 1;
+                st->at_line_start = 1;
             } else {
-                if (st->col >= st->cols - 1) {
-                    while (st->col < st->cols) {
-                        fputc(' ', st->out);
-                        st->col++;
-                    }
+                if (st->col >= st->cols - 2) {
+                    fputs("\033[K", st->out);
                     fputs(pal.code_reset, st->out);
                     streamer_newline(st);
                     fputs(pal.code_style, st->out);
@@ -1617,6 +1612,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 }
                 fputc(c, st->out);
                 if ((c & 0xc0) != 0x80) st->col++;
+                st->at_line_start = 0;
             }
             continue;
         }
@@ -1680,6 +1676,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             }
             if (st->col > 0 && st->col + 1 + wlen > st->cols - 2) {
                 streamer_newline(st);
+                st->at_line_start = 0;
                 p++;
                 continue;
             }
@@ -1700,6 +1697,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         char c = *p++;
         if (st->col >= st->cols - 2) {
             streamer_newline(st);
+            st->at_line_start = 0;
         }
         fputc(c, st->out);
         if ((c & 0xc0) != 0x80) st->col++;
