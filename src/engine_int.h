@@ -46,7 +46,7 @@ struct lfm_session {
     lfm_engine *e;
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
     int kv_eb;                 /* bytes per KV element: 2 (FP16) or 4 (FP32) */
-    int n_conv, n_attn;
+    int n_conv, n_attn, conv_is_gpu;
     float *conv;               /* [n_conv][(K-1)*E] */
     void **kc, **vc;           /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */
     int *cap_a, *win_a;        /* per attention layer: ring/global slot capacity & window size */

@@ -218,6 +218,7 @@ static int parse_bool(const char *v) {
 
 static int parse_gpu_mode(const char *v) {
     if (!v || !*v || !strcasecmp(v, "auto")) return 1;
+    if (!strcasecmp(v, "pipeline") || !strcmp(v, "3")) return 3;
     if (!strcasecmp(v, "force") || !strcasecmp(v, "always") || !strcmp(v, "2")) return 2;
     return parse_bool(v);
 }

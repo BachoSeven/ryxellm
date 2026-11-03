@@ -93,7 +93,8 @@ __kernel void gemm_q4_xmx_slm8(
                 const int b = b0 + bi;
                 uint4 pk0 = intel_sub_group_block_read4(wp0 + (size_t)b * 32);
                 uint8 wb0 = (uint8)(pk0 & 0x0f0f0f0fu, (pk0 >> 4) & 0x0f0f0f0fu);
-                float ws0 = vload_half(lane, dp0 + (size_t)b * 8);
+                ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
+                float ws0 = (float)as_half(raw_s0);
                 int8 qa0 = as_int8(vload8(0, &slm_q[bi][lane][0]));
                 int8 bz0 = vload8(0, &slm_bias[bi][0]);
                 float8 da0 = vload8(0, &slm_d[bi][0]);
@@ -101,7 +102,8 @@ __kernel void gemm_q4_xmx_slm8(
                 if (valid_g1) {
                     uint4 pk1 = intel_sub_group_block_read4(wp1 + (size_t)b * 32);
                     uint8 wb1 = (uint8)(pk1 & 0x0f0f0f0fu, (pk1 >> 4) & 0x0f0f0f0fu);
-                    float ws1 = vload_half(lane, dp1 + (size_t)b * 8);
+                    ushort raw_s1 = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)b * 8));
+                    float ws1 = (float)as_half(raw_s1);
                     s1 = fma(convert_float8(intel_sub_group_i8_u8_matrix_mad_k32(qa0, wb1, bz0)), da0 * ws1, s1);
                 }
             }
@@ -171,12 +173,14 @@ __kernel void gemm_q4_xmx_slm16(
                 const int b = b0 + bi;
                 uint4 pk0 = intel_sub_group_block_read4(wp0 + (size_t)b * 32);
                 uint8 wb0 = (uint8)(pk0 & 0x0f0f0f0fu, (pk0 >> 4) & 0x0f0f0f0fu);
-                float ws0 = vload_half(lane, dp0 + (size_t)b * 8);
+                ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
+                float ws0 = (float)as_half(raw_s0);
                 uint8 wb1; float ws1 = 0.0f;
                 if (valid_g1) {
                     uint4 pk1 = intel_sub_group_block_read4(wp1 + (size_t)b * 32);
                     wb1 = (uint8)(pk1 & 0x0f0f0f0fu, (pk1 >> 4) & 0x0f0f0f0fu);
-                    ws1 = vload_half(lane, dp1 + (size_t)b * 8);
+                    ushort raw_s1 = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)b * 8));
+                    ws1 = (float)as_half(raw_s1);
                 }
                 int8 qa0 = as_int8(vload8(0, &slm_q[bi][0][lane][0]));
                 int8 bz0 = vload8(0, &slm_bias[bi][0]);
@@ -262,12 +266,14 @@ __kernel void gemm_q4_xmx_slm32(
                 const int b = b0 + bi;
                 uint4 pk0 = intel_sub_group_block_read4(wp0 + (size_t)b * 32);
                 uint8 wb0 = (uint8)(pk0 & 0x0f0f0f0fu, (pk0 >> 4) & 0x0f0f0f0fu);
-                float ws0 = vload_half(lane, dp0 + (size_t)b * 8);
+                ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
+                float ws0 = (float)as_half(raw_s0);
                 uint8 wb1; float ws1 = 0.0f;
                 if (valid_g1) {
                     uint4 pk1 = intel_sub_group_block_read4(wp1 + (size_t)b * 32);
                     wb1 = (uint8)(pk1 & 0x0f0f0f0fu, (pk1 >> 4) & 0x0f0f0f0fu);
-                    ws1 = vload_half(lane, dp1 + (size_t)b * 8);
+                    ushort raw_s1 = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)b * 8));
+                    ws1 = (float)as_half(raw_s1);
                 }
 
                 int8 qa0 = as_int8(vload8(0, &slm_q[bi][0][lane][0]));

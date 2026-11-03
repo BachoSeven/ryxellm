@@ -131,6 +131,11 @@ static void run_tokens(fw_t *f, void (*fn)(fw_t *, int)) {
 }
 
 /* ---------- token jobs ---------- */
+static inline int gpu_pipeline_active(fw_t *f) {
+    lfm_engine *e = f->e;
+    return lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && f->n >= e->gpu_min_n && !e->fp16;
+}
+
 void ops_embed(fw_t *f, const int32_t *tok) {
     const int E = f->c->n_embd, nbk = E / 256;
     for (int t = 0; t < f->n; t++)
@@ -164,7 +169,7 @@ static void job_norm_quant(fw_t *f, int t) {
 }
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w) {
     lfm_engine *e = f->e;
-    if (lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && !e->fp16) {
+    if (gpu_pipeline_active(f)) {
         if (lfm_gpu_rmsnorm_quant(e->gpu, src, ld, w, e->qa, f->c->n_embd / QK, f->n, f->c->n_embd, f->c->eps) == 0) {
             f->qstride = f->c->n_embd / QK;
             return;
@@ -183,7 +188,7 @@ static void job_quant(fw_t *f, int t) {
 }
 void ops_quant(fw_t *f, const float *src, int ld, int k) {
     lfm_engine *e = f->e;
-    if (lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && !e->fp16) {
+    if (gpu_pipeline_active(f)) {
         if (lfm_gpu_quant(e->gpu, src, ld, e->qa, k / QK, f->n, k) == 0) {
             f->qstride = k / QK;
             return;
@@ -210,7 +215,7 @@ static void job_postnorm_res(fw_t *f, int t) {
 }
 void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w) {
     lfm_engine *e = f->e;
-    if (lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && !e->fp16) {
+    if (gpu_pipeline_active(f)) {
         if (lfm_gpu_postnorm_res(e->gpu, e->x, f->c->n_embd, src, ld, w, f->n, f->c->n_embd, f->c->eps) == 0) {
             return;
         }
@@ -249,7 +254,7 @@ static void job_silu_mul_quant(fw_t *f, int t) {
 }
 void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld) {
     lfm_engine *e = f->e;
-    if (lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && !e->fp16) {
+    if (gpu_pipeline_active(f)) {
         if (lfm_gpu_silu_mul_quant(e->gpu, g, ld, u, ld, e->qa, f->c->n_ff / QK, f->n, f->c->n_ff) == 0) {
             f->qstride = f->c->n_ff / QK;
             return;
@@ -347,9 +352,14 @@ static void mm_job(void *c, int tid, int nth) {
 }
 void ops_mm(fw_t *f, const mm_task *t, int nt) {
     lfm_engine *e = f->e;
-    if (lfm_engine_gpu_active(e) && (e->gpu_mode >= 2 || f->n >= e->gpu_min_n)) {
-        if (lfm_gpu_mm(e->gpu, t, nt, e->qa, f->qstride, f->n) == 0)
-            return;
+    if (lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n)) {
+        if (gpu_pipeline_active(f)) {
+            if (lfm_gpu_mm_async(e->gpu, t, nt, e->qa, f->qstride, f->n) == 0)
+                return;
+        } else {
+            if (lfm_gpu_mm(e->gpu, t, nt, e->qa, f->qstride, f->n) == 0)
+                return;
+        }
     }
     mmj_t j = { f, t, nt, 0 };
     for (int i = 0; i < nt; i++) j.total += t[i].m->out;
@@ -473,6 +483,12 @@ static void conv_job(void *c, int tid, int nth) {
         conv_range(f, j->in, j->out, lo, hi);
 }
 void ops_conv(fw_t *f, const float *in, float *out) {
+    lfm_engine *e = f->e;
+    if (gpu_pipeline_active(f)) {
+        float *st = f->s->conv + (size_t)f->s->conv_idx[f->layer] * (f->c->conv_k - 1) * f->c->n_embd;
+        if (lfm_gpu_short_conv(e->gpu, in, 3 * f->c->n_embd, out, f->c->n_embd, st, f->L->conv, f->n, f->c->n_embd, f->c->conv_k) == 0)
+            return;
+    }
     if (f->n <= 2 || pool_size(f->e->pool) == 1) {
         conv_range(f, in, out, 0, f->c->n_embd);
         return;

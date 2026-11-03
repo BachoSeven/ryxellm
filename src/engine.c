@@ -206,7 +206,12 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
     for (int l = 0; l < c->n_layer; l++) {
         if (c->kind[l] == L_CONV) s->conv_idx[l] = s->n_conv++; else s->attn_idx[l] = s->n_attn++;
     }
-    s->conv = calloc((size_t)s->n_conv * (c->conv_k - 1) * c->n_embd, sizeof(float));
+    if (e->gpu) {
+        s->conv = lfm_gpu_alloc_host(sizeof(float) * (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd, 4096, &s->conv_is_gpu);
+        if (s->conv) memset(s->conv, 0, sizeof(float) * (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd);
+    } else {
+        s->conv = calloc((size_t)s->n_conv * (c->conv_k - 1) * c->n_embd, sizeof(float));
+    }
     s->kc = calloc((size_t)s->n_attn, sizeof(void *));
     s->vc = calloc((size_t)s->n_attn, sizeof(void *));
     s->cap_a = calloc((size_t)s->n_attn, sizeof(int));
@@ -225,7 +230,8 @@ void lfm_session_free(lfm_session *s) {
     if (!s) return;
     for (int a = 0; s->kc && s->vc && a < s->n_attn; a++) { free(s->kc[a]); free(s->vc[a]); }
     free(s->kc); free(s->vc); free(s->cap_a); free(s->win_a);
-    free(s->conv); free(s->conv_idx); free(s->attn_idx); free(s->attn_part); free(s->ph);
+    lfm_gpu_free_host(s->conv, s->conv_is_gpu);
+    free(s->conv_idx); free(s->attn_idx); free(s->attn_part); free(s->ph);
     free(s);
 }
 void lfm_session_reset(lfm_session *s) {
@@ -247,7 +253,8 @@ size_t lfm_session_state_bytes(const lfm_session *s) {
 /* ---------- forward ---------- */
 static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
     lfm_engine *e = f->e; const lfm_config *c = f->c;
-    const int gpu_chunk = lfm_engine_gpu_active(e) && (e->gpu_mode >= 2 || f->n >= e->gpu_min_n);
+    const int gpu_chunk = lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n);
+    const int gpu_pipe = lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && f->n >= e->gpu_min_n && !e->fp16;
     pool_set_spin(e->pool, !gpu_chunk);
     const int E = c->n_embd, FF = c->n_ff, HD = c->n_head * c->head_dim, KVD = c->n_kv_head * c->head_dim;
     float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
@@ -271,6 +278,7 @@ static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
         } else {
             mm_task t1[] = { { &L->q, b0, HD }, { &L->k, b1, KVD }, { &L->v, b2, KVD }, { &L->gate, b3, c->n_head } };
             ops_mm(f, t1, 4); PT(mm_attn);
+            if (gpu_pipe) lfm_gpu_sync(e->gpu);
             ops_qk_prep(f, b0, b1, b2); PT(qk_prep);
             ops_attention(f, b0, b3, b2);                 /* out -> b2 [n][HD] (v already cached) */
             if (c->window[l]) PT(attn_swa); else PT(attn_glob);
@@ -287,6 +295,7 @@ static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
         ops_mm(f, t4, 1); PT(mm_ffn);
         ops_postnorm_res(f, b2, E, L->post_ffn_norm); PT(postnorm);
     }
+    if (gpu_pipe) lfm_gpu_sync(e->gpu);
     if (logits) { ops_head(f, logits); PT(head); }
 #undef PT
 }

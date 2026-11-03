@@ -453,6 +453,7 @@ int lfm_gpu_env_mode(void) {
     const char *s = getenv("LFMX_GPU");
     if (s && *s) {
         if (!strcmp(s, "0") || !strcasecmp(s, "off") || !strcasecmp(s, "false") || !strcasecmp(s, "no")) return 0;
+        if (!strcmp(s, "3") || !strcasecmp(s, "pipeline")) return 3;
         if (!strcmp(s, "2") || !strcasecmp(s, "force") || !strcasecmp(s, "always")) return 2;
         return 1;
     }
