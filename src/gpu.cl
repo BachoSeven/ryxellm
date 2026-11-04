@@ -592,24 +592,40 @@ __kernel void short_conv_1d(
     int n_tok, int E, int K)
 {
     const int ch = (int)get_global_id(0);
-    if (ch >= E) return;
+    const int t  = (int)get_group_id(1);
+    if (ch >= E || t >= n_tok) return;
 
     __global float *st = conv_state;
     __global const float *w = conv_w + (size_t)ch * K;
-    float hist[16];
-    for (int k = 0; k < K - 1; k++) hist[k] = st[(size_t)k * E + ch];
+    __global const float *row = in + (size_t)t * ld_in;
+    float cur = row[ch] * row[2 * E + ch];
 
-    for (int t = 0; t < n_tok; t++) {
-        __global const float *row = in + (size_t)t * ld_in;
-        float cur = row[ch] * row[2 * E + ch];
-        float acc = 0.0f;
-        for (int k = 0; k < K - 1; k++) acc = fma(w[k], hist[k], acc);
-        acc = fma(w[K - 1], cur, acc);
-        out[(size_t)t * ld_out + ch] = row[E + ch] * acc;
-        for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
-        hist[K - 2] = cur;
+    float acc = 0.0f;
+    for (int k = 0; k < K - 1; k++) {
+        int lag = (K - 1) - k;
+        int past_t = t - lag;
+        float past_val;
+        if (past_t >= 0) {
+            __global const float *past_row = in + (size_t)past_t * ld_in;
+            past_val = past_row[ch] * past_row[2 * E + ch];
+        } else {
+            int st_idx = past_t + (K - 1);
+            past_val = st[(size_t)st_idx * E + ch];
+        }
+        acc = fma(w[k], past_val, acc);
     }
-    for (int k = 0; k < K - 1; k++) st[(size_t)k * E + ch] = hist[k];
+    acc = fma(w[K - 1], cur, acc);
+    out[(size_t)t * ld_out + ch] = row[E + ch] * acc;
+
+    if (t == n_tok - 1) {
+        for (int k = 0; k < K - 1; k++) {
+            int past_t = (n_tok - 1) - ((K - 2) - k);
+            if (past_t >= 0) {
+                __global const float *past_row = in + (size_t)past_t * ld_in;
+                st[(size_t)k * E + ch] = past_row[ch] * past_row[2 * E + ch];
+            }
+        }
+    }
 }
 
 /* Fused Q/K per-head RMSNorm, Rotary Position Embedding (RoPE), and FP16 KV-Cache Store. */
@@ -697,7 +713,7 @@ __kernel void attn_flash(
     int n_tok, int H, int KV, int D)
 {
     const int h = (int)get_group_id(0);   // query head 0..H-1
-    const int t = (int)get_group_id(1);   // query token 0..n_tok-1
+    const int t = (int)get_group_id(1) * 8 + (int)get_sub_group_id(); // query token 0..n_tok-1
     if (h >= H || t >= n_tok) return;
 
     const int lane = (int)get_sub_group_local_id(); // 0..7
@@ -729,8 +745,8 @@ __kernel void attn_flash(
         float score = sub_group_broadcast(sub_group_reduce_add(dot_p), 0u) * scale;
 
         float m_new = score > m ? score : m;
-        float alpha = exp(m - m_new);
-        float beta  = exp(score - m_new);
+        float alpha = native_exp(m - m_new);
+        float beta  = native_exp(score - m_new);
         l = l * alpha + beta;
         m = m_new;
 
@@ -740,12 +756,476 @@ __kernel void attn_flash(
         acc1 = acc1 * alpha + v1 * beta;
     }
 
-    float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+    float inv_l = l > 0.0f ? native_recip(l) : 0.0f;
     float g_val = gate[(size_t)t * ld_gate + h];
-    float sig = 1.0f / (1.0f + exp(-g_val));
+    float sig = native_recip(1.0f + native_exp(-g_val));
     float sc = inv_l * sig;
 
     __global float *out_h = out + (size_t)t * ld_out + (size_t)h * D;
     vstore8(acc0 * sc, 0, out_h + i0);
     vstore8(acc1 * sc, 0, out_h + i1);
+}
+
+/* =========================================================================
+ * Hardware Systolic FP16 DPAS GEMM & Activation Kernels
+ * ========================================================================= */
+
+#define SELECT_TASK_F16(wg) \
+    __global const uint *b_ptr = b_ptr0; \
+    __global float      *y     = y0;     \
+    int out_rows = out_rows4.s0, ldy = ldy4.s0, local_wg = (wg); \
+    if ((wg) >= wg_end.s0) { \
+        if ((wg) < wg_end.s1) { \
+            b_ptr = b_ptr1; y = y1; \
+            out_rows = out_rows4.s1; ldy = ldy4.s1; local_wg = (wg) - wg_end.s0; \
+        } else if ((wg) < wg_end.s2) { \
+            b_ptr = b_ptr2; y = y2; \
+            out_rows = out_rows4.s2; ldy = ldy4.s2; local_wg = (wg) - wg_end.s1; \
+        } else { \
+            b_ptr = b_ptr3; y = y3; \
+            out_rows = out_rows4.s3; ldy = ldy4.s3; local_wg = (wg) - wg_end.s2; \
+        } \
+    }
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemm_f16_systolic_64x128(
+    __global const uint *b_ptr0, __global float *y0,
+    __global const uint *b_ptr1, __global float *y1,
+    __global const uint *b_ptr2, __global float *y2,
+    __global const uint *b_ptr3, __global float *y3,
+    __global const half * restrict A, int ld_a,
+    int4 wg_end, int4 out_rows4, int4 ldy4,
+    int K, int n_tok)
+{
+    __local uint slm_a[64][32];
+
+    SELECT_TASK_F16((int)get_group_id(1));
+
+    const int sg_id = get_sub_group_id();       /* 0..7 */
+    const int lane  = get_sub_group_local_id(); /* 0..7 */
+    const int lid   = sg_id * 8 + lane;         /* 0..63 */
+
+    const int m_half = sg_id >> 2;              /* 0 for sg 0..3; 1 for sg 4..7 */
+    const int sg_in_half = sg_id & 3;           /* 0..3 */
+
+    const int wg_m = (int)get_group_id(0) * 64; /* token offset along X */
+    const int wg_n = local_wg * 128;            /* column offset within selected task along Y */
+
+    const int col_grp0 = (wg_n + sg_in_half * 32) / 8;
+    const int b32 = col_grp0 >> 2;
+    const size_t b_block_stride = (size_t)(K >> 4) * 256;
+    __global const uint *b_block = b_ptr + (size_t)b32 * b_block_stride;
+
+    float8 c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+    float8 c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+    float8 c20 = 0.0f, c21 = 0.0f, c22 = 0.0f, c23 = 0.0f;
+    float8 c30 = 0.0f, c31 = 0.0f, c32 = 0.0f, c33 = 0.0f;
+
+    const int k_tiles = K >> 6;
+
+    for (int kt = 0; kt < k_tiles; kt++) {
+        const int tok_row = lid;
+        const int m_idx = wg_m + tok_row;
+        if (m_idx < n_tok) {
+            __global const uint *src_u = (__global const uint *)(A + (size_t)m_idx * ld_a + (kt * 64));
+            vstore8(vload8(0, src_u + 0),  0, &slm_a[tok_row][0]);
+            vstore8(vload8(0, src_u + 8),  0, &slm_a[tok_row][8]);
+            vstore8(vload8(0, src_u + 16), 0, &slm_a[tok_row][16]);
+            vstore8(vload8(0, src_u + 24), 0, &slm_a[tok_row][24]);
+        } else {
+            uint8 zero = 0u;
+            vstore8(zero, 0, &slm_a[tok_row][0]);
+            vstore8(zero, 0, &slm_a[tok_row][8]);
+            vstore8(zero, 0, &slm_a[tok_row][16]);
+            vstore8(zero, 0, &slm_a[tok_row][24]);
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int tok_base = m_half * 32;
+
+        int8 cur_b0 = as_int8(intel_sub_group_block_read8(b_block + (size_t)(kt * 4 + 0) * 256 + 0));
+        int8 cur_b1 = as_int8(intel_sub_group_block_read8(b_block + (size_t)(kt * 4 + 0) * 256 + 64));
+        int8 cur_b2 = as_int8(intel_sub_group_block_read8(b_block + (size_t)(kt * 4 + 0) * 256 + 128));
+        int8 cur_b3 = as_int8(intel_sub_group_block_read8(b_block + (size_t)(kt * 4 + 0) * 256 + 192));
+
+        #pragma unroll
+        for (int step = 0; step < 4; step++) {
+            const int k_off = step * 8 + lane;
+
+            int8 next_b0, next_b1, next_b2, next_b3;
+            if (step < 3) {
+                const int next_kb = (kt * 4) + step + 1;
+                __global const uint *next_bp = b_block + (size_t)next_kb * 256;
+                next_b0 = as_int8(intel_sub_group_block_read8(next_bp + 0));
+                next_b1 = as_int8(intel_sub_group_block_read8(next_bp + 64));
+                next_b2 = as_int8(intel_sub_group_block_read8(next_bp + 128));
+                next_b3 = as_int8(intel_sub_group_block_read8(next_bp + 192));
+            }
+
+            int8 a0, a1, a2, a3;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                ((uint *)&a0)[r] = slm_a[tok_base + 0  + r][k_off];
+                ((uint *)&a1)[r] = slm_a[tok_base + 8  + r][k_off];
+                ((uint *)&a2)[r] = slm_a[tok_base + 16 + r][k_off];
+                ((uint *)&a3)[r] = slm_a[tok_base + 24 + r][k_off];
+            }
+
+            c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, cur_b0, c00);
+            c01 = intel_sub_group_f16_f16_matrix_mad_k16(a0, cur_b1, c01);
+            c02 = intel_sub_group_f16_f16_matrix_mad_k16(a0, cur_b2, c02);
+            c03 = intel_sub_group_f16_f16_matrix_mad_k16(a0, cur_b3, c03);
+
+            c10 = intel_sub_group_f16_f16_matrix_mad_k16(a1, cur_b0, c10);
+            c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1, cur_b1, c11);
+            c12 = intel_sub_group_f16_f16_matrix_mad_k16(a1, cur_b2, c12);
+            c13 = intel_sub_group_f16_f16_matrix_mad_k16(a1, cur_b3, c13);
+
+            c20 = intel_sub_group_f16_f16_matrix_mad_k16(a2, cur_b0, c20);
+            c21 = intel_sub_group_f16_f16_matrix_mad_k16(a2, cur_b1, c21);
+            c22 = intel_sub_group_f16_f16_matrix_mad_k16(a2, cur_b2, c22);
+            c23 = intel_sub_group_f16_f16_matrix_mad_k16(a2, cur_b3, c23);
+
+            c30 = intel_sub_group_f16_f16_matrix_mad_k16(a3, cur_b0, c30);
+            c31 = intel_sub_group_f16_f16_matrix_mad_k16(a3, cur_b1, c31);
+            c32 = intel_sub_group_f16_f16_matrix_mad_k16(a3, cur_b2, c32);
+            c33 = intel_sub_group_f16_f16_matrix_mad_k16(a3, cur_b3, c33);
+
+            if (step < 3) {
+                cur_b0 = next_b0;
+                cur_b1 = next_b1;
+                cur_b2 = next_b2;
+                cur_b3 = next_b3;
+            }
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    const int tok_out_base = wg_m + m_half * 32;
+
+    #define STORE_4TILES_Y(col_offset, cv0, cv1, cv2, cv3) do { \
+        int out_col = wg_n + sg_in_half * 32 + (col_offset) + lane; \
+        if (out_col < out_rows) { \
+            float v0[8] = { (cv0).s0, (cv0).s1, (cv0).s2, (cv0).s3, (cv0).s4, (cv0).s5, (cv0).s6, (cv0).s7 }; \
+            float v1[8] = { (cv1).s0, (cv1).s1, (cv1).s2, (cv1).s3, (cv1).s4, (cv1).s5, (cv1).s6, (cv1).s7 }; \
+            float v2[8] = { (cv2).s0, (cv2).s1, (cv2).s2, (cv2).s3, (cv2).s4, (cv2).s5, (cv2).s6, (cv2).s7 }; \
+            float v3[8] = { (cv3).s0, (cv3).s1, (cv3).s2, (cv3).s3, (cv3).s4, (cv3).s5, (cv3).s6, (cv3).s7 }; \
+            for (int r = 0; r < 8; r++) { \
+                if (tok_out_base + 0  + r < n_tok) y[(size_t)(tok_out_base + 0  + r) * ldy + out_col] = v0[r]; \
+                if (tok_out_base + 8  + r < n_tok) y[(size_t)(tok_out_base + 8  + r) * ldy + out_col] = v1[r]; \
+                if (tok_out_base + 16 + r < n_tok) y[(size_t)(tok_out_base + 16 + r) * ldy + out_col] = v2[r]; \
+                if (tok_out_base + 24 + r < n_tok) y[(size_t)(tok_out_base + 24 + r) * ldy + out_col] = v3[r]; \
+            } \
+        } \
+    } while (0)
+
+    STORE_4TILES_Y(0,  c00, c10, c20, c30);
+    STORE_4TILES_Y(8,  c01, c11, c21, c31);
+    STORE_4TILES_Y(16, c02, c12, c22, c32);
+    STORE_4TILES_Y(24, c03, c13, c23, c33);
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemm_f16_gate_up_silu_64x64(
+    __global const half * restrict A, int ld_a,
+    __global const uint * restrict b_gate,
+    __global const uint * restrict b_up,
+    __global half * restrict dst, int ld_dst,
+    int M, int K, int N)
+{
+    __local uint slm_a[64][32];
+
+    const int sg_id = get_sub_group_id();       /* 0..7 */
+    const int lane  = get_sub_group_local_id(); /* 0..7 */
+    const int lid   = sg_id * 8 + lane;         /* 0..63 */
+
+    const int m_half = sg_id >> 2;              /* 0 for sg 0..3; 1 for sg 4..7 */
+    const int sg_in_half = sg_id & 3;           /* 0..3 */
+
+    const int wg_m = (int)get_group_id(0) * 64; /* token offset along X */
+    const int wg_n = (int)get_group_id(1) * 64; /* column offset along Y */
+
+    const int b32 = (wg_n / 32) + (sg_in_half >> 1);
+    const int sub_g0 = (sg_in_half & 1) ? 2 : 0;
+    const int sub_g1 = sub_g0 + 1;
+
+    const size_t b_block_stride = (size_t)(K >> 4) * 256;
+    __global const uint *bg_block = b_gate + (size_t)b32 * b_block_stride;
+    __global const uint *bu_block = b_up   + (size_t)b32 * b_block_stride;
+
+    /* 8 accumulators for Gate, 8 for Up (16 total = 128 floats = 512 bytes) */
+    float8 cg00 = 0.0f, cg01 = 0.0f;
+    float8 cg10 = 0.0f, cg11 = 0.0f;
+    float8 cg20 = 0.0f, cg21 = 0.0f;
+    float8 cg30 = 0.0f, cg31 = 0.0f;
+
+    float8 cu00 = 0.0f, cu01 = 0.0f;
+    float8 cu10 = 0.0f, cu11 = 0.0f;
+    float8 cu20 = 0.0f, cu21 = 0.0f;
+    float8 cu30 = 0.0f, cu31 = 0.0f;
+
+    const int k_tiles = K >> 6;
+
+    for (int kt = 0; kt < k_tiles; kt++) {
+        const int tok_row = lid;
+        const int m_idx = wg_m + tok_row;
+        if (m_idx < M) {
+            __global const uint *src_u = (__global const uint *)(A + (size_t)m_idx * ld_a + (kt * 64));
+            vstore8(vload8(0, src_u + 0),  0, &slm_a[tok_row][0]);
+            vstore8(vload8(0, src_u + 8),  0, &slm_a[tok_row][8]);
+            vstore8(vload8(0, src_u + 16), 0, &slm_a[tok_row][16]);
+            vstore8(vload8(0, src_u + 24), 0, &slm_a[tok_row][24]);
+        } else {
+            uint8 zero = 0u;
+            vstore8(zero, 0, &slm_a[tok_row][0]);
+            vstore8(zero, 0, &slm_a[tok_row][8]);
+            vstore8(zero, 0, &slm_a[tok_row][16]);
+            vstore8(zero, 0, &slm_a[tok_row][24]);
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int tok_base = m_half * 32;
+
+        #pragma unroll
+        for (int step = 0; step < 4; step++) {
+            const int kb = (kt * 4) + step;
+            const int k_off = step * 8 + lane;
+
+            __global const uint *cur_bg = bg_block + (size_t)kb * 256;
+            __global const uint *cur_bu = bu_block + (size_t)kb * 256;
+
+            int8 bg0 = as_int8(intel_sub_group_block_read8(cur_bg + sub_g0 * 64));
+            int8 bg1 = as_int8(intel_sub_group_block_read8(cur_bg + sub_g1 * 64));
+            int8 bu0 = as_int8(intel_sub_group_block_read8(cur_bu + sub_g0 * 64));
+            int8 bu1 = as_int8(intel_sub_group_block_read8(cur_bu + sub_g1 * 64));
+
+            int8 a0, a1, a2, a3;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                ((uint *)&a0)[r] = slm_a[tok_base + 0  + r][k_off];
+                ((uint *)&a1)[r] = slm_a[tok_base + 8  + r][k_off];
+                ((uint *)&a2)[r] = slm_a[tok_base + 16 + r][k_off];
+                ((uint *)&a3)[r] = slm_a[tok_base + 24 + r][k_off];
+            }
+
+            cg00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bg0, cg00);
+            cg01 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bg1, cg01);
+            cg10 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bg0, cg10);
+            cg11 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bg1, cg11);
+            cg20 = intel_sub_group_f16_f16_matrix_mad_k16(a2, bg0, cg20);
+            cg21 = intel_sub_group_f16_f16_matrix_mad_k16(a2, bg1, cg21);
+            cg30 = intel_sub_group_f16_f16_matrix_mad_k16(a3, bg0, cg30);
+            cg31 = intel_sub_group_f16_f16_matrix_mad_k16(a3, bg1, cg31);
+
+            cu00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bu0, cu00);
+            cu01 = intel_sub_group_f16_f16_matrix_mad_k16(a0, bu1, cu01);
+            cu10 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bu0, cu10);
+            cu11 = intel_sub_group_f16_f16_matrix_mad_k16(a1, bu1, cu11);
+            cu20 = intel_sub_group_f16_f16_matrix_mad_k16(a2, bu0, cu20);
+            cu21 = intel_sub_group_f16_f16_matrix_mad_k16(a2, bu1, cu21);
+            cu30 = intel_sub_group_f16_f16_matrix_mad_k16(a3, bu0, cu30);
+            cu31 = intel_sub_group_f16_f16_matrix_mad_k16(a3, bu1, cu31);
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    #define SILU_OP(g, u) ((g) * native_recip(1.0f + native_exp(-(g))) * (u))
+
+    float8 act00 = SILU_OP(cg00, cu00), act01 = SILU_OP(cg01, cu01);
+    float8 act10 = SILU_OP(cg10, cu10), act11 = SILU_OP(cg11, cu11);
+    float8 act20 = SILU_OP(cg20, cu20), act21 = SILU_OP(cg21, cu21);
+    float8 act30 = SILU_OP(cg30, cu30), act31 = SILU_OP(cg31, cu31);
+
+    #undef SILU_OP
+
+    const int tok_out_base = wg_m + m_half * 32;
+    const int col_out_base = wg_n + (sg_in_half >> 1) * 32 + ((sg_in_half & 1) ? 16 : 0);
+
+    #define STORE_ACT2(col_offset, av0, av1, av2, av3) do { \
+        int out_col = col_out_base + (col_offset) + lane; \
+        if (out_col < N) { \
+            float v0[8] = { (av0).s0, (av0).s1, (av0).s2, (av0).s3, (av0).s4, (av0).s5, (av0).s6, (av0).s7 }; \
+            float v1[8] = { (av1).s0, (av1).s1, (av1).s2, (av1).s3, (av1).s4, (av1).s5, (av1).s6, (av1).s7 }; \
+            float v2[8] = { (av2).s0, (av2).s1, (av2).s2, (av2).s3, (av2).s4, (av2).s5, (av2).s6, (av2).s7 }; \
+            float v3[8] = { (av3).s0, (av3).s1, (av3).s2, (av3).s3, (av3).s4, (av3).s5, (av3).s6, (av3).s7 }; \
+            for (int r = 0; r < 8; r++) { \
+                if (tok_out_base + 0  + r < M) dst[(size_t)(tok_out_base + 0  + r) * ld_dst + out_col] = convert_half(v0[r]); \
+                if (tok_out_base + 8  + r < M) dst[(size_t)(tok_out_base + 8  + r) * ld_dst + out_col] = convert_half(v1[r]); \
+                if (tok_out_base + 16 + r < M) dst[(size_t)(tok_out_base + 16 + r) * ld_dst + out_col] = convert_half(v2[r]); \
+                if (tok_out_base + 24 + r < M) dst[(size_t)(tok_out_base + 24 + r) * ld_dst + out_col] = convert_half(v3[r]); \
+            } \
+        } \
+    } while (0)
+
+    STORE_ACT2(0, act00, act10, act20, act30);
+    STORE_ACT2(8, act01, act11, act21, act31);
+
+    #undef STORE_ACT2
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void rmsnorm_to_f16(
+    __global const float *x, int ldx,
+    __global const float *w,
+    __global half *dst, int ld_dst,
+    int n_tok, int E, float eps)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    __local float slm_sum[8];
+    const int sg_id = get_sub_group_id();       /* 0..7 */
+    const int lane  = get_sub_group_local_id(); /* 0..7 */
+    const int lid   = sg_id * 8 + lane;         /* 0..63 */
+
+    __global const float *xt = x + (size_t)tok * ldx;
+    __global half *dt        = dst + (size_t)tok * ld_dst;
+
+    float sum = 0.0f;
+    for (int i = lid * 8; i < E; i += 512) {
+        float8 v = vload8(0, xt + i);
+        sum = fma(v.s0, v.s0, sum); sum = fma(v.s1, v.s1, sum);
+        sum = fma(v.s2, v.s2, sum); sum = fma(v.s3, v.s3, sum);
+        sum = fma(v.s4, v.s4, sum); sum = fma(v.s5, v.s5, sum);
+        sum = fma(v.s6, v.s6, sum); sum = fma(v.s7, v.s7, sum);
+    }
+    float sg_sum = sub_group_reduce_add(sum);
+    if (lane == 0) slm_sum[sg_id] = sg_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg_id == 0) {
+        float s = slm_sum[lane];
+        float total = sub_group_reduce_add(s);
+        if (lane == 0) slm_sum[0] = rsqrt(total / (float)E + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float inv_rms = slm_sum[0];
+    for (int i = lid * 8; i < E; i += 512) {
+        float8 v = vload8(0, xt + i);
+        float8 wv = vload8(0, w + i);
+        float8 norm = v * inv_rms * wv;
+        vstore8(convert_half8(norm), 0, dt + i);
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void fused_add_rmsnorm_f16(
+    __global float *x, int ldx,
+    __global const float *res, int ld_res,
+    __global const float *post_w,
+    __global const float *next_w,
+    __global half *dst, int ld_dst,
+    int n_tok, int E, float eps)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    __local float slm_sum[8];
+    const int sg_id = get_sub_group_id();       /* 0..7 */
+    const int lane  = get_sub_group_local_id(); /* 0..7 */
+    const int lid   = sg_id * 8 + lane;         /* 0..63 */
+
+    __global float *xt        = x   + (size_t)tok * ldx;
+    __global const float *rt  = res + (size_t)tok * ld_res;
+    __global half *dt         = dst + (size_t)tok * ld_dst;
+
+    float sum_res = 0.0f;
+    for (int i = lid * 8; i < E; i += 512) {
+        float8 r = vload8(0, rt + i);
+        sum_res = fma(r.s0, r.s0, sum_res); sum_res = fma(r.s1, r.s1, sum_res);
+        sum_res = fma(r.s2, r.s2, sum_res); sum_res = fma(r.s3, r.s3, sum_res);
+        sum_res = fma(r.s4, r.s4, sum_res); sum_res = fma(r.s5, r.s5, sum_res);
+        sum_res = fma(r.s6, r.s6, sum_res); sum_res = fma(r.s7, r.s7, sum_res);
+    }
+    float sg_res = sub_group_reduce_add(sum_res);
+    if (lane == 0) slm_sum[sg_id] = sg_res;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg_id == 0) {
+        float s = slm_sum[lane];
+        float total = sub_group_reduce_add(s);
+        if (lane == 0) slm_sum[0] = rsqrt(total / (float)E + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float inv_rms_res = slm_sum[0];
+
+    float sum_x = 0.0f;
+    for (int i = lid * 8; i < E; i += 512) {
+        float8 v = vload8(0, xt + i);
+        float8 r = vload8(0, rt + i);
+        float8 pw = vload8(0, post_w + i);
+        float8 new_v = v + (r * inv_rms_res) * pw;
+        vstore8(new_v, 0, xt + i);
+
+        sum_x = fma(new_v.s0, new_v.s0, sum_x); sum_x = fma(new_v.s1, new_v.s1, sum_x);
+        sum_x = fma(new_v.s2, new_v.s2, sum_x); sum_x = fma(new_v.s3, new_v.s3, sum_x);
+        sum_x = fma(new_v.s4, new_v.s4, sum_x); sum_x = fma(new_v.s5, new_v.s5, sum_x);
+        sum_x = fma(new_v.s6, new_v.s6, sum_x); sum_x = fma(new_v.s7, new_v.s7, sum_x);
+    }
+    float sg_x = sub_group_reduce_add(sum_x);
+    if (lane == 0) slm_sum[sg_id] = sg_x;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg_id == 0) {
+        float s = slm_sum[lane];
+        float total = sub_group_reduce_add(s);
+        if (lane == 0) slm_sum[0] = rsqrt(total / (float)E + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float inv_rms_x = slm_sum[0];
+
+    for (int i = lid * 8; i < E; i += 512) {
+        float8 new_v = vload8(0, xt + i);
+        float8 nw = vload8(0, next_w + i);
+        float8 norm = new_v * inv_rms_x * nw;
+        vstore8(convert_half8(norm), 0, dt + i);
+    }
+}
+
+__kernel void silu_mul_to_f16(
+    __global const float *gate, int ld_gate,
+    __global const float *up,   int ld_up,
+    __global half *dst,         int ld_dst,
+    int n_tok, int FF)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    const int lid = (int)get_local_id(0);
+    __global const float *gt = gate + (size_t)tok * ld_gate;
+    __global const float *ut = up   + (size_t)tok * ld_up;
+    __global half *dt        = dst  + (size_t)tok * ld_dst;
+
+    for (int i = lid * 8; i < FF; i += 512) {
+        float8 g = vload8(0, gt + i);
+        float8 u = vload8(0, ut + i);
+        float8 sig = native_recip(1.0f + native_exp(-g));
+        float8 res = g * sig * u;
+        vstore8(convert_half8(res), 0, dt + i);
+    }
+}
+
+__kernel void quant_to_f16(
+    __global const float *src, int ld_src,
+    __global half *dst, int ld_dst,
+    int n_tok, int K)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    const int lid = (int)get_local_id(0);
+    __global const float *st = src + (size_t)tok * ld_src;
+    __global half *dt        = dst + (size_t)tok * ld_dst;
+
+    for (int i = lid * 8; i < K; i += 512) {
+        float8 v = vload8(0, st + i);
+        vstore8(convert_half8(v), 0, dt + i);
+    }
 }

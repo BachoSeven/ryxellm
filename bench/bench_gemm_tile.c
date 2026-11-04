@@ -30,7 +30,7 @@ typedef struct {
     ze_context_handle_t ctx;
     ze_command_list_handle_t cl;
     ze_module_handle_t mod;
-    ze_kernel_handle_t krn[5]; /* 32, 64, 64_opt, 128, 256 */
+    ze_kernel_handle_t krn[7]; /* 32, 64, 64_opt, 64_r64, 64_tokfirst, 128, 256 */
 } gpu_bench_ctx;
 
 static void init_gpu(gpu_bench_ctx *g) {
@@ -58,16 +58,17 @@ static void init_gpu(gpu_bench_ctx *g) {
     };
     CHECK_ZE(zeModuleCreate(g->ctx, g->dev, &md, &g->mod, NULL));
 
-    const char *k_names[5] = { "gemm_q4_tile32", "gemm_q4_tile64", "gemm_q4_tile64_opt", "gemm_q4_tile128", "gemm_q4_tile256" };
-    for (int i = 0; i < 5; i++) {
+    const char *k_names[7] = { "gemm_q4_tile32", "gemm_q4_tile64", "gemm_q4_tile64_opt", "gemm_q4_tile64_r64", "gemm_q4_tile64_tokfirst", "gemm_q4_tile128", "gemm_q4_tile256" };
+    for (int i = 0; i < 7; i++) {
         ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = k_names[i] };
         CHECK_ZE(zeKernelCreate(g->mod, &kd, &g->krn[i]));
-        CHECK_ZE(zeKernelSetGroupSize(g->krn[i], 64, 1, 1));
+        int lsize = (i == 3) ? 32 : 64;
+        CHECK_ZE(zeKernelSetGroupSize(g->krn[i], lsize, 1, 1));
     }
 }
 
 static void free_gpu(gpu_bench_ctx *g) {
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 7; i++) {
         if (g->krn[i]) zeKernelDestroy(g->krn[i]);
     }
     if (g->mod) zeModuleDestroy(g->mod);
@@ -166,8 +167,8 @@ static void test_gemm_config(gpu_bench_ctx *g, int M, int K, int B) {
     double t_cpu = (get_time_sec() - t_cpu0) * 1000.0;
     printf("done in %.1f ms.\n", t_cpu);
 
-    const int tile_sizes[5] = { 32, 64, 64, 128, 256 };
-    const char *tile_names[5] = { "Tile 32  ", "Tile 64  ", "Tile 64opt", "Tile 128 ", "Tile 256 " };
+    const int tile_sizes[7] = { 32, 64, 64, 64, 64, 128, 256 };
+    const char *tile_names[7] = { "Tile 32  ", "Tile 64  ", "Tile 64opt", "Tile 64r64", "Tile 64tokf", "Tile 128 ", "Tile 256 " };
 
     printf("%-11s | %9s | %10s | %10s | %10s | %11s | %10s\n",
            "Kernel", "Latency", "Speedup", "DRAM Read", "Eff. BW", "Throughput", "Max Error");
@@ -175,7 +176,7 @@ static void test_gemm_config(gpu_bench_ctx *g, int M, int K, int B) {
 
     double baseline_ms = 0.0;
 
-    for (int k_idx = 0; k_idx < 5; k_idx++) {
+    for (int k_idx = 0; k_idx < 7; k_idx++) {
         const int ttile = tile_sizes[k_idx];
         ze_kernel_handle_t krn = g->krn[k_idx];
 
@@ -195,11 +196,18 @@ static void test_gemm_config(gpu_bench_ctx *g, int M, int K, int B) {
         CHECK_ZE(zeKernelSetArgumentValue(krn, 7, sizeof(qstride_bytes), &qstride_bytes));
         CHECK_ZE(zeKernelSetArgumentValue(krn, 8, sizeof(n_tok), &n_tok));
 
-        ze_group_count_t gc = {
-            .groupCountX = (uint32_t)((M + 127) / 128),
-            .groupCountY = (uint32_t)((B + ttile - 1) / ttile),
-            .groupCountZ = 1
-        };
+        int rtile = (k_idx == 3) ? 64 : 128;
+        ze_group_count_t gc;
+        if (k_idx == 4) {
+            /* tokfirst: X = tokens, Y = rows */
+            gc.groupCountX = (uint32_t)((B + ttile - 1) / ttile);
+            gc.groupCountY = (uint32_t)((M + rtile - 1) / rtile);
+            gc.groupCountZ = 1;
+        } else {
+            gc.groupCountX = (uint32_t)((M + rtile - 1) / rtile);
+            gc.groupCountY = (uint32_t)((B + ttile - 1) / ttile);
+            gc.groupCountZ = 1;
+        }
 
         /* Correctness check */
         memset(y_gpu, 0, y_bytes);
@@ -269,6 +277,9 @@ int main(int argc, char **argv) {
 
     /* Test 4: Square projection layer (M = 2048, K = 2048) at B = 512 */
     test_gemm_config(&g, 2048, 2048, 512);
+
+    /* Test 5: FFN Down projection (M = 2048, K = 7680) at B = 512 */
+    test_gemm_config(&g, 2048, 7680, 512);
 
     free_gpu(&g);
     return 0;

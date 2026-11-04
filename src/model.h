@@ -23,7 +23,7 @@ typedef struct {
     int eps_from_meta, base_from_meta, base_swa_from_meta, window_from_meta, swa_pattern_from_meta, ctx_from_meta;
 } lfm_config;
 
-typedef struct { const block_q4_0 *w; const uint8_t *qs; const uint16_t *d; int in, out; } qmat;
+typedef struct { const block_q4_0 *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out; } qmat;
 
 typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
@@ -46,6 +46,9 @@ typedef struct {
     void *repack_buf;
     size_t repack_bytes;
     int repack_is_gpu;
+    uint32_t *fp16_b_buf;
+    size_t fp16_b_bytes;
+    int fp16_b_is_gpu;
     float *conv_buf;
 } lfm_model;
 

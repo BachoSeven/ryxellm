@@ -156,7 +156,7 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
 static qmat mk(const gguf_file *g, int l, const char *suffix) {
     char nm[96]; snprintf(nm, sizeof nm, "blk.%d.%s", l, suffix);
     const gguf_tensor *t = gguf_find_tensor(g, nm);
-    qmat m = { t ? (const block_q4_0 *)t->data : NULL, NULL, NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0 };
+    qmat m = { t ? (const block_q4_0 *)t->data : NULL, NULL, NULL, NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0 };
     return m;
 }
 static const float *vec(const gguf_file *g, int l, const char *suffix) {
@@ -167,7 +167,7 @@ static const float *vec(const gguf_file *g, int l, const char *suffix) {
 
 static size_t qmat_gb(const qmat *qm) { return qm->w ? (size_t)((qm->out + 7) / 8) * (size_t)(qm->in / QK) : 0; }
 
-typedef struct { qmat *qm; uint8_t *qs; uint16_t *d; int groups; } rp_entry;
+typedef struct { qmat *qm; uint8_t *qs; uint16_t *d; uint32_t *fp16_b; int groups; } rp_entry;
 typedef struct { rp_entry *ent; int n_ent, total_groups; pool *p; } rp_ctx;
 
 static void repack_job(void *c, int tid, int nt) {
@@ -186,20 +186,25 @@ static void repack_job(void *c, int tid, int nt) {
             if (rows > take * 8) rows = take * 8;
             repack_q4_0(qm->w + (size_t)row0 * nb, nb, rows,
                         e->qs + (size_t)g0 * nb * 128, e->d + (size_t)g0 * nb * 8);
+            if (e->fp16_b) {
+                repack_q4_0_f16(qm->w + (size_t)row0 * nb, nb, rows, row0, e->fp16_b);
+            }
             g += take;
         }
     }
 }
 
-static void qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, rp_entry *ent, int *n_ent, int *tot_grp) {
+static void qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f16_p, rp_entry *ent, int *n_ent, int *tot_grp) {
     if (!qm->w) return;
     int nb = qm->in / QK, groups = (qm->out + 7) / 8;
     qm->qs = *qs_p; qm->d = *d_p;
-    ent[*n_ent] = (rp_entry){ qm, *qs_p, *d_p, groups };
+    qm->fp16_b = (f16_p && *f16_p) ? *f16_p : NULL;
+    ent[*n_ent] = (rp_entry){ qm, *qs_p, *d_p, (uint32_t *)qm->fp16_b, groups };
     (*n_ent)++;
     *tot_grp += groups;
     *qs_p += (size_t)groups * nb * 128;
     *d_p  += (size_t)groups * nb * 8;
+    if (f16_p && *f16_p) *f16_p += (size_t)groups * nb * 128;
 }
 
 int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
@@ -246,6 +251,14 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     m->repack_qs = (uint8_t *)slab;
     m->repack_d  = (uint16_t *)((uint8_t *)slab + qs_bytes);
 
+    size_t f16_bytes = ((total_gb ? total_gb * 128 * sizeof(uint32_t) : 64) + 4095) & ~(size_t)4095;
+    size_t f16_align = f16_bytes >= (1u << 21) ? (1u << 21) : 64;
+    size_t f16_alloc = f16_align == (1u << 21) ? ((f16_bytes + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : f16_bytes;
+    if (m->repack_is_gpu) {
+        m->fp16_b_buf = (uint32_t *)lfm_gpu_alloc_host(f16_alloc, f16_align, &m->fp16_b_is_gpu);
+        m->fp16_b_bytes = f16_alloc;
+    }
+
     if (n_conv > 0) {
         const int E = m->cfg.n_embd, K = m->cfg.conv_k;
         void *cb = NULL;
@@ -270,20 +283,21 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     if (!ent) { lfm_model_close(m); ERR("out of memory"); }
     int n_ent = 0, tot_grp = 0;
     uint8_t *qs_cur = m->repack_qs; uint16_t *d_cur = m->repack_d;
+    uint32_t *f16_cur = m->fp16_b_buf;
     for (int l = 0; l < m->cfg.n_layer; l++) {
         lfm_layer *y = &m->layer[l];
-        qmat_plan_repack(&y->ffn_gate, &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
-        qmat_plan_repack(&y->ffn_up,   &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
-        qmat_plan_repack(&y->ffn_down, &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+        qmat_plan_repack(&y->ffn_gate, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+        qmat_plan_repack(&y->ffn_up,   &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+        qmat_plan_repack(&y->ffn_down, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
         if (m->cfg.kind[l] == L_CONV) {
-            qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
-            qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
         } else {
-            qmat_plan_repack(&y->q,    &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
-            qmat_plan_repack(&y->k,    &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
-            qmat_plan_repack(&y->v,    &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
-            qmat_plan_repack(&y->o,    &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
-            qmat_plan_repack(&y->gate, &qs_cur, &d_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->q,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->k,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->v,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->o,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+            qmat_plan_repack(&y->gate, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
         }
     }
     int rth = total_gb >= 65536 ? pool_default_threads() : 1;
@@ -293,8 +307,11 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         pool_run(rp, repack_job, &rc);
         pool_destroy(rp);
     } else {
-        for (int i = 0; i < n_ent; i++)
+        for (int i = 0; i < n_ent; i++) {
             repack_q4_0(ent[i].qm->w, ent[i].qm->in / QK, ent[i].qm->out, ent[i].qs, ent[i].d);
+            if (ent[i].fp16_b)
+                repack_q4_0_f16(ent[i].qm->w, ent[i].qm->in / QK, ent[i].qm->out, 0, ent[i].fp16_b);
+        }
     }
     free(ent);
 
@@ -306,6 +323,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
 
 void lfm_model_close(lfm_model *m) {
     lfm_gpu_free_host(m->repack_buf, m->repack_is_gpu);
+    if (m->fp16_b_buf) lfm_gpu_free_host(m->fp16_b_buf, m->fp16_b_is_gpu);
     free(m->conv_buf);
     if (m->owns_gguf) gguf_close(&m->gguf);
     memset(m, 0, sizeof *m);

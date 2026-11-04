@@ -53,6 +53,11 @@ dot2x4_q4_fn quant_pick_q4_kernel2x4(void);
  * `qs_dst` holds ((out + 7) / 8) * nb * 128 bytes; `d_dst` holds ((out + 7) / 8) * nb * 8 uint16_t. */
 void repack_q4_0(const block_q4_0 *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst);
 
+/* Repack `out` rows of `nb` Q4_0 blocks into FP16 column-packed layout for Intel Arc DPAS systolic GEMM.
+ * `fp16_b_base` is the base of the allocated buffer; row0 is the starting row offset in that buffer.
+ * Each 32 columns are grouped contiguously across K/16 slices of 256 uint32s. */
+void repack_q4_0_f16(const block_q4_0 *w, int nb, int rows, int row0, uint32_t *fp16_b_base);
+
 /* Eight weight rows at once from 8-row repacked Q4_0 using unsigned nibbles + Q8 sigma correction. */
 typedef void (*dot8_q4_fn)(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
 void dot8_q4_0_ref(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);

@@ -364,6 +364,46 @@ void repack_q4_0(const block_q4_0 *w, int nb, int out, uint8_t *qs_dst, uint16_t
     }
 }
 
+void repack_q4_0_f16(const block_q4_0 *w, int nb, int rows, int row0, uint32_t *fp16_b_base) {
+    int k_blocks = nb * 2; /* nb * 32 / 16 */
+    size_t b_block_stride = (size_t)k_blocks * 256;
+
+    for (int r = 0; r < rows; r++) {
+        int global_row = row0 + r;
+        int b32 = global_row / 32;
+        int sub_g = (global_row % 32) / 8;
+        int lane = global_row % 8;
+
+        uint32_t *dst = fp16_b_base + (size_t)b32 * b_block_stride + sub_g * 64 + lane;
+        const block_q4_0 *row_w = w + (size_t)r * nb;
+
+        for (int b = 0; b < nb; b++) {
+            float d = lf_f16_to_f32(row_w[b].d);
+            const uint8_t *qs = row_w[b].qs;
+
+            int kb0 = 2 * b;
+            uint32_t *d0 = dst + (size_t)kb0 * 256;
+            for (int i = 0; i < 8; i++) {
+                float v0 = ((float)(qs[2 * i + 0] & 15) - 8.0f) * d;
+                float v1 = ((float)(qs[2 * i + 1] & 15) - 8.0f) * d;
+                uint16_t h0 = lf_f32_to_f16(v0);
+                uint16_t h1 = lf_f32_to_f16(v1);
+                d0[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            }
+
+            int kb1 = 2 * b + 1;
+            uint32_t *d1 = dst + (size_t)kb1 * 256;
+            for (int i = 0; i < 8; i++) {
+                float v0 = ((float)(qs[2 * i + 0] >> 4) - 8.0f) * d;
+                float v1 = ((float)(qs[2 * i + 1] >> 4) - 8.0f) * d;
+                uint16_t h0 = lf_f32_to_f16(v0);
+                uint16_t h1 = lf_f32_to_f16(v1);
+                d1[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            }
+        }
+    }
+}
+
 void dot8_q4_0_ref(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {
     float sum[8] = { 0 };
     for (int b = 0; b < nb; b++) {

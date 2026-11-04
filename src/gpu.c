@@ -70,6 +70,12 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_short_conv;
     ze_kernel_handle_t krn_attn_qk_prep;
     ze_kernel_handle_t krn_attn_flash;
+    ze_kernel_handle_t krn_f16_systolic;
+    ze_kernel_handle_t krn_rmsnorm_f16;
+    ze_kernel_handle_t krn_fused_add_rmsnorm_f16;
+    ze_kernel_handle_t krn_silu_mul_f16;
+    ze_kernel_handle_t krn_gemm_gate_up_silu_f16;
+    ze_kernel_handle_t krn_quant_f16;
 };
 
 static int env_explicitly_off(void) {
@@ -203,6 +209,12 @@ lfm_gpu *lfm_gpu_new(void) {
     ze_kernel_desc_t k_conv  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "short_conv_1d" };
     ze_kernel_desc_t k_qk    = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "attn_qk_prep" };
     ze_kernel_desc_t k_fa    = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "attn_flash" };
+    ze_kernel_desc_t k_f16   = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_f16_systolic_64x128" };
+    ze_kernel_desc_t k_norm_f16 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "rmsnorm_to_f16" };
+    ze_kernel_desc_t k_fused_norm = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "fused_add_rmsnorm_f16" };
+    ze_kernel_desc_t k_silu_f16 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "silu_mul_to_f16" };
+    ze_kernel_desc_t k_gu_silu  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_f16_gate_up_silu_64x64" };
+    ze_kernel_desc_t k_q_f16    = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "quant_to_f16" };
 
     if (g_ze.KernelCreate(g_ze.mod, &kd8,   &g->krn8)  != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd16,  &g->krn16) != ZE_RESULT_SUCCESS ||
@@ -215,6 +227,12 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelCreate(g_ze.mod, &k_conv,  &g->krn_short_conv) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_qk,    &g->krn_attn_qk_prep) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_fa,    &g->krn_attn_flash) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &k_f16,   &g->krn_f16_systolic) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &k_norm_f16, &g->krn_rmsnorm_f16) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &k_fused_norm, &g->krn_fused_add_rmsnorm_f16) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &k_silu_f16, &g->krn_silu_mul_f16) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &k_gu_silu,  &g->krn_gemm_gate_up_silu_f16) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &k_q_f16,    &g->krn_quant_f16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn8,  32, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn16, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn32, 64, 1, 1) != ZE_RESULT_SUCCESS ||
@@ -225,7 +243,13 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelSetGroupSize(g->krn_quant_q8, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_short_conv, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_attn_qk_prep, 64, 1, 1) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelSetGroupSize(g->krn_attn_flash,   8,  1, 1) != ZE_RESULT_SUCCESS) {
+        g_ze.KernelSetGroupSize(g->krn_attn_flash,   64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn_f16_systolic, 64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn_rmsnorm_f16,  64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn_fused_add_rmsnorm_f16, 64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn_silu_mul_f16, 64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn_gemm_gate_up_silu_f16, 64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn_quant_f16,    64, 1, 1) != ZE_RESULT_SUCCESS) {
         lfm_gpu_free(g);
         return NULL;
     }
@@ -245,6 +269,12 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_short_conv)     g_ze.KernelDestroy(g->krn_short_conv);
     if (g->krn_attn_qk_prep)   g_ze.KernelDestroy(g->krn_attn_qk_prep);
     if (g->krn_attn_flash)     g_ze.KernelDestroy(g->krn_attn_flash);
+    if (g->krn_f16_systolic)   g_ze.KernelDestroy(g->krn_f16_systolic);
+    if (g->krn_rmsnorm_f16)    g_ze.KernelDestroy(g->krn_rmsnorm_f16);
+    if (g->krn_fused_add_rmsnorm_f16) g_ze.KernelDestroy(g->krn_fused_add_rmsnorm_f16);
+    if (g->krn_silu_mul_f16)   g_ze.KernelDestroy(g->krn_silu_mul_f16);
+    if (g->krn_gemm_gate_up_silu_f16) g_ze.KernelDestroy(g->krn_gemm_gate_up_silu_f16);
+    if (g->krn_quant_f16)      g_ze.KernelDestroy(g->krn_quant_f16);
     if (g->cl)    g_ze.CommandListDestroy(g->cl);
     free(g);
 }
@@ -406,7 +436,7 @@ int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, float *out, int l
     g_ze.KernelSetArgumentValue(g->krn_short_conv, 7, sizeof(e_dim), &e_dim);
     g_ze.KernelSetArgumentValue(g->krn_short_conv, 8, sizeof(k_dim), &k_dim);
     uint32_t wg = (uint32_t)((E + 63) / 64);
-    ze_group_count_t gc = { wg, 1, 1 };
+    ze_group_count_t gc = { wg, (uint32_t)n_tok, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_short_conv, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
     return lfm_gpu_barrier(g);
@@ -472,8 +502,156 @@ int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
     g_ze.KernelSetArgumentValue(g->krn_attn_flash, 13, sizeof(h_dim), &h_dim);
     g_ze.KernelSetArgumentValue(g->krn_attn_flash, 14, sizeof(kv_dim), &kv_dim);
     g_ze.KernelSetArgumentValue(g->krn_attn_flash, 15, sizeof(d_dim), &d_dim);
-    ze_group_count_t gc = { (uint32_t)H, (uint32_t)n_tok, 1 };
+    ze_group_count_t gc = { (uint32_t)H, (uint32_t)((n_tok + 7) / 8), 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_attn_flash, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_mm_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                         const void *ha, int ld_ha, int n_tok) {
+    if (!g || !g->krn_f16_systolic || n_tasks < 1 || n_tasks > 4 || n_tok < 1) return -1;
+    const int rtile = 128;
+    const void *b_ptr[4] = { NULL, NULL, NULL, NULL };
+    void *y[4] = { NULL, NULL, NULL, NULL };
+    int32_t wg_end[4] = { 0 }, out_rows[4] = { 0 }, ldy[4] = { 0 };
+    int32_t cum_wg = 0;
+    for (int i = 0; i < 4; i++) {
+        const mm_task *t = &tasks[i < n_tasks ? i : 0];
+        b_ptr[i] = t->m->fp16_b;
+        y[i] = t->y;
+        out_rows[i] = i < n_tasks ? t->m->out : 0;
+        ldy[i] = t->ld;
+        if (i < n_tasks) cum_wg += (t->m->out + rtile - 1) / rtile;
+        wg_end[i] = cum_wg;
+    }
+    if (cum_wg <= 0) return 0;
+    int32_t K = tasks[0].m->in;
+    int32_t nt = n_tok, ld = ld_ha;
+
+    for (uint32_t i = 0; i < 4; i++) {
+        g_ze.KernelSetArgumentValue(g->krn_f16_systolic, i * 2 + 0, sizeof(void *), &b_ptr[i]);
+        g_ze.KernelSetArgumentValue(g->krn_f16_systolic, i * 2 + 1, sizeof(void *), &y[i]);
+    }
+    g_ze.KernelSetArgumentValue(g->krn_f16_systolic, 8, sizeof(void *), &ha);
+    g_ze.KernelSetArgumentValue(g->krn_f16_systolic, 9, sizeof(ld), &ld);
+    g_ze.KernelSetArgumentValue(g->krn_f16_systolic, 10, sizeof(int32_t) * 4, wg_end);
+    g_ze.KernelSetArgumentValue(g->krn_f16_systolic, 11, sizeof(int32_t) * 4, out_rows);
+    g_ze.KernelSetArgumentValue(g->krn_f16_systolic, 12, sizeof(int32_t) * 4, ldy);
+    g_ze.KernelSetArgumentValue(g->krn_f16_systolic, 13, sizeof(K), &K);
+    g_ze.KernelSetArgumentValue(g->krn_f16_systolic, 14, sizeof(nt), &nt);
+
+    ze_group_count_t gc = {
+        .groupCountX = (uint32_t)((n_tok + 63) / 64),
+        .groupCountY = (uint32_t)cum_wg,
+        .groupCountZ = 1
+    };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_f16_systolic, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_mm_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                   const void *ha, int ld_ha, int n_tok) {
+    if (lfm_gpu_mm_f16_async(g, tasks, n_tasks, ha, ld_ha, n_tok) != 0) return -1;
+    return lfm_gpu_sync(g);
+}
+
+int lfm_gpu_rmsnorm_f16(lfm_gpu *g, const float *x, int ldx, const float *w,
+                        void *dst, int ld_dst, int n_tok, int E, float eps) {
+    if (!g || !g->krn_rmsnorm_f16 || n_tok < 1) return -1;
+    int32_t nt = n_tok, e_dim = E, ld_x = ldx, ld_d = ld_dst;
+    g_ze.KernelSetArgumentValue(g->krn_rmsnorm_f16, 0, sizeof(void *), &x);
+    g_ze.KernelSetArgumentValue(g->krn_rmsnorm_f16, 1, sizeof(ld_x), &ld_x);
+    g_ze.KernelSetArgumentValue(g->krn_rmsnorm_f16, 2, sizeof(void *), &w);
+    g_ze.KernelSetArgumentValue(g->krn_rmsnorm_f16, 3, sizeof(void *), &dst);
+    g_ze.KernelSetArgumentValue(g->krn_rmsnorm_f16, 4, sizeof(ld_d), &ld_d);
+    g_ze.KernelSetArgumentValue(g->krn_rmsnorm_f16, 5, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(g->krn_rmsnorm_f16, 6, sizeof(e_dim), &e_dim);
+    g_ze.KernelSetArgumentValue(g->krn_rmsnorm_f16, 7, sizeof(eps), &eps);
+    ze_group_count_t gc = { (uint32_t)n_tok, 1, 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_rmsnorm_f16, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_fused_add_rmsnorm_f16(lfm_gpu *g, float *x, int ldx,
+                                  const float *res, int ld_res,
+                                  const float *post_w, const float *next_w,
+                                  void *dst, int ld_dst, int n_tok, int E, float eps) {
+    if (!g || !g->krn_fused_add_rmsnorm_f16 || n_tok < 1) return -1;
+    int32_t lx = ldx, lr = ld_res, ld = ld_dst, nt = n_tok, e_dim = E;
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 0, sizeof(void *), &x);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 1, sizeof(lx), &lx);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 2, sizeof(void *), &res);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 3, sizeof(lr), &lr);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 4, sizeof(void *), &post_w);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 5, sizeof(void *), &next_w);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 6, sizeof(void *), &dst);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 7, sizeof(ld), &ld);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 8, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 9, sizeof(e_dim), &e_dim);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_f16, 10, sizeof(eps), &eps);
+    ze_group_count_t gc = { (uint32_t)n_tok, 1, 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_fused_add_rmsnorm_f16, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_silu_mul_f16(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
+                         void *dst, int ld_dst, int n_tok, int FF) {
+    if (!g || !g->krn_silu_mul_f16 || n_tok < 1) return -1;
+    int32_t nt = n_tok, ff_dim = FF, ldg = ld_gate, ldu = ld_up, ldd = ld_dst;
+    g_ze.KernelSetArgumentValue(g->krn_silu_mul_f16, 0, sizeof(void *), &gate);
+    g_ze.KernelSetArgumentValue(g->krn_silu_mul_f16, 1, sizeof(ldg), &ldg);
+    g_ze.KernelSetArgumentValue(g->krn_silu_mul_f16, 2, sizeof(void *), &up);
+    g_ze.KernelSetArgumentValue(g->krn_silu_mul_f16, 3, sizeof(ldu), &ldu);
+    g_ze.KernelSetArgumentValue(g->krn_silu_mul_f16, 4, sizeof(void *), &dst);
+    g_ze.KernelSetArgumentValue(g->krn_silu_mul_f16, 5, sizeof(ldd), &ldd);
+    g_ze.KernelSetArgumentValue(g->krn_silu_mul_f16, 6, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(g->krn_silu_mul_f16, 7, sizeof(ff_dim), &ff_dim);
+    ze_group_count_t gc = { (uint32_t)n_tok, 1, 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_silu_mul_f16, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_gemm_gate_up_silu_f16_async(lfm_gpu *g, const void *ha, int ld_ha,
+                                       const void *b_gate, const void *b_up,
+                                       void *dst, int ld_dst, int n_tok, int K, int FF) {
+    if (!g || !g->krn_gemm_gate_up_silu_f16 || n_tok < 1) return -1;
+    int32_t ld_a = ld_ha, ldd = ld_dst, nt = n_tok, k_dim = K, ff_dim = FF;
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 0, sizeof(void *), &ha);
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 1, sizeof(ld_a), &ld_a);
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 2, sizeof(void *), &b_gate);
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 3, sizeof(void *), &b_up);
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 4, sizeof(void *), &dst);
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 5, sizeof(ldd), &ldd);
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 6, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 7, sizeof(k_dim), &k_dim);
+    g_ze.KernelSetArgumentValue(g->krn_gemm_gate_up_silu_f16, 8, sizeof(ff_dim), &ff_dim);
+    ze_group_count_t gc = {
+        .groupCountX = (uint32_t)((n_tok + 63) / 64),
+        .groupCountY = (uint32_t)((FF + 63) / 64),
+        .groupCountZ = 1
+    };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_gemm_gate_up_silu_f16, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_quant_f16(lfm_gpu *g, const float *src, int ld_src,
+                      void *dst, int ld_dst, int n_tok, int K) {
+    if (!g || !g->krn_quant_f16 || n_tok < 1) return -1;
+    int32_t nt = n_tok, k_dim = K, lds = ld_src, ldd = ld_dst;
+    g_ze.KernelSetArgumentValue(g->krn_quant_f16, 0, sizeof(void *), &src);
+    g_ze.KernelSetArgumentValue(g->krn_quant_f16, 1, sizeof(lds), &lds);
+    g_ze.KernelSetArgumentValue(g->krn_quant_f16, 2, sizeof(void *), &dst);
+    g_ze.KernelSetArgumentValue(g->krn_quant_f16, 3, sizeof(ldd), &ldd);
+    g_ze.KernelSetArgumentValue(g->krn_quant_f16, 4, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(g->krn_quant_f16, 5, sizeof(k_dim), &k_dim);
+    ze_group_count_t gc = { (uint32_t)n_tok, 1, 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_quant_f16, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
     return lfm_gpu_barrier(g);
 }
@@ -546,6 +724,37 @@ int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
                        int n_tok, int H, int KV, int D) {
     (void)g; (void)q; (void)ld_q; (void)kc; (void)vc; (void)gate; (void)ld_gate; (void)out; (void)ld_out;
     (void)pos0; (void)win; (void)cap_a; (void)scale; (void)n_tok; (void)H; (void)KV; (void)D;
+    return -1;
+}
+int lfm_gpu_mm_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                         const void *ha, int ld_ha, int n_tok) {
+    (void)g; (void)tasks; (void)n_tasks; (void)ha; (void)ld_ha; (void)n_tok;
+    return -1;
+}
+int lfm_gpu_mm_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                   const void *ha, int ld_ha, int n_tok) {
+    (void)g; (void)tasks; (void)n_tasks; (void)ha; (void)ld_ha; (void)n_tok;
+    return -1;
+}
+int lfm_gpu_rmsnorm_f16(lfm_gpu *g, const float *x, int ldx, const float *w,
+                        void *dst, int ld_dst, int n_tok, int E, float eps) {
+    (void)g; (void)x; (void)ldx; (void)w; (void)dst; (void)ld_dst; (void)n_tok; (void)E; (void)eps;
+    return -1;
+}
+int lfm_gpu_silu_mul_f16(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
+                         void *dst, int ld_dst, int n_tok, int FF) {
+    (void)g; (void)gate; (void)ld_gate; (void)up; (void)ld_up; (void)dst; (void)ld_dst; (void)n_tok; (void)FF;
+    return -1;
+}
+int lfm_gpu_gemm_gate_up_silu_f16_async(lfm_gpu *g, const void *ha, int ld_ha,
+                                       const void *b_gate, const void *b_up,
+                                       void *dst, int ld_dst, int n_tok, int K, int FF) {
+    (void)g; (void)ha; (void)ld_ha; (void)b_gate; (void)b_up; (void)dst; (void)ld_dst; (void)n_tok; (void)K; (void)FF;
+    return -1;
+}
+int lfm_gpu_quant_f16(lfm_gpu *g, const float *src, int ld_src,
+                      void *dst, int ld_dst, int n_tok, int K) {
+    (void)g; (void)src; (void)ld_src; (void)dst; (void)ld_dst; (void)n_tok; (void)K;
     return -1;
 }
 

@@ -49,6 +49,25 @@ int lfm_gpu_postnorm_res(lfm_gpu *g, float *x, int ldx, const float *res, int ld
                          const float *w, int n_tok, int E, float eps);
 int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
                   block_q8 *qa, int qstride, int n_tok, int K);
+
+/* Systolic FP16 DPAS routines for prefill (n_tok >= 64): */
+int lfm_gpu_mm_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                   const void *ha, int ld_ha, int n_tok);
+int lfm_gpu_mm_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                         const void *ha, int ld_ha, int n_tok);
+int lfm_gpu_rmsnorm_f16(lfm_gpu *g, const float *x, int ldx, const float *w,
+                        void *dst, int ld_dst, int n_tok, int E, float eps);
+int lfm_gpu_fused_add_rmsnorm_f16(lfm_gpu *g, float *x, int ldx,
+                                  const float *res, int ld_res,
+                                  const float *post_w, const float *next_w,
+                                  void *dst, int ld_dst, int n_tok, int E, float eps);
+int lfm_gpu_silu_mul_f16(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
+                         void *dst, int ld_dst, int n_tok, int FF);
+int lfm_gpu_gemm_gate_up_silu_f16_async(lfm_gpu *g, const void *ha, int ld_ha,
+                                       const void *b_gate, const void *b_up,
+                                       void *dst, int ld_dst, int n_tok, int K, int FF);
+int lfm_gpu_quant_f16(lfm_gpu *g, const float *src, int ld_src,
+                      void *dst, int ld_dst, int n_tok, int K);
 int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, float *out, int ld_out,
                        float *conv_state, const float *conv_w, int n_tok, int E, int K);
 int lfm_gpu_attn_qk_prep(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
