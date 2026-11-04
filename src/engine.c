@@ -145,11 +145,11 @@ void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
                 e->prof[m].mm_conv * inv, 100.0 * e->prof[m].mm_conv * inv / tot,
                 e->prof[m].mm_attn * inv, 100.0 * e->prof[m].mm_attn * inv / tot,
                 e->prof[m].head * inv, 100.0 * e->prof[m].head * inv / tot);
-        fprintf(out, "    attn_g=%6.2f ms (%4.1f%%)  attn_sw=%5.2f ms (%4.1f%%)  conv=%5.2f ms    qk=%5.2f ms  elem=%5.2f ms\n",
+        fprintf(out, "    attn_g=%6.2f ms (%4.1f%%)  attn_sw=%5.2f ms (%4.1f%%)  conv=%5.2f ms  qk=%5.2f ms  down=%5.2f ms  norm=%5.2f ms\n",
                 e->prof[m].attn_glob * inv, 100.0 * e->prof[m].attn_glob * inv / tot,
                 e->prof[m].attn_swa * inv, 100.0 * e->prof[m].attn_swa * inv / tot,
                 e->prof[m].conv * inv, e->prof[m].qk_prep * inv,
-                (e->prof[m].embed + e->prof[m].norm_q + e->prof[m].silu_q + e->prof[m].postnorm) * inv);
+                e->prof[m].silu_q * inv, e->prof[m].postnorm * inv);
     }
 }
 

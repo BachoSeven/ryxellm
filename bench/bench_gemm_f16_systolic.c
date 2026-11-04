@@ -45,9 +45,9 @@ int main(void) {
         .pBuildFlags = "-cl-std=CL2.0 -ze-opt-large-register-file"
     };
     ze_module_handle_t mod; CHECK_ZE(zeModuleCreate(ctx, dev, &md, &mod, NULL));
-    ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_f16_systolic_64x128" };
+    ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_f16_systolic_32x64" };
     ze_kernel_handle_t krn; CHECK_ZE(zeKernelCreate(mod, &kd, &krn));
-    CHECK_ZE(zeKernelSetGroupSize(krn, 64, 1, 1));
+    CHECK_ZE(zeKernelSetGroupSize(krn, 32, 1, 1));
 
     printf("========================================================================\n");
     printf("   Intel Arc FP16 Hardware Systolic GEMM Microbenchmark                 \n");
@@ -120,8 +120,8 @@ int main(void) {
         CHECK_ZE(zeKernelSetArgumentValue(krn, 6, sizeof(ldc), &ldc));
 
         ze_group_count_t gc = {
-            .groupCountX = (uint32_t)((M + 63) / 64),
-            .groupCountY = (uint32_t)((N + 127) / 128),
+            .groupCountX = (uint32_t)((M + 31) / 32),
+            .groupCountY = (uint32_t)((N + 63) / 64),
             .groupCountZ = 1
         };
 

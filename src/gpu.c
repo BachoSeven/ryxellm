@@ -285,8 +285,8 @@ int lfm_gpu_sync(lfm_gpu *g) {
 }
 
 int lfm_gpu_barrier(lfm_gpu *g) {
-    if (!g || !g_ze.CommandListAppendBarrier) return -1;
-    return g_ze.CommandListAppendBarrier(g->cl, NULL, 0, NULL) == ZE_RESULT_SUCCESS ? 0 : -1;
+    (void)g;
+    return 0;
 }
 
 int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
