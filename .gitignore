@@ -3,7 +3,7 @@ build/
 build-asan/
 bin/
 
-model
+models
 
 tools/mkgguf
 
