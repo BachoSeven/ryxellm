@@ -68,7 +68,7 @@ int lfm_gpu_gemm_gate_up_silu_f16_async(lfm_gpu *g, const void *ha, int ld_ha,
                                        void *dst, int ld_dst, int n_tok, int K, int FF);
 int lfm_gpu_quant_f16(lfm_gpu *g, const float *src, int ld_src,
                       void *dst, int ld_dst, int n_tok, int K);
-int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, float *out, int ld_out,
+int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, void *out, int ld_out,
                        float *conv_state, const float *conv_w, int n_tok, int E, int K);
 int lfm_gpu_attn_qk_prep(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
                          const float *v, int ld_v, const float *q_norm, const float *k_norm,
@@ -78,7 +78,7 @@ int lfm_gpu_attn_qk_prep(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
 int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
                        const void *kc, const void *vc,
                        const float *gate, int ld_gate,
-                       float *out, int ld_out,
+                       float *out, int ld_out, void *out_f16,
                        int pos0, int win, int cap_a, float scale,
                        int n_tok, int H, int KV, int D);
 

@@ -50,6 +50,8 @@ typedef struct {
     size_t fp16_b_bytes;
     int fp16_b_is_gpu;
     float *conv_buf;
+    float *vec_buf;
+    int vec_is_gpu;
 } lfm_model;
 
 /* Derive config from a tensor list and validate every expected tensor, shape and type.

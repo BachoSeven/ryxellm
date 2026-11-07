@@ -483,12 +483,6 @@ static void conv_job(void *c, int tid, int nth) {
         conv_range(f, j->in, j->out, lo, hi);
 }
 void ops_conv(fw_t *f, const float *in, float *out) {
-    lfm_engine *e = f->e;
-    if (gpu_pipeline_active(f)) {
-        float *st = f->s->conv + (size_t)f->s->conv_idx[f->layer] * (f->c->conv_k - 1) * f->c->n_embd;
-        if (lfm_gpu_short_conv(e->gpu, in, 3 * f->c->n_embd, out, f->c->n_embd, st, f->L->conv, f->n, f->c->n_embd, f->c->conv_k) == 0)
-            return;
-    }
     if (f->n <= 2 || pool_size(f->e->pool) == 1) {
         conv_range(f, in, out, 0, f->c->n_embd);
         return;

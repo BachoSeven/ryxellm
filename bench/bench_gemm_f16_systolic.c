@@ -45,9 +45,13 @@ int main(void) {
         .pBuildFlags = "-cl-std=CL2.0 -ze-opt-large-register-file"
     };
     ze_module_handle_t mod; CHECK_ZE(zeModuleCreate(ctx, dev, &md, &mod, NULL));
-    ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_f16_systolic_32x64" };
-    ze_kernel_handle_t krn; CHECK_ZE(zeKernelCreate(mod, &kd, &krn));
-    CHECK_ZE(zeKernelSetGroupSize(krn, 32, 1, 1));
+    ze_kernel_desc_t kd128 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_f16_systolic_64x128_db" };
+    ze_kernel_handle_t krn128; CHECK_ZE(zeKernelCreate(mod, &kd128, &krn128));
+    CHECK_ZE(zeKernelSetGroupSize(krn128, 64, 1, 1));
+
+    ze_kernel_desc_t kd64 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_f16_systolic_64x64_db" };
+    ze_kernel_handle_t krn64; CHECK_ZE(zeKernelCreate(mod, &kd64, &krn64));
+    CHECK_ZE(zeKernelSetGroupSize(krn64, 64, 1, 1));
 
     printf("========================================================================\n");
     printf("   Intel Arc FP16 Hardware Systolic GEMM Microbenchmark                 \n");
@@ -81,7 +85,6 @@ int main(void) {
         CHECK_ZE(zeMemAllocHost(ctx, &hd, b_uints * sizeof(uint32_t), 64, (void **)&B_packed));
         CHECK_ZE(zeMemAllocHost(ctx, &hd, c_floats * sizeof(float), 64, (void **)&C_gpu));
 
-        /* Populate A with standard row-major FP16 values */
         uint64_t rnd = 12345ull;
         for (size_t i = 0; i < a_halfs; i++) {
             rnd = rnd * 6364136223846793005ull + 1442695040888963407ull;
@@ -89,8 +92,6 @@ int main(void) {
             A_row_major[i] = lf_f32_to_f16(val);
         }
 
-        /* Populate B in contiguous 32-column packed format:
-         * 32 columns = 4 groups of 8 columns interleaved per kb */
         int k_blocks = K / 16;
         size_t b_block_stride = (size_t)k_blocks * 256;
         for (int col = 0; col < N; col++) {
@@ -111,80 +112,83 @@ int main(void) {
             }
         }
 
-        CHECK_ZE(zeKernelSetArgumentValue(krn, 0, sizeof(void *), &A_row_major));
-        CHECK_ZE(zeKernelSetArgumentValue(krn, 1, sizeof(void *), &B_packed));
-        CHECK_ZE(zeKernelSetArgumentValue(krn, 2, sizeof(void *), &C_gpu));
-        CHECK_ZE(zeKernelSetArgumentValue(krn, 3, sizeof(M), &M));
-        CHECK_ZE(zeKernelSetArgumentValue(krn, 4, sizeof(K), &K));
-        CHECK_ZE(zeKernelSetArgumentValue(krn, 5, sizeof(N), &N));
-        CHECK_ZE(zeKernelSetArgumentValue(krn, 6, sizeof(ldc), &ldc));
+        ze_kernel_handle_t krns[2] = { krn128, krn64 };
+        int ntiles[2] = { 128, 64 };
+        const char *knames[2] = { "64x128_db", "64x64_db " };
 
-        ze_group_count_t gc = {
-            .groupCountX = (uint32_t)((M + 31) / 32),
-            .groupCountY = (uint32_t)((N + 63) / 64),
-            .groupCountZ = 1
-        };
+        for (int ki = 0; ki < 2; ki++) {
+            ze_kernel_handle_t krn = krns[ki];
+            int ntile = ntiles[ki];
+            CHECK_ZE(zeKernelSetArgumentValue(krn, 0, sizeof(void *), &A_row_major));
+            CHECK_ZE(zeKernelSetArgumentValue(krn, 1, sizeof(void *), &B_packed));
+            CHECK_ZE(zeKernelSetArgumentValue(krn, 2, sizeof(void *), &C_gpu));
+            CHECK_ZE(zeKernelSetArgumentValue(krn, 3, sizeof(M), &M));
+            CHECK_ZE(zeKernelSetArgumentValue(krn, 4, sizeof(K), &K));
+            CHECK_ZE(zeKernelSetArgumentValue(krn, 5, sizeof(N), &N));
+            CHECK_ZE(zeKernelSetArgumentValue(krn, 6, sizeof(ldc), &ldc));
 
-        /* Run once to check correctness */
-        memset(C_gpu, 0, c_floats * sizeof(float));
-        CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn, &gc, NULL, 0, NULL));
-        CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
+            ze_group_count_t gc = {
+                .groupCountX = (uint32_t)((M + 63) / 64),
+                .groupCountY = (uint32_t)((N + ntile - 1) / ntile),
+                .groupCountZ = 1
+            };
 
-        /* Compute CPU reference for a 16x16 corner */
-        float max_err = 0.0f;
-        for (int m = 0; m < 16; m++) {
-            for (int col = 0; col < 16; col++) {
-                float expected = 0.0f;
-                int b32 = col / 32;
-                int sub_g = (col % 32) / 8;
-                int lane = col % 8;
-                for (int kb = 0; kb < k_blocks; kb++) {
-                    for (int i = 0; i < 8; i++) {
-                        int k = kb * 16 + 2 * i;
-                        float a0 = lf_f16_to_f32(A_row_major[(size_t)m * K + k + 0]);
-                        float a1 = lf_f16_to_f32(A_row_major[(size_t)m * K + k + 1]);
+            memset(C_gpu, 0, c_floats * sizeof(float));
+            CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn, &gc, NULL, 0, NULL));
+            CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
 
-                        uint32_t b_u = B_packed[(size_t)b32 * b_block_stride + (size_t)kb * 256 + sub_g * 64 + i * 8 + lane];
-                        float b0 = lf_f16_to_f32((uint16_t)(b_u & 0xffff));
-                        float b1 = lf_f16_to_f32((uint16_t)(b_u >> 16));
+            float max_err = 0.0f;
+            for (int m = 0; m < 16; m++) {
+                for (int col = 0; col < 16; col++) {
+                    float expected = 0.0f;
+                    int b32 = col / 32;
+                    int sub_g = (col % 32) / 8;
+                    int lane = col % 8;
+                    for (int kb = 0; kb < k_blocks; kb++) {
+                        for (int i = 0; i < 8; i++) {
+                            int k = kb * 16 + 2 * i;
+                            float a0 = lf_f16_to_f32(A_row_major[(size_t)m * K + k + 0]);
+                            float a1 = lf_f16_to_f32(A_row_major[(size_t)m * K + k + 1]);
 
-                        expected += a0 * b0 + a1 * b1;
+                            uint32_t b_u = B_packed[(size_t)b32 * b_block_stride + (size_t)kb * 256 + sub_g * 64 + i * 8 + lane];
+                            float b0 = lf_f16_to_f32((uint16_t)(b_u & 0xffff));
+                            float b1 = lf_f16_to_f32((uint16_t)(b_u >> 16));
+
+                            expected += a0 * b0 + a1 * b1;
+                        }
                     }
+                    float actual = C_gpu[(size_t)m * ldc + col];
+                    float err = fabsf(actual - expected);
+                    if (err > max_err) max_err = err;
                 }
-                float actual = C_gpu[(size_t)m * ldc + col];
-                float err = fabsf(actual - expected);
-                if (err > max_err) max_err = err;
             }
-        }
-        printf("Verification (16x16 corner): Max Error = %.5f (%s)\n",
-               max_err, max_err < 0.1f ? "PASSED" : "FAILED");
 
-        /* Warmup */
-        for (int w = 0; w < 5; w++) {
-            CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn, &gc, NULL, 0, NULL));
-        }
-        CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
+            for (int w = 0; w < 5; w++) {
+                CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn, &gc, NULL, 0, NULL));
+            }
+            CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
 
-        /* Benchmark 50 iterations */
-        const int iters = 50;
-        double t0 = get_time_sec();
-        for (int it = 0; it < iters; it++) {
-            CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn, &gc, NULL, 0, NULL));
-        }
-        CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
-        double dt = (get_time_sec() - t0) / iters;
-        double latency_ms = dt * 1000.0;
-        double tflops = (2.0 * (double)M * (double)K * (double)N) / dt / 1e12;
+            const int iters = 50;
+            double t0 = get_time_sec();
+            for (int it = 0; it < iters; it++) {
+                CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn, &gc, NULL, 0, NULL));
+            }
+            CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
+            double dt = (get_time_sec() - t0) / iters;
+            double latency_ms = dt * 1000.0;
+            double tflops = (2.0 * (double)M * (double)K * (double)N) / dt / 1e12;
 
-        printf("Latency: %6.2f ms | Throughput: %6.2f TFLOPs | Memory Footprint: %.2f MB\n",
-               latency_ms, tflops, (double)(b_uints * 4) / 1024.0 / 1024.0);
+            printf("  [%s] MaxErr=%.5f (%s) | Latency: %6.2f ms | Throughput: %6.2f TFLOPs\n",
+                   knames[ki], max_err, max_err < 0.1f ? "PASS" : "FAIL", latency_ms, tflops);
+        }
 
         zeMemFree(ctx, C_gpu);
         zeMemFree(ctx, B_packed);
         zeMemFree(ctx, A_row_major);
     }
 
-    zeKernelDestroy(krn);
+    zeKernelDestroy(krn128);
+    zeKernelDestroy(krn64);
     zeModuleDestroy(mod);
     zeCommandListDestroy(cl);
     zeContextDestroy(ctx);
