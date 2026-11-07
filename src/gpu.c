@@ -503,7 +503,7 @@ int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
     g_ze.KernelSetArgumentValue(g->krn_attn_flash, 14, sizeof(h_dim), &h_dim);
     g_ze.KernelSetArgumentValue(g->krn_attn_flash, 15, sizeof(kv_dim), &kv_dim);
     g_ze.KernelSetArgumentValue(g->krn_attn_flash, 16, sizeof(d_dim), &d_dim);
-    ze_group_count_t gc = { (uint32_t)H, (uint32_t)((n_tok + 7) / 8), 1 };
+    ze_group_count_t gc = { (uint32_t)((H + 1) / 2), (uint32_t)((n_tok + 15) / 16), 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_attn_flash, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
     return lfm_gpu_barrier(g);
