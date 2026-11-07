@@ -169,6 +169,22 @@ def run_task_spec(spec: TaskSpec) -> None:
         )
 
 
+def git_short_rev() -> str:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rev = res.stdout.strip()
+        if rev:
+            return rev
+    except Exception:
+        pass
+    return "unknown"
+
+
 def build_example_specs(
     binary: Path,
     model: Path,
@@ -177,6 +193,7 @@ def build_example_specs(
     min_think_tokens: int,
     max_think_tokens: int,
     extra_args: list[str],
+    rev_suffix: str = "",
 ) -> list[TaskSpec]:
     specs: list[TaskSpec] = []
     if which in ("think", "both"):
@@ -184,7 +201,7 @@ def build_example_specs(
             TaskSpec(
                 slug="think_8k",
                 label=f"Thinking (~{min_think_tokens // 1000}K think)",
-                csv_path=out_dir / "think_8k.csv",
+                csv_path=out_dir / f"think_8k{rev_suffix}.csv",
                 cmd=[
                     str(binary),
                     "debug",
@@ -209,7 +226,7 @@ def build_example_specs(
             TaskSpec(
                 slug="agentic_explore",
                 label="Agentic (--tools read: explore)",
-                csv_path=out_dir / "agentic_explore.csv",
+                csv_path=out_dir / f"agentic_explore{rev_suffix}.csv",
                 cmd=[
                     str(binary),
                     "debug",
@@ -450,8 +467,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-m",
         "--model",
         type=Path,
-        default=Path("model/LFM3-VL-2B-QAD-Q4_0.gguf"),
-        help="GGUF model path when running --example workloads (default: model/LFM3-VL-2B-QAD-Q4_0.gguf)",
+        default=Path("models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf"),
+        help=(
+            "GGUF model path when running --example workloads "
+            "(default: models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf)"
+        ),
     )
     p.add_argument(
         "--bin",
@@ -484,15 +504,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("build/tps"),
-        help="Directory to store recorded CSV traces (default: build/tps)",
+        default=Path("docs/tps"),
+        help="Directory to store recorded CSV traces (default: docs/tps)",
     )
     p.add_argument(
         "-o",
         "--output",
         type=Path,
-        default=Path("build/tps/tps_plot.png"),
-        help="Output plot path (.png, .svg, or .html; default: build/tps/tps_plot.png)",
+        default=None,
+        help="Output plot path (.png, .svg, or .html; default: <out-dir>/tps_plot_<git-rev>.png)",
     )
     p.add_argument(
         "--window",
@@ -529,6 +549,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    rev = git_short_rev()
+    rev_suffix = f"_{rev}" if rev else ""
 
     traces: list[tuple[str, Path]] = []
     if args.csv_inputs:
@@ -549,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
             min_think_tokens=args.min_think_tokens,
             max_think_tokens=args.max_think_tokens,
             extra_args=list(args.engine_arg),
+            rev_suffix=rev_suffix,
         )
         for spec in specs:
             run_task_spec(spec)
@@ -569,7 +592,11 @@ def main(argv: list[str] | None = None) -> int:
         title=args.title,
     )
 
-    out_path: Path = args.output
+    out_path: Path = (
+        args.output
+        if args.output is not None
+        else (args.out_dir / f"tps_plot{rev_suffix}.png")
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.suffix.lower() == ".png":
         chart.save(str(out_path), scale_factor=2)

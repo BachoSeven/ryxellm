@@ -307,7 +307,8 @@ static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
 #define PT(fld) do { if (pr) { double _n = prof_now(); e->prof[pm].fld += _n - pt; pt = _n; } } while (0)
     if (pr) { e->prof[pm].calls++; e->prof[pm].toks += f->n; }
     ops_embed(f, tok); PT(embed);
-    const int gpu_sys_f16 = lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && f->m->fp16_b_buf && f->n >= 32 && !e->fp16 &&
+    const int gpu_sys_f16 = lfm_engine_gpu_active(e) && e->gpu_mode >= 1 && f->m->fp16_b_buf &&
+                            f->n >= e->gpu_min_n && f->n >= 32 && !e->fp16 &&
                             c->head_dim == 128 && (E % 64) == 0 && (FF % 64) == 0;
     if (gpu_sys_f16) {
         lfm_gpu_rmsnorm_f16(e->gpu, e->x, E, f->m->layer[0].attn_norm, e->ha, E, f->n, E, c->eps);
