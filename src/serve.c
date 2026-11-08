@@ -1684,7 +1684,8 @@ static int send_text_sse_chunk(int fd, const char *req_id, long created, const c
 
 static int send_usage_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                 int is_chat, int prompt_tokens, int completion_tokens,
-                                int cached_tokens, int reasoning_tokens) {
+                                int cached_tokens, int reasoning_tokens,
+                                double pp_tps, double tg_tps, double pp_dt, double tg_dt) {
     sbuf b;
     sbuf_init(&b);
     sbuf_puts(&b, "data: {\"id\":");
@@ -1695,9 +1696,12 @@ static int send_usage_sse_chunk(int fd, const char *req_id, long created, const 
     sbuf_printf(&b,
                 ",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d"
                 ",\"prompt_tokens_details\":{\"cached_tokens\":%d}"
-                ",\"completion_tokens_details\":{\"reasoning_tokens\":%d}}}\n\n",
+                ",\"completion_tokens_details\":{\"reasoning_tokens\":%d}}"
+                ",\"timings\":{\"prompt_per_second\":%.2f,\"predicted_per_second\":%.2f"
+                ",\"prompt_ms\":%.2f,\"predicted_ms\":%.2f}}\n\n",
                 prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-                cached_tokens, reasoning_tokens);
+                cached_tokens, reasoning_tokens,
+                pp_tps, tg_tps, pp_dt * 1000.0, tg_dt * 1000.0);
     int rc = send_all(fd, b.data, b.len);
     sbuf_free(&b);
     return rc;
@@ -2227,7 +2231,8 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         }
         if (include_usage) {
             send_usage_sse_chunk(fd, req_id, created, srv->model_id, is_chat,
-                                 n_prompt, gen, reused_toks, think_toks);
+                                 n_prompt, gen, reused_toks, think_toks,
+                                 pp_tps, tg_tps, pp_dt, tg_dt);
         }
         out_rc = send_all(fd, "data: [DONE]\n\n", 14);
     } else if (!stream) {

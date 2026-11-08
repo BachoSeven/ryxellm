@@ -434,6 +434,10 @@ int main(void) {
         CHECK(strstr(r_stream, "\"usage\":{\"prompt_tokens\":") != NULL);
         CHECK(strstr(r_stream, "\"prompt_tokens_details\":{\"cached_tokens\":") != NULL);
         CHECK(strstr(r_stream, "\"completion_tokens_details\":{\"reasoning_tokens\":") != NULL);
+        CHECK(strstr(r_stream, "\"timings\":{\"prompt_per_second\":") != NULL);
+        CHECK(strstr(r_stream, "\"predicted_per_second\":") != NULL);
+        CHECK(strstr(r_stream, "\"prompt_ms\":") != NULL);
+        CHECK(strstr(r_stream, "\"predicted_ms\":") != NULL);
         CHECK(strstr(r_stream, "data: [DONE]\n\n") != NULL);
         free(r_stream);
 
