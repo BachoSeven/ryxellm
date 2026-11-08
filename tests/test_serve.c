@@ -60,6 +60,34 @@ static void write_tok_gguf(const char *path) {
     fclose(f);
 }
 
+static void write_tool_tok_gguf(const char *path) {
+    const int n_tok = 271;
+    FILE *f = fopen(path, "wb");
+    fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, 0); w64(f, 6);
+    wstr(f, "tokenizer.ggml.pre"); w32(f, GV_STR); wstr(f, "lfm2");
+    wstr(f, "tokenizer.ggml.bos_token_id"); w32(f, GV_U32); w32(f, 266);
+    wstr(f, "tokenizer.ggml.eos_token_id"); w32(f, GV_U32); w32(f, 268);
+    wstr(f, "tokenizer.ggml.tokens"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)n_tok);
+    for (int i = 0; i < 256; i++) {
+        /* Map normal tokens to a complete thinking + tool_call sequence */
+        wstr(f, "plan</think>\n<tool_call>\n<function=list_files>\n<parameter=path>src</parameter>\n<parameter=max_results>5</parameter>\n</function>\n</tool_call>");
+    }
+    const char *extra[] = {
+        "He", "ll", "llo", "Hello", "\xc4\xa0w", "\xc4\xa0wo", "rld", "\xc4\xa0world",
+        "'s", "123", "<|startoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"
+    };
+    for (int i = 0; i < 15; i++) wstr(f, extra[i]);
+    wstr(f, "tokenizer.ggml.token_type"); w32(f, GV_ARR); w32(f, GV_I32); w64(f, (uint64_t)n_tok);
+    for (int i = 0; i < n_tok; i++) {
+        int32_t tp = (i >= 266 && i <= 268) ? 3 : (i >= 269) ? 4 : 1;
+        w32(f, (uint32_t)tp);
+    }
+    wstr(f, "tokenizer.ggml.merges"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, 0);
+    char pad[32] = { 0 };
+    fwrite(pad, 1, sizeof pad, f);
+    fclose(f);
+}
+
 static char *roundtrip_http(lfm_server *srv, const char *req_str) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return NULL;
@@ -237,6 +265,77 @@ int main(void) {
         CHECK(r404 != NULL);
         CHECK(strstr(r404, "HTTP/1.1 404 Not Found") != NULL);
         free(r404);
+    }
+
+    /* 8. Tool calling parsing (JSON + SSE streaming + tools schema & multi-turn tool messages) */
+    {
+        const char *ttpath = "build/test-serve-tool-tok.gguf";
+        write_tool_tok_gguf(ttpath);
+        gguf_file ttg;
+        CHECK_MSG(gguf_open(&ttg, ttpath, err, sizeof err) == 0, "open tool tok gguf: %s", err);
+        lfm_tok *ttk = lfm_tok_new(&ttg);
+        CHECK(ttk != NULL);
+
+        lfm_serve_cfg tcfg = cfg;
+        tcfg.think = 1;
+        tcfg.max_tokens = 1;
+        lfm_server *tsrv = lfm_server_new(e, &m, ttk, 256, &tcfg);
+        CHECK(tsrv != NULL);
+
+        const char *body_json =
+            "{\"model\":\"lfm3-test-model\","
+            "\"tools\":[{\"type\":\"function\",\"function\":{"
+              "\"name\":\"list_files\","
+              "\"description\":\"List files\","
+              "\"parameters\":{\"type\":\"object\",\"properties\":{"
+                "\"path\":{\"type\":\"string\"},"
+                "\"max_results\":{\"type\":\"integer\"}"
+              "}}"
+            "}}],"
+            "\"messages\":["
+              "{\"role\":\"user\",\"content\":\"Hello\"},"
+              "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{"
+                "\"id\":\"call_0\",\"type\":\"function\","
+                "\"function\":{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}"
+              "}]},"
+              "{\"role\":\"tool\",\"tool_call_id\":\"call_0\",\"content\":\"src\\n\"}"
+            "],"
+            "\"max_tokens\":1,\"temperature\":0}";
+        char req[1024];
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body_json), body_json);
+        char *r = roundtrip_http(tsrv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"content\":null") != NULL);
+        CHECK(strstr(r, "\"reasoning_content\":\"plan\"") != NULL);
+        CHECK(strstr(r, "\"tool_calls\":[{\"id\":\"call_1_0\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\":\\\"src\\\",\\\"max_results\\\":5}\"}}]") != NULL);
+        CHECK(strstr(r, "\"finish_reason\":\"tool_calls\"") != NULL);
+        free(r);
+
+        /* Streaming SSE tool call */
+        const char *body_sse =
+            "{\"model\":\"lfm3-test-model\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],"
+            "\"max_tokens\":1,\"temperature\":0,\"stream\":true}";
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body_sse), body_sse);
+        char *rs = roundtrip_http(tsrv, req);
+        CHECK(rs != NULL);
+        CHECK(strstr(rs, "\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_2_0\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\":\\\"src\\\",\\\"max_results\\\":5}\"}}]}") != NULL);
+        CHECK(strstr(rs, "\"finish_reason\":\"tool_calls\"") != NULL);
+        CHECK(strstr(rs, "data: [DONE]\n\n") != NULL);
+        free(rs);
+
+        lfm_server_free(tsrv);
+        lfm_tok_free(ttk);
+        gguf_close(&ttg);
     }
 
     lfm_server_free(srv);
