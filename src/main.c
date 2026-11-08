@@ -114,6 +114,8 @@ static void usage_serve(FILE *f) {
         "  GET  /v1/models             List the loaded model ID\n"
         "  POST /v1/chat/completions   Chat completions (JSON & SSE stream=true)\n"
         "  POST /v1/completions        Raw text completions (JSON & SSE stream=true)\n"
+        "  POST /v1/responses/input_tokens Count input tokens (OpenAI standard)\n"
+        "  POST /tokenize, /count_tokens Tokenize text or calculate token counts\n"
         "  GET  /health, /v1/health    Health check endpoint\n\n"
         "Server Options:\n"
         "      --host ADDR             Bind address (default: 127.0.0.1)\n"

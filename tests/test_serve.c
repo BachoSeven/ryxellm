@@ -384,6 +384,95 @@ int main(void) {
         lfm_server_free(vsrv);
     }
 
+    /* 10. Standard token count info: stream_options.include_usage, usage details, /responses/input_tokens, /tokenize, /count_tokens */
+    {
+        /* 10a. Streaming with stream_options: {"include_usage": true} */
+        const char *body_stream_usage =
+            "{\"model\":\"lfm3-test-model\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hello world\"}],"
+            "\"max_tokens\":2,\"temperature\":0,\"stream\":true,"
+            "\"stream_options\":{\"include_usage\":true}}";
+        char req[512];
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body_stream_usage), body_stream_usage);
+        char *r_stream = roundtrip_http(srv, req);
+        CHECK(r_stream != NULL);
+        CHECK(strstr(r_stream, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r_stream, "\"choices\":[]") != NULL);
+        CHECK(strstr(r_stream, "\"usage\":{\"prompt_tokens\":") != NULL);
+        CHECK(strstr(r_stream, "\"prompt_tokens_details\":{\"cached_tokens\":") != NULL);
+        CHECK(strstr(r_stream, "\"completion_tokens_details\":{\"reasoning_tokens\":") != NULL);
+        CHECK(strstr(r_stream, "data: [DONE]\n\n") != NULL);
+        free(r_stream);
+
+        /* 10b. Non-streaming usage details (cached_tokens & reasoning_tokens) */
+        const char *body_json =
+            "{\"model\":\"lfm3-test-model\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hello world\"}],"
+            "\"max_tokens\":2,\"temperature\":0}";
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body_json), body_json);
+        char *r_json = roundtrip_http(srv, req);
+        CHECK(r_json != NULL);
+        CHECK(strstr(r_json, "\"prompt_tokens_details\":{\"cached_tokens\":") != NULL);
+        CHECK(strstr(r_json, "\"completion_tokens_details\":{\"reasoning_tokens\":") != NULL);
+        free(r_json);
+
+        /* 10c. POST /v1/responses/input_tokens (OpenAI standard input token count endpoint) */
+        const char *body_resp_tokens =
+            "{\"model\":\"lfm3-test-model\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hello world\"}]}";
+        snprintf(req, sizeof req,
+                 "POST /v1/responses/input_tokens HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body_resp_tokens), body_resp_tokens);
+        char *r_inptok = roundtrip_http(srv, req);
+        CHECK(r_inptok != NULL);
+        CHECK(strstr(r_inptok, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r_inptok, "\"object\":\"response.input_tokens\"") != NULL);
+        CHECK(strstr(r_inptok, "\"input_tokens\":") != NULL);
+        free(r_inptok);
+
+        /* 10d. POST /tokenize with with_pieces (vLLM / llama.cpp standard) */
+        const char *body_tok =
+            "{\"content\":\"Hello world\",\"with_pieces\":true}";
+        snprintf(req, sizeof req,
+                 "POST /tokenize HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body_tok), body_tok);
+        char *r_tok = roundtrip_http(srv, req);
+        CHECK(r_tok != NULL);
+        CHECK(strstr(r_tok, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r_tok, "\"tokens\":[") != NULL);
+        CHECK(strstr(r_tok, "\"count\":") != NULL);
+        CHECK(strstr(r_tok, "\"pieces\":[") != NULL);
+        CHECK(strstr(r_tok, "\"max_model_len\":256") != NULL);
+        free(r_tok);
+
+        /* 10e. POST /count_tokens */
+        const char *body_count =
+            "{\"input\":\"Hello world\"}";
+        snprintf(req, sizeof req,
+                 "POST /count_tokens HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body_count), body_count);
+        char *r_cnt = roundtrip_http(srv, req);
+        CHECK(r_cnt != NULL);
+        CHECK(strstr(r_cnt, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r_cnt, "\"count\":") != NULL);
+        CHECK(strstr(r_cnt, "\"input_tokens\":") != NULL);
+        free(r_cnt);
+    }
+
     lfm_server_free(srv);
     lfm_engine_free(e);
     lfm_tok_free(tk);

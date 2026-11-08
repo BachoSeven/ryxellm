@@ -1308,6 +1308,27 @@ static int send_text_sse_chunk(int fd, const char *req_id, long created, const c
     return rc;
 }
 
+static int send_usage_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+                                int is_chat, int prompt_tokens, int completion_tokens,
+                                int cached_tokens, int reasoning_tokens) {
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_puts(&b, "data: {\"id\":");
+    sbuf_puts_json_str(&b, req_id);
+    sbuf_printf(&b, ",\"object\":\"%s\",\"created\":%ld,\"model\":",
+                is_chat ? "chat.completion.chunk" : "text_completion", created);
+    sbuf_puts_json_str(&b, model_id);
+    sbuf_printf(&b,
+                ",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d"
+                ",\"prompt_tokens_details\":{\"cached_tokens\":%d}"
+                ",\"completion_tokens_details\":{\"reasoning_tokens\":%d}}}\n\n",
+                prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
+                cached_tokens, reasoning_tokens);
+    int rc = send_all(fd, b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
 /* ---------- endpoint handlers ---------- */
 
 static int handle_models(lfm_server *srv, int fd) {
@@ -1334,7 +1355,8 @@ static int handle_health(lfm_server *srv, int fd) {
 }
 
 static void parse_sampling_params(const lfm_server *srv, const jval *root,
-                                  lfm_sampler *sp, int *max_tokens_out, int *think_out, int *stream_out) {
+                                  lfm_sampler *sp, int *max_tokens_out, int *think_out,
+                                  int *stream_out, int *include_usage_out) {
     float temp = (float)j_num(j_get(root, "temperature"), srv->cfg.temp);
     if (temp < 0.0f) temp = 0.0f;
     float top_p = (float)j_num(j_get(root, "top_p"), srv->cfg.top_p);
@@ -1360,12 +1382,22 @@ static void parse_sampling_params(const lfm_server *srv, const jval *root,
     *think_out = think;
 
     *stream_out = j_bool(j_get(root, "stream"), 0);
+
+    int inc_usage = 0;
+    const jval *so = j_get(root, "stream_options");
+    if (so && so->type == J_OBJ) {
+        inc_usage = j_bool(j_get(so, "include_usage"), 0);
+    }
+    if (!inc_usage) {
+        inc_usage = j_bool(j_get(root, "include_usage"), 0);
+    }
+    if (include_usage_out) *include_usage_out = inc_usage;
 }
 
 static int handle_completions_common(lfm_server *srv, int fd, const jval *root, int is_chat) {
     lfm_sampler sp;
-    int max_tokens = 0, think = srv->cfg.think, stream = 0;
-    parse_sampling_params(srv, root, &sp, &max_tokens, &think, &stream);
+    int max_tokens = 0, think = srv->cfg.think, stream = 0, include_usage = 0;
+    parse_sampling_params(srv, root, &sp, &max_tokens, &think, &stream, &include_usage);
 
     stop_list stops;
     parse_stop_list(root, &stops);
@@ -1797,6 +1829,10 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         } else {
             send_text_sse_chunk(fd, req_id, created, srv->model_id, "", 0, finish_reason);
         }
+        if (include_usage) {
+            send_usage_sse_chunk(fd, req_id, created, srv->model_id, is_chat,
+                                 n_prompt, gen, reused_toks, think_toks);
+        }
         out_rc = send_all(fd, "data: [DONE]\n\n", 14);
     } else if (!stream) {
         sbuf resp;
@@ -1841,8 +1877,11 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         sbuf_puts(&resp, "\"finish_reason\":");
         sbuf_puts_json_str(&resp, finish_reason);
         sbuf_printf(&resp,
-                    "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}\n",
-                    n_prompt, gen, n_prompt + gen);
+                    "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d"
+                    ",\"prompt_tokens_details\":{\"cached_tokens\":%d}"
+                    ",\"completion_tokens_details\":{\"reasoning_tokens\":%d}}}\n",
+                    n_prompt, gen, n_prompt + gen,
+                    reused_toks, think_toks);
         out_rc = send_http_json(fd, 200, "OK", resp.data, resp.len);
         sbuf_free(&resp);
     }
@@ -1873,6 +1912,111 @@ static long parse_content_length(const char *hdr, size_t hdr_len) {
         p = nl + 1;
     }
     return 0;
+}
+
+static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, const jval *root) {
+    const jval *msgs = j_get(root, "messages");
+    if (!msgs) {
+        const jval *inp = j_get(root, "input");
+        if (inp && inp->type == J_ARR && inp->count > 0 && inp->vals[0] && inp->vals[0]->type == J_OBJ) {
+            msgs = inp;
+        }
+    }
+
+    sbuf text_buf;
+    sbuf_init(&text_buf);
+    int add_bos = 1;
+    const jval *as = j_get(root, "add_special");
+    if (!as) as = j_get(root, "add_bos");
+    if (as) add_bos = j_bool(as, 1);
+
+    int has_input = 0;
+    if (msgs && msgs->type == J_ARR && msgs->count > 0) {
+        if (build_chatml_prompt(srv, root, msgs, srv->cfg.think, &text_buf, NULL) != 0) {
+            sbuf_free(&text_buf);
+            return send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                                   "Failed to build chat prompt from 'messages'");
+        }
+        has_input = 1;
+    } else {
+        const jval *p = j_get(root, "prompt");
+        if (!p) p = j_get(root, "content");
+        if (!p) p = j_get(root, "input");
+        if (!p) p = j_get(root, "text");
+
+        if (p && p->type == J_STR) {
+            sbuf_append(&text_buf, p->sval, p->slen);
+            has_input = 1;
+        } else if (p && p->type == J_ARR) {
+            has_input = 1;
+            for (int i = 0; i < p->count; i++) {
+                const jval *elem = p->vals[i];
+                if (elem && elem->type == J_STR) {
+                    if (text_buf.len > 0) sbuf_puts(&text_buf, " ");
+                    sbuf_append(&text_buf, elem->sval, elem->slen);
+                }
+            }
+        }
+    }
+
+    if (!has_input) {
+        sbuf_free(&text_buf);
+        return send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                               "Missing or invalid 'input', 'messages', 'prompt', or 'content' in request body");
+    }
+
+    int32_t *ids = NULL;
+    int n_toks = tokenize_prompt(srv->tk, text_buf.data ? text_buf.data : "", text_buf.len, add_bos, &ids);
+    sbuf_free(&text_buf);
+
+    if (n_toks < 0) {
+        return send_http_error(fd, 500, "Internal Server Error", "server_error",
+                               "Tokenization failed");
+    }
+
+    sbuf resp;
+    sbuf_init(&resp);
+
+    int is_responses_api = (!strcmp(path, "/v1/responses/input_tokens") || !strcmp(path, "/responses/input_tokens"));
+    int is_tokenize_ep = (!strcmp(path, "/tokenize") || !strcmp(path, "/v1/tokenize"));
+
+    if (is_responses_api) {
+        sbuf_printf(&resp, "{\"object\":\"response.input_tokens\",\"input_tokens\":%d}\n", n_toks);
+    } else if (is_tokenize_ep) {
+        int with_pieces = j_bool(j_get(root, "with_pieces"), 0);
+        sbuf_printf(&resp, "{\"tokens\":[");
+        for (int i = 0; i < n_toks; i++) {
+            if (i > 0) sbuf_puts(&resp, ",");
+            sbuf_printf(&resp, "%d", (int)ids[i]);
+        }
+        sbuf_printf(&resp, "],\"count\":%d,\"max_model_len\":%d", n_toks, srv->ctx);
+        if (with_pieces) {
+            sbuf_puts(&resp, ",\"pieces\":[");
+            for (int i = 0; i < n_toks; i++) {
+                if (i > 0) sbuf_puts(&resp, ",");
+                char piece[256];
+                int pl = lfm_tok_decode(srv->tk, ids[i], 0, piece, sizeof piece);
+                sbuf_append_json_str(&resp, pl > 0 ? piece : "", pl > 0 ? (size_t)pl : 0);
+            }
+            sbuf_puts(&resp, "]");
+        }
+        sbuf_puts(&resp, "}\n");
+    } else {
+        /* /count_tokens, /v1/count_tokens, /token_count, /v1/token_count */
+        sbuf_printf(&resp,
+                    "{\"count\":%d,\"input_tokens\":%d,\"prompt_tokens\":%d,\"max_context_length\":%d}\n",
+                    n_toks, n_toks, n_toks, srv->ctx);
+    }
+
+    free(ids);
+
+    if (srv->cfg.verbose) {
+        fprintf(stderr, "[serve] POST %s 200 (%d tokens, ctx %d)\n", path, n_toks, srv->ctx);
+    }
+
+    int rc = send_http_json(fd, 200, "OK", resp.data, resp.len);
+    sbuf_free(&resp);
+    return rc;
 }
 
 int lfm_server_handle_fd(lfm_server *srv, int client_fd) {
@@ -1964,8 +2108,12 @@ int lfm_server_handle_fd(lfm_server *srv, int client_fd) {
 
     int is_chat_ep = (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/chat/completions"));
     int is_cmpl_ep = (!strcmp(path, "/v1/completions") || !strcmp(path, "/completions"));
+    int is_tokens_ep = (!strcmp(path, "/v1/responses/input_tokens") || !strcmp(path, "/responses/input_tokens") ||
+                        !strcmp(path, "/v1/tokenize") || !strcmp(path, "/tokenize") ||
+                        !strcmp(path, "/v1/count_tokens") || !strcmp(path, "/count_tokens") ||
+                        !strcmp(path, "/v1/token_count") || !strcmp(path, "/token_count"));
 
-    if (!strcmp(method, "POST") && (is_chat_ep || is_cmpl_ep)) {
+    if (!strcmp(method, "POST") && (is_chat_ep || is_cmpl_ep || is_tokens_ep)) {
         const char *body = req.data + hdr_end;
         jval *root = j_parse(body);
         if (!root || root->type != J_OBJ) {
@@ -1974,7 +2122,12 @@ int lfm_server_handle_fd(lfm_server *srv, int client_fd) {
             return send_http_error(client_fd, 400, "Bad Request", "invalid_request_error",
                                    "Invalid JSON request body");
         }
-        int rc = handle_completions_common(srv, client_fd, root, is_chat_ep);
+        int rc = 0;
+        if (is_tokens_ep) {
+            rc = handle_tokens_endpoint(srv, client_fd, path, root);
+        } else {
+            rc = handle_completions_common(srv, client_fd, root, is_chat_ep);
+        }
         jval_free(root);
         sbuf_free(&req);
         return rc;
@@ -1982,7 +2135,7 @@ int lfm_server_handle_fd(lfm_server *srv, int client_fd) {
 
     sbuf_free(&req);
     return send_http_error(client_fd, 404, "Not Found", "invalid_request_error",
-                           "Unknown endpoint (supported: GET /v1/models, POST /v1/chat/completions, POST /v1/completions, GET /health)");
+                           "Unknown endpoint (supported: GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/responses/input_tokens, POST /tokenize, POST /count_tokens, GET /health)");
 }
 
 /* ---------- main TCP accept loop ---------- */
