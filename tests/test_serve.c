@@ -328,9 +328,38 @@ int main(void) {
                  strlen(body_sse), body_sse);
         char *rs = roundtrip_http(tsrv, req);
         CHECK(rs != NULL);
-        CHECK(strstr(rs, "\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_2_0\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\":\\\"src\\\",\\\"max_results\\\":5}\"}}]}") != NULL);
+        CHECK(strstr(rs, "\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_2_0\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"\"}}]}") != NULL);
+        CHECK(strstr(rs, "\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":") != NULL);
         CHECK(strstr(rs, "\"finish_reason\":\"tool_calls\"") != NULL);
         CHECK(strstr(rs, "data: [DONE]\n\n") != NULL);
+
+        /* Verify accumulated arguments from the stream */
+        char accumulated_args[512] = { 0 };
+        const char *p = rs;
+        while ((p = strstr(p, "\"function\":{\"arguments\":")) != NULL) {
+            p += 24;
+            if (*p == '"') {
+                p++;
+                while (*p && *p != '"') {
+                    if (*p == '\\' && *(p + 1)) {
+                        char esc = *(p + 1);
+                        if (esc == '"') strncat(accumulated_args, "\"", sizeof(accumulated_args) - strlen(accumulated_args) - 1);
+                        else if (esc == '\\') strncat(accumulated_args, "\\", sizeof(accumulated_args) - strlen(accumulated_args) - 1);
+                        else if (esc == 'n') strncat(accumulated_args, "\n", sizeof(accumulated_args) - strlen(accumulated_args) - 1);
+                        else strncat(accumulated_args, p, 2);
+                        p += 2;
+                    } else {
+                        size_t l = strlen(accumulated_args);
+                        if (l + 1 < sizeof accumulated_args) {
+                            accumulated_args[l] = *p;
+                            accumulated_args[l + 1] = '\0';
+                        }
+                        p++;
+                    }
+                }
+            }
+        }
+        CHECK(strstr(accumulated_args, "{\"path\":\"src\",\"max_results\":5}") != NULL);
         free(rs);
 
         lfm_server_free(tsrv);

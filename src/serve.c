@@ -1269,8 +1269,21 @@ static int send_chat_sse_chunk(int fd, const char *req_id, long created, const c
     return rc;
 }
 
-static int send_chat_tool_call_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
-                                         int tc_index, const parsed_tool_call *tc) {
+static void append_escaped_json_slice(sbuf *out, const char *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)data[i];
+        if (c == '"') sbuf_puts(out, "\\\"");
+        else if (c == '\\') sbuf_puts(out, "\\\\");
+        else if (c == '\n') sbuf_puts(out, "\\n");
+        else if (c == '\r') sbuf_puts(out, "\\r");
+        else if (c == '\t') sbuf_puts(out, "\\t");
+        else if (c < 0x20) sbuf_printf(out, "\\u%04x", c);
+        else sbuf_append(out, &c, 1);
+    }
+}
+
+static int send_chat_tool_call_start_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+                                               int tc_index, const char *id, const char *name, size_t name_len) {
     sbuf b;
     sbuf_init(&b);
     sbuf_puts(&b, "data: {\"id\":");
@@ -1278,15 +1291,376 @@ static int send_chat_tool_call_sse_chunk(int fd, const char *req_id, long create
     sbuf_printf(&b, ",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", created);
     sbuf_puts_json_str(&b, model_id);
     sbuf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":", tc_index);
-    sbuf_puts_json_str(&b, tc->id);
+    sbuf_puts_json_str(&b, id);
     sbuf_puts(&b, ",\"type\":\"function\",\"function\":{\"name\":");
-    sbuf_append_json_str(&b, tc->name.data ? tc->name.data : "", tc->name.len);
-    sbuf_puts(&b, ",\"arguments\":");
-    sbuf_append_json_str(&b, tc->arguments.data ? tc->arguments.data : "{}", tc->arguments.len);
+    sbuf_append_json_str(&b, name ? name : "", name_len);
+    sbuf_puts(&b, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+    int rc = send_all(fd, b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+static int send_chat_tool_call_arg_delta_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+                                                   int tc_index, const char *arg_delta, size_t delta_len) {
+    if (!arg_delta || delta_len == 0) return 0;
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_puts(&b, "data: {\"id\":");
+    sbuf_puts_json_str(&b, req_id);
+    sbuf_printf(&b, ",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", created);
+    sbuf_puts_json_str(&b, model_id);
+    sbuf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":", tc_index);
+    sbuf_append_json_str(&b, arg_delta, delta_len);
     sbuf_puts(&b, "}}]},\"finish_reason\":null}]}\n\n");
     int rc = send_all(fd, b.data, b.len);
     sbuf_free(&b);
     return rc;
+}
+
+typedef struct {
+    int announced;
+    int format;
+    int args_opened;
+    int args_closed;
+    int in_param;
+    int param_is_str;
+    int param_type_decided;
+    int param_count;
+    size_t param_val_sent;
+    size_t scan_off;
+    char id[64];
+    char name[128];
+} tool_stream_state;
+
+static void stream_tool_call_progress(lfm_server *srv, int fd, const char *req_id, long created,
+                                      const jval *root, uint64_t cur_seq, int n_tool_calls,
+                                      const char *body, size_t body_len,
+                                      tool_stream_state *st, int *client_closed) {
+    if (*client_closed || !body || body_len == 0) return;
+
+    if (st->id[0] == '\0') {
+        snprintf(st->id, sizeof st->id, "call_%llu_%d", (unsigned long long)cur_seq, n_tool_calls);
+    }
+
+    if (st->format == 0) {
+        size_t sp = 0;
+        while (sp < body_len && isspace((unsigned char)body[sp])) sp++;
+        if (sp < body_len) {
+            if (body[sp] == '{') st->format = 1;
+            else if (body[sp] == '<') st->format = 2;
+        }
+    }
+
+    if (st->format == 2) {
+        /* XML format: <function=name><parameter=key>val</parameter></function> */
+        if (!st->announced) {
+            const char *fn_tag = memmem(body, body_len, "<function", 9);
+            if (fn_tag) {
+                const char *gt = memchr(fn_tag + 9, '>', body_len - (size_t)(fn_tag + 9 - body));
+                if (gt) {
+                    const char *p = fn_tag + 9;
+                    while (p < gt && (*p == ' ' || *p == '\t')) p++;
+                    if ((size_t)(gt - p) >= 4 && !strncmp(p, "name", 4)) {
+                        p += 4;
+                        while (p < gt && (*p == ' ' || *p == '\t')) p++;
+                    }
+                    if (p < gt && *p == '=') p++;
+                    while (p < gt && (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')) p++;
+                    const char *fn_start = p;
+                    while (p < gt && *p != ' ' && *p != '\t' && *p != '"' && *p != '\'' && *p != '\r' && *p != '\n') p++;
+                    size_t fn_len = (size_t)(p - fn_start);
+                    if (fn_len > 0) {
+                        if (fn_len >= sizeof st->name) fn_len = sizeof st->name - 1;
+                        memcpy(st->name, fn_start, fn_len);
+                        st->name[fn_len] = '\0';
+                        if (send_chat_tool_call_start_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                n_tool_calls, st->id, st->name, fn_len) != 0) {
+                            *client_closed = 1;
+                            return;
+                        }
+                        st->announced = 1;
+                        st->scan_off = (size_t)(gt + 1 - body);
+                    }
+                }
+            }
+        }
+
+        if (st->announced) {
+            while (!*client_closed) {
+                if (!st->in_param) {
+                    if (st->scan_off > body_len) break;
+                    const char *cur_p = body + st->scan_off;
+                    size_t rem = body_len - st->scan_off;
+                    const char *ptag = memmem(cur_p, rem, "<parameter", 10);
+                    const char *fn_close = memmem(cur_p, rem, "</function>", 11);
+                    const char *tc_close = memmem(cur_p, rem, "</tool_call>", 12);
+
+                    if (!ptag || (fn_close && fn_close < ptag) || (tc_close && tc_close < ptag)) {
+                        if (fn_close || tc_close) {
+                            if (!st->args_closed) {
+                                if (!st->args_opened) {
+                                    if (send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                                n_tool_calls, "{}", 2) != 0) {
+                                        *client_closed = 1;
+                                        return;
+                                    }
+                                    st->args_opened = 1;
+                                } else {
+                                    if (send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                                n_tool_calls, "}", 1) != 0) {
+                                        *client_closed = 1;
+                                        return;
+                                    }
+                                }
+                                st->args_closed = 1;
+                            }
+                            const char *first_close = fn_close ? fn_close : tc_close;
+                            if (tc_close && tc_close < first_close) first_close = tc_close;
+                            st->scan_off = (size_t)(first_close - body) + (first_close == fn_close ? 11 : 12);
+                            break;
+                        }
+
+                        size_t hold = prefix_hold_len(cur_p, rem, "<parameter", 10);
+                        size_t hold2 = prefix_hold_len(cur_p, rem, "</", 2);
+                        if (hold2 > hold) hold = hold2;
+                        st->scan_off = body_len - hold;
+                        break;
+                    }
+
+                    const char *kgt = memchr(ptag + 10, '>', body_len - (size_t)(ptag + 10 - body));
+                    if (!kgt) {
+                        st->scan_off = (size_t)(ptag - body);
+                        break;
+                    }
+
+                    const char *kp = ptag + 10;
+                    while (kp < kgt && (*kp == ' ' || *kp == '\t')) kp++;
+                    if ((size_t)(kgt - kp) >= 4 && !strncmp(kp, "name", 4)) {
+                        kp += 4;
+                        while (kp < kgt && (*kp == ' ' || *kp == '\t')) kp++;
+                    }
+                    if (kp < kgt && *kp == '=') kp++;
+                    while (kp < kgt && (*kp == ' ' || *kp == '\t' || *kp == '"' || *kp == '\'')) kp++;
+                    const char *kstart = kp;
+                    while (kp < kgt && *kp != ' ' && *kp != '\t' && *kp != '"' && *kp != '\'' && *kp != '\r' && *kp != '\n') kp++;
+                    size_t klen = (size_t)(kp - kstart);
+
+                    char pname[128];
+                    if (klen >= sizeof pname) klen = sizeof pname - 1;
+                    memcpy(pname, kstart, klen);
+                    pname[klen] = '\0';
+
+                    char schema_type[32] = { 0 };
+                    lookup_param_schema_type(root, srv->cfg.system_prompt, st->name, pname, schema_type, sizeof schema_type);
+                    if (schema_type[0] != '\0') {
+                        st->param_type_decided = 1;
+                        st->param_is_str = (!strcmp(schema_type, "integer") || !strcmp(schema_type, "number") ||
+                                            !strcmp(schema_type, "boolean") || !strcmp(schema_type, "array") ||
+                                            !strcmp(schema_type, "object")) ? 0 : 1;
+                    } else {
+                        st->param_type_decided = 0;
+                        st->param_is_str = 1;
+                    }
+
+                    sbuf open_delta;
+                    sbuf_init(&open_delta);
+                    if (!st->args_opened) {
+                        sbuf_puts(&open_delta, "{\"");
+                        st->args_opened = 1;
+                    } else {
+                        sbuf_puts(&open_delta, ",\"");
+                    }
+                    sbuf_append(&open_delta, pname, klen);
+                    if (st->param_type_decided) {
+                        sbuf_puts(&open_delta, st->param_is_str ? "\":\"" : "\":");
+                    } else {
+                        sbuf_puts(&open_delta, "\":");
+                    }
+                    if (send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                n_tool_calls, open_delta.data, open_delta.len) != 0) {
+                        *client_closed = 1;
+                        sbuf_free(&open_delta);
+                        return;
+                    }
+                    sbuf_free(&open_delta);
+
+                    st->param_count++;
+                    st->in_param = 1;
+                    st->param_val_sent = 0;
+                    st->scan_off = (size_t)(kgt + 1 - body);
+                }
+
+                if (st->in_param) {
+                    if (st->scan_off > body_len) break;
+                    const char *vstart = body + st->scan_off;
+                    size_t rem = body_len - st->scan_off;
+                    const char *pclose = memmem(vstart, rem, "</parameter>", 12);
+                    const char *next_p = memmem(vstart, rem, "<parameter", 10);
+                    const char *fn_c = memmem(vstart, rem, "</function>", 11);
+                    const char *tc_c = memmem(vstart, rem, "</tool_call>", 12);
+
+                    const char *term = pclose;
+                    int hit_close_tag = 0;
+                    if (pclose) {
+                        hit_close_tag = 1;
+                    } else if (next_p || fn_c || tc_c) {
+                        term = next_p;
+                        if (!term || (fn_c && fn_c < term)) term = fn_c;
+                        if (!term || (tc_c && tc_c < term)) term = tc_c;
+                    }
+
+                    if (!st->param_type_decided) {
+                        size_t ws = 0;
+                        while (ws < rem && (vstart[ws] == ' ' || vstart[ws] == '\t' || vstart[ws] == '\r' || vstart[ws] == '\n')) ws++;
+                        if (ws < rem && (!term || (vstart + ws) < term)) {
+                            char c = vstart[ws];
+                            if (isdigit((unsigned char)c) || c == '-' || c == '[' || c == '{' || c == 't' || c == 'f') {
+                                st->param_is_str = 0;
+                            } else {
+                                st->param_is_str = 1;
+                                if (send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                            n_tool_calls, "\"", 1) != 0) {
+                                    *client_closed = 1;
+                                    return;
+                                }
+                            }
+                            st->param_type_decided = 1;
+                        }
+                    }
+
+                    if (term) {
+                        if (!st->param_type_decided) {
+                            st->param_is_str = 1;
+                            st->param_type_decided = 1;
+                            if (send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                        n_tool_calls, "\"\"", 2) != 0) {
+                                *client_closed = 1;
+                                return;
+                            }
+                        } else {
+                            size_t val_total = (size_t)(term - vstart);
+                            if (val_total > st->param_val_sent) {
+                                size_t emit_bytes = val_total - st->param_val_sent;
+                                sbuf chunk_buf;
+                                sbuf_init(&chunk_buf);
+                                if (st->param_is_str) {
+                                    append_escaped_json_slice(&chunk_buf, vstart + st->param_val_sent, emit_bytes);
+                                } else {
+                                    sbuf_append(&chunk_buf, vstart + st->param_val_sent, emit_bytes);
+                                }
+                                if (send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                            n_tool_calls, chunk_buf.data, chunk_buf.len) != 0) {
+                                    *client_closed = 1;
+                                    sbuf_free(&chunk_buf);
+                                    return;
+                                }
+                                sbuf_free(&chunk_buf);
+                                st->param_val_sent = val_total;
+                            }
+                            if (st->param_is_str) {
+                                if (send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                            n_tool_calls, "\"", 1) != 0) {
+                                    *client_closed = 1;
+                                    return;
+                                }
+                            }
+                        }
+                        st->in_param = 0;
+                        st->scan_off = (size_t)(term - body) + (hit_close_tag ? 12 : 0);
+                    } else {
+                        size_t hold = prefix_hold_len(vstart, rem, "</parameter>", 12);
+                        size_t hold2 = prefix_hold_len(vstart, rem, "</", 2);
+                        if (hold2 > hold) hold = hold2;
+                        size_t safe_len = rem > hold ? rem - hold : 0;
+                        if (safe_len > 0) {
+                            size_t inc = utf8_incomplete_tail(vstart, safe_len);
+                            safe_len -= inc;
+                        }
+                        if (st->param_type_decided && safe_len > st->param_val_sent) {
+                            size_t emit_bytes = safe_len - st->param_val_sent;
+                            sbuf chunk_buf;
+                            sbuf_init(&chunk_buf);
+                            if (st->param_is_str) {
+                                append_escaped_json_slice(&chunk_buf, vstart + st->param_val_sent, emit_bytes);
+                            } else {
+                                sbuf_append(&chunk_buf, vstart + st->param_val_sent, emit_bytes);
+                            }
+                            if (send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                        n_tool_calls, chunk_buf.data, chunk_buf.len) != 0) {
+                                *client_closed = 1;
+                                sbuf_free(&chunk_buf);
+                                return;
+                            }
+                            sbuf_free(&chunk_buf);
+                            st->param_val_sent = safe_len;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    } else if (st->format == 1) {
+        /* JSON format */
+        if (!st->announced) {
+            const char *nm_pos = strstr(body, "\"name\"");
+            if (nm_pos) {
+                const char *colon = strchr(nm_pos + 6, ':');
+                if (colon) {
+                    const char *q1 = strchr(colon, '"');
+                    if (q1) {
+                        const char *q2 = strchr(q1 + 1, '"');
+                        if (q2) {
+                            size_t flen = (size_t)(q2 - (q1 + 1));
+                            if (flen >= sizeof st->name) flen = sizeof st->name - 1;
+                            memcpy(st->name, q1 + 1, flen);
+                            st->name[flen] = '\0';
+                            if (send_chat_tool_call_start_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                    n_tool_calls, st->id, st->name, flen) != 0) {
+                                *client_closed = 1;
+                                return;
+                            }
+                            st->announced = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (st->announced) {
+            const char *arg_pos = strstr(body, "\"arguments\"");
+            if (!arg_pos) arg_pos = strstr(body, "\"parameters\"");
+            if (arg_pos) {
+                const char *colon = strchr(arg_pos + 11, ':');
+                if (colon) {
+                    const char *abeg = colon + 1;
+                    while (*abeg == ' ' || *abeg == '\t' || *abeg == '\r' || *abeg == '\n') abeg++;
+                    size_t a_start_off = (size_t)(abeg - body);
+                    const char *tc_end = strstr(body, "</tool_call>");
+                    if (tc_end) {
+                        const char *aend = tc_end;
+                        while (aend > abeg && (*(aend - 1) == ' ' || *(aend - 1) == '\t' || *(aend - 1) == '\r' || *(aend - 1) == '\n')) aend--;
+                        if (aend > abeg && *(aend - 1) == '}') aend--;
+                        while (aend > abeg && (*(aend - 1) == ' ' || *(aend - 1) == '\t' || *(aend - 1) == '\r' || *(aend - 1) == '\n')) aend--;
+                        size_t total_avail = (size_t)(aend - abeg);
+                        if (total_avail > st->param_val_sent) {
+                            send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                    n_tool_calls, abeg + st->param_val_sent, total_avail - st->param_val_sent);
+                            st->param_val_sent = total_avail;
+                        }
+                    } else {
+                        size_t rem = body_len > a_start_off ? body_len - a_start_off : 0;
+                        size_t hold = prefix_hold_len(abeg, rem, "</tool_call>", 12);
+                        size_t safe = rem > hold ? rem - hold : 0;
+                        if (safe > st->param_val_sent) {
+                            send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                    n_tool_calls, abeg + st->param_val_sent, safe - st->param_val_sent);
+                            st->param_val_sent = safe;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 static int send_text_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
@@ -1515,6 +1889,8 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     int parse_tags = (is_chat && !srv->cfg.raw) ? 1 : 0;
     int in_think = (parse_tags && think) ? 1 : 0;
     int in_tool_call = 0;
+    tool_stream_state tc_st;
+    memset(&tc_st, 0, sizeof tc_st);
     int strip_post_think_ws = 0;
     int gen = 0;
     const char *finish_reason = "length";
@@ -1620,6 +1996,13 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
 
         while (!in_think && !client_closed && pending.len > 0) {
             if (in_tool_call) {
+                if (stream) {
+                    stream_tool_call_progress(srv, fd, req_id, created, root, cur_seq, n_tool_calls,
+                                              pending.data, pending.len,
+                                              &tc_st, &client_closed);
+                    if (client_closed) break;
+                }
+
                 const char *tc_end = strstr(pending.data, "</tool_call>");
                 if (!tc_end) break; /* Wait for more tokens until </tool_call> */
                 size_t body_len = (size_t)(tc_end - pending.data);
@@ -1627,12 +2010,14 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                     parsed_tool_call *ptc = &tool_calls[n_tool_calls];
                     if (parse_one_tool_call(pending.data, body_len, root, srv->cfg.system_prompt,
                                             cur_seq, n_tool_calls, ptc)) {
-                        if (stream) {
-                            if (send_chat_tool_call_sse_chunk(fd, req_id, created, srv->model_id,
-                                                              n_tool_calls, ptc) != 0) {
-                                n_tool_calls++;
+                        if (stream && !tc_st.announced) {
+                            if (send_chat_tool_call_start_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                    n_tool_calls, ptc->id,
+                                                                    ptc->name.data, ptc->name.len) != 0 ||
+                                send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                        n_tool_calls, ptc->arguments.data,
+                                                                        ptc->arguments.len) != 0) {
                                 client_closed = 1;
-                                break;
                             }
                         }
                         n_tool_calls++;
@@ -1681,6 +2066,8 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                     memmove(pending.data, tc_start + 11, rem_len + 1);
                     pending.len = rem_len;
                     in_tool_call = 1;
+                    memset(&tc_st, 0, sizeof tc_st);
+                    snprintf(tc_st.id, sizeof tc_st.id, "call_%llu_%d", (unsigned long long)cur_seq, n_tool_calls);
                     continue;
                 }
             }
@@ -1747,8 +2134,17 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                 if (parse_one_tool_call(pending.data, pending.len, root, srv->cfg.system_prompt,
                                         cur_seq, n_tool_calls, ptc)) {
                     if (stream) {
-                        send_chat_tool_call_sse_chunk(fd, req_id, created, srv->model_id,
-                                                      n_tool_calls, ptc);
+                        if (!tc_st.announced) {
+                            send_chat_tool_call_start_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                n_tool_calls, ptc->id,
+                                                                ptc->name.data, ptc->name.len);
+                            send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                    n_tool_calls, ptc->arguments.data,
+                                                                    ptc->arguments.len);
+                        } else if (!tc_st.args_closed && tc_st.args_opened) {
+                            send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
+                                                                    n_tool_calls, "}", 1);
+                        }
                     }
                     n_tool_calls++;
                 }
