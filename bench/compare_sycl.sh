@@ -1,26 +1,116 @@
 #!/usr/bin/env bash
-# Compare lfmolith (CPU VNNI & --fp16) vs llama.cpp (Intel oneAPI SYCL) on:
+# Compare lfmolith vs llama.cpp (Intel oneAPI SYCL) on:
 #   1. Prompt processing (pp) & token generation (tg) throughput at depths 0 and 2048
 #   2. Greedy (temp=0) generation accuracy & end-to-end tok/s on identical prompts
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LFMOLITH_BIN="${LFMOLITH_BIN:-$ROOT_DIR/bin/lfmolith}"
-MODEL="${MODEL:-$(readlink -f "$ROOT_DIR/model/LFM3-VL-2B-QAD-Q4_0.gguf")}"
-
-LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-/home/aziis98/Develop/Repos/llama.cpp-main}"
-LLAMA_BIN_DIR="$LLAMA_CPP_DIR/build-sycl-full/bin"
+MODEL="${MODEL:-}"
+LLAMA_BIN_DIR="${LLAMA_BIN_DIR:-}"
 ONEAPI_SETVARS="${ONEAPI_SETVARS:-/opt/intel/oneapi/setvars.sh}"
+
+usage() {
+    cat <<'EOF'
+Usage: bench/compare_sycl.sh [options] <MODEL.gguf> <LLAMA_BIN_DIR>
+
+Compare lfmolith against llama.cpp (SYCL) on prefill/decode throughput and
+greedy generation accuracy.
+
+Arguments / Options:
+  -m, --model PATH          Path to GGUF model file (or 1st positional arg)
+  -l, --llama-bin-dir DIR   Directory containing llama-bench and llama-cli (or 2nd positional arg)
+      --lfmolith-bin PATH   Path to lfmolith binary (default: ./bin/lfmolith)
+      --oneapi-setvars PATH Path to Intel oneAPI setvars.sh (default: /opt/intel/oneapi/setvars.sh)
+  -h, --help                Show this help message
+EOF
+}
+
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -m|--model)
+            MODEL="${2:-}"
+            shift 2
+            ;;
+        --model=*)
+            MODEL="${1#*=}"
+            shift
+            ;;
+        -l|--llama-bin-dir)
+            LLAMA_BIN_DIR="${2:-}"
+            shift 2
+            ;;
+        --llama-bin-dir=*)
+            LLAMA_BIN_DIR="${1#*=}"
+            shift
+            ;;
+        --lfmolith-bin)
+            LFMOLITH_BIN="${2:-}"
+            shift 2
+            ;;
+        --lfmolith-bin=*)
+            LFMOLITH_BIN="${1#*=}"
+            shift
+            ;;
+        --oneapi-setvars)
+            ONEAPI_SETVARS="${2:-}"
+            shift 2
+            ;;
+        --oneapi-setvars=*)
+            ONEAPI_SETVARS="${1#*=}"
+            shift
+            ;;
+        -*)
+            echo "error: unknown option '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ -z "$MODEL" && ${#POSITIONAL[@]} -ge 1 ]]; then
+    MODEL="${POSITIONAL[0]}"
+fi
+if [[ -z "$LLAMA_BIN_DIR" && ${#POSITIONAL[@]} -ge 2 ]]; then
+    LLAMA_BIN_DIR="${POSITIONAL[1]}"
+fi
+
+if [[ -z "$MODEL" || -z "$LLAMA_BIN_DIR" ]]; then
+    echo "error: missing required <MODEL.gguf> and/or <LLAMA_BIN_DIR> arguments" >&2
+    echo >&2
+    usage >&2
+    exit 2
+fi
+
+if [[ ! -x "$LLAMA_BIN_DIR/llama-bench" && -x "$LLAMA_BIN_DIR/bin/llama-bench" ]]; then
+    LLAMA_BIN_DIR="$LLAMA_BIN_DIR/bin"
+elif [[ ! -x "$LLAMA_BIN_DIR/llama-bench" && -x "$LLAMA_BIN_DIR/build-sycl-full/bin/llama-bench" ]]; then
+    LLAMA_BIN_DIR="$LLAMA_BIN_DIR/build-sycl-full/bin"
+fi
 
 if [[ ! -x "$LFMOLITH_BIN" ]]; then
     echo "error: $LFMOLITH_BIN not found (run 'make' first)" >&2
     exit 1
 fi
 if [[ ! -f "$MODEL" ]]; then
-    echo "error: model file $MODEL not found" >&2
+    echo "error: model file '$MODEL' not found" >&2
     exit 1
 fi
-if [[ -f "$ONEAPI_SETVARS" ]]; then
+if [[ ! -x "$LLAMA_BIN_DIR/llama-bench" ]]; then
+    echo "error: '$LLAMA_BIN_DIR/llama-bench' not found or not executable" >&2
+    exit 1
+fi
+
+if [[ -n "$ONEAPI_SETVARS" && -f "$ONEAPI_SETVARS" ]]; then
     set +u
     # shellcheck disable=SC1090
     source "$ONEAPI_SETVARS" --force > /dev/null 2>&1
@@ -32,7 +122,7 @@ echo "========================================================================"
 echo "1. Throughput Benchmark: pp128 / pp512 & tg64 at depth 0 and 2048"
 echo "========================================================================"
 echo
-echo "--- [lfmolith bench (vnni)] ---"
+echo "--- [lfmolith bench (vnni+xmx)] ---"
 "$LFMOLITH_BIN" bench "$MODEL" --pp 128 --tg 64 --depth 0,2048 --reps 3
 "$LFMOLITH_BIN" bench "$MODEL" --pp 512 --tg 0  --depth 0,2048 --reps 3
 
@@ -68,7 +158,7 @@ for idx in "${!USER_PROMPTS[@]}"; do
     echo "Prompt #$((idx + 1)): $UPROMPT"
     echo "------------------------------------------------------------------------"
 
-    echo "[lfmolith run (vnni) --temp 0 -n 128]"
+    echo "[lfmolith run (vnni+xmx) --temp 0 -n 128]"
     "$LFMOLITH_BIN" run "$MODEL" -p "$CHATML_PROMPT" --temp 0 -n 128
     echo
 
