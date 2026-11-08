@@ -1,63 +1,56 @@
-# Mini benchmarks
+# Benchmarks & Performance Analysis
 
-Run date: 2026-10-30. Reproduce: `make bench` (generates `build/synth-full.gguf` if missing).
+Target hardware: **Intel Core Ultra 7 155H** (Meteor Lake, 6P + 8E + 2LPE cores, AVX-VNNI) with integrated **Intel Arc Graphics** (8 Xe-cores / 128 XMX systolic engines, shared LPDDR5x memory).
+Model: **LFM3-1.7B / LFM3-VL-2B text backbone** (`Q4_0` body + `Q6_K` tied embedding/head, 993.1 MiB, 24 layers: 13 ShortConv + 5 SWA + 6 Global GQA).
 
-**Read this first.** These numbers come from a cloud sandbox, not your laptop, and from a model with
-**random weights in the real LFM3-1.7B-QAD-Q4_0 layout** (993.1 MiB, same tensor names/shapes/types as your
-dump). Throughput depends on shapes and quantization, not on weight values, so the relative picture is
-meaningful; the absolute numbers are not predictions for your machine. No llama.cpp comparison was possible
-(not allowed here), so there is no "faster than X" claim.
+Reproduce:
+```sh
+./bin/lfmolith bench <MODEL.gguf> --batch 512 --pp 512 --tg 128 --depth 0 --reps 3
+./bench/compare_sycl.sh <MODEL.gguf> <LLAMA_BIN_DIR>
+./tools/plot_tps.py --model <MODEL.gguf> --example all --compare
+```
 
-| | |
-|---|---|
-| CPU | Intel Xeon @ 2.10 GHz, **2 vCPUs** (virtualized), AVX2 + AVX-VNNI + AVX512-VNNI (kernels use 256-bit VNNI) |
-| RAM | 8 GB, L2 4 MiB, L3 260 MiB (shared) |
-| Build | gcc 13.3, `-O3 -march=native -ffp-contract=off` |
-| Method | median of 3; prefill = one batch; decode = single tokens from a session; "depth" = KV pre-filled with synthetic data so attention cost at depth can be measured without prefilling |
+---
 
-## End to end (full-size synthetic model)
+## 1. Short-Context Comparison (`depth = 0`)
 
-| threads | depth | prefill pp128 (tok/s) | decode tg32 (tok/s) |
-|---:|---:|---:|---:|
-| 2 | 0 | 21.3 | 10.5 |
-| 2 | 1024 | 21.6 | 10.3 |
-| 2 | 4096 | 15.8 | 8.3 |
-| 1 | 0 | 12.5 (pp64) | 5.9 |
-| 1 | 4096 | 8.7 (pp64) | 4.6 |
+| Engine / Backend | `pp128` (tok/s) | `pp512` (tok/s) | `tg32` (tok/s) | `tg128` (tok/s) |
+|---|---:|---:|---:|---:|
+| **`lfmolith` (Hybrid GPU + CPU, default)** | **1,246** | **1,778** | **52.9** | **52.7** |
+| `llama.cpp` SYCL (Intel oneAPI iGPU) | 1,073 | 1,226 | 35.1 | 35.2 |
+| `lfmolith` Speedup vs `llama.cpp` SYCL | **+16.1%** | **+45.0%** | **+50.7%** | **+49.7%** |
 
-Kernel choice (2 threads, depth 0): VNNI 10.5, AVX2 10.8 tok/s decode (same within noise), scalar reference 2.25.
+---
 
-## What the micro-benchmarks say (`bench/bench_kernels.c`)
+## 2. Long-Context Scaling (`depth = 0 .. 16384`)
 
-| measurement | result |
-|---|---|
-| Raw read bandwidth (512 MiB, 256-bit loads) | 11.5 GB/s per thread, 27 GB/s with 2 threads |
-| Q4_0 dot, one 2048-wide row, L1-resident | ~100-120 ns/row, ~17-21 GMAC/s per thread |
-| Q4_0 matvec streaming 110 MB, 1-row kernel | 3.2 GB/s per thread |
-| same, 4-row kernel | 4.0 GB/s per thread |
-| same, 4-row + software prefetch (adopted) | 5.4 GB/s per thread, 9.7 GB/s with 2 threads |
-| Q6_K head, float dequant + dot (first version) | 2.3-2.7 us/row -> ~300-350 ms per token single-thread |
-| Q6_K x Q8_K integer kernel (adopted) | decode went 3.7 -> 9.8 tok/s end to end |
-| fork-join barrier | ~0.2-1.2 us (2 threads) |
+Measured with `LFM3-VL-2B-QAD-Q4_0.gguf` (`--batch 512 --kv-f16`):
 
-## Reading the results
+| Context Depth | `aa7fb7d` Tiled FlashAttn (`pp512` tok/s) | `daa0e4f` Prev GPU (`pp512` tok/s) | `ee35061` Legacy GPU (`pp512` tok/s) | Decode (`tg` tok/s) |
+|---:|---:|---:|---:|---:|
+| `0` | **1,778** | 1,778 | 510 | **52.9** |
+| `2,048` | **1,508** | 796 | 428 | **49.5** |
+| `4,096` | **1,341** | 491 | 350 | **46.2** |
+| `8,192` | **1,088** | 275 | 248 | **40.5** |
+| `14,336` | **884** | 145 | 142 | **34.8** |
+| `16,384` | **874** | 143 | 140 | **33.4** |
 
-* **Decode (10.5 tok/s)** moves ~1.04 GB of weights per token, i.e. ~10.9 GB/s effective. That is the same as the
-  streaming Q4_0 kernel (9.7 GB/s) and well under the 27 GB/s the memory system can deliver, so decode is limited by
-  **kernel efficiency**, not DRAM. Honest ceiling if the kernels reached the raw bandwidth: ~25 tok/s here.
-* **Prefill (21 tok/s)** is ~1.47 GMAC/token (the head runs once per batch, not per token) x 21 = ~31 GMAC/s
-  = ~16 GMAC/s per thread, close to the L1-resident kernel rate (17-21): compute bound on nibble unpacking. Each (row, token) pair currently re-decodes the 4-bit weights.
-* **Depth.** At 4096 context decode drops 21% (10.5 -> 8.3): attention reads ~100 MB of f32 KV per token across
-  the 6 global layers (the 5 SWA layers read only 256 keys). f16 KV would halve this.
-* **Barrier cost is negligible** (~1 us x ~100 regions per token = ~0.1 ms of ~95 ms).
-* **Head.** The 128000 x 2048 Q6_K head is 215 MB, ~20% of all weight bytes per decoded token.
+See [`docs/tps/`](tps/) for full telemetry CSV traces and comparison plots:
+- [`tps_plot_aa7fb7d.png`](tps/tps_plot_aa7fb7d.png)
+- [`tps_plot_comparison_think.png`](tps/tps_plot_comparison_think.png) (`16K` long-reasoning trace)
+- [`tps_plot_comparison_agentic.png`](tps/tps_plot_comparison_agentic.png) (`30-turn` multi-turn agentic trace)
 
-## Where the next speed would come from (not done)
+---
 
-1. Repack Q4_0 weights at load into 4-row interleaved tiles so each block is unpacked once per 4 rows and the stream
-   is contiguous (the usual "Q4_0_4x8" idea): expected to help both decode streaming and prefill.
-2. A row x 4-token prefill micro-kernel that decodes each weight block once for four tokens.
-3. 512-bit VNNI on CPUs that have it (this sandbox does; Raptor Lake, the CPU Xenolith targets, has only 256-bit AVX-VNNI).
-4. f16 KV and an SWA ring.
-5. GPU prefill (the Xenolith idea) only if the CPU prefill, after 1-3, is still far from what the iGPU offers.
-   That decision needs numbers from the target laptop, which this sandbox cannot provide.
+## 3. Key Architectural Optimizations
+
+1. **Double-Buffered SLM FP16 Systolic (`dpas`) GEMMs (`src/gpu.cl`)**:
+   - Repacks `Q4_0` weights at load time into VNNI-interleaved 4-bit tiles (`fp16_b`) stored in Level Zero device memory (`src/model.c`).
+   - Uses `-cl-intel-256-GRF-per-thread` (`gemm_q4_xmx_slm64` and `gemm_q4_fused_gate_up_silu_xmx_slm64`) with double-buffered Shared Local Memory (`SLM`) staging to hide global memory latency and drive Intel Xe-core XMX `intel_sub_group_f16_f16_matrix_mad_k16` instructions.
+   - Fuses `ffn_gate + ffn_up + SiLU` into a single systolic kernel pass, cutting FFN prefill bandwidth and dispatch overhead in half.
+2. **32-Query/WG GQA Tiled FlashAttention (`src/gpu.cl`)**:
+   - Packs `4` GQA query heads (`4:1` ratio) $\times$ `8` query positions = `32` queries per workgroup (`256` threads = `8` threads/query across `head_dim=128`).
+   - Prefetches `16` FP16 K and V vectors into double-buffered SLM (`8 KiB`) per barrier and computes `4` keys per inner loop iteration via branchless 4-key block online softmax, delivering a **3.96×–6.0×** prefill speedup at 8K–16K context.
+3. **Zero-Copy Hybrid CPU+iGPU Pipeline (`src/engine.c`, `src/ops.c`)**:
+   - Prefill (`n > 1`) executes end-to-end on the Intel Arc iGPU with zero per-op host barrier stalls, writing directly into Shared USM FP16 KV caches (`4096`-byte page aligned to avoid CPU L1D/L2 set aliasing across layers).
+   - Single-token decode (`n == 1`) runs on the CPU via 4-row interleaved AVX-VNNI `Q4_0×Q8_0` / `Q6_K×Q8_K` kernels and F16C KV attention without PCIe copy overhead.

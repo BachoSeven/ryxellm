@@ -86,5 +86,5 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 
 ## Notes & License
 
-* Vision/audio encoders are not included (text backbone only). See [docs/BENCH.md](docs/BENCH.md) and [docs/NOTES.md](docs/NOTES.md) for historical design notes.
+* Vision/audio encoders are not included (text backbone only). See [docs/BENCH.md](docs/BENCH.md) and [docs/NOTES.md](docs/NOTES.md) for detailed benchmarks and architecture notes.
 * Xenolith is MIT licensed (c) 2026 Simone Iacomino; no Xenolith source is copied here. The LFM3 weights have their own license (LFM Open License v1.0); check the model card.
