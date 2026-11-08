@@ -181,8 +181,8 @@ static int session_reserve(lfm_session *s, int need) {
             size_t new_sz = (size_t)acap * kvd * (size_t)eb;
             if (s->e->gpu) {
                 int nk_gpu = 0, nv_gpu = 0;
-                void *nk = lfm_gpu_alloc_host(new_sz, 65536, &nk_gpu);
-                void *nv = lfm_gpu_alloc_host(new_sz, 65536, &nv_gpu);
+                void *nk = lfm_gpu_alloc_host(new_sz, 4096, &nk_gpu);
+                void *nv = lfm_gpu_alloc_host(new_sz, 4096, &nv_gpu);
                 if (!nk || !nv) {
                     lfm_gpu_free_host(nk, nk_gpu);
                     lfm_gpu_free_host(nv, nv_gpu);
