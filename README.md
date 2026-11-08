@@ -1,57 +1,90 @@
-# lfmx
+# lfmolith
 
-A self-contained C inference engine for **LFM3-1.7B** (text), written against the exact tensor layout of
-`LFM3-1.7B-QAD-Q4_0.gguf`. It borrows ideas from [Xenolith](https://github.com/simoneiacomino/xenolith) (single
-model, hand-written kernels, bit-reproducible results, exact rewind, an in-tree oracle test) but is CPU-only for now.
+A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3** text GGUF models (`LFM3-VL-2B-QAD-Q4_0.gguf`, `LFM3-1.7B-QAD-Q4_0.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv + KV checkpoint rewind, and an in-tree reference oracle).
 
-* No dependencies beyond libc/pthreads. No llama.cpp at build or run time.
-* Reads GGUF v3 itself (bounds-checked mmap), validates every tensor name/shape/type against the expected layout.
-* Q4_0 matvec/matmul kernels in scalar, AVX2 and AVX-VNNI (bit-identical), Q6_K x Q8_K output head.
-* Conv + sliding-window + global attention, sessions, exact checkpoint/rewind, sampler.
-* **Status: unverified against real weights.** The code is checked against your tensor list and against an
-  independent naive implementation of the same spec, but nothing here has run the real model.
-  Read [docs/NOTES.md](docs/NOTES.md) before using any output.
+* **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (Intel Level Zero `libze_loader.so.1` is loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
+* **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, and GPT-2 byte-level BPE tokenizer (`lfm2` regex pre-tokenizer + special tokens).
+* **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
+  * **Prefill (`pp`)**: Full FP16 systolic XMX pipeline (`intel_sub_group_f16_f16_matrix_mad_k16`) with double-buffered SLM tiling, fused FFN Gate+Up+SiLU, GPU ShortConv, and fused RoPE + 32-query/WG GQA tiled FlashAttention with 4-key block online softmax. Reaches **~1,730 tok/s** at short context and sustains **~750–1,050 tok/s** across 8K–16K context.
+  * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 Q4_0 and Q6_K $\times$ Q8_K matvec kernels with zero-copy USM host-cached FP16 KV cache. Reaches **~85 tok/s** at short context and **~58–65 tok/s** at 16K context.
+* **Agentic Chat REPL & OpenAI HTTP Server**:
+  * Interactive multi-turn ChatML REPL (`lfmolith chat`) with streaming Markdown, collapsible `<think>` blocks, read-only agentic tools (`--tools read`: `read_file`, `glob_files`, `grep_files`), `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
+  * OpenAI-compatible HTTP server (`lfmolith serve`) supporting `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming (`stream: true`), `reasoning_content`, and automatic prefix checkpoint caching.
 
 ## Build, test, run
 
 ```sh
 # Download the GGUF model (~1 GB)
-hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf --local-dir ./model
+hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf \
+  --local-dir ./models/liquidai-lfm3-vl-2b-gguf
 
-make                       # ./bin/lfmolith, ./tools/mkgguf
-make check                 # 6 test suites (needs no model)
+make                       # ./bin/lfmolith, ./tools/mkgguf (compiles src/gpu.cl if ocloc + Level Zero headers exist)
+make check                 # 9 C unit/reference test suites + Python tests (needs no real model)
 make check-asan            # same under ASan + UBSan
 make bench                 # kernel micro-benchmarks + synthetic full-size model benchmark
-
-./bin/lfmolith info  model/LFM3-VL-2B-QAD-Q4_0.gguf                 # layout validation + config + metadata
-./bin/lfmolith chat  model/LFM3-VL-2B-QAD-Q4_0.gguf [--think]       # interactive ChatML REPL (/undo, /reset, /think, /quit)
-./bin/lfmolith run   model/LFM3-VL-2B-QAD-Q4_0.gguf -p "Hello" -n 32
-./bin/lfmolith bench model/LFM3-VL-2B-QAD-Q4_0.gguf --pp 128 --tg 32 --depth 0,4096 -t 2
-./tools/mkgguf out.gguf [full|tiny]                                 # random weights, real layout, for tests/benchmarks
-LFMX_KERNEL=ref|avx2|vnni ./bin/lfmolith ...                        # force a kernel
 ```
 
-Needs a CPU with AVX2 + FMA + F16C (build uses `-march=native`).
+### CLI Usage
+
+```sh
+# Inspect GGUF architecture, hybrid conv/attention layer schedule, and tensor sizes
+./bin/lfmolith info  models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf
+
+# Interactive multi-turn ChatML REPL (/undo, /reset, /think, /display, /quit; Ctrl+O cycles view)
+./bin/lfmolith chat  models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf --tools read
+
+# Start an OpenAI-compatible HTTP server on http://127.0.0.1:8080/v1
+./bin/lfmolith serve models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf --port 8080
+
+# Single-shot completion
+./bin/lfmolith run   models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf -p "Hello" -n 64
+
+# Benchmark prefill (pp) and decode (tg) across context depths with per-operator profiling
+./bin/lfmolith bench models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf \
+  --pp 512 --tg 128 --depth 0,4096,8192,12288 --profile
+```
+
+### OpenAI-Compatible Server (`lfmolith serve`)
+
+```sh
+# List served model
+curl http://127.0.0.1:8080/v1/models
+
+# Chat completion (supports stream: true/false, temperature, max_tokens, stop, think)
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "LFM3-VL-2B-QAD-Q4_0",
+    "messages": [{"role": "user", "content": "Explain ShortConv in two sentences."}],
+    "stream": true
+  }'
+```
+
+## Throughput (`LFM3-VL-2B-QAD-Q4_0.gguf`)
+
+Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reasoning (`--think`) and multi-turn agentic exploration (`--tools read`):
+
+![Long-Running Throughput](docs/tps/tps_plot_aa7fb7d.png)
 
 ## Layout
 
-| file | role |
+| File | Role |
 |---|---|
-| `src/gguf.c` | GGUF v3 reader |
-| `src/model.c` | config from tensor shapes, validation, weight binding |
-| `src/quant.c` | f16, Q4_0/Q6_K/Q8 formats, dot kernels |
-| `src/pool.c` | fork-join thread pool |
-| `src/ops.c`, `src/engine.c` | forward pass, sessions, checkpoints, sampler (`src/engine.h` is the API) |
-| `src/tok.c` | GPT-2 byte-level BPE tokenizer (`lfm2` pre-tokenizer + special tokens) |
-| `src/synth.c` | synthetic GGUF writer (tests/bench) |
-| `tests/` | layout (your tensor dump), quant/pool, GGUF robustness, tokenizer, engine invariants, naive reference |
-| `bench/bench_kernels.c`, `docs/BENCH.md` | micro-benchmarks and results |
+| `src/gguf.c`, `src/gguf.h` | Bounds-checked GGUF v3 reader |
+| `src/model.c`, `src/model.h` | Architecture config from tensor shapes, layout verification, weight binding & FP16 XMX repacking |
+| `src/quant.c`, `src/quant.h` | FP16, Q4_0 / Q6_K / Q8_0 / Q8_K formats and scalar / AVX2 / AVX-VNNI dot kernels |
+| `src/gpu.c`, `src/gpu.cl` | Intel Level Zero runtime & OpenCL C kernels (FP16 systolic XMX GEMM, fused Gate+Up+SiLU, ShortConv, RoPE, tiled FlashAttention) |
+| `src/pool.c`, `src/pool.h` | Hybrid futex/spin fork-join worker thread pool |
+| `src/ops.c`, `src/engine.c` | Forward pass, hybrid CPU/GPU dispatch, sessions, exact ShortConv + KV checkpoints, sampler (`src/engine.h`) |
+| `src/tok.c`, `src/tok.h` | GPT-2 byte-level BPE tokenizer (`lfm2` pre-tokenizer + special tokens) |
+| `src/tools.c`, `src/tools.h` | Read-only agentic tools (`read_file`, `glob_files`, `grep_files`) and `<tool_call>` parser |
+| `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
+| `src/serve.c`, `src/serve.h` | OpenAI-compatible HTTP server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) |
+| `src/synth.c`, `src/synth.h` | Synthetic GGUF writer (`full` and `tiny` layouts for tests and benchmarks) |
+| `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
+| `tests/` | Unit & oracle suites: layout, quant/pool, GGUF robustness, tokenizer, engine/GPU invariants, reference oracle, tools, streamer, HTTP server |
 
-## Not done
+## Notes & License
 
-A server/protocol (Xenolith-style wire protocol was the plan's Phase 5),
-vision/audio, GPU, f16 KV / SWA ring, weight repacking. See [docs/BENCH.md](docs/BENCH.md) for the measured
-bottlenecks and [docs/NOTES.md](docs/NOTES.md) for the open assumptions.
-
-Xenolith is MIT licensed (c) 2026 Simone Iacomino; no Xenolith source is copied here.
-The LFM3 weights have their own license (reported as LFM Open License v1.0); check the model card.
+* Vision/audio encoders are not included (text backbone only). See [docs/BENCH.md](docs/BENCH.md) and [docs/NOTES.md](docs/NOTES.md) for historical design notes.
+* Xenolith is MIT licensed (c) 2026 Simone Iacomino; no Xenolith source is copied here. The LFM3 weights have their own license (LFM Open License v1.0); check the model card.

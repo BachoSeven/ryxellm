@@ -3,6 +3,7 @@
 #include "tok.h"
 #include "tools.h"
 #include "streamer.h"
+#include "serve.h"
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <locale.h>
@@ -30,6 +31,7 @@ static void usage_main(FILE *f) {
         "  info    Inspect GGUF architecture, layer schedule, and tensor summary\n"
         "  run     Single-shot text or token-ID completion\n"
         "  chat    Interactive multi-turn ChatML REPL with /undo, /reset, /think\n"
+        "  serve   Start an OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models)\n"
         "  bench   Measure prompt processing (pp) and token generation (tg) speed\n"
         "  debug   Development/debug tools (e.g. debug markdown-renderer)\n\n"
         "Environment:\n"
@@ -102,6 +104,41 @@ static void usage_chat(FILE *f) {
         "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
         "  /help                Show REPL commands\n"
         "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n");
+}
+
+static void usage_serve(FILE *f) {
+    fprintf(f,
+        "Usage: lfmolith serve [options] MODEL.gguf\n\n"
+        "Start a minimal OpenAI-compatible HTTP server serving the given GGUF model.\n\n"
+        "Endpoints:\n"
+        "  GET  /v1/models             List the loaded model ID\n"
+        "  POST /v1/chat/completions   Chat completions (JSON & SSE stream=true)\n"
+        "  POST /v1/completions        Raw text completions (JSON & SSE stream=true)\n"
+        "  GET  /health, /v1/health    Health check endpoint\n\n"
+        "Server Options:\n"
+        "      --host ADDR             Bind address (default: 127.0.0.1)\n"
+        "  -P, --port PORT             Listen TCP port (default: 8080)\n"
+        "      --model-name, --alias N Override served model ID (default: MODEL filename stem)\n"
+        "  -s, --system TEXT           Default system prompt when none is in messages\n"
+        "      --think, --no-think     Enable <think> reasoning trace by default (default: --think)\n"
+        "      --raw, --no-raw         Keep raw <think> tags inside content instead of reasoning_content (default: --no-raw)\n"
+        "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n\n"
+        "Default Sampling Options:\n"
+        "      --temp FLOAT            Sampling temperature; 0 = greedy argmax (default: 0.1)\n"
+        "      --top-k, --topk INT     Top-K sampling cutoff; 0 = disabled (default: 50)\n"
+        "      --top-p, --topp FLOAT   Top-P cumulative probability; 1.0 = disabled (default: 1.0)\n"
+        "      --min-p, --minp FLOAT   Min-P probability threshold; 0.0 = disabled (default: 0.0)\n"
+        "      --repeat-penalty FLOAT  Repetition penalty; 1.0 = disabled (default: 1.1)\n"
+        "      --repeat-last-n INT     Window of recent tokens to penalize (default: 64)\n"
+        "      --seed UINT64           RNG seed for stochastic sampling (default: 1)\n\n"
+        "Engine Options:\n"
+        "      --ctx TOKENS            Max context length; 0 = full model context (default: 0)\n"
+        "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "      --batch TOKENS          Prefill micro-batch chunk size (default: 256)\n"
+        "      --pin, --no-pin         Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
+        "      --kv-f16, --no-kv-f16   Store attention KV cache in FP16 (default: --kv-f16)\n"
+        "      --fp16, --no-fp16       Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
 
 static void usage_bench(FILE *f) {
@@ -182,6 +219,7 @@ static int usage_cmd(const char *cmd, FILE *f) {
     if (!strcmp(cmd, "info"))  { usage_info(f);  return 0; }
     if (!strcmp(cmd, "run"))   { usage_run(f);   return 0; }
     if (!strcmp(cmd, "chat"))  { usage_chat(f);  return 0; }
+    if (!strcmp(cmd, "serve")) { usage_serve(f); return 0; }
     if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
     if (!strcmp(cmd, "debug")) { usage_debug(f); return 0; }
     usage_main(f);
@@ -204,9 +242,9 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts;
+    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
-    const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display;
+    const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name;
 } opts;
 
 static int parse_bool(const char *v) {
@@ -255,7 +293,10 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .depth = "0",
         .tools = NULL,
         .display = NULL,
-        .model_path = NULL
+        .model_path = NULL,
+        .host = "127.0.0.1",
+        .port = 8080,
+        .model_name = NULL
     };
     for (int i = start_idx; i < argc; i++) {
         const char *a = argv[i];
@@ -362,6 +403,9 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--repeat-penalty") || !strcmp(opt, "--repeat_penalty") || !strcmp(opt, "--repeat-pen")) o->repeat_penalty = (float)atof(v);
         else if (!strcmp(opt, "--repeat-last-n") || !strcmp(opt, "--repeat_last_n") || !strcmp(opt, "--penalty-last-n")) o->penalty_last_n = atoi(v);
         else if (!strcmp(opt, "--seed")) o->seed = strtoull(v, NULL, 10);
+        else if (!strcmp(opt, "--host")) o->host = v;
+        else if (!strcmp(opt, "-P") || !strcmp(opt, "--port")) o->port = atoi(v);
+        else if (!strcmp(opt, "--model-name") || !strcmp(opt, "--alias")) o->model_name = v;
         else {
             fprintf(stderr, "error: unknown option '%s'\n", opt);
             return -1;
@@ -380,6 +424,61 @@ static int parse_opts(int argc, char **argv, opts *o) {
 
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 static double median(double *v, int n) { qsort(v, (size_t)n, sizeof *v, cmp_d); return v[n / 2]; }
+
+static int cmd_serve(lfm_model *m, const opts *o) {
+    lfm_tok *tk = lfm_tok_new(&m->gguf);
+    if (!tk) {
+        fprintf(stderr, "error: model has no BPE tokenizer in GGUF metadata\n");
+        return 1;
+    }
+    int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
+    float temp = o->has_temp ? o->temp : 0.1f;
+
+    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    if (!e) {
+        lfm_tok_free(tk);
+        fprintf(stderr, "error: engine init failed\n");
+        return 1;
+    }
+    lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_kv_f16(e, o->kv_f16);
+    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
+
+    char default_name[256] = { 0 };
+    const char *mname = o->model_name;
+    if (!mname || !*mname) {
+        const char *base = o->model_path ? strrchr(o->model_path, '/') : NULL;
+        base = base ? base + 1 : (o->model_path ? o->model_path : "lfm3");
+        snprintf(default_name, sizeof default_name, "%s", base);
+        size_t len = strlen(default_name);
+        if (len > 5 && !strcasecmp(default_name + len - 5, ".gguf")) {
+            default_name[len - 5] = '\0';
+        }
+        mname = default_name;
+    }
+
+    lfm_serve_cfg cfg = {
+        .host = o->host,
+        .port = o->port,
+        .model_name = mname,
+        .system_prompt = o->system,
+        .think = o->think,
+        .raw = o->raw,
+        .max_tokens = o->has_n ? o->n : 0,
+        .temp = temp,
+        .top_k = o->topk,
+        .top_p = o->topp,
+        .min_p = o->minp,
+        .repeat_penalty = o->repeat_penalty,
+        .penalty_last_n = o->penalty_last_n,
+        .seed = o->seed
+    };
+
+    int rc = lfm_serve_run(e, m, tk, ctx, &cfg);
+    lfm_engine_free(e);
+    lfm_tok_free(tk);
+    return rc;
+}
 
 static int cmd_run(lfm_model *m, const opts *o) {
     lfm_tok *tk = o->prompt ? lfm_tok_new(&m->gguf) : NULL;
@@ -2470,6 +2569,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "info")) { lfm_model_describe(&m, stdout); rc = 0; }
     else if (!strcmp(argv[1], "run")) rc = cmd_run(&m, &o);
     else if (!strcmp(argv[1], "chat")) rc = cmd_chat(&m, &o);
+    else if (!strcmp(argv[1], "serve")) rc = cmd_serve(&m, &o);
     else if (!strcmp(argv[1], "bench")) rc = cmd_bench(&m, &o);
     else { usage_main(stderr); rc = 2; }
     lfm_model_close(&m);

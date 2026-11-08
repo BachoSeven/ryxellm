@@ -1,0 +1,248 @@
+/* Unit and integration tests for the OpenAI-compatible HTTP server (src/serve.c). */
+#define _GNU_SOURCE
+#include "../src/serve.h"
+#include "../src/synth.h"
+#include "check.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void w32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void w64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void wstr(FILE *f, const char *s) { w64(f, strlen(s)); fwrite(s, 1, strlen(s), f); }
+
+static void write_tok_gguf(const char *path) {
+    uint16_t b2u[256];
+    int n = 0;
+    for (int b = 0; b < 256; b++) {
+        int ok = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        b2u[b] = ok ? (uint16_t)b : (uint16_t)(256 + n++);
+    }
+    const char *extra[] = {
+        "He", "ll", "llo", "Hello", "\xc4\xa0w", "\xc4\xa0wo", "rld", "\xc4\xa0world",
+        "'s", "123", "<|startoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"
+    };
+    const int n_extra = (int)(sizeof extra / sizeof *extra);
+    const int n_tok = 256 + n_extra;
+    const char *merges[] = {
+        "H e", "l l", "ll o", "He llo", "\xc4\xa0 w", "\xc4\xa0w o", "r l", "rl d", "\xc4\xa0wo rld",
+        "' s", "1 2", "12 3"
+    };
+    const int n_merges = (int)(sizeof merges / sizeof *merges);
+
+    FILE *f = fopen(path, "wb");
+    fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, 0); w64(f, 6);
+    wstr(f, "tokenizer.ggml.pre"); w32(f, GV_STR); wstr(f, "lfm2");
+    wstr(f, "tokenizer.ggml.bos_token_id"); w32(f, GV_U32); w32(f, 256 + 10);
+    wstr(f, "tokenizer.ggml.eos_token_id"); w32(f, GV_U32); w32(f, 256 + 12);
+    wstr(f, "tokenizer.ggml.tokens"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)n_tok);
+    for (int b = 0; b < 256; b++) {
+        char u[4] = { 0 };
+        uint16_t cp = b2u[b];
+        if (cp < 0x80) u[0] = (char)cp;
+        else { u[0] = (char)(0xC0 | (cp >> 6)); u[1] = (char)(0x80 | (cp & 0x3F)); }
+        wstr(f, u);
+    }
+    for (int i = 0; i < n_extra; i++) wstr(f, extra[i]);
+
+    wstr(f, "tokenizer.ggml.token_type"); w32(f, GV_ARR); w32(f, GV_I32); w64(f, (uint64_t)n_tok);
+    for (int i = 0; i < n_tok; i++) {
+        int32_t tp = (i >= 256 + 10 && i <= 256 + 12) ? 3 : (i >= 256 + 13) ? 4 : 1;
+        w32(f, (uint32_t)tp);
+    }
+    wstr(f, "tokenizer.ggml.merges"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)n_merges);
+    for (int i = 0; i < n_merges; i++) wstr(f, merges[i]);
+    char pad[32] = { 0 };
+    fwrite(pad, 1, sizeof pad, f);
+    fclose(f);
+}
+
+static char *roundtrip_http(lfm_server *srv, const char *req_str) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return NULL;
+    size_t req_len = strlen(req_str);
+    ssize_t nw = write(sv[0], req_str, req_len);
+    CHECK(nw == (ssize_t)req_len);
+    shutdown(sv[0], SHUT_WR);
+
+    lfm_server_handle_fd(srv, sv[1]);
+    close(sv[1]);
+
+    size_t cap = 8192, len = 0;
+    char *resp = malloc(cap);
+    for (;;) {
+        if (len + 1024 >= cap) {
+            cap *= 2;
+            resp = realloc(resp, cap);
+        }
+        ssize_t nr = read(sv[0], resp + len, cap - len - 1);
+        if (nr <= 0) break;
+        len += (size_t)nr;
+    }
+    resp[len] = '\0';
+    close(sv[0]);
+    return resp;
+}
+
+int main(void) {
+    mkdir("build", 0777);
+    const char *mpath = "build/test-serve-model.gguf";
+    const char *tpath = "build/test-serve-tok.gguf";
+    char err[256];
+    synth_spec sp = synth_spec_tiny();
+    CHECK_MSG(synth_write(mpath, &sp, err, sizeof err) == 0, "synth_write: %s", err);
+    write_tok_gguf(tpath);
+
+    lfm_model m;
+    CHECK_MSG(lfm_model_open(&m, mpath, err, sizeof err) == 0, "open model: %s", err);
+
+    gguf_file tg;
+    CHECK_MSG(gguf_open(&tg, tpath, err, sizeof err) == 0, "open tok gguf: %s", err);
+    lfm_tok *tk = lfm_tok_new(&tg);
+    CHECK(tk != NULL);
+
+    lfm_engine *e = lfm_engine_new(&m, 2, 64, 0);
+    CHECK(e != NULL);
+
+    lfm_serve_cfg cfg = {
+        .host = "127.0.0.1",
+        .port = 8080,
+        .model_name = "lfm3-test-model",
+        .system_prompt = NULL,
+        .think = 0,
+        .raw = 0,
+        .max_tokens = 4,
+        .temp = 0.0f,
+        .top_k = 50,
+        .top_p = 1.0f,
+        .min_p = 0.0f,
+        .repeat_penalty = 1.0f,
+        .penalty_last_n = 64,
+        .seed = 1
+    };
+
+    lfm_server *srv = lfm_server_new(e, &m, tk, 256, &cfg);
+    CHECK(srv != NULL);
+
+    /* 1. GET /v1/models */
+    {
+        char *r = roundtrip_http(srv, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"id\":\"lfm3-test-model\"") != NULL);
+        CHECK(strstr(r, "\"object\":\"list\"") != NULL);
+        free(r);
+    }
+
+    /* 2. GET /health */
+    {
+        char *r = roundtrip_http(srv, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"status\":\"ok\"") != NULL);
+        free(r);
+    }
+
+    /* 3. OPTIONS /v1/chat/completions (CORS preflight) */
+    {
+        char *r = roundtrip_http(srv, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 204 No Content") != NULL);
+        CHECK(strstr(r, "Access-Control-Allow-Origin: *") != NULL);
+        free(r);
+    }
+
+    /* 4. POST /v1/chat/completions (non-streaming JSON + multi-part content array) */
+    {
+        const char *body =
+            "{\"model\":\"lfm3-test-model\","
+            "\"messages\":["
+              "{\"role\":\"system\",\"content\":\"Be concise.\"},"
+              "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hello world\"}]}"
+            "],"
+            "\"max_tokens\":3,\"temperature\":0}";
+        char req[512];
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        char *r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"object\":\"chat.completion\"") != NULL);
+        CHECK(strstr(r, "\"role\":\"assistant\"") != NULL);
+        CHECK(strstr(r, "\"completion_tokens\":3") != NULL);
+        free(r);
+    }
+
+    /* 5. POST /v1/chat/completions (streaming SSE + prefix cache hit from previous request) */
+    {
+        const char *body =
+            "{\"model\":\"lfm3-test-model\","
+            "\"messages\":["
+              "{\"role\":\"system\",\"content\":\"Be concise.\"},"
+              "{\"role\":\"user\",\"content\":\"Hello world 123\"}"
+            "],"
+            "\"max_tokens\":3,\"temperature\":0,\"stream\":true}";
+        char req[512];
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        char *r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "Content-Type: text/event-stream") != NULL);
+        CHECK(strstr(r, "\"object\":\"chat.completion.chunk\"") != NULL);
+        CHECK(strstr(r, "data: [DONE]\n\n") != NULL);
+        free(r);
+    }
+
+    /* 6. POST /v1/completions (raw completion endpoint) */
+    {
+        const char *body = "{\"prompt\":\"Hello world\",\"max_tokens\":2,\"temperature\":0}";
+        char req[512];
+        snprintf(req, sizeof req,
+                 "POST /v1/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        char *r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"object\":\"text_completion\"") != NULL);
+        CHECK(strstr(r, "\"completion_tokens\":2") != NULL);
+        free(r);
+    }
+
+    /* 7. Error handling (400 invalid JSON & 404 unknown route) */
+    {
+        const char *body = "{bad json";
+        char req[256];
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        char *r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 400 Bad Request") != NULL);
+        free(r);
+
+        char *r404 = roundtrip_http(srv, "GET /v1/unknown HTTP/1.1\r\n\r\n");
+        CHECK(r404 != NULL);
+        CHECK(strstr(r404, "HTTP/1.1 404 Not Found") != NULL);
+        free(r404);
+    }
+
+    lfm_server_free(srv);
+    lfm_engine_free(e);
+    lfm_tok_free(tk);
+    gguf_close(&tg);
+    lfm_model_close(&m);
+    DONE("test_serve");
+}

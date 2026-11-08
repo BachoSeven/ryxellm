@@ -1,0 +1,37 @@
+/* Minimal OpenAI-compatible HTTP server for lfmolith. */
+#ifndef LFMX_SERVE_H
+#define LFMX_SERVE_H
+
+#include "engine.h"
+#include "tok.h"
+#include <stdint.h>
+
+typedef struct {
+    const char *host;
+    int         port;
+    const char *model_name;
+    const char *system_prompt;
+    int         think;
+    int         raw;
+    int         max_tokens;     /* 0 = up to remaining context */
+    float       temp;
+    int         top_k;
+    float       top_p;
+    float       min_p;
+    float       repeat_penalty;
+    int         penalty_last_n;
+    uint64_t    seed;
+} lfm_serve_cfg;
+
+typedef struct lfm_server lfm_server;
+
+lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const lfm_serve_cfg *cfg);
+void        lfm_server_free(lfm_server *srv);
+
+/* Handle a single connected HTTP client file descriptor (used by serve loop and unit tests). */
+int         lfm_server_handle_fd(lfm_server *srv, int client_fd);
+
+/* Bind, listen, and serve HTTP requests until SIGINT/SIGTERM. */
+int         lfm_serve_run(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const lfm_serve_cfg *cfg);
+
+#endif

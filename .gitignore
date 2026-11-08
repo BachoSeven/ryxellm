@@ -15,6 +15,7 @@ tests/test_engine
 tests/test_reference
 tests/test_tools
 tests/test_streamer
+tests/test_serve
 
 bench/bench_kernels
 *.gguf

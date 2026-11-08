@@ -11,9 +11,9 @@ else ifeq ($(GPU),auto)
 else
   USE_GPU := 0
 endif
-SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c
+SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c src/serve.c
 OBJ     = $(SRC:src/%.c=build/%.o)
-TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_streamer
+TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_streamer tests/test_serve
 BENCHES = bench/bench_kernels
 
 all: bin/lfmolith tools/mkgguf
