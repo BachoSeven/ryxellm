@@ -976,6 +976,60 @@ static void test_sync_output_and_multiline_clear(void) {
     free(buf);
 }
 
+static void test_line_tracker_reflow_and_redraw(void) {
+    term_line_tracker lt = { 0 };
+
+    /* 1. Startup banner of 100 visible chars + prompt of 60 visible chars */
+    line_tracker_push(&lt, 100);
+    line_tracker_add_text(&lt, "0123456789012345678901234567890123456789012345678901234567", 2, 80);
+    CHECK(lt.count == 2);
+
+    /* At 120 cols: 100 -> 1 row, 60 -> 1 row => 2 physical rows */
+    CHECK(line_tracker_phys_rows(&lt, 120) == 2);
+    /* At 80 cols: 100 -> 2 rows, 60 -> 1 row => 3 physical rows */
+    CHECK(line_tracker_phys_rows(&lt, 80) == 3);
+    /* At 40 cols: 100 -> 3 rows, 60 -> 2 rows => 5 physical rows */
+    CHECK(line_tracker_phys_rows(&lt, 40) == 5);
+
+    /* 2. Streamer writes lines into lt without +1 drift on streamer_finish when ending with \n */
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.cols = 80;
+    st.lt = &lt;
+
+    streamer_write(&st, "First response line.\nSecond response line.\n", 43);
+    streamer_finish(&st);
+    CHECK(st.total_lines == 2);
+    CHECK(lt.count == 4);
+    CHECK(line_tracker_phys_rows(&lt, 80) == 5);
+
+    /* 3. streamer_clear_for_redraw viewport vs full scrollback clear */
+    rewind(mem);
+    buf[0] = 0;
+    streamer_clear_for_redraw(mem, 5, 0);
+    fflush(mem);
+    CHECK(strstr(buf, "\033[5A\r\033[J") != NULL);
+
+    char *buf2 = NULL;
+    size_t sz2 = 0;
+    FILE *mem2 = open_memstream(&buf2, &sz2);
+    CHECK(mem2 != NULL);
+    streamer_clear_for_redraw(mem2, 5, 1);
+    fflush(mem2);
+    CHECK(strstr(buf2, "\033[H\033[2J\033[3J") != NULL);
+
+    fclose(mem);
+    fclose(mem2);
+    free(buf);
+    free(buf2);
+    line_tracker_free(&lt);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -995,5 +1049,6 @@ int main(void) {
     test_stray_think_end_ignored();
     test_markdown_line_width_and_code_block_comments();
     test_sync_output_and_multiline_clear();
+    test_line_tracker_reflow_and_redraw();
     DONE("test_streamer");
 }

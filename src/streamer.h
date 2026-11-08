@@ -25,6 +25,50 @@
 #define SYNC_BEGIN_SEQ   "\033[?2026h"
 #define SYNC_END_SEQ     "\033[?2026l"
 
+/* Tracks the visible column width of each emitted \n-terminated line so that
+ * physical terminal rows can be recomputed accurately after terminal width reflows. */
+typedef struct {
+    int *widths;
+    int count;
+    int cap;
+} term_line_tracker;
+
+static inline void line_tracker_reset(term_line_tracker *lt) {
+    if (!lt) return;
+    lt->count = 0;
+}
+
+static inline void line_tracker_free(term_line_tracker *lt) {
+    if (!lt) return;
+    free(lt->widths);
+    lt->widths = NULL;
+    lt->count = 0;
+    lt->cap = 0;
+}
+
+static inline void line_tracker_push(term_line_tracker *lt, int width) {
+    if (!lt) return;
+    if (lt->count >= lt->cap) {
+        int ncap = lt->cap ? lt->cap * 2 : 256;
+        int *nw = (int *)realloc(lt->widths, sizeof(int) * (size_t)ncap);
+        if (!nw) return;
+        lt->widths = nw;
+        lt->cap = ncap;
+    }
+    lt->widths[lt->count++] = width < 0 ? 0 : width;
+}
+
+static inline int line_tracker_phys_rows(const term_line_tracker *lt, int cols) {
+    if (!lt || lt->count <= 0) return 0;
+    if (cols <= 0) cols = 80;
+    int rows = 0;
+    for (int i = 0; i < lt->count; i++) {
+        int w = lt->widths[i];
+        rows += (w <= 0) ? 1 : ((w + cols - 1) / cols);
+    }
+    return rows;
+}
+
 typedef enum {
     DISPLAY_MODE_STANDARD = 0,
     DISPLAY_MODE_FULL,
@@ -131,6 +175,7 @@ typedef struct {
     void (*on_think_finish_cb)(void *user, const char *think_text, int len, double duration);
     void *think_finish_user;
     int sync_output; /* 1 if terminal supports DEC Mode 2026 synchronized output */
+    term_line_tracker *lt; /* optional line-width tracker for reflow-compensated redraws */
 } chat_streamer;
 
 static inline int streamer_total_lines(const chat_streamer *st) {
@@ -147,6 +192,14 @@ static inline int streamer_get_terminal_cols(void) {
         return (int)ws.ws_col;
     }
     return 80;
+}
+
+static inline int streamer_get_terminal_rows(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+        return (int)ws.ws_row;
+    }
+    return 0;
 }
 
 static inline void streamer_update_cols(chat_streamer *st) {
@@ -353,6 +406,28 @@ static inline void streamer_clear_lines(FILE *out, int lines_up, int clear_cur_l
     }
 }
 
+static inline void streamer_clear_for_redraw(FILE *out, int lines_up, int force_full_clear) {
+    if (!out) return;
+    int fd = fileno(out);
+    struct winsize ws;
+    int term_rows = 0;
+    if (fd >= 0 && ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+        term_rows = (int)ws.ws_row;
+    }
+    if (force_full_clear || (term_rows > 1 && lines_up >= term_rows - 1)) {
+        /* Conversation height reaches or exceeds viewport height (or scrolled into scrollback):
+         * clear viewport + scrollback buffer and position cursor at top-left (1,1). */
+        fputs("\033[H\033[2J\033[3J", out);
+        return;
+    }
+    fputs("\r\033[2K", out);
+    if (lines_up > 0) {
+        fprintf(out, "\033[%dA\r\033[J", lines_up);
+    } else {
+        fputs("\r\033[J", out);
+    }
+}
+
 static inline const char *streamer_code_style(const chat_streamer *st) {
     return (st && !st->is_light) ? CODE_STYLE_DARK : CODE_STYLE_LIGHT;
 }
@@ -372,6 +447,7 @@ static inline void streamer_newline(chat_streamer *st) {
         if (st->is_heading) {
             markdown_palette pal = streamer_get_palette(st->is_light, st->in_think);
             fputc(' ', st->out);
+            st->col++;
             fputs(pal.heading_reset, st->out);
             st->is_heading = 0;
         }
@@ -380,6 +456,7 @@ static inline void streamer_newline(chat_streamer *st) {
     } else {
         fputc('\n', st->out);
     }
+    if (st->lt) line_tracker_push(st->lt, st->col);
     st->total_lines++;
     st->conv_lines++;
     st->col = 0;
@@ -477,6 +554,57 @@ static inline int utf8_skip_chars(const char *p, int len, int n_chars) {
         off += clen;
     }
     return off;
+}
+
+static inline int utf8_visible_cols(const char *s, int len) {
+    if (!s || len <= 0) return 0;
+    int cols = 0;
+    for (int i = 0; i < len; ) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\033') {
+            i++;
+            if (i < len && s[i] == '[') {
+                i++;
+                while (i < len && ((unsigned char)s[i] < 0x40 || (unsigned char)s[i] > 0x7e)) i++;
+                if (i < len) i++;
+            } else if (i < len && s[i] == ']') {
+                i++;
+                while (i < len && s[i] != '\007') {
+                    if (s[i] == '\033' && i + 1 < len && s[i + 1] == '\\') { i += 2; break; }
+                    i++;
+                }
+                if (i < len && s[i] == '\007') i++;
+            } else if (i < len) {
+                i++;
+            }
+            continue;
+        }
+        int clen = utf8_char_len(c);
+        if (c >= 0x20) cols++;
+        i += clen;
+    }
+    return cols;
+}
+
+static inline int line_tracker_add_text(term_line_tracker *lt, const char *text, int first_prefix_cols, int cols) {
+    if (!text) {
+        line_tracker_push(lt, first_prefix_cols);
+        return (first_prefix_cols <= 0 || cols <= 0) ? 1 : ((first_prefix_cols + cols - 1) / cols);
+    }
+    int total_rows = 0;
+    const char *p = text;
+    int first = 1;
+    for (;;) {
+        const char *nl = strchr(p, '\n');
+        int len = nl ? (int)(nl - p) : (int)strlen(p);
+        int w = (first ? first_prefix_cols : 0) + utf8_visible_cols(p, len);
+        line_tracker_push(lt, w);
+        total_rows += (w <= 0 || cols <= 0) ? 1 : ((w + cols - 1) / cols);
+        first = 0;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return total_rows;
 }
 
 static inline int streamer_wrap_rows(const char *text, int text_len, int max_w, think_text_row *rows, int max_rows, int *total_rows_out) {
@@ -731,7 +859,7 @@ static inline void streamer_render_think(chat_streamer *st) {
     st->think_rendered_lines = n;
 }
 
-static inline int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg) {
+static inline int streamer_render_full_think_ex(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg, term_line_tracker *lt) {
     if (text_len <= 0 || max_w <= 0) return 0;
     const char *icon = (hg && *hg) ? hg : "⧖";
     const char *p = text;
@@ -742,6 +870,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
         if (*p == '\n') {
             if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m\033[2m \033[0m\n", icon);
             else fputs("\033[2m  \033[0m\n", out);
+            if (lt) line_tracker_push(lt, 2);
             line_idx++;
             p++;
             continue;
@@ -755,6 +884,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, line_len, pal, 1);
             fputs("\033[0m\n", out);
+            if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(p, line_len));
             line_idx++;
             p += line_len;
             if (p < end && *p == '\n') p++;
@@ -770,6 +900,7 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, break_at, pal, 1);
             fputs("\033[0m\n", out);
+            if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(p, break_at));
             line_idx++;
             p += break_at;
             while (p < end && (*p == ' ' || *p == '\t')) p++;
@@ -778,16 +909,23 @@ static inline int streamer_render_full_think(FILE *out, const char *text, int te
     return line_idx;
 }
 
-static inline int streamer_render_think_block(FILE *out, int cols, int is_light, display_mode mode, const char *think_text, int think_len, double duration) {
+static inline int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg) {
+    return streamer_render_full_think_ex(out, text, text_len, max_w, pal, hg, NULL);
+}
+
+static inline int streamer_render_think_block_ex(FILE *out, int cols, int is_light, display_mode mode, const char *think_text, int think_len, double duration, term_line_tracker *lt) {
     if (mode == DISPLAY_MODE_COMPACT) {
-        fprintf(out, "\033[30m⧖ Thought for %.1fs\033[0m\n", duration > 0.0 ? duration : 0.0);
+        char cbuf[96];
+        snprintf(cbuf, sizeof(cbuf), "⧖ Thought for %.1fs", duration > 0.0 ? duration : 0.0);
+        fprintf(out, "\033[30m%s\033[0m\n", cbuf);
+        if (lt) line_tracker_push(lt, utf8_visible_cols(cbuf, (int)strlen(cbuf)));
         return 1;
     }
     markdown_palette pal = streamer_get_palette(is_light, 1);
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;
     if (mode == DISPLAY_MODE_FULL) {
-        return streamer_render_full_think(out, think_text, think_len, max_w, &pal, NULL);
+        return streamer_render_full_think_ex(out, think_text, think_len, max_w, &pal, NULL, lt);
     }
     /* DISPLAY_MODE_STANDARD */
     think_text_row rows[5];
@@ -800,18 +938,25 @@ static inline int streamer_render_think_block(FILE *out, int cols, int is_light,
                 fprintf(out, "\033[30m⧖\033[0m\033[2m ...");
                 streamer_render_markdown_slice(out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
                 fputs("\033[0m\n", out);
+                if (lt) line_tracker_push(lt, 5 + utf8_visible_cols(rows[0].p + skip, rows[0].len - skip));
             } else {
                 fputs("\033[30m⧖\033[0m\033[2m ", out);
                 streamer_render_markdown_slice(out, rows[i].p, rows[i].len, &pal, 1);
                 fputs("\033[0m\n", out);
+                if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(rows[i].p, rows[i].len));
             }
         } else {
             fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, rows[i].p, rows[i].len, &pal, 1);
             fputs("\033[0m\n", out);
+            if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(rows[i].p, rows[i].len));
         }
     }
     return n;
+}
+
+static inline int streamer_render_think_block(FILE *out, int cols, int is_light, display_mode mode, const char *think_text, int think_len, double duration) {
+    return streamer_render_think_block_ex(out, cols, is_light, mode, think_text, think_len, duration, NULL);
 }
 
 static inline void streamer_finish_think(chat_streamer *st) {
@@ -824,8 +969,8 @@ static inline void streamer_finish_think(chat_streamer *st) {
         if (!st->raw && st->tty) {
             streamer_sync_begin(st);
             streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
-            int n = streamer_render_think_block(st->out, st->cols, st->is_light, st->disp_mode,
-                                               st->think_buf, st->think_len, dur);
+            int n = streamer_render_think_block_ex(st->out, st->cols, st->is_light, st->disp_mode,
+                                                  st->think_buf, st->think_len, dur, st->lt);
             st->total_lines += n;
             st->conv_lines += n;
             st->think_rendered_lines = 0;
@@ -838,6 +983,7 @@ static inline void streamer_finish_think(chat_streamer *st) {
             streamer_sync_end(st);
         } else if (st->tty) {
             fputs("</think>\033[0m\n", st->out);
+            if (st->lt) line_tracker_push(st->lt, st->col + 8);
             st->total_lines++;
             st->conv_lines++;
             st->think_rendered_lines = 0;
@@ -847,6 +993,7 @@ static inline void streamer_finish_think(chat_streamer *st) {
             st->at_line_start = 1;
         } else {
             fputs("</think>\n", st->out);
+            if (st->lt) line_tracker_push(st->lt, st->col + 8);
             st->total_lines++;
             st->conv_lines++;
             st->think_rendered_lines = 0;
@@ -1187,15 +1334,17 @@ static inline void tool_renderer_set_response(tool_renderer *tr, const char *res
     tool_renderer_render(tr);
 }
 
-static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res) {
+static inline int streamer_render_tool_call_ex(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res, term_line_tracker *lt) {
     if (mode == DISPLAY_MODE_COMPACT) {
         render_compact_tool_line(out, tc, res);
+        if (lt) line_tracker_push(lt, cols > 4 ? cols / 2 : 40);
         return 1;
     }
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;
     int lines = 0;
     const char *fn = tc->func_name[0] ? tc->func_name : "tool";
+    int l1_cols = 2 + (int)strlen(fn);
     fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
     for (int i = 0; i < tc->n_params; i++) {
         if (!tool_param_is_short(fn, tc->params[i].name)) continue;
@@ -1214,8 +1363,10 @@ static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mo
                 tc->params[i].name,
                 tool_param_val_color(val_buf),
                 val_buf);
+        l1_cols += 1 + (int)strlen(tc->params[i].name) + 1 + (int)strlen(val_buf);
     }
     fputc('\n', out);
+    if (lt) line_tracker_push(lt, l1_cols);
     lines++;
 
     for (int i = 0; i < tc->n_params; i++) {
@@ -1235,6 +1386,7 @@ static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mo
                 tc->params[i].name,
                 tool_param_val_color(val_buf),
                 val_buf);
+        if (lt) line_tracker_push(lt, 2 + (int)strlen(tc->params[i].name) + 1 + (int)strlen(val_buf));
         lines++;
     }
     if (mode == DISPLAY_MODE_FULL && res && res[0]) {
@@ -1243,6 +1395,7 @@ static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mo
             const char *nl = strchr(p, '\n');
             int len = nl ? (int)(nl - p) : (int)strlen(p);
             fprintf(out, "  %.*s\n", len, p);
+            if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(p, len));
             lines++;
             if (!nl) break;
             p = nl + 1;
@@ -1256,6 +1409,7 @@ static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mo
             const char *nl = strchr(p, '\n');
             int len = nl ? (int)(nl - p) : (int)strlen(p);
             fprintf(out, "%.*s\n", len, p);
+            if (lt) line_tracker_push(lt, utf8_visible_cols(p, len));
             lines++;
             if (!nl) break;
             p = nl + 1;
@@ -1263,6 +1417,10 @@ static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mo
         }
     }
     return lines;
+}
+
+static inline int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res) {
+    return streamer_render_tool_call_ex(out, cols, mode, tc, res, NULL);
 }
 
 static inline void tool_renderer_finish(tool_renderer *tr) {
@@ -1273,6 +1431,11 @@ static inline void tool_renderer_finish(tool_renderer *tr) {
     if (tr->st) {
         tr->st->total_lines += lines;
         tr->st->conv_lines += lines;
+        if (tr->st->lt) {
+            for (int i = 0; i < lines; i++) {
+                line_tracker_push(tr->st->lt, tr->st->cols > 4 ? tr->st->cols - 4 : 40);
+            }
+        }
     }
 }
 
@@ -1435,15 +1598,19 @@ static inline void streamer_finish(chat_streamer *st) {
             st->n_pending = 0;
         }
         if (st->col > 0) {
+            if (st->lt) line_tracker_push(st->lt, st->col);
             st->total_lines++;
             st->conv_lines++;
             st->col = 0;
+            fputs("\033[0m\r\n\033[2K\033[J\r", st->out);
+        } else {
+            fputs("\033[0m\r\033[2K\033[J", st->out);
         }
-        fputs("\033[0m\r\n\033[2K\r", st->out);
         fprintf(stderr, "\033]0;lfmolith chat\007");
         fflush(st->out);
     } else {
         if (st->col > 0 || st->at_line_start == 0) {
+            if (st->lt) line_tracker_push(st->lt, st->col);
             st->total_lines++;
             st->conv_lines++;
         }
