@@ -21,6 +21,10 @@
 #define HEADING_STYLE    "\033[1;38;2;255;255;255;48;2;30;100;210m"
 #define HEADING_RESET    "\033[22;39;49m"
 
+/* DEC Private Mode 2026: Synchronized Output (BSU / ESU) for flicker-free terminal updates */
+#define SYNC_BEGIN_SEQ   "\033[?2026h"
+#define SYNC_END_SEQ     "\033[?2026l"
+
 typedef enum {
     DISPLAY_MODE_STANDARD = 0,
     DISPLAY_MODE_FULL,
@@ -126,6 +130,7 @@ typedef struct {
     double think_duration;
     void (*on_think_finish_cb)(void *user, const char *think_text, int len, double duration);
     void *think_finish_user;
+    int sync_output; /* 1 if terminal supports DEC Mode 2026 synchronized output */
 } chat_streamer;
 
 static inline int streamer_total_lines(const chat_streamer *st) {
@@ -213,6 +218,141 @@ static inline int streamer_detect_light_theme(void) {
     return cached;
 }
 
+static inline int streamer_detect_sync_output(void) {
+    static int cached = -1;
+    if (cached != -1) return cached;
+
+    const char *env = getenv("LFM_SYNC_OUTPUT");
+    if (env && *env) {
+        if (!strcmp(env, "0") || !strcasecmp(env, "false") || !strcasecmp(env, "off") || !strcasecmp(env, "no")) {
+            cached = 0;
+            return cached;
+        }
+        if (!strcmp(env, "1") || !strcasecmp(env, "true") || !strcasecmp(env, "on") || !strcasecmp(env, "yes")) {
+            cached = 1;
+            return cached;
+        }
+    }
+
+    const char *term = getenv("TERM");
+    if (!term || !*term || !strcmp(term, "dumb")) {
+        cached = 0;
+        return cached;
+    }
+
+    /* Method 1: DECRQM query for DEC private mode 2026 (Synchronized Output)
+     * followed by DA1 (\033[c) as an immediate terminator sentinel. */
+    if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        struct termios oldt, raw;
+        if (tcgetattr(STDIN_FILENO, &oldt) == 0) {
+            raw = oldt;
+            raw.c_lflag &= ~(ICANON | ECHO);
+            raw.c_cc[VMIN] = 0;
+            raw.c_cc[VTIME] = 0;
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+                ssize_t w = write(STDOUT_FILENO, "\033[?2026$p\033[c", 12);
+                (void)w;
+
+                char resp[128];
+                int rlen = 0;
+                struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+                while (rlen < (int)sizeof(resp) - 1) {
+                    if (poll(&pfd, 1, 30) <= 0 || !(pfd.revents & POLLIN)) break;
+                    ssize_t k = read(STDIN_FILENO, resp + rlen, (size_t)(sizeof(resp) - 1 - rlen));
+                    if (k <= 0) break;
+                    rlen += (int)k;
+                    resp[rlen] = 0;
+                    if (strchr(resp, 'c') != NULL) break;
+                }
+                tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+
+                const char *rpm = strstr(resp, "\033[?2026;");
+                if (rpm) {
+                    int ps = atoi(rpm + 8);
+                    /* DECRPM Ps: 1=set, 2=reset (supported), 3=permanently set */
+                    cached = (ps == 1 || ps == 2 || ps == 3) ? 1 : 0;
+                    return cached;
+                }
+            }
+        }
+    }
+
+    /* Method 2: Environment heuristics for modern terminals supporting DEC mode 2026 */
+    if (getenv("KITTY_WINDOW_ID") || getenv("GHOSTTY_RESOURCES_DIR") ||
+        getenv("WEZTERM_EXECUTABLE") || getenv("ALACRITTY_LOG") ||
+        getenv("ALACRITTY_SOCKET") || getenv("WT_SESSION") ||
+        getenv("ITERM_SESSION_ID") || getenv("VTE_VERSION") ||
+        getenv("KONSOLE_VERSION") || getenv("TMUX")) {
+        cached = 1;
+        return cached;
+    }
+    if (strstr(term, "kitty") || strstr(term, "ghostty") || strstr(term, "wezterm") ||
+        strstr(term, "foot") || strstr(term, "alacritty") || strstr(term, "contour") ||
+        strstr(term, "mintty") || strstr(term, "xterm-256color") ||
+        strstr(term, "tmux") || strstr(term, "screen")) {
+        cached = 1;
+        return cached;
+    }
+
+    cached = 0;
+    return cached;
+}
+
+static inline int *streamer_global_sync_depth(void) {
+    static int depth = 0;
+    return &depth;
+}
+
+static inline void term_sync_begin(FILE *out, int sync_enabled) {
+    if (!out || !sync_enabled) return;
+    int *d = streamer_global_sync_depth();
+    if ((*d)++ == 0) {
+        fputs(SYNC_BEGIN_SEQ, out);
+    }
+}
+
+static inline void term_sync_end(FILE *out, int sync_enabled) {
+    if (!out) return;
+    int *d = streamer_global_sync_depth();
+    if (!sync_enabled) {
+        if (*d == 0) fflush(out);
+        return;
+    }
+    if (*d > 0 && --(*d) == 0) {
+        fputs(SYNC_END_SEQ, out);
+        fflush(out);
+    }
+}
+
+static inline void streamer_sync_begin(chat_streamer *st) {
+    if (!st || !st->tty) return;
+    term_sync_begin(st->out, st->sync_output);
+}
+
+static inline void streamer_sync_end(chat_streamer *st) {
+    if (!st || !st->tty) return;
+    term_sync_end(st->out, st->sync_output);
+}
+
+static inline void streamer_clear_lines(FILE *out, int lines_up, int clear_cur_line, int always_erase_below) {
+    if (!out) return;
+    if (clear_cur_line) {
+        fputs("\r\033[2K", out);
+    }
+    if (lines_up > 0) {
+        int up = lines_up;
+        int fd = fileno(out);
+        struct winsize ws;
+        if (fd >= 0 && ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+            if (up >= ws.ws_row) up = ws.ws_row - 1;
+        }
+        if (up > 0) fprintf(out, "\033[%dA\r\033[J", up);
+        else fputs("\r\033[J", out);
+    } else if (always_erase_below) {
+        fputs("\r\033[J", out);
+    }
+}
+
 static inline const char *streamer_code_style(const chat_streamer *st) {
     return (st && !st->is_light) ? CODE_STYLE_DARK : CODE_STYLE_LIGHT;
 }
@@ -283,11 +423,12 @@ static inline void streamer_draw_pp_progress(chat_streamer *st, int cur, int tot
     }
     bar[bpos] = 0;
 
+    streamer_sync_begin(st);
     fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s] %d/%d @ %.1f tok/s | ctx %d/%d]\033[0m\0338",
             bar, cur, total, speed, ctx_pos, max_ctx);
     streamer_reapply_styles(st);
     fprintf(stderr, "\033]0;lfmolith chat [pp %d/%d | %.1f tok/s]\007", cur, total, speed);
-    fflush(st->out);
+    streamer_sync_end(st);
     st->t_last_stat = tn;
 }
 
@@ -303,11 +444,12 @@ static inline void streamer_draw_footer(chat_streamer *st, int gen) {
     double tn = streamer_now();
     double tps = (tn > st->t_start && gen > 0) ? gen / (tn - st->t_start) : 0.0;
     int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+    streamer_sync_begin(st);
     fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\0338",
             st->pp_toks, st->pp_speed, gen, tps, pos, st->ctx);
     streamer_reapply_styles(st);
     fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
-    fflush(st->out);
+    streamer_sync_end(st);
     st->t_last_stat = tn;
 }
 
@@ -533,17 +675,8 @@ static inline void streamer_render_think(chat_streamer *st) {
     markdown_palette pal = streamer_get_palette(st->is_light, 1);
 
     if (st->disp_mode == DISPLAY_MODE_FULL) {
-        if (st->think_rendered_lines > 0) {
-            int up = st->think_rendered_lines;
-            struct winsize ws;
-            if (ioctl(fileno(st->out), TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
-                if (up >= ws.ws_row) up = ws.ws_row - 1;
-            }
-            if (up > 0) fprintf(st->out, "\033[%dA\r\033[J", up);
-            else fputs("\r\033[J", st->out);
-        } else {
-            fprintf(st->out, "\r\033[J");
-        }
+        streamer_sync_begin(st);
+        streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
         int n = streamer_render_full_think(st->out, st->think_buf, st->think_len, max_w, &pal, hg);
 
         /* Render live footer on the line below the thinking lines without trailing \n */
@@ -552,7 +685,7 @@ static inline void streamer_render_think(chat_streamer *st) {
         fprintf(st->out, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m",
                 st->pp_toks, st->pp_speed, st->gen, tps, pos, st->ctx);
         fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
-        fflush(st->out);
+        streamer_sync_end(st);
         st->t_last_stat = tn;
 
         st->think_rendered_lines = n;
@@ -564,17 +697,8 @@ static inline void streamer_render_think(chat_streamer *st) {
     int total_rows = 0;
     int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, max_rows, &total_rows);
 
-    if (st->think_rendered_lines > 0) {
-        int up = st->think_rendered_lines;
-        struct winsize ws;
-        if (ioctl(fileno(st->out), TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
-            if (up >= ws.ws_row) up = ws.ws_row - 1;
-        }
-        if (up > 0) fprintf(st->out, "\033[%dA\r\033[J", up);
-        else fputs("\r\033[J", st->out);
-    } else {
-        fprintf(st->out, "\r\033[J");
-    }
+    streamer_sync_begin(st);
+    streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
 
     for (int i = 0; i < n; i++) {
         if (i == 0) {
@@ -601,7 +725,7 @@ static inline void streamer_render_think(chat_streamer *st) {
     fprintf(st->out, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m",
             st->pp_toks, st->pp_speed, st->gen, tps, pos, st->ctx);
     fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
-    fflush(st->out);
+    streamer_sync_end(st);
     st->t_last_stat = tn;
 
     st->think_rendered_lines = n;
@@ -698,17 +822,8 @@ static inline void streamer_finish_think(chat_streamer *st) {
             st->on_think_finish_cb(st->think_finish_user, st->think_buf, st->think_len, dur);
         }
         if (!st->raw && st->tty) {
-            if (st->think_rendered_lines > 0) {
-                int up = st->think_rendered_lines;
-                struct winsize ws;
-                if (ioctl(fileno(st->out), TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
-                    if (up >= ws.ws_row) up = ws.ws_row - 1;
-                }
-                if (up > 0) fprintf(st->out, "\033[%dA\r\033[J", up);
-                else fputs("\r\033[J", st->out);
-            } else {
-                fprintf(st->out, "\r\033[J");
-            }
+            streamer_sync_begin(st);
+            streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
             int n = streamer_render_think_block(st->out, st->cols, st->is_light, st->disp_mode,
                                                st->think_buf, st->think_len, dur);
             st->total_lines += n;
@@ -719,8 +834,8 @@ static inline void streamer_finish_think(chat_streamer *st) {
             st->col = 0;
             st->at_line_start = 1;
             fputs("\r\n\033[A\r", st->out);
-            fflush(st->out);
             streamer_draw_footer(st, st->gen);
+            streamer_sync_end(st);
         } else if (st->tty) {
             fputs("</think>\033[0m\n", st->out);
             st->total_lines++;
@@ -943,15 +1058,8 @@ static inline int tool_renderer_render(tool_renderer *tr) {
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;
 
-    if (tr->rendered_lines > 0) {
-        int up = tr->rendered_lines;
-        struct winsize ws;
-        if (ioctl(fileno(out), TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
-            if (up >= ws.ws_row) up = ws.ws_row - 1;
-        }
-        if (up > 0) fprintf(out, "\033[%dA\r\033[J", up);
-        else fputs("\r\033[J", out);
-    }
+    streamer_sync_begin(tr->st);
+    streamer_clear_lines(out, tr->rendered_lines, 0, 0);
 
     display_mode mode = tr->st ? tr->st->disp_mode : DISPLAY_MODE_STANDARD;
 
@@ -974,7 +1082,7 @@ static inline int tool_renderer_render(tool_renderer *tr) {
             fprintf(out, "  %s\n", tr->progress_line);
             lines++;
         }
-        fflush(out);
+        streamer_sync_end(tr->st);
         tr->rendered_lines = lines;
         return lines;
     }
@@ -1061,7 +1169,7 @@ static inline int tool_renderer_render(tool_renderer *tr) {
         lines++;
     }
 
-    fflush(out);
+    streamer_sync_end(tr->st);
     tr->rendered_lines = lines;
     return lines;
 }
@@ -1200,6 +1308,7 @@ static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int thin
     st->tty = tty;
     st->raw = raw;
     st->is_light = streamer_detect_light_theme();
+    st->sync_output = (tty && (st->out == stdout || st->out == stderr)) ? streamer_detect_sync_output() : 0;
     st->cols = streamer_get_terminal_cols();
     st->at_line_start = 1;
     st->pp_toks = pp_toks;
@@ -1225,19 +1334,22 @@ static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int thin
             }
         } else {
             fputs("\r\n\033[A\r", st->out);
-            fflush(st->out);
             streamer_draw_footer(st, 0);
         }
     }
 }
 
 static inline void streamer_on_tool_call_start(chat_streamer *st) {
+    if (!st->tty) {
+        if (st->in_think) streamer_finish_think(st);
+        return;
+    }
+    streamer_sync_begin(st);
     if (st->in_think) {
         streamer_finish_think(st);
     }
-    if (!st->tty) return;
     fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
-    fflush(st->out);
+    streamer_sync_end(st);
 }
 
 static inline void streamer_on_tool_call_end(chat_streamer *st, int think, int pp_res_toks, double pp_speed) {

@@ -928,6 +928,54 @@ static void test_markdown_line_width_and_code_block_comments(void) {
     free(buf);
 }
 
+static int count_substr(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return 0;
+    int c = 0;
+    size_t nlen = strlen(needle);
+    const char *p = haystack;
+    while ((p = strstr(p, needle)) != NULL) {
+        c++;
+        p += nlen;
+    }
+    return c;
+}
+
+static void test_sync_output_and_multiline_clear(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.sync_output = 1;
+
+    /* Stream multi-line thinking and finish thinking */
+    streamer_write(&st, "line 1\nline 2\n", 14);
+    streamer_write(&st, "line 3\n</think>\nAnswer text.\n", 29);
+
+    /* Tool renderer with sync_output = 1 */
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+    tool_renderer_update_stream(&tr, "<tool_call>\n<function=read_file>\n<parameter=path>src/main.c</parameter>\n</tool_call>");
+    tool_renderer_set_response(&tr, "1: int main(void) {}\n2: return 0;\n");
+    tool_renderer_finish(&tr);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    int n_begin = count_substr(buf, SYNC_BEGIN_SEQ);
+    int n_end = count_substr(buf, SYNC_END_SEQ);
+    CHECK(n_begin >= 4);
+    CHECK(n_begin == n_end);
+    CHECK(*streamer_global_sync_depth() == 0);
+    /* Multi-line clear sequence must be present */
+    CHECK(strstr(buf, "\033[2A\r\033[J") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -946,5 +994,6 @@ int main(void) {
     test_thinking_multi_turn_tool_flow();
     test_stray_think_end_ignored();
     test_markdown_line_width_and_code_block_comments();
+    test_sync_output_and_multiline_clear();
     DONE("test_streamer");
 }

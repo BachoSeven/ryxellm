@@ -704,6 +704,7 @@ typedef struct {
     int conv_lines;
     display_mode mode;
     int is_light;
+    int sync_output;
     int cols;
 } chat_state;
 
@@ -715,21 +716,9 @@ static void chat_redraw_conversation(chat_state *cs) {
     if (cols < 10) cols = 80;
     cs->cols = cols;
 
-    /* Use stored line count to clear up and redraw whole conversation */
-    fputs("\r\033[2K", stdout);
-    if (cs->conv_lines > 0) {
-        int term_rows = 24;
-        struct winsize ws;
-        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
-            term_rows = ws.ws_row;
-        }
-        int up = cs->conv_lines;
-        if (up >= term_rows) up = term_rows - 1;
-        fprintf(stdout, "\033[%dA\r\033[J", up);
-    } else {
-        fputs("\r\033[J", stdout);
-    }
-    fflush(stdout);
+    /* Buffer entire multi-line clear and conversation redraw inside DEC Mode 2026 */
+    term_sync_begin(stdout, cs->sync_output);
+    streamer_clear_lines(stdout, cs->conv_lines, 1, 1);
 
     int new_lines = 0;
     for (int t = 0; t < cs->n_turns; t++) {
@@ -774,6 +763,7 @@ static void chat_redraw_conversation(chat_state *cs) {
 
         /* 3. Turn stats footer */
         if (turn->valid_stats) {
+            fflush(stdout);
             fprintf(stderr, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\n",
                     turn->pp_toks, turn->pp_speed, turn->gen_toks, turn->tg_speed, turn->ctx_pos, turn->max_ctx);
             new_lines++;
@@ -783,7 +773,7 @@ static void chat_redraw_conversation(chat_state *cs) {
     /* 4. Display mode log line */
     fprintf(stdout, "\033[2m⚙ display mode changed to %s\033[0m\n", display_mode_name(cs->mode));
     new_lines++;
-    fflush(stdout);
+    term_sync_end(stdout, cs->sync_output);
 
     cs->conv_lines = new_lines;
 }
@@ -815,6 +805,14 @@ static struct termios g_orig_termios;
 static int g_term_raw_active = 0;
 
 static void chat_term_restore(void) {
+    int *d = streamer_global_sync_depth();
+    if (*d > 0) {
+        *d = 0;
+        if (g_chat_ctx && g_chat_ctx->sync_output) {
+            fputs(SYNC_END_SEQ, stdout);
+            fflush(stdout);
+        }
+    }
     if (g_term_raw_active) {
         tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
         g_term_raw_active = 0;
@@ -878,21 +876,9 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
     if (cols < 10) cols = 80;
     cs->cols = cols;
 
-    /* Use stored conversation line count to clear up and redraw */
-    fputs("\r\033[2K", stdout);
-    if (st->conv_lines > 0) {
-        int term_rows = 24;
-        struct winsize ws;
-        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
-            term_rows = ws.ws_row;
-        }
-        int up = st->conv_lines;
-        if (up >= term_rows) up = term_rows - 1;
-        fprintf(stdout, "\033[%dA\r\033[J", up);
-    } else {
-        fputs("\r\033[J", stdout);
-    }
-    fflush(stdout);
+    /* Use stored conversation line count to clear up and redraw atomically */
+    term_sync_begin(stdout, cs->sync_output);
+    streamer_clear_lines(stdout, st->conv_lines, 1, 1);
 
     int new_lines = 0;
     /* 1. Redraw previous turns */
@@ -938,6 +924,7 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
 
         /* Stats */
         if (turn->valid_stats) {
+            fflush(stdout);
             fprintf(stderr, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\n",
                     turn->pp_toks, turn->pp_speed, turn->gen_toks, turn->tg_speed, turn->ctx_pos, turn->max_ctx);
             new_lines++;
@@ -1005,11 +992,11 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
         new_st.think_finish_user = st->think_finish_user;
         if (text_idx >= 0 && cur_turn->items[text_idx].text) {
             streamer_write(&new_st, cur_turn->items[text_idx].text, (int)strlen(cur_turn->items[text_idx].text));
-            fflush(stdout);
         }
         *st = new_st;
         streamer_draw_footer(st, gen);
     }
+    term_sync_end(stdout, cs->sync_output);
 }
 
 static int feed_prompt_progress(lfm_session *s, const lfm_tok *tk, const char **texts, int n_texts,
@@ -1103,6 +1090,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         display_mode_parse(o->display, &cs.mode);
     }
     cs.is_light = streamer_detect_light_theme();
+    cs.sync_output = tty ? streamer_detect_sync_output() : 0;
     cs.cols = streamer_get_terminal_cols();
     g_chat_ctx = &cs;
     atexit(chat_term_restore);
@@ -1188,8 +1176,14 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 }
             }
             free(line);
-            if (tty) fputs("\033[1A\r\033[2K", stdout);
-            chat_redraw_conversation(&cs);
+            if (tty) {
+                term_sync_begin(stdout, cs.sync_output);
+                fputs("\033[1A\r\033[2K", stdout);
+                chat_redraw_conversation(&cs);
+                term_sync_end(stdout, cs.sync_output);
+            } else {
+                chat_redraw_conversation(&cs);
+            }
             continue;
         }
         if (!strcmp(line, "/lines")) {
