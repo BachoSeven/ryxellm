@@ -122,7 +122,8 @@ static void usage_serve(FILE *f) {
         "  -s, --system TEXT           Default system prompt when none is in messages\n"
         "      --think, --no-think     Enable <think> reasoning trace by default (default: --think)\n"
         "      --raw, --no-raw         Keep raw <think> tags inside content instead of reasoning_content (default: --no-raw)\n"
-        "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n\n"
+        "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n"
+        "  -v, --verbose, --no-verbose Detailed conversation sizes, speeds, and live progress (default: --no-verbose)\n\n"
         "Default Sampling Options:\n"
         "      --temp FLOAT            Sampling temperature; 0 = greedy argmax (default: 0.1)\n"
         "      --top-k, --topk INT     Top-K sampling cutoff; 0 = disabled (default: 50)\n"
@@ -242,7 +243,7 @@ static int parse_ids(const char *s, int32_t **out) {
 }
 
 typedef struct {
-    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
+    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
     const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name;
 } opts;
@@ -278,6 +279,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .gpu = -1,
         .think = 1,
         .raw = 0,
+        .verbose = 0,
         .fp16 = 0,
         .kv_f16 = -1,
         .has_temp = 0,
@@ -317,6 +319,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-think")) { o->think = 0; continue; }
         if (!strcmp(a, "--raw")) { o->raw = 1; continue; }
         if (!strcmp(a, "--no-raw")) { o->raw = 0; continue; }
+        if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) { o->verbose = 1; continue; }
+        if (!strcmp(a, "--no-verbose")) { o->verbose = 0; continue; }
         if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
         if (!strcmp(a, "--no-fp16")) { o->fp16 = 0; continue; }
         if (!strcmp(a, "--kv-f16")) { o->kv_f16 = 1; continue; }
@@ -355,6 +359,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-think")) o->think = !parse_bool(v);
         else if (!strcmp(opt, "--raw")) o->raw = parse_bool(v);
         else if (!strcmp(opt, "--no-raw")) o->raw = !parse_bool(v);
+        else if (!strcmp(opt, "-v") || !strcmp(opt, "--verbose")) o->verbose = parse_bool(v);
+        else if (!strcmp(opt, "--no-verbose")) o->verbose = !parse_bool(v);
         else if (!strcmp(opt, "--fp16")) o->fp16 = parse_bool(v);
         else if (!strcmp(opt, "--no-fp16")) o->fp16 = !parse_bool(v);
         else if (!strcmp(opt, "--kv-f16")) o->kv_f16 = parse_bool(v);
@@ -464,6 +470,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         .system_prompt = o->system,
         .think = o->think,
         .raw = o->raw,
+        .verbose = o->verbose,
         .max_tokens = o->has_n ? o->n : 0,
         .temp = temp,
         .top_k = o->topk,

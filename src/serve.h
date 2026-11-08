@@ -13,6 +13,7 @@ typedef struct {
     const char *system_prompt;
     int         think;
     int         raw;
+    int         verbose;        /* 1 = verbose conversation sizes, speeds & progress */
     int         max_tokens;     /* 0 = up to remaining context */
     float       temp;
     int         top_k;

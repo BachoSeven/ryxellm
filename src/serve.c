@@ -1158,8 +1158,33 @@ static int tokenize_prompt(const lfm_tok *tk, const char *text, size_t text_len,
     return off + n;
 }
 
+static int forward_range_chunked(lfm_server *srv, const int32_t *ids, int from, int to,
+                                 float *final_logits, const char *req_id, double t0,
+                                 int total_prompt, int start_off) {
+    if (from >= to) return 0;
+    int chunk_size = lfm_session_batch(srv->s);
+    if (chunk_size <= 0) chunk_size = 256;
+    for (int off = from; off < to; off += chunk_size) {
+        int cn = (to - off < chunk_size) ? (to - off) : chunk_size;
+        float *cur_lg = (off + cn == to) ? final_logits : NULL;
+        int rc = lfm_forward(srv->s, ids + off, cn, cur_lg);
+        if (rc != 0) return rc;
+        if (srv->cfg.verbose && (total_prompt - start_off) > chunk_size) {
+            int done = off + cn - start_off;
+            int total = total_prompt - start_off;
+            double now_t = serve_now();
+            double speed = (now_t > t0 && done > 0) ? done / (now_t - t0) : 0.0;
+            fprintf(stderr, "[serve] %s prefill: %d/%d tokens (%.1f%%) @ %.1f tok/s [pos %d/%d]\n",
+                    req_id, done, total, (100.0 * done) / total, speed,
+                    lfm_session_pos(srv->s), srv->ctx);
+        }
+    }
+    return 0;
+}
+
 static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
-                              int prefix_tok_len, lfm_sampler *sp, int *reused_out) {
+                              int prefix_tok_len, lfm_sampler *sp, int *reused_out,
+                              const char *req_id, double t0) {
     int best_slot = -1;
     int best_match = 0;
 
@@ -1188,17 +1213,19 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
     lfm_sampler_accept_many(sp, ids, n_ids);
 
     if (prefix_tok_len > start_off && prefix_tok_len < n_ids) {
-        int rc0 = lfm_forward(srv->s, ids + start_off, prefix_tok_len - start_off, NULL);
+        int rc0 = forward_range_chunked(srv, ids, start_off, prefix_tok_len, NULL,
+                                        req_id, t0, n_ids, start_off);
         if (rc0 != 0) return rc0;
         int target_slot = (srv->cache[0].ckpt == NULL) ? 0 : 1;
         cache_slot_save(&srv->cache[target_slot], srv->s, ids, prefix_tok_len, sp);
-        int rc1 = lfm_forward(srv->s, ids + prefix_tok_len, n_ids - prefix_tok_len, srv->lg);
+        int rc1 = forward_range_chunked(srv, ids, prefix_tok_len, n_ids, srv->lg,
+                                        req_id, t0, n_ids, start_off);
         if (reused_out) *reused_out = start_off;
         return rc1;
     }
 
-    int rem = n_ids - start_off;
-    int rc = lfm_forward(srv->s, ids + start_off, rem, srv->lg);
+    int rc = forward_range_chunked(srv, ids, start_off, n_ids, srv->lg,
+                                   req_id, t0, n_ids, start_off);
     if (reused_out) *reused_out = start_off;
     return rc;
 }
@@ -1391,9 +1418,42 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     int rem_ctx = srv->ctx - n_prompt;
     int limit = (max_tokens > 0 && max_tokens < rem_ctx) ? max_tokens : rem_ctx;
 
+    long created = (long)time(NULL);
+    uint64_t cur_seq = ++srv->req_seq;
+    char req_id[64];
+    snprintf(req_id, sizeof req_id, "%s-%llu",
+             is_chat ? "chatcmpl" : "cmpl",
+             (unsigned long long)cur_seq);
+
+    if (srv->cfg.verbose) {
+        if (is_chat) {
+            int n_msg = 0, n_sys = 0, n_user = 0, n_asst = 0, n_tool = 0;
+            const jval *messages = j_get(root, "messages");
+            if (messages && messages->type == J_ARR) {
+                n_msg = messages->count;
+                for (int i = 0; i < n_msg; i++) {
+                    const jval *m = messages->vals[i];
+                    if (!m || m->type != J_OBJ) continue;
+                    const char *r = j_str(j_get(m, "role"), "");
+                    if (!strcmp(r, "system")) n_sys++;
+                    else if (!strcmp(r, "user")) n_user++;
+                    else if (!strcmp(r, "assistant")) n_asst++;
+                    else if (!strcmp(r, "tool")) n_tool++;
+                }
+            }
+            const jval *tools_val = j_get(root, "tools");
+            int n_tools_def = (tools_val && tools_val->type == J_ARR) ? tools_val->count : 0;
+            fprintf(stderr,
+                    "[serve] %s recv chat: %d messages (sys: %d, user: %d, asst: %d, tool: %d; %d tools def) | %d prompt tokens\n",
+                    req_id, n_msg, n_sys, n_user, n_asst, n_tool, n_tools_def, n_prompt);
+        } else {
+            fprintf(stderr, "[serve] %s recv completion: %d prompt tokens\n", req_id, n_prompt);
+        }
+    }
+
     double t0 = serve_now();
     int reused_toks = 0;
-    int rc = prefill_with_cache(srv, prompt_ids, n_prompt, prefix_tok_len, &sp, &reused_toks);
+    int rc = prefill_with_cache(srv, prompt_ids, n_prompt, prefix_tok_len, &sp, &reused_toks, req_id, t0);
     double t1 = serve_now();
 
     if (rc != 0) {
@@ -1403,12 +1463,11 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     }
 
     int pp_toks = n_prompt - reused_toks;
-    long created = (long)time(NULL);
-    uint64_t cur_seq = ++srv->req_seq;
-    char req_id[64];
-    snprintf(req_id, sizeof req_id, "%s-%llu",
-             is_chat ? "chatcmpl" : "cmpl",
-             (unsigned long long)cur_seq);
+
+    if (srv->cfg.verbose && reused_toks > 0) {
+        fprintf(stderr, "[serve] %s prompt cache hit: %d/%d tokens (%.1f%%) reused, %d prefilled\n",
+                req_id, reused_toks, n_prompt, (100.0 * reused_toks) / n_prompt, pp_toks);
+    }
 
     if (stream) {
         if (send_sse_headers(fd) != 0) { free(prompt_ids); return -1; }
@@ -1444,9 +1503,18 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     if (all_ids) memcpy(all_ids, prompt_ids, sizeof(int32_t) * (size_t)n_prompt);
 
     int client_closed = 0;
+    int think_toks = 0, content_toks = 0, tool_call_toks = 0;
+    double t_first_tok = 0.0;
+    double last_prog_t = t1;
+    int last_prog_gen = 0;
 
     for (; gen < limit && !g_serve_stop; gen++) {
         int32_t tok = lfm_sample(&sp, srv->lg, V);
+        if (t_first_tok == 0.0) t_first_tok = serve_now();
+        if (in_think) think_toks++;
+        else if (in_tool_call) tool_call_toks++;
+        else content_toks++;
+
         if (lfm_tok_is_eos(srv->tk, tok)) {
             gen++;
             finish_reason = "stop";
@@ -1459,6 +1527,20 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         int bl = lfm_tok_decode(srv->tk, tok, 0, tok_str, sizeof tok_str);
         if (bl > 0) {
             sbuf_append(&pending, tok_str, (size_t)bl);
+        }
+
+        if (srv->cfg.verbose) {
+            double now_t = serve_now();
+            if ((gen + 1 - last_prog_gen >= 32) || (now_t - last_prog_t >= 2.0 && gen + 1 - last_prog_gen >= 16)) {
+                double cur_tg_dt = now_t - t1;
+                double cur_tps = (cur_tg_dt > 0.0) ? (gen + 1) / cur_tg_dt : 0.0;
+                const char *phase = in_think ? "think" : (in_tool_call ? "tool" : "content");
+                fprintf(stderr, "[serve] %s decode: %d tokens (%.1f tok/s, phase: %s, ctx %d/%d)\n",
+                        req_id, gen + 1, cur_tps, phase,
+                        lfm_session_pos(srv->s), srv->ctx);
+                last_prog_t = now_t;
+                last_prog_gen = gen + 1;
+            }
         }
 
         if (in_think) {
@@ -1678,8 +1760,28 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     double t2 = serve_now();
     double pp_dt = t1 - t0;
     double tg_dt = t2 - t1;
+    double total_dt = t2 - t0;
+    double ttft = (t_first_tok > 0.0) ? (t_first_tok - t0) : pp_dt;
     double pp_tps = pp_dt > 0.0 ? pp_toks / pp_dt : 0.0;
     double tg_tps = (gen > 1 && tg_dt > 0.0) ? (gen - 1) / tg_dt : (tg_dt > 0.0 ? gen / tg_dt : 0.0);
+
+    if (srv->cfg.verbose) {
+        double ctx_pct = (srv->ctx > 0) ? (100.0 * (n_prompt + gen)) / srv->ctx : 0.0;
+        if (is_chat) {
+            fprintf(stderr,
+                    "[serve] %s sizes: prompt=%d (cached=%d, prefill=%d), gen=%d (think=%d, content=%d, tool=%d), total=%d/%d (%.1f%% ctx)\n",
+                    req_id, n_prompt, reused_toks, pp_toks, gen, think_toks, content_toks, tool_call_toks,
+                    n_prompt + gen, srv->ctx, ctx_pct);
+        } else {
+            fprintf(stderr,
+                    "[serve] %s sizes: prompt=%d (cached=%d, prefill=%d), gen=%d, total=%d/%d (%.1f%% ctx)\n",
+                    req_id, n_prompt, reused_toks, pp_toks, gen,
+                    n_prompt + gen, srv->ctx, ctx_pct);
+        }
+        fprintf(stderr,
+                "[serve] %s speed: pp=%.1f tok/s (%.3fs), tg=%.1f tok/s (%.3fs, ttft=%.3fs), total=%.3fs, finish=%s\n",
+                req_id, pp_tps, pp_dt, tg_tps, tg_dt, ttft, total_dt, finish_reason);
+    }
 
     fprintf(stderr,
             "[serve] POST %s 200 (%s, pp %d+%d cached @ %.1f tok/s, tg %d @ %.1f tok/s, ctx %d/%d)\n",
@@ -1942,9 +2044,10 @@ int lfm_serve_run(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const
     g_serve_stop = 0;
 
     fprintf(stderr,
-            "lfmolith serve listening on http://%s:%d/v1 (model: %s, kernel: %s, %d threads, ctx: %d, think: %s)\n",
+            "lfmolith serve listening on http://%s:%d/v1 (model: %s, kernel: %s, %d threads, ctx: %d, think: %s%s)\n",
             host, port, srv->model_id, lfm_engine_kernel(e), lfm_engine_threads(e),
-            srv->ctx, srv->cfg.think ? "on" : "off");
+            srv->ctx, srv->cfg.think ? "on" : "off",
+            srv->cfg.verbose ? ", verbose: on" : "");
 
     while (!g_serve_stop) {
         struct sockaddr_storage ss;

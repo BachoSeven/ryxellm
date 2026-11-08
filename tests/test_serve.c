@@ -338,6 +338,52 @@ int main(void) {
         gguf_close(&ttg);
     }
 
+    /* 9. Verbose option (-v / verbose=1) prints conversation sizes & speeds for chat and completion */
+    {
+        lfm_serve_cfg vcfg = cfg;
+        vcfg.verbose = 1;
+        vcfg.think = 1;
+        vcfg.max_tokens = 4;
+        lfm_server *vsrv = lfm_server_new(e, &m, tk, 256, &vcfg);
+        CHECK(vsrv != NULL);
+
+        const char *chat_body =
+            "{\"model\":\"lfm3-test-model\","
+            "\"messages\":["
+              "{\"role\":\"system\",\"content\":\"You are helpful.\"},"
+              "{\"role\":\"user\",\"content\":\"Hello world\"}"
+            "],"
+            "\"max_tokens\":2,\"temperature\":0}";
+        char req[512];
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(chat_body), chat_body);
+        char *r_chat = roundtrip_http(vsrv, req);
+        CHECK(r_chat != NULL);
+        CHECK(strstr(r_chat, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r_chat, "\"choices\"") != NULL);
+        free(r_chat);
+
+        const char *compl_body =
+            "{\"model\":\"lfm3-test-model\","
+            "\"prompt\":\"Hello world\","
+            "\"max_tokens\":2,\"temperature\":0}";
+        snprintf(req, sizeof req,
+                 "POST /v1/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(compl_body), compl_body);
+        char *r_compl = roundtrip_http(vsrv, req);
+        CHECK(r_compl != NULL);
+        CHECK(strstr(r_compl, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r_compl, "\"choices\"") != NULL);
+        free(r_compl);
+
+        lfm_server_free(vsrv);
+    }
+
     lfm_server_free(srv);
     lfm_engine_free(e);
     lfm_tok_free(tk);
