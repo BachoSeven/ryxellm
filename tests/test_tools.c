@@ -10,6 +10,10 @@ static void test_schema(void) {
     CHECK(strstr(s, "read_file") != NULL);
     CHECK(strstr(s, "glob_files") != NULL);
     CHECK(strstr(s, "grep_files") != NULL);
+    CHECK(strstr(s, "\"limit\"") != NULL);
+    CHECK(strstr(s, "\"include_ignored\"") != NULL);
+    CHECK(strstr(s, "max_results") == NULL);
+    CHECK(strstr(s, "max_matches") == NULL);
     CHECK(strstr(s, "</tools>") != NULL);
 }
 
@@ -241,6 +245,53 @@ static void test_exec_glob(void) {
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "src/tools.h") != NULL);
     CHECK(strstr(out, "src/quant.h") != NULL);
+
+    /* VCS ignore test: test binaries in tests/ are git-ignored */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "glob_files");
+    strcpy(tc.params[0].name, "pattern");
+    strcpy(tc.params[0].value, "test_*");
+    strcpy(tc.params[1].name, "path");
+    strcpy(tc.params[1].value, "tests");
+    tc.n_params = 2;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "tests/test_tools.c") != NULL);
+    /* Compiled binary tests/test_tools should be ignored */
+    CHECK(strstr(out, "tests/test_tools\n") == NULL);
+
+    /* With include_ignored: true, ignored test binary should appear */
+    strcpy(tc.params[2].name, "include_ignored");
+    strcpy(tc.params[2].value, "true");
+    strcpy(tc.params[3].name, "limit");
+    strcpy(tc.params[3].value, "100");
+    tc.n_params = 4;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "tests/test_tools.c") != NULL);
+    CHECK(strstr(out, "tests/test_tools\n") != NULL);
+
+    /* Limit test with hint message */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "glob_files");
+    strcpy(tc.params[0].name, "pattern");
+    strcpy(tc.params[0].value, "*.c");
+    strcpy(tc.params[1].name, "limit");
+    strcpy(tc.params[1].value, "3");
+    tc.n_params = 2;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "... [Limit of 3 results reached. Use the 'limit' parameter to see more results if needed]") != NULL);
+
+    /* Default limit of 15 */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "glob_files");
+    strcpy(tc.params[0].name, "pattern");
+    strcpy(tc.params[0].value, "*.c");
+    tc.n_params = 1;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "... [Limit of 15 results reached. Use the 'limit' parameter to see more results if needed]") != NULL);
 }
 
 static void test_exec_grep(void) {
@@ -270,6 +321,49 @@ static void test_exec_grep(void) {
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "docs/NOTES.md:1: # lfmx notes") != NULL);
     CHECK(strstr(out, "## Verified") != NULL);
+
+    /* Limit test with hint message */
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "grep_files");
+    strcpy(tc.params[0].name, "pattern");
+    strcpy(tc.params[0].value, "include");
+    strcpy(tc.params[1].name, "path");
+    strcpy(tc.params[1].value, "src");
+    strcpy(tc.params[2].name, "limit");
+    strcpy(tc.params[2].value, "5");
+    tc.n_params = 3;
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "... [Limit of 5 results reached. Use the 'limit' parameter to see more results if needed]") != NULL);
+
+    /* VCS ignore test with dummy file in build/ */
+    FILE *fign = fopen("build/test_dummy_ignore.txt", "w");
+    if (fign) {
+        fputs("VCS_IGNORE_MARKER_TEST_12345\n", fign);
+        fclose(fign);
+
+        /* Default: build/ is ignored by VCS */
+        memset(&tc, 0, sizeof tc);
+        strcpy(tc.func_name, "grep_files");
+        strcpy(tc.params[0].name, "pattern");
+        strcpy(tc.params[0].value, "VCS_IGNORE_MARKER_TEST_12345");
+        strcpy(tc.params[1].name, "path");
+        strcpy(tc.params[1].value, "build");
+        tc.n_params = 2;
+        memset(out, 0, sizeof out);
+        CHECK(tools_execute(&tc, out, sizeof out) == 0);
+        CHECK(strstr(out, "No matches found") != NULL);
+
+        /* include_ignored: true searches build/ */
+        strcpy(tc.params[2].name, "include_ignored");
+        strcpy(tc.params[2].value, "true");
+        tc.n_params = 3;
+        memset(out, 0, sizeof out);
+        CHECK(tools_execute(&tc, out, sizeof out) == 0);
+        CHECK(strstr(out, "VCS_IGNORE_MARKER_TEST_12345") != NULL);
+
+        unlink("build/test_dummy_ignore.txt");
+    }
 }
 
 int main(void) {

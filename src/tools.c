@@ -17,8 +17,8 @@
 static const char *READ_TOOLS_SCHEMA =
 "<tools>\n"
 "{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
-"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\").\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"max_results\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
-"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"max_matches\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 50)\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
 "</tools>";
 
 const char *tools_read_schema(void) {
@@ -517,10 +517,117 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     return 0;
 }
 
+static int parse_bool_param(const char *val) {
+    if (!val || !*val) return 0;
+    return (!strcmp(val, "true") || !strcmp(val, "1") || !strcmp(val, "yes") || !strcmp(val, "on"));
+}
+
+/* Execute git ls-files to get all tracked + untracked non-ignored files.
+ * Returns 0 on success, or -1 if git fails / not a git repository. */
+static int git_list_files(const char *subpath, char ***out_files, int *out_count) {
+    *out_files = NULL;
+    *out_count = 0;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(pipefd[1]);
+
+        char *argv[8];
+        int argc = 0;
+        argv[argc++] = "git";
+        argv[argc++] = "ls-files";
+        argv[argc++] = "-c";
+        argv[argc++] = "-o";
+        argv[argc++] = "--exclude-standard";
+        if (subpath && *subpath && strcmp(subpath, ".") != 0) {
+            argv[argc++] = "--";
+            argv[argc++] = (char *)subpath;
+        }
+        argv[argc] = NULL;
+        execvp("git", argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    FILE *f = fdopen(pipefd[0], "r");
+    if (!f) {
+        close(pipefd[0]);
+        int status;
+        waitpid(pid, &status, 0);
+        return -1;
+    }
+
+    int cap = 256;
+    int count = 0;
+    char **files = malloc((size_t)cap * sizeof(char *));
+    if (!files) {
+        fclose(f);
+        int status;
+        waitpid(pid, &status, 0);
+        return -1;
+    }
+
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t len;
+    while ((len = getline(&line, &lcap, f)) >= 0) {
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n'))
+            line[--len] = 0;
+        if (len == 0) continue;
+        if (count >= cap) {
+            cap *= 2;
+            char **next = realloc(files, (size_t)cap * sizeof(char *));
+            if (!next) break;
+            files = next;
+        }
+        files[count++] = strdup(line);
+    }
+    free(line);
+    fclose(f);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        for (int i = 0; i < count; i++) free(files[i]);
+        free(files);
+        return -1;
+    }
+
+    *out_files = files;
+    *out_count = count;
+    return 0;
+}
+
+static int match_glob_file(const char *pattern, const char *path) {
+    if (fnmatch(pattern, path, FNM_PATHNAME) == 0) return 1;
+    if (fnmatch(pattern, path, 0) == 0) return 1;
+    const char *slash = strrchr(path, '/');
+    const char *bname = slash ? slash + 1 : path;
+    if (fnmatch(pattern, bname, 0) == 0) return 1;
+    return 0;
+}
+
 /* ---------- tool: glob_files ---------- */
 typedef struct {
     char **paths;
     int count, cap, max;
+    int include_ignored;
 } glob_walk_ctx;
 
 static void recursive_walk(const char *dir_path, const char *pattern, glob_walk_ctx *ctx) {
@@ -530,7 +637,11 @@ static void recursive_walk(const char *dir_path, const char *pattern, glob_walk_
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        if (!strcmp(de->d_name, ".git") || !strcmp(de->d_name, "build")) continue;
+        if (!ctx->include_ignored) {
+            if (!strcmp(de->d_name, ".git") || !strcmp(de->d_name, "build") || !strcmp(de->d_name, "bin")) continue;
+        } else {
+            if (!strcmp(de->d_name, ".git")) continue;
+        }
         char sub[1024];
         if (!strcmp(dir_path, ".")) snprintf(sub, sizeof sub, "%s", de->d_name);
         else snprintf(sub, sizeof sub, "%s/%s", dir_path, de->d_name);
@@ -540,7 +651,7 @@ static void recursive_walk(const char *dir_path, const char *pattern, glob_walk_
         if (S_ISDIR(st.st_mode)) {
             recursive_walk(sub, pattern, ctx);
         } else if (S_ISREG(st.st_mode)) {
-            if (fnmatch(pattern, sub, FNM_PATHNAME) == 0 || fnmatch(pattern, de->d_name, 0) == 0) {
+            if (match_glob_file(pattern, sub)) {
                 if (ctx->count < ctx->cap) {
                     ctx->paths[ctx->count++] = strdup(sub);
                     if (ctx->count >= ctx->max) break;
@@ -559,30 +670,37 @@ static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
     }
     const char *base_dir = tool_get_param(call, "path", ".");
     if (!*base_dir) base_dir = ".";
-    const char *max_str = tool_get_param(call, "max_results", "50");
-    int max_results = atoi(max_str);
-    if (max_results < 1) max_results = 50;
-    if (max_results > 200) max_results = 200;
+    const char *limit_str = tool_get_param(call, "limit", "15");
+    int limit = atoi(limit_str);
+    if (limit < 1) limit = 15;
+    if (limit > 500) limit = 500;
+    int include_ignored = parse_bool_param(tool_get_param(call, "include_ignored", "false"));
 
     glob_walk_ctx ctx;
-    ctx.cap = max_results;
-    ctx.max = max_results;
+    ctx.cap = limit;
+    ctx.max = limit;
     ctx.count = 0;
-    ctx.paths = calloc((size_t)max_results, sizeof(char *));
+    ctx.paths = calloc((size_t)limit, sizeof(char *));
+    ctx.include_ignored = include_ignored;
 
-    if (strcmp(base_dir, ".") != 0 || strstr(pattern, "**")) {
-        recursive_walk(base_dir, pattern, &ctx);
-    } else {
-        glob_t gb;
-        int flags = GLOB_TILDE;
-        if (glob(pattern, flags, NULL, &gb) == 0) {
-            for (size_t i = 0; i < gb.gl_pathc && ctx.count < max_results; i++) {
-                ctx.paths[ctx.count++] = strdup(gb.gl_pathv[i]);
+    int did_git = 0;
+    if (!include_ignored) {
+        char **files = NULL;
+        int num_files = 0;
+        if (git_list_files(base_dir, &files, &num_files) == 0) {
+            did_git = 1;
+            for (int i = 0; i < num_files && ctx.count < limit; i++) {
+                if (match_glob_file(pattern, files[i])) {
+                    ctx.paths[ctx.count++] = strdup(files[i]);
+                }
             }
-            globfree(&gb);
-        } else {
-            recursive_walk(base_dir, pattern, &ctx);
+            for (int i = 0; i < num_files; i++) free(files[i]);
+            free(files);
         }
+    }
+
+    if (!did_git) {
+        recursive_walk(base_dir, pattern, &ctx);
     }
 
     size_t pos = 0;
@@ -594,8 +712,9 @@ static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
             if (n > 0) pos += (size_t)n;
             free(ctx.paths[i]);
         }
-        if (ctx.count >= max_results) {
-            snprintf(out + pos, cap > pos ? cap - pos : 0, "... [reached max_results %d]\n", max_results);
+        if (ctx.count >= limit) {
+            snprintf(out + pos, cap > pos ? cap - pos : 0,
+                     "... [Limit of %d results reached. Use the 'limit' parameter to see more results if needed]\n", limit);
         }
     }
     free(ctx.paths);
@@ -648,7 +767,7 @@ static void grep_file(const char *path, grep_ctx *gc) {
     fclose(f);
 }
 
-static void grep_walk(const char *path, grep_ctx *gc) {
+static void grep_walk(const char *path, grep_ctx *gc, int include_ignored) {
     if (gc->count >= gc->max) return;
     struct stat st;
     if (lstat(path, &st) != 0) return;
@@ -660,11 +779,12 @@ static void grep_walk(const char *path, grep_ctx *gc) {
         struct dirent *de;
         while ((de = readdir(d)) != NULL && gc->count < gc->max) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            if (!strcmp(de->d_name, ".git") || !strcmp(de->d_name, "build") || !strcmp(de->d_name, "bin")) continue;
+            if (!strcmp(de->d_name, ".git")) continue;
+            if (!include_ignored && (!strcmp(de->d_name, "build") || !strcmp(de->d_name, "bin"))) continue;
             char sub[1024];
             if (!strcmp(path, ".")) snprintf(sub, sizeof sub, "%s", de->d_name);
             else snprintf(sub, sizeof sub, "%s/%s", path, de->d_name);
-            grep_walk(sub, gc);
+            grep_walk(sub, gc, include_ignored);
         }
         closedir(d);
     }
@@ -678,33 +798,49 @@ static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
     }
     const char *path = tool_get_param(call, "path", ".");
     if (!path || !*path) path = ".";
-    const char *max_str = tool_get_param(call, "max_matches", "50");
-    int max_matches = atoi(max_str);
-    if (max_matches < 1) max_matches = 50;
-    if (max_matches > 200) max_matches = 200;
+    const char *limit_str = tool_get_param(call, "limit", "15");
+    int limit = atoi(limit_str);
+    if (limit < 1) limit = 15;
+    if (limit > 500) limit = 500;
+    int include_ignored = parse_bool_param(tool_get_param(call, "include_ignored", "false"));
 
     grep_ctx gc;
     gc.count = 0;
-    gc.max = max_matches;
+    gc.max = limit;
     gc.out = out;
     gc.pos = 0;
     gc.cap = cap;
     gc.lit_pat = pattern;
 
     regex_t re;
-    if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) == 0) {
-        gc.re = &re;
-        grep_walk(path, &gc);
-        regfree(&re);
-    } else {
-        gc.re = NULL;
-        grep_walk(path, &gc);
+    int is_re = (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) == 0);
+    gc.re = is_re ? &re : NULL;
+
+    int did_git = 0;
+    if (!include_ignored) {
+        char **files = NULL;
+        int num_files = 0;
+        if (git_list_files(path, &files, &num_files) == 0) {
+            did_git = 1;
+            for (int i = 0; i < num_files && gc.count < gc.max; i++) {
+                grep_file(files[i], &gc);
+            }
+            for (int i = 0; i < num_files; i++) free(files[i]);
+            free(files);
+        }
     }
+
+    if (!did_git) {
+        grep_walk(path, &gc, include_ignored);
+    }
+
+    if (is_re) regfree(&re);
 
     if (gc.count == 0) {
         snprintf(out, cap, "No matches found for '%s' in %s\n", pattern, path);
-    } else if (gc.count >= max_matches) {
-        snprintf(out + gc.pos, cap > gc.pos ? cap - gc.pos : 0, "... [reached max_matches %d]\n", max_matches);
+    } else if (gc.count >= limit) {
+        snprintf(out + gc.pos, cap > gc.pos ? cap - gc.pos : 0,
+                 "... [Limit of %d results reached. Use the 'limit' parameter to see more results if needed]\n", limit);
     }
     return 0;
 }
