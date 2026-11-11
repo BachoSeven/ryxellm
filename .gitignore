@@ -18,6 +18,7 @@ tests/test_streamer
 tests/test_serve
 
 bench/bench_kernels
+bench/bench_attn_flash
 *.gguf
 __pycache__/
 *.pyc
