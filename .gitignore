@@ -21,6 +21,7 @@ tests/test_spec
 bench/bench_kernels
 bench/bench_attn_flash
 bench/bench_spec_decode
+bench/bench_long_ctx
 *.gguf
 __pycache__/
 *.pyc
