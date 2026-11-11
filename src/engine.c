@@ -66,8 +66,9 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
         for (int i = 0; i < 4; i++) e->b[i] = xalloc(sizeof(float) * (size_t)max_batch * e->maxout);
     }
     e->fa = xalloc(sizeof(float) * (size_t)max_batch * e->maxk);
-    e->hlast = xalloc(sizeof(float) * E);
-    e->hq = xalloc(sizeof(block_q8K) * (size_t)(E / 256));
+    int max_h = max_batch > 16 ? max_batch : 16;
+    e->hlast = xalloc(sizeof(float) * (size_t)max_h * E);
+    e->hq = xalloc(sizeof(block_q8K) * (size_t)max_h * (E / 256));
     e->tmp = xalloc(sizeof(float) * (size_t)nthreads * E);
     e->inv_freq = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
     e->inv_freq_swa = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
@@ -435,6 +436,73 @@ int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
         s->pos += cn;
     }
     return 0;
+}
+
+int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps) {
+    lfm_engine *e = s->e; const lfm_model *m = e->m; const lfm_config *c = &m->cfg;
+    if (n < 1 || !tokens) return -1;
+    for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= c->n_vocab) return -1;
+    if (n > s->ctx - s->pos) return -2;
+    if (session_reserve(s, s->pos + n)) return -2;
+    const size_t conv_floats = (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd;
+    for (int off = 0; off < n; off += e->B) {
+        int cn = n - off < e->B ? n - off : e->B;
+        fw_t f = { 0 };
+        f.e = e; f.s = s; f.m = m; f.c = c; f.n = cn; f.pos0 = s->pos;
+        f.all_logits = (logits != NULL);
+        f.conv_snaps = conv_snaps ? conv_snaps + (size_t)off * conv_floats : NULL;
+        f.conv_bytes = conv_floats * sizeof(float);
+        run_chunk(&f, tokens + off, logits ? logits + (size_t)off * c->n_vocab : NULL);
+        for (int i = 0; i < cn; i++)
+            s->ph[s->pos + i + 1] = (s->ph[s->pos + i] ^ (uint64_t)(tokens[off + i] + 1)) * FNV_PRIME;
+        s->pos += cn;
+    }
+    return 0;
+}
+
+void lfm_session_rollback(lfm_session *s, int target_pos, const float *saved_conv) {
+    if (!s || target_pos < 0 || target_pos > s->pos) return;
+    const lfm_config *c = &s->e->m->cfg;
+    const size_t conv_bytes = (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd * sizeof(float);
+    if (saved_conv) {
+        memcpy(s->conv, saved_conv, conv_bytes);
+    }
+    s->pos = target_pos;
+}
+
+size_t lfm_session_conv_bytes(const lfm_session *s) {
+    if (!s || !s->e || !s->e->m) return 0;
+    const lfm_config *c = &s->e->m->cfg;
+    return (size_t)s->n_conv * (c->conv_k - 1) * c->n_embd * sizeof(float);
+}
+
+int lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_draft, int32_t *draft_out) {
+    if (n < ngram + 1 || ngram <= 0 || max_draft <= 0 || !tokens || !draft_out) return 0;
+    const int32_t *target = tokens + n - ngram;
+    int best_match = -1;
+
+    for (int i = n - ngram - 1; i >= 0; i--) {
+        int match = 1;
+        for (int k = 0; k < ngram; k++) {
+            if (tokens[i + k] != target[k]) {
+                match = 0;
+                break;
+            }
+        }
+        if (match) {
+            best_match = i + ngram;
+            break;
+        }
+    }
+
+    if (best_match < 0) return 0;
+
+    int avail = n - best_match;
+    int cnt = avail < max_draft ? avail : max_draft;
+    for (int k = 0; k < cnt; k++) {
+        draft_out[k] = tokens[best_match + k];
+    }
+    return cnt;
 }
 
 /* ---------- checkpoints ---------- */

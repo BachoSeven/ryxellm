@@ -34,6 +34,13 @@ size_t       lfm_session_state_bytes(const lfm_session *s);   /* allocated KV + 
  * session is unchanged. */
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);
 
+/* Speculative decoding support: computes logits for all n tokens if logits != NULL, and optionally
+ * captures exact per-token conv state snapshots into conv_snaps [n * conv_bytes]. */
+int    lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);
+void   lfm_session_rollback(lfm_session *s, int target_pos, const float *saved_conv);
+size_t lfm_session_conv_bytes(const lfm_session *s);
+int    lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_draft, int32_t *draft_out);
+
 /* Exact rewind support. Conv layers are recurrent, so truncating KV alone is not enough: a
  * checkpoint holds their state (13 layers x 6 x 2048 floats ~ 640 KiB) plus a hash of the token
  * prefix. Restore fails (-1) if the session's current prefix no longer matches. */

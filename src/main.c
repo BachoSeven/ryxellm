@@ -68,7 +68,11 @@ static void usage_run(FILE *f) {
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n\n"
+        "Speculative Decoding Options:\n"
+        "      --spec, --no-spec Enable prompt-lookup speculative decoding (default: --no-spec)\n"
+        "      --ngram INT       N-gram size for prompt lookup matching (default: 3)\n"
+        "      --draft-max INT   Maximum candidate draft tokens per step (default: 4)\n");
 }
 
 static void usage_chat(FILE *f) {
@@ -246,6 +250,7 @@ static int parse_ids(const char *s, int32_t **out) {
 
 typedef struct {
     int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
+    int spec, spec_ngram, spec_draft_max;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
     const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name;
 } opts;
@@ -300,7 +305,10 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .model_path = NULL,
         .host = "127.0.0.1",
         .port = 8080,
-        .model_name = NULL
+        .model_name = NULL,
+        .spec = 0,
+        .spec_ngram = 3,
+        .spec_draft_max = 4
     };
     for (int i = start_idx; i < argc; i++) {
         const char *a = argv[i];
@@ -333,6 +341,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-header")) { o->header = 0; continue; }
         if (!strcmp(a, "--no-min-think")) { o->min_think = 0; continue; }
         if (!strcmp(a, "--no-max-pos")) { o->max_pos = 0; continue; }
+        if (!strcmp(a, "--spec")) { o->spec = 1; continue; }
+        if (!strcmp(a, "--no-spec")) { o->spec = 0; continue; }
 
         const char *eq = strchr(a, '=');
         char opt_buf[64];
@@ -375,6 +385,10 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-min-think")) { if (parse_bool(v)) o->min_think = 0; }
         else if (!strcmp(opt, "--max-pos")) o->max_pos = atoi(v);
         else if (!strcmp(opt, "--no-max-pos")) { if (parse_bool(v)) o->max_pos = 0; }
+        else if (!strcmp(opt, "--spec")) o->spec = parse_bool(v);
+        else if (!strcmp(opt, "--no-spec")) o->spec = !parse_bool(v);
+        else if (!strcmp(opt, "--ngram")) o->spec_ngram = atoi(v);
+        else if (!strcmp(opt, "--draft-max")) o->spec_draft_max = atoi(v);
         else if (!strcmp(opt, "--tools")) {
             if (strcmp(v, "read") != 0) {
                 fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read)\n", v);
@@ -522,7 +536,28 @@ static int cmd_run(lfm_model *m, const opts *o) {
     if (rc) { fprintf(stderr, "forward failed (%d): token id out of range?\n", rc); return 1; }
     if (!tk) printf("generated:");
     int gen = 0;
-    for (; gen < o->n; gen++) {
+    int32_t *hist = NULL;
+    int hist_len = 0;
+    float *spec_lg = NULL;
+    float *conv_snaps = NULL;
+    size_t conv_bytes = 0;
+    int max_draft = o->spec_draft_max > 0 ? o->spec_draft_max : 4;
+    if (max_draft > 8) max_draft = 8;
+    int ngram = o->spec_ngram > 0 ? o->spec_ngram : 3;
+
+    if (o->spec) {
+        int cap_hist = n + o->n + 32;
+        hist = malloc(sizeof(int32_t) * (size_t)cap_hist);
+        if (hist && ids && n > 0) {
+            memcpy(hist, ids, sizeof(int32_t) * (size_t)n);
+            hist_len = n;
+        }
+        conv_bytes = lfm_session_conv_bytes(s);
+        spec_lg = malloc(sizeof(float) * (size_t)V * (max_draft + 1));
+        conv_snaps = malloc(conv_bytes * (max_draft + 1));
+    }
+
+    while (gen < o->n) {
         int32_t tok = lfm_sample(&sp, lg, V);
         if (tk) {
             if (lfm_tok_is_eos(tk, tok)) { gen++; break; }
@@ -533,13 +568,75 @@ static int cmd_run(lfm_model *m, const opts *o) {
             printf(" %d", tok);
         }
         fflush(stdout);
-        if (gen + 1 == o->n) { gen++; break; }
-        if (lfm_forward(s, &tok, 1, lg)) break;
+        gen++;
+        if (gen >= o->n) break;
+
+        if (!o->spec || !hist || !spec_lg || !conv_snaps) {
+            if (lfm_forward(s, &tok, 1, lg)) break;
+            continue;
+        }
+
+        hist[hist_len++] = tok;
+        int32_t drafts[8];
+        int K = lfm_prompt_lookup_draft(hist, hist_len, ngram, max_draft, drafts);
+        if (K <= 0) {
+            if (lfm_forward(s, &tok, 1, lg)) break;
+            continue;
+        }
+
+        int rem = o->n - gen;
+        if (K > rem) K = rem;
+
+        int32_t batch[16];
+        batch[0] = tok;
+        for (int k = 0; k < K; k++) batch[k + 1] = drafts[k];
+        int batch_n = K + 1;
+        int pos_before = lfm_session_pos(s);
+
+        if (lfm_forward_spec(s, batch, batch_n, spec_lg, conv_snaps)) break;
+
+        int accepted = 0;
+        for (int i = 0; i < K; i++) {
+            float *cur_lg = spec_lg + (size_t)i * V;
+            int32_t pred = lfm_sample(&sp, cur_lg, V);
+            if (pred == drafts[i]) {
+                if (tk && lfm_tok_is_eos(tk, pred)) {
+                    accepted++;
+                    gen++;
+                    int last_idx = accepted;
+                    lfm_session_rollback(s, pos_before + last_idx,
+                                         conv_snaps + (size_t)(last_idx - 1) * (conv_bytes / sizeof(float)));
+                    break;
+                }
+                accepted++;
+                hist[hist_len++] = pred;
+                if (tk) {
+                    char buf[256];
+                    int bl = lfm_tok_decode(tk, pred, 0, buf, sizeof buf);
+                    if (bl > 0) fwrite(buf, 1, (size_t)bl, stdout);
+                } else {
+                    printf(" %d", pred);
+                }
+                fflush(stdout);
+                gen++;
+                if (gen >= o->n) break;
+            } else {
+                int last_idx = accepted;
+                lfm_session_rollback(s, pos_before + last_idx + 1,
+                                     conv_snaps + (size_t)last_idx * (conv_bytes / sizeof(float)));
+                memcpy(lg, cur_lg, sizeof(float) * (size_t)V);
+                break;
+            }
+        }
+        if (accepted == K) {
+            memcpy(lg, spec_lg + (size_t)K * V, sizeof(float) * (size_t)V);
+        }
     }
     double t2 = now();
-    fprintf(tk ? stderr : stdout, "\nprefill %d tok in %.3fs (%.1f tok/s)  decode %d tok in %.3fs (%.2f tok/s)  [%s, %d threads]\n",
+    fprintf(tk ? stderr : stdout, "\nprefill %d tok in %.3fs (%.1f tok/s)  decode %d tok in %.3fs (%.2f tok/s)  [%s, %d threads%s]\n",
             n, t1 - t0, n / (t1 - t0), gen, t2 - t1, gen > 1 ? (gen - 1) / (t2 - t1) : 0.0,
-            lfm_engine_kernel(e), lfm_engine_threads(e));
+            lfm_engine_kernel(e), lfm_engine_threads(e), o->spec ? ", spec" : "");
+    free(hist); free(spec_lg); free(conv_snaps);
     free(lg); free(ids); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
     return 0;
 }

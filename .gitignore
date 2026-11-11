@@ -16,9 +16,11 @@ tests/test_reference
 tests/test_tools
 tests/test_streamer
 tests/test_serve
+tests/test_spec
 
 bench/bench_kernels
 bench/bench_attn_flash
+bench/bench_spec_decode
 *.gguf
 __pycache__/
 *.pyc
