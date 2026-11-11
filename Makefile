@@ -13,8 +13,8 @@ else
 endif
 SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c src/serve.c
 OBJ     = $(SRC:src/%.c=build/%.o)
-TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_streamer tests/test_serve
-BENCHES = bench/bench_kernels bench/bench_attn_flash
+TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_streamer tests/test_serve tests/test_spec
+BENCHES = bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode
 
 all: bin/lfmolith tools/mkgguf
 

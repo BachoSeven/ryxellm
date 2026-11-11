@@ -367,29 +367,38 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
 }
 
 /* ---------- output head (tied Q6_K embedding) ---------- */
-typedef struct { fw_t *f; float *logits; } hj_t;
+typedef struct { fw_t *f; float *logits; int n_toks; } hj_t;
 static void head_job(void *c, int tid, int nth) {
     (void)nth;
     hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, E = j->f->c->n_embd, nbk = E / 256;
     float *row_tmp = e->tmp + (size_t)tid * E;
     int lo, hi;
+    int n_toks = j->n_toks;
     while (pool_next_guided(e->pool, V, 256, 16, &lo, &hi)) {
         if (e->fp16) {
             for (int r = lo; r < hi; r++) {
                 dequant_row_q6_K(j->f->m->embd + (size_t)r * nbk, row_tmp, E);
-                j->logits[r] = dot_f32(row_tmp, e->hlast, E);
+                for (int t = 0; t < n_toks; t++)
+                    j->logits[(size_t)t * V + r] = dot_f32(row_tmp, e->hlast + (size_t)t * E, E);
             }
         } else {
-            for (int r = lo; r < hi; r++)
-                j->logits[r] = dot_q6_K_q8K(nbk, j->f->m->embd + (size_t)r * nbk, e->hq);
+            for (int r = lo; r < hi; r++) {
+                const block_q6_K *wr = j->f->m->embd + (size_t)r * nbk;
+                for (int t = 0; t < n_toks; t++)
+                    j->logits[(size_t)t * V + r] = dot_q6_K_q8K(nbk, wr, e->hq + (size_t)t * nbk);
+            }
         }
     }
 }
 void ops_head(fw_t *f, float *logits) {
-    const int E = f->c->n_embd;
-    rmsnorm(f->e->x + (size_t)(f->n - 1) * E, f->m->out_norm, f->e->hlast, E, f->c->eps);
-    if (!f->e->fp16) quantize_q8K(f->e->hlast, f->e->hq, E);
-    hj_t j = { f, logits };
+    const int E = f->c->n_embd, nbk = E / 256;
+    int n_toks = f->all_logits ? f->n : 1;
+    for (int t = 0; t < n_toks; t++) {
+        int src_tok = f->all_logits ? t : (f->n - 1);
+        rmsnorm(f->e->x + (size_t)src_tok * E, f->m->out_norm, f->e->hlast + (size_t)t * E, E, f->c->eps);
+        if (!f->e->fp16) quantize_q8K(f->e->hlast + (size_t)t * E, f->e->hq + (size_t)t * nbk, E);
+    }
+    hj_t j = { f, logits, n_toks };
     pool_run(f->e->pool, head_job, &j);
 }
 
@@ -398,7 +407,9 @@ void ops_head(fw_t *f, float *logits) {
  * over Bx, output = C * conv(Bx). State: the previous K-1 Bx rows per channel (time-major). */
 static void conv_range(fw_t *f, const float *in, float *out, int lo, int hi) {
     const int E = f->c->n_embd, K = f->c->conv_k, n = f->n;
-    float *st = f->s->conv + (size_t)f->s->conv_idx[f->layer] * (K - 1) * E;
+    const size_t conv_floats = (size_t)f->s->n_conv * (K - 1) * E;
+    const size_t layer_off = (size_t)f->s->conv_idx[f->layer] * (K - 1) * E;
+    float *st = f->s->conv + layer_off;
     const float *cwt = f->L->conv_t;
     int ch = lo;
 #if defined(__AVX2__)
@@ -431,6 +442,13 @@ static void conv_range(fw_t *f, const float *in, float *out, int lo, int hi) {
                 _mm256_storeu_ps(orow + 24, _mm256_mul_ps(_mm256_loadu_ps(row + E + 24), a3));
                 h00 = h10; h01 = h11; h02 = h12; h03 = h13;
                 h10 = c0;  h11 = c1;  h12 = c2;  h13 = c3;
+                if (f->conv_snaps) {
+                    float *st_t = f->conv_snaps + (size_t)t * conv_floats + layer_off;
+                    _mm256_storeu_ps(st_t + ch,          h00); _mm256_storeu_ps(st_t + ch + 8,      h01);
+                    _mm256_storeu_ps(st_t + ch + 16,     h02); _mm256_storeu_ps(st_t + ch + 24,     h03);
+                    _mm256_storeu_ps(st_t + E + ch,      h10); _mm256_storeu_ps(st_t + E + ch + 8,  h11);
+                    _mm256_storeu_ps(st_t + E + ch + 16, h12); _mm256_storeu_ps(st_t + E + ch + 24, h13);
+                }
             }
             _mm256_storeu_ps(st + ch,      h00); _mm256_storeu_ps(st + ch + 8,      h01);
             _mm256_storeu_ps(st + ch + 16, h02); _mm256_storeu_ps(st + ch + 24,     h03);
@@ -452,6 +470,10 @@ static void conv_range(fw_t *f, const float *in, float *out, int lo, int hi) {
                 _mm256_storeu_ps(out + (size_t)t * E + ch, _mm256_mul_ps(_mm256_loadu_ps(row + E), acc));
                 for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
                 hist[K - 2] = cur;
+                if (f->conv_snaps) {
+                    float *st_t = f->conv_snaps + (size_t)t * conv_floats + layer_off;
+                    for (int k = 0; k < K - 1; k++) _mm256_storeu_ps(st_t + (size_t)k * E + ch, hist[k]);
+                }
             }
             for (int k = 0; k < K - 1; k++) _mm256_storeu_ps(st + (size_t)k * E + ch, hist[k]);
         }
@@ -469,6 +491,10 @@ static void conv_range(fw_t *f, const float *in, float *out, int lo, int hi) {
             out[(size_t)t * E + ch] = row[E + ch] * acc;
             for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
             hist[K - 2] = cur;
+            if (f->conv_snaps) {
+                float *st_t = f->conv_snaps + (size_t)t * conv_floats + layer_off;
+                for (int k = 0; k < K - 1; k++) st_t[(size_t)k * E + ch] = hist[k];
+            }
         }
         for (int k = 0; k < K - 1; k++) st[(size_t)k * E + ch] = hist[k];
     }

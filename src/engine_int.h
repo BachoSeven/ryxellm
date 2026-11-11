@@ -79,6 +79,9 @@ typedef struct {
     /* generic job parameters */
     const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k, qstride;
     const float *src2;
+    int all_logits;
+    float *conv_snaps;
+    size_t conv_bytes;
 } fw_t;
 
 void ops_embed(fw_t *f, const int32_t *tok);
