@@ -14,11 +14,12 @@ endif
 SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c src/serve.c
 OBJ     = $(SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_streamer tests/test_serve
-BENCHES = bench/bench_kernels
+BENCHES = bench/bench_kernels bench/bench_attn_flash
 
 all: bin/lfmolith tools/mkgguf
 
 ifeq ($(USE_GPU),1)
+LDLIBS  += -lze_loader
 build/gpu.spv: src/gpu.cl
 	@mkdir -p build
 	ocloc compile -file src/gpu.cl -device 0x7d51 -spv_only -options "-cl-std=CL2.0" -out_dir build -output gpu -output_no_suffix >/dev/null
