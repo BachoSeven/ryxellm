@@ -541,6 +541,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     if (rc) { fprintf(stderr, "forward failed (%d): token id out of range?\n", rc); return 1; }
     if (!tk) printf("generated:");
     int gen = 0;
+    int spec_draft = 0, spec_accept = 0;
     int32_t *hist = NULL;
     int hist_len = 0;
     float *spec_lg = NULL;
@@ -599,6 +600,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
         int pos_before = lfm_session_pos(s);
 
         if (lfm_forward_spec(s, batch, batch_n, spec_lg, conv_snaps)) break;
+        spec_draft += K;
 
         int accepted = 0;
         for (int i = 0; i < K; i++) {
@@ -607,6 +609,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
             if (pred == drafts[i]) {
                 if (tk && lfm_tok_is_eos(tk, pred)) {
                     accepted++;
+                    spec_accept++;
                     gen++;
                     int last_idx = accepted;
                     lfm_session_rollback(s, pos_before + last_idx,
@@ -614,6 +617,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
                     break;
                 }
                 accepted++;
+                spec_accept++;
                 hist[hist_len++] = pred;
                 if (tk) {
                     char buf[256];
@@ -638,9 +642,18 @@ static int cmd_run(lfm_model *m, const opts *o) {
         }
     }
     double t2 = now();
+    char spec_str[64] = { 0 };
+    if (o->spec) {
+        if (spec_draft > 0) {
+            snprintf(spec_str, sizeof spec_str, ", spec %d/%d (%.1f%%)",
+                     spec_accept, spec_draft, (100.0 * spec_accept) / spec_draft);
+        } else {
+            snprintf(spec_str, sizeof spec_str, ", spec");
+        }
+    }
     fprintf(tk ? stderr : stdout, "\nprefill %d tok in %.3fs (%.1f tok/s)  decode %d tok in %.3fs (%.2f tok/s)  [%s, %d threads%s]\n",
             n, t1 - t0, n / (t1 - t0), gen, t2 - t1, gen > 1 ? (gen - 1) / (t2 - t1) : 0.0,
-            lfm_engine_kernel(e), lfm_engine_threads(e), o->spec ? ", spec" : "");
+            lfm_engine_kernel(e), lfm_engine_threads(e), spec_str);
     free(hist); free(spec_lg); free(conv_snaps);
     free(lg); free(ids); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
     return 0;
@@ -717,6 +730,8 @@ typedef struct {
     double pp_speed;
     int gen_toks;
     double tg_speed;
+    int spec_draft;
+    int spec_accept;
     int ctx_pos;
     int max_ctx;
     int valid_stats;
@@ -937,9 +952,11 @@ static void chat_redraw_conversation(chat_state *cs) {
 
         /* 3. Turn stats footer */
         if (turn->valid_stats) {
-            char sbuf[160];
-            snprintf(sbuf, sizeof sbuf, "[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]",
-                     turn->pp_toks, turn->pp_speed, turn->gen_toks, turn->tg_speed, turn->ctx_pos, turn->max_ctx);
+            char sbuf[192];
+            streamer_format_footer(sbuf, sizeof sbuf, turn->pp_toks, turn->pp_speed,
+                                   turn->gen_toks, turn->tg_speed,
+                                   turn->spec_accept, turn->spec_draft,
+                                   turn->ctx_pos, turn->max_ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
             line_tracker_push(&cs->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
         }
@@ -1116,9 +1133,11 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
 
         /* Stats */
         if (turn->valid_stats) {
-            char sbuf[160];
-            snprintf(sbuf, sizeof sbuf, "[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]",
-                     turn->pp_toks, turn->pp_speed, turn->gen_toks, turn->tg_speed, turn->ctx_pos, turn->max_ctx);
+            char sbuf[192];
+            streamer_format_footer(sbuf, sizeof sbuf, turn->pp_toks, turn->pp_speed,
+                                   turn->gen_toks, turn->tg_speed,
+                                   turn->spec_accept, turn->spec_draft,
+                                   turn->ctx_pos, turn->max_ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
             line_tracker_push(&cs->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
         }
@@ -1207,6 +1226,8 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
             new_st.conv_lines = line_tracker_phys_rows(&cs->lines, cols);
             new_st.total_lines = 0;
             new_st.gen = gen;
+            new_st.spec_draft = st->spec_draft;
+            new_st.spec_accept = st->spec_accept;
             new_st.on_think_finish_cb = st->on_think_finish_cb;
             new_st.think_finish_user = st->think_finish_user;
             fputs("\r\n\033[A\r", stdout);
@@ -1947,6 +1968,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             int pos_before = lfm_session_pos(s);
 
             if (lfm_forward_spec(s, batch, batch_n, spec_lg, conv_snaps)) break;
+            st.spec_draft += K;
 
             int accepted = 0;
             for (int i = 0; i < K; i++) {
@@ -1973,6 +1995,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 int32_t pred = lfm_sample(&sp, cur_lg, V);
                 if (pred == drafts[i]) {
                     accepted++;
+                    st.spec_accept++;
                     gen++;
                     chat_push_token(&cs, pred);
                     char dbuf[256];
@@ -2047,10 +2070,11 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         if (tty) {
             int stat_pp_toks = (st.pp_toks > 0) ? st.pp_toks : pp_toks;
             double stat_pp_speed = (st.pp_toks > 0) ? st.pp_speed : ((t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0);
-            char sbuf[160];
-            snprintf(sbuf, sizeof sbuf, "[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]",
-                     stat_pp_toks, stat_pp_speed, gen, gen > 0 ? gen / (t2 - t1) : 0.0,
-                     lfm_session_pos(s), ctx);
+            char sbuf[192];
+            streamer_format_footer(sbuf, sizeof sbuf, stat_pp_toks, stat_pp_speed,
+                                   gen, gen > 0 ? gen / (t2 - t1) : 0.0,
+                                   st.spec_accept, st.spec_draft,
+                                   lfm_session_pos(s), ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
             fflush(stdout);
             line_tracker_push(&cs.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
@@ -2064,6 +2088,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         cur_turn.pp_speed = (st.pp_toks > 0) ? st.pp_speed : ((t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0);
         cur_turn.gen_toks = gen;
         cur_turn.tg_speed = gen > 0 ? gen / (t2 - t1) : 0.0;
+        cur_turn.spec_draft = st.spec_draft;
+        cur_turn.spec_accept = st.spec_accept;
         cur_turn.ctx_pos = lfm_session_pos(s);
         cur_turn.max_ctx = ctx;
         cur_turn.valid_stats = tty ? 1 : 0;

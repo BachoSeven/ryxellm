@@ -163,6 +163,8 @@ typedef struct {
     int ctx;
     double t_start;
     int gen;
+    int spec_draft;
+    int spec_accept;
     int (*get_pos_fn)(const void *);
     const void *session_ptr;
     char pending[32];
@@ -511,6 +513,19 @@ static inline void streamer_draw_pp_progress(chat_streamer *st, int cur, int tot
 
 static inline void streamer_render_think(chat_streamer *st);
 
+static inline void streamer_format_footer(char *buf, size_t cap, int pp_toks, double pp_speed,
+                                          int gen, double tg_speed, int spec_accept, int spec_draft,
+                                          int ctx_pos, int max_ctx) {
+    if (spec_draft > 0) {
+        double spec_pct = (100.0 * spec_accept) / spec_draft;
+        snprintf(buf, cap, "[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | spec %d/%d (%.1f%%) | ctx %d/%d]",
+                 pp_toks, pp_speed, gen, tg_speed, spec_accept, spec_draft, spec_pct, ctx_pos, max_ctx);
+    } else {
+        snprintf(buf, cap, "[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]",
+                 pp_toks, pp_speed, gen, tg_speed, ctx_pos, max_ctx);
+    }
+}
+
 static inline void streamer_draw_footer(chat_streamer *st, int gen) {
     if (!st->tty) return;
     st->gen = gen;
@@ -521,9 +536,11 @@ static inline void streamer_draw_footer(chat_streamer *st, int gen) {
     double tn = streamer_now();
     double tps = (tn > st->t_start && gen > 0) ? gen / (tn - st->t_start) : 0.0;
     int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+    char fbuf[192];
+    streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, gen, tps,
+                           st->spec_accept, st->spec_draft, pos, st->ctx);
     streamer_sync_begin(st);
-    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m\0338",
-            st->pp_toks, st->pp_speed, gen, tps, pos, st->ctx);
+    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m%s\033[0m\0338", fbuf);
     streamer_reapply_styles(st);
     fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
     streamer_sync_end(st);
@@ -810,8 +827,10 @@ static inline void streamer_render_think(chat_streamer *st) {
         /* Render live footer on the line below the thinking lines without trailing \n */
         double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
         int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
-        fprintf(st->out, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m",
-                st->pp_toks, st->pp_speed, st->gen, tps, pos, st->ctx);
+        char fbuf[192];
+        streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, st->gen, tps,
+                               st->spec_accept, st->spec_draft, pos, st->ctx);
+        fprintf(st->out, "\033[2m%s\033[0m", fbuf);
         fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
         streamer_sync_end(st);
         st->t_last_stat = tn;
@@ -850,8 +869,10 @@ static inline void streamer_render_think(chat_streamer *st) {
     /* Render live footer on the line below the thinking lines without trailing \n */
     double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
     int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
-    fprintf(st->out, "\033[2m[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s | ctx %d/%d]\033[0m",
-            st->pp_toks, st->pp_speed, st->gen, tps, pos, st->ctx);
+    char fbuf[192];
+    streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, st->gen, tps,
+                           st->spec_accept, st->spec_draft, pos, st->ctx);
+    fprintf(st->out, "\033[2m%s\033[0m", fbuf);
     fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
     streamer_sync_end(st);
     st->t_last_stat = tn;
