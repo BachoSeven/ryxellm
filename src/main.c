@@ -1482,13 +1482,25 @@ static int stage_loaded_image(const lfm_vision *vis, const char *path, const cha
                               int *n_staged, char *msg, size_t cap) {
     staged_img_t *si = &staged[*n_staged];
     snprintf(si->path, sizeof si->path, "%s", path);
-    snprintf(si->label, sizeof si->label, "%s", label);
+    snprintf(si->label, sizeof si->label, "%.255s", label);
     si->w = im->width; si->h = im->height;
     si->is_temp = is_temp;
     lfm_vision_target_size(vis, im->width, im->height, &si->dw, &si->dh, &si->n_vis);
     (*n_staged)++;
     snprintf(msg, cap, "[image: %s (%dx%d -> %d tokens)]", si->label, si->w, si->h, si->n_vis);
     return 0;
+}
+
+static const char *expand_tilde_path(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return path;
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && *home) {
+            snprintf(buf, cap, "%s%s", home, path + 1);
+            return buf;
+        }
+    }
+    return path;
 }
 
 static int stage_image_file(const lfm_vision *vis, const char *path, staged_img_t *staged, int *n_staged,
@@ -1501,14 +1513,16 @@ static int stage_image_file(const lfm_vision *vis, const char *path, staged_img_
         snprintf(msg, cap, "[max 16 staged images reached; use /image clear]");
         return -1;
     }
+    char exp[1024];
+    const char *rpath = expand_tilde_path(path, exp, sizeof exp);
     lfm_image im = { 0 };
-    if (lfm_image_load_file(path, &im) != 0) {
+    if (lfm_image_load_file(rpath, &im) != 0) {
         snprintf(msg, cap, "[failed to load image '%s']", path);
         return -1;
     }
-    const char *base = strrchr(path, '/');
-    base = base ? base + 1 : path;
-    stage_loaded_image(vis, path, base, 0, &im, staged, n_staged, msg, cap);
+    const char *base = strrchr(rpath, '/');
+    base = base ? base + 1 : rpath;
+    stage_loaded_image(vis, rpath, base, 0, &im, staged, n_staged, msg, cap);
     if (out_im) *out_im = im;
     else lfm_image_free(&im);
     return 0;
