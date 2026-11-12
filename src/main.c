@@ -1630,10 +1630,15 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         read_history(hist_path);
     }
     if (tty) {
+        rl_initialize();
         rl_attempted_completion_function = chat_completion;
         rl_event_hook = check_sigint;
         rl_bind_key(15, on_ctrl_o); /* Ctrl-O (0x0F) cycles display mode */
-        if (vis) rl_bind_key(22, on_ctrl_v); /* Ctrl-V (0x16) pastes image via /image clipboard */
+        if (vis) {
+            rl_variable_bind("bind-tty-special-chars", "off");
+            rl_bind_key(22, on_ctrl_v); /* Ctrl-V (0x16) pastes image via /image clipboard */
+            rl_bind_keyseq("\033[118;5u", on_ctrl_v); /* Kitty keyboard protocol Ctrl-V */
+        }
     }
 
     for (;;) {
