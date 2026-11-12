@@ -976,14 +976,14 @@ static void apply_rope_2d(float *vec, int hd, int y, int x) {
     for (int i = 0; i < hq; i++) {
         float freq = powf(10000.0f, -2.0f * (float)i / (float)qd);
         float ay = (float)y * freq, cy = cosf(ay), sy = sinf(ay);
-        float y0 = vec[i], y1 = vec[i + hq];
+        float y0 = vec[i], y1 = vec[i + qd];
         vec[i]      = y0 * cy - y1 * sy;
-        vec[i + hq] = y0 * sy + y1 * cy;
+        vec[i + qd] = y0 * sy + y1 * cy;
 
         float ax = (float)x * freq, cx = cosf(ax), sx = sinf(ax);
-        float x0 = vec[qd + i], x1 = vec[qd + i + hq];
-        vec[qd + i]      = x0 * cx - x1 * sx;
-        vec[qd + i + hq] = x0 * sx + x1 * cx;
+        float x0 = vec[hq + i], x1 = vec[hq + i + qd];
+        vec[hq + i]      = x0 * cx - x1 * sx;
+        vec[hq + i + qd] = x0 * sx + x1 * cx;
     }
 }
 
@@ -1116,9 +1116,9 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
         if (v->prog_cb) v->prog_cb(v->prog_user, l + 2, prog_total);
     }
 
-    /* Projector: input LayerNorm + 2x2 spatial merge + 2-layer MLP */
+    /* Projector: input LayerNorm (eps=1e-6) + 2x2 spatial merge + 2-layer GELU MLP */
     for (int p = 0; p < np; p++)
-        vis_layernorm(x + (size_t)p * E, v->mm_in_norm_w, v->mm_in_norm_b, x + (size_t)p * E, E, v->eps);
+        vis_layernorm(x + (size_t)p * E, v->mm_in_norm_w, v->mm_in_norm_b, x + (size_t)p * E, E, 1e-6f);
 
     const int ms = v->merge_size, mh = hp / ms, mw = wp / ms;
     for (int mr = 0; mr < mh; mr++) {
@@ -1136,11 +1136,9 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
     }
 
     vis_linear(v->pool, &v->mm0, v->mm0_b, merged, NULL, v->eps, aq, tmp, n_vis, mm_h);
-    if (v->use_silu) {
-        for (size_t i = 0; i < (size_t)n_vis * merged_dim; i++) {
-            float g = mm_h[i];
-            mm_h[i] = g / (1.0f + expf(-g));
-        }
+    for (size_t i = 0; i < (size_t)n_vis * merged_dim; i++) {
+        float g = mm_h[i];
+        mm_h[i] = 0.5f * g * (1.0f + erff(g * 0.7071067811865475f));
     }
     vis_linear(v->pool, &v->mm2, v->mm2_b, mm_h, NULL, v->eps, aq, tmp, n_vis, out);
 
