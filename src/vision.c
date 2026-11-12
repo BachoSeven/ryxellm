@@ -511,6 +511,8 @@ struct lfm_vision {
     const float *mm_in_norm_w, *mm_in_norm_b;
     vis_mat mm0, mm2;
     const float *mm0_b, *mm2_b;
+    void (*prog_cb)(void *user, int step, int total);
+    void *prog_user;
 };
 
 static int bind_q8_mat(const gguf_file *gf, const char *name, int in, int out, vis_mat *m) {
@@ -677,6 +679,12 @@ void lfm_vision_close(lfm_vision *v) {
     free(v->patch_w);
     if (v->gf_open) gguf_close(&v->gf);
     free(v);
+}
+
+void lfm_vision_set_progress(lfm_vision *v, void (*cb)(void *user, int step, int total), void *user) {
+    if (!v) return;
+    v->prog_cb = cb;
+    v->prog_user = user;
 }
 
 int lfm_vision_proj_dim(const lfm_vision *v) { return v ? v->proj_dim : 0; }
@@ -1071,9 +1079,13 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
         return -1;
     }
 
+    const int prog_total = v->n_layer + 2;
+    if (v->prog_cb) v->prog_cb(v->prog_user, 0, prog_total);
+
     patch_job_t pj = { v, rgb, dw, wp, hp, x };
     pool_run(v->pool, patch_embd_job, &pj);
     free(rgb);
+    if (v->prog_cb) v->prog_cb(v->prog_user, 1, prog_total);
 
     for (int l = 0; l < v->n_layer; l++) {
         const vis_layer *L = &v->layers[l];
@@ -1101,6 +1113,7 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
         }
         vis_linear(v->pool, &L->ffn_down, NULL, b0, NULL, v->eps, aq, tmp, np, b2);
         for (size_t i = 0; i < (size_t)np * E; i++) x[i] += b2[i];
+        if (v->prog_cb) v->prog_cb(v->prog_user, l + 2, prog_total);
     }
 
     /* Projector: input LayerNorm + 2x2 spatial merge + 2-layer MLP */

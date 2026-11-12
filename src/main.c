@@ -1391,6 +1391,20 @@ static int feed_prompt_progress(lfm_session *s, const lfm_tok *tk, const char **
 }
 
 typedef struct {
+    chat_streamer *st;
+    lfm_session *s;
+    int max_ctx;
+    double t0;
+} vis_prog_ctx;
+
+static void on_vis_progress(void *user, int step, int total) {
+    vis_prog_ctx *vp = (vis_prog_ctx *)user;
+    if (vp && vp->st && vp->st->tty) {
+        streamer_draw_pp_progress(vp->st, step, total, vp->t0, lfm_session_pos(vp->s), vp->max_ctx);
+    }
+}
+
+typedef struct {
     char path[1024];
     char label[256];
     int w, h, dw, dh, n_vis;
@@ -1923,18 +1937,40 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             lfm_tok_encode(tk, "<|vision_start|>", 16, 1, &vs_tok, 1);
             lfm_tok_encode(tk, "<|vision_end|>", 14, 1, &ve_tok, 1);
             for (int ii = 0; ii < n_staged && rc == 0; ii++) {
-                lfm_image im;
+                lfm_image im = { 0 };
                 float *embd = NULL; int nv = 0;
+                vis_prog_ctx vp = { &st_pp, s, ctx, streamer_now() };
+                lfm_vision_set_progress(vis, tty ? on_vis_progress : NULL, &vp);
                 if (lfm_image_load_file(staged_imgs[ii].path, &im) != 0 ||
                     lfm_vision_encode(vis, &im, &embd, &nv, NULL, NULL) != 0) {
+                    lfm_vision_set_progress(vis, NULL, NULL);
                     lfm_image_free(&im); free(embd); rc = -1; break;
                 }
+                lfm_vision_set_progress(vis, NULL, NULL);
                 lfm_image_free(&im);
                 if (vs_tok >= 0) {
                     lfm_sampler_accept(&sp, vs_tok); chat_push_token(&cs, vs_tok);
                     rc = lfm_forward(s, &vs_tok, 1, NULL);
                 }
-                if (rc == 0) rc = lfm_forward_embd(s, embd, nv, NULL);
+                if (rc == 0 && nv > 0) {
+                    const int E = m->cfg.n_embd;
+                    const int chunk_size = lfm_session_batch(s);
+                    double t_ep = streamer_now();
+                    if (tty) streamer_draw_pp_progress(&st_pp, 0, nv, t_ep, lfm_session_pos(s), ctx);
+                    for (int off = 0; off < nv; off += chunk_size) {
+                        if (g_stop) { rc = -1; break; }
+                        int n_toggle = check_ctrl_o();
+                        if (n_toggle > 0) {
+                            for (int k = 0; k < n_toggle; k++)
+                                cs.mode = (cs.mode + 1) % DISPLAY_MODE_COUNT;
+                            st_pp.disp_mode = cs.mode;
+                        }
+                        int cn = (nv - off < chunk_size) ? (nv - off) : chunk_size;
+                        rc = lfm_forward_embd(s, embd + (size_t)off * E, cn, NULL);
+                        if (rc) break;
+                        if (tty) streamer_draw_pp_progress(&st_pp, off + cn, nv, t_ep, lfm_session_pos(s), ctx);
+                    }
+                }
                 if (rc == 0 && ve_tok >= 0) {
                     lfm_sampler_accept(&sp, ve_tok); chat_push_token(&cs, ve_tok);
                     rc = lfm_forward(s, &ve_tok, 1, NULL);

@@ -24,6 +24,7 @@ void        lfm_vision_close(lfm_vision *v);
 
 void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
                             int *dst_w, int *dst_h, int *n_vis_tokens);
+void lfm_vision_set_progress(lfm_vision *v, void (*cb)(void *user, int step, int total), void *user);
 
 /* Encodes image into [*n_tokens_out x projection_dim] float embeddings (caller frees *embd_out). */
 int  lfm_vision_encode(lfm_vision *v, const lfm_image *img,
