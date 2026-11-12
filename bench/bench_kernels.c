@@ -186,7 +186,59 @@ static void bench_q6k_row(void) {
         double per_row = dt / iters;
         printf("  q6_K head row (dot_q6_K_q8K, E=2048): %4.0f ns/row  -> 128000 rows = %5.1f ms 1T\n", per_row * 1e9, per_row * 128000 * 1e3);
     }
+    {
+        block_q6_K *b4 = aligned_alloc(64, 4 * NB * sizeof(block_q6_K));
+        for (int r = 0; r < 4; r++) memcpy(b4 + r * NB, b, NB * sizeof(block_q6_K));
+        const int iters = 100000; float acc = 0, o[4]; double t0 = now();
+        for (int r = 0; r < iters; r++) { dot4_q6_K_q8K(NB, b4, NB, xq, o); acc += o[0] + o[3]; xq[r & 7].qs[0] ^= 1; }
+        double dt = now() - t0; sink = acc;
+        double per_row = dt / iters / 4;
+        printf("  q6_K head row (dot4_q6_K_q8K, E=2048): %4.1f ns/row  -> 128000 rows = %5.1f ms 1T\n", per_row * 1e9, per_row * 128000 * 1e3);
+        free(b4);
+    }
     free(xq); free(b); free(y); free(x);
+}
+
+typedef struct { const block_q6_K *w; const block_q8K *a; int V, nbk, use4; pool *p; float *out; } q6s_t;
+static void q6k_stream_job(void *c, int tid, int nt) {
+    (void)nt;
+    q6s_t *s = c; int lo, hi; float acc = 0;
+    while (pool_next_guided(s->p, s->V, 256, 16, &lo, &hi)) {
+        if (s->use4) {
+            int r = lo;
+            for (; r + 4 <= hi; r += 4) {
+                float o[4];
+                dot4_q6_K_q8K(s->nbk, s->w + (size_t)r * s->nbk, s->nbk, s->a, o);
+                acc += o[0] + o[3];
+            }
+            for (; r < hi; r++) acc += dot_q6_K_q8K(s->nbk, s->w + (size_t)r * s->nbk, s->a);
+        } else {
+            for (int r = lo; r < hi; r++) acc += dot_q6_K_q8K(s->nbk, s->w + (size_t)r * s->nbk, s->a);
+        }
+    }
+    s->out[tid] = acc;
+}
+static void bench_q6k_stream(void) {
+    enum { V = 128000, E = 2048, NBK = E / 256 };
+    block_q6_K *w = aligned_alloc(64, (size_t)V * NBK * sizeof(block_q6_K));
+    float *x = aligned_alloc(64, E * 4);
+    block_q8K *xq = aligned_alloc(64, NBK * sizeof(block_q8K));
+    memset(w, 0x5a, (size_t)V * NBK * sizeof(block_q6_K));
+    for (int i = 0; i < E; i++) x[i] = 0.001f * (float)i;
+    quantize_q8K(x, xq, E);
+    int nt = pool_default_threads();
+    pool *p = pool_create(nt, 1);
+    for (int use4 = 0; use4 <= 1; use4++) {
+        float out[64] = { 0 };
+        q6s_t s = { w, xq, V, NBK, use4, p, out };
+        pool_run(p, q6k_stream_job, &s);
+        double best = 1e9;
+        for (int r = 0; r < 5; r++) { double t0 = now(); pool_run(p, q6k_stream_job, &s); double dt = now() - t0; if (dt < best) best = dt; }
+        double bytes = (double)V * NBK * sizeof(block_q6_K);
+        printf("  q6_K head stream 128k (%s), %2d threads: %6.2f GB/s  (%.2f ms)\n",
+               use4 ? "dot4" : "dot1", nt, bytes / best / 1e9, best * 1e3);
+    }
+    pool_destroy(p); free(xq); free(x); free(w);
 }
 
 static void empty(void *c, int tid, int nt) { (void)c; (void)tid; (void)nt; }
@@ -204,6 +256,6 @@ static void bench_barrier(void) {
 
 int main(void) {
     printf("lfmx kernel micro-benchmarks (cpus online: %ld, default fast: %d)\n", sysconf(_SC_NPROCESSORS_ONLN), pool_default_threads());
-    bench_bandwidth(); bench_dot_cached(); bench_dot_stream(); bench_q6k_row(); bench_barrier();
+    bench_bandwidth(); bench_dot_cached(); bench_dot_stream(); bench_q6k_row(); bench_q6k_stream(); bench_barrier();
     return 0;
 }
