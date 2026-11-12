@@ -1543,7 +1543,7 @@ __kernel void attn_flash_xmx(
     int n_tok, int H, int KV, int D)
 {
     __local half k_slm[2][16][128];
-    __local half v_slm[2][16][128];
+    __local uint v_slm[2][8][128];
     __local uint slm_q[8][8][64];
 
     const int kvh = (int)get_group_id(0);
@@ -1576,6 +1576,15 @@ __kernel void attn_flash_xmx(
         }
     }
 
+    int8 q_reg[8];
+    #pragma unroll
+    for (int s = 0; s < 8; s++) {
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            ((uint *)&q_reg[s])[r] = slm_q[sg_id][r][s * 8 + lane];
+        }
+    }
+
     const int t_wg_min   = t_base < n_tok ? t_base : n_tok - 1;
     const int t_wg_max   = (t_base + 15 < n_tok) ? (t_base + 15) : (n_tok - 1);
     const int k_wg_start = win > 0 ? (pos0 + t_wg_min + 1 - win > 0 ? pos0 + t_wg_min + 1 - win : 0) : 0;
@@ -1583,28 +1592,51 @@ __kernel void attn_flash_xmx(
 
     float m_curr[8];
     float l_curr[8];
-    float8 out_acc[8][2];
     #pragma unroll
     for (int r = 0; r < 8; r++) {
         m_curr[r] = -INFINITY;
         l_curr[r] = 0.0f;
-        out_acc[r][0] = 0.0f;
-        out_acc[r][1] = 0.0f;
+    }
+    float8 out_acc[16];
+    #pragma unroll
+    for (int d_blk = 0; d_blk < 16; d_blk++) {
+        out_acc[d_blk] = 0.0f;
     }
 
     int buf = 0;
-    #pragma unroll
-    for (int j = 0; j < 2; j++) {
-        int ki = sg_id * 2 + j;
-        int k_idx = k_wg_start + ki;
-        if (k_idx < k_wg_end) {
-            int slot = win > 0 ? (k_idx % cap_a) : k_idx;
-            size_t kv_off = ((size_t)slot * KV + kvh) * D;
-            vstore8(vload8(0, kc + kv_off + lane * 8), 0, &k_slm[0][ki][lane * 8]);
-            vstore8(vload8(0, kc + kv_off + lane * 8 + 64), 0, &k_slm[0][ki][lane * 8 + 64]);
-            vstore8(vload8(0, vc + kv_off + lane * 8), 0, &v_slm[0][ki][lane * 8]);
-            vstore8(vload8(0, vc + kv_off + lane * 8 + 64), 0, &v_slm[0][ki][lane * 8 + 64]);
+    {
+        int ki0 = sg_id * 2;
+        int ki1 = ki0 + 1;
+        int k_idx0 = k_wg_start + ki0;
+        int k_idx1 = k_wg_start + ki1;
+        half8 v0a = (half8)0, v0b = (half8)0, v1a = (half8)0, v1b = (half8)0;
+        if (k_idx0 < k_wg_end) {
+            int slot0 = win > 0 ? (k_idx0 % cap_a) : k_idx0;
+            size_t kv_off0 = ((size_t)slot0 * KV + kvh) * D;
+            vstore8(vload8(0, kc + kv_off0 + lane * 8), 0, &k_slm[0][ki0][lane * 8]);
+            vstore8(vload8(0, kc + kv_off0 + lane * 8 + 64), 0, &k_slm[0][ki0][lane * 8 + 64]);
+            v0a = vload8(0, vc + kv_off0 + lane * 8);
+            v0b = vload8(0, vc + kv_off0 + lane * 8 + 64);
         }
+        if (k_idx1 < k_wg_end) {
+            int slot1 = win > 0 ? (k_idx1 % cap_a) : k_idx1;
+            size_t kv_off1 = ((size_t)slot1 * KV + kvh) * D;
+            vstore8(vload8(0, kc + kv_off1 + lane * 8), 0, &k_slm[0][ki1][lane * 8]);
+            vstore8(vload8(0, kc + kv_off1 + lane * 8 + 64), 0, &k_slm[0][ki1][lane * 8 + 64]);
+            v1a = vload8(0, vc + kv_off1 + lane * 8);
+            v1b = vload8(0, vc + kv_off1 + lane * 8 + 64);
+        }
+        uint8 pka, pkb;
+        pka.s0 = as_uint((half2)(v0a.s0, v1a.s0)); pka.s1 = as_uint((half2)(v0a.s1, v1a.s1));
+        pka.s2 = as_uint((half2)(v0a.s2, v1a.s2)); pka.s3 = as_uint((half2)(v0a.s3, v1a.s3));
+        pka.s4 = as_uint((half2)(v0a.s4, v1a.s4)); pka.s5 = as_uint((half2)(v0a.s5, v1a.s5));
+        pka.s6 = as_uint((half2)(v0a.s6, v1a.s6)); pka.s7 = as_uint((half2)(v0a.s7, v1a.s7));
+        pkb.s0 = as_uint((half2)(v0b.s0, v1b.s0)); pkb.s1 = as_uint((half2)(v0b.s1, v1b.s1));
+        pkb.s2 = as_uint((half2)(v0b.s2, v1b.s2)); pkb.s3 = as_uint((half2)(v0b.s3, v1b.s3));
+        pkb.s4 = as_uint((half2)(v0b.s4, v1b.s4)); pkb.s5 = as_uint((half2)(v0b.s5, v1b.s5));
+        pkb.s6 = as_uint((half2)(v0b.s6, v1b.s6)); pkb.s7 = as_uint((half2)(v0b.s7, v1b.s7));
+        vstore8(pka, 0, &v_slm[0][sg_id][lane * 8]);
+        vstore8(pkb, 0, &v_slm[0][sg_id][lane * 8 + 64]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -1612,88 +1644,98 @@ __kernel void attn_flash_xmx(
         int next_base = k_base + 16;
         int next_buf  = buf ^ 1;
         if (next_base < k_wg_end) {
-            #pragma unroll
-            for (int j = 0; j < 2; j++) {
-                int ki = sg_id * 2 + j;
-                int k_idx = next_base + ki;
-                if (k_idx < k_wg_end) {
-                    int slot = win > 0 ? (k_idx % cap_a) : k_idx;
-                    size_t kv_off = ((size_t)slot * KV + kvh) * D;
-                    vstore8(vload8(0, kc + kv_off + lane * 8), 0, &k_slm[next_buf][ki][lane * 8]);
-                    vstore8(vload8(0, kc + kv_off + lane * 8 + 64), 0, &k_slm[next_buf][ki][lane * 8 + 64]);
-                    vstore8(vload8(0, vc + kv_off + lane * 8), 0, &v_slm[next_buf][ki][lane * 8]);
-                    vstore8(vload8(0, vc + kv_off + lane * 8 + 64), 0, &v_slm[next_buf][ki][lane * 8 + 64]);
-                }
+            int ki0 = sg_id * 2;
+            int ki1 = ki0 + 1;
+            int k_idx0 = next_base + ki0;
+            int k_idx1 = next_base + ki1;
+            half8 v0a = (half8)0, v0b = (half8)0, v1a = (half8)0, v1b = (half8)0;
+            if (k_idx0 < k_wg_end) {
+                int slot0 = win > 0 ? (k_idx0 % cap_a) : k_idx0;
+                size_t kv_off0 = ((size_t)slot0 * KV + kvh) * D;
+                vstore8(vload8(0, kc + kv_off0 + lane * 8), 0, &k_slm[next_buf][ki0][lane * 8]);
+                vstore8(vload8(0, kc + kv_off0 + lane * 8 + 64), 0, &k_slm[next_buf][ki0][lane * 8 + 64]);
+                v0a = vload8(0, vc + kv_off0 + lane * 8);
+                v0b = vload8(0, vc + kv_off0 + lane * 8 + 64);
             }
+            if (k_idx1 < k_wg_end) {
+                int slot1 = win > 0 ? (k_idx1 % cap_a) : k_idx1;
+                size_t kv_off1 = ((size_t)slot1 * KV + kvh) * D;
+                vstore8(vload8(0, kc + kv_off1 + lane * 8), 0, &k_slm[next_buf][ki1][lane * 8]);
+                vstore8(vload8(0, kc + kv_off1 + lane * 8 + 64), 0, &k_slm[next_buf][ki1][lane * 8 + 64]);
+                v1a = vload8(0, vc + kv_off1 + lane * 8);
+                v1b = vload8(0, vc + kv_off1 + lane * 8 + 64);
+            }
+            uint8 pka, pkb;
+            pka.s0 = as_uint((half2)(v0a.s0, v1a.s0)); pka.s1 = as_uint((half2)(v0a.s1, v1a.s1));
+            pka.s2 = as_uint((half2)(v0a.s2, v1a.s2)); pka.s3 = as_uint((half2)(v0a.s3, v1a.s3));
+            pka.s4 = as_uint((half2)(v0a.s4, v1a.s4)); pka.s5 = as_uint((half2)(v0a.s5, v1a.s5));
+            pka.s6 = as_uint((half2)(v0a.s6, v1a.s6)); pka.s7 = as_uint((half2)(v0a.s7, v1a.s7));
+            pkb.s0 = as_uint((half2)(v0b.s0, v1b.s0)); pkb.s1 = as_uint((half2)(v0b.s1, v1b.s1));
+            pkb.s2 = as_uint((half2)(v0b.s2, v1b.s2)); pkb.s3 = as_uint((half2)(v0b.s3, v1b.s3));
+            pkb.s4 = as_uint((half2)(v0b.s4, v1b.s4)); pkb.s5 = as_uint((half2)(v0b.s5, v1b.s5));
+            pkb.s6 = as_uint((half2)(v0b.s6, v1b.s6)); pkb.s7 = as_uint((half2)(v0b.s7, v1b.s7));
+            vstore8(pka, 0, &v_slm[next_buf][sg_id][lane * 8]);
+            vstore8(pkb, 0, &v_slm[next_buf][sg_id][lane * 8 + 64]);
         }
 
         float8 acc0 = 0.0f;
         float8 acc1 = 0.0f;
         #pragma unroll
         for (int s = 0; s < 8; s++) {
-            int8 a_val;
-            #pragma unroll
-            for (int r = 0; r < 8; r++) {
-                ((uint *)&a_val)[r] = slm_q[sg_id][r][s * 8 + lane];
-            }
-
             int8 b_val0 = as_int8(vload8(0, (__local const uint *)&k_slm[buf][lane + 0][s * 16]));
             int8 b_val1 = as_int8(vload8(0, (__local const uint *)&k_slm[buf][lane + 8][s * 16]));
+            acc0 = intel_sub_group_f16_f16_matrix_mad_k16(q_reg[s], b_val0, acc0);
+            acc1 = intel_sub_group_f16_f16_matrix_mad_k16(q_reg[s], b_val1, acc1);
+        }
 
-            acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a_val, b_val0, acc0);
-            acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a_val, b_val1, acc1);
+        int8 p_a;
+        const int key_idx0 = k_base + lane;
+        const int key_idx1 = k_base + 8 + lane;
+        const int src_e = (lane & 3) * 2;
+
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            int t = tok_base + r;
+            int p_tok = pos0 + t;
+            int k_start = (win > 0 && p_tok + 1 > win) ? p_tok + 1 - win : 0;
+            int k_end   = p_tok + 1;
+
+            float s0 = ((float *)&acc0)[r] * scale;
+            float s1 = ((float *)&acc1)[r] * scale;
+            if (key_idx0 < k_start || key_idx0 >= k_end || t >= n_tok) s0 = -INFINITY;
+            if (key_idx1 < k_start || key_idx1 >= k_end || t >= n_tok) s1 = -INFINITY;
+
+            float row_m = fmax(sub_group_reduce_max(s0), sub_group_reduce_max(s1));
+            half hp0 = (half)0.0f, hp1 = (half)0.0f;
+            if (row_m > -INFINITY) {
+                float m_new = fmax(m_curr[r], row_m);
+                float alpha = native_exp(m_curr[r] - m_new);
+                float p0 = (s0 > -INFINITY) ? native_exp(s0 - m_new) : 0.0f;
+                float p1 = (s1 > -INFINITY) ? native_exp(s1 - m_new) : 0.0f;
+                l_curr[r] = l_curr[r] * alpha + sub_group_reduce_add(p0 + p1);
+                m_curr[r] = m_new;
+                #pragma unroll
+                for (int d_blk = 0; d_blk < 16; d_blk++) {
+                    ((float *)&out_acc[d_blk])[r] *= alpha;
+                }
+                hp0 = (half)p0;
+                hp1 = (half)p1;
+            }
+            uint up0 = (uint)as_ushort(hp0);
+            uint up1 = (uint)as_ushort(hp1);
+            ushort h_ev = (ushort)((lane < 4) ? intel_sub_group_shuffle(up0, src_e)     : intel_sub_group_shuffle(up1, src_e));
+            ushort h_od = (ushort)((lane < 4) ? intel_sub_group_shuffle(up0, src_e + 1) : intel_sub_group_shuffle(up1, src_e + 1));
+            ((uint *)&p_a)[r] = h_ev | (h_od << 16);
         }
 
         #pragma unroll
-        for (int p = 0; p < 2; p++) {
-            float8 acc = p == 0 ? acc0 : acc1;
-            int key_idx = k_base + 8 * p + lane;
-            float p_weights[8];
-
+        for (int d_blk = 0; d_blk < 16; d_blk++) {
+            int8 b_val;
             #pragma unroll
-            for (int r = 0; r < 8; r++) {
-                int t = tok_base + r;
-                int p_tok = pos0 + t;
-                int k_start = (win > 0 && p_tok + 1 > win) ? p_tok + 1 - win : 0;
-                int k_end   = p_tok + 1;
-
-                float s_val = ((float *)&acc)[r] * scale;
-                if (key_idx < k_start || key_idx >= k_end || t >= n_tok) {
-                    s_val = -INFINITY;
-                }
-
-                float row_m = sub_group_reduce_max(s_val);
-                if (row_m > -INFINITY) {
-                    float m_new = fmax(m_curr[r], row_m);
-                    float alpha = native_exp(m_curr[r] - m_new);
-                    float p_val = (s_val > -INFINITY) ? native_exp(s_val - m_new) : 0.0f;
-
-                    l_curr[r] = l_curr[r] * alpha + sub_group_reduce_add(p_val);
-                    m_curr[r] = m_new;
-
-                    out_acc[r][0] *= alpha;
-                    out_acc[r][1] *= alpha;
-
-                    p_weights[r] = p_val;
-                } else {
-                    p_weights[r] = 0.0f;
-                }
+            for (int j = 0; j < 8; j++) {
+                ((uint *)&b_val)[j] = v_slm[buf][j][d_blk * 8 + lane];
             }
-
-            #pragma unroll
-            for (int l = 0; l < 8; l++) {
-                float8 v0 = convert_float8(vload8(0, &v_slm[buf][8 * p + l][lane * 8]));
-                float8 v1 = convert_float8(vload8(0, &v_slm[buf][8 * p + l][lane * 8 + 64]));
-
-                #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    float pw = sub_group_broadcast(p_weights[r], l);
-                    if (pw > 0.0f) {
-                        out_acc[r][0] = fma(v0, pw, out_acc[r][0]);
-                        out_acc[r][1] = fma(v1, pw, out_acc[r][1]);
-                    }
-                }
-            }
+            out_acc[d_blk] = intel_sub_group_f16_f16_matrix_mad_k16(p_a, b_val, out_acc[d_blk]);
         }
 
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1710,13 +1752,17 @@ __kernel void attn_flash_xmx(
 
             if (out_f16) {
                 __global half *out_h = out_f16 + (size_t)t * ld_out + (size_t)h * D;
-                vstore8(convert_half8(out_acc[r][0] * sc), 0, out_h + lane * 8);
-                vstore8(convert_half8(out_acc[r][1] * sc), 0, out_h + lane * 8 + 64);
+                #pragma unroll
+                for (int d_blk = 0; d_blk < 16; d_blk++) {
+                    out_h[d_blk * 8 + lane] = (half)(((float *)&out_acc[d_blk])[r] * sc);
+                }
             }
             if (out) {
                 __global float *out_f = out + (size_t)t * ld_out + (size_t)h * D;
-                vstore8(out_acc[r][0] * sc, 0, out_f + lane * 8);
-                vstore8(out_acc[r][1] * sc, 0, out_f + lane * 8 + 64);
+                #pragma unroll
+                for (int d_blk = 0; d_blk < 16; d_blk++) {
+                    out_f[d_blk * 8 + lane] = ((float *)&out_acc[d_blk])[r] * sc;
+                }
             }
         }
     }
