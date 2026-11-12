@@ -14,6 +14,9 @@ typedef struct lfm_vision lfm_vision;
 int  lfm_image_load_file(const char *path, lfm_image *out);
 int  lfm_image_load_mem(const void *data, size_t len, lfm_image *out);
 int  lfm_image_load_data_url(const char *url, lfm_image *out);
+int  lfm_image_load_clipboard(lfm_image *out, char *err, size_t err_cap);
+int  lfm_image_resize(const lfm_image *src, int dst_w, int dst_h, lfm_image *out);
+int  lfm_image_write_ppm(const lfm_image *img, const char *path);
 void lfm_image_free(lfm_image *img);
 
 lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads);

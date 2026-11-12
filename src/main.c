@@ -116,7 +116,7 @@ static void usage_chat(FILE *f) {
         "  /think [on|off]      Toggle or set <think> reasoning mode\n"
         "  /spec [on|off]       Toggle prompt-lookup speculative decoding\n"
         "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
-        "  /image <path|list|clear> Stage image(s) for next message (when vision supported)\n"
+        "  /image <path|clipboard|list|clear> Stage image(s) for next message [Ctrl-V]\n"
         "  /help                Show REPL commands\n"
         "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n");
 }
@@ -1052,6 +1052,14 @@ static int on_ctrl_o(int count, int key) {
     return 0;
 }
 
+static int on_ctrl_v(int count, int key) {
+    (void)count; (void)key;
+    rl_replace_line("/image clipboard", 0);
+    rl_point = rl_end;
+    rl_redisplay();
+    return rl_newline(1, '\n');
+}
+
 static void on_turn_think_finish(void *user, const char *think_text, int len, double duration) {
     chat_turn *cur = (chat_turn *)user;
     if (cur) turn_add_think(cur, think_text, len, duration, 0);
@@ -1384,10 +1392,93 @@ static int feed_prompt_progress(lfm_session *s, const lfm_tok *tk, const char **
 
 typedef struct {
     char path[1024];
+    char label[256];
     int w, h, dw, dh, n_vis;
+    int is_temp;
 } staged_img_t;
 
-static int stage_image_file(const lfm_vision *vis, const char *path, staged_img_t *staged, int *n_staged, char *msg, size_t cap) {
+static void clear_staged_images(staged_img_t *staged, int *n_staged) {
+    for (int i = 0; i < *n_staged; i++) {
+        if (staged[i].is_temp && staged[i].path[0]) unlink(staged[i].path);
+    }
+    *n_staged = 0;
+}
+
+static int term_show_image(const lfm_image *img, int term_cols) {
+    if (!img || !img->rgb || img->width <= 0 || img->height <= 0) return 0;
+    lfm_image thumb = { 0 };
+    const lfm_image *src = img;
+    const int max_w = 480, max_h = 320;
+    if (img->width > max_w || img->height > max_h) {
+        double sx = (double)max_w / (double)img->width;
+        double sy = (double)max_h / (double)img->height;
+        double sc = sx < sy ? sx : sy;
+        int tw = (int)(img->width * sc + 0.5); if (tw < 1) tw = 1;
+        int th = (int)(img->height * sc + 0.5); if (th < 1) th = 1;
+        if (lfm_image_resize(img, tw, th, &thumb) == 0) src = &thumb;
+    }
+
+    int rows = 10;
+    if (src->height < 96) rows = 6;
+    if (term_cols > 4) {
+        int est_cols = (int)((double)src->width / (double)src->height * rows * 2.0 + 0.5);
+        if (est_cols > term_cols - 2) {
+            rows = (int)((double)(term_cols - 2) * src->height / (2.0 * src->width));
+            if (rows < 2) rows = 2;
+        }
+    }
+
+    static const char b64t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t raw_len = (size_t)src->width * (size_t)src->height * 3;
+    size_t b64_cap = ((raw_len + 2) / 3) * 4 + 4;
+    char *b64 = malloc(b64_cap);
+    if (!b64) { lfm_image_free(&thumb); return 0; }
+    size_t b64_len = 0;
+    for (size_t i = 0; i < raw_len; i += 3) {
+        uint32_t v = ((uint32_t)src->rgb[i]) << 16;
+        if (i + 1 < raw_len) v |= ((uint32_t)src->rgb[i + 1]) << 8;
+        if (i + 2 < raw_len) v |= (uint32_t)src->rgb[i + 2];
+        b64[b64_len++] = b64t[(v >> 18) & 63];
+        b64[b64_len++] = b64t[(v >> 12) & 63];
+        b64[b64_len++] = (i + 1 < raw_len) ? b64t[(v >> 6) & 63] : '=';
+        b64[b64_len++] = (i + 2 < raw_len) ? b64t[v & 63] : '=';
+    }
+
+    const size_t chunk = 4096;
+    for (size_t off = 0; off < b64_len; off += chunk) {
+        size_t n = b64_len - off;
+        if (n > chunk) n = chunk;
+        int more = (off + n < b64_len) ? 1 : 0;
+        if (off == 0) {
+            fprintf(stderr, "\033_Ga=T,f=24,s=%d,v=%d,r=%d,q=2,m=%d;%.*s\033\\",
+                    src->width, src->height, rows, more, (int)n, b64 + off);
+        } else {
+            fprintf(stderr, "\033_Gm=%d;%.*s\033\\", more, (int)n, b64 + off);
+        }
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+    free(b64);
+    lfm_image_free(&thumb);
+    return rows;
+}
+
+static int stage_loaded_image(const lfm_vision *vis, const char *path, const char *label,
+                              int is_temp, const lfm_image *im, staged_img_t *staged,
+                              int *n_staged, char *msg, size_t cap) {
+    staged_img_t *si = &staged[*n_staged];
+    snprintf(si->path, sizeof si->path, "%s", path);
+    snprintf(si->label, sizeof si->label, "%s", label);
+    si->w = im->width; si->h = im->height;
+    si->is_temp = is_temp;
+    lfm_vision_target_size(vis, im->width, im->height, &si->dw, &si->dh, &si->n_vis);
+    (*n_staged)++;
+    snprintf(msg, cap, "[image: %s (%dx%d -> %d tokens)]", si->label, si->w, si->h, si->n_vis);
+    return 0;
+}
+
+static int stage_image_file(const lfm_vision *vis, const char *path, staged_img_t *staged, int *n_staged,
+                            char *msg, size_t cap, lfm_image *out_im) {
     if (!vis) {
         snprintf(msg, cap, "[this model does not support images (no mmproj loaded)]");
         return -1;
@@ -1396,20 +1487,42 @@ static int stage_image_file(const lfm_vision *vis, const char *path, staged_img_
         snprintf(msg, cap, "[max 16 staged images reached; use /image clear]");
         return -1;
     }
-    lfm_image im;
+    lfm_image im = { 0 };
     if (lfm_image_load_file(path, &im) != 0) {
         snprintf(msg, cap, "[failed to load image '%s']", path);
         return -1;
     }
-    staged_img_t *si = &staged[*n_staged];
-    snprintf(si->path, sizeof si->path, "%s", path);
-    si->w = im.width; si->h = im.height;
-    lfm_vision_target_size(vis, im.width, im.height, &si->dw, &si->dh, &si->n_vis);
-    lfm_image_free(&im);
-    (*n_staged)++;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
-    snprintf(msg, cap, "[image: %s (%dx%d -> %d tokens)]", base, si->w, si->h, si->n_vis);
+    stage_loaded_image(vis, path, base, 0, &im, staged, n_staged, msg, cap);
+    if (out_im) *out_im = im;
+    else lfm_image_free(&im);
+    return 0;
+}
+
+static int stage_image_clipboard(const lfm_vision *vis, staged_img_t *staged, int *n_staged,
+                                 char *msg, size_t cap, lfm_image *out_im) {
+    if (!vis) {
+        snprintf(msg, cap, "[this model does not support images (no mmproj loaded)]");
+        return -1;
+    }
+    if (*n_staged >= 16) {
+        snprintf(msg, cap, "[max 16 staged images reached; use /image clear]");
+        return -1;
+    }
+    lfm_image im = { 0 };
+    if (lfm_image_load_clipboard(&im, msg, cap) != 0) return -1;
+    static int clip_seq = 0;
+    char tpath[1024];
+    snprintf(tpath, sizeof tpath, "/tmp/lfmolith-clip-%ld-%d.ppm", (long)getpid(), ++clip_seq);
+    if (lfm_image_write_ppm(&im, tpath) != 0) {
+        lfm_image_free(&im);
+        snprintf(msg, cap, "[failed to stage clipboard image to '%s']", tpath);
+        return -1;
+    }
+    stage_loaded_image(vis, tpath, "clipboard", 1, &im, staged, n_staged, msg, cap);
+    if (out_im) *out_im = im;
+    else lfm_image_free(&im);
     return 0;
 }
 
@@ -1437,7 +1550,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     int n_staged = 0;
     for (int ii = 0; ii < o->n_images; ii++) {
         char imsg[256];
-        if (stage_image_file(vis, o->images[ii], staged_imgs, &n_staged, imsg, sizeof imsg) != 0)
+        if (stage_image_file(vis, o->images[ii], staged_imgs, &n_staged, imsg, sizeof imsg, NULL) != 0)
             fprintf(stderr, "%s\n", imsg);
     }
     lfm_sampler sp;
@@ -1520,6 +1633,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         rl_attempted_completion_function = chat_completion;
         rl_event_hook = check_sigint;
         rl_bind_key(15, on_ctrl_o); /* Ctrl-O (0x0F) cycles display mode */
+        if (vis) rl_bind_key(22, on_ctrl_v); /* Ctrl-V (0x16) pastes image via /image clipboard */
     }
 
     for (;;) {
@@ -1528,10 +1642,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         if (tty) {
             if (n_staged > 0) {
                 for (int ii = 0; ii < n_staged; ii++) {
-                    const char *base = strrchr(staged_imgs[ii].path, '/');
-                    base = base ? base + 1 : staged_imgs[ii].path;
                     fprintf(stderr, "\033[2m[image %d: %s (%dx%d -> %d tokens)]\033[0m\n",
-                            ii + 1, base, staged_imgs[ii].w, staged_imgs[ii].h, staged_imgs[ii].n_vis);
+                            ii + 1, staged_imgs[ii].label, staged_imgs[ii].w, staged_imgs[ii].h, staged_imgs[ii].n_vis);
                 }
             }
             line = readline("\001\033[1;32m\002▶ \001\033[0m\002");
@@ -1607,7 +1719,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         if (!strcmp(line, "/reset") || !strcmp(line, "/clear")) {
             free(line);
-            n_staged = 0;
+            clear_staged_images(staged_imgs, &n_staged);
             while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
             for (int t = 0; t < cs.n_turns; t++) turn_free(&cs.turns[t]);
             cs.n_turns = 0;
@@ -1723,26 +1835,37 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             const char *arg = (!strcmp(line, "/image")) ? "" : line + 7;
             while (*arg == ' ') arg++;
             char ibuf[1280] = { 0 };
+            lfm_image preview = { 0 };
+            int show_preview = 0;
             if (!*arg || !strcmp(arg, "list")) {
                 if (!vis) {
                     snprintf(ibuf, sizeof ibuf, "[this model does not support images (no mmproj loaded)]");
                 } else if (n_staged == 0) {
-                    snprintf(ibuf, sizeof ibuf, "[no images staged; usage: /image <path>]");
+                    snprintf(ibuf, sizeof ibuf, "[no images staged; usage: /image <path|clipboard>]");
                 } else {
                     snprintf(ibuf, sizeof ibuf, "[%d staged image(s); use /image clear to remove]", n_staged);
                 }
             } else if (!strcmp(arg, "clear")) {
-                n_staged = 0;
+                clear_staged_images(staged_imgs, &n_staged);
                 snprintf(ibuf, sizeof ibuf, "[staged images cleared]");
+            } else if (!strcmp(arg, "clipboard")) {
+                if (stage_image_clipboard(vis, staged_imgs, &n_staged, ibuf, sizeof ibuf, tty ? &preview : NULL) == 0)
+                    show_preview = tty;
             } else {
-                stage_image_file(vis, arg, staged_imgs, &n_staged, ibuf, sizeof ibuf);
+                if (stage_image_file(vis, arg, staged_imgs, &n_staged, ibuf, sizeof ibuf, tty ? &preview : NULL) == 0)
+                    show_preview = tty;
             }
             free(line);
             if (tty && *ibuf) {
                 fprintf(stderr, "%s\n", ibuf);
                 line_tracker_push(&cs.lines, utf8_visible_cols(ibuf, (int)strlen(ibuf)));
+                if (show_preview) {
+                    int img_rows = term_show_image(&preview, term_cols);
+                    for (int r = 0; r < img_rows; r++) line_tracker_push(&cs.lines, 1);
+                }
                 cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
             }
+            lfm_image_free(&preview);
             continue;
         }
         if (!strcmp(line, "/help")) {
@@ -1757,7 +1880,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     "  /think [on|off]      Toggle or set <think> reasoning mode\n"
                     "  /spec [on|off]       Toggle prompt-lookup speculative decoding\n"
                     "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
-                    "  /image <path|list|clear> Stage image(s) for next message (when vision supported)\n"
+                    "  /image <path|clipboard|list|clear> Stage image(s) for next message [Ctrl-V]\n"
                     "  /help                Show REPL commands\n"
                     "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)";
                 fprintf(stderr, "%s\n", hmsg);
@@ -1817,7 +1940,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 const char *tail_texts[2] = { line, p_texts[2] };
                 rc = feed_prompt_progress(s, tk, tail_texts, 2, lg, &st_pp, ctx, &sp);
             }
-            n_staged = 0;
+            clear_staged_images(staged_imgs, &n_staged);
         } else {
             rc = feed_prompt_progress(s, tk, p_texts, 3, lg, &st_pp, ctx, &sp);
         }
@@ -2283,6 +2406,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
     lfm_ckpt_free(base_ckpt);
     if (tty) fprintf(stderr, "\033]0;\007");
+    clear_staged_images(staged_imgs, &n_staged);
     lfm_vision_close(vis);
     free(spec_lg); free(conv_snaps); free(cs.tok_hist);
     free(lg); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
