@@ -7,10 +7,12 @@
 #define QK 32
 
 typedef struct { uint16_t d; uint8_t qs[16]; } block_q4_0;           /* 18 bytes */
+typedef struct { uint16_t d; int8_t qs[QK]; } block_q8_0;            /* 34 bytes, weights */
 typedef struct { float d; int16_t sigma; int8_t qs[QK]; } block_q8;  /* 40 bytes, activations */
 typedef struct { uint8_t ql[128], qh[64]; int8_t sc[16]; uint16_t d; } block_q6_K; /* 210 bytes */
 
 _Static_assert(sizeof(block_q4_0) == 18, "q4_0 size");
+_Static_assert(sizeof(block_q8_0) == 34, "q8_0 size");
 _Static_assert(sizeof(block_q6_K) == 210, "q6_K size");
 
 float  lf_f16_to_f32(uint16_t h);
@@ -122,5 +124,9 @@ void  dot4_q6_K_q8K(int nb, const block_q6_K *w, int stride, const block_q8K *a,
 float dot_f32(const float *a, const float *b, int n);
 float dot_q4_0_f32(int nb, const block_q4_0 *w, const float *a);
 void  dot4_q4_0_f32(int nb, const block_q4_0 *w, int stride, const float *a, float out[4]);
+
+/* Q8_0 weights x Q8 activations (used by vision encoder & multimodal projector) */
+float dot_q8_0_q8(int nb, const block_q8_0 *w, const block_q8 *a);
+void  dot4_q8_0_q8(int nb, const block_q8_0 *w, int stride, const block_q8 *a, float out[4]);
 
 #endif

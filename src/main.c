@@ -4,6 +4,7 @@
 #include "tools.h"
 #include "streamer.h"
 #include "serve.h"
+#include "vision.h"
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <locale.h>
@@ -52,6 +53,8 @@ static void usage_run(FILE *f) {
         "Prompt Options:\n"
         "  -p, --prompt TEXT    Input prompt string (tokenized with GGUF BPE vocabulary)\n"
         "      --ids 1,2,3      Input raw token IDs (bypasses BPE tokenizer)\n"
+        "      --mmproj FILE    Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
+        "      --image FILE     Attach image file (repeatable; requires vision encoder)\n"
         "  -n TOKENS            Number of tokens to generate (default: 32)\n\n"
         "Sampling Options:\n"
         "      --temp FLOAT          Sampling temperature; 0 = greedy argmax (default: 0.0)\n"
@@ -81,6 +84,8 @@ static void usage_chat(FILE *f) {
         "Start an interactive multi-turn ChatML REPL session.\n\n"
         "Chat Options:\n"
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
+        "      --mmproj FILE    Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
+        "      --image FILE     Pre-stage an image for the first message (repeatable)\n"
         "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
         "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
         "      --think, --no-think Enable <think> reasoning traces by default (default: --think)\n"
@@ -111,6 +116,7 @@ static void usage_chat(FILE *f) {
         "  /think [on|off]      Toggle or set <think> reasoning mode\n"
         "  /spec [on|off]       Toggle prompt-lookup speculative decoding\n"
         "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
+        "  /image <path|list|clear> Stage image(s) for next message (when vision supported)\n"
         "  /help                Show REPL commands\n"
         "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n");
 }
@@ -131,6 +137,7 @@ static void usage_serve(FILE *f) {
         "  -P, --port PORT             Listen TCP port (default: 8080)\n"
         "      --model-name, --alias N Override served model ID (default: MODEL filename stem)\n"
         "  -s, --system TEXT           Default system prompt when none is in messages\n"
+        "      --mmproj FILE           Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
         "      --think, --no-think     Enable <think> reasoning trace by default (default: --think)\n"
         "      --raw, --no-raw         Keep raw <think> tags inside content instead of reasoning_content (default: --no-raw)\n"
         "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n"
@@ -255,9 +262,9 @@ static int parse_ids(const char *s, int32_t **out) {
 
 typedef struct {
     int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
-    int spec, spec_ngram, spec_draft_max;
+    int spec, spec_ngram, spec_draft_max, n_images;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
-    const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name;
+    const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *images[16];
 } opts;
 
 static int parse_bool(const char *v) {
@@ -433,6 +440,10 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--host")) o->host = v;
         else if (!strcmp(opt, "-P") || !strcmp(opt, "--port")) o->port = atoi(v);
         else if (!strcmp(opt, "--model-name") || !strcmp(opt, "--alias")) o->model_name = v;
+        else if (!strcmp(opt, "--mmproj")) o->mmproj = v;
+        else if (!strcmp(opt, "--image")) {
+            if (o->n_images < 16) o->images[o->n_images++] = v;
+        }
         else {
             fprintf(stderr, "error: unknown option '%s'\n", opt);
             return -1;
@@ -451,6 +462,12 @@ static int parse_opts(int argc, char **argv, opts *o) {
 
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 static double median(double *v, int n) { qsort(v, (size_t)n, sizeof *v, cmp_d); return v[n / 2]; }
+
+static const char *resolve_mmproj(const opts *o, char *buf, size_t cap) {
+    if (o->mmproj && *o->mmproj) return o->mmproj;
+    if (o->model_path && lfm_vision_find_mmproj(o->model_path, buf, cap) == 0) return buf;
+    return NULL;
+}
 
 static int cmd_serve(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
@@ -484,10 +501,12 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         mname = default_name;
     }
 
+    char mm_buf[1024] = { 0 };
     lfm_serve_cfg cfg = {
         .host = o->host,
         .port = o->port,
         .model_name = mname,
+        .mmproj_path = resolve_mmproj(o, mm_buf, sizeof mm_buf),
         .system_prompt = o->system,
         .think = o->think,
         .raw = o->raw,
@@ -536,7 +555,46 @@ static int cmd_run(lfm_model *m, const opts *o) {
     lfm_sampler sp; lfm_sampler_init(&sp, temp, o->topk, o->topp, o->minp, o->repeat_penalty, o->penalty_last_n, o->seed);
     if (n > 0) lfm_sampler_accept_many(&sp, ids, n);
     double t0 = now();
-    int rc = lfm_forward(s, ids, n, lg);
+    int rc = 0;
+    if (o->n_images > 0) {
+        char mm_buf[1024] = { 0 };
+        const char *mm = resolve_mmproj(o, mm_buf, sizeof mm_buf);
+        lfm_vision *vis = mm ? lfm_vision_open(mm, o->threads) : NULL;
+        if (!vis) {
+            fprintf(stderr, "error: --image requires a valid --mmproj vision encoder\n");
+            free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+            return 1;
+        }
+        int pos = 0;
+        if (tk && lfm_tok_bos(tk) >= 0 && ids[0] == lfm_tok_bos(tk)) {
+            rc = lfm_forward(s, ids, 1, NULL);
+            pos = 1;
+        }
+        int32_t vs_tok = -1, ve_tok = -1;
+        if (tk) {
+            lfm_tok_encode(tk, "<|vision_start|>", 16, 1, &vs_tok, 1);
+            lfm_tok_encode(tk, "<|vision_end|>", 14, 1, &ve_tok, 1);
+        }
+        for (int ii = 0; ii < o->n_images && rc == 0; ii++) {
+            lfm_image im;
+            float *embd = NULL; int nv = 0;
+            if (lfm_image_load_file(o->images[ii], &im) != 0 ||
+                lfm_vision_encode(vis, &im, &embd, &nv, NULL, NULL) != 0) {
+                fprintf(stderr, "error: failed to load/encode image '%s'\n", o->images[ii]);
+                lfm_image_free(&im); free(embd); rc = 1; break;
+            }
+            lfm_image_free(&im);
+            if (vs_tok >= 0) rc = lfm_forward(s, &vs_tok, 1, NULL);
+            if (rc == 0) rc = lfm_forward_embd(s, embd, nv, NULL);
+            if (rc == 0 && ve_tok >= 0) rc = lfm_forward(s, &ve_tok, 1, NULL);
+            free(embd);
+        }
+        lfm_vision_close(vis);
+        if (rc == 0 && n > pos) rc = lfm_forward(s, ids + pos, n - pos, lg);
+        else if (rc == 0 && n == pos) { fprintf(stderr, "error: prompt cannot be empty after images\n"); rc = 1; }
+    } else {
+        rc = lfm_forward(s, ids, n, lg);
+    }
     double t1 = now();
     if (rc) { fprintf(stderr, "forward failed (%d): token id out of range?\n", rc); return 1; }
     if (!tk) printf("generated:");
@@ -659,9 +717,11 @@ static int cmd_run(lfm_model *m, const opts *o) {
     return 0;
 }
 
+static int g_chat_has_vision = 0;
+
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
-        "/reset", "/undo", "/think", "/raw", "/display", "/lines", "/spec", "/quit", "/exit", "/help", "/clear", NULL
+        "/reset", "/undo", "/think", "/raw", "/display", "/lines", "/spec", "/image", "/quit", "/exit", "/help", "/clear", NULL
     };
     static int idx, len;
     if (!state) {
@@ -670,6 +730,7 @@ static char *chat_cmd_generator(const char *text, int state) {
     }
     while (cmds[idx]) {
         const char *name = cmds[idx++];
+        if (!g_chat_has_vision && !strcmp(name, "/image")) continue;
         if (strncmp(name, text, (size_t)len) == 0) {
             return strdup(name);
         }
@@ -1321,6 +1382,37 @@ static int feed_prompt_progress(lfm_session *s, const lfm_tok *tk, const char **
     return rc;
 }
 
+typedef struct {
+    char path[1024];
+    int w, h, dw, dh, n_vis;
+} staged_img_t;
+
+static int stage_image_file(const lfm_vision *vis, const char *path, staged_img_t *staged, int *n_staged, char *msg, size_t cap) {
+    if (!vis) {
+        snprintf(msg, cap, "[this model does not support images (no mmproj loaded)]");
+        return -1;
+    }
+    if (*n_staged >= 16) {
+        snprintf(msg, cap, "[max 16 staged images reached; use /image clear]");
+        return -1;
+    }
+    lfm_image im;
+    if (lfm_image_load_file(path, &im) != 0) {
+        snprintf(msg, cap, "[failed to load image '%s']", path);
+        return -1;
+    }
+    staged_img_t *si = &staged[*n_staged];
+    snprintf(si->path, sizeof si->path, "%s", path);
+    si->w = im.width; si->h = im.height;
+    lfm_vision_target_size(vis, im.width, im.height, &si->dw, &si->dh, &si->n_vis);
+    lfm_image_free(&im);
+    (*n_staged)++;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    snprintf(msg, cap, "[image: %s (%dx%d -> %d tokens)]", base, si->w, si->h, si->n_vis);
+    return 0;
+}
+
 static int cmd_chat(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
@@ -1337,6 +1429,17 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory\n"); return 1; }
+    char mm_buf[1024] = { 0 };
+    const char *mm_path = resolve_mmproj(o, mm_buf, sizeof mm_buf);
+    lfm_vision *vis = mm_path ? lfm_vision_open(mm_path, o->threads) : NULL;
+    g_chat_has_vision = (vis != NULL);
+    staged_img_t staged_imgs[16];
+    int n_staged = 0;
+    for (int ii = 0; ii < o->n_images; ii++) {
+        char imsg[256];
+        if (stage_image_file(vis, o->images[ii], staged_imgs, &n_staged, imsg, sizeof imsg) != 0)
+            fprintf(stderr, "%s\n", imsg);
+    }
     lfm_sampler sp;
     lfm_sampler_init(&sp, temp, o->topk, o->topp, o->minp, o->repeat_penalty, o->penalty_last_n, o->seed);
 
@@ -1423,6 +1526,14 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         g_stop = 0;
         char *line = NULL;
         if (tty) {
+            if (n_staged > 0) {
+                for (int ii = 0; ii < n_staged; ii++) {
+                    const char *base = strrchr(staged_imgs[ii].path, '/');
+                    base = base ? base + 1 : staged_imgs[ii].path;
+                    fprintf(stderr, "\033[2m[image %d: %s (%dx%d -> %d tokens)]\033[0m\n",
+                            ii + 1, base, staged_imgs[ii].w, staged_imgs[ii].h, staged_imgs[ii].n_vis);
+                }
+            }
             line = readline("\001\033[1;32m\002▶ \001\033[0m\002");
             if (g_stop || !line) {
                 free(line);
@@ -1496,6 +1607,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         if (!strcmp(line, "/reset") || !strcmp(line, "/clear")) {
             free(line);
+            n_staged = 0;
             while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
             for (int t = 0; t < cs.n_turns; t++) turn_free(&cs.turns[t]);
             cs.n_turns = 0;
@@ -1607,6 +1719,32 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             }
             continue;
         }
+        if (!strcmp(line, "/image") || !strncmp(line, "/image ", 7)) {
+            const char *arg = (!strcmp(line, "/image")) ? "" : line + 7;
+            while (*arg == ' ') arg++;
+            char ibuf[1280] = { 0 };
+            if (!*arg || !strcmp(arg, "list")) {
+                if (!vis) {
+                    snprintf(ibuf, sizeof ibuf, "[this model does not support images (no mmproj loaded)]");
+                } else if (n_staged == 0) {
+                    snprintf(ibuf, sizeof ibuf, "[no images staged; usage: /image <path>]");
+                } else {
+                    snprintf(ibuf, sizeof ibuf, "[%d staged image(s); use /image clear to remove]", n_staged);
+                }
+            } else if (!strcmp(arg, "clear")) {
+                n_staged = 0;
+                snprintf(ibuf, sizeof ibuf, "[staged images cleared]");
+            } else {
+                stage_image_file(vis, arg, staged_imgs, &n_staged, ibuf, sizeof ibuf);
+            }
+            free(line);
+            if (tty && *ibuf) {
+                fprintf(stderr, "%s\n", ibuf);
+                line_tracker_push(&cs.lines, utf8_visible_cols(ibuf, (int)strlen(ibuf)));
+                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+            }
+            continue;
+        }
         if (!strcmp(line, "/help")) {
             free(line);
             if (tty) {
@@ -1619,6 +1757,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     "  /think [on|off]      Toggle or set <think> reasoning mode\n"
                     "  /spec [on|off]       Toggle prompt-lookup speculative decoding\n"
                     "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
+                    "  /image <path|list|clear> Stage image(s) for next message (when vision supported)\n"
                     "  /help                Show REPL commands\n"
                     "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)";
                 fprintf(stderr, "%s\n", hmsg);
@@ -1649,7 +1788,39 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         };
         if (tty) chat_term_enter_raw();
         double t0 = now();
-        int rc = feed_prompt_progress(s, tk, p_texts, 3, lg, &st_pp, ctx, &sp);
+        int rc = 0;
+        if (n_staged > 0 && vis) {
+            rc = feed_text(s, tk, "<|im_start|>user\n", NULL, &sp);
+            int32_t vs_tok = -1, ve_tok = -1;
+            lfm_tok_encode(tk, "<|vision_start|>", 16, 1, &vs_tok, 1);
+            lfm_tok_encode(tk, "<|vision_end|>", 14, 1, &ve_tok, 1);
+            for (int ii = 0; ii < n_staged && rc == 0; ii++) {
+                lfm_image im;
+                float *embd = NULL; int nv = 0;
+                if (lfm_image_load_file(staged_imgs[ii].path, &im) != 0 ||
+                    lfm_vision_encode(vis, &im, &embd, &nv, NULL, NULL) != 0) {
+                    lfm_image_free(&im); free(embd); rc = -1; break;
+                }
+                lfm_image_free(&im);
+                if (vs_tok >= 0) {
+                    lfm_sampler_accept(&sp, vs_tok); chat_push_token(&cs, vs_tok);
+                    rc = lfm_forward(s, &vs_tok, 1, NULL);
+                }
+                if (rc == 0) rc = lfm_forward_embd(s, embd, nv, NULL);
+                if (rc == 0 && ve_tok >= 0) {
+                    lfm_sampler_accept(&sp, ve_tok); chat_push_token(&cs, ve_tok);
+                    rc = lfm_forward(s, &ve_tok, 1, NULL);
+                }
+                free(embd);
+            }
+            if (rc == 0) {
+                const char *tail_texts[2] = { line, p_texts[2] };
+                rc = feed_prompt_progress(s, tk, tail_texts, 2, lg, &st_pp, ctx, &sp);
+            }
+            n_staged = 0;
+        } else {
+            rc = feed_prompt_progress(s, tk, p_texts, 3, lg, &st_pp, ctx, &sp);
+        }
         free(line);
         double t1 = now();
         int pp_toks = lfm_session_pos(s) - pos0;
@@ -2112,6 +2283,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
     lfm_ckpt_free(base_ckpt);
     if (tty) fprintf(stderr, "\033]0;\007");
+    lfm_vision_close(vis);
     free(spec_lg); free(conv_snaps); free(cs.tok_hist);
     free(lg); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
     return 0;

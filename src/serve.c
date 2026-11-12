@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "serve.h"
+#include "vision.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -430,6 +431,7 @@ struct lfm_server {
     lfm_engine      *e;
     const lfm_model *m;
     lfm_tok         *tk;
+    lfm_vision      *vis;
     lfm_session     *s;
     float           *lg;
     int              ctx;
@@ -493,6 +495,13 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
     derive_model_id(cfg->model_name, NULL, srv->model_id, sizeof srv->model_id);
     srv->s = lfm_session_new(e, srv->ctx);
     srv->lg = malloc(sizeof(float) * (size_t)m->cfg.n_vocab);
+    if (cfg->mmproj_path && *cfg->mmproj_path) {
+        srv->vis = lfm_vision_open(cfg->mmproj_path, lfm_engine_threads(e));
+        if (!srv->vis) {
+            lfm_server_free(srv);
+            return NULL;
+        }
+    }
     if (!srv->s || !srv->lg) {
         lfm_server_free(srv);
         return NULL;
@@ -507,6 +516,7 @@ void lfm_server_free(lfm_server *srv) {
         cache_slot_clear(&srv->cache[i]);
     }
     free(srv->lg);
+    lfm_vision_close(srv->vis);
     lfm_session_free(srv->s);
     free(srv);
 }
@@ -757,7 +767,12 @@ static int append_assistant_tool_calls(sbuf *out, const jval *tool_calls) {
     return 0;
 }
 
-static int append_message_content(sbuf *out, const jval *content) {
+typedef struct {
+    const char *urls[16];
+    int n;
+} serve_imgs;
+
+static int append_message_content_ex(sbuf *out, const jval *content, serve_imgs *imgs) {
     if (!content || content->type == J_NULL) return 0;
     if (content->type == J_STR) {
         return sbuf_append(out, content->sval, content->slen);
@@ -775,6 +790,15 @@ static int append_message_content(sbuf *out, const jval *content) {
                     if (txt && txt->type == J_STR) {
                         if (sbuf_append(out, txt->sval, txt->slen) != 0) return -1;
                     }
+                } else if (!strcmp(ptype, "image_url") || !strcmp(ptype, "input_image")) {
+                    const jval *iu = j_get(part, "image_url");
+                    const char *url = NULL;
+                    if (iu && iu->type == J_OBJ) url = j_str(j_get(iu, "url"), NULL);
+                    else if (iu && iu->type == J_STR) url = iu->sval;
+                    if (url && imgs && imgs->n < 16) {
+                        imgs->urls[imgs->n++] = url;
+                        if (sbuf_puts(out, "<|vision_start|><|image|><|vision_end|>") != 0) return -1;
+                    }
                 }
             }
         }
@@ -783,8 +807,12 @@ static int append_message_content(sbuf *out, const jval *content) {
     return 0;
 }
 
-static int build_chatml_prompt(const lfm_server *srv, const jval *root, const jval *messages, int think,
-                               sbuf *prompt_out, size_t *prefix_chars_out) {
+static int append_message_content(sbuf *out, const jval *content) {
+    return append_message_content_ex(out, content, NULL);
+}
+
+static int build_chatml_prompt_ex(const lfm_server *srv, const jval *root, const jval *messages, int think,
+                                  sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs) {
     if (!messages || messages->type != J_ARR || messages->count == 0) return -1;
     if (prefix_chars_out) *prefix_chars_out = 0;
 
@@ -854,7 +882,7 @@ static int build_chatml_prompt(const lfm_server *srv, const jval *root, const jv
             if (!already_wrapped) sbuf_puts(prompt_out, "</tool_response>");
             sbuf_free(&tc_c);
         } else {
-            if (append_message_content(prompt_out, j_get(msg, "content")) != 0) return -1;
+            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
             if (!strcmp(role, "assistant")) {
                 append_assistant_tool_calls(prompt_out, j_get(msg, "tool_calls"));
             }
@@ -868,6 +896,11 @@ static int build_chatml_prompt(const lfm_server *srv, const jval *root, const jv
         sbuf_puts(prompt_out, "<|im_start|>assistant\n<think></think>");
     }
     return 0;
+}
+
+static int build_chatml_prompt(const lfm_server *srv, const jval *root, const jval *messages, int think,
+                               sbuf *prompt_out, size_t *prefix_chars_out) {
+    return build_chatml_prompt_ex(srv, root, messages, think, prompt_out, prefix_chars_out, NULL);
 }
 
 /* ---------- <tool_call> output parser ---------- */
@@ -1785,12 +1818,18 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     int add_bos = 1;
     size_t prefix_chars = 0;
 
+    serve_imgs imgs = { .n = 0 };
     if (is_chat) {
         const jval *messages = j_get(root, "messages");
-        if (build_chatml_prompt(srv, root, messages, think, &prompt, &prefix_chars) != 0) {
+        if (build_chatml_prompt_ex(srv, root, messages, think, &prompt, &prefix_chars, &imgs) != 0) {
             sbuf_free(&prompt);
             return send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Missing or invalid 'messages' array");
+        }
+        if (imgs.n > 0 && !srv->vis) {
+            sbuf_free(&prompt);
+            return send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                                   "Image input requires --mmproj vision encoder");
         }
     } else {
         const jval *p_val = j_get(root, "prompt");
@@ -1863,7 +1902,45 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
 
     double t0 = serve_now();
     int reused_toks = 0;
-    int rc = prefill_with_cache(srv, prompt_ids, n_prompt, prefix_tok_len, &sp, &reused_toks, req_id, t0);
+    int rc = 0;
+    if (imgs.n > 0) {
+        lfm_session_reset(srv->s);
+        int32_t img_tok = -1;
+        lfm_tok_encode(srv->tk, "<|image|>", 9, 1, &img_tok, 1);
+        float *embds[16] = { 0 };
+        int n_vis[16] = { 0 };
+        for (int ii = 0; ii < imgs.n; ii++) {
+            lfm_image im;
+            if (lfm_image_load_data_url(imgs.urls[ii], &im) != 0 ||
+                lfm_vision_encode(srv->vis, &im, &embds[ii], &n_vis[ii], NULL, NULL) != 0) {
+                lfm_image_free(&im);
+                rc = -1;
+                break;
+            }
+            lfm_image_free(&im);
+        }
+        if (rc == 0) {
+            int seg_start = 0, img_i = 0;
+            for (int k = 0; k < n_prompt && rc == 0; k++) {
+                if (prompt_ids[k] == img_tok && img_i < imgs.n) {
+                    if (k > seg_start) {
+                        lfm_sampler_accept_many(&sp, prompt_ids + seg_start, k - seg_start);
+                        rc = lfm_forward(srv->s, prompt_ids + seg_start, k - seg_start, NULL);
+                    }
+                    if (rc == 0) rc = lfm_forward_embd(srv->s, embds[img_i], n_vis[img_i], NULL);
+                    img_i++;
+                    seg_start = k + 1;
+                }
+            }
+            if (rc == 0 && seg_start < n_prompt) {
+                lfm_sampler_accept_many(&sp, prompt_ids + seg_start, n_prompt - seg_start);
+                rc = lfm_forward(srv->s, prompt_ids + seg_start, n_prompt - seg_start, srv->lg);
+            }
+        }
+        for (int ii = 0; ii < imgs.n; ii++) free(embds[ii]);
+    } else {
+        rc = prefill_with_cache(srv, prompt_ids, n_prompt, prefix_tok_len, &sp, &reused_toks, req_id, t0);
+    }
     double t1 = serve_now();
 
     if (rc != 0) {

@@ -1,0 +1,33 @@
+/* Vision encoder and multimodal projector (LFM3-VL / clip.vision.projector_type = lfm3vl). */
+#ifndef LFMX_VISION_H
+#define LFMX_VISION_H
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    int width, height;
+    uint8_t *rgb; /* width * height * 3 bytes */
+} lfm_image;
+
+typedef struct lfm_vision lfm_vision;
+
+int  lfm_image_load_file(const char *path, lfm_image *out);
+int  lfm_image_load_mem(const void *data, size_t len, lfm_image *out);
+int  lfm_image_load_data_url(const char *url, lfm_image *out);
+void lfm_image_free(lfm_image *img);
+
+lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads);
+void        lfm_vision_close(lfm_vision *v);
+
+void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
+                            int *dst_w, int *dst_h, int *n_vis_tokens);
+
+/* Encodes image into [*n_tokens_out x projection_dim] float embeddings (caller frees *embd_out). */
+int  lfm_vision_encode(lfm_vision *v, const lfm_image *img,
+                       float **embd_out, int *n_tokens_out,
+                       int *grid_w_out, int *grid_h_out);
+
+int  lfm_vision_proj_dim(const lfm_vision *v);
+int  lfm_vision_find_mmproj(const char *model_path, char *out, size_t cap);
+
+#endif

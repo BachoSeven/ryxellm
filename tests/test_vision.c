@@ -1,0 +1,123 @@
+#include "check.h"
+#include "../src/vision.h"
+#include "../src/engine.h"
+#include "../src/model.h"
+#include "../src/synth.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    /* 1. PPM P6 / PGM P5 / Base64 data URL decoding */
+    {
+        uint8_t ppm[16 + 2 * 2 * 3];
+        memcpy(ppm, "P6\n2 2\n255\n", 11);
+        for (int i = 0; i < 12; i++) ppm[11 + i] = (uint8_t)(i * 20);
+        lfm_image im = { 0 };
+        CHECK(lfm_image_load_mem(ppm, 11 + 12, &im) == 0);
+        CHECK(im.width == 2 && im.height == 2);
+        CHECK(im.rgb[0] == 0 && im.rgb[11] == 220);
+        lfm_image_free(&im);
+
+        uint8_t pgm[16 + 4];
+        memcpy(pgm, "P5\n2 2\n255\n", 11);
+        pgm[11] = 10; pgm[12] = 20; pgm[13] = 30; pgm[14] = 40;
+        CHECK(lfm_image_load_mem(pgm, 15, &im) == 0);
+        CHECK(im.width == 2 && im.height == 2);
+        CHECK(im.rgb[0] == 10 && im.rgb[1] == 10 && im.rgb[2] == 10 && im.rgb[9] == 40);
+        lfm_image_free(&im);
+
+        /* "P6\n1 1\n255\n\x01\x02\x03" -> base64 "UDYKMSAxCjI1NQoBAgM=" */
+        CHECK(lfm_image_load_data_url("data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQoBAgM=", &im) == 0);
+        CHECK(im.width == 1 && im.height == 1);
+        CHECK(im.rgb[0] == 1 && im.rgb[1] == 2 && im.rgb[2] == 3);
+        lfm_image_free(&im);
+    }
+
+    /* 2. Dynamic resolution & 32-px alignment */
+    {
+        int dw = 0, dh = 0, nv = 0;
+        lfm_vision_target_size(NULL, 512, 512, &dw, &dh, &nv);
+        CHECK(dw == 512 && dh == 512 && nv == 256);
+
+        lfm_vision_target_size(NULL, 64, 64, &dw, &dh, &nv);
+        CHECK(dw == 256 && dh == 256 && nv == 64); /* upscaled to min_pixels = 65536 */
+
+        lfm_vision_target_size(NULL, 1000, 500, &dw, &dh, &nv);
+        CHECK((dw % 32) == 0 && (dh % 32) == 0 && nv == (dw / 32) * (dh / 32));
+    }
+
+    /* 3. lfm_forward_embd parity with lfm_forward + checkpoint rewind */
+    {
+        const char *spath = "build/test-vision-synth.gguf";
+        synth_spec sp = synth_spec_tiny();
+        lfm_model m; char err[128] = { 0 };
+        CHECK(synth_write(spath, &sp, err, sizeof err) == 0);
+        CHECK(lfm_model_open(&m, spath, err, sizeof err) == 0);
+        lfm_engine *e = lfm_engine_new(&m, 2, 32, 0);
+        lfm_engine_set_gpu(e, 0);
+        lfm_session *s1 = lfm_session_new(e, 64);
+        lfm_session *s2 = lfm_session_new(e, 64);
+        const int E = m.cfg.n_embd, V = m.cfg.n_vocab;
+        float *lg1 = malloc((size_t)V * sizeof(float));
+        float *lg2 = malloc((size_t)V * sizeof(float));
+        int32_t toks[4] = { 1, 5, 10, 20 };
+
+        CHECK(lfm_forward(s1, toks, 4, lg1) == 0);
+
+        float *embd = malloc(2 * (size_t)E * sizeof(float));
+        for (int i = 0; i < 2; i++)
+            dequant_row_q6_K(m.embd + (size_t)toks[1 + i] * (E / 256), embd + (size_t)i * E, E);
+
+        CHECK(lfm_forward(s2, toks, 1, NULL) == 0);
+        lfm_ckpt *ck = lfm_ckpt_save(s2);
+        CHECK(ck != NULL);
+        CHECK(lfm_forward_embd(s2, embd, 2, NULL) == 0);
+        CHECK(lfm_forward(s2, toks + 3, 1, lg2) == 0);
+
+        float max_diff = 0.0f;
+        for (int i = 0; i < V; i++) {
+            float d = fabsf(lg1[i] - lg2[i]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK_MSG(max_diff < 1e-3f, "max_diff=%g", max_diff);
+
+        /* Verify checkpoint restore across multimodal forward */
+        CHECK(lfm_ckpt_restore(s2, ck) == 0);
+        CHECK(lfm_session_pos(s2) == 1);
+        lfm_ckpt_free(ck);
+
+        free(embd); free(lg1); free(lg2);
+        lfm_session_free(s1); lfm_session_free(s2);
+        lfm_engine_free(e); lfm_model_close(&m);
+        remove(spath);
+    }
+
+    /* 4. Real mmproj GGUF smoke test if present */
+    {
+        char mm_path[1024] = { 0 };
+        if (lfm_vision_find_mmproj("models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf", mm_path, sizeof mm_path) == 0) {
+            lfm_vision *vis = lfm_vision_open(mm_path, 4);
+            CHECK(vis != NULL);
+            if (vis) {
+                CHECK(lfm_vision_proj_dim(vis) == 2048);
+                lfm_image im = { .width = 128, .height = 128, .rgb = calloc(128 * 128 * 3, 1) };
+                for (int i = 0; i < 128 * 128 * 3; i++) im.rgb[i] = (uint8_t)(i & 255);
+                float *embd = NULL; int nv = 0, gw = 0, gh = 0;
+                CHECK(lfm_vision_encode(vis, &im, &embd, &nv, &gw, &gh) == 0);
+                CHECK(nv == 64 && gw == 8 && gh == 8 && embd != NULL);
+                double sum_sq = 0.0;
+                for (int i = 0; i < nv * 2048; i++) {
+                    CHECK(isfinite(embd[i]));
+                    sum_sq += (double)embd[i] * embd[i];
+                }
+                CHECK(sum_sq > 1.0);
+                free(embd); free(im.rgb);
+                lfm_vision_close(vis);
+            }
+        }
+    }
+
+    DONE("test_vision");
+}

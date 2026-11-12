@@ -1,0 +1,976 @@
+#define _POSIX_C_SOURCE 200809L
+#include "vision.h"
+#include "gguf.h"
+#include "pool.h"
+#include "quant.h"
+#include <dirent.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef LFMX_HAVE_PNG
+#include <png.h>
+#endif
+#ifdef LFMX_HAVE_JPEG
+#include <jpeglib.h>
+#include <setjmp.h>
+#endif
+
+/* ---------- Image Decoding (PPM/PGM, PNG, JPEG, Base64 Data URL) ---------- */
+
+void lfm_image_free(lfm_image *img) {
+    if (!img) return;
+    free(img->rgb);
+    img->rgb = NULL;
+    img->width = img->height = 0;
+}
+
+static int skip_ws_comments(const uint8_t *p, size_t len, size_t *pos) {
+    while (*pos < len) {
+        uint8_t c = p[*pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            (*pos)++;
+        } else if (c == '#') {
+            while (*pos < len && p[*pos] != '\n') (*pos)++;
+        } else {
+            break;
+        }
+    }
+    return *pos < len ? 0 : -1;
+}
+
+static int read_pnm_int(const uint8_t *p, size_t len, size_t *pos, int *val) {
+    if (skip_ws_comments(p, len, pos)) return -1;
+    if (p[*pos] < '0' || p[*pos] > '9') return -1;
+    long v = 0;
+    while (*pos < len && p[*pos] >= '0' && p[*pos] <= '9') {
+        v = v * 10 + (p[*pos] - '0');
+        if (v > 65535) return -1;
+        (*pos)++;
+    }
+    *val = (int)v;
+    return 0;
+}
+
+static int decode_pnm(const uint8_t *p, size_t len, lfm_image *out) {
+    if (len < 3 || p[0] != 'P') return -1;
+    char kind = (char)p[1];
+    if (kind != '2' && kind != '3' && kind != '5' && kind != '6') return -1;
+    size_t pos = 2;
+    int w = 0, h = 0, maxv = 0;
+    if (read_pnm_int(p, len, &pos, &w) || read_pnm_int(p, len, &pos, &h) || read_pnm_int(p, len, &pos, &maxv))
+        return -1;
+    if (w < 1 || h < 1 || w > 32768 || h > 32768 || maxv < 1 || maxv > 255) return -1;
+    size_t npix = (size_t)w * (size_t)h;
+    uint8_t *rgb = malloc(npix * 3);
+    if (!rgb) return -1;
+
+    if (kind == '5' || kind == '6') {
+        if (pos >= len || (p[pos] != ' ' && p[pos] != '\t' && p[pos] != '\r' && p[pos] != '\n')) {
+            free(rgb); return -1;
+        }
+        pos++;
+        size_t need = (kind == '6') ? npix * 3 : npix;
+        if (len - pos < need) { free(rgb); return -1; }
+        if (kind == '6') {
+            if (maxv == 255) memcpy(rgb, p + pos, npix * 3);
+            else for (size_t i = 0; i < npix * 3; i++) rgb[i] = (uint8_t)((p[pos + i] * 255) / maxv);
+        } else {
+            for (size_t i = 0; i < npix; i++) {
+                uint8_t g = (maxv == 255) ? p[pos + i] : (uint8_t)((p[pos + i] * 255) / maxv);
+                rgb[3 * i + 0] = g; rgb[3 * i + 1] = g; rgb[3 * i + 2] = g;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < npix; i++) {
+            if (kind == '3') {
+                int r, g, b;
+                if (read_pnm_int(p, len, &pos, &r) || read_pnm_int(p, len, &pos, &g) || read_pnm_int(p, len, &pos, &b)) {
+                    free(rgb); return -1;
+                }
+                rgb[3 * i + 0] = (uint8_t)((r * 255) / maxv);
+                rgb[3 * i + 1] = (uint8_t)((g * 255) / maxv);
+                rgb[3 * i + 2] = (uint8_t)((b * 255) / maxv);
+            } else {
+                int g;
+                if (read_pnm_int(p, len, &pos, &g)) { free(rgb); return -1; }
+                uint8_t u = (uint8_t)((g * 255) / maxv);
+                rgb[3 * i + 0] = u; rgb[3 * i + 1] = u; rgb[3 * i + 2] = u;
+            }
+        }
+    }
+    out->width = w; out->height = h; out->rgb = rgb;
+    return 0;
+}
+
+#ifdef LFMX_HAVE_PNG
+typedef struct { const uint8_t *buf; size_t len, off; } png_mem_t;
+static void png_mem_read(png_structp png_ptr, png_bytep data, png_size_t length) {
+    png_mem_t *m = (png_mem_t *)png_get_io_ptr(png_ptr);
+    if (m->off + length > m->len) png_error(png_ptr, "EOF");
+    memcpy(data, m->buf + m->off, length);
+    m->off += length;
+}
+static int decode_png(const uint8_t *p, size_t len, lfm_image *out) {
+    if (len < 8 || png_sig_cmp(p, 0, 8) != 0) return -1;
+    png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png_ptr) return -1;
+    png_infop info_ptr = png_create_info_struct(png_ptr);
+    if (!info_ptr) { png_destroy_read_struct(&png_ptr, NULL, NULL); return -1; }
+    uint8_t *volatile rgb = NULL;
+    png_bytep *volatile rows = NULL;
+    if (setjmp(png_jmpbuf(png_ptr))) {
+        free(rows); free(rgb);
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+        return -1;
+    }
+    png_mem_t mem = { p, len, 0 };
+    png_set_read_fn(png_ptr, &mem, png_mem_read);
+    png_read_info(png_ptr, info_ptr);
+
+    png_uint_32 w = png_get_image_width(png_ptr, info_ptr);
+    png_uint_32 h = png_get_image_height(png_ptr, info_ptr);
+    int bit_depth = png_get_bit_depth(png_ptr, info_ptr);
+    int color_type = png_get_color_type(png_ptr, info_ptr);
+    if (w < 1 || h < 1 || w > 32768 || h > 32768) png_error(png_ptr, "bad dims");
+
+    if (bit_depth == 16) png_set_strip_16(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png_ptr);
+    if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+        png_set_gray_to_rgb(png_ptr);
+    if (color_type & PNG_COLOR_MASK_ALPHA || png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS)) {
+        png_color_16 bg = { 0, 255, 255, 255, 255 };
+        png_set_background(png_ptr, &bg, PNG_BACKGROUND_GAMMA_SCREEN, 0, 1.0);
+        png_set_strip_alpha(png_ptr);
+    }
+    png_read_update_info(png_ptr, info_ptr);
+
+    rgb = malloc((size_t)w * h * 3);
+    rows = malloc((size_t)h * sizeof(png_bytep));
+    if (!rgb || !rows) png_error(png_ptr, "oom");
+    for (png_uint_32 y = 0; y < h; y++) rows[y] = rgb + (size_t)y * w * 3;
+    png_read_image(png_ptr, rows);
+    png_read_end(png_ptr, NULL);
+    free(rows);
+    png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+    out->width = (int)w; out->height = (int)h; out->rgb = rgb;
+    return 0;
+}
+#endif
+
+#ifdef LFMX_HAVE_JPEG
+struct jpg_err_mgr { struct jpeg_error_mgr pub; jmp_buf jb; };
+static void jpg_err_exit(j_common_ptr cinfo) {
+    struct jpg_err_mgr *e = (struct jpg_err_mgr *)cinfo->err;
+    longjmp(e->jb, 1);
+}
+static int decode_jpeg(const uint8_t *p, size_t len, lfm_image *out) {
+    if (len < 3 || p[0] != 0xff || p[1] != 0xd8) return -1;
+    struct jpeg_decompress_struct cinfo;
+    struct jpg_err_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpg_err_exit;
+    uint8_t *volatile rgb = NULL;
+    if (setjmp(jerr.jb)) {
+        free(rgb);
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, p, (unsigned long)len);
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&cinfo);
+    int w = (int)cinfo.output_width, h = (int)cinfo.output_height;
+    if (w < 1 || h < 1 || w > 32768 || h > 32768 || cinfo.output_components != 3) {
+        jpeg_abort_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+    rgb = malloc((size_t)w * h * 3);
+    if (!rgb) {
+        jpeg_abort_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        return -1;
+    }
+    while ((int)cinfo.output_scanline < h) {
+        JSAMPROW row = rgb + (size_t)cinfo.output_scanline * w * 3;
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    out->width = w; out->height = h; out->rgb = rgb;
+    return 0;
+}
+#endif
+
+int lfm_image_load_mem(const void *data, size_t len, lfm_image *out) {
+    if (!data || !len || !out) return -1;
+    memset(out, 0, sizeof *out);
+    const uint8_t *p = (const uint8_t *)data;
+#ifdef LFMX_HAVE_PNG
+    if (len >= 8 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G')
+        return decode_png(p, len, out);
+#endif
+#ifdef LFMX_HAVE_JPEG
+    if (len >= 3 && p[0] == 0xff && p[1] == 0xd8)
+        return decode_jpeg(p, len, out);
+#endif
+    if (len >= 3 && p[0] == 'P')
+        return decode_pnm(p, len, out);
+    return -1;
+}
+
+int lfm_image_load_file(const char *path, lfm_image *out) {
+    if (!path || !out) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 256 * 1024 * 1024) { fclose(f); return -1; }
+    rewind(f);
+    uint8_t *buf = malloc((size_t)sz);
+    if (!buf) { fclose(f); return -1; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return -1; }
+    fclose(f);
+    int rc = lfm_image_load_mem(buf, (size_t)sz, out);
+    free(buf);
+    return rc;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+int lfm_image_load_data_url(const char *url, lfm_image *out) {
+    if (!url || !out) return -1;
+    if (strncmp(url, "data:", 5) != 0) return lfm_image_load_file(url, out);
+    const char *b64 = strstr(url, ";base64,");
+    if (!b64) return -1;
+    b64 += 8;
+    size_t slen = strlen(b64);
+    uint8_t *raw = malloc((slen / 4) * 3 + 4);
+    if (!raw) return -1;
+    size_t out_len = 0;
+    uint32_t acc = 0; int bits = 0;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)b64[i];
+        if (c == '=' || c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        int v = b64_val(c);
+        if (v < 0) { free(raw); return -1; }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            raw[out_len++] = (uint8_t)((acc >> bits) & 0xff);
+        }
+    }
+    int rc = lfm_image_load_mem(raw, out_len, out);
+    free(raw);
+    return rc;
+}
+
+/* ---------- Vision Model Struct & GGUF Binding ---------- */
+
+typedef struct {
+    const void *w; /* block_q8_0* */
+    int in, out;
+} vis_mat;
+
+typedef struct {
+    int is_conv;
+    const float *ln1, *ln2;
+    /* conv2d block */
+    vis_mat conv_in, conv_out;
+    const float *conv_spatial; /* [3 * 3 * E] (F32, ch-major: c*9 + ky*3 + kx) */
+    /* attn block */
+    vis_mat q, k, v, o;
+    const float *q_norm, *k_norm;
+    /* ffn */
+    vis_mat ffn_gate, ffn_up, ffn_down;
+} vis_layer;
+
+struct lfm_vision {
+    gguf_file gf;
+    int gf_open;
+    pool *pool;
+    int patch_size, merge_size;
+    int n_embd, n_ff, n_layer, n_head, n_kv_head, head_dim;
+    int proj_dim, min_pixels, max_pixels, use_silu;
+    float eps, mean[3], std[3];
+
+    float *patch_w; /* [n_embd][3 * patch_size * patch_size] = w0 + w1 */
+    const float *embd_norm;
+    vis_layer *layers;
+
+    const float *mm_in_norm_w, *mm_in_norm_b;
+    vis_mat mm0, mm2;
+    const float *mm0_b, *mm2_b;
+};
+
+static int bind_q8_mat(const gguf_file *gf, const char *name, int in, int out, vis_mat *m) {
+    const gguf_tensor *t = gguf_find_tensor(gf, name);
+    if (!t || t->type != GT_Q8_0 || t->n_dims != 2 ||
+        (int)t->ne[0] != in || (int)t->ne[1] != out || (in % QK) != 0)
+        return -1;
+    m->w = t->data; m->in = in; m->out = out;
+    return 0;
+}
+
+static const float *bind_f32_vec(const gguf_file *gf, const char *name, int len) {
+    const gguf_tensor *t = gguf_find_tensor(gf, name);
+    if (!t || t->type != GT_F32 || t->n_dims != 1 || (int)t->ne[0] != len) return NULL;
+    return (const float *)t->data;
+}
+
+static int kv_i32(const gguf_file *gf, const char *k, int def) {
+    uint32_t u = 0;
+    if (gguf_get_u32(gf, k, &u) == 0) return (int)u;
+    const gguf_kv *kv = gguf_find_kv(gf, k);
+    if (kv && kv->type == GV_I32) {
+        int32_t v; memcpy(&v, kv->val, 4); return (int)v;
+    }
+    return def;
+}
+
+static float kv_f32(const gguf_file *gf, const char *k, float def) {
+    float f = def;
+    if (gguf_get_f32(gf, k, &f) == 0) return f;
+    return def;
+}
+
+lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads) {
+    if (!mmproj_path) return NULL;
+    lfm_vision *v = calloc(1, sizeof *v);
+    if (!v) return NULL;
+    char err[256] = { 0 };
+    if (gguf_open(&v->gf, mmproj_path, err, sizeof err) != 0) {
+        free(v); return NULL;
+    }
+    v->gf_open = 1;
+    const gguf_file *gf = &v->gf;
+    v->patch_size = kv_i32(gf, "clip.vision.patch_size", 16);
+    v->merge_size = kv_i32(gf, "clip.vision.spatial_merge_size", 2);
+    v->n_embd     = kv_i32(gf, "clip.vision.embedding_length", 1024);
+    v->n_ff       = kv_i32(gf, "clip.vision.feed_forward_length", 2560);
+    v->n_layer    = kv_i32(gf, "clip.vision.block_count", 14);
+    v->n_head     = kv_i32(gf, "clip.vision.attention.head_count", 16);
+    v->n_kv_head  = kv_i32(gf, "clip.vision.attention.head_count_kv", 8);
+    v->proj_dim   = kv_i32(gf, "clip.vision.projection_dim", 2048);
+    v->min_pixels = kv_i32(gf, "clip.vision.image_min_pixels", 65536);
+    v->max_pixels = kv_i32(gf, "clip.vision.image_max_pixels", 16777216);
+    v->eps        = kv_f32(gf, "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    const gguf_kv *ksilu = gguf_find_kv(gf, "clip.use_silu");
+    v->use_silu   = (ksilu && ksilu->type == GV_BOOL) ? (int)(ksilu->val[0] != 0) : 1;
+
+    for (int i = 0; i < 3; i++) { v->mean[i] = 0.5f; v->std[i] = 0.5f; }
+    const gguf_kv *kmean = gguf_find_kv(gf, "clip.vision.image_mean");
+    if (kmean && kmean->type == GV_ARR && kmean->arr_type == GV_F32 && kmean->arr_n == 3)
+        memcpy(v->mean, kmean->val, 3 * sizeof(float));
+    const gguf_kv *kstd = gguf_find_kv(gf, "clip.vision.image_std");
+    if (kstd && kstd->type == GV_ARR && kstd->arr_type == GV_F32 && kstd->arr_n == 3)
+        memcpy(v->std, kstd->val, 3 * sizeof(float));
+
+    if (v->n_head <= 0 || v->n_embd % v->n_head != 0 || v->n_layer <= 0 || v->patch_size <= 0) {
+        lfm_vision_close(v); return NULL;
+    }
+    v->head_dim = v->n_embd / v->n_head;
+
+    /* Dual patch embedding [16, 16, 3, E] */
+    const gguf_tensor *pe0 = gguf_find_tensor(gf, "v.patch_embd.weight");
+    const gguf_tensor *pe1 = gguf_find_tensor(gf, "v.patch_embd.weight.1");
+    if (!pe0 || pe0->type != GT_F16 || pe0->n_dims != 4 ||
+        (int)pe0->ne[0] != v->patch_size || (int)pe0->ne[1] != v->patch_size ||
+        (int)pe0->ne[2] != 3 || (int)pe0->ne[3] != v->n_embd) {
+        lfm_vision_close(v); return NULL;
+    }
+    size_t pdim = (size_t)3 * v->patch_size * v->patch_size;
+    size_t pe_elems = (size_t)v->n_embd * pdim;
+    v->patch_w = malloc(pe_elems * sizeof(float));
+    if (!v->patch_w) { lfm_vision_close(v); return NULL; }
+    const uint16_t *h0 = (const uint16_t *)pe0->data;
+    const uint16_t *h1 = (pe1 && pe1->type == GT_F16 && pe1->nbytes == pe0->nbytes)
+                       ? (const uint16_t *)pe1->data : NULL;
+    for (size_t i = 0; i < pe_elems; i++)
+        v->patch_w[i] = lf_f16_to_f32(h0[i]) + (h1 ? lf_f16_to_f32(h1[i]) : 0.0f);
+
+    v->embd_norm = bind_f32_vec(gf, "v.embedding_norm.weight", v->n_embd);
+    if (!v->embd_norm) { lfm_vision_close(v); return NULL; }
+
+    v->layers = calloc((size_t)v->n_layer, sizeof(vis_layer));
+    if (!v->layers) { lfm_vision_close(v); return NULL; }
+
+    const int E = v->n_embd, FF = v->n_ff, KVD = v->n_kv_head * v->head_dim;
+    for (int l = 0; l < v->n_layer; l++) {
+        vis_layer *L = &v->layers[l];
+        char nm[96];
+        snprintf(nm, sizeof nm, "v.blk.%d.ln1.weight", l);
+        L->ln1 = bind_f32_vec(gf, nm, E);
+        snprintf(nm, sizeof nm, "v.blk.%d.ln2.weight", l);
+        L->ln2 = bind_f32_vec(gf, nm, E);
+        if (!L->ln1 || !L->ln2) { lfm_vision_close(v); return NULL; }
+
+        snprintf(nm, sizeof nm, "v.blk.%d.conv2d_in_proj.weight", l);
+        if (gguf_find_tensor(gf, nm)) {
+            L->is_conv = 1;
+            if (bind_q8_mat(gf, nm, E, 3 * E, &L->conv_in)) { lfm_vision_close(v); return NULL; }
+            snprintf(nm, sizeof nm, "v.blk.%d.conv2d_out_proj.weight", l);
+            if (bind_q8_mat(gf, nm, E, E, &L->conv_out)) { lfm_vision_close(v); return NULL; }
+            snprintf(nm, sizeof nm, "v.blk.%d.conv2d_spatial.weight", l);
+            const gguf_tensor *cs = gguf_find_tensor(gf, nm);
+            if (!cs || cs->type != GT_F32 || cs->n_dims != 4 ||
+                cs->ne[0] != 3 || cs->ne[1] != 3 || cs->ne[2] != 1 || (int)cs->ne[3] != E) {
+                lfm_vision_close(v); return NULL;
+            }
+            L->conv_spatial = (const float *)cs->data;
+        } else {
+            L->is_conv = 0;
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_q.weight", l);
+            if (bind_q8_mat(gf, nm, E, E, &L->q)) { lfm_vision_close(v); return NULL; }
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_k.weight", l);
+            if (bind_q8_mat(gf, nm, E, KVD, &L->k)) { lfm_vision_close(v); return NULL; }
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_v.weight", l);
+            if (bind_q8_mat(gf, nm, E, KVD, &L->v)) { lfm_vision_close(v); return NULL; }
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l);
+            if (bind_q8_mat(gf, nm, E, E, &L->o)) { lfm_vision_close(v); return NULL; }
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_q_norm.weight", l);
+            L->q_norm = bind_f32_vec(gf, nm, v->head_dim);
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_k_norm.weight", l);
+            L->k_norm = bind_f32_vec(gf, nm, v->head_dim);
+            if (!L->q_norm || !L->k_norm) { lfm_vision_close(v); return NULL; }
+        }
+        snprintf(nm, sizeof nm, "v.blk.%d.ffn_gate.weight", l);
+        if (bind_q8_mat(gf, nm, E, FF, &L->ffn_gate)) { lfm_vision_close(v); return NULL; }
+        snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);
+        if (bind_q8_mat(gf, nm, E, FF, &L->ffn_up)) { lfm_vision_close(v); return NULL; }
+        snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l);
+        if (bind_q8_mat(gf, nm, FF, E, &L->ffn_down)) { lfm_vision_close(v); return NULL; }
+    }
+
+    int merged_dim = E * v->merge_size * v->merge_size;
+    v->mm_in_norm_w = bind_f32_vec(gf, "mm.input_norm.weight", E);
+    v->mm_in_norm_b = bind_f32_vec(gf, "mm.input_norm.bias", E);
+    if (!v->mm_in_norm_w || !v->mm_in_norm_b ||
+        bind_q8_mat(gf, "mm.0.weight", merged_dim, merged_dim, &v->mm0) ||
+        bind_q8_mat(gf, "mm.2.weight", merged_dim, v->proj_dim, &v->mm2)) {
+        lfm_vision_close(v); return NULL;
+    }
+    v->mm0_b = bind_f32_vec(gf, "mm.0.bias", merged_dim);
+    v->mm2_b = bind_f32_vec(gf, "mm.2.bias", v->proj_dim);
+    if (!v->mm0_b || !v->mm2_b) { lfm_vision_close(v); return NULL; }
+
+    int nt = nthreads <= 0 ? pool_default_threads() : nthreads;
+    v->pool = pool_create(nt, 0);
+    if (!v->pool) { lfm_vision_close(v); return NULL; }
+    return v;
+}
+
+void lfm_vision_close(lfm_vision *v) {
+    if (!v) return;
+    if (v->pool) pool_destroy(v->pool);
+    free(v->layers);
+    free(v->patch_w);
+    if (v->gf_open) gguf_close(&v->gf);
+    free(v);
+}
+
+int lfm_vision_proj_dim(const lfm_vision *v) { return v ? v->proj_dim : 0; }
+
+void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
+                            int *dst_w, int *dst_h, int *n_vis_tokens) {
+    int ps = v ? v->patch_size : 16;
+    int ms = v ? v->merge_size : 2;
+    int align = ps * ms;
+    double min_px = v ? (double)v->min_pixels : 65536.0;
+    double max_px = v ? (double)v->max_pixels : 16777216.0;
+    double w = (double)(src_w > 0 ? src_w : align);
+    double h = (double)(src_h > 0 ? src_h : align);
+    double px = w * h;
+    if (px < min_px) {
+        double s = sqrt(min_px / px);
+        w *= s; h *= s;
+    } else if (px > max_px) {
+        double s = sqrt(max_px / px);
+        w *= s; h *= s;
+    }
+    int rw = (int)llround(w / align) * align;
+    int rh = (int)llround(h / align) * align;
+    if (rw < align) rw = align;
+    if (rh < align) rh = align;
+    if ((double)rw * (double)rh > max_px) {
+        rw = ((int)(w / align)) * align;
+        rh = ((int)(h / align)) * align;
+        if (rw < align) rw = align;
+        if (rh < align) rh = align;
+    }
+    if (dst_w) *dst_w = rw;
+    if (dst_h) *dst_h = rh;
+    if (n_vis_tokens) *n_vis_tokens = (rw / align) * (rh / align);
+}
+
+/* ---------- Preprocessing: Bicubic Resize & Normalize ---------- */
+
+static float bicubic_w(float x) {
+    const float a = -0.75f;
+    x = fabsf(x);
+    if (x <= 1.0f) return ((a + 2.0f) * x - (a + 3.0f)) * x * x + 1.0f;
+    if (x < 2.0f)  return ((a * x - 5.0f * a) * x + 8.0f * a) * x - 4.0f * a;
+    return 0.0f;
+}
+
+static float *preprocess_bicubic(const lfm_vision *v, const lfm_image *img, int dw, int dh) {
+    const int sw = img->width, sh = img->height;
+    float *tmp = malloc((size_t)sh * dw * 3 * sizeof(float));
+    float *dst = malloc((size_t)dh * dw * 3 * sizeof(float));
+    if (!tmp || !dst) { free(tmp); free(dst); return NULL; }
+
+    /* Horizontal pass */
+    const float sx_scale = (float)sw / (float)dw;
+    for (int x = 0; x < dw; x++) {
+        float fx = ((float)x + 0.5f) * sx_scale - 0.5f;
+        int ix = (int)floorf(fx);
+        float t = fx - (float)ix;
+        float w[4];
+        int xs[4];
+        for (int k = 0; k < 4; k++) {
+            w[k] = bicubic_w(t - (float)(k - 1));
+            int c = ix + (k - 1);
+            xs[k] = c < 0 ? 0 : (c >= sw ? sw - 1 : c);
+        }
+        for (int y = 0; y < sh; y++) {
+            const uint8_t *row = img->rgb + (size_t)y * sw * 3;
+            float *out = tmp + ((size_t)y * dw + x) * 3;
+            for (int ch = 0; ch < 3; ch++) {
+                out[ch] = row[xs[0] * 3 + ch] * w[0] + row[xs[1] * 3 + ch] * w[1] +
+                          row[xs[2] * 3 + ch] * w[2] + row[xs[3] * 3 + ch] * w[3];
+            }
+        }
+    }
+
+    /* Vertical pass + clamp + normalize */
+    const float sy_scale = (float)sh / (float)dh;
+    for (int y = 0; y < dh; y++) {
+        float fy = ((float)y + 0.5f) * sy_scale - 0.5f;
+        int iy = (int)floorf(fy);
+        float t = fy - (float)iy;
+        float w[4];
+        int ys[4];
+        for (int k = 0; k < 4; k++) {
+            w[k] = bicubic_w(t - (float)(k - 1));
+            int r = iy + (k - 1);
+            ys[k] = r < 0 ? 0 : (r >= sh ? sh - 1 : r);
+        }
+        for (int x = 0; x < dw; x++) {
+            float *out = dst + ((size_t)y * dw + x) * 3;
+            for (int ch = 0; ch < 3; ch++) {
+                float val = tmp[((size_t)ys[0] * dw + x) * 3 + ch] * w[0] +
+                            tmp[((size_t)ys[1] * dw + x) * 3 + ch] * w[1] +
+                            tmp[((size_t)ys[2] * dw + x) * 3 + ch] * w[2] +
+                            tmp[((size_t)ys[3] * dw + x) * 3 + ch] * w[3];
+                val /= 255.0f;
+                if (val < 0.0f) val = 0.0f;
+                if (val > 1.0f) val = 1.0f;
+                out[ch] = (val - v->mean[ch]) / v->std[ch];
+            }
+        }
+    }
+    free(tmp);
+    return dst;
+}
+
+/* ---------- Parallel Vision Operators ---------- */
+
+static void vis_rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    float sc = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = 0; i < n; i++) y[i] = x[i] * sc * w[i];
+}
+
+static void vis_layernorm(const float *x, const float *w, const float *b, float *y, int n, float eps) {
+    float sum = 0.0f;
+    for (int i = 0; i < n; i++) sum += x[i];
+    float mean = sum / (float)n;
+    float var = 0.0f;
+    for (int i = 0; i < n; i++) { float d = x[i] - mean; var += d * d; }
+    float sc = 1.0f / sqrtf(var / (float)n + eps);
+    for (int i = 0; i < n; i++) y[i] = (x[i] - mean) * sc * w[i] + b[i];
+}
+
+typedef struct {
+    const lfm_vision *v;
+    const float *rgb;
+    int dw, wp, hp;
+    float *out;
+} patch_job_t;
+
+static void patch_embd_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    patch_job_t *j = c;
+    const lfm_vision *v = j->v;
+    const int ps = v->patch_size, E = v->n_embd, pdim = 3 * ps * ps;
+    const int np = j->wp * j->hp;
+    float patch[3 * 32 * 32]; /* ps <= 32 */
+    int lo, hi;
+    while (pool_next(v->pool, np, 1, &lo, &hi)) {
+        for (int p = lo; p < hi; p++) {
+            int pr = p / j->wp, pc = p % j->wp;
+            int y0 = pr * ps, x0 = pc * ps;
+            for (int ch = 0; ch < 3; ch++) {
+                for (int py = 0; py < ps; py++) {
+                    const float *row = j->rgb + ((size_t)(y0 + py) * j->dw + x0) * 3;
+                    for (int px = 0; px < ps; px++) {
+                        patch[(ch * ps + py) * ps + px] = row[px * 3 + ch];
+                    }
+                }
+            }
+            float *dst = j->out + (size_t)p * E;
+            for (int oc = 0; oc < E; oc++)
+                dst[oc] = dot_f32(v->patch_w + (size_t)oc * pdim, patch, pdim);
+            vis_rmsnorm(dst, v->embd_norm, dst, E, v->eps);
+        }
+    }
+}
+
+typedef struct {
+    const vis_mat *m;
+    const float *bias;
+    const block_q8 *aq;
+    int n_tok, nb;
+    float *y;
+    pool *pool;
+} q8_mm_t;
+
+static void q8_mm_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    q8_mm_t *j = c;
+    const int total = j->n_tok * j->m->out;
+    const int out_dim = j->m->out, nb = j->nb;
+    const block_q8_0 *w = (const block_q8_0 *)j->m->w;
+    int lo, hi;
+    while (pool_next_guided(j->pool, total, 256, 16, &lo, &hi)) {
+        for (int idx = lo; idx < hi;) {
+            int t = idx / out_dim, r = idx % out_dim;
+            int avail = out_dim - r;
+            if (hi - idx < avail) avail = hi - idx;
+            const block_q8 *a = j->aq + (size_t)t * nb;
+            float *yt = j->y + (size_t)t * out_dim + r;
+            if (avail >= 4) {
+                float o[4];
+                dot4_q8_0_q8(nb, w + (size_t)r * nb, nb, a, o);
+                if (j->bias) {
+                    yt[0] = o[0] + j->bias[r + 0]; yt[1] = o[1] + j->bias[r + 1];
+                    yt[2] = o[2] + j->bias[r + 2]; yt[3] = o[3] + j->bias[r + 3];
+                } else {
+                    yt[0] = o[0]; yt[1] = o[1]; yt[2] = o[2]; yt[3] = o[3];
+                }
+                idx += 4;
+            } else {
+                float val = dot_q8_0_q8(nb, w + (size_t)r * nb, a);
+                *yt = j->bias ? val + j->bias[r] : val;
+                idx += 1;
+            }
+        }
+    }
+}
+
+typedef struct {
+    const float *x;
+    block_q8 *aq;
+    int n_tok, dim, nb;
+    const float *norm_w;
+    float eps;
+    float *tmp;
+    pool *pool;
+} quant_job_t;
+
+static void vis_norm_quant_job(void *c, int tid, int nt) {
+    (void)nt;
+    quant_job_t *j = c;
+    float *buf = j->tmp + (size_t)tid * j->dim;
+    int lo, hi;
+    while (pool_next(j->pool, j->n_tok, 1, &lo, &hi)) {
+        for (int t = lo; t < hi; t++) {
+            const float *src = j->x + (size_t)t * j->dim;
+            if (j->norm_w) {
+                vis_rmsnorm(src, j->norm_w, buf, j->dim, j->eps);
+                quantize_q8(buf, j->aq + (size_t)t * j->nb, j->dim);
+            } else {
+                quantize_q8(src, j->aq + (size_t)t * j->nb, j->dim);
+            }
+        }
+    }
+}
+
+static void vis_linear(pool *p, const vis_mat *m, const float *bias,
+                       const float *x, const float *norm_w, float eps,
+                       block_q8 *aq, float *tmp, int n_tok, float *y) {
+    const int nb = m->in / QK;
+    quant_job_t qj = { x, aq, n_tok, m->in, nb, norm_w, eps, tmp, p };
+    pool_run(p, vis_norm_quant_job, &qj);
+    q8_mm_t mj = { m, bias, aq, n_tok, nb, y, p };
+    pool_run(p, q8_mm_job, &mj);
+}
+
+typedef struct {
+    const float *in;   /* [hp * wp, 3 * E] = [B | C | X] */
+    const float *w;    /* [E, 3, 3] */
+    float *out;        /* [hp * wp, E] */
+    int hp, wp, E;
+    pool *pool;
+} conv2d_job_t;
+
+static void conv2d_spatial_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    conv2d_job_t *j = c;
+    const int E = j->E, hp = j->hp, wp = j->wp, np = hp * wp;
+    int lo, hi;
+    while (pool_next(j->pool, np, 1, &lo, &hi)) {
+        for (int p = lo; p < hi; p++) {
+            int pr = p / wp, pc = p % wp;
+            const float *C = j->in + (size_t)p * 3 * E + E;
+            float *dst = j->out + (size_t)p * E;
+            for (int ch = 0; ch < E; ch++) {
+                float acc = 0.0f;
+                const float *wc = j->w + (size_t)ch * 9;
+                for (int ky = 0; ky < 3; ky++) {
+                    int nr = pr + ky - 1;
+                    if (nr < 0 || nr >= hp) continue;
+                    for (int kx = 0; kx < 3; kx++) {
+                        int nc = pc + kx - 1;
+                        if (nc < 0 || nc >= wp) continue;
+                        const float *nb = j->in + (size_t)(nr * wp + nc) * 3 * E;
+                        float bx = nb[ch] * nb[2 * E + ch];
+                        acc += bx * wc[ky * 3 + kx];
+                    }
+                }
+                dst[ch] = C[ch] * acc;
+            }
+        }
+    }
+}
+
+typedef struct {
+    const lfm_vision *v;
+    const vis_layer *L;
+    float *q, *k, *v_buf, *out;
+    int np, wp;
+} vis_attn_t;
+
+static void apply_rope_2d(float *vec, int hd, int y, int x) {
+    const int qd = hd / 2; /* 32 */
+    const int hq = qd / 2; /* 16 */
+    for (int i = 0; i < hq; i++) {
+        float freq = powf(10000.0f, -2.0f * (float)i / (float)qd);
+        float ay = (float)y * freq, cy = cosf(ay), sy = sinf(ay);
+        float y0 = vec[i], y1 = vec[i + hq];
+        vec[i]      = y0 * cy - y1 * sy;
+        vec[i + hq] = y0 * sy + y1 * cy;
+
+        float ax = (float)x * freq, cx = cosf(ax), sx = sinf(ax);
+        float x0 = vec[qd + i], x1 = vec[qd + i + hq];
+        vec[qd + i]      = x0 * cx - x1 * sx;
+        vec[qd + i + hq] = x0 * sx + x1 * cx;
+    }
+}
+
+static void vis_qk_prep_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    vis_attn_t *j = c;
+    const lfm_vision *v = j->v;
+    const int H = v->n_head, KV = v->n_kv_head, D = v->head_dim;
+    int lo, hi;
+    while (pool_next(v->pool, j->np, 1, &lo, &hi)) {
+        for (int p = lo; p < hi; p++) {
+            int y = p / j->wp, x = p % j->wp;
+            for (int h = 0; h < H; h++) {
+                float *qh = j->q + ((size_t)p * H + h) * D;
+                vis_rmsnorm(qh, j->L->q_norm, qh, D, v->eps);
+                apply_rope_2d(qh, D, y, x);
+            }
+            for (int kvh = 0; kvh < KV; kvh++) {
+                float *kh = j->k + ((size_t)p * KV + kvh) * D;
+                vis_rmsnorm(kh, j->L->k_norm, kh, D, v->eps);
+                apply_rope_2d(kh, D, y, x);
+            }
+        }
+    }
+}
+
+static void vis_attn_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    vis_attn_t *j = c;
+    const lfm_vision *v = j->v;
+    const int H = v->n_head, KV = v->n_kv_head, D = v->head_dim, grp = H / KV;
+    const int np = j->np;
+    const float sc = 1.0f / sqrtf((float)D);
+    int lo, hi;
+    while (pool_next(v->pool, np * H, 1, &lo, &hi)) {
+        for (int idx = lo; idx < hi; idx++) {
+            int p = idx / H, h = idx % H, kvh = h / grp;
+            const float *qh = j->q + ((size_t)p * H + h) * D;
+            float m = -INFINITY, l = 0.0f;
+            float acc[128] = { 0 };
+            for (int kp = 0; kp < np; kp++) {
+                const float *kh = j->k + ((size_t)kp * KV + kvh) * D;
+                const float *vh = j->v_buf + ((size_t)kp * KV + kvh) * D;
+                float s = dot_f32(qh, kh, D) * sc;
+                if (s > m) {
+                    float alpha = expf(m - s);
+                    l = l * alpha + 1.0f;
+                    m = s;
+                    for (int d = 0; d < D; d++) acc[d] = acc[d] * alpha + vh[d];
+                } else {
+                    float beta = expf(s - m);
+                    l += beta;
+                    for (int d = 0; d < D; d++) acc[d] += beta * vh[d];
+                }
+            }
+            float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+            float *oh = j->out + ((size_t)p * H + h) * D;
+            for (int d = 0; d < D; d++) oh[d] = acc[d] * inv_l;
+        }
+    }
+}
+
+int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
+                      float **embd_out, int *n_tokens_out,
+                      int *grid_w_out, int *grid_h_out) {
+    if (!v || !img || !img->rgb || !embd_out) return -1;
+    int dw = 0, dh = 0, n_vis = 0;
+    lfm_vision_target_size(v, img->width, img->height, &dw, &dh, &n_vis);
+    const int wp = dw / v->patch_size, hp = dh / v->patch_size, np = wp * hp;
+    const int E = v->n_embd, FF = v->n_ff, KVD = v->n_kv_head * v->head_dim;
+    const int merged_dim = E * v->merge_size * v->merge_size;
+
+    float *rgb = preprocess_bicubic(v, img, dw, dh);
+    if (!rgb) return -1;
+
+    int max_in = FF > merged_dim ? FF : merged_dim;
+    if (E > max_in) max_in = E;
+
+    float *x      = malloc((size_t)np * E * sizeof(float));
+    float *b0     = malloc((size_t)np * (3 * E > FF ? 3 * E : FF) * sizeof(float));
+    float *b1     = malloc((size_t)np * (FF > E ? FF : E) * sizeof(float));
+    float *b2     = malloc((size_t)np * E * sizeof(float));
+    float *b3     = malloc((size_t)np * KVD * sizeof(float));
+    float *merged = malloc((size_t)n_vis * merged_dim * sizeof(float));
+    float *mm_h   = malloc((size_t)n_vis * merged_dim * sizeof(float));
+    float *out    = malloc((size_t)n_vis * v->proj_dim * sizeof(float));
+    block_q8 *aq  = malloc((size_t)(np > n_vis ? np : n_vis) * (max_in / QK) * sizeof(block_q8));
+    float *tmp    = malloc((size_t)64 * max_in * sizeof(float));
+
+    if (!x || !b0 || !b1 || !b2 || !b3 || !merged || !mm_h || !out || !aq || !tmp) {
+        free(rgb); free(x); free(b0); free(b1); free(b2); free(b3);
+        free(merged); free(mm_h); free(out); free(aq); free(tmp);
+        return -1;
+    }
+
+    patch_job_t pj = { v, rgb, dw, wp, hp, x };
+    pool_run(v->pool, patch_embd_job, &pj);
+    free(rgb);
+
+    for (int l = 0; l < v->n_layer; l++) {
+        const vis_layer *L = &v->layers[l];
+        if (L->is_conv) {
+            vis_linear(v->pool, &L->conv_in, NULL, x, L->ln1, v->eps, aq, tmp, np, b0);
+            conv2d_job_t cj = { b0, L->conv_spatial, b1, hp, wp, E, v->pool };
+            pool_run(v->pool, conv2d_spatial_job, &cj);
+            vis_linear(v->pool, &L->conv_out, NULL, b1, NULL, v->eps, aq, tmp, np, b2);
+        } else {
+            vis_linear(v->pool, &L->q, NULL, x, L->ln1, v->eps, aq, tmp, np, b0);
+            vis_linear(v->pool, &L->k, NULL, x, L->ln1, v->eps, aq, tmp, np, b1);
+            vis_linear(v->pool, &L->v, NULL, x, L->ln1, v->eps, aq, tmp, np, b3);
+            vis_attn_t aj = { v, L, b0, b1, b3, b2, np, wp };
+            pool_run(v->pool, vis_qk_prep_job, &aj);
+            pool_run(v->pool, vis_attn_job, &aj);
+            vis_linear(v->pool, &L->o, NULL, b2, NULL, v->eps, aq, tmp, np, b2);
+        }
+        for (size_t i = 0; i < (size_t)np * E; i++) x[i] += b2[i];
+
+        vis_linear(v->pool, &L->ffn_gate, NULL, x, L->ln2, v->eps, aq, tmp, np, b0);
+        vis_linear(v->pool, &L->ffn_up,   NULL, x, L->ln2, v->eps, aq, tmp, np, b1);
+        for (size_t i = 0; i < (size_t)np * FF; i++) {
+            float g = b0[i];
+            b0[i] = (g / (1.0f + expf(-g))) * b1[i];
+        }
+        vis_linear(v->pool, &L->ffn_down, NULL, b0, NULL, v->eps, aq, tmp, np, b2);
+        for (size_t i = 0; i < (size_t)np * E; i++) x[i] += b2[i];
+    }
+
+    /* Projector: input LayerNorm + 2x2 spatial merge + 2-layer MLP */
+    for (int p = 0; p < np; p++)
+        vis_layernorm(x + (size_t)p * E, v->mm_in_norm_w, v->mm_in_norm_b, x + (size_t)p * E, E, v->eps);
+
+    const int ms = v->merge_size, mh = hp / ms, mw = wp / ms;
+    for (int mr = 0; mr < mh; mr++) {
+        for (int mc = 0; mc < mw; mc++) {
+            float *dst = merged + ((size_t)mr * mw + mc) * merged_dim;
+            int idx = 0;
+            for (int dr = 0; dr < ms; dr++) {
+                for (int dc = 0; dc < ms; dc++) {
+                    int p = (mr * ms + dr) * wp + (mc * ms + dc);
+                    memcpy(dst + (size_t)idx * E, x + (size_t)p * E, (size_t)E * sizeof(float));
+                    idx++;
+                }
+            }
+        }
+    }
+
+    vis_linear(v->pool, &v->mm0, v->mm0_b, merged, NULL, v->eps, aq, tmp, n_vis, mm_h);
+    if (v->use_silu) {
+        for (size_t i = 0; i < (size_t)n_vis * merged_dim; i++) {
+            float g = mm_h[i];
+            mm_h[i] = g / (1.0f + expf(-g));
+        }
+    }
+    vis_linear(v->pool, &v->mm2, v->mm2_b, mm_h, NULL, v->eps, aq, tmp, n_vis, out);
+
+    free(x); free(b0); free(b1); free(b2); free(b3);
+    free(merged); free(mm_h); free(aq); free(tmp);
+
+    *embd_out = out;
+    if (n_tokens_out) *n_tokens_out = n_vis;
+    if (grid_w_out) *grid_w_out = mw;
+    if (grid_h_out) *grid_h_out = mh;
+    return 0;
+}
+
+int lfm_vision_find_mmproj(const char *model_path, char *out, size_t cap) {
+    if (!model_path || !out || cap == 0) return -1;
+    const char *sl = strrchr(model_path, '/');
+    char dir[1024];
+    if (sl) {
+        size_t dlen = (size_t)(sl - model_path);
+        if (dlen == 0) dlen = 1;
+        if (dlen >= sizeof dir) return -1;
+        memcpy(dir, model_path, dlen);
+        dir[dlen] = '\0';
+    } else {
+        strcpy(dir, ".");
+    }
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *de;
+    int found = -1;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "mmproj", 6) == 0) {
+            size_t nl = strlen(de->d_name);
+            if (nl > 5 && strcmp(de->d_name + nl - 5, ".gguf") == 0) {
+                snprintf(out, cap, "%s/%s", dir, de->d_name);
+                found = 0;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found;
+}

@@ -10,6 +10,7 @@ typedef struct {
     const char *host;
     int         port;
     const char *model_name;
+    const char *mmproj_path;
     const char *system_prompt;
     int         think;
     int         raw;

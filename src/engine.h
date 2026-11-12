@@ -34,6 +34,9 @@ size_t       lfm_session_state_bytes(const lfm_session *s);   /* allocated KV + 
  * session is unchanged. */
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);
 
+/* Feeds n >= 1 pre-computed embeddings [n x n_embd] at the current position. */
+int lfm_forward_embd(lfm_session *s, const float *embd, int n, float *logits);
+
 /* Speculative decoding support: computes logits for all n tokens if logits != NULL, and optionally
  * captures exact per-token conv state snapshots into conv_snaps [n * conv_bytes]. */
 int    lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);

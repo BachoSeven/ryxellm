@@ -296,7 +296,7 @@ size_t lfm_session_state_bytes(const lfm_session *s) {
 }
 
 /* ---------- forward ---------- */
-static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
+static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e; const lfm_config *c = f->c;
     const int gpu_chunk = lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n);
     const int gpu_pipe = lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && f->n >= e->gpu_min_n && !e->fp16 && c->head_dim == 128;
@@ -307,7 +307,9 @@ static void run_chunk(fw_t *f, const int32_t *tok, float *logits) {
     double pt = pr ? prof_now() : 0.0;
 #define PT(fld) do { if (pr) { double _n = prof_now(); e->prof[pm].fld += _n - pt; pt = _n; } } while (0)
     if (pr) { e->prof[pm].calls++; e->prof[pm].toks += f->n; }
-    ops_embed(f, tok); PT(embed);
+    if (embd) memcpy(e->x, embd, (size_t)f->n * E * sizeof(float));
+    else      ops_embed(f, tok);
+    PT(embed);
     const int gpu_sys_f16 = lfm_engine_gpu_active(e) && e->gpu_mode >= 1 && f->m->fp16_b_buf &&
                             f->n >= e->gpu_min_n && f->n >= 32 && !e->fp16 &&
                             c->head_dim == 128 && (E % 64) == 0 && (FF % 64) == 0;
@@ -430,9 +432,31 @@ int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
         int cn = n - off < e->B ? n - off : e->B;
         fw_t f = { 0 };
         f.e = e; f.s = s; f.m = m; f.c = c; f.n = cn; f.pos0 = s->pos;
-        run_chunk(&f, tokens + off, (off + cn == n) ? logits : NULL);
+        run_chunk(&f, tokens + off, NULL, (off + cn == n) ? logits : NULL);
         for (int i = 0; i < cn; i++)
             s->ph[s->pos + i + 1] = (s->ph[s->pos + i] ^ (uint64_t)(tokens[off + i] + 1)) * FNV_PRIME;
+        s->pos += cn;
+    }
+    return 0;
+}
+
+int lfm_forward_embd(lfm_session *s, const float *embd, int n, float *logits) {
+    if (!s || !embd || n < 1) return -1;
+    lfm_engine *e = s->e; const lfm_model *m = e->m; const lfm_config *c = &m->cfg;
+    if (n > s->ctx - s->pos) return -2;
+    if (session_reserve(s, s->pos + n)) return -2;
+    const int E = c->n_embd;
+    for (int off = 0; off < n; off += e->B) {
+        int cn = n - off < e->B ? n - off : e->B;
+        fw_t f = { 0 };
+        f.e = e; f.s = s; f.m = m; f.c = c; f.n = cn; f.pos0 = s->pos;
+        run_chunk(&f, NULL, embd + (size_t)off * E, (off + cn == n) ? logits : NULL);
+        for (int i = 0; i < cn; i++) {
+            const uint32_t *bits = (const uint32_t *)(embd + (size_t)(off + i) * E);
+            uint64_t h = s->ph[s->pos + i];
+            for (int k = 0; k < E; k += 8) h = (h ^ (uint64_t)bits[k]) * FNV_PRIME;
+            s->ph[s->pos + i + 1] = h;
+        }
         s->pos += cn;
     }
     return 0;
@@ -452,7 +476,7 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
         f.all_logits = (logits != NULL);
         f.conv_snaps = conv_snaps ? conv_snaps + (size_t)off * conv_floats : NULL;
         f.conv_bytes = conv_floats * sizeof(float);
-        run_chunk(&f, tokens + off, logits ? logits + (size_t)off * c->n_vocab : NULL);
+        run_chunk(&f, tokens + off, NULL, logits ? logits + (size_t)off * c->n_vocab : NULL);
         for (int i = 0; i < cn; i++)
             s->ph[s->pos + i + 1] = (s->ph[s->pos + i] ^ (uint64_t)(tokens[off + i] + 1)) * FNV_PRIME;
         s->pos += cn;
