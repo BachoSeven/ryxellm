@@ -1506,7 +1506,8 @@ static int stage_loaded_image(const lfm_vision *vis, const char *path, const cha
     si->is_temp = is_temp;
     lfm_vision_target_size(vis, im->width, im->height, &si->dw, &si->dh, &si->n_vis);
     (*n_staged)++;
-    snprintf(msg, cap, "[image: %s (%dx%d -> %d tokens)]", si->label, si->w, si->h, si->n_vis);
+    snprintf(msg, cap, "[image: %s (%dx%d -> %dx%d -> %d tokens)]",
+             si->label, si->w, si->h, si->dw, si->dh, si->n_vis);
     return 0;
 }
 
@@ -1695,8 +1696,9 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         if (tty) {
             if (n_staged > 0) {
                 for (int ii = 0; ii < n_staged; ii++) {
-                    fprintf(stderr, "\033[2m[image %d: %s (%dx%d -> %d tokens)]\033[0m\n",
-                            ii + 1, staged_imgs[ii].label, staged_imgs[ii].w, staged_imgs[ii].h, staged_imgs[ii].n_vis);
+                    fprintf(stderr, "\033[2m[image %d: %s (%dx%d -> %dx%d -> %d tokens)]\033[0m\n",
+                            ii + 1, staged_imgs[ii].label, staged_imgs[ii].w, staged_imgs[ii].h,
+                            staged_imgs[ii].dw, staged_imgs[ii].dh, staged_imgs[ii].n_vis);
                 }
             }
             line = readline("\001\033[1;32m\002▶ \001\033[0m\002");
