@@ -501,6 +501,7 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
             lfm_server_free(srv);
             return NULL;
         }
+        if (cfg->image_max_size != 0) lfm_vision_set_max_size(srv->vis, cfg->image_max_size);
     }
     if (!srv->s || !srv->lg) {
         lfm_server_free(srv);

@@ -55,6 +55,7 @@ static void usage_run(FILE *f) {
         "      --ids 1,2,3      Input raw token IDs (bypasses BPE tokenizer)\n"
         "      --mmproj FILE    Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
         "      --image FILE     Attach image file (repeatable; requires vision encoder)\n"
+        "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
         "  -n TOKENS            Number of tokens to generate (default: 32)\n\n"
         "Sampling Options:\n"
         "      --temp FLOAT          Sampling temperature; 0 = greedy argmax (default: 0.0)\n"
@@ -86,6 +87,7 @@ static void usage_chat(FILE *f) {
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
         "      --mmproj FILE    Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
         "      --image FILE     Pre-stage an image for the first message (repeatable)\n"
+        "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
         "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
         "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
         "      --think, --no-think Enable <think> reasoning traces by default (default: --think)\n"
@@ -138,6 +140,7 @@ static void usage_serve(FILE *f) {
         "      --model-name, --alias N Override served model ID (default: MODEL filename stem)\n"
         "  -s, --system TEXT           Default system prompt when none is in messages\n"
         "      --mmproj FILE           Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
+    "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
         "      --think, --no-think     Enable <think> reasoning trace by default (default: --think)\n"
         "      --raw, --no-raw         Keep raw <think> tags inside content instead of reasoning_content (default: --no-raw)\n"
         "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n"
@@ -262,7 +265,7 @@ static int parse_ids(const char *s, int32_t **out) {
 
 typedef struct {
     int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
-    int spec, spec_ngram, spec_draft_max, n_images;
+    int spec, spec_ngram, spec_draft_max, n_images, image_max_size;
     float temp, topp, minp, repeat_penalty; uint64_t seed;
     const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *images[16];
 } opts;
@@ -308,6 +311,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .repeat_penalty = 1.1f,
         .penalty_last_n = 64,
         .seed = 1,
+        .image_max_size = 512,
         .ids = NULL,
         .prompt = NULL,
         .system = NULL,
@@ -444,6 +448,19 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--image")) {
             if (o->n_images < 16) o->images[o->n_images++] = v;
         }
+        else if (!strcmp(opt, "--image-max-size")) {
+            if (!strcasecmp(v, "none") || !strcmp(v, "0")) {
+                o->image_max_size = -1;
+            } else {
+                char *end = NULL;
+                long sz = strtol(v, &end, 10);
+                if (!*v || (end && *end) || sz <= 0 || sz > 32768) {
+                    fprintf(stderr, "error: invalid --image-max-size '%s' (expected N or 'none')\n", v);
+                    return -1;
+                }
+                o->image_max_size = (int)sz;
+            }
+        }
         else {
             fprintf(stderr, "error: unknown option '%s'\n", opt);
             return -1;
@@ -507,6 +524,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         .port = o->port,
         .model_name = mname,
         .mmproj_path = resolve_mmproj(o, mm_buf, sizeof mm_buf),
+        .image_max_size = o->image_max_size,
         .system_prompt = o->system,
         .think = o->think,
         .raw = o->raw,
@@ -565,6 +583,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
             free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
             return 1;
         }
+        lfm_vision_set_max_size(vis, o->image_max_size);
         int pos = 0;
         if (tk && lfm_tok_bos(tk) >= 0 && ids[0] == lfm_tok_bos(tk)) {
             rc = lfm_forward(s, ids, 1, NULL);
@@ -1573,6 +1592,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     char mm_buf[1024] = { 0 };
     const char *mm_path = resolve_mmproj(o, mm_buf, sizeof mm_buf);
     lfm_vision *vis = mm_path ? lfm_vision_open(mm_path, o->threads) : NULL;
+    if (vis) lfm_vision_set_max_size(vis, o->image_max_size);
     g_chat_has_vision = (vis != NULL);
     staged_img_t staged_imgs[16];
     int n_staged = 0;

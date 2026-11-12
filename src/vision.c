@@ -501,7 +501,7 @@ struct lfm_vision {
     pool *pool;
     int patch_size, merge_size;
     int n_embd, n_ff, n_layer, n_head, n_kv_head, head_dim;
-    int proj_dim, min_pixels, max_pixels, use_silu;
+    int proj_dim, min_pixels, max_pixels, max_dim, use_silu;
     float eps, mean[3], std[3];
 
     float *patch_w; /* [n_embd][3 * patch_size * patch_size] = w0 + w1 */
@@ -566,6 +566,7 @@ lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads) {
     v->proj_dim   = kv_i32(gf, "clip.vision.projection_dim", 2048);
     v->min_pixels = kv_i32(gf, "clip.vision.image_min_pixels", 65536);
     v->max_pixels = kv_i32(gf, "clip.vision.image_max_pixels", 16777216);
+    v->max_dim    = 512;
     v->eps        = kv_f32(gf, "clip.vision.attention.layer_norm_epsilon", 1e-5f);
     const gguf_kv *ksilu = gguf_find_kv(gf, "clip.use_silu");
     v->use_silu   = (ksilu && ksilu->type == GV_BOOL) ? (int)(ksilu->val[0] != 0) : 1;
@@ -681,6 +682,10 @@ void lfm_vision_close(lfm_vision *v) {
     free(v);
 }
 
+void lfm_vision_set_max_size(lfm_vision *v, int max_dim) {
+    if (v) v->max_dim = max_dim;
+}
+
 void lfm_vision_set_progress(lfm_vision *v, void (*cb)(void *user, int step, int total), void *user) {
     if (!v) return;
     v->prog_cb = cb;
@@ -696,6 +701,7 @@ void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
     int align = ps * ms;
     double min_px = v ? (double)v->min_pixels : 65536.0;
     double max_px = v ? (double)v->max_pixels : 16777216.0;
+    int max_dim = (v && v->max_dim > 0) ? v->max_dim : 0;
     double w = (double)(src_w > 0 ? src_w : align);
     double h = (double)(src_h > 0 ? src_h : align);
     double px = w * h;
@@ -706,11 +712,15 @@ void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
         double s = sqrt(max_px / px);
         w *= s; h *= s;
     }
+    if (max_dim > 0 && (w > max_dim || h > max_dim)) {
+        double s = (double)max_dim / (w > h ? w : h);
+        w *= s; h *= s;
+    }
     int rw = (int)llround(w / align) * align;
     int rh = (int)llround(h / align) * align;
     if (rw < align) rw = align;
     if (rh < align) rh = align;
-    if ((double)rw * (double)rh > max_px) {
+    if ((double)rw * (double)rh > max_px || (max_dim > 0 && (rw > max_dim || rh > max_dim))) {
         rw = ((int)(w / align)) * align;
         rh = ((int)(h / align)) * align;
         if (rw < align) rw = align;

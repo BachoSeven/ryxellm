@@ -11,6 +11,7 @@ typedef struct {
     int         port;
     const char *model_name;
     const char *mmproj_path;
+    int         image_max_size; /* 0 = default (512), >0 = max NxN, <0 = none */
     const char *system_prompt;
     int         think;
     int         raw;
