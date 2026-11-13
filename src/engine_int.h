@@ -58,6 +58,7 @@ struct lfm_session {
     void **kc, **vc;           /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */
     int *kc_is_gpu, *vc_is_gpu;/* USM tracking per attention layer */
     int *cap_a, *win_a;        /* per attention layer: ring/global slot capacity & window size */
+    size_t *kvd_a;             /* per attention layer: KV * D elements per slot */
     int *conv_idx, *attn_idx;  /* layer -> index in conv[] / kc[] */
     float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
     int max_chunks;
@@ -79,6 +80,7 @@ typedef struct {
     /* generic job parameters */
     const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k, qstride;
     const float *src2;
+    float scale;
     int all_logits;
     float *conv_snaps;
     size_t conv_bytes;
@@ -87,6 +89,7 @@ typedef struct {
 void ops_embed(fw_t *f, const int32_t *tok);
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */
 void ops_quant(fw_t *f, const float *src, int ld, int k);                       /* qa <- q8(src) */
+void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, float scale);
 void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
 void ops_mm(fw_t *f, const mm_task *t, int nt);
 void ops_conv(fw_t *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */

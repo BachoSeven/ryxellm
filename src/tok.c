@@ -17,6 +17,9 @@ struct lfm_tok {
     int n_specs;
     int32_t bos_id, eos_id, eot_id, im_start_id, im_end_id;
     int ignore_merges;
+    int spm_bpe;               /* 1 = SPM-style raw UTF-8 BPE (gemma4: ' '->U+2581, <0xXX> byte fallback) */
+    int add_bos;
+    uint8_t spec_start[256];   /* first byte bitmap for quick special token match */
     uint16_t b2u[256];         /* GPT-2 byte -> unicode codepoint */
     int16_t  u2b[512];         /* unicode codepoint -> GPT-2 byte (-1 if not in table) */
 };
@@ -114,8 +117,10 @@ lfm_tok *lfm_tok_new(const gguf_file *g) {
         t->specs = malloc(sizeof(spec_tok) * (size_t)n_sp);
         if (!t->specs) { lfm_tok_free(t); return NULL; }
         for (int i = 0; i < t->n_vocab; i++) {
-            if ((t->vocab[i].type == 3 || t->vocab[i].type == 4) && t->vocab[i].len > 0)
+            if ((t->vocab[i].type == 3 || t->vocab[i].type == 4) && t->vocab[i].len > 0) {
                 t->specs[t->n_specs++] = (spec_tok){ t->vocab[i].s, t->vocab[i].len, i };
+                t->spec_start[(uint8_t)t->vocab[i].s[0]] = 1;
+            }
         }
         qsort(t->specs, (size_t)t->n_specs, sizeof *t->specs, cmp_spec);
     }
@@ -132,7 +137,7 @@ lfm_tok *lfm_tok_new(const gguf_file *g) {
         for (uint64_t r = 0; r < km->arr_n; r++) {
             uint64_t ml; memcpy(&ml, mp, 8); mp += 8;
             const char *ms = (const char *)mp; mp += ml;
-            const char *sp = memchr(ms, ' ', (size_t)ml);
+            const char *sp = ml > 1 ? memchr(ms + 1, ' ', (size_t)ml - 1) : NULL;
             if (!sp || ml - 1 >= sizeof cat) continue;
             uint32_t l1 = (uint32_t)(sp - ms), l2 = (uint32_t)ml - l1 - 1;
             int32_t id1 = lookup_str(t, ms, l1), id2 = lookup_str(t, sp + 1, l2);
@@ -150,16 +155,24 @@ lfm_tok *lfm_tok_new(const gguf_file *g) {
         }
     }
 
-    char pre[32] = "";
+    char pre[32] = "", tmodel[32] = "";
     gguf_get_str(g, "tokenizer.ggml.pre", pre, sizeof pre);
+    gguf_get_str(g, "tokenizer.ggml.model", tmodel, sizeof tmodel);
+    t->spm_bpe = (!strcmp(tmodel, "gemma4") || !strcmp(pre, "gemma4"));
     t->ignore_merges = (!strcmp(pre, "lfm2") || !strcmp(pre, "llama3") || !strcmp(pre, "llama-bpe"));
 
     uint32_t u;
+    int add_bos = 1;
     t->bos_id = gguf_get_u32(g, "tokenizer.ggml.bos_token_id", &u) ? (int32_t)u : lookup_str(t, "<|startoftext|>", 15);
     t->eos_id = gguf_get_u32(g, "tokenizer.ggml.eos_token_id", &u) ? (int32_t)u : lookup_str(t, "<|im_end|>", 10);
-    t->eot_id = lookup_str(t, "<|endoftext|>", 13);
+    t->eot_id = gguf_get_u32(g, "tokenizer.ggml.eot_token_id", &u) ? (int32_t)u : lookup_str(t, "<|endoftext|>", 13);
     t->im_start_id = lookup_str(t, "<|im_start|>", 12);
     t->im_end_id = lookup_str(t, "<|im_end|>", 10);
+    if (gguf_get_bool(g, "tokenizer.ggml.add_bos_token", &add_bos))
+        t->add_bos = add_bos;
+    else
+        t->add_bos = (t->bos_id >= 0);
+    if (t->spm_bpe && t->bos_id >= 0) t->add_bos = 1;
     return t;
 }
 
@@ -173,6 +186,7 @@ int32_t lfm_tok_eos(const lfm_tok *t) { return t->eos_id; }
 int32_t lfm_tok_im_start(const lfm_tok *t) { return t->im_start_id; }
 int32_t lfm_tok_im_end(const lfm_tok *t) { return t->im_end_id; }
 int32_t lfm_tok_eot(const lfm_tok *t) { return t->eot_id; }
+int     lfm_tok_add_bos(const lfm_tok *t) { return t ? t->add_bos : 0; }
 int lfm_tok_is_eos(const lfm_tok *t, int32_t id) {
     return id == t->eos_id || (t->eot_id >= 0 && id == t->eot_id) || (t->im_end_id >= 0 && id == t->im_end_id);
 }
@@ -394,7 +408,104 @@ static int encode_chunk(const lfm_tok *t, const char *s, int len, int32_t *out, 
     return 0;
 }
 
+static void emit_token(int32_t tok, int32_t *out, int cap, int *n_out) {
+    if (*n_out < cap) out[*n_out] = tok;
+    (*n_out)++;
+}
+
+static int encode_chunk_spm(const lfm_tok *t, const char *s, int len, int32_t *out, int cap, int *n_out) {
+    if (len <= 0) return 0;
+    if (s[0] == '\n') {
+        int32_t wid = lookup_str(t, s, (uint32_t)len);
+        if (wid >= 0) { emit_token(wid, out, cap, n_out); return 0; }
+    }
+    int s_id[512], s_prev[512], s_next[512], s_off[512], s_len[512];
+    int32_t *id = NULL, *prev = NULL, *next = NULL;
+    int *boff = NULL, *blen = NULL;
+    if (len <= 512) {
+        id = s_id; prev = s_prev; next = s_next; boff = s_off; blen = s_len;
+    } else {
+        id = malloc(sizeof(int32_t) * (size_t)len * 5);
+        if (!id) return -1;
+        prev = id + len; next = id + 2 * len; boff = id + 3 * len; blen = id + 4 * len;
+    }
+    int n_sym = 0, off = 0;
+    while (off < len) {
+        uint32_t cp; int adv = utf8_next(s + off, len - off, &cp);
+        if (adv <= 0) adv = 1;
+        boff[n_sym] = off;
+        blen[n_sym] = adv;
+        id[n_sym] = lookup_str(t, s + off, (uint32_t)adv);
+        prev[n_sym] = n_sym - 1;
+        next[n_sym] = -1;
+        if (n_sym > 0) next[n_sym - 1] = n_sym;
+        n_sym++;
+        off += adv;
+    }
+    while (n_sym > 1) {
+        int32_t best_rank = 0x7fffffff, best_l = -1, best_m = -1;
+        for (int i = 0; i != -1; i = next[i]) {
+            int j = next[i];
+            if (j == -1 || id[i] < 0 || id[j] < 0) continue;
+            int32_t m;
+            int32_t r = lookup_merge(t, id[i], id[j], &m);
+            if (r >= 0 && r < best_rank) { best_rank = r; best_l = i; best_m = m; }
+        }
+        if (best_l < 0) break;
+        int j = next[best_l];
+        id[best_l] = best_m;
+        blen[best_l] += blen[j];
+        next[best_l] = next[j];
+        if (next[j] >= 0) prev[next[j]] = best_l;
+    }
+    static const char hex[] = "0123456789ABCDEF";
+    for (int i = 0; i != -1; i = next[i]) {
+        if (id[i] >= 0) {
+            emit_token(id[i], out, cap, n_out);
+        } else {
+            for (int k = 0; k < blen[i]; k++) {
+                uint8_t ch = (uint8_t)s[boff[i] + k];
+                char bbuf[7] = { '<', '0', 'x', hex[ch >> 4], hex[ch & 15], '>', 0 };
+                int32_t bt = lookup_str(t, bbuf, 6);
+                if (bt >= 0) emit_token(bt, out, cap, n_out);
+            }
+        }
+    }
+    if (id != s_id) free(id);
+    return 0;
+}
+
+static int encode_plain_spm(const lfm_tok *t, const char *s, int len, int32_t *out, int cap, int *n_out) {
+    if (len <= 0) return 0;
+    size_t max_esc = (size_t)len * 3 + 1;
+    char sbuf[1536];
+    char *esc = max_esc <= sizeof sbuf ? sbuf : malloc(max_esc);
+    if (!esc) return -1;
+    int elen = 0;
+    for (int i = 0; i < len; i++) {
+        if (s[i] == ' ') {
+            esc[elen++] = '\xE2'; esc[elen++] = '\x96'; esc[elen++] = '\x81';
+        } else {
+            esc[elen++] = s[i];
+        }
+    }
+    int off = 0;
+    while (off < elen) {
+        int is_nl = (esc[off] == '\n');
+        int end = off + 1;
+        while (end < elen && (esc[end] == '\n') == is_nl) end++;
+        if (encode_chunk_spm(t, esc + off, end - off, out, cap, n_out) < 0) {
+            if (esc != sbuf) free(esc);
+            return -1;
+        }
+        off = end;
+    }
+    if (esc != sbuf) free(esc);
+    return 0;
+}
+
 static int encode_plain(const lfm_tok *t, const char *s, int len, int32_t *out, int cap, int *n_out) {
+    if (t->spm_bpe) return encode_plain_spm(t, s, len, out, cap, n_out);
     int off = 0;
     while (off < len) {
         int clen = next_chunk_len(s + off, len - off);
@@ -415,7 +526,7 @@ int lfm_tok_encode(const lfm_tok *t, const char *text, int len, int parse_specia
     }
     while (off < len) {
         int matched = -1;
-        if (text[off] == '<' || text[off] == '[') {
+        if (t->spec_start[(uint8_t)text[off]]) {
             for (int i = 0; i < t->n_specs; i++) {
                 uint32_t sl = t->specs[i].len;
                 if ((int)sl <= len - off && !memcmp(text + off, t->specs[i].s, sl)) {
@@ -442,6 +553,13 @@ int lfm_tok_encode(const lfm_tok *t, const char *text, int len, int parse_specia
     return n_out;
 }
 
+static int hex_nibble(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'A' && ch <= 'F') return 10 + ch - 'A';
+    if (ch >= 'a' && ch <= 'f') return 10 + ch - 'a';
+    return -1;
+}
+
 int lfm_tok_decode(const lfm_tok *t, int32_t id, int skip_special, char *out, int cap) {
     if (!t || id < 0 || id >= t->n_vocab) return -1;
     const tok_entry *e = &t->vocab[id];
@@ -449,7 +567,15 @@ int lfm_tok_decode(const lfm_tok *t, int32_t id, int skip_special, char *out, in
         if (cap > 0) out[0] = 0;
         return 0;
     }
-    if (e->type >= 3) {
+    if (e->type == 6 && e->len == 6 && e->s[0] == '<' && e->s[1] == '0' && e->s[2] == 'x' && e->s[5] == '>') {
+        int hi = hex_nibble(e->s[3]), lo = hex_nibble(e->s[4]);
+        if (hi >= 0 && lo >= 0) {
+            if (cap > 1) out[0] = (char)(uint8_t)((hi << 4) | lo);
+            if (cap > 0) out[cap > 1 ? 1 : 0] = 0;
+            return 1;
+        }
+    }
+    if (e->type >= 3 && e->type != 6) {
         int n = (int)e->len;
         if (cap > 0) {
             int cpy = n < cap - 1 ? n : cap - 1;
@@ -459,6 +585,21 @@ int lfm_tok_decode(const lfm_tok *t, int32_t id, int skip_special, char *out, in
         return n;
     }
     int n_out = 0, off = 0, len = (int)e->len;
+    if (t->spm_bpe) {
+        while (off < len) {
+            if (off + 3 <= len && (uint8_t)e->s[off] == 0xE2 && (uint8_t)e->s[off + 1] == 0x96 && (uint8_t)e->s[off + 2] == 0x81) {
+                if (n_out + 1 < cap) out[n_out] = ' ';
+                n_out++;
+                off += 3;
+            } else {
+                if (n_out + 1 < cap) out[n_out] = e->s[off];
+                n_out++;
+                off++;
+            }
+        }
+        if (cap > 0) out[n_out < cap ? n_out : cap - 1] = 0;
+        return n_out;
+    }
     while (off < len) {
         uint32_t cp; int adv = utf8_next(e->s + off, len - off, &cp);
         off += adv;

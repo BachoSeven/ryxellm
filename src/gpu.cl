@@ -786,7 +786,7 @@ __kernel void postnorm_res(
     __global float *x, int ldx,
     __global const float *res, int ld_res,
     __global const float *w,
-    int n_tok, int E, float eps)
+    int n_tok, int E, float eps, float out_scale)
 {
     const int tok = (int)get_group_id(0);
     if (tok >= n_tok) return;
@@ -812,7 +812,7 @@ __kernel void postnorm_res(
     float inv_rms = rsqrt(slm_sum[0] / (float)E + eps);
 
     for (int i = lid; i < E; i += 64) {
-        xt[i] += (rt[i] * inv_rms) * w[i];
+        xt[i] = (xt[i] + (rt[i] * inv_rms) * w[i]) * out_scale;
     }
 }
 
@@ -930,7 +930,7 @@ __kernel void attn_qk_prep(
     __global half *kc,
     __global half *vc,
     int pos0, int win, int cap_a,
-    int n_tok, int H, int KV, int D, float eps)
+    int n_tok, int H, int KV, int D, float eps, int v_norm)
 {
     const int tok = (int)get_group_id(0);
     if (tok >= n_tok) return;
@@ -990,6 +990,18 @@ __kernel void attn_qk_prep(
             }
             inv_rms = rsqrt(sub_group_reduce_add(sum) * inv_d + eps);
         }
+        float inv_v_rms = 1.0f;
+        if (v_norm) {
+            float vsum = 0.0f;
+            for (int c = 0; c < nc; c++) {
+                int i0 = c * 64 + lane * 8;
+                float8 v0 = vload8(0, vh + i0);
+                float8 v1 = vload8(0, vh + i0 + h2);
+                float8 s2 = fma(v0, v0, v1 * v1);
+                vsum += s2.s0 + s2.s1 + s2.s2 + s2.s3 + s2.s4 + s2.s5 + s2.s6 + s2.s7;
+            }
+            inv_v_rms = rsqrt(sub_group_reduce_add(vsum) * inv_d + eps);
+        }
         const size_t off = ((size_t)slot * KV + kvh) * D;
         for (int c = 0; c < nc; c++) {
             int i0 = c * 64 + lane * 8;
@@ -1005,8 +1017,8 @@ __kernel void attn_qk_prep(
             }
             vstore8(convert_half8(fma(k0, cs, -k1 * sn)), 0, kc + off + i0);
             vstore8(convert_half8(fma(k0, sn,  k1 * cs)), 0, kc + off + i1);
-            vstore8(convert_half8(vload8(0, vh + i0)), 0, vc + off + i0);
-            vstore8(convert_half8(vload8(0, vh + i1)), 0, vc + off + i1);
+            vstore8(convert_half8(vload8(0, vh + i0) * inv_v_rms), 0, vc + off + i0);
+            vstore8(convert_half8(vload8(0, vh + i1) * inv_v_rms), 0, vc + off + i1);
         }
     }
 }
@@ -1790,7 +1802,7 @@ __kernel void fused_add_rmsnorm_f16(
     __global const float *post_w,
     __global const float *next_w,
     __global half *dst, int ld_dst,
-    int n_tok, int E, float eps)
+    int n_tok, int E, float eps, float out_scale)
 {
     const int tok = (int)get_group_id(0);
     if (tok >= n_tok) return;
@@ -1830,7 +1842,7 @@ __kernel void fused_add_rmsnorm_f16(
         float8 v = vload8(0, xt + i);
         float8 r = vload8(0, rt + i);
         float8 pw = vload8(0, post_w + i);
-        float8 new_v = v + (r * inv_rms_res) * pw;
+        float8 new_v = (v + (r * inv_rms_res) * pw) * out_scale;
         vstore8(new_v, 0, xt + i);
 
         sum_x = fma(new_v.s0, new_v.s0, sum_x); sum_x = fma(new_v.s1, new_v.s1, sum_x);

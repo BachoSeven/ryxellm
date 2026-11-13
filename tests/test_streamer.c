@@ -1070,6 +1070,38 @@ static void test_footer_spec_stats(void) {
     free(buf);
 }
 
+static void test_gemma4_think_channel_tags(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_set_think_tags(&st, "<|channel>thought\n", "<channel|>");
+    CHECK(st.in_think == 0);
+
+    /* Open tag split across tokens: "<|channel>", "thought\n" */
+    streamer_write(&st, "<|channel>", 10);
+    CHECK(st.in_think == 0);
+    streamer_write(&st, "thought\nNeed 2+2.", 17);
+    CHECK(st.in_think == 1);
+    CHECK(st.think_len > 0);
+    CHECK(strstr(st.think_buf, "Need 2+2.") != NULL);
+
+    /* Close tag split across chunks: "<chan", "nel|>Answer" */
+    streamer_write(&st, "<chan", 5);
+    CHECK(st.in_think == 1);
+    streamer_write(&st, "nel|>Answer", 11);
+    CHECK(st.in_think == 0);
+    streamer_finish(&st);
+    fclose(mem);
+    CHECK(strstr(buf, "Answer") != NULL);
+    CHECK(strstr(buf, "<|channel>") == NULL);
+    CHECK(strstr(buf, "<channel|>") == NULL);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1091,5 +1123,6 @@ int main(void) {
     test_sync_output_and_multiline_clear();
     test_line_tracker_reflow_and_redraw();
     test_footer_spec_stats();
+    test_gemma4_think_channel_tags();
     DONE("test_streamer");
 }

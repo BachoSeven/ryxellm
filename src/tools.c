@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "tools.h"
+#include "chat_fmt.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -21,8 +21,44 @@ static const char *READ_TOOLS_SCHEMA =
 "{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
 "</tools>";
 
+static const char *READ_TOOLS_SCHEMA_GEMMA4 =
+"<|tool>declaration:read_file{description:<|\"|>Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.<|\"|>,parameters:{properties:{end_line:{description:<|\"|>1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Relative or absolute path to the file<|\"|>,type:<|\"|>STRING<|\"|>},start_line:{description:<|\"|>1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:glob_files{description:<|\"|>Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum number of files to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Base directory to search in (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Glob pattern to match file paths<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:grep_files{description:<|\"|>Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum matches to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Directory or file path to search in (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Search pattern or regular expression (e.g. '^#+' for markdown headers)<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+
 const char *tools_read_schema(void) {
     return READ_TOOLS_SCHEMA;
+}
+
+const char *tools_read_schema_for_style(lfm_chat_style style) {
+    return (style == LFM_CHAT_GEMMA4) ? READ_TOOLS_SCHEMA_GEMMA4 : READ_TOOLS_SCHEMA;
+}
+
+void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
+    if (!fmt) return;
+    if (style == LFM_CHAT_GEMMA4) {
+        fmt->style = LFM_CHAT_GEMMA4;
+        fmt->turn_open_fmt = "<|turn>%s\n";
+        fmt->turn_close = "<turn|>\n";
+        fmt->asst_role = "model";
+        fmt->think_sys_marker = "<|think|>\n";
+        fmt->think_open = "<|channel>thought\n";
+        fmt->think_close = "<channel|>";
+        fmt->tool_open = "<|tool_call>";
+        fmt->tool_close = "<tool_call|>";
+        fmt->tool_resp_yield = "<|tool_response>";
+    } else {
+        fmt->style = LFM_CHAT_CHATML;
+        fmt->turn_open_fmt = "<|im_start|>%s\n";
+        fmt->turn_close = "<|im_end|>\n";
+        fmt->asst_role = "assistant";
+        fmt->think_sys_marker = NULL;
+        fmt->think_open = "<think>";
+        fmt->think_close = "</think>";
+        fmt->tool_open = "<tool_call>";
+        fmt->tool_close = "</tool_call>";
+        fmt->tool_resp_yield = NULL;
+    }
 }
 
 static void trim_quotes(char *s) {
@@ -41,8 +77,283 @@ static void trim_quotes(char *s) {
     }
 }
 
+/* ---------- Gemma-4 DSL tool-call parser: call:fn{k:<|"|>v<|"|>,n:123} ---------- */
+
+static void gemma4_trim_span(const char **s_io, const char **e_io) {
+    const char *s = *s_io, *e = *e_io;
+    while (s < e && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+    *s_io = s;
+    *e_io = e;
+}
+
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} g4_jbuf;
+
+static void g4_putc(g4_jbuf *b, char c) {
+    if (b->buf && b->len + 1 < b->cap) b->buf[b->len++] = c;
+}
+static void g4_puts(g4_jbuf *b, const char *s, size_t n) {
+    if (!b->buf) return;
+    size_t avail = (b->cap > b->len + 1) ? (b->cap - b->len - 1) : 0;
+    size_t cp = n < avail ? n : avail;
+    if (cp > 0) memcpy(b->buf + b->len, s, cp);
+    b->len += cp;
+}
+static void g4_put_json_str(g4_jbuf *b, const char *s, size_t n) {
+    g4_putc(b, '"');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') g4_puts(b, "\\\"", 2);
+        else if (c == '\\') g4_puts(b, "\\\\", 2);
+        else if (c == '\n') g4_puts(b, "\\n", 2);
+        else if (c == '\r') g4_puts(b, "\\r", 2);
+        else if (c == '\t') g4_puts(b, "\\t", 2);
+        else if (c < 0x20) {
+            char esc[8];
+            int k = snprintf(esc, sizeof esc, "\\u%04x", c);
+            if (k > 0) g4_puts(b, esc, (size_t)k);
+        } else g4_putc(b, (char)c);
+    }
+    g4_putc(b, '"');
+}
+
+/* Scan end of one Gemma-4 value (handling <|"|>...<|"|> and nested {}/[]).
+ * Sets *val_next to position right after the value (before ',' or '}'). */
+static void gemma4_scan_value(const char *s, const char *end, const char **val_end,
+                              int *is_g4_str) {
+    *is_g4_str = 0;
+    if ((size_t)(end - s) >= 5 && !memcmp(s, "<|\"|>", 5)) {
+        *is_g4_str = 1;
+        const char *q = s + 5;
+        const char *close = memmem(q, (size_t)(end - q), "<|\"|>", 5);
+        *val_end = close ? (close + 5) : end;
+        return;
+    }
+    int depth = 0;
+    const char *p = s;
+    while (p < end) {
+        if ((size_t)(end - p) >= 5 && !memcmp(p, "<|\"|>", 5)) {
+            const char *close = memmem(p + 5, (size_t)(end - (p + 5)), "<|\"|>", 5);
+            if (!close) { p = end; break; }
+            p = close + 5;
+            continue;
+        }
+        if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']') {
+            if (depth == 0) break;
+            depth--;
+            if (depth == 0) { p++; break; }
+        } else if (*p == ',' && depth == 0) {
+            break;
+        }
+        p++;
+    }
+    *val_end = p;
+}
+
+static void gemma4_emit_json_value(g4_jbuf *jb, const char *s, const char *end) {
+    gemma4_trim_span(&s, &end);
+    if (s >= end) { g4_puts(jb, "null", 4); return; }
+    size_t len = (size_t)(end - s);
+    if (len >= 10 && !memcmp(s, "<|\"|>", 5) && !memcmp(end - 5, "<|\"|>", 5)) {
+        g4_put_json_str(jb, s + 5, len - 10);
+        return;
+    }
+    if ((s[0] == '"' && end[-1] == '"') && len >= 2) {
+        g4_put_json_str(jb, s + 1, len - 2);
+        return;
+    }
+    if (s[0] == '{' && end[-1] == '}' && len >= 2) {
+        g4_putc(jb, '{');
+        const char *p = s + 1, *lim = end - 1;
+        int first = 1;
+        while (p < lim) {
+            while (p < lim && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+            if (p >= lim) break;
+            const char *ks = p;
+            const char *colon = NULL;
+            while (p < lim) {
+                if ((size_t)(lim - p) >= 5 && !memcmp(p, "<|\"|>", 5)) {
+                    const char *c2 = memmem(p + 5, (size_t)(lim - (p + 5)), "<|\"|>", 5);
+                    if (!c2) { p = lim; break; }
+                    p = c2 + 5;
+                    continue;
+                }
+                if (*p == ':') { colon = p; break; }
+                p++;
+            }
+            if (!colon) break;
+            const char *ke = colon;
+            gemma4_trim_span(&ks, &ke);
+            if ((size_t)(ke - ks) >= 10 && !memcmp(ks, "<|\"|>", 5) && !memcmp(ke - 5, "<|\"|>", 5)) {
+                ks += 5; ke -= 5;
+            }
+            const char *vs = colon + 1;
+            while (vs < lim && (*vs == ' ' || *vs == '\t' || *vs == '\r' || *vs == '\n')) vs++;
+            const char *ve = vs;
+            int is_str = 0;
+            gemma4_scan_value(vs, lim, &ve, &is_str);
+            if (!first) g4_putc(jb, ',');
+            first = 0;
+            g4_put_json_str(jb, ks, (size_t)(ke - ks));
+            g4_putc(jb, ':');
+            gemma4_emit_json_value(jb, vs, ve);
+            p = ve;
+        }
+        g4_putc(jb, '}');
+        return;
+    }
+    if (s[0] == '[' && end[-1] == ']' && len >= 2) {
+        g4_putc(jb, '[');
+        const char *p = s + 1, *lim = end - 1;
+        int first = 1;
+        while (p < lim) {
+            while (p < lim && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+            if (p >= lim) break;
+            const char *ve = p;
+            int is_str = 0;
+            gemma4_scan_value(p, lim, &ve, &is_str);
+            if (!first) g4_putc(jb, ',');
+            first = 0;
+            gemma4_emit_json_value(jb, p, ve);
+            p = ve;
+        }
+        g4_putc(jb, ']');
+        return;
+    }
+    if ((len == 4 && !memcmp(s, "true", 4)) ||
+        (len == 5 && !memcmp(s, "false", 5)) ||
+        (len == 4 && !memcmp(s, "null", 4))) {
+        g4_puts(jb, s, len);
+        return;
+    }
+    /* Check numeric literal */
+    int is_num = (len > 0);
+    for (size_t i = 0; i < len && is_num; i++) {
+        char c = s[i];
+        if (!isdigit((unsigned char)c) && c != '-' && c != '+' && c != '.' && c != 'e' && c != 'E') is_num = 0;
+    }
+    if (is_num) g4_puts(jb, s, len);
+    else g4_put_json_str(jb, s, len);
+}
+
+static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
+                            tool_call *call, char *json_out, size_t json_cap) {
+    if (call) memset(call, 0, sizeof *call);
+    const char *start = text;
+    const char *end = text + len;
+    const char *tag = memmem(start, (size_t)(end - start), "<|tool_call>", 12);
+    if (tag) {
+        start = tag + 12;
+        const char *close = memmem(start, (size_t)(end - start), "<tool_call|>", 12);
+        if (!close && !streaming) return 0;
+        if (close) end = close;
+    }
+    gemma4_trim_span(&start, &end);
+    if ((size_t)(end - start) < 5 || memcmp(start, "call:", 5) != 0) return 0;
+    const char *fn_start = start + 5;
+    while (fn_start < end && (*fn_start == ' ' || *fn_start == '\t')) fn_start++;
+    const char *brace = memchr(fn_start, '{', (size_t)(end - fn_start));
+    const char *fn_end = brace ? brace : end;
+    while (fn_end > fn_start && (fn_end[-1] == ' ' || fn_end[-1] == '\t' || fn_end[-1] == '\r' || fn_end[-1] == '\n')) fn_end--;
+    size_t fn_len = (size_t)(fn_end - fn_start);
+    if (fn_len == 0) return 0;
+    if (call) {
+        size_t cp = fn_len < sizeof call->func_name ? fn_len : sizeof call->func_name - 1;
+        memcpy(call->func_name, fn_start, cp);
+        call->func_name[cp] = 0;
+    }
+    if (!brace) {
+        if (json_out && json_cap > 2) snprintf(json_out, json_cap, "{}");
+        return streaming ? 1 : 0;
+    }
+    const char *close_brace = NULL;
+    if (end > brace && end[-1] == '}') close_brace = end - 1;
+    if (!close_brace && !streaming) return 0;
+
+    if (json_out && json_cap > 0) {
+        g4_jbuf jb = { json_out, 0, json_cap };
+        gemma4_emit_json_value(&jb, brace, close_brace ? close_brace + 1 : end);
+        if (jb.len == 0) g4_puts(&jb, "{}", 2);
+        if (jb.len < jb.cap) jb.buf[jb.len] = 0;
+        else if (jb.cap > 0) jb.buf[jb.cap - 1] = 0;
+    }
+    if (!call) return 1;
+
+    const char *p = brace + 1;
+    const char *lim = close_brace ? close_brace : end;
+    while (p < lim && call->n_params < LFMX_MAX_TOOL_PARAMS) {
+        while (p < lim && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+        if (p >= lim) break;
+        const char *ks = p;
+        const char *colon = NULL;
+        while (p < lim) {
+            if ((size_t)(lim - p) >= 5 && !memcmp(p, "<|\"|>", 5)) {
+                const char *c2 = memmem(p + 5, (size_t)(lim - (p + 5)), "<|\"|>", 5);
+                if (!c2) { p = lim; break; }
+                p = c2 + 5;
+                continue;
+            }
+            if (*p == ':') { colon = p; break; }
+            p++;
+        }
+        if (!colon) break;
+        const char *ke = colon;
+        gemma4_trim_span(&ks, &ke);
+        if ((size_t)(ke - ks) >= 10 && !memcmp(ks, "<|\"|>", 5) && !memcmp(ke - 5, "<|\"|>", 5)) {
+            ks += 5; ke -= 5;
+        }
+        size_t klen = (size_t)(ke - ks);
+        const char *vs = colon + 1;
+        while (vs < lim && (*vs == ' ' || *vs == '\t' || *vs == '\r' || *vs == '\n')) vs++;
+        const char *ve = vs;
+        int is_str = 0;
+        gemma4_scan_value(vs, lim, &ve, &is_str);
+        if (klen > 0 && klen < sizeof call->params[0].name) {
+            tool_param *tp = &call->params[call->n_params++];
+            memcpy(tp->name, ks, klen);
+            tp->name[klen] = 0;
+            const char *raw_s = vs, *raw_e = ve;
+            if (is_str && (size_t)(raw_e - raw_s) >= 5 && !memcmp(raw_s, "<|\"|>", 5)) {
+                raw_s += 5;
+                if ((size_t)(raw_e - raw_s) >= 5 && !memcmp(raw_e - 5, "<|\"|>", 5)) raw_e -= 5;
+            } else {
+                gemma4_trim_span(&raw_s, &raw_e);
+            }
+            size_t vlen = (size_t)(raw_e - raw_s);
+            if (vlen >= sizeof tp->value) vlen = sizeof tp->value - 1;
+            memcpy(tp->value, raw_s, vlen);
+            tp->value[vlen] = 0;
+        }
+        p = ve;
+    }
+    return call->func_name[0] != 0;
+}
+
+int tools_gemma4_call_to_json(const char *body, size_t body_len,
+                              char *name_out, size_t name_cap,
+                              char *json_out, size_t json_cap) {
+    if (!body || body_len == 0) return 0;
+    tool_call tc;
+    int rc = parse_gemma4_dsl(body, body_len, 0, &tc, json_out, json_cap);
+    if (!rc) return 0;
+    if (name_out && name_cap > 0) {
+        snprintf(name_out, name_cap, "%s", tc.func_name);
+    }
+    return 1;
+}
+
 int tools_parse_call(const char *text, tool_call *call) {
     memset(call, 0, sizeof *call);
+    if (!text) return 0;
+    const char *g4 = strstr(text, "<|tool_call>");
+    if (g4) {
+        return parse_gemma4_dsl(g4, strlen(g4), 0, call, NULL, 0);
+    }
     const char *tc_start = strstr(text, "<tool_call>");
     if (!tc_start) return 0;
     const char *tc_end = strstr(tc_start, "</tool_call>");
@@ -117,6 +428,12 @@ int tools_parse_call(const char *text, tool_call *call) {
 
 int tools_parse_streaming(const char *text, tool_call *call) {
     memset(call, 0, sizeof *call);
+    if (!text) return 0;
+    const char *g4 = strstr(text, "<|tool_call>");
+    if (g4 || !strncmp(text, "call:", 5)) {
+        const char *s = g4 ? g4 : text;
+        return parse_gemma4_dsl(s, strlen(s), 1, call, NULL, 0);
+    }
     const char *tc_start = strstr(text, "<tool_call>");
     if (!tc_start) tc_start = text;
 

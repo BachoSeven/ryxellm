@@ -1,4 +1,4 @@
-#include "../src/tools.h"
+#include "../src/chat_fmt.h"
 #include "check.h"
 #include <string.h>
 #include <unistd.h>
@@ -366,11 +366,59 @@ static void test_exec_grep(void) {
     }
 }
 
+static void test_gemma4_tools_and_fmt(void) {
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(LFM_CHAT_GEMMA4, &fmt);
+    CHECK(fmt.style == LFM_CHAT_GEMMA4);
+    CHECK(!strcmp(fmt.asst_role, "model"));
+    CHECK(!strcmp(fmt.think_open, "<|channel>thought\n"));
+    CHECK(!strcmp(fmt.think_close, "<channel|>"));
+    CHECK(!strcmp(fmt.tool_open, "<|tool_call>"));
+    CHECK(!strcmp(fmt.tool_close, "<tool_call|>"));
+    CHECK(!strcmp(fmt.tool_resp_yield, "<|tool_response>"));
+
+    const char *schema = tools_read_schema_for_style(LFM_CHAT_GEMMA4);
+    CHECK(strstr(schema, "<|tool>declaration:read_file{") != NULL);
+    CHECK(strstr(schema, "declaration:glob_files{") != NULL);
+    CHECK(strstr(schema, "declaration:grep_files{") != NULL);
+    CHECK(strstr(schema, "<|\"|>") != NULL);
+
+    /* Full Gemma-4 DSL tool call with commas and quotes inside string value */
+    const char *g4_call =
+        "<|channel>thought\nLet me check.<channel|>"
+        "<|tool_call>call:grep_files{include_ignored:false,limit:5,path:<|\"|>src,tools<|\"|>,pattern:<|\"|>a\"b\\c<|\"|>}<tool_call|>";
+    tool_call tc;
+    CHECK(tools_parse_call(g4_call, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "grep_files"));
+    CHECK(tc.n_params == 4);
+    CHECK(!strcmp(tool_get_param(&tc, "include_ignored", ""), "false"));
+    CHECK(!strcmp(tool_get_param(&tc, "limit", ""), "5"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src,tools"));
+    CHECK(!strcmp(tool_get_param(&tc, "pattern", ""), "a\"b\\c"));
+
+    /* Streaming partial Gemma-4 DSL */
+    const char *g4_partial = "<|tool_call>call:read_file{path:<|\"|>src/tools.h";
+    CHECK(tools_parse_call(g4_partial, &tc) == 0);
+    CHECK(tools_parse_streaming(g4_partial, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/tools.h"));
+
+    /* JSON conversion */
+    char nm[64] = {0}, js[512] = {0};
+    CHECK(tools_gemma4_call_to_json(g4_call, strlen(g4_call), nm, sizeof nm, js, sizeof js) == 1);
+    CHECK(!strcmp(nm, "grep_files"));
+    CHECK(strstr(js, "\"include_ignored\":false") != NULL);
+    CHECK(strstr(js, "\"limit\":5") != NULL);
+    CHECK(strstr(js, "\"path\":\"src,tools\"") != NULL);
+    CHECK(strstr(js, "\"pattern\":\"a\\\"b\\\\c\"") != NULL);
+}
+
 int main(void) {
     test_schema();
     test_parse();
     test_exec_read_file();
     test_exec_glob();
     test_exec_grep();
+    test_gemma4_tools_and_fmt();
     DONE("test_tools");
 }

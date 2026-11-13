@@ -84,5 +84,70 @@ int main(void) {
     CHECK(lfm_tok_decode(tk, 269, 1, sp, sizeof sp) == 7 && !strcmp(sp, "<think>"));
 
     lfm_tok_free(tk); gguf_close(&g); remove(path);
+
+    /* SPM-style BPE (Gemma-4): U+2581 whitespace, newline splitting, <0xXX> fallback, eot_token_id */
+    {
+        const char *spath = "build/test-tok-spm.gguf";
+        const char *svoc[] = {
+            "<pad>", "<eos>", "<bos>", "<unk>", "<turn|>", "<|turn>", "<|channel>", "<channel|>",
+            "Hello", "\xe2\x96\x81world", "!", "\n", "\n\n",
+            "<0xF0>", "<0x9F>", "<0x9A>", "<0x80>",
+            "H", "e", "l", "o", "\xe2\x96\x81", "w", "r", "d",
+            "He", "Hel", "Hell", "\xe2\x96\x81w", "\xe2\x96\x81wo", "\xe2\x96\x81wor", "\xe2\x96\x81worl"
+        };
+        const int nv = (int)(sizeof svoc / sizeof *svoc);
+        const char *smerges[] = {
+            "H e", "He l", "Hel l", "Hell o",
+            "\xe2\x96\x81 w", "\xe2\x96\x81w o", "\xe2\x96\x81wo r", "\xe2\x96\x81wor l", "\xe2\x96\x81worl d",
+            "\n \n"
+        };
+        const int nm = (int)(sizeof smerges / sizeof *smerges);
+        FILE *f = fopen(spath, "wb");
+        fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, 0); w64(f, 7);
+        wstr(f, "tokenizer.ggml.model"); w32(f, GV_STR); wstr(f, "gemma4");
+        wstr(f, "tokenizer.ggml.bos_token_id"); w32(f, GV_U32); w32(f, 2);
+        wstr(f, "tokenizer.ggml.eos_token_id"); w32(f, GV_U32); w32(f, 1);
+        wstr(f, "tokenizer.ggml.eot_token_id"); w32(f, GV_U32); w32(f, 4);
+        wstr(f, "tokenizer.ggml.tokens"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)nv);
+        for (int i = 0; i < nv; i++) wstr(f, svoc[i]);
+        wstr(f, "tokenizer.ggml.token_type"); w32(f, GV_ARR); w32(f, GV_I32); w64(f, (uint64_t)nv);
+        for (int i = 0; i < nv; i++) {
+            int32_t tp = (i <= 5) ? 3 : (i <= 7) ? 4 : (i >= 13 && i <= 16) ? 6 : 1;
+            w32(f, (uint32_t)tp);
+        }
+        wstr(f, "tokenizer.ggml.merges"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)nm);
+        for (int i = 0; i < nm; i++) wstr(f, smerges[i]);
+        char pad[32] = { 0 }; fwrite(pad, 1, sizeof pad, f);
+        fclose(f);
+
+        CHECK_MSG(gguf_open(&g, spath, err, sizeof err) == 0, "%s", err);
+        tk = lfm_tok_new(&g);
+        CHECK(tk != NULL);
+        CHECK(lfm_tok_bos(tk) == 2 && lfm_tok_eos(tk) == 1 && lfm_tok_eot(tk) == 4);
+        CHECK(lfm_tok_add_bos(tk) == 1 && lfm_tok_is_eos(tk, 4));
+
+        const char *smsg = "<|turn>Hello world!\n\n\xf0\x9f\x9a\x80<|channel><channel|><turn|>";
+        n = lfm_tok_encode(tk, smsg, -1, 1, ids, 64);
+        /* Expected: <|turn>(5), Hello(8), _world(9), !(10), \n\n(12), <0xF0..80>(13..16), <|channel>(6), <channel|>(7), <turn|>(4) */
+        CHECK_MSG(n == 12, "spm encoded n=%d (expected 12)", n);
+        CHECK(ids[0] == 5 && ids[1] == 8 && ids[2] == 9 && ids[3] == 10 && ids[4] == 12);
+        CHECK(ids[5] == 13 && ids[6] == 14 && ids[7] == 15 && ids[8] == 16);
+        CHECK(ids[9] == 6 && ids[10] == 7 && ids[11] == 4);
+
+        pos = 0;
+        for (int i = 0; i < n; i++) {
+            int k = lfm_tok_decode(tk, ids[i], 0, out + pos, (int)sizeof out - pos);
+            CHECK(k >= 0);
+            pos += k;
+        }
+        out[pos] = 0;
+        CHECK_MSG(strcmp(out, smsg) == 0, "spm round-trip got '%s' vs '%s'", out, smsg);
+        /* skip_special=1 keeps type==4 (<|channel>) and type==6 (<0xXX>) while skipping type==3 (<turn|>) */
+        CHECK(lfm_tok_decode(tk, 4, 1, sp, sizeof sp) == 0);
+        CHECK(lfm_tok_decode(tk, 6, 1, sp, sizeof sp) == 10 && !strcmp(sp, "<|channel>"));
+        CHECK(lfm_tok_decode(tk, 13, 1, sp, sizeof sp) == 1 && (uint8_t)sp[0] == 0xF0);
+
+        lfm_tok_free(tk); gguf_close(&g); remove(spath);
+    }
     DONE("test_tok");
 }

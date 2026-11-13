@@ -17,6 +17,7 @@ tests/test_tools
 tests/test_streamer
 tests/test_serve
 tests/test_spec
+tests/test_vision
 
 bench/bench_kernels
 bench/bench_attn_flash

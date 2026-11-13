@@ -17,6 +17,7 @@ int32_t lfm_tok_eos(const lfm_tok *t);
 int32_t lfm_tok_im_start(const lfm_tok *t);
 int32_t lfm_tok_im_end(const lfm_tok *t);
 int32_t lfm_tok_eot(const lfm_tok *t);
+int     lfm_tok_add_bos(const lfm_tok *t);
 int     lfm_tok_is_eos(const lfm_tok *t, int32_t id);
 int     lfm_tok_is_special(const lfm_tok *t, int32_t id);
 

@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     CHECK(lfm_plan_from_tensors(T, n, &c, err, sizeof err) != 0);
     CHECK(strstr(err, "attn_gate") != NULL);
     T[j] = save;
-    save = T[0]; T[0].type = GT_Q4_0;                         /* wrong embedding type */
+    save = T[0]; T[0].type = GT_F32;                         /* wrong embedding type */
     CHECK(lfm_plan_from_tensors(T, n, &c, err, sizeof err) != 0);
     T[0] = save;
     CHECK(lfm_plan_from_tensors(T, n, &c, err, sizeof err) == 0);

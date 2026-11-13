@@ -257,6 +257,73 @@ static void bench_barrier(void) {
 }
 
 typedef struct {
+    int tp, use4, V, nb;
+    const void *w;
+    const block_q8 *a;
+    float *out;
+    dot_q4_fn f1;
+    dot4_q4_fn f4;
+} head_q4_q8_job_t;
+
+static void head_q4_q8_job(void *ctx, int tid, int nt) {
+    head_q4_q8_job_t *j = ctx;
+    int lo, hi, nb = j->nb;
+    pool_range(j->V, tid, nt, 4, &lo, &hi);
+    if (j->tp == GT_Q4_0) {
+        const block_q4_0 *w = j->w;
+        int r = lo;
+        if (j->use4) {
+            for (; r + 4 <= hi; r += 4) j->f4(nb, w + (size_t)r * nb, nb, j->a, j->out + r);
+        }
+        for (; r < hi; r++) j->out[r] = j->f1(nb, w + (size_t)r * nb, j->a);
+    } else {
+        const block_q8_0 *w = j->w;
+        int r = lo;
+        if (j->use4) {
+            for (; r + 4 <= hi; r += 4) dot4_q8_0_q8(nb, w + (size_t)r * nb, nb, j->a, j->out + r);
+        }
+        for (; r < hi; r++) j->out[r] = dot_q8_0_q8(nb, w + (size_t)r * nb, j->a);
+    }
+}
+
+static void bench_head_q4_q8(void) {
+    enum { V = 262144, E = 3840, NB = E / 32 };
+    int nt = pool_default_threads();
+    pool *p = pool_create(nt, 1);
+    float *x = aligned_alloc(64, (size_t)E * sizeof(float));
+    for (int i = 0; i < E; i++) x[i] = 0.01f * (float)((i % 64) - 32);
+    block_q8 *xq = aligned_alloc(64, (size_t)NB * sizeof(block_q8));
+    quantize_q8(x, xq, E);
+    float *out = aligned_alloc(64, (size_t)V * sizeof(float));
+
+    for (int ti = 0; ti < 2; ti++) {
+        int tp = ti == 0 ? GT_Q4_0 : GT_Q8_0;
+        size_t bsz = tp == GT_Q4_0 ? sizeof(block_q4_0) : sizeof(block_q8_0);
+        size_t bytes = (size_t)V * NB * bsz;
+        void *w = aligned_alloc(64, bytes);
+        memset(w, 0x2a, bytes);
+        head_q4_q8_job_t j = { tp, 0, V, NB, w, xq, out, quant_pick_q4_kernel(NULL), quant_pick_q4_kernel4() };
+        for (int use4 = 0; use4 < 2; use4++) {
+            j.use4 = use4;
+            pool_run(p, head_q4_q8_job, &j);
+            double best = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now();
+                pool_run(p, head_q4_q8_job, &j);
+                double dt = now() - t0;
+                if (dt < best) best = dt;
+            }
+            sink += out[0] + out[V - 1];
+            printf("  %s head stream 262k E=3840 (%s), %d threads: %6.2f GB/s  (%.2f ms)\n",
+                   tp == GT_Q4_0 ? "q4_0" : "q8_0", use4 ? "dot4" : "dot1", nt,
+                   (double)bytes / best / 1e9, best * 1e3);
+        }
+        free(w);
+    }
+    pool_destroy(p); free(x); free(xq); free(out);
+}
+
+typedef struct {
     int type;
     const uint8_t *qs;
     const uint16_t *d;
@@ -468,6 +535,6 @@ static void bench_gpu_xmx(void) {
 int main(void) {
     printf("lfmx kernel micro-benchmarks (cpus online: %ld, default fast: %d)\n", sysconf(_SC_NPROCESSORS_ONLN), pool_default_threads());
     bench_bandwidth(); bench_dot_cached(); bench_dot_stream(); bench_q6k_row(); bench_q6k_stream();
-    bench_new_cpu_kernels(); bench_act_cpu(); bench_gpu_xmx(); bench_barrier();
+    bench_head_q4_q8(); bench_new_cpu_kernels(); bench_act_cpu(); bench_gpu_xmx(); bench_barrier();
     return 0;
 }

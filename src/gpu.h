@@ -47,6 +47,8 @@ int lfm_gpu_silu_mul_quant(lfm_gpu *g, const float *gate, int ld_gate, const flo
                            block_q8 *qa, int qstride, int n_tok, int FF);
 int lfm_gpu_act_mul_quant(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
                           block_q8 *qa, int qstride, int n_tok, int FF, int act_type);
+int lfm_gpu_postnorm_res_scale(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
+                               const float *w, int n_tok, int E, float eps, float out_scale);
 int lfm_gpu_postnorm_res(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
                          const float *w, int n_tok, int E, float eps);
 int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
@@ -59,6 +61,10 @@ int lfm_gpu_mm_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                          const void *ha, int ld_ha, int n_tok);
 int lfm_gpu_rmsnorm_f16(lfm_gpu *g, const float *x, int ldx, const float *w,
                         void *dst, int ld_dst, int n_tok, int E, float eps);
+int lfm_gpu_fused_add_rmsnorm_scale_f16(lfm_gpu *g, float *x, int ldx,
+                                        const float *res, int ld_res,
+                                        const float *post_w, const float *next_w,
+                                        void *dst, int ld_dst, int n_tok, int E, float eps, float out_scale);
 int lfm_gpu_fused_add_rmsnorm_f16(lfm_gpu *g, float *x, int ldx,
                                   const float *res, int ld_res,
                                   const float *post_w, const float *next_w,
@@ -77,6 +83,11 @@ int lfm_gpu_quant_f16(lfm_gpu *g, const float *src, int ld_src,
                       void *dst, int ld_dst, int n_tok, int K);
 int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, void *out, int ld_out,
                        float *conv_state, const float *conv_w, int n_tok, int E, int K);
+int lfm_gpu_attn_qk_prep_ex(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
+                            const float *v, int ld_v, const float *q_norm, const float *k_norm,
+                            const float *ifreq, void *kc, void *vc,
+                            int pos0, int win, int cap_a,
+                            int n_tok, int H, int KV, int D, float eps, int v_norm);
 int lfm_gpu_attn_qk_prep(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
                          const float *v, int ld_v, const float *q_norm, const float *k_norm,
                          const float *ifreq, void *kc, void *vc,

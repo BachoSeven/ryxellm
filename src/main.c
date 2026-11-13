@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "engine.h"
 #include "tok.h"
-#include "tools.h"
+#include "chat_fmt.h"
 #include "streamer.h"
 #include "serve.h"
 #include "vision.h"
@@ -557,8 +557,13 @@ static int cmd_run(lfm_model *m, const opts *o) {
         int cap = (int)strlen(o->prompt) + 16;
         ids = malloc(sizeof(int32_t) * (size_t)cap);
         int off = 0;
-        if (lfm_tok_bos(tk) >= 0) ids[off++] = lfm_tok_bos(tk);
+        int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
+        if (bos >= 0) ids[off++] = bos;
         int k = lfm_tok_encode(tk, o->prompt, -1, 1, ids + off, cap - off);
+        if (bos >= 0 && k > 0 && ids[off] == bos) {
+            memmove(ids, ids + 1, sizeof(int32_t) * (size_t)k);
+            off = 0;
+        }
         n = k >= 0 ? off + k : -1;
     }
     if (n < 1) { fprintf(stderr, "run needs -p PROMPT or --ids a,b,c\n"); free(ids); lfm_tok_free(tk); return 2; }
@@ -907,8 +912,10 @@ static void chat_emit_token_text(chat_streamer *st, chat_turn *cur_turn, const c
         }
         streamer_write(st, buf, bl);
         if (was_in_think && !st->in_think && !in_tool_call) {
-            const char *ct = strstr(buf, "</think>");
-            const char *after = ct ? (ct + 8) : NULL;
+            const char *tclose = streamer_think_close(st);
+            size_t tclose_len = strlen(tclose);
+            const char *ct = strstr(buf, tclose);
+            const char *after = ct ? (ct + tclose_len) : NULL;
             if (!after) {
                 const char *gt = memchr(buf, '>', (size_t)bl);
                 if (gt) after = gt + 1;
@@ -1577,6 +1584,23 @@ static int stage_image_clipboard(const lfm_vision *vis, staged_img_t *staged, in
     return 0;
 }
 
+static lfm_chat_style model_chat_style(const lfm_model *m) {
+    return (m && m->cfg.arch == ARCH_GEMMA4) ? LFM_CHAT_GEMMA4 : LFM_CHAT_CHATML;
+}
+
+static const char *chat_user_open(const lfm_chat_fmt *fmt) {
+    return (fmt && fmt->style == LFM_CHAT_GEMMA4) ? "<|turn>user\n" : "<|im_start|>user\n";
+}
+
+static const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think) {
+    if (fmt && fmt->style == LFM_CHAT_GEMMA4) {
+        return think ? "<turn|>\n<|turn>model\n"
+                     : "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+    }
+    return think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
+                 : "<|im_end|>\n<|im_start|>assistant\n<think></think>";
+}
+
 static int cmd_chat(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
@@ -1638,7 +1662,10 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     float *spec_lg = malloc(sizeof(float) * (size_t)V * (max_draft + 1));
     float *conv_snaps = malloc(conv_bytes * (max_draft + 1));
 
-    int32_t bos = lfm_tok_bos(tk);
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(model_chat_style(m), &fmt);
+
+    int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
     if (bos >= 0) {
         lfm_sampler_accept(&sp, bos);
         chat_push_token(&cs, bos);
@@ -1646,16 +1673,24 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     }
     int has_tools = (o->tools && !strcmp(o->tools, "read"));
     cs.has_tools = has_tools;
-    if (has_tools || (o->system && *o->system)) {
-        feed_text(s, tk, "<|im_start|>system\n", NULL, &sp);
-        if (has_tools) {
-            feed_text(s, tk, tools_read_schema(), NULL, &sp);
-            feed_text(s, tk, "\n", NULL, &sp);
+    if ((fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
+        char sys_open[32];
+        snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
+        feed_text(s, tk, sys_open, NULL, &sp);
+        if (fmt.think_sys_marker && think) {
+            feed_text(s, tk, fmt.think_sys_marker, NULL, &sp);
         }
-        if (o->system && *o->system) {
+        if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) {
             feed_text(s, tk, o->system, NULL, &sp);
         }
-        feed_text(s, tk, "<|im_end|>\n", NULL, &sp);
+        if (has_tools) {
+            feed_text(s, tk, tools_read_schema_for_style(fmt.style), NULL, &sp);
+            if (fmt.style == LFM_CHAT_CHATML) feed_text(s, tk, "\n", NULL, &sp);
+        }
+        if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) {
+            feed_text(s, tk, o->system, NULL, &sp);
+        }
+        feed_text(s, tk, fmt.turn_close, NULL, &sp);
     }
     lfm_ckpt *base_ckpt = lfm_ckpt_save(s);
     lfm_sampler base_sp = sp;
@@ -1670,10 +1705,14 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         cs.conv_lines = line_tracker_phys_rows(&cs.lines, cs.cols);
     }
 
-    int32_t tc_start_tok = -1, tc_end_tok = -1;
+    int32_t tc_start_tok = -1, tc_end_tok = -1, tc_yield_tok = -1;
     if (has_tools) {
-        lfm_tok_encode(tk, "<tool_call>", 11, 1, &tc_start_tok, 1);
-        lfm_tok_encode(tk, "</tool_call>", 12, 1, &tc_end_tok, 1);
+        if (lfm_tok_encode(tk, fmt.tool_open, (int)strlen(fmt.tool_open), 1, &tc_start_tok, 1) != 1) tc_start_tok = -1;
+        if (lfm_tok_encode(tk, fmt.tool_close, (int)strlen(fmt.tool_close), 1, &tc_end_tok, 1) != 1) tc_end_tok = -1;
+        if (fmt.tool_resp_yield &&
+            lfm_tok_encode(tk, fmt.tool_resp_yield, (int)strlen(fmt.tool_resp_yield), 1, &tc_yield_tok, 1) != 1) {
+            tc_yield_tok = -1;
+        }
     }
 
     char hist_path[1024] = { 0 };
@@ -1962,17 +2001,17 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         st_pp.raw = raw;
         st_pp.disp_mode = cs.mode;
         if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
+        const char *uopen = chat_user_open(&fmt);
         const char *p_texts[3] = {
-            "<|im_start|>user\n",
+            uopen,
             line,
-            think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
-                  : "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            chat_user_to_asst_suffix(&fmt, think)
         };
         if (tty) chat_term_enter_raw();
         double t0 = now();
         int rc = 0;
         if (n_staged > 0 && vis) {
-            rc = feed_text(s, tk, "<|im_start|>user\n", NULL, &sp);
+            rc = feed_text(s, tk, uopen, NULL, &sp);
             int32_t vs_tok = -1, ve_tok = -1;
             lfm_tok_encode(tk, "<|vision_start|>", 16, 1, &vs_tok, 1);
             lfm_tok_encode(tk, "<|vision_end|>", 14, 1, &ve_tok, 1);
@@ -2054,7 +2093,9 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
         chat_streamer st;
         double pp_speed0 = (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0;
-        streamer_init(&st, stdout, tty, think, raw, pp_toks, pp_speed0, ctx, (int (*)(const void *))lfm_session_pos, s, t1);
+        int init_think = (fmt.style == LFM_CHAT_GEMMA4) ? 0 : think;
+        streamer_init(&st, stdout, tty, init_think, raw, pp_toks, pp_speed0, ctx, (int (*)(const void *))lfm_session_pos, s, t1);
+        streamer_set_think_tags(&st, fmt.think_open, fmt.think_close);
         st.disp_mode = cs.mode;
         st.lt = &cs.lines;
         st.conv_lines = cs.conv_lines;
@@ -2086,12 +2127,15 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             st.gen = gen;
             int32_t tok = lfm_sample(&sp, lg, V);
             int is_eos = lfm_tok_is_eos(tk, tok);
-            if (is_eos && !in_tool_call) {
-                if (st.in_think) {
-                    /* If model hits EOS while still inside <think>, close the think block
-                     * and feed </think>\n to give the model a chance to generate its answer. */
+            int is_tool_yield = (has_tools && n_pending_calls > 0 && tc_yield_tok >= 0 && tok == tc_yield_tok);
+            if ((is_eos || is_tool_yield) && !in_tool_call) {
+                if (is_eos && tty && st.in_think) {
+                    /* If model hits EOS while still inside think block, close think tag
+                     * and feed think_close + newline to give the model a chance to generate its answer. */
+                    char close_buf[32];
+                    snprintf(close_buf, sizeof close_buf, "%s\n", fmt.think_close);
                     streamer_finish_think(&st);
-                    if (feed_text(s, tk, "</think>\n", lg, &sp) != 0) {
+                    if (feed_text(s, tk, close_buf, lg, &sp) != 0) {
                         gen++; hit_eos = 1; break;
                     }
                     continue;
@@ -2113,25 +2157,28 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                                                (t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0, ctx,
                                                (int (*)(const void *))lfm_session_pos, s, t1, gen);
                     } else if (st.raw || !tty) {
-                        for (int pi = 0; pi < n_pending_calls; pi++) {
-                            if (pi == 0) {
-                                fputs("<|im_end|>\n<|im_start|>tool\n<tool_response>\n", stdout);
-                            } else {
-                                fputs("<|im_start|>tool\n<tool_response>\n", stdout);
+                        if (fmt.style == LFM_CHAT_GEMMA4) {
+                            for (int pi = 0; pi < n_pending_calls; pi++) {
+                                fprintf(stdout, "<|tool_response>response:%s{value:<|\"|>%s<|\"|>}<tool_response|>",
+                                        pending_calls[pi].tc.func_name, pending_res[pi] ? pending_res[pi] : "");
                             }
-                            if (pending_res[pi]) {
-                                fputs(pending_res[pi], stdout);
-                                size_t rlen = strlen(pending_res[pi]);
-                                if (rlen == 0 || pending_res[pi][rlen - 1] != '\n') {
-                                    fputc('\n', stdout);
-                                }
+                            if (think) {
+                                fputs("\033[2m", stdout);
+                                fputs(fmt.think_open, stdout);
                             }
-                            fputs("</tool_response><|im_end|>\n", stdout);
-                        }
-                        if (think) {
-                            fputs("<|im_start|>assistant\n\033[2m<think>", stdout);
                         } else {
-                            fputs("<|im_start|>assistant\n<think></think>", stdout);
+                            for (int pi = 0; pi < n_pending_calls; pi++) {
+                                fputs(pi == 0 ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n"
+                                              : "<|im_start|>tool\n<tool_response>\n", stdout);
+                                if (pending_res[pi]) {
+                                    fputs(pending_res[pi], stdout);
+                                    size_t rlen = strlen(pending_res[pi]);
+                                    if (rlen == 0 || pending_res[pi][rlen - 1] != '\n') fputc('\n', stdout);
+                                }
+                                fputs("</tool_response><|im_end|>\n", stdout);
+                            }
+                            if (think) fputs("<|im_start|>assistant\n\033[2m<think>", stdout);
+                            else fputs("<|im_start|>assistant\n<think></think>", stdout);
                         }
                         fflush(stdout);
                     }
@@ -2140,30 +2187,33 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     int total_pp_toks = 0;
                     double t_pp_start = now();
                     for (int pi = 0; pi < n_pending_calls && !trc; pi++) {
-                        const char *t_texts[4];
-                        int n_texts = 0;
-                        if (pi == 0) {
-                            t_texts[n_texts++] = "<|im_end|>\n<|im_start|>tool\n<tool_response>\n";
-                        } else {
-                            t_texts[n_texts++] = "<|im_start|>tool\n<tool_response>\n";
-                        }
-                        t_texts[n_texts++] = pending_res[pi] ? pending_res[pi] : "";
-                        t_texts[n_texts++] = "\n</tool_response><|im_end|>\n";
-
                         int pos_pp0 = lfm_session_pos(s);
-                        trc = feed_prompt_progress(s, tk, t_texts, n_texts, lg, &st, ctx, &sp);
-                        int pos_pp1 = lfm_session_pos(s);
-                        total_pp_toks += (pos_pp1 - pos_pp0);
+                        if (fmt.style == LFM_CHAT_GEMMA4) {
+                            char thdr[128];
+                            snprintf(thdr, sizeof thdr, "<|tool_response>response:%s{value:<|\"|>", pending_calls[pi].tc.func_name);
+                            const char *t_texts[3] = { thdr, pending_res[pi] ? pending_res[pi] : "", "<|\"|>}<tool_response|>" };
+                            trc = feed_prompt_progress(s, tk, t_texts, 3, lg, &st, ctx, &sp);
+                        } else {
+                            const char *t_texts[3] = {
+                                pi == 0 ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n" : "<|im_start|>tool\n<tool_response>\n",
+                                pending_res[pi] ? pending_res[pi] : "",
+                                "\n</tool_response><|im_end|>\n"
+                            };
+                            trc = feed_prompt_progress(s, tk, t_texts, 3, lg, &st, ctx, &sp);
+                        }
+                        total_pp_toks += (lfm_session_pos(s) - pos_pp0);
                     }
 
                     /* Feed assistant continuation prompt */
                     if (!trc) {
-                        const char *asst_start = think ? "<|im_start|>assistant\n<think>"
-                                                       : "<|im_start|>assistant\n<think></think>";
-                        int pos_pp0 = lfm_session_pos(s);
-                        trc = feed_prompt_progress(s, tk, &asst_start, 1, lg, &st, ctx, &sp);
-                        int pos_pp1 = lfm_session_pos(s);
-                        total_pp_toks += (pos_pp1 - pos_pp0);
+                        const char *asst_start = (fmt.style == LFM_CHAT_GEMMA4)
+                            ? (think ? fmt.think_open : NULL)
+                            : (think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
+                        if (asst_start) {
+                            int pos_pp0 = lfm_session_pos(s);
+                            trc = feed_prompt_progress(s, tk, &asst_start, 1, lg, &st, ctx, &sp);
+                            total_pp_toks += (lfm_session_pos(s) - pos_pp0);
+                        }
                     }
 
                     double t_pp_end = now();
@@ -2196,12 +2246,14 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             if (bl < 0) bl = 0;
             buf[bl] = 0;
 
+            int just_started_tool = 0;
             if (has_tools && !in_tool_call) {
-                if (tok == tc_start_tok || strstr(buf, "<tool_call>") != NULL) {
+                const char *tc_in_buf = strstr(buf, fmt.tool_open);
+                if ((tc_start_tok >= 0 && tok == tc_start_tok) || tc_in_buf != NULL) {
                     in_tool_call = 1;
+                    just_started_tool = 1;
                     tc_len = 0;
                     tc_buf[0] = 0;
-                    const char *tc_in_buf = strstr(buf, "<tool_call>");
                     if (tc_in_buf) {
                         size_t offset = (size_t)(tc_in_buf - buf);
                         if (offset > 0 && !st.in_think) {
@@ -2213,10 +2265,16 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                             tc_len = bl - (int)offset;
                             tc_buf[tc_len] = 0;
                         }
+                    } else {
+                        size_t olen = strlen(fmt.tool_open);
+                        if (olen >= sizeof tc_buf) olen = sizeof tc_buf - 1;
+                        memcpy(tc_buf, fmt.tool_open, olen);
+                        tc_len = (int)olen;
+                        tc_buf[tc_len] = 0;
                     }
                     if (st.in_think) {
                         if (st.raw || !tty) {
-                            fputs("</think>\033[0m\n", stdout);
+                            fprintf(stdout, "%s\033[0m\n", fmt.think_close);
                             fflush(stdout);
                         }
                         streamer_finish_think(&st);
@@ -2233,7 +2291,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             }
 
             if (in_tool_call) {
-                if (!is_eos && tc_len + bl < (int)sizeof(tc_buf) - 1) {
+                if (!just_started_tool && !is_eos && tc_len + bl < (int)sizeof(tc_buf) - 1) {
                     memcpy(tc_buf + tc_len, buf, (size_t)bl);
                     tc_len += bl;
                     tc_buf[tc_len] = 0;
@@ -2264,7 +2322,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 chat_push_token(&cs, tok);
                 if (lfm_forward(s, &tok, 1, lg)) break;
 
-                int tool_ended = (is_eos || tok == tc_end_tok || strstr(tc_buf, "</tool_call>") != NULL);
+                int tool_ended = (is_eos || (tc_end_tok >= 0 && tok == tc_end_tok) || strstr(tc_buf, fmt.tool_close) != NULL);
                 if (tool_ended) {
                     in_tool_call = 0;
                     tool_call tc;
@@ -2322,7 +2380,9 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             int K = lfm_prompt_lookup_draft(cs.tok_hist, cs.tok_hist_len, ngram, max_draft, drafts);
             if (K > max_rem) K = max_rem;
             for (int k = 0; k < K; k++) {
-                if (lfm_tok_is_eos(tk, drafts[k]) || (has_tools && drafts[k] == tc_start_tok)) {
+                if (lfm_tok_is_eos(tk, drafts[k]) ||
+                    (has_tools && ((tc_start_tok >= 0 && drafts[k] == tc_start_tok) ||
+                                   (tc_yield_tok >= 0 && drafts[k] == tc_yield_tok)))) {
                     K = k;
                     break;
                 }
@@ -2441,7 +2501,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             fprintf(stderr, "%s\n", smsg);
             line_tracker_push(&cs.lines, utf8_visible_cols(smsg, (int)strlen(smsg)));
         }
-        feed_text(s, tk, "<|im_end|>\n", NULL, &sp);
+        feed_text(s, tk, fmt.turn_close, NULL, &sp);
         if (tty) {
             int stat_pp_toks = (st.pp_toks > 0) ? st.pp_toks : pp_toks;
             double stat_pp_speed = (st.pp_toks > 0) ? st.pp_speed : ((t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0);
@@ -3013,6 +3073,9 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
     tps_tracker trk = { .t_run0 = now(), .max_pos = o->max_pos };
     int rc = 0;
 
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(model_chat_style(m), &fmt);
+
     if (o->ids) {
         int32_t *ids = NULL;
         int n_ids = parse_ids(o->ids, &ids);
@@ -3024,28 +3087,29 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
         rc = feed_ids_tps(s, ids, n_ids, lg, &sp, &trk, 0, 0, "user", "ids");
         free(ids);
     } else {
-        int32_t bos = lfm_tok_bos(tk);
-        if (has_tools || (o->system && *o->system)) {
-            const char *sys_texts[5];
+        int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
+        if ((fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
+            char sys_open[32];
+            snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
+            const char *sys_texts[7];
             int ns = 0;
-            sys_texts[ns++] = "<|im_start|>system\n";
+            sys_texts[ns++] = sys_open;
+            if (fmt.think_sys_marker && think) sys_texts[ns++] = fmt.think_sys_marker;
+            if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
             if (has_tools) {
-                sys_texts[ns++] = tools_read_schema();
-                sys_texts[ns++] = "\n";
+                sys_texts[ns++] = tools_read_schema_for_style(fmt.style);
+                if (fmt.style == LFM_CHAT_CHATML) sys_texts[ns++] = "\n";
             }
-            if (o->system && *o->system) {
-                sys_texts[ns++] = o->system;
-            }
-            sys_texts[ns++] = "<|im_end|>\n";
+            if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
+            sys_texts[ns++] = fmt.turn_close;
             rc = feed_texts_tps(s, tk, bos, sys_texts, ns, NULL, &sp, &trk, 0, 0, "system", "init");
             bos = -1;
         }
         if (!rc) {
             const char *p_texts[3] = {
-                "<|im_start|>user\n",
+                chat_user_open(&fmt),
                 o->prompts[0],
-                think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
-                      : "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+                chat_user_to_asst_suffix(&fmt, think)
             };
             rc = feed_texts_tps(s, tk, bos, p_texts, 3, lg, &sp, &trk, 0, 0, "user", "prompt");
         }
@@ -3057,15 +3121,19 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
         return 1;
     }
 
-    int32_t tc_start_tok = -1, tc_end_tok = -1;
+    int32_t tc_start_tok = -1, tc_end_tok = -1, tc_yield_tok = -1;
     int32_t think_end_ids[8];
     int n_think_end = 0;
     if (tk) {
         if (has_tools) {
-            if (lfm_tok_encode(tk, "<tool_call>", 11, 1, &tc_start_tok, 1) != 1) tc_start_tok = -1;
-            if (lfm_tok_encode(tk, "</tool_call>", 12, 1, &tc_end_tok, 1) != 1) tc_end_tok = -1;
+            if (lfm_tok_encode(tk, fmt.tool_open, (int)strlen(fmt.tool_open), 1, &tc_start_tok, 1) != 1) tc_start_tok = -1;
+            if (lfm_tok_encode(tk, fmt.tool_close, (int)strlen(fmt.tool_close), 1, &tc_end_tok, 1) != 1) tc_end_tok = -1;
+            if (fmt.tool_resp_yield &&
+                lfm_tok_encode(tk, fmt.tool_resp_yield, (int)strlen(fmt.tool_resp_yield), 1, &tc_yield_tok, 1) != 1) {
+                tc_yield_tok = -1;
+            }
         }
-        n_think_end = lfm_tok_encode(tk, "</think>", 8, 1, think_end_ids, 8);
+        n_think_end = lfm_tok_encode(tk, fmt.think_close, (int)strlen(fmt.think_close), 1, think_end_ids, 8);
     }
 
     int n_turns = o->ids ? 1 : (o->n_prompts > 0 ? o->n_prompts : 1);
@@ -3079,11 +3147,12 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
             if (max_tokens > 0 && gen >= max_tokens) break;
             if (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos) break;
             turn_step++;
+            char uopen_next[64];
+            snprintf(uopen_next, sizeof uopen_next, "%s%s", fmt.turn_close, chat_user_open(&fmt));
             const char *p_texts[3] = {
-                "<|im_end|>\n<|im_start|>user\n",
+                uopen_next,
                 o->prompts[p_idx],
-                think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
-                      : "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+                chat_user_to_asst_suffix(&fmt, think)
             };
             if (feed_texts_tps(s, tk, -1, p_texts, 3, lg, &sp, &trk,
                                turn_step, gen, "user", "prompt") != 0) {
@@ -3091,7 +3160,7 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
             }
         }
 
-        int in_think = (tk && think) ? 1 : 0;
+        int in_think = (tk && think && fmt.style != LFM_CHAT_GEMMA4) ? 1 : 0;
         int think_toks = 0;
         int in_tool_call = 0;
         char tc_buf[4096];
@@ -3112,6 +3181,7 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                 mask_logit_id(lg, V, lfm_tok_im_end(tk));
                 mask_logit_id(lg, V, lfm_tok_eot(tk));
                 if (tc_start_tok >= 0) mask_logit_id(lg, V, tc_start_tok);
+                if (tc_yield_tok >= 0) mask_logit_id(lg, V, tc_yield_tok);
                 if (n_think_end == 1) {
                     mask_logit_id(lg, V, think_end_ids[0]);
                 } else if (n_think_end > 1 && tail_len >= 2 && strstr(think_tail, "</") != NULL) {
@@ -3121,7 +3191,8 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
 
             int32_t tok = lfm_sample(&sp, lg, V);
             int is_eos = tk ? lfm_tok_is_eos(tk, tok) : 0;
-            if (is_eos && !in_tool_call) {
+            int is_tool_yield = (tk && has_tools && !in_tool_call && tc_yield_tok >= 0 && tok == tc_yield_tok);
+            if ((is_eos || is_tool_yield) && !in_tool_call) {
                 hit_eos = 1;
                 break;
             }
@@ -3140,14 +3211,15 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
             }
 
             if (has_tools && !in_tool_call) {
-                if (tok == tc_start_tok || strstr(raw_str, "<tool_call>") != NULL || strstr(buf, "<tool_call>") != NULL) {
+                if ((tc_start_tok >= 0 && tok == tc_start_tok) ||
+                    strstr(raw_str, fmt.tool_open) != NULL || strstr(buf, fmt.tool_open) != NULL) {
                     in_tool_call = 1;
                     in_think = 0;
                     tc_len = 0;
                     tc_buf[0] = 0;
-                    const char *src = strstr(buf, "<tool_call>") ? buf : raw_str;
+                    const char *src = strstr(buf, fmt.tool_open) ? buf : raw_str;
                     int src_len = (src == buf) ? bl : raw_len;
-                    const char *tc_in_src = strstr(src, "<tool_call>");
+                    const char *tc_in_src = strstr(src, fmt.tool_open);
                     if (tc_in_src) {
                         size_t offset = (size_t)(tc_in_src - src);
                         if (src_len > (int)offset) {
@@ -3156,8 +3228,10 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                             tc_buf[tc_len] = 0;
                         }
                     } else {
-                        memcpy(tc_buf, "<tool_call>", 11);
-                        tc_len = 11;
+                        size_t olen = strlen(fmt.tool_open);
+                        if (olen >= sizeof(tc_buf)) olen = sizeof(tc_buf) - 1;
+                        memcpy(tc_buf, fmt.tool_open, olen);
+                        tc_len = (int)olen;
                         tc_buf[tc_len] = 0;
                     }
                 }
@@ -3191,12 +3265,12 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                 }
                 if (in_think) {
                     think_toks++;
-                    if ((n_think_end == 1 && tok == think_end_ids[0]) || strstr(think_tail, "</think>") != NULL) {
+                    if ((n_think_end == 1 && tok == think_end_ids[0]) || strstr(think_tail, fmt.think_close) != NULL) {
                         in_think = 0;
                         tail_len = 0;
                         think_tail[0] = 0;
                     }
-                } else if (strstr(think_tail, "<think>") != NULL) {
+                } else if (strstr(think_tail, fmt.think_open) != NULL) {
                     in_think = 1;
                     tail_len = 0;
                     think_tail[0] = 0;
@@ -3216,7 +3290,7 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                          1, dt, avg_tg, ts1 - trk.t_run0, phase, "");
 
             if (in_tool_call) {
-                int tool_ended = (is_eos || tok == tc_end_tok || strstr(tc_buf, "</tool_call>") != NULL);
+                int tool_ended = (is_eos || (tc_end_tok >= 0 && tok == tc_end_tok) || strstr(tc_buf, fmt.tool_close) != NULL);
                 if (tool_ended) {
                     in_tool_call = 0;
                     if ((max_tokens > 0 && gen >= max_tokens) ||
@@ -3235,15 +3309,28 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                         if (!res) break;
                         tools_execute(&tc, res, 65536);
                         turn_step++;
-                        const char *t_texts[4] = {
-                            "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
-                            res,
-                            "\n</tool_response><|im_end|>\n",
-                            think ? "<|im_start|>assistant\n<think>"
-                                  : "<|im_start|>assistant\n<think></think>"
-                        };
-                        int trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
+                        int trc = 0;
+                        if (fmt.style == LFM_CHAT_GEMMA4) {
+                            char thdr[128];
+                            snprintf(thdr, sizeof thdr, "<|tool_response>response:%s{value:<|\"|>", tc.func_name);
+                            const char *t_texts[4] = {
+                                thdr, res, "<|\"|>}<tool_response|>",
+                                think ? fmt.think_open : ""
+                            };
+                            int nt = think ? 4 : 3;
+                            trc = feed_texts_tps(s, tk, -1, t_texts, nt, lg, &sp, &trk,
                                                  turn_step, gen, "tool", tc.func_name);
+                        } else {
+                            const char *t_texts[4] = {
+                                "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
+                                res,
+                                "\n</tool_response><|im_end|>\n",
+                                think ? "<|im_start|>assistant\n<think>"
+                                      : "<|im_start|>assistant\n<think></think>"
+                            };
+                            trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
+                                                 turn_step, gen, "tool", tc.func_name);
+                        }
                         free(res);
                         if (trc) break;
                         in_think = think ? 1 : 0;

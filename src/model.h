@@ -10,16 +10,25 @@
 
 typedef enum { L_CONV = 0, L_ATTN = 1 } lfm_kind;
 typedef enum { LFM_ACT_SILU = 0, LFM_ACT_GELU_TANH = 1 } lfm_act;
+typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2 } lfm_arch;
 
 typedef struct {
+    lfm_arch arch;
     int n_embd, n_vocab, n_ff, n_layer, n_ctx;
     int n_head, n_kv_head, head_dim;
+    int head_dim_swa;                 /* SWA head_dim when different from global (0 -> head_dim) */
+    int rope_dim, rope_dim_swa;       /* rotary dims (0 -> layer head_dim) */
     int conv_k;                       /* short-conv kernel size (7) */
     int n_rope_freqs;                 /* length of rope_freqs.weight (head_dim/2) */
     lfm_act ffn_act;                  /* gated FFN activation (LFM_ACT_SILU or LFM_ACT_GELU_TANH) */
-    float attn_scale;                 /* attention QK scale (0 -> default 1/sqrt(head_dim)) */
+    float attn_scale;                 /* attention QK scale (0 -> default 1/sqrt(D)) */
+    float embd_scale;                 /* token embedding multiplier (0 -> 1.0f) */
+    float final_logit_softcap;        /* 0 -> disabled, >0 -> cap*tanh(x/cap) */
+    int v_norm;                       /* 1 -> per-head RMSNorm without weights on V */
     lfm_kind kind[LFM_MAX_LAYERS];
     int window[LFM_MAX_LAYERS];       /* attention layers: 0 = global, else sliding window length */
+    int kv_head[LFM_MAX_LAYERS];      /* per-layer KV head count (0 -> n_kv_head) */
+    int head_dim_l[LFM_MAX_LAYERS];   /* per-layer head_dim (0 -> head_dim) */
     float eps;                        /* RMSNorm epsilon           [ASSUMED unless metadata present] */
     float rope_base;                  /* RoPE base frequency       [ASSUMED unless metadata present] */
     float rope_base_swa;              /* RoPE base for SWA layers  [ASSUMED unless metadata present] */
@@ -27,10 +36,18 @@ typedef struct {
     int eps_from_meta, base_from_meta, base_swa_from_meta, window_from_meta, swa_pattern_from_meta, ctx_from_meta;
 } lfm_config;
 
+static inline int lfm_layer_kv_head(const lfm_config *c, int l) {
+    return c->kv_head[l] > 0 ? c->kv_head[l] : c->n_kv_head;
+}
+static inline int lfm_layer_head_dim(const lfm_config *c, int l) {
+    return c->head_dim_l[l] > 0 ? c->head_dim_l[l] : c->head_dim;
+}
+
 typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; } qmat;
 
 typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
+    const float *out_scale;
     qmat ffn_gate, ffn_up, ffn_down;
     /* conv layers */
     qmat in_proj, out_proj; const float *conv, *conv_t;
@@ -41,14 +58,16 @@ typedef struct {
 typedef struct {
     lfm_config cfg;
     lfm_layer layer[LFM_MAX_LAYERS];
-    const void *embd;                 /* tied input embedding / output head, Q6_K or Q8_0 */
-    int embd_type;                    /* GT_Q6_K or GT_Q8_0 */
+    const void *embd;                 /* input embedding: Q4_0, Q6_K, or Q8_0 */
+    int embd_type;                    /* GT_Q4_0, GT_Q6_K, or GT_Q8_0 */
+    const void *output_w;             /* untied output head, or == embd when tied */
+    int output_type;
     const float *out_norm, *rope_freqs;
     gguf_file gguf;
     int owns_gguf;
-    uint8_t *repack_qs;
-    uint16_t *repack_d;
-    void *repack_buf;
+    void *repack_slabs[16];
+    int repack_slab_gpu[16];
+    int n_repack_slabs;
     size_t repack_bytes;
     int repack_is_gpu;
     uint32_t *fp16_b_buf;

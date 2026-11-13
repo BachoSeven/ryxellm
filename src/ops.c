@@ -158,10 +158,21 @@ static inline int gpu_pipeline_active(fw_t *f) {
 
 void ops_embed(fw_t *f, const int32_t *tok) {
     const int E = f->c->n_embd;
+    const float scale = f->c->embd_scale;
     const size_t row_b = gguf_row_bytes(f->m->embd_type, E);
     for (int t = 0; t < f->n; t++) {
+        float *dst = f->e->x + (size_t)t * E;
         const void *row = (const uint8_t *)f->m->embd + (size_t)tok[t] * row_b;
-        quant_dequant_row(f->m->embd_type, row, f->e->x + (size_t)t * E, E);
+        quant_dequant_row(f->m->embd_type, row, dst, E);
+        if (scale != 1.0f) {
+            int i = 0;
+#if defined(__AVX2__)
+            __m256 vs = _mm256_set1_ps(scale);
+            for (; i + 8 <= E; i += 8)
+                _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(dst + i), vs));
+#endif
+            for (; i < E; i++) dst[i] *= scale;
+        }
     }
 }
 
@@ -226,24 +237,40 @@ static void job_postnorm_res(fw_t *f, int t) {
     const float *src = f->src + (size_t)t * f->ld_src, *w = f->w;
     float *x = f->e->x + (size_t)t * E;
     float s = 1.0f / sqrtf(sumsq(src, E) / (float)E + f->c->eps);
+    const float os = f->scale;
     int i = 0;
 #if defined(__AVX2__)
     __m256 vs = _mm256_set1_ps(s);
-    for (; i + 8 <= E; i += 8) {
-        __m256 vn = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src + i), vs), _mm256_loadu_ps(w + i));
-        _mm256_storeu_ps(x + i, _mm256_add_ps(_mm256_loadu_ps(x + i), vn));
+    if (os == 1.0f) {
+        for (; i + 8 <= E; i += 8) {
+            __m256 vn = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src + i), vs), _mm256_loadu_ps(w + i));
+            _mm256_storeu_ps(x + i, _mm256_add_ps(_mm256_loadu_ps(x + i), vn));
+        }
+    } else {
+        __m256 vos = _mm256_set1_ps(os);
+        for (; i + 8 <= E; i += 8) {
+            __m256 vn = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src + i), vs), _mm256_loadu_ps(w + i));
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_add_ps(_mm256_loadu_ps(x + i), vn), vos));
+        }
     }
 #endif
-    for (; i < E; i++) x[i] += (src[i] * s) * w[i];
+    if (os == 1.0f) {
+        for (; i < E; i++) x[i] += (src[i] * s) * w[i];
+    } else {
+        for (; i < E; i++) x[i] = (x[i] + (src[i] * s) * w[i]) * os;
+    }
 }
-void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w) {
+void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, float scale) {
     lfm_engine *e = f->e;
     if (gpu_pipeline_active(f)) {
-        if (lfm_gpu_postnorm_res(e->gpu, e->x, f->c->n_embd, src, ld, w, f->n, f->c->n_embd, f->c->eps) == 0) {
+        if (lfm_gpu_postnorm_res_scale(e->gpu, e->x, f->c->n_embd, src, ld, w, f->n, f->c->n_embd, f->c->eps, scale) == 0) {
             return;
         }
     }
-    f->src = src; f->ld_src = ld; f->w = w; run_tokens(f, job_postnorm_res);
+    f->src = src; f->ld_src = ld; f->w = w; f->scale = scale; run_tokens(f, job_postnorm_res);
+}
+void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w) {
+    ops_postnorm_res_scale(f, src, ld, w, 1.0f);
 }
 
 static void job_act_mul_quant(fw_t *f, int t) {
@@ -480,7 +507,7 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
     pool_run(e->pool, mm_job, &j);
 }
 
-/* ---------- output head (tied embedding: Q6_K, Q8_0, or Q4_0) ---------- */
+/* ---------- output head (tied embedding or output.weight) ---------- */
 typedef struct { fw_t *f; float *logits; int n_toks; } hj_t;
 static void head_job(void *c, int tid, int nth) {
     (void)nth;
@@ -488,47 +515,66 @@ static void head_job(void *c, int tid, int nth) {
     float *row_tmp = e->tmp + (size_t)tid * E;
     int lo, hi;
     int n_toks = j->n_toks;
-    const int etype = j->f->m->embd_type;
+    const void *out_w = j->f->m->output_w ? j->f->m->output_w : j->f->m->embd;
+    const int etype = j->f->m->output_w ? j->f->m->output_type : j->f->m->embd_type;
     const size_t row_b = gguf_row_bytes(etype, E);
+    const float softcap = j->f->c->final_logit_softcap;
     while (pool_next_guided(e->pool, V, 256, 16, &lo, &hi)) {
-        if (e->fp16) {
+        if (e->fp16 || (etype != GT_Q8_0 && etype != GT_Q4_0 && etype != GT_Q6_K)) {
             for (int r = lo; r < hi; r++) {
-                const void *row = (const uint8_t *)j->f->m->embd + (size_t)r * row_b;
+                const void *row = (const uint8_t *)out_w + (size_t)r * row_b;
                 quant_dequant_row(etype, row, row_tmp, E);
                 for (int t = 0; t < n_toks; t++)
                     j->logits[(size_t)t * V + r] = dot_f32(row_tmp, e->hlast + (size_t)t * E, E);
             }
         } else if (etype == GT_Q8_0) {
             for (int r = lo; r < hi; r++) {
-                const block_q8_0 *wr = (const block_q8_0 *)j->f->m->embd + (size_t)r * nb;
+                const block_q8_0 *wr = (const block_q8_0 *)out_w + (size_t)r * nb;
                 for (int t = 0; t < n_toks; t++)
                     j->logits[(size_t)t * V + r] = dot_q8_0_q8(nb, wr, (const block_q8 *)e->hq + (size_t)t * nb);
             }
         } else if (etype == GT_Q4_0) {
-            for (int r = lo; r < hi; r++) {
-                const block_q4_0 *wr = (const block_q4_0 *)j->f->m->embd + (size_t)r * nb;
+            int r = lo;
+            for (; r + 4 <= hi; r += 4) {
+                const block_q4_0 *wr = (const block_q4_0 *)out_w + (size_t)r * nb;
+                for (int t = 0; t < n_toks; t++) {
+                    float o[4];
+                    e->dot4(nb, wr, nb, (const block_q8 *)e->hq + (size_t)t * nb, o);
+                    for (int k = 0; k < 4; k++) j->logits[(size_t)t * V + r + k] = o[k];
+                }
+            }
+            for (; r < hi; r++) {
+                const block_q4_0 *wr = (const block_q4_0 *)out_w + (size_t)r * nb;
                 for (int t = 0; t < n_toks; t++)
                     j->logits[(size_t)t * V + r] = e->dot(nb, wr, (const block_q8 *)e->hq + (size_t)t * nb);
             }
         } else {
             for (int r = lo; r < hi; r++) {
-                const block_q6_K *wr = (const block_q6_K *)j->f->m->embd + (size_t)r * nbk;
+                const block_q6_K *wr = (const block_q6_K *)out_w + (size_t)r * nbk;
                 for (int t = 0; t < n_toks; t++)
                     j->logits[(size_t)t * V + r] = dot_q6_K_q8K(nbk, wr, (const block_q8K *)e->hq + (size_t)t * nbk);
+            }
+        }
+        if (softcap > 0.0f) {
+            const float inv_sc = 1.0f / softcap;
+            for (int t = 0; t < n_toks; t++) {
+                float *row = j->logits + (size_t)t * V;
+                for (int r = lo; r < hi; r++) row[r] = softcap * tanhf(row[r] * inv_sc);
             }
         }
     }
 }
 void ops_head(fw_t *f, float *logits) {
     const int E = f->c->n_embd, nbk = E / 256, nb = E / QK;
+    const int etype = f->m->output_w ? f->m->output_type : f->m->embd_type;
     int n_toks = f->all_logits ? f->n : 1;
     for (int t = 0; t < n_toks; t++) {
         int src_tok = f->all_logits ? t : (f->n - 1);
         rmsnorm(f->e->x + (size_t)src_tok * E, f->m->out_norm, f->e->hlast + (size_t)t * E, E, f->c->eps);
         if (!f->e->fp16) {
-            if (f->m->embd_type == GT_Q8_0 || f->m->embd_type == GT_Q4_0)
+            if (etype == GT_Q8_0 || etype == GT_Q4_0)
                 quantize_q8(f->e->hlast + (size_t)t * E, (block_q8 *)f->e->hq + (size_t)t * nb, E);
-            else
+            else if (etype == GT_Q6_K)
                 quantize_q8K(f->e->hlast + (size_t)t * E, (block_q8K *)f->e->hq + (size_t)t * nbk, E);
         }
     }
@@ -654,12 +700,41 @@ void ops_conv(fw_t *f, const float *in, float *out) {
 /* ---------- attention ---------- */
 static void job_qk(fw_t *f, int t) {
     const lfm_config *c = f->c; const lfm_layer *L = f->L;
-    const int H = c->n_head, KV = c->n_kv_head, D = c->head_dim, h2 = D / 2, p = f->pos0 + t;
+    const int H = c->n_head, KV = lfm_layer_kv_head(c, f->layer), D = lfm_layer_head_dim(c, f->layer), h2 = D / 2, p = f->pos0 + t;
     float *q = (float *)f->src + (size_t)t * H * D, *k = f->dst + (size_t)t * KV * D;
     const float *v = f->src2 + (size_t)t * KV * D;
+    const int a = f->s->attn_idx[f->layer], win = c->window[f->layer], cap_a = f->s->cap_a[a];
+    const int slot = win ? (p % cap_a) : p;
+    const size_t kvd = (size_t)KV * D;
+    /* Write V to vc BEFORE mutating k in-place (supports k_eq_v where v == k). */
+    if (c->v_norm) {
+        float vn_buf[LFM_MAX_HEAD_DIM];
+        if (f->s->kv_eb == 2) {
+            uint16_t *vd = (uint16_t *)f->s->vc[a] + (size_t)slot * kvd;
+            for (int kvh = 0; kvh < KV; kvh++) {
+                rmsnorm(v + (size_t)kvh * D, NULL, vn_buf, D, c->eps);
+                for (int d = 0; d < D; d++) vd[(size_t)kvh * D + d] = lf_f32_to_f16(vn_buf[d]);
+            }
+        } else {
+            float *vd = (float *)f->s->vc[a] + (size_t)slot * kvd;
+            for (int kvh = 0; kvh < KV; kvh++)
+                rmsnorm(v + (size_t)kvh * D, NULL, vd + (size_t)kvh * D, D, c->eps);
+        }
+    } else if (f->s->kv_eb == 2) {
+        uint16_t *vd = (uint16_t *)f->s->vc[a] + (size_t)slot * kvd;
+        size_t i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+        for (; i + 8 <= kvd; i += 8)
+            _mm_storeu_si128((__m128i *)(vd + i), _mm256_cvtps_ph(_mm256_loadu_ps(v + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+#endif
+        for (; i < kvd; i++) vd[i] = lf_f32_to_f16(v[i]);
+    } else {
+        memcpy((float *)f->s->vc[a] + (size_t)slot * kvd, v, sizeof(float) * kvd);
+    }
+
     const double *ifreq = c->window[f->layer] ? f->e->inv_freq_swa : f->e->inv_freq;
     float cs[LFM_MAX_HEAD_DIM / 2], sn[LFM_MAX_HEAD_DIM / 2];
-    for (int j = 0; j < h2; j++) { double a = (double)p * ifreq[j]; cs[j] = (float)cos(a); sn[j] = (float)sin(a); }
+    for (int j = 0; j < h2; j++) { double a_ang = (double)p * ifreq[j]; cs[j] = (float)cos(a_ang); sn[j] = (float)sin(a_ang); }
     for (int hh = 0; hh < H + KV; hh++) {
         float *x = hh < H ? q + (size_t)hh * D : k + (size_t)(hh - H) * D;
         const float *nw = hh < H ? L->q_norm : L->k_norm;
@@ -679,23 +754,16 @@ static void job_qk(fw_t *f, int t) {
             x[j + h2] = x0 * sn[j] + x1 * cs[j];
         }
     }
-    const int a = f->s->attn_idx[f->layer], win = c->window[f->layer], cap_a = f->s->cap_a[a];
-    const int slot = win ? (p % cap_a) : p;
-    const size_t kvd = (size_t)KV * D;
     if (f->s->kv_eb == 2) {
         uint16_t *kd = (uint16_t *)f->s->kc[a] + (size_t)slot * kvd;
-        uint16_t *vd = (uint16_t *)f->s->vc[a] + (size_t)slot * kvd;
         size_t i = 0;
 #if defined(__F16C__) && defined(__AVX2__)
-        for (; i + 8 <= kvd; i += 8) {
+        for (; i + 8 <= kvd; i += 8)
             _mm_storeu_si128((__m128i *)(kd + i), _mm256_cvtps_ph(_mm256_loadu_ps(k + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-            _mm_storeu_si128((__m128i *)(vd + i), _mm256_cvtps_ph(_mm256_loadu_ps(v + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-        }
 #endif
-        for (; i < kvd; i++) { kd[i] = lf_f32_to_f16(k[i]); vd[i] = lf_f32_to_f16(v[i]); }
+        for (; i < kvd; i++) kd[i] = lf_f32_to_f16(k[i]);
     } else {
         memcpy((float *)f->s->kc[a] + (size_t)slot * kvd, k, sizeof(float) * kvd);
-        memcpy((float *)f->s->vc[a] + (size_t)slot * kvd, v, sizeof(float) * kvd);
     }
 }
 void ops_qk_prep(fw_t *f, float *q, float *k, const float *v) {
@@ -741,7 +809,7 @@ static inline float exp_fast1(float x) {
 static void attn_chunk_tile(const fw_t *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                             int tb, int bt, int kp_lo, int kp_hi, const float *q_all, float scale,
                             float m_out[][4], float l_out[][4], float acc_out[][4][LFM_MAX_HEAD_DIM], int has_out[]) {
-    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, kv_eb = f->s->kv_eb;
+    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), kv_eb = f->s->kv_eb;
     const void *kc = f->s->kc[a], *vc = f->s->vc[a];
     const int clen = kp_hi - kp_lo;
     int vlen[ATTN_BT];
@@ -1045,7 +1113,7 @@ typedef struct {
 static void attn_tg_decode_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     aj_t *j = c; fw_t *f = j->f;
-    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, grp = H / KV;
+    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV;
     const int p = f->pos0, stride_p = D + 2, total = j->NG * j->n_chunks;
     int lo, hi;
     while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
@@ -1070,7 +1138,7 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
 static void attn_pp_global_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     aj_t *j = c; fw_t *f = j->f;
-    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, grp = H / KV, n = f->n;
+    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV, n = f->n;
     const int total = j->n_tb * j->NG;
     int lo, hi;
     while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
@@ -1101,7 +1169,7 @@ static void attn_pp_global_job(void *c, int tid, int nth) {
 static void attn_local_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     aj_t *j = c; fw_t *f = j->f;
-    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, grp = H / KV, n = f->n;
+    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV, n = f->n;
     const int total = j->NG * n, grain = n > 1 ? 8 : 1;
     int lo, hi;
     while (pool_next(f->e->pool, total, grain, &lo, &hi)) {
@@ -1129,7 +1197,7 @@ static void attn_local_job(void *c, int tid, int nth) {
 static void attn_tg_reduce_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     aj_t *j = c; fw_t *f = j->f;
-    const int H = f->c->n_head, KV = f->c->n_kv_head, D = f->c->head_dim, grp = H / KV;
+    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV;
     const int stride_p = D + 2;
     int lo, hi;
     while (pool_next(f->e->pool, j->NG, 1, &lo, &hi)) {
@@ -1153,7 +1221,7 @@ static void attn_tg_reduce_job(void *c, int tid, int nth) {
 
 void ops_attention(fw_t *f, const float *q, const float *gate, float *out) {
     const lfm_config *cf = f->c;
-    const int H = cf->n_head, KV = cf->n_kv_head, D = cf->head_dim, grp = H / KV;
+    const int H = cf->n_head, KV = lfm_layer_kv_head(cf, f->layer), D = lfm_layer_head_dim(cf, f->layer), grp = H / KV;
     const int a = f->s->attn_idx[f->layer], win = cf->window[f->layer], cap_a = f->s->cap_a[a];
     const int gpk = (grp + 3) / 4, NG = KV * gpk;
     const float scale = cf->attn_scale > 0.0f ? cf->attn_scale : 1.0f / sqrtf((float)D);

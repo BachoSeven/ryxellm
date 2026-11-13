@@ -178,7 +178,23 @@ typedef struct {
     void *think_finish_user;
     int sync_output; /* 1 if terminal supports DEC Mode 2026 synchronized output */
     term_line_tracker *lt; /* optional line-width tracker for reflow-compensated redraws */
+    const char *think_open;  /* optional override (default "<think>") */
+    const char *think_close; /* optional override (default "</think>") */
 } chat_streamer;
+
+static inline const char *streamer_think_open(const chat_streamer *st) {
+    return (st && st->think_open) ? st->think_open : "<think>";
+}
+
+static inline const char *streamer_think_close(const chat_streamer *st) {
+    return (st && st->think_close) ? st->think_close : "</think>";
+}
+
+static inline void streamer_set_think_tags(chat_streamer *st, const char *open_tag, const char *close_tag) {
+    if (!st) return;
+    st->think_open = open_tag;
+    st->think_close = close_tag;
+}
 
 static inline int streamer_total_lines(const chat_streamer *st) {
     return st ? st->total_lines : 0;
@@ -1002,19 +1018,13 @@ static inline void streamer_finish_think(chat_streamer *st) {
             fputs("\r\n\033[A\r", st->out);
             streamer_draw_footer(st, st->gen);
             streamer_sync_end(st);
-        } else if (st->tty) {
-            fputs("</think>\033[0m\n", st->out);
-            if (st->lt) line_tracker_push(st->lt, st->col + 8);
-            st->total_lines++;
-            st->conv_lines++;
-            st->think_rendered_lines = 0;
-            st->think_len = 0;
-            st->in_think = 0;
-            st->col = 0;
-            st->at_line_start = 1;
         } else {
-            fputs("</think>\n", st->out);
-            if (st->lt) line_tracker_push(st->lt, st->col + 8);
+            const char *tclose = streamer_think_close(st);
+            int tlen = (int)strlen(tclose);
+            fputs(tclose, st->out);
+            if (st->tty) fputs("\033[0m", st->out);
+            fputc('\n', st->out);
+            if (st->lt) line_tracker_push(st->lt, st->col + tlen);
             st->total_lines++;
             st->conv_lines++;
             st->think_rendered_lines = 0;
@@ -1506,9 +1516,10 @@ static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int thin
             st->in_think = 1;
             st->t_think_start = streamer_now();
             if (raw) {
-                fputs("\r\n\033[A\r", st->out);
-                fputs("\033[2m<think>", st->out);
-                st->col = 7;
+                const char *topen = streamer_think_open(st);
+                fputs("\r\n\033[A\r\033[2m", st->out);
+                fputs(topen, st->out);
+                st->col = (int)strlen(topen);
                 st->at_line_start = 0;
                 streamer_draw_footer(st, 0);
             } else {
@@ -1544,9 +1555,10 @@ static inline void streamer_on_tool_call_end(chat_streamer *st, int think, int p
             st->in_think = 1;
             st->t_think_start = streamer_now();
             if (st->raw) {
-                fputs("\r\n\033[A\r", st->out);
-                fputs("\033[2m<think>", st->out);
-                st->col = 7;
+                const char *topen = streamer_think_open(st);
+                fputs("\r\n\033[A\r\033[2m", st->out);
+                fputs(topen, st->out);
+                st->col = (int)strlen(topen);
                 st->at_line_start = 0;
                 streamer_draw_footer(st, st->gen);
             } else {
@@ -1681,27 +1693,48 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         const char *p = combined;
         const char *end = combined + len;
 
+        const char *topen = streamer_think_open(st);
+        const char *tclose = streamer_think_close(st);
+        int open_len = (int)strlen(topen);
+        int close_len = (int)strlen(tclose);
+
         while (p < end) {
-            /* Check for <think> and </think> tags */
-            if (!st->in_think && (end - p >= 7) && !strncmp(p, "<think>", 7)) {
-                p += 7;
-                st->in_think = 1;
-                st->t_think_start = streamer_now();
-                if (st->raw || !st->tty) {
-                    fputs("\033[2m<think>", st->out);
-                    st->col += 7;
-                    st->at_line_start = 0;
-                } else {
-                    st->think_len = 0;
-                    st->think_rendered_lines = 0;
+            /* Check for think open and close tags */
+            if (!st->in_think) {
+                if ((end - p >= open_len) && !strncmp(p, topen, (size_t)open_len)) {
+                    p += open_len;
+                    st->in_think = 1;
+                    st->t_think_start = streamer_now();
+                    if (st->raw || !st->tty) {
+                        fputs("\033[2m", st->out);
+                        fputs(topen, st->out);
+                        if (strchr(topen, '\n')) streamer_newline(st);
+                        else {
+                            st->col += open_len;
+                            st->at_line_start = 0;
+                        }
+                    } else {
+                        st->think_len = 0;
+                        st->think_rendered_lines = 0;
+                    }
+                    continue;
                 }
-                continue;
+                if ((end - p < open_len) && !strncmp(p, topen, (size_t)(end - p))) {
+                    int defer = (int)(end - p);
+                    if (defer < (int)sizeof(st->pending)) {
+                        memcpy(st->pending, p, (size_t)defer);
+                        st->n_pending = defer;
+                        p = end;
+                        break;
+                    }
+                }
             }
-            if ((end - p >= 8) && !strncmp(p, "</think>", 8)) {
-                p += 8;
+            if ((end - p >= close_len) && !strncmp(p, tclose, (size_t)close_len)) {
+                p += close_len;
                 if (st->in_think) {
                     if (st->raw || !st->tty) {
-                        fputs("</think>\033[0m", st->out);
+                        fputs(tclose, st->out);
+                        fputs("\033[0m", st->out);
                         streamer_newline(st);
                     } else {
                         streamer_finish_think(st);
@@ -1710,23 +1743,32 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 }
                 continue;
             }
+            if (st->in_think && (end - p < close_len) && !strncmp(p, tclose, (size_t)(end - p))) {
+                int defer = (int)(end - p);
+                if (defer < (int)sizeof(st->pending)) {
+                    memcpy(st->pending, p, (size_t)defer);
+                    st->n_pending = defer;
+                    p = end;
+                    break;
+                }
+            }
 
             /* If inside thinking and !raw */
             if (st->in_think && !st->raw && st->tty) {
-                const char *ct = strstr(p, "</think>");
+                const char *ct = strstr(p, tclose);
                 if (ct) {
                     int pre = (int)(ct - p);
                     if (pre > 0) {
                         streamer_append_think(st, p, pre);
                     }
                     streamer_finish_think(st);
-                    p = ct + 8;
+                    p = ct + close_len;
                     continue;
                 } else {
                     int rem = (int)(end - p);
                     int defer = 0;
-                    for (int d = 1; d <= 7 && d <= rem; d++) {
-                        if (!strncmp(end - d, "</think>", (size_t)d)) {
+                    for (int d = 1; d < close_len && d <= rem; d++) {
+                        if (!strncmp(end - d, tclose, (size_t)d)) {
                             defer = d;
                             break;
                         }
