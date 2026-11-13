@@ -1257,18 +1257,31 @@ int lfm_vision_find_mmproj(const char *model_path, char *out, size_t cap) {
     }
     DIR *d = opendir(dir);
     if (!d) return -1;
+    const char *mbase = sl ? sl + 1 : model_path;
     struct dirent *de;
-    int found = -1;
+    char best[512] = { 0 };
+    int best_score = -1;
     while ((de = readdir(d)) != NULL) {
         if (strncmp(de->d_name, "mmproj", 6) == 0) {
             size_t nl = strlen(de->d_name);
             if (nl > 5 && strcmp(de->d_name + nl - 5, ".gguf") == 0) {
-                snprintf(out, cap, "%s/%s", dir, de->d_name);
-                found = 0;
-                break;
+                int score = 0;
+                if (strstr(de->d_name, "Q8") || strstr(de->d_name, "q8")) score += 4;
+                /* Prefer mmproj sharing the model family prefix (e.g. LFM3-VL-2B) */
+                const char *dash = strchr(mbase, '-');
+                if (dash) {
+                    size_t plen = (size_t)(dash - mbase);
+                    if (plen >= 3 && nl >= 7 + plen && strncmp(de->d_name + 7, mbase, plen) == 0) score += 2;
+                }
+                if (score > best_score || (score == best_score && strcmp(de->d_name, best) < 0)) {
+                    best_score = score;
+                    snprintf(best, sizeof best, "%s", de->d_name);
+                }
             }
         }
     }
     closedir(d);
-    return found;
+    if (best_score < 0) return -1;
+    snprintf(out, cap, "%s/%s", dir, best);
+    return 0;
 }
