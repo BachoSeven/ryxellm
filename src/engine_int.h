@@ -65,12 +65,30 @@ struct lfm_session {
     float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
     int max_chunks;
     uint64_t *ph;              /* prefix hashes, cap+1 */
+    /* Speculative MTP runtime state */
+    int mtp_on;
+    int mtp_cap, mtp_pos;
+    int mtp_has_pending;
+    int mtp_trunk_swa_l, mtp_trunk_glob_l;
+    double mtp_inv_freq[LFM_MAX_HEAD_DIM / 2];
+    double mtp_inv_freq_swa[LFM_MAX_HEAD_DIM / 2];
+    int32_t mtp_draft0_tok;    /* tokens[0] cached at mtp_draft0_pos in NextN KV, or -1 */
+    int mtp_draft0_pos;
+    void *mtp_kc, *mtp_vc;
+    int mtp_kc_is_gpu, mtp_vc_is_gpu;
+    float *mtp_pending_h;      /* [E_trunk] hidden state awaiting next token */
+    float *mtp_h_buf;          /* [mtp_h_cap][E_trunk] trunk hidden states for PP/spec capture */
+    int mtp_h_cap;             /* allocated token capacity of mtp_h_buf */
+    int mtp_h_n;               /* number of valid vectors currently in mtp_h_buf */
+    float *mtp_logits;         /* [n_vocab] reusable draft logits buffer */
 };
 
 struct lfm_ckpt {
     int pos, kv_eb;
     uint64_t hash;
     size_t conv_bytes, gdn_bytes, swa_bytes;
+    int mtp_pos, mtp_has_pending;
+    size_t mtp_h_bytes;
     uint8_t data[];
 };
 
@@ -86,8 +104,18 @@ typedef struct {
     int all_logits;
     float *conv_snaps;
     size_t conv_bytes;
+    /* MTP overrides (NULL / 0 for normal trunk forward) */
+    const void *kc_override, *vc_override;
+    int kv_cap_override;
+    int kv_limit, kv_readonly;
+    const double *ifreq_override;
+    const void *head_w;
+    int head_type;
+    const float *head_norm;
 } fw_t;
 
+void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
+void ops_rmsnorm(const float *x, const float *w, float *y, int n, float eps);
 void ops_embed(fw_t *f, const int32_t *tok);
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */
 void ops_quant(fw_t *f, const float *src, int ld, int k);                       /* qa <- q8(src) */

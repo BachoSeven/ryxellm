@@ -47,6 +47,27 @@ static void test_prompt_lookup(void) {
     CHECK(lfm_prompt_lookup_draft(seq, 0, 2, 4, draft) == 0);
     CHECK(lfm_prompt_lookup_draft(NULL, 10, 2, 4, draft) == 0);
     CHECK(lfm_prompt_lookup_draft(seq, 10, 0, 4, draft) == 0);
+
+    /* Default 5-gram + 6-token draft window */
+    int32_t seq5[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 1, 2, 3, 4, 5 };
+    k = lfm_prompt_lookup_draft(seq5, 17, 5, 6, draft);
+    CHECK(k == 6);
+    CHECK(draft[0] == 6 && draft[1] == 7 && draft[2] == 8 && draft[3] == 9 && draft[4] == 10 && draft[5] == 11);
+}
+
+static void test_mtp_api_defaults(void) {
+    CHECK(lfm_mtp_default_draft(&M) == 0);
+    CHECK(lfm_mtp_default_draft(NULL) == 0);
+    lfm_engine *e = lfm_engine_new(&M, 1, 64, 0);
+    lfm_session *s = lfm_session_new(e, 64);
+    CHECK(e != NULL && s != NULL);
+    lfm_session_set_mtp(s, 1);
+    CHECK(lfm_session_has_mtp(s) == 0);
+    int32_t draft[4] = { 0 };
+    CHECK(lfm_mtp_draft(s, 1, 2, 0.5f, draft) == 0);
+    lfm_mtp_on_accept(s, draft, 1);
+    lfm_session_free(s);
+    lfm_engine_free(e);
 }
 
 static void test_forward_spec_logits(void) {
@@ -224,6 +245,7 @@ int main(void) {
         return 1;
     }
     test_prompt_lookup();
+    test_mtp_api_defaults();
     test_forward_spec_logits();
     test_rollback_conv_exactness();
     test_spec_greedy_generation();

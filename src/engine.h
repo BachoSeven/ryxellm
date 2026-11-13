@@ -44,6 +44,13 @@ void   lfm_session_rollback(lfm_session *s, int target_pos, const float *saved_c
 size_t lfm_session_conv_bytes(const lfm_session *s);
 int    lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_draft, int32_t *draft_out);
 
+/* Multi-Token Prediction (MTP) speculative decoding: uses model->mtp (Qwen3.5 NextN or Gemma-4 Assistant). */
+void   lfm_session_set_mtp(lfm_session *s, int enable);
+int    lfm_session_has_mtp(const lfm_session *s);
+int    lfm_mtp_default_draft(const lfm_model *m);
+int    lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out);
+void   lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept);
+
 /* Exact rewind support. Conv layers are recurrent, so truncating KV alone is not enough: a
  * checkpoint holds their state (13 layers x 6 x 2048 floats ~ 640 KiB) plus a hash of the token
  * prefix. Restore fails (-1) if the session's current prefix no longer matches. */

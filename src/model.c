@@ -688,7 +688,233 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     return 0;
 }
 
+static void mtp_close(lfm_mtp *mtp) {
+    if (!mtp) return;
+    if (mtp->repack_slab) lfm_gpu_free_host(mtp->repack_slab, mtp->repack_is_gpu);
+    if (mtp->owns_gguf) gguf_close(&mtp->gguf);
+    memset(mtp, 0, sizeof *mtp);
+}
+
+static qmat mk_named(const gguf_file *g, const char *name) {
+    const gguf_tensor *t = gguf_find_tensor(g, name);
+    qmat m = { t ? t->data : NULL, NULL, NULL, NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0, t ? t->type : GT_Q4_0 };
+    return m;
+}
+
+static const float *vec_named(const gguf_file *g, const char *name) {
+    const gguf_tensor *t = gguf_find_tensor(g, name);
+    return (t && t->type == GT_F32) ? (const float *)t->data : NULL;
+}
+
+static int mtp_repack_mats(lfm_mtp *mtp, qmat **mats, int n_mats) {
+    size_t s_qs = 0, s_d = 0, dummy_f16 = 0;
+    for (int i = 0; i < n_mats; i++) qmat_accum_bytes(mats[i], &s_qs, &s_d, &dummy_f16);
+    size_t qs_b = ((s_qs ? s_qs : 64) + 4095) & ~(size_t)4095;
+    size_t d_b  = ((s_d ? s_d * sizeof(uint16_t) : 64) + 4095) & ~(size_t)4095;
+    size_t raw_b = qs_b + d_b;
+    size_t align = raw_b >= (1u << 21) ? (1u << 21) : 64;
+    size_t alloc_b = align == (1u << 21) ? ((raw_b + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_b;
+    int is_gpu = 0;
+    void *slab = lfm_gpu_alloc_host(alloc_b, align, &is_gpu);
+    if (!slab) return 1;
+    mtp->repack_slab = slab;
+    mtp->repack_bytes = alloc_b;
+    mtp->repack_is_gpu = is_gpu;
+
+    rp_entry *ent = malloc(sizeof(rp_entry) * (size_t)(n_mats + 1));
+    if (!ent) return 1;
+    int n_ent = 0, tot_grp = 0;
+    uint8_t *qs_cur = (uint8_t *)slab;
+    uint16_t *d_cur = (uint16_t *)((uint8_t *)slab + qs_b);
+    for (int i = 0; i < n_mats; i++) qmat_plan_repack(mats[i], &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
+
+    int rth = tot_grp >= 8192 ? pool_default_threads() : 1;
+    pool *rp = pool_create(rth, 0);
+    if (rp) {
+        rp_ctx rc = { ent, n_ent, tot_grp, rp };
+        pool_run(rp, repack_job, &rc);
+        pool_destroy(rp);
+    } else {
+        for (int i = 0; i < n_ent; i++)
+            repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
+    }
+    free(ent);
+    return 0;
+}
+
+int lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap) {
+    if (!m) ERR("null model");
+    if (m->mtp.kind != LFM_MTP_NONE) return 0;
+
+    if (m->cfg.arch == ARCH_QWEN35 && (!mtp_path || !*mtp_path)) {
+        if (m->cfg.nextn_layer < 0) ERR("qwen35 model has no embedded NextN MTP block");
+        const int nl = m->cfg.nextn_layer;
+        const gguf_file *g = &m->gguf;
+        lfm_mtp *mtp = &m->mtp;
+        mtp->kind = LFM_MTP_QWEN35_NEXTN;
+        mtp->n_layers = 1;
+        uint32_t u = 1;
+        gguf_get_u32(g, "qwen35.nextn_predict_layers", &u);
+        mtp->predict_layers = u > 0 ? (int)u : 1;
+        mtp->n_embd = m->cfg.n_embd;
+        mtp->n_embd_out = m->cfg.n_embd;
+        mtp->n_ff = m->cfg.n_ff;
+        mtp->n_head = m->cfg.n_head;
+        mtp->kv_head[0] = m->cfg.n_kv_head;
+        mtp->head_dim[0] = m->cfg.head_dim;
+        mtp->window[0] = 0;
+        mtp->rope_dim[0] = m->cfg.rope_dim > 0 ? m->cfg.rope_dim : m->cfg.head_dim;
+        mtp->rope_base[0] = m->cfg.rope_base;
+        mtp->eps = m->cfg.eps;
+        mtp->embd_scale = 1.0f;
+        mtp->attn_scale[0] = 1.0f / sqrtf((float)mtp->head_dim[0]);
+        mtp->q_gate[0] = 1;
+        mtp->ffn_act = LFM_ACT_SILU;
+
+        mtp->enorm = vec(g, nl, "nextn.enorm.weight");
+        mtp->hnorm = vec(g, nl, "nextn.hnorm.weight");
+        mtp->shared_head_norm = vec(g, nl, "nextn.shared_head_norm.weight");
+        if (!mtp->shared_head_norm) mtp->shared_head_norm = m->out_norm;
+        mtp->eh_proj = mk(g, nl, "nextn.eh_proj.weight");
+        lfm_layer *y = &mtp->layer[0];
+        y->attn_norm = vec(g, nl, "attn_norm.weight");
+        y->post_attn_norm = vec(g, nl, "post_attention_norm.weight");
+        y->q_norm = vec(g, nl, "attn_q_norm.weight");
+        y->k_norm = vec(g, nl, "attn_k_norm.weight");
+        y->q = mk(g, nl, "attn_q.weight");
+        y->k = mk(g, nl, "attn_k.weight");
+        y->v = mk(g, nl, "attn_v.weight");
+        y->o = mk(g, nl, "attn_output.weight");
+        y->ffn_gate = mk(g, nl, "ffn_gate.weight");
+        y->ffn_up   = mk(g, nl, "ffn_up.weight");
+        y->ffn_down = mk(g, nl, "ffn_down.weight");
+        if (!mtp->enorm || !mtp->hnorm || !mtp->eh_proj.w || !y->attn_norm || !y->q.w || !y->k.w || !y->v.w || !y->o.w || !y->ffn_gate.w || !y->ffn_up.w || !y->ffn_down.w) {
+            mtp_close(mtp);
+            ERR("qwen35 NextN block missing required tensors");
+        }
+        qmat *mats[] = { &mtp->eh_proj, &y->q, &y->k, &y->v, &y->o, &y->ffn_gate, &y->ffn_up, &y->ffn_down };
+        if (mtp_repack_mats(mtp, mats, 8) != 0) {
+            mtp_close(mtp);
+            ERR("out of memory repacking Qwen3.5 NextN weights");
+        }
+        return 0;
+    }
+
+    if (!mtp_path || !*mtp_path) ERR("no companion MTP file specified");
+    lfm_mtp *mtp = &m->mtp;
+    if (gguf_open(&mtp->gguf, mtp_path, err, cap)) { mtp_close(mtp); return 1; }
+    mtp->owns_gguf = 1;
+    const gguf_file *g = &mtp->gguf;
+    char arch[64] = "";
+    if (!gguf_get_str(g, "general.architecture", arch, sizeof arch) || strcmp(arch, "gemma4-assistant") != 0) {
+        mtp_close(mtp);
+        ERR("unsupported MTP GGUF architecture '%s' (expected gemma4-assistant)", arch[0] ? arch : "unknown");
+    }
+    if (m->cfg.arch != ARCH_GEMMA4 || m->cfg.n_layer < 2) {
+        mtp_close(mtp);
+        ERR("gemma4-assistant requires a Gemma-4 trunk model");
+    }
+    uint32_t u = 0; float f = 0.0f;
+    gguf_get_u32(g, "gemma4-assistant.block_count", &u); mtp->n_layers = (int)u;
+    if (mtp->n_layers < 1 || mtp->n_layers > LFM_MTP_MAX_LAYERS) { mtp_close(mtp); ERR("invalid gemma4-assistant block_count %d", mtp->n_layers); }
+    u = (uint32_t)mtp->n_layers;
+    gguf_get_u32(g, "gemma4-assistant.nextn_predict_layers", &u); mtp->predict_layers = u > 0 ? (int)u : mtp->n_layers;
+    u = 0; gguf_get_u32(g, "gemma4-assistant.embedding_length", &u); mtp->n_embd = (int)u;
+    u = 0; gguf_get_u32(g, "gemma4-assistant.embedding_length_out", &u); mtp->n_embd_out = (int)u;
+    u = 0; gguf_get_u32(g, "gemma4-assistant.feed_forward_length", &u); mtp->n_ff = (int)u;
+    u = 0; gguf_get_u32(g, "gemma4-assistant.attention.head_count", &u); mtp->n_head = (int)u;
+    if (mtp->n_embd_out != m->cfg.n_embd || mtp->n_embd < 64 || mtp->n_ff < 64 || mtp->n_head < 1) {
+        mtp_close(mtp);
+        ERR("gemma4-assistant dimension mismatch with trunk (out=%d vs %d)", mtp->n_embd_out, m->cfg.n_embd);
+    }
+
+    int hd_glob = 512, hd_swa = 256, rd_glob = 512, rd_swa = 256, win_swa = 1024;
+    if (gguf_get_u32(g, "gemma4-assistant.attention.key_length", &u) && u > 0) hd_glob = (int)u;
+    if (gguf_get_u32(g, "gemma4-assistant.attention.key_length_swa", &u) && u > 0) hd_swa = (int)u;
+    if (gguf_get_u32(g, "gemma4-assistant.rope.dimension_count", &u) && u > 0) rd_glob = (int)u;
+    if (gguf_get_u32(g, "gemma4-assistant.rope.dimension_count_swa", &u) && u > 0) rd_swa = (int)u;
+    if (gguf_get_u32(g, "gemma4-assistant.attention.sliding_window", &u) && u > 0) win_swa = (int)u;
+    float base_glob = 1e6f, base_swa = 1e4f;
+    if (gguf_get_f32(g, "gemma4-assistant.rope.freq_base", &f) && f > 1.0f) base_glob = f;
+    if (gguf_get_f32(g, "gemma4-assistant.rope.freq_base_swa", &f) && f > 1.0f) base_swa = f;
+    mtp->eps = 1e-6f;
+    if (gguf_get_f32(g, "gemma4-assistant.attention.layer_norm_rms_epsilon", &f) && f > 0.0f) mtp->eps = f;
+    mtp->embd_scale = sqrtf((float)mtp->n_embd_out);
+    mtp->ffn_act = LFM_ACT_GELU_TANH;
+    mtp->kind = LFM_MTP_GEMMA4_AST;
+
+    int32_t kv_arr[LFM_MTP_MAX_LAYERS] = {0};
+    gguf_get_i32_arr(g, "gemma4-assistant.attention.head_count_kv", kv_arr, mtp->n_layers);
+    const gguf_kv *pat = gguf_find_kv(g, "gemma4-assistant.attention.sliding_window_pattern");
+    int32_t pat_arr[LFM_MTP_MAX_LAYERS] = {0};
+    int has_pat = 0;
+    if (pat && pat->type == GV_ARR && pat->arr_n == (uint64_t)mtp->n_layers) {
+        if (pat->arr_type == GV_BOOL || pat->arr_type == GV_U8 || pat->arr_type == GV_I8) {
+            for (int l = 0; l < mtp->n_layers; l++) pat_arr[l] = pat->val[l] ? 1 : 0;
+            has_pat = 1;
+        } else if (gguf_get_i32_arr(g, "gemma4-assistant.attention.sliding_window_pattern", pat_arr, mtp->n_layers) == mtp->n_layers) {
+            has_pat = 1;
+        }
+    }
+
+    mtp->pre_proj = mk_named(g, "nextn.pre_projection.weight");
+    if (!mtp->pre_proj.w) mtp->pre_proj = mk_named(g, "blk.0.nextn.pre_projection.weight");
+    mtp->post_proj = mk_named(g, "nextn.post_projection.weight");
+    mtp->out_norm = vec_named(g, "output_norm.weight");
+    mtp->rope_freqs = vec_named(g, "rope_freqs.weight");
+    const gguf_tensor *emb_t = gguf_find_tensor(g, "token_embd.weight");
+    const gguf_tensor *out_t = gguf_find_tensor(g, "output.weight");
+    mtp->output_w = out_t ? out_t->data : (emb_t ? emb_t->data : NULL);
+    mtp->output_type = out_t ? out_t->type : (emb_t ? emb_t->type : GT_Q4_0);
+    if (!mtp->pre_proj.w || !mtp->post_proj.w || !mtp->out_norm || !mtp->output_w) {
+        mtp_close(mtp);
+        ERR("gemma4-assistant missing required projection/output tensors");
+    }
+
+    qmat *mats[LFM_MTP_MAX_LAYERS * 6 + 2];
+    int n_mats = 0;
+    mats[n_mats++] = &mtp->pre_proj;
+    mats[n_mats++] = &mtp->post_proj;
+    for (int l = 0; l < mtp->n_layers; l++) {
+        int is_swa = has_pat ? pat_arr[l] : (l < mtp->n_layers - 1);
+        mtp->window[l] = is_swa ? win_swa : 0;
+        mtp->kv_head[l] = kv_arr[l] > 0 ? kv_arr[l] : (is_swa ? 8 : 1);
+        mtp->head_dim[l] = is_swa ? hd_swa : hd_glob;
+        mtp->rope_dim[l] = is_swa ? rd_swa : rd_glob;
+        mtp->rope_base[l] = is_swa ? base_swa : base_glob;
+        mtp->attn_scale[l] = 1.0f;
+
+        lfm_layer *y = &mtp->layer[l];
+        y->attn_norm = vec(g, l, "attn_norm.weight");
+        y->q_norm    = vec(g, l, "attn_q_norm.weight");
+        y->post_attn_norm = vec(g, l, "post_attention_norm.weight");
+        y->ffn_norm  = vec(g, l, "ffn_norm.weight");
+        y->post_ffn_norm = vec(g, l, "post_ffw_norm.weight");
+        y->out_scale = vec(g, l, "layer_output_scale.weight");
+        y->q = mk(g, l, "attn_q.weight");
+        y->o = mk(g, l, "attn_output.weight");
+        y->ffn_gate = mk(g, l, "ffn_gate.weight");
+        y->ffn_up   = mk(g, l, "ffn_up.weight");
+        y->ffn_down = mk(g, l, "ffn_down.weight");
+        if (!y->attn_norm || !y->q_norm || !y->q.w || !y->o.w || !y->ffn_gate.w || !y->ffn_up.w || !y->ffn_down.w) {
+            mtp_close(mtp);
+            ERR("gemma4-assistant layer %d missing required tensors", l);
+        }
+        mats[n_mats++] = &y->q;
+        mats[n_mats++] = &y->o;
+        mats[n_mats++] = &y->ffn_gate;
+        mats[n_mats++] = &y->ffn_up;
+        mats[n_mats++] = &y->ffn_down;
+    }
+    if (mtp_repack_mats(mtp, mats, n_mats) != 0) {
+        mtp_close(mtp);
+        ERR("out of memory repacking gemma4-assistant weights");
+    }
+    return 0;
+}
+
 void lfm_model_close(lfm_model *m) {
+    mtp_close(&m->mtp);
     for (int s = 0; s < m->n_repack_slabs; s++)
         lfm_gpu_free_host(m->repack_slabs[s], m->repack_slab_gpu[s]);
     if (m->fp16_b_buf) lfm_gpu_free_host(m->fp16_b_buf, m->fp16_b_is_gpu);

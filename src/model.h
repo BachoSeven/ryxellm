@@ -59,6 +59,47 @@ typedef struct {
     qmat q, k, v, o, gate; const float *q_norm, *k_norm;
 } lfm_layer;
 
+typedef enum {
+    LFM_MTP_NONE = 0,
+    LFM_MTP_QWEN35_NEXTN = 1,
+    LFM_MTP_GEMMA4_AST   = 2
+} lfm_mtp_kind;
+
+#define LFM_MTP_MAX_LAYERS 8
+
+typedef struct {
+    lfm_mtp_kind kind;
+    int    n_layers;         /* 1 for Qwen3.5 NextN, 4 for Gemma-4 Assistant */
+    int    predict_layers;   /* GGUF nextn_predict_layers */
+    int    n_embd, n_embd_out, n_ff, n_head;
+    int    kv_head[LFM_MTP_MAX_LAYERS];
+    int    head_dim[LFM_MTP_MAX_LAYERS];
+    int    window[LFM_MTP_MAX_LAYERS];
+    int    rope_dim[LFM_MTP_MAX_LAYERS];
+    float  rope_base[LFM_MTP_MAX_LAYERS];
+    float  eps, embd_scale;
+    float  attn_scale[LFM_MTP_MAX_LAYERS];
+    int    q_gate[LFM_MTP_MAX_LAYERS];
+    lfm_act ffn_act;
+
+    /* Qwen3.5 NextN */
+    const float *enorm, *hnorm, *shared_head_norm;
+    qmat   eh_proj;
+
+    /* Gemma-4 Assistant */
+    qmat   pre_proj, post_proj;
+    const float *out_norm, *rope_freqs;
+    const void *output_w;
+    int    output_type;
+
+    lfm_layer layer[LFM_MTP_MAX_LAYERS];
+    gguf_file gguf;
+    int    owns_gguf;
+    void  *repack_slab;
+    size_t repack_bytes;
+    int    repack_is_gpu;
+} lfm_mtp;
+
 typedef struct {
     lfm_config cfg;
     lfm_layer layer[LFM_MAX_LAYERS];
@@ -81,6 +122,7 @@ typedef struct {
     int conv_is_gpu;
     float *vec_buf;
     int vec_is_gpu;
+    lfm_mtp mtp;
 } lfm_model;
 
 /* Derive config from a tensor list and validate every expected tensor, shape and type.
@@ -91,6 +133,7 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *cfg, char *er
 void lfm_config_apply_metadata(lfm_config *cfg, const gguf_file *g);
 
 int  lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap);
+int  lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap);
 void lfm_model_close(lfm_model *m);
 void lfm_model_describe(const lfm_model *m, FILE *out);
 size_t lfm_model_weight_bytes(const lfm_model *m);
