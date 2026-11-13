@@ -48,7 +48,7 @@ static void usage_info(FILE *f) {
 
 static void usage_run(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith run [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
+        "Usage: lfmolith run [options] MODEL.gguf [MMPROJ.gguf] (-p PROMPT | --ids ID,...)\n\n"
         "Run single-shot completion from a text prompt or raw comma-separated token IDs.\n\n"
         "Prompt Options:\n"
         "  -p, --prompt TEXT    Input prompt string (tokenized with GGUF BPE vocabulary)\n"
@@ -81,7 +81,7 @@ static void usage_run(FILE *f) {
 
 static void usage_chat(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith chat [options] MODEL.gguf\n\n"
+        "Usage: lfmolith chat [options] MODEL.gguf [MMPROJ.gguf]\n\n"
         "Start an interactive multi-turn ChatML REPL session.\n\n"
         "Chat Options:\n"
         "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
@@ -125,7 +125,7 @@ static void usage_chat(FILE *f) {
 
 static void usage_serve(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith serve [options] MODEL.gguf\n\n"
+        "Usage: lfmolith serve [options] MODEL.gguf [MMPROJ.gguf]\n\n"
         "Start a minimal OpenAI-compatible HTTP server serving the given GGUF model.\n\n"
         "Endpoints:\n"
         "  GET  /v1/models             List the loaded model ID\n"
@@ -331,6 +331,9 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (a[0] != '-') {
             if (!o->model_path) {
                 o->model_path = a;
+                continue;
+            } else if (!o->mmproj) {
+                o->mmproj = a;
                 continue;
             } else {
                 fprintf(stderr, "error: unexpected extra argument '%s'\n", a);
