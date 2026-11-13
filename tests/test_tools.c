@@ -411,6 +411,13 @@ static void test_gemma4_tools_and_fmt(void) {
     CHECK(strstr(js, "\"limit\":5") != NULL);
     CHECK(strstr(js, "\"path\":\"src,tools\"") != NULL);
     CHECK(strstr(js, "\"pattern\":\"a\\\"b\\\\c\"") != NULL);
+
+    /* Standard double-quoted value containing a comma */
+    const char *g4_quoted = "<|tool_call>call:grep_files{path:\"a,b\",limit:3}<tool_call|>";
+    CHECK(tools_parse_call(g4_quoted, &tc) == 1);
+    CHECK(tc.n_params == 2);
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "a,b"));
+    CHECK(!strcmp(tool_get_param(&tc, "limit", ""), "3"));
 }
 
 static void test_qwen35_tools_and_fmt(void) {

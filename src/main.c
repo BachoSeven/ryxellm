@@ -1037,11 +1037,11 @@ static void chat_emit_token_text(chat_streamer *st, chat_turn *cur_turn, const c
     int was_in_think = st->in_think;
     int skip_ws = (!st->in_think && !in_tool_call && n_pending_calls > 0 && is_all_whitespace(buf, bl));
     if (!skip_ws) {
-        if (!was_in_think && !in_tool_call) {
+        if (!st->on_text_cb && !was_in_think && !in_tool_call) {
             turn_add_text(cur_turn, buf, bl);
         }
         streamer_write(st, buf, bl);
-        if (was_in_think && !st->in_think && !in_tool_call) {
+        if (!st->on_text_cb && was_in_think && !st->in_think && !in_tool_call) {
             const char *tclose = streamer_think_close(st);
             size_t tclose_len = strlen(tclose);
             const char *ct = strstr(buf, tclose);
@@ -1075,6 +1075,7 @@ typedef struct {
     term_line_tracker lines;
     char banner_prefix[512];
     int spec, mtp;
+    const lfm_chat_fmt *fmt;
     int32_t *tok_hist;
     int tok_hist_len;
     int tok_hist_cap;
@@ -1115,6 +1116,20 @@ static void chat_print_banner(chat_state *cs, int cols) {
              cs->has_tools ? ", tools: read" : "", display_mode_name(cs->mode));
     fprintf(stdout, "%s\n", buf);
     line_tracker_push(&cs->lines, utf8_visible_cols(buf, (int)strlen(buf)));
+}
+
+static void chat_replay_text_item(chat_state *cs, int cols, const char *text) {
+    chat_streamer st_r;
+    streamer_init(&st_r, stdout, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+    if (cs && cs->fmt) streamer_set_think_tags(&st_r, cs->fmt->think_open, cs->fmt->think_close);
+    st_r.disp_mode = cs->mode;
+    st_r.cols = cols;
+    st_r.is_light = cs->is_light;
+    st_r.lt = &cs->lines;
+    if (text) {
+        streamer_write(&st_r, text, (int)strlen(text));
+    }
+    streamer_finish(&st_r);
 }
 
 static void chat_redraw_conversation(chat_state *cs) {
@@ -1158,16 +1173,7 @@ static void chat_redraw_conversation(chat_state *cs) {
             } else if (it->type == ITEM_TOOL) {
                 streamer_render_tool_call_ex(stdout, cols, cs->mode, &it->tc, it->tool_resp, &cs->lines);
             } else if (it->type == ITEM_TEXT) {
-                chat_streamer st_r;
-                streamer_init(&st_r, stdout, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
-                st_r.disp_mode = cs->mode;
-                st_r.cols = cols;
-                st_r.is_light = cs->is_light;
-                st_r.lt = &cs->lines;
-                if (it->text) {
-                    streamer_write(&st_r, it->text, (int)strlen(it->text));
-                }
-                streamer_finish(&st_r);
+                chat_replay_text_item(cs, cols, it->text);
             }
         }
 
@@ -1223,6 +1229,11 @@ static int on_ctrl_v(int count, int key) {
 static void on_turn_think_finish(void *user, const char *think_text, int len, double duration) {
     chat_turn *cur = (chat_turn *)user;
     if (cur) turn_add_think(cur, think_text, len, duration, 0);
+}
+
+static void on_turn_text_finish(void *user, const char *text, int len) {
+    chat_turn *cur = (chat_turn *)user;
+    if (cur) turn_add_text(cur, text, len);
 }
 
 static int check_sigint(void) {
@@ -1347,16 +1358,7 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
             } else if (it->type == ITEM_TOOL) {
                 streamer_render_tool_call_ex(stdout, cols, cs->mode, &it->tc, it->tool_resp, &cs->lines);
             } else if (it->type == ITEM_TEXT) {
-                chat_streamer st_r;
-                streamer_init(&st_r, stdout, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
-                st_r.disp_mode = cs->mode;
-                st_r.cols = cols;
-                st_r.is_light = cs->is_light;
-                st_r.lt = &cs->lines;
-                if (it->text) {
-                    streamer_write(&st_r, it->text, (int)strlen(it->text));
-                }
-                streamer_finish(&st_r);
+                chat_replay_text_item(cs, cols, it->text);
             }
         }
 
@@ -1392,16 +1394,7 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
                 streamer_render_tool_call_ex(stdout, cols, cs->mode, &it->tc, it->tool_resp, &cs->lines);
             } else if (it->type == ITEM_TEXT) {
                 if (i < cur_turn->n_items - 1 || has_active_non_text) {
-                    chat_streamer st_r;
-                    streamer_init(&st_r, stdout, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
-                    st_r.disp_mode = cs->mode;
-                    st_r.cols = cols;
-                    st_r.is_light = cs->is_light;
-                    st_r.lt = &cs->lines;
-                    if (it->text) {
-                        streamer_write(&st_r, it->text, (int)strlen(it->text));
-                    }
-                    streamer_finish(&st_r);
+                    chat_replay_text_item(cs, cols, it->text);
                 } else {
                     text_idx = i;
                 }
@@ -1448,6 +1441,9 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
             }
             chat_streamer new_st;
             streamer_init(&new_st, stdout, 1, 0, raw, pp_toks, pp_speed, ctx, get_pos_fn, session_ptr, t1);
+            streamer_set_think_tags(&new_st,
+                                    st->think_open ? st->think_open : (cs->fmt ? cs->fmt->think_open : NULL),
+                                    st->think_close ? st->think_close : (cs->fmt ? cs->fmt->think_close : NULL));
             new_st.disp_mode = cs->mode;
             new_st.cols = cols;
             new_st.is_light = cs->is_light;
@@ -1463,6 +1459,8 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
             if (text_idx >= 0 && cur_turn->items[text_idx].text) {
                 streamer_write(&new_st, cur_turn->items[text_idx].text, (int)strlen(cur_turn->items[text_idx].text));
             }
+            new_st.on_text_cb = st->on_text_cb;
+            new_st.text_user = st->text_user;
             *st = new_st;
             streamer_draw_footer(st, gen);
         }
@@ -1827,6 +1825,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
     lfm_chat_fmt fmt;
     tools_get_chat_fmt(model_chat_style(m), &fmt);
+    cs.fmt = &fmt;
 
     int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
     if (bos >= 0) {
@@ -2281,6 +2280,10 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         st.conv_lines = cs.conv_lines;
         st.on_think_finish_cb = on_turn_think_finish;
         st.think_finish_user = &cur_turn;
+        if (tty && !raw) {
+            st.on_text_cb = on_turn_text_finish;
+            st.text_user = &cur_turn;
+        }
 
         int gen = 0, hit_eos = 0;
         int in_tool_call = 0;

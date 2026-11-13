@@ -180,6 +180,8 @@ typedef struct {
     term_line_tracker *lt; /* optional line-width tracker for reflow-compensated redraws */
     const char *think_open;  /* optional override (default "<think>") */
     const char *think_close; /* optional override (default "</think>") */
+    void (*on_text_cb)(void *user, const char *text, int len);
+    void *text_user;
 } chat_streamer;
 
 static inline const char *streamer_think_open(const chat_streamer *st) {
@@ -998,6 +1000,14 @@ static inline int streamer_render_think_block(FILE *out, int cols, int is_light,
 
 static inline void streamer_finish_think(chat_streamer *st) {
     if (st->in_think) {
+        if (st->n_pending > 0) {
+            const char *tclose = streamer_think_close(st);
+            int close_len = (int)strlen(tclose);
+            if (st->n_pending >= close_len || strncmp(st->pending, tclose, (size_t)st->n_pending) != 0) {
+                streamer_append_think(st, st->pending, st->n_pending);
+            }
+            st->n_pending = 0;
+        }
         double dur = streamer_now() - st->t_think_start;
         st->think_duration = dur;
         if (st->on_think_finish_cb) {
@@ -1620,6 +1630,7 @@ static inline void streamer_finish(chat_streamer *st) {
             st->code_lang[0] = 0;
         }
         if (st->n_pending > 0) {
+            if (st->on_text_cb) st->on_text_cb(st->text_user, st->pending, st->n_pending);
             for (int i = 0; i < st->n_pending; i++) {
                 char c = st->pending[i];
                 if (c == '\n') streamer_newline(st);
@@ -1743,7 +1754,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 }
                 continue;
             }
-            if (st->in_think && (end - p < close_len) && !strncmp(p, tclose, (size_t)(end - p))) {
+            if ((end - p < close_len) && !strncmp(p, tclose, (size_t)(end - p))) {
                 int defer = (int)(end - p);
                 if (defer < (int)sizeof(st->pending)) {
                     memcpy(st->pending, p, (size_t)defer);
@@ -1830,7 +1841,10 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             memcpy(st->pending + st->n_pending, end - utf8_trail, (size_t)utf8_trail);
             st->n_pending += utf8_trail;
             end -= utf8_trail;
+            if (p >= end) break;
         }
+
+        const char *plain_start = p;
 
         /* Defer incomplete tokens at very end of chunk */
         if (p == end - 1 && (*p == '*' || *p == '_' || *p == '`' || *p == '<')) {
@@ -1867,6 +1881,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             st->in_code_block = 1;
             st->code_line_start = 1;
             st->is_first_code_line = 1;
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -1901,6 +1916,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             st->code_line_start = 0;
             st->is_first_code_line = 0;
             st->code_lang[0] = 0;
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -1914,6 +1930,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 fputs(pal.code_reset, st->out);
                 streamer_reapply_styles(st);
             }
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -1956,6 +1973,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 if ((c & 0xc0) != 0x80) st->col++;
                 st->at_line_start = 0;
             }
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -1975,6 +1993,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 if ((c & 0xc0) != 0x80) st->col++;
                 st->at_line_start = 0;
             }
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -1987,6 +2006,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 fputs(pal.bold_reset, st->out);
                 streamer_reapply_styles(st);
             }
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -1996,6 +2016,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             fputs("  • ", st->out);
             st->col += 4;
             st->at_line_start = 0;
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -2005,6 +2026,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
             st->is_italic = !st->is_italic;
             if (st->is_italic) fputs(pal.italic_style, st->out);
             else fputs(pal.italic_reset, st->out);
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -2020,6 +2042,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 streamer_newline(st);
                 st->at_line_start = 0;
                 p++;
+                if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
                 continue;
             }
         }
@@ -2032,6 +2055,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                 st->is_heading = 0;
             }
             streamer_newline(st);
+            if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
             continue;
         }
 
@@ -2044,6 +2068,7 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
         fputc(c, st->out);
         if ((c & 0xc0) != 0x80) st->col++;
         st->at_line_start = 0;
+        if (st->on_text_cb && p > plain_start) st->on_text_cb(st->text_user, plain_start, (int)(p - plain_start));
     }
     }
 }

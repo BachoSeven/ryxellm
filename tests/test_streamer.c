@@ -1070,35 +1070,80 @@ static void test_footer_spec_stats(void) {
     free(buf);
 }
 
+typedef struct {
+    char buf[512];
+    int len;
+} text_cap_t;
+
+static void cap_on_text(void *user, const char *text, int len) {
+    text_cap_t *c = (text_cap_t *)user;
+    if (!c || len <= 0) return;
+    int avail = (int)sizeof(c->buf) - 1 - c->len;
+    int n = len < avail ? len : avail;
+    if (n > 0) {
+        memcpy(c->buf + c->len, text, (size_t)n);
+        c->len += n;
+        c->buf[c->len] = 0;
+    }
+}
+
 static void test_gemma4_think_channel_tags(void) {
     char *buf = NULL;
     size_t sz = 0;
     FILE *mem = open_memstream(&buf, &sz);
     CHECK(mem != NULL);
 
+    text_cap_t tcap = { {0}, 0 };
     chat_streamer st;
     streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     streamer_set_think_tags(&st, "<|channel>thought\n", "<channel|>");
+    st.on_text_cb = cap_on_text;
+    st.text_user = &tcap;
     CHECK(st.in_think == 0);
 
-    /* Open tag split across tokens: "<|channel>", "thought\n" */
+    /* Open tag split across 3 tokens: "<|channel>", "thought", "\n" */
     streamer_write(&st, "<|channel>", 10);
     CHECK(st.in_think == 0);
-    streamer_write(&st, "thought\nNeed 2+2.", 17);
+    streamer_write(&st, "thought", 7);
+    CHECK(st.in_think == 0);
+    streamer_write(&st, "\nNeed 2+2.", 10);
     CHECK(st.in_think == 1);
     CHECK(st.think_len > 0);
     CHECK(strstr(st.think_buf, "Need 2+2.") != NULL);
+    CHECK(tcap.len == 0);
 
     /* Close tag split across chunks: "<chan", "nel|>Answer" */
     streamer_write(&st, "<chan", 5);
     CHECK(st.in_think == 1);
     streamer_write(&st, "nel|>Answer", 11);
     CHECK(st.in_think == 0);
+
+    /* Post-tool continuation think block + stray split <channel|> outside think */
+    streamer_on_tool_call_start(&st);
+    streamer_on_tool_call_end(&st, 1, 20, 50.0);
+    CHECK(st.in_think == 1);
+    streamer_write(&st, "Post-tool thought", 17);
+    streamer_write(&st, "<channel|>", 10);
+    CHECK(st.in_think == 0);
+    streamer_write(&st, "Final!", 6);
+    streamer_write(&st, "<channel", 8);
+    streamer_write(&st, "|>", 2);
+
+    /* Out-of-band finish_think discards partial close tag prefix in pending */
+    streamer_on_tool_call_end(&st, 1, 25, 50.0);
+    streamer_write(&st, "More", 4);
+    streamer_write(&st, "<chan", 5);
+    streamer_finish_think(&st);
+    CHECK(st.in_think == 0);
+    CHECK(st.n_pending == 0);
+
     streamer_finish(&st);
     fclose(mem);
     CHECK(strstr(buf, "Answer") != NULL);
+    CHECK(strstr(buf, "Final!") != NULL);
     CHECK(strstr(buf, "<|channel>") == NULL);
     CHECK(strstr(buf, "<channel|>") == NULL);
+    CHECK(strcmp(tcap.buf, "AnswerFinal!") == 0);
     free(buf);
 }
 

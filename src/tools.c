@@ -179,6 +179,15 @@ static void gemma4_scan_value(const char *s, const char *end, const char **val_e
             p = close + 5;
             continue;
         }
+        if (*p == '"') {
+            p++;
+            while (p < end) {
+                if (*p == '\\' && p + 1 < end) { p += 2; continue; }
+                if (*p == '"') { p++; break; }
+                p++;
+            }
+            continue;
+        }
         if (*p == '{' || *p == '[') depth++;
         else if (*p == '}' || *p == ']') {
             if (depth == 0) break;
@@ -360,6 +369,10 @@ static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
                 if ((size_t)(raw_e - raw_s) >= 5 && !memcmp(raw_e - 5, "<|\"|>", 5)) raw_e -= 5;
             } else {
                 gemma4_trim_span(&raw_s, &raw_e);
+                if ((size_t)(raw_e - raw_s) >= 2 && raw_s[0] == '"' && raw_e[-1] == '"') {
+                    raw_s++;
+                    raw_e--;
+                }
             }
             size_t vlen = (size_t)(raw_e - raw_s);
             if (vlen >= sizeof tp->value) vlen = sizeof tp->value - 1;
