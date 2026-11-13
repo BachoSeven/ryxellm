@@ -22,6 +22,43 @@ static int try_open(const char *path) {
     return rc;
 }
 
+static void test_gguf_kv_extras(const char *path) {
+    uint8_t buf[512];
+    memset(buf, 0, sizeof buf);
+    size_t p = 0;
+    memcpy(buf + p, "GGUF", 4); p += 4;
+    uint32_t v = 3; uint64_t nt = 0, nkv = 2;
+    memcpy(buf + p, &v, 4); p += 4;
+    memcpy(buf + p, &nt, 8); p += 8;
+    memcpy(buf + p, &nkv, 8); p += 8;
+    /* KV 0: bool flag = 1 */
+    const char *k0 = "test.flag"; uint64_t kl0 = 9; uint32_t t0 = GV_BOOL; uint8_t b0 = 1;
+    memcpy(buf + p, &kl0, 8); p += 8; memcpy(buf + p, k0, kl0); p += kl0;
+    memcpy(buf + p, &t0, 4); p += 4; buf[p++] = b0;
+    /* KV 1: i32 array [1, 0, 1, 2] */
+    const char *k1 = "test.arr"; uint64_t kl1 = 8; uint32_t t1 = GV_ARR, at1 = GV_I32; uint64_t an1 = 4;
+    int32_t vals[4] = { 1, 0, 1, 2 };
+    memcpy(buf + p, &kl1, 8); p += 8; memcpy(buf + p, k1, kl1); p += kl1;
+    memcpy(buf + p, &t1, 4); p += 4; memcpy(buf + p, &at1, 4); p += 4; memcpy(buf + p, &an1, 8); p += 8;
+    memcpy(buf + p, vals, sizeof vals); p += sizeof vals;
+    p = (p + 31) & ~(size_t)31;
+    spit(path, buf, p);
+
+    gguf_file g; char err[256];
+    CHECK_MSG(gguf_open(&g, path, err, sizeof err) == 0, "%s", err);
+    int flag = 0;
+    CHECK(gguf_get_bool(&g, "test.flag", &flag) && flag == 1);
+    CHECK(!gguf_get_bool(&g, "test.arr", &flag));
+    int32_t out[4] = { 0 };
+    CHECK(gguf_get_i32_arr(&g, "test.arr", out, 4) == 4);
+    CHECK(out[0] == 1 && out[1] == 0 && out[2] == 1 && out[3] == 2);
+    CHECK(gguf_get_i32_arr(&g, "test.flag", out, 4) == -1);
+    CHECK(gguf_row_bytes(GT_Q4_1, 64) == 40);
+    CHECK(gguf_row_bytes(GT_Q5_K, 256) == 176);
+    CHECK(gguf_row_bytes(GT_BF16, 32) == 64);
+    gguf_close(&g);
+}
+
 int main(void) {
     mkdir("build", 0777);
     const char *good = "build/test-gguf-good.gguf", *bad = "build/test-gguf-bad.gguf";
@@ -89,6 +126,7 @@ int main(void) {
     CHECK(rej > 100);
 
     free(m2); free(buf);
+    test_gguf_kv_extras(bad);
     remove(good); remove(bad);
     DONE("test_gguf");
 }

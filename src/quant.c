@@ -1,4 +1,5 @@
 #include "quant.h"
+#include "gguf.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,6 +114,68 @@ void dequant_row_q4_0(const block_q4_0 *x, float *y, int n) {
     }
 }
 
+/* ---------- Q4_1 ---------- */
+void quantize_row_q4_1(const float *x, block_q4_1 *y, int n) {
+    for (int b = 0; b < n / QK; b++) {
+        const float *p = x + b * QK;
+        float vmin = p[0], vmax = p[0];
+        for (int j = 1; j < QK; j++) {
+            if (p[j] < vmin) vmin = p[j];
+            if (p[j] > vmax) vmax = p[j];
+        }
+        float d = (vmax - vmin) / 15.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        y[b].d = lf_f32_to_f16(d);
+        y[b].m = lf_f32_to_f16(vmin);
+        for (int j = 0; j < 16; j++) {
+            int a = (int)lrintf((p[j] - vmin) * id);
+            int c = (int)lrintf((p[j + 16] - vmin) * id);
+            if (a < 0) a = 0; else if (a > 15) a = 15;
+            if (c < 0) c = 0; else if (c > 15) c = 15;
+            y[b].qs[j] = (uint8_t)(a | (c << 4));
+        }
+    }
+}
+void dequant_row_q4_1(const block_q4_1 *x, float *y, int n) {
+    for (int b = 0; b < n / QK; b++) {
+        float d = lf_f16_to_f32(x[b].d), m = lf_f16_to_f32(x[b].m);
+        for (int j = 0; j < 16; j++) {
+            y[b * QK + j]      = (float)(x[b].qs[j] & 15) * d + m;
+            y[b * QK + j + 16] = (float)(x[b].qs[j] >> 4) * d + m;
+        }
+    }
+}
+
+/* ---------- Q5_K ---------- */
+static inline void unpack_scale_min_k4(int j, const uint8_t scales[12], uint8_t *sc, uint8_t *m) {
+    if (j < 4) {
+        *sc = scales[j] & 63;
+        *m  = scales[j + 4] & 63;
+    } else {
+        *sc = (uint8_t)((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4));
+        *m  = (uint8_t)((scales[j + 4] >>  4) | ((scales[j - 0] >> 6) << 4));
+    }
+}
+void dequant_row_q5_K(const block_q5_K *x, float *y, int n) {
+    for (int b = 0; b < n / 256; b++) {
+        const uint8_t *ql = x[b].qs, *qh = x[b].qh;
+        float d = lf_f16_to_f32(x[b].d), dmin = lf_f16_to_f32(x[b].dmin);
+        float *o = y + b * 256;
+        uint8_t u1 = 1, u2 = 2;
+        for (int p = 0; p < 4; p++, ql += 32, u1 <<= 2, u2 <<= 2) {
+            uint8_t sc0, m0, sc1, m1;
+            unpack_scale_min_k4(2 * p + 0, x[b].scales, &sc0, &m0);
+            unpack_scale_min_k4(2 * p + 1, x[b].scales, &sc1, &m1);
+            float d0 = d * (float)sc0, min0 = dmin * (float)m0;
+            float d1 = d * (float)sc1, min1 = dmin * (float)m1;
+            for (int l = 0; l < 32; l++)
+                o[l] = d0 * (float)((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - min0;
+            for (int l = 0; l < 32; l++)
+                o[l + 32] = d1 * (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - min1;
+            o += 64;
+        }
+    }
+}
+
 /* ---------- Q6_K ---------- */
 void dequant_row_q6_K(const block_q6_K *x, float *y, int n) {
     for (int b = 0; b < n / 256; b++) {
@@ -134,6 +197,19 @@ void dequant_row_q6_K(const block_q6_K *x, float *y, int n) {
             }
             o += 128; ql += 64; qh += 32; sc += 8;
         }
+    }
+}
+
+void quant_dequant_row(int type, const void *x, float *y, int n) {
+    switch (type) {
+    case GT_F32:  memcpy(y, x, (size_t)n * sizeof(float)); break;
+    case GT_F16:  for (int i = 0; i < n; i++) y[i] = lf_f16_to_f32(((const uint16_t *)x)[i]); break;
+    case GT_Q4_0: dequant_row_q4_0((const block_q4_0 *)x, y, n); break;
+    case GT_Q4_1: dequant_row_q4_1((const block_q4_1 *)x, y, n); break;
+    case GT_Q8_0: dequant_row_q8_0((const block_q8_0 *)x, y, n); break;
+    case GT_Q5_K: dequant_row_q5_K((const block_q5_K *)x, y, n); break;
+    case GT_Q6_K: dequant_row_q6_K((const block_q6_K *)x, y, n); break;
+    default:      memset(y, 0, (size_t)n * sizeof(float)); break;
     }
 }
 
@@ -1497,6 +1573,14 @@ void repack_q8_0(const block_q8_0 *w, int nb, int out, uint8_t *qs_dst, uint16_t
     }
 }
 
+static inline void pack_f16_16(uint32_t *dst, const float vals[16]) {
+    for (int i = 0; i < 8; i++) {
+        uint16_t h0 = lf_f32_to_f16(vals[2 * i + 0]);
+        uint16_t h1 = lf_f32_to_f16(vals[2 * i + 1]);
+        dst[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+    }
+}
+
 void repack_q8_0_f16(const block_q8_0 *w, int nb, int rows, int row0, uint32_t *fp16_b_base) {
     int k_blocks = nb * 2;
     size_t b_block_stride = (size_t)k_blocks * 256;
@@ -1510,23 +1594,57 @@ void repack_q8_0_f16(const block_q8_0 *w, int nb, int rows, int row0, uint32_t *
         for (int b = 0; b < nb; b++) {
             float d = lf_f16_to_f32(row_w[b].d);
             const int8_t *qs = row_w[b].qs;
-            uint32_t *d0 = dst + (size_t)(2 * b) * 256;
-            for (int i = 0; i < 8; i++) {
-                uint16_t h0 = lf_f32_to_f16((float)qs[2 * i + 0] * d);
-                uint16_t h1 = lf_f32_to_f16((float)qs[2 * i + 1] * d);
-                d0[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
-            }
-            uint32_t *d1 = dst + (size_t)(2 * b + 1) * 256;
-            for (int i = 0; i < 8; i++) {
-                uint16_t h0 = lf_f32_to_f16((float)qs[16 + 2 * i + 0] * d);
-                uint16_t h1 = lf_f32_to_f16((float)qs[16 + 2 * i + 1] * d);
-                d1[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
-            }
+            float tmp[16];
+            for (int i = 0; i < 16; i++) tmp[i] = (float)qs[i] * d;
+            pack_f16_16(dst + (size_t)(2 * b) * 256, tmp);
+            for (int i = 0; i < 16; i++) tmp[i] = (float)qs[16 + i] * d;
+            pack_f16_16(dst + (size_t)(2 * b + 1) * 256, tmp);
         }
     }
 }
 
+#if defined(__AVX2__) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+#if defined(__AVXVNNI__)
+#define Q_DP8(acc, u, s) _mm256_dpbusd_avx_epi32((acc), (u), (s))
+#else
+#define Q_DP8(acc, u, s) _mm256_dpbusd_epi32((acc), (u), (s))
+#endif
+#define Q_HAVE_VNNI 1
+#else
+#define Q_HAVE_VNNI 0
+#endif
+
+#if defined(__AVX2__)
+static inline __m256i q_dp_u8_i8(__m256i acc, __m256i u, __m256i s) {
+#if Q_HAVE_VNNI
+    return Q_DP8(acc, u, s);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1)));
+#endif
+}
+#endif
+
 void dot8_q8_0(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {
+#if defined(__AVX2__) && Q_HAVE_VNNI
+    __m256 sum = _mm256_setzero_ps();
+    const __m256i x80 = _mm256_set1_epi8((char)-128);
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *qs = wqs + (size_t)b * 256;
+        _mm_prefetch((const char *)(qs + RP_PF_BLK * 256), _MM_HINT_T0);
+        _mm_prefetch((const char *)(qs + RP_PF_BLK * 256 + 64), _MM_HINT_T0);
+        _mm_prefetch((const char *)(qs + RP_PF_BLK * 256 + 128), _MM_HINT_T0);
+        _mm_prefetch((const char *)(qs + RP_PF_BLK * 256 + 192), _MM_HINT_T0);
+        if ((b & 3) == 0) _mm_prefetch((const char *)(wd + (size_t)(b + RP_PF_BLK) * 8), _MM_HINT_T0);
+        __m256i acc = _mm256_set1_epi32(-128 * (int32_t)a[b].sigma);
+        for (int c = 0; c < 8; c++) {
+            __m256i wu = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + c * 32)), x80);
+            acc = Q_DP8(acc, wu, _mm256_set1_epi32(load_i32(a[b].qs + c * 4)));
+        }
+        __m256 sc = _mm256_mul_ps(load_f16x8(wd + (size_t)b * 8), _mm256_set1_ps(a[b].d));
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), sc, sum);
+    }
+    _mm256_storeu_ps(out, sum);
+#else
     float s[8] = { 0 };
     for (int b = 0; b < nb; b++) {
         const uint8_t *bq = wqs + (size_t)b * 256;
@@ -1543,22 +1661,80 @@ void dot8_q8_0(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a
         }
     }
     for (int r = 0; r < 8; r++) out[r] = s[r];
+#endif
 }
 
 void dot16_q8_0(int nb, const uint8_t *wqs0, const uint16_t *wd0,
                 const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]) {
+#if defined(__AVX2__) && Q_HAVE_VNNI
+    __m256 sum0 = _mm256_setzero_ps(), sum1 = _mm256_setzero_ps();
+    const __m256i x80 = _mm256_set1_epi8((char)-128);
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *qs0 = wqs0 + (size_t)b * 256, *qs1 = wqs1 + (size_t)b * 256;
+        _mm_prefetch((const char *)(qs0 + RP_PF_BLK * 256), _MM_HINT_T0);
+        _mm_prefetch((const char *)(qs1 + RP_PF_BLK * 256), _MM_HINT_T0);
+        __m256i acc0 = _mm256_set1_epi32(-128 * (int32_t)a[b].sigma), acc1 = acc0;
+        for (int c = 0; c < 8; c++) {
+            __m256i qa = _mm256_set1_epi32(load_i32(a[b].qs + c * 4));
+            acc0 = Q_DP8(acc0, _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs0 + c * 32)), x80), qa);
+            acc1 = Q_DP8(acc1, _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs1 + c * 32)), x80), qa);
+        }
+        __m256 vda = _mm256_set1_ps(a[b].d);
+        sum0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc0), _mm256_mul_ps(load_f16x8(wd0 + (size_t)b * 8), vda), sum0);
+        sum1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc1), _mm256_mul_ps(load_f16x8(wd1 + (size_t)b * 8), vda), sum1);
+    }
+    _mm256_storeu_ps(out, sum0);
+    _mm256_storeu_ps(out + 8, sum1);
+#else
     dot8_q8_0(nb, wqs0, wd0, a, out);
     dot8_q8_0(nb, wqs1, wd1, a, out + 8);
+#endif
 }
 
 void gemm8_q8_0(int nb, const uint8_t *wqs, const uint16_t *wd,
                 const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout) {
+#if defined(__AVX2__) && Q_HAVE_VNNI
+    _Alignas(32) float sum[64][8];
+    const __m256i x80 = _mm256_set1_epi8((char)-128);
+    for (int tb = 0; tb < ntok; tb += 64) {
+        int nbt = ntok - tb < 64 ? ntok - tb : 64;
+        for (int t = 0; t < nbt; t++) _mm256_store_ps(sum[t], _mm256_setzero_ps());
+        const block_q8 *ab = a + (size_t)tb * astride;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *qs = wqs + (size_t)b * 256;
+            __m256 ws = load_f16x8(wd + (size_t)b * 8);
+            __m256i w0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 0)), x80);
+            __m256i w1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 32)), x80);
+            __m256i w2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 64)), x80);
+            __m256i w3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 96)), x80);
+            __m256i w4 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 128)), x80);
+            __m256i w5 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 160)), x80);
+            __m256i w6 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 192)), x80);
+            __m256i w7 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(qs + 224)), x80);
+            for (int t = 0; t < nbt; t++) {
+                const block_q8 *at = &ab[(size_t)t * astride + b];
+                __m256i ac = _mm256_set1_epi32(-128 * (int32_t)at->sigma);
+                ac = Q_DP8(ac, w0, _mm256_set1_epi32(load_i32(at->qs + 0)));
+                ac = Q_DP8(ac, w1, _mm256_set1_epi32(load_i32(at->qs + 4)));
+                ac = Q_DP8(ac, w2, _mm256_set1_epi32(load_i32(at->qs + 8)));
+                ac = Q_DP8(ac, w3, _mm256_set1_epi32(load_i32(at->qs + 12)));
+                ac = Q_DP8(ac, w4, _mm256_set1_epi32(load_i32(at->qs + 16)));
+                ac = Q_DP8(ac, w5, _mm256_set1_epi32(load_i32(at->qs + 20)));
+                ac = Q_DP8(ac, w6, _mm256_set1_epi32(load_i32(at->qs + 24)));
+                ac = Q_DP8(ac, w7, _mm256_set1_epi32(load_i32(at->qs + 28)));
+                __m256 s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac), _mm256_mul_ps(ws, _mm256_set1_ps(at->d)), _mm256_load_ps(sum[t]));
+                _mm256_store_ps(sum[t], s);
+            }
+        }
+        for (int t = 0; t < nbt; t++) memcpy(y + (size_t)(tb + t) * ldy, sum[t] + r_off, (size_t)nout * sizeof(float));
+    }
+#else
     for (int t = 0; t < ntok; t++) {
         float o[8];
         dot8_q8_0(nb, wqs, wd, a + (size_t)t * astride, o);
-        float *yt = y + (size_t)t * ldy;
-        for (int r = 0; r < nout; r++) yt[r] = o[r_off + r];
+        memcpy(y + (size_t)t * ldy, o + r_off, (size_t)nout * sizeof(float));
     }
+#endif
 }
 
 void gemm16_q8_0(int nb, const uint8_t *wqs0, const uint16_t *wd0,
@@ -1566,4 +1742,391 @@ void gemm16_q8_0(int nb, const uint8_t *wqs0, const uint16_t *wd0,
                  const block_q8 *a, int astride, int ntok, float *y, int ldy) {
     gemm8_q8_0(nb, wqs0, wd0, a, astride, ntok, y, ldy, 0, 8);
     gemm8_q8_0(nb, wqs1, wd1, a, astride, ntok, y + 8, ldy, 0, 8);
+}
+
+/* ---------- Q4_1 weights (w = d * q + m) ---------- */
+void repack_q4_1(const block_q4_1 *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst) {
+    int groups = (out + 7) / 8;
+    for (int g = 0; g < groups; g++) {
+        for (int b = 0; b < nb; b++) {
+            uint8_t *qs = qs_dst + ((size_t)g * nb + b) * 128;
+            uint16_t *d = d_dst + ((size_t)g * nb + b) * 16;
+            for (int r = 0; r < 8; r++) {
+                int row = g * 8 + r;
+                if (row < out) {
+                    const block_q4_1 *blk = &w[(size_t)row * nb + b];
+                    d[r] = blk->d;
+                    d[8 + r] = blk->m;
+                    for (int c = 0; c < 4; c++)
+                        memcpy(qs + c * 32 + r * 4, blk->qs + c * 4, 4);
+                } else {
+                    d[r] = 0; d[8 + r] = 0;
+                    for (int c = 0; c < 4; c++)
+                        memset(qs + c * 32 + r * 4, 0, 4);
+                }
+            }
+        }
+    }
+}
+
+void repack_q4_1_f16(const block_q4_1 *w, int nb, int rows, int row0, uint32_t *fp16_b_base) {
+    int k_blocks = nb * 2;
+    size_t b_block_stride = (size_t)k_blocks * 256;
+    for (int r = 0; r < rows; r++) {
+        int global_row = row0 + r;
+        int b32 = global_row / 32, sub_g = (global_row % 32) / 8, lane = global_row % 8;
+        uint32_t *dst = fp16_b_base + (size_t)b32 * b_block_stride + sub_g * 64 + lane;
+        const block_q4_1 *row_w = w + (size_t)r * nb;
+        for (int b = 0; b < nb; b++) {
+            float d = lf_f16_to_f32(row_w[b].d), m = lf_f16_to_f32(row_w[b].m);
+            const uint8_t *qs = row_w[b].qs;
+            float tmp[16];
+            for (int i = 0; i < 16; i++) tmp[i] = (float)(qs[i] & 15) * d + m;
+            pack_f16_16(dst + (size_t)(2 * b) * 256, tmp);
+            for (int i = 0; i < 16; i++) tmp[i] = (float)(qs[i] >> 4) * d + m;
+            pack_f16_16(dst + (size_t)(2 * b + 1) * 256, tmp);
+        }
+    }
+}
+
+float dot_q4_1_f32(int nb, const block_q4_1 *w, const float *a) {
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        float d = lf_f16_to_f32(w[b].d), m = lf_f16_to_f32(w[b].m), sq = 0.0f, sa = 0.0f;
+        const float *ap = a + (size_t)b * QK;
+        for (int j = 0; j < 16; j++) {
+            sq += (float)(w[b].qs[j] & 15) * ap[j] + (float)(w[b].qs[j] >> 4) * ap[j + 16];
+            sa += ap[j] + ap[j + 16];
+        }
+        acc += d * sq + m * sa;
+    }
+    return acc;
+}
+void dot4_q4_1_f32(int nb, const block_q4_1 *w, int stride, const float *a, float out[4]) {
+    for (int r = 0; r < 4; r++) out[r] = dot_q4_1_f32(nb, w + (size_t)r * stride, a);
+}
+
+void dot8_q4_1(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {
+#if defined(__AVX2__)
+    __m256 sum = _mm256_setzero_ps();
+    const __m256i m4 = _mm256_set1_epi8(15);
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *qs = wqs + (size_t)b * 128;
+        _mm_prefetch((const char *)(qs + RP_PF_BLK * 128), _MM_HINT_T0);
+        _mm_prefetch((const char *)(qs + RP_PF_BLK * 128 + 64), _MM_HINT_T0);
+        const int8_t *qa = a[b].qs;
+        __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+        for (int c = 0; c < 4; c++) {
+            __m256i pk = _mm256_loadu_si256((const __m256i *)(qs + c * 32));
+            acc0 = q_dp_u8_i8(acc0, _mm256_and_si256(pk, m4), _mm256_set1_epi32(load_i32(qa + c * 4)));
+            acc1 = q_dp_u8_i8(acc1, _mm256_and_si256(_mm256_srli_epi16(pk, 4), m4), _mm256_set1_epi32(load_i32(qa + 16 + c * 4)));
+        }
+        __m256i acc = _mm256_add_epi32(acc0, acc1);
+        float da = a[b].d;
+        __m256 vd = _mm256_mul_ps(load_f16x8(wd + (size_t)b * 16), _mm256_set1_ps(da));
+        __m256 vm = _mm256_mul_ps(load_f16x8(wd + (size_t)b * 16 + 8), _mm256_set1_ps(da * (float)a[b].sigma));
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), vd, _mm256_add_ps(sum, vm));
+    }
+    _mm256_storeu_ps(out, sum);
+#else
+    float s[8] = { 0 };
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *qs = wqs + (size_t)b * 128;
+        const uint16_t *bd = wd + (size_t)b * 16;
+        float da = a[b].d, msc = da * (float)a[b].sigma;
+        for (int r = 0; r < 8; r++) {
+            int isum = 0;
+            for (int c = 0; c < 4; c++)
+                for (int k = 0; k < 4; k++) {
+                    uint8_t byte = qs[c * 32 + r * 4 + k];
+                    isum += (int)(byte & 15) * a[b].qs[c * 4 + k] + (int)(byte >> 4) * a[b].qs[16 + c * 4 + k];
+                }
+            s[r] += lf_f16_to_f32(bd[r]) * da * (float)isum + lf_f16_to_f32(bd[8 + r]) * msc;
+        }
+    }
+    for (int r = 0; r < 8; r++) out[r] = s[r];
+#endif
+}
+
+void dot16_q4_1(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]) {
+    dot8_q4_1(nb, wqs0, wd0, a, out);
+    dot8_q4_1(nb, wqs1, wd1, a, out + 8);
+}
+
+void gemm8_q4_1(int nb, const uint8_t *wqs, const uint16_t *wd,
+                const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout) {
+#if defined(__AVX2__)
+    const __m256i m4 = _mm256_set1_epi8(15);
+    _Alignas(32) float sum[64][8];
+    for (int tb = 0; tb < ntok; tb += 64) {
+        int nbt = ntok - tb < 64 ? ntok - tb : 64;
+        for (int t = 0; t < nbt; t++) _mm256_store_ps(sum[t], _mm256_setzero_ps());
+        const block_q8 *ab = a + (size_t)tb * astride;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *qs = wqs + (size_t)b * 128;
+            __m256 vd = load_f16x8(wd + (size_t)b * 16);
+            __m256 vm = load_f16x8(wd + (size_t)b * 16 + 8);
+            __m256i lo[4], hi[4];
+            for (int c = 0; c < 4; c++) {
+                __m256i pk = _mm256_loadu_si256((const __m256i *)(qs + c * 32));
+                lo[c] = _mm256_and_si256(pk, m4);
+                hi[c] = _mm256_and_si256(_mm256_srli_epi16(pk, 4), m4);
+            }
+            for (int t = 0; t < nbt; t++) {
+                const block_q8 *at = &ab[(size_t)t * astride + b];
+                __m256i ac0 = _mm256_setzero_si256(), ac1 = _mm256_setzero_si256();
+                for (int c = 0; c < 4; c++) {
+                    ac0 = q_dp_u8_i8(ac0, lo[c], _mm256_set1_epi32(load_i32(at->qs + c * 4)));
+                    ac1 = q_dp_u8_i8(ac1, hi[c], _mm256_set1_epi32(load_i32(at->qs + 16 + c * 4)));
+                }
+                __m256i ac = _mm256_add_epi32(ac0, ac1);
+                float da = at->d;
+                __m256 s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac), _mm256_mul_ps(vd, _mm256_set1_ps(da)),
+                                           _mm256_fmadd_ps(vm, _mm256_set1_ps(da * (float)at->sigma), _mm256_load_ps(sum[t])));
+                _mm256_store_ps(sum[t], s);
+            }
+        }
+        for (int t = 0; t < nbt; t++) memcpy(y + (size_t)(tb + t) * ldy, sum[t] + r_off, (size_t)nout * sizeof(float));
+    }
+#else
+    for (int t = 0; t < ntok; t++) {
+        float o[8];
+        dot8_q4_1(nb, wqs, wd, a + (size_t)t * astride, o);
+        memcpy(y + (size_t)t * ldy, o + r_off, (size_t)nout * sizeof(float));
+    }
+#endif
+}
+
+void gemm16_q4_1(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                 const uint8_t *wqs1, const uint16_t *wd1,
+                 const block_q8 *a, int astride, int ntok, float *y, int ldy) {
+    gemm8_q4_1(nb, wqs0, wd0, a, astride, ntok, y, ldy, 0, 8);
+    gemm8_q4_1(nb, wqs1, wd1, a, astride, ntok, y + 8, ldy, 0, 8);
+}
+
+/* ---------- Q5_K weights (w = d*sc*q5 - dmin*m) ----------
+ * 8-row repack layout per 256-elem superblock kb (nb_k = nb / 8):
+ *   wqs: 8 sub-blocks of 160 B: [0..127] = nibbles (repack_q4_0 order), [128..159] = uint32_t qh[8]
+ *   wd : 80 uint16_t: [0..7] = d[8], [8..15] = dmin[8], [16 + sb*8 + r] = sc | (m << 8). */
+void repack_q5_K(const block_q5_K *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst) {
+    int groups = (out + 7) / 8, nb_k = nb / 8;
+    for (int g = 0; g < groups; g++) {
+        for (int kb = 0; kb < nb_k; kb++) {
+            uint16_t *wd_kb = d_dst + ((size_t)g * nb_k + kb) * 80;
+            for (int r = 0; r < 8; r++) {
+                int row = g * 8 + r;
+                if (row < out) {
+                    const block_q5_K *blk = &w[(size_t)row * nb_k + kb];
+                    wd_kb[r] = blk->d;
+                    wd_kb[8 + r] = blk->dmin;
+                    for (int sb = 0; sb < 8; sb++) {
+                        uint8_t sc, m;
+                        unpack_scale_min_k4(sb, blk->scales, &sc, &m);
+                        wd_kb[16 + sb * 8 + r] = (uint16_t)sc | ((uint16_t)m << 8);
+                    }
+                    for (int sb = 0; sb < 8; sb++) {
+                        int p = sb >> 1, is_hi = sb & 1, sh = is_hi * 4;
+                        uint8_t *qs = qs_dst + ((size_t)g * nb + kb * 8 + sb) * 160;
+                        const uint8_t *bqs = blk->qs + p * 32;
+                        for (int c = 0; c < 4; c++) {
+                            uint8_t pk4[4];
+                            for (int k = 0; k < 4; k++) {
+                                uint8_t ql = (bqs[c * 4 + k] >> sh) & 0xF;
+                                uint8_t qh_top = (bqs[16 + c * 4 + k] >> sh) & 0xF;
+                                pk4[k] = (uint8_t)(ql | (qh_top << 4));
+                            }
+                            memcpy(qs + c * 32 + r * 4, pk4, 4);
+                        }
+                        uint32_t hmask = 0;
+                        uint8_t u = (uint8_t)(1u << sb);
+                        for (int l = 0; l < 32; l++)
+                            if (blk->qh[l] & u) hmask |= (1u << l);
+                        memcpy(qs + 128 + r * 4, &hmask, 4);
+                    }
+                } else {
+                    wd_kb[r] = 0;
+                    wd_kb[8 + r] = 0;
+                    for (int sb = 0; sb < 8; sb++) {
+                        wd_kb[16 + sb * 8 + r] = 0;
+                        uint8_t *qs = qs_dst + ((size_t)g * nb + kb * 8 + sb) * 160;
+                        for (int c = 0; c < 4; c++) memset(qs + c * 32 + r * 4, 0, 4);
+                        memset(qs + 128 + r * 4, 0, 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void repack_q5_K_f16(const block_q5_K *w, int nb, int rows, int row0, uint32_t *fp16_b_base) {
+    int k_blocks = nb * 2, nb_k = nb / 8;
+    size_t b_block_stride = (size_t)k_blocks * 256;
+    for (int r = 0; r < rows; r++) {
+        int global_row = row0 + r;
+        int b32 = global_row / 32, sub_g = (global_row % 32) / 8, lane = global_row % 8;
+        uint32_t *dst = fp16_b_base + (size_t)b32 * b_block_stride + sub_g * 64 + lane;
+        const block_q5_K *row_w = w + (size_t)r * nb_k;
+        float vals[256];
+        for (int kb = 0; kb < nb_k; kb++) {
+            dequant_row_q5_K(&row_w[kb], vals, 256);
+            for (int sb = 0; sb < 8; sb++) {
+                int b = kb * 8 + sb;
+                pack_f16_16(dst + (size_t)(2 * b) * 256, vals + sb * 32);
+                pack_f16_16(dst + (size_t)(2 * b + 1) * 256, vals + sb * 32 + 16);
+            }
+        }
+    }
+}
+
+float dot_q5_K_f32(int nb, const block_q5_K *w, const float *a) {
+    float acc = 0.0f;
+    int nb_k = nb / 8;
+    for (int kb = 0; kb < nb_k; kb++) {
+        float tmp[256];
+        dequant_row_q5_K(&w[kb], tmp, 256);
+        acc += dot_f32(tmp, a + (size_t)kb * 256, 256);
+    }
+    return acc;
+}
+void dot4_q5_K_f32(int nb, const block_q5_K *w, int stride, const float *a, float out[4]) {
+    int stride_k = stride / 8;
+    for (int r = 0; r < 4; r++) out[r] = dot_q5_K_f32(nb, w + (size_t)r * stride_k, a);
+}
+
+void dot8_q5_K(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {
+    int nb_k = nb / 8;
+#if defined(__AVX2__)
+    __m256 sum = _mm256_setzero_ps();
+    const __m256i m4 = _mm256_set1_epi8(15), mul_b = _mm256_set1_epi32(0x02040810), mask_b = _mm256_set1_epi32(0x10101010), mf = _mm256_set1_epi32(0xF), mff = _mm256_set1_epi32(0xFF);
+    for (int kb = 0; kb < nb_k; kb++) {
+        const uint16_t *wd_kb = wd + (size_t)kb * 80;
+        __m256 vd = load_f16x8(wd_kb), vdm = load_f16x8(wd_kb + 8);
+        for (int sb = 0; sb < 8; sb++) {
+            const int b = kb * 8 + sb;
+            const uint8_t *qs = wqs + (size_t)b * 160;
+            _mm_prefetch((const char *)(qs + RP_PF_BLK * 160), _MM_HINT_T0);
+            _mm_prefetch((const char *)(qs + RP_PF_BLK * 160 + 64), _MM_HINT_T0);
+            _mm_prefetch((const char *)(qs + RP_PF_BLK * 160 + 128), _MM_HINT_T0);
+            __m256i qh = _mm256_loadu_si256((const __m256i *)(qs + 128));
+            __m256i qh_hi = _mm256_srli_epi32(qh, 16);
+            __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+            const int8_t *qa = a[b].qs;
+            for (int c = 0; c < 4; c++) {
+                __m256i pk = _mm256_loadu_si256((const __m256i *)(qs + c * 32));
+                __m256i hlo = _mm256_and_si256(_mm256_mullo_epi32(_mm256_and_si256(qh, mf), mul_b), mask_b);
+                __m256i hhi = _mm256_and_si256(_mm256_mullo_epi32(_mm256_and_si256(qh_hi, mf), mul_b), mask_b);
+                __m256i q5_lo = _mm256_or_si256(_mm256_and_si256(pk, m4), hlo);
+                __m256i q5_hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(pk, 4), m4), hhi);
+                acc0 = q_dp_u8_i8(acc0, q5_lo, _mm256_set1_epi32(load_i32(qa + c * 4)));
+                acc1 = q_dp_u8_i8(acc1, q5_hi, _mm256_set1_epi32(load_i32(qa + 16 + c * 4)));
+                qh = _mm256_srli_epi32(qh, 4);
+                qh_hi = _mm256_srli_epi32(qh_hi, 4);
+            }
+            __m256i scm = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wd_kb + 16 + sb * 8)));
+            __m256 vs = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_and_si256(scm, mff)));
+            __m256 vm = _mm256_mul_ps(vdm, _mm256_cvtepi32_ps(_mm256_srli_epi32(scm, 8)));
+            float da = a[b].d;
+            __m256i acc = _mm256_add_epi32(acc0, acc1);
+            sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), _mm256_mul_ps(vs, _mm256_set1_ps(da)),
+                                  _mm256_fnmadd_ps(vm, _mm256_set1_ps(da * (float)a[b].sigma), sum));
+        }
+    }
+    _mm256_storeu_ps(out, sum);
+#else
+    float s[8] = { 0 };
+    for (int kb = 0; kb < nb_k; kb++) {
+        const uint16_t *wd_kb = wd + (size_t)kb * 80;
+        for (int sb = 0; sb < 8; sb++) {
+            const int b = kb * 8 + sb;
+            const uint8_t *qs = wqs + (size_t)b * 160;
+            float da = a[b].d, sig_d = da * (float)a[b].sigma;
+            for (int r = 0; r < 8; r++) {
+                uint32_t hmask; memcpy(&hmask, qs + 128 + r * 4, 4);
+                uint16_t scm = wd_kb[16 + sb * 8 + r];
+                float d_eff = lf_f16_to_f32(wd_kb[r]) * (float)(scm & 0xFF);
+                float m_eff = lf_f16_to_f32(wd_kb[8 + r]) * (float)(scm >> 8);
+                int isum = 0;
+                for (int c = 0; c < 4; c++)
+                    for (int k = 0; k < 4; k++) {
+                        uint8_t byte = qs[c * 32 + r * 4 + k];
+                        int qlo = (byte & 15) + (((hmask >> (c * 4 + k)) & 1) << 4);
+                        int qhi = (byte >> 4) + (((hmask >> (16 + c * 4 + k)) & 1) << 4);
+                        isum += qlo * a[b].qs[c * 4 + k] + qhi * a[b].qs[16 + c * 4 + k];
+                    }
+                s[r] += d_eff * da * (float)isum - m_eff * sig_d;
+            }
+        }
+    }
+    for (int r = 0; r < 8; r++) out[r] = s[r];
+#endif
+}
+
+void dot16_q5_K(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]) {
+    dot8_q5_K(nb, wqs0, wd0, a, out);
+    dot8_q5_K(nb, wqs1, wd1, a, out + 8);
+}
+
+void gemm8_q5_K(int nb, const uint8_t *wqs, const uint16_t *wd,
+                const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout) {
+#if defined(__AVX2__)
+    const __m256i m4 = _mm256_set1_epi8(15), mul_b = _mm256_set1_epi32(0x02040810), mask_b = _mm256_set1_epi32(0x10101010), mf = _mm256_set1_epi32(0xF), mff = _mm256_set1_epi32(0xFF);
+    _Alignas(32) float sum[64][8];
+    int nb_k = nb / 8;
+    for (int tb = 0; tb < ntok; tb += 64) {
+        int nbt = ntok - tb < 64 ? ntok - tb : 64;
+        for (int t = 0; t < nbt; t++) _mm256_store_ps(sum[t], _mm256_setzero_ps());
+        const block_q8 *ab = a + (size_t)tb * astride;
+        for (int kb = 0; kb < nb_k; kb++) {
+            const uint16_t *wd_kb = wd + (size_t)kb * 80;
+            __m256 vd = load_f16x8(wd_kb), vdm = load_f16x8(wd_kb + 8);
+            for (int sb = 0; sb < 8; sb++) {
+                const int b = kb * 8 + sb;
+                const uint8_t *qs = wqs + (size_t)b * 160;
+                __m256i qh = _mm256_loadu_si256((const __m256i *)(qs + 128));
+                __m256i qh_hi = _mm256_srli_epi32(qh, 16);
+                __m256i lo[4], hi[4];
+                for (int c = 0; c < 4; c++) {
+                    __m256i pk = _mm256_loadu_si256((const __m256i *)(qs + c * 32));
+                    lo[c] = _mm256_or_si256(_mm256_and_si256(pk, m4),
+                        _mm256_and_si256(_mm256_mullo_epi32(_mm256_and_si256(qh, mf), mul_b), mask_b));
+                    hi[c] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(pk, 4), m4),
+                        _mm256_and_si256(_mm256_mullo_epi32(_mm256_and_si256(qh_hi, mf), mul_b), mask_b));
+                    qh = _mm256_srli_epi32(qh, 4); qh_hi = _mm256_srli_epi32(qh_hi, 4);
+                }
+                __m256i scm = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(wd_kb + 16 + sb * 8)));
+                __m256 vs = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_and_si256(scm, mff)));
+                __m256 vm = _mm256_mul_ps(vdm, _mm256_cvtepi32_ps(_mm256_srli_epi32(scm, 8)));
+                for (int t = 0; t < nbt; t++) {
+                    const block_q8 *at = &ab[(size_t)t * astride + b];
+                    __m256i ac0 = _mm256_setzero_si256(), ac1 = _mm256_setzero_si256();
+                    for (int c = 0; c < 4; c++) {
+                        ac0 = q_dp_u8_i8(ac0, lo[c], _mm256_set1_epi32(load_i32(at->qs + c * 4)));
+                        ac1 = q_dp_u8_i8(ac1, hi[c], _mm256_set1_epi32(load_i32(at->qs + 16 + c * 4)));
+                    }
+                    __m256i ac = _mm256_add_epi32(ac0, ac1);
+                    float da = at->d;
+                    __m256 s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac), _mm256_mul_ps(vs, _mm256_set1_ps(da)),
+                                               _mm256_fnmadd_ps(vm, _mm256_set1_ps(da * (float)at->sigma), _mm256_load_ps(sum[t])));
+                    _mm256_store_ps(sum[t], s);
+                }
+            }
+        }
+        for (int t = 0; t < nbt; t++) memcpy(y + (size_t)(tb + t) * ldy, sum[t] + r_off, (size_t)nout * sizeof(float));
+    }
+#else
+    for (int t = 0; t < ntok; t++) {
+        float o[8];
+        dot8_q5_K(nb, wqs, wd, a + (size_t)t * astride, o);
+        memcpy(y + (size_t)t * ldy, o + r_off, (size_t)nout * sizeof(float));
+    }
+#endif
+}
+
+void gemm16_q5_K(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                 const uint8_t *wqs1, const uint16_t *wd1,
+                 const block_q8 *a, int astride, int ntok, float *y, int ldy) {
+    gemm8_q5_K(nb, wqs0, wd0, a, astride, ntok, y, ldy, 0, 8);
+    gemm8_q5_K(nb, wqs1, wd1, a, astride, ntok, y + 8, ldy, 0, 8);
 }

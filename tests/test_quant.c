@@ -1,8 +1,10 @@
 #include "../src/quant.h"
+#include "../src/gpu.h"
 #include "../src/pool.h"
 #include "check.h"
 #include <math.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 static uint64_t rs = 88172645463325252ull;
@@ -337,7 +339,497 @@ static void test_q8_0_kernels(void) {
     free(d);
 }
 
+static void test_q4_1_kernels(void) {
+    enum { NB = 8, N = NB * QK, R = 16, K = 6 };
+    block_q4_1 w[R * NB];
+    for (int r = 0; r < R; r++) {
+        float wf[N];
+        for (int i = 0; i < N; i++) wf[i] = frand() * 2.5f + 0.3f * ((r % 3) - 1);
+        quantize_row_q4_1(wf, w + r * NB, N);
+        float dq[N], dq2[N];
+        dequant_row_q4_1(w + r * NB, dq, N);
+        quant_dequant_row(GT_Q4_1, w + r * NB, dq2, N);
+        CHECK(memcmp(dq, dq2, sizeof dq) == 0);
+        for (int b = 0; b < NB; b++) {
+            float d = fabsf(lf_f16_to_f32(w[r * NB + b].d));
+            for (int j = 0; j < QK; j++)
+                CHECK_MSG(fabsf(wf[b * QK + j] - dq[b * QK + j]) <= d * 0.55f + 1e-5f,
+                          "q4_1 roundtrip r=%d b=%d j=%d", r, b, j);
+        }
+    }
+
+    float x[K][N];
+    block_q8 qx[K][NB];
+    for (int t = 0; t < K; t++) {
+        for (int i = 0; i < N; i++) x[t][i] = frand() * 2.0f;
+        quantize_q8(x[t], qx[t], N);
+    }
+
+    for (int r = 0; r < R; r++) {
+        float row[N];
+        dequant_row_q4_1(w + r * NB, row, N);
+        double ex = 0;
+        for (int i = 0; i < N; i++) ex += (double)row[i] * x[0][i];
+        float d1 = dot_q4_1_f32(NB, w + r * NB, x[0]);
+        CHECK_MSG(fabs((double)d1 - ex) <= 1e-4 * (fabs(ex) + 1.0), "dot_q4_1_f32 r=%d", r);
+    }
+    float o4[4];
+    dot4_q4_1_f32(NB, w, NB, x[0], o4);
+    for (int r = 0; r < 4; r++) {
+        float d1 = dot_q4_1_f32(NB, w + r * NB, x[0]);
+        CHECK_MSG(fabsf(o4[r] - d1) <= 1e-4f * (fabsf(d1) + 1.0f), "dot4_q4_1_f32 r=%d", r);
+    }
+
+    uint8_t *qs = aligned_alloc(64, (size_t)(R / 8) * NB * 128);
+    uint16_t *d = aligned_alloc(64, (size_t)(R / 8) * NB * 16 * sizeof(uint16_t));
+    repack_q4_1(w, NB, R, qs, d);
+
+    float ref[K][R];
+    for (int r = 0; r < R; r++) {
+        float row[N];
+        dequant_row_q4_1(w + r * NB, row, N);
+        for (int t = 0; t < K; t++) {
+            double s = 0;
+            for (int b = 0; b < NB; b++) {
+                float qd = qx[t][b].d;
+                for (int j = 0; j < QK; j++)
+                    s += (double)row[b * QK + j] * (qd * (float)qx[t][b].qs[j]);
+            }
+            ref[t][r] = (float)s;
+        }
+    }
+
+    float y8[8];
+    dot8_q4_1(NB, qs, d, qx[0], y8);
+    for (int r = 0; r < 8; r++)
+        CHECK_MSG(fabsf(y8[r] - ref[0][r]) <= 1e-4f * (fabsf(ref[0][r]) + 1.0f), "dot8_q4_1 r=%d", r);
+
+    float y16[16];
+    dot16_q4_1(NB, qs, d, qs + NB * 128, d + NB * 16, qx[0], y16);
+    for (int r = 0; r < 16; r++)
+        CHECK_MSG(fabsf(y16[r] - ref[0][r]) <= 1e-4f * (fabsf(ref[0][r]) + 1.0f), "dot16_q4_1 r=%d", r);
+
+    float g8[K * 8], g16[K * 16];
+    gemm8_q4_1(NB, qs, d, &qx[0][0], NB, K, g8, 8, 0, 8);
+    gemm16_q4_1(NB, qs, d, qs + NB * 128, d + NB * 16, &qx[0][0], NB, K, g16, 16);
+    for (int t = 0; t < K; t++) {
+        for (int r = 0; r < 8; r++)
+            CHECK_MSG(fabsf(g8[t * 8 + r] - ref[t][r]) <= 1e-4f * (fabsf(ref[t][r]) + 1.0f), "gemm8_q4_1 t=%d r=%d", t, r);
+        for (int r = 0; r < 16; r++)
+            CHECK_MSG(fabsf(g16[t * 16 + r] - ref[t][r]) <= 1e-4f * (fabsf(ref[t][r]) + 1.0f), "gemm16_q4_1 t=%d r=%d", t, r);
+    }
+    free(qs);
+    free(d);
+}
+
+static void test_q5_K_kernels(void) {
+    enum { QK_K = 256, NB_K = 2, N = NB_K * QK_K, NB = N / QK, R = 16, K = 6 };
+    block_q5_K w[R * NB_K];
+    for (int r = 0; r < R; r++) for (int b = 0; b < NB_K; b++) {
+        block_q5_K *blk = &w[r * NB_K + b];
+        blk->d = lf_f32_to_f16(0.06f + 0.01f * ((r + b) % 5));
+        blk->dmin = lf_f32_to_f16(0.03f + 0.008f * ((r * 3 + b) % 5));
+        for (int i = 0; i < 12; i++) blk->scales[i] = (uint8_t)(rnd64() & 0xff);
+        for (int i = 0; i < QK_K / 8; i++) blk->qh[i] = (uint8_t)(rnd64() & 0xff);
+        for (int i = 0; i < QK_K / 2; i++) blk->qs[i] = (uint8_t)(rnd64() & 0xff);
+    }
+
+    float x[K][N];
+    block_q8 qx[K][NB];
+    for (int t = 0; t < K; t++) {
+        for (int i = 0; i < N; i++) x[t][i] = frand() * 2.0f;
+        quantize_q8(x[t], qx[t], N);
+    }
+
+    for (int r = 0; r < R; r++) {
+        float row[N], row2[N];
+        dequant_row_q5_K(w + r * NB_K, row, N);
+        quant_dequant_row(GT_Q5_K, w + r * NB_K, row2, N);
+        CHECK(memcmp(row, row2, sizeof row) == 0);
+        double ex = 0;
+        for (int i = 0; i < N; i++) ex += (double)row[i] * x[0][i];
+        float d1 = dot_q5_K_f32(NB, w + r * NB_K, x[0]);
+        CHECK_MSG(fabs((double)d1 - ex) <= 1e-4 * (fabs(ex) + 1.0), "dot_q5_K_f32 r=%d", r);
+    }
+    float o4[4];
+    dot4_q5_K_f32(NB, w, NB, x[0], o4);
+    for (int r = 0; r < 4; r++) {
+        float d1 = dot_q5_K_f32(NB, w + r * NB_K, x[0]);
+        CHECK_MSG(fabsf(o4[r] - d1) <= 1e-4f * (fabsf(d1) + 1.0f), "dot4_q5_K_f32 r=%d", r);
+    }
+
+    uint8_t *qs = aligned_alloc(64, (size_t)(R / 8) * NB * 160);
+    uint16_t *d = aligned_alloc(64, (size_t)(R / 8) * NB * 10 * sizeof(uint16_t));
+    repack_q5_K(w, NB, R, qs, d);
+
+    float ref[K][R];
+    for (int r = 0; r < R; r++) {
+        float row[N];
+        dequant_row_q5_K(w + r * NB_K, row, N);
+        for (int t = 0; t < K; t++) {
+            double s = 0;
+            for (int b = 0; b < NB; b++) {
+                float qd = qx[t][b].d;
+                for (int j = 0; j < QK; j++)
+                    s += (double)row[b * QK + j] * (qd * (float)qx[t][b].qs[j]);
+            }
+            ref[t][r] = (float)s;
+        }
+    }
+
+    float y8[8];
+    dot8_q5_K(NB, qs, d, qx[0], y8);
+    for (int r = 0; r < 8; r++)
+        CHECK_MSG(fabsf(y8[r] - ref[0][r]) <= 1e-4f * (fabsf(ref[0][r]) + 1.0f), "dot8_q5_K r=%d", r);
+
+    float y16[16];
+    dot16_q5_K(NB, qs, d, qs + NB * 160, d + NB * 10, qx[0], y16);
+    for (int r = 0; r < 16; r++)
+        CHECK_MSG(fabsf(y16[r] - ref[0][r]) <= 1e-4f * (fabsf(ref[0][r]) + 1.0f), "dot16_q5_K r=%d", r);
+
+    float g8[K * 8], g16[K * 16];
+    gemm8_q5_K(NB, qs, d, &qx[0][0], NB, K, g8, 8, 0, 8);
+    gemm16_q5_K(NB, qs, d, qs + NB * 160, d + NB * 10, &qx[0][0], NB, K, g16, 16);
+    for (int t = 0; t < K; t++) {
+        for (int r = 0; r < 8; r++)
+            CHECK_MSG(fabsf(g8[t * 8 + r] - ref[t][r]) <= 1e-4f * (fabsf(ref[t][r]) + 1.0f), "gemm8_q5_K t=%d r=%d", t, r);
+        for (int r = 0; r < 16; r++)
+            CHECK_MSG(fabsf(g16[t * 16 + r] - ref[t][r]) <= 1e-4f * (fabsf(ref[t][r]) + 1.0f), "gemm16_q5_K t=%d r=%d", t, r);
+    }
+    free(qs);
+    free(d);
+}
+
+static void test_gpu_quant_parity(void) {
+    if (!lfm_gpu_available()) return;
+    lfm_gpu *g = lfm_gpu_new();
+    if (!g) return;
+
+    enum { QK_K = 256, K = 256, NB = K / QK, NB_K = K / QK_K, R = 64, N_TOK = 8 };
+    int ig_qa = 0, ig_ha = 0, ig_y = 0;
+    block_q8 *qa = lfm_gpu_alloc_host((size_t)N_TOK * NB * sizeof(block_q8), 64, &ig_qa);
+    uint16_t *ha = lfm_gpu_alloc_host((size_t)N_TOK * K * sizeof(uint16_t), 64, &ig_ha);
+    float *y_gpu = lfm_gpu_alloc_host((size_t)N_TOK * R * sizeof(float), 64, &ig_y);
+    float x[N_TOK][K];
+    for (int t = 0; t < N_TOK; t++) {
+        for (int i = 0; i < K; i++) {
+            x[t][i] = frand() * 1.5f;
+            ha[t * K + i] = lf_f32_to_f16(x[t][i]);
+        }
+        quantize_q8(x[t], qa + t * NB, K);
+    }
+
+    /* Q4_0, Q4_1, Q5_K, Q8_0 */
+    const int types[4] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
+    for (int ti = 0; ti < 4; ti++) {
+        int tp = types[ti];
+        int qs_b = tp == GT_Q8_0 ? 256 : tp == GT_Q5_K ? 160 : 128;
+        int d_u16 = tp == GT_Q4_1 ? 16 : tp == GT_Q5_K ? 10 : 8;
+        int ig_qs = 0, ig_d = 0, ig_fp16 = 0;
+        uint8_t *rqs = lfm_gpu_alloc_host((size_t)(R / 8) * NB * qs_b, 64, &ig_qs);
+        uint16_t *rd = lfm_gpu_alloc_host((size_t)(R / 8) * NB * d_u16 * sizeof(uint16_t), 64, &ig_d);
+        uint32_t *fp16_b = lfm_gpu_alloc_host((size_t)R * K / 2 * sizeof(uint32_t), 64, &ig_fp16);
+        float *w_ref = malloc((size_t)R * K * sizeof(float));
+        void *w_raw = calloc((size_t)R * (tp == GT_Q5_K ? NB_K : NB),
+                             tp == GT_Q4_0 ? sizeof(block_q4_0) :
+                             tp == GT_Q4_1 ? sizeof(block_q4_1) :
+                             tp == GT_Q5_K ? sizeof(block_q5_K) : sizeof(block_q8_0));
+        for (int r = 0; r < R; r++) {
+            float wf[K];
+            for (int i = 0; i < K; i++) wf[i] = frand() * 2.0f + 0.1f;
+            if (tp == GT_Q4_0) {
+                block_q4_0 *w = (block_q4_0 *)w_raw + r * NB;
+                quantize_row_q4_0(wf, w, K);
+                dequant_row_q4_0(w, w_ref + r * K, K);
+            } else if (tp == GT_Q4_1) {
+                block_q4_1 *w = (block_q4_1 *)w_raw + r * NB;
+                quantize_row_q4_1(wf, w, K);
+                dequant_row_q4_1(w, w_ref + r * K, K);
+            } else if (tp == GT_Q5_K) {
+                block_q5_K *blk = (block_q5_K *)w_raw + r * NB_K;
+                blk->d = lf_f32_to_f16(0.05f);
+                blk->dmin = lf_f32_to_f16(0.02f);
+                for (int i = 0; i < 12; i++) blk->scales[i] = (uint8_t)(rnd64() & 0xff);
+                for (int i = 0; i < QK_K / 8; i++) blk->qh[i] = (uint8_t)(rnd64() & 0xff);
+                for (int i = 0; i < QK_K / 2; i++) blk->qs[i] = (uint8_t)(rnd64() & 0xff);
+                dequant_row_q5_K(blk, w_ref + r * K, K);
+            } else {
+                block_q8_0 *w = (block_q8_0 *)w_raw + r * NB;
+                for (int b = 0; b < NB; b++) {
+                    w[b].d = lf_f32_to_f16(0.04f);
+                    for (int j = 0; j < QK; j++) w[b].qs[j] = (int8_t)((int)(rnd64() % 255) - 127);
+                }
+                dequant_row_q8_0(w, w_ref + r * K, K);
+            }
+        }
+        if (tp == GT_Q4_0) {
+            repack_q4_0(w_raw, NB, R, rqs, rd);
+            repack_q4_0_f16(w_raw, NB, R, 0, fp16_b);
+        } else if (tp == GT_Q4_1) {
+            repack_q4_1(w_raw, NB, R, rqs, rd);
+            repack_q4_1_f16(w_raw, NB, R, 0, fp16_b);
+        } else if (tp == GT_Q5_K) {
+            repack_q5_K(w_raw, NB, R, rqs, rd);
+            repack_q5_K_f16(w_raw, NB, R, 0, fp16_b);
+        } else {
+            repack_q8_0(w_raw, NB, R, rqs, rd);
+            repack_q8_0_f16(w_raw, NB, R, 0, fp16_b);
+        }
+
+        qmat qm = { .w = w_raw, .qs = rqs, .d = rd, .fp16_b = fp16_b, .in = K, .out = R, .type = tp };
+        mm_task task = { .m = &qm, .y = y_gpu, .ld = R };
+
+        CHECK_MSG(lfm_gpu_mm(g, &task, 1, qa, NB, N_TOK) == 0, "gpu_mm type=%d", tp);
+        for (int t = 0; t < N_TOK; t++) for (int r = 0; r < R; r++) {
+            double ref = 0;
+            for (int b = 0; b < NB; b++) {
+                float qd = qa[t * NB + b].d;
+                for (int j = 0; j < QK; j++)
+                    ref += (double)w_ref[r * K + b * QK + j] * (qd * (float)qa[t * NB + b].qs[j]);
+            }
+            CHECK_MSG(fabsf(y_gpu[t * R + r] - (float)ref) <= 2e-2f * (fabsf((float)ref) + 1.0f),
+                      "gpu_mm parity type=%d t=%d r=%d gpu=%g ref=%g", tp, t, r, y_gpu[t * R + r], (float)ref);
+        }
+
+        CHECK_MSG(lfm_gpu_mm_f16(g, &task, 1, ha, K, N_TOK) == 0, "gpu_mm_f16 type=%d", tp);
+        for (int t = 0; t < N_TOK; t++) for (int r = 0; r < R; r++) {
+            double ref = 0;
+            for (int i = 0; i < K; i++)
+                ref += (double)w_ref[r * K + i] * lf_f16_to_f32(ha[t * K + i]);
+            CHECK_MSG(fabsf(y_gpu[t * R + r] - (float)ref) <= 5e-2f * (fabsf((float)ref) + 1.0f),
+                      "gpu_mm_f16 parity type=%d t=%d r=%d gpu=%g ref=%g", tp, t, r, y_gpu[t * R + r], (float)ref);
+        }
+
+        free(w_raw);
+        free(w_ref);
+        lfm_gpu_free_host(rqs, ig_qs);
+        lfm_gpu_free_host(rd, ig_d);
+        lfm_gpu_free_host(fp16_b, ig_fp16);
+    }
+
+    /* Stage 1 activation parity: lfm_gpu_act_mul_quant (SiLU=0, GELU_tanh=1) */
+    {
+        enum { N_ACT = 4, FF = 128, QNB = FF / QK };
+        int ig_g = 0, ig_u = 0, ig_qa2 = 0;
+        float *gate = lfm_gpu_alloc_host((size_t)N_ACT * FF * sizeof(float), 64, &ig_g);
+        float *up   = lfm_gpu_alloc_host((size_t)N_ACT * FF * sizeof(float), 64, &ig_u);
+        block_q8 *qa2 = lfm_gpu_alloc_host((size_t)N_ACT * QNB * sizeof(block_q8), 64, &ig_qa2);
+        for (int i = 0; i < N_ACT * FF; i++) {
+            gate[i] = frand() * 3.0f;
+            up[i] = frand() * 2.0f;
+        }
+        const float k_gelu = 0.7978845608f;
+        for (int act_type = 0; act_type <= 1; act_type++) {
+            CHECK_MSG(lfm_gpu_act_mul_quant(g, gate, FF, up, FF, qa2, QNB, N_ACT, FF, act_type) == 0 &&
+                      lfm_gpu_sync(g) == 0,
+                      "gpu_act_mul_quant act=%d", act_type);
+            for (int t = 0; t < N_ACT; t++) {
+                float dq[FF];
+                for (int b = 0; b < QNB; b++) {
+                    float d = qa2[t * QNB + b].d;
+                    for (int j = 0; j < QK; j++)
+                        dq[b * QK + j] = d * (float)qa2[t * QNB + b].qs[j];
+                }
+                for (int i = 0; i < FF; i++) {
+                    float gx = gate[t * FF + i], ux = up[t * FF + i];
+                    float act = act_type == 0
+                        ? gx / (1.0f + expf(-gx))
+                        : 0.5f * gx * (1.0f + tanhf(k_gelu * (gx + 0.044715f * gx * gx * gx)));
+                    float ref = act * ux;
+                    CHECK_MSG(fabsf(dq[i] - ref) <= 2.5e-2f * (fabsf(ref) + 1.0f),
+                              "gpu_act_mul_quant act=%d t=%d i=%d got=%g ref=%g",
+                              act_type, t, i, dq[i], ref);
+                }
+            }
+        }
+        lfm_gpu_free_host(gate, ig_g);
+        lfm_gpu_free_host(up, ig_u);
+        lfm_gpu_free_host(qa2, ig_qa2);
+    }
+
+    /* Stage 1 attention parity: D=256 (null norm/gate, f32+f16 out) & D=512 (norm/gate/win, prefill+gen) */
+    const int attn_dims[2] = { 256, 512 };
+    for (int di = 0; di < 2; di++) {
+        int D = attn_dims[di];
+        int H = di == 0 ? 4 : 2;
+        int KV = di == 0 ? 2 : 1;
+        int cap_a = 32;
+        int win = di == 0 ? 0 : 4;
+        int n_prefill = 6;
+        int n_total = n_prefill + 1;
+        int use_norm_gate = (di == 1);
+        float scale = 1.0f / sqrtf((float)D);
+        float eps = 1e-6f;
+        int kv_stride = KV * D;
+        int h2 = D / 2;
+
+        int ig_q = 0, ig_k = 0, ig_v = 0, ig_qn = 0, ig_kn = 0, ig_if = 0;
+        int ig_kc = 0, ig_vc = 0, ig_gt = 0, ig_out = 0, ig_of16 = 0;
+        float *q = lfm_gpu_alloc_host((size_t)n_total * H * D * sizeof(float), 64, &ig_q);
+        float *k = lfm_gpu_alloc_host((size_t)n_total * KV * D * sizeof(float), 64, &ig_k);
+        float *v = lfm_gpu_alloc_host((size_t)n_total * KV * D * sizeof(float), 64, &ig_v);
+        float *qn = use_norm_gate ? lfm_gpu_alloc_host((size_t)D * sizeof(float), 64, &ig_qn) : NULL;
+        float *kn = use_norm_gate ? lfm_gpu_alloc_host((size_t)D * sizeof(float), 64, &ig_kn) : NULL;
+        float *ifreq = lfm_gpu_alloc_host((size_t)h2 * sizeof(float), 64, &ig_if);
+        uint16_t *kc = lfm_gpu_alloc_host((size_t)cap_a * kv_stride * sizeof(uint16_t), 64, &ig_kc);
+        uint16_t *vc = lfm_gpu_alloc_host((size_t)cap_a * kv_stride * sizeof(uint16_t), 64, &ig_vc);
+        float *gate = use_norm_gate ? lfm_gpu_alloc_host((size_t)n_total * H * sizeof(float), 64, &ig_gt) : NULL;
+        float *out = lfm_gpu_alloc_host((size_t)n_total * H * D * sizeof(float), 64, &ig_out);
+        uint16_t *out_f16 = lfm_gpu_alloc_host((size_t)n_total * H * D * sizeof(uint16_t), 64, &ig_of16);
+
+        float *q_orig = malloc((size_t)n_total * H * D * sizeof(float));
+        float *k_orig = malloc((size_t)n_total * KV * D * sizeof(float));
+        for (int i = 0; i < n_total * H * D; i++) {
+            q[i] = frand() * 0.5f;
+            q_orig[i] = q[i];
+        }
+        if (gate) {
+            for (int i = 0; i < n_total * H; i++) gate[i] = frand() * 1.2f;
+        }
+        for (int i = 0; i < n_total * KV * D; i++) {
+            k[i] = frand() * 0.5f;
+            k_orig[i] = k[i];
+            v[i] = frand() * 0.5f;
+        }
+        if (qn && kn) {
+            for (int d = 0; d < D; d++) {
+                qn[d] = 0.8f + 0.4f * frand();
+                kn[d] = 0.8f + 0.4f * frand();
+            }
+        }
+        for (int d = 0; d < h2; d++)
+            ifreq[d] = powf(10000.0f, -2.0f * (float)d / (float)D);
+        memset(kc, 0, (size_t)cap_a * kv_stride * sizeof(uint16_t));
+        memset(vc, 0, (size_t)cap_a * kv_stride * sizeof(uint16_t));
+
+        /* Prefill batch of n_prefill, then single-token decode (n_tok=1 -> attn_flash_gen) */
+        CHECK_MSG(lfm_gpu_attn_qk_prep(g, q, H * D, k, KV * D, v, KV * D, qn, kn, ifreq,
+                                       kc, vc, 0, win, cap_a, n_prefill, H, KV, D, eps) == 0,
+                  "attn_qk_prep prefill D=%d", D);
+        CHECK_MSG(lfm_gpu_attn_flash(g, q, H * D, kc, vc, gate, gate ? H : 0,
+                                     out, H * D, NULL, 0, win, cap_a, scale,
+                                     n_prefill, H, KV, D) == 0,
+                  "attn_flash prefill D=%d", D);
+        /* Also test out_f16 path on prefill */
+        CHECK_MSG(lfm_gpu_attn_flash(g, q, H * D, kc, vc, gate, gate ? H : 0,
+                                     out, H * D, out_f16, 0, win, cap_a, scale,
+                                     n_prefill, H, KV, D) == 0,
+                  "attn_flash prefill f16 D=%d", D);
+        CHECK_MSG(lfm_gpu_attn_qk_prep(g, q + n_prefill * H * D, H * D,
+                                       k + n_prefill * KV * D, KV * D,
+                                       v + n_prefill * KV * D, KV * D,
+                                       qn, kn, ifreq, kc, vc, n_prefill, win, cap_a,
+                                       1, H, KV, D, eps) == 0,
+                  "attn_qk_prep gen D=%d", D);
+        CHECK_MSG(lfm_gpu_attn_flash(g, q + n_prefill * H * D, H * D, kc, vc,
+                                     gate ? gate + n_prefill * H : NULL, gate ? H : 0,
+                                     out + n_prefill * H * D, H * D,
+                                     NULL,
+                                     n_prefill, win, cap_a, scale, 1, H, KV, D) == 0 &&
+                  lfm_gpu_sync(g) == 0,
+                  "attn_flash gen D=%d", D);
+
+        /* Scalar CPU reference for Q/K norm + RoPE + causal/SWA attention + optional sigmoid gate */
+        float *qr = malloc((size_t)n_total * H * D * sizeof(float));
+        float *kr = malloc((size_t)n_total * KV * D * sizeof(float));
+        memcpy(qr, q_orig, (size_t)n_total * H * D * sizeof(float));
+        memcpy(kr, k_orig, (size_t)n_total * KV * D * sizeof(float));
+        for (int t = 0; t < n_total; t++) {
+            float pos = (float)t;
+            for (int h = 0; h < H; h++) {
+                float *vh = qr + (size_t)t * H * D + h * D;
+                if (qn) {
+                    double ss = 0;
+                    for (int d = 0; d < D; d++) ss += (double)vh[d] * vh[d];
+                    float inv = 1.0f / sqrtf((float)(ss / D) + eps);
+                    for (int d = 0; d < D; d++) vh[d] *= inv * qn[d];
+                }
+                for (int d = 0; d < h2; d++) {
+                    float a = pos * ifreq[d], cs = cosf(a), sn = sinf(a);
+                    float x0 = vh[d], x1 = vh[d + h2];
+                    vh[d] = x0 * cs - x1 * sn;
+                    vh[d + h2] = x0 * sn + x1 * cs;
+                }
+            }
+            for (int kv = 0; kv < KV; kv++) {
+                float *vh = kr + (size_t)t * KV * D + kv * D;
+                if (kn) {
+                    double ss = 0;
+                    for (int d = 0; d < D; d++) ss += (double)vh[d] * vh[d];
+                    float inv = 1.0f / sqrtf((float)(ss / D) + eps);
+                    for (int d = 0; d < D; d++) vh[d] *= inv * kn[d];
+                }
+                for (int d = 0; d < h2; d++) {
+                    float a = pos * ifreq[d], cs = cosf(a), sn = sinf(a);
+                    float x0 = vh[d], x1 = vh[d + h2];
+                    vh[d] = x0 * cs - x1 * sn;
+                    vh[d + h2] = x0 * sn + x1 * cs;
+                }
+            }
+        }
+        int gqa = H / KV;
+        for (int t = 0; t < n_total; t++) {
+            int s0 = (win > 0 && t >= win) ? t - win + 1 : 0;
+            for (int h = 0; h < H; h++) {
+                int kv = h / gqa;
+                const float *qh = qr + (size_t)t * H * D + h * D;
+                float sc[16];
+                float mx = -1e30f;
+                for (int s = s0; s <= t; s++) {
+                    const float *kh = kr + (size_t)s * KV * D + kv * D;
+                    double dot = 0;
+                    for (int d = 0; d < D; d++) dot += (double)qh[d] * kh[d];
+                    sc[s - s0] = (float)(dot * scale);
+                    if (sc[s - s0] > mx) mx = sc[s - s0];
+                }
+                double sum = 0;
+                for (int s = s0; s <= t; s++) {
+                    sc[s - s0] = expf(sc[s - s0] - mx);
+                    sum += sc[s - s0];
+                }
+                float invs = 1.0f / (float)sum;
+                for (int d = 0; d < D; d++) {
+                    double acc = 0;
+                    for (int s = s0; s <= t; s++) {
+                        float vh = lf_f16_to_f32(lf_f32_to_f16(v[(size_t)s * KV * D + kv * D + d]));
+                        acc += (double)(sc[s - s0] * invs) * vh;
+                    }
+                    float ref = (float)acc;
+                    if (gate) {
+                        float gx = gate[(size_t)t * H + h];
+                        ref *= 1.0f / (1.0f + expf(-gx));
+                    }
+                    float got = out[(size_t)t * H * D + h * D + d];
+                    CHECK_MSG(fabsf(got - ref) <= 6e-3f * (fabsf(ref) + 1.0f),
+                              "attn D=%d t=%d h=%d d=%d got=%g ref=%g", D, t, h, d, got, ref);
+                    if (t < n_prefill) {
+                        float got16 = lf_f16_to_f32(out_f16[(size_t)t * H * D + h * D + d]);
+                        CHECK_MSG(fabsf(got16 - ref) <= 6e-3f * (fabsf(ref) + 1.0f),
+                                  "attn_f16 D=%d t=%d h=%d d=%d got=%g ref=%g", D, t, h, d, got16, ref);
+                    }
+                }
+            }
+        }
+        free(qr); free(kr); free(q_orig); free(k_orig);
+        lfm_gpu_free_host(q, ig_q); lfm_gpu_free_host(k, ig_k); lfm_gpu_free_host(v, ig_v);
+        if (qn) lfm_gpu_free_host(qn, ig_qn);
+        if (kn) lfm_gpu_free_host(kn, ig_kn);
+        lfm_gpu_free_host(ifreq, ig_if);
+        lfm_gpu_free_host(kc, ig_kc); lfm_gpu_free_host(vc, ig_vc);
+        if (gate) lfm_gpu_free_host(gate, ig_gt);
+        lfm_gpu_free_host(out, ig_out);
+        if (out_f16) lfm_gpu_free_host(out_f16, ig_of16);
+    }
+
+    lfm_gpu_free_host(qa, ig_qa);
+    lfm_gpu_free_host(ha, ig_ha);
+    lfm_gpu_free_host(y_gpu, ig_y);
+    lfm_gpu_free(g);
+}
+
 int main(void) {
-    test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack(); test_q8_0_kernels(); test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
+    test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
+    test_q8_0_kernels(); test_q4_1_kernels(); test_q5_K_kernels(); test_gpu_quant_parity();
+    test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     DONE("test_quant");
 }

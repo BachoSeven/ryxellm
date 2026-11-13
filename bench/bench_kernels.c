@@ -2,8 +2,10 @@
  * repacked 8-row Q4_0 kernels, Q6_K head row cost, and fork-join barrier latency. */
 #define _GNU_SOURCE
 #include "quant.h"
+#include "gpu.h"
 #include "pool.h"
 #include <immintrin.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -254,8 +256,218 @@ static void bench_barrier(void) {
     }
 }
 
+typedef struct {
+    int type;
+    const uint8_t *qs;
+    const uint16_t *d;
+    const block_q8 *a;
+    float *y;
+    int R, nb, ntok;
+    pool *p;
+} qtype_stream_t;
+
+static size_t qtype_rp_strides(int type, int nb, size_t *qs_b, size_t *d_u16) {
+    if (type == GT_Q4_0) { *qs_b = (size_t)nb * 128; *d_u16 = (size_t)nb * 8;  return 18; }
+    if (type == GT_Q4_1) { *qs_b = (size_t)nb * 128; *d_u16 = (size_t)nb * 16; return 20; }
+    if (type == GT_Q5_K) { *qs_b = (size_t)nb * 160; *d_u16 = (size_t)nb * 10; return 22; }
+    *qs_b = (size_t)nb * 256; *d_u16 = (size_t)nb * 8; return 34; /* Q8_0: 176/8 = 22 B/32-el equivalent */
+}
+
+static void qtype_stream_job(void *ctx, int tid, int nt) {
+    qtype_stream_t *s = ctx;
+    size_t qs_b, d_u16;
+    qtype_rp_strides(s->type, s->nb, &qs_b, &d_u16);
+    int ng = s->R / 8, lo, hi;
+    pool_range(ng, tid, nt, 2, &lo, &hi);
+    lo *= 8; hi *= 8;
+    if (s->ntok == 1) {
+        dot16_q4_fn f16 = quant_pick_q4_kernel16();
+        dot8_q4_fn f8 = quant_pick_q4_kernel8();
+        int r = lo;
+        for (; r + 16 <= hi; r += 16) {
+            const uint8_t *qs0 = s->qs + (size_t)(r / 8) * qs_b, *qs1 = qs0 + qs_b;
+            const uint16_t *d0 = s->d + (size_t)(r / 8) * d_u16, *d1 = d0 + d_u16;
+            if (s->type == GT_Q4_0) f16(s->nb, qs0, d0, qs1, d1, s->a, s->y + r);
+            else if (s->type == GT_Q4_1) dot16_q4_1(s->nb, qs0, d0, qs1, d1, s->a, s->y + r);
+            else if (s->type == GT_Q5_K) dot16_q5_K(s->nb, qs0, d0, qs1, d1, s->a, s->y + r);
+            else dot16_q8_0(s->nb, qs0, d0, qs1, d1, s->a, s->y + r);
+        }
+        for (; r + 8 <= hi; r += 8) {
+            const uint8_t *qs0 = s->qs + (size_t)(r / 8) * qs_b;
+            const uint16_t *d0 = s->d + (size_t)(r / 8) * d_u16;
+            if (s->type == GT_Q4_0) f8(s->nb, qs0, d0, s->a, s->y + r);
+            else if (s->type == GT_Q4_1) dot8_q4_1(s->nb, qs0, d0, s->a, s->y + r);
+            else if (s->type == GT_Q5_K) dot8_q5_K(s->nb, qs0, d0, s->a, s->y + r);
+            else dot8_q8_0(s->nb, qs0, d0, s->a, s->y + r);
+        }
+    } else {
+        gemm16_q4_fn g16 = quant_pick_q4_gemm16();
+        gemm8_q4_fn g8 = quant_pick_q4_gemm8();
+        int r = lo;
+        for (; r + 16 <= hi; r += 16) {
+            const uint8_t *qs0 = s->qs + (size_t)(r / 8) * qs_b, *qs1 = qs0 + qs_b;
+            const uint16_t *d0 = s->d + (size_t)(r / 8) * d_u16, *d1 = d0 + d_u16;
+            if (s->type == GT_Q4_0) g16(s->nb, qs0, d0, qs1, d1, s->a, s->nb, s->ntok, s->y + r, s->R);
+            else if (s->type == GT_Q4_1) gemm16_q4_1(s->nb, qs0, d0, qs1, d1, s->a, s->nb, s->ntok, s->y + r, s->R);
+            else if (s->type == GT_Q5_K) gemm16_q5_K(s->nb, qs0, d0, qs1, d1, s->a, s->nb, s->ntok, s->y + r, s->R);
+            else gemm16_q8_0(s->nb, qs0, d0, qs1, d1, s->a, s->nb, s->ntok, s->y + r, s->R);
+        }
+        for (; r + 8 <= hi; r += 8) {
+            const uint8_t *qs0 = s->qs + (size_t)(r / 8) * qs_b;
+            const uint16_t *d0 = s->d + (size_t)(r / 8) * d_u16;
+            if (s->type == GT_Q4_0) g8(s->nb, qs0, d0, s->a, s->nb, s->ntok, s->y + r, s->R, 0, 8);
+            else if (s->type == GT_Q4_1) gemm8_q4_1(s->nb, qs0, d0, s->a, s->nb, s->ntok, s->y + r, s->R, 0, 8);
+            else if (s->type == GT_Q5_K) gemm8_q5_K(s->nb, qs0, d0, s->a, s->nb, s->ntok, s->y + r, s->R, 0, 8);
+            else gemm8_q8_0(s->nb, qs0, d0, s->a, s->nb, s->ntok, s->y + r, s->R, 0, 8);
+        }
+    }
+}
+
+static void bench_new_cpu_kernels(void) {
+    enum { R = 4096, K = 4096, NB = K / 32, MAX_TOK = 8 };
+    const int types[4] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
+    const char *names[4] = { "Q4_0", "Q4_1", "Q5_K", "Q8_0" };
+    int nt = pool_default_threads();
+    pool *p = pool_create(nt, 1);
+    float *x = aligned_alloc(64, (size_t)MAX_TOK * K * 4);
+    block_q8 *qa = aligned_alloc(64, (size_t)MAX_TOK * NB * sizeof(block_q8));
+    float *y = aligned_alloc(64, (size_t)MAX_TOK * R * 4);
+    for (int t = 0; t < MAX_TOK; t++) {
+        for (int i = 0; i < K; i++) x[t * K + i] = 0.001f * (float)((i + t) % 64);
+        quantize_q8(x + t * K, qa + t * NB, K);
+    }
+    printf("CPU repacked matmul (4096x4096, %d threads):\n", nt);
+    for (int ti = 0; ti < 4; ti++) {
+        int tp = types[ti];
+        size_t qs_b, d_u16, raw_b = qtype_rp_strides(tp, NB, &qs_b, &d_u16);
+        uint8_t *rqs = aligned_alloc(64, (size_t)(R / 8) * qs_b);
+        uint16_t *rd = aligned_alloc(64, (size_t)(R / 8) * d_u16 * sizeof(uint16_t));
+        memset(rqs, 0x5a, (size_t)(R / 8) * qs_b);
+        memset(rd, 0x3c, (size_t)(R / 8) * d_u16 * sizeof(uint16_t));
+        const int toks[2] = { 1, 8 };
+        for (int k = 0; k < 2; k++) {
+            qtype_stream_t s = { tp, rqs, rd, qa, y, R, NB, toks[k], p };
+            pool_run(p, qtype_stream_job, &s);
+            double best = 1e9;
+            for (int r = 0; r < 6; r++) {
+                double t0 = now();
+                pool_run(p, qtype_stream_job, &s);
+                double dt = now() - t0;
+                if (dt < best) best = dt;
+            }
+            double wbytes = (double)(R / 8) * ((double)qs_b + (double)d_u16 * 2.0);
+            double gf = 2.0 * (double)R * K * toks[k] / best / 1e9;
+            printf("  %s n=%d (%4.1f MB): %6.2f GB/s | %6.1f GFLOP/s  (%.3f ms)\n",
+                   names[ti], toks[k], (double)R * NB * raw_b / 1e6, wbytes / best / 1e9, gf, best * 1e3);
+            sink += y[0];
+        }
+        free(rqs); free(rd);
+    }
+    pool_destroy(p); free(x); free(qa); free(y);
+}
+
+static void bench_act_cpu(void) {
+    enum { FF = 16384, NTOK = 8 };
+    float *g = aligned_alloc(64, (size_t)NTOK * FF * 4);
+    float *u = aligned_alloc(64, (size_t)NTOK * FF * 4);
+    float *o = aligned_alloc(64, (size_t)NTOK * FF * 4);
+    for (int i = 0; i < NTOK * FF; i++) { g[i] = 0.01f * (float)((i % 127) - 63); u[i] = 0.02f * (float)((i % 97) - 48); }
+    for (int mode = 0; mode < 2; mode++) {
+        double best = 1e9;
+        for (int r = 0; r < 20; r++) {
+            double t0 = now();
+            if (mode == 0) {
+                for (int i = 0; i < NTOK * FF; i++) {
+                    float v = g[i];
+                    o[i] = (v / (1.0f + expf(-v))) * u[i];
+                }
+            } else {
+                const float k = 0.7978845608f;
+                for (int i = 0; i < NTOK * FF; i++) {
+                    float v = g[i];
+                    float gelu = 0.5f * v * (1.0f + tanhf(k * v * (1.0f + 0.044715f * v * v)));
+                    o[i] = gelu * u[i];
+                }
+            }
+            double dt = now() - t0;
+            if (dt < best) best = dt;
+        }
+        sink += o[0];
+        printf("  act+mul %s (FF=%d, n=%d): %.1f us (%.2f GB/s)\n",
+               mode == 0 ? "SiLU     " : "GELU_tanh", FF, NTOK, best * 1e6, (double)NTOK * FF * 12.0 / best / 1e9);
+    }
+    free(g); free(u); free(o);
+}
+
+static void bench_gpu_xmx(void) {
+    if (!lfm_gpu_available()) { printf("GPU XMX: unavailable\n"); return; }
+    lfm_gpu *g = lfm_gpu_new();
+    if (!g) { printf("GPU XMX: init failed\n"); return; }
+    enum { R = 4096, K = 4096, NB = K / 32, MAX_TOK = 128 };
+    const int types[4] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
+    const char *names[4] = { "Q4_0", "Q4_1", "Q5_K", "Q8_0" };
+    int ig_qa = 0, ig_ha = 0, ig_y = 0;
+    block_q8 *qa = lfm_gpu_alloc_host((size_t)MAX_TOK * NB * sizeof(block_q8), 64, &ig_qa);
+    uint16_t *ha = lfm_gpu_alloc_host((size_t)MAX_TOK * K * sizeof(uint16_t), 64, &ig_ha);
+    float *y = lfm_gpu_alloc_host((size_t)MAX_TOK * R * sizeof(float), 64, &ig_y);
+    memset(qa, 1, (size_t)MAX_TOK * NB * sizeof(block_q8));
+    for (int i = 0; i < MAX_TOK * K; i++) ha[i] = lf_f32_to_f16(0.01f * (float)(i & 31));
+    printf("GPU XMX DPAS (4096x4096):\n");
+    for (int ti = 0; ti < 4; ti++) {
+        int tp = types[ti];
+        size_t qs_b, d_u16;
+        qtype_rp_strides(tp, NB, &qs_b, &d_u16);
+        int ig_qs = 0, ig_d = 0, ig_fp16 = 0;
+        uint8_t *rqs = lfm_gpu_alloc_host((size_t)(R / 8) * qs_b, 64, &ig_qs);
+        uint16_t *rd = lfm_gpu_alloc_host((size_t)(R / 8) * d_u16 * sizeof(uint16_t), 64, &ig_d);
+        uint32_t *fp16_b = lfm_gpu_alloc_host((size_t)R * K / 2 * sizeof(uint32_t), 64, &ig_fp16);
+        memset(rqs, 0x5a, (size_t)(R / 8) * qs_b);
+        memset(rd, 0x3c, (size_t)(R / 8) * d_u16 * sizeof(uint16_t));
+        memset(fp16_b, 0x3c, (size_t)R * K / 2 * sizeof(uint32_t));
+        qmat qm = { .qs = rqs, .d = rd, .fp16_b = fp16_b, .in = K, .out = R, .type = tp };
+        mm_task task = { .m = &qm, .y = y, .ld = R };
+        const int n_q8[3] = { 1, 8, 32 };
+        for (int k = 0; k < 3; k++) {
+            lfm_gpu_mm(g, &task, 1, qa, NB, n_q8[k]);
+            double best = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now();
+                lfm_gpu_mm(g, &task, 1, qa, NB, n_q8[k]);
+                double dt = now() - t0;
+                if (dt < best) best = dt;
+            }
+            double wbytes = (double)(R / 8) * ((double)qs_b + (double)d_u16 * 2.0);
+            double gf = 2.0 * (double)R * K * n_q8[k] / best / 1e9;
+            printf("  %s xmx_q8  n=%3d: %6.2f GB/s | %6.1f GFLOP/s  (%.3f ms)\n",
+                   names[ti], n_q8[k], wbytes / best / 1e9, gf, best * 1e3);
+        }
+        const int n_f16[2] = { 64, 128 };
+        for (int k = 0; k < 2; k++) {
+            lfm_gpu_mm_f16(g, &task, 1, ha, K, n_f16[k]);
+            double best = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now();
+                lfm_gpu_mm_f16(g, &task, 1, ha, K, n_f16[k]);
+                double dt = now() - t0;
+                if (dt < best) best = dt;
+            }
+            double gf = 2.0 * (double)R * K * n_f16[k] / best / 1e9;
+            printf("  %s xmx_f16 n=%3d: %6.2f GB/s | %6.1f GFLOP/s  (%.3f ms)\n",
+                   names[ti], n_f16[k], (double)R * K * 2.0 / best / 1e9, gf, best * 1e3);
+        }
+        lfm_gpu_free_host(rqs, ig_qs);
+        lfm_gpu_free_host(rd, ig_d);
+        lfm_gpu_free_host(fp16_b, ig_fp16);
+    }
+    lfm_gpu_free_host(qa, ig_qa);
+    lfm_gpu_free_host(ha, ig_ha);
+    lfm_gpu_free_host(y, ig_y);
+    lfm_gpu_free(g);
+}
+
 int main(void) {
     printf("lfmx kernel micro-benchmarks (cpus online: %ld, default fast: %d)\n", sysconf(_SC_NPROCESSORS_ONLN), pool_default_threads());
-    bench_bandwidth(); bench_dot_cached(); bench_dot_stream(); bench_q6k_row(); bench_q6k_stream(); bench_barrier();
+    bench_bandwidth(); bench_dot_cached(); bench_dot_stream(); bench_q6k_row(); bench_q6k_stream();
+    bench_new_cpu_kernels(); bench_act_cpu(); bench_gpu_xmx(); bench_barrier();
     return 0;
 }

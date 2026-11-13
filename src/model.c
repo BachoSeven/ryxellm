@@ -184,9 +184,56 @@ static const float *vec(const gguf_file *g, int l, const char *suffix) {
     return t ? (const float *)t->data : NULL;
 }
 
-static size_t qmat_gb(const qmat *qm) { return qm->w ? (size_t)((qm->out + 7) / 8) * (size_t)(qm->in / QK) : 0; }
-static size_t qmat_qs_gb(const qmat *qm) { return qmat_gb(qm) * (qm->type == GT_Q8_0 ? 2u : 1u); }
-static size_t qmat_f16_gb(const qmat *qm) { return qm->w ? (size_t)(((qm->out + 127) / 128) * 16) * (size_t)(qm->in / QK) : 0; }
+static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, size_t *f16_per_fg) {
+    size_t nb = (size_t)(qm->in / QK);
+    if (f16_per_fg) *f16_per_fg = nb * 128;
+    switch (qm->type) {
+    case GT_Q8_0: *qs_per_g = nb * 256; *d_per_g = nb * 8;  break;
+    case GT_Q4_1: *qs_per_g = nb * 128; *d_per_g = nb * 16; break;
+    case GT_Q5_K: *qs_per_g = nb * 160; *d_per_g = nb * 10; break;
+    default:      *qs_per_g = nb * 128; *d_per_g = nb * 8;  break; /* GT_Q4_0 */
+    }
+}
+
+static void qmat_accum_bytes(const qmat *qm, size_t *qs_bytes, size_t *d_u16, size_t *f16_gb) {
+    if (!qm->w) return;
+    size_t qs_g, d_g, f16_g;
+    qmat_rp_strides(qm, &qs_g, &d_g, &f16_g);
+    size_t groups = (size_t)((qm->out + 7) / 8);
+    *qs_bytes += groups * qs_g;
+    *d_u16    += groups * d_g;
+    *f16_gb   += (size_t)(((qm->out + 127) / 128) * 16) * (size_t)(qm->in / QK);
+}
+
+static void repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, uint16_t *d, uint32_t *fp16_b) {
+    int nb = qm->in / QK;
+    switch (qm->type) {
+    case GT_Q8_0: {
+        const block_q8_0 *src = (const block_q8_0 *)qm->w + (size_t)row0 * nb;
+        repack_q8_0(src, nb, rows, qs, d);
+        if (fp16_b) repack_q8_0_f16(src, nb, rows, row0, fp16_b);
+        break;
+    }
+    case GT_Q4_1: {
+        const block_q4_1 *src = (const block_q4_1 *)qm->w + (size_t)row0 * nb;
+        repack_q4_1(src, nb, rows, qs, d);
+        if (fp16_b) repack_q4_1_f16(src, nb, rows, row0, fp16_b);
+        break;
+    }
+    case GT_Q5_K: {
+        const block_q5_K *src = (const block_q5_K *)qm->w + (size_t)row0 * (nb / 8);
+        repack_q5_K(src, nb, rows, qs, d);
+        if (fp16_b) repack_q5_K_f16(src, nb, rows, row0, fp16_b);
+        break;
+    }
+    default: {
+        const block_q4_0 *src = (const block_q4_0 *)qm->w + (size_t)row0 * nb;
+        repack_q4_0(src, nb, rows, qs, d);
+        if (fp16_b) repack_q4_0_f16(src, nb, rows, row0, fp16_b);
+        break;
+    }
+    }
+}
 
 typedef struct { qmat *qm; uint8_t *qs; uint16_t *d; uint32_t *fp16_b; int groups; } rp_entry;
 typedef struct { rp_entry *ent; int n_ent, total_groups; pool *p; } rp_ctx;
@@ -203,17 +250,11 @@ static void repack_job(void *c, int tid, int nt) {
             const qmat *qm = e->qm;
             int g0 = g - base, take = e->groups - g0;
             if (hi - g < take) take = hi - g;
-            int nb = qm->in / QK, row0 = g0 * 8, rows = qm->out - row0;
+            int row0 = g0 * 8, rows = qm->out - row0;
             if (rows > take * 8) rows = take * 8;
-            if (qm->type == GT_Q8_0) {
-                const block_q8_0 *src = (const block_q8_0 *)qm->w + (size_t)row0 * nb;
-                repack_q8_0(src, nb, rows, e->qs + (size_t)g0 * nb * 256, e->d + (size_t)g0 * nb * 8);
-                if (e->fp16_b) repack_q8_0_f16(src, nb, rows, row0, e->fp16_b);
-            } else {
-                const block_q4_0 *src = (const block_q4_0 *)qm->w + (size_t)row0 * nb;
-                repack_q4_0(src, nb, rows, e->qs + (size_t)g0 * nb * 128, e->d + (size_t)g0 * nb * 8);
-                if (e->fp16_b) repack_q4_0_f16(src, nb, rows, row0, e->fp16_b);
-            }
+            size_t qs_g, d_g;
+            qmat_rp_strides(qm, &qs_g, &d_g, NULL);
+            repack_qmat_slice(qm, row0, rows, e->qs + (size_t)g0 * qs_g, e->d + (size_t)g0 * d_g, e->fp16_b);
             g += take;
         }
     }
@@ -223,14 +264,15 @@ static void qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t 
     if (!qm->w) return;
     int nb = qm->in / QK, groups = (qm->out + 7) / 8;
     int f16_groups = ((qm->out + 127) / 128) * 16;
-    size_t qs_step = (size_t)groups * nb * (qm->type == GT_Q8_0 ? 256 : 128);
+    size_t qs_g, d_g;
+    qmat_rp_strides(qm, &qs_g, &d_g, NULL);
     qm->qs = *qs_p; qm->d = *d_p;
     qm->fp16_b = (f16_p && *f16_p) ? *f16_p : NULL;
     ent[*n_ent] = (rp_entry){ qm, *qs_p, *d_p, (uint32_t *)qm->fp16_b, groups };
     (*n_ent)++;
     *tot_grp += groups;
-    *qs_p += qs_step;
-    *d_p  += (size_t)groups * nb * 8;
+    *qs_p += (size_t)groups * qs_g;
+    *d_p  += (size_t)groups * d_g;
     if (f16_p && *f16_p) *f16_p += (size_t)f16_groups * nb * 128;
 }
 
@@ -242,7 +284,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     lfm_config_apply_metadata(&m->cfg, &m->gguf);
     if (m->gguf.size >= (1u << 20)) madvise((void *)m->gguf.map, m->gguf.size, MADV_WILLNEED);
     const gguf_file *g = &m->gguf;
-    size_t total_gb = 0, total_qs_gb = 0, total_f16_gb = 0;
+    size_t total_qs_bytes = 0, total_d_u16 = 0, total_f16_gb = 0;
     int n_conv = 0;
     for (int l = 0; l < m->cfg.n_layer; l++) {
         lfm_layer *y = &m->layer[l];
@@ -251,27 +293,28 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         y->ffn_norm = vec(g, l, "ffn_norm.weight");
         y->post_ffn_norm = vec(g, l, "post_ffw_norm.weight");
         y->ffn_gate = mk(g, l, "ffn_gate.weight"); y->ffn_up = mk(g, l, "ffn_up.weight"); y->ffn_down = mk(g, l, "ffn_down.weight");
-        total_gb += qmat_gb(&y->ffn_gate) + qmat_gb(&y->ffn_up) + qmat_gb(&y->ffn_down);
-        total_qs_gb += qmat_qs_gb(&y->ffn_gate) + qmat_qs_gb(&y->ffn_up) + qmat_qs_gb(&y->ffn_down);
-        total_f16_gb += qmat_f16_gb(&y->ffn_gate) + qmat_f16_gb(&y->ffn_up) + qmat_f16_gb(&y->ffn_down);
+        qmat_accum_bytes(&y->ffn_gate, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+        qmat_accum_bytes(&y->ffn_up,   &total_qs_bytes, &total_d_u16, &total_f16_gb);
+        qmat_accum_bytes(&y->ffn_down, &total_qs_bytes, &total_d_u16, &total_f16_gb);
         if (m->cfg.kind[l] == L_CONV) {
             y->in_proj = mk(g, l, "shortconv.in_proj.weight"); y->out_proj = mk(g, l, "shortconv.out_proj.weight");
             y->conv = vec(g, l, "shortconv.conv.weight");
-            total_gb += qmat_gb(&y->in_proj) + qmat_gb(&y->out_proj);
-            total_qs_gb += qmat_qs_gb(&y->in_proj) + qmat_qs_gb(&y->out_proj);
-            total_f16_gb += qmat_f16_gb(&y->in_proj) + qmat_f16_gb(&y->out_proj);
+            qmat_accum_bytes(&y->in_proj,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            qmat_accum_bytes(&y->out_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
             n_conv++;
         } else {
             y->q = mk(g, l, "attn_q.weight"); y->k = mk(g, l, "attn_k.weight"); y->v = mk(g, l, "attn_v.weight");
             y->o = mk(g, l, "attn_output.weight"); y->gate = mk(g, l, "attn_gate.weight");
             y->q_norm = vec(g, l, "attn_q_norm.weight"); y->k_norm = vec(g, l, "attn_k_norm.weight");
-            total_gb += qmat_gb(&y->q) + qmat_gb(&y->k) + qmat_gb(&y->v) + qmat_gb(&y->o) + qmat_gb(&y->gate);
-            total_qs_gb += qmat_qs_gb(&y->q) + qmat_qs_gb(&y->k) + qmat_qs_gb(&y->v) + qmat_qs_gb(&y->o) + qmat_qs_gb(&y->gate);
-            total_f16_gb += qmat_f16_gb(&y->q) + qmat_f16_gb(&y->k) + qmat_f16_gb(&y->v) + qmat_f16_gb(&y->o) + qmat_f16_gb(&y->gate);
+            qmat_accum_bytes(&y->q,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            qmat_accum_bytes(&y->k,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            qmat_accum_bytes(&y->v,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            qmat_accum_bytes(&y->o,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            qmat_accum_bytes(&y->gate, &total_qs_bytes, &total_d_u16, &total_f16_gb);
         }
     }
-    size_t qs_bytes = ((total_qs_gb ? total_qs_gb * 128 : 64) + 4095) & ~(size_t)4095;
-    size_t d_bytes  = ((total_gb ? total_gb * 8 * sizeof(uint16_t) : 64) + 4095) & ~(size_t)4095;
+    size_t qs_bytes = ((total_qs_bytes ? total_qs_bytes : 64) + 4095) & ~(size_t)4095;
+    size_t d_bytes  = ((total_d_u16 ? total_d_u16 * sizeof(uint16_t) : 64) + 4095) & ~(size_t)4095;
     size_t raw_bytes = qs_bytes + d_bytes;
     size_t align = raw_bytes >= (1u << 21) ? (1u << 21) : 64;
     size_t alloc_bytes = align == (1u << 21) ? ((raw_bytes + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_bytes;
@@ -334,25 +377,15 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             qmat_plan_repack(&y->gate, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
         }
     }
-    int rth = total_gb >= 65536 ? pool_default_threads() : 1;
+    int rth = tot_grp >= 65536 ? pool_default_threads() : 1;
     pool *rp = pool_create(rth, 0);
     if (rp) {
         rp_ctx rc = { ent, n_ent, tot_grp, rp };
         pool_run(rp, repack_job, &rc);
         pool_destroy(rp);
     } else {
-        for (int i = 0; i < n_ent; i++) {
-            const qmat *qm = ent[i].qm;
-            if (qm->type == GT_Q8_0) {
-                repack_q8_0((const block_q8_0 *)qm->w, qm->in / QK, qm->out, ent[i].qs, ent[i].d);
-                if (ent[i].fp16_b)
-                    repack_q8_0_f16((const block_q8_0 *)qm->w, qm->in / QK, qm->out, 0, ent[i].fp16_b);
-            } else {
-                repack_q4_0((const block_q4_0 *)qm->w, qm->in / QK, qm->out, ent[i].qs, ent[i].d);
-                if (ent[i].fp16_b)
-                    repack_q4_0_f16((const block_q4_0 *)qm->w, qm->in / QK, qm->out, 0, ent[i].fp16_b);
-            }
-        }
+        for (int i = 0; i < n_ent; i++)
+            repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
     }
     free(ent);
 

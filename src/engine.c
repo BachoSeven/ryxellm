@@ -10,7 +10,7 @@ static inline double prof_now(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-#define MAXK 8192
+#define MAXK 32768
 #define FNV_BASIS 0xcbf29ce484222325ull
 #define FNV_PRIME 0x100000001b3ull
 
@@ -31,7 +31,7 @@ static void refresh_kernel_desc(lfm_engine *e) {
 lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin) {
     const lfm_config *c = &m->cfg;
     const int E = c->n_embd, HD = c->n_head * c->head_dim, FF = c->n_ff;
-    if (E > MAXK || HD > MAXK || FF > MAXK || c->head_dim > 256 || c->head_dim % QK || c->conv_k < 2 || c->conv_k > 16 || HD % QK)
+    if (E > MAXK || HD > MAXK || FF > MAXK || c->head_dim > LFM_MAX_HEAD_DIM || c->head_dim % QK || c->conv_k < 2 || c->conv_k > 16 || HD % QK)
         return NULL;
     if (max_batch < 1) max_batch = 1;
     if (nthreads <= 0) nthreads = pool_default_threads();
@@ -68,7 +68,10 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->fa = xalloc(sizeof(float) * (size_t)max_batch * e->maxk);
     int max_h = max_batch > 16 ? max_batch : 16;
     e->hlast = xalloc(sizeof(float) * (size_t)max_h * E);
-    e->hq = xalloc(sizeof(block_q8K) * (size_t)max_h * (E / 256));
+    size_t hq_row = (E % 256 == 0) ? (size_t)(E / 256) * sizeof(block_q8K) : 0;
+    size_t hq_q8  = (size_t)(E / QK) * sizeof(block_q8);
+    if (hq_q8 > hq_row) hq_row = hq_q8;
+    e->hq = xalloc(hq_row * (size_t)max_h);
     e->tmp = xalloc(sizeof(float) * (size_t)nthreads * E);
     e->inv_freq = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
     e->inv_freq_swa = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
@@ -82,7 +85,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     }
     refresh_kernel_desc(e);
     for (int j = 0; j < c->head_dim / 2; j++) {
-        float f = m->rope_freqs[j];
+        float f = m->rope_freqs ? m->rope_freqs[j] : 1.0f;
         if (!(f > 0.0f)) f = 1.0f;                       /* guards NaN / non-positive factors */
         e->inv_freq[j] = pow((double)c->rope_base, -2.0 * j / c->head_dim) / (double)f;
         e->inv_freq_swa[j] = pow((double)c->rope_base_swa, -2.0 * j / c->head_dim);

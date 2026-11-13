@@ -36,11 +36,19 @@ static void skip_value(cur_t *c, int t) {
 }
 
 int gguf_type_block(int t) {
-    switch (t) { case GT_F32: case GT_F16: return 1; case GT_Q4_0: case GT_Q8_0: return 32; case GT_Q6_K: return 256; }
+    switch (t) {
+    case GT_F32: case GT_F16: case GT_BF16: return 1;
+    case GT_Q4_0: case GT_Q4_1: case GT_Q8_0: return 32;
+    case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: return 256;
+    }
     return 0;
 }
 static size_t type_bytes(int t) {
-    switch (t) { case GT_F32: return 4; case GT_F16: return 2; case GT_Q4_0: return 18; case GT_Q8_0: return 34; case GT_Q6_K: return 210; }
+    switch (t) {
+    case GT_F32: return 4; case GT_F16: case GT_BF16: return 2;
+    case GT_Q4_0: return 18; case GT_Q4_1: return 20; case GT_Q8_0: return 34;
+    case GT_Q4_K: return 144; case GT_Q5_K: return 176; case GT_Q6_K: return 210;
+    }
     return 0;
 }
 size_t gguf_row_bytes(int t, int64_t n) {
@@ -49,7 +57,11 @@ size_t gguf_row_bytes(int t, int64_t n) {
     return (size_t)(n / b) * type_bytes(t);
 }
 const char *gguf_type_name(int t) {
-    switch (t) { case GT_F32: return "F32"; case GT_F16: return "F16"; case GT_Q4_0: return "Q4_0"; case GT_Q8_0: return "Q8_0"; case GT_Q6_K: return "Q6_K"; }
+    switch (t) {
+    case GT_F32: return "F32"; case GT_F16: return "F16"; case GT_BF16: return "BF16";
+    case GT_Q4_0: return "Q4_0"; case GT_Q4_1: return "Q4_1"; case GT_Q8_0: return "Q8_0";
+    case GT_Q4_K: return "Q4_K"; case GT_Q5_K: return "Q5_K"; case GT_Q6_K: return "Q6_K";
+    }
     return "?";
 }
 
@@ -177,6 +189,13 @@ int gguf_get_u32(const gguf_file *g, const char *key, uint32_t *out) {
     if (kv->type == GV_U64 || kv->type == GV_I64) { uint64_t v; memcpy(&v, kv->val, 8); *out = (uint32_t)v; return 1; }
     return 0;
 }
+int gguf_get_bool(const gguf_file *g, const char *key, int *out) {
+    const gguf_kv *kv = gguf_find_kv(g, key);
+    if (!kv || kv->type == GV_ARR) return 0;
+    if (kv->type == GV_BOOL || kv->type == GV_U8 || kv->type == GV_I8) { *out = kv->val[0] != 0; return 1; }
+    if (kv->type == GV_U32 || kv->type == GV_I32) { uint32_t v; memcpy(&v, kv->val, 4); *out = v != 0; return 1; }
+    return 0;
+}
 int gguf_get_f32(const gguf_file *g, const char *key, float *out) {
     const gguf_kv *kv = gguf_find_kv(g, key);
     if (!kv || kv->type != GV_F32) return 0;
@@ -188,6 +207,29 @@ int gguf_get_str(const gguf_file *g, const char *key, char *out, size_t cap) {
     uint64_t n; memcpy(&n, kv->val, 8);
     if (n >= cap) n = cap - 1;
     memcpy(out, kv->val + 8, n); out[n] = 0; return 1;
+}
+int gguf_get_i32_arr(const gguf_file *g, const char *key, int32_t *out, int max_n) {
+    const gguf_kv *kv = gguf_find_kv(g, key);
+    if (!kv || kv->type != GV_ARR) return -1;
+    int esz = scalar_size(kv->arr_type);
+    if (!esz) return -1;
+    int n = (int)kv->arr_n;
+    int take = out && max_n > 0 ? (n < max_n ? n : max_n) : 0;
+    const uint8_t *p = kv->val;
+    for (int i = 0; i < take; i++) {
+        switch (kv->arr_type) {
+        case GV_I32: { int32_t v; memcpy(&v, p + (size_t)i * 4, 4); out[i] = v; break; }
+        case GV_U32: { uint32_t v; memcpy(&v, p + (size_t)i * 4, 4); out[i] = (int32_t)v; break; }
+        case GV_BOOL: case GV_U8: out[i] = (int32_t)p[i]; break;
+        case GV_I8: out[i] = (int32_t)(int8_t)p[i]; break;
+        case GV_I16: { int16_t v; memcpy(&v, p + (size_t)i * 2, 2); out[i] = (int32_t)v; break; }
+        case GV_U16: { uint16_t v; memcpy(&v, p + (size_t)i * 2, 2); out[i] = (int32_t)v; break; }
+        case GV_I64: { int64_t v; memcpy(&v, p + (size_t)i * 8, 8); out[i] = (int32_t)v; break; }
+        case GV_U64: { uint64_t v; memcpy(&v, p + (size_t)i * 8, 8); out[i] = (int32_t)v; break; }
+        default: return -1;
+        }
+    }
+    return n;
 }
 const gguf_tensor *gguf_find_tensor(const gguf_file *g, const char *name) {
     for (uint64_t i = 0; i < g->n_tensors; i++)

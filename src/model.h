@@ -6,14 +6,18 @@
 #include "quant.h"
 
 #define LFM_MAX_LAYERS 64
+#define LFM_MAX_HEAD_DIM 512
 
 typedef enum { L_CONV = 0, L_ATTN = 1 } lfm_kind;
+typedef enum { LFM_ACT_SILU = 0, LFM_ACT_GELU_TANH = 1 } lfm_act;
 
 typedef struct {
     int n_embd, n_vocab, n_ff, n_layer, n_ctx;
     int n_head, n_kv_head, head_dim;
     int conv_k;                       /* short-conv kernel size (7) */
     int n_rope_freqs;                 /* length of rope_freqs.weight (head_dim/2) */
+    lfm_act ffn_act;                  /* gated FFN activation (LFM_ACT_SILU or LFM_ACT_GELU_TANH) */
+    float attn_scale;                 /* attention QK scale (0 -> default 1/sqrt(head_dim)) */
     lfm_kind kind[LFM_MAX_LAYERS];
     int window[LFM_MAX_LAYERS];       /* attention layers: 0 = global, else sliding window length */
     float eps;                        /* RMSNorm epsilon           [ASSUMED unless metadata present] */
