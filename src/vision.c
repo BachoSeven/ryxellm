@@ -1008,6 +1008,10 @@ static void vis_linear(pool *p, const vis_mat *m, const float *bias,
             norm_f32_job_t nj = { x, xf, n_tok, m->in, norm_w, eps, p };
             pool_run(p, vis_norm_f32_job, &nj);
             ax = xf;
+        } else if (x == y) {
+            float *xf = (float *)(void *)aq;
+            memcpy(xf, x, (size_t)n_tok * (size_t)m->in * sizeof(float));
+            ax = xf;
         }
         f16_mm_t mj = { m, bias, ax, n_tok, y, p };
         pool_run(p, f16_mm_job, &mj);
