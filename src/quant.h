@@ -122,6 +122,8 @@ void  dot4_q6_K_q8K(int nb, const block_q6_K *w, int stride, const block_q8K *a,
 
 /* float dot, used by the Q6_K head after row dequantization, plus f16/f32 matmul kernels */
 float dot_f32(const float *a, const float *b, int n);
+float dot_f16_f32(int n, const uint16_t *w, const float *x);
+void  dot4_f16_f32(int n, const uint16_t *w, int stride, const float *x, float out[4]);
 float dot_q4_0_f32(int nb, const block_q4_0 *w, const float *a);
 void  dot4_q4_0_f32(int nb, const block_q4_0 *w, int stride, const float *a, float out[4]);
 

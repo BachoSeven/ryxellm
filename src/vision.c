@@ -478,8 +478,8 @@ int lfm_image_load_clipboard(lfm_image *out, char *err, size_t err_cap) {
 /* ---------- Vision Model Struct & GGUF Binding ---------- */
 
 typedef struct {
-    const void *w; /* block_q8_0* */
-    int in, out;
+    const void *w; /* block_q8_0*, uint16_t* (F16), or float* (F32) */
+    int in, out, type;
 } vis_mat;
 
 typedef struct {
@@ -515,12 +515,15 @@ struct lfm_vision {
     void *prog_user;
 };
 
-static int bind_q8_mat(const gguf_file *gf, const char *name, int in, int out, vis_mat *m) {
+static int bind_vis_mat(const gguf_file *gf, const char *name, int in, int out, vis_mat *m) {
     const gguf_tensor *t = gguf_find_tensor(gf, name);
-    if (!t || t->type != GT_Q8_0 || t->n_dims != 2 ||
-        (int)t->ne[0] != in || (int)t->ne[1] != out || (in % QK) != 0)
+    if (!t || t->n_dims != 2 || (int)t->ne[0] != in || (int)t->ne[1] != out)
         return -1;
-    m->w = t->data; m->in = in; m->out = out;
+    if (t->type != GT_Q8_0 && t->type != GT_F16 && t->type != GT_F32)
+        return -1;
+    if (t->type == GT_Q8_0 && (in % QK) != 0)
+        return -1;
+    m->w = t->data; m->in = in; m->out = out; m->type = (int)t->type;
     return 0;
 }
 
@@ -621,9 +624,9 @@ lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads) {
         snprintf(nm, sizeof nm, "v.blk.%d.conv2d_in_proj.weight", l);
         if (gguf_find_tensor(gf, nm)) {
             L->is_conv = 1;
-            if (bind_q8_mat(gf, nm, E, 3 * E, &L->conv_in)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, 3 * E, &L->conv_in)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.conv2d_out_proj.weight", l);
-            if (bind_q8_mat(gf, nm, E, E, &L->conv_out)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, E, &L->conv_out)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.conv2d_spatial.weight", l);
             const gguf_tensor *cs = gguf_find_tensor(gf, nm);
             if (!cs || cs->type != GT_F32 || cs->n_dims != 4 ||
@@ -634,13 +637,13 @@ lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads) {
         } else {
             L->is_conv = 0;
             snprintf(nm, sizeof nm, "v.blk.%d.attn_q.weight", l);
-            if (bind_q8_mat(gf, nm, E, E, &L->q)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, E, &L->q)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_k.weight", l);
-            if (bind_q8_mat(gf, nm, E, KVD, &L->k)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, KVD, &L->k)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_v.weight", l);
-            if (bind_q8_mat(gf, nm, E, KVD, &L->v)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, KVD, &L->v)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l);
-            if (bind_q8_mat(gf, nm, E, E, &L->o)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, E, &L->o)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_q_norm.weight", l);
             L->q_norm = bind_f32_vec(gf, nm, v->head_dim);
             snprintf(nm, sizeof nm, "v.blk.%d.attn_k_norm.weight", l);
@@ -648,19 +651,19 @@ lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads) {
             if (!L->q_norm || !L->k_norm) { lfm_vision_close(v); return NULL; }
         }
         snprintf(nm, sizeof nm, "v.blk.%d.ffn_gate.weight", l);
-        if (bind_q8_mat(gf, nm, E, FF, &L->ffn_gate)) { lfm_vision_close(v); return NULL; }
+        if (bind_vis_mat(gf, nm, E, FF, &L->ffn_gate)) { lfm_vision_close(v); return NULL; }
         snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);
-        if (bind_q8_mat(gf, nm, E, FF, &L->ffn_up)) { lfm_vision_close(v); return NULL; }
+        if (bind_vis_mat(gf, nm, E, FF, &L->ffn_up)) { lfm_vision_close(v); return NULL; }
         snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l);
-        if (bind_q8_mat(gf, nm, FF, E, &L->ffn_down)) { lfm_vision_close(v); return NULL; }
+        if (bind_vis_mat(gf, nm, FF, E, &L->ffn_down)) { lfm_vision_close(v); return NULL; }
     }
 
     int merged_dim = E * v->merge_size * v->merge_size;
     v->mm_in_norm_w = bind_f32_vec(gf, "mm.input_norm.weight", E);
     v->mm_in_norm_b = bind_f32_vec(gf, "mm.input_norm.bias", E);
     if (!v->mm_in_norm_w || !v->mm_in_norm_b ||
-        bind_q8_mat(gf, "mm.0.weight", merged_dim, merged_dim, &v->mm0) ||
-        bind_q8_mat(gf, "mm.2.weight", merged_dim, v->proj_dim, &v->mm2)) {
+        bind_vis_mat(gf, "mm.0.weight", merged_dim, merged_dim, &v->mm0) ||
+        bind_vis_mat(gf, "mm.2.weight", merged_dim, v->proj_dim, &v->mm2)) {
         lfm_vision_close(v); return NULL;
     }
     v->mm0_b = bind_f32_vec(gf, "mm.0.bias", merged_dim);
@@ -925,14 +928,90 @@ static void vis_norm_quant_job(void *c, int tid, int nt) {
     }
 }
 
+typedef struct {
+    const vis_mat *m;
+    const float *bias;
+    const float *ax;
+    int n_tok;
+    float *y;
+    pool *pool;
+} f16_mm_t;
+
+static void f16_mm_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    f16_mm_t *j = c;
+    const int total = j->n_tok * j->m->out;
+    const int in_dim = j->m->in, out_dim = j->m->out;
+    const int is_f32 = (j->m->type == GT_F32);
+    int lo, hi;
+    while (pool_next_guided(j->pool, total, 256, 16, &lo, &hi)) {
+        for (int idx = lo; idx < hi;) {
+            int t = idx / out_dim, r = idx % out_dim;
+            int avail = out_dim - r;
+            if (hi - idx < avail) avail = hi - idx;
+            const float *a = j->ax + (size_t)t * in_dim;
+            float *yt = j->y + (size_t)t * out_dim + r;
+            if (!is_f32 && avail >= 4) {
+                float o[4];
+                dot4_f16_f32(in_dim, (const uint16_t *)j->m->w + (size_t)r * in_dim, in_dim, a, o);
+                if (j->bias) {
+                    yt[0] = o[0] + j->bias[r + 0]; yt[1] = o[1] + j->bias[r + 1];
+                    yt[2] = o[2] + j->bias[r + 2]; yt[3] = o[3] + j->bias[r + 3];
+                } else {
+                    yt[0] = o[0]; yt[1] = o[1]; yt[2] = o[2]; yt[3] = o[3];
+                }
+                idx += 4;
+            } else {
+                float val = is_f32
+                    ? dot_f32((const float *)j->m->w + (size_t)r * in_dim, a, in_dim)
+                    : dot_f16_f32(in_dim, (const uint16_t *)j->m->w + (size_t)r * in_dim, a);
+                *yt = j->bias ? val + j->bias[r] : val;
+                idx += 1;
+            }
+        }
+    }
+}
+
+typedef struct {
+    const float *x;
+    float *xf;
+    int n_tok, dim;
+    const float *norm_w;
+    float eps;
+    pool *pool;
+} norm_f32_job_t;
+
+static void vis_norm_f32_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    norm_f32_job_t *j = c;
+    int lo, hi;
+    while (pool_next(j->pool, j->n_tok, 1, &lo, &hi)) {
+        for (int t = lo; t < hi; t++) {
+            vis_rmsnorm(j->x + (size_t)t * j->dim, j->norm_w, j->xf + (size_t)t * j->dim, j->dim, j->eps);
+        }
+    }
+}
+
 static void vis_linear(pool *p, const vis_mat *m, const float *bias,
                        const float *x, const float *norm_w, float eps,
                        block_q8 *aq, float *tmp, int n_tok, float *y) {
-    const int nb = m->in / QK;
-    quant_job_t qj = { x, aq, n_tok, m->in, nb, norm_w, eps, tmp, p };
-    pool_run(p, vis_norm_quant_job, &qj);
-    q8_mm_t mj = { m, bias, aq, n_tok, nb, y, p };
-    pool_run(p, q8_mm_job, &mj);
+    if (m->type == GT_Q8_0) {
+        const int nb = m->in / QK;
+        quant_job_t qj = { x, aq, n_tok, m->in, nb, norm_w, eps, tmp, p };
+        pool_run(p, vis_norm_quant_job, &qj);
+        q8_mm_t mj = { m, bias, aq, n_tok, nb, y, p };
+        pool_run(p, q8_mm_job, &mj);
+    } else {
+        const float *ax = x;
+        if (norm_w) {
+            float *xf = (float *)(void *)aq;
+            norm_f32_job_t nj = { x, xf, n_tok, m->in, norm_w, eps, p };
+            pool_run(p, vis_norm_f32_job, &nj);
+            ax = xf;
+        }
+        f16_mm_t mj = { m, bias, ax, n_tok, y, p };
+        pool_run(p, f16_mm_job, &mj);
+    }
 }
 
 typedef struct {
@@ -1080,7 +1159,8 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
     float *merged = malloc((size_t)n_vis * merged_dim * sizeof(float));
     float *mm_h   = malloc((size_t)n_vis * merged_dim * sizeof(float));
     float *out    = malloc((size_t)n_vis * v->proj_dim * sizeof(float));
-    block_q8 *aq  = malloc((size_t)(np > n_vis ? np : n_vis) * (max_in / QK) * sizeof(block_q8));
+    size_t aq_bytes = (size_t)(np > n_vis ? np : n_vis) * (size_t)max_in * sizeof(float);
+    block_q8 *aq  = malloc(aq_bytes);
     float *tmp    = malloc((size_t)64 * max_in * sizeof(float));
 
     if (!x || !b0 || !b1 || !b2 || !b3 || !merged || !mm_h || !out || !aq || !tmp) {

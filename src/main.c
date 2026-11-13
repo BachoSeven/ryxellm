@@ -1596,6 +1596,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     char mm_buf[1024] = { 0 };
     const char *mm_path = resolve_mmproj(o, mm_buf, sizeof mm_buf);
     lfm_vision *vis = mm_path ? lfm_vision_open(mm_path, o->threads) : NULL;
+    if (mm_path && !vis && o->mmproj) fprintf(stderr, "warning: failed to load mmproj '%s'\n", mm_path);
     if (vis) lfm_vision_set_max_size(vis, o->image_max_size);
     g_chat_has_vision = (vis != NULL);
     staged_img_t staged_imgs[16];
