@@ -68,7 +68,7 @@ int main(void) {
 
         float *embd = malloc(2 * (size_t)E * sizeof(float));
         for (int i = 0; i < 2; i++)
-            dequant_row_q6_K(m.embd + (size_t)toks[1 + i] * (E / 256), embd + (size_t)i * E, E);
+            dequant_row_q6_K((const block_q6_K *)m.embd + (size_t)toks[1 + i] * (E / 256), embd + (size_t)i * E, E);
 
         CHECK(lfm_forward(s2, toks, 1, NULL) == 0);
         lfm_ckpt *ck = lfm_ckpt_save(s2);

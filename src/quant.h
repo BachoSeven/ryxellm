@@ -125,8 +125,21 @@ float dot_f32(const float *a, const float *b, int n);
 float dot_q4_0_f32(int nb, const block_q4_0 *w, const float *a);
 void  dot4_q4_0_f32(int nb, const block_q4_0 *w, int stride, const float *a, float out[4]);
 
-/* Q8_0 weights x Q8 activations (used by vision encoder & multimodal projector) */
+/* Q8_0 weights x Q8 / f32 activations (vision encoder + Q8_0 LLM weights) */
+void  dequant_row_q8_0(const block_q8_0 *x, float *y, int n);
 float dot_q8_0_q8(int nb, const block_q8_0 *w, const block_q8 *a);
 void  dot4_q8_0_q8(int nb, const block_q8_0 *w, int stride, const block_q8 *a, float out[4]);
+float dot_q8_0_f32(int nb, const block_q8_0 *w, const float *a);
+void  dot4_q8_0_f32(int nb, const block_q8_0 *w, int stride, const float *a, float out[4]);
+void  repack_q8_0(const block_q8_0 *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst);
+void  repack_q8_0_f16(const block_q8_0 *w, int nb, int rows, int row0, uint32_t *fp16_b_base);
+void  dot8_q8_0(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
+void  dot16_q8_0(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                 const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]);
+void  gemm8_q8_0(int nb, const uint8_t *wqs, const uint16_t *wd,
+                 const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout);
+void  gemm16_q8_0(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                  const uint8_t *wqs1, const uint16_t *wd1,
+                  const block_q8 *a, int astride, int ntok, float *y, int ldy);
 
 #endif

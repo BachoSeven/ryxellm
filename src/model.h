@@ -23,7 +23,7 @@ typedef struct {
     int eps_from_meta, base_from_meta, base_swa_from_meta, window_from_meta, swa_pattern_from_meta, ctx_from_meta;
 } lfm_config;
 
-typedef struct { const block_q4_0 *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out; } qmat;
+typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; } qmat;
 
 typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
@@ -37,7 +37,8 @@ typedef struct {
 typedef struct {
     lfm_config cfg;
     lfm_layer layer[LFM_MAX_LAYERS];
-    const block_q6_K *embd;           /* tied input embedding / output head, Q6_K */
+    const void *embd;                 /* tied input embedding / output head, Q6_K or Q8_0 */
+    int embd_type;                    /* GT_Q6_K or GT_Q8_0 */
     const float *out_norm, *rope_freqs;
     gguf_file gguf;
     int owns_gguf;

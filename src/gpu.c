@@ -63,6 +63,7 @@ static pthread_once_t g_ze_once = PTHREAD_ONCE_INIT;
 struct lfm_gpu {
     ze_command_list_handle_t cl;
     ze_kernel_handle_t krn8, krn16, krn32, krn64;
+    ze_kernel_handle_t krn_q8_8;
     ze_kernel_handle_t krn_norm_quant;
     ze_kernel_handle_t krn_silu_mul_quant;
     ze_kernel_handle_t krn_postnorm_res;
@@ -200,6 +201,7 @@ lfm_gpu *lfm_gpu_new(void) {
         free(g); return NULL;
     }
     ze_kernel_desc_t kd8   = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm8" };
+    ze_kernel_desc_t kd_q8_8 = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q8_xmx_slm8" };
     ze_kernel_desc_t kd16  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm16" };
     ze_kernel_desc_t kd32  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm32" };
     ze_kernel_desc_t kd64  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm64" };
@@ -219,6 +221,7 @@ lfm_gpu *lfm_gpu_new(void) {
     ze_kernel_desc_t k_q_f16    = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "quant_to_f16" };
 
     if (g_ze.KernelCreate(g_ze.mod, &kd8,   &g->krn8)  != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod, &kd_q8_8, &g->krn_q8_8) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd16,  &g->krn16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd32,  &g->krn32) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd64,  &g->krn64) != ZE_RESULT_SUCCESS ||
@@ -237,6 +240,7 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelCreate(g_ze.mod, &k_gu_silu,  &g->krn_gemm_gate_up_silu_f16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_q_f16,    &g->krn_quant_f16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn8,  32, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn_q8_8, 32, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn16, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn32, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn64, 64, 1, 1) != ZE_RESULT_SUCCESS ||
@@ -263,6 +267,7 @@ lfm_gpu *lfm_gpu_new(void) {
 void lfm_gpu_free(lfm_gpu *g) {
     if (!g) return;
     if (g->krn8)  g_ze.KernelDestroy(g->krn8);
+    if (g->krn_q8_8) g_ze.KernelDestroy(g->krn_q8_8);
     if (g->krn16) g_ze.KernelDestroy(g->krn16);
     if (g->krn32) g_ze.KernelDestroy(g->krn32);
     if (g->krn64) g_ze.KernelDestroy(g->krn64);
@@ -297,9 +302,15 @@ int lfm_gpu_barrier(lfm_gpu *g) {
 int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                      const block_q8 *qa, int qstride, int n_tok) {
     if (!g || n_tasks < 1 || n_tasks > 4 || n_tok < 1) return -1;
+    int mtype = tasks[0].m->type;
+    for (int i = 1; i < n_tasks; i++) {
+        if (tasks[i].m->type != mtype) return -1;
+    }
     ze_kernel_handle_t krn;
     int rtile, ttile;
-    if (n_tok <= 8) {
+    if (mtype == GT_Q8_0) {
+        krn = g->krn_q8_8; rtile = 64; ttile = 8;
+    } else if (n_tok <= 8) {
         krn = g->krn8; rtile = 64; ttile = 8;
     } else if (n_tok <= 16) {
         krn = g->krn16; rtile = 128; ttile = 16;

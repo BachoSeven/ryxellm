@@ -12,7 +12,7 @@
 typedef struct { float *w; int in, out; } fmat;
 static fmat deq(const qmat *q) {
     fmat m = { malloc(sizeof(float) * (size_t)q->in * q->out), q->in, q->out };
-    for (int r = 0; r < q->out; r++) dequant_row_q4_0(q->w + (size_t)r * (q->in / QK), m.w + (size_t)r * q->in, q->in);
+    for (int r = 0; r < q->out; r++) dequant_row_q4_0((const block_q4_0 *)q->w + (size_t)r * (q->in / QK), m.w + (size_t)r * q->in, q->in);
     return m;
 }
 static void mv(const fmat *m, const double *x, double *y) {
@@ -43,7 +43,7 @@ static void reference_logits(const lfm_model *m, const int32_t *tok, int T, vari
     float *rowf = malloc(sizeof(float) * E);
     double eps = c->eps;
     for (int t = 0; t < T; t++) {
-        dequant_row_q6_K(m->embd + (size_t)tok[t] * (E / 256), rowf, E);
+        dequant_row_q6_K((const block_q6_K *)m->embd + (size_t)tok[t] * (E / 256), rowf, E);
         for (int i = 0; i < E; i++) x[i] = rowf[i];
         for (int l = 0; l < L; l++) {
             const lfm_layer *y = &m->layer[l]; fmat *w = &g[l * 8];
@@ -107,7 +107,7 @@ static void reference_logits(const lfm_model *m, const int32_t *tok, int T, vari
     }
     rms(x, m->out_norm, h, E, eps);
     for (int r = 0; r < c->n_vocab; r++) {
-        dequant_row_q6_K(m->embd + (size_t)r * (E / 256), rowf, E);
+        dequant_row_q6_K((const block_q6_K *)m->embd + (size_t)r * (E / 256), rowf, E);
         double s = 0; for (int i = 0; i < E; i++) s += (double)rowf[i] * h[i];
         logits[r] = s;
     }

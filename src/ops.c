@@ -137,9 +137,13 @@ static inline int gpu_pipeline_active(fw_t *f) {
 }
 
 void ops_embed(fw_t *f, const int32_t *tok) {
-    const int E = f->c->n_embd, nbk = E / 256;
-    for (int t = 0; t < f->n; t++)
-        dequant_row_q6_K(f->m->embd + (size_t)tok[t] * nbk, f->e->x + (size_t)t * E, E);
+    const int E = f->c->n_embd, nbk = E / 256, nb = E / QK;
+    for (int t = 0; t < f->n; t++) {
+        if (f->m->embd_type == GT_Q8_0)
+            dequant_row_q8_0((const block_q8_0 *)f->m->embd + (size_t)tok[t] * nb, f->e->x + (size_t)t * E, E);
+        else
+            dequant_row_q6_K((const block_q6_K *)f->m->embd + (size_t)tok[t] * nbk, f->e->x + (size_t)t * E, E);
+    }
 }
 
 static void job_norm_quant(fw_t *f, int t) {
@@ -282,19 +286,36 @@ static void mm_job(void *c, int tid, int nth) {
                     while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
                     const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
                     int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
-                    const block_q4_0 *w = tk->m->w + (size_t)row * nb;
-                    if (avail >= 4) {
-                        for (int t = 0; t < nbt; t++) {
-                            float o[4];
-                            dot4_q4_0_f32(nb, w, nb, e->fa + (size_t)(tb + t) * e->maxk, o);
-                            float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
-                            y[0] = o[0]; y[1] = o[1]; y[2] = o[2]; y[3] = o[3];
+                    if (tk->m->type == GT_Q8_0) {
+                        const block_q8_0 *w = (const block_q8_0 *)tk->m->w + (size_t)row * nb;
+                        if (avail >= 4) {
+                            for (int t = 0; t < nbt; t++) {
+                                float o[4];
+                                dot4_q8_0_f32(nb, w, nb, e->fa + (size_t)(tb + t) * e->maxk, o);
+                                float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
+                                y[0] = o[0]; y[1] = o[1]; y[2] = o[2]; y[3] = o[3];
+                            }
+                            r += 4;
+                        } else {
+                            for (int t = 0; t < nbt; t++)
+                                tk->y[(size_t)(tb + t) * tk->ld + row] = dot_q8_0_f32(nb, w, e->fa + (size_t)(tb + t) * e->maxk);
+                            r += 1;
                         }
-                        r += 4;
                     } else {
-                        for (int t = 0; t < nbt; t++)
-                            tk->y[(size_t)(tb + t) * tk->ld + row] = dot_q4_0_f32(nb, w, e->fa + (size_t)(tb + t) * e->maxk);
-                        r += 1;
+                        const block_q4_0 *w = (const block_q4_0 *)tk->m->w + (size_t)row * nb;
+                        if (avail >= 4) {
+                            for (int t = 0; t < nbt; t++) {
+                                float o[4];
+                                dot4_q4_0_f32(nb, w, nb, e->fa + (size_t)(tb + t) * e->maxk, o);
+                                float *y = tk->y + (size_t)(tb + t) * tk->ld + row;
+                                y[0] = o[0]; y[1] = o[1]; y[2] = o[2]; y[3] = o[3];
+                            }
+                            r += 4;
+                        } else {
+                            for (int t = 0; t < nbt; t++)
+                                tk->y[(size_t)(tb + t) * tk->ld + row] = dot_q4_0_f32(nb, w, e->fa + (size_t)(tb + t) * e->maxk);
+                            r += 1;
+                        }
                     }
                 }
             }
@@ -305,10 +326,25 @@ static void mm_job(void *c, int tid, int nth) {
                 const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
                 int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
                 const int g = row >> 3;
-                const uint8_t *wqs = tk->m->qs + (size_t)g * nb * 128;
+                const size_t qs_step = (size_t)nb * (tk->m->type == GT_Q8_0 ? 256 : 128);
+                const uint8_t *wqs = tk->m->qs + (size_t)g * qs_step;
                 const uint16_t *wd = tk->m->d + (size_t)g * nb * 8;
-                if ((row & 7) == 0 && avail >= 16) {
-                    e->dot16(nb, wqs, wd, wqs + (size_t)nb * 128, wd + (size_t)nb * 8, e->qa, tk->y + row);
+                if (tk->m->type == GT_Q8_0) {
+                    if ((row & 7) == 0 && avail >= 16) {
+                        dot16_q8_0(nb, wqs, wd, wqs + qs_step, wd + (size_t)nb * 8, e->qa, tk->y + row);
+                        r += 16;
+                    } else if ((row & 7) == 0 && avail >= 8) {
+                        dot8_q8_0(nb, wqs, wd, e->qa, tk->y + row);
+                        r += 8;
+                    } else {
+                        int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
+                        float o[8];
+                        dot8_q8_0(nb, wqs, wd, e->qa, o);
+                        memcpy(tk->y + row, o + (row & 7), (size_t)take * sizeof(float));
+                        r += take;
+                    }
+                } else if ((row & 7) == 0 && avail >= 16) {
+                    e->dot16(nb, wqs, wd, wqs + qs_step, wd + (size_t)nb * 8, e->qa, tk->y + row);
                     r += 16;
                 } else if ((row & 7) == 0 && avail >= 8) {
                     e->dot8(nb, wqs, wd, e->qa, tk->y + row);
@@ -331,11 +367,24 @@ static void mm_job(void *c, int tid, int nth) {
                     const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
                     int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
                     const int g = row >> 3;
-                    const uint8_t *wqs = tk->m->qs + (size_t)g * nb * 128;
+                    const size_t qs_step = (size_t)nb * (tk->m->type == GT_Q8_0 ? 256 : 128);
+                    const uint8_t *wqs = tk->m->qs + (size_t)g * qs_step;
                     const uint16_t *wd = tk->m->d + (size_t)g * nb * 8;
                     float *yt = tk->y + (size_t)tb * tk->ld + row;
-                    if ((row & 7) == 0 && avail >= 16) {
-                        e->gemm16(nb, wqs, wd, wqs + (size_t)nb * 128, wd + (size_t)nb * 8, aq, f->qstride, nbt, yt, tk->ld);
+                    if (tk->m->type == GT_Q8_0) {
+                        if ((row & 7) == 0 && avail >= 16) {
+                            gemm16_q8_0(nb, wqs, wd, wqs + qs_step, wd + (size_t)nb * 8, aq, f->qstride, nbt, yt, tk->ld);
+                            r += 16;
+                        } else if ((row & 7) == 0 && avail >= 8) {
+                            gemm8_q8_0(nb, wqs, wd, aq, f->qstride, nbt, yt, tk->ld, 0, 8);
+                            r += 8;
+                        } else {
+                            int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
+                            gemm8_q8_0(nb, wqs, wd, aq, f->qstride, nbt, yt, tk->ld, row & 7, take);
+                            r += take;
+                        }
+                    } else if ((row & 7) == 0 && avail >= 16) {
+                        e->gemm16(nb, wqs, wd, wqs + qs_step, wd + (size_t)nb * 8, aq, f->qstride, nbt, yt, tk->ld);
                         r += 16;
                     } else if ((row & 7) == 0 && avail >= 8) {
                         e->gemm8(nb, wqs, wd, aq, f->qstride, nbt, yt, tk->ld, 0, 8);
@@ -370,20 +419,28 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
 typedef struct { fw_t *f; float *logits; int n_toks; } hj_t;
 static void head_job(void *c, int tid, int nth) {
     (void)nth;
-    hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, E = j->f->c->n_embd, nbk = E / 256;
+    hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, E = j->f->c->n_embd, nbk = E / 256, nb = E / QK;
     float *row_tmp = e->tmp + (size_t)tid * E;
     int lo, hi;
     int n_toks = j->n_toks;
+    const int is_q8 = (j->f->m->embd_type == GT_Q8_0);
     while (pool_next_guided(e->pool, V, 256, 16, &lo, &hi)) {
         if (e->fp16) {
             for (int r = lo; r < hi; r++) {
-                dequant_row_q6_K(j->f->m->embd + (size_t)r * nbk, row_tmp, E);
+                if (is_q8) dequant_row_q8_0((const block_q8_0 *)j->f->m->embd + (size_t)r * nb, row_tmp, E);
+                else       dequant_row_q6_K((const block_q6_K *)j->f->m->embd + (size_t)r * nbk, row_tmp, E);
                 for (int t = 0; t < n_toks; t++)
                     j->logits[(size_t)t * V + r] = dot_f32(row_tmp, e->hlast + (size_t)t * E, E);
             }
+        } else if (is_q8) {
+            for (int r = lo; r < hi; r++) {
+                const block_q8_0 *wr = (const block_q8_0 *)j->f->m->embd + (size_t)r * nb;
+                for (int t = 0; t < n_toks; t++)
+                    j->logits[(size_t)t * V + r] = dot_q8_0_q8(nb, wr, (const block_q8 *)e->hq + (size_t)t * nb);
+            }
         } else {
             for (int r = lo; r < hi; r++) {
-                const block_q6_K *wr = j->f->m->embd + (size_t)r * nbk;
+                const block_q6_K *wr = (const block_q6_K *)j->f->m->embd + (size_t)r * nbk;
                 for (int t = 0; t < n_toks; t++)
                     j->logits[(size_t)t * V + r] = dot_q6_K_q8K(nbk, wr, e->hq + (size_t)t * nbk);
             }
@@ -391,12 +448,17 @@ static void head_job(void *c, int tid, int nth) {
     }
 }
 void ops_head(fw_t *f, float *logits) {
-    const int E = f->c->n_embd, nbk = E / 256;
+    const int E = f->c->n_embd, nbk = E / 256, nb = E / QK;
     int n_toks = f->all_logits ? f->n : 1;
     for (int t = 0; t < n_toks; t++) {
         int src_tok = f->all_logits ? t : (f->n - 1);
         rmsnorm(f->e->x + (size_t)src_tok * E, f->m->out_norm, f->e->hlast + (size_t)t * E, E, f->c->eps);
-        if (!f->e->fp16) quantize_q8K(f->e->hlast + (size_t)t * E, f->e->hq + (size_t)t * nbk, E);
+        if (!f->e->fp16) {
+            if (f->m->embd_type == GT_Q8_0)
+                quantize_q8(f->e->hlast + (size_t)t * E, (block_q8 *)f->e->hq + (size_t)t * nb, E);
+            else
+                quantize_q8K(f->e->hlast + (size_t)t * E, f->e->hq + (size_t)t * nbk, E);
+        }
     }
     hj_t j = { f, logits, n_toks };
     pool_run(f->e->pool, head_job, &j);

@@ -279,7 +279,65 @@ static void test_pool(void) {
     }
 }
 
+static void test_q8_0_kernels(void) {
+    enum { NB = 4, N = NB * QK, R = 16, K = 6 };
+    block_q8_0 w[R * NB];
+    for (int r = 0; r < R; r++) for (int b = 0; b < NB; b++) {
+        w[r * NB + b].d = lf_f32_to_f16(0.05f + 0.02f * ((r + b) % 7));
+        for (int i = 0; i < QK; i++) w[r * NB + b].qs[i] = (int8_t)((int)(rnd64() % 255) - 127);
+    }
+    float x[K][N];
+    block_q8 qx[K][NB];
+    for (int t = 0; t < K; t++) {
+        for (int i = 0; i < N; i++) x[t][i] = frand() * 2.0f;
+        quantize_q8(x[t], qx[t], N);
+    }
+
+    /* dequant_row_q8_0 + dot_q8_0_f32 + dot4_q8_0_f32 */
+    for (int r = 0; r < R; r++) {
+        float row[N];
+        dequant_row_q8_0(w + r * NB, row, N);
+        double ex = 0;
+        for (int i = 0; i < N; i++) ex += (double)row[i] * x[0][i];
+        float d1 = dot_q8_0_f32(NB, w + r * NB, x[0]);
+        CHECK_MSG(fabs((double)d1 - ex) <= 1e-4 * (fabs(ex) + 1.0), "dot_q8_0_f32 r=%d", r);
+    }
+    float o4[4];
+    dot4_q8_0_f32(NB, w, NB, x[0], o4);
+    for (int r = 0; r < 4; r++) {
+        float d1 = dot_q8_0_f32(NB, w + r * NB, x[0]);
+        CHECK_MSG(fabs(o4[r] - d1) <= 1e-5f * (fabsf(d1) + 1.0f), "dot4_q8_0_f32 r=%d", r);
+    }
+
+    /* repack_q8_0 + dot8_q8_0 / dot16_q8_0 / gemm8_q8_0 / gemm16_q8_0 */
+    uint8_t *qs = aligned_alloc(64, (size_t)(R / 8) * NB * 256);
+    uint16_t *d = aligned_alloc(64, (size_t)(R / 8) * NB * 8 * sizeof(uint16_t));
+    repack_q8_0(w, NB, R, qs, d);
+    float ref[K][R];
+    for (int t = 0; t < K; t++) for (int r = 0; r < R; r++) {
+        ref[t][r] = dot_q8_0_q8(NB, w + r * NB, qx[t]);
+    }
+
+    float y8[8];
+    dot8_q8_0(NB, qs, d, qx[0], y8);
+    for (int r = 0; r < 8; r++) CHECK_MSG(fabsf(y8[r] - ref[0][r]) <= 1e-4f * (fabsf(ref[0][r]) + 1.0f), "dot8_q8_0 r=%d", r);
+
+    float y16[16];
+    dot16_q8_0(NB, qs, d, qs + NB * 256, d + NB * 8, qx[0], y16);
+    for (int r = 0; r < 16; r++) CHECK_MSG(fabsf(y16[r] - ref[0][r]) <= 1e-4f * (fabsf(ref[0][r]) + 1.0f), "dot16_q8_0 r=%d", r);
+
+    float g8[K * 8], g16[K * 16];
+    gemm8_q8_0(NB, qs, d, &qx[0][0], NB, K, g8, 8, 0, 8);
+    gemm16_q8_0(NB, qs, d, qs + NB * 256, d + NB * 8, &qx[0][0], NB, K, g16, 16);
+    for (int t = 0; t < K; t++) {
+        for (int r = 0; r < 8; r++)  CHECK_MSG(fabsf(g8[t * 8 + r] - ref[t][r]) <= 1e-4f * (fabsf(ref[t][r]) + 1.0f), "gemm8_q8_0 t=%d r=%d", t, r);
+        for (int r = 0; r < 16; r++) CHECK_MSG(fabsf(g16[t * 16 + r] - ref[t][r]) <= 1e-4f * (fabsf(ref[t][r]) + 1.0f), "gemm16_q8_0 t=%d r=%d", t, r);
+    }
+    free(qs);
+    free(d);
+}
+
 int main(void) {
-    test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack(); test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
+    test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack(); test_q8_0_kernels(); test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     DONE("test_quant");
 }

@@ -115,6 +115,83 @@ __kernel void gemm_q4_xmx_slm8(
     WRITE_TILE8(0, s0, s1);
 }
 
+/* Low-batch Q8_0 kernel (n_tok = 1..8, or arbitrary n_tok via Y-tiling): local_size = 32, 64 rows x 8 tokens per WG. */
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemm_q8_xmx_slm8(
+    __global const uchar *wqs0, __global const half *wd0, __global float *y0,
+    __global const uchar *wqs1, __global const half *wd1, __global float *y1,
+    __global const uchar *wqs2, __global const half *wd2, __global float *y2,
+    __global const uchar *wqs3, __global const half *wd3, __global float *y3,
+    __global const uchar * restrict qa_bytes,
+    int4 wg_end, int4 out_rows4, int4 ldy4,
+    int nb, int qstride_bytes, int n_tok)
+{
+    __local uint  slm_q[16][8][8];
+    __local float slm_d[16][8];
+
+    SELECT_TASK((int)get_group_id(0));
+
+    const int sg_id = get_sub_group_id();       /* 0..3 */
+    const int lane  = get_sub_group_local_id(); /* 0..7 */
+    const int lid   = sg_id * 8 + lane;         /* 0..31 */
+    const int g0    = (local_wg * 4 + sg_id) * 2;
+    const int tb    = (int)get_group_id(1) * 8;
+    const int valid_g0 = (g0 * 8 < out_rows);
+    const int valid_g1 = (g0 * 8 + 8 < out_rows);
+    const int nbt = n_tok - tb < 8 ? n_tok - tb : 8;
+
+    __global const uint *wp0 = (__global const uint *)(wqs + (size_t)g0 * nb * 256);
+    __global const uint *wp1 = wp0 + (size_t)nb * 64;
+    __global const half *dp0 = wd + (size_t)g0 * nb * 8;
+    __global const half *dp1 = dp0 + (size_t)nb * 8;
+
+    float8 s0 = 0.0f, s1 = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 16) {
+        const int bk = nb - b0 < 16 ? nb - b0 : 16;
+        for (int idx = lid; idx < bk * 8; idx += 32) {
+            int bi = idx & 15, tm = idx >> 4;
+            if (bi < bk && tm < nbt) {
+                __global const uchar *ab = qa_bytes + (size_t)(tb + tm) * qstride_bytes + (size_t)(b0 + bi) * 40;
+                slm_d[bi][tm] = *(__global const float *)ab;
+                uint8 qu = as_uint8(vload16(0, (__global const ushort *)(ab + 6)));
+                slm_q[bi][0][tm] = qu.s0; slm_q[bi][1][tm] = qu.s1;
+                slm_q[bi][2][tm] = qu.s2; slm_q[bi][3][tm] = qu.s3;
+                slm_q[bi][4][tm] = qu.s4; slm_q[bi][5][tm] = qu.s5;
+                slm_q[bi][6][tm] = qu.s6; slm_q[bi][7][tm] = qu.s7;
+            } else if (bi < bk) {
+                slm_d[bi][tm] = 0.0f;
+                for (int lk = 0; lk < 8; lk++) slm_q[bi][lk][tm] = 0;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (valid_g0) {
+            for (int bi = 0; bi < bk; bi++) {
+                const int b = b0 + bi;
+                uint4 lo0 = intel_sub_group_block_read4(wp0 + (size_t)b * 64);
+                uint4 hi0 = intel_sub_group_block_read4(wp0 + (size_t)b * 64 + 32);
+                int8 wb0 = as_int8((uint8)(lo0, hi0));
+                ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
+                float ws0 = (float)as_half(raw_s0);
+                int8 qa0 = as_int8(vload8(0, &slm_q[bi][lane][0]));
+                float8 da0 = vload8(0, &slm_d[bi][0]);
+                s0 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa0, wb0, (int8)(0))), da0 * ws0, s0);
+                if (valid_g1) {
+                    uint4 lo1 = intel_sub_group_block_read4(wp1 + (size_t)b * 64);
+                    uint4 hi1 = intel_sub_group_block_read4(wp1 + (size_t)b * 64 + 32);
+                    int8 wb1 = as_int8((uint8)(lo1, hi1));
+                    ushort raw_s1 = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)b * 8));
+                    float ws1 = (float)as_half(raw_s1);
+                    s1 = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa0, wb1, (int8)(0))), da0 * ws1, s1);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (!valid_g0) return;
+    const int row0 = g0 * 8 + lane, row1 = row0 + 8;
+    WRITE_TILE8(0, s0, s1);
+}
+
 /* Mid-batch kernel (n_tok = 9..16): local_size = 64 (8 subgroups), 128 rows x 16 tokens per WG. */
 __attribute__((intel_reqd_sub_group_size(8)))
 __kernel void gemm_q4_xmx_slm16(

@@ -1402,3 +1402,122 @@ void dot4_q8_0_q8(int nb, const block_q8_0 *w, int stride, const block_q8 *a, fl
     for (int r = 0; r < 4; r++) out[r] = dot_q8_0_q8_ref(nb, w + (size_t)r * stride, a);
 }
 #endif
+
+void dequant_row_q8_0(const block_q8_0 *x, float *y, int n) {
+    int nb = n / QK;
+    for (int b = 0; b < nb; b++) {
+        float d = lf_f16_to_f32(x[b].d);
+        for (int i = 0; i < QK; i++) y[b * QK + i] = (float)x[b].qs[i] * d;
+    }
+}
+
+float dot_q8_0_f32(int nb, const block_q8_0 *w, const float *a) {
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        float d = lf_f16_to_f32(w[b].d), s = 0.0f;
+        const float *ap = a + (size_t)b * QK;
+        for (int i = 0; i < QK; i++) s += (float)w[b].qs[i] * ap[i];
+        acc += d * s;
+    }
+    return acc;
+}
+
+void dot4_q8_0_f32(int nb, const block_q8_0 *w, int stride, const float *a, float out[4]) {
+    for (int r = 0; r < 4; r++) out[r] = dot_q8_0_f32(nb, w + (size_t)r * stride, a);
+}
+
+void repack_q8_0(const block_q8_0 *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst) {
+    int ng = (out + 7) / 8;
+    for (int g = 0; g < ng; g++) {
+        uint8_t *gd_qs = qs_dst + (size_t)g * nb * 256;
+        uint16_t *gd_d = d_dst + (size_t)g * nb * 8;
+        for (int b = 0; b < nb; b++) {
+            uint8_t *bd_qs = gd_qs + (size_t)b * 256;
+            uint16_t *bd_d = gd_d + (size_t)b * 8;
+            for (int r = 0; r < 8; r++) {
+                int row = g * 8 + r;
+                if (row < out) {
+                    const block_q8_0 *blk = &w[(size_t)row * nb + b];
+                    bd_d[r] = blk->d;
+                    for (int c = 0; c < 8; c++)
+                        memcpy(bd_qs + (c * 8 + r) * 4, blk->qs + c * 4, 4);
+                } else {
+                    bd_d[r] = 0;
+                    for (int c = 0; c < 8; c++)
+                        memset(bd_qs + (c * 8 + r) * 4, 0, 4);
+                }
+            }
+        }
+    }
+}
+
+void repack_q8_0_f16(const block_q8_0 *w, int nb, int rows, int row0, uint32_t *fp16_b_base) {
+    int k_blocks = nb * 2;
+    size_t b_block_stride = (size_t)k_blocks * 256;
+    for (int r = 0; r < rows; r++) {
+        int global_row = row0 + r;
+        int b32 = global_row / 32;
+        int sub_g = (global_row % 32) / 8;
+        int lane = global_row % 8;
+        uint32_t *dst = fp16_b_base + (size_t)b32 * b_block_stride + sub_g * 64 + lane;
+        const block_q8_0 *row_w = w + (size_t)r * nb;
+        for (int b = 0; b < nb; b++) {
+            float d = lf_f16_to_f32(row_w[b].d);
+            const int8_t *qs = row_w[b].qs;
+            uint32_t *d0 = dst + (size_t)(2 * b) * 256;
+            for (int i = 0; i < 8; i++) {
+                uint16_t h0 = lf_f32_to_f16((float)qs[2 * i + 0] * d);
+                uint16_t h1 = lf_f32_to_f16((float)qs[2 * i + 1] * d);
+                d0[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            }
+            uint32_t *d1 = dst + (size_t)(2 * b + 1) * 256;
+            for (int i = 0; i < 8; i++) {
+                uint16_t h0 = lf_f32_to_f16((float)qs[16 + 2 * i + 0] * d);
+                uint16_t h1 = lf_f32_to_f16((float)qs[16 + 2 * i + 1] * d);
+                d1[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            }
+        }
+    }
+}
+
+void dot8_q8_0(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {
+    float s[8] = { 0 };
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *bq = wqs + (size_t)b * 256;
+        const uint16_t *bd = wd + (size_t)b * 8;
+        float da = a[b].d;
+        for (int r = 0; r < 8; r++) {
+            int isum = 0;
+            for (int c = 0; c < 8; c++) {
+                const int8_t *wc = (const int8_t *)(bq + (c * 8 + r) * 4);
+                const int8_t *ac = a[b].qs + c * 4;
+                isum += (int)wc[0] * ac[0] + (int)wc[1] * ac[1] + (int)wc[2] * ac[2] + (int)wc[3] * ac[3];
+            }
+            s[r] += lf_f16_to_f32(bd[r]) * da * (float)isum;
+        }
+    }
+    for (int r = 0; r < 8; r++) out[r] = s[r];
+}
+
+void dot16_q8_0(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]) {
+    dot8_q8_0(nb, wqs0, wd0, a, out);
+    dot8_q8_0(nb, wqs1, wd1, a, out + 8);
+}
+
+void gemm8_q8_0(int nb, const uint8_t *wqs, const uint16_t *wd,
+                const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout) {
+    for (int t = 0; t < ntok; t++) {
+        float o[8];
+        dot8_q8_0(nb, wqs, wd, a + (size_t)t * astride, o);
+        float *yt = y + (size_t)t * ldy;
+        for (int r = 0; r < nout; r++) yt[r] = o[r_off + r];
+    }
+}
+
+void gemm16_q8_0(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                 const uint8_t *wqs1, const uint16_t *wd1,
+                 const block_q8 *a, int astride, int ntok, float *y, int ldy) {
+    gemm8_q8_0(nb, wqs0, wd0, a, astride, ntok, y, ldy, 0, 8);
+    gemm8_q8_0(nb, wqs1, wd1, a, astride, ntok, y + 8, ldy, 0, 8);
+}
