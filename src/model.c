@@ -55,8 +55,11 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     }
 
     int L = 0; char nm[96];
+    c->nextn_layer = -1;
     for (;; L++) {
-        snprintf(nm, sizeof nm, "blk.%d.ffn_norm.weight", L);
+        snprintf(nm, sizeof nm, "blk.%d.nextn.eh_proj.weight", L);
+        if (find(t, n, nm)) { c->nextn_layer = L; break; }
+        snprintf(nm, sizeof nm, "blk.%d.attn_norm.weight", L);
         if (!find(t, n, nm)) break;
     }
     if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
@@ -69,23 +72,36 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     if (c->n_ff % QK) ERR("n_ff %d not a multiple of %d", c->n_ff, QK);
 
     const int E = c->n_embd, FF = c->n_ff;
-    int first_attn = -1, n_conv_l = 0;
+    int first_attn = -1, n_conv_l = 0, n_gdn_l = 0;
     for (int l = 0; l < L; l++) {
         snprintf(nm, sizeof nm, "blk.%d.shortconv.in_proj.weight", l);
         int is_conv = find(t, n, nm) != NULL;
+        snprintf(nm, sizeof nm, "blk.%d.ssm_out.weight", l);
+        int is_gdn = find(t, n, nm) != NULL;
         snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", l);
         int is_attn = find(t, n, nm) != NULL;
-        if (is_conv == is_attn) ERR("layer %d must be exactly one of conv/attention", l);
-        c->kind[l] = is_conv ? L_CONV : L_ATTN;
+        if (is_conv + is_gdn + is_attn != 1) ERR("layer %d must be exactly one of conv/gdn/attention", l);
+        c->kind[l] = is_conv ? L_CONV : is_gdn ? L_GDN : L_ATTN;
         if (is_conv) n_conv_l++;
+        if (is_gdn) n_gdn_l++;
         if (is_attn && first_attn < 0) first_attn = l;
     }
     if (first_attn < 0) ERR("model has no attention layers");
 
-    const int is_gemma4 = (n_conv_l == 0) &&
+    const int is_qwen35 = (n_gdn_l > 0) ||
+                          (n_conv_l == 0 &&
+                           find(t, n, "blk.0.post_attention_norm.weight") != NULL &&
+                           find(t, n, "blk.0.ffn_norm.weight") == NULL);
+    const int is_gemma4 = (n_conv_l == 0) && !is_qwen35 &&
                           (find(t, n, "blk.0.layer_output_scale.weight") != NULL ||
                            find(t, n, (snprintf(nm, sizeof nm, "blk.%d.attn_gate.weight", first_attn), nm)) == NULL);
-    if (is_gemma4) {
+    if (is_qwen35) {
+        c->arch = ARCH_QWEN35;
+        c->ffn_act = LFM_ACT_SILU;
+        c->attn_scale = 0.0f;
+        c->embd_scale = 1.0f;
+        c->rope_dim = 64;
+    } else if (is_gemma4) {
         c->arch = ARCH_GEMMA4;
         c->ffn_act = LFM_ACT_GELU_TANH;
         c->attn_scale = 1.0f;
@@ -107,9 +123,13 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
         const gguf_tensor *q = find(t, n, nm);
         snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", l);
         const gguf_tensor *k = find(t, n, nm);
-        if (!q || !k || dl <= 0 || dl > LFM_MAX_HEAD_DIM || (dl % 2) || q->ne[1] % dl || k->ne[1] % dl)
+        snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", l);
+        const gguf_tensor *wo = find(t, n, nm);
+        if (!q || !k || !wo || dl <= 0 || dl > LFM_MAX_HEAD_DIM || (dl % 2) || q->ne[1] % dl || k->ne[1] % dl)
             ERR("bad attention shapes on layer %d", l);
-        int hl = (int)(q->ne[1] / dl);
+        if (q->ne[1] == 2 * wo->ne[0]) c->q_gate[l] = 1;
+        else if (q->ne[1] != wo->ne[0]) ERR("bad attn_q/attn_output shape on layer %d", l);
+        int hl = (int)(wo->ne[0] / dl);
         int kvl = (int)(k->ne[1] / dl);
         if (kvl < 1 || hl % kvl) ERR("layer %d: n_head %d not a multiple of n_kv_head %d", l, hl, kvl);
         if (c->n_head == 0) c->n_head = hl;
@@ -124,28 +144,46 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     c->head_dim_swa = min_d < max_d ? min_d : max_d;
     c->n_kv_head = max_kv;
 
-    for (int l = 0; l < L; l++)
+    for (int l = 0; l < L; l++) {
         if (c->kind[l] == L_CONV) {
             const gguf_tensor *cv = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.shortconv.conv.weight", l), nm));
             if (!cv) ERR("missing %s", nm);
             c->conv_k = (int)cv->ne[0];
             break;
+        } else if (c->kind[l] == L_GDN) {
+            const gguf_tensor *cv = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", l), nm));
+            const gguf_tensor *sa = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_a", l), nm));
+            const gguf_tensor *sn = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_norm.weight", l), nm));
+            if (!cv || !sa || !sn) ERR("missing ssm metadata tensors on layer %d", l);
+            c->conv_k = (int)cv->ne[0];
+            c->ssm_conv_channels = (int)cv->ne[1];
+            c->ssm_dt_rank = (int)sa->ne[0];
+            c->ssm_d_state = (int)sn->ne[0];
+            c->ssm_d_inner = c->ssm_dt_rank * c->ssm_d_state;
+            int rem = c->ssm_conv_channels - c->ssm_d_inner;
+            if (c->ssm_d_state <= 0 || rem <= 0 || (rem % (2 * c->ssm_d_state)))
+                ERR("bad GDN shapes on layer %d", l);
+            c->ssm_n_group = rem / (2 * c->ssm_d_state);
+            break;
         }
+    }
     const int H = c->n_head, K = c->conv_k;
     if (!want(t, n, -1, "output_norm.weight", GT_F32, E, 0, err, cap)) return 1;
     const gguf_tensor *rf = find(t, n, "rope_freqs.weight");
     if (rf) {
         if (!want(t, n, -1, "rope_freqs.weight", GT_F32, c->head_dim / 2, 0, err, cap)) return 1;
         c->n_rope_freqs = (int)rf->ne[0];
-    } else if (!is_gemma4) {
+    } else if (!is_gemma4 && !is_qwen35) {
         ERR("missing tensor rope_freqs.weight");
     }
 
     for (int l = 0; l < L; l++) {
         if (!want(t, n, l, "attn_norm.weight", GT_F32, E, 0, err, cap) ||
-            !want(t, n, l, "post_attention_norm.weight", GT_F32, E, 0, err, cap) ||
-            !want(t, n, l, "ffn_norm.weight", GT_F32, E, 0, err, cap) ||
-            !want(t, n, l, "post_ffw_norm.weight", GT_F32, E, 0, err, cap)) return 1;
+            !want(t, n, l, "post_attention_norm.weight", GT_F32, E, 0, err, cap)) return 1;
+        if (!is_qwen35) {
+            if (!want(t, n, l, "ffn_norm.weight", GT_F32, E, 0, err, cap) ||
+                !want(t, n, l, "post_ffw_norm.weight", GT_F32, E, 0, err, cap)) return 1;
+        }
         const char *lnames[3] = { "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight" };
         int64_t lne0[3] = { E, E, FF }, lne1[3] = { FF, FF, E };
         for (int k = 0; k < 3; k++) {
@@ -164,13 +202,30 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
                 int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
                 if (!want(t, n, l, cnames[k], ty, E, cne1[k], err, cap)) return 1;
             }
+        } else if (c->kind[l] == L_GDN) {
+            const int S = c->ssm_d_state, Hv = c->ssm_dt_rank, DI = c->ssm_d_inner, CC = c->ssm_conv_channels;
+            if (!want(t, n, l, "ssm_conv1d.weight", GT_F32, K, CC, err, cap) ||
+                !want(t, n, l, "ssm_alpha.weight",  GT_F32, E, Hv, err, cap) ||
+                !want(t, n, l, "ssm_beta.weight",   GT_F32, E, Hv, err, cap) ||
+                !want(t, n, l, "ssm_dt.bias",       GT_F32, Hv, 0, err, cap) ||
+                !want(t, n, l, "ssm_a",             GT_F32, Hv, 0, err, cap) ||
+                !want(t, n, l, "ssm_norm.weight",   GT_F32, S,  0, err, cap)) return 1;
+            const char *gnames[3] = { "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight" };
+            int64_t gne0[3] = { E, E, DI }, gne1[3] = { CC, DI, E };
+            for (int k = 0; k < 3; k++) {
+                snprintf(nm, sizeof nm, "blk.%d.%s", l, gnames[k]);
+                const gguf_tensor *wt = find(t, n, nm);
+                int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
+                if (!want(t, n, l, gnames[k], ty, gne0[k], gne1[k], err, cap)) return 1;
+            }
         } else {
             const int KV = c->kv_head[l], D = c->head_dim_l[l];
             const char *anames[5] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_gate.weight" };
             int64_t ane0[5] = { E, E, E, (int64_t)H * D, E };
-            int64_t ane1[5] = { (int64_t)H * D, (int64_t)KV * D, (int64_t)KV * D, E, H };
+            int64_t ane1[5] = { c->q_gate[l] ? 2 * (int64_t)H * D : (int64_t)H * D,
+                                (int64_t)KV * D, (int64_t)KV * D, E, H };
             for (int k = 0; k < 5; k++) {
-                if (is_gemma4 && k == 4) continue; /* Gemma-4 has no attn_gate */
+                if ((is_gemma4 || c->q_gate[l]) && k == 4) continue;
                 snprintf(nm, sizeof nm, "blk.%d.%s", l, anames[k]);
                 const gguf_tensor *wt = find(t, n, nm);
                 if (is_gemma4 && k == 2 && !wt) continue; /* Gemma-4 k_eq_v: attn_v optional on global layers */
@@ -188,14 +243,14 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     }
     /* Defaults for values that tensor shapes cannot tell us. */
     c->n_ctx = 128000;
-    c->eps = is_gemma4 ? 1e-6f : 1e-5f;
-    c->rope_base = 1000000.0f;
+    c->eps = (is_gemma4 || is_qwen35) ? 1e-6f : 1e-5f;
+    c->rope_base = is_qwen35 ? 10000000.0f : 1000000.0f;
     c->rope_base_swa = 10000.0f;
     if (is_gemma4) {
         c->final_logit_softcap = 30.0f;
         for (int l = 0; l < L; l++)
             c->window[l] = (c->head_dim_l[l] < c->head_dim) ? 1024 : 0;
-    } else {
+    } else if (!is_qwen35) {
         int a = 0;
         for (int l = 0; l < L; l++)
             if (c->kind[l] == L_ATTN) { c->window[l] = (a % 2 == 1) ? 256 : 0; a++; }
@@ -268,6 +323,16 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
         for (int l = 0; l < c->n_layer; l++)
             if (tmp_kv[l] > 0) c->kv_head[l] = tmp_kv[l];
     }
+    snprintf(key, sizeof key, "%s.ssm.conv_kernel", arch);
+    if (gguf_get_u32(g, key, &u) && u > 1 && u <= 16) c->conv_k = (int)u;
+    snprintf(key, sizeof key, "%s.ssm.state_size", arch);
+    if (gguf_get_u32(g, key, &u) && u > 0) c->ssm_d_state = (int)u;
+    snprintf(key, sizeof key, "%s.ssm.group_count", arch);
+    if (gguf_get_u32(g, key, &u) && u > 0) c->ssm_n_group = (int)u;
+    snprintf(key, sizeof key, "%s.ssm.time_step_rank", arch);
+    if (gguf_get_u32(g, key, &u) && u > 0) c->ssm_dt_rank = (int)u;
+    snprintf(key, sizeof key, "%s.ssm.inner_size", arch);
+    if (gguf_get_u32(g, key, &u) && u > 0) c->ssm_d_inner = (int)u;
 }
 
 static qmat mk(const gguf_file *g, int l, const char *suffix) {
@@ -395,7 +460,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     if (m->gguf.size >= (1u << 20)) madvise((void *)m->gguf.map, m->gguf.size, MADV_WILLNEED);
     const gguf_file *g = &m->gguf;
     size_t total_qs_bytes = 0, total_d_u16 = 0, total_f16_gb = 0;
-    int n_conv = 0;
+    size_t conv_floats = 0;
     for (int l = 0; l < m->cfg.n_layer; l++) {
         lfm_layer *y = &m->layer[l];
         y->attn_norm = vec(g, l, "attn_norm.weight");
@@ -412,7 +477,21 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             y->conv = vec(g, l, "shortconv.conv.weight");
             qmat_accum_bytes(&y->in_proj,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
             qmat_accum_bytes(&y->out_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            n_conv++;
+            conv_floats += (size_t)m->cfg.conv_k * m->cfg.n_embd;
+        } else if (m->cfg.kind[l] == L_GDN) {
+            y->in_proj  = mk(g, l, "attn_qkv.weight");
+            y->gate     = mk(g, l, "attn_gate.weight");
+            y->out_proj = mk(g, l, "ssm_out.weight");
+            y->conv      = vec(g, l, "ssm_conv1d.weight");
+            y->ssm_alpha = vec(g, l, "ssm_alpha.weight");
+            y->ssm_beta  = vec(g, l, "ssm_beta.weight");
+            y->ssm_dt    = vec(g, l, "ssm_dt.bias");
+            y->ssm_a     = vec(g, l, "ssm_a");
+            y->ssm_norm  = vec(g, l, "ssm_norm.weight");
+            qmat_accum_bytes(&y->in_proj,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            qmat_accum_bytes(&y->gate,     &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            qmat_accum_bytes(&y->out_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            conv_floats += (size_t)m->cfg.conv_k * m->cfg.ssm_conv_channels;
         } else {
             y->q = mk(g, l, "attn_q.weight"); y->k = mk(g, l, "attn_k.weight"); y->v = mk(g, l, "attn_v.weight");
             y->o = mk(g, l, "attn_output.weight"); y->gate = mk(g, l, "attn_gate.weight");
@@ -438,6 +517,10 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             qmat_accum_bytes(&y->ffn_down, &l_qs, &l_d, &dummy_f16);
             if (m->cfg.kind[l1] == L_CONV) {
                 qmat_accum_bytes(&y->in_proj,  &l_qs, &l_d, &dummy_f16);
+                qmat_accum_bytes(&y->out_proj, &l_qs, &l_d, &dummy_f16);
+            } else if (m->cfg.kind[l1] == L_GDN) {
+                qmat_accum_bytes(&y->in_proj,  &l_qs, &l_d, &dummy_f16);
+                qmat_accum_bytes(&y->gate,     &l_qs, &l_d, &dummy_f16);
                 qmat_accum_bytes(&y->out_proj, &l_qs, &l_d, &dummy_f16);
             } else {
                 qmat_accum_bytes(&y->q, &l_qs, &l_d, &dummy_f16);
@@ -482,23 +565,24 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         if (m->fp16_b_buf) memset(m->fp16_b_buf, 0, f16_alloc);
     }
 
-    if (n_conv > 0) {
+    if (conv_floats > 0) {
         const int E = m->cfg.n_embd, K = m->cfg.conv_k;
-        void *cb = NULL;
-        if (posix_memalign(&cb, 64, (size_t)n_conv * K * E * sizeof(float))) {
+        float *cb = (float *)lfm_gpu_alloc_host(conv_floats * sizeof(float), 64, &m->conv_is_gpu);
+        if (!cb) {
             lfm_model_close(m); ERR("out of memory transposing conv weights");
         }
         m->conv_buf = cb;
-        int ci = 0;
+        float *cur_cb = cb;
         for (int l = 0; l < m->cfg.n_layer; l++) {
-            if (m->cfg.kind[l] != L_CONV) continue;
-            float *dst = m->conv_buf + (size_t)ci * K * E;
+            if (m->cfg.kind[l] != L_CONV && m->cfg.kind[l] != L_GDN) continue;
+            const int C = m->cfg.kind[l] == L_CONV ? E : m->cfg.ssm_conv_channels;
+            float *dst = cur_cb;
             const float *src = m->layer[l].conv;
-            for (int ch = 0; ch < E; ch++)
+            for (int ch = 0; ch < C; ch++)
                 for (int k = 0; k < K; k++)
-                    dst[(size_t)k * E + ch] = src[(size_t)ch * K + k];
+                    dst[(size_t)k * C + ch] = src[(size_t)ch * K + k];
             m->layer[l].conv_t = dst;
-            ci++;
+            cur_cb += (size_t)K * C;
         }
     }
 
@@ -518,6 +602,10 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             qmat_plan_repack(&y->ffn_down, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
             if (m->cfg.kind[l] == L_CONV) {
                 qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+            } else if (m->cfg.kind[l] == L_GDN) {
+                qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                qmat_plan_repack(&y->gate,     &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                 qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
             } else {
                 qmat_plan_repack(&y->q,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
@@ -553,10 +641,12 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
 
     {
         const int E = m->cfg.n_embd, K = m->cfg.conv_k;
+        const int Hv = m->cfg.ssm_dt_rank, S = m->cfg.ssm_d_state, CC = m->cfg.ssm_conv_channels;
         size_t n_floats = (size_t)E;
         for (int l = 0; l < m->cfg.n_layer; l++) {
             n_floats += 4 * (size_t)E;
             if (m->cfg.kind[l] == L_CONV) n_floats += (size_t)K * E;
+            else if (m->cfg.kind[l] == L_GDN) n_floats += (size_t)K * CC + 2 * (size_t)Hv * E + 2 * (size_t)Hv + (size_t)S;
             else n_floats += 2 * (size_t)lfm_layer_head_dim(&m->cfg, l);
         }
         float *vb = (float *)lfm_gpu_alloc_host(n_floats * sizeof(float), 4096, &m->vec_is_gpu);
@@ -579,6 +669,13 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
                 COPY_VEC(y->post_ffn_norm, E);
                 if (m->cfg.kind[l] == L_CONV) {
                     COPY_VEC(y->conv, K * E);
+                } else if (m->cfg.kind[l] == L_GDN) {
+                    COPY_VEC(y->conv, K * CC);
+                    COPY_VEC(y->ssm_alpha, Hv * E);
+                    COPY_VEC(y->ssm_beta,  Hv * E);
+                    COPY_VEC(y->ssm_dt,    Hv);
+                    COPY_VEC(y->ssm_a,     Hv);
+                    COPY_VEC(y->ssm_norm,  S);
                 } else {
                     int dl = lfm_layer_head_dim(&m->cfg, l);
                     COPY_VEC(y->q_norm, dl);
@@ -596,7 +693,7 @@ void lfm_model_close(lfm_model *m) {
         lfm_gpu_free_host(m->repack_slabs[s], m->repack_slab_gpu[s]);
     if (m->fp16_b_buf) lfm_gpu_free_host(m->fp16_b_buf, m->fp16_b_is_gpu);
     if (m->vec_buf) lfm_gpu_free_host(m->vec_buf, m->vec_is_gpu);
-    free(m->conv_buf);
+    if (m->conv_buf) lfm_gpu_free_host(m->conv_buf, m->conv_is_gpu);
     if (m->owns_gguf) gguf_close(&m->gguf);
     memset(m, 0, sizeof *m);
 }
@@ -610,12 +707,12 @@ size_t lfm_model_weight_bytes(const lfm_model *m) {
 void lfm_model_describe(const lfm_model *m, FILE *out) {
     const lfm_config *c = &m->cfg;
     const char *aname = c->arch == ARCH_GEMMA4 ? "gemma4" : c->arch == ARCH_QWEN35 ? "qwen35" : "lfm2";
-    int nc = 0, ns = 0, ng = 0;
+    int nc = 0, ngd = 0, ns = 0, ng = 0;
     for (int l = 0; l < c->n_layer; l++) {
-        if (c->kind[l] == L_CONV) nc++; else if (c->window[l]) ns++; else ng++;
+        if (c->kind[l] == L_CONV) nc++; else if (c->kind[l] == L_GDN) ngd++; else if (c->window[l]) ns++; else ng++;
     }
-    fprintf(out, "arch=%s layers=%d (conv=%d swa=%d global=%d) embd=%d ff=%d vocab=%d ctx=%d heads=%d kv_heads=%d head_dim=%d",
-            aname, c->n_layer, nc, ns, ng, c->n_embd, c->n_ff, c->n_vocab, c->n_ctx, c->n_head, c->n_kv_head, c->head_dim);
+    fprintf(out, "arch=%s layers=%d (conv=%d gdn=%d swa=%d global=%d) embd=%d ff=%d vocab=%d ctx=%d heads=%d kv_heads=%d head_dim=%d",
+            aname, c->n_layer, nc, ngd, ns, ng, c->n_embd, c->n_ff, c->n_vocab, c->n_ctx, c->n_head, c->n_kv_head, c->head_dim);
     if (c->head_dim_swa > 0 && c->head_dim_swa != c->head_dim) fprintf(out, "/%d", c->head_dim_swa);
     if (c->conv_k > 0) fprintf(out, " conv_k=%d", c->conv_k);
     fputc('\n', out);
@@ -627,6 +724,6 @@ void lfm_model_describe(const lfm_model *m, FILE *out) {
     fprintf(out, "swa/global layer assignment: %s\n  ",
             c->swa_pattern_from_meta ? "metadata" : "ASSUMED (alternating global,swa over attention layers; not in tensor shapes)");
     for (int l = 0; l < c->n_layer; l++)
-        fprintf(out, "%d:%s ", l, c->kind[l] == L_CONV ? "conv" : c->window[l] ? "swa" : "glob");
+        fprintf(out, "%d:%s ", l, c->kind[l] == L_CONV ? "conv" : c->kind[l] == L_GDN ? "gdn" : c->window[l] ? "swa" : "glob");
     fputc('\n', out);
 }

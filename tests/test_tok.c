@@ -9,7 +9,7 @@ static void w32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
 static void w64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
 static void wstr(FILE *f, const char *s) { w64(f, strlen(s)); fwrite(s, 1, strlen(s), f); }
 
-static void write_tok_gguf(const char *path) {
+static void write_tok_gguf(const char *path, const char *pre) {
     /* Build a minimal GGUF with all 256 single-byte GPT-2 tokens + a few merged tokens + specials */
     uint16_t b2u[256]; int n = 0;
     for (int b = 0; b < 256; b++) {
@@ -30,7 +30,7 @@ static void write_tok_gguf(const char *path) {
 
     FILE *f = fopen(path, "wb");
     fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, 0); w64(f, 6);
-    wstr(f, "tokenizer.ggml.pre"); w32(f, GV_STR); wstr(f, "lfm2");
+    wstr(f, "tokenizer.ggml.pre"); w32(f, GV_STR); wstr(f, pre);
     wstr(f, "tokenizer.ggml.bos_token_id"); w32(f, GV_U32); w32(f, 256 + 10);
     wstr(f, "tokenizer.ggml.eos_token_id"); w32(f, GV_U32); w32(f, 256 + 12);
     wstr(f, "tokenizer.ggml.tokens"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)n_tok);
@@ -56,7 +56,7 @@ static void write_tok_gguf(const char *path) {
 int main(void) {
     mkdir("build", 0777);
     const char *path = "build/test-tok.gguf";
-    write_tok_gguf(path);
+    write_tok_gguf(path, "lfm2");
     gguf_file g; char err[256];
     CHECK_MSG(gguf_open(&g, path, err, sizeof err) == 0, "%s", err);
     lfm_tok *tk = lfm_tok_new(&g);
@@ -84,6 +84,20 @@ int main(void) {
     CHECK(lfm_tok_decode(tk, 269, 1, sp, sizeof sp) == 7 && !strcmp(sp, "<think>"));
 
     lfm_tok_free(tk); gguf_close(&g); remove(path);
+
+    /* Qwen3.5 single-digit number splitting + BPE word merges */
+    {
+        const char *qpath = "build/test-tok-qwen35.gguf";
+        write_tok_gguf(qpath, "qwen35");
+        CHECK_MSG(gguf_open(&g, qpath, err, sizeof err) == 0, "%s", err);
+        tk = lfm_tok_new(&g);
+        CHECK(tk != NULL);
+        n = lfm_tok_encode(tk, "Hello 12345", -1, 1, ids, 64);
+        /* Hello(259), ' '(single byte 32), '1', '2', '3', '4', '5' -> 7 tokens (not merged "123") */
+        CHECK_MSG(n == 7, "qwen35 single-digit n=%d (expected 7)", n);
+        CHECK(ids[0] == 259 && ids[2] == '1' && ids[3] == '2' && ids[4] == '3' && ids[5] == '4' && ids[6] == '5');
+        lfm_tok_free(tk); gguf_close(&g); remove(qpath);
+    }
 
     /* SPM-style BPE (Gemma-4): U+2581 whitespace, newline splitting, <0xXX> fallback, eot_token_id */
     {

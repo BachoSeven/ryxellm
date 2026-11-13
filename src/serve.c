@@ -485,7 +485,10 @@ static void derive_model_id(const char *cfg_name, const char *path, char *out, s
 }
 
 static lfm_chat_style srv_chat_style(const lfm_server *srv) {
-    return (srv && srv->m && srv->m->cfg.arch == ARCH_GEMMA4) ? LFM_CHAT_GEMMA4 : LFM_CHAT_CHATML;
+    if (!srv || !srv->m) return LFM_CHAT_CHATML;
+    if (srv->m->cfg.arch == ARCH_GEMMA4) return LFM_CHAT_GEMMA4;
+    if (srv->m->cfg.arch == ARCH_QWEN35) return LFM_CHAT_QWEN35;
+    return LFM_CHAT_CHATML;
 }
 
 lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const lfm_serve_cfg *cfg) {
@@ -827,6 +830,9 @@ static int append_tools_schema(sbuf *out, const jval *tools, lfm_chat_style styl
         }
         return 0;
     }
+    if (style == LFM_CHAT_QWEN35) {
+        if (sbuf_puts(out, "# Tools\n\nYou have access to the following functions:\n\n") != 0) return -1;
+    }
     if (sbuf_puts(out, "<tools>\n") != 0) return -1;
     for (int i = 0; i < tools->count; i++) {
         const jval *el = tools->vals[i];
@@ -835,6 +841,19 @@ static int append_tools_schema(sbuf *out, const jval *tools, lfm_chat_style styl
         if (!fn || fn->type != J_OBJ) fn = el;
         if (sbuf_append_jval(out, fn) != 0) return -1;
         if (sbuf_puts(out, "\n") != 0) return -1;
+    }
+    if (style == LFM_CHAT_QWEN35) {
+        return sbuf_puts(out,
+            "</tools>\n\n"
+            "If you choose to call a function only reply in the following format with NO suffix:\n\n"
+            "<tool_call>\n<function=example_function>\n<parameter=example_parameter>\nvalue\n"
+            "</parameter>\n</function>\n</tool_call>\n\n"
+            "<IMPORTANT>\nReminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional extra parameters\n"
+            "- You MUST NOT include any other text in the response if you call a function\n"
+            "</IMPORTANT>\n");
     }
     return sbuf_puts(out, "</tools>\n");
 }
@@ -1095,15 +1114,17 @@ static int build_chatml_prompt_ex(const lfm_server *srv, const jval *root, const
     if (!first_is_sys && ((srv->cfg.system_prompt && *srv->cfg.system_prompt) || has_req_tools)) {
         sbuf_puts(prompt_out, "<|im_start|>system\n");
         if (has_req_tools) {
-            append_tools_schema(prompt_out, tools, LFM_CHAT_CHATML);
+            append_tools_schema(prompt_out, tools, style);
         }
         if (srv->cfg.system_prompt && *srv->cfg.system_prompt) {
+            if (style == LFM_CHAT_QWEN35 && has_req_tools) sbuf_puts(prompt_out, "\n");
             sbuf_puts(prompt_out, srv->cfg.system_prompt);
         }
         sbuf_puts(prompt_out, "<|im_end|>\n");
         if (prefix_chars_out) *prefix_chars_out = prompt_out->len;
     }
 
+    int in_qwen_tool_group = 0;
     for (int i = 0; i < messages->count; i++) {
         if (i == messages->count - 1 && i > 0 && prefix_chars_out) {
             *prefix_chars_out = prompt_out->len;
@@ -1113,6 +1134,36 @@ static int build_chatml_prompt_ex(const lfm_server *srv, const jval *root, const
         const char *role = j_str(j_get(msg, "role"), "user");
         if (!strcmp(role, "developer")) role = "system";
 
+        if (style == LFM_CHAT_QWEN35 && !strcmp(role, "tool")) {
+            if (!in_qwen_tool_group) {
+                sbuf_puts(prompt_out, "<|im_start|>user\n");
+                in_qwen_tool_group = 1;
+            } else {
+                sbuf_puts(prompt_out, "\n");
+            }
+            sbuf tc_c;
+            sbuf_init(&tc_c);
+            sbuf_puts(&tc_c, "");
+            append_message_content(&tc_c, j_get(msg, "content"));
+            int already_wrapped = (tc_c.len >= 15 && tc_c.data && !strncmp(tc_c.data, "<tool_response>", 15));
+            if (!already_wrapped) sbuf_puts(prompt_out, "<tool_response>\n");
+            if (tc_c.len > 0) {
+                sbuf_append(prompt_out, tc_c.data, tc_c.len);
+                if (!already_wrapped && tc_c.data[tc_c.len - 1] != '\n') sbuf_puts(prompt_out, "\n");
+            }
+            if (!already_wrapped) sbuf_puts(prompt_out, "</tool_response>");
+            sbuf_free(&tc_c);
+            const char *next_role = NULL;
+            if (i + 1 < messages->count && messages->vals[i + 1] && messages->vals[i + 1]->type == J_OBJ) {
+                next_role = j_str(j_get(messages->vals[i + 1], "role"), "user");
+            }
+            if (!next_role || strcmp(next_role, "tool") != 0) {
+                sbuf_puts(prompt_out, "<|im_end|>\n");
+                in_qwen_tool_group = 0;
+            }
+            continue;
+        }
+
         sbuf_printf(prompt_out, "<|im_start|>%s\n", role);
         if (i == 0 && first_is_sys && has_req_tools) {
             sbuf sys_c;
@@ -1120,7 +1171,8 @@ static int build_chatml_prompt_ex(const lfm_server *srv, const jval *root, const
             sbuf_puts(&sys_c, "");
             append_message_content(&sys_c, j_get(msg, "content"));
             if (!strstr(sys_c.data, "<tools>")) {
-                append_tools_schema(prompt_out, tools, LFM_CHAT_CHATML);
+                append_tools_schema(prompt_out, tools, style);
+                if (style == LFM_CHAT_QWEN35 && sys_c.len > 0) sbuf_puts(prompt_out, "\n");
             }
             if (sys_c.len > 0) sbuf_append(prompt_out, sys_c.data, sys_c.len);
             sbuf_free(&sys_c);
@@ -1130,9 +1182,15 @@ static int build_chatml_prompt_ex(const lfm_server *srv, const jval *root, const
         const jval *reasoning = j_get(msg, "reasoning_content");
         if (!reasoning) reasoning = j_get(msg, "thinking");
         if (!strcmp(role, "assistant") && reasoning && reasoning->type == J_STR && reasoning->slen > 0) {
-            sbuf_puts(prompt_out, "<think>");
-            sbuf_append(prompt_out, reasoning->sval, reasoning->slen);
-            sbuf_puts(prompt_out, "</think>");
+            if (style == LFM_CHAT_QWEN35) {
+                sbuf_puts(prompt_out, "<think>\n");
+                sbuf_append(prompt_out, reasoning->sval, reasoning->slen);
+                sbuf_puts(prompt_out, "\n</think>\n\n");
+            } else {
+                sbuf_puts(prompt_out, "<think>");
+                sbuf_append(prompt_out, reasoning->sval, reasoning->slen);
+                sbuf_puts(prompt_out, "</think>");
+            }
         }
         if (!strcmp(role, "tool")) {
             sbuf tc_c;
@@ -1150,13 +1208,16 @@ static int build_chatml_prompt_ex(const lfm_server *srv, const jval *root, const
         } else {
             if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
             if (!strcmp(role, "assistant")) {
-                append_assistant_tool_calls(prompt_out, j_get(msg, "tool_calls"), LFM_CHAT_CHATML);
+                append_assistant_tool_calls(prompt_out, j_get(msg, "tool_calls"), style);
             }
         }
         sbuf_puts(prompt_out, "<|im_end|>\n");
     }
 
-    if (think) {
+    if (style == LFM_CHAT_QWEN35) {
+        sbuf_puts(prompt_out, think ? "<|im_start|>assistant\n<think>\n"
+                                    : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    } else if (think) {
         sbuf_puts(prompt_out, "<|im_start|>assistant\n<think>");
     } else {
         sbuf_puts(prompt_out, "<|im_start|>assistant\n<think></think>");

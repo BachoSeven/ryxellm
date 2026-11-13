@@ -256,6 +256,115 @@ static void bench_barrier(void) {
     }
 }
 
+#include <immintrin.h>
+
+typedef struct {
+    int H_k, H_v, S, n_tok, avx;
+    const float *q, *k, *v, *decay, *beta;
+    float *state, *out;
+} gdn_bench_t;
+
+static void gdn_bench_job(void *ctx, int tid, int nt) {
+    (void)tid; (void)nt;
+    gdn_bench_t *g = ctx;
+    const int S = g->S, H_k = g->H_k, H_v = g->H_v, n_tok = g->n_tok;
+    const float q_scale = 1.0f / sqrtf((float)S);
+    for (int hv = tid; hv < H_v; hv += nt) {
+        const int hk = hv % H_k;
+        float *M = g->state + (size_t)hv * S * S;
+        for (int t = 0; t < n_tok; t++) {
+            const float *kt = g->k + ((size_t)t * H_k + hk) * S;
+            const float *qt = g->q + ((size_t)t * H_k + hk) * S;
+            const float *vt = g->v + ((size_t)t * H_v + hv) * S;
+            const float dec = expf(g->decay[(size_t)t * H_v + hv]);
+            const float bet = g->beta[(size_t)t * H_v + hv];
+            float *ot = g->out + ((size_t)t * H_v + hv) * S;
+            if (g->avx) {
+                __m256 vdec = _mm256_set1_ps(dec), vqsc = _mm256_set1_ps(q_scale);
+                for (int j = 0; j < S; j++) {
+                    float *row = M + (size_t)j * S;
+                    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+                    for (int i = 0; i < S; i += 16) {
+                        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i),     _mm256_loadu_ps(kt + i),     s0);
+                        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 8), _mm256_loadu_ps(kt + i + 8), s1);
+                    }
+                    __m256 hs = _mm256_add_ps(s0, s1);
+                    __m128 h4 = _mm_add_ps(_mm256_castps256_ps128(hs), _mm256_extractf128_ps(hs, 1));
+                    h4 = _mm_hadd_ps(h4, h4); h4 = _mm_hadd_ps(h4, h4);
+                    float mk = _mm_cvtss_f32(h4);
+                    float dj = (vt[j] - dec * mk) * bet;
+                    __m256 vdj = _mm256_set1_ps(dj);
+                    __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
+                    for (int i = 0; i < S; i += 16) {
+                        __m256 r0 = _mm256_fmadd_ps(vdec, _mm256_loadu_ps(row + i),     _mm256_mul_ps(vdj, _mm256_loadu_ps(kt + i)));
+                        __m256 r1 = _mm256_fmadd_ps(vdec, _mm256_loadu_ps(row + i + 8), _mm256_mul_ps(vdj, _mm256_loadu_ps(kt + i + 8)));
+                        _mm256_storeu_ps(row + i,     r0);
+                        _mm256_storeu_ps(row + i + 8, r1);
+                        q0 = _mm256_fmadd_ps(r0, _mm256_loadu_ps(qt + i),     q0);
+                        q1 = _mm256_fmadd_ps(r1, _mm256_loadu_ps(qt + i + 8), q1);
+                    }
+                    __m256 hq = _mm256_mul_ps(_mm256_add_ps(q0, q1), vqsc);
+                    __m128 q4 = _mm_add_ps(_mm256_castps256_ps128(hq), _mm256_extractf128_ps(hq, 1));
+                    q4 = _mm_hadd_ps(q4, q4); q4 = _mm_hadd_ps(q4, q4);
+                    ot[j] = _mm_cvtss_f32(q4);
+                }
+            } else {
+                for (int j = 0; j < S; j++) {
+                    float *row = M + (size_t)j * S;
+                    float mk = 0.0f;
+                    for (int i = 0; i < S; i++) mk += row[i] * kt[i];
+                    float dj = (vt[j] - dec * mk) * bet;
+                    float oq = 0.0f;
+                    for (int i = 0; i < S; i++) {
+                        float r = dec * row[i] + dj * kt[i];
+                        row[i] = r;
+                        oq += r * qt[i];
+                    }
+                    ot[j] = oq * q_scale;
+                }
+            }
+        }
+    }
+}
+
+static void bench_gdn_cpu(void) {
+    enum { HK = 16, HV = 32, S = 128, MAXT = 128 };
+    int nt = pool_default_threads();
+    pool *p = pool_create(nt, 1);
+    float *q = aligned_alloc(64, (size_t)MAXT * HK * S * 4);
+    float *k = aligned_alloc(64, (size_t)MAXT * HK * S * 4);
+    float *v = aligned_alloc(64, (size_t)MAXT * HV * S * 4);
+    float *dec = aligned_alloc(64, (size_t)MAXT * HV * 4);
+    float *bet = aligned_alloc(64, (size_t)MAXT * HV * 4);
+    float *st  = aligned_alloc(64, (size_t)HV * S * S * 4);
+    float *out = aligned_alloc(64, (size_t)MAXT * HV * S * 4);
+    for (int i = 0; i < MAXT * HK * S; i++) { q[i] = 0.05f * ((i % 19) - 9); k[i] = 0.05f * ((i % 17) - 8); }
+    for (int i = 0; i < MAXT * HV * S; i++) v[i] = 0.05f * ((i % 23) - 11);
+    for (int i = 0; i < MAXT * HV; i++) { dec[i] = -0.05f; bet[i] = 0.3f; }
+    memset(st, 0, (size_t)HV * S * S * 4);
+
+    const int nts[2] = { 1, 128 };
+    for (int ni = 0; ni < 2; ni++) {
+        for (int avx = 0; avx < 2; avx++) {
+            gdn_bench_t g = { HK, HV, S, nts[ni], avx, q, k, v, dec, bet, st, out };
+            pool_run(p, gdn_bench_job, &g);
+            double best = 1e9;
+            for (int r = 0; r < 6; r++) {
+                double t0 = now();
+                pool_run(p, gdn_bench_job, &g);
+                double dt = now() - t0;
+                if (dt < best) best = dt;
+            }
+            sink += out[0];
+            double state_rw_mb = 2.0 * HV * S * S * 4.0 / 1e6;
+            printf("  GDN CPU (Hv=32,S=128,n=%3d,%s), %dT: %6.2f us/layer (%5.2f ms x24)  | state_eq %5.1f GB/s\n",
+                   nts[ni], avx ? "avx2" : "ref ", nt, best * 1e6, best * 24e3,
+                   (state_rw_mb * 1e6 * nts[ni]) / (best * 1e9));
+        }
+    }
+    pool_destroy(p); free(q); free(k); free(v); free(dec); free(bet); free(st); free(out);
+}
+
 typedef struct {
     int tp, use4, V, nb;
     const void *w;
@@ -532,9 +641,90 @@ static void bench_gpu_xmx(void) {
     lfm_gpu_free(g);
 }
 
+static void bench_gdn_gpu(void) {
+    if (!lfm_gpu_available()) return;
+    lfm_gpu *g = lfm_gpu_new();
+    if (!g) return;
+    enum { HK = 16, HV = 32, S = 128, MAXT = 128 };
+    int ig[8] = {0};
+    float *q   = lfm_gpu_alloc_host((size_t)MAXT * HK * S * 4, 64, &ig[0]);
+    float *k   = lfm_gpu_alloc_host((size_t)MAXT * HK * S * 4, 64, &ig[1]);
+    float *v   = lfm_gpu_alloc_host((size_t)MAXT * HV * S * 4, 64, &ig[2]);
+    float *dec = lfm_gpu_alloc_host((size_t)MAXT * HV * 4,     64, &ig[3]);
+    float *bet = lfm_gpu_alloc_host((size_t)MAXT * HV * 4,     64, &ig[4]);
+    float *st_gpu = lfm_gpu_alloc_host((size_t)HV * S * S * 4, 64, &ig[5]);
+    float *out_g  = lfm_gpu_alloc_host((size_t)MAXT * HV * S * 4, 64, &ig[6]);
+    float *st_cpu = aligned_alloc(64, (size_t)HV * S * S * 4);
+    float *out_c  = aligned_alloc(64, (size_t)MAXT * HV * S * 4);
+    float *dec_log = aligned_alloc(64, (size_t)MAXT * HV * 4);
+    float *q_unsc  = aligned_alloc(64, (size_t)MAXT * HK * S * 4);
+    const float qsc = 1.0f / sqrtf((float)S);
+    for (int i = 0; i < MAXT * HK * S; i++) {
+        q_unsc[i] = 0.05f * ((i % 19) - 9);
+        q[i] = q_unsc[i] * qsc;
+        k[i] = 0.05f * ((i % 17) - 8);
+    }
+    for (int i = 0; i < MAXT * HV * S; i++) v[i] = 0.05f * ((i % 23) - 11);
+    for (int i = 0; i < MAXT * HV; i++) { dec_log[i] = -0.05f; dec[i] = expf(-0.05f); bet[i] = 0.3f; }
+
+    /* Parity check n=8 vs CPU reference */
+    memset(st_cpu, 0, (size_t)HV * S * S * 4);
+    memset(st_gpu, 0, (size_t)HV * S * S * 4);
+    pool *p = pool_create(pool_default_threads(), 1);
+    gdn_bench_t cg = { HK, HV, S, 8, 1, q_unsc, k, v, dec_log, bet, st_cpu, out_c };
+    pool_run(p, gdn_bench_job, &cg);
+    pool_destroy(p);
+    if (lfm_gpu_gdn_recurrence(g, q, HK * S, k, HK * S, v, HV * S, dec, bet,
+                               st_gpu, out_g, HV * S, 8, HK, HV, S) != 0 ||
+        lfm_gpu_sync(g) != 0) {
+        fprintf(stderr, "FAIL: lfm_gpu_gdn_recurrence failed\n");
+        exit(1);
+    }
+    double max_o = 0.0, max_s = 0.0;
+    for (int i = 0; i < 8 * HV * S; i++) {
+        double d = fabs((double)out_g[i] - (double)out_c[i]);
+        if (d > max_o) max_o = d;
+    }
+    for (int i = 0; i < HV * S * S; i++) {
+        double d = fabs((double)st_gpu[i] - (double)st_cpu[i]);
+        if (d > max_s) max_s = d;
+    }
+    printf("GDN GPU recurrence (Hk=%d Hv=%d S=%d): parity max_out=%.2e max_state=%.2e\n",
+           HK, HV, S, max_o, max_s);
+    if (max_o > 1e-4 || max_s > 1e-4) {
+        fprintf(stderr, "FAIL: GDN GPU parity mismatch!\n");
+        exit(1);
+    }
+
+    const int nts[2] = { 1, 128 };
+    for (int ni = 0; ni < 2; ni++) {
+        int nt = nts[ni];
+        lfm_gpu_gdn_recurrence(g, q, HK * S, k, HK * S, v, HV * S, dec, bet,
+                               st_gpu, out_g, HV * S, nt, HK, HV, S);
+        lfm_gpu_sync(g);
+        double best = 1e9;
+        for (int r = 0; r < 10; r++) {
+            double t0 = now();
+            lfm_gpu_gdn_recurrence(g, q, HK * S, k, HK * S, v, HV * S, dec, bet,
+                                   st_gpu, out_g, HV * S, nt, HK, HV, S);
+            lfm_gpu_sync(g);
+            double dt = now() - t0;
+            if (dt < best) best = dt;
+        }
+        double bytes = (double)HV * S * S * 4.0 * 2.0;
+        printf("  n=%3d gpu : %7.2f us/layer (%5.2f ms x24) | %6.1f GB/s\n",
+               nt, best * 1e6, best * 24.0 * 1e3, bytes / best / 1e9);
+    }
+    lfm_gpu_free_host(q, ig[0]); lfm_gpu_free_host(k, ig[1]); lfm_gpu_free_host(v, ig[2]);
+    lfm_gpu_free_host(dec, ig[3]); lfm_gpu_free_host(bet, ig[4]);
+    lfm_gpu_free_host(st_gpu, ig[5]); lfm_gpu_free_host(out_g, ig[6]);
+    free(st_cpu); free(out_c); free(dec_log); free(q_unsc);
+    lfm_gpu_free(g);
+}
+
 int main(void) {
     printf("lfmx kernel micro-benchmarks (cpus online: %ld, default fast: %d)\n", sysconf(_SC_NPROCESSORS_ONLN), pool_default_threads());
     bench_bandwidth(); bench_dot_cached(); bench_dot_stream(); bench_q6k_row(); bench_q6k_stream();
-    bench_head_q4_q8(); bench_new_cpu_kernels(); bench_act_cpu(); bench_gpu_xmx(); bench_barrier();
+    bench_gdn_cpu(); bench_gdn_gpu(); bench_head_q4_q8(); bench_new_cpu_kernels(); bench_act_cpu(); bench_gpu_xmx(); bench_barrier();
     return 0;
 }

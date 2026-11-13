@@ -1585,17 +1585,36 @@ static int stage_image_clipboard(const lfm_vision *vis, staged_img_t *staged, in
 }
 
 static lfm_chat_style model_chat_style(const lfm_model *m) {
-    return (m && m->cfg.arch == ARCH_GEMMA4) ? LFM_CHAT_GEMMA4 : LFM_CHAT_CHATML;
+    if (!m) return LFM_CHAT_CHATML;
+    if (m->cfg.arch == ARCH_GEMMA4) return LFM_CHAT_GEMMA4;
+    if (m->cfg.arch == ARCH_QWEN35) return LFM_CHAT_QWEN35;
+    return LFM_CHAT_CHATML;
 }
 
 static const char *chat_user_open(const lfm_chat_fmt *fmt) {
     return (fmt && fmt->style == LFM_CHAT_GEMMA4) ? "<|turn>user\n" : "<|im_start|>user\n";
 }
 
+static const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think) {
+    if (fmt && fmt->style == LFM_CHAT_GEMMA4) {
+        return think ? fmt->think_open : NULL;
+    }
+    if (fmt && fmt->style == LFM_CHAT_QWEN35) {
+        return think ? "<|im_start|>assistant\n<think>\n"
+                     : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    }
+    return think ? "<|im_start|>assistant\n<think>"
+                 : "<|im_start|>assistant\n<think></think>";
+}
+
 static const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think) {
     if (fmt && fmt->style == LFM_CHAT_GEMMA4) {
         return think ? "<turn|>\n<|turn>model\n"
                      : "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+    }
+    if (fmt && fmt->style == LFM_CHAT_QWEN35) {
+        return think ? "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+                     : "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
     }
     return think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
                  : "<|im_end|>\n<|im_start|>assistant\n<think></think>";
@@ -1685,7 +1704,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         if (has_tools) {
             feed_text(s, tk, tools_read_schema_for_style(fmt.style), NULL, &sp);
-            if (fmt.style == LFM_CHAT_CHATML) feed_text(s, tk, "\n", NULL, &sp);
+            if (fmt.style != LFM_CHAT_GEMMA4) feed_text(s, tk, "\n", NULL, &sp);
         }
         if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) {
             feed_text(s, tk, o->system, NULL, &sp);
@@ -2166,6 +2185,20 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                                 fputs("\033[2m", stdout);
                                 fputs(fmt.think_open, stdout);
                             }
+                        } else if (fmt.style == LFM_CHAT_QWEN35) {
+                            fputs("<|im_end|>\n<|im_start|>user\n", stdout);
+                            for (int pi = 0; pi < n_pending_calls; pi++) {
+                                fputs(pi == 0 ? "<tool_response>\n" : "\n<tool_response>\n", stdout);
+                                if (pending_res[pi]) {
+                                    fputs(pending_res[pi], stdout);
+                                    size_t rlen = strlen(pending_res[pi]);
+                                    if (rlen == 0 || pending_res[pi][rlen - 1] != '\n') fputc('\n', stdout);
+                                }
+                                fputs("</tool_response>", stdout);
+                            }
+                            fputs("<|im_end|>\n", stdout);
+                            if (think) fputs("<|im_start|>assistant\n\033[2m<think>\n", stdout);
+                            else fputs("<|im_start|>assistant\n<think>\n\n</think>\n\n", stdout);
                         } else {
                             for (int pi = 0; pi < n_pending_calls; pi++) {
                                 fputs(pi == 0 ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n"
@@ -2193,6 +2226,13 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                             snprintf(thdr, sizeof thdr, "<|tool_response>response:%s{value:<|\"|>", pending_calls[pi].tc.func_name);
                             const char *t_texts[3] = { thdr, pending_res[pi] ? pending_res[pi] : "", "<|\"|>}<tool_response|>" };
                             trc = feed_prompt_progress(s, tk, t_texts, 3, lg, &st, ctx, &sp);
+                        } else if (fmt.style == LFM_CHAT_QWEN35) {
+                            const char *open_s = (pi == 0) ? "<|im_end|>\n<|im_start|>user\n<tool_response>\n"
+                                                           : "\n<tool_response>\n";
+                            const char *close_s = (pi + 1 == n_pending_calls) ? "\n</tool_response><|im_end|>\n"
+                                                                              : "\n</tool_response>";
+                            const char *t_texts[3] = { open_s, pending_res[pi] ? pending_res[pi] : "", close_s };
+                            trc = feed_prompt_progress(s, tk, t_texts, 3, lg, &st, ctx, &sp);
                         } else {
                             const char *t_texts[3] = {
                                 pi == 0 ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n" : "<|im_start|>tool\n<tool_response>\n",
@@ -2206,9 +2246,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
                     /* Feed assistant continuation prompt */
                     if (!trc) {
-                        const char *asst_start = (fmt.style == LFM_CHAT_GEMMA4)
-                            ? (think ? fmt.think_open : NULL)
-                            : (think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
+                        const char *asst_start = chat_asst_continue(&fmt, think);
                         if (asst_start) {
                             int pos_pp0 = lfm_session_pos(s);
                             trc = feed_prompt_progress(s, tk, &asst_start, 1, lg, &st, ctx, &sp);
@@ -3098,7 +3136,7 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
             if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
             if (has_tools) {
                 sys_texts[ns++] = tools_read_schema_for_style(fmt.style);
-                if (fmt.style == LFM_CHAT_CHATML) sys_texts[ns++] = "\n";
+                if (fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = "\n";
             }
             if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
             sys_texts[ns++] = fmt.turn_close;
@@ -3320,13 +3358,21 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                             int nt = think ? 4 : 3;
                             trc = feed_texts_tps(s, tk, -1, t_texts, nt, lg, &sp, &trk,
                                                  turn_step, gen, "tool", tc.func_name);
+                        } else if (fmt.style == LFM_CHAT_QWEN35) {
+                            const char *t_texts[4] = {
+                                "<|im_end|>\n<|im_start|>user\n<tool_response>\n",
+                                res,
+                                "\n</tool_response><|im_end|>\n",
+                                chat_asst_continue(&fmt, think)
+                            };
+                            trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
+                                                 turn_step, gen, "tool", tc.func_name);
                         } else {
                             const char *t_texts[4] = {
                                 "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
                                 res,
                                 "\n</tool_response><|im_end|>\n",
-                                think ? "<|im_start|>assistant\n<think>"
-                                      : "<|im_start|>assistant\n<think></think>"
+                                chat_asst_continue(&fmt, think)
                             };
                             trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
                                                  turn_step, gen, "tool", tc.func_name);

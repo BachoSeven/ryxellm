@@ -413,6 +413,41 @@ static void test_gemma4_tools_and_fmt(void) {
     CHECK(strstr(js, "\"pattern\":\"a\\\"b\\\\c\"") != NULL);
 }
 
+static void test_qwen35_tools_and_fmt(void) {
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(LFM_CHAT_QWEN35, &fmt);
+    CHECK(fmt.style == LFM_CHAT_QWEN35);
+    CHECK(!strcmp(fmt.asst_role, "assistant"));
+    CHECK(!strcmp(fmt.think_open, "<think>"));
+    CHECK(!strcmp(fmt.think_close, "</think>"));
+    CHECK(!strcmp(fmt.tool_open, "<tool_call>"));
+    CHECK(!strcmp(fmt.tool_close, "</tool_call>"));
+    CHECK(fmt.tool_resp_yield == NULL);
+
+    const char *schema = tools_read_schema_for_style(LFM_CHAT_QWEN35);
+    CHECK(strstr(schema, "# Tools") != NULL);
+    CHECK(strstr(schema, "<tools>") != NULL);
+    CHECK(strstr(schema, "<function=example_function>") != NULL);
+
+    const char *qwen_call =
+        "<tool_call>\n"
+        "<function=read_file>\n"
+        "<parameter=path>\n"
+        "src/chat_fmt.h\n"
+        "</parameter>\n"
+        "<parameter=start_line>\n"
+        "1\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>";
+    tool_call tc;
+    CHECK(tools_parse_call(qwen_call, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(tc.n_params == 2);
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/chat_fmt.h"));
+    CHECK(!strcmp(tool_get_param(&tc, "start_line", ""), "1"));
+}
+
 int main(void) {
     test_schema();
     test_parse();
@@ -420,5 +455,6 @@ int main(void) {
     test_exec_glob();
     test_exec_grep();
     test_gemma4_tools_and_fmt();
+    test_qwen35_tools_and_fmt();
     DONE("test_tools");
 }

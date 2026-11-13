@@ -8,7 +8,7 @@
 #define LFM_MAX_LAYERS 64
 #define LFM_MAX_HEAD_DIM 512
 
-typedef enum { L_CONV = 0, L_ATTN = 1 } lfm_kind;
+typedef enum { L_CONV = 0, L_ATTN = 1, L_GDN = 2 } lfm_kind;
 typedef enum { LFM_ACT_SILU = 0, LFM_ACT_GELU_TANH = 1 } lfm_act;
 typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2 } lfm_arch;
 
@@ -25,10 +25,13 @@ typedef struct {
     float embd_scale;                 /* token embedding multiplier (0 -> 1.0f) */
     float final_logit_softcap;        /* 0 -> disabled, >0 -> cap*tanh(x/cap) */
     int v_norm;                       /* 1 -> per-head RMSNorm without weights on V */
+    int ssm_d_state, ssm_n_group, ssm_dt_rank, ssm_d_inner, ssm_conv_channels;
+    int nextn_layer;                  /* -1 if none, else GGUF block index of NextN MTP layer */
     lfm_kind kind[LFM_MAX_LAYERS];
     int window[LFM_MAX_LAYERS];       /* attention layers: 0 = global, else sliding window length */
     int kv_head[LFM_MAX_LAYERS];      /* per-layer KV head count (0 -> n_kv_head) */
     int head_dim_l[LFM_MAX_LAYERS];   /* per-layer head_dim (0 -> head_dim) */
+    int q_gate[LFM_MAX_LAYERS];       /* 1 -> attn_q has [H, 2*D] interleaved [Q, sigmoid-gate] */
     float eps;                        /* RMSNorm epsilon           [ASSUMED unless metadata present] */
     float rope_base;                  /* RoPE base frequency       [ASSUMED unless metadata present] */
     float rope_base_swa;              /* RoPE base for SWA layers  [ASSUMED unless metadata present] */
@@ -49,8 +52,9 @@ typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
     const float *out_scale;
     qmat ffn_gate, ffn_up, ffn_down;
-    /* conv layers */
+    /* conv / GDN layers */
     qmat in_proj, out_proj; const float *conv, *conv_t;
+    const float *ssm_alpha, *ssm_beta, *ssm_dt, *ssm_a, *ssm_norm;
     /* attention layers */
     qmat q, k, v, o, gate; const float *q_norm, *k_norm;
 } lfm_layer;
@@ -74,6 +78,7 @@ typedef struct {
     size_t fp16_b_bytes;
     int fp16_b_is_gpu;
     float *conv_buf;
+    int conv_is_gpu;
     float *vec_buf;
     int vec_is_gpu;
 } lfm_model;

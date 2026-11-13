@@ -26,12 +26,38 @@ static const char *READ_TOOLS_SCHEMA_GEMMA4 =
 "<|tool>declaration:glob_files{description:<|\"|>Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum number of files to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Base directory to search in (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Glob pattern to match file paths<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
 "<|tool>declaration:grep_files{description:<|\"|>Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum matches to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Directory or file path to search in (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Search pattern or regular expression (e.g. '^#+' for markdown headers)<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
 
+static const char *READ_TOOLS_SCHEMA_QWEN35 =
+"# Tools\n\n"
+"You have access to the following functions:\n\n"
+"<tools>\n"
+"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
+"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"</tools>\n\n"
+"If you choose to call a function only reply in the following format with NO suffix:\n\n"
+"<tool_call>\n"
+"<function=example_function>\n"
+"<parameter=example_parameter>\n"
+"value\n"
+"</parameter>\n"
+"</function>\n"
+"</tool_call>\n\n"
+"<IMPORTANT>\n"
+"Reminder:\n"
+"- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+"- Required parameters MUST be specified\n"
+"- You may provide optional extra parameters\n"
+"- You MUST NOT include any other text in the response if you call a function\n"
+"</IMPORTANT>";
+
 const char *tools_read_schema(void) {
     return READ_TOOLS_SCHEMA;
 }
 
 const char *tools_read_schema_for_style(lfm_chat_style style) {
-    return (style == LFM_CHAT_GEMMA4) ? READ_TOOLS_SCHEMA_GEMMA4 : READ_TOOLS_SCHEMA;
+    if (style == LFM_CHAT_GEMMA4) return READ_TOOLS_SCHEMA_GEMMA4;
+    if (style == LFM_CHAT_QWEN35) return READ_TOOLS_SCHEMA_QWEN35;
+    return READ_TOOLS_SCHEMA;
 }
 
 void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
@@ -47,6 +73,17 @@ void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
         fmt->tool_open = "<|tool_call>";
         fmt->tool_close = "<tool_call|>";
         fmt->tool_resp_yield = "<|tool_response>";
+    } else if (style == LFM_CHAT_QWEN35) {
+        fmt->style = LFM_CHAT_QWEN35;
+        fmt->turn_open_fmt = "<|im_start|>%s\n";
+        fmt->turn_close = "<|im_end|>\n";
+        fmt->asst_role = "assistant";
+        fmt->think_sys_marker = NULL;
+        fmt->think_open = "<think>";
+        fmt->think_close = "</think>";
+        fmt->tool_open = "<tool_call>";
+        fmt->tool_close = "</tool_call>";
+        fmt->tool_resp_yield = NULL;
     } else {
         fmt->style = LFM_CHAT_CHATML;
         fmt->turn_open_fmt = "<|im_start|>%s\n";

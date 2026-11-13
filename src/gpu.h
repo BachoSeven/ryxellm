@@ -83,6 +83,11 @@ int lfm_gpu_quant_f16(lfm_gpu *g, const float *src, int ld_src,
                       void *dst, int ld_dst, int n_tok, int K);
 int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, void *out, int ld_out,
                        float *conv_state, const float *conv_w, int n_tok, int E, int K);
+int lfm_gpu_attn_qk_prep_rope(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
+                              const float *v, int ld_v, const float *q_norm, const float *k_norm,
+                              const float *ifreq, void *kc, void *vc,
+                              int pos0, int win, int cap_a,
+                              int n_tok, int H, int KV, int D, float eps, int v_norm, int r_dim);
 int lfm_gpu_attn_qk_prep_ex(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
                             const float *v, int ld_v, const float *q_norm, const float *k_norm,
                             const float *ifreq, void *kc, void *vc,
@@ -99,5 +104,27 @@ int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
                        float *out, int ld_out, void *out_f16,
                        int pos0, int win, int cap_a, float scale,
                        int n_tok, int H, int KV, int D);
+int lfm_gpu_split_q_gate(lfm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
+                         int n_tok, int H, int D);
+int lfm_gpu_gdn_prep_alpha_beta(lfm_gpu *g, const void *ha, int ld_ha,
+                                const float *alpha_w, const float *beta_w,
+                                const float *ssm_dt, const float *ssm_a,
+                                float *decay_out, float *beta_out,
+                                int n_tok, int E, int H_v);
+int lfm_gpu_gdn_conv_silu(lfm_gpu *g, float *qkv, int ld_qkv,
+                          float *conv_state, const float *conv_wt,
+                          int n_tok, int C, int K);
+int lfm_gpu_gdn_l2_norm_qk(lfm_gpu *g, float *qkv, int ld_qkv,
+                           int n_tok, int H_k, int S, float eps, float q_scale);
+int lfm_gpu_gdn_recurrence(lfm_gpu *g, const float *q_in, int ld_q,
+                           const float *k_in, int ld_k,
+                           const float *v_in, int ld_v,
+                           const float *decay, const float *beta,
+                           float *state, float *out, int ld_out,
+                           int n_tok, int H_k, int H_v, int S);
+int lfm_gpu_gdn_norm_gate(lfm_gpu *g, const float *o, int ld_o,
+                          const float *z, int ld_z, const float *nw,
+                          void *ha, int ld_ha, float *out_f32, int ld_f32,
+                          int n_tok, int H_v, int S, float eps);
 
 #endif

@@ -18,6 +18,7 @@ struct lfm_tok {
     int32_t bos_id, eos_id, eot_id, im_start_id, im_end_id;
     int ignore_merges;
     int spm_bpe;               /* 1 = SPM-style raw UTF-8 BPE (gemma4: ' '->U+2581, <0xXX> byte fallback) */
+    int single_digit;          /* 1 = qwen35/qwen2: split \p{N} one digit at a time */
     int add_bos;
     uint8_t spec_start[256];   /* first byte bitmap for quick special token match */
     uint16_t b2u[256];         /* GPT-2 byte -> unicode codepoint */
@@ -160,6 +161,7 @@ lfm_tok *lfm_tok_new(const gguf_file *g) {
     gguf_get_str(g, "tokenizer.ggml.model", tmodel, sizeof tmodel);
     t->spm_bpe = (!strcmp(tmodel, "gemma4") || !strcmp(pre, "gemma4"));
     t->ignore_merges = (!strcmp(pre, "lfm2") || !strcmp(pre, "llama3") || !strcmp(pre, "llama-bpe"));
+    t->single_digit = (!strcmp(pre, "qwen35") || !strcmp(pre, "qwen2"));
 
     uint32_t u;
     int add_bos = 1;
@@ -244,7 +246,7 @@ static int classify_cp(uint32_t cp) {
  * | \s*[\r\n]+
  * | \s+(?!\S)
  * | \s+ */
-static int next_chunk_len(const char *s, int len) {
+static int next_chunk_len(const char *s, int len, int single_digit) {
     if (len <= 0) return 0;
     /* 1. English contractions */
     if (s[0] == '\'' && len >= 2) {
@@ -281,10 +283,11 @@ static int next_chunk_len(const char *s, int len) {
         }
     }
 
-    /* 3. \p{N}{1,3} */
+    /* 3. \p{N}{1,3} (or \p{N} for qwen2/qwen35) */
     if (cc0 == CC_N) {
         int off = n0, cnt = 1;
-        while (cnt < 3 && off < len) {
+        int max_d = single_digit ? 1 : 3;
+        while (cnt < max_d && off < len) {
             uint32_t cp; int n = utf8_next(s + off, len - off, &cp);
             if (classify_cp(cp) != CC_N) break;
             off += n; cnt++;
@@ -508,7 +511,7 @@ static int encode_plain(const lfm_tok *t, const char *s, int len, int32_t *out, 
     if (t->spm_bpe) return encode_plain_spm(t, s, len, out, cap, n_out);
     int off = 0;
     while (off < len) {
-        int clen = next_chunk_len(s + off, len - off);
+        int clen = next_chunk_len(s + off, len - off, t->single_digit);
         if (clen <= 0) clen = 1;
         if (encode_chunk(t, s + off, clen, out, cap, n_out) < 0) return -1;
         off += clen;

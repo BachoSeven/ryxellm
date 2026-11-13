@@ -6,7 +6,8 @@
 
 typedef enum {
     LFM_CHAT_CHATML = 0,
-    LFM_CHAT_GEMMA4 = 1
+    LFM_CHAT_GEMMA4 = 1,
+    LFM_CHAT_QWEN35 = 2
 } lfm_chat_style;
 
 typedef struct {

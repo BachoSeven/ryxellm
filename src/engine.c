@@ -32,8 +32,8 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     const lfm_config *c = &m->cfg;
     const int E = c->n_embd, HD = c->n_head * c->head_dim, FF = c->n_ff;
     int has_conv = 0;
-    for (int l = 0; l < c->n_layer; l++) if (c->kind[l] == L_CONV) { has_conv = 1; break; }
-    if (E > MAXK || HD > MAXK || FF > MAXK || c->head_dim > LFM_MAX_HEAD_DIM || c->head_dim % QK ||
+    for (int l = 0; l < c->n_layer; l++) if (c->kind[l] == L_CONV || c->kind[l] == L_GDN) { has_conv = 1; break; }
+    if (E > MAXK || HD > MAXK || FF > MAXK || c->ssm_d_inner > MAXK || c->head_dim > LFM_MAX_HEAD_DIM || c->head_dim % QK ||
         (has_conv && (c->conv_k < 2 || c->conv_k > 16)) || HD % QK)
         return NULL;
     if (max_batch < 1) max_batch = 1;
@@ -53,8 +53,8 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->dot8x4 = quant_pick_q4_kernel8x4();
     e->gemm8 = quant_pick_q4_gemm8();
     e->gemm16 = quant_pick_q4_gemm16();
-    e->maxk = imax(imax(E, HD), FF);
-    e->maxout = imax(imax(3 * E, FF), imax(HD, c->n_kv_head * c->head_dim));
+    e->maxk = imax(imax(E, HD), imax(FF, c->ssm_d_inner));
+    e->maxout = imax(imax(3 * E, FF), imax(2 * HD, imax(c->n_kv_head * c->head_dim, c->ssm_conv_channels)));
     e->qstride = e->maxk / QK;
     if (e->gpu) {
         e->x  = lfm_gpu_alloc_host(sizeof(float) * (size_t)max_batch * E, 4096, &e->x_is_gpu);
@@ -169,6 +169,16 @@ static size_t conv_state_bytes(const lfm_session *s) {
     if (s->n_conv <= 0 || c->conv_k <= 1) return 0;
     return (size_t)s->n_conv * (size_t)(c->conv_k - 1) * (size_t)c->n_embd * sizeof(float);
 }
+static size_t gdn_conv_bytes(const lfm_session *s) {
+    const lfm_config *c = &s->e->m->cfg;
+    if (s->n_gdn <= 0 || c->conv_k <= 1) return 0;
+    return (size_t)s->n_gdn * (size_t)(c->conv_k - 1) * (size_t)c->ssm_conv_channels * sizeof(float);
+}
+static size_t gdn_mat_bytes(const lfm_session *s) {
+    const lfm_config *c = &s->e->m->cfg;
+    if (s->n_gdn <= 0) return 0;
+    return (size_t)s->n_gdn * (size_t)c->ssm_dt_rank * (size_t)c->ssm_d_state * (size_t)c->ssm_d_state * sizeof(float);
+}
 static int engine_want_kv_eb(const lfm_engine *e) {
     int f16 = e->kv_f16 && (!e->fp16 || e->kv_f16_set);
     return f16 ? 2 : 4;
@@ -254,9 +264,12 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
     if (!s) return NULL;
     s->e = e; s->ctx = ctx;
     s->conv_idx = calloc((size_t)c->n_layer, sizeof(int));
+    s->gdn_idx  = calloc((size_t)c->n_layer, sizeof(int));
     s->attn_idx = calloc((size_t)c->n_layer, sizeof(int));
     for (int l = 0; l < c->n_layer; l++) {
-        if (c->kind[l] == L_CONV) s->conv_idx[l] = s->n_conv++; else s->attn_idx[l] = s->n_attn++;
+        if (c->kind[l] == L_CONV) s->conv_idx[l] = s->n_conv++;
+        else if (c->kind[l] == L_GDN) s->gdn_idx[l] = s->n_gdn++;
+        else s->attn_idx[l] = s->n_attn++;
     }
     size_t cbytes = conv_state_bytes(s);
     if (cbytes > 0) {
@@ -265,6 +278,18 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
             if (s->conv) memset(s->conv, 0, cbytes);
         } else {
             s->conv = calloc(1, cbytes);
+        }
+    }
+    size_t gc_bytes = gdn_conv_bytes(s), gm_bytes = gdn_mat_bytes(s);
+    if (gc_bytes + gm_bytes > 0) {
+        if (e->gpu) {
+            s->gdn_conv = lfm_gpu_alloc_host(gc_bytes, 4096, &s->gdn_is_gpu);
+            s->gdn      = lfm_gpu_alloc_host(gm_bytes, 4096, &s->gdn_is_gpu);
+            if (s->gdn_conv) memset(s->gdn_conv, 0, gc_bytes);
+            if (s->gdn)      memset(s->gdn, 0, gm_bytes);
+        } else {
+            s->gdn_conv = calloc(1, gc_bytes);
+            s->gdn      = calloc(1, gm_bytes);
         }
     }
     s->kc = calloc((size_t)s->n_attn, sizeof(void *));
@@ -284,8 +309,10 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
         }
     }
     int init_cap = ctx < 256 ? ctx : 256;
-    if (!s->conv_idx || !s->attn_idx || (cbytes > 0 && !s->conv) || !s->kc || !s->vc ||
-        !s->kc_is_gpu || !s->vc_is_gpu || !s->cap_a || !s->win_a || !s->kvd_a || session_reserve(s, init_cap)) {
+    if (!s->conv_idx || !s->gdn_idx || !s->attn_idx || (cbytes > 0 && !s->conv) ||
+        (gc_bytes > 0 && !s->gdn_conv) || (gm_bytes > 0 && !s->gdn) ||
+        !s->kc || !s->vc || !s->kc_is_gpu || !s->vc_is_gpu || !s->cap_a || !s->win_a || !s->kvd_a ||
+        session_reserve(s, init_cap)) {
         lfm_session_free(s); return NULL;
     }
     return s;
@@ -299,13 +326,17 @@ void lfm_session_free(lfm_session *s) {
     free(s->kc); free(s->vc); free(s->kc_is_gpu); free(s->vc_is_gpu);
     free(s->cap_a); free(s->win_a); free(s->kvd_a);
     lfm_gpu_free_host(s->conv, s->conv_is_gpu);
-    free(s->conv_idx); free(s->attn_idx); free(s->attn_part); free(s->ph);
+    lfm_gpu_free_host(s->gdn_conv, s->gdn_is_gpu);
+    lfm_gpu_free_host(s->gdn, s->gdn_is_gpu);
+    free(s->conv_idx); free(s->gdn_idx); free(s->attn_idx); free(s->attn_part); free(s->ph);
     free(s);
 }
 void lfm_session_reset(lfm_session *s) {
-    size_t cbytes = conv_state_bytes(s);
+    size_t cbytes = conv_state_bytes(s), gc = gdn_conv_bytes(s), gm = gdn_mat_bytes(s);
     s->pos = 0; s->ph[0] = FNV_BASIS;
     if (s->conv && cbytes > 0) memset(s->conv, 0, cbytes);
+    if (s->gdn_conv && gc > 0) memset(s->gdn_conv, 0, gc);
+    if (s->gdn && gm > 0)      memset(s->gdn, 0, gm);
 }
 int lfm_session_pos(const lfm_session *s) { return s->pos; }
 int lfm_session_ctx(const lfm_session *s) { return s->ctx; }
@@ -313,7 +344,7 @@ int lfm_session_batch(const lfm_session *s) { return s && s->e ? s->e->B : 128; 
 size_t lfm_session_state_bytes(const lfm_session *s) {
     size_t kv_bytes = 0;
     for (int a = 0; a < s->n_attn; a++) kv_bytes += 2 * (size_t)s->cap_a[a] * s->kvd_a[a] * (size_t)s->kv_eb;
-    return conv_state_bytes(s) + kv_bytes;
+    return conv_state_bytes(s) + gdn_conv_bytes(s) + gdn_mat_bytes(s) + kv_bytes;
 }
 
 /* ---------- forward ---------- */
@@ -336,6 +367,8 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
                             f->n >= e->gpu_min_n && f->n >= 32 && !e->fp16 &&
                             c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % 64) == 0 && (FF % 64) == 0;
     if (gpu_sys_f16) {
+        const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
+        const int gdn_on_gpu = (gdn_gpu_env && *gdn_gpu_env == '1');
         lfm_gpu_rmsnorm_f16(e->gpu, e->x, E, f->m->layer[0].attn_norm, e->ha, E, f->n, E, c->eps);
 
         for (int l = 0; l < c->n_layer; l++) {
@@ -353,12 +386,40 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
                 lfm_gpu_mm_f16_async(e->gpu, t2, 1, e->ha, E, f->n);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
                 res = b2;
+            } else if (c->kind[l] == L_GDN) {
+                const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
+                const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
+                float *dec = b3, *bet = b3 + (size_t)f->n * Hv;
+                lfm_gpu_gdn_prep_alpha_beta(e->gpu, e->ha, E, L->ssm_alpha, L->ssm_beta,
+                                            L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv);
+                mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
+                lfm_gpu_mm_f16_async(e->gpu, t1, 2, e->ha, E, f->n);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
+                const int gi = f->s->gdn_idx[l];
+                float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
+                float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
+                lfm_gpu_gdn_conv_silu(e->gpu, b0, CC, g_conv, L->conv_t, f->n, CC, c->conv_k);
+                lfm_gpu_gdn_l2_norm_qk(e->gpu, b0, CC, f->n, Hk, S, c->eps, 1.0f / sqrtf((float)S));
+                if (gdn_on_gpu) {
+                    lfm_gpu_gdn_recurrence(e->gpu, b0, CC, b0 + Hk * S, CC, b0 + 2 * Hk * S, CC,
+                                           dec, bet, g_st, b2, DI, f->n, Hk, Hv, S);
+                } else {
+                    lfm_gpu_sync(e->gpu);
+                    ops_gdn_step(f, b0, dec, bet, g_st, b2);
+                }
+                if (pr) { if (gdn_on_gpu) lfm_gpu_sync(e->gpu); PT(conv); }
+                lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, e->ha, DI, NULL, 0, f->n, Hv, S, c->eps);
+                mm_task t2[] = { { &L->out_proj, b0, E } };
+                lfm_gpu_mm_f16_async(e->gpu, t2, 1, e->ha, DI, f->n);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
+                res = b0;
             } else {
                 const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
                 const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
+                const int q_mult = c->q_gate[l] ? 2 : 1;
                 mm_task t1[4];
                 int nt1 = 0;
-                t1[nt1++] = (mm_task){ &L->q, b0, hd_l };
+                t1[nt1++] = (mm_task){ &L->q, b0, q_mult * hd_l };
                 t1[nt1++] = (mm_task){ &L->k, b1, kvd_l };
                 if (L->v.w)    t1[nt1++] = (mm_task){ &L->v, b2, kvd_l };
                 if (L->gate.w) t1[nt1++] = (mm_task){ &L->gate, b3, c->n_head };
@@ -367,14 +428,22 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
                 int a = f->s->attn_idx[l];
                 const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
                 const float *v_in = L->v.w ? b2 : b1;
+                float *q_ptr = b0;
                 const float *g_in = L->gate.w ? b3 : NULL;
-                lfm_gpu_attn_qk_prep_ex(e->gpu, b0, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
-                                        ifreq, f->s->kc[a], f->s->vc[a],
-                                        f->pos0, c->window[l], f->s->cap_a[a],
-                                        f->n, c->n_head, kv_l, d_l, c->eps, c->v_norm);
+                int ld_gate = c->n_head;
+                if (c->q_gate[l]) {
+                    lfm_gpu_split_q_gate(e->gpu, b0, 2 * hd_l, b3, hd_l, f->n, c->n_head, d_l);
+                    q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
+                }
+                const int r_dim = c->window[l] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : d_l)
+                                               : (c->rope_dim > 0 ? c->rope_dim : d_l);
+                lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
+                                          ifreq, f->s->kc[a], f->s->vc[a],
+                                          f->pos0, c->window[l], f->s->cap_a[a],
+                                          f->n, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(qk_prep); }
                 float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
-                lfm_gpu_attn_flash(e->gpu, b0, hd_l, f->s->kc[a], f->s->vc[a], g_in, c->n_head,
+                lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
                                    NULL, hd_l, e->ha, f->pos0, c->window[l], f->s->cap_a[a], sc,
                                    f->n, c->n_head, kv_l, d_l);
                 if (pr) { lfm_gpu_sync(e->gpu); if (c->window[l]) PT(attn_swa); else PT(attn_glob); }
@@ -383,7 +452,9 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
                 if (pr) { lfm_gpu_sync(e->gpu); PT(mm_attn); }
                 res = b0;
             }
-            lfm_gpu_fused_add_rmsnorm_f16(e->gpu, e->x, E, res, E, L->post_attn_norm, L->ffn_norm, e->ha, E, f->n, E, c->eps);
+            const float *post_op_w = L->ffn_norm ? L->post_attn_norm : NULL;
+            const float *ffn_in_w  = L->ffn_norm ? L->ffn_norm : L->post_attn_norm;
+            lfm_gpu_fused_add_rmsnorm_f16(e->gpu, e->x, E, res, E, post_op_w, ffn_in_w, e->ha, E, f->n, E, c->eps);
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
 
             lfm_gpu_gemm_gate_up_act_f16_async(e->gpu, e->ha, E, L->ffn_gate.fp16_b, L->ffn_up.fp16_b, e->hb, FF, f->n, E, FF, c->ffn_act);
@@ -405,6 +476,8 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
     for (int l = 0; l < c->n_layer; l++) {
         const lfm_layer *L = &f->m->layer[l];
         f->L = L; f->layer = l;
+        const float *post_op_w = L->ffn_norm ? L->post_attn_norm : NULL;
+        const float *ffn_in_w  = L->ffn_norm ? L->ffn_norm : L->post_attn_norm;
         ops_norm_quant(f, e->x, E, L->attn_norm); PT(norm_q);
         if (c->kind[l] == L_CONV) {
             mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
@@ -413,44 +486,70 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
             ops_quant(f, b1, E, E); PT(norm_q);
             mm_task t2[] = { { &L->out_proj, b2, E } };
             ops_mm(f, t2, 1); PT(mm_conv);
-            ops_postnorm_res(f, b2, E, L->post_attn_norm); PT(postnorm);
+            ops_postnorm_res(f, b2, E, post_op_w); PT(postnorm);
+        } else if (c->kind[l] == L_GDN) {
+            const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
+            const int Hv = c->ssm_dt_rank, S = c->ssm_d_state;
+            mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
+            ops_mm(f, t1, 2); PT(mm_conv);
+            float *dec = b3, *bet = b3 + (size_t)f->n * Hv;
+            const int gi = f->s->gdn_idx[l];
+            float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
+            float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
+            ops_gdn_prep_alpha_beta(f, dec, bet);
+            ops_gdn_conv_silu_qk(f, b0, g_conv);
+            ops_gdn_step(f, b0, dec, bet, g_st, b2); PT(conv);
+            ops_gdn_norm_gate(f, b2, b1, b0);
+            ops_quant(f, b0, DI, DI); PT(norm_q);
+            mm_task t2[] = { { &L->out_proj, b2, E } };
+            ops_mm(f, t2, 1); PT(mm_conv);
+            ops_postnorm_res(f, b2, E, post_op_w); PT(postnorm);
         } else {
             const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
             const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
+            const int q_mult = c->q_gate[l] ? 2 : 1;
             mm_task t1[4];
             int nt1 = 0;
-            t1[nt1++] = (mm_task){ &L->q, b0, hd_l };
+            t1[nt1++] = (mm_task){ &L->q, b0, q_mult * hd_l };
             t1[nt1++] = (mm_task){ &L->k, b1, kvd_l };
             if (L->v.w)    t1[nt1++] = (mm_task){ &L->v, b2, kvd_l };
             if (L->gate.w) t1[nt1++] = (mm_task){ &L->gate, b3, c->n_head };
             ops_mm(f, t1, nt1);
             const float *v_in = L->v.w ? b2 : b1;
+            float *q_ptr = b0;
             const float *g_in = L->gate.w ? b3 : NULL;
+            int ld_gate = c->n_head;
+            if (c->q_gate[l]) {
+                ops_split_q_gate(f, b0, b3, hd_l);
+                q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
+            }
             if (gpu_pipe) {
                 int a = f->s->attn_idx[l];
                 const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
-                lfm_gpu_attn_qk_prep_ex(e->gpu, b0, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
-                                        ifreq, f->s->kc[a], f->s->vc[a],
-                                        f->pos0, c->window[l], f->s->cap_a[a],
-                                        f->n, c->n_head, kv_l, d_l, c->eps, c->v_norm);
+                const int r_dim = c->window[l] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : d_l)
+                                               : (c->rope_dim > 0 ? c->rope_dim : d_l);
+                lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
+                                          ifreq, f->s->kc[a], f->s->vc[a],
+                                          f->pos0, c->window[l], f->s->cap_a[a],
+                                          f->n, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim);
                 PT(qk_prep);
                 float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
-                lfm_gpu_attn_flash(e->gpu, b0, hd_l, f->s->kc[a], f->s->vc[a], g_in, c->n_head,
+                lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
                                    b2, hd_l, NULL, f->pos0, c->window[l], f->s->cap_a[a], sc,
                                    f->n, c->n_head, kv_l, d_l);
                 if (c->window[l]) PT(attn_swa); else PT(attn_glob);
             } else {
                 PT(mm_attn);
-                ops_qk_prep(f, b0, b1, v_in); PT(qk_prep);
-                ops_attention(f, b0, g_in, b2);              /* out -> b2 [n][hd_l] (v already cached) */
+                ops_qk_prep(f, q_ptr, b1, v_in); PT(qk_prep);
+                ops_attention_ex(f, q_ptr, g_in, ld_gate, b2);
                 if (c->window[l]) PT(attn_swa); else PT(attn_glob);
             }
             ops_quant(f, b2, hd_l, hd_l); PT(norm_q);
             mm_task t2[] = { { &L->o, b0, E } };
             ops_mm(f, t2, 1); PT(mm_attn);
-            ops_postnorm_res(f, b0, E, L->post_attn_norm); PT(postnorm);
+            ops_postnorm_res(f, b0, E, post_op_w); PT(postnorm);
         }
-        ops_norm_quant(f, e->x, E, L->ffn_norm); PT(norm_q);
+        ops_norm_quant(f, e->x, E, ffn_in_w); PT(norm_q);
         mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
         ops_mm(f, t3, 2); PT(mm_ffn);
         ops_act_mul_quant(f, b0, b1, FF, c->ffn_act); PT(silu_q);
@@ -574,6 +673,7 @@ int lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_dra
 /* ---------- checkpoints ---------- */
 lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
     const size_t conv_bytes = conv_state_bytes(s);
+    const size_t gc_bytes = gdn_conv_bytes(s), gm_bytes = gdn_mat_bytes(s), gdn_bytes = gc_bytes + gm_bytes;
     size_t swa_bytes = 0;
     for (int a = 0; a < s->n_attn; a++) {
         if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
@@ -581,12 +681,14 @@ lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
             swa_bytes += 2 * (size_t)cnt * s->kvd_a[a] * (size_t)s->kv_eb;
         }
     }
-    lfm_ckpt *k = malloc(sizeof *k + conv_bytes + swa_bytes);
+    lfm_ckpt *k = malloc(sizeof *k + conv_bytes + gdn_bytes + swa_bytes);
     if (!k) return NULL;
     k->pos = s->pos; k->kv_eb = s->kv_eb; k->hash = s->ph[s->pos];
-    k->conv_bytes = conv_bytes; k->swa_bytes = swa_bytes;
+    k->conv_bytes = conv_bytes; k->gdn_bytes = gdn_bytes; k->swa_bytes = swa_bytes;
     if (conv_bytes > 0 && s->conv) memcpy(k->data, s->conv, conv_bytes);
     uint8_t *dst = k->data + conv_bytes;
+    if (gc_bytes > 0 && s->gdn_conv) { memcpy(dst, s->gdn_conv, gc_bytes); dst += gc_bytes; }
+    if (gm_bytes > 0 && s->gdn)      { memcpy(dst, s->gdn,      gm_bytes); dst += gm_bytes; }
     for (int a = 0; a < s->n_attn; a++) {
         if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
             const size_t row_bytes = s->kvd_a[a] * (size_t)s->kv_eb;
@@ -604,10 +706,14 @@ lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
 }
 int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
     const size_t conv_bytes = conv_state_bytes(s);
-    if (!k || k->conv_bytes != conv_bytes || k->kv_eb != s->kv_eb || k->pos > s->pos || s->ph[k->pos] != k->hash)
+    const size_t gc_bytes = gdn_conv_bytes(s), gm_bytes = gdn_mat_bytes(s), gdn_bytes = gc_bytes + gm_bytes;
+    if (!k || k->conv_bytes != conv_bytes || k->gdn_bytes != gdn_bytes || k->kv_eb != s->kv_eb ||
+        k->pos > s->pos || s->ph[k->pos] != k->hash)
         return -1;
     if (conv_bytes > 0 && s->conv) memcpy(s->conv, k->data, conv_bytes);
     const uint8_t *src = k->data + conv_bytes;
+    if (gc_bytes > 0 && s->gdn_conv) { memcpy(s->gdn_conv, src, gc_bytes); src += gc_bytes; }
+    if (gm_bytes > 0 && s->gdn)      { memcpy(s->gdn,      src, gm_bytes); src += gm_bytes; }
     for (int a = 0; a < s->n_attn; a++) {
         if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
             const size_t row_bytes = s->kvd_a[a] * (size_t)s->kv_eb;
@@ -625,7 +731,7 @@ int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
     return 0;
 }
 int lfm_ckpt_pos(const lfm_ckpt *k) { return k->pos; }
-size_t lfm_ckpt_bytes(const lfm_ckpt *k) { return sizeof *k + k->conv_bytes + k->swa_bytes; }
+size_t lfm_ckpt_bytes(const lfm_ckpt *k) { return sizeof *k + k->conv_bytes + k->gdn_bytes + k->swa_bytes; }
 void lfm_ckpt_free(lfm_ckpt *k) { free(k); }
 
 /* ---------- benchmark helper ---------- */
@@ -655,6 +761,10 @@ void lfm_session_fake_fill(lfm_session *s, int n, uint32_t seed) {
     }
     size_t cf = conv_state_bytes(s) / sizeof(float);
     for (size_t i = 0; i < cf; i++) s->conv[i] = rnd(&st) * 0.1f;
+    size_t gcf = gdn_conv_bytes(s) / sizeof(float);
+    for (size_t i = 0; i < gcf; i++) s->gdn_conv[i] = rnd(&st) * 0.1f;
+    size_t gmf = gdn_mat_bytes(s) / sizeof(float);
+    for (size_t i = 0; i < gmf; i++) s->gdn[i] = rnd(&st) * 0.01f;
     for (int i = 0; i < n; i++) s->ph[i + 1] = (s->ph[i] ^ (uint64_t)(i + 1 + seed)) * FNV_PRIME;
     s->pos = n;
 }

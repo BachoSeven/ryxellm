@@ -236,8 +236,24 @@ static void job_postnorm_res(fw_t *f, int t) {
     const int E = f->c->n_embd;
     const float *src = f->src + (size_t)t * f->ld_src, *w = f->w;
     float *x = f->e->x + (size_t)t * E;
-    float s = 1.0f / sqrtf(sumsq(src, E) / (float)E + f->c->eps);
     const float os = f->scale;
+    if (!w) {
+        int i = 0;
+#if defined(__AVX2__)
+        if (os == 1.0f) {
+            for (; i + 8 <= E; i += 8)
+                _mm256_storeu_ps(x + i, _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(src + i)));
+        } else {
+            __m256 vos = _mm256_set1_ps(os);
+            for (; i + 8 <= E; i += 8)
+                _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(src + i)), vos));
+        }
+#endif
+        if (os == 1.0f) { for (; i < E; i++) x[i] += src[i]; }
+        else             { for (; i < E; i++) x[i] = (x[i] + src[i]) * os; }
+        return;
+    }
+    float s = 1.0f / sqrtf(sumsq(src, E) / (float)E + f->c->eps);
     int i = 0;
 #if defined(__AVX2__)
     __m256 vs = _mm256_set1_ps(s);
@@ -697,10 +713,241 @@ void ops_conv(fw_t *f, const float *in, float *out) {
     pool_run(f->e->pool, conv_job, &j);
 }
 
+/* ---------- Qwen3.5 split_q_gate & Gated DeltaNet (GDN) ---------- */
+static void job_split_q_gate(fw_t *f, int t) {
+    const int H = f->c->n_head, D = lfm_layer_head_dim(f->c, f->layer);
+    const float *sp = f->src + (size_t)t * 2 * H * D;
+    float *dp = f->dst + (size_t)t * f->ld_dst;
+    for (int h = 0; h < H; h++)
+        memcpy(dp + (size_t)h * D, sp + (size_t)h * 2 * D, (size_t)D * sizeof(float));
+}
+void ops_split_q_gate(fw_t *f, const float *src, float *dst, int ld_dst) {
+    if (gpu_pipeline_active(f)) {
+        const int H = f->c->n_head, D = lfm_layer_head_dim(f->c, f->layer);
+        if (lfm_gpu_split_q_gate(f->e->gpu, src, 2 * H * D, dst, ld_dst, f->n, H, D) == 0) return;
+    }
+    f->src = src; f->dst = dst; f->ld_dst = ld_dst;
+    run_tokens(f, job_split_q_gate);
+}
+
+static void job_gdn_prep(fw_t *f, int t) {
+    const lfm_config *c = f->c; const lfm_layer *L = f->L;
+    const int E = c->n_embd, Hv = c->ssm_dt_rank;
+    float xn[MAXK];
+    rmsnorm(f->e->x + (size_t)t * E, L->attn_norm, xn, E, c->eps);
+    float *dec = f->dst + (size_t)t * Hv;
+    float *bet = f->dst + (size_t)f->n * Hv + (size_t)t * Hv;
+    for (int hv = 0; hv < Hv; hv++) {
+        const float *aw = L->ssm_alpha + (size_t)hv * E;
+        const float *bw = L->ssm_beta  + (size_t)hv * E;
+        double sa = 0.0, sb = 0.0;
+        int i = 0;
+#if defined(__AVX2__)
+        __m256 va0 = _mm256_setzero_ps(), va1 = _mm256_setzero_ps();
+        __m256 vb0 = _mm256_setzero_ps(), vb1 = _mm256_setzero_ps();
+        for (; i + 16 <= E; i += 16) {
+            __m256 x0 = _mm256_loadu_ps(xn + i), x1 = _mm256_loadu_ps(xn + i + 8);
+            va0 = _mm256_fmadd_ps(_mm256_loadu_ps(aw + i),     x0, va0);
+            va1 = _mm256_fmadd_ps(_mm256_loadu_ps(aw + i + 8), x1, va1);
+            vb0 = _mm256_fmadd_ps(_mm256_loadu_ps(bw + i),     x0, vb0);
+            vb1 = _mm256_fmadd_ps(_mm256_loadu_ps(bw + i + 8), x1, vb1);
+        }
+        __m256 ha = _mm256_add_ps(va0, va1), hb = _mm256_add_ps(vb0, vb1);
+        __m128 ha4 = _mm_add_ps(_mm256_castps256_ps128(ha), _mm256_extractf128_ps(ha, 1));
+        __m128 hb4 = _mm_add_ps(_mm256_castps256_ps128(hb), _mm256_extractf128_ps(hb, 1));
+        ha4 = _mm_hadd_ps(ha4, ha4); ha4 = _mm_hadd_ps(ha4, ha4);
+        hb4 = _mm_hadd_ps(hb4, hb4); hb4 = _mm_hadd_ps(hb4, hb4);
+        sa = (double)_mm_cvtss_f32(ha4); sb = (double)_mm_cvtss_f32(hb4);
+#endif
+        for (; i < E; i++) { sa += (double)aw[i] * xn[i]; sb += (double)bw[i] * xn[i]; }
+        float ab = (float)sa + L->ssm_dt[hv];
+        float sp = ab > 20.0f ? ab : log1pf(expf(ab));
+        dec[hv] = expf(sp * L->ssm_a[hv]);
+        bet[hv] = 1.0f / (1.0f + expf(-(float)sb));
+    }
+}
+void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet) {
+    (void)bet; /* dec and bet packed back-to-back in dst [n*Hv | n*Hv] */
+    f->dst = dec;
+    run_tokens(f, job_gdn_prep);
+}
+
+typedef struct { fw_t *f; float *qkv, *st; } gdn_conv_j_t;
+static void gdn_conv_range(fw_t *f, float *qkv, float *st, int lo, int hi) {
+    const lfm_config *c = f->c;
+    const int n = f->n, K = c->conv_k, C = c->ssm_conv_channels;
+    const float *cwt = f->L->conv_t;
+    int ch = lo;
+#if defined(__AVX2__)
+    if (cwt) {
+        for (; ch + 8 <= hi; ch += 8) {
+            __m256 hist[16], wv[16];
+            for (int k = 0; k < K; k++) wv[k] = _mm256_loadu_ps(cwt + (size_t)k * C + ch);
+            for (int k = 0; k < K - 1; k++) hist[k] = _mm256_loadu_ps(st + (size_t)k * C + ch);
+            for (int t = 0; t < n; t++) {
+                float *row = qkv + (size_t)t * C + ch;
+                __m256 cur = _mm256_loadu_ps(row);
+                __m256 acc = _mm256_setzero_ps();
+                for (int k = 0; k < K - 1; k++) acc = _mm256_fmadd_ps(wv[k], hist[k], acc);
+                acc = _mm256_fmadd_ps(wv[K - 1], cur, acc);
+                _mm256_storeu_ps(row, silu256_ps(acc));
+                for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
+                hist[K - 2] = cur;
+            }
+            for (int k = 0; k < K - 1; k++) _mm256_storeu_ps(st + (size_t)k * C + ch, hist[k]);
+        }
+    }
+#endif
+    const float *cw = f->L->conv;
+    for (; ch < hi; ch++) {
+        float hist[16]; const float *w = cw + (size_t)ch * K;
+        for (int k = 0; k < K - 1; k++) hist[k] = st[(size_t)k * C + ch];
+        for (int t = 0; t < n; t++) {
+            float cur = qkv[(size_t)t * C + ch], acc = 0.0f;
+            for (int k = 0; k < K - 1; k++) acc = fmaf(w[k], hist[k], acc);
+            acc = fmaf(w[K - 1], cur, acc);
+            qkv[(size_t)t * C + ch] = silu(acc);
+            for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
+            hist[K - 2] = cur;
+        }
+        for (int k = 0; k < K - 1; k++) st[(size_t)k * C + ch] = hist[k];
+    }
+}
+static void gdn_conv_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    gdn_conv_j_t *j = ctx;
+    const int C = j->f->c->ssm_conv_channels;
+    int lo, hi;
+    while (pool_next(j->f->e->pool, C, 256, &lo, &hi))
+        gdn_conv_range(j->f, j->qkv, j->st, lo, hi);
+}
+static void job_gdn_l2_qk(fw_t *f, int t) {
+    const lfm_config *c = f->c;
+    const int Hk = c->ssm_n_group, S = c->ssm_d_state, C = c->ssm_conv_channels;
+    const float qsc = 1.0f / sqrtf((float)S), eps = c->eps;
+    float *row = f->dst + (size_t)t * C;
+    for (int hk2 = 0; hk2 < 2 * Hk; hk2++) {
+        float *vec = row + (size_t)hk2 * S;
+        float inv = (1.0f / sqrtf(sumsq(vec, S) + eps)) * (hk2 < Hk ? qsc : 1.0f);
+        int i = 0;
+#if defined(__AVX2__)
+        __m256 vi = _mm256_set1_ps(inv);
+        for (; i + 8 <= S; i += 8) _mm256_storeu_ps(vec + i, _mm256_mul_ps(_mm256_loadu_ps(vec + i), vi));
+#endif
+        for (; i < S; i++) vec[i] *= inv;
+    }
+}
+void ops_gdn_conv_silu_qk(fw_t *f, float *qkv, float *conv_state) {
+    if (f->n <= 2 || pool_size(f->e->pool) == 1) {
+        gdn_conv_range(f, qkv, conv_state, 0, f->c->ssm_conv_channels);
+    } else {
+        gdn_conv_j_t j = { f, qkv, conv_state };
+        pool_run(f->e->pool, gdn_conv_job, &j);
+    }
+    f->dst = qkv;
+    run_tokens(f, job_gdn_l2_qk);
+}
+
+typedef struct { fw_t *f; const float *qkv, *dec, *bet; float *state, *out; } gdn_step_j_t;
+static void gdn_step_job(void *ctx, int tid, int nth) {
+    gdn_step_j_t *j = ctx; fw_t *f = j->f; const lfm_config *c = f->c;
+    const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state, C = c->ssm_conv_channels;
+    const int n = f->n, qk_off = Hk * S, v_off = 2 * Hk * S;
+    for (int hv = tid; hv < Hv; hv += nth) {
+        const int hk = hv % Hk;
+        float *M = j->state + (size_t)hv * S * S;
+        for (int t = 0; t < n; t++) {
+            const float *qt  = j->qkv + (size_t)t * C + (size_t)hk * S;
+            const float *kt  = j->qkv + (size_t)t * C + qk_off + (size_t)hk * S;
+            const float *vt  = j->qkv + (size_t)t * C + v_off + (size_t)hv * S;
+            const float dec  = j->dec[(size_t)t * Hv + hv];
+            const float bet  = j->bet[(size_t)t * Hv + hv];
+            float *ot = j->out + ((size_t)t * Hv + hv) * S;
+            for (int r = 0; r < S; r++) {
+                float *row = M + (size_t)r * S;
+                float mk = 0.0f, dj, oq = 0.0f;
+#if defined(__AVX2__)
+                __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+                int i = 0;
+                for (; i + 16 <= S; i += 16) {
+                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i),     _mm256_loadu_ps(kt + i),     s0);
+                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 8), _mm256_loadu_ps(kt + i + 8), s1);
+                }
+                __m256 hs = _mm256_add_ps(s0, s1);
+                __m128 h4 = _mm_add_ps(_mm256_castps256_ps128(hs), _mm256_extractf128_ps(hs, 1));
+                h4 = _mm_hadd_ps(h4, h4); h4 = _mm_hadd_ps(h4, h4);
+                mk = _mm_cvtss_f32(h4);
+                for (; i < S; i++) mk += row[i] * kt[i];
+                dj = (vt[r] - dec * mk) * bet;
+                __m256 vdec = _mm256_set1_ps(dec), vdj = _mm256_set1_ps(dj);
+                __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
+                i = 0;
+                for (; i + 16 <= S; i += 16) {
+                    __m256 r0 = _mm256_fmadd_ps(vdec, _mm256_loadu_ps(row + i),     _mm256_mul_ps(vdj, _mm256_loadu_ps(kt + i)));
+                    __m256 r1 = _mm256_fmadd_ps(vdec, _mm256_loadu_ps(row + i + 8), _mm256_mul_ps(vdj, _mm256_loadu_ps(kt + i + 8)));
+                    _mm256_storeu_ps(row + i,     r0);
+                    _mm256_storeu_ps(row + i + 8, r1);
+                    q0 = _mm256_fmadd_ps(r0, _mm256_loadu_ps(qt + i),     q0);
+                    q1 = _mm256_fmadd_ps(r1, _mm256_loadu_ps(qt + i + 8), q1);
+                }
+                __m256 hq = _mm256_add_ps(q0, q1);
+                __m128 q4 = _mm_add_ps(_mm256_castps256_ps128(hq), _mm256_extractf128_ps(hq, 1));
+                q4 = _mm_hadd_ps(q4, q4); q4 = _mm_hadd_ps(q4, q4);
+                oq = _mm_cvtss_f32(q4);
+                for (; i < S; i++) {
+                    float rv = dec * row[i] + dj * kt[i];
+                    row[i] = rv; oq += rv * qt[i];
+                }
+#else
+                for (int i = 0; i < S; i++) mk += row[i] * kt[i];
+                dj = (vt[r] - dec * mk) * bet;
+                for (int i = 0; i < S; i++) {
+                    float rv = dec * row[i] + dj * kt[i];
+                    row[i] = rv; oq += rv * qt[i];
+                }
+#endif
+                ot[r] = oq;
+            }
+        }
+    }
+}
+void ops_gdn_step(fw_t *f, const float *qkv, const float *dec, const float *bet, float *state, float *out) {
+    gdn_step_j_t j = { f, qkv, dec, bet, state, out };
+    pool_run(f->e->pool, gdn_step_job, &j);
+}
+
+static void job_gdn_norm_gate(fw_t *f, int t) {
+    const lfm_config *c = f->c; const lfm_layer *L = f->L;
+    const int Hv = c->ssm_dt_rank, S = c->ssm_d_state, DI = c->ssm_d_inner;
+    const float *op = f->src + (size_t)t * DI, *zp = f->src2 + (size_t)t * DI, *nw = L->ssm_norm;
+    float *dp = f->dst + (size_t)t * DI;
+    for (int hv = 0; hv < Hv; hv++) {
+        const float *o = op + (size_t)hv * S, *z = zp + (size_t)hv * S;
+        float *d = dp + (size_t)hv * S;
+        float inv = 1.0f / sqrtf(sumsq(o, S) / (float)S + c->eps);
+        int i = 0;
+#if defined(__AVX2__)
+        __m256 vinv = _mm256_set1_ps(inv);
+        for (; i + 8 <= S; i += 8) {
+            __m256 ov = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(o + i), vinv), _mm256_loadu_ps(nw + i));
+            __m256 zv = silu256_ps(_mm256_loadu_ps(z + i));
+            _mm256_storeu_ps(d + i, _mm256_mul_ps(ov, zv));
+        }
+#endif
+        for (; i < S; i++) d[i] = (o[i] * inv) * nw[i] * silu(z[i]);
+    }
+}
+void ops_gdn_norm_gate(fw_t *f, const float *o, const float *z, float *dst) {
+    f->src = o; f->src2 = z; f->dst = dst;
+    run_tokens(f, job_gdn_norm_gate);
+}
+
 /* ---------- attention ---------- */
 static void job_qk(fw_t *f, int t) {
     const lfm_config *c = f->c; const lfm_layer *L = f->L;
-    const int H = c->n_head, KV = lfm_layer_kv_head(c, f->layer), D = lfm_layer_head_dim(c, f->layer), h2 = D / 2, p = f->pos0 + t;
+    const int H = c->n_head, KV = lfm_layer_kv_head(c, f->layer), D = lfm_layer_head_dim(c, f->layer), p = f->pos0 + t;
+    const int rd = c->window[f->layer] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : D) : (c->rope_dim > 0 ? c->rope_dim : D);
+    const int r2 = rd / 2;
     float *q = (float *)f->src + (size_t)t * H * D, *k = f->dst + (size_t)t * KV * D;
     const float *v = f->src2 + (size_t)t * KV * D;
     const int a = f->s->attn_idx[f->layer], win = c->window[f->layer], cap_a = f->s->cap_a[a];
@@ -734,24 +981,24 @@ static void job_qk(fw_t *f, int t) {
 
     const double *ifreq = c->window[f->layer] ? f->e->inv_freq_swa : f->e->inv_freq;
     float cs[LFM_MAX_HEAD_DIM / 2], sn[LFM_MAX_HEAD_DIM / 2];
-    for (int j = 0; j < h2; j++) { double a_ang = (double)p * ifreq[j]; cs[j] = (float)cos(a_ang); sn[j] = (float)sin(a_ang); }
+    for (int j = 0; j < r2; j++) { double a_ang = (double)p * ifreq[j]; cs[j] = (float)cos(a_ang); sn[j] = (float)sin(a_ang); }
     for (int hh = 0; hh < H + KV; hh++) {
         float *x = hh < H ? q + (size_t)hh * D : k + (size_t)(hh - H) * D;
         const float *nw = hh < H ? L->q_norm : L->k_norm;
         if (nw) rmsnorm(x, nw, x, D, c->eps);
         int j = 0;
 #if defined(__AVX2__)
-        for (; j + 8 <= h2; j += 8) {
-            __m256 x0 = _mm256_loadu_ps(x + j), x1 = _mm256_loadu_ps(x + j + h2);
+        for (; j + 8 <= r2; j += 8) {
+            __m256 x0 = _mm256_loadu_ps(x + j), x1 = _mm256_loadu_ps(x + j + r2);
             __m256 c0 = _mm256_loadu_ps(cs + j), s0 = _mm256_loadu_ps(sn + j);
             _mm256_storeu_ps(x + j,      _mm256_sub_ps(_mm256_mul_ps(x0, c0), _mm256_mul_ps(x1, s0)));
-            _mm256_storeu_ps(x + j + h2, _mm256_add_ps(_mm256_mul_ps(x0, s0), _mm256_mul_ps(x1, c0)));
+            _mm256_storeu_ps(x + j + r2, _mm256_add_ps(_mm256_mul_ps(x0, s0), _mm256_mul_ps(x1, c0)));
         }
 #endif
-        for (; j < h2; j++) {
-            float x0 = x[j], x1 = x[j + h2];
+        for (; j < r2; j++) {
+            float x0 = x[j], x1 = x[j + r2];
             x[j] = x0 * cs[j] - x1 * sn[j];
-            x[j + h2] = x0 * sn[j] + x1 * cs[j];
+            x[j + r2] = x0 * sn[j] + x1 * cs[j];
         }
     }
     if (f->s->kv_eb == 2) {
@@ -1087,25 +1334,33 @@ static inline void attn_merge_4h(int nh, int D, float *m_tot, float *l_tot, floa
     }
 }
 
-static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const float *gate,
+static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const float *gate, int ld_gate,
                                      const float *l_tot, float acc_tot[][LFM_MAX_HEAD_DIM], float *out) {
+    const int elem_gate = (gate && ld_gate > H);
     for (int r = 0; r < nh; r++) {
-        const float g = gate ? (1.0f / (1.0f + expf(-gate[(size_t)t * H + h0 + r]))) : 1.0f;
-        const float sc = g / l_tot[r];
         float *o = out + ((size_t)t * H + h0 + r) * D;
-        int d = 0;
+        if (elem_gate) {
+            const float sc = 1.0f / l_tot[r];
+            const float *gp = gate + (size_t)t * ld_gate + (size_t)(h0 + r) * 2 * D + D;
+            for (int d = 0; d < D; d++)
+                o[d] = acc_tot[r][d] * sc * (1.0f / (1.0f + expf(-gp[d])));
+        } else {
+            const float g = gate ? (1.0f / (1.0f + expf(-gate[(size_t)t * H + h0 + r]))) : 1.0f;
+            const float sc = g / l_tot[r];
+            int d = 0;
 #if defined(__AVX2__)
-        __m256 vsc = _mm256_set1_ps(sc);
-        for (; d + 8 <= D; d += 8)
-            _mm256_storeu_ps(o + d, _mm256_mul_ps(_mm256_loadu_ps(acc_tot[r] + d), vsc));
+            __m256 vsc = _mm256_set1_ps(sc);
+            for (; d + 8 <= D; d += 8)
+                _mm256_storeu_ps(o + d, _mm256_mul_ps(_mm256_loadu_ps(acc_tot[r] + d), vsc));
 #endif
-        for (; d < D; d++) o[d] = acc_tot[r][d] * sc;
+            for (; d < D; d++) o[d] = acc_tot[r][d] * sc;
+        }
     }
 }
 
 typedef struct {
     fw_t *f; const float *q, *gate; float *out;
-    int a, win, cap_a, gpk, NG, n_chunks, n_tb;
+    int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate;
     float scale;
 } aj_t;
 
@@ -1160,7 +1415,7 @@ static void attn_pp_global_job(void *c, int tid, int nth) {
                     if (has[u]) attn_merge_4h(nh, D, m_tot[u], l_tot[u], acc_tot[u], m_c[u], l_c[u], acc_c[u], &init[u]);
             }
             for (int u = 0; u < bt; u++)
-                attn_write_out_4h(H, D, tb + u, h0, nh, j->gate, l_tot[u], acc_tot[u], j->out);
+                attn_write_out_4h(H, D, tb + u, h0, nh, j->gate, j->ld_gate, l_tot[u], acc_tot[u], j->out);
         }
     }
 }
@@ -1189,7 +1444,7 @@ static void attn_local_job(void *c, int tid, int nth) {
                 attn_chunk_tile(f, j->a, j->win, j->cap_a, kvh, h0, nh, t, 1, kp_lo, kp_hi, j->q, j->scale, m_c, l_c, acc_c, has);
                 if (has[0]) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, m_c[0], l_c[0], acc_c[0], &init);
             }
-            attn_write_out_4h(H, D, t, h0, nh, j->gate, l_tot, acc_tot, j->out);
+            attn_write_out_4h(H, D, t, h0, nh, j->gate, j->ld_gate, l_tot, acc_tot, j->out);
         }
     }
 }
@@ -1214,18 +1469,18 @@ static void attn_tg_reduce_job(void *c, int tid, int nth) {
                 }
                 attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, m_c, l_c, acc_c, &init);
             }
-            attn_write_out_4h(H, D, 0, h0, nh, j->gate, l_tot, acc_tot, j->out);
+            attn_write_out_4h(H, D, 0, h0, nh, j->gate, j->ld_gate, l_tot, acc_tot, j->out);
         }
     }
 }
 
-void ops_attention(fw_t *f, const float *q, const float *gate, float *out) {
+void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, float *out) {
     const lfm_config *cf = f->c;
     const int H = cf->n_head, KV = lfm_layer_kv_head(cf, f->layer), D = lfm_layer_head_dim(cf, f->layer), grp = H / KV;
     const int a = f->s->attn_idx[f->layer], win = cf->window[f->layer], cap_a = f->s->cap_a[a];
     const int gpk = (grp + 3) / 4, NG = KV * gpk;
     const float scale = cf->attn_scale > 0.0f ? cf->attn_scale : 1.0f / sqrtf((float)D);
-    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, scale };
+    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, scale };
     if (win == 0 && f->n == 1) {
         const int nch = (f->pos0 + 1 + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
         if (nch > 1 && pool_size(f->e->pool) > 1) {
@@ -1241,4 +1496,8 @@ void ops_attention(fw_t *f, const float *q, const float *gate, float *out) {
         return;
     }
     pool_run(f->e->pool, attn_local_job, &j);
+}
+
+void ops_attention(fw_t *f, const float *q, const float *gate, float *out) {
+    ops_attention_ex(f, q, gate, f->c->n_head, out);
 }

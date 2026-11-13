@@ -53,13 +53,15 @@ struct lfm_session {
     lfm_engine *e;
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
     int kv_eb;                 /* bytes per KV element: 2 (FP16) or 4 (FP32) */
-    int n_conv, n_attn, conv_is_gpu;
+    int n_conv, n_gdn, n_attn, conv_is_gpu, gdn_is_gpu;
     float *conv;               /* [n_conv][(K-1)*E] */
+    float *gdn;                /* [n_gdn][Hv * S * S] */
+    float *gdn_conv;           /* [n_gdn][(K-1) * C] */
     void **kc, **vc;           /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */
     int *kc_is_gpu, *vc_is_gpu;/* USM tracking per attention layer */
     int *cap_a, *win_a;        /* per attention layer: ring/global slot capacity & window size */
     size_t *kvd_a;             /* per attention layer: KV * D elements per slot */
-    int *conv_idx, *attn_idx;  /* layer -> index in conv[] / kc[] */
+    int *conv_idx, *gdn_idx, *attn_idx; /* layer -> index in conv[] / gdn[] / kc[] */
     float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
     int max_chunks;
     uint64_t *ph;              /* prefix hashes, cap+1 */
@@ -68,7 +70,7 @@ struct lfm_session {
 struct lfm_ckpt {
     int pos, kv_eb;
     uint64_t hash;
-    size_t conv_bytes, swa_bytes;
+    size_t conv_bytes, gdn_bytes, swa_bytes;
     uint8_t data[];
 };
 
@@ -93,8 +95,14 @@ void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, f
 void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
 void ops_mm(fw_t *f, const mm_task *t, int nt);
 void ops_conv(fw_t *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
+void ops_split_q_gate(fw_t *f, const float *src, float *dst, int ld_dst);
+void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet);
+void ops_gdn_conv_silu_qk(fw_t *f, float *qkv, float *conv_state);
+void ops_gdn_step(fw_t *f, const float *qkv, const float *dec, const float *bet, float *state, float *out);
+void ops_gdn_norm_gate(fw_t *f, const float *o, const float *z, float *dst);
 void ops_qk_prep(fw_t *f, float *q, float *k, const float *v);                  /* norm+rope, write cache */
 void ops_attention(fw_t *f, const float *q, const float *gate, float *out);
+void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, float *out);
 void ops_act_mul_quant(fw_t *f, const float *g, const float *u, int ld, lfm_act act);
 void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld);
 void ops_head(fw_t *f, float *logits);                                          /* last token of chunk */
