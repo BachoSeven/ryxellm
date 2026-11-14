@@ -99,6 +99,7 @@ class ModelSpec:
     label: str
     path: Path
     filename: str
+    resolved_filename: str
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,9 @@ class TgSummaryRow:
     pp_tps: float
     tg_tps: float
     wall_s: float
+    tg_target: int = 0
+    ctx_size: int = 0
+    think: bool = True
 
 
 def setup_logging(verbose: bool) -> None:
@@ -199,12 +203,13 @@ def infer_model_label(path: Path) -> str:
 def parse_model_spec(raw: str) -> ModelSpec:
     if "=" in raw and not Path(raw).exists():
         label, path_str = raw.split("=", 1)
-        p = Path(path_str).expanduser().resolve()
+        p = Path(os.path.abspath(os.path.expanduser(path_str)))
         lbl = label.strip() or infer_model_label(p)
     else:
-        p = Path(raw).expanduser().resolve()
+        p = Path(os.path.abspath(os.path.expanduser(raw)))
         lbl = infer_model_label(p)
-    return ModelSpec(label=lbl, path=p, filename=p.name)
+    resolved_name = p.resolve().name if p.exists() else p.name
+    return ModelSpec(label=lbl, path=p, filename=p.name, resolved_filename=resolved_name)
 
 
 def resolve_executable(candidate: Path, names: tuple[str, ...]) -> Path | None:
@@ -301,6 +306,7 @@ def build_backend_env(base_env: dict[str, str], bin_dir: Path) -> dict[str, str]
 def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
     backends: list[BackendSpec] = []
     base_env = dict(os.environ)
+    llama_env: dict[str, str] | None = None
 
     if args.lfmolith is not None:
         lfm_bin = Path(args.lfmolith).expanduser().resolve()
@@ -333,8 +339,10 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
         if server_bin is None and args.tg_tokens > 0:
             raise SystemExit(f"error: could not locate llama-server under {p} for {key} (--tg-tokens > 0)")
 
-        env = load_oneapi_env(args.oneapi_setvars, base_env) if key == "llama-sycl" else dict(base_env)
-        env = build_backend_env(env, bench_bin.parent)
+        if llama_env is None:
+            # Both build-vulkan and build-sycl-full link against Intel oneAPI MKL shared libs.
+            llama_env = load_oneapi_env(args.oneapi_setvars, base_env)
+        env = build_backend_env(llama_env, bench_bin.parent)
         commit = find_git_commit(bench_bin) or find_git_commit(p) or probe_llama_version_commit(bench_bin, env)
         backends.append(
             BackendSpec(
@@ -372,16 +380,35 @@ def parse_lfmolith_bench_line(line: str) -> tuple[int, int, float, int, float] |
     )
 
 
+def _extract_llama_bench_payload(raw_text: str) -> list[dict[str, object]]:
+    decoder = json.JSONDecoder()
+    candidates: list[list[dict[str, object]]] = []
+    idx = 0
+    n = len(raw_text)
+    while idx < n:
+        pos_arr = raw_text.find("[", idx)
+        pos_obj = raw_text.find("{", idx)
+        starts = [p for p in (pos_arr, pos_obj) if p >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            obj, end = decoder.raw_decode(raw_text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        items = [obj] if isinstance(obj, dict) else (obj if isinstance(obj, list) else [])
+        dict_items = [x for x in items if isinstance(x, dict) and ("n_prompt" in x or "avg_ts" in x)]
+        if dict_items:
+            candidates.append(dict_items)
+        idx = max(end, start + 1)
+    if candidates:
+        return candidates[-1]
+    raise json.JSONDecodeError("no llama-bench JSON payload found", raw_text, 0)
+
+
 def parse_llama_bench_json(raw_json: str, backend: BackendSpec, model: ModelSpec, default_depth: int) -> list[PpRow]:
-    text = raw_json.strip()
-    idx_arr = text.find("[")
-    idx_obj = text.find("{")
-    starts = [i for i in (idx_arr, idx_obj) if i >= 0]
-    if starts:
-        text = text[min(starts) :]
-    data = json.loads(text)
-    if isinstance(data, dict):
-        data = [data]
+    data = _extract_llama_bench_payload(raw_json)
     rows: list[PpRow] = []
     for entry in data:
         n_prompt = int(entry.get("n_prompt", 0))
@@ -416,138 +443,165 @@ def parse_llama_bench_json(raw_json: str, backend: BackendSpec, model: ModelSpec
 def run_pp_lfmolith(
     backend: BackendSpec,
     model: ModelSpec,
-    pp_sizes: list[int],
-    depths: list[int],
+    missing_pairs: list[tuple[int, int]],
     reps: int,
     threads: int,
+    out_dir: Path,
     progress: Progress,
     stage_task: TaskID,
     overall_task: TaskID,
 ) -> list[PpRow]:
     rows: list[PpRow] = []
-    depth_arg = ",".join(str(d) for d in depths)
-    for pp_sz in pp_sizes:
-        cmd = [
-            str(backend.bench_bin),
-            "bench",
-            str(model.path),
-            "--pp",
-            str(pp_sz),
-            "--tg",
-            "0",
-            "--depth",
-            depth_arg,
-            "--reps",
-            str(reps),
-        ]
-        if threads > 0:
-            cmd.extend(["-t", str(threads)])
-        cmd.extend(backend.extra_args)
+    by_pp: dict[int, list[int]] = {}
+    for pp_sz, d_v in missing_pairs:
+        by_pp.setdefault(pp_sz, []).append(d_v)
 
-        progress.update(stage_task, description=f"[cyan]{backend.key}[/cyan] pp={pp_sz} depths={depth_arg}")
-        LOG.debug("Running: %s", " ".join(cmd))
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=backend.env,
-        )
-        assert proc.stdout is not None
-        collected: list[str] = []
-        for line in proc.stdout:
-            collected.append(line.rstrip())
-            LOG.debug("[%s] %s", backend.key, line.rstrip())
-            parsed = parse_lfmolith_bench_line(line)
-            if parsed is not None:
-                depth_v, pp_v, pp_tps, _, _ = parsed
-                rows.append(
-                    PpRow(
-                        backend=backend.key,
-                        commit=backend.commit,
-                        model=model.label,
-                        model_file=model.filename,
-                        pp_size=pp_v,
-                        depth=depth_v,
-                        reps=reps,
-                        tps_median=round(pp_tps, 3),
-                        tps_std=0.0,
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model.label)
+    log_path = out_dir / "logs" / f"pp_{backend.key}_{backend.commit}_{safe_model}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log_f:
+        for pp_sz, depth_list in by_pp.items():
+            depth_arg = ",".join(str(d) for d in depth_list)
+            cmd = [
+                str(backend.bench_bin),
+                "bench",
+                str(model.path),
+                "--pp",
+                str(pp_sz),
+                "--tg",
+                "0",
+                "--depth",
+                depth_arg,
+                "--reps",
+                str(reps),
+            ]
+            if threads > 0:
+                cmd.extend(["-t", str(threads)])
+            cmd.extend(backend.extra_args)
+
+            progress.update(stage_task, description=f"[cyan]{backend.key}[/cyan] pp={pp_sz} depths={depth_arg}")
+            LOG.debug("Running: %s", " ".join(cmd))
+            log_f.write(f"$ {' '.join(cmd)}\n")
+            log_f.flush()
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=backend.env,
+            )
+            assert proc.stdout is not None
+            collected: list[str] = []
+            for line in proc.stdout:
+                sline = line.rstrip()
+                collected.append(sline)
+                log_f.write(sline + "\n")
+                LOG.debug("[%s] %s", backend.key, sline)
+                parsed = parse_lfmolith_bench_line(line)
+                if parsed is not None:
+                    depth_v, pp_v, pp_tps, _, _ = parsed
+                    rows.append(
+                        PpRow(
+                            backend=backend.key,
+                            commit=backend.commit,
+                            model=model.label,
+                            model_file=model.filename,
+                            pp_size=pp_v,
+                            depth=depth_v,
+                            reps=reps,
+                            tps_median=round(pp_tps, 3),
+                            tps_std=0.0,
+                        )
                     )
-                )
-                LOG.info(
-                    "  pp | %-12s | %-24s | d=%-4d pp=%-4d -> %.2f tok/s",
-                    backend.key,
-                    model.label,
-                    depth_v,
-                    pp_v,
-                    pp_tps,
-                )
-                progress.advance(stage_task, 1)
-                progress.advance(overall_task, 1)
+                    LOG.info(
+                        "  pp | %-12s | %-24s | d=%-4d pp=%-4d -> %.2f tok/s",
+                        backend.key,
+                        model.label,
+                        depth_v,
+                        pp_v,
+                        pp_tps,
+                    )
+                    progress.advance(stage_task, 1)
+                    progress.advance(overall_task, 1)
 
-        rc = proc.wait()
-        if rc != 0:
-            tail = "\n".join(collected[-20:])
-            raise RuntimeError(f"lfmolith bench failed (rc={rc}):\n{tail}")
+            log_f.flush()
+            rc = proc.wait()
+            if rc != 0:
+                tail = "\n".join(collected[-20:])
+                raise RuntimeError(f"lfmolith bench failed (rc={rc}):\n{tail}")
     return rows
 
 
 def run_pp_llama_bench(
     backend: BackendSpec,
     model: ModelSpec,
-    pp_sizes: list[int],
-    depths: list[int],
+    missing_pairs: list[tuple[int, int]],
     reps: int,
     threads: int,
+    out_dir: Path,
     progress: Progress,
     stage_task: TaskID,
     overall_task: TaskID,
 ) -> list[PpRow]:
     rows: list[PpRow] = []
-    pp_arg = ",".join(str(p) for p in pp_sizes)
-    for depth_v in depths:
-        cmd = [
-            str(backend.bench_bin),
-            "-m",
-            str(model.path),
-            "-p",
-            pp_arg,
-            "-n",
-            "0",
-            "-d",
-            str(depth_v),
-            "-r",
-            str(reps),
-            "-o",
-            "json",
-        ]
-        if threads > 0:
-            cmd.extend(["-t", str(threads)])
-        cmd.extend(backend.extra_args)
+    by_depth: dict[int, list[int]] = {}
+    for pp_sz, d_v in missing_pairs:
+        by_depth.setdefault(d_v, []).append(pp_sz)
 
-        progress.update(stage_task, description=f"[cyan]{backend.key}[/cyan] llama-bench d={depth_v} pp={pp_arg}")
-        LOG.debug("Running: %s", " ".join(cmd))
-        res = subprocess.run(cmd, capture_output=True, text=True, env=backend.env)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"{backend.key} llama-bench failed (rc={res.returncode}):\n{res.stderr.strip()}\n{res.stdout.strip()}"
-            )
-        parsed = parse_llama_bench_json(res.stdout, backend, model, default_depth=depth_v)
-        for row in parsed:
-            rows.append(row)
-            LOG.info(
-                "  pp | %-12s | %-24s | d=%-4d pp=%-4d -> %.2f tok/s (std %.2f)",
-                backend.key,
-                model.label,
-                row.depth,
-                row.pp_size,
-                row.tps_median,
-                row.tps_std,
-            )
-        step_inc = len(parsed) if parsed else len(pp_sizes)
-        progress.advance(stage_task, step_inc)
-        progress.advance(overall_task, step_inc)
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model.label)
+    log_path = out_dir / "logs" / f"pp_{backend.key}_{backend.commit}_{safe_model}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log_f:
+        for depth_v, pp_list in by_depth.items():
+            pp_arg = ",".join(str(p) for p in pp_list)
+            cmd = [
+                str(backend.bench_bin),
+                "-m",
+                str(model.path),
+                "-p",
+                pp_arg,
+                "-n",
+                "0",
+                "-d",
+                str(depth_v),
+                "-r",
+                str(reps),
+                "-o",
+                "json",
+            ]
+            if threads > 0:
+                cmd.extend(["-t", str(threads)])
+            cmd.extend(backend.extra_args)
+
+            progress.update(stage_task, description=f"[cyan]{backend.key}[/cyan] llama-bench d={depth_v} pp={pp_arg}")
+            LOG.debug("Running: %s", " ".join(cmd))
+            log_f.write(f"$ {' '.join(cmd)}\n")
+            res = subprocess.run(cmd, capture_output=True, text=True, env=backend.env)
+            if res.stderr:
+                log_f.write(res.stderr + "\n")
+            if res.stdout:
+                log_f.write(res.stdout + "\n")
+            log_f.flush()
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"{backend.key} llama-bench failed (rc={res.returncode}):\n{res.stderr.strip()}\n{res.stdout.strip()}"
+                )
+            parsed = parse_llama_bench_json(res.stdout, backend, model, default_depth=depth_v)
+            for row in parsed:
+                rows.append(row)
+                LOG.info(
+                    "  pp | %-12s | %-24s | d=%-4d pp=%-4d -> %.2f tok/s (std %.2f)",
+                    backend.key,
+                    model.label,
+                    row.depth,
+                    row.pp_size,
+                    row.tps_median,
+                    row.tps_std,
+                )
+            step_inc = len(parsed) if parsed else len(pp_list)
+            progress.advance(stage_task, step_inc)
+            progress.advance(overall_task, step_inc)
     return rows
 
 
@@ -911,6 +965,9 @@ def run_tg_server_stream(
             pp_tps=round(last_pp_tps, 2),
             tg_tps=round(agg_tg_tps, 2),
             wall_s=round(total_wall_s, 2),
+            tg_target=tg_target,
+            ctx_size=ctx_size,
+            think=think,
         )
         return trace_rows, summary
     finally:
@@ -944,9 +1001,39 @@ def write_tg_summary_csv(path: Path, rows: Iterable[TgSummaryRow]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["backend", "commit", "model", "model_file", "prompt_tokens", "gen_tokens", "pp_tps", "tg_tps", "wall_s"])
+        w.writerow(
+            [
+                "backend",
+                "commit",
+                "model",
+                "model_file",
+                "prompt_tokens",
+                "gen_tokens",
+                "pp_tps",
+                "tg_tps",
+                "wall_s",
+                "tg_target",
+                "ctx_size",
+                "think",
+            ]
+        )
         for r in rows:
-            w.writerow([r.backend, r.commit, r.model, r.model_file, r.prompt_tokens, r.gen_tokens, r.pp_tps, r.tg_tps, r.wall_s])
+            w.writerow(
+                [
+                    r.backend,
+                    r.commit,
+                    r.model,
+                    r.model_file,
+                    r.prompt_tokens,
+                    r.gen_tokens,
+                    r.pp_tps,
+                    r.tg_tps,
+                    r.wall_s,
+                    r.tg_target,
+                    r.ctx_size,
+                    int(r.think),
+                ]
+            )
 
 
 def read_pp_csvs(paths: Iterable[Path]) -> list[PpRow]:
@@ -992,6 +1079,104 @@ def read_tg_trace_csvs(paths: Iterable[Path]) -> list[TgTraceRow]:
                     )
                 )
     return out
+
+
+def read_tg_summary_csvs(paths: Iterable[Path]) -> list[TgSummaryRow]:
+    out: list[TgSummaryRow] = []
+    for p in paths:
+        with p.open("r", newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                think_raw = str(row.get("think", "1")).strip().lower()
+                think_val = think_raw not in ("0", "false", "no")
+                out.append(
+                    TgSummaryRow(
+                        backend=row["backend"],
+                        commit=row["commit"],
+                        model=row["model"],
+                        model_file=row["model_file"],
+                        prompt_tokens=int(row["prompt_tokens"]),
+                        gen_tokens=int(row["gen_tokens"]),
+                        pp_tps=float(row["pp_tps"]),
+                        tg_tps=float(row["tg_tps"]),
+                        wall_s=float(row["wall_s"]),
+                        tg_target=int(row.get("tg_target") or 0),
+                        ctx_size=int(row.get("ctx_size") or 0),
+                        think=think_val,
+                    )
+                )
+    return out
+
+
+def build_model_alias_map(models: Iterable[ModelSpec]) -> dict[str, tuple[str, str]]:
+    aliases: dict[str, tuple[str, str]] = {}
+    for m in models:
+        aliases[m.filename] = (m.label, m.filename)
+        aliases[m.resolved_filename] = (m.label, m.filename)
+    return aliases
+
+
+def dedup_pp_rows(rows: Iterable[PpRow], aliases: dict[str, tuple[str, str]]) -> tuple[list[PpRow], bool]:
+    by_key: dict[tuple[str, str, str, int, int, int], PpRow] = {}
+    changed = False
+    for r in rows:
+        label, fname = aliases.get(r.model_file, (r.model, r.model_file))
+        if label != r.model or fname != r.model_file:
+            changed = True
+            r = PpRow(r.backend, r.commit, label, fname, r.pp_size, r.depth, r.reps, r.tps_median, r.tps_std)
+        key = (r.backend, r.commit, r.model_file, r.pp_size, r.depth, r.reps)
+        if key in by_key:
+            changed = True
+        by_key[key] = r
+    return list(by_key.values()), changed
+
+
+def dedup_tg_trace_rows(
+    rows: Iterable[TgTraceRow], aliases: dict[str, tuple[str, str]]
+) -> tuple[list[TgTraceRow], bool]:
+    by_key: dict[tuple[str, str, str, int, int], TgTraceRow] = {}
+    changed = False
+    for r in rows:
+        label, fname = aliases.get(r.model_file, (r.model, r.model_file))
+        if label != r.model or fname != r.model_file:
+            changed = True
+            r = TgTraceRow(
+                r.backend, r.commit, label, fname, r.turn, r.gen_tok, r.ctx_pos, r.dt_ms, r.tps, r.rolling_tps, r.avg_tps, r.phase
+            )
+        key = (r.backend, r.commit, r.model_file, r.turn, r.gen_tok)
+        if key in by_key:
+            changed = True
+        by_key[key] = r
+    return list(by_key.values()), changed
+
+
+def dedup_tg_summary_rows(
+    rows: Iterable[TgSummaryRow], aliases: dict[str, tuple[str, str]]
+) -> tuple[list[TgSummaryRow], bool]:
+    by_key: dict[tuple[str, str, str, int, int, bool], TgSummaryRow] = {}
+    changed = False
+    for s in rows:
+        label, fname = aliases.get(s.model_file, (s.model, s.model_file))
+        if label != s.model or fname != s.model_file:
+            changed = True
+            s = TgSummaryRow(
+                s.backend,
+                s.commit,
+                label,
+                fname,
+                s.prompt_tokens,
+                s.gen_tokens,
+                s.pp_tps,
+                s.tg_tps,
+                s.wall_s,
+                s.tg_target,
+                s.ctx_size,
+                s.think,
+            )
+        key = (s.backend, s.commit, s.model_file, s.tg_target, s.ctx_size, s.think)
+        if key in by_key:
+            changed = True
+        by_key[key] = s
+    return list(by_key.values()), changed
 
 
 def _minimal_config(chart: alt.TopLevelMixin) -> alt.TopLevelMixin:
@@ -1373,6 +1558,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Rolling median window in tokens for TG trace smoothing (default: 32)",
     )
     p.add_argument(
+        "--cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Reuse cached CSV entries matching (backend, commit, model, matrix key); --no-cache forces re-run (default: --cache)",
+    )
+    p.add_argument(
         "--plot-only",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -1438,11 +1629,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.plot_only:
         pp_csvs = list(args.csv_pp) if args.csv_pp else sorted(out_dir.glob("pp_*.csv"))
         tg_csvs = list(args.csv_tg) if args.csv_tg else sorted(p for p in out_dir.glob("tg_*.csv") if not p.name.startswith("tg_summary_"))
+        sum_csvs = sorted(out_dir.glob("tg_summary_*.csv")) if not args.csv_tg else []
         if not pp_csvs and not tg_csvs:
             raise SystemExit(f"error: no pp_*.csv or tg_*.csv files found in {out_dir}")
         LOG.info("Plot-only mode: loading %d PP CSV(s) and %d TG CSV(s)", len(pp_csvs), len(tg_csvs))
-        pp_rows_all = read_pp_csvs(pp_csvs)
-        tg_rows_all = read_tg_trace_csvs(tg_csvs)
+        models = [parse_model_spec(raw) for raw in args.models] if args.models else []
+        aliases = build_model_alias_map(models)
+        pp_rows_all, _ = dedup_pp_rows(read_pp_csvs(pp_csvs), aliases)
+        tg_rows_all, _ = dedup_tg_trace_rows(read_tg_trace_csvs(tg_csvs), aliases)
+        tg_summaries_all, _ = dedup_tg_summary_rows(read_tg_summary_csvs(sum_csvs), aliases)
+        if models:
+            wanted_files = {m.filename for m in models}
+            pp_rows_all = [r for r in pp_rows_all if r.model_file in wanted_files]
+            tg_rows_all = [r for r in tg_rows_all if r.model_file in wanted_files]
+            tg_summaries_all = [s for s in tg_summaries_all if s.model_file in wanted_files]
         snap_tag = find_git_commit(REPO_ROOT) or "snapshot"
     else:
         if not args.models:
@@ -1451,12 +1651,14 @@ def main(argv: list[str] | None = None) -> int:
         for m in models:
             if not m.path.is_file():
                 raise SystemExit(f"error: model file not found: {m.path}")
+        aliases = build_model_alias_map(models)
 
         pp_sizes = parse_int_list(args.pp_sizes, "--pp-sizes")
         pp_depths = parse_int_list(args.pp_depths, "--pp-depths")
         backends = resolve_backends(args)
+        server_ctx = max(args.ctx, args.tg_tokens + 768)
 
-        LOG.info("Output directory: %s", out_dir)
+        LOG.info("Output directory: %s (cache=%s)", out_dir, "on" if args.cache else "off")
         for b in backends:
             LOG.info("Backend %-13s commit=%-8s bench=%s", b.key, b.commit, b.bench_bin)
         for m in models:
@@ -1466,9 +1668,33 @@ def main(argv: list[str] | None = None) -> int:
         tg_steps_per_pair = 1 if args.tg_tokens > 0 else 0
         total_overall_steps = len(backends) * len(models) * (pp_cells_per_pair + tg_steps_per_pair)
 
-        pp_by_backend: dict[str, list[PpRow]] = {b.key: [] for b in backends}
-        tg_by_backend: dict[str, list[TgTraceRow]] = {b.key: [] for b in backends}
-        tg_sum_by_backend: dict[str, list[TgSummaryRow]] = {b.key: [] for b in backends}
+        pp_by_backend: dict[str, list[PpRow]] = {}
+        tg_by_backend: dict[str, list[TgTraceRow]] = {}
+        tg_sum_by_backend: dict[str, list[TgSummaryRow]] = {}
+
+        for b in backends:
+            pp_path = out_dir / f"pp_{b.key}_{b.commit}.csv"
+            tg_path = out_dir / f"tg_{b.key}_{b.commit}.csv"
+            sum_path = out_dir / f"tg_summary_{b.key}_{b.commit}.csv"
+
+            raw_pp = read_pp_csvs([pp_path]) if pp_path.is_file() else []
+            raw_tg = read_tg_trace_csvs([tg_path]) if tg_path.is_file() else []
+            raw_sum = read_tg_summary_csvs([sum_path]) if sum_path.is_file() else []
+
+            dedup_pp, pp_chg = dedup_pp_rows(raw_pp, aliases)
+            dedup_tg, tg_chg = dedup_tg_trace_rows(raw_tg, aliases)
+            dedup_sum, sum_chg = dedup_tg_summary_rows(raw_sum, aliases)
+
+            if pp_chg and dedup_pp:
+                write_pp_csv(pp_path, dedup_pp)
+            if tg_chg and dedup_tg:
+                write_tg_trace_csv(tg_path, dedup_tg)
+            if sum_chg and dedup_sum:
+                write_tg_summary_csv(sum_path, dedup_sum)
+
+            pp_by_backend[b.key] = dedup_pp
+            tg_by_backend[b.key] = dedup_tg
+            tg_sum_by_backend[b.key] = dedup_sum
 
         progress = Progress(
             SpinnerColumn(),
@@ -1486,21 +1712,51 @@ def main(argv: list[str] | None = None) -> int:
             stage_task = progress.add_task("Idle", total=1)
 
             for b in backends:
+                pp_path = out_dir / f"pp_{b.key}_{b.commit}.csv"
+                tg_path = out_dir / f"tg_{b.key}_{b.commit}.csv"
+                sum_path = out_dir / f"tg_summary_{b.key}_{b.commit}.csv"
+
                 for m in models:
                     LOG.info("=== Benchmarking %s (%s) on %s ===", b.display_name, b.commit, m.label)
                     progress.reset(stage_task, total=pp_cells_per_pair, description=f"[cyan]{b.key}[/cyan] PP sweep: {m.label}")
-                    if b.key == "lfmolith":
-                        pp_rows = run_pp_lfmolith(
-                            b, m, pp_sizes, pp_depths, args.reps, args.threads, progress, stage_task, overall_task
-                        )
+
+                    existing_pp_keys = {
+                        (r.backend, r.commit, r.model_file, r.pp_size, r.depth, r.reps)
+                        for r in pp_by_backend[b.key]
+                    }
+                    all_pairs = [(p_sz, d_v) for d_v in pp_depths for p_sz in pp_sizes]
+                    if args.cache:
+                        missing_pairs = [
+                            (p_sz, d_v)
+                            for (p_sz, d_v) in all_pairs
+                            if (b.key, b.commit, m.filename, p_sz, d_v, args.reps) not in existing_pp_keys
+                        ]
                     else:
-                        pp_rows = run_pp_llama_bench(
-                            b, m, pp_sizes, pp_depths, args.reps, args.threads, progress, stage_task, overall_task
+                        missing_pairs = list(all_pairs)
+
+                    cached_pp_cnt = len(all_pairs) - len(missing_pairs)
+                    if cached_pp_cnt > 0:
+                        LOG.info(
+                            "  pp cache hit | %-12s | %-24s | %d/%d matrix cells already cached",
+                            b.key,
+                            m.label,
+                            cached_pp_cnt,
+                            len(all_pairs),
                         )
-                    pp_by_backend[b.key].extend(pp_rows)
-                    pp_rows_all.extend(pp_rows)
-                    # Checkpoint CSVs incrementally after each model so partial runs are never lost.
-                    write_pp_csv(out_dir / f"pp_{b.key}_{b.commit}.csv", pp_by_backend[b.key])
+                        progress.advance(stage_task, cached_pp_cnt)
+                        progress.advance(overall_task, cached_pp_cnt)
+
+                    if missing_pairs:
+                        if b.key == "lfmolith":
+                            new_pp = run_pp_lfmolith(
+                                b, m, missing_pairs, args.reps, args.threads, out_dir, progress, stage_task, overall_task
+                            )
+                        else:
+                            new_pp = run_pp_llama_bench(
+                                b, m, missing_pairs, args.reps, args.threads, out_dir, progress, stage_task, overall_task
+                            )
+                        pp_by_backend[b.key], _ = dedup_pp_rows(pp_by_backend[b.key] + new_pp, aliases)
+                        write_pp_csv(pp_path, pp_by_backend[b.key])
 
                     if args.tg_tokens > 0:
                         progress.reset(
@@ -1508,26 +1764,84 @@ def main(argv: list[str] | None = None) -> int:
                             total=args.tg_tokens,
                             description=f"[cyan]{b.key}[/cyan] TG stream: {m.label}",
                         )
-                        tg_rows, tg_sum = run_tg_server_stream(
-                            backend=b,
-                            model=m,
-                            port=args.port,
-                            ctx_size=max(args.ctx, args.tg_tokens + 768),
-                            tg_target=args.tg_tokens,
-                            threads=args.threads,
-                            think=args.think,
-                            window=args.window,
-                            out_dir=out_dir,
-                            progress=progress,
-                            stage_task=stage_task,
-                            overall_task=overall_task,
+                        model_traces = [
+                            r
+                            for r in tg_by_backend[b.key]
+                            if r.backend == b.key and r.commit == b.commit and r.model_file == m.filename
+                        ]
+                        cached_sum = next(
+                            (
+                                s
+                                for s in tg_sum_by_backend[b.key]
+                                if s.backend == b.key
+                                and s.commit == b.commit
+                                and s.model_file == m.filename
+                                and model_traces
+                                and (
+                                    (s.tg_target == args.tg_tokens and s.ctx_size == server_ctx and s.think == args.think)
+                                    or (s.tg_target == 0 and s.gen_tokens >= int(args.tg_tokens * 0.9))
+                                )
+                            ),
+                            None,
                         )
-                        tg_by_backend[b.key].extend(tg_rows)
-                        tg_sum_by_backend[b.key].append(tg_sum)
-                        tg_rows_all.extend(tg_rows)
-                        tg_summaries_all.append(tg_sum)
-                        write_tg_trace_csv(out_dir / f"tg_{b.key}_{b.commit}.csv", tg_by_backend[b.key])
-                        write_tg_summary_csv(out_dir / f"tg_summary_{b.key}_{b.commit}.csv", tg_sum_by_backend[b.key])
+                        if args.cache and cached_sum is not None:
+                            LOG.info(
+                                "  tg cache hit | %-12s | %-24s | %d gen tokens (tg=%.2f tok/s)",
+                                b.key,
+                                m.label,
+                                cached_sum.gen_tokens,
+                                cached_sum.tg_tps,
+                            )
+                            progress.advance(stage_task, args.tg_tokens)
+                            progress.advance(overall_task, 1)
+                        else:
+                            tg_rows, tg_sum = run_tg_server_stream(
+                                backend=b,
+                                model=m,
+                                port=args.port,
+                                ctx_size=server_ctx,
+                                tg_target=args.tg_tokens,
+                                threads=args.threads,
+                                think=args.think,
+                                window=args.window,
+                                out_dir=out_dir,
+                                progress=progress,
+                                stage_task=stage_task,
+                                overall_task=overall_task,
+                            )
+                            if not args.cache:
+                                tg_by_backend[b.key] = [
+                                    r
+                                    for r in tg_by_backend[b.key]
+                                    if not (r.backend == b.key and r.commit == b.commit and r.model_file == m.filename)
+                                ]
+                                tg_sum_by_backend[b.key] = [
+                                    s
+                                    for s in tg_sum_by_backend[b.key]
+                                    if not (
+                                        s.backend == b.key
+                                        and s.commit == b.commit
+                                        and s.model_file == m.filename
+                                        and s.tg_target in (0, args.tg_tokens)
+                                    )
+                                ]
+                            tg_by_backend[b.key], _ = dedup_tg_trace_rows(tg_by_backend[b.key] + tg_rows, aliases)
+                            tg_sum_by_backend[b.key], _ = dedup_tg_summary_rows(
+                                tg_sum_by_backend[b.key] + [tg_sum], aliases
+                            )
+                            write_tg_trace_csv(tg_path, tg_by_backend[b.key])
+                            write_tg_summary_csv(sum_path, tg_sum_by_backend[b.key])
+
+        wanted_files = {m.filename for m in models}
+        for b in backends:
+            pp_rows_all.extend(r for r in pp_by_backend[b.key] if r.model_file in wanted_files)
+            tg_rows_all.extend(r for r in tg_by_backend[b.key] if r.model_file in wanted_files)
+            tg_summaries_all.extend(
+                s
+                for s in tg_sum_by_backend[b.key]
+                if s.model_file in wanted_files
+                and (s.tg_target in (0, args.tg_tokens))
+            )
 
         snap_tag = "_".join(f"{b.key}-{b.commit}" for b in backends)
 
