@@ -69,7 +69,7 @@ static void usage_run(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 256)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 512)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -108,7 +108,7 @@ static void usage_chat(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 256)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 512)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -166,7 +166,7 @@ static void usage_serve(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS            Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS          Prefill micro-batch chunk size (default: 256)\n"
+        "      --batch TOKENS          Prefill micro-batch chunk size (default: 512)\n"
         "      --pin, --no-pin         Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16   Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -185,7 +185,7 @@ static void usage_bench(FILE *f) {
         "      --profile, --no-profile Print per-operator timing breakdown (default: --no-profile)\n\n"
         "Engine Options:\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 256)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size (default: 512)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -239,7 +239,7 @@ static void usage_debug_tps(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS         Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS       Prefill micro-batch chunk size (default: 256)\n"
+        "      --batch TOKENS       Prefill micro-batch chunk size (default: 512)\n"
         "      --pin, --no-pin      Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -302,7 +302,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .has_n = 0,
         .min_think = 0,
         .header = 1,
-        .batch = 256,
+        .batch = 512,
         .pp = 128,
         .tg = 32,
         .reps = 3,
