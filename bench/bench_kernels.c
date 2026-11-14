@@ -579,7 +579,7 @@ static void bench_gpu_xmx(void) {
     if (!lfm_gpu_available()) { printf("GPU XMX: unavailable\n"); return; }
     lfm_gpu *g = lfm_gpu_new();
     if (!g) { printf("GPU XMX: init failed\n"); return; }
-    enum { R = 4096, K = 4096, NB = K / 32, MAX_TOK = 512 };
+    enum { R = 4096, K = 4096, NB = K / 32, MAX_TOK = 1024 };
     const int types[4] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
     const char *names[4] = { "Q4_0", "Q4_1", "Q5_K", "Q8_0" };
     int ig_qa = 0, ig_ha = 0, ig_y = 0;
@@ -616,8 +616,8 @@ static void bench_gpu_xmx(void) {
         memset(fp16_b, 0x3c, (size_t)R * K / 2 * sizeof(uint32_t));
         qmat qm = { .qs = rqs, .d = rd, .fp16_b = fp16_b, .in = K, .out = R, .type = tp };
         mm_task task = { .m = &qm, .y = y, .ld = R };
-        const int n_q8[7] = { 1, 8, 32, 64, 128, 256, 512 };
-        for (int k = 0; k < 7; k++) {
+        const int n_q8[8] = { 1, 8, 32, 64, 128, 256, 512, 1024 };
+        for (int k = 0; k < 8; k++) {
             lfm_gpu_mm(g, &task, 1, qa, NB, n_q8[k]);
             double best = 1e9;
             for (int r = 0; r < 5; r++) {
@@ -628,11 +628,11 @@ static void bench_gpu_xmx(void) {
             }
             double wbytes = (double)(R / 8) * ((double)qs_b + (double)d_u16 * 2.0);
             double gf = 2.0 * (double)R * K * n_q8[k] / best / 1e9;
-            printf("  %s xmx_q8  n=%3d: %6.2f GB/s | %6.1f GFLOP/s  (%.3f ms)\n",
+            printf("  %s xmx_q8  n=%4d: %6.2f GB/s | %6.1f GFLOP/s  (%.3f ms)\n",
                    names[ti], n_q8[k], wbytes / best / 1e9, gf, best * 1e3);
         }
-        const int n_f16[4] = { 64, 128, 256, 512 };
-        for (int k = 0; k < 4; k++) {
+        const int n_f16[5] = { 64, 128, 256, 512, 1024 };
+        for (int k = 0; k < 5; k++) {
             lfm_gpu_mm_f16(g, &task, 1, ha, K, n_f16[k]);
             double best = 1e9;
             for (int r = 0; r < 5; r++) {
@@ -642,94 +642,235 @@ static void bench_gpu_xmx(void) {
                 if (dt < best) best = dt;
             }
             double gf = 2.0 * (double)R * K * n_f16[k] / best / 1e9;
-            printf("  %s xmx_f16 n=%3d: %6.2f GB/s | %6.1f GFLOP/s  (%.3f ms)\n",
+            printf("  %s xmx_f16 n=%4d: %6.2f GB/s | %6.1f GFLOP/s  (%.3f ms)\n",
                    names[ti], n_f16[k], (double)R * K * 2.0 / best / 1e9, gf, best * 1e3);
         }
         lfm_gpu_free_host(rqs, ig_qs);
         lfm_gpu_free_host(rd, ig_d);
         lfm_gpu_free_host(fp16_b, ig_fp16);
     }
-    /* Fused Q4_0 gate+up+act parity & speed vs unfused mm(2)+act_mul_quant (Qwen3.5-9B shape: K=4096, FF=12288) */
+    /* Fused Q4_0 gate+up+act+q8 parity & speed vs unfused mm(2)+act_mul_quant */
     {
-        enum { GK = 4096, GFF = 12288, GNB = GK / 32, GNT = 512 };
-        int ig0 = 0, ig1 = 0, ig2 = 0, ig3 = 0, ig4 = 0, ig5 = 0, ig6 = 0, ig7 = 0;
-        size_t qs_b = (size_t)(GFF / 8) * GNB * 128;
-        size_t d_b  = (size_t)(GFF / 8) * GNB * 8 * sizeof(uint16_t);
-        uint8_t  *gqs = lfm_gpu_alloc_host(qs_b, 64, &ig0);
-        uint16_t *gd  = lfm_gpu_alloc_host(d_b,  64, &ig1);
-        uint8_t  *uqs = lfm_gpu_alloc_host(qs_b, 64, &ig2);
-        uint16_t *ud  = lfm_gpu_alloc_host(d_b,  64, &ig3);
-        float *yb0 = lfm_gpu_alloc_host((size_t)GNT * GFF * sizeof(float), 64, &ig4);
-        float *yb1 = lfm_gpu_alloc_host((size_t)GNT * GFF * sizeof(float), 64, &ig5);
-        block_q8 *qa_in  = lfm_gpu_alloc_host((size_t)GNT * GNB * sizeof(block_q8), 64, &ig6);
-        block_q8 *qa_out = lfm_gpu_alloc_host((size_t)GNT * (GFF / 32) * sizeof(block_q8), 64, &ig7);
-        memset(gqs, 0x5a, qs_b); memset(gd, 0x3c, d_b);
-        memset(uqs, 0x37, qs_b); memset(ud, 0x38, d_b);
-        memset(qa_in, 1, (size_t)GNT * GNB * sizeof(block_q8));
+        const int ffn_shapes[2][2] = { { 4096, 12288 }, { 3840, 15360 } };
+        const int nts[4] = { 32, 64, 512, 1024 };
+        enum { MAX_GK = 4096, MAX_GFF = 15360, MAX_GNB = MAX_GK / 32, MAX_GNT = 1024 };
+        int ig0 = 0, ig1 = 0, ig2 = 0, ig3 = 0, ig4 = 0, ig5 = 0, ig6 = 0, ig7 = 0, ig8 = 0, ig9 = 0;
+        size_t max_qs_b = (size_t)(MAX_GFF / 8) * MAX_GNB * 128;
+        size_t max_d_b  = (size_t)(MAX_GFF / 8) * MAX_GNB * 8 * sizeof(uint16_t);
+        uint8_t  *gqs = lfm_gpu_alloc_host(max_qs_b, 64, &ig0);
+        uint16_t *gd  = lfm_gpu_alloc_host(max_d_b,  64, &ig1);
+        uint8_t  *uqs = lfm_gpu_alloc_host(max_qs_b, 64, &ig2);
+        uint16_t *ud  = lfm_gpu_alloc_host(max_d_b,  64, &ig3);
+        uint8_t  *dqs = lfm_gpu_alloc_host(max_qs_b, 64, &ig8);
+        uint16_t *dd  = lfm_gpu_alloc_host(max_d_b,  64, &ig9);
+        float *yb0 = lfm_gpu_alloc_host((size_t)MAX_GNT * MAX_GFF * sizeof(float), 64, &ig4);
+        float *yb1 = lfm_gpu_alloc_host((size_t)MAX_GNT * MAX_GFF * sizeof(float), 64, &ig5);
+        block_q8 *qa_in  = lfm_gpu_alloc_host((size_t)MAX_GNT * MAX_GNB * sizeof(block_q8), 64, &ig6);
+        block_q8 *qa_out = lfm_gpu_alloc_host((size_t)MAX_GNT * (MAX_GFF / 32) * sizeof(block_q8), 64, &ig7);
+        memset(gqs, 0x5a, max_qs_b); memset(gd, 0x3c, max_d_b);
+        memset(uqs, 0x37, max_qs_b); memset(ud, 0x38, max_d_b);
+        memset(dqs, 0x4b, max_qs_b); memset(dd, 0x3c, max_d_b);
+        memset(qa_in, 1, (size_t)MAX_GNT * MAX_GNB * sizeof(block_q8));
 
-        /* Parity check at n=70 (tests partial WG + both SiLU=0 and GELU=1) */
-        qmat mg = { .qs = gqs, .d = gd, .in = GK, .out = GFF, .type = GT_Q4_0 };
-        qmat mu = { .qs = uqs, .d = ud, .in = GK, .out = GFF, .type = GT_Q4_0 };
-        mm_task t2[2] = { { &mg, yb0, GFF }, { &mu, yb1, GFF } };
-        block_q8 *qa_ref = malloc((size_t)70 * (GFF / 32) * sizeof(block_q8));
-        for (int act = 0; act <= 1; act++) {
-            lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, 70);
-            lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, 70, GFF, act);
-            lfm_gpu_sync(g);
-            memcpy(qa_ref, qa_out, (size_t)70 * (GFF / 32) * sizeof(block_q8));
+        for (int si = 0; si < 2; si++) {
+            const int GK = ffn_shapes[si][0], GFF = ffn_shapes[si][1], GNB = GK / 32;
+            qmat mg = { .qs = gqs, .d = gd, .in = GK, .out = GFF, .type = GT_Q4_0 };
+            qmat mu = { .qs = uqs, .d = ud, .in = GK, .out = GFF, .type = GT_Q4_0 };
+            qmat md = { .qs = dqs, .d = dd, .in = GFF, .out = GK, .type = GT_Q4_0 };
+            mm_task t2[2] = { { &mg, yb0, GFF }, { &mu, yb1, GFF } };
+            mm_task t_dn[1] = { { &md, yb1, GK } };
+            if (si == 0) {
+                /* Parity check at n=70 (tests partial WG + both SiLU=0 and GELU=1) */
+                block_q8 *qa_ref = malloc((size_t)70 * (GFF / 32) * sizeof(block_q8));
+                for (int act = 0; act <= 1; act++) {
+                    lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, 70);
+                    lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, 70, GFF, act);
+                    lfm_gpu_sync(g);
+                    memcpy(qa_ref, qa_out, (size_t)70 * (GFF / 32) * sizeof(block_q8));
 
-            lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, yb0, GFF, 70, GK, GFF, act);
-            lfm_gpu_quant(g, yb0, GFF, qa_out, GFF / 32, 70, GFF);
-            lfm_gpu_sync(g);
-            double max_diff = 0.0;
-            for (int t = 0; t < 70; t++) {
-                for (int b = 0; b < GFF / 32; b++) {
-                    const block_q8 *r = &qa_ref[t * (GFF / 32) + b];
-                    const block_q8 *got = &qa_out[t * (GFF / 32) + b];
-                    for (int j = 0; j < 32; j++) {
-                        double d = fabs((double)(got->d * got->qs[j]) - (double)(r->d * r->qs[j]));
-                        if (d > max_diff) max_diff = d;
+                    memset(qa_out, 0, (size_t)70 * (GFF / 32) * sizeof(block_q8));
+                    lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, qa_out, GFF / 32, 70, GK, GFF, act);
+                    lfm_gpu_sync(g);
+                    double max_diff = 0.0, max_d_diff = 0.0;
+                    int max_qs_diff = 0, sigma_mismatches = 0;
+                    for (int t = 0; t < 70; t++) {
+                        for (int b = 0; b < GFF / 32; b++) {
+                            const block_q8 *r = &qa_ref[t * (GFF / 32) + b];
+                            const block_q8 *got = &qa_out[t * (GFF / 32) + b];
+                            double dd = fabs((double)got->d - (double)r->d);
+                            if (dd > max_d_diff) max_d_diff = dd;
+                            if (got->sigma != r->sigma) sigma_mismatches++;
+                            for (int j = 0; j < 32; j++) {
+                                int qd = abs((int)got->qs[j] - (int)r->qs[j]);
+                                if (qd > max_qs_diff) max_qs_diff = qd;
+                                double d = fabs((double)(got->d * got->qs[j]) - (double)(r->d * r->qs[j]));
+                                if (d > max_diff) max_diff = d;
+                            }
+                        }
                     }
+                    printf("  Q4_0 gate+up+act+q8 parity (n=70, act=%d): max_diff=%.3e max_d=%.3e max_qs=%d sigma_diff=%d\n",
+                           act, max_diff, max_d_diff, max_qs_diff, sigma_mismatches);
                 }
+                free(qa_ref);
             }
-            printf("  Q4_0 gate+up+act parity (n=70, act=%d): max_diff=%.3e\n", act, max_diff);
-        }
-        free(qa_ref);
 
-        const int nts[3] = { 32, 64, 512 };
-        for (int ni = 0; ni < 3; ni++) {
-            int nt = nts[ni];
-            lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, nt);
-            lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, nt, GFF, 0);
-            lfm_gpu_sync(g);
-            double best_u = 1e9;
-            for (int r = 0; r < 5; r++) {
-                double t0 = now();
+            for (int ni = 0; ni < 4; ni++) {
+                int nt = nts[ni];
                 lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, nt);
                 lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, nt, GFF, 0);
                 lfm_gpu_sync(g);
-                double dt = now() - t0;
-                if (dt < best_u) best_u = dt;
-            }
-            lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, yb0, GFF, nt, GK, GFF, 0);
-            lfm_gpu_quant(g, yb0, GFF, qa_out, GFF / 32, nt, GFF);
-            lfm_gpu_sync(g);
-            double best_f = 1e9;
-            for (int r = 0; r < 5; r++) {
-                double t0 = now();
-                lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, yb0, GFF, nt, GK, GFF, 0);
-                lfm_gpu_quant(g, yb0, GFF, qa_out, GFF / 32, nt, GFF);
+                double best_u = 1e9;
+                for (int r = 0; r < 5; r++) {
+                    double t0 = now();
+                    lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, nt);
+                    lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, nt, GFF, 0);
+                    lfm_gpu_sync(g);
+                    double dt = now() - t0;
+                    if (dt < best_u) best_u = dt;
+                }
+                lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, qa_out, GFF / 32, nt, GK, GFF, 0);
                 lfm_gpu_sync(g);
-                double dt = now() - t0;
-                if (dt < best_f) best_f = dt;
+                double best_f = 1e9;
+                for (int r = 0; r < 5; r++) {
+                    double t0 = now();
+                    lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, qa_out, GFF / 32, nt, GK, GFF, 0);
+                    lfm_gpu_sync(g);
+                    double dt = now() - t0;
+                    if (dt < best_f) best_f = dt;
+                }
+                printf("  FFN Q4_0 (K=%d,FF=%d,n=%4d): unfused=%.3f ms vs fused_q8=%.3f ms (%.2fx)\n",
+                       GK, GFF, nt, best_u * 1e3, best_f * 1e3, best_u / best_f);
+                if (nt >= 512) {
+                    lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, nt);
+                    lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, nt, GFF, 0);
+                    lfm_gpu_mm_async(g, t_dn, 1, qa_out, GFF / 32, nt);
+                    lfm_gpu_sync(g);
+                    double best_3u = 1e9, best_3f = 1e9, best_dn = 1e9;
+                    for (int r = 0; r < 5; r++) {
+                        double t0 = now();
+                        lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, nt);
+                        lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, nt, GFF, 0);
+                        lfm_gpu_mm_async(g, t_dn, 1, qa_out, GFF / 32, nt);
+                        lfm_gpu_sync(g);
+                        double dt = now() - t0;
+                        if (dt < best_3u) best_3u = dt;
+                    }
+                    for (int r = 0; r < 5; r++) {
+                        double t0 = now();
+                        lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, qa_out, GFF / 32, nt, GK, GFF, 0);
+                        lfm_gpu_mm_async(g, t_dn, 1, qa_out, GFF / 32, nt);
+                        lfm_gpu_sync(g);
+                        double dt = now() - t0;
+                        if (dt < best_3f) best_3f = dt;
+                    }
+                    for (int r = 0; r < 5; r++) {
+                        double t0 = now();
+                        lfm_gpu_mm_async(g, t_dn, 1, qa_out, GFF / 32, nt);
+                        lfm_gpu_sync(g);
+                        double dt = now() - t0;
+                        if (dt < best_dn) best_dn = dt;
+                    }
+                    printf("  FFN 3-mat Q4_0 (K=%d,FF=%d,n=%4d): unfused=%.3f ms vs fused+swz=%.3f ms (%.2fx, down=%.3f ms)\n",
+                           GK, GFF, nt, best_3u * 1e3, best_3f * 1e3, best_3u / best_3f, best_dn * 1e3);
+                }
             }
-            printf("  FFN Q4_0 (K=%d,FF=%d,n=%3d): unfused=%.3f ms vs fused=%.3f ms (%.2fx)\n",
-                   GK, GFF, nt, best_u * 1e3, best_f * 1e3, best_u / best_f);
         }
         lfm_gpu_free_host(gqs, ig0); lfm_gpu_free_host(gd, ig1);
         lfm_gpu_free_host(uqs, ig2); lfm_gpu_free_host(ud, ig3);
+        lfm_gpu_free_host(dqs, ig8); lfm_gpu_free_host(dd, ig9);
         lfm_gpu_free_host(yb0, ig4); lfm_gpu_free_host(yb1, ig5);
         lfm_gpu_free_host(qa_in, ig6); lfm_gpu_free_host(qa_out, ig7);
+    }
+    /* LFM3-1.7B FFN full-layer comparison (K=2048, FF=7680): gpu_sys_f16 vs gpu_pipe (fused Q8) */
+    {
+        enum { LK = 2048, LFF = 7680, LNB = LK / 32, LNB_FF = LFF / 32, LNT = 1024 };
+        const int nts[4] = { 128, 256, 512, 1024 };
+        int ig[14] = { 0 };
+        size_t up_qs_b = (size_t)(LFF / 8) * LNB * 128;
+        size_t up_d_b  = (size_t)(LFF / 8) * LNB * 8 * sizeof(uint16_t);
+        size_t dn_qs_b = (size_t)(LK / 8) * LNB_FF * 128;
+        size_t dn_d_b  = (size_t)(LK / 8) * LNB_FF * 8 * sizeof(uint16_t);
+        size_t f16_gu_b = (size_t)LFF * LK / 2 * sizeof(uint32_t);
+        size_t f16_dn_b = (size_t)LK * LFF / 2 * sizeof(uint32_t);
+        uint8_t  *gqs = lfm_gpu_alloc_host(up_qs_b, 64, &ig[0]);
+        uint16_t *gd  = lfm_gpu_alloc_host(up_d_b,  64, &ig[1]);
+        uint8_t  *uqs = lfm_gpu_alloc_host(up_qs_b, 64, &ig[2]);
+        uint16_t *ud  = lfm_gpu_alloc_host(up_d_b,  64, &ig[3]);
+        uint8_t  *dqs = lfm_gpu_alloc_host(dn_qs_b, 64, &ig[4]);
+        uint16_t *dd  = lfm_gpu_alloc_host(dn_d_b,  64, &ig[5]);
+        uint32_t *fg  = lfm_gpu_alloc_host(f16_gu_b, 64, &ig[6]);
+        uint32_t *fu  = lfm_gpu_alloc_host(f16_gu_b, 64, &ig[7]);
+        uint32_t *fd  = lfm_gpu_alloc_host(f16_dn_b, 64, &ig[8]);
+        float    *yb0 = lfm_gpu_alloc_host((size_t)LNT * LFF * sizeof(float), 64, &ig[9]);
+        float    *yb1 = lfm_gpu_alloc_host((size_t)LNT * LFF * sizeof(float), 64, &ig[10]);
+        uint16_t *ha_k = lfm_gpu_alloc_host((size_t)LNT * LK * sizeof(uint16_t), 64, &ig[11]);
+        uint16_t *hb_ff = lfm_gpu_alloc_host((size_t)LNT * LFF * sizeof(uint16_t), 64, &ig[12]);
+        block_q8 *qa_k = lfm_gpu_alloc_host((size_t)LNT * LNB * sizeof(block_q8), 64, &ig[13]);
+        memset(gqs, 0x5a, up_qs_b); memset(gd, 0x3c, up_d_b);
+        memset(uqs, 0x37, up_qs_b); memset(ud, 0x38, up_d_b);
+        memset(dqs, 0x4b, dn_qs_b); memset(dd, 0x3c, dn_d_b);
+        memset(fg, 0x3c, f16_gu_b); memset(fu, 0x3c, f16_gu_b); memset(fd, 0x3c, f16_dn_b);
+        memset(ha_k, 0x3c, (size_t)LNT * LK * sizeof(uint16_t));
+        memset(qa_k, 1, (size_t)LNT * LNB * sizeof(block_q8));
+
+        qmat mg = { .qs = gqs, .d = gd, .fp16_b = fg, .in = LK, .out = LFF, .type = GT_Q4_0 };
+        qmat mu = { .qs = uqs, .d = ud, .fp16_b = fu, .in = LK, .out = LFF, .type = GT_Q4_0 };
+        qmat md = { .qs = dqs, .d = dd, .fp16_b = fd, .in = LFF, .out = LK, .type = GT_Q4_0 };
+        mm_task t_gu[2] = { { &mg, yb0, LFF }, { &mu, yb1, LFF } };
+        mm_task t_dn[1] = { { &md, yb1, LK } };
+
+        for (int ni = 0; ni < 4; ni++) {
+            int nt = nts[ni];
+            lfm_gpu_mm_f16_async(g, t_gu, 2, ha_k, LK, nt);
+            lfm_gpu_act_mul_f16(g, yb0, LFF, yb1, LFF, hb_ff, LFF, nt, LFF, 0);
+            lfm_gpu_mm_f16_async(g, t_dn, 1, hb_ff, LFF, nt);
+            lfm_gpu_sync(g);
+            double best_f16_u = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now();
+                lfm_gpu_mm_f16_async(g, t_gu, 2, ha_k, LK, nt);
+                lfm_gpu_act_mul_f16(g, yb0, LFF, yb1, LFF, hb_ff, LFF, nt, LFF, 0);
+                lfm_gpu_mm_f16_async(g, t_dn, 1, hb_ff, LFF, nt);
+                lfm_gpu_sync(g);
+                double dt = now() - t0;
+                if (dt < best_f16_u) best_f16_u = dt;
+            }
+
+            lfm_gpu_gemm_gate_up_act_f16_async(g, ha_k, LK, fg, fu, hb_ff, LFF, nt, LK, LFF, 0);
+            lfm_gpu_mm_f16_async(g, t_dn, 1, hb_ff, LFF, nt);
+            lfm_gpu_sync(g);
+            double best_f16_f = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now();
+                lfm_gpu_gemm_gate_up_act_f16_async(g, ha_k, LK, fg, fu, hb_ff, LFF, nt, LK, LFF, 0);
+                lfm_gpu_mm_f16_async(g, t_dn, 1, hb_ff, LFF, nt);
+                lfm_gpu_sync(g);
+                double dt = now() - t0;
+                if (dt < best_f16_f) best_f16_f = dt;
+            }
+
+            lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_k, LNB, (block_q8 *)yb0, LNB_FF, nt, LK, LFF, 0);
+            lfm_gpu_mm_async(g, t_dn, 1, (const block_q8 *)yb0, LNB_FF, nt);
+            lfm_gpu_sync(g);
+            double best_q8_f = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now();
+                lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_k, LNB, (block_q8 *)yb0, LNB_FF, nt, LK, LFF, 0);
+                lfm_gpu_mm_async(g, t_dn, 1, (const block_q8 *)yb0, LNB_FF, nt);
+                lfm_gpu_sync(g);
+                double dt = now() - t0;
+                if (dt < best_q8_f) best_q8_f = dt;
+            }
+            printf("  LFM3-1.7B FFN (K=%d,FF=%d,n=%4d): f16_mm+act=%.3f ms | f16_fused=%.3f ms | pipe_q8_fused=%.3f ms (vs f16_fused %.2fx)\n",
+                   LK, LFF, nt, best_f16_u * 1e3, best_f16_f * 1e3, best_q8_f * 1e3, best_f16_f / best_q8_f);
+        }
+        lfm_gpu_free_host(gqs, ig[0]); lfm_gpu_free_host(gd, ig[1]);
+        lfm_gpu_free_host(uqs, ig[2]); lfm_gpu_free_host(ud, ig[3]);
+        lfm_gpu_free_host(dqs, ig[4]); lfm_gpu_free_host(dd, ig[5]);
+        lfm_gpu_free_host(fg, ig[6]);  lfm_gpu_free_host(fu, ig[7]);
+        lfm_gpu_free_host(fd, ig[8]);  lfm_gpu_free_host(yb0, ig[9]);
+        lfm_gpu_free_host(yb1, ig[10]); lfm_gpu_free_host(ha_k, ig[11]);
+        lfm_gpu_free_host(hb_ff, ig[12]); lfm_gpu_free_host(qa_k, ig[13]);
     }
     lfm_gpu_free_host(qa, ig_qa);
     lfm_gpu_free_host(ha, ig_ha);
@@ -741,8 +882,8 @@ static void bench_gdn_gpu(void) {
     if (!lfm_gpu_available()) return;
     lfm_gpu *g = lfm_gpu_new();
     if (!g) return;
-    enum { HK = 16, HV = 32, S = 128, MAXT = 128 };
-    int ig[8] = {0};
+    enum { E = 4096, HK = 16, HV = 32, S = 128, CK = 4, CC = 2 * HK * S + HV * S, DI = HV * S, MAXT = 1024 };
+    int ig[14] = {0};
     float *q   = lfm_gpu_alloc_host((size_t)MAXT * HK * S * 4, 64, &ig[0]);
     float *k   = lfm_gpu_alloc_host((size_t)MAXT * HK * S * 4, 64, &ig[1]);
     float *v   = lfm_gpu_alloc_host((size_t)MAXT * HV * S * 4, 64, &ig[2]);
@@ -811,6 +952,183 @@ static void bench_gdn_gpu(void) {
         printf("  n=%3d gpu : %7.2f us/layer (%5.2f ms x24) | %6.1f GB/s\n",
                nt, best * 1e6, best * 24.0 * 1e3, bytes / best / 1e9);
     }
+
+    /* Full GDN GPU pipeline breakdown (Qwen3.5-9B dims: E=4096, Hk=16, Hv=32, S=128, K=4) */
+    block_q8 *qa_in  = lfm_gpu_alloc_host((size_t)MAXT * (E / 32) * sizeof(block_q8), 64, &ig[7]);
+    block_q8 *qa_out = lfm_gpu_alloc_host((size_t)MAXT * (DI / 32) * sizeof(block_q8), 64, &ig[8]);
+    float *qkv       = lfm_gpu_alloc_host((size_t)MAXT * CC * sizeof(float), 64, &ig[9]);
+    float *z_gate    = lfm_gpu_alloc_host((size_t)MAXT * DI * sizeof(float), 64, &ig[10]);
+    float *conv_st   = lfm_gpu_alloc_host((size_t)(CK - 1) * CC * sizeof(float), 64, &ig[11]);
+    float *conv_wt   = lfm_gpu_alloc_host((size_t)CK * CC * sizeof(float), 64, &ig[12]);
+    float *gdn_w     = lfm_gpu_alloc_host(((size_t)2 * HV * E + 2 * HV + S) * sizeof(float), 64, &ig[13]);
+    float *alpha_w = gdn_w;
+    float *beta_w  = alpha_w + (size_t)HV * E;
+    float *ssm_dt  = beta_w  + (size_t)HV * E;
+    float *ssm_a   = ssm_dt  + HV;
+    float *ssm_nw  = ssm_a   + HV;
+
+    float *tmp_e = aligned_alloc(64, (size_t)E * sizeof(float));
+    for (int i = 0; i < E; i++) tmp_e[i] = 0.05f * ((i % 13) - 6);
+    for (int t = 0; t < MAXT; t++) quantize_q8(tmp_e, qa_in + (size_t)t * (E / 32), E);
+    free(tmp_e);
+    for (int i = 0; i < MAXT * CC; i++) qkv[i] = 0.02f * ((i % 17) - 8);
+    for (int i = 0; i < MAXT * DI; i++) z_gate[i] = 0.02f * ((i % 19) - 9);
+    for (int i = 0; i < (CK - 1) * CC; i++) conv_st[i] = 0.01f;
+    for (int i = 0; i < CK * CC; i++) conv_wt[i] = 0.1f;
+    for (int i = 0; i < HV * E; i++) { alpha_w[i] = 0.001f; beta_w[i] = 0.001f; }
+    for (int i = 0; i < HV; i++) { ssm_dt[i] = -0.5f; ssm_a[i] = -0.1f; }
+    for (int i = 0; i < S; i++) ssm_nw[i] = 1.0f;
+
+    const int p_nts[3] = { 128, 512, 1024 };
+    int ig_ref = 0;
+    block_q8 *qa_ref = lfm_gpu_alloc_host((size_t)128 * (DI / 32) * sizeof(block_q8), 64, &ig_ref);
+    lfm_gpu_gdn_norm_gate(g, out_g, DI, z_gate, DI, ssm_nw, NULL, 0, qkv, DI, NULL, 0, 128, HV, S, 1e-6f);
+    lfm_gpu_quant(g, qkv, DI, qa_ref, DI / 32, 128, DI);
+    lfm_gpu_gdn_norm_gate(g, out_g, DI, z_gate, DI, ssm_nw, NULL, 0, NULL, 0, qa_out, DI / 32, 128, HV, S, 1e-6f);
+    lfm_gpu_sync(g);
+    int ng_mismatches = 0;
+    double ng_max_d = 0.0;
+    for (int i = 0; i < 128 * (DI / 32); i++) {
+        double dd = fabs((double)qa_ref[i].d - (double)qa_out[i].d);
+        if (dd > ng_max_d) ng_max_d = dd;
+        for (int j = 0; j < 32; j++) {
+            int diff = abs((int)qa_ref[i].qs[j] - (int)qa_out[i].qs[j]);
+            if (diff > 1) ng_mismatches++;
+        }
+    }
+    lfm_gpu_free_host(qa_ref, ig_ref);
+    printf("GDN norm_gate->q8 parity (n=128): max_d_diff=%.2e qs_diff_gt1=%d\n", ng_max_d, ng_mismatches);
+    if (ng_mismatches > 0 || ng_max_d > 1e-5) {
+        fprintf(stderr, "FAIL: GDN norm_gate->q8 parity mismatch!\n");
+        exit(1);
+    }
+
+    /* Parity check for gdn_prep_alpha_beta_q8 & gdn_conv_silu (n=19) */
+    {
+        const int pnt = 19;
+        float *dec_ref = aligned_alloc(64, (size_t)pnt * HV * sizeof(float));
+        float *bet_ref = aligned_alloc(64, (size_t)pnt * HV * sizeof(float));
+        float *xq = aligned_alloc(64, (size_t)E * sizeof(float));
+        for (int t = 0; t < pnt; t++) {
+            const block_q8 *qb = qa_in + (size_t)t * (E / 32);
+            for (int b = 0; b < E / 32; b++)
+                for (int j = 0; j < 32; j++) xq[b * 32 + j] = qb[b].d * (float)qb[b].qs[j];
+            for (int h = 0; h < HV; h++) {
+                float sa = 0.0f, sb = 0.0f;
+                for (int i = 0; i < E; i++) {
+                    sa += alpha_w[(size_t)h * E + i] * xq[i];
+                    sb += beta_w[(size_t)h * E + i] * xq[i];
+                }
+                float ab = sa + ssm_dt[h];
+                float sp = ab > 20.0f ? ab : log1pf(expf(ab));
+                dec_ref[t * HV + h] = expf(sp * ssm_a[h]);
+                bet_ref[t * HV + h] = 1.0f / (1.0f + expf(-sb));
+            }
+        }
+        free(xq);
+        lfm_gpu_gdn_prep_alpha_beta_q8(g, qa_in, E / 32, alpha_w, beta_w, ssm_dt, ssm_a, dec, bet, pnt, E, HV);
+        lfm_gpu_sync(g);
+        double max_dec = 0.0, max_bet = 0.0;
+        for (int i = 0; i < pnt * HV; i++) {
+            double dd = fabs((double)dec[i] - (double)dec_ref[i]);
+            double db = fabs((double)bet[i] - (double)bet_ref[i]);
+            if (dd > max_dec) max_dec = dd;
+            if (db > max_bet) max_bet = db;
+        }
+        free(dec_ref); free(bet_ref);
+
+        float *qkv_ref = aligned_alloc(64, (size_t)pnt * CC * sizeof(float));
+        float *cs_ref  = aligned_alloc(64, (size_t)(CK - 1) * CC * sizeof(float));
+        memcpy(qkv_ref, qkv, (size_t)pnt * CC * sizeof(float));
+        memcpy(cs_ref, conv_st, (size_t)(CK - 1) * CC * sizeof(float));
+        for (int ch = 0; ch < CC; ch++) {
+            float h0 = cs_ref[ch], h1 = cs_ref[CC + ch], h2 = cs_ref[2 * CC + ch];
+            float w0 = conv_wt[ch], w1 = conv_wt[CC + ch], w2 = conv_wt[2 * CC + ch], w3 = conv_wt[3 * CC + ch];
+            for (int t = 0; t < pnt; t++) {
+                float cur = qkv_ref[(size_t)t * CC + ch];
+                float a = h0 * w0 + h1 * w1 + h2 * w2 + cur * w3;
+                qkv_ref[(size_t)t * CC + ch] = a / (1.0f + expf(-a));
+                h0 = h1; h1 = h2; h2 = cur;
+            }
+            cs_ref[ch] = h0; cs_ref[CC + ch] = h1; cs_ref[2 * CC + ch] = h2;
+        }
+        lfm_gpu_gdn_conv_silu(g, qkv, CC, conv_st, conv_wt, pnt, CC, CK);
+        lfm_gpu_sync(g);
+        double max_cv = 0.0;
+        for (int i = 0; i < pnt * CC; i++) {
+            double dc = fabs((double)qkv[i] - (double)qkv_ref[i]);
+            if (dc > max_cv) max_cv = dc;
+        }
+        for (int i = 0; i < (CK - 1) * CC; i++) {
+            double dc = fabs((double)conv_st[i] - (double)cs_ref[i]);
+            if (dc > max_cv) max_cv = dc;
+        }
+        free(qkv_ref); free(cs_ref);
+        printf("GDN prep_q8 & conv_silu parity (n=19): max_dec=%.2e max_bet=%.2e max_conv=%.2e\n",
+               max_dec, max_bet, max_cv);
+        if (max_dec > 1e-5 || max_bet > 1e-5 || max_cv > 1e-5) {
+            fprintf(stderr, "FAIL: GDN prep_q8 or conv_silu parity mismatch!\n");
+            exit(1);
+        }
+    }
+
+    printf("GDN GPU pipeline breakdown (E=%d, Hk=%d, Hv=%d, S=%d, K=%d):\n", E, HK, HV, S, CK);
+    for (int ni = 0; ni < 3; ni++) {
+        int nt = p_nts[ni];
+        double t_prep = 1e9, t_conv = 1e9, t_l2 = 1e9, t_rec = 1e9, t_ng = 1e9, t_tot = 1e9;
+        /* Warmup */
+        lfm_gpu_gdn_prep_alpha_beta_q8(g, qa_in, E / 32, alpha_w, beta_w, ssm_dt, ssm_a, dec, bet, nt, E, HV);
+        lfm_gpu_gdn_conv_silu(g, qkv, CC, conv_st, conv_wt, nt, CC, CK);
+        lfm_gpu_gdn_l2_norm_qk(g, qkv, CC, nt, HK, S, 1e-6f, qsc);
+        lfm_gpu_gdn_recurrence(g, qkv, CC, qkv + HK * S, CC, qkv + 2 * HK * S, CC, dec, bet, st_gpu, out_g, DI, nt, HK, HV, S);
+        lfm_gpu_gdn_norm_gate(g, out_g, DI, z_gate, DI, ssm_nw, NULL, 0, NULL, 0, qa_out, DI / 32, nt, HV, S, 1e-6f);
+        lfm_gpu_sync(g);
+
+        for (int r = 0; r < 5; r++) {
+            double t0, dt;
+            t0 = now();
+            lfm_gpu_gdn_prep_alpha_beta_q8(g, qa_in, E / 32, alpha_w, beta_w, ssm_dt, ssm_a, dec, bet, nt, E, HV);
+            lfm_gpu_sync(g);
+            dt = now() - t0; if (dt < t_prep) t_prep = dt;
+
+            t0 = now();
+            lfm_gpu_gdn_conv_silu(g, qkv, CC, conv_st, conv_wt, nt, CC, CK);
+            lfm_gpu_sync(g);
+            dt = now() - t0; if (dt < t_conv) t_conv = dt;
+
+            t0 = now();
+            lfm_gpu_gdn_l2_norm_qk(g, qkv, CC, nt, HK, S, 1e-6f, qsc);
+            lfm_gpu_sync(g);
+            dt = now() - t0; if (dt < t_l2) t_l2 = dt;
+
+            t0 = now();
+            lfm_gpu_gdn_recurrence(g, qkv, CC, qkv + HK * S, CC, qkv + 2 * HK * S, CC, dec, bet, st_gpu, out_g, DI, nt, HK, HV, S);
+            lfm_gpu_sync(g);
+            dt = now() - t0; if (dt < t_rec) t_rec = dt;
+
+            t0 = now();
+            lfm_gpu_gdn_norm_gate(g, out_g, DI, z_gate, DI, ssm_nw, NULL, 0, NULL, 0, qa_out, DI / 32, nt, HV, S, 1e-6f);
+            lfm_gpu_sync(g);
+            dt = now() - t0; if (dt < t_ng) t_ng = dt;
+
+            t0 = now();
+            lfm_gpu_gdn_prep_alpha_beta_q8(g, qa_in, E / 32, alpha_w, beta_w, ssm_dt, ssm_a, dec, bet, nt, E, HV);
+            lfm_gpu_gdn_conv_silu(g, qkv, CC, conv_st, conv_wt, nt, CC, CK);
+            lfm_gpu_gdn_l2_norm_qk(g, qkv, CC, nt, HK, S, 1e-6f, qsc);
+            lfm_gpu_gdn_recurrence(g, qkv, CC, qkv + HK * S, CC, qkv + 2 * HK * S, CC, dec, bet, st_gpu, out_g, DI, nt, HK, HV, S);
+            lfm_gpu_gdn_norm_gate(g, out_g, DI, z_gate, DI, ssm_nw, NULL, 0, NULL, 0, qa_out, DI / 32, nt, HV, S, 1e-6f);
+            lfm_gpu_sync(g);
+            dt = now() - t0; if (dt < t_tot) t_tot = dt;
+        }
+        printf("  n=%4d: prep=%5.2f conv=%5.2f l2=%4.2f rec=%5.2f ng_q8=%4.2f | batched=%6.2f ms (x24=%6.1f ms)\n",
+               nt, t_prep * 1e3, t_conv * 1e3, t_l2 * 1e3, t_rec * 1e3, t_ng * 1e3,
+               t_tot * 1e3, t_tot * 24.0 * 1e3);
+    }
+
+    lfm_gpu_free_host(qa_in, ig[7]); lfm_gpu_free_host(qa_out, ig[8]);
+    lfm_gpu_free_host(qkv, ig[9]); lfm_gpu_free_host(z_gate, ig[10]);
+    lfm_gpu_free_host(conv_st, ig[11]); lfm_gpu_free_host(conv_wt, ig[12]);
+    lfm_gpu_free_host(gdn_w, ig[13]);
     lfm_gpu_free_host(q, ig[0]); lfm_gpu_free_host(k, ig[1]); lfm_gpu_free_host(v, ig[2]);
     lfm_gpu_free_host(dec, ig[3]); lfm_gpu_free_host(bet, ig[4]);
     lfm_gpu_free_host(st_gpu, ig[5]); lfm_gpu_free_host(out_g, ig[6]);

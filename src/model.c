@@ -558,7 +558,20 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     size_t f16_align = f16_bytes >= (1u << 21) ? (1u << 21) : 64;
     size_t f16_alloc = f16_align == (1u << 21) ? ((f16_bytes + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : f16_bytes;
     size_t avail = lfm_mem_available_bytes();
-    int allow_f16 = m->repack_is_gpu && (avail == 0 || (f16_alloc + tot_alloc <= (avail * 3u) / 4u));
+    const char *gpu_f16_env = getenv("LFMX_GPU_F16");
+    int is_q4_0 = (m->cfg.n_layer > 0);
+    for (int l = 0; l < m->cfg.n_layer && is_q4_0; l++) {
+        const lfm_layer *y = &m->layer[l];
+        if ((y->ffn_gate.w && y->ffn_gate.type != GT_Q4_0) ||
+            (y->ffn_up.w   && y->ffn_up.type   != GT_Q4_0) ||
+            (y->ffn_down.w && y->ffn_down.type != GT_Q4_0)) {
+            is_q4_0 = 0;
+        }
+    }
+    int f16_enabled = is_q4_0 ? (gpu_f16_env && *gpu_f16_env == '1')
+                              : (!gpu_f16_env || *gpu_f16_env != '0');
+    int allow_f16 = m->repack_is_gpu && f16_enabled &&
+                    (avail == 0 || (f16_alloc + tot_alloc <= (avail * 3u) / 4u));
     if (allow_f16) {
         m->fp16_b_buf = (uint32_t *)lfm_gpu_alloc_host(f16_alloc, f16_align, &m->fp16_b_is_gpu);
         m->fp16_b_bytes = m->fp16_b_buf ? f16_alloc : 0;

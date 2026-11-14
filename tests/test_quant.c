@@ -505,7 +505,7 @@ static void test_gpu_quant_parity(void) {
     lfm_gpu *g = lfm_gpu_new();
     if (!g) return;
 
-    enum { QK_K = 256, K = 256, NB = K / QK, NB_K = K / QK_K, R = 64, N_TOK = 8 };
+    enum { QK_K = 256, K = 256, NB = K / QK, NB_K = K / QK_K, R = 64, R_F16 = R, N_TOK = 70 };
     int ig_qa = 0, ig_ha = 0, ig_y = 0;
     block_q8 *qa = lfm_gpu_alloc_host((size_t)N_TOK * NB * sizeof(block_q8), 64, &ig_qa);
     uint16_t *ha = lfm_gpu_alloc_host((size_t)N_TOK * K * sizeof(uint16_t), 64, &ig_ha);
@@ -521,6 +521,8 @@ static void test_gpu_quant_parity(void) {
 
     /* Q4_0, Q4_1, Q5_K, Q8_0 */
     const int types[4] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
+    const char *tnames[4] = { "Q4_0", "Q4_1", "Q5_K", "Q8_0" };
+    const int nt_list[4] = { 8, 16, 32, 70 };
     for (int ti = 0; ti < 4; ti++) {
         int tp = types[ti];
         int qs_b = tp == GT_Q8_0 ? 256 : tp == GT_Q5_K ? 160 : 128;
@@ -528,7 +530,7 @@ static void test_gpu_quant_parity(void) {
         int ig_qs = 0, ig_d = 0, ig_fp16 = 0;
         uint8_t *rqs = lfm_gpu_alloc_host((size_t)(R / 8) * NB * qs_b, 64, &ig_qs);
         uint16_t *rd = lfm_gpu_alloc_host((size_t)(R / 8) * NB * d_u16 * sizeof(uint16_t), 64, &ig_d);
-        uint32_t *fp16_b = lfm_gpu_alloc_host((size_t)R * K / 2 * sizeof(uint32_t), 64, &ig_fp16);
+        uint32_t *fp16_b = lfm_gpu_alloc_host((size_t)R_F16 * K / 2 * sizeof(uint32_t), 64, &ig_fp16);
         float *w_ref = malloc((size_t)R * K * sizeof(float));
         void *w_raw = calloc((size_t)R * (tp == GT_Q5_K ? NB_K : NB),
                              tp == GT_Q4_0 ? sizeof(block_q4_0) :
@@ -579,20 +581,27 @@ static void test_gpu_quant_parity(void) {
         qmat qm = { .w = w_raw, .qs = rqs, .d = rd, .fp16_b = fp16_b, .in = K, .out = R, .type = tp };
         mm_task task = { .m = &qm, .y = y_gpu, .ld = R };
 
-        CHECK_MSG(lfm_gpu_mm(g, &task, 1, qa, NB, N_TOK) == 0, "gpu_mm type=%d", tp);
-        for (int t = 0; t < N_TOK; t++) for (int r = 0; r < R; r++) {
-            double ref = 0;
-            for (int b = 0; b < NB; b++) {
-                float qd = qa[t * NB + b].d;
-                for (int j = 0; j < QK; j++)
-                    ref += (double)w_ref[r * K + b * QK + j] * (qd * (float)qa[t * NB + b].qs[j]);
+        double max_diff = 0.0;
+        for (int ni = 0; ni < 4; ni++) {
+            int nt = nt_list[ni];
+            CHECK_MSG(lfm_gpu_mm(g, &task, 1, qa, NB, nt) == 0, "gpu_mm type=%d nt=%d", tp, nt);
+            for (int t = 0; t < nt; t++) for (int r = 0; r < R; r++) {
+                double ref = 0;
+                for (int b = 0; b < NB; b++) {
+                    float qd = qa[t * NB + b].d;
+                    for (int j = 0; j < QK; j++)
+                        ref += (double)w_ref[r * K + b * QK + j] * (qd * (float)qa[t * NB + b].qs[j]);
+                }
+                double d = fabs((double)y_gpu[t * R + r] - ref);
+                if (d > max_diff) max_diff = d;
+                CHECK_MSG(fabsf(y_gpu[t * R + r] - (float)ref) <= 2e-2f * (fabsf((float)ref) + 1.0f),
+                          "gpu_mm parity type=%d nt=%d t=%d r=%d gpu=%g ref=%g", tp, nt, t, r, y_gpu[t * R + r], (float)ref);
             }
-            CHECK_MSG(fabsf(y_gpu[t * R + r] - (float)ref) <= 2e-2f * (fabsf((float)ref) + 1.0f),
-                      "gpu_mm parity type=%d t=%d r=%d gpu=%g ref=%g", tp, t, r, y_gpu[t * R + r], (float)ref);
         }
+        printf("  gpu_mm %s (R=%d, n=8/16/32/70): max_diff=%.3e\n", tnames[ti], R, max_diff);
 
-        CHECK_MSG(lfm_gpu_mm_f16(g, &task, 1, ha, K, N_TOK) == 0, "gpu_mm_f16 type=%d", tp);
-        for (int t = 0; t < N_TOK; t++) for (int r = 0; r < R; r++) {
+        CHECK_MSG(lfm_gpu_mm_f16(g, &task, 1, ha, K, 8) == 0, "gpu_mm_f16 type=%d", tp);
+        for (int t = 0; t < 8; t++) for (int r = 0; r < R; r++) {
             double ref = 0;
             for (int i = 0; i < K; i++)
                 ref += (double)w_ref[r * K + i] * lf_f16_to_f32(ha[t * K + i]);

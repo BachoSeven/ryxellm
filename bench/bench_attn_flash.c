@@ -5,16 +5,8 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
-#include <level_zero/ze_api.h>
 #include "quant.h"
-
-#define CHECK_ZE(call) do { \
-    ze_result_t r = (call); \
-    if (r != ZE_RESULT_SUCCESS) { \
-        fprintf(stderr, "Level Zero error 0x%x at %s:%d: %s\n", (int)r, __FILE__, __LINE__, #call); \
-        exit(1); \
-    } \
-} while (0)
+#include "gpu.h"
 
 static double get_time_sec(void) {
     struct timespec ts;
@@ -26,13 +18,12 @@ static inline float sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-// CPU Reference for Causal Multi-Head / GQA Attention
 static void cpu_attn_reference(
     const float *q, int ld_q,
     const uint16_t *kc,
     const uint16_t *vc,
     const float *gate, int ld_gate,
-    uint16_t *out_f16, int ld_out,
+    float *out, int ld_out,
     int pos0, int win, int cap_a, float scale,
     int n_tok, int H, int KV, int D)
 {
@@ -48,7 +39,7 @@ static void cpu_attn_reference(
 
             float m = -INFINITY;
             float l = 0.0f;
-            float acc[256] = { 0 };
+            float acc[512] = { 0 };
 
             for (int k = k_start; k < k_end; k++) {
                 int slot = win > 0 ? (k % cap_a) : k;
@@ -72,242 +63,124 @@ static void cpu_attn_reference(
                 }
             }
 
-            float g = sigmoid(gate[(size_t)t * ld_gate + h]);
+            float g = gate ? sigmoid(gate[(size_t)t * ld_gate + h]) : 1.0f;
             float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
-            uint16_t *out_h = out_f16 + (size_t)t * ld_out + (size_t)h * D;
+            float *out_h = out + (size_t)t * ld_out + (size_t)h * D;
             for (int d = 0; d < D; d++) {
-                out_h[d] = lf_f32_to_f16(acc[d] * inv_l * g);
+                out_h[d] = acc[d] * inv_l * g;
             }
         }
     }
 }
 
-int main(int argc, char **argv) {
-    (void)argc; (void)argv;
-    CHECK_ZE(zeInit(ZE_INIT_FLAG_GPU_ONLY));
-    uint32_t ndrv = 1; ze_driver_handle_t drv; CHECK_ZE(zeDriverGet(&ndrv, &drv));
-    uint32_t ndev = 1; ze_device_handle_t dev; CHECK_ZE(zeDeviceGet(drv, &ndev, &dev));
-    ze_context_desc_t cd = { .stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC };
-    ze_context_handle_t ctx; CHECK_ZE(zeContextCreate(drv, &cd, &ctx));
-
-    ze_command_queue_desc_t qd = { .stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, .mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS };
-    ze_command_list_handle_t cl; CHECK_ZE(zeCommandListCreateImmediate(ctx, dev, &qd, &cl));
-
-    FILE *f = fopen("build/attn_flash_xmx.spv", "rb");
-    if (!f) { fprintf(stderr, "Cannot open build/attn_flash_xmx.spv\n"); return 1; }
-    fseek(f, 0, SEEK_END); size_t spv_sz = ftell(f); fseek(f, 0, SEEK_SET);
-    void *spv = malloc(spv_sz); fread(spv, 1, spv_sz, f); fclose(f);
-
-    ze_module_desc_t md = {
-        .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
-        .format = ZE_MODULE_FORMAT_IL_SPIRV,
-        .inputSize = spv_sz,
-        .pInputModule = spv,
-        .pBuildFlags = "-cl-std=CL2.0 -ze-opt-large-register-file"
-    };
-    ze_module_handle_t mod; CHECK_ZE(zeModuleCreate(ctx, dev, &md, &mod, NULL));
-
-    ze_kernel_desc_t kd_base = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "attn_flash_baseline" };
-    ze_kernel_handle_t krn_base; CHECK_ZE(zeKernelCreate(mod, &kd_base, &krn_base));
-    CHECK_ZE(zeKernelSetGroupSize(krn_base, 64, 1, 1));
-
-    ze_kernel_desc_t kd_xmx = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "attn_flash_xmx" };
-    ze_kernel_handle_t krn_xmx;
-    ze_result_t res_xmx = zeKernelCreate(mod, &kd_xmx, &krn_xmx);
-    if (res_xmx == ZE_RESULT_SUCCESS) {
-        CHECK_ZE(zeKernelSetGroupSize(krn_xmx, 64, 1, 1));
-    } else {
-        krn_xmx = NULL;
+int main(void) {
+    if (!lfm_gpu_available()) {
+        fprintf(stderr, "GPU unavailable\n");
+        return 1;
+    }
+    lfm_gpu *g = lfm_gpu_new();
+    if (!g) {
+        fprintf(stderr, "lfm_gpu_new failed\n");
+        return 1;
     }
 
     printf("=================================================================================\n");
-    printf("   Intel Arc Level Zero FlashAttention Microbenchmark (Baseline vs XMX DPAS)    \n");
+    printf("   Intel Arc Level Zero FlashAttention Microbenchmark (lfm_gpu_attn_flash)       \n");
     printf("=================================================================================\n");
 
-    const int H = 16, KV = 4, D = 128;
-    const int n_tok = 512;
-    const float scale = 1.0f / sqrtf((float)D);
+    enum { MAX_TOK = 1024, MAX_H = 16, MAX_KV = 8, MAX_D = 512 };
+    int ig_q = 0, ig_g = 0, ig_kc = 0, ig_vc = 0, ig_out = 0;
+    float *q      = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * MAX_D * sizeof(float), 64, &ig_q);
+    float *gate   = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * sizeof(float), 64, &ig_g);
+    uint16_t *kc  = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_kc);
+    uint16_t *vc  = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_vc);
+    float *out    = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * MAX_D * sizeof(float), 64, &ig_out);
+    float *out_ref = malloc((size_t)64 * MAX_H * MAX_D * sizeof(float));
 
-    struct { int depth; int win; int cap; const char *desc; } configs[] = {
-        { 0,     0,   16384 + 512, "Short-Context (depth=0)" },
-        { 2048,  0,   16384 + 512, "Mid-Context   (depth=2048)" },
-        { 8192,  0,   16384 + 512, "Long-Context  (depth=8192)" },
-        { 16384, 0,   16384 + 512, "Max-Context   (depth=16384)" },
-        { 2048,  256, 512,         "SWA Ring      (depth=2048, win=256)" },
-    };
-    int n_configs = sizeof(configs) / sizeof(configs[0]);
-
-    ze_host_mem_alloc_desc_t hd = { .stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, .flags = ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED };
-
-    size_t q_sz = (size_t)n_tok * H * D * sizeof(float);
-    size_t gate_sz = (size_t)n_tok * H * sizeof(float);
-    size_t max_kv_slots = 16384 + 512;
-    size_t kv_sz = (size_t)max_kv_slots * KV * D * sizeof(uint16_t);
-    size_t out_sz = (size_t)n_tok * H * D * sizeof(uint16_t);
-
-    float *q, *gate;
-    uint16_t *kc, *vc, *out_base, *out_xmx, *out_ref;
-
-    CHECK_ZE(zeMemAllocHost(ctx, &hd, q_sz, 64, (void **)&q));
-    CHECK_ZE(zeMemAllocHost(ctx, &hd, gate_sz, 64, (void **)&gate));
-    CHECK_ZE(zeMemAllocHost(ctx, &hd, kv_sz, 64, (void **)&kc));
-    CHECK_ZE(zeMemAllocHost(ctx, &hd, kv_sz, 64, (void **)&vc));
-    CHECK_ZE(zeMemAllocHost(ctx, &hd, out_sz, 64, (void **)&out_base));
-    CHECK_ZE(zeMemAllocHost(ctx, &hd, out_sz, 64, (void **)&out_xmx));
-    out_ref = (uint16_t *)malloc(out_sz);
-
-    // Initialize inputs with pseudo-random values
     uint64_t rnd = 123456789ull;
-    for (size_t i = 0; i < (size_t)n_tok * H * D; i++) {
+    for (size_t i = 0; i < (size_t)MAX_TOK * MAX_H * MAX_D; i++) {
         rnd = rnd * 6364136223846793005ull + 1442695040888963407ull;
-        q[i] = (float)((int8_t)(rnd >> 24)) * 0.05f;
+        q[i] = (float)((int8_t)(rnd >> 24)) * 0.02f;
     }
-    for (size_t i = 0; i < (size_t)n_tok * H; i++) {
+    for (size_t i = 0; i < (size_t)MAX_TOK * MAX_H; i++) {
         rnd = rnd * 6364136223846793005ull + 1442695040888963407ull;
         gate[i] = (float)((int8_t)(rnd >> 24)) * 0.05f;
     }
-    for (size_t i = 0; i < (size_t)max_kv_slots * KV * D; i++) {
+    for (size_t i = 0; i < (size_t)MAX_TOK * MAX_KV * MAX_D; i++) {
         rnd = rnd * 6364136223846793005ull + 1442695040888963407ull;
-        kc[i] = lf_f32_to_f16((float)((int8_t)(rnd >> 24)) * 0.05f);
+        kc[i] = lf_f32_to_f16((float)((int8_t)(rnd >> 24)) * 0.02f);
         rnd = rnd * 6364136223846793005ull + 1442695040888963407ull;
-        vc[i] = lf_f32_to_f16((float)((int8_t)(rnd >> 24)) * 0.05f);
+        vc[i] = lf_f32_to_f16((float)((int8_t)(rnd >> 24)) * 0.02f);
     }
 
-    printf("%-28s | %-12s | %-12s | %-8s | %-10s\n",
-           "Config", "Baseline", "XMX DPAS", "Speedup", "Accuracy");
+    struct { int D; int H; int KV; int win; const char *name; } shapes[] = {
+        { 128, 16, 4,    0, "D=128 H=16 KV=4 (full)" },
+        { 256, 16, 4,    0, "D=256 H=16 KV=4 (Qwen3.5)" },
+        { 256, 16, 8,    0, "D=256 H=16 KV=8 (Gemma-4 full)" },
+        { 256, 16, 8, 1024, "D=256 H=16 KV=8 (Gemma-4 SWA=1024)" },
+        { 512, 16, 8,    0, "D=512 H=16 KV=8 (Gemma-4 glob)" },
+    };
+    const int n_shapes = (int)(sizeof(shapes) / sizeof(shapes[0]));
+    const int n_list[2] = { 512, 1024 };
+
+    printf("%-36s | %-6s | %-10s | %-10s | %-10s\n",
+           "Shape", "n_tok", "Time (ms)", "TFLOP/s", "Max Err");
     printf("---------------------------------------------------------------------------------\n");
 
-    for (int ci = 0; ci < n_configs; ci++) {
-        int depth = configs[ci].depth;
-        int win   = configs[ci].win;
-        int cap_a = configs[ci].cap;
-        int ld_q = H * D;
-        int ld_gate = H;
-        int ld_out = H * D;
-        float *null_out_f32 = NULL;
+    for (int si = 0; si < n_shapes; si++) {
+        int D   = shapes[si].D;
+        int H   = shapes[si].H;
+        int KV  = shapes[si].KV;
+        int win = shapes[si].win;
+        float scale = 1.0f / sqrtf((float)D);
+        int ld_q = H * D, ld_out = H * D;
 
-        // CPU reference for verification (first 64 tokens only for speed)
         int ref_toks = 64;
-        cpu_attn_reference(q, ld_q, kc, vc, gate, ld_gate, out_ref, ld_out,
-                           depth, win, cap_a, scale, ref_toks, H, KV, D);
+        cpu_attn_reference(q, ld_q, kc, vc, gate, H, out_ref, ld_out,
+                           0, win, MAX_TOK, scale, ref_toks, H, KV, D);
 
-        // Calculate FLOPs for n_tok
-        double total_flops = 0.0;
-        for (int t = 0; t < n_tok; t++) {
-            int p = depth + t;
-            int k_start = (win > 0 && p + 1 > win) ? p + 1 - win : 0;
-            int k_len = p + 1 - k_start;
-            total_flops += 4.0 * (double)D * (double)k_len * (double)H;
-        }
-
-        // --- Run Baseline ---
-        ze_group_count_t gc_base = { (uint32_t)((H + 1) / 2), (uint32_t)((n_tok + 15) / 16), 1 };
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 0, sizeof(void *), &q));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 1, sizeof(ld_q), &ld_q));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 2, sizeof(void *), &kc));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 3, sizeof(void *), &vc));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 4, sizeof(void *), &gate));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 5, sizeof(ld_gate), &ld_gate));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 6, sizeof(void *), &null_out_f32));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 7, sizeof(ld_out), &ld_out));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 8, sizeof(void *), &out_base));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 9, sizeof(depth), &depth));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 10, sizeof(win), &win));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 11, sizeof(cap_a), &cap_a));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 12, sizeof(scale), &scale));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 13, sizeof(n_tok), &n_tok));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 14, sizeof(H), &H));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 15, sizeof(KV), &KV));
-        CHECK_ZE(zeKernelSetArgumentValue(krn_base, 16, sizeof(D), &D));
-
-        // Warmup
-        CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn_base, &gc_base, NULL, 0, NULL));
-        CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
-
-        int reps = depth >= 8192 ? 5 : 10;
-        double t0 = get_time_sec();
-        for (int r = 0; r < reps; r++) {
-            CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn_base, &gc_base, NULL, 0, NULL));
-        }
-        CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
-        double base_ms = (get_time_sec() - t0) * 1000.0 / reps;
-
-        // Verify baseline vs CPU ref
-        float base_max_err = 0.0f;
-        for (size_t i = 0; i < (size_t)ref_toks * H * D; i++) {
-            float err = fabsf(lf_f16_to_f32(out_base[i]) - lf_f16_to_f32(out_ref[i]));
-            if (err > base_max_err) base_max_err = err;
-        }
-
-        // --- Run XMX Kernel if available ---
-        double xmx_ms = 0.0;
-        float xmx_max_err = 0.0f;
-        char xmx_str[32] = "N/A";
-        char spdup_str[32] = "N/A";
-        char acc_str[32] = "N/A";
-
-        if (krn_xmx) {
-            ze_group_count_t gc_xmx = { (uint32_t)KV, (uint32_t)((n_tok + 15) / 16), 1 };
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 0, sizeof(void *), &q));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 1, sizeof(ld_q), &ld_q));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 2, sizeof(void *), &kc));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 3, sizeof(void *), &vc));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 4, sizeof(void *), &gate));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 5, sizeof(ld_gate), &ld_gate));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 6, sizeof(void *), &null_out_f32));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 7, sizeof(ld_out), &ld_out));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 8, sizeof(void *), &out_xmx));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 9, sizeof(depth), &depth));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 10, sizeof(win), &win));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 11, sizeof(cap_a), &cap_a));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 12, sizeof(scale), &scale));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 13, sizeof(n_tok), &n_tok));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 14, sizeof(H), &H));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 15, sizeof(KV), &KV));
-            CHECK_ZE(zeKernelSetArgumentValue(krn_xmx, 16, sizeof(D), &D));
-
-            // Warmup
-            CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn_xmx, &gc_xmx, NULL, 0, NULL));
-            CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
-
-            t0 = get_time_sec();
-            for (int r = 0; r < reps; r++) {
-                CHECK_ZE(zeCommandListAppendLaunchKernel(cl, krn_xmx, &gc_xmx, NULL, 0, NULL));
+        for (int ni = 0; ni < 2; ni++) {
+            int n_tok = n_list[ni];
+            double total_flops = 0.0;
+            for (int t = 0; t < n_tok; t++) {
+                int k_start = (win > 0 && t + 1 > win) ? t + 1 - win : 0;
+                int k_len = t + 1 - k_start;
+                total_flops += 4.0 * (double)D * (double)k_len * (double)H;
             }
-            CHECK_ZE(zeCommandListHostSynchronize(cl, UINT64_MAX));
-            xmx_ms = (get_time_sec() - t0) * 1000.0 / reps;
 
+            for (int w = 0; w < 3; w++) {
+                lfm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
+                                   0, win, MAX_TOK, scale, n_tok, H, KV, D);
+                lfm_gpu_sync(g);
+            }
+
+            float max_err = 0.0f;
             for (size_t i = 0; i < (size_t)ref_toks * H * D; i++) {
-                float err = fabsf(lf_f16_to_f32(out_xmx[i]) - lf_f16_to_f32(out_ref[i]));
-                if (err > xmx_max_err) xmx_max_err = err;
+                float err = fabsf(out[i] - out_ref[i]);
+                if (err > max_err) max_err = err;
             }
 
-            double xmx_tflops = (total_flops / (xmx_ms * 1e-3)) * 1e-12;
-            snprintf(xmx_str, sizeof(xmx_str), "%.2f ms (%.1fT)", xmx_ms, xmx_tflops);
-            snprintf(spdup_str, sizeof(spdup_str), "%.2fx", base_ms / xmx_ms);
-            snprintf(acc_str, sizeof(acc_str), "err=%.4f", xmx_max_err);
+            double best_s = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = get_time_sec();
+                lfm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
+                                   0, win, MAX_TOK, scale, n_tok, H, KV, D);
+                lfm_gpu_sync(g);
+                double dt = get_time_sec() - t0;
+                if (dt < best_s) best_s = dt;
+            }
+            double tflops = (total_flops / best_s) * 1e-12;
+            printf("%-36s | %6d | %7.3f ms | %7.2f T | %.3e\n",
+                   shapes[si].name, n_tok, best_s * 1e3, tflops, max_err);
         }
-
-        double base_tflops = (total_flops / (base_ms * 1e-3)) * 1e-12;
-        char base_str[32];
-        snprintf(base_str, sizeof(base_str), "%.2f ms (%.1fT)", base_ms, base_tflops);
-
-        printf("%-28s | %-12s | %-12s | %-8s | %-10s\n",
-               configs[ci].desc, base_str, xmx_str, spdup_str, acc_str);
     }
 
     free(out_ref);
-    zeMemFree(ctx, out_xmx);
-    zeMemFree(ctx, out_base);
-    zeMemFree(ctx, vc);
-    zeMemFree(ctx, kc);
-    zeMemFree(ctx, gate);
-    zeMemFree(ctx, q);
-    if (krn_xmx) zeKernelDestroy(krn_xmx);
-    zeKernelDestroy(krn_base);
-    zeModuleDestroy(mod);
-    zeCommandListDestroy(cl);
-    zeContextDestroy(ctx);
-    free(spv);
+    lfm_gpu_free_host(out, ig_out);
+    lfm_gpu_free_host(vc, ig_vc);
+    lfm_gpu_free_host(kc, ig_kc);
+    lfm_gpu_free_host(gate, ig_g);
+    lfm_gpu_free_host(q, ig_q);
+    lfm_gpu_free(g);
     return 0;
 }
