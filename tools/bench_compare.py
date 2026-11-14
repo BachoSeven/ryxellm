@@ -43,7 +43,6 @@ from typing import Iterable
 
 import altair as alt
 from rich.console import Console
-from rich.logging import RichHandler
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -90,8 +89,30 @@ CONTINUE_TG_PROMPT = (
     "or summarizing."
 )
 
-CONSOLE = Console(stderr=True)
+CONSOLE = Console(stderr=True, soft_wrap=True)
 LOG = logging.getLogger("bench_compare")
+
+
+class _NoWrapRichHandler(logging.Handler):
+    """Emit timestamped log lines via Rich Console without soft-wrapping lines."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            ts = time.strftime("%H:%M:%S", time.localtime(record.created))
+            lvl = record.levelname
+            msg = record.getMessage()
+            if record.exc_info:
+                msg = f"{msg}\n{self.formatException(record.exc_info)}"
+            prefix = f"[{ts}] {lvl:<5s}"
+            CONSOLE.print(
+                f"{prefix} {msg}",
+                soft_wrap=True,
+                markup=False,
+                highlight=False,
+                crop=False,
+            )
+        except Exception:
+            self.handleError(record)
 
 
 @dataclass(frozen=True)
@@ -162,16 +183,7 @@ def setup_logging(verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
-        format="%(message)s",
-        datefmt="[%H:%M:%S]",
-        handlers=[
-            RichHandler(
-                console=CONSOLE,
-                show_time=True,
-                show_path=False,
-                rich_tracebacks=True,
-            )
-        ],
+        handlers=[_NoWrapRichHandler()],
         force=True,
     )
 
@@ -1218,19 +1230,6 @@ def _minimal_config(chart: alt.TopLevelMixin) -> alt.TopLevelMixin:
             titleFontSize=11,
             titleColor="#6b7280",
         ),
-        legend=alt.LegendConfig(
-            orient="top",
-            direction="horizontal",
-            title=None,
-            labelFont=FONT_SANS,
-            labelFontSize=11,
-            labelColor="#1f2937",
-            symbolType="stroke",
-            symbolStrokeWidth=2.5,
-            symbolOpacity=1.0,
-            columnPadding=18,
-            offset=8,
-        ),
         view=alt.ViewConfig(strokeWidth=0),
     )
 
@@ -1246,6 +1245,34 @@ def _backend_color_scale(backends_present: list[str], commit_by_backend: dict[st
     domain = [_backend_legend_label(b, commit_by_backend) for b in ordered]
     rng = [BACKEND_COLORS.get(b, "#64748b") for b in ordered]
     return alt.Scale(domain=domain, range=rng)
+
+
+def _build_top_label_strip(
+    backends_present: list[str],
+    commit_by_backend: dict[str, str],
+    color_scale: alt.Scale,
+    width: int,
+) -> alt.Chart:
+    ordered = [b for b in BACKEND_ORDER if b in backends_present] + [b for b in backends_present if b not in BACKEND_ORDER]
+    entries: list[dict[str, str | float]] = []
+    x_pos = 0.0
+    for b in ordered:
+        lbl = _backend_legend_label(b, commit_by_backend)
+        entries.append({"x": x_pos, "y": 0.0, "label": lbl, "series": lbl})
+        x_pos += len(lbl) * 7.2 + 28.0
+
+    span = max(float(width), x_pos)
+    return (
+        alt.Chart(alt.InlineData(values=entries))
+        .mark_text(align="left", baseline="middle", font=FONT_SANS, fontSize=11.5, fontWeight=600)
+        .encode(
+            x=alt.X("x:Q", scale=alt.Scale(domain=[0.0, span]), axis=None),
+            y=alt.Y("y:Q", scale=alt.Scale(domain=[-1.0, 1.0]), axis=None),
+            text="label:N",
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+        )
+        .properties(width=width, height=24)
+    )
 
 
 def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
@@ -1284,12 +1311,12 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                 axis=alt.Axis(labelAngle=0),
             ),
             y=alt.Y("tps_median:Q", title="Prefill (pp tok/s)", scale=alt.Scale(zero=True)),
-            color=alt.Color("series:N", scale=color_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
         )
         pts = base.mark_circle(size=42, opacity=0.95).encode(
             x=alt.X("pp_size:O", sort=pp_order, axis=alt.Axis(labelAngle=0)),
             y=alt.Y("tps_median:Q"),
-            color=alt.Color("series:N", scale=color_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
             tooltip=[
                 alt.Tooltip("series:N", title="Backend"),
                 alt.Tooltip("depth:Q", title="KV Depth"),
@@ -1312,7 +1339,9 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         )
         model_rows.append(panel)
 
-    combined = alt.vconcat(*model_rows, spacing=18).properties(
+    strip_width = max(480, len(depths_present) * 240)
+    label_strip = _build_top_label_strip(backends_present, commit_by_backend, color_scale, width=strip_width)
+    combined = alt.vconcat(label_strip, *model_rows, spacing=14).properties(
         title="Prefill Throughput Comparison — lfmolith vs llama.cpp"
     )
     return _minimal_config(combined)
@@ -1370,7 +1399,7 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
             .encode(
                 x=alt.X("ctx_pos:Q", title=x_title),
                 y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=alt.Scale(zero=False)),
-                color=alt.Color("series:N", scale=color_scale),
+                color=alt.Color("series:N", scale=color_scale, legend=None),
             )
         )
         smooth_line = (
@@ -1379,7 +1408,7 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
             .encode(
                 x=alt.X("ctx_pos:Q", title=x_title),
                 y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=alt.Scale(zero=False)),
-                color=alt.Color("series:N", scale=color_scale),
+                color=alt.Color("series:N", scale=color_scale, legend=None),
                 detail=alt.Detail("segment:N"),
                 tooltip=[
                     alt.Tooltip("series:N", title="Backend"),
@@ -1397,7 +1426,9 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
         )
         panels.append(panel)
 
-    combined = alt.vconcat(*panels, spacing=18, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared"))).properties(
+    label_strip = _build_top_label_strip(backends_present, commit_by_backend, color_scale, width=820)
+    charts_stack = alt.vconcat(*panels, spacing=18, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared")))
+    combined = alt.vconcat(label_strip, charts_stack, spacing=12).properties(
         title="Token Generation Speed vs Context (~4K tokens) — lfmolith vs llama.cpp"
     )
     return _minimal_config(combined)
