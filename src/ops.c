@@ -153,7 +153,10 @@ static void run_tokens(fw_t *f, void (*fn)(fw_t *, int)) {
 /* ---------- token jobs ---------- */
 static inline int gpu_pipeline_active(fw_t *f) {
     lfm_engine *e = f->e;
-    return !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && e->gpu_mode >= 3 && f->n >= e->gpu_min_n && !e->fp16;
+    const lfm_config *c = f->c;
+    return !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
+           f->n >= e->gpu_min_n && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
+           e->gpu_mode >= 1;
 }
 
 void ops_rmsnorm(const float *x, const float *w, float *y, int n, float eps) {

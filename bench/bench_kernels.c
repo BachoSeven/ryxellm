@@ -579,7 +579,7 @@ static void bench_gpu_xmx(void) {
     if (!lfm_gpu_available()) { printf("GPU XMX: unavailable\n"); return; }
     lfm_gpu *g = lfm_gpu_new();
     if (!g) { printf("GPU XMX: init failed\n"); return; }
-    enum { R = 4096, K = 4096, NB = K / 32, MAX_TOK = 128 };
+    enum { R = 4096, K = 4096, NB = K / 32, MAX_TOK = 512 };
     const int types[4] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
     const char *names[4] = { "Q4_0", "Q4_1", "Q5_K", "Q8_0" };
     int ig_qa = 0, ig_ha = 0, ig_y = 0;
@@ -602,8 +602,8 @@ static void bench_gpu_xmx(void) {
         memset(fp16_b, 0x3c, (size_t)R * K / 2 * sizeof(uint32_t));
         qmat qm = { .qs = rqs, .d = rd, .fp16_b = fp16_b, .in = K, .out = R, .type = tp };
         mm_task task = { .m = &qm, .y = y, .ld = R };
-        const int n_q8[3] = { 1, 8, 32 };
-        for (int k = 0; k < 3; k++) {
+        const int n_q8[7] = { 1, 8, 32, 64, 128, 256, 512 };
+        for (int k = 0; k < 7; k++) {
             lfm_gpu_mm(g, &task, 1, qa, NB, n_q8[k]);
             double best = 1e9;
             for (int r = 0; r < 5; r++) {

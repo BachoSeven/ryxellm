@@ -73,6 +73,11 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_attn_flash;
     ze_kernel_handle_t krn_attn_flash_gen;
     ze_kernel_handle_t krn_attn_flash_xmx;
+    ze_kernel_handle_t krn_attn_flash_xmx_d256;
+    ze_kernel_handle_t krn_attn_flash_xmx_d512;
+    ze_kernel_handle_t krn_q4_1_16, krn_q4_1_32, krn_q4_1_64;
+    ze_kernel_handle_t krn_q5_k_16, krn_q5_k_32, krn_q5_k_64;
+    ze_kernel_handle_t krn_q8_16, krn_q8_32, krn_q8_64;
     ze_kernel_handle_t krn_f16_systolic;
     ze_kernel_handle_t krn_rmsnorm_f16;
     ze_kernel_handle_t krn_fused_add_rmsnorm_f16;
@@ -233,8 +238,21 @@ lfm_gpu *lfm_gpu_new(void) {
     ze_kernel_desc_t k_gdn_prep = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gdn_prep_alpha_beta" };
     ze_kernel_desc_t k_gdn_conv = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gdn_conv_silu" };
     ze_kernel_desc_t k_gdn_l2   = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gdn_l2_norm_qk" };
-    ze_kernel_desc_t k_gdn_rec  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gdn_recurrence" };
+    ze_kernel_desc_t k_gdn_rec  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gdn_recurrence_v2" };
     ze_kernel_desc_t k_gdn_norm = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gdn_norm_gate" };
+    struct { ze_kernel_handle_t *dst; const char *name; } extra_krns[] = {
+        { &g->krn_attn_flash_xmx_d256, "attn_flash_xmx_d256" },
+        { &g->krn_attn_flash_xmx_d512, "attn_flash_xmx_d512" },
+        { &g->krn_q4_1_16,             "gemm_q4_1_xmx_slm16" },
+        { &g->krn_q4_1_32,             "gemm_q4_1_xmx_slm32" },
+        { &g->krn_q4_1_64,             "gemm_q4_1_xmx_slm64" },
+        { &g->krn_q5_k_16,             "gemm_q5_k_xmx_slm16" },
+        { &g->krn_q5_k_32,             "gemm_q5_k_xmx_slm32" },
+        { &g->krn_q5_k_64,             "gemm_q5_k_xmx_slm64" },
+        { &g->krn_q8_16,               "gemm_q8_0_xmx_slm16" },
+        { &g->krn_q8_32,               "gemm_q8_0_xmx_slm32" },
+        { &g->krn_q8_64,               "gemm_q8_0_xmx_slm64" },
+    };
 
     if (g_ze.KernelCreate(g_ze.mod, &kd8,   &g->krn8)  != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd_q4_1_8, &g->krn_q4_1_8) != ZE_RESULT_SUCCESS ||
@@ -295,6 +313,14 @@ lfm_gpu *lfm_gpu_new(void) {
         lfm_gpu_free(g);
         return NULL;
     }
+    for (size_t i = 0; i < sizeof(extra_krns) / sizeof(extra_krns[0]); i++) {
+        ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = extra_krns[i].name };
+        if (g_ze.KernelCreate(g_ze.mod, &kd, extra_krns[i].dst) != ZE_RESULT_SUCCESS ||
+            g_ze.KernelSetGroupSize(*extra_krns[i].dst, 64, 1, 1) != ZE_RESULT_SUCCESS) {
+            lfm_gpu_free(g);
+            return NULL;
+        }
+    }
     return g;
 }
 
@@ -316,6 +342,17 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_attn_flash)     g_ze.KernelDestroy(g->krn_attn_flash);
     if (g->krn_attn_flash_gen) g_ze.KernelDestroy(g->krn_attn_flash_gen);
     if (g->krn_attn_flash_xmx) g_ze.KernelDestroy(g->krn_attn_flash_xmx);
+    if (g->krn_attn_flash_xmx_d256) g_ze.KernelDestroy(g->krn_attn_flash_xmx_d256);
+    if (g->krn_attn_flash_xmx_d512) g_ze.KernelDestroy(g->krn_attn_flash_xmx_d512);
+    if (g->krn_q4_1_16)        g_ze.KernelDestroy(g->krn_q4_1_16);
+    if (g->krn_q4_1_32)        g_ze.KernelDestroy(g->krn_q4_1_32);
+    if (g->krn_q4_1_64)        g_ze.KernelDestroy(g->krn_q4_1_64);
+    if (g->krn_q5_k_16)        g_ze.KernelDestroy(g->krn_q5_k_16);
+    if (g->krn_q5_k_32)        g_ze.KernelDestroy(g->krn_q5_k_32);
+    if (g->krn_q5_k_64)        g_ze.KernelDestroy(g->krn_q5_k_64);
+    if (g->krn_q8_16)          g_ze.KernelDestroy(g->krn_q8_16);
+    if (g->krn_q8_32)          g_ze.KernelDestroy(g->krn_q8_32);
+    if (g->krn_q8_64)          g_ze.KernelDestroy(g->krn_q8_64);
     if (g->krn_f16_systolic)   g_ze.KernelDestroy(g->krn_f16_systolic);
     if (g->krn_rmsnorm_f16)    g_ze.KernelDestroy(g->krn_rmsnorm_f16);
     if (g->krn_fused_add_rmsnorm_f16) g_ze.KernelDestroy(g->krn_fused_add_rmsnorm_f16);
@@ -348,11 +385,20 @@ static int gpu_mm_same_type(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     ze_kernel_handle_t krn;
     int rtile, ttile;
     if (mtype == GT_Q8_0) {
-        krn = g->krn_q8_8; rtile = 64; ttile = 8;
+        if (n_tok <= 8)       { krn = g->krn_q8_8;  rtile = 64;  ttile = 8; }
+        else if (n_tok <= 16) { krn = g->krn_q8_16; rtile = 128; ttile = 16; }
+        else if (n_tok <= 32) { krn = g->krn_q8_32; rtile = 128; ttile = 32; }
+        else                  { krn = g->krn_q8_64; rtile = 128; ttile = 64; }
     } else if (mtype == GT_Q4_1) {
-        krn = g->krn_q4_1_8; rtile = 64; ttile = 8;
+        if (n_tok <= 8)       { krn = g->krn_q4_1_8;  rtile = 64;  ttile = 8; }
+        else if (n_tok <= 16) { krn = g->krn_q4_1_16; rtile = 128; ttile = 16; }
+        else if (n_tok <= 32) { krn = g->krn_q4_1_32; rtile = 128; ttile = 32; }
+        else                  { krn = g->krn_q4_1_64; rtile = 128; ttile = 64; }
     } else if (mtype == GT_Q5_K) {
-        krn = g->krn_q5_k_8; rtile = 64; ttile = 8;
+        if (n_tok <= 8)       { krn = g->krn_q5_k_8;  rtile = 64;  ttile = 8; }
+        else if (n_tok <= 16) { krn = g->krn_q5_k_16; rtile = 128; ttile = 16; }
+        else if (n_tok <= 32) { krn = g->krn_q5_k_32; rtile = 128; ttile = 32; }
+        else                  { krn = g->krn_q5_k_64; rtile = 128; ttile = 64; }
     } else if (mtype == GT_Q4_0) {
         if (n_tok <= 8)       { krn = g->krn8;  rtile = 64;  ttile = 8; }
         else if (n_tok <= 16) { krn = g->krn16; rtile = 128; ttile = 16; }
@@ -395,7 +441,9 @@ static int gpu_mm_same_type(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     g_ze.KernelSetArgumentValue(krn, 17, sizeof(qsb), &qsb);
     g_ze.KernelSetArgumentValue(krn, 18, sizeof(nt), &nt);
 
-    ze_group_count_t gc = { (uint32_t)cum_wg, (uint32_t)((n_tok + ttile - 1) / ttile), 1 };
+    ze_group_count_t gc = (ttile == 64)
+        ? (ze_group_count_t){ (uint32_t)((n_tok + ttile - 1) / ttile), (uint32_t)cum_wg, 1 }
+        : (ze_group_count_t){ (uint32_t)cum_wg, (uint32_t)((n_tok + ttile - 1) / ttile), 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
     return lfm_gpu_barrier(g);
@@ -628,6 +676,41 @@ int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
         return lfm_gpu_barrier(g);
     }
 
+    if (((D == 256 && g->krn_attn_flash_xmx_d256) || (D == 512 && g->krn_attn_flash_xmx_d512)) &&
+        KV > 0 && (H % KV) == 0) {
+        ze_kernel_handle_t krn = (D == 256) ? g->krn_attn_flash_xmx_d256 : g->krn_attn_flash_xmx_d512;
+        int gqa = H / KV;
+        int32_t hpw = (gqa % 4 == 0) ? 4 : ((gqa % 2 == 0) ? 2 : 1);
+        int head_tiles = gqa / hpw;
+        int tok_per_wg = ((D == 256 ? 8 : 4) / hpw) * 8;
+        g_ze.KernelSetArgumentValue(krn, 0, sizeof(void *), &q);
+        g_ze.KernelSetArgumentValue(krn, 1, sizeof(ldq), &ldq);
+        g_ze.KernelSetArgumentValue(krn, 2, sizeof(void *), &kc);
+        g_ze.KernelSetArgumentValue(krn, 3, sizeof(void *), &vc);
+        g_ze.KernelSetArgumentValue(krn, 4, sizeof(void *), &gate);
+        g_ze.KernelSetArgumentValue(krn, 5, sizeof(ldg), &ldg);
+        g_ze.KernelSetArgumentValue(krn, 6, sizeof(void *), &out);
+        g_ze.KernelSetArgumentValue(krn, 7, sizeof(ldo), &ldo);
+        g_ze.KernelSetArgumentValue(krn, 8, sizeof(void *), &out_f16);
+        g_ze.KernelSetArgumentValue(krn, 9, sizeof(p0), &p0);
+        g_ze.KernelSetArgumentValue(krn, 10, sizeof(w), &w);
+        g_ze.KernelSetArgumentValue(krn, 11, sizeof(cap), &cap);
+        g_ze.KernelSetArgumentValue(krn, 12, sizeof(scale), &scale);
+        g_ze.KernelSetArgumentValue(krn, 13, sizeof(nt), &nt);
+        g_ze.KernelSetArgumentValue(krn, 14, sizeof(h_dim), &h_dim);
+        g_ze.KernelSetArgumentValue(krn, 15, sizeof(kv_dim), &kv_dim);
+        g_ze.KernelSetArgumentValue(krn, 16, sizeof(d_dim), &d_dim);
+        g_ze.KernelSetArgumentValue(krn, 17, sizeof(hpw), &hpw);
+        ze_group_count_t gc = {
+            (uint32_t)(KV * head_tiles),
+            (uint32_t)((n_tok + tok_per_wg - 1) / tok_per_wg),
+            1
+        };
+        if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+            return -1;
+        return lfm_gpu_barrier(g);
+    }
+
     ze_kernel_handle_t krn = (D == 128) ? g->krn_attn_flash : g->krn_attn_flash_gen;
     if (!krn) return -1;
     g_ze.KernelSetArgumentValue(krn, 0, sizeof(void *), &q);
@@ -658,6 +741,9 @@ int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
 int lfm_gpu_mm_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                          const void *ha, int ld_ha, int n_tok) {
     if (!g || !g->krn_f16_systolic || n_tasks < 1 || n_tasks > 4 || n_tok < 1) return -1;
+    for (int i = 0; i < n_tasks; i++)
+        if (!tasks[i].m->fp16_b) return -1;
+
     const int rtile = 128;
     const void *b_ptr[4] = { NULL, NULL, NULL, NULL };
     void *y[4] = { NULL, NULL, NULL, NULL };
