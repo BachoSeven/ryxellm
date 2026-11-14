@@ -1234,17 +1234,45 @@ def _minimal_config(chart: alt.TopLevelMixin) -> alt.TopLevelMixin:
     )
 
 
-def _backend_legend_label(backend: str, commit_by_backend: dict[str, str]) -> str:
-    base = BACKEND_LABELS.get(backend, backend)
-    rev = commit_by_backend.get(backend, "")
-    return f"{base} [{rev}]" if rev and rev != "unknown" else base
+def _backend_legend_label(backend: str) -> str:
+    return BACKEND_LABELS.get(backend, backend)
 
 
-def _backend_color_scale(backends_present: list[str], commit_by_backend: dict[str, str]) -> alt.Scale:
+def _backend_color_scale(backends_present: list[str]) -> alt.Scale:
     ordered = [b for b in BACKEND_ORDER if b in backends_present] + [b for b in backends_present if b not in BACKEND_ORDER]
-    domain = [_backend_legend_label(b, commit_by_backend) for b in ordered]
+    domain = [_backend_legend_label(b) for b in ordered]
     rng = [BACKEND_COLORS.get(b, "#64748b") for b in ordered]
     return alt.Scale(domain=domain, range=rng)
+
+
+def _resolve_plot_snap_tag(
+    pp_rows: list[PpRow],
+    tg_rows: list[TgTraceRow],
+    out_dir: Path,
+) -> str:
+    """Build plot filename commit tag from loaded benchmark rows and log filenames."""
+    commit_by_backend: dict[str, str] = {}
+    for r in pp_rows:
+        if r.commit and r.commit != "unknown" and r.backend not in commit_by_backend:
+            commit_by_backend[r.backend] = r.commit
+    for r in tg_rows:
+        if r.commit and r.commit != "unknown" and r.backend not in commit_by_backend:
+            commit_by_backend[r.backend] = r.commit
+
+    logs_dir = out_dir / "logs"
+    if logs_dir.is_dir():
+        for log_file in sorted(logs_dir.glob("*.log")):
+            m = re.match(r"^(?:pp|server)_(lfmolith|llama-vulkan|llama-sycl)_([^_]+)_", log_file.name)
+            if m and m.group(2) != "unknown" and m.group(1) not in commit_by_backend:
+                commit_by_backend[m.group(1)] = m.group(2)
+
+    if not commit_by_backend:
+        return "snapshot"
+
+    ordered = [b for b in BACKEND_ORDER if b in commit_by_backend] + [
+        b for b in commit_by_backend if b not in BACKEND_ORDER
+    ]
+    return "_".join(f"{b}-{commit_by_backend[b]}" for b in ordered)
 
 
 def _spread_label_ys(
@@ -1258,7 +1286,7 @@ def _spread_label_ys(
         return {}
     span = max(y_hi - y_lo, 1e-6)
     min_sep = span * min_frac
-    pad = span * 0.08
+    pad = span * 0.095
     # items: (series, seg_mid, seg_lo, seg_hi)
     ordered = sorted(items, key=lambda t: t[1])  # low -> high
 
@@ -1270,11 +1298,12 @@ def _spread_label_ys(
         elif i == 0:
             target = seg_lo - pad
         else:
-            above = seg_hi + pad
-            below = seg_lo - pad
             gap_up = ordered[i + 1][2] - seg_hi
             gap_dn = seg_lo - ordered[i - 1][3]
-            target = above if gap_up >= gap_dn else below
+            if gap_up >= gap_dn:
+                target = (seg_hi + ordered[i + 1][2]) / 2.0 if 0.0 < gap_up < 2.0 * pad else seg_hi + pad
+            else:
+                target = (ordered[i - 1][3] + seg_lo) / 2.0 if 0.0 < gap_dn < 2.0 * pad else seg_lo - pad
         placed.append((series, target))
 
     # Enforce strict minimum vertical gap from bottom to top, keeping lowest inside [y_lo, ...].
@@ -1292,7 +1321,7 @@ def _text_layer_with_halo(
     color_scale: alt.Scale,
     align: str = "right",
     dx: int = -4,
-    font_size: float = 10.5,
+    font_size: float = 8.5,
 ) -> alt.LayerChart:
     halo = (
         alt.Chart(data)
@@ -1305,7 +1334,7 @@ def _text_layer_with_halo(
             fontWeight=600,
             color="#ffffff",
             stroke="#ffffff",
-            strokeWidth=4,
+            strokeWidth=3,
             strokeJoin="round",
         )
         .encode(x=x_enc, y=alt.Y("label_y:Q"), text="label:N")
@@ -1332,11 +1361,10 @@ def _text_layer_with_halo(
 
 def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
     alt.data_transformers.disable_max_rows()
-    commit_by_backend = {r.backend: r.commit for r in pp_rows}
     backends_present = list(dict.fromkeys(r.backend for r in pp_rows))
     models_present = list(dict.fromkeys(r.model for r in pp_rows))
     depths_present = sorted({r.depth for r in pp_rows})
-    color_scale = _backend_color_scale(backends_present, commit_by_backend)
+    color_scale = _backend_color_scale(backends_present)
     first_depth = depths_present[0]
 
     # Facet manually with vconcat per model row so each model keeps an independent Y scale.
@@ -1345,16 +1373,16 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         m_rows = [r for r in pp_rows if r.model == model_name]
         pp_order = [str(p) for p in sorted({r.pp_size for r in m_rows})]
         max_y = max((r.tps_median for r in m_rows), default=1.0)
-        y_domain = [0.0, max_y * 1.16]
+        y_domain = [0.0, max_y * 1.14]
         show_x_title = m_idx == len(models_present) - 1
 
         # Compute direct in-plot labels in the first depth column clearing the right-half curve band.
         anchor_pp = int(pp_order[-1])
-        tail_pps = [int(p) for p in pp_order[-3:]] if len(pp_order) >= 3 else [int(p) for p in pp_order]
+        tail_pps = [int(p) for p in pp_order[-2:]] if len(pp_order) >= 2 else [int(p) for p in pp_order]
         d0_by_series: dict[str, dict[int, float]] = {}
         for r in m_rows:
             if r.depth == first_depth:
-                lbl = _backend_legend_label(r.backend, commit_by_backend)
+                lbl = _backend_legend_label(r.backend)
                 d0_by_series.setdefault(lbl, {})[r.pp_size] = r.tps_median
 
         items: list[tuple[str, float, float, float]] = []
@@ -1362,12 +1390,12 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             tail_ys = [pts_map[p] for p in tail_pps if p in pts_map]
             if anchor_pp in pts_map and tail_ys:
                 items.append((lbl, pts_map[anchor_pp], min(tail_ys), max(tail_ys)))
-        spread = _spread_label_ys(items, 0.0, max_y, min_frac=0.14)
+        spread = _spread_label_ys(items, 0.0, max_y, min_frac=0.12)
         if spread:
             top_lbl_y = max(spread.values())
             bot_lbl_y = min(spread.values())
-            y_domain[0] = min(0.0, bot_lbl_y - max_y * 0.07)
-            y_domain[1] = max(y_domain[1], top_lbl_y + max_y * 0.08)
+            y_domain[0] = min(0.0, bot_lbl_y - max_y * 0.06)
+            y_domain[1] = max(y_domain[1], top_lbl_y + max_y * 0.07)
 
         label_data = [
             {
@@ -1385,7 +1413,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             d_label = f"depth = {depth_v}"
             d_data = [
                 {
-                    "series": _backend_legend_label(r.backend, commit_by_backend),
+                    "series": _backend_legend_label(r.backend),
                     "depth": r.depth,
                     "pp_size": str(r.pp_size),
                     "pp_num": r.pp_size,
@@ -1430,7 +1458,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                         color_scale,
                         align="right",
                         dx=-4,
-                        font_size=9.8,
+                        font_size=8.0,
                     )
                 )
 
@@ -1451,7 +1479,6 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
 
 def _pick_tg_anchor_labels(
     per_series: dict[str, list[TgTraceRow]],
-    commit_by_backend: dict[str, str],
 ) -> tuple[list[dict[str, str | int | float]], float, float]:
     """Choose a clean X position near the right half and de-conflict series labels vertically."""
     all_y = [r.rolling_tps for s in per_series.values() for r in s]
@@ -1477,14 +1504,14 @@ def _pick_tg_anchor_labels(
     items: list[tuple[str, float, float, float]] = []
     anchor_x_map: dict[str, int] = {}
     for b_key, rows in per_series.items():
-        lbl = _backend_legend_label(b_key, commit_by_backend)
+        lbl = _backend_legend_label(b_key)
         idx = min(range(len(rows)), key=lambda i: abs(rows[i].ctx_pos - best_x))
         win_slice = [rows[j].rolling_tps for j in range(max(0, idx - 60), min(len(rows), idx + 5))]
         items.append((lbl, rows[idx].rolling_tps, min(win_slice), max(win_slice)))
         anchor_x_map[lbl] = rows[idx].ctx_pos
 
     span = max(y_max - y_min, 1e-6)
-    spread = _spread_label_ys(items, y_min, y_max, min_frac=0.15)
+    spread = _spread_label_ys(items, y_min, y_max, min_frac=0.13)
     out = [
         {
             "ctx_pos": anchor_x_map[lbl],
@@ -1494,17 +1521,16 @@ def _pick_tg_anchor_labels(
         }
         for lbl in spread
     ]
-    lo = min(y_min - span * 0.14, min((d["label_y"] for d in out), default=y_min) - span * 0.08)
-    hi = max(y_max + span * 0.14, max((d["label_y"] for d in out), default=y_max) + span * 0.08)
+    lo = min(y_min - span * 0.12, min((d["label_y"] for d in out), default=y_min) - span * 0.07)
+    hi = max(y_max + span * 0.12, max((d["label_y"] for d in out), default=y_max) + span * 0.07)
     return out, lo, hi
 
 
 def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt.TopLevelMixin:
     alt.data_transformers.disable_max_rows()
-    commit_by_backend = {r.backend: r.commit for r in tg_rows}
     backends_present = list(dict.fromkeys(r.backend for r in tg_rows))
     models_present = list(dict.fromkeys(r.model for r in tg_rows))
-    color_scale = _backend_color_scale(backends_present, commit_by_backend)
+    color_scale = _backend_color_scale(backends_present)
 
     panels: list[alt.Chart] = []
     for m_idx, model_name in enumerate(models_present):
@@ -1519,7 +1545,7 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
         for b_key, s_rows in per_series.items():
             stride = max(1, len(s_rows) // downsample_max)
             raw_stride = max(1, len(s_rows) // 600)
-            s_label = _backend_legend_label(b_key, commit_by_backend)
+            s_label = _backend_legend_label(b_key)
             for idx, r in enumerate(s_rows):
                 if idx % stride == 0 or idx == len(s_rows) - 1:
                     values.append(
@@ -1542,7 +1568,7 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
                         }
                     )
 
-        label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series, commit_by_backend)
+        label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series)
         y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
         show_x = m_idx == len(models_present) - 1
         x_title = "Context Position (tokens)" if show_x else None
@@ -1838,7 +1864,7 @@ def main(argv: list[str] | None = None) -> int:
             pp_rows_all = [r for r in pp_rows_all if r.model_file in wanted_files]
             tg_rows_all = [r for r in tg_rows_all if r.model_file in wanted_files]
             tg_summaries_all = [s for s in tg_summaries_all if s.model_file in wanted_files]
-        snap_tag = find_git_commit(REPO_ROOT) or "snapshot"
+        snap_tag = _resolve_plot_snap_tag(pp_rows_all, tg_rows_all, out_dir)
     else:
         if not args.models:
             raise SystemExit("error: at least one --model PATH is required (no default model directory is assumed)")
