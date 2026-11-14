@@ -627,37 +627,63 @@ __kernel void gemm_q4_xmx_slm64(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (valid_g0) {
-            for (int bi = 0; bi < bk; bi++) {
-                const int b = b0 + bi;
-                uint4 pk0 = intel_sub_group_block_read4(wp0 + (size_t)b * 32);
-                uint4 pk0_hi = pk0 >> 4;
-                uint4 m0l = (~pk0) & 0x08080808u, s0l = m0l << 4;
-                uint4 m0h = (~pk0_hi) & 0x08080808u, s0h = m0h << 4;
-                int8 wb0 = as_int8((uint8)(
-                    (pk0    & 0x07070707u) | ((s0l - m0l) | s0l),
-                    (pk0_hi & 0x07070707u) | ((s0h - m0h) | s0h)));
-                ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
-                float ws0 = (float)as_half(raw_s0);
-                int8 wb1 = (int8)0; float ws1 = 0.0f;
-                if (valid_g1) {
-                    uint4 pk1 = intel_sub_group_block_read4(wp1 + (size_t)b * 32);
+            if (valid_g1) {
+                uint4 pk0_n = intel_sub_group_block_read4(wp0 + (size_t)b0 * 32);
+                uint4 pk1_n = intel_sub_group_block_read4(wp1 + (size_t)b0 * 32);
+                ushort rs0_n = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b0 * 8));
+                ushort rs1_n = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)b0 * 8));
+                for (int bi = 0; bi < bk; bi++) {
+                    uint4 pk0 = pk0_n, pk1 = pk1_n;
+                    float ws0 = (float)as_half(rs0_n);
+                    float ws1 = (float)as_half(rs1_n);
+                    if (bi + 1 < bk) {
+                        const int bn = b0 + bi + 1;
+                        pk0_n = intel_sub_group_block_read4(wp0 + (size_t)bn * 32);
+                        pk1_n = intel_sub_group_block_read4(wp1 + (size_t)bn * 32);
+                        rs0_n = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)bn * 8));
+                        rs1_n = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)bn * 8));
+                    }
+                    uint4 pk0_hi = pk0 >> 4;
+                    uint4 m0l = (~pk0) & 0x08080808u, s0l = m0l << 4;
+                    uint4 m0h = (~pk0_hi) & 0x08080808u, s0h = m0h << 4;
+                    int8 wb0 = as_int8((uint8)(
+                        (pk0    & 0x07070707u) | ((s0l - m0l) | s0l),
+                        (pk0_hi & 0x07070707u) | ((s0h - m0h) | s0h)));
                     uint4 pk1_hi = pk1 >> 4;
                     uint4 m1l = (~pk1) & 0x08080808u, s1l = m1l << 4;
                     uint4 m1h = (~pk1_hi) & 0x08080808u, s1h = m1h << 4;
-                    wb1 = as_int8((uint8)(
+                    int8 wb1 = as_int8((uint8)(
                         (pk1    & 0x07070707u) | ((s1l - m1l) | s1l),
                         (pk1_hi & 0x07070707u) | ((s1h - m1h) | s1h)));
-                    ushort raw_s1 = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)b * 8));
-                    ws1 = (float)as_half(raw_s1);
-                }
-                #pragma unroll
-                for (int t = 0; t < 8; t++) {
-                    if (t < nt_tiles) {
-                        int8 qa = as_int8(vload8(0, &slm_q[bi][(t << 6) | (lane << 3)]));
-                        float8 da = vload8(0, &slm_d[bi][t * 8]);
-                        s0[t] = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa, wb0, (int8)0)), da * ws0, s0[t]);
-                        if (valid_g1)
+                    #pragma unroll
+                    for (int t = 0; t < 8; t++) {
+                        if (t < nt_tiles) {
+                            int8 qa = as_int8(vload8(0, &slm_q[bi][(t << 6) | (lane << 3)]));
+                            float8 da = vload8(0, &slm_d[bi][t * 8]);
+                            s0[t] = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa, wb0, (int8)0)), da * ws0, s0[t]);
                             s1[t] = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa, wb1, (int8)0)), da * ws1, s1[t]);
+                        }
+                    }
+                }
+            } else {
+                for (int bi = 0; bi < bk; bi++) {
+                    const int b = b0 + bi;
+                    uint4 pk0 = intel_sub_group_block_read4(wp0 + (size_t)b * 32);
+                    uint4 pk0_hi = pk0 >> 4;
+                    uint4 m0l = (~pk0) & 0x08080808u, s0l = m0l << 4;
+                    uint4 m0h = (~pk0_hi) & 0x08080808u, s0h = m0h << 4;
+                    int8 wb0 = as_int8((uint8)(
+                        (pk0    & 0x07070707u) | ((s0l - m0l) | s0l),
+                        (pk0_hi & 0x07070707u) | ((s0h - m0h) | s0h)));
+                    ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
+                    float ws0 = (float)as_half(raw_s0);
+                    #pragma unroll
+                    for (int t = 0; t < 8; t++) {
+                        if (t < nt_tiles) {
+                            int8 qa = as_int8(vload8(0, &slm_q[bi][(t << 6) | (lane << 3)]));
+                            float8 da = vload8(0, &slm_d[bi][t * 8]);
+                            s0[t] = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa, wb0, (int8)0)), da * ws0, s0[t]);
+                        }
                     }
                 }
             }
