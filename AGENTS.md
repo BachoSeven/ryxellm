@@ -17,6 +17,8 @@ Working directives for AI agents collaborating on this repository.
   - When consulting external reference codebases (such as `llama.cpp`), do not copy code directly. Maintain a clean, standalone, dependency-minimal implementation.
 - **Test Integrity**:
   - Run `make check` after making changes to verify all unit tests and regressions pass cleanly before concluding work.
+- **Keep `README.md` Up to Date**:
+  - Update `README.md` (supported models/features, build dependencies, test counts, layout table, benchmark tables, and latest `docs/bench/*_compare_*` plots) whenever architectural changes, new capabilities, CLI updates, or verified merges to `main` affect it.
 
 ## 3. CLI Design & Conventions
 
