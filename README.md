@@ -29,9 +29,9 @@ Measured on **Intel Core Ultra 7 155H** (Meteor Lake, AVX-VNNI) + **Intel Arc Gr
 
 Across 4,096 generated tokens (`ctx = 5120`), `lfmolith` delivers **1.59x–2.04x** higher decode throughput than both `llama.cpp` Vulkan and SYCL across all three models. Full CSVs are in [`docs/bench/`](docs/bench/).
 
-![Token Generation Speed vs Context (~4K tokens)](docs/bench/tg_compare_lfmolith-8c7919a_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
+![Token Generation Speed vs Context (~4K tokens)](docs/bench/20261114_1808_tg_compare_lfmolith-8c7919a_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
 
-![Prefill Throughput Comparison (size x KV depth)](docs/bench/pp_compare_lfmolith-8c7919a_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
+![Prefill Throughput Comparison (size x KV depth)](docs/bench/20261114_1808_pp_compare_lfmolith-8c7919a_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
 
 ## Build, test, run
 

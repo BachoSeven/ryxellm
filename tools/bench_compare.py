@@ -38,6 +38,7 @@ import sys
 import time
 import urllib.parse
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
@@ -265,6 +266,24 @@ def find_git_commit(start_path: Path) -> str | None:
             except (OSError, subprocess.CalledProcessError):
                 return None
     return None
+
+
+def find_git_commit_timestamp(commit: str | None) -> str:
+    """Return YYYYMMDD_HHMM for the given commit in REPO_ROOT, or current local time."""
+    if commit and commit != "unknown":
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "show", "-s", "--format=%cd", "--date=format:%Y%m%d_%H%M", commit],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            ts = res.stdout.strip()
+            if re.fullmatch(r"\d{8}_\d{4}", ts):
+                return ts
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return datetime.now().strftime("%Y%m%d_%H%M")
 
 
 def probe_llama_version_commit(exe: Path, env: dict[str, str]) -> str:
@@ -1249,8 +1268,8 @@ def _resolve_plot_snap_tag(
     pp_rows: list[PpRow],
     tg_rows: list[TgTraceRow],
     out_dir: Path,
-) -> str:
-    """Build plot filename commit tag from loaded benchmark rows and log filenames."""
+) -> tuple[str, str]:
+    """Build plot filename timestamp prefix and commit tag from benchmark rows and log filenames."""
     commit_by_backend: dict[str, str] = {}
     for r in pp_rows:
         if r.commit and r.commit != "unknown" and r.backend not in commit_by_backend:
@@ -1267,12 +1286,13 @@ def _resolve_plot_snap_tag(
                 commit_by_backend[m.group(1)] = m.group(2)
 
     if not commit_by_backend:
-        return "snapshot"
+        return find_git_commit_timestamp(None), "snapshot"
 
+    ts_commit = commit_by_backend.get("lfmolith") or next(iter(commit_by_backend.values()))
     ordered = [b for b in BACKEND_ORDER if b in commit_by_backend] + [
         b for b in commit_by_backend if b not in BACKEND_ORDER
     ]
-    return "_".join(f"{b}-{commit_by_backend[b]}" for b in ordered)
+    return find_git_commit_timestamp(ts_commit), "_".join(f"{b}-{commit_by_backend[b]}" for b in ordered)
 
 
 def _spread_label_ys(
@@ -1866,7 +1886,7 @@ def main(argv: list[str] | None = None) -> int:
             pp_rows_all = [r for r in pp_rows_all if r.model_file in wanted_files]
             tg_rows_all = [r for r in tg_rows_all if r.model_file in wanted_files]
             tg_summaries_all = [s for s in tg_summaries_all if s.model_file in wanted_files]
-        snap_tag = _resolve_plot_snap_tag(pp_rows_all, tg_rows_all, out_dir)
+        ts_prefix, snap_tag = _resolve_plot_snap_tag(pp_rows_all, tg_rows_all, out_dir)
     else:
         if not args.models:
             raise SystemExit("error: at least one --model PATH is required (no default model directory is assumed)")
@@ -2066,16 +2086,18 @@ def main(argv: list[str] | None = None) -> int:
                 and (s.tg_target in (0, args.tg_tokens))
             )
 
+        ts_commit = next((b.commit for b in backends if b.key == "lfmolith"), backends[0].commit if backends else None)
+        ts_prefix = find_git_commit_timestamp(ts_commit)
         snap_tag = "_".join(f"{b.key}-{b.commit}" for b in backends)
 
     print_summary_table(pp_rows_all, tg_summaries_all)
 
     if pp_rows_all:
         pp_chart = build_pp_chart(pp_rows_all)
-        render_chart(pp_chart, out_dir / f"pp_compare_{snap_tag}.png")
+        render_chart(pp_chart, out_dir / f"{ts_prefix}_pp_compare_{snap_tag}.png")
     if tg_rows_all:
         tg_chart = build_tg_chart(tg_rows_all)
-        render_chart(tg_chart, out_dir / f"tg_compare_{snap_tag}.png")
+        render_chart(tg_chart, out_dir / f"{ts_prefix}_tg_compare_{snap_tag}.png")
 
     return 0
 
