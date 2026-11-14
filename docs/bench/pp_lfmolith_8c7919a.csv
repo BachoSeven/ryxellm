@@ -1,0 +1,37 @@
+backend,commit,model,model_file,pp_size,depth,reps,tps_median,tps_std
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,128,0,3,1183.09,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,128,512,3,1146.92,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,128,1024,3,1111.48,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,256,0,3,1487.45,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,256,512,3,1447.68,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,256,1024,3,1401.36,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,512,0,3,1466.16,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,512,512,3,1441.65,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,512,1024,3,1407.28,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,1024,0,3,1480.24,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,1024,512,3,1433.36,0.0
+lfmolith,8c7919a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,1024,1024,3,1400.71,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,128,0,3,179.11,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,128,512,3,113.4,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,128,1024,3,99.1,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,256,0,3,186.24,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,256,512,3,122.35,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,256,1024,3,99.67,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,512,0,3,169.62,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,512,512,3,111.88,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,512,1024,3,97.74,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,1024,0,3,133.89,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,1024,512,3,103.32,0.0
+lfmolith,8c7919a,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,1024,1024,3,95.1,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,0,3,190.66,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,512,3,215.78,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,1024,3,210.82,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,0,3,235.1,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,512,3,230.35,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,1024,3,221.75,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,0,3,237.89,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,512,3,229.41,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,1024,3,221.28,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,1024,0,3,234.31,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,1024,512,3,225.68,0.0
+lfmolith,8c7919a,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,1024,1024,3,217.24,0.0

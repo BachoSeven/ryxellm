@@ -1,0 +1,37 @@
+backend,commit,model,model_file,pp_size,depth,reps,tps_median,tps_std
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,128,0,3,702.48,6.009
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,256,0,3,1226.04,2.002
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,512,0,3,1848.59,6.773
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,1024,0,3,1921.5,4.298
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,128,512,3,611.964,94.87
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,256,512,3,1236.4,74.674
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,512,512,3,1848.42,19.473
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,1024,512,3,1803.0,73.243
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,128,1024,3,635.442,50.641
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,256,1024,3,1124.81,126.615
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,512,1024,3,1746.87,104.95
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,1024,1024,3,1825.41,76.798
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,128,0,3,108.853,9.751
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,256,0,3,153.28,2.304
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,512,0,3,253.665,21.773
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,1024,0,3,266.47,25.784
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,128,512,3,114.976,5.737
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,256,512,3,194.545,7.363
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,512,512,3,293.792,1.273
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,1024,512,3,263.318,16.194
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,128,1024,3,89.73,4.889
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,256,1024,3,150.23,12.812
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,512,1024,3,232.833,24.422
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,1024,1024,3,288.179,0.117
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,0,3,163.431,2.578
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,0,3,300.383,1.892
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,0,3,430.26,2.32
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,1024,0,3,436.405,2.526
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,512,3,164.365,1.01
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,512,3,299.452,1.246
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,512,3,431.737,0.547
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,1024,512,3,432.01,6.842
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,1024,3,156.858,9.031
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,1024,3,301.334,11.684
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,1024,3,428.887,4.563
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,1024,1024,3,431.347,12.254

@@ -1,0 +1,4 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+llama-sycl,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,107,4096,101.63,35.96,114.96,4096,5120,1
+llama-sycl,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,114,4096,42.83,5.65,727.49,4096,5120,1
+llama-sycl,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,105,4096,61.16,10.22,402.43,4096,5120,1
