@@ -585,6 +585,7 @@ __kernel void gemm_q4_xmx_slm64(
 {
     __local uint  slm_q[8][512];
     __local float slm_d[8][64];
+    __local int   slm_bias[8][64];
 
     SELECT_TASK((int)get_group_id(1));
 
@@ -614,7 +615,8 @@ __kernel void gemm_q4_xmx_slm64(
             int qoff = (tile << 6) | tm;
             if (bi < bk && ti < nbt) {
                 __global const uchar *ab = qa_bytes + (size_t)(tb + ti) * qstride_bytes + (size_t)(b0 + bi) * 40;
-                slm_d[bi][ti] = *(__global const float *)ab;
+                slm_d[bi][ti]    = *(__global const float *)ab;
+                slm_bias[bi][ti] = -8 * (int)(*(__global const short *)(ab + 4));
                 uint8 qu = as_uint8(vload16(0, (__global const ushort *)(ab + 6)));
                 slm_q[bi][qoff +  0] = qu.s0; slm_q[bi][qoff +  8] = qu.s1;
                 slm_q[bi][qoff + 16] = qu.s2; slm_q[bi][qoff + 24] = qu.s3;
@@ -622,6 +624,7 @@ __kernel void gemm_q4_xmx_slm64(
                 slm_q[bi][qoff + 48] = qu.s6; slm_q[bi][qoff + 56] = qu.s7;
             } else if (bi < bk) {
                 slm_d[bi][ti] = 0.0f;
+                slm_bias[bi][ti] = 0;
                 for (int lk = 0; lk < 8; lk++) slm_q[bi][qoff + (lk << 3)] = 0;
             }
         }
@@ -643,25 +646,16 @@ __kernel void gemm_q4_xmx_slm64(
                         rs0_n = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)bn * 8));
                         rs1_n = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)bn * 8));
                     }
-                    uint4 pk0_hi = pk0 >> 4;
-                    uint4 m0l = (~pk0) & 0x08080808u, s0l = m0l << 4;
-                    uint4 m0h = (~pk0_hi) & 0x08080808u, s0h = m0h << 4;
-                    int8 wb0 = as_int8((uint8)(
-                        (pk0    & 0x07070707u) | ((s0l - m0l) | s0l),
-                        (pk0_hi & 0x07070707u) | ((s0h - m0h) | s0h)));
-                    uint4 pk1_hi = pk1 >> 4;
-                    uint4 m1l = (~pk1) & 0x08080808u, s1l = m1l << 4;
-                    uint4 m1h = (~pk1_hi) & 0x08080808u, s1h = m1h << 4;
-                    int8 wb1 = as_int8((uint8)(
-                        (pk1    & 0x07070707u) | ((s1l - m1l) | s1l),
-                        (pk1_hi & 0x07070707u) | ((s1h - m1h) | s1h)));
+                    uint8 wb0 = (uint8)(pk0 & 0x0f0f0f0fu, (pk0 >> 4) & 0x0f0f0f0fu);
+                    uint8 wb1 = (uint8)(pk1 & 0x0f0f0f0fu, (pk1 >> 4) & 0x0f0f0f0fu);
                     #pragma unroll
                     for (int t = 0; t < 8; t++) {
                         if (t < nt_tiles) {
                             int8 qa = as_int8(vload8(0, &slm_q[bi][(t << 6) | (lane << 3)]));
                             float8 da = vload8(0, &slm_d[bi][t * 8]);
-                            s0[t] = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa, wb0, (int8)0)), da * ws0, s0[t]);
-                            s1[t] = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa, wb1, (int8)0)), da * ws1, s1[t]);
+                            int8 bz = vload8(0, &slm_bias[bi][t * 8]);
+                            s0[t] = fma(convert_float8(intel_sub_group_i8_u8_matrix_mad_k32(qa, wb0, bz)), da * ws0, s0[t]);
+                            s1[t] = fma(convert_float8(intel_sub_group_i8_u8_matrix_mad_k32(qa, wb1, bz)), da * ws1, s1[t]);
                         }
                     }
                 }
@@ -669,20 +663,15 @@ __kernel void gemm_q4_xmx_slm64(
                 for (int bi = 0; bi < bk; bi++) {
                     const int b = b0 + bi;
                     uint4 pk0 = intel_sub_group_block_read4(wp0 + (size_t)b * 32);
-                    uint4 pk0_hi = pk0 >> 4;
-                    uint4 m0l = (~pk0) & 0x08080808u, s0l = m0l << 4;
-                    uint4 m0h = (~pk0_hi) & 0x08080808u, s0h = m0h << 4;
-                    int8 wb0 = as_int8((uint8)(
-                        (pk0    & 0x07070707u) | ((s0l - m0l) | s0l),
-                        (pk0_hi & 0x07070707u) | ((s0h - m0h) | s0h)));
-                    ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
-                    float ws0 = (float)as_half(raw_s0);
+                    uint8 wb0 = (uint8)(pk0 & 0x0f0f0f0fu, (pk0 >> 4) & 0x0f0f0f0fu);
+                    float ws0 = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8)));
                     #pragma unroll
                     for (int t = 0; t < 8; t++) {
                         if (t < nt_tiles) {
                             int8 qa = as_int8(vload8(0, &slm_q[bi][(t << 6) | (lane << 3)]));
                             float8 da = vload8(0, &slm_d[bi][t * 8]);
-                            s0[t] = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(qa, wb0, (int8)0)), da * ws0, s0[t]);
+                            int8 bz = vload8(0, &slm_bias[bi][t * 8]);
+                            s0[t] = fma(convert_float8(intel_sub_group_i8_u8_matrix_mad_k32(qa, wb0, bz)), da * ws0, s0[t]);
                         }
                     }
                 }
@@ -2298,6 +2287,92 @@ __kernel void gdn_prep_alpha_beta(
             decay_out[(size_t)t * H_v + hv] = native_exp(sp * ssm_a[hv]);
             beta_out [(size_t)t * H_v + hv] = native_recip(1.0f + native_exp(-tb));
         }
+    }
+}
+
+/* Compute GDN decay and beta directly from Q8-quantized RMSNorm output qa_bytes.
+ * Tile: 8 tokens x 4 heads per WG so qa loads are shared 4-ways via SLM and weights are coalesced.
+ * Group: 64 threads (8 subgroups x 8 lanes). Grid: ((n_tok + 7) / 8, (H_v + 3) / 4, 1). */
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gdn_prep_alpha_beta_q8(
+    __global const uchar * restrict qa_bytes, int qstride_bytes,
+    __global const float * restrict alpha_w,
+    __global const float * restrict beta_w,
+    __global const float * restrict ssm_dt,
+    __global const float * restrict ssm_a,
+    __global float * restrict decay_out,
+    __global float * restrict beta_out,
+    int n_tok, int E, int H_v)
+{
+    __local half  xs[8][256];
+    __local float sa[8][8], sb[8][8];
+    const int tb = (int)get_group_id(0) * 8;
+    const int hb = (int)get_group_id(1) * 4;
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    const int lid = sg * 8 + lane;
+    if (tb >= n_tok || hb >= H_v) return;
+
+    const int nbt = n_tok - tb < 8 ? n_tok - tb : 8;
+    const int nh  = H_v - hb < 4 ? H_v - hb : 4;
+    const int nb  = E >> 5;
+
+    float acc_a[4][8], acc_b[4][8];
+    for (int h = 0; h < 4; h++)
+        for (int k = 0; k < 8; k++) { acc_a[h][k] = 0.0f; acc_b[h][k] = 0.0f; }
+
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int bk = nb - b0 < 8 ? nb - b0 : 8;
+        /* Cooperatively dequantize up to nbt x bk blocks into xs[8][256] (8 WGs x 8 lanes = 8 blocks/step) */
+        if (sg < bk) {
+            for (int k = 0; k < nbt; k++) {
+                __global const uchar *ab = qa_bytes + (size_t)(tb + k) * qstride_bytes + (size_t)(b0 + sg) * 40;
+                float da = *(__global const float *)ab;
+                ushort2 pq = vload2(0, (__global const ushort *)(ab + 6 + lane * 4));
+                char4 cq = as_char4(pq);
+                half4 hv4 = convert_half4(convert_float4(cq) * da);
+                vstore4(hv4, 0, &xs[k][sg * 32 + lane * 4]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (sg < bk) {
+            const int elem = b0 * 32 + lid * 4;
+            for (int h = 0; h < nh; h++) {
+                const int hv = hb + h;
+                float4 aw4 = vload4(0, alpha_w + (size_t)hv * E + elem);
+                float4 bw4 = vload4(0, beta_w  + (size_t)hv * E + elem);
+                for (int k = 0; k < nbt; k++) {
+                    float4 xv = convert_float4(vload4(0, &xs[k][lid * 4]));
+                    acc_a[h][k] += dot(aw4, xv);
+                    acc_b[h][k] += dot(bw4, xv);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    for (int h = 0; h < nh; h++) {
+        const int hv = hb + h;
+        for (int k = 0; k < nbt; k++) {
+            float sg_a = sub_group_reduce_add(acc_a[h][k]);
+            float sg_b = sub_group_reduce_add(acc_b[h][k]);
+            if (lane == 0) { sa[k][sg] = sg_a; sb[k][sg] = sg_b; }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            for (int k = 0; k < nbt; k++) {
+                float ta = sub_group_reduce_add(sa[k][lane]);
+                float tb_s = sub_group_reduce_add(sb[k][lane]);
+                if (lane == 0) {
+                    float ab = ta + ssm_dt[hv];
+                    float sp = ab > 20.0f ? ab : log1p(native_exp(ab));
+                    decay_out[(size_t)(tb + k) * H_v + hv] = native_exp(sp * ssm_a[hv]);
+                    beta_out [(size_t)(tb + k) * H_v + hv] = native_recip(1.0f + native_exp(-tb_s));
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
 

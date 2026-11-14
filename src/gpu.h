@@ -111,6 +111,11 @@ int lfm_gpu_gdn_prep_alpha_beta(lfm_gpu *g, const void *ha, int ld_ha,
                                 const float *ssm_dt, const float *ssm_a,
                                 float *decay_out, float *beta_out,
                                 int n_tok, int E, int H_v);
+int lfm_gpu_gdn_prep_alpha_beta_q8(lfm_gpu *g, const block_q8 *qa, int qstride,
+                                   const float *alpha_w, const float *beta_w,
+                                   const float *ssm_dt, const float *ssm_a,
+                                   float *decay_out, float *beta_out,
+                                   int n_tok, int E, int H_v);
 int lfm_gpu_gdn_conv_silu(lfm_gpu *g, float *qkv, int ld_qkv,
                           float *conv_state, const float *conv_wt,
                           int n_tok, int C, int K);

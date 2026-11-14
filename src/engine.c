@@ -556,10 +556,10 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
             const int gi = f->s->gdn_idx[l];
             float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
             float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
-            if (gpu_pipe) lfm_gpu_sync(e->gpu);
-            ops_gdn_prep_alpha_beta(f, dec, bet);
             const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
-            if (gpu_pipe && !f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0')) {
+            if (gpu_pipe && !f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0') &&
+                lfm_gpu_gdn_prep_alpha_beta_q8(e->gpu, e->qa, f->qstride, L->ssm_alpha, L->ssm_beta,
+                                               L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv) == 0) {
                 lfm_gpu_gdn_conv_silu(e->gpu, b0, CC, g_conv, L->conv_t, f->n, CC, c->conv_k);
                 lfm_gpu_gdn_l2_norm_qk(e->gpu, b0, CC, f->n, Hk, S, c->eps, 1.0f / sqrtf((float)S));
                 lfm_gpu_gdn_recurrence(e->gpu, b0, CC, b0 + Hk * S, CC, b0 + 2 * Hk * S, CC,
@@ -570,6 +570,7 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
                 PT(conv);
             } else {
                 if (gpu_pipe) lfm_gpu_sync(e->gpu);
+                ops_gdn_prep_alpha_beta(f, dec, bet);
                 ops_gdn_conv_silu_qk(f, b0, g_conv);
                 ops_gdn_step(f, b0, dec, bet, g_st, b2); PT(conv);
                 ops_gdn_norm_gate(f, b2, b1, b0);
