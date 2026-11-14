@@ -278,8 +278,8 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelCreate(g_ze.mod_fast, &k_silu,  &g->krn_silu_mul_quant) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_post,  &g->krn_postnorm_res) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_quant, &g->krn_quant_q8) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_conv,  &g->krn_short_conv) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_qk,    &g->krn_attn_qk_prep) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_conv,  &g->krn_short_conv) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod,      &k_qk,    &g->krn_attn_qk_prep) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_fa,    &g->krn_attn_flash) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_fa_g,  &g->krn_attn_flash_gen) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_fa_xmx, &g->krn_attn_flash_xmx) != ZE_RESULT_SUCCESS ||
@@ -289,7 +289,7 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelCreate(g_ze.mod, &k_silu_f16, &g->krn_silu_mul_f16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_gu_silu,  &g->krn_gemm_gate_up_silu_f16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_q_f16,    &g->krn_quant_f16) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_split_q,  &g->krn_split_q_gate) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_split_q,  &g->krn_split_q_gate) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_gdn_prep, &g->krn_gdn_prep) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_gdn_conv, &g->krn_gdn_conv) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_gdn_l2,   &g->krn_gdn_l2)   != ZE_RESULT_SUCCESS ||
