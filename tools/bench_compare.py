@@ -1321,8 +1321,9 @@ def _text_layer_with_halo(
     color_scale: alt.Scale,
     align: str = "right",
     dx: int = -4,
-    font_size: float = 8.5,
+    font_size: float = 10.5,
 ) -> alt.LayerChart:
+    halo_width = 4 if font_size >= 10.0 else 3
     halo = (
         alt.Chart(data)
         .mark_text(
@@ -1334,7 +1335,7 @@ def _text_layer_with_halo(
             fontWeight=600,
             color="#ffffff",
             stroke="#ffffff",
-            strokeWidth=3,
+            strokeWidth=halo_width,
             strokeJoin="round",
         )
         .encode(x=x_enc, y=alt.Y("label_y:Q"), text="label:N")
