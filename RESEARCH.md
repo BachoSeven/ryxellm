@@ -62,3 +62,20 @@ Measured using `lfmolith bench --pp 512 --tg 0 --reps 3 build/synth-full.gguf` a
 - **L2/L3 Cache Locality**: At $B = 128$, activation buffers, quantized activation blocks (`block_q8`), and intermediate projection scratch fit completely within per-core L2 cache (up to ~2–3 MiB).
 - **GEMM Vector Packing**: Matrix multiplication kernels (`dot8x4_q4`) process 8 rows of weights against 4 tokens simultaneously. Multiples of 32 and 128 align with AVX2 vector widths and thread work distribution.
 - **Latency & Streaming Interactivity**: Micro-batches of 128 tokens forward in under ~0.6 seconds, keeping prompt evaluation responsive and allowing fine-grained progress ticker updates (`[pp [████░░░░░░] cur/total]`) without stall pauses.
+
+---
+
+## 4. Intel Arc 140T (Xe2 / Level Zero XMX) GPU Prefill Findings
+
+Measured on **Intel Core Ultra 7 255H** integrated GPU (`0x7d51`, 8 Xe2 cores / XMX, `8 MiB` L2 cache, `-cl-std=CL2.0 -ze-opt-large-register-file`).
+
+### 4.1 INT8 DPAS vs. FP16 DPAS (`4096x4096`)
+- **INT8 DPAS (`gemm_q4_xmx_slm64`) outperforms FP16 (`gemm_f16_systolic_64x128`)** by ~1.37x at `n=1024` (`6,826 GFLOP/s` on `Q4_0` and `6,972 GFLOP/s` on `Q8_0` vs. `4,813 GFLOP/s` FP16 systolic; `4,998 GFLOP/s` peak FP16 at `n=512`), while avoiding the extra `fp16_b_buf` weight memory footprint (`~2x` smaller activation and weight traffic).
+- **Pre-DPAS Weight Dequantization (`Q4_0 -> FP16`) is Not Competitive**: Prototyping `gemm_q4_f16_xmx_slm64` (dequantizing `Q4_0` to FP16 in registers to accumulate directly into `float8` inside `dpas.f16.f16`) hit only `3,290–3,474 GFLOP/s` (`0.50x` of INT8 `gemm_q4_xmx_slm64`), limited by the 2:1 INT8:FP16 DPAS hardware rate and doubled SLM footprint (`32 KiB` vs. `18 KiB`, reducing occupancy to `4` threads/EU).
+- **XVE ALU Roofline in INT8 DPAS**: `ocloc` GEN ISA disassembly shows zero GRF register spills (`grf_count: 256`, `spill_size: 0`), with post-DPAS `int32 -> fp32` conversion and per-block `da * ws` scaling emitting 24 SIMD8 vector instructions per `dpas.s8.s8.8x8`.
+
+### 4.2 SLM Access, Output Fusion, and 2D L2 Workgroup Swizzling
+- **Uniform SLM Block Reads (`intel_sub_group_block_read8`)**: Replacing stride-8 scattered SLM writes + lane-indexed `vload8` gathers (`load.slm.d32x8`) with contiguous `vstore8` writes and uniform hardware-transposing block reads (`load.slm.d32x32t` in SIMD8) eliminated SLM gather instructions across all quantized GEMMs (`Q8_0` `4096x4096` `n=1024`: `6,029 -> 6,972 GFLOP/s`, `+15.6%`).
+- **Zero-Extra-SLM Fused `block_q8` Output (`gemm_q4_gate_up_act_slm64` & `gdn_norm_gate`)**: Reusing `slm_q[8][512]` after the K-loop as a `64x64` float staging buffer lets each WG write quantized `block_q8` (`store_q8_block4`) directly for `ffn_down`, eliminating both the intermediate FP32 buffer write (`60 MiB` at `n=1024`) and a separate `quant_q8` launch (`1.39x–1.42x` at `n=32`, `1.08x–1.10x` at `n=512–1024` for FFN Gate+Up+Act+Quant).
+- **Adaptive 2D L2 Workgroup Swizzling (`8 MiB` L2 Threshold)**: When `n_tok >= 512` and `K >= 6144` (`ffn_down`), quantized activations (`qa`) exceed the `8 MiB` L2 cache (`7.9–19.7 MiB`) and thrash across `wg_r`. Grouping token-tile WGs into super-columns (`G = 4` or `G = 8`) keeps each active pass inside L2 (`2048x7680` FFN at `n=1024`: `19.15 -> 13.58 ms`, `1.41x`), while skipping swizzling for `K <= 4096` avoids hurting weight sharing when `qa` fits in L2.
+- **Wide-Head FlashAttention & GDN (`D=256/512`, `9dbd036`)**: Switching `attn_flash_xmx_d256`/`d512` to 128-thread workgroups with `intel_sub_group_block_read8` SLM reads accelerated `n=1024` attention to `4.14 ms` (`D=256 SWA`, `1.58x`) and `10.99 ms` (`D=512`, `2.11x`). Together with fused `gdn_norm_gate -> block_q8` and 2-row-per-subgroup `gdn_recurrence_v2`, end-to-end prefill (`depth=0`) reaches **`2,000.21 tok/s`** (`LFM3-1.7B pp1024`), **`288.06 tok/s`** (`gemma-4-12B pp512`), and **`422.56 tok/s`** (`Qwen3.5-9B pp1024`).

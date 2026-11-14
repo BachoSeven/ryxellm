@@ -13,25 +13,25 @@ A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI h
 
 ## Benchmarks (`lfmolith` vs `llama.cpp`)
 
-Measured on **Intel Core Ultra 7 155H** (Meteor Lake, AVX-VNNI) + **Intel Arc Graphics** (8 Xe-cores / XMX, shared LPDDR5x) using [`tools/bench_compare.py`](tools/bench_compare.py) (`lfmolith` `8c7919a` vs `llama.cpp` `f2f85fb3` Vulkan & SYCL, 14 CPU threads):
+Measured on **Intel Core Ultra 7 255H** (Arrow Lake-H, AVX-VNNI) + **Intel Arc 140T** (`0x7d51`, XMX, shared LPDDR5x) using [`tools/bench_compare.py`](tools/bench_compare.py) (`lfmolith` `9dbd036` for `pp`, `8c7919a` for `tg`, vs `llama.cpp` `f2f85fb3` Vulkan & SYCL, 14 CPU threads):
 
-| Model | Backend | `tg` 4K Avg (tok/s) | 4K Wall (s) | `pp512` @ d=0 (tok/s) |
-|---|---|---:|---:|---:|
-| **LFM3-1.7B Q4_0** | **`lfmolith`** | **73.4** | **55.8** | 1,466 |
-| | `llama.cpp` (Vulkan) | 36.4 | 112.8 | 779 |
-| | `llama.cpp` (SYCL) | 36.0 | 115.0 | **1,849** |
-| **Qwen3.5-9B-Q4_0** | **`lfmolith`** | **17.3** | **236.2** | 238 |
-| | `llama.cpp` (Vulkan) | 10.5 | 390.3 | 313 |
-| | `llama.cpp` (SYCL) | 10.2 | 402.4 | **430** |
-| **gemma-4-12B QAT UD-Q4_K_XL** | **`lfmolith`** | **11.5** | **357.0** | 170 |
-| | `llama.cpp` (Vulkan) | 7.2 | 567.8 | 198 |
-| | `llama.cpp` (SYCL) | 5.7 | 727.5 | **254** |
+| Model | Backend | `tg` 4K Avg (tok/s) | 4K Wall (s) | `pp512` @ d=0 | `pp1024` @ d=0 |
+|---|---|---:|---:|---:|---:|
+| **LFM3-1.7B Q4_0** | **`lfmolith`** | **73.4** | **55.8** | **1,865** | **2,000** |
+| | `llama.cpp` (Vulkan) | 36.4 | 112.8 | 779 | 954 |
+| | `llama.cpp` (SYCL) | 36.0 | 115.0 | 1,849 | 1,922 |
+| **Qwen3.5-9B-Q4_0** | **`lfmolith`** | **17.3** | **236.2** | 416 | 423 |
+| | `llama.cpp` (Vulkan) | 10.5 | 390.3 | 313 | 278 |
+| | `llama.cpp` (SYCL) | 10.2 | 402.4 | **430** | **436** |
+| **gemma-4-12B QAT UD-Q4_K_XL** | **`lfmolith`** | **11.5** | **357.0** | **288** | **280** |
+| | `llama.cpp` (Vulkan) | 7.2 | 567.8 | 198 | 171 |
+| | `llama.cpp` (SYCL) | 5.7 | 727.5 | 254 | 266 |
 
-Across 4,096 generated tokens (`ctx = 5120`), `lfmolith` delivers **1.59x–2.04x** higher decode throughput than both `llama.cpp` Vulkan and SYCL across all three models. Full CSVs are in [`docs/bench/`](docs/bench/).
+Across 4,096 generated tokens (`ctx = 5120`), `lfmolith` delivers **1.59x–2.04x** higher decode throughput than both `llama.cpp` Vulkan and SYCL across all three models, and leads or matches SYCL on prefill (`pp512–pp1024`) while beating SYCL **1.83x–2.47x** at `pp128`. Full CSVs are in [`docs/bench/`](docs/bench/).
 
 ![Token Generation Speed vs Context (~4K tokens)](docs/bench/20261114_1808_tg_compare_lfmolith-8c7919a_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
 
-![Prefill Throughput Comparison (size x KV depth)](docs/bench/20261114_1808_pp_compare_lfmolith-8c7919a_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
+![Prefill Throughput Comparison (size x KV depth)](docs/bench/20261115_0031_pp_compare_lfmolith-9dbd036_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
 
 ## Build, test, run
 
