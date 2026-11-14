@@ -631,18 +631,22 @@ __kernel void gemm_q4_xmx_slm64(
                 const int b = b0 + bi;
                 uint4 pk0 = intel_sub_group_block_read4(wp0 + (size_t)b * 32);
                 uint4 pk0_hi = pk0 >> 4;
+                uint4 m0l = (~pk0) & 0x08080808u, s0l = m0l << 4;
+                uint4 m0h = (~pk0_hi) & 0x08080808u, s0h = m0h << 4;
                 int8 wb0 = as_int8((uint8)(
-                    (pk0    & 0x07070707u) | ((~pk0    & 0x08080808u) * 0x1Fu),
-                    (pk0_hi & 0x07070707u) | ((~pk0_hi & 0x08080808u) * 0x1Fu)));
+                    (pk0    & 0x07070707u) | ((s0l - m0l) | s0l),
+                    (pk0_hi & 0x07070707u) | ((s0h - m0h) | s0h)));
                 ushort raw_s0 = intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)b * 8));
                 float ws0 = (float)as_half(raw_s0);
                 int8 wb1 = (int8)0; float ws1 = 0.0f;
                 if (valid_g1) {
                     uint4 pk1 = intel_sub_group_block_read4(wp1 + (size_t)b * 32);
                     uint4 pk1_hi = pk1 >> 4;
+                    uint4 m1l = (~pk1) & 0x08080808u, s1l = m1l << 4;
+                    uint4 m1h = (~pk1_hi) & 0x08080808u, s1h = m1h << 4;
                     wb1 = as_int8((uint8)(
-                        (pk1    & 0x07070707u) | ((~pk1    & 0x08080808u) * 0x1Fu),
-                        (pk1_hi & 0x07070707u) | ((~pk1_hi & 0x08080808u) * 0x1Fu)));
+                        (pk1    & 0x07070707u) | ((s1l - m1l) | s1l),
+                        (pk1_hi & 0x07070707u) | ((s1h - m1h) | s1h)));
                     ushort raw_s1 = intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)b * 8));
                     ws1 = (float)as_half(raw_s1);
                 }
@@ -2581,7 +2585,7 @@ DEFINE_Q_SLMN(q8_0, 64, 8,  8, 512, (size_t)nb * 256, (size_t)nb *  8, SLMN_LOAD
 
 /* Subgroup-per-row Gated Delta Net recurrence for prefill & decode.
  * For S == 128: each subgroup owns 1 row `r = r_base + sg_id`, keeps all S=128
- * state elements in registers across 16-token SLM-tiled chunks (1 barrier / 16 toks).
+ * state elements in registers across 16-token SLM-tiled chunks.
  * Falls back cleanly to single-token reduction loop when S != 128. */
 __attribute__((intel_reqd_sub_group_size(8)))
 __kernel void gdn_recurrence_v2(
@@ -2659,7 +2663,7 @@ __kernel void gdn_recurrence_v2(
                 int t = t0 + lid;
                 vstore8(vload8(0, &o_slm[lid][0]), 0, out + (size_t)t * ld_out + (size_t)hv * 128 + (size_t)r_blk * 8);
             }
-            barrier(CLK_LOCAL_MEM_FENCE);
+            if (t0 + 16 < n_tok) barrier(CLK_LOCAL_MEM_FENCE);
         }
         vstore8(s0, 0, st_row + lane * 8);
         vstore8(s1, 0, st_row + 64 + lane * 8);

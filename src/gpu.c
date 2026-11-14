@@ -38,6 +38,7 @@ static struct {
     ze_device_handle_t dev;
     ze_context_handle_t ctx;
     ze_module_handle_t mod;
+    ze_module_handle_t mod_fast;
     pfn_zeInit Init;
     pfn_zeDriverGet DriverGet;
     pfn_zeDeviceGet DeviceGet;
@@ -156,10 +157,22 @@ static void ze_global_init(void) {
     ze_module_handle_t mod = NULL;
     if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc, &mod, NULL) != ZE_RESULT_SUCCESS) return;
 
+    ze_module_desc_t mdesc_fast = {
+        .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
+        .format = ZE_MODULE_FORMAT_IL_SPIRV,
+        .inputSize = sizeof(lfm_gpu_spv),
+        .pInputModule = lfm_gpu_spv,
+        .pBuildFlags = "-cl-std=CL2.0"
+    };
+    ze_module_handle_t mod_fast = NULL;
+    if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc_fast, &mod_fast, NULL) != ZE_RESULT_SUCCESS)
+        mod_fast = mod;
+
     g_ze.drv = picked_drv;
     g_ze.dev = picked_dev;
     g_ze.ctx = ctx;
     g_ze.mod = mod;
+    g_ze.mod_fast = mod_fast;
     g_ze.ok  = 1;
 }
 
@@ -261,10 +274,10 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelCreate(g_ze.mod, &kd16,  &g->krn16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd32,  &g->krn32) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd64,  &g->krn64) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_norm,  &g->krn_norm_quant)  != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_silu,  &g->krn_silu_mul_quant) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_post,  &g->krn_postnorm_res) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_quant, &g->krn_quant_q8) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_norm,  &g->krn_norm_quant)  != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_silu,  &g->krn_silu_mul_quant) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_post,  &g->krn_postnorm_res) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_quant, &g->krn_quant_q8) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_conv,  &g->krn_short_conv) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_qk,    &g->krn_attn_qk_prep) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_fa,    &g->krn_attn_flash) != ZE_RESULT_SUCCESS ||
@@ -277,11 +290,11 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelCreate(g_ze.mod, &k_gu_silu,  &g->krn_gemm_gate_up_silu_f16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_q_f16,    &g->krn_quant_f16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &k_split_q,  &g->krn_split_q_gate) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_gdn_prep, &g->krn_gdn_prep) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_gdn_conv, &g->krn_gdn_conv) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_gdn_l2,   &g->krn_gdn_l2)   != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_gdn_rec,  &g->krn_gdn_rec)  != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &k_gdn_norm, &g->krn_gdn_norm) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_gdn_prep, &g->krn_gdn_prep) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_gdn_conv, &g->krn_gdn_conv) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_gdn_l2,   &g->krn_gdn_l2)   != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod,      &k_gdn_rec,  &g->krn_gdn_rec)  != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_gdn_norm, &g->krn_gdn_norm) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn8,  32, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_q4_1_8, 32, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_q5_k_8, 32, 1, 1) != ZE_RESULT_SUCCESS ||
