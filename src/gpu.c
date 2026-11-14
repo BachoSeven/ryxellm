@@ -587,10 +587,11 @@ int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
     return lfm_gpu_barrier(g);
 }
 
-int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, void *out, int ld_out,
-                       float *conv_state, const float *conv_w, int n_tok, int E, int K) {
+static int gpu_short_conv_impl(lfm_gpu *g, const float *in, int ld_in, void *out, int ld_out,
+                               float *conv_state, const float *conv_w, int n_tok, int E, int K,
+                               int out_f32) {
     if (!g || !g->krn_short_conv || n_tok < 1) return -1;
-    int32_t nt = n_tok, e_dim = E, k_dim = K, ldi = ld_in, ldo = ld_out;
+    int32_t nt = n_tok, e_dim = E, k_dim = K, ldi = ld_in, ldo = ld_out, f32_flag = out_f32;
     g_ze.KernelSetArgumentValue(g->krn_short_conv, 0, sizeof(void *), &in);
     g_ze.KernelSetArgumentValue(g->krn_short_conv, 1, sizeof(ldi), &ldi);
     g_ze.KernelSetArgumentValue(g->krn_short_conv, 2, sizeof(void *), &out);
@@ -600,11 +601,22 @@ int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, void *out, int ld
     g_ze.KernelSetArgumentValue(g->krn_short_conv, 6, sizeof(nt), &nt);
     g_ze.KernelSetArgumentValue(g->krn_short_conv, 7, sizeof(e_dim), &e_dim);
     g_ze.KernelSetArgumentValue(g->krn_short_conv, 8, sizeof(k_dim), &k_dim);
+    g_ze.KernelSetArgumentValue(g->krn_short_conv, 9, sizeof(f32_flag), &f32_flag);
     uint32_t wg = (uint32_t)((E + 63) / 64);
     ze_group_count_t gc = { wg, (uint32_t)((n_tok + 15) / 16), 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_short_conv, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
     return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, void *out, int ld_out,
+                       float *conv_state, const float *conv_w, int n_tok, int E, int K) {
+    return gpu_short_conv_impl(g, in, ld_in, out, ld_out, conv_state, conv_w, n_tok, E, K, 0);
+}
+
+int lfm_gpu_short_conv_f32(lfm_gpu *g, const float *in, int ld_in, float *out, int ld_out,
+                           float *conv_state, const float *conv_w, int n_tok, int E, int K) {
+    return gpu_short_conv_impl(g, in, ld_in, out, ld_out, conv_state, conv_w, n_tok, E, K, 1);
 }
 
 int lfm_gpu_attn_qk_prep_rope(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
@@ -1143,6 +1155,11 @@ int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
 }
 int lfm_gpu_short_conv(lfm_gpu *g, const float *in, int ld_in, void *out, int ld_out,
                        float *conv_state, const float *conv_w, int n_tok, int E, int K) {
+    (void)g; (void)in; (void)ld_in; (void)out; (void)ld_out; (void)conv_state; (void)conv_w; (void)n_tok; (void)E; (void)K;
+    return -1;
+}
+int lfm_gpu_short_conv_f32(lfm_gpu *g, const float *in, int ld_in, float *out, int ld_out,
+                           float *conv_state, const float *conv_w, int n_tok, int E, int K) {
     (void)g; (void)in; (void)ld_in; (void)out; (void)ld_out; (void)conv_state; (void)conv_w; (void)n_tok; (void)E; (void)K;
     return -1;
 }

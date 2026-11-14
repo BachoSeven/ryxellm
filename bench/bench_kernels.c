@@ -589,6 +589,20 @@ static void bench_gpu_xmx(void) {
     memset(qa, 1, (size_t)MAX_TOK * NB * sizeof(block_q8));
     for (int i = 0; i < MAX_TOK * K; i++) ha[i] = lf_f32_to_f16(0.01f * (float)(i & 31));
     printf("GPU XMX DPAS (4096x4096):\n");
+    {   /* Warm GPU clocks before timing the first kernel family */
+        size_t qs_w, d_w;
+        qtype_rp_strides(GT_Q8_0, NB, &qs_w, &d_w);
+        int ig0 = 0, ig1 = 0;
+        uint8_t *wqs = lfm_gpu_alloc_host((size_t)(R / 8) * qs_w, 64, &ig0);
+        uint16_t *wd = lfm_gpu_alloc_host((size_t)(R / 8) * d_w * sizeof(uint16_t), 64, &ig1);
+        memset(wqs, 0x01, (size_t)(R / 8) * qs_w);
+        memset(wd, 0x3c, (size_t)(R / 8) * d_w * sizeof(uint16_t));
+        qmat qw = { .qs = wqs, .d = wd, .in = K, .out = R, .type = GT_Q8_0 };
+        mm_task tw = { .m = &qw, .y = y, .ld = R };
+        for (int r = 0; r < 10; r++) lfm_gpu_mm(g, &tw, 1, qa, NB, 512);
+        lfm_gpu_free_host(wqs, ig0);
+        lfm_gpu_free_host(wd, ig1);
+    }
     for (int ti = 0; ti < 4; ti++) {
         int tp = types[ti];
         size_t qs_b, d_u16;
@@ -617,8 +631,8 @@ static void bench_gpu_xmx(void) {
             printf("  %s xmx_q8  n=%3d: %6.2f GB/s | %6.1f GFLOP/s  (%.3f ms)\n",
                    names[ti], n_q8[k], wbytes / best / 1e9, gf, best * 1e3);
         }
-        const int n_f16[2] = { 64, 128 };
-        for (int k = 0; k < 2; k++) {
+        const int n_f16[4] = { 64, 128, 256, 512 };
+        for (int k = 0; k < 4; k++) {
             lfm_gpu_mm_f16(g, &task, 1, ha, K, n_f16[k]);
             double best = 1e9;
             for (int r = 0; r < 5; r++) {

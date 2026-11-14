@@ -659,8 +659,15 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
         if (c->kind[l] == L_CONV) {
             mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
             ops_mm(f, t1, 1); PT(mm_conv);
-            if (gpu_pipe) lfm_gpu_sync(e->gpu);
-            ops_conv(f, b0, b1); PT(conv);
+            if (gpu_pipe && !f->conv_snaps &&
+                lfm_gpu_short_conv_f32(e->gpu, b0, 3 * E, b1, E,
+                                       f->s->conv + (size_t)f->s->conv_idx[l] * (c->conv_k - 1) * E,
+                                       L->conv, f->n, E, c->conv_k) == 0) {
+                PT(conv);
+            } else {
+                if (gpu_pipe) lfm_gpu_sync(e->gpu);
+                ops_conv(f, b0, b1); PT(conv);
+            }
             ops_quant(f, b1, E, E); PT(norm_q);
             mm_task t2[] = { { &L->out_proj, b2, E } };
             ops_mm(f, t2, 1); PT(mm_conv);
