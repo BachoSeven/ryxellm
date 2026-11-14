@@ -1366,7 +1366,6 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
     models_present = list(dict.fromkeys(r.model for r in pp_rows))
     depths_present = sorted({r.depth for r in pp_rows})
     color_scale = _backend_color_scale(backends_present)
-    first_depth = depths_present[0]
 
     # Facet manually with vconcat per model row so each model keeps an independent Y scale.
     model_rows: list[alt.Chart] = []
@@ -1377,37 +1376,29 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         y_domain = [0.0, max_y * 1.14]
         show_x_title = m_idx == len(models_present) - 1
 
-        # Compute direct in-plot labels in the first depth column clearing the right-half curve band.
+        # Compute direct in-plot labels per depth column clearing each panel's right-half curve band.
         anchor_pp = int(pp_order[-1])
         tail_pps = [int(p) for p in pp_order[-2:]] if len(pp_order) >= 2 else [int(p) for p in pp_order]
-        d0_by_series: dict[str, dict[int, float]] = {}
-        for r in m_rows:
-            if r.depth == first_depth:
-                lbl = _backend_legend_label(r.backend)
-                d0_by_series.setdefault(lbl, {})[r.pp_size] = r.tps_median
+        spread_by_depth: dict[int, dict[str, float]] = {}
+        all_lbl_ys: list[float] = []
+        for depth_v in depths_present:
+            by_series: dict[str, dict[int, float]] = {}
+            for r in m_rows:
+                if r.depth == depth_v:
+                    lbl = _backend_legend_label(r.backend)
+                    by_series.setdefault(lbl, {})[r.pp_size] = r.tps_median
+            items: list[tuple[str, float, float, float]] = []
+            for lbl, pts_map in by_series.items():
+                tail_ys = [pts_map[p] for p in tail_pps if p in pts_map]
+                if anchor_pp in pts_map and tail_ys:
+                    items.append((lbl, pts_map[anchor_pp], min(tail_ys), max(tail_ys)))
+            spread = _spread_label_ys(items, 0.0, max_y, min_frac=0.12)
+            spread_by_depth[depth_v] = spread
+            all_lbl_ys.extend(spread.values())
 
-        items: list[tuple[str, float, float, float]] = []
-        for lbl, pts_map in d0_by_series.items():
-            tail_ys = [pts_map[p] for p in tail_pps if p in pts_map]
-            if anchor_pp in pts_map and tail_ys:
-                items.append((lbl, pts_map[anchor_pp], min(tail_ys), max(tail_ys)))
-        spread = _spread_label_ys(items, 0.0, max_y, min_frac=0.12)
-        if spread:
-            top_lbl_y = max(spread.values())
-            bot_lbl_y = min(spread.values())
-            y_domain[0] = min(0.0, bot_lbl_y - max_y * 0.06)
-            y_domain[1] = max(y_domain[1], top_lbl_y + max_y * 0.07)
-
-        label_data = [
-            {
-                "depth_label": f"depth = {first_depth}",
-                "pp_size": str(anchor_pp),
-                "label_y": spread[lbl],
-                "label": lbl,
-                "series": lbl,
-            }
-            for lbl in spread
-        ]
+        if all_lbl_ys:
+            y_domain[0] = min(0.0, min(all_lbl_ys) - max_y * 0.06)
+            y_domain[1] = max(y_domain[1], max(all_lbl_ys) + max_y * 0.07)
 
         col_charts: list[alt.TopLevelMixin] = []
         for d_idx, depth_v in enumerate(depths_present):
@@ -1450,7 +1441,17 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                 ],
             )
             layers: list[alt.Chart | alt.LayerChart] = [lines, pts]
-            if d_idx == 0 and label_data:
+            spread = spread_by_depth.get(depth_v, {})
+            if spread:
+                label_data = [
+                    {
+                        "pp_size": str(anchor_pp),
+                        "label_y": spread[lbl],
+                        "label": lbl,
+                        "series": lbl,
+                    }
+                    for lbl in spread
+                ]
                 lbl_src = alt.InlineData(values=label_data)
                 layers.append(
                     _text_layer_with_halo(
