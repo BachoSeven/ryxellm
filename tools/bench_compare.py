@@ -1247,32 +1247,87 @@ def _backend_color_scale(backends_present: list[str], commit_by_backend: dict[st
     return alt.Scale(domain=domain, range=rng)
 
 
-def _build_top_label_strip(
-    backends_present: list[str],
-    commit_by_backend: dict[str, str],
-    color_scale: alt.Scale,
-    width: int,
-) -> alt.Chart:
-    ordered = [b for b in BACKEND_ORDER if b in backends_present] + [b for b in backends_present if b not in BACKEND_ORDER]
-    entries: list[dict[str, str | float]] = []
-    x_pos = 0.0
-    for b in ordered:
-        lbl = _backend_legend_label(b, commit_by_backend)
-        entries.append({"x": x_pos, "y": 0.0, "label": lbl, "series": lbl})
-        x_pos += len(lbl) * 7.2 + 28.0
+def _spread_label_ys(
+    items: list[tuple[str, float, float, float]],
+    y_lo: float,
+    y_hi: float,
+    min_frac: float = 0.13,
+) -> dict[str, float]:
+    """Compute non-overlapping label Y positions clearing each curve's local [seg_lo, seg_hi] band."""
+    if not items:
+        return {}
+    span = max(y_hi - y_lo, 1e-6)
+    min_sep = span * min_frac
+    pad = span * 0.08
+    # items: (series, seg_mid, seg_lo, seg_hi)
+    ordered = sorted(items, key=lambda t: t[1])  # low -> high
 
-    span = max(float(width), x_pos)
-    return (
-        alt.Chart(alt.InlineData(values=entries))
-        .mark_text(align="left", baseline="middle", font=FONT_SANS, fontSize=11.5, fontWeight=600)
+    placed: list[tuple[str, float]] = []
+    n = len(ordered)
+    for i, (series, seg_mid, seg_lo, seg_hi) in enumerate(ordered):
+        if i == n - 1:
+            target = seg_hi + pad
+        elif i == 0:
+            target = seg_lo - pad
+        else:
+            above = seg_hi + pad
+            below = seg_lo - pad
+            gap_up = ordered[i + 1][2] - seg_hi
+            gap_dn = seg_lo - ordered[i - 1][3]
+            target = above if gap_up >= gap_dn else below
+        placed.append((series, target))
+
+    # Enforce strict minimum vertical gap from bottom to top, keeping lowest inside [y_lo, ...].
+    ys = [p[1] for p in placed]
+    for i in range(1, len(ys)):
+        if ys[i] - ys[i - 1] < min_sep:
+            ys[i] = ys[i - 1] + min_sep
+
+    return {placed[i][0]: ys[i] for i in range(len(placed))}
+
+
+def _text_layer_with_halo(
+    data: alt.InlineData,
+    x_enc: alt.X,
+    color_scale: alt.Scale,
+    align: str = "right",
+    dx: int = -4,
+    font_size: float = 10.5,
+) -> alt.LayerChart:
+    halo = (
+        alt.Chart(data)
+        .mark_text(
+            align=align,
+            baseline="middle",
+            dx=dx,
+            font=FONT_SANS,
+            fontSize=font_size,
+            fontWeight=600,
+            color="#ffffff",
+            stroke="#ffffff",
+            strokeWidth=4,
+            strokeJoin="round",
+        )
+        .encode(x=x_enc, y=alt.Y("label_y:Q"), text="label:N")
+    )
+    fg = (
+        alt.Chart(data)
+        .mark_text(
+            align=align,
+            baseline="middle",
+            dx=dx,
+            font=FONT_SANS,
+            fontSize=font_size,
+            fontWeight=600,
+        )
         .encode(
-            x=alt.X("x:Q", scale=alt.Scale(domain=[0.0, span]), axis=None),
-            y=alt.Y("y:Q", scale=alt.Scale(domain=[-1.0, 1.0]), axis=None),
+            x=x_enc,
+            y=alt.Y("label_y:Q"),
             text="label:N",
             color=alt.Color("series:N", scale=color_scale, legend=None),
         )
-        .properties(width=width, height=24)
     )
+    return alt.layer(halo, fg)
 
 
 def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
@@ -1282,69 +1337,166 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
     models_present = list(dict.fromkeys(r.model for r in pp_rows))
     depths_present = sorted({r.depth for r in pp_rows})
     color_scale = _backend_color_scale(backends_present, commit_by_backend)
+    first_depth = depths_present[0]
 
     # Facet manually with vconcat per model row so each model keeps an independent Y scale.
     model_rows: list[alt.Chart] = []
     for m_idx, model_name in enumerate(models_present):
-        m_data = [
-            {
-                "series": _backend_legend_label(r.backend, commit_by_backend),
-                "depth_label": f"depth = {r.depth}",
-                "depth": r.depth,
-                "pp_size": str(r.pp_size),
-                "pp_num": r.pp_size,
-                "tps_median": r.tps_median,
-            }
-            for r in pp_rows
-            if r.model == model_name
-        ]
-        src = alt.InlineData(values=m_data)
-        pp_order = [str(p) for p in sorted({d["pp_num"] for d in m_data})]
+        m_rows = [r for r in pp_rows if r.model == model_name]
+        pp_order = [str(p) for p in sorted({r.pp_size for r in m_rows})]
+        max_y = max((r.tps_median for r in m_rows), default=1.0)
+        y_domain = [0.0, max_y * 1.16]
         show_x_title = m_idx == len(models_present) - 1
 
-        base = alt.Chart(src)
-        lines = base.mark_line(strokeWidth=2.0).encode(
-            x=alt.X(
-                "pp_size:O",
-                sort=pp_order,
-                title="Prompt Size (tokens)" if show_x_title else None,
-                axis=alt.Axis(labelAngle=0),
-            ),
-            y=alt.Y("tps_median:Q", title="Prefill (pp tok/s)", scale=alt.Scale(zero=True)),
-            color=alt.Color("series:N", scale=color_scale, legend=None),
-        )
-        pts = base.mark_circle(size=42, opacity=0.95).encode(
-            x=alt.X("pp_size:O", sort=pp_order, axis=alt.Axis(labelAngle=0)),
-            y=alt.Y("tps_median:Q"),
-            color=alt.Color("series:N", scale=color_scale, legend=None),
-            tooltip=[
-                alt.Tooltip("series:N", title="Backend"),
-                alt.Tooltip("depth:Q", title="KV Depth"),
-                alt.Tooltip("pp_num:Q", title="PP Size"),
-                alt.Tooltip("tps_median:Q", title="PP tok/s", format=".1f"),
-            ],
-        )
-        panel = (
-            alt.layer(lines, pts)
-            .properties(width=220, height=165)
-            .facet(
-                column=alt.Column(
-                    "depth_label:N",
-                    sort=[f"depth = {d}" for d in depths_present],
-                    title=None,
-                    header=alt.Header(labels=(m_idx == 0)),
-                ),
-                title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6),
-            )
-        )
-        model_rows.append(panel)
+        # Compute direct in-plot labels in the first depth column clearing the right-half curve band.
+        anchor_pp = int(pp_order[-1])
+        tail_pps = [int(p) for p in pp_order[-3:]] if len(pp_order) >= 3 else [int(p) for p in pp_order]
+        d0_by_series: dict[str, dict[int, float]] = {}
+        for r in m_rows:
+            if r.depth == first_depth:
+                lbl = _backend_legend_label(r.backend, commit_by_backend)
+                d0_by_series.setdefault(lbl, {})[r.pp_size] = r.tps_median
 
-    strip_width = max(480, len(depths_present) * 240)
-    label_strip = _build_top_label_strip(backends_present, commit_by_backend, color_scale, width=strip_width)
-    combined = alt.vconcat(label_strip, *model_rows, spacing=14).properties(
+        items: list[tuple[str, float, float, float]] = []
+        for lbl, pts_map in d0_by_series.items():
+            tail_ys = [pts_map[p] for p in tail_pps if p in pts_map]
+            if anchor_pp in pts_map and tail_ys:
+                items.append((lbl, pts_map[anchor_pp], min(tail_ys), max(tail_ys)))
+        spread = _spread_label_ys(items, 0.0, max_y, min_frac=0.14)
+        if spread:
+            top_lbl_y = max(spread.values())
+            bot_lbl_y = min(spread.values())
+            y_domain[0] = min(0.0, bot_lbl_y - max_y * 0.07)
+            y_domain[1] = max(y_domain[1], top_lbl_y + max_y * 0.08)
+
+        label_data = [
+            {
+                "depth_label": f"depth = {first_depth}",
+                "pp_size": str(anchor_pp),
+                "label_y": spread[lbl],
+                "label": lbl,
+                "series": lbl,
+            }
+            for lbl in spread
+        ]
+
+        col_charts: list[alt.TopLevelMixin] = []
+        for d_idx, depth_v in enumerate(depths_present):
+            d_label = f"depth = {depth_v}"
+            d_data = [
+                {
+                    "series": _backend_legend_label(r.backend, commit_by_backend),
+                    "depth": r.depth,
+                    "pp_size": str(r.pp_size),
+                    "pp_num": r.pp_size,
+                    "tps_median": r.tps_median,
+                }
+                for r in m_rows
+                if r.depth == depth_v
+            ]
+            src = alt.InlineData(values=d_data)
+            y_axis = alt.Axis() if d_idx == 0 else alt.Axis(labels=False, ticks=False, domain=False)
+            y_title = "Prefill (pp tok/s)" if d_idx == 0 else None
+
+            base = alt.Chart(src)
+            lines = base.mark_line(strokeWidth=2.0).encode(
+                x=alt.X(
+                    "pp_size:O",
+                    sort=pp_order,
+                    title="Prompt Size (tokens)" if show_x_title else None,
+                    axis=alt.Axis(labelAngle=0),
+                ),
+                y=alt.Y("tps_median:Q", title=y_title, axis=y_axis, scale=alt.Scale(domain=y_domain)),
+                color=alt.Color("series:N", scale=color_scale, legend=None),
+            )
+            pts = base.mark_circle(size=42, opacity=0.95).encode(
+                x=alt.X("pp_size:O", sort=pp_order, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("tps_median:Q", scale=alt.Scale(domain=y_domain)),
+                color=alt.Color("series:N", scale=color_scale, legend=None),
+                tooltip=[
+                    alt.Tooltip("series:N", title="Backend"),
+                    alt.Tooltip("depth:Q", title="KV Depth"),
+                    alt.Tooltip("pp_num:Q", title="PP Size"),
+                    alt.Tooltip("tps_median:Q", title="PP tok/s", format=".1f"),
+                ],
+            )
+            layers: list[alt.Chart | alt.LayerChart] = [lines, pts]
+            if d_idx == 0 and label_data:
+                lbl_src = alt.InlineData(values=label_data)
+                layers.append(
+                    _text_layer_with_halo(
+                        lbl_src,
+                        alt.X("pp_size:O", sort=pp_order),
+                        color_scale,
+                        align="right",
+                        dx=-4,
+                        font_size=9.8,
+                    )
+                )
+
+            col_title = d_label if m_idx == 0 else ""
+            col_chart = alt.layer(*layers).properties(width=220, height=168, title=col_title)
+            col_charts.append(col_chart)
+
+        row_chart = alt.hconcat(*col_charts, spacing=16).properties(
+            title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6)
+        )
+        model_rows.append(row_chart)
+
+    combined = alt.vconcat(*model_rows, spacing=18).properties(
         title="Prefill Throughput Comparison — lfmolith vs llama.cpp"
     )
     return _minimal_config(combined)
+
+
+def _pick_tg_anchor_labels(
+    per_series: dict[str, list[TgTraceRow]],
+    commit_by_backend: dict[str, str],
+) -> tuple[list[dict[str, str | int | float]], float, float]:
+    """Choose a clean X position near the right half and de-conflict series labels vertically."""
+    all_y = [r.rolling_tps for s in per_series.values() for r in s]
+    all_x = [r.ctx_pos for s in per_series.values() for r in s]
+    y_min, y_max = min(all_y), max(all_y)
+    x_min, x_max = min(all_x), max(all_x)
+
+    # Sample candidate X fractions in the right half and pick the one with largest min inter-curve gap.
+    best_x = x_min + (x_max - x_min) * 0.92
+    best_score = -1.0
+    for frac in (0.94, 0.90, 0.85, 0.80, 0.75, 0.70, 0.62):
+        cx = x_min + (x_max - x_min) * frac
+        ys_at: list[float] = []
+        for rows in per_series.values():
+            nearest = min(rows, key=lambda r: abs(r.ctx_pos - cx))
+            ys_at.append(nearest.rolling_tps)
+        ys_at.sort()
+        min_gap = min((ys_at[i + 1] - ys_at[i] for i in range(len(ys_at) - 1)), default=(y_max - y_min))
+        if min_gap > best_score:
+            best_score = min_gap
+            best_x = cx
+
+    items: list[tuple[str, float, float, float]] = []
+    anchor_x_map: dict[str, int] = {}
+    for b_key, rows in per_series.items():
+        lbl = _backend_legend_label(b_key, commit_by_backend)
+        idx = min(range(len(rows)), key=lambda i: abs(rows[i].ctx_pos - best_x))
+        win_slice = [rows[j].rolling_tps for j in range(max(0, idx - 60), min(len(rows), idx + 5))]
+        items.append((lbl, rows[idx].rolling_tps, min(win_slice), max(win_slice)))
+        anchor_x_map[lbl] = rows[idx].ctx_pos
+
+    span = max(y_max - y_min, 1e-6)
+    spread = _spread_label_ys(items, y_min, y_max, min_frac=0.15)
+    out = [
+        {
+            "ctx_pos": anchor_x_map[lbl],
+            "label_y": spread[lbl],
+            "label": lbl,
+            "series": lbl,
+        }
+        for lbl in spread
+    ]
+    lo = min(y_min - span * 0.14, min((d["label_y"] for d in out), default=y_min) - span * 0.08)
+    hi = max(y_max + span * 0.14, max((d["label_y"] for d in out), default=y_max) + span * 0.08)
+    return out, lo, hi
 
 
 def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt.TopLevelMixin:
@@ -1390,6 +1542,8 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
                         }
                     )
 
+        label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series, commit_by_backend)
+        y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
         show_x = m_idx == len(models_present) - 1
         x_title = "Context Position (tokens)" if show_x else None
 
@@ -1398,7 +1552,7 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
             .mark_circle(size=8, opacity=0.10)
             .encode(
                 x=alt.X("ctx_pos:Q", title=x_title),
-                y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=alt.Scale(zero=False)),
+                y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=y_scale),
                 color=alt.Color("series:N", scale=color_scale, legend=None),
             )
         )
@@ -1407,7 +1561,7 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
             .mark_line(strokeWidth=2.0)
             .encode(
                 x=alt.X("ctx_pos:Q", title=x_title),
-                y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=alt.Scale(zero=False)),
+                y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=y_scale),
                 color=alt.Color("series:N", scale=color_scale, legend=None),
                 detail=alt.Detail("segment:N"),
                 tooltip=[
@@ -1419,16 +1573,26 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
                 ],
             )
         )
-        panel = alt.layer(raw_pts, smooth_line).properties(
+        layers: list[alt.Chart | alt.LayerChart] = [raw_pts, smooth_line]
+        if label_data:
+            lbl_src = alt.InlineData(values=label_data)
+            layers.append(
+                _text_layer_with_halo(
+                    lbl_src,
+                    alt.X("ctx_pos:Q"),
+                    color_scale,
+                    align="right",
+                    dx=-4,
+                )
+            )
+        panel = alt.layer(*layers).properties(
             width=820,
-            height=190,
+            height=205,
             title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6),
         )
         panels.append(panel)
 
-    label_strip = _build_top_label_strip(backends_present, commit_by_backend, color_scale, width=820)
-    charts_stack = alt.vconcat(*panels, spacing=18, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared")))
-    combined = alt.vconcat(label_strip, charts_stack, spacing=12).properties(
+    combined = alt.vconcat(*panels, spacing=18, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared"))).properties(
         title="Token Generation Speed vs Context (~4K tokens) — lfmolith vs llama.cpp"
     )
     return _minimal_config(combined)
