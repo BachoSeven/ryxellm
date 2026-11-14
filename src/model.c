@@ -439,7 +439,7 @@ static void qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t 
     if (f16_p && *f16_p) *f16_p += (size_t)f16_groups * nb * 128;
 }
 
-static size_t mem_available_bytes(void) {
+size_t lfm_mem_available_bytes(void) {
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) return 0;
     char line[128];
@@ -557,7 +557,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     size_t f16_bytes = ((total_f16_gb ? total_f16_gb * 128 * sizeof(uint32_t) : 64) + 4095) & ~(size_t)4095;
     size_t f16_align = f16_bytes >= (1u << 21) ? (1u << 21) : 64;
     size_t f16_alloc = f16_align == (1u << 21) ? ((f16_bytes + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : f16_bytes;
-    size_t avail = mem_available_bytes();
+    size_t avail = lfm_mem_available_bytes();
     int allow_f16 = m->repack_is_gpu && (avail == 0 || (f16_alloc + tot_alloc <= (avail * 3u) / 4u));
     if (allow_f16) {
         m->fp16_b_buf = (uint32_t *)lfm_gpu_alloc_host(f16_alloc, f16_align, &m->fp16_b_is_gpu);

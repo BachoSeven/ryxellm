@@ -28,7 +28,95 @@ static void refresh_kernel_desc(lfm_engine *e) {
     else snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s", e->kernel);
 }
 
+static void free_scratch_buffers(float *x, int x_gpu, block_q8 *qa, int qa_gpu,
+                                 void *ha, int ha_gpu, void *hb, int hb_gpu,
+                                 float *b[4], int b_gpu[4], float *fa, float *hlast, void *hq) {
+    lfm_gpu_free_host(x, x_gpu);
+    lfm_gpu_free_host(qa, qa_gpu);
+    if (ha) lfm_gpu_free_host(ha, ha_gpu);
+    if (hb) lfm_gpu_free_host(hb, hb_gpu);
+    for (int i = 0; i < 4; i++) lfm_gpu_free_host(b[i], b_gpu[i]);
+    free(fa); free(hlast); free(hq);
+}
+
+static size_t engine_scratch_per_tok(const lfm_engine *e) {
+    const int E = e->m->cfg.n_embd;
+    size_t s = sizeof(float) * (size_t)E + sizeof(block_q8) * (size_t)e->qstride +
+               4 * sizeof(float) * (size_t)e->maxout + sizeof(float) * (size_t)e->maxk +
+               sizeof(float) * (size_t)E + e->hq_row;
+    if (e->gpu) s += 2 * sizeof(uint16_t) * (size_t)e->maxk;
+    return s ? s : 1;
+}
+
+static int engine_max_pow2_batch(const lfm_engine *e) {
+    size_t avail = lfm_mem_available_bytes();
+    if (avail == 0) return 512;
+    size_t per_tok = engine_scratch_per_tok(e);
+    size_t held = (size_t)e->B * per_tok;
+    size_t budget = (avail + held) / 8;
+    size_t max_tok = budget / per_tok;
+    if (max_tok < 1) return 1;
+    int p = 1;
+    while ((size_t)p <= max_tok / 2 && p <= (1 << 14)) p <<= 1;
+    return p;
+}
+
+static int engine_alloc_scratch(lfm_engine *e, int batch) {
+    const int E = e->m->cfg.n_embd;
+    int nx_gpu = 0, nqa_gpu = 0, nha_gpu = 0, nhb_gpu = 0, nb_gpu[4] = { 0 };
+    float *nx = NULL, *nb[4] = { NULL }, *nfa = NULL, *nhlast = NULL;
+    block_q8 *nqa = NULL;
+    void *nha = NULL, *nhb = NULL, *nhq = NULL;
+    if (e->gpu) {
+        nx  = lfm_gpu_alloc_host(sizeof(float) * (size_t)batch * E, 4096, &nx_gpu);
+        nqa = lfm_gpu_alloc_host(sizeof(block_q8) * (size_t)batch * e->qstride, 4096, &nqa_gpu);
+        nha = lfm_gpu_alloc_host(sizeof(uint16_t) * (size_t)batch * e->maxk, 4096, &nha_gpu);
+        nhb = lfm_gpu_alloc_host(sizeof(uint16_t) * (size_t)batch * e->maxk, 4096, &nhb_gpu);
+        for (int i = 0; i < 4; i++)
+            nb[i] = lfm_gpu_alloc_host(sizeof(float) * (size_t)batch * e->maxout, 4096, &nb_gpu[i]);
+    } else {
+        nx  = xalloc(sizeof(float) * (size_t)batch * E);
+        nqa = xalloc(sizeof(block_q8) * (size_t)batch * e->qstride);
+        for (int i = 0; i < 4; i++) nb[i] = xalloc(sizeof(float) * (size_t)batch * e->maxout);
+    }
+    nfa = xalloc(sizeof(float) * (size_t)batch * e->maxk);
+    int max_h = batch > 16 ? batch : 16;
+    nhlast = xalloc(sizeof(float) * (size_t)max_h * E);
+    nhq = xalloc(e->hq_row * (size_t)max_h);
+    if (!nx || !nqa || (e->gpu && (!nha || !nhb)) || !nb[0] || !nb[1] || !nb[2] || !nb[3] ||
+        !nfa || !nhlast || !nhq) {
+        free_scratch_buffers(nx, nx_gpu, nqa, nqa_gpu, nha, nha_gpu, nhb, nhb_gpu,
+                             nb, nb_gpu, nfa, nhlast, nhq);
+        return -1;
+    }
+    if (e->gpu) lfm_gpu_sync(e->gpu);
+    free_scratch_buffers(e->x, e->x_is_gpu, e->qa, e->qa_is_gpu, e->ha, e->ha_is_gpu,
+                         e->hb, e->hb_is_gpu, e->b, e->b_is_gpu, e->fa, e->hlast, e->hq);
+    e->x = nx; e->x_is_gpu = nx_gpu;
+    e->qa = nqa; e->qa_is_gpu = nqa_gpu;
+    e->ha = nha; e->ha_is_gpu = nha_gpu;
+    e->hb = nhb; e->hb_is_gpu = nhb_gpu;
+    for (int i = 0; i < 4; i++) { e->b[i] = nb[i]; e->b_is_gpu[i] = nb_gpu[i]; }
+    e->fa = nfa; e->hlast = nhlast; e->hq = nhq;
+    e->B = batch;
+    return 0;
+}
+
+static void engine_ensure_batch(lfm_engine *e, int need) {
+    if (!e->B_auto || need <= e->B) return;
+    int cap = engine_max_pow2_batch(e);
+    e->B_cap = cap;
+    if (e->B >= cap) return;
+    int target = 1;
+    while (target < need && target < cap) target <<= 1;
+    while (target > e->B) {
+        if (engine_alloc_scratch(e, target) == 0) return;
+        target >>= 1;
+    }
+}
+
 lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin) {
+    if (!m) return NULL;
     const lfm_config *c = &m->cfg;
     const int E = c->n_embd, HD = c->n_head * c->head_dim, FF = c->n_ff;
     int has_conv = 0;
@@ -36,12 +124,11 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     if (E > MAXK || HD > MAXK || FF > MAXK || c->ssm_d_inner > MAXK || c->head_dim > LFM_MAX_HEAD_DIM || c->head_dim % QK ||
         (has_conv && (c->conv_k < 2 || c->conv_k > 16)) || HD % QK)
         return NULL;
-    if (max_batch < 1) max_batch = 1;
     if (nthreads <= 0) nthreads = pool_default_threads();
     if (nthreads < 1) nthreads = 1;
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
-    e->m = m; e->nt = nthreads; e->B = max_batch; e->kv_f16 = 1;
+    e->m = m; e->nt = nthreads; e->kv_f16 = 1;
     e->gpu_mode = lfm_gpu_env_mode();
     e->gpu_min_n = lfm_gpu_min_n();
     if (m->repack_is_gpu && lfm_gpu_available()) e->gpu = lfm_gpu_new();
@@ -57,25 +144,24 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->maxk = imax(e->maxk, 2 * E);
     e->maxout = imax(imax(3 * E, FF), imax(2 * HD, imax(c->n_kv_head * c->head_dim, c->ssm_conv_channels)));
     e->qstride = e->maxk / QK;
-    if (e->gpu) {
-        e->x  = lfm_gpu_alloc_host(sizeof(float) * (size_t)max_batch * E, 4096, &e->x_is_gpu);
-        e->qa = lfm_gpu_alloc_host(sizeof(block_q8) * (size_t)max_batch * e->qstride, 4096, &e->qa_is_gpu);
-        e->ha = lfm_gpu_alloc_host(sizeof(uint16_t) * (size_t)max_batch * e->maxk, 4096, &e->ha_is_gpu);
-        e->hb = lfm_gpu_alloc_host(sizeof(uint16_t) * (size_t)max_batch * e->maxk, 4096, &e->hb_is_gpu);
-        for (int i = 0; i < 4; i++)
-            e->b[i] = lfm_gpu_alloc_host(sizeof(float) * (size_t)max_batch * e->maxout, 4096, &e->b_is_gpu[i]);
-    } else {
-        e->x  = xalloc(sizeof(float) * (size_t)max_batch * E);
-        e->qa = xalloc(sizeof(block_q8) * (size_t)max_batch * e->qstride);
-        for (int i = 0; i < 4; i++) e->b[i] = xalloc(sizeof(float) * (size_t)max_batch * e->maxout);
-    }
-    e->fa = xalloc(sizeof(float) * (size_t)max_batch * e->maxk);
-    int max_h = max_batch > 16 ? max_batch : 16;
-    e->hlast = xalloc(sizeof(float) * (size_t)max_h * E);
     size_t hq_row = (E % 256 == 0) ? (size_t)(E / 256) * sizeof(block_q8K) : 0;
     size_t hq_q8  = (size_t)(E / QK) * sizeof(block_q8);
-    if (hq_q8 > hq_row) hq_row = hq_q8;
-    e->hq = xalloc(hq_row * (size_t)max_h);
+    e->hq_row = hq_q8 > hq_row ? hq_q8 : hq_row;
+    if (max_batch <= 0) {
+        e->B_auto = 1;
+        e->B_cap = engine_max_pow2_batch(e);
+        int init_b = 64 < e->B_cap ? 64 : e->B_cap;
+        int ok = -1;
+        while (init_b >= 1) {
+            if ((ok = engine_alloc_scratch(e, init_b)) == 0) break;
+            init_b >>= 1;
+        }
+        if (ok != 0) { lfm_engine_free(e); return NULL; }
+    } else {
+        e->B_auto = 0;
+        e->B_cap = max_batch;
+        if (engine_alloc_scratch(e, max_batch) != 0) { lfm_engine_free(e); return NULL; }
+    }
     e->tmp = xalloc(sizeof(float) * (size_t)nthreads * E);
     e->inv_freq = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
     e->inv_freq_swa = xalloc(sizeof(double) * (size_t)(c->head_dim / 2));
@@ -84,7 +170,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
         e->inv_freq_f32 = lfm_gpu_alloc_host(if_sz, 64, &e->inv_freq_is_gpu);
         e->inv_freq_swa_f32 = lfm_gpu_alloc_host(if_sz, 64, &e->inv_freq_is_gpu);
     }
-    if (!e->x || !e->qa || !e->fa || !e->b[0] || !e->b[1] || !e->b[2] || !e->b[3] || !e->hlast || !e->hq || !e->tmp || !e->inv_freq || !e->inv_freq_swa) {
+    if (!e->tmp || !e->inv_freq || !e->inv_freq_swa) {
         lfm_engine_free(e); return NULL;
     }
     refresh_kernel_desc(e);
@@ -107,16 +193,12 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
 void lfm_engine_free(lfm_engine *e) {
     if (!e) return;
     if (e->pool) pool_destroy(e->pool);
-    lfm_gpu_free_host(e->x, e->x_is_gpu);
-    lfm_gpu_free_host(e->qa, e->qa_is_gpu);
-    if (e->ha) lfm_gpu_free_host(e->ha, e->ha_is_gpu);
-    if (e->hb) lfm_gpu_free_host(e->hb, e->hb_is_gpu);
-    for (int i = 0; i < 4; i++) lfm_gpu_free_host(e->b[i], e->b_is_gpu[i]);
+    free_scratch_buffers(e->x, e->x_is_gpu, e->qa, e->qa_is_gpu, e->ha, e->ha_is_gpu,
+                         e->hb, e->hb_is_gpu, e->b, e->b_is_gpu, e->fa, e->hlast, e->hq);
     if (e->gpu) lfm_gpu_free(e->gpu);
-    free(e->fa);
     lfm_gpu_free_host(e->inv_freq_f32, e->inv_freq_is_gpu);
     lfm_gpu_free_host(e->inv_freq_swa_f32, e->inv_freq_is_gpu);
-    free(e->hlast); free(e->hq); free(e->tmp); free(e->inv_freq); free(e->inv_freq_swa); free(e);
+    free(e->tmp); free(e->inv_freq); free(e->inv_freq_swa); free(e);
 }
 int lfm_engine_gpu_active(const lfm_engine *e) {
     return e && !e->fp16 && e->gpu && e->gpu_mode > 0 && e->m->repack_is_gpu && e->qa_is_gpu &&
@@ -124,6 +206,8 @@ int lfm_engine_gpu_active(const lfm_engine *e) {
 }
 const char *lfm_engine_kernel(const lfm_engine *e) { return e ? e->kernel_desc : ""; }
 int lfm_engine_threads(const lfm_engine *e) { return e->nt; }
+int lfm_engine_batch(const lfm_engine *e) { return e ? e->B : 0; }
+int lfm_engine_max_batch(const lfm_engine *e) { return e ? e->B_cap : 0; }
 void lfm_engine_set_fp16(lfm_engine *e, int fp16) {
     if (!e) return;
     e->fp16 = fp16 != 0;
@@ -227,10 +311,35 @@ static int mtp_reserve_kv(lfm_session *s, int need) {
     return 0;
 }
 
+static void copy_kv_preserve(void *dst, int dst_cap, const void *src, int src_cap,
+                             int pos, int win, size_t row_bytes) {
+    if (pos <= 0 || src_cap <= 0 || dst_cap <= 0) return;
+    if (win > 0 && pos > src_cap) {
+        int cnt = pos < win ? pos : win;
+        if (cnt > dst_cap) cnt = dst_cap;
+        const uint8_t *sp = src;
+        uint8_t *dp = dst;
+        for (int q = pos - cnt; q < pos; q++)
+            memcpy(dp + (size_t)(q % dst_cap) * row_bytes, sp + (size_t)(q % src_cap) * row_bytes, row_bytes);
+        return;
+    }
+    int copy_cnt = pos < dst_cap ? pos : dst_cap;
+    if (copy_cnt > src_cap) copy_cnt = src_cap;
+    memcpy(dst, src, (size_t)copy_cnt * row_bytes);
+}
+
 static int session_reserve(lfm_session *s, int need) {
     const int want_eb = engine_want_kv_eb(s->e);
     const int eb_changed = (s->pos == 0 && s->kv_eb != want_eb);
-    if (need <= s->cap && !eb_changed) return 0;
+    int swa_grow = 0;
+    for (int a = 0; a < s->n_attn; a++) {
+        if (s->win_a[a] > 0) {
+            int ring = s->win_a[a] + s->e->B;
+            if (ring > s->ctx) ring = s->ctx;
+            if (ring > s->cap_a[a]) { swa_grow = 1; break; }
+        }
+    }
+    if (need <= s->cap && !eb_changed && !swa_grow) return 0;
     const lfm_config *c = &s->e->m->cfg;
     int ncap = s->cap ? s->cap : 256;
     while (ncap < need) ncap = ncap < s->ctx / 2 ? ncap * 2 : s->ctx;
@@ -246,7 +355,8 @@ static int session_reserve(lfm_session *s, int need) {
             acap = ring;
         }
         if (acap != s->cap_a[a] || eb != s->kv_eb || !s->kc[a] || !s->vc[a]) {
-            size_t new_sz = (size_t)acap * kvd * (size_t)eb;
+            const size_t row_bytes = kvd * (size_t)eb;
+            size_t new_sz = (size_t)acap * row_bytes;
             if (s->e->gpu) {
                 int nk_gpu = 0, nv_gpu = 0;
                 void *nk = lfm_gpu_alloc_host(new_sz, 4096, &nk_gpu);
@@ -256,17 +366,24 @@ static int session_reserve(lfm_session *s, int need) {
                     lfm_gpu_free_host(nv, nv_gpu);
                     return -1;
                 }
+                lfm_gpu_sync(s->e->gpu);
                 if (s->kc[a] && s->cap_a[a] > 0 && eb == s->kv_eb) {
-                    int copy_cnt = s->pos < acap ? s->pos : acap;
-                    if (s->win_a[a] > 0 && copy_cnt > s->cap_a[a]) copy_cnt = s->cap_a[a];
-                    memcpy(nk, s->kc[a], (size_t)copy_cnt * kvd * (size_t)eb);
-                    memcpy(nv, s->vc[a], (size_t)copy_cnt * kvd * (size_t)eb);
+                    copy_kv_preserve(nk, acap, s->kc[a], s->cap_a[a], s->pos, s->win_a[a], row_bytes);
+                    copy_kv_preserve(nv, acap, s->vc[a], s->cap_a[a], s->pos, s->win_a[a], row_bytes);
                 }
                 lfm_gpu_free_host(s->kc[a], s->kc_is_gpu ? s->kc_is_gpu[a] : 0);
                 lfm_gpu_free_host(s->vc[a], s->vc_is_gpu ? s->vc_is_gpu[a] : 0);
                 s->kc[a] = nk; s->vc[a] = nv;
                 if (s->kc_is_gpu) s->kc_is_gpu[a] = nk_gpu;
                 if (s->vc_is_gpu) s->vc_is_gpu[a] = nv_gpu;
+                s->cap_a[a] = acap;
+            } else if (s->win_a[a] > 0 && s->kc[a] && s->pos > s->cap_a[a] && eb == s->kv_eb) {
+                void *nk = malloc(new_sz), *nv = malloc(new_sz);
+                if (!nk || !nv) { free(nk); free(nv); return -1; }
+                copy_kv_preserve(nk, acap, s->kc[a], s->cap_a[a], s->pos, s->win_a[a], row_bytes);
+                copy_kv_preserve(nv, acap, s->vc[a], s->cap_a[a], s->pos, s->win_a[a], row_bytes);
+                free(s->kc[a]); free(s->vc[a]);
+                s->kc[a] = nk; s->vc[a] = nv;
                 s->cap_a[a] = acap;
             } else {
                 void *nk = realloc(s->kc[a], new_sz);
@@ -391,7 +508,10 @@ void lfm_session_reset(lfm_session *s) {
 }
 int lfm_session_pos(const lfm_session *s) { return s->pos; }
 int lfm_session_ctx(const lfm_session *s) { return s->ctx; }
-int lfm_session_batch(const lfm_session *s) { return s && s->e ? s->e->B : 128; }
+int lfm_session_batch(const lfm_session *s) {
+    if (!s || !s->e) return 128;
+    return s->e->B_auto ? s->e->B_cap : s->e->B;
+}
 size_t lfm_session_state_bytes(const lfm_session *s) {
     size_t kv_bytes = 0;
     for (int a = 0; a < s->n_attn; a++) kv_bytes += 2 * (size_t)s->cap_a[a] * s->kvd_a[a] * (size_t)s->kv_eb;
@@ -666,6 +786,7 @@ int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
     if (n < 1 || !tokens) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= c->n_vocab) return -1;
     if (n > s->ctx - s->pos) return -2;
+    engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     if (s->mtp_on && m->mtp.kind == LFM_MTP_QWEN35_NEXTN && mtp_ensure_h_buf(s, e->B + 2)) return -2;
     for (int off = 0; off < n; off += e->B) {
@@ -720,6 +841,7 @@ int lfm_forward_embd(lfm_session *s, const float *embd, int n, float *logits) {
     if (!s || !embd || n < 1) return -1;
     lfm_engine *e = s->e; const lfm_model *m = e->m; const lfm_config *c = &m->cfg;
     if (n > s->ctx - s->pos) return -2;
+    engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     const int E = c->n_embd;
     for (int off = 0; off < n; off += e->B) {
@@ -743,6 +865,7 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
     if (n < 1 || !tokens) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= c->n_vocab) return -1;
     if (n > s->ctx - s->pos) return -2;
+    engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     if (s->mtp_on && mtp_ensure_h_buf(s, n)) return -2;
     s->mtp_h_n = 0;

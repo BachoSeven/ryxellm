@@ -137,5 +137,6 @@ int  lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t ca
 void lfm_model_close(lfm_model *m);
 void lfm_model_describe(const lfm_model *m, FILE *out);
 size_t lfm_model_weight_bytes(const lfm_model *m);
+size_t lfm_mem_available_bytes(void);
 
 #endif

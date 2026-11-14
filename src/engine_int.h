@@ -8,7 +8,8 @@ struct lfm_engine {
     const lfm_model *m;
     pool *pool;
     lfm_gpu *gpu;
-    int nt, B;                 /* threads, max batch */
+    int nt, B, B_auto, B_cap;  /* threads, active batch, auto dynamic flag, max power-of-2 batch */
+    size_t hq_row;
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
     dot_q4_fn dot;
     dot4_q4_fn dot4;

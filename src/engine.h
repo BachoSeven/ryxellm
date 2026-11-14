@@ -8,11 +8,13 @@ typedef struct lfm_engine lfm_engine;
 typedef struct lfm_session lfm_session;
 typedef struct lfm_ckpt lfm_ckpt;
 
-/* max_batch: tokens per prefill chunk (scratch is sized for it). nthreads <= 0 -> online CPUs. */
+/* max_batch: tokens per prefill chunk (<= 0 = dynamic power of 2 up to available memory). nthreads <= 0 -> online CPUs. */
 lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin);
 void        lfm_engine_free(lfm_engine *e);
 const char *lfm_engine_kernel(const lfm_engine *e);
 int         lfm_engine_threads(const lfm_engine *e);
+int         lfm_engine_batch(const lfm_engine *e);
+int         lfm_engine_max_batch(const lfm_engine *e);
 void        lfm_engine_set_fp16(lfm_engine *e, int fp16);
 void        lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16);
 void        lfm_engine_set_gpu(lfm_engine *e, int mode);        /* -1=env/auto, 0=off, 1=auto, 2=force */

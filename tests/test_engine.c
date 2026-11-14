@@ -200,6 +200,36 @@ static void test_long_flash_decoding(void) {
     lfm_session_free(s3); lfm_engine_free(e3);
 }
 
+static void test_dynamic_batch(void) {
+    /* Verify dynamic power-of-2 batch scaling and SWA KV ring wraparound remapping. */
+    int32_t tok_dyn[200];
+    for (int i = 0; i < 200; i++) tok_dyn[i] = (int32_t)((i * 2654435761u + 7u) % V);
+
+    float ref[V], got[V];
+    lfm_engine *er = mk_engine(1, 200);
+    lfm_session *sr = lfm_session_new(er, 256);
+    CHECK(lfm_forward(sr, tok_dyn, 200, ref) == 0);
+    lfm_session_free(sr);
+    lfm_engine_free(er);
+
+    lfm_engine *ed = mk_engine(2, 0);
+    int b0 = lfm_engine_batch(ed), bmax = lfm_engine_max_batch(ed);
+    CHECK(b0 >= 1 && (b0 & (b0 - 1)) == 0);
+    CHECK(bmax >= b0 && (bmax & (bmax - 1)) == 0);
+    CHECK(bmax >= 256);
+
+    lfm_session *sd = lfm_session_new(ed, 256);
+    CHECK(lfm_session_batch(sd) == bmax);
+    /* Advance past SWA window (8) while batch is still initial (64), then grow batch past 64 -> 256. */
+    CHECK(lfm_forward(sd, tok_dyn, 15, NULL) == 0);
+    CHECK(lfm_forward(sd, tok_dyn + 15, 185, got) == 0);
+    int b1 = lfm_engine_batch(ed);
+    CHECK(b1 >= 256 && (b1 & (b1 - 1)) == 0);
+    CHECK_MSG(same(ref, got), "dynamic pow2 batch (SWA wrap + grow) differs from reference");
+    lfm_session_free(sd);
+    lfm_engine_free(ed);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -207,7 +237,7 @@ int main(void) {
     make_tokens();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
-    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding();
+    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch();
     lfm_model_close(&M); remove(PATH);
     DONE("test_engine");
 }

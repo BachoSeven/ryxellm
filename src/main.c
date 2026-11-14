@@ -69,7 +69,7 @@ static void usage_run(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 512)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -108,7 +108,7 @@ static void usage_chat(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS     Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 512)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -166,7 +166,7 @@ static void usage_serve(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS            Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS          Prefill micro-batch chunk size (default: 512)\n"
+        "      --batch TOKENS          Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin         Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16   Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -185,7 +185,7 @@ static void usage_bench(FILE *f) {
         "      --profile, --no-profile Print per-operator timing breakdown (default: --no-profile)\n\n"
         "Engine Options:\n"
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size (default: 512)\n"
+        "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -239,7 +239,7 @@ static void usage_debug_tps(FILE *f) {
         "Engine Options:\n"
         "      --ctx TOKENS         Max context length; 0 = full model context (default: 0)\n"
         "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 14)\n"
-        "      --batch TOKENS       Prefill micro-batch chunk size (default: 512)\n"
+        "      --batch TOKENS       Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin      Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
@@ -302,7 +302,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .has_n = 0,
         .min_think = 0,
         .header = 1,
-        .batch = 512,
+        .batch = 0,
         .pp = 128,
         .tg = 32,
         .reps = 3,
@@ -453,7 +453,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "-n") || !strcmp(opt, "--max-tokens")) { o->n = atoi(v); o->has_n = 1; }
         else if (!strcmp(opt, "--ctx")) o->ctx = atoi(v);
         else if (!strcmp(opt, "-t")) o->threads = atoi(v);
-        else if (!strcmp(opt, "--batch")) o->batch = atoi(v);
+        else if (!strcmp(opt, "--batch")) o->batch = !strcmp(v, "auto") ? 0 : atoi(v);
         else if (!strcmp(opt, "--pp")) o->pp = atoi(v);
         else if (!strcmp(opt, "--tg")) o->tg = atoi(v);
         else if (!strcmp(opt, "--reps")) o->reps = atoi(v);
@@ -2790,7 +2790,12 @@ static int cmd_bench(lfm_model *m, const opts *o) {
     float *lg = malloc(sizeof(float) * (size_t)V);
     int32_t *tok = malloc(sizeof(int32_t) * (size_t)(o->pp > 1 ? o->pp : 1));
     for (int i = 0; i < o->pp; i++) tok[i] = (int32_t)((i * 2654435761u) % (unsigned)V);
-    printf("kernel=%s threads=%d batch=%d  (synthetic/real weights; throughput only)\n", lfm_engine_kernel(e), lfm_engine_threads(e), o->batch);
+    if (o->batch > 0)
+        printf("kernel=%s threads=%d batch=%d  (synthetic/real weights; throughput only)\n",
+               lfm_engine_kernel(e), lfm_engine_threads(e), lfm_engine_batch(e));
+    else
+        printf("kernel=%s threads=%d batch=auto(<=%d)  (synthetic/real weights; throughput only)\n",
+               lfm_engine_kernel(e), lfm_engine_threads(e), lfm_engine_max_batch(e));
     for (const char *p = o->depth; *p;) {
         char *end; int depth = (int)strtol(p, &end, 10);
         if (end == p) break;
