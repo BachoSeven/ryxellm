@@ -649,6 +649,88 @@ static void bench_gpu_xmx(void) {
         lfm_gpu_free_host(rd, ig_d);
         lfm_gpu_free_host(fp16_b, ig_fp16);
     }
+    /* Fused Q4_0 gate+up+act parity & speed vs unfused mm(2)+act_mul_quant (Qwen3.5-9B shape: K=4096, FF=12288) */
+    {
+        enum { GK = 4096, GFF = 12288, GNB = GK / 32, GNT = 512 };
+        int ig0 = 0, ig1 = 0, ig2 = 0, ig3 = 0, ig4 = 0, ig5 = 0, ig6 = 0, ig7 = 0;
+        size_t qs_b = (size_t)(GFF / 8) * GNB * 128;
+        size_t d_b  = (size_t)(GFF / 8) * GNB * 8 * sizeof(uint16_t);
+        uint8_t  *gqs = lfm_gpu_alloc_host(qs_b, 64, &ig0);
+        uint16_t *gd  = lfm_gpu_alloc_host(d_b,  64, &ig1);
+        uint8_t  *uqs = lfm_gpu_alloc_host(qs_b, 64, &ig2);
+        uint16_t *ud  = lfm_gpu_alloc_host(d_b,  64, &ig3);
+        float *yb0 = lfm_gpu_alloc_host((size_t)GNT * GFF * sizeof(float), 64, &ig4);
+        float *yb1 = lfm_gpu_alloc_host((size_t)GNT * GFF * sizeof(float), 64, &ig5);
+        block_q8 *qa_in  = lfm_gpu_alloc_host((size_t)GNT * GNB * sizeof(block_q8), 64, &ig6);
+        block_q8 *qa_out = lfm_gpu_alloc_host((size_t)GNT * (GFF / 32) * sizeof(block_q8), 64, &ig7);
+        memset(gqs, 0x5a, qs_b); memset(gd, 0x3c, d_b);
+        memset(uqs, 0x37, qs_b); memset(ud, 0x38, d_b);
+        memset(qa_in, 1, (size_t)GNT * GNB * sizeof(block_q8));
+
+        /* Parity check at n=70 (tests partial WG + both SiLU=0 and GELU=1) */
+        qmat mg = { .qs = gqs, .d = gd, .in = GK, .out = GFF, .type = GT_Q4_0 };
+        qmat mu = { .qs = uqs, .d = ud, .in = GK, .out = GFF, .type = GT_Q4_0 };
+        mm_task t2[2] = { { &mg, yb0, GFF }, { &mu, yb1, GFF } };
+        block_q8 *qa_ref = malloc((size_t)70 * (GFF / 32) * sizeof(block_q8));
+        for (int act = 0; act <= 1; act++) {
+            lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, 70);
+            lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, 70, GFF, act);
+            lfm_gpu_sync(g);
+            memcpy(qa_ref, qa_out, (size_t)70 * (GFF / 32) * sizeof(block_q8));
+
+            lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, yb0, GFF, 70, GK, GFF, act);
+            lfm_gpu_quant(g, yb0, GFF, qa_out, GFF / 32, 70, GFF);
+            lfm_gpu_sync(g);
+            double max_diff = 0.0;
+            for (int t = 0; t < 70; t++) {
+                for (int b = 0; b < GFF / 32; b++) {
+                    const block_q8 *r = &qa_ref[t * (GFF / 32) + b];
+                    const block_q8 *got = &qa_out[t * (GFF / 32) + b];
+                    for (int j = 0; j < 32; j++) {
+                        double d = fabs((double)(got->d * got->qs[j]) - (double)(r->d * r->qs[j]));
+                        if (d > max_diff) max_diff = d;
+                    }
+                }
+            }
+            printf("  Q4_0 gate+up+act parity (n=70, act=%d): max_diff=%.3e\n", act, max_diff);
+        }
+        free(qa_ref);
+
+        const int nts[3] = { 32, 64, 512 };
+        for (int ni = 0; ni < 3; ni++) {
+            int nt = nts[ni];
+            lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, nt);
+            lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, nt, GFF, 0);
+            lfm_gpu_sync(g);
+            double best_u = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now();
+                lfm_gpu_mm_async(g, t2, 2, qa_in, GNB, nt);
+                lfm_gpu_act_mul_quant(g, yb0, GFF, yb1, GFF, qa_out, GFF / 32, nt, GFF, 0);
+                lfm_gpu_sync(g);
+                double dt = now() - t0;
+                if (dt < best_u) best_u = dt;
+            }
+            lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, yb0, GFF, nt, GK, GFF, 0);
+            lfm_gpu_quant(g, yb0, GFF, qa_out, GFF / 32, nt, GFF);
+            lfm_gpu_sync(g);
+            double best_f = 1e9;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now();
+                lfm_gpu_gemm_q4_gate_up_act_async(g, gqs, gd, uqs, ud, qa_in, GNB, yb0, GFF, nt, GK, GFF, 0);
+                lfm_gpu_quant(g, yb0, GFF, qa_out, GFF / 32, nt, GFF);
+                lfm_gpu_sync(g);
+                double dt = now() - t0;
+                if (dt < best_f) best_f = dt;
+            }
+            printf("  FFN Q4_0 (K=%d,FF=%d,n=%3d): unfused=%.3f ms vs fused=%.3f ms (%.2fx)\n",
+                   GK, GFF, nt, best_u * 1e3, best_f * 1e3, best_u / best_f);
+        }
+        lfm_gpu_free_host(gqs, ig0); lfm_gpu_free_host(gd, ig1);
+        lfm_gpu_free_host(uqs, ig2); lfm_gpu_free_host(ud, ig3);
+        lfm_gpu_free_host(yb0, ig4); lfm_gpu_free_host(yb1, ig5);
+        lfm_gpu_free_host(qa_in, ig6); lfm_gpu_free_host(qa_out, ig7);
+    }
     lfm_gpu_free_host(qa, ig_qa);
     lfm_gpu_free_host(ha, ig_ha);
     lfm_gpu_free_host(y, ig_y);

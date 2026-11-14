@@ -771,9 +771,23 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
             PT(postnorm);
         }
         ops_norm_quant(f, e->x, E, ffn_in_w); PT(norm_q);
-        mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
-        ops_mm(f, t3, 2); PT(mm_ffn);
-        ops_act_mul_quant(f, b0, b1, FF, c->ffn_act); PT(silu_q);
+        if (gpu_pipe && f->n >= 32 && L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
+            lfm_gpu_gemm_q4_gate_up_act_async(e->gpu, L->ffn_gate.qs, L->ffn_gate.d,
+                                              L->ffn_up.qs, L->ffn_up.d,
+                                              e->qa, f->qstride, b0, FF, f->n, E, FF, c->ffn_act) == 0) {
+            PT(mm_ffn);
+            if (lfm_gpu_quant(e->gpu, b0, FF, e->qa, FF / QK, f->n, FF) == 0) {
+                f->qstride = FF / QK;
+            } else {
+                lfm_gpu_sync(e->gpu);
+                ops_quant(f, b0, FF, FF);
+            }
+            PT(silu_q);
+        } else {
+            mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
+            ops_mm(f, t3, 2); PT(mm_ffn);
+            ops_act_mul_quant(f, b0, b1, FF, c->ffn_act); PT(silu_q);
+        }
         mm_task t4[] = { { &L->ffn_down, b2, E } };
         ops_mm(f, t4, 1); PT(mm_ffn);
         const float out_scale = L->out_scale ? *L->out_scale : 1.0f;

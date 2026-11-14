@@ -721,7 +721,6 @@ __kernel void gemm_q4_xmx_slm64(
     }
 #undef SLM64_I8_PAIR
 #undef SLM64_I8_STEP1
-#undef UNPACK_Q4_I8
     if (!valid_g0) return;
     const int row0 = g0 * 8 + lane, row1 = row0 + 8;
     WRITE_TILE8( 0, s00, s10);
@@ -815,6 +814,144 @@ inline float4 act_mul4(float4 g, float4 u, int act_type) {
         return g * native_recip(1.0f + native_exp(neg2z)) * u;
     }
     return g * native_recip(1.0f + native_exp(-g)) * u;
+}
+
+/* Fused Q4_0 gate + up + activation kernel for gpu_pipe (n_tok >= 32):
+ * local_size = 64 (8 subgroups), 64 output rows x 64 tokens per WG.
+ * Each subgroup computes both gate and up for 1 row-tile (8 rows) x 8 token-tiles (64 tokens),
+ * sharing SLM qa loads across both matrices and writing a single activated FP32 buffer. */
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemm_q4_gate_up_act_slm64(
+    __global const uchar *wqs_gate, __global const half *wd_gate,
+    __global const uchar *wqs_up,   __global const half *wd_up,
+    __global const uchar * restrict qa_bytes,
+    __global float * restrict y,
+    int ldy, int qstride_bytes, int n_tok, int nb, int FF, int act_type)
+{
+    __local uint  slm_q[8][512];
+    __local float slm_d[8][64];
+
+    const int sg_id = get_sub_group_id();       /* 0..7 */
+    const int lane  = get_sub_group_local_id(); /* 0..7 */
+    const int lid   = sg_id * 8 + lane;         /* 0..63 */
+    const int g0    = (int)get_group_id(1) * 8 + sg_id;
+    const int tb    = (int)get_group_id(0) * 64;
+    const int valid_g0 = (g0 * 8 < FF);
+    const int nbt = n_tok - tb < 64 ? n_tok - tb : 64;
+    const int nt_tiles = (nbt + 7) >> 3;
+
+    __global const uint *wpg = (__global const uint *)(wqs_gate + (size_t)g0 * nb * 128);
+    __global const half *dpg = wd_gate + (size_t)g0 * nb * 8;
+    __global const uint *wpu = (__global const uint *)(wqs_up   + (size_t)g0 * nb * 128);
+    __global const half *dpu = wd_up   + (size_t)g0 * nb * 8;
+
+    float8 sg0 = 0.0f, sg1 = 0.0f, sg2 = 0.0f, sg3 = 0.0f, sg4 = 0.0f, sg5 = 0.0f, sg6 = 0.0f, sg7 = 0.0f;
+    float8 su0 = 0.0f, su1 = 0.0f, su2 = 0.0f, su3 = 0.0f, su4 = 0.0f, su5 = 0.0f, su6 = 0.0f, su7 = 0.0f;
+
+#define GU_PAIR(bi_idx, tA, tB, ag0, au0, ag1, au1) do { \
+    int8 _q0   = as_int8(vload8(0, &slm_q[(bi_idx)][((tA) << 6) | (lane << 3)])); \
+    int8 _q1   = as_int8(vload8(0, &slm_q[(bi_idx)][((tB) << 6) | (lane << 3)])); \
+    int8 _dg0  = intel_sub_group_i8_i8_matrix_mad_k32(_q0, wbg, (int8)0); \
+    int8 _du0  = intel_sub_group_i8_i8_matrix_mad_k32(_q0, wbu, (int8)0); \
+    int8 _dg1  = intel_sub_group_i8_i8_matrix_mad_k32(_q1, wbg, (int8)0); \
+    int8 _du1  = intel_sub_group_i8_i8_matrix_mad_k32(_q1, wbu, (int8)0); \
+    float8 _da0 = vload8(0, &slm_d[(bi_idx)][(tA) * 8]); \
+    float8 _da1 = vload8(0, &slm_d[(bi_idx)][(tB) * 8]); \
+    (ag0) = fma(convert_float8(_dg0), _da0 * wsg, (ag0)); \
+    (au0) = fma(convert_float8(_du0), _da0 * wsu, (au0)); \
+    (ag1) = fma(convert_float8(_dg1), _da1 * wsg, (ag1)); \
+    (au1) = fma(convert_float8(_du1), _da1 * wsu, (au1)); \
+} while (0)
+
+#define GU_STEP(bi_idx, t_idx, ag, au) do { \
+    int8 _q   = as_int8(vload8(0, &slm_q[(bi_idx)][((t_idx) << 6) | (lane << 3)])); \
+    float8 _da = vload8(0, &slm_d[(bi_idx)][(t_idx) * 8]); \
+    int8 _dg = intel_sub_group_i8_i8_matrix_mad_k32(_q, wbg, (int8)0); \
+    int8 _du = intel_sub_group_i8_i8_matrix_mad_k32(_q, wbu, (int8)0); \
+    (ag) = fma(convert_float8(_dg), _da * wsg, (ag)); \
+    (au) = fma(convert_float8(_du), _da * wsu, (au)); \
+} while (0)
+
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int bk = nb - b0 < 8 ? nb - b0 : 8;
+        for (int idx = lid; idx < 512; idx += 64) {
+            int bi = idx & 7, ti = idx >> 3;
+            int tile = ti >> 3, tm = ti & 7;
+            int qoff = (tile << 6) | tm;
+            if (bi < bk && ti < nbt) {
+                __global const uchar *ab = qa_bytes + (size_t)(tb + ti) * qstride_bytes + (size_t)(b0 + bi) * 40;
+                slm_d[bi][ti] = *(__global const float *)ab;
+                uint8 qu = as_uint8(vload16(0, (__global const ushort *)(ab + 6)));
+                slm_q[bi][qoff +  0] = qu.s0; slm_q[bi][qoff +  8] = qu.s1;
+                slm_q[bi][qoff + 16] = qu.s2; slm_q[bi][qoff + 24] = qu.s3;
+                slm_q[bi][qoff + 32] = qu.s4; slm_q[bi][qoff + 40] = qu.s5;
+                slm_q[bi][qoff + 48] = qu.s6; slm_q[bi][qoff + 56] = qu.s7;
+            } else if (bi < bk) {
+                slm_d[bi][ti] = 0.0f;
+                for (int lk = 0; lk < 8; lk++) slm_q[bi][qoff + (lk << 3)] = 0;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (valid_g0) {
+            if (nt_tiles == 8) {
+                for (int bi = 0; bi < bk; bi++) {
+                    const int b = b0 + bi;
+                    uint4 pkg = intel_sub_group_block_read4(wpg + (size_t)b * 32);
+                    uint4 pku = intel_sub_group_block_read4(wpu + (size_t)b * 32);
+                    float wsg = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dpg + (size_t)b * 8)));
+                    float wsu = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dpu + (size_t)b * 8)));
+                    int8 wbg = UNPACK_Q4_I8(pkg);
+                    int8 wbu = UNPACK_Q4_I8(pku);
+                    GU_PAIR(bi, 0, 1, sg0, su0, sg1, su1);
+                    GU_PAIR(bi, 2, 3, sg2, su2, sg3, su3);
+                    GU_PAIR(bi, 4, 5, sg4, su4, sg5, su5);
+                    GU_PAIR(bi, 6, 7, sg6, su6, sg7, su7);
+                }
+            } else {
+                for (int bi = 0; bi < bk; bi++) {
+                    const int b = b0 + bi;
+                    uint4 pkg = intel_sub_group_block_read4(wpg + (size_t)b * 32);
+                    uint4 pku = intel_sub_group_block_read4(wpu + (size_t)b * 32);
+                    float wsg = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dpg + (size_t)b * 8)));
+                    float wsu = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dpu + (size_t)b * 8)));
+                    int8 wbg = UNPACK_Q4_I8(pkg);
+                    int8 wbu = UNPACK_Q4_I8(pku);
+                    if (nt_tiles >= 2) GU_PAIR(bi, 0, 1, sg0, su0, sg1, su1);
+                    else               GU_STEP(bi, 0, sg0, su0);
+                    if (nt_tiles > 2) GU_STEP(bi, 2, sg2, su2);
+                    if (nt_tiles > 3) GU_STEP(bi, 3, sg3, su3);
+                    if (nt_tiles > 4) GU_STEP(bi, 4, sg4, su4);
+                    if (nt_tiles > 5) GU_STEP(bi, 5, sg5, su5);
+                    if (nt_tiles > 6) GU_STEP(bi, 6, sg6, su6);
+                    if (nt_tiles > 7) GU_STEP(bi, 7, sg7, su7);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#undef GU_PAIR
+#undef GU_STEP
+#undef UNPACK_Q4_I8
+    if (!valid_g0) return;
+    const int row = g0 * 8 + lane;
+    if (row >= FF) return;
+
+#define WRITE_GU_TILE8(t_base, vg, vu) do { \
+    float8 _act = act_mul8((vg), (vu), act_type); \
+    float a0[8] = { _act.s0, _act.s1, _act.s2, _act.s3, _act.s4, _act.s5, _act.s6, _act.s7 }; \
+    for (int m = 0; m < 8 && (t_base) + m < nbt; m++) \
+        y[(size_t)(tb + (t_base) + m) * ldy + row] = a0[m]; \
+} while (0)
+
+    WRITE_GU_TILE8( 0, sg0, su0);
+    if (nt_tiles > 1) WRITE_GU_TILE8( 8, sg1, su1);
+    if (nt_tiles > 2) WRITE_GU_TILE8(16, sg2, su2);
+    if (nt_tiles > 3) WRITE_GU_TILE8(24, sg3, su3);
+    if (nt_tiles > 4) WRITE_GU_TILE8(32, sg4, su4);
+    if (nt_tiles > 5) WRITE_GU_TILE8(40, sg5, su5);
+    if (nt_tiles > 6) WRITE_GU_TILE8(48, sg6, su6);
+    if (nt_tiles > 7) WRITE_GU_TILE8(56, sg7, su7);
+#undef WRITE_GU_TILE8
 }
 
 __attribute__((intel_reqd_sub_group_size(8)))
@@ -2801,22 +2938,29 @@ __kernel void gdn_recurrence_v2(
             }
             barrier(CLK_LOCAL_MEM_FENCE);
 
-            for (int ti = 0; ti < bk; ti++) {
-                float8 kv0 = vload8(0, &k_slm[ti][lane * 8]);
-                float8 kv1 = vload8(0, &k_slm[ti][64 + lane * 8]);
-                float8 qv0 = vload8(0, &q_slm[ti][lane * 8]);
-                float8 qv1 = vload8(0, &q_slm[ti][64 + lane * 8]);
-                float8 mk8 = s0 * kv0 + s1 * kv1;
-                float mk = sub_group_reduce_add(mk8.s0 + mk8.s1 + mk8.s2 + mk8.s3 + mk8.s4 + mk8.s5 + mk8.s6 + mk8.s7);
-                float dec = d_slm[ti];
-                float bet = b_slm[ti];
-                float dj  = (v_slm[ti][sg_id] - dec * mk) * bet;
-                s0 = fma(dec, s0, dj * kv0);
-                s1 = fma(dec, s1, dj * kv1);
-                float8 oq8 = s0 * qv0 + s1 * qv1;
-                float oq = sub_group_reduce_add(oq8.s0 + oq8.s1 + oq8.s2 + oq8.s3 + oq8.s4 + oq8.s5 + oq8.s6 + oq8.s7);
-                if (lane == 0) o_slm[ti][sg_id] = oq;
+#define GDN_V2_STEP(ti) do { \
+    float8 kv0 = vload8(0, &k_slm[(ti)][lane * 8]); \
+    float8 kv1 = vload8(0, &k_slm[(ti)][64 + lane * 8]); \
+    float8 qv0 = vload8(0, &q_slm[(ti)][lane * 8]); \
+    float8 qv1 = vload8(0, &q_slm[(ti)][64 + lane * 8]); \
+    float8 mk8 = fma(s0, kv0, s1 * kv1); \
+    float mk = sub_group_reduce_add(mk8.s0 + mk8.s1 + mk8.s2 + mk8.s3 + mk8.s4 + mk8.s5 + mk8.s6 + mk8.s7); \
+    float dec = d_slm[(ti)]; \
+    float bet = b_slm[(ti)]; \
+    float dj  = (v_slm[(ti)][sg_id] - dec * mk) * bet; \
+    s0 = fma(dec, s0, dj * kv0); \
+    s1 = fma(dec, s1, dj * kv1); \
+    float8 oq8 = fma(s0, qv0, s1 * qv1); \
+    float oq = sub_group_reduce_add(oq8.s0 + oq8.s1 + oq8.s2 + oq8.s3 + oq8.s4 + oq8.s5 + oq8.s6 + oq8.s7); \
+    if (lane == 0) o_slm[(ti)][sg_id] = oq; \
+} while (0)
+            if (bk == 8) {
+                #pragma unroll 8
+                for (int ti = 0; ti < 8; ti++) GDN_V2_STEP(ti);
+            } else {
+                for (int ti = 0; ti < bk; ti++) GDN_V2_STEP(ti);
             }
+#undef GDN_V2_STEP
             barrier(CLK_LOCAL_MEM_FENCE);
             if (sg_id < bk) {
                 int t = t0 + sg_id;

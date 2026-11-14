@@ -40,6 +40,14 @@ int lfm_gpu_mm(lfm_gpu *g, const mm_task *tasks, int n_tasks,
 int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                      const block_q8 *qa, int qstride, int n_tok);
 
+/* Fused Q4_0 gate + up + activation (SiLU=0, GELU_tanh=1) for n_tok >= 32. */
+int lfm_gpu_gemm_q4_gate_up_act_async(lfm_gpu *g,
+                                      const void *wqs_gate, const void *wd_gate,
+                                      const void *wqs_up,   const void *wd_up,
+                                      const block_q8 *qa, int qstride,
+                                      float *y, int ldy,
+                                      int n_tok, int K, int FF, int act_type);
+
 /* Elementwise and activation pipeline kernels on Level Zero: */
 int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
                           block_q8 *qa, int qstride, int n_tok, int E, float eps);

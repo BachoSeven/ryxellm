@@ -79,6 +79,7 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_q4_1_16, krn_q4_1_32, krn_q4_1_64;
     ze_kernel_handle_t krn_q5_k_16, krn_q5_k_32, krn_q5_k_64;
     ze_kernel_handle_t krn_q8_16, krn_q8_32, krn_q8_64;
+    ze_kernel_handle_t krn_q4_gate_up_act_64;
     ze_kernel_handle_t krn_f16_systolic;
     ze_kernel_handle_t krn_rmsnorm_f16;
     ze_kernel_handle_t krn_fused_add_rmsnorm_f16;
@@ -268,6 +269,7 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_q8_16,               "gemm_q8_0_xmx_slm16" },
         { &g->krn_q8_32,               "gemm_q8_0_xmx_slm32" },
         { &g->krn_q8_64,               "gemm_q8_0_xmx_slm64" },
+        { &g->krn_q4_gate_up_act_64,   "gemm_q4_gate_up_act_slm64" },
     };
 
     if (g_ze.KernelCreate(g_ze.mod, &kd8,   &g->krn8)  != ZE_RESULT_SUCCESS ||
@@ -371,6 +373,7 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_q8_16)          g_ze.KernelDestroy(g->krn_q8_16);
     if (g->krn_q8_32)          g_ze.KernelDestroy(g->krn_q8_32);
     if (g->krn_q8_64)          g_ze.KernelDestroy(g->krn_q8_64);
+    if (g->krn_q4_gate_up_act_64) g_ze.KernelDestroy(g->krn_q4_gate_up_act_64);
     if (g->krn_f16_systolic)   g_ze.KernelDestroy(g->krn_f16_systolic);
     if (g->krn_rmsnorm_f16)    g_ze.KernelDestroy(g->krn_rmsnorm_f16);
     if (g->krn_fused_add_rmsnorm_f16) g_ze.KernelDestroy(g->krn_fused_add_rmsnorm_f16);
@@ -500,6 +503,37 @@ int lfm_gpu_mm(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                const block_q8 *qa, int qstride, int n_tok) {
     if (lfm_gpu_mm_async(g, tasks, n_tasks, qa, qstride, n_tok) != 0) return -1;
     return lfm_gpu_sync(g);
+}
+
+int lfm_gpu_gemm_q4_gate_up_act_async(lfm_gpu *g,
+                                      const void *wqs_gate, const void *wd_gate,
+                                      const void *wqs_up,   const void *wd_up,
+                                      const block_q8 *qa, int qstride,
+                                      float *y, int ldy,
+                                      int n_tok, int K, int FF, int act_type) {
+    if (!g || !g->krn_q4_gate_up_act_64 || n_tok < 1 || (K % QK) != 0 || FF < 1) return -1;
+    int32_t ld = ldy, qsb = qstride * (int32_t)sizeof(block_q8);
+    int32_t nt = n_tok, nb = K / QK, ff = FF, act = act_type;
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 0, sizeof(void *), &wqs_gate);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 1, sizeof(void *), &wd_gate);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 2, sizeof(void *), &wqs_up);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 3, sizeof(void *), &wd_up);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 4, sizeof(void *), &qa);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 5, sizeof(void *), &y);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 6, sizeof(ld), &ld);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 7, sizeof(qsb), &qsb);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 8, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 9, sizeof(nb), &nb);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 10, sizeof(ff), &ff);
+    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 11, sizeof(act), &act);
+    ze_group_count_t gc = {
+        .groupCountX = (uint32_t)((n_tok + 63) / 64),
+        .groupCountY = (uint32_t)((FF + 63) / 64),
+        .groupCountZ = 1
+    };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_q4_gate_up_act_64, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
 }
 
 int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
@@ -1121,6 +1155,16 @@ int lfm_gpu_barrier(lfm_gpu *g) { (void)g; return -1; }
 int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                      const block_q8 *qa, int qstride, int n_tok) {
     (void)g; (void)tasks; (void)n_tasks; (void)qa; (void)qstride; (void)n_tok;
+    return -1;
+}
+int lfm_gpu_gemm_q4_gate_up_act_async(lfm_gpu *g,
+                                      const void *wqs_gate, const void *wd_gate,
+                                      const void *wqs_up,   const void *wd_up,
+                                      const block_q8 *qa, int qstride,
+                                      float *y, int ldy,
+                                      int n_tok, int K, int FF, int act_type) {
+    (void)g; (void)wqs_gate; (void)wd_gate; (void)wqs_up; (void)wd_up;
+    (void)qa; (void)qstride; (void)y; (void)ldy; (void)n_tok; (void)K; (void)FF; (void)act_type;
     return -1;
 }
 int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
