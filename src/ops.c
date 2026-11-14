@@ -218,6 +218,7 @@ void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w) {
             f->qstride = f->c->n_embd / QK;
             return;
         }
+        lfm_gpu_sync(e->gpu);
     }
     f->src = src; f->ld_src = ld; f->w = w; f->qstride = f->c->n_embd / QK;
     run_tokens(f, job_norm_quant);
@@ -237,6 +238,7 @@ void ops_quant(fw_t *f, const float *src, int ld, int k) {
             f->qstride = k / QK;
             return;
         }
+        lfm_gpu_sync(e->gpu);
     }
     f->src = src; f->ld_src = ld; f->k = k; f->qstride = k / QK;
     run_tokens(f, job_quant);
@@ -292,6 +294,7 @@ void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, f
         if (lfm_gpu_postnorm_res_scale(e->gpu, e->x, f->c->n_embd, src, ld, w, f->n, f->c->n_embd, f->c->eps, scale) == 0) {
             return;
         }
+        lfm_gpu_sync(e->gpu);
     }
     f->src = src; f->ld_src = ld; f->w = w; f->scale = scale; run_tokens(f, job_postnorm_res);
 }
@@ -351,6 +354,7 @@ void ops_act_mul_quant(fw_t *f, const float *g, const float *u, int ld, lfm_act 
             f->qstride = f->c->n_ff / QK;
             return;
         }
+        lfm_gpu_sync(e->gpu);
     }
     f->src = g; f->src2 = u; f->ld_src = ld; f->k = (int)act; f->qstride = f->c->n_ff / QK;
     run_tokens(f, job_act_mul_quant);
@@ -523,6 +527,7 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
         if (gpu_pipeline_active(f)) {
             if (lfm_gpu_mm_async(e->gpu, t, nt, e->qa, f->qstride, f->n) == 0)
                 return;
+            lfm_gpu_sync(e->gpu);
         } else {
             if (lfm_gpu_mm(e->gpu, t, nt, e->qa, f->qstride, f->n) == 0)
                 return;

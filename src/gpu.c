@@ -220,6 +220,7 @@ lfm_gpu *lfm_gpu_new(void) {
     if (!g) return NULL;
     ze_command_queue_desc_t qd = {
         .stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
+        .flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER,
         .mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS
     };
     if (g_ze.CommandListCreateImmediate(g_ze.ctx, g_ze.dev, &qd, &g->cl) != ZE_RESULT_SUCCESS) {
@@ -388,6 +389,7 @@ int lfm_gpu_sync(lfm_gpu *g) {
 }
 
 int lfm_gpu_barrier(lfm_gpu *g) {
+    /* Immediate command list is created with ZE_COMMAND_QUEUE_FLAG_IN_ORDER. */
     (void)g;
     return 0;
 }

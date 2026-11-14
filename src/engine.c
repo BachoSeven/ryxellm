@@ -556,6 +556,7 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
             const int gi = f->s->gdn_idx[l];
             float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
             float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
+            if (gpu_pipe) lfm_gpu_sync(e->gpu);
             ops_gdn_prep_alpha_beta(f, dec, bet);
             const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
             if (gpu_pipe && !f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0')) {
