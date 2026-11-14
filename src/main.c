@@ -950,6 +950,8 @@ typedef struct {
     double tg_speed;
     int spec_draft;
     int spec_accept;
+    int mtp_draft;
+    int mtp_accept;
     int ctx_pos;
     int max_ctx;
     int valid_stats;
@@ -1179,10 +1181,11 @@ static void chat_redraw_conversation(chat_state *cs) {
 
         /* 3. Turn stats footer */
         if (turn->valid_stats) {
-            char sbuf[192];
+            char sbuf[256];
             streamer_format_footer(sbuf, sizeof sbuf, turn->pp_toks, turn->pp_speed,
                                    turn->gen_toks, turn->tg_speed,
                                    turn->spec_accept, turn->spec_draft,
+                                   turn->mtp_accept, turn->mtp_draft,
                                    turn->ctx_pos, turn->max_ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
             line_tracker_push(&cs->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
@@ -1364,10 +1367,11 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
 
         /* Stats */
         if (turn->valid_stats) {
-            char sbuf[192];
+            char sbuf[256];
             streamer_format_footer(sbuf, sizeof sbuf, turn->pp_toks, turn->pp_speed,
                                    turn->gen_toks, turn->tg_speed,
                                    turn->spec_accept, turn->spec_draft,
+                                   turn->mtp_accept, turn->mtp_draft,
                                    turn->ctx_pos, turn->max_ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
             line_tracker_push(&cs->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
@@ -1453,6 +1457,8 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
             new_st.gen = gen;
             new_st.spec_draft = st->spec_draft;
             new_st.spec_accept = st->spec_accept;
+            new_st.mtp_draft = st->mtp_draft;
+            new_st.mtp_accept = st->mtp_accept;
             new_st.on_think_finish_cb = st->on_think_finish_cb;
             new_st.think_finish_user = st->think_finish_user;
             fputs("\r\n\033[A\r", stdout);
@@ -2579,7 +2585,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             }
 
             int32_t drafts[16];
-            int K = 0;
+            int K = 0, used_mtp = 0;
             if (cs.spec) {
                 K = lfm_prompt_lookup_draft(cs.tok_hist, cs.tok_hist_len, ngram, max_draft, drafts);
             }
@@ -2587,6 +2593,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 int lim = max_mtp < max_rem ? max_mtp : max_rem;
                 float p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
                 K = lfm_mtp_draft(s, tok, lim, p_min, drafts);
+                if (K > 0) used_mtp = 1;
             }
             if (K > max_rem) K = max_rem;
             for (int k = 0; k < K; k++) {
@@ -2613,7 +2620,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             int pos_before = lfm_session_pos(s);
 
             if (lfm_forward_spec(s, batch, batch_n, spec_lg, conv_snaps)) break;
-            st.spec_draft += K;
+            if (used_mtp) st.mtp_draft += K;
+            else st.spec_draft += K;
 
             int accepted = 0, rolled_back = 0;
             for (int i = 0; i < K; i++) {
@@ -2640,7 +2648,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 int32_t pred = lfm_sample(&sp, cur_lg, V);
                 if (pred == drafts[i]) {
                     accepted++;
-                    st.spec_accept++;
+                    if (used_mtp) st.mtp_accept++;
+                    else st.spec_accept++;
                     gen++;
                     chat_push_token(&cs, pred);
                     char dbuf[256];
@@ -2718,10 +2727,11 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         if (tty) {
             int stat_pp_toks = (st.pp_toks > 0) ? st.pp_toks : pp_toks;
             double stat_pp_speed = (st.pp_toks > 0) ? st.pp_speed : ((t1 > t0) ? (pp_toks / (t1 - t0)) : 0.0);
-            char sbuf[192];
+            char sbuf[256];
             streamer_format_footer(sbuf, sizeof sbuf, stat_pp_toks, stat_pp_speed,
                                    gen, gen > 0 ? gen / (t2 - t1) : 0.0,
                                    st.spec_accept, st.spec_draft,
+                                   st.mtp_accept, st.mtp_draft,
                                    lfm_session_pos(s), ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
             fflush(stdout);
@@ -2738,6 +2748,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         cur_turn.tg_speed = gen > 0 ? gen / (t2 - t1) : 0.0;
         cur_turn.spec_draft = st.spec_draft;
         cur_turn.spec_accept = st.spec_accept;
+        cur_turn.mtp_draft = st.mtp_draft;
+        cur_turn.mtp_accept = st.mtp_accept;
         cur_turn.ctx_pos = lfm_session_pos(s);
         cur_turn.max_ctx = ctx;
         cur_turn.valid_stats = tty ? 1 : 0;

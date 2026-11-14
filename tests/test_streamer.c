@@ -1031,26 +1031,27 @@ static void test_line_tracker_reflow_and_redraw(void) {
 }
 
 static void test_footer_spec_stats(void) {
-    char fbuf[192];
+    char fbuf[256];
 
-    /* 1. When speculative decoding is inactive (spec_draft == 0), omit spec section */
-    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 0, 0, 82, 2048);
+    /* 1. When both ngram and mtp are inactive, omit both sections */
+    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 0, 0, 0, 0, 82, 2048);
     CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | ctx 82/2048]"));
-    CHECK(strstr(fbuf, "spec") == NULL);
+    CHECK(strstr(fbuf, "ngram") == NULL);
+    CHECK(strstr(fbuf, "mtp") == NULL);
 
-    /* 2. When spec drafts exist and are accepted, format exact count and percentage */
-    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 14, 20, 82, 2048);
-    CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | spec 14/20 (70.0%) | ctx 82/2048]"));
+    /* 2. Ngram-only drafts */
+    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 14, 20, 0, 0, 82, 2048);
+    CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | ngram 14/20 (70.0%) | ctx 82/2048]"));
 
-    /* 3. Edge case: 0 accepted out of 5 drafted */
-    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 0, 5, 82, 2048);
-    CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | spec 0/5 (0.0%) | ctx 82/2048]"));
+    /* 3. MTP-only drafts: 0 accepted out of 5 drafted */
+    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 0, 0, 0, 5, 82, 2048);
+    CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | mtp 0/5 (0.0%) | ctx 82/2048]"));
 
-    /* 4. Edge case: 100% acceptance */
-    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 8, 8, 82, 2048);
-    CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | spec 8/8 (100.0%) | ctx 82/2048]"));
+    /* 4. Combined ngram and mtp drafts */
+    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 8, 8, 6, 12, 82, 2048);
+    CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | ngram 8/8 (100.0%) | mtp 6/12 (50.0%) | ctx 82/2048]"));
 
-    /* 5. Live streamer_draw_footer rendering with spec stats */
+    /* 5. Live streamer_draw_footer rendering with separated ngram and mtp stats */
     char *buf = NULL;
     size_t sz = 0;
     FILE *mem = open_memstream(&buf, &sz);
@@ -1060,10 +1061,12 @@ static void test_footer_spec_stats(void) {
     streamer_init(&st, mem, 1, 0, 0, 32, 1200.0, 2048, mock_session_pos, NULL, 0.0);
     st.spec_draft = 16;
     st.spec_accept = 12;
+    st.mtp_draft = 10;
+    st.mtp_accept = 7;
     streamer_draw_footer(&st, 40);
     fflush(mem);
 
-    CHECK(strstr(buf, "spec 12/16 (75.0%)") != NULL);
+    CHECK(strstr(buf, "ngram 12/16 (75.0%) | mtp 7/10 (70.0%)") != NULL);
     CHECK(strstr(buf, "[pp 32 @ 1200.0 tok/s | tg 40 @ ") != NULL);
 
     fclose(mem);
