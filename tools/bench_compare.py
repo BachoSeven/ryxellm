@@ -1,0 +1,1547 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "altair>=5.4.0",
+#     "rich>=13.7.0",
+#     "vl-convert-python>=1.7.0",
+# ]
+# ///
+"""
+Benchmark lfmolith against llama.cpp (Vulkan & SYCL) across supported GGUF models.
+
+Runs strictly sequentially (one backend + one model at a time):
+  1. Prefill (pp) throughput grid across pp sizes (e.g. 128..1024) and KV depths
+     (e.g. 0..1024) via `lfmolith bench` and `llama-bench -o json`.
+  2. Continuous token generation (tg) decode trace up to ~4K context tokens via
+     spawned `lfmolith serve` and `llama-server` HTTP SSE streaming + timings.
+
+Stores per-backend CSV files suffixed with each codebase's git commit hash in
+`<repo>/docs/bench/` by default and renders minimal Altair PNG comparison plots
+using Inter (sans-serif) and Iosevka (monospace).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import http.client
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import altair as alt
+from rich.console import Console
+from rich.logging import RichHandler
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskID,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.table import Table
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "bench"
+
+FONT_SANS = "Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+FONT_MONO = "Iosevka, ui-monospace, SFMono-Regular, Menlo, monospace"
+
+BACKEND_ORDER = ("lfmolith", "llama-vulkan", "llama-sycl")
+BACKEND_LABELS = {
+    "lfmolith": "lfmolith",
+    "llama-vulkan": "llama.cpp (Vulkan)",
+    "llama-sycl": "llama.cpp (SYCL)",
+}
+BACKEND_COLORS = {
+    "lfmolith": "#2563eb",
+    "llama-vulkan": "#ea580c",
+    "llama-sycl": "#0d9488",
+}
+
+DEFAULT_TG_PROMPT = (
+    "Write a thorough, highly detailed technical monograph analyzing deterministic "
+    "systems programming in C and modern hardware performance. Cover memory layouts, "
+    "cache-line alignment, SIMD vectorization (AVX2, AVX-VNNI), matrix tiling, "
+    "ring buffers, lock-free queues, allocator design, profiling methodology, and "
+    "120 numbered engineering principles with concrete numerical examples, worked "
+    "formulas, and trade-offs for every single item. Do not summarize, skip, or "
+    "abbreviate any item."
+)
+CONTINUE_TG_PROMPT = (
+    "Continue seamlessly from where you stopped with the remaining numbered items "
+    "and worked calculations, maintaining full technical depth without repeating "
+    "or summarizing."
+)
+
+CONSOLE = Console(stderr=True)
+LOG = logging.getLogger("bench_compare")
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    label: str
+    path: Path
+    filename: str
+
+
+@dataclass(frozen=True)
+class BackendSpec:
+    key: str
+    display_name: str
+    bench_bin: Path
+    server_bin: Path | None
+    commit: str
+    env: dict[str, str]
+    extra_args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PpRow:
+    backend: str
+    commit: str
+    model: str
+    model_file: str
+    pp_size: int
+    depth: int
+    reps: int
+    tps_median: float
+    tps_std: float
+
+
+@dataclass(frozen=True)
+class TgTraceRow:
+    backend: str
+    commit: str
+    model: str
+    model_file: str
+    turn: int
+    gen_tok: int
+    ctx_pos: int
+    dt_ms: float
+    tps: float
+    rolling_tps: float
+    avg_tps: float
+    phase: str
+
+
+@dataclass(frozen=True)
+class TgSummaryRow:
+    backend: str
+    commit: str
+    model: str
+    model_file: str
+    prompt_tokens: int
+    gen_tokens: int
+    pp_tps: float
+    tg_tps: float
+    wall_s: float
+
+
+def setup_logging(verbose: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(message)s",
+        datefmt="[%H:%M:%S]",
+        handlers=[
+            RichHandler(
+                console=CONSOLE,
+                show_time=True,
+                show_path=False,
+                rich_tracebacks=True,
+            )
+        ],
+        force=True,
+    )
+
+
+def parse_int_list(raw: str, name: str) -> list[int]:
+    vals: list[int] = []
+    for part in raw.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        try:
+            vals.append(int(s))
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid integer '{s}' in {name}") from exc
+    if not vals:
+        raise argparse.ArgumentTypeError(f"{name} must contain at least one integer")
+    return vals
+
+
+def infer_model_label(path: Path) -> str:
+    stem = path.stem
+    stem = re.sub(r"-it-qat-", " QAT ", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"-qat-", " QAT ", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"-QAD-", " ", stem, flags=re.IGNORECASE)
+    stem = stem.replace("-UD-", " UD-")
+    return re.sub(r"\s+", " ", stem).strip()
+
+
+def parse_model_spec(raw: str) -> ModelSpec:
+    if "=" in raw and not Path(raw).exists():
+        label, path_str = raw.split("=", 1)
+        p = Path(path_str).expanduser().resolve()
+        lbl = label.strip() or infer_model_label(p)
+    else:
+        p = Path(raw).expanduser().resolve()
+        lbl = infer_model_label(p)
+    return ModelSpec(label=lbl, path=p, filename=p.name)
+
+
+def resolve_executable(candidate: Path, names: tuple[str, ...]) -> Path | None:
+    p = candidate.expanduser().resolve()
+    if p.is_file() and os.access(p, os.X_OK):
+        if p.name in names:
+            return p
+        for name in names:
+            sibling = p.parent / name
+            if sibling.is_file() and os.access(sibling, os.X_OK):
+                return sibling
+        return p
+
+    search_dirs = [p, p / "bin", p / "build" / "bin"]
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for name in names:
+            exe = d / name
+            if exe.is_file() and os.access(exe, os.X_OK):
+                return exe
+    return None
+
+
+def find_git_commit(start_path: Path) -> str | None:
+    cur = start_path.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists():
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(parent), "rev-parse", "--short", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                rev = res.stdout.strip()
+                if rev:
+                    return rev
+            except (OSError, subprocess.CalledProcessError):
+                return None
+    return None
+
+
+def probe_llama_version_commit(exe: Path, env: dict[str, str]) -> str:
+    try:
+        res = subprocess.run(
+            [str(exe), "--version"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+        txt = (res.stdout + "\n" + res.stderr).strip()
+        m = re.search(r"version:\s*\d+\s*\(([0-9a-fA-F]{7,12})\)", txt)
+        if m:
+            return m.group(1)[:8]
+        m2 = re.search(r"\b([0-9a-fA-F]{7,10})\b", txt)
+        if m2:
+            return m2.group(1)[:8]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def load_oneapi_env(setvars_path: Path, base_env: dict[str, str]) -> dict[str, str]:
+    if not setvars_path.is_file():
+        LOG.warning("oneAPI setvars not found at %s; running SYCL without sourcing it", setvars_path)
+        return dict(base_env)
+    LOG.info("Sourcing Intel oneAPI environment from %s", setvars_path)
+    cmd = ["bash", "-c", 'set +u; source "$1" --force >/dev/null 2>&1; env -0', "_", str(setvars_path)]
+    try:
+        res = subprocess.run(cmd, capture_output=True, env=base_env, timeout=30, check=True)
+        out_env: dict[str, str] = {}
+        for item in res.stdout.split(b"\0"):
+            if not item or b"=" not in item:
+                continue
+            k, v = item.split(b"=", 1)
+            out_env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+        return out_env
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOG.warning("Failed to source %s (%s); continuing with current environment", setvars_path, exc)
+        return dict(base_env)
+
+
+def build_backend_env(base_env: dict[str, str], bin_dir: Path) -> dict[str, str]:
+    env = dict(base_env)
+    ld_old = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{bin_dir}:{ld_old}" if ld_old else str(bin_dir)
+    return env
+
+
+def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
+    backends: list[BackendSpec] = []
+    base_env = dict(os.environ)
+
+    if args.lfmolith is not None:
+        lfm_bin = Path(args.lfmolith).expanduser().resolve()
+        if not (lfm_bin.is_file() and os.access(lfm_bin, os.X_OK)):
+            raise SystemExit(f"error: lfmolith binary not executable: {lfm_bin}")
+        commit = find_git_commit(lfm_bin) or find_git_commit(REPO_ROOT) or "unknown"
+        backends.append(
+            BackendSpec(
+                key="lfmolith",
+                display_name=BACKEND_LABELS["lfmolith"],
+                bench_bin=lfm_bin,
+                server_bin=lfm_bin,
+                commit=commit,
+                env=dict(base_env),
+                extra_args=tuple(args.lfmolith_arg),
+            )
+        )
+
+    for key, raw_path, extra in (
+        ("llama-vulkan", args.vulkan, args.vulkan_arg),
+        ("llama-sycl", args.sycl, args.sycl_arg),
+    ):
+        if raw_path is None:
+            continue
+        p = Path(raw_path).expanduser().resolve()
+        bench_bin = resolve_executable(p, ("llama-bench",))
+        if bench_bin is None:
+            raise SystemExit(f"error: could not locate llama-bench under {p} for {key}")
+        server_bin = resolve_executable(p, ("llama-server",))
+        if server_bin is None and args.tg_tokens > 0:
+            raise SystemExit(f"error: could not locate llama-server under {p} for {key} (--tg-tokens > 0)")
+
+        env = load_oneapi_env(args.oneapi_setvars, base_env) if key == "llama-sycl" else dict(base_env)
+        env = build_backend_env(env, bench_bin.parent)
+        commit = find_git_commit(bench_bin) or find_git_commit(p) or probe_llama_version_commit(bench_bin, env)
+        backends.append(
+            BackendSpec(
+                key=key,
+                display_name=BACKEND_LABELS[key],
+                bench_bin=bench_bin,
+                server_bin=server_bin,
+                commit=commit,
+                env=env,
+                extra_args=tuple(extra),
+            )
+        )
+
+    if not backends:
+        raise SystemExit("error: enable at least one backend (--lfmolith, --vulkan, or --sycl)")
+    return backends
+
+
+_LFM_BENCH_RE = re.compile(
+    r"depth\s+(?P<depth>\d+):\s+pp(?P<pp>\d+)\s+(?P<pp_tps>[0-9]+(?:\.[0-9]+)?)\s+tok/s"
+    r"\s+tg(?P<tg>\d+)\s+(?P<tg_tps>[0-9]+(?:\.[0-9]+)?)\s+tok/s"
+)
+
+
+def parse_lfmolith_bench_line(line: str) -> tuple[int, int, float, int, float] | None:
+    m = _LFM_BENCH_RE.search(line)
+    if not m:
+        return None
+    return (
+        int(m.group("depth")),
+        int(m.group("pp")),
+        float(m.group("pp_tps")),
+        int(m.group("tg")),
+        float(m.group("tg_tps")),
+    )
+
+
+def parse_llama_bench_json(raw_json: str, backend: BackendSpec, model: ModelSpec, default_depth: int) -> list[PpRow]:
+    text = raw_json.strip()
+    idx_arr = text.find("[")
+    idx_obj = text.find("{")
+    starts = [i for i in (idx_arr, idx_obj) if i >= 0]
+    if starts:
+        text = text[min(starts) :]
+    data = json.loads(text)
+    if isinstance(data, dict):
+        data = [data]
+    rows: list[PpRow] = []
+    for entry in data:
+        n_prompt = int(entry.get("n_prompt", 0))
+        n_gen = int(entry.get("n_gen", 0))
+        if n_prompt <= 0 or n_gen != 0:
+            continue
+        depth = int(entry.get("n_depth", entry.get("depth", default_depth)))
+        samples = [float(x) for x in entry.get("samples_ts", []) if isinstance(x, (int, float))]
+        tps_med = statistics.median(samples) if samples else float(entry.get("avg_ts", 0.0))
+        tps_std = (
+            statistics.stdev(samples)
+            if len(samples) > 1
+            else float(entry.get("stddev_ts", 0.0))
+        )
+        reps = len(samples) if samples else int(entry.get("n_reps", 1))
+        rows.append(
+            PpRow(
+                backend=backend.key,
+                commit=backend.commit,
+                model=model.label,
+                model_file=model.filename,
+                pp_size=n_prompt,
+                depth=depth,
+                reps=reps,
+                tps_median=round(tps_med, 3),
+                tps_std=round(tps_std, 3),
+            )
+        )
+    return rows
+
+
+def run_pp_lfmolith(
+    backend: BackendSpec,
+    model: ModelSpec,
+    pp_sizes: list[int],
+    depths: list[int],
+    reps: int,
+    threads: int,
+    progress: Progress,
+    stage_task: TaskID,
+    overall_task: TaskID,
+) -> list[PpRow]:
+    rows: list[PpRow] = []
+    depth_arg = ",".join(str(d) for d in depths)
+    for pp_sz in pp_sizes:
+        cmd = [
+            str(backend.bench_bin),
+            "bench",
+            str(model.path),
+            "--pp",
+            str(pp_sz),
+            "--tg",
+            "0",
+            "--depth",
+            depth_arg,
+            "--reps",
+            str(reps),
+        ]
+        if threads > 0:
+            cmd.extend(["-t", str(threads)])
+        cmd.extend(backend.extra_args)
+
+        progress.update(stage_task, description=f"[cyan]{backend.key}[/cyan] pp={pp_sz} depths={depth_arg}")
+        LOG.debug("Running: %s", " ".join(cmd))
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=backend.env,
+        )
+        assert proc.stdout is not None
+        collected: list[str] = []
+        for line in proc.stdout:
+            collected.append(line.rstrip())
+            LOG.debug("[%s] %s", backend.key, line.rstrip())
+            parsed = parse_lfmolith_bench_line(line)
+            if parsed is not None:
+                depth_v, pp_v, pp_tps, _, _ = parsed
+                rows.append(
+                    PpRow(
+                        backend=backend.key,
+                        commit=backend.commit,
+                        model=model.label,
+                        model_file=model.filename,
+                        pp_size=pp_v,
+                        depth=depth_v,
+                        reps=reps,
+                        tps_median=round(pp_tps, 3),
+                        tps_std=0.0,
+                    )
+                )
+                LOG.info(
+                    "  pp | %-12s | %-24s | d=%-4d pp=%-4d -> %.2f tok/s",
+                    backend.key,
+                    model.label,
+                    depth_v,
+                    pp_v,
+                    pp_tps,
+                )
+                progress.advance(stage_task, 1)
+                progress.advance(overall_task, 1)
+
+        rc = proc.wait()
+        if rc != 0:
+            tail = "\n".join(collected[-20:])
+            raise RuntimeError(f"lfmolith bench failed (rc={rc}):\n{tail}")
+    return rows
+
+
+def run_pp_llama_bench(
+    backend: BackendSpec,
+    model: ModelSpec,
+    pp_sizes: list[int],
+    depths: list[int],
+    reps: int,
+    threads: int,
+    progress: Progress,
+    stage_task: TaskID,
+    overall_task: TaskID,
+) -> list[PpRow]:
+    rows: list[PpRow] = []
+    pp_arg = ",".join(str(p) for p in pp_sizes)
+    for depth_v in depths:
+        cmd = [
+            str(backend.bench_bin),
+            "-m",
+            str(model.path),
+            "-p",
+            pp_arg,
+            "-n",
+            "0",
+            "-d",
+            str(depth_v),
+            "-r",
+            str(reps),
+            "-o",
+            "json",
+        ]
+        if threads > 0:
+            cmd.extend(["-t", str(threads)])
+        cmd.extend(backend.extra_args)
+
+        progress.update(stage_task, description=f"[cyan]{backend.key}[/cyan] llama-bench d={depth_v} pp={pp_arg}")
+        LOG.debug("Running: %s", " ".join(cmd))
+        res = subprocess.run(cmd, capture_output=True, text=True, env=backend.env)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"{backend.key} llama-bench failed (rc={res.returncode}):\n{res.stderr.strip()}\n{res.stdout.strip()}"
+            )
+        parsed = parse_llama_bench_json(res.stdout, backend, model, default_depth=depth_v)
+        for row in parsed:
+            rows.append(row)
+            LOG.info(
+                "  pp | %-12s | %-24s | d=%-4d pp=%-4d -> %.2f tok/s (std %.2f)",
+                backend.key,
+                model.label,
+                row.depth,
+                row.pp_size,
+                row.tps_median,
+                row.tps_std,
+            )
+        step_inc = len(parsed) if parsed else len(pp_sizes)
+        progress.advance(stage_task, step_inc)
+        progress.advance(overall_task, step_inc)
+    return rows
+
+
+def wait_for_server_health(
+    host: str,
+    port: int,
+    proc: subprocess.Popen[str],
+    log_path: Path,
+    timeout_s: float = 180.0,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_err = ""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            tail = ""
+            if log_path.is_file():
+                tail = "\n" + "\n".join(log_path.read_text("utf-8", "replace").splitlines()[-25:])
+            raise RuntimeError(f"server exited early with code {proc.returncode}{tail}")
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=2.0)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", "replace")
+            conn.close()
+            if resp.status == 200:
+                return
+            last_err = f"HTTP {resp.status}: {body}"
+        except OSError as exc:
+            last_err = str(exc)
+        time.sleep(0.25)
+    raise RuntimeError(f"timed out waiting for server /health on {host}:{port} ({last_err})")
+
+
+def terminate_process(proc: subprocess.Popen[str], name: str) -> None:
+    if proc.poll() is not None:
+        return
+    LOG.debug("Stopping %s (pid=%d)", name, proc.pid)
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        LOG.warning("%s did not exit on SIGTERM; sending SIGKILL", name)
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def spawn_server(
+    backend: BackendSpec,
+    model: ModelSpec,
+    host: str,
+    port: int,
+    ctx_size: int,
+    threads: int,
+    think: bool,
+    log_path: Path,
+) -> tuple[subprocess.Popen[str], object]:
+    assert backend.server_bin is not None
+    if backend.key == "lfmolith":
+        cmd = [
+            str(backend.server_bin),
+            "serve",
+            str(model.path),
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--ctx",
+            str(ctx_size),
+            "--think" if think else "--no-think",
+        ]
+        if threads > 0:
+            cmd.extend(["-t", str(threads)])
+    else:
+        cmd = [
+            str(backend.server_bin),
+            "-m",
+            str(model.path),
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "-c",
+            str(ctx_size),
+            "-np",
+            "1",
+            "-ngl",
+            "99",
+        ]
+        if threads > 0:
+            cmd.extend(["-t", str(threads)])
+
+    cmd.extend(backend.extra_args)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_f = log_path.open("w", encoding="utf-8")
+    LOG.info("Starting %s server for %s on http://%s:%d (ctx=%d, log=%s)...", backend.key, model.label, host, port, ctx_size, log_path.name)
+    LOG.debug("Server cmd: %s", " ".join(cmd))
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=backend.env,
+    )
+    return proc, log_f
+
+
+def stream_chat_turn(
+    host: str,
+    port: int,
+    messages: list[dict[str, str]],
+    max_tokens: int,
+    think: bool,
+    on_token: callable | None = None,
+) -> dict[str, object]:
+    payload = {
+        "model": "bench",
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "top_k": 1,
+        "repeat_penalty": 1.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "ignore_eos": True,
+        "think": think,
+    }
+    body = json.dumps(payload).encode("utf-8")
+    conn = http.client.HTTPConnection(host, port, timeout=600.0)
+    conn.request(
+        "POST",
+        "/v1/chat/completions",
+        body=body,
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+    )
+    resp = conn.getresponse()
+    if resp.status != 200:
+        err = resp.read().decode("utf-8", "replace")
+        conn.close()
+        raise RuntimeError(f"POST /v1/chat/completions returned HTTP {resp.status}: {err}")
+
+    events: list[tuple[float, str, str]] = []
+    text_parts: list[str] = []
+    usage: dict[str, int] = {}
+    timings: dict[str, float] = {}
+    t_req_start = time.perf_counter()
+
+    while True:
+        raw_line = resp.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", "replace").strip()
+        if not line or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            obj = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+
+        if isinstance(obj.get("usage"), dict):
+            for k, v in obj["usage"].items():
+                if isinstance(v, (int, float)):
+                    usage[k] = int(v)
+        if isinstance(obj.get("timings"), dict):
+            for k, v in obj["timings"].items():
+                if isinstance(v, (int, float)):
+                    timings[k] = float(v)
+
+        choices = obj.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        r_piece = delta.get("reasoning_content") or ""
+        c_piece = delta.get("content") or ""
+        if r_piece or c_piece:
+            ts = time.perf_counter()
+            phase = "think" if r_piece else "text"
+            events.append((ts, phase, r_piece or c_piece))
+            if c_piece:
+                text_parts.append(c_piece)
+            if on_token is not None:
+                on_token(len(events), ts - t_req_start)
+
+    conn.close()
+    t_req_end = time.perf_counter()
+    return {
+        "events": events,
+        "assistant_text": "".join(text_parts),
+        "usage": usage,
+        "timings": timings,
+        "wall_s": t_req_end - t_req_start,
+    }
+
+
+def run_tg_server_stream(
+    backend: BackendSpec,
+    model: ModelSpec,
+    port: int,
+    ctx_size: int,
+    tg_target: int,
+    threads: int,
+    think: bool,
+    window: int,
+    out_dir: Path,
+    progress: Progress,
+    stage_task: TaskID,
+    overall_task: TaskID,
+) -> tuple[list[TgTraceRow], TgSummaryRow]:
+    host = "127.0.0.1"
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model.label)
+    log_path = out_dir / "logs" / f"server_{backend.key}_{backend.commit}_{safe_model}.log"
+    proc, log_f = spawn_server(backend, model, host, port, ctx_size, threads, think, log_path)
+    trace_rows: list[TgTraceRow] = []
+
+    try:
+        wait_for_server_health(host, port, proc, log_path, timeout_s=240.0)
+        LOG.info("%s server ready on port %d", backend.key, port)
+
+        messages: list[dict[str, str]] = [{"role": "user", "content": DEFAULT_TG_PROMPT}]
+        total_gen = 0
+        total_prompt = 0
+        last_pp_tps = 0.0
+        total_tg_ms = 0.0
+        total_wall_s = 0.0
+        turn = 0
+        max_turns = 8
+        last_ctx_pos = 0
+        recent_tps: list[float] = []
+        w = max(1, window)
+        reported_progress = 0
+
+        while total_gen < tg_target and turn < max_turns:
+            ctx_remaining = ctx_size - max(last_ctx_pos, total_gen) - 256
+            if ctx_remaining < 16:
+                break
+            turn_budget = min(tg_target - total_gen, ctx_remaining)
+            if turn_budget <= 0:
+                break
+
+            turn_base_gen = total_gen
+            last_update_t = 0.0
+
+            def on_tok(chunk_count: int, elapsed: float) -> None:
+                nonlocal last_update_t, reported_progress
+                if elapsed - last_update_t < 0.2:
+                    return
+                last_update_t = elapsed
+                approx_gen = min(tg_target, turn_base_gen + chunk_count)
+                delta_adv = max(0, approx_gen - reported_progress)
+                if delta_adv > 0:
+                    progress.advance(stage_task, delta_adv)
+                    reported_progress += delta_adv
+                inst_est = chunk_count / max(elapsed, 1e-6)
+                progress.update(
+                    stage_task,
+                    description=f"[cyan]{backend.key}[/cyan] tg {approx_gen}/{tg_target} (~{inst_est:.1f} tok/s)",
+                )
+
+            res = stream_chat_turn(host, port, messages, max_tokens=turn_budget, think=think, on_token=on_tok)
+            events: list[tuple[float, str, str]] = res["events"]  # type: ignore[assignment]
+            usage: dict[str, int] = res["usage"]  # type: ignore[assignment]
+            timings: dict[str, float] = res["timings"]  # type: ignore[assignment]
+            wall_s = float(res["wall_s"])  # type: ignore[arg-type]
+            assistant_text = str(res["assistant_text"])
+
+            turn_gen = usage.get("completion_tokens", len(events))
+            turn_prompt = usage.get("prompt_tokens", 0)
+            if turn_gen <= 0:
+                LOG.warning("%s returned 0 tokens on turn %d; stopping TG trace", backend.key, turn)
+                break
+
+            if turn == 0:
+                total_prompt = turn_prompt
+                last_pp_tps = float(timings.get("prompt_per_second", 0.0))
+
+            # Advance remaining exact token progress for this turn
+            exact_done = min(tg_target, total_gen + turn_gen)
+            if exact_done > reported_progress:
+                progress.advance(stage_task, exact_done - reported_progress)
+                reported_progress = exact_done
+
+            n_ev = max(1, len(events))
+            tok_per_ev = turn_gen / n_ev
+            prev_ts = events[0][0] if events else 0.0
+            turn_pred_ms = float(timings.get("predicted_ms", 0.0))
+            if turn_pred_ms <= 0.0 and len(events) > 1:
+                turn_pred_ms = (events[-1][0] - events[0][0]) * 1000.0
+            total_tg_ms += turn_pred_ms
+            total_wall_s += wall_s
+
+            # First token timestamp marks transition after prompt prefill; start per-token dt from index 1.
+            turn_start_ts = events[0][0] if events else 0.0
+            turn_ctx_base = turn_prompt if turn_prompt > 0 else max(total_prompt, last_ctx_pos)
+            for idx, (ts, phase, _) in enumerate(events):
+                gen_tok = total_gen + max(1, round((idx + 1) * tok_per_ev))
+                ctx_pos = turn_ctx_base + max(1, round((idx + 1) * tok_per_ev))
+                if idx == 0:
+                    dt_ms = (turn_pred_ms / turn_gen) if turn_pred_ms > 0 else 0.0
+                else:
+                    dt_ms = max(0.05, (ts - prev_ts) * 1000.0)
+                prev_ts = ts
+                inst_tps = (1000.0 * tok_per_ev) / max(dt_ms, 0.05)
+                recent_tps.append(inst_tps)
+                if len(recent_tps) > w:
+                    recent_tps.pop(0)
+                roll = statistics.median(recent_tps)
+                turn_elapsed_s = max(ts - turn_start_ts, 1e-4)
+                avg_tps = (idx * tok_per_ev) / turn_elapsed_s if idx > 0 else inst_tps
+
+                trace_rows.append(
+                    TgTraceRow(
+                        backend=backend.key,
+                        commit=backend.commit,
+                        model=model.label,
+                        model_file=model.filename,
+                        turn=turn,
+                        gen_tok=gen_tok,
+                        ctx_pos=ctx_pos,
+                        dt_ms=round(dt_ms, 3),
+                        tps=round(inst_tps, 2),
+                        rolling_tps=round(roll, 2),
+                        avg_tps=round(avg_tps, 2),
+                        phase=phase,
+                    )
+                )
+
+            total_gen += turn_gen
+            last_ctx_pos = max(last_ctx_pos, max(total_prompt, turn_prompt) + turn_gen)
+            LOG.info(
+                "  tg turn %d | %-12s | %-24s | +%d tok (total %d) | srv_tg=%.2f tok/s | ctx~%d",
+                turn,
+                backend.key,
+                model.label,
+                turn_gen,
+                total_gen,
+                float(timings.get("predicted_per_second", 0.0)),
+                max(total_prompt, turn_prompt) + turn_gen,
+            )
+
+            if not assistant_text.strip():
+                assistant_text = "(continued)"
+            messages.append({"role": "assistant", "content": assistant_text})
+            messages.append({"role": "user", "content": CONTINUE_TG_PROMPT})
+            turn += 1
+
+        # Complete overall progress contribution cleanly even if generation stopped slightly shy
+        if reported_progress < tg_target:
+            progress.advance(stage_task, tg_target - reported_progress)
+        progress.advance(overall_task, 1)
+
+        agg_tg_tps = (total_gen / (total_tg_ms / 1000.0)) if total_tg_ms > 0 else 0.0
+        summary = TgSummaryRow(
+            backend=backend.key,
+            commit=backend.commit,
+            model=model.label,
+            model_file=model.filename,
+            prompt_tokens=total_prompt,
+            gen_tokens=total_gen,
+            pp_tps=round(last_pp_tps, 2),
+            tg_tps=round(agg_tg_tps, 2),
+            wall_s=round(total_wall_s, 2),
+        )
+        return trace_rows, summary
+    finally:
+        terminate_process(proc, f"{backend.key}-server")
+        log_f.close()
+
+
+def write_pp_csv(path: Path, rows: Iterable[PpRow]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["backend", "commit", "model", "model_file", "pp_size", "depth", "reps", "tps_median", "tps_std"])
+        for r in rows:
+            w.writerow([r.backend, r.commit, r.model, r.model_file, r.pp_size, r.depth, r.reps, r.tps_median, r.tps_std])
+
+
+def write_tg_trace_csv(path: Path, rows: Iterable[TgTraceRow]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(
+            ["backend", "commit", "model", "model_file", "turn", "gen_tok", "ctx_pos", "dt_ms", "tps", "rolling_tps", "avg_tps", "phase"]
+        )
+        for r in rows:
+            w.writerow(
+                [r.backend, r.commit, r.model, r.model_file, r.turn, r.gen_tok, r.ctx_pos, r.dt_ms, r.tps, r.rolling_tps, r.avg_tps, r.phase]
+            )
+
+
+def write_tg_summary_csv(path: Path, rows: Iterable[TgSummaryRow]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["backend", "commit", "model", "model_file", "prompt_tokens", "gen_tokens", "pp_tps", "tg_tps", "wall_s"])
+        for r in rows:
+            w.writerow([r.backend, r.commit, r.model, r.model_file, r.prompt_tokens, r.gen_tokens, r.pp_tps, r.tg_tps, r.wall_s])
+
+
+def read_pp_csvs(paths: Iterable[Path]) -> list[PpRow]:
+    out: list[PpRow] = []
+    for p in paths:
+        with p.open("r", newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                out.append(
+                    PpRow(
+                        backend=row["backend"],
+                        commit=row["commit"],
+                        model=row["model"],
+                        model_file=row["model_file"],
+                        pp_size=int(row["pp_size"]),
+                        depth=int(row["depth"]),
+                        reps=int(row["reps"]),
+                        tps_median=float(row["tps_median"]),
+                        tps_std=float(row.get("tps_std", 0.0) or 0.0),
+                    )
+                )
+    return out
+
+
+def read_tg_trace_csvs(paths: Iterable[Path]) -> list[TgTraceRow]:
+    out: list[TgTraceRow] = []
+    for p in paths:
+        with p.open("r", newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                out.append(
+                    TgTraceRow(
+                        backend=row["backend"],
+                        commit=row["commit"],
+                        model=row["model"],
+                        model_file=row["model_file"],
+                        turn=int(row["turn"]),
+                        gen_tok=int(row["gen_tok"]),
+                        ctx_pos=int(row["ctx_pos"]),
+                        dt_ms=float(row["dt_ms"]),
+                        tps=float(row["tps"]),
+                        rolling_tps=float(row["rolling_tps"]),
+                        avg_tps=float(row["avg_tps"]),
+                        phase=row.get("phase", "text"),
+                    )
+                )
+    return out
+
+
+def _minimal_config(chart: alt.TopLevelMixin) -> alt.TopLevelMixin:
+    return chart.configure(
+        background="#ffffff",
+        font=FONT_SANS,
+        title=alt.TitleConfig(
+            font=FONT_SANS,
+            fontSize=15,
+            fontWeight=600,
+            color="#111827",
+            anchor="start",
+            offset=12,
+        ),
+        axis=alt.AxisConfig(
+            labelFont=FONT_MONO,
+            labelFontSize=10.5,
+            labelColor="#4b5563",
+            titleFont=FONT_SANS,
+            titleFontSize=11,
+            titleFontWeight=500,
+            titleColor="#374151",
+            titlePadding=8,
+            domainColor="#d1d5db",
+            domainWidth=0.8,
+            tickColor="#d1d5db",
+            tickSize=4,
+            grid=True,
+            gridColor="#f1f5f9",
+            gridWidth=0.8,
+        ),
+        axisX=alt.AxisConfig(grid=False),
+        header=alt.HeaderConfig(
+            labelFont=FONT_SANS,
+            labelFontSize=11.5,
+            labelFontWeight=600,
+            labelColor="#1f2937",
+            titleFont=FONT_SANS,
+            titleFontSize=11,
+            titleColor="#6b7280",
+        ),
+        legend=alt.LegendConfig(
+            orient="top",
+            direction="horizontal",
+            title=None,
+            labelFont=FONT_SANS,
+            labelFontSize=11,
+            labelColor="#1f2937",
+            symbolType="stroke",
+            symbolStrokeWidth=2.5,
+            symbolOpacity=1.0,
+            columnPadding=18,
+            offset=8,
+        ),
+        view=alt.ViewConfig(strokeWidth=0),
+    )
+
+
+def _backend_legend_label(backend: str, commit_by_backend: dict[str, str]) -> str:
+    base = BACKEND_LABELS.get(backend, backend)
+    rev = commit_by_backend.get(backend, "")
+    return f"{base} [{rev}]" if rev and rev != "unknown" else base
+
+
+def _backend_color_scale(backends_present: list[str], commit_by_backend: dict[str, str]) -> alt.Scale:
+    ordered = [b for b in BACKEND_ORDER if b in backends_present] + [b for b in backends_present if b not in BACKEND_ORDER]
+    domain = [_backend_legend_label(b, commit_by_backend) for b in ordered]
+    rng = [BACKEND_COLORS.get(b, "#64748b") for b in ordered]
+    return alt.Scale(domain=domain, range=rng)
+
+
+def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
+    alt.data_transformers.disable_max_rows()
+    commit_by_backend = {r.backend: r.commit for r in pp_rows}
+    backends_present = list(dict.fromkeys(r.backend for r in pp_rows))
+    models_present = list(dict.fromkeys(r.model for r in pp_rows))
+    depths_present = sorted({r.depth for r in pp_rows})
+    color_scale = _backend_color_scale(backends_present, commit_by_backend)
+
+    # Facet manually with vconcat per model row so each model keeps an independent Y scale.
+    model_rows: list[alt.Chart] = []
+    for m_idx, model_name in enumerate(models_present):
+        m_data = [
+            {
+                "series": _backend_legend_label(r.backend, commit_by_backend),
+                "depth_label": f"depth = {r.depth}",
+                "depth": r.depth,
+                "pp_size": str(r.pp_size),
+                "pp_num": r.pp_size,
+                "tps_median": r.tps_median,
+            }
+            for r in pp_rows
+            if r.model == model_name
+        ]
+        src = alt.InlineData(values=m_data)
+        pp_order = [str(p) for p in sorted({d["pp_num"] for d in m_data})]
+        show_x_title = m_idx == len(models_present) - 1
+
+        base = alt.Chart(src)
+        lines = base.mark_line(strokeWidth=2.0).encode(
+            x=alt.X(
+                "pp_size:O",
+                sort=pp_order,
+                title="Prompt Size (tokens)" if show_x_title else None,
+                axis=alt.Axis(labelAngle=0),
+            ),
+            y=alt.Y("tps_median:Q", title="Prefill (pp tok/s)", scale=alt.Scale(zero=True)),
+            color=alt.Color("series:N", scale=color_scale),
+        )
+        pts = base.mark_circle(size=42, opacity=0.95).encode(
+            x=alt.X("pp_size:O", sort=pp_order, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("tps_median:Q"),
+            color=alt.Color("series:N", scale=color_scale),
+            tooltip=[
+                alt.Tooltip("series:N", title="Backend"),
+                alt.Tooltip("depth:Q", title="KV Depth"),
+                alt.Tooltip("pp_num:Q", title="PP Size"),
+                alt.Tooltip("tps_median:Q", title="PP tok/s", format=".1f"),
+            ],
+        )
+        panel = (
+            alt.layer(lines, pts)
+            .properties(width=220, height=165)
+            .facet(
+                column=alt.Column(
+                    "depth_label:N",
+                    sort=[f"depth = {d}" for d in depths_present],
+                    title=None,
+                    header=alt.Header(labels=(m_idx == 0)),
+                ),
+                title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6),
+            )
+        )
+        model_rows.append(panel)
+
+    combined = alt.vconcat(*model_rows, spacing=18).properties(
+        title="Prefill Throughput Comparison — lfmolith vs llama.cpp"
+    )
+    return _minimal_config(combined)
+
+
+def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt.TopLevelMixin:
+    alt.data_transformers.disable_max_rows()
+    commit_by_backend = {r.backend: r.commit for r in tg_rows}
+    backends_present = list(dict.fromkeys(r.backend for r in tg_rows))
+    models_present = list(dict.fromkeys(r.model for r in tg_rows))
+    color_scale = _backend_color_scale(backends_present, commit_by_backend)
+
+    panels: list[alt.Chart] = []
+    for m_idx, model_name in enumerate(models_present):
+        m_rows = [r for r in tg_rows if r.model == model_name]
+        # Keep chart payloads compact while preserving trace shape across 4K tokens.
+        per_series: dict[str, list[TgTraceRow]] = {}
+        for r in m_rows:
+            per_series.setdefault(r.backend, []).append(r)
+
+        values: list[dict[str, str | int | float]] = []
+        raw_values: list[dict[str, str | int | float]] = []
+        for b_key, s_rows in per_series.items():
+            stride = max(1, len(s_rows) // downsample_max)
+            raw_stride = max(1, len(s_rows) // 600)
+            s_label = _backend_legend_label(b_key, commit_by_backend)
+            for idx, r in enumerate(s_rows):
+                if idx % stride == 0 or idx == len(s_rows) - 1:
+                    values.append(
+                        {
+                            "series": s_label,
+                            "segment": f"{s_label}#t{r.turn}",
+                            "ctx_pos": r.ctx_pos,
+                            "gen_tok": r.gen_tok,
+                            "rolling_tps": r.rolling_tps,
+                            "tps": r.tps,
+                            "avg_tps": r.avg_tps,
+                        }
+                    )
+                if idx % raw_stride == 0:
+                    raw_values.append(
+                        {
+                            "series": s_label,
+                            "ctx_pos": r.ctx_pos,
+                            "tps": r.tps,
+                        }
+                    )
+
+        show_x = m_idx == len(models_present) - 1
+        x_title = "Context Position (tokens)" if show_x else None
+
+        raw_pts = (
+            alt.Chart(alt.InlineData(values=raw_values))
+            .mark_circle(size=8, opacity=0.10)
+            .encode(
+                x=alt.X("ctx_pos:Q", title=x_title),
+                y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=alt.Scale(zero=False)),
+                color=alt.Color("series:N", scale=color_scale),
+            )
+        )
+        smooth_line = (
+            alt.Chart(alt.InlineData(values=values))
+            .mark_line(strokeWidth=2.0)
+            .encode(
+                x=alt.X("ctx_pos:Q", title=x_title),
+                y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=alt.Scale(zero=False)),
+                color=alt.Color("series:N", scale=color_scale),
+                detail=alt.Detail("segment:N"),
+                tooltip=[
+                    alt.Tooltip("series:N", title="Backend"),
+                    alt.Tooltip("ctx_pos:Q", title="Context Pos"),
+                    alt.Tooltip("gen_tok:Q", title="Generated Tokens"),
+                    alt.Tooltip("rolling_tps:Q", title="Rolling Median tok/s", format=".1f"),
+                    alt.Tooltip("avg_tps:Q", title="Turn Avg tok/s", format=".1f"),
+                ],
+            )
+        )
+        panel = alt.layer(raw_pts, smooth_line).properties(
+            width=820,
+            height=190,
+            title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6),
+        )
+        panels.append(panel)
+
+    combined = alt.vconcat(*panels, spacing=18, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared"))).properties(
+        title="Token Generation Speed vs Context (~4K tokens) — lfmolith vs llama.cpp"
+    )
+    return _minimal_config(combined)
+
+
+def render_chart(chart: alt.TopLevelMixin, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.suffix.lower() == ".png":
+        chart.save(str(out_path), scale_factor=2)
+    else:
+        chart.save(str(out_path))
+    LOG.info("Wrote plot: %s", out_path)
+
+
+def print_summary_table(pp_rows: list[PpRow], tg_summaries: list[TgSummaryRow]) -> None:
+    if pp_rows:
+        tbl = Table(title="Prefill Throughput Summary (pp tok/s)")
+        tbl.add_column("Model", style="bold")
+        tbl.add_column("Backend")
+        tbl.add_column("Commit", style="dim")
+        tbl.add_column("Depth", justify="right")
+        tbl.add_column("PP Size", justify="right")
+        tbl.add_column("Median tok/s", justify="right", style="cyan")
+        for r in sorted(pp_rows, key=lambda x: (x.model, x.depth, x.pp_size, x.backend)):
+            tbl.add_row(r.model, r.backend, r.commit, str(r.depth), str(r.pp_size), f"{r.tps_median:.2f}")
+        CONSOLE.print(tbl)
+
+    if tg_summaries:
+        tbl2 = Table(title="Token Generation Server Summary (up to ~4K tokens)")
+        tbl2.add_column("Model", style="bold")
+        tbl2.add_column("Backend")
+        tbl2.add_column("Commit", style="dim")
+        tbl2.add_column("Gen Tok", justify="right")
+        tbl2.add_column("PP tok/s", justify="right")
+        tbl2.add_column("TG tok/s", justify="right", style="green")
+        tbl2.add_column("Wall (s)", justify="right")
+        for s in sorted(tg_summaries, key=lambda x: (x.model, x.backend)):
+            tbl2.add_row(
+                s.model,
+                s.backend,
+                s.commit,
+                str(s.gen_tokens),
+                f"{s.pp_tps:.2f}",
+                f"{s.tg_tps:.2f}",
+                f"{s.wall_s:.1f}",
+            )
+        CONSOLE.print(tbl2)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bench_compare.py",
+        description="Benchmark lfmolith against llama.cpp (Vulkan & SYCL) and plot minimal comparisons.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Example:\n"
+            "  uv run tools/bench_compare.py \\\n"
+            "    --vulkan /path/to/llama.cpp/build-vulkan \\\n"
+            "    --sycl   /path/to/llama.cpp/build-sycl-full \\\n"
+            "    --model /path/to/LFM3-1.7B-QAD-Q4_0.gguf \\\n"
+            "    --model /path/to/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf \\\n"
+            "    --model /path/to/Qwen3.5-9B-Q4_0.gguf"
+        ),
+    )
+    p.add_argument(
+        "-m",
+        "--model",
+        dest="models",
+        action="append",
+        default=[],
+        help="Path to a GGUF model (or Label=PATH). Repeatable; required unless --plot-only.",
+    )
+    p.add_argument(
+        "--lfmolith",
+        default=str(REPO_ROOT / "bin" / "lfmolith"),
+        help="Path to lfmolith executable (default: ./bin/lfmolith)",
+    )
+    p.add_argument(
+        "--no-lfmolith",
+        dest="enable_lfmolith",
+        action="store_false",
+        default=True,
+        help="Skip benchmarking lfmolith",
+    )
+    p.add_argument(
+        "--vulkan",
+        default=None,
+        help="Path to llama.cpp build-vulkan directory (or bin/ / llama-bench executable)",
+    )
+    p.add_argument(
+        "--sycl",
+        default=None,
+        help="Path to llama.cpp build-sycl-full directory (or bin/ / llama-bench executable)",
+    )
+    p.add_argument(
+        "--oneapi-setvars",
+        type=Path,
+        default=Path("/opt/intel/oneapi/setvars.sh"),
+        help="Intel oneAPI setvars.sh path sourced for SYCL runs (default: /opt/intel/oneapi/setvars.sh)",
+    )
+    p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help="Output directory inside the repository for CSVs & plots (default: docs/bench)",
+    )
+    p.add_argument(
+        "--pp-sizes",
+        default="128,256,512,1024",
+        help="Comma-separated prefill sizes (default: 128,256,512,1024)",
+    )
+    p.add_argument(
+        "--pp-depths",
+        default="0,512,1024",
+        help="Comma-separated KV depths for prefill sweep (default: 0,512,1024)",
+    )
+    p.add_argument(
+        "--tg-tokens",
+        type=int,
+        default=4096,
+        help="Target generated tokens for server TG streaming benchmark; 0 skips TG (default: 4096)",
+    )
+    p.add_argument(
+        "--ctx",
+        type=int,
+        default=5120,
+        help="Context size for server TG benchmark (default: 5120)",
+    )
+    p.add_argument(
+        "--reps",
+        type=int,
+        default=3,
+        help="Repetitions per point for pp sweep (default: 3)",
+    )
+    p.add_argument(
+        "-t",
+        "--threads",
+        type=int,
+        default=14,
+        help="CPU worker thread count; 0 leaves backend default (default: 14)",
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        default=18080,
+        help="TCP port used sequentially for spawned servers (default: 18080)",
+    )
+    p.add_argument(
+        "--think",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable <think> mode for lfmolith serve during TG benchmark (default: --think)",
+    )
+    p.add_argument(
+        "--window",
+        type=int,
+        default=32,
+        help="Rolling median window in tokens for TG trace smoothing (default: 32)",
+    )
+    p.add_argument(
+        "--plot-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Skip running benchmarks and render plots from CSVs in --out-dir (or --csv-pp / --csv-tg)",
+    )
+    p.add_argument(
+        "--csv-pp",
+        action="append",
+        type=Path,
+        default=[],
+        help="Explicit pp_*.csv file(s) to plot when using --plot-only",
+    )
+    p.add_argument(
+        "--csv-tg",
+        action="append",
+        type=Path,
+        default=[],
+        help="Explicit tg_*.csv file(s) to plot when using --plot-only",
+    )
+    p.add_argument(
+        "--lfmolith-arg",
+        action="append",
+        default=[],
+        help="Extra CLI flag forwarded to lfmolith (repeatable)",
+    )
+    p.add_argument(
+        "--vulkan-arg",
+        action="append",
+        default=[],
+        help="Extra CLI flag forwarded to llama-vulkan binaries (repeatable)",
+    )
+    p.add_argument(
+        "--sycl-arg",
+        action="append",
+        default=[],
+        help="Extra CLI flag forwarded to llama-sycl binaries (repeatable)",
+    )
+    p.add_argument(
+        "-v",
+        "--verbose",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable detailed debug logging from benchmark subprocesses",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    setup_logging(args.verbose)
+
+    if not args.enable_lfmolith:
+        args.lfmolith = None
+
+    out_dir: Path = args.out_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    pp_rows_all: list[PpRow] = []
+    tg_rows_all: list[TgTraceRow] = []
+    tg_summaries_all: list[TgSummaryRow] = []
+
+    if args.plot_only:
+        pp_csvs = list(args.csv_pp) if args.csv_pp else sorted(out_dir.glob("pp_*.csv"))
+        tg_csvs = list(args.csv_tg) if args.csv_tg else sorted(p for p in out_dir.glob("tg_*.csv") if not p.name.startswith("tg_summary_"))
+        if not pp_csvs and not tg_csvs:
+            raise SystemExit(f"error: no pp_*.csv or tg_*.csv files found in {out_dir}")
+        LOG.info("Plot-only mode: loading %d PP CSV(s) and %d TG CSV(s)", len(pp_csvs), len(tg_csvs))
+        pp_rows_all = read_pp_csvs(pp_csvs)
+        tg_rows_all = read_tg_trace_csvs(tg_csvs)
+        snap_tag = find_git_commit(REPO_ROOT) or "snapshot"
+    else:
+        if not args.models:
+            raise SystemExit("error: at least one --model PATH is required (no default model directory is assumed)")
+        models = [parse_model_spec(raw) for raw in args.models]
+        for m in models:
+            if not m.path.is_file():
+                raise SystemExit(f"error: model file not found: {m.path}")
+
+        pp_sizes = parse_int_list(args.pp_sizes, "--pp-sizes")
+        pp_depths = parse_int_list(args.pp_depths, "--pp-depths")
+        backends = resolve_backends(args)
+
+        LOG.info("Output directory: %s", out_dir)
+        for b in backends:
+            LOG.info("Backend %-13s commit=%-8s bench=%s", b.key, b.commit, b.bench_bin)
+        for m in models:
+            LOG.info("Model   %-24s file=%s", m.label, m.path)
+
+        pp_cells_per_pair = len(pp_sizes) * len(pp_depths)
+        tg_steps_per_pair = 1 if args.tg_tokens > 0 else 0
+        total_overall_steps = len(backends) * len(models) * (pp_cells_per_pair + tg_steps_per_pair)
+
+        pp_by_backend: dict[str, list[PpRow]] = {b.key: [] for b in backends}
+        tg_by_backend: dict[str, list[TgTraceRow]] = {b.key: [] for b in backends}
+        tg_sum_by_backend: dict[str, list[TgSummaryRow]] = {b.key: [] for b in backends}
+
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(bar_width=28),
+            MofNCompleteColumn(),
+            TaskProgressColumn(),
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            console=CONSOLE,
+        )
+
+        with progress:
+            overall_task = progress.add_task("[bold]Total benchmark suite[/bold]", total=total_overall_steps)
+            stage_task = progress.add_task("Idle", total=1)
+
+            for b in backends:
+                for m in models:
+                    LOG.info("=== Benchmarking %s (%s) on %s ===", b.display_name, b.commit, m.label)
+                    progress.reset(stage_task, total=pp_cells_per_pair, description=f"[cyan]{b.key}[/cyan] PP sweep: {m.label}")
+                    if b.key == "lfmolith":
+                        pp_rows = run_pp_lfmolith(
+                            b, m, pp_sizes, pp_depths, args.reps, args.threads, progress, stage_task, overall_task
+                        )
+                    else:
+                        pp_rows = run_pp_llama_bench(
+                            b, m, pp_sizes, pp_depths, args.reps, args.threads, progress, stage_task, overall_task
+                        )
+                    pp_by_backend[b.key].extend(pp_rows)
+                    pp_rows_all.extend(pp_rows)
+                    # Checkpoint CSVs incrementally after each model so partial runs are never lost.
+                    write_pp_csv(out_dir / f"pp_{b.key}_{b.commit}.csv", pp_by_backend[b.key])
+
+                    if args.tg_tokens > 0:
+                        progress.reset(
+                            stage_task,
+                            total=args.tg_tokens,
+                            description=f"[cyan]{b.key}[/cyan] TG stream: {m.label}",
+                        )
+                        tg_rows, tg_sum = run_tg_server_stream(
+                            backend=b,
+                            model=m,
+                            port=args.port,
+                            ctx_size=max(args.ctx, args.tg_tokens + 768),
+                            tg_target=args.tg_tokens,
+                            threads=args.threads,
+                            think=args.think,
+                            window=args.window,
+                            out_dir=out_dir,
+                            progress=progress,
+                            stage_task=stage_task,
+                            overall_task=overall_task,
+                        )
+                        tg_by_backend[b.key].extend(tg_rows)
+                        tg_sum_by_backend[b.key].append(tg_sum)
+                        tg_rows_all.extend(tg_rows)
+                        tg_summaries_all.append(tg_sum)
+                        write_tg_trace_csv(out_dir / f"tg_{b.key}_{b.commit}.csv", tg_by_backend[b.key])
+                        write_tg_summary_csv(out_dir / f"tg_summary_{b.key}_{b.commit}.csv", tg_sum_by_backend[b.key])
+
+        snap_tag = "_".join(f"{b.key}-{b.commit}" for b in backends)
+
+    print_summary_table(pp_rows_all, tg_summaries_all)
+
+    if pp_rows_all:
+        pp_chart = build_pp_chart(pp_rows_all)
+        render_chart(pp_chart, out_dir / f"pp_compare_{snap_tag}.png")
+    if tg_rows_all:
+        tg_chart = build_tg_chart(tg_rows_all)
+        render_chart(tg_chart, out_dir / f"tg_compare_{snap_tag}.png")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
