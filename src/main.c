@@ -75,13 +75,14 @@ static void usage_run(FILE *f) {
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n\n"
         "Speculative Decoding Options:\n"
-        "      --spec, --no-spec Enable prompt-lookup speculative decoding (default: --no-spec)\n"
-        "      --ngram INT       N-gram size for prompt lookup matching (default: 5)\n"
-        "      --draft-max INT   Maximum candidate draft tokens per step (default: 6)\n"
-        "      --mtp, --no-mtp   Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
-        "      --mtp-file FILE   Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
-        "      --mtp-draft INT   Max MTP draft tokens; 0 = model default (default: 0)\n"
-        "      --mtp-p-min FLOAT Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n");
+        "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
+        "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
+        "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 5)\n"
+        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: 6)\n"
+        "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
+        "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
+        "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
+        "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n");
 }
 
 static void usage_chat(FILE *f) {
@@ -114,18 +115,20 @@ static void usage_chat(FILE *f) {
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n\n"
         "Speculative Decoding Options:\n"
-        "      --spec, --no-spec Enable prompt-lookup speculative decoding (default: --no-spec)\n"
-        "      --ngram INT       N-gram size for prompt lookup matching (default: 5)\n"
-        "      --draft-max INT   Maximum candidate draft tokens per step (default: 6)\n"
-        "      --mtp, --no-mtp   Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
-        "      --mtp-file FILE   Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
-        "      --mtp-draft INT   Max MTP draft tokens; 0 = model default (default: 0)\n"
-        "      --mtp-p-min FLOAT Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n\n"
+        "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
+        "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
+        "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 5)\n"
+        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: 6)\n"
+        "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
+        "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
+        "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
+        "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n\n"
         "REPL Slash Commands:\n"
         "  /reset, /clear       Clear conversation history back to system prompt\n"
         "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
         "  /think [on|off]      Toggle or set <think> reasoning mode\n"
-        "  /spec [on|off]       Toggle prompt-lookup speculative decoding\n"
+        "  /spec [on|off]       Toggle all speculative decoding (/ngram and /mtp)\n"
+        "  /ngram [on|off]      Toggle prompt-lookup n-gram speculative decoding\n"
         "  /mtp [on|off]        Toggle Multi-Token Prediction speculative decoding\n"
         "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
         "  /image <path|clipboard|list|clear> Stage image(s) for next message [Ctrl-V]\n"
@@ -275,7 +278,7 @@ static int parse_ids(const char *s, int32_t **out) {
 
 typedef struct {
     int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
-    int spec, spec_ngram, spec_draft_max, mtp, mtp_draft, n_images, image_max_size;
+    int ngram, ngram_n, ngram_draft, mtp, mtp_explicit, mtp_draft, n_images, image_max_size;
     float temp, topp, minp, repeat_penalty, mtp_p_min; uint64_t seed;
     const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *images[16];
 } opts;
@@ -332,10 +335,11 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .host = "127.0.0.1",
         .port = 8080,
         .model_name = NULL,
-        .spec = 0,
-        .spec_ngram = 5,
-        .spec_draft_max = 6,
+        .ngram = 0,
+        .ngram_n = 5,
+        .ngram_draft = 6,
         .mtp = 0,
+        .mtp_explicit = 0,
         .mtp_draft = 0,
         .mtp_p_min = -1.0f,
         .mtp_file = NULL
@@ -374,10 +378,12 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-header")) { o->header = 0; continue; }
         if (!strcmp(a, "--no-min-think")) { o->min_think = 0; continue; }
         if (!strcmp(a, "--no-max-pos")) { o->max_pos = 0; continue; }
-        if (!strcmp(a, "--spec")) { o->spec = 1; continue; }
-        if (!strcmp(a, "--no-spec")) { o->spec = 0; continue; }
-        if (!strcmp(a, "--mtp")) { o->mtp = 1; continue; }
-        if (!strcmp(a, "--no-mtp")) { o->mtp = 0; continue; }
+        if (!strcmp(a, "--spec")) { o->ngram = 1; o->mtp = 1; continue; }
+        if (!strcmp(a, "--no-spec")) { o->ngram = 0; o->mtp = 0; o->mtp_explicit = 0; continue; }
+        if (!strcmp(a, "--ngram")) { o->ngram = 1; continue; }
+        if (!strcmp(a, "--no-ngram")) { o->ngram = 0; continue; }
+        if (!strcmp(a, "--mtp")) { o->mtp = 1; o->mtp_explicit = 1; continue; }
+        if (!strcmp(a, "--no-mtp")) { o->mtp = 0; o->mtp_explicit = 0; continue; }
 
         const char *eq = strchr(a, '=');
         char opt_buf[64];
@@ -420,13 +426,15 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-min-think")) { if (parse_bool(v)) o->min_think = 0; }
         else if (!strcmp(opt, "--max-pos")) o->max_pos = atoi(v);
         else if (!strcmp(opt, "--no-max-pos")) { if (parse_bool(v)) o->max_pos = 0; }
-        else if (!strcmp(opt, "--spec")) o->spec = parse_bool(v);
-        else if (!strcmp(opt, "--no-spec")) o->spec = !parse_bool(v);
-        else if (!strcmp(opt, "--ngram")) o->spec_ngram = atoi(v);
-        else if (!strcmp(opt, "--draft-max")) o->spec_draft_max = atoi(v);
-        else if (!strcmp(opt, "--mtp")) o->mtp = parse_bool(v);
-        else if (!strcmp(opt, "--no-mtp")) o->mtp = !parse_bool(v);
-        else if (!strcmp(opt, "--mtp-file")) { o->mtp_file = v; o->mtp = 1; }
+        else if (!strcmp(opt, "--spec")) { int b = parse_bool(v); o->ngram = b; o->mtp = b; if (!b) o->mtp_explicit = 0; }
+        else if (!strcmp(opt, "--no-spec")) { int b = !parse_bool(v); o->ngram = b; o->mtp = b; if (!b) o->mtp_explicit = 0; }
+        else if (!strcmp(opt, "--ngram")) o->ngram = parse_bool(v);
+        else if (!strcmp(opt, "--no-ngram")) o->ngram = !parse_bool(v);
+        else if (!strcmp(opt, "--ngram-n")) o->ngram_n = atoi(v);
+        else if (!strcmp(opt, "--ngram-draft") || !strcmp(opt, "--draft-max")) o->ngram_draft = atoi(v);
+        else if (!strcmp(opt, "--mtp")) { int b = parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
+        else if (!strcmp(opt, "--no-mtp")) { int b = !parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
+        else if (!strcmp(opt, "--mtp-file")) { o->mtp_file = v; o->mtp = 1; o->mtp_explicit = 1; }
         else if (!strcmp(opt, "--mtp-draft")) o->mtp_draft = atoi(v);
         else if (!strcmp(opt, "--mtp-p-min")) o->mtp_p_min = (float)atof(v);
         else if (!strcmp(opt, "--tools")) {
@@ -535,7 +543,7 @@ static const char *resolve_mtp_file(const lfm_model *m, const opts *o, char *buf
     return res;
 }
 
-static int init_mtp_for_session(lfm_model *m, lfm_session *s, const opts *o, int *mtp_enabled) {
+static int init_mtp_for_session(lfm_model *m, lfm_session *s, const opts *o, int *mtp_enabled, int warn_if_missing) {
     if (!*mtp_enabled) return 0;
     if (m->mtp.kind == LFM_MTP_NONE) {
         char mtp_buf[1024] = { 0 }, err[256] = { 0 };
@@ -545,12 +553,14 @@ static int init_mtp_for_session(lfm_model *m, lfm_session *s, const opts *o, int
                 fprintf(stderr, "error: MTP file '%s' not found\n", o->mtp_file);
                 return -1;
             }
-            fprintf(stderr, "warning: --mtp requested but no embedded NextN or companion mtp-*.gguf found; disabling MTP\n");
+            if (warn_if_missing)
+                fprintf(stderr, "warning: --mtp requested but no embedded NextN or companion mtp-*.gguf found; disabling MTP\n");
             *mtp_enabled = 0;
             return 0;
         }
         if (lfm_model_load_mtp(m, mpath, err, sizeof err) != 0) {
-            fprintf(stderr, "warning: MTP load failed (%s); disabling MTP\n", err);
+            if (warn_if_missing)
+                fprintf(stderr, "warning: MTP load failed (%s); disabling MTP\n", err);
             *mtp_enabled = 0;
             return 0;
         }
@@ -665,7 +675,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
     int mtp_on = o->mtp;
-    if (init_mtp_for_session(m, s, o, &mtp_on) < 0) {
+    if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
         free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
         return 1;
     }
@@ -726,14 +736,14 @@ static int cmd_run(lfm_model *m, const opts *o) {
     float *conv_snaps = NULL;
     size_t conv_bytes = 0;
     int spec_alloc_slots = 0;
-    int max_draft = o->spec_draft_max > 0 ? o->spec_draft_max : 6;
+    int max_draft = o->ngram_draft > 0 ? o->ngram_draft : 6;
     if (max_draft > 15) max_draft = 15;
     int max_mtp = mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0;
     if (max_mtp > 15) max_mtp = 15;
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
-    int ngram = o->spec_ngram > 0 ? o->spec_ngram : 5;
+    int ngram = o->ngram_n > 0 ? o->ngram_n : 5;
 
-    if (o->spec) {
+    if (o->ngram) {
         int cap_hist = n + o->n + 32;
         hist = malloc(sizeof(int32_t) * (size_t)cap_hist);
         if (hist && ids && n > 0) {
@@ -741,7 +751,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
             hist_len = n;
         }
     }
-    if (o->spec || mtp_on) {
+    if (o->ngram || mtp_on) {
         ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
     }
 
@@ -759,7 +769,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
         gen++;
         if (gen >= o->n) break;
 
-        if ((!o->spec && !mtp_on) || !spec_lg || !conv_snaps) {
+        if ((!o->ngram && !mtp_on) || !spec_lg || !conv_snaps) {
             if (lfm_forward(s, &tok, 1, lg)) break;
             continue;
         }
@@ -767,7 +777,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
         if (hist) hist[hist_len++] = tok;
         int32_t drafts[16];
         int K = 0, used_mtp = 0;
-        if (o->spec && hist) {
+        if (o->ngram && hist) {
             K = lfm_prompt_lookup_draft(hist, hist_len, ngram, max_draft, drafts);
         }
         if (K <= 0 && mtp_on) {
@@ -852,12 +862,12 @@ static int cmd_run(lfm_model *m, const opts *o) {
     double t2 = now();
     char spec_str[128] = { 0 };
     int slen = 0;
-    if (o->spec) {
+    if (o->ngram) {
         if (spec_draft > 0)
-            slen += snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", spec %d/%d (%.1f%%)",
+            slen += snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", ngram %d/%d (%.1f%%)",
                              spec_accept, spec_draft, (100.0 * spec_accept) / spec_draft);
         else
-            slen += snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", spec");
+            slen += snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", ngram");
     }
     if (mtp_on) {
         if (mtp_draft > 0)
@@ -878,7 +888,7 @@ static int g_chat_has_vision = 0;
 
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
-        "/reset", "/undo", "/think", "/raw", "/display", "/lines", "/spec", "/mtp", "/image", "/quit", "/exit", "/help", "/clear", NULL
+        "/reset", "/undo", "/think", "/raw", "/display", "/lines", "/spec", "/ngram", "/mtp", "/image", "/quit", "/exit", "/help", "/clear", NULL
     };
     static int idx, len;
     if (!state) {
@@ -1076,7 +1086,7 @@ typedef struct {
     int show_mode_msg;
     term_line_tracker lines;
     char banner_prefix[512];
-    int spec, mtp;
+    int ngram, mtp;
     const lfm_chat_fmt *fmt;
     int32_t *tok_hist;
     int tok_hist_len;
@@ -1111,9 +1121,9 @@ static void chat_print_banner(chat_state *cs, int cols) {
     if (!cs || !cs->tty || !cs->banner_prefix[0]) return;
     (void)cols;
     char buf[640];
-    snprintf(buf, sizeof buf, "%s, think %s%s%s%s, display %s] — /undo /reset /display /think /spec /mtp /quit",
+    snprintf(buf, sizeof buf, "%s, think %s%s%s%s, display %s] — /undo /reset /display /think /spec /ngram /mtp /quit",
              cs->banner_prefix, cs->think ? "on" : "off",
-             cs->spec ? ", spec on" : "",
+             cs->ngram ? ", ngram on" : "",
              cs->mtp ? ", mtp on" : "",
              cs->has_tools ? ", tools: read" : "", display_mode_name(cs->mode));
     fprintf(stdout, "%s\n", buf);
@@ -1772,7 +1782,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory\n"); return 1; }
     int mtp_on = o->mtp;
-    if (init_mtp_for_session(m, s, o, &mtp_on) < 0) {
+    if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
         free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
         return 1;
     }
@@ -1803,7 +1813,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     }
     cs.tty = tty;
     cs.think = think;
-    cs.spec = o->spec;
+    cs.ngram = o->ngram;
     cs.mtp = mtp_on;
     cs.is_light = streamer_detect_light_theme();
     cs.sync_output = tty ? streamer_detect_sync_output() : 0;
@@ -1815,9 +1825,9 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     int hist_lens[128] = { 0 };
     int n_hist = 0;
 
-    int max_draft = o->spec_draft_max > 0 ? o->spec_draft_max : 6;
+    int max_draft = o->ngram_draft > 0 ? o->ngram_draft : 6;
     if (max_draft > 15) max_draft = 15;
-    int ngram = o->spec_ngram > 0 ? o->spec_ngram : 5;
+    int ngram = o->ngram_n > 0 ? o->ngram_n : 5;
     int max_mtp = mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0;
     if (max_mtp > 15) max_mtp = 15;
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
@@ -1825,7 +1835,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     float *spec_lg = NULL;
     float *conv_snaps = NULL;
     int spec_alloc_slots = 0;
-    if (cs.spec || cs.mtp) {
+    if (cs.ngram || cs.mtp) {
         ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
     }
 
@@ -2073,14 +2083,43 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/spec") || !strncmp(line, "/spec ", 6)) {
-            int val = !strcmp(line, "/spec") ? !cs.spec : parse_bool(line + 6);
+            int val = !strcmp(line, "/spec") ? !(cs.ngram || cs.mtp) : parse_bool(line + 6);
             free(line);
-            cs.spec = val;
-            if (cs.spec)
+            cs.ngram = val;
+            if (val) {
+                int req = 1;
+                if (init_mtp_for_session(m, s, o, &req, 0) >= 0) {
+                    cs.mtp = req;
+                    if (cs.mtp) {
+                        max_mtp = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
+                        if (max_mtp > 15) max_mtp = 15;
+                        if (max_mtp > max_verify) max_verify = max_mtp;
+                    }
+                }
+                ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
+            } else {
+                lfm_session_set_mtp(s, 0);
+                cs.mtp = 0;
+            }
+            if (tty) {
+                char sbuf[96];
+                snprintf(sbuf, sizeof sbuf, "[speculative decoding: ngram %s, mtp %s]",
+                         cs.ngram ? "on" : "off", cs.mtp ? "on" : "off");
+                fprintf(stderr, "%s\n", sbuf);
+                line_tracker_push(&cs.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
+                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+            }
+            continue;
+        }
+        if (!strcmp(line, "/ngram") || !strncmp(line, "/ngram ", 7)) {
+            int val = !strcmp(line, "/ngram") ? !cs.ngram : parse_bool(line + 7);
+            free(line);
+            cs.ngram = val;
+            if (cs.ngram)
                 ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
             if (tty) {
                 char sbuf[64];
-                snprintf(sbuf, sizeof sbuf, "[speculative decoding %s]", cs.spec ? "on" : "off");
+                snprintf(sbuf, sizeof sbuf, "[ngram speculative decoding %s]", cs.ngram ? "on" : "off");
                 fprintf(stderr, "%s\n", sbuf);
                 line_tracker_push(&cs.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
                 cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
@@ -2092,7 +2131,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             free(line);
             if (val) {
                 int req = 1;
-                init_mtp_for_session(m, s, o, &req);
+                init_mtp_for_session(m, s, o, &req, 1);
                 cs.mtp = req;
                 if (cs.mtp) {
                     max_mtp = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
@@ -2160,7 +2199,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     "  /display [mode]      Set/cycle display mode (compact, standard, full) [Ctrl-O]\n"
                     "  /lines               Show line count of rendered conversation\n"
                     "  /think [on|off]      Toggle or set <think> reasoning mode\n"
-                    "  /spec [on|off]       Toggle prompt-lookup speculative decoding\n"
+                    "  /spec [on|off]       Toggle all speculative decoding (/ngram and /mtp)\n"
+                    "  /ngram [on|off]      Toggle prompt-lookup n-gram speculative decoding\n"
                     "  /mtp [on|off]        Toggle Multi-Token Prediction speculative decoding\n"
                     "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
                     "  /image <path|clipboard|list|clear> Stage image(s) for next message [Ctrl-V]\n"
@@ -2563,7 +2603,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             chat_emit_token_text(&st, &cur_turn, buf, bl, in_tool_call, n_pending_calls);
             chat_push_token(&cs, tok);
 
-            if ((!cs.spec && !cs.mtp) || in_tool_call || n_pending_calls > 0 || !spec_lg || !conv_snaps) {
+            if ((!cs.ngram && !cs.mtp) || in_tool_call || n_pending_calls > 0 || !spec_lg || !conv_snaps) {
                 if (lfm_forward(s, &tok, 1, lg)) break;
                 if (tty) {
                     double tn = now();
@@ -2586,7 +2626,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
             int32_t drafts[16];
             int K = 0, used_mtp = 0;
-            if (cs.spec) {
+            if (cs.ngram) {
                 K = lfm_prompt_lookup_draft(cs.tok_hist, cs.tok_hist_len, ngram, max_draft, drafts);
             }
             if (K <= 0 && cs.mtp && lfm_session_has_mtp(s)) {
