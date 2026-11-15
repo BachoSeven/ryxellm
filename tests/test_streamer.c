@@ -457,13 +457,10 @@ static void test_display_modes(void) {
     /* grep_files */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "grep_files", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "streamer");
-    strcpy(tc.params[1].name, "path");
-    strcpy(tc.params[1].value, "src");
-    tc.n_params = 2;
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "grep_files", 10);
+    tool_call_add_param(&tc, "pattern", 7, "streamer", 8);
+    tool_call_add_param(&tc, "path", 4, "src", 3);
     render_compact_tool_line(mem, &tc, "line1\nline2\nline3\nline4\n");
     fflush(mem);
     CHECK(strstr(buf, "grep_files") != NULL);
@@ -476,11 +473,9 @@ static void test_display_modes(void) {
     /* Generic tool */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "bash", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "command");
-    strcpy(tc.params[0].value, "echo hi");
-    tc.n_params = 1;
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "bash", 4);
+    tool_call_add_param(&tc, "command", 7, "echo hi", 7);
     render_compact_tool_line(mem, &tc, "hi\n");
     fflush(mem);
     CHECK(strstr(buf, "bash") != NULL);
@@ -540,11 +535,9 @@ static void test_display_modes(void) {
 
     /* 4. streamer_render_tool_call across modes */
     const char *long_res = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "read_file", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "src/foo.c");
-    tc.n_params = 1;
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/foo.c", 9);
 
     display_mode dm;
     CHECK(display_mode_parse("compact", &dm) == 0 && dm == DISPLAY_MODE_COMPACT);

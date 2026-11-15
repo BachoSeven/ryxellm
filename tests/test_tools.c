@@ -117,41 +117,41 @@ static void test_exec_read_file(void) {
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    40 | #endif") != NULL);
+    CHECK(strstr(out, "    45 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative start_line and end_line: last 5 lines (-5..-1) of 40-line src/tools.h -> lines 36..40 */
+    /* Negative start_line and end_line: last 5 lines (-5..-1) of 45-line src/tools.h -> lines 41..45 */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    35 |") == NULL);
-    CHECK(strstr(out, "    36 |") != NULL);
-    CHECK(strstr(out, "    40 | #endif") != NULL);
+    CHECK(strstr(out, "    40 |") == NULL);
+    CHECK(strstr(out, "    41 |") != NULL);
+    CHECK(strstr(out, "    45 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative slice excluding last line (-5..-2) -> lines 36..39 with has_more notice */
+    /* Negative slice excluding last line (-5..-2) -> lines 41..44 with has_more notice */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    36 |") != NULL);
-    CHECK(strstr(out, "    39 |") != NULL);
-    CHECK(strstr(out, "    40 |") == NULL);
-    CHECK(strstr(out, "lines 36-39 of 40 total lines") != NULL);
+    CHECK(strstr(out, "    41 |") != NULL);
+    CHECK(strstr(out, "    44 |") != NULL);
+    CHECK(strstr(out, "    45 |") == NULL);
+    CHECK(strstr(out, "lines 41-44 of 45 total lines") != NULL);
 
-    /* Negative start_line with omitted end_line (-4 -> 37..40) */
+    /* Negative start_line with omitted end_line (-4 -> 42..45) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    36 |") == NULL);
-    CHECK(strstr(out, "    37 |") != NULL);
-    CHECK(strstr(out, "    40 | #endif") != NULL);
+    CHECK(strstr(out, "    41 |") == NULL);
+    CHECK(strstr(out, "    42 |") != NULL);
+    CHECK(strstr(out, "    45 | #endif") != NULL);
 
-    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..40) */
+    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..45) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    40 | #endif") != NULL);
+    CHECK(strstr(out, "    45 | #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-2", "end_line", "-5");
