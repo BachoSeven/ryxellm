@@ -192,7 +192,7 @@ static void test_streaming_reasoning(void) {
     fclose(mem);
     free(buf);
 
-    /* Test scrolling reasoning (>= 6 lines) replaces first 3 chars with "..." */
+    /* Test scrolling reasoning (>= 5 lines) replaces first 3 chars with "..." */
     buf = NULL;
     sz = 0;
     mem = open_memstream(&buf, &sz);
@@ -210,9 +210,9 @@ static void test_streaming_reasoning(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* Should contain "⧖" in black and "...e 3" (replacing "lin" with "...") */
+    /* Should contain "⧖" in black and "...e 4" (replacing "lin" with "...") */
     CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m ...") != NULL);
-    CHECK(strstr(buf, "...e 3") != NULL);
+    CHECK(strstr(buf, "...e 4") != NULL);
     fclose(mem);
     free(buf);
 
@@ -374,9 +374,9 @@ static void test_line_count_tracking(void) {
     streamer_write(&st, think_text, (int)strlen(think_text));
     streamer_finish(&st);
 
-    /* 5 finalized thinking rows + 1 newline after </think> + 1 "Done.\n" = 7 lines */
-    CHECK(streamer_total_lines(&st) == 7);
-    CHECK(streamer_conv_lines(&st) == 27);
+    /* 4 finalized thinking rows + 1 newline after </think> + 1 "Done.\n" = 6 lines */
+    CHECK(streamer_total_lines(&st) == 6);
+    CHECK(streamer_conv_lines(&st) == 26);
     fclose(mem);
     free(buf);
 }
@@ -503,24 +503,25 @@ static void test_display_modes(void) {
     fclose(mem);
     free(buf);
 
-    /* STANDARD mode (< 6 lines): icon black, first line dimmed */
-    const char *short_think = "short 1\nshort 2\n";
+    /* STANDARD mode (< 5 lines): icon black, first line dimmed, no "..." */
+    const char *short_think = "short 1\nshort 2\nshort 3\nshort 4\n";
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_STANDARD, short_think, (int)strlen(short_think), 1.0);
     fflush(mem);
-    CHECK(lines == 2);
+    CHECK(lines == 4);
     CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m short 1\033[0m\n") != NULL);
-    CHECK(strstr(buf, "\033[2m  short 2\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  short 4\033[0m\n") != NULL);
+    CHECK(strstr(buf, "...") == NULL);
     fclose(mem);
     free(buf);
 
-    /* STANDARD mode (>= 6 lines): tail 5 lines with "..." indicator, icon black, text dimmed */
+    /* STANDARD mode (>= 5 lines): tail 4 lines with "..." indicator, icon black, text dimmed */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_STANDARD, think_text, think_len, 2.34);
     fflush(mem);
-    CHECK(lines == 5);
+    CHECK(lines == 4);
     CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m ...") != NULL);
     CHECK(strstr(buf, "think 7") != NULL);
     fclose(mem);
@@ -670,7 +671,7 @@ static void test_live_display_mode_toggle(void) {
     /* Start thinking */
     streamer_write(&st, "<think>step 1\nstep 2\nstep 3\nstep 4\nstep 5\nstep 6\nstep 7\n", 56);
     CHECK(st.in_think == 1);
-    CHECK(st.think_rendered_lines == 5);
+    CHECK(st.think_rendered_lines == 4);
 
     /* Live toggle to FULL */
     st.disp_mode = DISPLAY_MODE_FULL;
@@ -685,7 +686,7 @@ static void test_live_display_mode_toggle(void) {
     /* Live toggle back to STANDARD */
     st.disp_mode = DISPLAY_MODE_STANDARD;
     streamer_render_think(&st);
-    CHECK(st.think_rendered_lines == 5);
+    CHECK(st.think_rendered_lines == 4);
 
     /* Live toggle tool renderer during flight and response */
     tool_renderer tr;

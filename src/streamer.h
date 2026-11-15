@@ -865,8 +865,8 @@ static inline void streamer_render_think(chat_streamer *st) {
         return;
     }
 
-    int max_rows = (st->disp_mode == DISPLAY_MODE_COMPACT) ? 1 : 5;
-    think_text_row rows[5];
+    int max_rows = (st->disp_mode == DISPLAY_MODE_COMPACT) ? 1 : 4;
+    think_text_row rows[4];
     int total_rows = 0;
     int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, max_rows, &total_rows);
 
@@ -875,7 +875,7 @@ static inline void streamer_render_think(chat_streamer *st) {
 
     for (int i = 0; i < n; i++) {
         if (i == 0) {
-            if (total_rows >= 6) {
+            if (total_rows >= 5) {
                 int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
                 fprintf(st->out, "\033[30m%s\033[0m\033[2m ...", hg);
                 streamer_render_markdown_slice(st->out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
@@ -976,12 +976,12 @@ static inline int streamer_render_think_block_ex(FILE *out, int cols, int is_lig
         return streamer_render_full_think_ex(out, think_text, think_len, max_w, &pal, NULL, lt);
     }
     /* DISPLAY_MODE_STANDARD */
-    think_text_row rows[5];
+    think_text_row rows[4];
     int total_rows = 0;
-    int n = streamer_wrap_rows(think_text, think_len, max_w, rows, 5, &total_rows);
+    int n = streamer_wrap_rows(think_text, think_len, max_w, rows, 4, &total_rows);
     for (int i = 0; i < n; i++) {
         if (i == 0) {
-            if (total_rows >= 6) {
+            if (total_rows >= 5) {
                 int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
                 fprintf(out, "\033[30m⧖\033[0m\033[2m ...");
                 streamer_render_markdown_slice(out, rows[0].p + skip, rows[0].len - skip, &pal, 0);

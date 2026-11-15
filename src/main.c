@@ -1498,6 +1498,7 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             r->st.is_light = r->is_light;
             r->st.lt = &r->lines;
             r->st.conv_lines = line_tracker_phys_rows(&r->lines, cols);
+            live_footer_render(&ui->lf, &r->st);
         } else {
             if (r->st.think_buf) {
                 free(r->st.think_buf);
@@ -2801,7 +2802,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         r->st.mtp_draft = ev->mtp_draft;
         r->st.mtp_accept = ev->mtp_accept;
         chat_emit_token_text(&r->st, log, ev->text, ev->text_len, ev->b, ev->c);
-        if (ui->tty && !ui->in_tool_call) {
+        if (ui->tty) {
             double tn = now();
             if (ev->a == 0 || tn - r->st.t_last_stat >= 0.08) {
                 live_footer_render(&ui->lf, &r->st);
@@ -2849,6 +2850,9 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
                 if (ev->text && ev->text_len > 0) {
                     tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
                 }
+                if (ui->lf.type == FOOTER_GEN) {
+                    live_footer_render(&ui->lf, &r->st);
+                }
             }
         } else {
             ui_emit_raw_tool_chunk(ui, ev->text, ev->text_len);
@@ -2861,6 +2865,9 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         if (!r->st.raw && ui->tty) {
             if (tb && ev->text) {
                 tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
+                if (ui->lf.type == FOOTER_GEN) {
+                    live_footer_render(&ui->lf, &r->st);
+                }
             }
         } else {
             ui_emit_raw_tool_chunk(ui, ev->text2, ev->text2_len);
@@ -2882,6 +2889,9 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
                     line_tracker_push(&r->lines, r->cols > 4 ? r->cols / 2 : 40);
                 }
                 tb->u.tool.tr.rendered_lines = 0;
+                if (ui->lf.type == FOOTER_GEN) {
+                    live_footer_render(&ui->lf, &r->st);
+                }
             }
             ui->n_pending_tools++;
         } else {
@@ -3561,7 +3571,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
                     cs.r.st.disp_mode = cs.r.mode;
                     chat_renderer_redraw(&cs, &ui);
-                } else if (!ui.in_tool_call && ui.lf.type == FOOTER_GEN) {
+                } else if (ui.lf.type == FOOTER_GEN) {
                     double tn = now();
                     if (tn - cs.r.st.t_last_stat >= 0.08) {
                         live_footer_render(&ui.lf, &cs.r.st);
