@@ -852,6 +852,21 @@ static void test_thinking_multi_turn_tool_flow(void) {
 
     fclose(mem);
     free(buf);
+
+    /* 6. Whitespace between </think> and tool call is omitted (no extra blank lines) */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_write(&st, "step 1\n</think>\n\n", 17);
+    int lines_after_think = st.total_lines;
+    streamer_on_tool_call_start(&st);
+    CHECK(st.total_lines == lines_after_think);
+    CHECK(st.n_post_think_ws == 0);
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
 }
 
 static void test_stray_think_end_ignored(void) {

@@ -171,6 +171,9 @@ typedef struct {
     const void *session_ptr;
     char pending[32];
     int n_pending;
+    char post_think_ws[64];
+    int n_post_think_ws;
+    int just_finished_think;
     int total_lines; /* lines committed by this streamer */
     int conv_lines;  /* full conversation lines count */
     display_mode disp_mode;
@@ -1034,6 +1037,8 @@ static inline void streamer_finish_think(chat_streamer *st) {
             st->in_think = 0;
             st->col = 0;
             st->at_line_start = 1;
+            st->just_finished_think = 1;
+            st->n_post_think_ws = 0;
             fputs("\r\n\033[A\r", st->out);
             streamer_draw_footer(st, st->gen);
             streamer_sync_end(st);
@@ -1616,7 +1621,28 @@ static inline void streamer_init(chat_streamer *st, FILE *out, int tty, int thin
     }
 }
 
+static inline void streamer_flush_post_think_ws(chat_streamer *st) {
+    if (!st->just_finished_think) return;
+    st->just_finished_think = 0;
+    if (st->n_post_think_ws <= 0) return;
+    int n = st->n_post_think_ws;
+    st->n_post_think_ws = 0;
+    char tmp[64];
+    memcpy(tmp, st->post_think_ws, (size_t)n);
+    if (st->on_text_cb) st->on_text_cb(st->text_user, tmp, n);
+    for (int i = 0; i < n; i++) {
+        if (tmp[i] == '\n') streamer_newline(st);
+        else if (tmp[i] != '\r') {
+            fputc(tmp[i], st->out);
+            st->col++;
+            st->at_line_start = 0;
+        }
+    }
+}
+
 static inline void streamer_on_tool_call_start(chat_streamer *st) {
+    st->just_finished_think = 0;
+    st->n_post_think_ws = 0;
     if (!st->tty) {
         if (st->in_think) streamer_finish_think(st);
         return;
@@ -1885,6 +1911,19 @@ static inline void streamer_write(chat_streamer *st, const char *raw_buf, int ra
                     break;
                 }
             }
+
+        if (st->just_finished_think && !st->raw && st->tty) {
+            while (p < end && (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')) {
+                if (st->n_post_think_ws < (int)sizeof(st->post_think_ws)) {
+                    st->post_think_ws[st->n_post_think_ws++] = *p++;
+                } else {
+                    streamer_flush_post_think_ws(st);
+                    break;
+                }
+            }
+            if (p >= end) break;
+            streamer_flush_post_think_ws(st);
+        }
 
         markdown_palette pal = streamer_get_palette(st->is_light, st->in_think);
 

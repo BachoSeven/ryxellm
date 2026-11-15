@@ -1441,6 +1441,12 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             }
             break;
         case BLK_TEXT:
+            if (i > 0 && i + 1 < cs->log.n_blocks &&
+                cs->log.blocks[i - 1].type == BLK_THINK &&
+                cs->log.blocks[i + 1].type == BLK_TOOL &&
+                b->u.text.text && is_all_whitespace(b->u.text.text, b->u.text.len)) {
+                break;
+            }
             chat_replay_text_block(r, cols, b->u.text.text);
             break;
         case BLK_NOTICE:
@@ -2831,8 +2837,10 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         ui->in_tool_call = 1;
         r->st.gen = ev->a;
         if (ev->b == 1 && ev->text2 && ev->text2_len > 0 && !r->st.in_think) {
-            log_add_text(log, ev->text2, ev->text2_len);
-            streamer_write(&r->st, ev->text2, ev->text2_len);
+            if (!(r->st.just_finished_think && is_all_whitespace(ev->text2, ev->text2_len))) {
+                if (!r->st.on_text_cb) log_add_text(log, ev->text2, ev->text2_len);
+                streamer_write(&r->st, ev->text2, ev->text2_len);
+            }
         }
         if (r->st.in_think) {
             if (r->st.raw || !ui->tty) {
