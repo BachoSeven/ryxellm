@@ -1336,7 +1336,7 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
                                    pending_call_t *pending_calls, int n_pending_calls, int in_tool_call,
                                    int raw, int pp_toks, double pp_speed, int ctx,
                                    int (*get_pos_fn)(const void *), void *session_ptr, double t1,
-                                   int gen) {
+                                   int gen, int show_footer) {
     if (!cs || !st || !st->tty || st->raw) return;
     int prev_cols = cs->cols > 0 ? cs->cols : 80;
     int cols = streamer_get_terminal_cols();
@@ -1497,7 +1497,7 @@ static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_str
             new_st.on_text_cb = st->on_text_cb;
             new_st.text_user = st->text_user;
             *st = new_st;
-            streamer_draw_footer(st, gen);
+            if (show_footer) streamer_draw_footer(st, gen);
         }
     }
     term_sync_end(stdout, cs->sync_output);
@@ -1796,7 +1796,7 @@ static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char 
     int chunk_size = lfm_session_batch(s);
     double t0 = streamer_now();
 
-    if (emit_pp && total_toks > chunk_size) {
+    if (emit_pp && total_toks > 0) {
         push_ev_pp_prog(q, 0, total_toks, lfm_session_pos(s), t0);
     }
 
@@ -2272,44 +2272,41 @@ static void *chat_worker_fn(void *arg) {
                     push_ev_tool_prefill_begin(w->q, n_pending, pending_tcs, pending_res);
                 }
 
-                int total_pp_toks = 0;
-                double t_pp_start = now();
-                for (int pi = 0; pi < n_pending && trc == 0; pi++) {
-                    int pos_pp0 = lfm_session_pos(w->s);
+                const char *pp_segs[64];
+                char gemma_thdrs[16][160];
+                int n_pp_segs = 0;
+                for (int pi = 0; pi < n_pending; pi++) {
                     if (w->fmt->style == LFM_CHAT_GEMMA4) {
-                        char thdr[160];
-                        snprintf(thdr, sizeof thdr, "<|tool_response>response:%.64s{value:<|\"|>", pending[pi].tc.func_name);
-                        const char *t_texts[3] = { thdr, pending_res[pi] ? pending_res[pi] : "", "<|\"|>}<tool_response|>" };
-                        trc = feed_prompt_progress_w(w->s, w->tk, t_texts, 3, w->lg, w->sp, w->cs,
-                                                     w->abort_flag, w->q, w->tty);
+                        snprintf(gemma_thdrs[pi], sizeof gemma_thdrs[pi],
+                                 "<|tool_response>response:%.64s{value:<|\"|>", pending[pi].tc.func_name);
+                        pp_segs[n_pp_segs++] = gemma_thdrs[pi];
+                        pp_segs[n_pp_segs++] = pending_res[pi] ? pending_res[pi] : "";
+                        pp_segs[n_pp_segs++] = "<|\"|>}<tool_response|>";
                     } else if (w->fmt->style == LFM_CHAT_QWEN35) {
-                        const char *open_s = (pi == 0) ? "<|im_end|>\n<|im_start|>user\n<tool_response>\n"
-                                                       : "\n<tool_response>\n";
-                        const char *close_s = (pi + 1 == n_pending) ? "\n</tool_response><|im_end|>\n"
-                                                                    : "\n</tool_response>";
-                        const char *t_texts[3] = { open_s, pending_res[pi] ? pending_res[pi] : "", close_s };
-                        trc = feed_prompt_progress_w(w->s, w->tk, t_texts, 3, w->lg, w->sp, w->cs,
-                                                     w->abort_flag, w->q, w->tty);
+                        pp_segs[n_pp_segs++] = (pi == 0) ? "<|im_end|>\n<|im_start|>user\n<tool_response>\n"
+                                                         : "\n<tool_response>\n";
+                        pp_segs[n_pp_segs++] = pending_res[pi] ? pending_res[pi] : "";
+                        pp_segs[n_pp_segs++] = (pi + 1 == n_pending) ? "\n</tool_response><|im_end|>\n"
+                                                                     : "\n</tool_response>";
                     } else {
-                        const char *t_texts[3] = {
-                            pi == 0 ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n" : "<|im_start|>tool\n<tool_response>\n",
-                            pending_res[pi] ? pending_res[pi] : "",
-                            "\n</tool_response><|im_end|>\n"
-                        };
-                        trc = feed_prompt_progress_w(w->s, w->tk, t_texts, 3, w->lg, w->sp, w->cs,
-                                                     w->abort_flag, w->q, w->tty);
+                        pp_segs[n_pp_segs++] = (pi == 0) ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n"
+                                                         : "<|im_start|>tool\n<tool_response>\n";
+                        pp_segs[n_pp_segs++] = pending_res[pi] ? pending_res[pi] : "";
+                        pp_segs[n_pp_segs++] = "\n</tool_response><|im_end|>\n";
                     }
-                    total_pp_toks += (lfm_session_pos(w->s) - pos_pp0);
+                }
+                const char *asst_start = chat_asst_continue(w->fmt, w->think);
+                if (asst_start) {
+                    pp_segs[n_pp_segs++] = asst_start;
                 }
 
-                if (trc == 0) {
-                    const char *asst_start = chat_asst_continue(w->fmt, w->think);
-                    if (asst_start) {
-                        int pos_pp0 = lfm_session_pos(w->s);
-                        trc = feed_prompt_progress_w(w->s, w->tk, &asst_start, 1, w->lg, w->sp, w->cs,
-                                                     w->abort_flag, w->q, w->tty);
-                        total_pp_toks += (lfm_session_pos(w->s) - pos_pp0);
-                    }
+                int total_pp_toks = 0;
+                double t_pp_start = now();
+                if (trc == 0 && n_pp_segs > 0) {
+                    int pos_pp0 = lfm_session_pos(w->s);
+                    trc = feed_prompt_progress_w(w->s, w->tk, pp_segs, n_pp_segs, w->lg, w->sp, w->cs,
+                                                 w->abort_flag, w->q, w->tty);
+                    total_pp_toks = lfm_session_pos(w->s) - pos_pp0;
                 }
 
                 double t_pp_end = now();
@@ -2563,6 +2560,7 @@ typedef struct {
     chat_streamer st_pp;
     chat_streamer st;
     int in_gen_phase;
+    int in_prefill;
     int in_tool_call;
     pending_call_t pending_calls[16];
     int n_pending_calls;
@@ -2673,6 +2671,8 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
             ui->st.text_user = ui->cur_turn;
         }
         ui->in_gen_phase = 1;
+        ui->in_prefill = 0;
+        ui->pp_drawn = 0;
         break;
     }
     case CEV_THINK_FORCE_CLOSE:
@@ -2768,6 +2768,8 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         break;
     case CEV_TOOL_PREFILL_BEGIN:
         if (!ui->in_gen_phase) break;
+        ui->in_prefill = 1;
+        ui->pp_drawn = 0;
         for (int pi = 0; pi < ev->n_tools; pi++) {
             turn_add_tool(ui->cur_turn, &ev->tools[pi].tc, ev->tools[pi].resp, 0, 0.0);
         }
@@ -2775,13 +2777,15 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         if (ui->tty && !ui->raw) {
             chat_redraw_during_gen(ui->cs, ui->cur_turn, &ui->st, NULL, 0, 0, ui->raw, ui->pp_toks,
                                    (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0, ui->ctx,
-                                   ui_get_pos, &ui->ui_ctx_pos, ui->t1, ui->gen);
+                                   ui_get_pos, &ui->ui_ctx_pos, ui->t1, ui->gen, 0);
         } else if (ui->st.raw || !ui->tty) {
             ui_emit_raw_tool_responses(ui, ev);
         }
         break;
     case CEV_TOOL_PREFILL_END:
         if (!ui->in_gen_phase) break;
+        ui->in_prefill = 0;
+        ui->pp_drawn = 0;
         ui->ui_ctx_pos = ev->ctx_pos;
         streamer_on_tool_call_end(&ui->st, ev->a, ev->b, ev->d0);
         break;
@@ -3269,10 +3273,14 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         ui.raw = raw;
         ui.think = think;
         ui.ctx = ctx;
+        ui.in_prefill = 1;
         ui.st_pp.out = stdout;
         ui.st_pp.tty = tty;
         ui.st_pp.raw = raw;
         ui.st_pp.disp_mode = cs.mode;
+        ui.st_pp.cols = cs.cols;
+        ui.st_pp.is_light = cs.is_light;
+        ui.st_pp.sync_output = cs.sync_output;
         ui.ui_ctx_pos = lfm_session_pos(s);
 
         if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
@@ -3440,8 +3448,12 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     chat_redraw_during_gen(&cs, &cur_turn, &ui.st, ui.pending_calls, ui.n_pending_calls,
                                            ui.in_tool_call, raw, ui.pp_toks,
                                            (ui.t1 > ui.t0) ? (ui.pp_toks / (ui.t1 - ui.t0)) : 0.0, ctx,
-                                           ui_get_pos, &ui.ui_ctx_pos, ui.t1, ui.gen);
-                } else if (!ui.in_tool_call) {
+                                           ui_get_pos, &ui.ui_ctx_pos, ui.t1, ui.gen, !ui.in_prefill);
+                    if (ui.in_prefill && ui.pp_drawn) {
+                        streamer_draw_pp_progress(&ui.st, ui.last_pp_cur, ui.last_pp_total,
+                                                  ui.last_pp_t0, ui.last_pp_pos, ctx);
+                    }
+                } else if (!ui.in_tool_call && !ui.in_prefill) {
                     double tn = now();
                     if (tn - ui.st.t_last_stat >= 0.08) {
                         streamer_draw_footer(&ui.st, ui.gen > 0 ? ui.gen + 1 : 0);
