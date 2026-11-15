@@ -1150,6 +1150,52 @@ static void test_gemma4_think_channel_tags(void) {
     free(buf);
 }
 
+static void test_tool_renderer_streaming_wrap_and_newlines(void) {
+    /* 1. streamer_on_tool_call_start after inline text without trailing \n starts tool on fresh line */
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 50.0, 1000, mock_session_pos, NULL, 0.0);
+    st.cols = 60;
+    streamer_write(&st, "Checking files", 14);
+    streamer_on_tool_call_start(&st);
+    CHECK(st.at_line_start == 1);
+    CHECK(st.col == 0);
+
+    /* 2. Progressive Qwen3.5 streaming with partial </parameter and newline must stay within counted rows */
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+    tool_renderer_update_stream(&tr, "<tool_call>\n<function=glob_files>\n<parameter=pattern>\n**/*\n</");
+    CHECK(tr.rendered_lines == 1);
+    tool_renderer_update_stream(&tr, "<tool_call>\n<function=glob_files>\n<parameter=pattern>\n**/*\n</parameter>\n<parameter=path>\n.\n</pa");
+    CHECK(tr.rendered_lines == 1);
+    tool_renderer_update_stream(&tr, "<tool_call>\n<function=glob_files>\n<parameter=pattern>\n**/*\n</parameter>\n<parameter=path>\n.\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n</tool_call>");
+    CHECK(tr.rendered_lines == 1);
+    tool_renderer_finish(&tr);
+    streamer_finish(&st);
+    fclose(mem);
+
+    /* Every clear sequence before re-render must erase all previous rows; count '\r' or check no leaked \n inside params */
+    CHECK(strstr(buf, "**/*\n") == NULL);
+    free(buf);
+
+    /* 3. Long parameter wrapping across columns must count physical rows accurately */
+    buf = NULL;
+    mem = open_memstream(&buf, &sz);
+    streamer_init(&st, mem, 1, 0, 0, 10, 50.0, 1000, mock_session_pos, NULL, 0.0);
+    st.cols = 30;
+    tool_renderer_init(&tr, &st);
+    tool_renderer_update_stream(&tr,
+        "<tool_call>\n<function=grep_files>\n<parameter=pattern>\nvery_long_pattern_exceeding_thirty_columns\n</parameter>\n</function>\n</tool_call>");
+    /* "○ grep_files pattern very_long_pattern_exceeding_thirty_columns" is > 60 cols at cols=30 -> 3 physical rows */
+    CHECK(tr.rendered_lines >= 2);
+    tool_renderer_finish(&tr);
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1172,5 +1218,6 @@ int main(void) {
     test_line_tracker_reflow_and_redraw();
     test_footer_spec_stats();
     test_gemma4_think_channel_tags();
+    test_tool_renderer_streaming_wrap_and_newlines();
     DONE("test_streamer");
 }

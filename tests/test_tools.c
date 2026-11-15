@@ -123,10 +123,10 @@ static void test_exec_read_file(void) {
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    36 | #endif") != NULL);
+    CHECK(strstr(out, "    40 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative start_line and end_line: last 5 lines (-5..-1) of 36-line src/tools.h -> lines 32..36 */
+    /* Negative start_line and end_line: last 5 lines (-5..-1) of 40-line src/tools.h -> lines 36..40 */
     memset(&tc, 0, sizeof tc);
     strcpy(tc.func_name, "read_file");
     strcpy(tc.params[0].name, "path");
@@ -138,37 +138,37 @@ static void test_exec_read_file(void) {
     tc.n_params = 3;
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    31 |") == NULL);
-    CHECK(strstr(out, "    32 |") != NULL);
-    CHECK(strstr(out, "    36 | #endif") != NULL);
+    CHECK(strstr(out, "    35 |") == NULL);
+    CHECK(strstr(out, "    36 |") != NULL);
+    CHECK(strstr(out, "    40 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative slice excluding last line (-5..-2) -> lines 32..35 with has_more notice */
+    /* Negative slice excluding last line (-5..-2) -> lines 36..39 with has_more notice */
     strcpy(tc.params[2].value, "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    32 |") != NULL);
-    CHECK(strstr(out, "    35 |") != NULL);
-    CHECK(strstr(out, "    36 |") == NULL);
-    CHECK(strstr(out, "lines 32-35 of 36 total lines") != NULL);
+    CHECK(strstr(out, "    36 |") != NULL);
+    CHECK(strstr(out, "    39 |") != NULL);
+    CHECK(strstr(out, "    40 |") == NULL);
+    CHECK(strstr(out, "lines 36-39 of 40 total lines") != NULL);
 
-    /* Negative start_line with omitted end_line (-4 -> 33..36) */
+    /* Negative start_line with omitted end_line (-4 -> 37..40) */
     tc.n_params = 2;
     strcpy(tc.params[1].value, "-4");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    32 |") == NULL);
-    CHECK(strstr(out, "    33 |") != NULL);
-    CHECK(strstr(out, "    36 | #endif") != NULL);
+    CHECK(strstr(out, "    36 |") == NULL);
+    CHECK(strstr(out, "    37 |") != NULL);
+    CHECK(strstr(out, "    40 | #endif") != NULL);
 
-    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..36) */
+    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..40) */
     tc.n_params = 3;
     strcpy(tc.params[1].value, "-100");
     strcpy(tc.params[2].value, "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    36 | #endif") != NULL);
+    CHECK(strstr(out, "    40 | #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
     strcpy(tc.params[1].value, "-2");
@@ -455,6 +455,57 @@ static void test_qwen35_tools_and_fmt(void) {
     CHECK(!strcmp(tool_get_param(&tc, "start_line", ""), "1"));
 }
 
+static void test_streaming_partial_tags_and_abort(void) {
+    tool_call tc;
+
+    /* Partial XML closing tag prefixes must not leave trailing newline or </... in value */
+    const char *xml_p1 = "<tool_call>\n<function=glob_files>\n<parameter=pattern>\n**/*\n</";
+    CHECK(tools_parse_streaming(xml_p1, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "glob_files"));
+    CHECK(tc.n_params == 1);
+    CHECK(!strcmp(tool_get_param(&tc, "pattern", ""), "**/*"));
+
+    const char *xml_p2 =
+        "<tool_call>\n<function=glob_files>\n"
+        "<parameter=pattern>\n**/*\n</parameter>\n"
+        "<parameter=path>\n.\n</pa";
+    CHECK(tools_parse_streaming(xml_p2, &tc) == 1);
+    CHECK(tc.n_params == 2);
+    CHECK(!strcmp(tool_get_param(&tc, "pattern", ""), "**/*"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "."));
+
+    /* Multi-line raw text before closing parameter */
+    const char *xml_p3 = "<tool_call>\n<function=grep_files>\n<parameter=pattern>\nfoo\n</parameter";
+    CHECK(tools_parse_streaming(xml_p3, &tc) == 1);
+    CHECK(!strcmp(tool_get_param(&tc, "pattern", ""), "foo"));
+
+    /* Gemma4 streaming partial delimiter <|" and <tool_call| */
+    const char *g4_p1 = "<|tool_call>call:glob_files{limit:50,path:<|\"|>src<|";
+    CHECK(tools_parse_streaming(g4_p1, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "glob_files"));
+    CHECK(!strcmp(tool_get_param(&tc, "limit", ""), "50"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src"));
+
+    const char *g4_p2 = "<|tool_call>call:read_file{path:<|\"|>Makefile<|\"|>";
+    CHECK(tools_parse_streaming(g4_p2, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "Makefile"));
+
+    /* Abort flag stops read/glob/grep cleanly */
+    volatile sig_atomic_t ab = 1;
+    tools_set_abort(&ab);
+    memset(&tc, 0, sizeof tc);
+    strcpy(tc.func_name, "glob_files");
+    strcpy(tc.params[0].name, "pattern");
+    strcpy(tc.params[0].value, "**/*");
+    tc.n_params = 1;
+    char out[4096];
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == -1);
+    CHECK(strstr(out, "[aborted]") != NULL);
+    tools_set_abort(NULL);
+}
+
 int main(void) {
     test_schema();
     test_parse();
@@ -463,5 +514,6 @@ int main(void) {
     test_exec_grep();
     test_gemma4_tools_and_fmt();
     test_qwen35_tools_and_fmt();
+    test_streaming_partial_tags_and_abort();
     DONE("test_tools");
 }

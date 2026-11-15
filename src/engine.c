@@ -522,8 +522,12 @@ size_t lfm_session_state_bytes(const lfm_session *s) {
     return conv_state_bytes(s) + gdn_conv_bytes(s) + gdn_mat_bytes(s) + kv_bytes;
 }
 
+void lfm_session_set_abort(lfm_session *s, const volatile sig_atomic_t *abort_flag) {
+    if (s) s->abort_flag = abort_flag;
+}
+
 /* ---------- forward ---------- */
-static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
+static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e; const lfm_config *c = f->c;
     const int gpu_chunk = lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n);
     const int gpu_pipe = !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
@@ -561,6 +565,10 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
         lfm_gpu_rmsnorm_f16(e->gpu, e->x, E, f->m->layer[0].attn_norm, e->ha, E, f->n, E, c->eps);
 
         for (int l = 0; l < c->n_layer; l++) {
+            if (f->n > 1 && !f->conv_snaps && f->s && f->s->abort_flag && *f->s->abort_flag) {
+                lfm_gpu_sync(e->gpu);
+                return -3;
+            }
             const lfm_layer *L = &f->m->layer[l];
             f->L = L; f->layer = l;
             float *res;
@@ -661,9 +669,13 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
         lfm_gpu_sync(e->gpu);
         PT(mm_ffn);
         if (logits) { ops_head(f, logits); PT(head); }
-        return;
+        return 0;
     }
     for (int l = 0; l < c->n_layer; l++) {
+        if (f->n > 1 && !f->conv_snaps && f->s && f->s->abort_flag && *f->s->abort_flag) {
+            if (gpu_pipe) lfm_gpu_sync(e->gpu);
+            return -3;
+        }
         const lfm_layer *L = &f->m->layer[l];
         f->L = L; f->layer = l;
         const float *post_op_w = L->ffn_norm ? L->post_attn_norm : NULL;
@@ -813,6 +825,7 @@ static void run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *log
     if (gpu_pipe) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
     if (logits) { ops_head(f, logits); PT(head); }
 #undef PT
+    return 0;
 }
 
 static int mtp_ensure_h_buf(lfm_session *s, int need);
@@ -828,10 +841,11 @@ int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
     if (session_reserve(s, s->pos + n)) return -2;
     if (s->mtp_on && m->mtp.kind == LFM_MTP_QWEN35_NEXTN && mtp_ensure_h_buf(s, e->B + 2)) return -2;
     for (int off = 0; off < n; off += e->B) {
+        if (s->abort_flag && *s->abort_flag) return -3;
         int cn = n - off < e->B ? n - off : e->B;
         fw_t f = { 0 };
         f.e = e; f.s = s; f.m = m; f.c = c; f.n = cn; f.pos0 = s->pos;
-        run_chunk(&f, tokens + off, NULL, (off + cn == n) ? logits : NULL);
+        if (run_chunk(&f, tokens + off, NULL, (off + cn == n) ? logits : NULL) != 0) return -3;
         if (s->mtp_on) {
             const int E = c->n_embd;
             if (m->mtp.kind == LFM_MTP_GEMMA4_AST) {
@@ -883,10 +897,11 @@ int lfm_forward_embd(lfm_session *s, const float *embd, int n, float *logits) {
     if (session_reserve(s, s->pos + n)) return -2;
     const int E = c->n_embd;
     for (int off = 0; off < n; off += e->B) {
+        if (s->abort_flag && *s->abort_flag) return -3;
         int cn = n - off < e->B ? n - off : e->B;
         fw_t f = { 0 };
         f.e = e; f.s = s; f.m = m; f.c = c; f.n = cn; f.pos0 = s->pos;
-        run_chunk(&f, NULL, embd + (size_t)off * E, (off + cn == n) ? logits : NULL);
+        if (run_chunk(&f, NULL, embd + (size_t)off * E, (off + cn == n) ? logits : NULL) != 0) return -3;
         for (int i = 0; i < cn; i++) {
             const uint32_t *bits = (const uint32_t *)(embd + (size_t)(off + i) * E);
             uint64_t h = s->ph[s->pos + i];
@@ -910,13 +925,14 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
     const size_t snap_bytes = lfm_session_conv_bytes(s);
     const size_t conv_floats = snap_bytes / sizeof(float);
     for (int off = 0; off < n; off += e->B) {
+        if (s->abort_flag && *s->abort_flag) return -3;
         int cn = n - off < e->B ? n - off : e->B;
         fw_t f = { 0 };
         f.e = e; f.s = s; f.m = m; f.c = c; f.n = cn; f.pos0 = s->pos;
         f.all_logits = (logits != NULL);
         f.conv_snaps = conv_snaps ? conv_snaps + (size_t)off * conv_floats : NULL;
         f.conv_bytes = snap_bytes;
-        run_chunk(&f, tokens + off, NULL, logits ? logits + (size_t)off * c->n_vocab : NULL);
+        if (run_chunk(&f, tokens + off, NULL, logits ? logits + (size_t)off * c->n_vocab : NULL) != 0) return -3;
         if (s->mtp_on) {
             const int E = c->n_embd;
             for (int t = 0; t < cn; t++)
