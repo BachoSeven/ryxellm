@@ -431,7 +431,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--ngram")) o->ngram = parse_bool(v);
         else if (!strcmp(opt, "--no-ngram")) o->ngram = !parse_bool(v);
         else if (!strcmp(opt, "--ngram-n")) o->ngram_n = atoi(v);
-        else if (!strcmp(opt, "--ngram-draft") || !strcmp(opt, "--draft-max")) o->ngram_draft = atoi(v);
+        else if (!strcmp(opt, "--ngram-draft")) o->ngram_draft = atoi(v);
         else if (!strcmp(opt, "--mtp")) { int b = parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
         else if (!strcmp(opt, "--no-mtp")) { int b = !parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
         else if (!strcmp(opt, "--mtp-file")) { o->mtp_file = v; o->mtp = 1; o->mtp_explicit = 1; }
