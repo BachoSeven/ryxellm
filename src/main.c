@@ -1201,6 +1201,7 @@ typedef struct {
             int mtp_accept;
             int ctx_pos;
             int max_ctx;
+            int on_cur_line;
         } gen;
     } u;
 } live_footer;
@@ -1220,7 +1221,7 @@ static void live_footer_render(const live_footer *lf, chat_streamer *st) {
     st->mtp_draft = lf->u.gen.mtp_draft;
     st->mtp_accept = lf->u.gen.mtp_accept;
     st->ctx = lf->u.gen.max_ctx;
-    streamer_draw_footer(st, lf->u.gen.gen);
+    streamer_draw_footer_ex(st, lf->u.gen.gen, lf->u.gen.on_cur_line);
 }
 
 static void chat_emit_token_text(chat_streamer *st, chat_log *log, const char *buf, int bl,
@@ -2808,6 +2809,9 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         r->st.mtp_draft = ev->mtp_draft;
         r->st.mtp_accept = ev->mtp_accept;
         chat_emit_token_text(&r->st, log, ev->text, ev->text_len, ev->b, ev->c);
+        if (!ev->b && !(ui->n_pending_tools > 0 && is_all_whitespace(ev->text, ev->text_len))) {
+            ui->lf.u.gen.on_cur_line = 0;
+        }
         if (ui->tty) {
             double tn = now();
             if (ev->a == 0 || tn - r->st.t_last_stat >= 0.08) {
@@ -2852,6 +2856,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         streamer_on_tool_call_start(&r->st);
         chat_block *tb = log_add_tool(log, 1);
         if (!r->st.raw && ui->tty) {
+            ui->lf.u.gen.on_cur_line = 1;
             if (tb) {
                 tool_renderer_init(&tb->u.tool.tr, &r->st);
                 tb->u.tool.tr.in_flight = 1;
@@ -2939,6 +2944,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         if (!ui->in_gen_phase) break;
         ui->ui_ctx_pos = ev->ctx_pos;
         ui->lf.type = FOOTER_GEN;
+        ui->lf.u.gen.on_cur_line = 0;
         ui->lf.u.gen.pp_toks = ev->b;
         ui->lf.u.gen.pp_speed = ev->d0;
         ui->lf.u.gen.ctx_pos = ev->ctx_pos;

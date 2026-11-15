@@ -553,7 +553,7 @@ static inline void streamer_format_footer(char *buf, size_t cap, int pp_toks, do
              pp_toks, pp_speed, gen, tg_speed, ngram_part, mtp_part, ctx_pos, max_ctx);
 }
 
-static inline void streamer_draw_footer(chat_streamer *st, int gen) {
+static inline void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
     if (!st->tty) return;
     st->gen = gen;
     if (st->in_think && !st->raw) {
@@ -568,11 +568,17 @@ static inline void streamer_draw_footer(chat_streamer *st, int gen) {
                            st->spec_accept, st->spec_draft,
                            st->mtp_accept, st->mtp_draft, pos, st->ctx);
     streamer_sync_begin(st);
-    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m%s\033[0m\0338", fbuf);
+    fprintf(st->out, on_cur_line ? "\0337\033[0m\r\033[2K\033[2m%s\033[0m\0338"
+                                 : "\0337\033[0m\r\n\033[2K\033[2m%s\033[0m\0338",
+            fbuf);
     streamer_reapply_styles(st);
     fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
     streamer_sync_end(st);
     st->t_last_stat = tn;
+}
+
+static inline void streamer_draw_footer(chat_streamer *st, int gen) {
+    streamer_draw_footer_ex(st, gen, 0);
 }
 
 typedef struct {
@@ -1325,7 +1331,7 @@ static inline int tool_renderer_render(tool_renderer *tr) {
     if (max_w < 10) max_w = 10;
 
     streamer_sync_begin(tr->st);
-    streamer_clear_lines(out, tr->rendered_lines, 0, 0);
+    streamer_clear_lines(out, tr->rendered_lines, tr->rendered_lines == 0 ? 1 : 0, 1);
 
     display_mode mode = tr->st ? tr->st->disp_mode : DISPLAY_MODE_STANDARD;
 
