@@ -4,18 +4,23 @@
 #include <stddef.h>
 #include <signal.h>
 
-#define LFMX_MAX_TOOL_PARAMS 16
-
 typedef struct {
-    char name[64];
-    char value[1024];
+    char *name;
+    char *value;
 } tool_param;
 
 typedef struct {
-    char func_name[64];
+    char *func_name;
     int n_params;
-    tool_param params[LFMX_MAX_TOOL_PARAMS];
+    int cap_params;
+    tool_param *params;
 } tool_call;
+
+void tool_call_free(tool_call *call);
+int tool_call_copy(tool_call *dst, const tool_call *src);
+int tool_call_set_func(tool_call *call, const char *name, size_t len);
+int tool_call_add_param(tool_call *call, const char *name, size_t name_len,
+                        const char *val, size_t val_len);
 
 /* Returns schema definitions wrapped in <tools>...</tools> for system prompt */
 const char *tools_read_schema(void);

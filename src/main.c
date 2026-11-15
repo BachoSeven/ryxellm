@@ -1040,7 +1040,11 @@ static void chat_block_free(chat_block *b) {
     switch (b->type) {
     case BLK_USER:   free(b->u.user.text); break;
     case BLK_THINK:  free(b->u.think.text); break;
-    case BLK_TOOL:   free(b->u.tool.resp); break;
+    case BLK_TOOL:
+        tool_call_free(&b->u.tool.tc);
+        tool_call_free(&b->u.tool.tr.tc);
+        free(b->u.tool.resp);
+        break;
     case BLK_TEXT:   free(b->u.text.text); break;
     case BLK_NOTICE: free(b->u.notice.text); break;
     case BLK_STATS:  break;
@@ -1706,8 +1710,12 @@ static void chat_ev_node_free(chat_ev_node *n) {
     if (!n) return;
     free(n->text);
     free(n->text2);
+    tool_call_free(&n->tc);
     if (n->tools) {
-        for (int i = 0; i < n->n_tools; i++) free(n->tools[i].resp);
+        for (int i = 0; i < n->n_tools; i++) {
+            tool_call_free(&n->tools[i].tc);
+            free(n->tools[i].resp);
+        }
         free(n->tools);
     }
     free(n);
@@ -1841,7 +1849,7 @@ static void push_ev_tool_done(chat_ev_q *q, int parsed, const tool_call *tc) {
     chat_ev_node *n = ev_alloc(CEV_TOOL_DONE);
     if (!n) return;
     n->a = parsed;
-    if (tc) n->tc = *tc;
+    if (tc) tool_call_copy(&n->tc, tc);
     chat_ev_q_push(q, n);
 }
 
@@ -1854,7 +1862,7 @@ static void push_ev_tool_prefill_begin(chat_ev_q *q, int n_tools,
         n->tools = calloc((size_t)n_tools, sizeof(chat_ev_tool_res));
         if (n->tools) {
             for (int i = 0; i < n_tools; i++) {
-                n->tools[i].tc = tcs[i];
+                tool_call_copy(&n->tools[i].tc, &tcs[i]);
                 n->tools[i].resp = resps[i] ? strdup(resps[i]) : NULL;
             }
         }
@@ -2381,10 +2389,11 @@ static void *chat_worker_fn(void *arg) {
                 int pre_tool_hist_len = w->cs->tok_hist_len;
                 char *pending_res[16] = { 0 };
                 tool_call pending_tcs[16];
+                memset(pending_tcs, 0, sizeof pending_tcs);
                 int trc = 0;
 
                 for (int pi = 0; pi < n_pending; pi++) {
-                    pending_tcs[pi] = pending[pi].tc;
+                    tool_call_copy(&pending_tcs[pi], &pending[pi].tc);
                     if (*w->abort_flag) { trc = -3; break; }
                     pending_res[pi] = malloc(65536);
                     if (!pending_res[pi]) { trc = -1; break; }
@@ -2405,7 +2414,8 @@ static void *chat_worker_fn(void *arg) {
                 for (int pi = 0; pi < n_pending; pi++) {
                     if (w->fmt->style == LFM_CHAT_GEMMA4) {
                         snprintf(gemma_thdrs[pi], sizeof gemma_thdrs[pi],
-                                 "<|tool_response>response:%.64s{value:<|\"|>", pending[pi].tc.func_name);
+                                 "<|tool_response>response:%.64s{value:<|\"|>",
+                                 pending[pi].tc.func_name ? pending[pi].tc.func_name : "");
                         pp_segs[n_pp_segs++] = gemma_thdrs[pi];
                         pp_segs[n_pp_segs++] = pending_res[pi] ? pending_res[pi] : "";
                         pp_segs[n_pp_segs++] = "<|\"|>}<tool_response|>";
@@ -2441,6 +2451,8 @@ static void *chat_worker_fn(void *arg) {
                 double pp_speed = (pp_dt > 0.0) ? total_pp_toks / pp_dt : 0.0;
 
                 for (int pi = 0; pi < n_pending; pi++) {
+                    tool_call_free(&pending_tcs[pi]);
+                    tool_call_free(&pending[pi].tc);
                     free(pending_res[pi]);
                     free(pending[pi].raw_xml);
                     pending[pi].raw_xml = NULL;
@@ -2533,18 +2545,19 @@ static void *chat_worker_fn(void *arg) {
                               strstr(tc_buf, w->fmt->tool_close) != NULL);
             if (tool_ended) {
                 in_tool_call = 0;
-                tool_call tc;
-                memset(&tc, 0, sizeof tc);
+                tool_call tc = { 0 };
                 int parsed = tools_parse_call(tc_buf, &tc);
-                if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
+                if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name && tc.func_name[0]) {
                     parsed = 1;
                 }
                 if (parsed && n_pending < 16) {
-                    pending[n_pending].tc = tc;
+                    memset(&pending[n_pending].tc, 0, sizeof pending[n_pending].tc);
+                    tool_call_copy(&pending[n_pending].tc, &tc);
                     pending[n_pending].raw_xml = strdup(tc_buf);
                     n_pending++;
                 }
                 push_ev_tool_done(w->q, parsed, &tc);
+                tool_call_free(&tc);
                 tc_len = 0;
                 tc_buf[0] = 0;
             }
@@ -2658,6 +2671,7 @@ static void *chat_worker_fn(void *arg) {
     }
 
     for (int pi = 0; pi < n_pending; pi++) {
+        tool_call_free(&pending[pi].tc);
         free(pending[pi].raw_xml);
     }
 
@@ -2708,7 +2722,8 @@ static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_nod
     if (fmt->style == LFM_CHAT_GEMMA4) {
         for (int pi = 0; pi < ev->n_tools; pi++) {
             fprintf(stdout, "<|tool_response>response:%s{value:<|\"|>%s<|\"|>}<tool_response|>",
-                    ev->tools[pi].tc.func_name, ev->tools[pi].resp ? ev->tools[pi].resp : "");
+                    ev->tools[pi].tc.func_name ? ev->tools[pi].tc.func_name : "",
+                    ev->tools[pi].resp ? ev->tools[pi].resp : "");
         }
         if (ui->think) {
             fputs("\033[2m", stdout);
@@ -2892,8 +2907,8 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         ui->in_tool_call = 0;
         chat_block *tb = chat_log_active_tool(log);
         if (ev->a && tb) {
-            tb->u.tool.tc = ev->tc;
-            tb->u.tool.tr.tc = ev->tc;
+            tool_call_copy(&tb->u.tool.tc, &ev->tc);
+            tool_call_copy(&tb->u.tool.tr.tc, &ev->tc);
             if (!r->st.raw && ui->tty) {
                 int tlines = tool_renderer_render(&tb->u.tool.tr);
                 r->st.total_lines += tlines;
@@ -2923,7 +2938,8 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         for (int i = log->n_blocks - 1; i >= ui->turn_block0 && matched < ev->n_tools; i--) {
             if (log->blocks[i].type == BLK_TOOL && log->blocks[i].u.tool.in_flight) {
                 int pi = ev->n_tools - 1 - matched;
-                log->blocks[i].u.tool.tc = ev->tools[pi].tc;
+                tool_call_copy(&log->blocks[i].u.tool.tc, &ev->tools[pi].tc);
+                tool_call_copy(&log->blocks[i].u.tool.tr.tc, &ev->tools[pi].tc);
                 free(log->blocks[i].u.tool.resp);
                 log->blocks[i].u.tool.resp = ev->tools[pi].resp ? strdup(ev->tools[pi].resp) : NULL;
                 log->blocks[i].u.tool.in_flight = 0;
@@ -4475,22 +4491,23 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                         (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos)) {
                         break;
                     }
-                    tool_call tc;
+                    tool_call tc = { 0 };
                     int parsed = tools_parse_call(tc_buf, &tc);
-                    if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
+                    if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name && tc.func_name[0]) {
                         parsed = 1;
                     }
                     tc_len = 0;
                     tc_buf[0] = 0;
                     if (parsed) {
                         char *res = malloc(65536);
-                        if (!res) break;
+                        if (!res) { tool_call_free(&tc); break; }
                         tools_execute(&tc, res, 65536);
                         turn_step++;
                         int trc = 0;
                         if (fmt.style == LFM_CHAT_GEMMA4) {
                             char thdr[128];
-                            snprintf(thdr, sizeof thdr, "<|tool_response>response:%s{value:<|\"|>", tc.func_name);
+                            snprintf(thdr, sizeof thdr, "<|tool_response>response:%s{value:<|\"|>",
+                                     tc.func_name ? tc.func_name : "");
                             const char *t_texts[4] = {
                                 thdr, res, "<|\"|>}<tool_response|>",
                                 think ? fmt.think_open : ""
@@ -4518,13 +4535,17 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                                                  turn_step, gen, "tool", tc.func_name);
                         }
                         free(res);
+                        tool_call_free(&tc);
                         if (trc) break;
                         in_think = think ? 1 : 0;
                         tail_len = 0;
                         think_tail[0] = 0;
-                    } else if (is_eos) {
-                        hit_eos = 1;
-                        break;
+                    } else {
+                        tool_call_free(&tc);
+                        if (is_eos) {
+                            hit_eos = 1;
+                            break;
+                        }
                     }
                 }
             }

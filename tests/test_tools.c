@@ -34,7 +34,7 @@ static void test_parse(void) {
         "</function>\n"
         "</tool_call>\n";
 
-    tool_call tc;
+    tool_call tc = {0};
     CHECK(tools_parse_call(xml, &tc) == 1);
     CHECK(!strcmp(tc.func_name, "read_file"));
     CHECK(tc.n_params == 3);
@@ -63,25 +63,31 @@ static void test_parse(void) {
     const char *xml_multi =
         "<tool_call>\n<function=read_file>\n<parameter=path>src/model.c</parameter>\n</tool_call>\n"
         "<tool_call>\n<function=read_file>\n<parameter=path>src/tools.h</parameter>\n</tool_call>";
-    tool_call tc1, tc2;
+    tool_call tc1 = {0}, tc2 = {0};
     CHECK(tools_parse_call(xml_multi, &tc1) == 1);
     CHECK(!strcmp(tool_get_param(&tc1, "path", ""), "src/model.c"));
     const char *second = strstr(xml_multi, "</tool_call>") + 12;
     CHECK(tools_parse_call(second, &tc2) == 1);
     CHECK(!strcmp(tool_get_param(&tc2, "path", ""), "src/tools.h"));
+    tool_call_free(&tc);
+    tool_call_free(&tc1);
+    tool_call_free(&tc2);
+}
+
+static void make_tc3(tool_call *tc, const char *fn,
+                     const char *k0, const char *v0,
+                     const char *k1, const char *v1,
+                     const char *k2, const char *v2) {
+    tool_call_free(tc);
+    tool_call_set_func(tc, fn, strlen(fn));
+    if (k0) tool_call_add_param(tc, k0, strlen(k0), v0, strlen(v0));
+    if (k1) tool_call_add_param(tc, k1, strlen(k1), v1, strlen(v1));
+    if (k2) tool_call_add_param(tc, k2, strlen(k2), v2, strlen(v2));
 }
 
 static void test_exec_read_file(void) {
-    tool_call tc;
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "read_file");
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "src/tools.h");
-    strcpy(tc.params[1].name, "start_line");
-    strcpy(tc.params[1].value, "1");
-    strcpy(tc.params[2].name, "end_line");
-    strcpy(tc.params[2].value, "5");
-    tc.n_params = 3;
+    tool_call tc = {0};
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "1", "end_line", "5");
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
@@ -90,19 +96,13 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "6 |") == NULL);
 
     /* Non-existent file */
-    strcpy(tc.params[0].value, "nonexistent_file_12345.xyz");
+    make_tc3(&tc, "read_file", "path", "nonexistent_file_12345.xyz", "start_line", "1", "end_line", "5");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "error") != NULL);
 
     /* end_line omitted on file with >20 lines (src/tools.h has 36 lines) */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "read_file");
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "src/tools.h");
-    strcpy(tc.params[1].name, "start_line");
-    strcpy(tc.params[1].value, "1");
-    tc.n_params = 2;
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "1", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "1 |") != NULL);
@@ -113,13 +113,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "not the whole file") != NULL);
 
     /* end_line = -1 reads whole file (both with start_line omitted and start_line = 1) */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "read_file");
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "src/tools.h");
-    strcpy(tc.params[1].name, "end_line");
-    strcpy(tc.params[1].value, "-1");
-    tc.n_params = 2;
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "end_line", "-1", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
@@ -127,15 +121,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "total lines") == NULL);
 
     /* Negative start_line and end_line: last 5 lines (-5..-1) of 40-line src/tools.h -> lines 36..40 */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "read_file");
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "src/tools.h");
-    strcpy(tc.params[1].name, "start_line");
-    strcpy(tc.params[1].value, "-5");
-    strcpy(tc.params[2].name, "end_line");
-    strcpy(tc.params[2].value, "-1");
-    tc.n_params = 3;
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "    35 |") == NULL);
@@ -144,7 +130,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "total lines") == NULL);
 
     /* Negative slice excluding last line (-5..-2) -> lines 36..39 with has_more notice */
-    strcpy(tc.params[2].value, "-2");
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "    36 |") != NULL);
@@ -153,8 +139,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "lines 36-39 of 40 total lines") != NULL);
 
     /* Negative start_line with omitted end_line (-4 -> 37..40) */
-    tc.n_params = 2;
-    strcpy(tc.params[1].value, "-4");
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "    36 |") == NULL);
@@ -162,17 +147,14 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "    40 | #endif") != NULL);
 
     /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..40) */
-    tc.n_params = 3;
-    strcpy(tc.params[1].value, "-100");
-    strcpy(tc.params[2].value, "-1");
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
     CHECK(strstr(out, "    40 | #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
-    strcpy(tc.params[1].value, "-2");
-    strcpy(tc.params[2].value, "-5");
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-2", "end_line", "-5");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "empty range") != NULL);
@@ -183,15 +165,7 @@ static void test_exec_read_file(void) {
     if (f_nt) {
         fputs("alpha\nbeta\ngamma", f_nt);
         fclose(f_nt);
-        memset(&tc, 0, sizeof tc);
-        strcpy(tc.func_name, "read_file");
-        strcpy(tc.params[0].name, "path");
-        strcpy(tc.params[0].value, tmp_notrail);
-        strcpy(tc.params[1].name, "start_line");
-        strcpy(tc.params[1].value, "-2");
-        strcpy(tc.params[2].name, "end_line");
-        strcpy(tc.params[2].value, "-1");
-        tc.n_params = 3;
+        make_tc3(&tc, "read_file", "path", tmp_notrail, "start_line", "-2", "end_line", "-1");
         memset(out, 0, sizeof out);
         CHECK(tools_execute(&tc, out, sizeof out) == 0);
         CHECK(strstr(out, "     1 | alpha") == NULL);
@@ -201,11 +175,7 @@ static void test_exec_read_file(void) {
     }
 
     /* Binary file: ELF binary */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "read_file");
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "bin/lfmolith");
-    tc.n_params = 1;
+    make_tc3(&tc, "read_file", "path", "bin/lfmolith", NULL, NULL, NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "binary file") != NULL);
@@ -220,26 +190,19 @@ static void test_exec_read_file(void) {
         const unsigned char png_hdr[] = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
         fwrite(png_hdr, 1, sizeof(png_hdr) - 1, f_png);
         fclose(f_png);
-        memset(&tc, 0, sizeof tc);
-        strcpy(tc.func_name, "read_file");
-        strcpy(tc.params[0].name, "path");
-        strcpy(tc.params[0].value, tmp_png);
-        tc.n_params = 1;
+        make_tc3(&tc, "read_file", "path", tmp_png, NULL, NULL, NULL, NULL);
         memset(out, 0, sizeof out);
         CHECK(tools_execute(&tc, out, sizeof out) != 0);
         CHECK(strstr(out, "binary file") != NULL);
         CHECK(strstr(out, "image/png") != NULL);
         unlink(tmp_png);
     }
+    tool_call_free(&tc);
 }
 
 static void test_exec_glob(void) {
-    tool_call tc;
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "glob_files");
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "src/*.h");
-    tc.n_params = 1;
+    tool_call tc = {0};
+    make_tc3(&tc, "glob_files", "pattern", "src/*.h", NULL, NULL, NULL, NULL);
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
@@ -247,13 +210,7 @@ static void test_exec_glob(void) {
     CHECK(strstr(out, "src/quant.h") != NULL);
 
     /* VCS ignore test: test binaries in tests/ are git-ignored */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "glob_files");
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "test_*");
-    strcpy(tc.params[1].name, "path");
-    strcpy(tc.params[1].value, "tests");
-    tc.n_params = 2;
+    make_tc3(&tc, "glob_files", "pattern", "test_*", "path", "tests", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "tests/test_tools.c") != NULL);
@@ -261,48 +218,30 @@ static void test_exec_glob(void) {
     CHECK(strstr(out, "tests/test_tools\n") == NULL);
 
     /* With include_ignored: true, ignored test binary should appear */
-    strcpy(tc.params[2].name, "include_ignored");
-    strcpy(tc.params[2].value, "true");
-    strcpy(tc.params[3].name, "limit");
-    strcpy(tc.params[3].value, "100");
-    tc.n_params = 4;
+    tool_call_add_param(&tc, "include_ignored", 15, "true", 4);
+    tool_call_add_param(&tc, "limit", 5, "100", 3);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "tests/test_tools.c") != NULL);
     CHECK(strstr(out, "tests/test_tools\n") != NULL);
 
     /* Limit test with hint message */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "glob_files");
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "*.c");
-    strcpy(tc.params[1].name, "limit");
-    strcpy(tc.params[1].value, "3");
-    tc.n_params = 2;
+    make_tc3(&tc, "glob_files", "pattern", "*.c", "limit", "3", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "... [Limit of 3 results reached. Use the 'limit' parameter to see more results if needed]") != NULL);
 
     /* Default limit of 15 */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "glob_files");
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "*.c");
-    tc.n_params = 1;
+    make_tc3(&tc, "glob_files", "pattern", "*.c", NULL, NULL, NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "... [Limit of 15 results reached. Use the 'limit' parameter to see more results if needed]") != NULL);
+    tool_call_free(&tc);
 }
 
 static void test_exec_grep(void) {
-    tool_call tc;
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "grep_files");
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "tools_read_schema");
-    strcpy(tc.params[1].name, "path");
-    strcpy(tc.params[1].value, "src");
-    tc.n_params = 2;
+    tool_call tc = {0};
+    make_tc3(&tc, "grep_files", "pattern", "tools_read_schema", "path", "src", NULL, NULL);
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
@@ -310,28 +249,14 @@ static void test_exec_grep(void) {
     CHECK(strstr(out, "tools_read_schema") != NULL);
 
     /* Regex test: outline markdown headers with ^#+ */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "grep_files");
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "^#+");
-    strcpy(tc.params[1].name, "path");
-    strcpy(tc.params[1].value, "docs/NOTES.md");
-    tc.n_params = 2;
+    make_tc3(&tc, "grep_files", "pattern", "^#+", "path", "docs/NOTES.md", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "docs/NOTES.md:1: # lfmx notes") != NULL);
     CHECK(strstr(out, "## Verified") != NULL);
 
     /* Limit test with hint message */
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "grep_files");
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "include");
-    strcpy(tc.params[1].name, "path");
-    strcpy(tc.params[1].value, "src");
-    strcpy(tc.params[2].name, "limit");
-    strcpy(tc.params[2].value, "5");
-    tc.n_params = 3;
+    make_tc3(&tc, "grep_files", "pattern", "include", "path", "src", "limit", "5");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "... [Limit of 5 results reached. Use the 'limit' parameter to see more results if needed]") != NULL);
@@ -343,27 +268,20 @@ static void test_exec_grep(void) {
         fclose(fign);
 
         /* Default: build/ is ignored by VCS */
-        memset(&tc, 0, sizeof tc);
-        strcpy(tc.func_name, "grep_files");
-        strcpy(tc.params[0].name, "pattern");
-        strcpy(tc.params[0].value, "VCS_IGNORE_MARKER_TEST_12345");
-        strcpy(tc.params[1].name, "path");
-        strcpy(tc.params[1].value, "build");
-        tc.n_params = 2;
+        make_tc3(&tc, "grep_files", "pattern", "VCS_IGNORE_MARKER_TEST_12345", "path", "build", NULL, NULL);
         memset(out, 0, sizeof out);
         CHECK(tools_execute(&tc, out, sizeof out) == 0);
         CHECK(strstr(out, "No matches found") != NULL);
 
         /* include_ignored: true searches build/ */
-        strcpy(tc.params[2].name, "include_ignored");
-        strcpy(tc.params[2].value, "true");
-        tc.n_params = 3;
+        tool_call_add_param(&tc, "include_ignored", 15, "true", 4);
         memset(out, 0, sizeof out);
         CHECK(tools_execute(&tc, out, sizeof out) == 0);
         CHECK(strstr(out, "VCS_IGNORE_MARKER_TEST_12345") != NULL);
 
         unlink("build/test_dummy_ignore.txt");
     }
+    tool_call_free(&tc);
 }
 
 static void test_gemma4_tools_and_fmt(void) {
@@ -387,7 +305,7 @@ static void test_gemma4_tools_and_fmt(void) {
     const char *g4_call =
         "<|channel>thought\nLet me check.<channel|>"
         "<|tool_call>call:grep_files{include_ignored:false,limit:5,path:<|\"|>src,tools<|\"|>,pattern:<|\"|>a\"b\\c<|\"|>}<tool_call|>";
-    tool_call tc;
+    tool_call tc = {0};
     CHECK(tools_parse_call(g4_call, &tc) == 1);
     CHECK(!strcmp(tc.func_name, "grep_files"));
     CHECK(tc.n_params == 4);
@@ -418,6 +336,7 @@ static void test_gemma4_tools_and_fmt(void) {
     CHECK(tc.n_params == 2);
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "a,b"));
     CHECK(!strcmp(tool_get_param(&tc, "limit", ""), "3"));
+    tool_call_free(&tc);
 }
 
 static void test_qwen35_tools_and_fmt(void) {
@@ -447,16 +366,17 @@ static void test_qwen35_tools_and_fmt(void) {
         "</parameter>\n"
         "</function>\n"
         "</tool_call>";
-    tool_call tc;
+    tool_call tc = {0};
     CHECK(tools_parse_call(qwen_call, &tc) == 1);
     CHECK(!strcmp(tc.func_name, "read_file"));
     CHECK(tc.n_params == 2);
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/chat_fmt.h"));
     CHECK(!strcmp(tool_get_param(&tc, "start_line", ""), "1"));
+    tool_call_free(&tc);
 }
 
 static void test_streaming_partial_tags_and_abort(void) {
-    tool_call tc;
+    tool_call tc = {0};
 
     /* Partial XML closing tag prefixes must not leave trailing newline or </... in value */
     const char *xml_p1 = "<tool_call>\n<function=glob_files>\n<parameter=pattern>\n**/*\n</";
@@ -494,16 +414,43 @@ static void test_streaming_partial_tags_and_abort(void) {
     /* Abort flag stops read/glob/grep cleanly */
     volatile sig_atomic_t ab = 1;
     tools_set_abort(&ab);
-    memset(&tc, 0, sizeof tc);
-    strcpy(tc.func_name, "glob_files");
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "**/*");
-    tc.n_params = 1;
+    make_tc3(&tc, "glob_files", "pattern", "**/*", NULL, NULL, NULL, NULL);
     char out[4096];
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == -1);
     CHECK(strstr(out, "[aborted]") != NULL);
     tools_set_abort(NULL);
+    tool_call_free(&tc);
+}
+
+static void test_dynamic_tool_params(void) {
+    char *big = malloc(12000);
+    CHECK(big != NULL);
+    int pos = snprintf(big, 12000, "<tool_call>\n<function=edit_file>\n");
+    for (int i = 0; i < 20; i++) {
+        pos += snprintf(big + pos, (size_t)(12000 - pos), "<parameter=k%d>v%d</parameter>\n", i, i);
+    }
+    pos += snprintf(big + pos, (size_t)(12000 - pos), "<parameter=replacement>");
+    for (int i = 0; i < 4096; i++) big[pos++] = 'A';
+    pos += snprintf(big + pos, (size_t)(12000 - pos), "</parameter>\n</tool_call>");
+
+    tool_call tc = {0};
+    CHECK(tools_parse_call(big, &tc) == 1);
+    CHECK(!strcmp(tc.func_name, "edit_file"));
+    CHECK(tc.n_params == 21);
+    CHECK(!strcmp(tool_get_param(&tc, "k19", ""), "v19"));
+    const char *rep = tool_get_param(&tc, "replacement", "");
+    CHECK((int)strlen(rep) == 4096);
+    CHECK(rep[0] == 'A' && rep[4095] == 'A');
+
+    tool_call cp = {0};
+    CHECK(tool_call_copy(&cp, &tc) == 0);
+    CHECK(cp.n_params == 21);
+    CHECK((int)strlen(tool_get_param(&cp, "replacement", "")) == 4096);
+
+    tool_call_free(&tc);
+    tool_call_free(&cp);
+    free(big);
 }
 
 int main(void) {
@@ -515,5 +462,6 @@ int main(void) {
     test_gemma4_tools_and_fmt();
     test_qwen35_tools_and_fmt();
     test_streaming_partial_tags_and_abort();
+    test_dynamic_tool_params();
     DONE("test_tools");
 }

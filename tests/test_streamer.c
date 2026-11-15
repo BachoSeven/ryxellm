@@ -246,7 +246,7 @@ static void test_streaming_reasoning(void) {
 static void test_streaming_tool_call(void) {
     /* Test streaming XML parsing */
     const char *tc_xml = "<tool_call>\n<function=read_file>\n<parameter=path>src/main.c</parameter>\n<parameter=start_line>1</parameter>\n</tool_call>";
-    tool_call tc;
+    tool_call tc = { 0 };
     int ok = tools_parse_streaming(tc_xml, &tc);
     CHECK(ok == 1);
     CHECK(!strcmp(tc.func_name, "read_file"));
@@ -255,6 +255,7 @@ static void test_streaming_tool_call(void) {
     CHECK(!strcmp(tc.params[0].value, "src/main.c"));
     CHECK(!strcmp(tc.params[1].name, "start_line"));
     CHECK(!strcmp(tc.params[1].value, "1"));
+    tool_call_free(&tc);
 
     /* Test response preview formatting (4+4 lines, not dimmed) */
     char preview[1024];
@@ -393,16 +394,11 @@ static void test_display_modes(void) {
     FILE *mem = open_memstream(&buf, &sz);
     CHECK(mem != NULL);
 
-    tool_call tc;
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "read_file", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "src/main.c");
-    strcpy(tc.params[1].name, "start_line");
-    strcpy(tc.params[1].value, "10");
-    strcpy(tc.params[2].name, "end_line");
-    strcpy(tc.params[2].value, "25");
-    tc.n_params = 3;
+    tool_call tc = { 0 };
+    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
+    tool_call_add_param(&tc, "start_line", 10, "10", 2);
+    tool_call_add_param(&tc, "end_line", 8, "25", 2);
 
     render_compact_tool_line(mem, &tc, "line 1\nline 2\nline 3\n");
     fflush(mem);
@@ -417,8 +413,11 @@ static void test_display_modes(void) {
     /* read_file with end_line=-1 (whole file and negative slice) */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    strcpy(tc.params[1].value, "1");
-    strcpy(tc.params[2].value, "-1");
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
+    tool_call_add_param(&tc, "start_line", 10, "1", 1);
+    tool_call_add_param(&tc, "end_line", 8, "-1", 2);
     render_compact_tool_line(mem, &tc, "line 1\nline 2\n");
     fflush(mem);
     CHECK(strstr(buf, "src/main.c\033[0m \033[2m(2 lines)") != NULL);
@@ -427,8 +426,11 @@ static void test_display_modes(void) {
 
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    strcpy(tc.params[1].value, "-10");
-    strcpy(tc.params[2].value, "-1");
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
+    tool_call_add_param(&tc, "start_line", 10, "-10", 3);
+    tool_call_add_param(&tc, "end_line", 8, "-1", 2);
     render_compact_tool_line(mem, &tc, "line 1\nline 2\n");
     fflush(mem);
     CHECK(strstr(buf, ":-10..EOF") != NULL);
@@ -438,13 +440,10 @@ static void test_display_modes(void) {
     /* glob_files */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "glob_files", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "*.c");
-    strcpy(tc.params[1].name, "path");
-    strcpy(tc.params[1].value, "src");
-    tc.n_params = 2;
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "glob_files", 10);
+    tool_call_add_param(&tc, "pattern", 7, "*.c", 3);
+    tool_call_add_param(&tc, "path", 4, "src", 3);
     render_compact_tool_line(mem, &tc, "src/main.c\nsrc/engine.c\n");
     fflush(mem);
     CHECK(strstr(buf, "glob_files") != NULL);
@@ -453,6 +452,7 @@ static void test_display_modes(void) {
     CHECK(strstr(buf, "(2 files)") != NULL);
     fclose(mem);
     free(buf);
+    tool_call_free(&tc);
 
     /* grep_files */
     buf = NULL;

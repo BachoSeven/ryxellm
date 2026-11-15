@@ -1132,7 +1132,7 @@ static inline void tool_sanitize_inline(const char *src, char *dst, size_t cap, 
 
 static inline void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
     char fn_buf[96];
-    tool_sanitize_inline(tc->func_name[0] ? tc->func_name : "tool", fn_buf, sizeof fn_buf, 64);
+    tool_sanitize_inline((tc->func_name && tc->func_name[0]) ? tc->func_name : "tool", fn_buf, sizeof fn_buf, 64);
     const char *fn = fn_buf[0] ? fn_buf : "tool";
     fputs("\033[32m●\033[0m \033[1m", out);
     fputs(fn, out);
@@ -1338,7 +1338,7 @@ static inline int tool_renderer_render(tool_renderer *tr) {
     if (mode == DISPLAY_MODE_COMPACT) {
         int lines = 0;
         char fn_buf[96];
-        tool_sanitize_inline(tr->tc.func_name[0] ? tr->tc.func_name : "...", fn_buf, sizeof fn_buf, 64);
+        tool_sanitize_inline((tr->tc.func_name && tr->tc.func_name[0]) ? tr->tc.func_name : "...", fn_buf, sizeof fn_buf, 64);
         const char *fn = fn_buf[0] ? fn_buf : "...";
         if (tr->in_flight && !tr->full_resp) {
             int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn)) + 4;
@@ -1374,7 +1374,7 @@ static inline int tool_renderer_render(tool_renderer *tr) {
 
     /* Line 1: circle + tool name + short parameters inline */
     char fn_buf[96];
-    tool_sanitize_inline(tr->tc.func_name[0] ? tr->tc.func_name : "...", fn_buf, sizeof fn_buf, 64);
+    tool_sanitize_inline((tr->tc.func_name && tr->tc.func_name[0]) ? tr->tc.func_name : "...", fn_buf, sizeof fn_buf, 64);
     const char *fn = fn_buf[0] ? fn_buf : "...";
     int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn));
     if (tr->in_flight) {
@@ -1475,7 +1475,7 @@ static inline int streamer_render_tool_call_ex(FILE *out, int cols, display_mode
     if (max_w < 10) max_w = 10;
     int lines = 0;
     char fn_buf[96];
-    tool_sanitize_inline(tc->func_name[0] ? tc->func_name : "tool", fn_buf, sizeof fn_buf, 64);
+    tool_sanitize_inline((tc->func_name && tc->func_name[0]) ? tc->func_name : "tool", fn_buf, sizeof fn_buf, 64);
     const char *fn = fn_buf[0] ? fn_buf : "tool";
     int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn));
     fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
