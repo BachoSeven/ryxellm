@@ -513,6 +513,7 @@ struct lfm_vision {
     const float *mm0_b, *mm2_b;
     void (*prog_cb)(void *user, int step, int total);
     void *prog_user;
+    const volatile sig_atomic_t *abort_flag;
 };
 
 static int bind_vis_mat(const gguf_file *gf, const char *name, int in, int out, vis_mat *m) {
@@ -693,6 +694,10 @@ void lfm_vision_set_progress(lfm_vision *v, void (*cb)(void *user, int step, int
     if (!v) return;
     v->prog_cb = cb;
     v->prog_user = user;
+}
+
+void lfm_vision_set_abort(lfm_vision *v, const volatile sig_atomic_t *abort_flag) {
+    if (v) v->abort_flag = abort_flag;
 }
 
 int lfm_vision_proj_dim(const lfm_vision *v) { return v ? v->proj_dim : 0; }
@@ -1182,6 +1187,11 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
     if (v->prog_cb) v->prog_cb(v->prog_user, 1, prog_total);
 
     for (int l = 0; l < v->n_layer; l++) {
+        if (v->abort_flag && *v->abort_flag) {
+            free(x); free(b0); free(b1); free(b2); free(b3);
+            free(merged); free(mm_h); free(aq); free(tmp);
+            return -3;
+        }
         const vis_layer *L = &v->layers[l];
         if (L->is_conv) {
             vis_linear(v->pool, &L->conv_in, NULL, x, L->ln1, v->eps, aq, tmp, np, b0);

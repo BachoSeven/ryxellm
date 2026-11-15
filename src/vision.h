@@ -1,6 +1,7 @@
 /* Vision encoder and multimodal projector (LFM3-VL / clip.vision.projector_type = lfm3vl). */
 #ifndef LFMX_VISION_H
 #define LFMX_VISION_H
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,6 +27,7 @@ void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
                             int *dst_w, int *dst_h, int *n_vis_tokens);
 void lfm_vision_set_max_size(lfm_vision *v, int max_dim); /* <=0 disables cap */
 void lfm_vision_set_progress(lfm_vision *v, void (*cb)(void *user, int step, int total), void *user);
+void lfm_vision_set_abort(lfm_vision *v, const volatile sig_atomic_t *abort_flag);
 
 /* Encodes image into [*n_tokens_out x projection_dim] float embeddings (caller frees *embd_out). */
 int  lfm_vision_encode(lfm_vision *v, const lfm_image *img,

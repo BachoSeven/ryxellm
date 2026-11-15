@@ -66,6 +66,7 @@ struct lfm_session {
     float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
     int max_chunks;
     uint64_t *ph;              /* prefix hashes, cap+1 */
+    const volatile sig_atomic_t *abort_flag;
     /* Speculative MTP runtime state */
     int mtp_on;
     int mtp_cap, mtp_pos;

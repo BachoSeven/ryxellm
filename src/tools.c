@@ -5,7 +5,19 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <glob.h>
+#include <poll.h>
 #include <regex.h>
+#include <signal.h>
+
+static const volatile sig_atomic_t *g_tools_abort = NULL;
+
+void tools_set_abort(const volatile sig_atomic_t *flag) {
+    g_tools_abort = flag;
+}
+
+static inline int tools_aborted(void) {
+    return g_tools_abort && *g_tools_abort;
+}
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,6 +124,45 @@ static void trim_quotes(char *s) {
         s[len - 1] = 0;
         memmove(s, s + 1, len - 1);
     }
+}
+
+/* Trim any trailing proper prefix of expected closing tags during streaming. */
+static void trim_partial_tag_suffix(char *s, const char * const *tags, int n_tags) {
+    if (!s || !*s) return;
+    size_t len = strlen(s);
+    size_t best_cut = 0;
+    for (int i = 0; i < n_tags; i++) {
+        const char *tag = tags[i];
+        size_t tlen = strlen(tag);
+        size_t max_k = tlen - 1;
+        if (max_k > len) max_k = len;
+        for (size_t k = max_k; k >= 1; k--) {
+            if (!memcmp(s + len - k, tag, k)) {
+                if (k > best_cut) best_cut = k;
+                break;
+            }
+        }
+    }
+    if (best_cut > 0) {
+        s[len - best_cut] = 0;
+    }
+}
+
+static size_t clamp_partial_tag_span(const char *s, size_t len, const char * const *tags, int n_tags) {
+    size_t best_cut = 0;
+    for (int i = 0; i < n_tags; i++) {
+        const char *tag = tags[i];
+        size_t tlen = strlen(tag);
+        size_t max_k = tlen - 1;
+        if (max_k > len) max_k = len;
+        for (size_t k = max_k; k >= 1; k--) {
+            if (!memcmp(s + len - k, tag, k)) {
+                if (k > best_cut) best_cut = k;
+                break;
+            }
+        }
+    }
+    return len - best_cut;
 }
 
 /* ---------- Gemma-4 DSL tool-call parser: call:fn{k:<|"|>v<|"|>,n:123} ---------- */
@@ -298,6 +349,10 @@ static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
         const char *close = memmem(start, (size_t)(end - start), "<tool_call|>", 12);
         if (!close && !streaming) return 0;
         if (close) end = close;
+        else if (streaming && end > start) {
+            const char * const g4_end_tags[] = { "<tool_call|>" };
+            end = start + clamp_partial_tag_span(start, (size_t)(end - start), g4_end_tags, 1);
+        }
     }
     gemma4_trim_span(&start, &end);
     if ((size_t)(end - start) < 5 || memcmp(start, "call:", 5) != 0) return 0;
@@ -366,7 +421,13 @@ static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
             const char *raw_s = vs, *raw_e = ve;
             if (is_str && (size_t)(raw_e - raw_s) >= 5 && !memcmp(raw_s, "<|\"|>", 5)) {
                 raw_s += 5;
-                if ((size_t)(raw_e - raw_s) >= 5 && !memcmp(raw_e - 5, "<|\"|>", 5)) raw_e -= 5;
+                if ((size_t)(raw_e - raw_s) >= 5 && !memcmp(raw_e - 5, "<|\"|>", 5)) {
+                    raw_e -= 5;
+                } else if (streaming && raw_e > raw_s) {
+                    const char * const g4_str_tags[] = { "<|\"|>", "<tool_call|>" };
+                    raw_e = raw_s + clamp_partial_tag_span(raw_s, (size_t)(raw_e - raw_s), g4_str_tags, 2);
+                    gemma4_trim_span(&raw_s, &raw_e);
+                }
             } else {
                 gemma4_trim_span(&raw_s, &raw_e);
                 if ((size_t)(raw_e - raw_s) >= 2 && raw_s[0] == '"' && raw_e[-1] == '"') {
@@ -545,6 +606,10 @@ int tools_parse_streaming(const char *text, tool_call *call) {
                     if (val_len >= sizeof tp->value) val_len = sizeof tp->value - 1;
                     memcpy(tp->value, val_start, val_len);
                     tp->value[val_len] = 0;
+                    if (!tc_end) {
+                        const char * const xml_tags[] = { "</parameter>", "</function>", "</tool_call>", "<parameter" };
+                        trim_partial_tag_suffix(tp->value, xml_tags, 4);
+                    }
                     trim_quotes(tp->value);
                     break;
                 }
@@ -818,7 +883,7 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     ssize_t len;
     int lines_returned = 0;
     int has_more = 0;
-    while ((len = getline(&line, &lcap, f)) >= 0) {
+    while (!tools_aborted() && (len = getline(&line, &lcap, f)) >= 0) {
         line_no++;
         if (line_no < start) continue;
         if (line_no > end) {
@@ -866,6 +931,11 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     }
     free(line);
     fclose(f);
+
+    if (tools_aborted()) {
+        snprintf(out, cap, "[aborted]\n");
+        return -1;
+    }
 
     if (pos == 0) {
         snprintf(out, cap, "[empty file or start_line %d beyond end of file (%d lines)]\n", start, total_lines);
@@ -953,7 +1023,18 @@ static int git_list_files(const char *subpath, char ***out_files, int *out_count
     char *line = NULL;
     size_t lcap = 0;
     ssize_t len;
-    while ((len = getline(&line, &lcap, f)) >= 0) {
+    int aborted = 0;
+    for (;;) {
+        if (tools_aborted()) { aborted = 1; break; }
+        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 25);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (tools_aborted()) { aborted = 1; break; }
+            continue;
+        }
+        len = getline(&line, &lcap, f);
+        if (len < 0) break;
         while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n'))
             line[--len] = 0;
         if (len == 0) continue;
@@ -968,9 +1049,12 @@ static int git_list_files(const char *subpath, char ***out_files, int *out_count
     free(line);
     fclose(f);
 
+    if (aborted) {
+        kill(pid, SIGTERM);
+    }
     int status = 0;
     waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (aborted || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         for (int i = 0; i < count; i++) free(files[i]);
         free(files);
         return -1;
@@ -998,11 +1082,11 @@ typedef struct {
 } glob_walk_ctx;
 
 static void recursive_walk(const char *dir_path, const char *pattern, glob_walk_ctx *ctx) {
-    if (ctx->count >= ctx->max) return;
+    if (ctx->count >= ctx->max || tools_aborted()) return;
     DIR *d = opendir(dir_path);
     if (!d) return;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    while ((de = readdir(d)) != NULL && !tools_aborted()) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         if (!ctx->include_ignored) {
             if (!strcmp(de->d_name, ".git") || !strcmp(de->d_name, "build") || !strcmp(de->d_name, "bin")) continue;
@@ -1066,8 +1150,15 @@ static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
         }
     }
 
-    if (!did_git) {
+    if (!did_git && !tools_aborted()) {
         recursive_walk(base_dir, pattern, &ctx);
+    }
+
+    if (tools_aborted()) {
+        for (int i = 0; i < ctx.count; i++) free(ctx.paths[i]);
+        free(ctx.paths);
+        snprintf(out, cap, "[aborted]\n");
+        return -1;
     }
 
     size_t pos = 0;
@@ -1112,7 +1203,7 @@ static void grep_file(const char *path, grep_ctx *gc) {
     size_t lcap = 0;
     ssize_t len;
     int line_no = 0;
-    while ((len = getline(&line, &lcap, f)) >= 0 && gc->count < gc->max) {
+    while (!tools_aborted() && (len = getline(&line, &lcap, f)) >= 0 && gc->count < gc->max) {
         line_no++;
         while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = 0;
         int match = 0;
@@ -1135,7 +1226,7 @@ static void grep_file(const char *path, grep_ctx *gc) {
 }
 
 static void grep_walk(const char *path, grep_ctx *gc, int include_ignored) {
-    if (gc->count >= gc->max) return;
+    if (gc->count >= gc->max || tools_aborted()) return;
     struct stat st;
     if (lstat(path, &st) != 0) return;
     if (S_ISREG(st.st_mode)) {
@@ -1144,7 +1235,7 @@ static void grep_walk(const char *path, grep_ctx *gc, int include_ignored) {
         DIR *d = opendir(path);
         if (!d) return;
         struct dirent *de;
-        while ((de = readdir(d)) != NULL && gc->count < gc->max) {
+        while (!tools_aborted() && (de = readdir(d)) != NULL && gc->count < gc->max) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
             if (!strcmp(de->d_name, ".git")) continue;
             if (!include_ignored && (!strcmp(de->d_name, "build") || !strcmp(de->d_name, "bin"))) continue;
@@ -1197,11 +1288,16 @@ static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
         }
     }
 
-    if (!did_git) {
+    if (!did_git && !tools_aborted()) {
         grep_walk(path, &gc, include_ignored);
     }
 
     if (is_re) regfree(&re);
+
+    if (tools_aborted()) {
+        snprintf(out, cap, "[aborted]\n");
+        return -1;
+    }
 
     if (gc.count == 0) {
         snprintf(out, cap, "No matches found for '%s' in %s\n", pattern, path);
@@ -1213,6 +1309,10 @@ static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
 }
 
 int tools_execute(const tool_call *call, char *out, size_t cap) {
+    if (tools_aborted()) {
+        snprintf(out, cap, "[aborted]\n");
+        return -1;
+    }
     if (!strcmp(call->func_name, "read_file")) {
         return exec_read_file(call, out, cap);
     } else if (!strcmp(call->func_name, "glob_files")) {

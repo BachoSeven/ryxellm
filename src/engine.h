@@ -2,6 +2,7 @@
 #ifndef LFMX_ENGINE_H
 #define LFMX_ENGINE_H
 #include "model.h"
+#include <signal.h>
 #include <stdint.h>
 
 typedef struct lfm_engine lfm_engine;
@@ -32,8 +33,9 @@ int          lfm_session_batch(const lfm_session *s);
 size_t       lfm_session_state_bytes(const lfm_session *s);   /* allocated KV + conv state */
 
 /* Feeds n >= 1 tokens at the current position. If logits != NULL it receives n_vocab floats for the
- * last token. Returns 0, or negative: -1 bad argument/token id, -2 context overflow. On error the
- * session is unchanged. */
+ * last token. Returns 0, or negative: -1 bad argument/token id, -2 context overflow, -3 aborted.
+ * On error the session is unchanged. */
+void lfm_session_set_abort(lfm_session *s, const volatile sig_atomic_t *abort_flag);
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);
 
 /* Feeds n >= 1 pre-computed embeddings [n x n_embd] at the current position. */

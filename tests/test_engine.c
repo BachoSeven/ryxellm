@@ -230,6 +230,28 @@ static void test_dynamic_batch(void) {
     lfm_engine_free(ed);
 }
 
+static void test_abort(void) {
+    lfm_engine *e = mk_engine(1, 0);
+    lfm_session *s = lfm_session_new(e, 64);
+    float *lg = malloc(sizeof(float) * M.cfg.n_vocab);
+    int32_t prompt[16];
+    for (int i = 0; i < 16; i++) prompt[i] = (i % (M.cfg.n_vocab - 3)) + 3;
+
+    volatile sig_atomic_t ab = 1;
+    lfm_session_set_abort(s, &ab);
+    CHECK(lfm_forward(s, prompt, 16, lg) == -3);
+    CHECK(lfm_session_pos(s) == 0);
+
+    ab = 0;
+    CHECK(lfm_forward(s, prompt, 16, lg) == 0);
+    CHECK(lfm_session_pos(s) == 16);
+
+    lfm_session_set_abort(s, NULL);
+    free(lg);
+    lfm_session_free(s);
+    lfm_engine_free(e);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -237,7 +259,7 @@ int main(void) {
     make_tokens();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
-    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch();
+    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch(); test_abort();
     lfm_model_close(&M); remove(PATH);
     DONE("test_engine");
 }
