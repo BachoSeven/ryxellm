@@ -2001,22 +2001,55 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
 }
 
 typedef struct {
+    lfm_ckpt *ck;
+    int tok_hist_len;
+} chat_ckpt_entry;
+
+typedef struct {
     pthread_t thr;
-    chat_worker_args wargs;
+    chat_turn_worker_args wargs;
     chat_ev_q evq;
     int ev_pipe[2];
     volatile sig_atomic_t abort_flag;
+    int n_staged_copy;
+    int turn_start_idx;
 } active_turn_t;
 
-static void join_pending_turn(active_turn_t **pt, lfm_session *s) {
+static void join_pending_turn(active_turn_t **pt, lfm_session *s, chat_state *cs,
+                              int *n_staged, chat_ckpt_entry **history, int *n_hist,
+                              int *cap_hist, int keep_turn) {
     if (!pt || !*pt) return;
     active_turn_t *t = *pt;
     t->abort_flag = 1;
     pthread_join(t->thr, NULL);
     lfm_session_set_abort(s, &g_stop);
+    chat_ev_node *rem = chat_ev_q_pop_all(&t->evq);
+    while (rem) {
+        chat_ev_node *nxt = rem->next;
+        chat_ev_node_free(rem);
+        rem = nxt;
+    }
     chat_ev_q_destroy(&t->evq);
     close(t->ev_pipe[0]);
     close(t->ev_pipe[1]);
+    *n_staged = t->n_staged_copy;
+    if (t->wargs.outcome != TURN_OUTCOME_ABORTED_PREFILL &&
+        t->wargs.outcome != TURN_OUTCOME_ERR_PREFILL) {
+        if (keep_turn) {
+            chat_log_push_turn(&cs->log, t->turn_start_idx);
+            LFM_DA_RESERVE(*history, *cap_hist, *n_hist + 1);
+            if (*n_hist < *cap_hist && *history) {
+                (*history)[*n_hist].tok_hist_len = t->wargs.pre_turn_hist_len;
+                (*history)[(*n_hist)++].ck = t->wargs.turn_ck;
+            } else {
+                lfm_ckpt_free(t->wargs.turn_ck);
+            }
+        } else {
+            lfm_ckpt_free(t->wargs.turn_ck);
+        }
+    } else if (t->wargs.turn_ck) {
+        lfm_ckpt_free(t->wargs.turn_ck);
+    }
     free(t);
     *pt = NULL;
 }
@@ -2082,10 +2115,6 @@ int cmd_chat(lfm_model *m, const opts *o) {
     g_chat_ctx = &cs;
     atexit(chat_term_restore);
 
-    typedef struct {
-        lfm_ckpt *ck;
-        int tok_hist_len;
-    } chat_ckpt_entry;
     chat_ckpt_entry *history = NULL;
     int n_hist = 0, cap_hist = 0;
 
@@ -2190,6 +2219,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             }
             line = readline("\001\033[1;32m\002▶ \001\033[0m\002");
             if (g_stop || !line) {
+                join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
                 free(line);
                 fputc('\n', stdout);
                 break;
@@ -2197,7 +2227,11 @@ int cmd_chat(lfm_model *m, const opts *o) {
         } else {
             size_t lcap = 0;
             ssize_t ll = getline(&line, &lcap, stdin);
-            if (g_stop || ll < 0) { free(line); break; }
+            if (g_stop || ll < 0) {
+                join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
+                free(line);
+                break;
+            }
             while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
         }
         int term_cols = streamer_get_terminal_cols();
@@ -2213,7 +2247,11 @@ int cmd_chat(lfm_model *m, const opts *o) {
         }
         if (tty) add_history(line);
 
-        if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) { free(line); break; }
+        if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) {
+            join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
+            free(line);
+            break;
+        }
 
         int lines_count_pre = cs.r.lines.count;
         int conv_lines_pre = cs.r.conv_lines;
@@ -2256,7 +2294,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/reset") || !strcmp(line, "/clear")) {
-            join_pending_turn(&pending_turn, s);
+            join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
             free(line);
             clear_staged_images(staged_imgs, &n_staged);
             while (n_hist > 0) lfm_ckpt_free(history[--n_hist].ck);
@@ -2276,7 +2314,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/undo")) {
-            join_pending_turn(&pending_turn, s);
+            join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
             free(line);
             if (n_hist > 0) {
                 n_hist--;
@@ -2335,6 +2373,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/spec") || !strncmp(line, "/spec ", 6)) {
+            join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
             int val = !strcmp(line, "/spec") ? !(cs.ngram || cs.mtp) : parse_bool(line + 6);
             free(line);
             cs.ngram = val;
@@ -2365,6 +2404,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/ngram") || !strncmp(line, "/ngram ", 7)) {
+            join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
             int val = !strcmp(line, "/ngram") ? !cs.ngram : parse_bool(line + 7);
             free(line);
             cs.ngram = val;
@@ -2379,6 +2419,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/mtp") || !strncmp(line, "/mtp ", 5)) {
+            join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
             int val = !strcmp(line, "/mtp") ? !cs.mtp : parse_bool(line + 5);
             free(line);
             if (val) {
@@ -2405,6 +2446,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/image") || !strncmp(line, "/image ", 7)) {
+            join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
             const char *arg = (!strcmp(line, "/image")) ? "" : line + 7;
             while (*arg == ' ') arg++;
             char ibuf[1280] = { 0 };
@@ -2462,23 +2504,34 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
 
+        join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
+
         int turn_start_idx = cs.log.n_blocks;
         log_add_user(&cs.log, line);
 
         lfm_ckpt *turn_ck = lfm_ckpt_save(s);
 
-        int ev_pipe[2] = { -1, -1 };
-        if (make_nonblock_pipe(ev_pipe) != 0) {
+        active_turn_t *turn = calloc(1, sizeof *turn);
+        if (!turn) {
+            free(line);
+            chat_log_truncate(&cs.log, turn_start_idx);
+            lfm_ckpt_free(turn_ck);
+            fprintf(stderr, "out of memory\n");
+            break;
+        }
+        turn->ev_pipe[0] = turn->ev_pipe[1] = -1;
+        if (make_nonblock_pipe(turn->ev_pipe) != 0) {
+            free(turn);
             free(line);
             chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
             fprintf(stderr, "error: pipe allocation failed\n");
             break;
         }
-        chat_ev_q evq;
-        chat_ev_q_init(&evq, ev_pipe[1]);
+        chat_ev_q_init(&turn->evq, turn->ev_pipe[1]);
+        turn->n_staged_copy = n_staged;
+        turn->turn_start_idx = turn_start_idx;
 
-        volatile sig_atomic_t turn_abort = 0;
         chat_ui_turn_state ui;
         memset(&ui, 0, sizeof ui);
         ui.cs = &cs;
@@ -2501,47 +2554,45 @@ int cmd_chat(lfm_model *m, const opts *o) {
         if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
         if (tty) chat_term_enter_raw();
 
-        chat_turn_worker_args wargs;
-        memset(&wargs, 0, sizeof wargs);
-        wargs.m = m;
-        wargs.s = s;
-        wargs.tk = tk;
-        wargs.vis = vis;
-        wargs.sp = &sp;
-        wargs.lg = lg;
-        wargs.spec_lg = spec_lg;
-        wargs.conv_snaps = conv_snaps;
-        wargs.conv_bytes = conv_bytes;
-        wargs.cs = &cs;
-        wargs.fmt = &fmt;
-        wargs.ctx = ctx;
-        wargs.think = think;
-        wargs.tty = tty;
-        wargs.has_tools = has_tools;
-        wargs.tc_start_tok = tc_start_tok;
-        wargs.tc_end_tok = tc_end_tok;
-        wargs.tc_yield_tok = tc_yield_tok;
-        wargs.ngram_on = cs.ngram;
-        wargs.mtp_on = cs.mtp;
-        wargs.ngram = ngram;
-        wargs.max_draft = max_draft;
-        wargs.max_mtp = max_mtp;
-        wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
-        wargs.line = line;
-        wargs.staged_imgs = staged_imgs;
-        wargs.n_staged = &n_staged;
-        wargs.turn_ck = turn_ck;
-        wargs.pre_turn_sp = sp;
-        wargs.pre_turn_hist_len = cs.tok_hist_len;
-        wargs.abort_flag = &turn_abort;
-        wargs.q = &evq;
+        turn->wargs.m = m;
+        turn->wargs.s = s;
+        turn->wargs.tk = tk;
+        turn->wargs.vis = vis;
+        turn->wargs.sp = &sp;
+        turn->wargs.lg = lg;
+        turn->wargs.spec_lg = spec_lg;
+        turn->wargs.conv_snaps = conv_snaps;
+        turn->wargs.conv_bytes = conv_bytes;
+        turn->wargs.cs = &cs;
+        turn->wargs.fmt = &fmt;
+        turn->wargs.ctx = ctx;
+        turn->wargs.think = think;
+        turn->wargs.tty = tty;
+        turn->wargs.has_tools = has_tools;
+        turn->wargs.tc_start_tok = tc_start_tok;
+        turn->wargs.tc_end_tok = tc_end_tok;
+        turn->wargs.tc_yield_tok = tc_yield_tok;
+        turn->wargs.ngram_on = cs.ngram;
+        turn->wargs.mtp_on = cs.mtp;
+        turn->wargs.ngram = ngram;
+        turn->wargs.max_draft = max_draft;
+        turn->wargs.max_mtp = max_mtp;
+        turn->wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
+        turn->wargs.line = line;
+        turn->wargs.staged_imgs = staged_imgs;
+        turn->wargs.n_staged = &turn->n_staged_copy;
+        turn->wargs.turn_ck = turn_ck;
+        turn->wargs.pre_turn_sp = sp;
+        turn->wargs.pre_turn_hist_len = cs.tok_hist_len;
+        turn->wargs.abort_flag = &turn->abort_flag;
+        turn->wargs.q = &turn->evq;
 
-        pthread_t worker_thr;
-        int thr_err = pthread_create(&worker_thr, NULL, chat_worker_fn, &wargs);
+        int thr_err = pthread_create(&turn->thr, NULL, chat_worker_fn, &turn->wargs);
         if (thr_err != 0) {
             if (tty) chat_term_restore();
-            chat_ev_q_destroy(&evq);
-            close(ev_pipe[0]); close(ev_pipe[1]);
+            chat_ev_q_destroy(&turn->evq);
+            close(turn->ev_pipe[0]); close(turn->ev_pipe[1]);
+            free(turn);
             free(line);
             chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
@@ -2555,7 +2606,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             struct pollfd pfds[3];
             int nfds = 0;
             int idx_ev = nfds++;
-            pfds[idx_ev].fd = ev_pipe[0];
+            pfds[idx_ev].fd = turn->ev_pipe[0];
             pfds[idx_ev].events = POLLIN;
             pfds[idx_ev].revents = 0;
 
@@ -2605,7 +2656,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             }
 
             if (got_interrupt && !ui_interrupted) {
-                turn_abort = 1;
+                turn->abort_flag = 1;
                 ui_interrupted = 1;
                 if (ui.in_gen_phase) {
                     chat_block *ab = (!cs.r.st.raw && tty && ui.in_tool_call) ? chat_log_active_tool(&cs.log) : NULL;
@@ -2624,12 +2675,13 @@ int cmd_chat(lfm_model *m, const opts *o) {
                         chat_emit_notice(&cs, "[interrupted]", 0, 1);
                     }
                 }
+                if (tty) break;
                 continue;
             }
 
             if (pfds[idx_ev].revents & (POLLIN | POLLHUP)) {
-                drain_pipe_fd(ev_pipe[0]);
-                chat_ev_node *batch = chat_ev_q_pop_all(&evq);
+                drain_pipe_fd(turn->ev_pipe[0]);
+                chat_ev_node *batch = chat_ev_q_pop_all(&turn->evq);
                 while (batch) {
                     chat_ev_node *nxt = batch->next;
                     if (!ui_interrupted || batch->type == CEV_TURN_DONE) {
@@ -2662,31 +2714,20 @@ int cmd_chat(lfm_model *m, const opts *o) {
             }
         }
 
-        if (ui_interrupted) {
+        if (ui_interrupted && tty) {
             if (tty) chat_term_restore();
-            pending_turn = calloc(1, sizeof *pending_turn);
-            if (pending_turn) {
-                pending_turn->thr = worker_thr;
-                pending_turn->wargs = wargs;
-                pending_turn->evq = evq;
-                pending_turn->ev_pipe[0] = ev_pipe[0];
-                pending_turn->ev_pipe[1] = ev_pipe[1];
-                pending_turn->abort_flag = 1;
-            } else {
-                pthread_join(worker_thr, NULL);
-                lfm_session_set_abort(s, &g_stop);
-                chat_ev_q_destroy(&evq);
-                close(ev_pipe[0]);
-                close(ev_pipe[1]);
-            }
+            pending_turn = turn;
             if (tty) cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
             continue;
         }
-        pthread_join(worker_thr, NULL);
+        pthread_join(turn->thr, NULL);
         lfm_session_set_abort(s, &g_stop);
-        chat_ev_q_destroy(&evq);
-        close(ev_pipe[0]);
-        close(ev_pipe[1]);
+        chat_ev_q_destroy(&turn->evq);
+        close(turn->ev_pipe[0]);
+        close(turn->ev_pipe[1]);
+        n_staged = turn->n_staged_copy;
+        chat_turn_worker_args wargs = turn->wargs;
+        free(turn);
         if (tty) chat_term_restore();
 
         if (wargs.outcome == TURN_OUTCOME_ABORTED_PREFILL || wargs.outcome == TURN_OUTCOME_ERR_PREFILL) {
@@ -2793,6 +2834,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
         if (g_stop && !tty) break;
     }
 
+    join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
     chat_log_free(&cs.log);
     line_tracker_free(&cs.r.lines);
     g_chat_ctx = NULL;

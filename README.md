@@ -98,11 +98,13 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `src/gpu.c`, `src/gpu.cl`, `src/gpu.h` | Intel Level Zero runtime & OpenCL C kernels (INT8/FP16 XMX GEMM, fused Gate+Up+Act+Q8, ShortConv, GDN, RoPE, tiled FlashAttention) |
 | `src/pool.c`, `src/pool.h` | Hybrid futex/spin fork-join worker thread pool |
 | `src/ops.c`, `src/engine.c` | Forward pass, hybrid CPU/GPU dispatch, sessions, exact ShortConv/GDN + KV checkpoints, sampler (`src/engine.h`, `src/engine_int.h`) |
-| `src/vision.c`, `src/vision.h` | LFM3-VL multimodal vision encoder & PNG/JPEG/BMP/PPM image loader (`--mmproj`) |
+| `src/vision.c`, `src/vision.h` | LFM3-VL multimodal vision encoder & PNG/JPEG/PNM image loader via `stb_image.h` (`--mmproj`) |
 | `src/tok.c`, `src/tok.h` | GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens) |
-| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h` | Read-only agentic tools (`read_file`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 templates |
-| `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
-| `src/serve.c`, `src/serve.h` | OpenAI-compatible HTTP server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) |
+| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h`, `src/gen_stream.c` | Read-only agentic tools (`read_file`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 templates & think/tool stream helpers |
+| `src/streamer.c`, `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
+| `src/chat_ui.c`, `src/cmd_bench.c`, `src/main.c` | CLI entrypoint, interactive ChatML REPL UI/worker, benchmarks & debug harnesses |
+| `src/serve.c`, `src/serve_openai.c`, `src/serve.h` | OpenAI-compatible HTTP server & JSON/prompt codec (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) |
+| `src/sbuf.h`, `src/vendor/` | Dynamic string builder and vendored single-header libraries (`stb_ds.h`, `stb_image.h`, `json.h`) |
 | `src/synth.c`, `src/synth.h` | Synthetic GGUF writer (`full` and `tiny` layouts for tests and benchmarks) |
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |

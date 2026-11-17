@@ -966,16 +966,6 @@ char **chat_completion(const char *text, int start, int end) {
     return NULL;
 }
 
-#define LFM_DA_RESERVE(arr, cap, need) do { \
-    int _need = (need); \
-    if (_need > (cap)) { \
-        int _ncap = (cap) ? (cap) * 2 : 8; \
-        while (_ncap < _need) _ncap *= 2; \
-        void *_np = realloc((arr), sizeof(*(arr)) * (size_t)_ncap); \
-        if (_np) { (arr) = _np; (cap) = _ncap; } \
-    } \
-} while (0)
-
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     if (argc < 2) { usage_main(stderr); return 2; }

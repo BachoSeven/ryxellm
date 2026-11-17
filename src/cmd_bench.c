@@ -701,24 +701,18 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                     strstr(raw_str, fmt.tool_open) != NULL || strstr(buf, fmt.tool_open) != NULL) {
                     in_tool_call = 1;
                     in_think = 0;
-                    tc_len = 0;
-                    tc_buf[0] = 0;
+                    tc_buf.len = 0;
+                    if (tc_buf.data) tc_buf.data[0] = 0;
                     const char *src = strstr(buf, fmt.tool_open) ? buf : raw_str;
                     int src_len = (src == buf) ? bl : raw_len;
                     const char *tc_in_src = strstr(src, fmt.tool_open);
                     if (tc_in_src) {
                         size_t offset = (size_t)(tc_in_src - src);
                         if (src_len > (int)offset) {
-                            memcpy(tc_buf, tc_in_src, (size_t)(src_len - (int)offset));
-                            tc_len = src_len - (int)offset;
-                            tc_buf[tc_len] = 0;
+                            lfm_sbuf_append(&tc_buf, tc_in_src, (size_t)(src_len - (int)offset));
                         }
                     } else {
-                        size_t olen = strlen(fmt.tool_open);
-                        if (olen >= sizeof(tc_buf)) olen = sizeof(tc_buf) - 1;
-                        memcpy(tc_buf, fmt.tool_open, olen);
-                        tc_len = (int)olen;
-                        tc_buf[tc_len] = 0;
+                        lfm_sbuf_puts(&tc_buf, fmt.tool_open);
                     }
                 }
             } else if (in_tool_call && !is_eos) {
@@ -794,37 +788,17 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                         if (!res) { tool_call_free(&tc); break; }
                         tools_execute(&tc, res, 65536);
                         turn_step++;
-                        int trc = 0;
-                        if (fmt.style == LFM_CHAT_GEMMA4) {
-                            char thdr[128];
-                            snprintf(thdr, sizeof thdr, "<|tool_response>response:%s{value:<|\"|>",
-                                     tc.func_name ? tc.func_name : "");
-                            const char *t_texts[4] = {
-                                thdr, res, "<|\"|>}<tool_response|>",
-                                think ? fmt.think_open : ""
-                            };
-                            int nt = think ? 4 : 3;
-                            trc = feed_texts_tps(s, tk, -1, t_texts, nt, lg, &sp, &trk,
+                        lfm_sbuf tres;
+                        lfm_sbuf_init(&tres);
+                        lfm_format_tool_response(&tres, &fmt, tc.func_name, res, 0, 1);
+                        const char *t_texts[2] = {
+                            tres.data ? tres.data : "",
+                            (fmt.style == LFM_CHAT_GEMMA4) ? (think ? fmt.think_open : "") : chat_asst_continue(&fmt, think)
+                        };
+                        int nt = (fmt.style == LFM_CHAT_GEMMA4 && !think) ? 1 : 2;
+                        int trc = feed_texts_tps(s, tk, -1, t_texts, nt, lg, &sp, &trk,
                                                  turn_step, gen, "tool", tc.func_name);
-                        } else if (fmt.style == LFM_CHAT_QWEN35) {
-                            const char *t_texts[4] = {
-                                "<|im_end|>\n<|im_start|>user\n<tool_response>\n",
-                                res,
-                                "\n</tool_response><|im_end|>\n",
-                                chat_asst_continue(&fmt, think)
-                            };
-                            trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
-                                                 turn_step, gen, "tool", tc.func_name);
-                        } else {
-                            const char *t_texts[4] = {
-                                "<|im_end|>\n<|im_start|>tool\n<tool_response>\n",
-                                res,
-                                "\n</tool_response><|im_end|>\n",
-                                chat_asst_continue(&fmt, think)
-                            };
-                            trc = feed_texts_tps(s, tk, -1, t_texts, 4, lg, &sp, &trk,
-                                                 turn_step, gen, "tool", tc.func_name);
-                        }
+                        lfm_sbuf_free(&tres);
                         free(res);
                         tool_call_free(&tc);
                         if (trc) break;
@@ -841,6 +815,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                 }
             }
         }
+        lfm_sbuf_free(&tc_buf);
     }
 
     free(lg);

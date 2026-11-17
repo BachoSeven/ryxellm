@@ -730,6 +730,45 @@ void streamer_append_think(chat_streamer *st, const char *p, int len) {
 
 int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg);
 
+static void render_think_rows(FILE *out, const char *hg, const markdown_palette *pal,
+                              const think_text_row *rows, int n, int total_rows,
+                              term_line_tracker *lt) {
+    for (int i = 0; i < n; i++) {
+        if (i == 0) {
+            if (total_rows >= 5) {
+                int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
+                fprintf(out, "\033[30m%s\033[0m\033[2m ...", hg);
+                streamer_render_markdown_slice(out, rows[0].p + skip, rows[0].len - skip, pal, 0);
+                fputs("\033[0m\n", out);
+                if (lt) line_tracker_push(lt, 5 + utf8_visible_cols(rows[0].p + skip, rows[0].len - skip));
+            } else {
+                fprintf(out, "\033[30m%s\033[0m\033[2m ", hg);
+                streamer_render_markdown_slice(out, rows[i].p, rows[i].len, pal, 1);
+                fputs("\033[0m\n", out);
+                if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(rows[i].p, rows[i].len));
+            }
+        } else {
+            fputs("\033[2m  ", out);
+            streamer_render_markdown_slice(out, rows[i].p, rows[i].len, pal, 1);
+            fputs("\033[0m\n", out);
+            if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(rows[i].p, rows[i].len));
+        }
+    }
+}
+
+static void render_think_live_footer(chat_streamer *st, double tn) {
+    double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
+    int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+    char fbuf[256];
+    streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, st->gen, tps,
+                           st->spec_accept, st->spec_draft,
+                           st->mtp_accept, st->mtp_draft, pos, st->ctx);
+    fprintf(st->out, "\033[2m%s\033[0m", fbuf);
+    fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
+    streamer_sync_end(st);
+    st->t_last_stat = tn;
+}
+
 void streamer_render_think(chat_streamer *st) {
     if (!st->tty || st->raw) return;
     int max_w = st->cols - 4;
@@ -744,19 +783,7 @@ void streamer_render_think(chat_streamer *st) {
         streamer_sync_begin(st);
         streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
         int n = streamer_render_full_think(st->out, st->think_buf, st->think_len, max_w, &pal, hg);
-
-        /* Render live footer on the line below the thinking lines without trailing \n */
-        double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
-        int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
-        char fbuf[256];
-        streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, st->gen, tps,
-                               st->spec_accept, st->spec_draft,
-                               st->mtp_accept, st->mtp_draft, pos, st->ctx);
-        fprintf(st->out, "\033[2m%s\033[0m", fbuf);
-        fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
-        streamer_sync_end(st);
-        st->t_last_stat = tn;
-
+        render_think_live_footer(st, tn);
         st->think_rendered_lines = n;
         return;
     }
@@ -768,38 +795,8 @@ void streamer_render_think(chat_streamer *st) {
 
     streamer_sync_begin(st);
     streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
-
-    for (int i = 0; i < n; i++) {
-        if (i == 0) {
-            if (total_rows >= 5) {
-                int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
-                fprintf(st->out, "\033[30m%s\033[0m\033[2m ...", hg);
-                streamer_render_markdown_slice(st->out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
-                fputs("\033[0m\n", st->out);
-            } else {
-                fprintf(st->out, "\033[30m%s\033[0m\033[2m ", hg);
-                streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &pal, 1);
-                fputs("\033[0m\n", st->out);
-            }
-        } else {
-            fputs("\033[2m  ", st->out);
-            streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &pal, 1);
-            fputs("\033[0m\n", st->out);
-        }
-    }
-
-    /* Render live footer on the line below the thinking lines without trailing \n */
-    double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
-    int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
-    char fbuf[256];
-    streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, st->gen, tps,
-                           st->spec_accept, st->spec_draft,
-                           st->mtp_accept, st->mtp_draft, pos, st->ctx);
-    fprintf(st->out, "\033[2m%s\033[0m", fbuf);
-    fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
-    streamer_sync_end(st);
-    st->t_last_stat = tn;
-
+    render_think_rows(st->out, hg, &pal, rows, n, total_rows, NULL);
+    render_think_live_footer(st, tn);
     st->think_rendered_lines = n;
 }
 
@@ -875,27 +872,7 @@ int streamer_render_think_block_ex(FILE *out, int cols, int is_light, display_mo
     think_text_row rows[4];
     int total_rows = 0;
     int n = streamer_wrap_rows(think_text, think_len, max_w, rows, 4, &total_rows);
-    for (int i = 0; i < n; i++) {
-        if (i == 0) {
-            if (total_rows >= 5) {
-                int skip = utf8_skip_chars(rows[0].p, rows[0].len, 3);
-                fprintf(out, "\033[30m⧖\033[0m\033[2m ...");
-                streamer_render_markdown_slice(out, rows[0].p + skip, rows[0].len - skip, &pal, 0);
-                fputs("\033[0m\n", out);
-                if (lt) line_tracker_push(lt, 5 + utf8_visible_cols(rows[0].p + skip, rows[0].len - skip));
-            } else {
-                fputs("\033[30m⧖\033[0m\033[2m ", out);
-                streamer_render_markdown_slice(out, rows[i].p, rows[i].len, &pal, 1);
-                fputs("\033[0m\n", out);
-                if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(rows[i].p, rows[i].len));
-            }
-        } else {
-            fputs("\033[2m  ", out);
-            streamer_render_markdown_slice(out, rows[i].p, rows[i].len, &pal, 1);
-            fputs("\033[0m\n", out);
-            if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(rows[i].p, rows[i].len));
-        }
-    }
+    render_think_rows(out, "⧖", &pal, rows, n, total_rows, lt);
     return n;
 }
 
@@ -1198,6 +1175,83 @@ void format_response_preview(const char *res, int max_w, char *out, size_t out_s
     }
 }
 
+static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_flight,
+                                 const char *fallback_fn, const tool_call *tc,
+                                 const char *full_resp, const char *preview_str,
+                                 const char *progress_line, term_line_tracker *lt) {
+    int max_w = cols - 4;
+    if (max_w < 10) max_w = 10;
+    int lines = 0;
+
+    char fn_buf[96];
+    tool_sanitize_inline((tc->func_name && tc->func_name[0]) ? tc->func_name : fallback_fn,
+                         fn_buf, sizeof fn_buf, 64);
+    const char *fn = fn_buf[0] ? fn_buf : fallback_fn;
+    int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn));
+    if (in_flight) fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
+    else           fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
+
+    for (int i = 0; i < tc->n_params; i++) {
+        if (!tool_param_is_short(fn, tc->params[i].name)) continue;
+        char pname_buf[96], val_buf[256];
+        tool_sanitize_inline(tc->params[i].name, pname_buf, sizeof pname_buf, 64);
+        int avail = max_w - (int)strlen(pname_buf) - 1;
+        if (avail < 5) avail = 5;
+        tool_sanitize_inline(tc->params[i].value, val_buf, sizeof val_buf, avail);
+        fprintf(out, " \033[36m%s\033[0m %s%s\033[0m", pname_buf, tool_param_val_color(val_buf), val_buf);
+        l1_cols += 1 + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
+                 + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
+    }
+    fputc('\n', out);
+    if (lt) line_tracker_push(lt, l1_cols);
+    lines += tool_phys_rows(l1_cols, cols);
+
+    for (int i = 0; i < tc->n_params; i++) {
+        if (tool_param_is_short(fn, tc->params[i].name)) continue;
+        char pname_buf[96], val_buf[256];
+        tool_sanitize_inline(tc->params[i].name, pname_buf, sizeof pname_buf, 64);
+        int avail = max_w - (int)strlen(pname_buf) - 1;
+        if (avail < 5) avail = 5;
+        tool_sanitize_inline(tc->params[i].value, val_buf, sizeof val_buf, avail);
+        fprintf(out, "  \033[36m%s\033[0m %s%s\033[0m\n", pname_buf, tool_param_val_color(val_buf), val_buf);
+        int pcols = 2 + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
+                  + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
+        if (lt) line_tracker_push(lt, pcols);
+        lines += tool_phys_rows(pcols, cols);
+    }
+
+    const char *src = NULL;
+    const char *prefix = "";
+    int pfx_cols = 0;
+    if (mode == DISPLAY_MODE_FULL && full_resp && full_resp[0]) {
+        src = full_resp;
+        prefix = "  ";
+        pfx_cols = 2;
+    } else if (preview_str && preview_str[0]) {
+        src = preview_str;
+    }
+    if (src) {
+        const char *p = src;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            int len = nl ? (int)(nl - p) : (int)strlen(p);
+            fprintf(out, "%s%.*s\n", prefix, len, p);
+            int rcols = pfx_cols + utf8_visible_cols(p, len);
+            if (lt) line_tracker_push(lt, rcols);
+            lines += lt ? 1 : tool_phys_rows(rcols, cols);
+            if (!nl) break;
+            p = nl + 1;
+            if (*p == 0) break;
+        }
+    }
+
+    if (progress_line && progress_line[0]) {
+        fprintf(out, "  %s\n", progress_line);
+        lines += tool_phys_rows(2 + utf8_visible_cols(progress_line, (int)strlen(progress_line)), cols);
+    }
+    return lines;
+}
+
 int tool_renderer_render(tool_renderer *tr) {
     if (!tr->st || !tr->st->tty || tr->st->raw) return 0;
     FILE *out = tr->st->out;
@@ -1245,82 +1299,9 @@ int tool_renderer_render(tool_renderer *tr) {
         return lines;
     }
 
-    int lines = 0;
-
-    /* Line 1: circle + tool name + short parameters inline */
-    char fn_buf[96];
-    tool_sanitize_inline((tr->tc.func_name && tr->tc.func_name[0]) ? tr->tc.func_name : "...", fn_buf, sizeof fn_buf, 64);
-    const char *fn = fn_buf[0] ? fn_buf : "...";
-    int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn));
-    if (tr->in_flight) {
-        fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
-    } else {
-        fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
-    }
-    for (int i = 0; i < tr->tc.n_params; i++) {
-        if (!tool_param_is_short(fn, tr->tc.params[i].name)) continue;
-        char pname_buf[96], val_buf[256];
-        tool_sanitize_inline(tr->tc.params[i].name, pname_buf, sizeof pname_buf, 64);
-        int avail = max_w - (int)strlen(pname_buf) - 1;
-        if (avail < 5) avail = 5;
-        tool_sanitize_inline(tr->tc.params[i].value, val_buf, sizeof val_buf, avail);
-        fprintf(out, " \033[36m%s\033[0m %s%s\033[0m",
-                pname_buf,
-                tool_param_val_color(val_buf),
-                val_buf);
-        l1_cols += 1 + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
-                 + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
-    }
-    fputc('\n', out);
-    lines += tool_phys_rows(l1_cols, cols);
-
-    /* Non-short parameters (if any) */
-    for (int i = 0; i < tr->tc.n_params; i++) {
-        if (tool_param_is_short(fn, tr->tc.params[i].name)) continue;
-        char pname_buf[96], val_buf[256];
-        tool_sanitize_inline(tr->tc.params[i].name, pname_buf, sizeof pname_buf, 64);
-        int avail = max_w - (int)strlen(pname_buf) - 1;
-        if (avail < 5) avail = 5;
-        tool_sanitize_inline(tr->tc.params[i].value, val_buf, sizeof val_buf, avail);
-        fprintf(out, "  \033[36m%s\033[0m %s%s\033[0m\n",
-                pname_buf,
-                tool_param_val_color(val_buf),
-                val_buf);
-        int pcols = 2 + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
-                  + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
-        lines += tool_phys_rows(pcols, cols);
-    }
-
-    /* Response lines */
-    if (mode == DISPLAY_MODE_FULL && tr->full_resp && tr->full_resp[0]) {
-        const char *p = tr->full_resp;
-        while (*p) {
-            const char *nl = strchr(p, '\n');
-            int len = nl ? (int)(nl - p) : (int)strlen(p);
-            fprintf(out, "  %.*s\n", len, p);
-            lines += tool_phys_rows(2 + utf8_visible_cols(p, len), cols);
-            if (!nl) break;
-            p = nl + 1;
-            if (*p == 0) break;
-        }
-    } else if (tr->resp_preview[0]) {
-        const char *p = tr->resp_preview;
-        while (*p) {
-            const char *nl = strchr(p, '\n');
-            int len = nl ? (int)(nl - p) : (int)strlen(p);
-            fprintf(out, "%.*s\n", len, p);
-            lines += tool_phys_rows(utf8_visible_cols(p, len), cols);
-            if (!nl) break;
-            p = nl + 1;
-            if (*p == 0) break;
-        }
-    }
-
-    /* Progress line (if any) */
-    if (tr->progress_line[0]) {
-        fprintf(out, "  %s\n", tr->progress_line);
-        lines += tool_phys_rows(2 + utf8_visible_cols(tr->progress_line, (int)strlen(tr->progress_line)), cols);
-    }
+    int lines = render_tool_card_body(out, cols, mode, tr->in_flight, "...",
+                                      &tr->tc, tr->full_resp, tr->resp_preview,
+                                      tr->progress_line, NULL);
 
     streamer_sync_end(tr->st);
     tr->rendered_lines = lines;
@@ -1348,74 +1329,12 @@ int streamer_render_tool_call_ex(FILE *out, int cols, display_mode mode, const t
     }
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;
-    int lines = 0;
-    char fn_buf[96];
-    tool_sanitize_inline((tc->func_name && tc->func_name[0]) ? tc->func_name : "tool", fn_buf, sizeof fn_buf, 64);
-    const char *fn = fn_buf[0] ? fn_buf : "tool";
-    int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn));
-    fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
-    for (int i = 0; i < tc->n_params; i++) {
-        if (!tool_param_is_short(fn, tc->params[i].name)) continue;
-        char pname_buf[96], val_buf[256];
-        tool_sanitize_inline(tc->params[i].name, pname_buf, sizeof pname_buf, 64);
-        int avail = max_w - (int)strlen(pname_buf) - 1;
-        if (avail < 5) avail = 5;
-        tool_sanitize_inline(tc->params[i].value, val_buf, sizeof val_buf, avail);
-        fprintf(out, " \033[36m%s\033[0m %s%s\033[0m",
-                pname_buf,
-                tool_param_val_color(val_buf),
-                val_buf);
-        l1_cols += 1 + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
-                 + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
-    }
-    fputc('\n', out);
-    if (lt) line_tracker_push(lt, l1_cols);
-    lines += tool_phys_rows(l1_cols, cols);
-
-    for (int i = 0; i < tc->n_params; i++) {
-        if (tool_param_is_short(fn, tc->params[i].name)) continue;
-        char pname_buf[96], val_buf[256];
-        tool_sanitize_inline(tc->params[i].name, pname_buf, sizeof pname_buf, 64);
-        int avail = max_w - (int)strlen(pname_buf) - 1;
-        if (avail < 5) avail = 5;
-        tool_sanitize_inline(tc->params[i].value, val_buf, sizeof val_buf, avail);
-        fprintf(out, "  \033[36m%s\033[0m %s%s\033[0m\n",
-                pname_buf,
-                tool_param_val_color(val_buf),
-                val_buf);
-        int pcols = 2 + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
-                  + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
-        if (lt) line_tracker_push(lt, pcols);
-        lines += tool_phys_rows(pcols, cols);
-    }
-    if (mode == DISPLAY_MODE_FULL && res && res[0]) {
-        const char *p = res;
-        while (*p) {
-            const char *nl = strchr(p, '\n');
-            int len = nl ? (int)(nl - p) : (int)strlen(p);
-            fprintf(out, "  %.*s\n", len, p);
-            if (lt) line_tracker_push(lt, 2 + utf8_visible_cols(p, len));
-            lines++;
-            if (!nl) break;
-            p = nl + 1;
-            if (*p == 0) break;
-        }
-    } else {
-        char preview[2048];
+    char preview[2048];
+    preview[0] = 0;
+    if (!(mode == DISPLAY_MODE_FULL && res && res[0])) {
         format_response_preview(res, max_w, preview, sizeof(preview));
-        const char *p = preview;
-        while (*p) {
-            const char *nl = strchr(p, '\n');
-            int len = nl ? (int)(nl - p) : (int)strlen(p);
-            fprintf(out, "%.*s\n", len, p);
-            if (lt) line_tracker_push(lt, utf8_visible_cols(p, len));
-            lines++;
-            if (!nl) break;
-            p = nl + 1;
-            if (*p == 0) break;
-        }
     }
-    return lines;
+    return render_tool_card_body(out, cols, mode, 0, "tool", tc, res, preview, NULL, lt);
 }
 
 int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res) {
