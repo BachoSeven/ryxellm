@@ -338,9 +338,82 @@ static void gemma4_emit_json_value(g4_jbuf *jb, const char *s, const char *end) 
     else g4_put_json_str(jb, s, len);
 }
 
+static char *tools_dup_n(const char *s, size_t len) {
+    char *p = malloc(len + 1);
+    if (!p) return NULL;
+    if (len > 0 && s) memcpy(p, s, len);
+    p[len] = 0;
+    return p;
+}
+
+void tool_call_free(tool_call *call) {
+    if (!call) return;
+    free(call->func_name);
+    for (int i = 0; i < call->n_params; i++) {
+        free(call->params[i].name);
+        free(call->params[i].value);
+    }
+    free(call->params);
+    memset(call, 0, sizeof *call);
+}
+
+int tool_call_set_func(tool_call *call, const char *name, size_t len) {
+    if (!call) return -1;
+    char *dup = tools_dup_n(name ? name : "", len);
+    if (!dup) return -1;
+    free(call->func_name);
+    call->func_name = dup;
+    return 0;
+}
+
+int tool_call_add_param(tool_call *call, const char *name, size_t name_len,
+                        const char *val, size_t val_len) {
+    if (!call) return -1;
+    if (call->n_params >= call->cap_params) {
+        int ncap = call->cap_params > 0 ? call->cap_params * 2 : 4;
+        tool_param *np = realloc(call->params, (size_t)ncap * sizeof(tool_param));
+        if (!np) return -1;
+        call->params = np;
+        call->cap_params = ncap;
+    }
+    char *dn = tools_dup_n(name ? name : "", name_len);
+    char *dv = tools_dup_n(val ? val : "", val_len);
+    if (!dn || !dv) {
+        free(dn);
+        free(dv);
+        return -1;
+    }
+    call->params[call->n_params].name = dn;
+    call->params[call->n_params].value = dv;
+    call->n_params++;
+    return 0;
+}
+
+int tool_call_copy(tool_call *dst, const tool_call *src) {
+    if (!dst) return -1;
+    if (dst == src) return 0;
+    tool_call_free(dst);
+    if (!src) return 0;
+    if (src->func_name) {
+        if (tool_call_set_func(dst, src->func_name, strlen(src->func_name)) != 0) {
+            tool_call_free(dst);
+            return -1;
+        }
+    }
+    for (int i = 0; i < src->n_params; i++) {
+        const char *pn = src->params[i].name ? src->params[i].name : "";
+        const char *pv = src->params[i].value ? src->params[i].value : "";
+        if (tool_call_add_param(dst, pn, strlen(pn), pv, strlen(pv)) != 0) {
+            tool_call_free(dst);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
                             tool_call *call, char *json_out, size_t json_cap) {
-    if (call) memset(call, 0, sizeof *call);
+    if (call) tool_call_free(call);
     const char *start = text;
     const char *end = text + len;
     const char *tag = memmem(start, (size_t)(end - start), "<|tool_call>", 12);
@@ -364,9 +437,7 @@ static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
     size_t fn_len = (size_t)(fn_end - fn_start);
     if (fn_len == 0) return 0;
     if (call) {
-        size_t cp = fn_len < sizeof call->func_name ? fn_len : sizeof call->func_name - 1;
-        memcpy(call->func_name, fn_start, cp);
-        call->func_name[cp] = 0;
+        if (tool_call_set_func(call, fn_start, fn_len) != 0) return 0;
     }
     if (!brace) {
         if (json_out && json_cap > 2) snprintf(json_out, json_cap, "{}");
@@ -387,7 +458,7 @@ static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
 
     const char *p = brace + 1;
     const char *lim = close_brace ? close_brace : end;
-    while (p < lim && call->n_params < LFMX_MAX_TOOL_PARAMS) {
+    while (p < lim) {
         while (p < lim && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
         if (p >= lim) break;
         const char *ks = p;
@@ -414,10 +485,7 @@ static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
         const char *ve = vs;
         int is_str = 0;
         gemma4_scan_value(vs, lim, &ve, &is_str);
-        if (klen > 0 && klen < sizeof call->params[0].name) {
-            tool_param *tp = &call->params[call->n_params++];
-            memcpy(tp->name, ks, klen);
-            tp->name[klen] = 0;
+        if (klen > 0) {
             const char *raw_s = vs, *raw_e = ve;
             if (is_str && (size_t)(raw_e - raw_s) >= 5 && !memcmp(raw_s, "<|\"|>", 5)) {
                 raw_s += 5;
@@ -436,31 +504,33 @@ static int parse_gemma4_dsl(const char *text, size_t len, int streaming,
                 }
             }
             size_t vlen = (size_t)(raw_e - raw_s);
-            if (vlen >= sizeof tp->value) vlen = sizeof tp->value - 1;
-            memcpy(tp->value, raw_s, vlen);
-            tp->value[vlen] = 0;
+            tool_call_add_param(call, ks, klen, raw_s, vlen);
         }
         p = ve;
     }
-    return call->func_name[0] != 0;
+    return call->func_name && call->func_name[0] != 0;
 }
 
 int tools_gemma4_call_to_json(const char *body, size_t body_len,
                               char *name_out, size_t name_cap,
                               char *json_out, size_t json_cap) {
     if (!body || body_len == 0) return 0;
-    tool_call tc;
+    tool_call tc = { 0 };
     int rc = parse_gemma4_dsl(body, body_len, 0, &tc, json_out, json_cap);
-    if (!rc) return 0;
-    if (name_out && name_cap > 0) {
-        snprintf(name_out, name_cap, "%s", tc.func_name);
+    if (!rc) {
+        tool_call_free(&tc);
+        return 0;
     }
+    if (name_out && name_cap > 0) {
+        snprintf(name_out, name_cap, "%s", tc.func_name ? tc.func_name : "");
+    }
+    tool_call_free(&tc);
     return 1;
 }
 
 int tools_parse_call(const char *text, tool_call *call) {
-    memset(call, 0, sizeof *call);
-    if (!text) return 0;
+    tool_call_free(call);
+    if (!text || !call) return 0;
     const char *g4 = strstr(text, "<|tool_call>");
     if (g4) {
         return parse_gemma4_dsl(g4, strlen(g4), 0, call, NULL, 0);
@@ -483,9 +553,8 @@ int tools_parse_call(const char *text, tool_call *call) {
     const char *fn_end = fn_start;
     while (*fn_end && *fn_end != '>' && *fn_end != ' ' && *fn_end != '"' && *fn_end != '\'' && *fn_end != '\n') fn_end++;
     size_t fn_len = (size_t)(fn_end - fn_start);
-    if (fn_len == 0 || fn_len >= sizeof call->func_name) return 0;
-    memcpy(call->func_name, fn_start, fn_len);
-    call->func_name[fn_len] = 0;
+    if (fn_len == 0) return 0;
+    if (tool_call_set_func(call, fn_start, fn_len) != 0) return 0;
 
     const char *fn_close = strstr(fn_start, "</function>");
     int has_fn_close = (fn_close && fn_close <= tc_end);
@@ -521,15 +590,11 @@ int tools_parse_call(const char *text, tool_call *call) {
             else val_end = tc_end;
         }
 
-        if (call->n_params < LFMX_MAX_TOOL_PARAMS && pname_len < sizeof call->params[0].name) {
-            tool_param *tp = &call->params[call->n_params++];
-            memcpy(tp->name, param_tag, pname_len);
-            tp->name[pname_len] = 0;
+        if (pname_len > 0) {
             size_t val_len = (size_t)(val_end - val_start);
-            if (val_len >= sizeof tp->value) val_len = sizeof tp->value - 1;
-            memcpy(tp->value, val_start, val_len);
-            tp->value[val_len] = 0;
-            trim_quotes(tp->value);
+            if (tool_call_add_param(call, param_tag, pname_len, val_start, val_len) == 0) {
+                trim_quotes(call->params[call->n_params - 1].value);
+            }
         }
         p = has_param_close ? val_end + 12 : val_end;
     }
@@ -538,8 +603,8 @@ int tools_parse_call(const char *text, tool_call *call) {
 }
 
 int tools_parse_streaming(const char *text, tool_call *call) {
-    memset(call, 0, sizeof *call);
-    if (!text) return 0;
+    tool_call_free(call);
+    if (!text || !call) return 0;
     const char *g4 = strstr(text, "<|tool_call>");
     if (g4 || !strncmp(text, "call:", 5)) {
         const char *s = g4 ? g4 : text;
@@ -561,9 +626,7 @@ int tools_parse_streaming(const char *text, tool_call *call) {
         const char *fn_end = fn_start;
         while (*fn_end && *fn_end != '>' && *fn_end != ' ' && *fn_end != '"' && *fn_end != '\'' && *fn_end != '\n') fn_end++;
         size_t fn_len = (size_t)(fn_end - fn_start);
-        if (fn_len >= sizeof call->func_name) fn_len = sizeof call->func_name - 1;
-        memcpy(call->func_name, fn_start, fn_len);
-        call->func_name[fn_len] = 0;
+        if (fn_len > 0) tool_call_set_func(call, fn_start, fn_len);
     }
 
     const char *p = tc_start;
@@ -581,52 +644,45 @@ int tools_parse_streaming(const char *text, tool_call *call) {
         const char *pname_end = param_tag;
         while (*pname_end && *pname_end != '>' && *pname_end != ' ' && *pname_end != '"' && *pname_end != '\'' && *pname_end != '\n') pname_end++;
         size_t pname_len = (size_t)(pname_end - param_tag);
-        if (pname_len >= sizeof call->params[0].name) pname_len = sizeof call->params[0].name - 1;
 
-        if (call->n_params < LFMX_MAX_TOOL_PARAMS) {
-            tool_param *tp = &call->params[call->n_params++];
-            memcpy(tp->name, param_tag, pname_len);
-            tp->name[pname_len] = 0;
-
-            const char *val_start = strchr(pname_end, '>');
-            if (val_start) {
-                val_start++;
-                const char *val_end = strstr(val_start, "</parameter>");
-                if (val_end) {
-                    size_t val_len = (size_t)(val_end - val_start);
-                    if (val_len >= sizeof tp->value) val_len = sizeof tp->value - 1;
-                    memcpy(tp->value, val_start, val_len);
-                    tp->value[val_len] = 0;
-                    trim_quotes(tp->value);
-                    p = val_end + 12;
-                    continue;
-                } else {
-                    const char *tc_end = strstr(val_start, "</tool_call>");
-                    size_t val_len = tc_end ? (size_t)(tc_end - val_start) : strlen(val_start);
-                    if (val_len >= sizeof tp->value) val_len = sizeof tp->value - 1;
-                    memcpy(tp->value, val_start, val_len);
-                    tp->value[val_len] = 0;
+        const char *val_start = strchr(pname_end, '>');
+        if (val_start) {
+            val_start++;
+            const char *val_end = strstr(val_start, "</parameter>");
+            if (val_end) {
+                size_t val_len = (size_t)(val_end - val_start);
+                if (pname_len > 0 && tool_call_add_param(call, param_tag, pname_len, val_start, val_len) == 0) {
+                    trim_quotes(call->params[call->n_params - 1].value);
+                }
+                p = val_end + 12;
+                continue;
+            } else {
+                const char *tc_end = strstr(val_start, "</tool_call>");
+                size_t val_len = tc_end ? (size_t)(tc_end - val_start) : strlen(val_start);
+                if (pname_len > 0 && tool_call_add_param(call, param_tag, pname_len, val_start, val_len) == 0) {
+                    char *v = call->params[call->n_params - 1].value;
                     if (!tc_end) {
                         const char * const xml_tags[] = { "</parameter>", "</function>", "</tool_call>", "<parameter" };
-                        trim_partial_tag_suffix(tp->value, xml_tags, 4);
+                        trim_partial_tag_suffix(v, xml_tags, 4);
                     }
-                    trim_quotes(tp->value);
-                    break;
+                    trim_quotes(v);
                 }
-            } else {
-                tp->value[0] = 0;
                 break;
             }
         } else {
+            if (pname_len > 0) tool_call_add_param(call, param_tag, pname_len, "", 0);
             break;
         }
     }
-    return call->func_name[0] != 0;
+    return call->func_name && call->func_name[0] != 0;
 }
 
 const char *tool_get_param(const tool_call *call, const char *param_name, const char *default_val) {
+    if (!call || !param_name) return default_val;
     for (int i = 0; i < call->n_params; i++) {
-        if (!strcmp(call->params[i].name, param_name)) return call->params[i].value;
+        if (call->params[i].name && !strcmp(call->params[i].name, param_name)) {
+            return call->params[i].value ? call->params[i].value : "";
+        }
     }
     return default_val;
 }

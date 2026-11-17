@@ -965,81 +965,154 @@ static char **chat_completion(const char *text, int start, int end) {
     return NULL;
 }
 
+#define LFM_DA_RESERVE(arr, cap, need) do { \
+    int _need = (need); \
+    if (_need > (cap)) { \
+        int _ncap = (cap) ? (cap) * 2 : 8; \
+        while (_ncap < _need) _ncap *= 2; \
+        void *_np = realloc((arr), sizeof(*(arr)) * (size_t)_ncap); \
+        if (_np) { (arr) = _np; (cap) = _ncap; } \
+    } \
+} while (0)
+
 typedef enum {
-    ITEM_THINK,
-    ITEM_TOOL,
-    ITEM_TEXT
-} turn_item_type;
+    BLK_USER,
+    BLK_THINK,
+    BLK_TOOL,
+    BLK_TEXT,
+    BLK_NOTICE,
+    BLK_STATS
+} chat_block_type;
 
 typedef struct {
-    turn_item_type type;
-    char *text;
-    double duration;
-    int toks;
-    tool_call tc;
-    char *tool_resp;
-    int pp_toks;
-    double pp_speed;
-} turn_item;
+    chat_block_type type;
+    union {
+        struct {
+            char *text;
+        } user;
+        struct {
+            char *text;
+            int len;
+            int cap;
+            double duration;
+        } think;
+        struct {
+            tool_call tc;
+            char *resp;
+            int in_flight;
+            tool_renderer tr;
+        } tool;
+        struct {
+            char *text;
+            int len;
+            int cap;
+        } text;
+        struct {
+            char *text;
+            int dim;
+        } notice;
+        struct {
+            int pp_toks;
+            double pp_speed;
+            int gen_toks;
+            double tg_speed;
+            int spec_draft;
+            int spec_accept;
+            int mtp_draft;
+            int mtp_accept;
+            int ctx_pos;
+            int max_ctx;
+        } stats;
+    } u;
+} chat_block;
 
 typedef struct {
-    char *user_prompt;
-    turn_item *items;
-    int n_items;
-    int cap_items;
-    int pp_toks;
-    double pp_speed;
-    int gen_toks;
-    double tg_speed;
-    int spec_draft;
-    int spec_accept;
-    int mtp_draft;
-    int mtp_accept;
-    int ctx_pos;
-    int max_ctx;
-    int valid_stats;
-} chat_turn;
+    chat_block *blocks;
+    int n_blocks;
+    int cap_blocks;
+    int *turn_starts;
+    int n_turns;
+    int cap_turns;
+} chat_log;
 
-static void turn_free(chat_turn *t) {
-    if (!t) return;
-    free(t->user_prompt);
-    for (int i = 0; i < t->n_items; i++) {
-        free(t->items[i].text);
-        free(t->items[i].tool_resp);
+static void chat_block_free(chat_block *b) {
+    if (!b) return;
+    switch (b->type) {
+    case BLK_USER:   free(b->u.user.text); break;
+    case BLK_THINK:  free(b->u.think.text); break;
+    case BLK_TOOL:
+        tool_call_free(&b->u.tool.tc);
+        tool_call_free(&b->u.tool.tr.tc);
+        free(b->u.tool.resp);
+        break;
+    case BLK_TEXT:   free(b->u.text.text); break;
+    case BLK_NOTICE: free(b->u.notice.text); break;
+    case BLK_STATS:  break;
     }
-    free(t->items);
-    memset(t, 0, sizeof *t);
+    memset(b, 0, sizeof *b);
 }
 
-static void turn_add_think(chat_turn *t, const char *text, int len, double duration, int toks) {
-    if (t->n_items >= t->cap_items) {
-        t->cap_items = t->cap_items ? t->cap_items * 2 : 8;
-        t->items = realloc(t->items, sizeof(turn_item) * (size_t)t->cap_items);
-    }
-    turn_item *it = &t->items[t->n_items++];
-    memset(it, 0, sizeof *it);
-    it->type = ITEM_THINK;
-    it->text = malloc((size_t)len + 1);
-    if (it->text) {
-        memcpy(it->text, text, (size_t)len);
-        it->text[len] = 0;
-    }
-    it->duration = duration;
-    it->toks = toks;
+static void chat_log_clear(chat_log *log) {
+    if (!log) return;
+    for (int i = 0; i < log->n_blocks; i++) chat_block_free(&log->blocks[i]);
+    log->n_blocks = 0;
+    log->n_turns = 0;
 }
 
-static void turn_add_tool(chat_turn *t, const tool_call *tc, const char *resp, int pp_toks, double pp_speed) {
-    if (t->n_items >= t->cap_items) {
-        t->cap_items = t->cap_items ? t->cap_items * 2 : 8;
-        t->items = realloc(t->items, sizeof(turn_item) * (size_t)t->cap_items);
+static void chat_log_free(chat_log *log) {
+    if (!log) return;
+    chat_log_clear(log);
+    free(log->blocks);
+    free(log->turn_starts);
+    memset(log, 0, sizeof *log);
+}
+
+static void chat_log_truncate(chat_log *log, int n_blocks) {
+    if (!log || n_blocks < 0 || n_blocks >= log->n_blocks) return;
+    for (int i = n_blocks; i < log->n_blocks; i++) chat_block_free(&log->blocks[i]);
+    log->n_blocks = n_blocks;
+}
+
+static void chat_log_push_turn(chat_log *log, int start_idx) {
+    if (!log) return;
+    LFM_DA_RESERVE(log->turn_starts, log->cap_turns, log->n_turns + 1);
+    if (log->n_turns < log->cap_turns) {
+        log->turn_starts[log->n_turns++] = start_idx;
     }
-    turn_item *it = &t->items[t->n_items++];
-    memset(it, 0, sizeof *it);
-    it->type = ITEM_TOOL;
-    it->tc = *tc;
-    it->tool_resp = resp ? strdup(resp) : NULL;
-    it->pp_toks = pp_toks;
-    it->pp_speed = pp_speed;
+}
+
+static chat_block *chat_log_alloc_block(chat_log *log, chat_block_type type) {
+    if (!log) return NULL;
+    LFM_DA_RESERVE(log->blocks, log->cap_blocks, log->n_blocks + 1);
+    if (log->n_blocks >= log->cap_blocks) return NULL;
+    chat_block *b = &log->blocks[log->n_blocks++];
+    memset(b, 0, sizeof *b);
+    b->type = type;
+    return b;
+}
+
+static void log_add_user(chat_log *log, const char *text) {
+    chat_block *b = chat_log_alloc_block(log, BLK_USER);
+    if (b) b->u.user.text = text ? strdup(text) : strdup("");
+}
+
+static void log_add_think(chat_log *log, const char *text, int len, double duration) {
+    chat_block *b = chat_log_alloc_block(log, BLK_THINK);
+    if (!b) return;
+    b->u.think.text = malloc((size_t)len + 1);
+    if (b->u.think.text) {
+        if (len > 0 && text) memcpy(b->u.think.text, text, (size_t)len);
+        b->u.think.text[len] = 0;
+        b->u.think.len = len;
+        b->u.think.cap = len + 1;
+    }
+    b->u.think.duration = duration;
+}
+
+static chat_block *log_add_tool(chat_log *log, int in_flight) {
+    chat_block *b = chat_log_alloc_block(log, BLK_TOOL);
+    if (b) b->u.tool.in_flight = in_flight;
+    return b;
 }
 
 static int is_all_whitespace(const char *s, int len) {
@@ -1049,41 +1122,120 @@ static int is_all_whitespace(const char *s, int len) {
     return 1;
 }
 
-static void turn_add_text(chat_turn *t, const char *text, int len) {
-    if (len <= 0) return;
-    if (t->n_items > 0 && t->items[t->n_items - 1].type == ITEM_TEXT) {
-        turn_item *prev = &t->items[t->n_items - 1];
-        size_t prev_len = prev->text ? strlen(prev->text) : 0;
-        char *nb = realloc(prev->text, prev_len + (size_t)len + 1);
-        if (nb) {
-            memcpy(nb + prev_len, text, (size_t)len);
-            nb[prev_len + len] = 0;
-            prev->text = nb;
+static void log_add_text(chat_log *log, const char *text, int len) {
+    if (!log || len <= 0) return;
+    if (log->n_blocks > 0 && log->blocks[log->n_blocks - 1].type == BLK_TEXT) {
+        chat_block *prev = &log->blocks[log->n_blocks - 1];
+        if (prev->u.text.len + len + 1 > prev->u.text.cap) {
+            int ncap = prev->u.text.cap ? prev->u.text.cap * 2 : 256;
+            while (ncap < prev->u.text.len + len + 1) ncap *= 2;
+            char *nb = realloc(prev->u.text.text, (size_t)ncap);
+            if (!nb) return;
+            prev->u.text.text = nb;
+            prev->u.text.cap = ncap;
         }
+        memcpy(prev->u.text.text + prev->u.text.len, text, (size_t)len);
+        prev->u.text.len += len;
+        prev->u.text.text[prev->u.text.len] = 0;
         return;
     }
-    if (t->n_items >= t->cap_items) {
-        t->cap_items = t->cap_items ? t->cap_items * 2 : 8;
-        t->items = realloc(t->items, sizeof(turn_item) * (size_t)t->cap_items);
-    }
-    turn_item *it = &t->items[t->n_items++];
-    memset(it, 0, sizeof *it);
-    it->type = ITEM_TEXT;
-    it->text = malloc((size_t)len + 1);
-    if (it->text) {
-        memcpy(it->text, text, (size_t)len);
-        it->text[len] = 0;
+    chat_block *b = chat_log_alloc_block(log, BLK_TEXT);
+    if (!b) return;
+    int cap = len + 64;
+    b->u.text.text = malloc((size_t)cap);
+    if (b->u.text.text) {
+        memcpy(b->u.text.text, text, (size_t)len);
+        b->u.text.text[len] = 0;
+        b->u.text.len = len;
+        b->u.text.cap = cap;
     }
 }
 
-static void chat_emit_token_text(chat_streamer *st, chat_turn *cur_turn, const char *buf, int bl,
-                                 int in_tool_call, int n_pending_calls) {
+static void log_add_notice(chat_log *log, const char *text, int dim) {
+    if (!log || !text) return;
+    chat_block *b = chat_log_alloc_block(log, BLK_NOTICE);
+    if (b) {
+        b->u.notice.text = strdup(text);
+        b->u.notice.dim = dim;
+    }
+}
+
+static void log_add_stats(chat_log *log, int pp_toks, double pp_speed, int gen_toks, double tg_speed,
+                          int spec_draft, int spec_accept, int mtp_draft, int mtp_accept,
+                          int ctx_pos, int max_ctx) {
+    chat_block *b = chat_log_alloc_block(log, BLK_STATS);
+    if (!b) return;
+    b->u.stats.pp_toks = pp_toks;
+    b->u.stats.pp_speed = pp_speed;
+    b->u.stats.gen_toks = gen_toks;
+    b->u.stats.tg_speed = tg_speed;
+    b->u.stats.spec_draft = spec_draft;
+    b->u.stats.spec_accept = spec_accept;
+    b->u.stats.mtp_draft = mtp_draft;
+    b->u.stats.mtp_accept = mtp_accept;
+    b->u.stats.ctx_pos = ctx_pos;
+    b->u.stats.max_ctx = max_ctx;
+}
+
+typedef enum {
+    FOOTER_NONE = 0,
+    FOOTER_PP,
+    FOOTER_GEN
+} live_footer_type;
+
+typedef struct {
+    live_footer_type type;
+    union {
+        struct {
+            int cur;
+            int total;
+            double t0;
+            int ctx_pos;
+            int max_ctx;
+            int drawn;
+        } pp;
+        struct {
+            int pp_toks;
+            double pp_speed;
+            int gen;
+            double t_start;
+            int spec_draft;
+            int spec_accept;
+            int mtp_draft;
+            int mtp_accept;
+            int ctx_pos;
+            int max_ctx;
+            int on_cur_line;
+        } gen;
+    } u;
+} live_footer;
+
+static void live_footer_render(const live_footer *lf, chat_streamer *st) {
+    if (!lf || !st || !st->tty || lf->type == FOOTER_NONE) return;
+    if (lf->type == FOOTER_PP) {
+        streamer_draw_pp_progress(st, lf->u.pp.cur, lf->u.pp.total, lf->u.pp.t0,
+                                  lf->u.pp.ctx_pos, lf->u.pp.max_ctx);
+        return;
+    }
+    st->pp_toks = lf->u.gen.pp_toks;
+    st->pp_speed = lf->u.gen.pp_speed;
+    st->t_start = lf->u.gen.t_start;
+    st->spec_draft = lf->u.gen.spec_draft;
+    st->spec_accept = lf->u.gen.spec_accept;
+    st->mtp_draft = lf->u.gen.mtp_draft;
+    st->mtp_accept = lf->u.gen.mtp_accept;
+    st->ctx = lf->u.gen.max_ctx;
+    streamer_draw_footer_ex(st, lf->u.gen.gen, lf->u.gen.on_cur_line);
+}
+
+static void chat_emit_token_text(chat_streamer *st, chat_log *log, const char *buf, int bl,
+                                 int in_tool_call, int n_pending_tools) {
     if (bl <= 0) return;
     int was_in_think = st->in_think;
-    int skip_ws = (!st->in_think && !in_tool_call && n_pending_calls > 0 && is_all_whitespace(buf, bl));
+    int skip_ws = (!st->in_think && !in_tool_call && n_pending_tools > 0 && is_all_whitespace(buf, bl));
     if (!skip_ws) {
         if (!st->on_text_cb && !was_in_think && !in_tool_call) {
-            turn_add_text(cur_turn, buf, bl);
+            log_add_text(log, buf, bl);
         }
         streamer_write(st, buf, bl);
         if (!st->on_text_cb && was_in_think && !st->in_think && !in_tool_call) {
@@ -1096,7 +1248,7 @@ static void chat_emit_token_text(chat_streamer *st, chat_turn *cur_turn, const c
                 if (gt) after = gt + 1;
             }
             if (after && after < buf + bl) {
-                turn_add_text(cur_turn, after, (int)(buf + bl - after));
+                log_add_text(log, after, (int)(buf + bl - after));
             }
         }
         fflush(stdout);
@@ -1104,16 +1256,15 @@ static void chat_emit_token_text(chat_streamer *st, chat_turn *cur_turn, const c
 }
 
 typedef struct {
-    chat_turn turns[128];
-    int n_turns;
-    int conv_lines;
     display_mode mode;
     int is_light;
     int sync_output;
     int cols;
     int tty;
+    int raw;
     int think;
     int has_tools;
+    int conv_lines;
     int scrolled_viewport;
     int extra_up;
     int show_mode_msg;
@@ -1121,18 +1272,39 @@ typedef struct {
     char banner_prefix[512];
     int ngram, mtp;
     const lfm_chat_fmt *fmt;
+    chat_streamer st;
+} chat_renderer;
+
+typedef struct {
+    chat_log log;
+    chat_renderer r;
+    int ngram, mtp;
     int32_t *tok_hist;
     int tok_hist_len;
     int tok_hist_cap;
 } chat_state;
 
+typedef struct {
+    chat_state *cs;
+    const lfm_chat_fmt *fmt;
+    int tty, raw, think, ctx;
+    live_footer lf;
+    int in_gen_phase;
+    int in_tool_call;
+    int turn_block0;
+    int n_pending_tools;
+    int pp_toks;
+    double t0, t1;
+    int ui_ctx_pos;
+    int worker_done;
+} chat_ui_turn_state;
+
+static int ui_get_pos(const void *p) { return p ? *(const int *)p : 0; }
+
 static void chat_push_tokens(chat_state *cs, const int32_t *toks, int n) {
     if (!cs || !toks || n <= 0) return;
-    if (cs->tok_hist_len + n > cs->tok_hist_cap) {
-        cs->tok_hist_cap = cs->tok_hist_cap ? (cs->tok_hist_cap * 2 + n) : (n + 1024);
-        cs->tok_hist = realloc(cs->tok_hist, sizeof(int32_t) * (size_t)cs->tok_hist_cap);
-    }
-    if (cs->tok_hist) {
+    LFM_DA_RESERVE(cs->tok_hist, cs->tok_hist_cap, cs->tok_hist_len + n);
+    if (cs->tok_hist && cs->tok_hist_len + n <= cs->tok_hist_cap) {
         memcpy(cs->tok_hist + cs->tok_hist_len, toks, sizeof(int32_t) * (size_t)n);
         cs->tok_hist_len += n;
     }
@@ -1142,111 +1314,250 @@ static void chat_push_token(chat_state *cs, int32_t tok) {
     chat_push_tokens(cs, &tok, 1);
 }
 
-typedef struct {
-    tool_call tc;
-    char *raw_xml;
-    tool_renderer tr;
-} pending_call_t;
-
 static chat_state *g_chat_ctx = NULL;
 
-static void chat_print_banner(chat_state *cs, int cols) {
-    if (!cs || !cs->tty || !cs->banner_prefix[0]) return;
+static void chat_print_banner(chat_renderer *r, int cols) {
+    if (!r || !r->tty || !r->banner_prefix[0]) return;
     (void)cols;
     char buf[640];
     snprintf(buf, sizeof buf, "%s, think %s%s%s%s, display %s] — /undo /reset /display /think /spec /ngram /mtp /quit",
-             cs->banner_prefix, cs->think ? "on" : "off",
-             cs->ngram ? ", ngram on" : "",
-             cs->mtp ? ", mtp on" : "",
-             cs->has_tools ? ", tools: read" : "", display_mode_name(cs->mode));
+             r->banner_prefix, r->think ? "on" : "off",
+             r->ngram ? ", ngram on" : "",
+             r->mtp ? ", mtp on" : "",
+             r->has_tools ? ", tools: read" : "", display_mode_name(r->mode));
     fprintf(stdout, "%s\n", buf);
-    line_tracker_push(&cs->lines, utf8_visible_cols(buf, (int)strlen(buf)));
+    line_tracker_push(&r->lines, utf8_visible_cols(buf, (int)strlen(buf)));
 }
 
-static void chat_replay_text_item(chat_state *cs, int cols, const char *text) {
+static void chat_replay_text_block(chat_renderer *r, int cols, const char *text) {
     chat_streamer st_r;
     streamer_init(&st_r, stdout, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
-    if (cs && cs->fmt) streamer_set_think_tags(&st_r, cs->fmt->think_open, cs->fmt->think_close);
-    st_r.disp_mode = cs->mode;
+    if (r && r->fmt) streamer_set_think_tags(&st_r, r->fmt->think_open, r->fmt->think_close);
+    st_r.disp_mode = r->mode;
     st_r.cols = cols;
-    st_r.is_light = cs->is_light;
-    st_r.lt = &cs->lines;
+    st_r.is_light = r->is_light;
+    st_r.lt = &r->lines;
     if (text) {
         streamer_write(&st_r, text, (int)strlen(text));
     }
     streamer_finish(&st_r);
 }
 
-static void chat_redraw_conversation(chat_state *cs) {
-    if (!cs) return;
-    int prev_cols = cs->cols > 0 ? cs->cols : 80;
+static void chat_emit_notice(chat_state *cs, const char *msg, int dim, int record_in_log) {
+    if (!cs || !msg) return;
+    if (record_in_log) log_add_notice(&cs->log, msg, dim);
+    if (cs->r.tty) {
+        if (dim) fprintf(stderr, "\033[2m%s\033[0m\n", msg);
+        else fprintf(stderr, "%s\n", msg);
+        line_tracker_add_text(&cs->r.lines, msg, 0, cs->r.cols);
+        cs->r.conv_lines = line_tracker_phys_rows(&cs->r.lines, cs->r.cols);
+    }
+}
+
+static chat_block *chat_log_active_tool(chat_log *log) {
+    if (!log || log->n_blocks <= 0) return NULL;
+    chat_block *tail = &log->blocks[log->n_blocks - 1];
+    return (tail->type == BLK_TOOL && tail->u.tool.in_flight) ? tail : NULL;
+}
+
+static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
+    if (!cs || !cs->r.tty) return;
+    chat_renderer *r = &cs->r;
+    if (ui && r->raw) return;
+
+    int prev_cols = r->cols > 0 ? r->cols : 80;
     int cols = streamer_get_terminal_cols();
     if (cols < 10) cols = 80;
-    cs->cols = cols;
+    r->cols = cols;
     int term_rows = streamer_get_terminal_rows();
 
-    int phys_lines = line_tracker_phys_rows(&cs->lines, cols) + cs->extra_up;
-    int prev_phys_lines = line_tracker_phys_rows(&cs->lines, prev_cols) + cs->extra_up;
-    cs->extra_up = 0;
-    if (term_rows > 1 && (phys_lines >= term_rows - 1 || prev_phys_lines >= term_rows - 1)) {
-        cs->scrolled_viewport = 1;
+    int active_rows = 0;
+    int cur_line_extra = 0;
+    if (ui && ui->in_gen_phase) {
+        if (r->st.in_think && !r->st.raw) {
+            active_rows = r->st.think_rendered_lines;
+        } else if (ui->in_tool_call && !r->st.raw) {
+            chat_block *ab = chat_log_active_tool(&cs->log);
+            if (ab) active_rows = ab->u.tool.tr.rendered_lines;
+        } else if (r->st.col > 0 && cols > 0) {
+            cur_line_extra = (r->st.col - 1) / cols;
+        }
+    }
+    int active_prev_rows = active_rows;
+    if (cols != prev_cols && active_rows > 0 && cols < prev_cols) {
+        active_rows = (active_rows * prev_cols + cols - 1) / cols;
     }
 
-    /* Buffer entire multi-line clear and conversation redraw inside DEC Mode 2026 */
-    term_sync_begin(stdout, cs->sync_output);
-    streamer_clear_for_redraw(stdout, phys_lines, cs->scrolled_viewport);
-    line_tracker_reset(&cs->lines);
+    int phys_lines = line_tracker_phys_rows(&r->lines, cols) + r->extra_up + active_rows + cur_line_extra;
+    int prev_phys_lines = line_tracker_phys_rows(&r->lines, prev_cols) + r->extra_up + active_prev_rows;
+    r->extra_up = 0;
+    if (term_rows > 1 && (phys_lines >= term_rows - 1 || prev_phys_lines >= term_rows - 1)) {
+        r->scrolled_viewport = 1;
+    }
+
+    int tail_text_idx = -1;
+    if (ui && ui->in_gen_phase && !r->st.in_think && !ui->in_tool_call &&
+        cs->log.n_blocks > ui->turn_block0 &&
+        cs->log.blocks[cs->log.n_blocks - 1].type == BLK_TEXT) {
+        tail_text_idx = cs->log.n_blocks - 1;
+    }
+
+    term_sync_begin(stdout, r->sync_output);
+    streamer_clear_for_redraw(stdout, phys_lines, r->scrolled_viewport);
+    line_tracker_reset(&r->lines);
 
     /* 0. Startup banner */
-    chat_print_banner(cs, cols);
+    chat_print_banner(r, cols);
 
-    for (int t = 0; t < cs->n_turns; t++) {
-        chat_turn *turn = &cs->turns[t];
-
-        /* 1. Prompt */
-        fputs("\033[1;32m▶ \033[0m", stdout);
-        if (turn->user_prompt) fputs(turn->user_prompt, stdout);
-        fputc('\n', stdout);
-        line_tracker_add_text(&cs->lines, turn->user_prompt, 2, cols);
-
-        /* 2. Items */
-        for (int i = 0; i < turn->n_items; i++) {
-            turn_item *it = &turn->items[i];
-            if (it->type == ITEM_THINK) {
-                int tlen = it->text ? (int)strlen(it->text) : 0;
-                streamer_render_think_block_ex(stdout, cols, cs->is_light, cs->mode, it->text, tlen, it->duration, &cs->lines);
-            } else if (it->type == ITEM_TOOL) {
-                streamer_render_tool_call_ex(stdout, cols, cs->mode, &it->tc, it->tool_resp, &cs->lines);
-            } else if (it->type == ITEM_TEXT) {
-                chat_replay_text_item(cs, cols, it->text);
+    /* 1. Render all blocks in the flat conversation log */
+    chat_block *active_tool = (ui && ui->in_gen_phase && ui->in_tool_call && !r->st.raw)
+                              ? chat_log_active_tool(&cs->log) : NULL;
+    for (int i = 0; i < cs->log.n_blocks; i++) {
+        if (i == tail_text_idx) continue;
+        chat_block *b = &cs->log.blocks[i];
+        switch (b->type) {
+        case BLK_USER:
+            fputs("\033[1;32m▶ \033[0m", stdout);
+            if (b->u.user.text) fputs(b->u.user.text, stdout);
+            fputc('\n', stdout);
+            line_tracker_add_text(&r->lines, b->u.user.text, 2, cols);
+            break;
+        case BLK_THINK: {
+            int tlen = b->u.think.text ? b->u.think.len : 0;
+            streamer_render_think_block_ex(stdout, cols, r->is_light, r->mode,
+                                           b->u.think.text, tlen, b->u.think.duration, &r->lines);
+            break;
+        }
+        case BLK_TOOL:
+            if (!b->u.tool.in_flight) {
+                streamer_render_tool_call_ex(stdout, cols, r->mode, &b->u.tool.tc, b->u.tool.resp, &r->lines);
+            } else {
+                r->st.disp_mode = r->mode;
+                r->st.cols = cols;
+                b->u.tool.tr.st = &r->st;
+                b->u.tool.tr.rendered_lines = 0;
+                int tlines = tool_renderer_render(&b->u.tool.tr);
+                if (b != active_tool) {
+                    b->u.tool.tr.rendered_lines = 0;
+                    for (int k = 0; k < tlines; k++) {
+                        line_tracker_push(&r->lines, cols > 4 ? cols / 2 : 40);
+                    }
+                }
             }
-        }
-
-        /* 3. Turn stats footer */
-        if (turn->valid_stats) {
+            break;
+        case BLK_TEXT:
+            if (i > 0 && i + 1 < cs->log.n_blocks &&
+                cs->log.blocks[i - 1].type == BLK_THINK &&
+                cs->log.blocks[i + 1].type == BLK_TOOL &&
+                b->u.text.text && is_all_whitespace(b->u.text.text, b->u.text.len)) {
+                break;
+            }
+            chat_replay_text_block(r, cols, b->u.text.text);
+            break;
+        case BLK_NOTICE:
+            if (b->u.notice.text) {
+                if (b->u.notice.dim) fprintf(stdout, "\033[2m%s\033[0m\n", b->u.notice.text);
+                else fprintf(stdout, "%s\n", b->u.notice.text);
+                line_tracker_add_text(&r->lines, b->u.notice.text, 0, cols);
+            }
+            break;
+        case BLK_STATS: {
             char sbuf[256];
-            streamer_format_footer(sbuf, sizeof sbuf, turn->pp_toks, turn->pp_speed,
-                                   turn->gen_toks, turn->tg_speed,
-                                   turn->spec_accept, turn->spec_draft,
-                                   turn->mtp_accept, turn->mtp_draft,
-                                   turn->ctx_pos, turn->max_ctx);
+            streamer_format_footer(sbuf, sizeof sbuf, b->u.stats.pp_toks, b->u.stats.pp_speed,
+                                   b->u.stats.gen_toks, b->u.stats.tg_speed,
+                                   b->u.stats.spec_accept, b->u.stats.spec_draft,
+                                   b->u.stats.mtp_accept, b->u.stats.mtp_draft,
+                                   b->u.stats.ctx_pos, b->u.stats.max_ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
-            line_tracker_push(&cs->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
+            line_tracker_push(&r->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
+            break;
+        }
         }
     }
 
-    /* 4. Display mode log line */
-    if (cs->show_mode_msg) {
+    /* 2. Transient Ctrl-O / /display banner when idle */
+    if (!ui && r->show_mode_msg) {
         char mbuf[96];
-        snprintf(mbuf, sizeof mbuf, "⚙ display mode changed to %s", display_mode_name(cs->mode));
+        snprintf(mbuf, sizeof mbuf, "⚙ display mode changed to %s", display_mode_name(r->mode));
         fprintf(stdout, "\033[2m%s\033[0m\n", mbuf);
-        line_tracker_push(&cs->lines, utf8_visible_cols(mbuf, (int)strlen(mbuf)));
-        cs->show_mode_msg = 0;
+        line_tracker_push(&r->lines, utf8_visible_cols(mbuf, (int)strlen(mbuf)));
+        r->show_mode_msg = 0;
     }
-    term_sync_end(stdout, cs->sync_output);
 
-    cs->conv_lines = line_tracker_phys_rows(&cs->lines, cols);
-    cs->scrolled_viewport = (term_rows > 1 && cs->conv_lines >= term_rows - 1) ? 1 : 0;
+    /* 3. Active live tail + live footer during a turn */
+    if (ui && ui->in_gen_phase) {
+        if (r->st.in_think && !r->st.raw) {
+            r->st.disp_mode = r->mode;
+            r->st.cols = cols;
+            r->st.is_light = r->is_light;
+            r->st.lt = &r->lines;
+            r->st.conv_lines = line_tracker_phys_rows(&r->lines, cols);
+            r->st.think_rendered_lines = 0;
+            if (ui->lf.type == FOOTER_GEN) {
+                r->st.pp_toks = ui->lf.u.gen.pp_toks;
+                r->st.pp_speed = ui->lf.u.gen.pp_speed;
+                r->st.gen = ui->lf.u.gen.gen;
+                r->st.spec_draft = ui->lf.u.gen.spec_draft;
+                r->st.spec_accept = ui->lf.u.gen.spec_accept;
+                r->st.mtp_draft = ui->lf.u.gen.mtp_draft;
+                r->st.mtp_accept = ui->lf.u.gen.mtp_accept;
+            }
+            streamer_render_think(&r->st);
+        } else if (active_tool) {
+            r->st.disp_mode = r->mode;
+            r->st.cols = cols;
+            r->st.is_light = r->is_light;
+            r->st.lt = &r->lines;
+            r->st.conv_lines = line_tracker_phys_rows(&r->lines, cols);
+            live_footer_render(&ui->lf, &r->st);
+        } else {
+            if (r->st.think_buf) {
+                free(r->st.think_buf);
+                r->st.think_buf = NULL;
+            }
+            double pp_speed = (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0;
+            chat_streamer new_st;
+            streamer_init(&new_st, stdout, 1, 0, r->raw, ui->pp_toks, pp_speed, ui->ctx,
+                          ui_get_pos, &ui->ui_ctx_pos, ui->t1);
+            streamer_set_think_tags(&new_st,
+                                    r->st.think_open ? r->st.think_open : (r->fmt ? r->fmt->think_open : NULL),
+                                    r->st.think_close ? r->st.think_close : (r->fmt ? r->fmt->think_close : NULL));
+            new_st.disp_mode = r->mode;
+            new_st.cols = cols;
+            new_st.is_light = r->is_light;
+            new_st.lt = &r->lines;
+            new_st.conv_lines = line_tracker_phys_rows(&r->lines, cols);
+            new_st.total_lines = 0;
+            new_st.gen = (ui->lf.type == FOOTER_GEN) ? ui->lf.u.gen.gen : 0;
+            new_st.spec_draft = r->st.spec_draft;
+            new_st.spec_accept = r->st.spec_accept;
+            new_st.mtp_draft = r->st.mtp_draft;
+            new_st.mtp_accept = r->st.mtp_accept;
+            new_st.on_think_finish_cb = r->st.on_think_finish_cb;
+            new_st.think_finish_user = r->st.think_finish_user;
+            fputs("\r\n\033[A\r", stdout);
+            if (tail_text_idx >= 0 && cs->log.blocks[tail_text_idx].u.text.text) {
+                streamer_write(&new_st, cs->log.blocks[tail_text_idx].u.text.text,
+                               cs->log.blocks[tail_text_idx].u.text.len);
+            }
+            new_st.on_text_cb = r->st.on_text_cb;
+            new_st.text_user = r->st.text_user;
+            r->st = new_st;
+            live_footer_render(&ui->lf, &r->st);
+        }
+    } else if (ui && ui->lf.type == FOOTER_PP && ui->lf.u.pp.drawn) {
+        live_footer_render(&ui->lf, &r->st);
+    }
+
+    term_sync_end(stdout, r->sync_output);
+
+    r->conv_lines = line_tracker_phys_rows(&r->lines, cols);
+    int new_active = 0;
+    if (ui && ui->in_gen_phase) {
+        if (r->st.in_think && !r->st.raw) new_active = r->st.think_rendered_lines;
+        else if (active_tool) new_active = active_tool->u.tool.tr.rendered_lines;
+    }
+    r->scrolled_viewport = (term_rows > 1 && (r->conv_lines + new_active) >= term_rows - 1) ? 1 : 0;
 }
 
 static int on_ctrl_o(int count, int key) {
@@ -1254,10 +1565,10 @@ static int on_ctrl_o(int count, int key) {
     if (g_chat_ctx) {
         int cols = streamer_get_terminal_cols();
         if (cols < 10) cols = 80;
-        g_chat_ctx->mode = (g_chat_ctx->mode + 1) % DISPLAY_MODE_COUNT;
-        g_chat_ctx->extra_up = (rl_line_buffer && cols > 0) ? (2 + rl_point) / cols : 0;
-        g_chat_ctx->show_mode_msg = 1;
-        chat_redraw_conversation(g_chat_ctx);
+        g_chat_ctx->r.mode = (g_chat_ctx->r.mode + 1) % DISPLAY_MODE_COUNT;
+        g_chat_ctx->r.extra_up = (rl_line_buffer && cols > 0) ? (2 + rl_point) / cols : 0;
+        g_chat_ctx->r.show_mode_msg = 1;
+        chat_renderer_redraw(g_chat_ctx, NULL);
         rl_on_new_line();
         rl_redisplay();
     }
@@ -1272,14 +1583,14 @@ static int on_ctrl_v(int count, int key) {
     return rl_newline(1, '\n');
 }
 
-static void on_turn_think_finish(void *user, const char *think_text, int len, double duration) {
-    chat_turn *cur = (chat_turn *)user;
-    if (cur) turn_add_think(cur, think_text, len, duration, 0);
+static void on_log_think_finish(void *user, const char *think_text, int len, double duration) {
+    chat_log *log = (chat_log *)user;
+    if (log) log_add_think(log, think_text, len, duration);
 }
 
-static void on_turn_text_finish(void *user, const char *text, int len) {
-    chat_turn *cur = (chat_turn *)user;
-    if (cur) turn_add_text(cur, text, len);
+static void on_log_text_append(void *user, const char *text, int len) {
+    chat_log *log = (chat_log *)user;
+    if (log) log_add_text(log, text, len);
 }
 
 static int check_sigint(void) {
@@ -1287,12 +1598,12 @@ static int check_sigint(void) {
         rl_done = 1;
         return 0;
     }
-    if (g_chat_ctx && g_chat_ctx->tty) {
+    if (g_chat_ctx && g_chat_ctx->r.tty) {
         int cur_cols = streamer_get_terminal_cols();
-        if (cur_cols >= 10 && cur_cols != g_chat_ctx->cols) {
-            g_chat_ctx->extra_up = (rl_line_buffer && cur_cols > 0) ? (2 + rl_point) / cur_cols : 0;
-            g_chat_ctx->show_mode_msg = 0;
-            chat_redraw_conversation(g_chat_ctx);
+        if (cur_cols >= 10 && cur_cols != g_chat_ctx->r.cols) {
+            g_chat_ctx->r.extra_up = (rl_line_buffer && cur_cols > 0) ? (2 + rl_point) / cur_cols : 0;
+            g_chat_ctx->r.show_mode_msg = 0;
+            chat_renderer_redraw(g_chat_ctx, NULL);
             rl_on_new_line();
             rl_redisplay();
         }
@@ -1307,7 +1618,7 @@ static void chat_term_restore(void) {
     int *d = streamer_global_sync_depth();
     if (*d > 0) {
         *d = 0;
-        if (g_chat_ctx && g_chat_ctx->sync_output) {
+        if (g_chat_ctx && g_chat_ctx->r.sync_output) {
             fputs(SYNC_END_SEQ, stdout);
             fflush(stdout);
         }
@@ -1332,182 +1643,6 @@ static void chat_term_enter_raw(void) {
     }
 }
 
-static void chat_redraw_during_gen(chat_state *cs, chat_turn *cur_turn, chat_streamer *st,
-                                   pending_call_t *pending_calls, int n_pending_calls, int in_tool_call,
-                                   int raw, int pp_toks, double pp_speed, int ctx,
-                                   int (*get_pos_fn)(const void *), void *session_ptr, double t1,
-                                   int gen, int show_footer) {
-    if (!cs || !st || !st->tty || st->raw) return;
-    int prev_cols = cs->cols > 0 ? cs->cols : 80;
-    int cols = streamer_get_terminal_cols();
-    if (cols < 10) cols = 80;
-    cs->cols = cols;
-    int term_rows = streamer_get_terminal_rows();
-
-    int active_rows = 0;
-    if (st->in_think && !st->raw) {
-        active_rows = st->think_rendered_lines;
-    } else if (in_tool_call && !st->raw && pending_calls && n_pending_calls < 16) {
-        active_rows = pending_calls[n_pending_calls].tr.rendered_lines;
-    }
-    int active_prev_rows = active_rows;
-    if (cols != prev_cols && active_rows > 0 && cols < prev_cols) {
-        active_rows = (active_rows * prev_cols + cols - 1) / cols;
-    }
-    int cur_line_extra = (!st->in_think && !in_tool_call && st->col > 0 && cols > 0)
-                         ? ((st->col - 1) / cols) : 0;
-
-    int phys_lines = line_tracker_phys_rows(&cs->lines, cols) + active_rows + cur_line_extra;
-    int prev_phys_lines = line_tracker_phys_rows(&cs->lines, prev_cols) + active_prev_rows;
-    if (term_rows > 1 && (phys_lines >= term_rows - 1 || prev_phys_lines >= term_rows - 1)) {
-        cs->scrolled_viewport = 1;
-    }
-
-    /* Clear from startup banner and redraw atomically inside DEC Mode 2026 */
-    term_sync_begin(stdout, cs->sync_output);
-    streamer_clear_for_redraw(stdout, phys_lines, cs->scrolled_viewport);
-    line_tracker_reset(&cs->lines);
-
-    /* 0. Redraw startup banner */
-    chat_print_banner(cs, cols);
-
-    /* 1. Redraw previous turns */
-    for (int t = 0; t < cs->n_turns; t++) {
-        chat_turn *turn = &cs->turns[t];
-
-        /* Prompt */
-        fputs("\033[1;32m▶ \033[0m", stdout);
-        if (turn->user_prompt) fputs(turn->user_prompt, stdout);
-        fputc('\n', stdout);
-        line_tracker_add_text(&cs->lines, turn->user_prompt, 2, cols);
-
-        /* Items */
-        for (int i = 0; i < turn->n_items; i++) {
-            turn_item *it = &turn->items[i];
-            if (it->type == ITEM_THINK) {
-                int tlen = it->text ? (int)strlen(it->text) : 0;
-                streamer_render_think_block_ex(stdout, cols, cs->is_light, cs->mode, it->text, tlen, it->duration, &cs->lines);
-            } else if (it->type == ITEM_TOOL) {
-                streamer_render_tool_call_ex(stdout, cols, cs->mode, &it->tc, it->tool_resp, &cs->lines);
-            } else if (it->type == ITEM_TEXT) {
-                chat_replay_text_item(cs, cols, it->text);
-            }
-        }
-
-        /* Stats */
-        if (turn->valid_stats) {
-            char sbuf[256];
-            streamer_format_footer(sbuf, sizeof sbuf, turn->pp_toks, turn->pp_speed,
-                                   turn->gen_toks, turn->tg_speed,
-                                   turn->spec_accept, turn->spec_draft,
-                                   turn->mtp_accept, turn->mtp_draft,
-                                   turn->ctx_pos, turn->max_ctx);
-            fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
-            line_tracker_push(&cs->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
-        }
-    }
-
-    /* 2. Redraw current turn */
-    if (cur_turn) {
-        /* Prompt */
-        fputs("\033[1;32m▶ \033[0m", stdout);
-        if (cur_turn->user_prompt) fputs(cur_turn->user_prompt, stdout);
-        fputc('\n', stdout);
-        line_tracker_add_text(&cs->lines, cur_turn->user_prompt, 2, cols);
-
-        /* Finished items in current turn */
-        int text_idx = -1;
-        int has_active_non_text = (st->in_think || in_tool_call || n_pending_calls > 0);
-        for (int i = 0; i < cur_turn->n_items; i++) {
-            turn_item *it = &cur_turn->items[i];
-            if (it->type == ITEM_THINK) {
-                int tlen = it->text ? (int)strlen(it->text) : 0;
-                streamer_render_think_block_ex(stdout, cols, cs->is_light, cs->mode, it->text, tlen, it->duration, &cs->lines);
-            } else if (it->type == ITEM_TOOL) {
-                streamer_render_tool_call_ex(stdout, cols, cs->mode, &it->tc, it->tool_resp, &cs->lines);
-            } else if (it->type == ITEM_TEXT) {
-                if (i < cur_turn->n_items - 1 || has_active_non_text) {
-                    chat_replay_text_item(cs, cols, it->text);
-                } else {
-                    text_idx = i;
-                }
-            }
-        }
-
-        /* Already-parsed pending tool calls waiting for EOS */
-        if (pending_calls && n_pending_calls > 0) {
-            st->disp_mode = cs->mode;
-            st->cols = cols;
-            for (int pi = 0; pi < n_pending_calls; pi++) {
-                pending_calls[pi].tr.st = st;
-                pending_calls[pi].tr.rendered_lines = 0;
-                int tlines = tool_renderer_render(&pending_calls[pi].tr);
-                pending_calls[pi].tr.rendered_lines = 0;
-                for (int k = 0; k < tlines; k++) {
-                    line_tracker_push(&cs->lines, cols > 4 ? cols / 2 : 40);
-                }
-            }
-        }
-
-        if (st->in_think && !st->raw) {
-            st->disp_mode = cs->mode;
-            st->cols = cols;
-            st->is_light = cs->is_light;
-            st->lt = &cs->lines;
-            st->conv_lines = line_tracker_phys_rows(&cs->lines, cols);
-            st->think_rendered_lines = 0;
-            streamer_render_think(st);
-        } else if (in_tool_call && !st->raw && pending_calls && n_pending_calls < 16) {
-            st->disp_mode = cs->mode;
-            st->cols = cols;
-            st->is_light = cs->is_light;
-            st->lt = &cs->lines;
-            st->conv_lines = line_tracker_phys_rows(&cs->lines, cols);
-            pending_calls[n_pending_calls].tr.st = st;
-            pending_calls[n_pending_calls].tr.rendered_lines = 0;
-            tool_renderer_render(&pending_calls[n_pending_calls].tr);
-        } else {
-            /* Re-initialize active streamer st and replay current text item */
-            if (st->think_buf) {
-                free(st->think_buf);
-                st->think_buf = NULL;
-            }
-            chat_streamer new_st;
-            streamer_init(&new_st, stdout, 1, 0, raw, pp_toks, pp_speed, ctx, get_pos_fn, session_ptr, t1);
-            streamer_set_think_tags(&new_st,
-                                    st->think_open ? st->think_open : (cs->fmt ? cs->fmt->think_open : NULL),
-                                    st->think_close ? st->think_close : (cs->fmt ? cs->fmt->think_close : NULL));
-            new_st.disp_mode = cs->mode;
-            new_st.cols = cols;
-            new_st.is_light = cs->is_light;
-            new_st.lt = &cs->lines;
-            new_st.conv_lines = line_tracker_phys_rows(&cs->lines, cols);
-            new_st.total_lines = 0;
-            new_st.gen = gen;
-            new_st.spec_draft = st->spec_draft;
-            new_st.spec_accept = st->spec_accept;
-            new_st.mtp_draft = st->mtp_draft;
-            new_st.mtp_accept = st->mtp_accept;
-            new_st.on_think_finish_cb = st->on_think_finish_cb;
-            new_st.think_finish_user = st->think_finish_user;
-            fputs("\r\n\033[A\r", stdout);
-            if (text_idx >= 0 && cur_turn->items[text_idx].text) {
-                streamer_write(&new_st, cur_turn->items[text_idx].text, (int)strlen(cur_turn->items[text_idx].text));
-            }
-            new_st.on_text_cb = st->on_text_cb;
-            new_st.text_user = st->text_user;
-            *st = new_st;
-            if (show_footer) streamer_draw_footer(st, gen);
-        }
-    }
-    term_sync_end(stdout, cs->sync_output);
-
-    cs->conv_lines = line_tracker_phys_rows(&cs->lines, cols);
-    int new_active = (st->in_think && !st->raw) ? st->think_rendered_lines
-                   : ((in_tool_call && !st->raw && pending_calls && n_pending_calls < 16) ? pending_calls[n_pending_calls].tr.rendered_lines : 0);
-    cs->scrolled_viewport = (term_rows > 1 && (cs->conv_lines + new_active) >= term_rows - 1) ? 1 : 0;
-}
-
 static int feed_text(lfm_session *s, const lfm_tok *tk, const char *str, float *lg, lfm_sampler *sp, chat_state *cs) {
     int cap = (int)strlen(str) + 16;
     int32_t *ids = malloc(sizeof(int32_t) * (size_t)cap);
@@ -1518,10 +1653,6 @@ static int feed_text(lfm_session *s, const lfm_tok *tk, const char *str, float *
     int rc = (n > 0) ? lfm_forward(s, ids, n, lg) : (n == 0 ? 0 : -1);
     free(ids);
     return rc;
-}
-
-static int ui_get_pos(const void *p) {
-    return p ? *(const int *)p : 0;
 }
 
 typedef enum {
@@ -1579,8 +1710,12 @@ static void chat_ev_node_free(chat_ev_node *n) {
     if (!n) return;
     free(n->text);
     free(n->text2);
+    tool_call_free(&n->tc);
     if (n->tools) {
-        for (int i = 0; i < n->n_tools; i++) free(n->tools[i].resp);
+        for (int i = 0; i < n->n_tools; i++) {
+            tool_call_free(&n->tools[i].tc);
+            free(n->tools[i].resp);
+        }
         free(n->tools);
     }
     free(n);
@@ -1714,7 +1849,7 @@ static void push_ev_tool_done(chat_ev_q *q, int parsed, const tool_call *tc) {
     chat_ev_node *n = ev_alloc(CEV_TOOL_DONE);
     if (!n) return;
     n->a = parsed;
-    if (tc) n->tc = *tc;
+    if (tc) tool_call_copy(&n->tc, tc);
     chat_ev_q_push(q, n);
 }
 
@@ -1727,7 +1862,7 @@ static void push_ev_tool_prefill_begin(chat_ev_q *q, int n_tools,
         n->tools = calloc((size_t)n_tools, sizeof(chat_ev_tool_res));
         if (n->tools) {
             for (int i = 0; i < n_tools; i++) {
-                n->tools[i].tc = tcs[i];
+                tool_call_copy(&n->tools[i].tc, &tcs[i]);
                 n->tools[i].resp = resps[i] ? strdup(resps[i]) : NULL;
             }
         }
@@ -2254,10 +2389,11 @@ static void *chat_worker_fn(void *arg) {
                 int pre_tool_hist_len = w->cs->tok_hist_len;
                 char *pending_res[16] = { 0 };
                 tool_call pending_tcs[16];
+                memset(pending_tcs, 0, sizeof pending_tcs);
                 int trc = 0;
 
                 for (int pi = 0; pi < n_pending; pi++) {
-                    pending_tcs[pi] = pending[pi].tc;
+                    tool_call_copy(&pending_tcs[pi], &pending[pi].tc);
                     if (*w->abort_flag) { trc = -3; break; }
                     pending_res[pi] = malloc(65536);
                     if (!pending_res[pi]) { trc = -1; break; }
@@ -2278,7 +2414,8 @@ static void *chat_worker_fn(void *arg) {
                 for (int pi = 0; pi < n_pending; pi++) {
                     if (w->fmt->style == LFM_CHAT_GEMMA4) {
                         snprintf(gemma_thdrs[pi], sizeof gemma_thdrs[pi],
-                                 "<|tool_response>response:%.64s{value:<|\"|>", pending[pi].tc.func_name);
+                                 "<|tool_response>response:%.64s{value:<|\"|>",
+                                 pending[pi].tc.func_name ? pending[pi].tc.func_name : "");
                         pp_segs[n_pp_segs++] = gemma_thdrs[pi];
                         pp_segs[n_pp_segs++] = pending_res[pi] ? pending_res[pi] : "";
                         pp_segs[n_pp_segs++] = "<|\"|>}<tool_response|>";
@@ -2314,6 +2451,8 @@ static void *chat_worker_fn(void *arg) {
                 double pp_speed = (pp_dt > 0.0) ? total_pp_toks / pp_dt : 0.0;
 
                 for (int pi = 0; pi < n_pending; pi++) {
+                    tool_call_free(&pending_tcs[pi]);
+                    tool_call_free(&pending[pi].tc);
                     free(pending_res[pi]);
                     free(pending[pi].raw_xml);
                     pending[pi].raw_xml = NULL;
@@ -2406,18 +2545,19 @@ static void *chat_worker_fn(void *arg) {
                               strstr(tc_buf, w->fmt->tool_close) != NULL);
             if (tool_ended) {
                 in_tool_call = 0;
-                tool_call tc;
-                memset(&tc, 0, sizeof tc);
+                tool_call tc = { 0 };
                 int parsed = tools_parse_call(tc_buf, &tc);
-                if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
+                if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name && tc.func_name[0]) {
                     parsed = 1;
                 }
                 if (parsed && n_pending < 16) {
-                    pending[n_pending].tc = tc;
+                    memset(&pending[n_pending].tc, 0, sizeof pending[n_pending].tc);
+                    tool_call_copy(&pending[n_pending].tc, &tc);
                     pending[n_pending].raw_xml = strdup(tc_buf);
                     n_pending++;
                 }
                 push_ev_tool_done(w->q, parsed, &tc);
+                tool_call_free(&tc);
                 tc_len = 0;
                 tc_buf[0] = 0;
             }
@@ -2531,6 +2671,7 @@ static void *chat_worker_fn(void *arg) {
     }
 
     for (int pi = 0; pi < n_pending; pi++) {
+        tool_call_free(&pending[pi].tc);
         free(pending[pi].raw_xml);
     }
 
@@ -2552,36 +2693,15 @@ static void *chat_worker_fn(void *arg) {
     return NULL;
 }
 
-typedef struct {
-    chat_state *cs;
-    chat_turn *cur_turn;
-    const lfm_chat_fmt *fmt;
-    int tty, raw, think, ctx;
-    chat_streamer st_pp;
-    chat_streamer st;
-    int in_gen_phase;
-    int in_prefill;
-    int in_tool_call;
-    pending_call_t pending_calls[16];
-    int n_pending_calls;
-    int pp_toks;
-    double t0, t1;
-    int gen;
-    int ui_ctx_pos;
-    int pp_drawn;
-    int last_pp_cur, last_pp_total, last_pp_pos;
-    double last_pp_t0;
-    int worker_done;
-} chat_ui_turn_state;
-
 static void ui_emit_raw_tool_chunk(chat_ui_turn_state *ui, const char *s, int len) {
     if (!s || len <= 0) return;
+    chat_renderer *r = &ui->cs->r;
     if (ui->tty) {
         for (int i = 0; i < len; i++) {
             if (s[i] == '\n') {
-                ui->st.total_lines++;
-                ui->st.conv_lines++;
-                line_tracker_push(&ui->cs->lines, 40);
+                r->st.total_lines++;
+                r->st.conv_lines++;
+                line_tracker_push(&r->lines, 40);
             }
         }
         fputs("\033[36m", stdout);
@@ -2590,7 +2710,7 @@ static void ui_emit_raw_tool_chunk(chat_ui_turn_state *ui, const char *s, int le
         fflush(stdout);
     } else {
         for (int i = 0; i < len; i++) {
-            if (s[i] == '\n') { ui->st.total_lines++; ui->st.conv_lines++; }
+            if (s[i] == '\n') { r->st.total_lines++; r->st.conv_lines++; }
         }
         fwrite(s, 1, (size_t)len, stdout);
         fflush(stdout);
@@ -2602,7 +2722,8 @@ static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_nod
     if (fmt->style == LFM_CHAT_GEMMA4) {
         for (int pi = 0; pi < ev->n_tools; pi++) {
             fprintf(stdout, "<|tool_response>response:%s{value:<|\"|>%s<|\"|>}<tool_response|>",
-                    ev->tools[pi].tc.func_name, ev->tools[pi].resp ? ev->tools[pi].resp : "");
+                    ev->tools[pi].tc.func_name ? ev->tools[pi].tc.func_name : "",
+                    ev->tools[pi].resp ? ev->tools[pi].resp : "");
         }
         if (ui->think) {
             fputs("\033[2m", stdout);
@@ -2640,16 +2761,19 @@ static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_nod
 }
 
 static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
+    chat_renderer *r = &ui->cs->r;
+    chat_log *log = &ui->cs->log;
     switch (ev->type) {
     case CEV_PP_PROGRESS:
-        ui->last_pp_cur = ev->a;
-        ui->last_pp_total = ev->b;
-        ui->last_pp_pos = ev->ctx_pos;
-        ui->last_pp_t0 = ev->d0;
-        ui->pp_drawn = 1;
         ui->ui_ctx_pos = ev->ctx_pos;
-        streamer_draw_pp_progress(ui->in_gen_phase ? &ui->st : &ui->st_pp,
-                                  ev->a, ev->b, ev->d0, ev->ctx_pos, ui->ctx);
+        ui->lf.type = FOOTER_PP;
+        ui->lf.u.pp.cur = ev->a;
+        ui->lf.u.pp.total = ev->b;
+        ui->lf.u.pp.t0 = ev->d0;
+        ui->lf.u.pp.ctx_pos = ev->ctx_pos;
+        ui->lf.u.pp.max_ctx = ui->ctx;
+        ui->lf.u.pp.drawn = 1;
+        live_footer_render(&ui->lf, &r->st);
         break;
     case CEV_GEN_BEGIN: {
         ui->pp_toks = ev->a;
@@ -2658,136 +2782,189 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         ui->t1 = ev->d1;
         double pp_speed0 = (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0;
         int init_think = (ui->fmt->style == LFM_CHAT_GEMMA4) ? 0 : ui->think;
-        streamer_init(&ui->st, stdout, ui->tty, init_think, ui->raw, ui->pp_toks, pp_speed0,
+        streamer_init(&r->st, stdout, ui->tty, init_think, ui->raw, ui->pp_toks, pp_speed0,
                       ui->ctx, ui_get_pos, &ui->ui_ctx_pos, ui->t1);
-        streamer_set_think_tags(&ui->st, ui->fmt->think_open, ui->fmt->think_close);
-        ui->st.disp_mode = ui->cs->mode;
-        ui->st.lt = &ui->cs->lines;
-        ui->st.conv_lines = ui->cs->conv_lines;
-        ui->st.on_think_finish_cb = on_turn_think_finish;
-        ui->st.think_finish_user = ui->cur_turn;
+        streamer_set_think_tags(&r->st, ui->fmt->think_open, ui->fmt->think_close);
+        r->st.disp_mode = r->mode;
+        r->st.lt = &r->lines;
+        r->st.conv_lines = r->conv_lines;
+        r->st.on_think_finish_cb = on_log_think_finish;
+        r->st.think_finish_user = log;
         if (ui->tty && !ui->raw) {
-            ui->st.on_text_cb = on_turn_text_finish;
-            ui->st.text_user = ui->cur_turn;
+            r->st.on_text_cb = on_log_text_append;
+            r->st.text_user = log;
         }
         ui->in_gen_phase = 1;
-        ui->in_prefill = 0;
-        ui->pp_drawn = 0;
+        ui->n_pending_tools = 0;
+        ui->lf.type = FOOTER_GEN;
+        memset(&ui->lf.u.gen, 0, sizeof ui->lf.u.gen);
+        ui->lf.u.gen.pp_toks = ui->pp_toks;
+        ui->lf.u.gen.pp_speed = pp_speed0;
+        ui->lf.u.gen.t_start = ui->t1;
+        ui->lf.u.gen.ctx_pos = ui->ui_ctx_pos;
+        ui->lf.u.gen.max_ctx = ui->ctx;
         break;
     }
     case CEV_THINK_FORCE_CLOSE:
-        if (ui->in_gen_phase) streamer_finish_think(&ui->st);
+        if (ui->in_gen_phase) streamer_finish_think(&r->st);
         break;
     case CEV_TOKEN_TEXT:
         if (!ui->in_gen_phase) break;
         ui->ui_ctx_pos = ev->ctx_pos;
-        ui->gen = ev->a;
-        ui->st.gen = ev->a;
-        ui->st.spec_draft = ev->spec_draft;
-        ui->st.spec_accept = ev->spec_accept;
-        ui->st.mtp_draft = ev->mtp_draft;
-        ui->st.mtp_accept = ev->mtp_accept;
-        chat_emit_token_text(&ui->st, ui->cur_turn, ev->text, ev->text_len, ev->b, ev->c);
-        if (ui->tty && !ui->in_tool_call) {
+        ui->lf.type = FOOTER_GEN;
+        ui->lf.u.gen.gen = ev->a + 1;
+        ui->lf.u.gen.spec_draft = ev->spec_draft;
+        ui->lf.u.gen.spec_accept = ev->spec_accept;
+        ui->lf.u.gen.mtp_draft = ev->mtp_draft;
+        ui->lf.u.gen.mtp_accept = ev->mtp_accept;
+        ui->lf.u.gen.ctx_pos = ev->ctx_pos;
+        r->st.gen = ev->a;
+        r->st.spec_draft = ev->spec_draft;
+        r->st.spec_accept = ev->spec_accept;
+        r->st.mtp_draft = ev->mtp_draft;
+        r->st.mtp_accept = ev->mtp_accept;
+        chat_emit_token_text(&r->st, log, ev->text, ev->text_len, ev->b, ev->c);
+        if (!ev->b && !(ui->n_pending_tools > 0 && is_all_whitespace(ev->text, ev->text_len))) {
+            ui->lf.u.gen.on_cur_line = 0;
+        }
+        if (ui->tty) {
             double tn = now();
-            if (ui->gen == 0 || tn - ui->st.t_last_stat >= 0.08) {
-                streamer_draw_footer(&ui->st, ui->gen + 1);
+            if (ev->a == 0 || tn - r->st.t_last_stat >= 0.08) {
+                live_footer_render(&ui->lf, &r->st);
             }
         }
         break;
     case CEV_STATS_TICK:
         if (!ui->in_gen_phase) break;
         ui->ui_ctx_pos = ev->ctx_pos;
-        ui->gen = ev->a;
-        ui->st.gen = ev->a;
-        ui->st.spec_draft = ev->spec_draft;
-        ui->st.spec_accept = ev->spec_accept;
-        ui->st.mtp_draft = ev->mtp_draft;
-        ui->st.mtp_accept = ev->mtp_accept;
+        if (ui->lf.type == FOOTER_GEN) {
+            ui->lf.u.gen.gen = ev->a;
+            ui->lf.u.gen.spec_draft = ev->spec_draft;
+            ui->lf.u.gen.spec_accept = ev->spec_accept;
+            ui->lf.u.gen.mtp_draft = ev->mtp_draft;
+            ui->lf.u.gen.mtp_accept = ev->mtp_accept;
+            ui->lf.u.gen.ctx_pos = ev->ctx_pos;
+        }
+        r->st.gen = ev->a;
+        r->st.spec_draft = ev->spec_draft;
+        r->st.spec_accept = ev->spec_accept;
+        r->st.mtp_draft = ev->mtp_draft;
+        r->st.mtp_accept = ev->mtp_accept;
         break;
-    case CEV_TOOL_START:
+    case CEV_TOOL_START: {
         if (!ui->in_gen_phase) break;
         ui->in_tool_call = 1;
-        ui->gen = ev->a;
-        ui->st.gen = ev->a;
-        if (ev->b == 1 && ev->text2 && ev->text2_len > 0 && !ui->st.in_think) {
-            turn_add_text(ui->cur_turn, ev->text2, ev->text2_len);
-            streamer_write(&ui->st, ev->text2, ev->text2_len);
+        r->st.gen = ev->a;
+        if (ev->b == 1 && ev->text2 && ev->text2_len > 0 && !r->st.in_think) {
+            if (!(r->st.just_finished_think && is_all_whitespace(ev->text2, ev->text2_len))) {
+                if (!r->st.on_text_cb) log_add_text(log, ev->text2, ev->text2_len);
+                streamer_write(&r->st, ev->text2, ev->text2_len);
+            }
         }
-        if (ui->st.in_think) {
-            if (ui->st.raw || !ui->tty) {
+        if (r->st.in_think) {
+            if (r->st.raw || !ui->tty) {
                 fprintf(stdout, "%s\033[0m\n", ui->fmt->think_close);
                 fflush(stdout);
             }
-            streamer_finish_think(&ui->st);
+            streamer_finish_think(&r->st);
         }
-        streamer_on_tool_call_start(&ui->st);
-        if (!ui->st.raw && ui->tty) {
-            if (ui->n_pending_calls < 16) {
-                tool_renderer_init(&ui->pending_calls[ui->n_pending_calls].tr, &ui->st);
-                ui->pending_calls[ui->n_pending_calls].tr.in_flight = 1;
+        streamer_on_tool_call_start(&r->st);
+        chat_block *tb = log_add_tool(log, 1);
+        if (!r->st.raw && ui->tty) {
+            ui->lf.u.gen.on_cur_line = 1;
+            if (tb) {
+                tool_renderer_init(&tb->u.tool.tr, &r->st);
+                tb->u.tool.tr.in_flight = 1;
                 if (ev->text && ev->text_len > 0) {
-                    tool_renderer_update_stream(&ui->pending_calls[ui->n_pending_calls].tr, ev->text);
+                    tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
+                }
+                if (ui->lf.type == FOOTER_GEN) {
+                    live_footer_render(&ui->lf, &r->st);
                 }
             }
         } else {
             ui_emit_raw_tool_chunk(ui, ev->text, ev->text_len);
         }
         break;
-    case CEV_TOOL_STREAM:
+    }
+    case CEV_TOOL_STREAM: {
         if (!ui->in_gen_phase) break;
-        if (!ui->st.raw && ui->tty) {
-            if (ui->n_pending_calls < 16 && ev->text) {
-                tool_renderer_update_stream(&ui->pending_calls[ui->n_pending_calls].tr, ev->text);
+        chat_block *tb = chat_log_active_tool(log);
+        if (!r->st.raw && ui->tty) {
+            if (tb && ev->text) {
+                tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
+                if (ui->lf.type == FOOTER_GEN) {
+                    live_footer_render(&ui->lf, &r->st);
+                }
             }
         } else {
             ui_emit_raw_tool_chunk(ui, ev->text2, ev->text2_len);
         }
         break;
-    case CEV_TOOL_DONE:
+    }
+    case CEV_TOOL_DONE: {
         if (!ui->in_gen_phase) break;
         ui->in_tool_call = 0;
-        if (ev->a && ui->n_pending_calls < 16) {
-            ui->pending_calls[ui->n_pending_calls].tc = ev->tc;
-            ui->pending_calls[ui->n_pending_calls].raw_xml = NULL;
-            ui->pending_calls[ui->n_pending_calls].tr.tc = ev->tc;
-            if (!ui->st.raw && ui->tty) {
-                int tlines = tool_renderer_render(&ui->pending_calls[ui->n_pending_calls].tr);
-                ui->st.total_lines += tlines;
-                ui->st.conv_lines += tlines;
+        chat_block *tb = chat_log_active_tool(log);
+        if (ev->a && tb) {
+            tool_call_copy(&tb->u.tool.tc, &ev->tc);
+            tool_call_copy(&tb->u.tool.tr.tc, &ev->tc);
+            if (!r->st.raw && ui->tty) {
+                int tlines = tool_renderer_render(&tb->u.tool.tr);
+                r->st.total_lines += tlines;
+                r->st.conv_lines += tlines;
                 for (int k = 0; k < tlines; k++) {
-                    line_tracker_push(&ui->cs->lines, ui->cs->cols > 4 ? ui->cs->cols / 2 : 40);
+                    line_tracker_push(&r->lines, r->cols > 4 ? r->cols / 2 : 40);
                 }
-                ui->pending_calls[ui->n_pending_calls].tr.rendered_lines = 0;
+                tb->u.tool.tr.rendered_lines = 0;
+                if (ui->lf.type == FOOTER_GEN) {
+                    live_footer_render(&ui->lf, &r->st);
+                }
             }
-            ui->n_pending_calls++;
-        } else if (!ui->st.raw && ui->tty && ui->n_pending_calls < 16 &&
-                   ui->pending_calls[ui->n_pending_calls].tr.in_flight) {
-            tool_renderer_finish(&ui->pending_calls[ui->n_pending_calls].tr);
+            ui->n_pending_tools++;
+        } else {
+            if (tb && !r->st.raw && ui->tty) {
+                tool_renderer_finish(&tb->u.tool.tr);
+            }
+            if (tb && log->n_blocks > 0) {
+                chat_block_free(&log->blocks[--log->n_blocks]);
+            }
         }
         break;
-    case CEV_TOOL_PREFILL_BEGIN:
+    }
+    case CEV_TOOL_PREFILL_BEGIN: {
         if (!ui->in_gen_phase) break;
-        ui->in_prefill = 1;
-        ui->pp_drawn = 0;
-        for (int pi = 0; pi < ev->n_tools; pi++) {
-            turn_add_tool(ui->cur_turn, &ev->tools[pi].tc, ev->tools[pi].resp, 0, 0.0);
+        int matched = 0;
+        for (int i = log->n_blocks - 1; i >= ui->turn_block0 && matched < ev->n_tools; i--) {
+            if (log->blocks[i].type == BLK_TOOL && log->blocks[i].u.tool.in_flight) {
+                int pi = ev->n_tools - 1 - matched;
+                tool_call_copy(&log->blocks[i].u.tool.tc, &ev->tools[pi].tc);
+                tool_call_copy(&log->blocks[i].u.tool.tr.tc, &ev->tools[pi].tc);
+                free(log->blocks[i].u.tool.resp);
+                log->blocks[i].u.tool.resp = ev->tools[pi].resp ? strdup(ev->tools[pi].resp) : NULL;
+                log->blocks[i].u.tool.in_flight = 0;
+                matched++;
+            }
         }
-        ui->n_pending_calls = 0;
+        ui->n_pending_tools = 0;
+        ui->lf.type = FOOTER_PP;
+        memset(&ui->lf.u.pp, 0, sizeof ui->lf.u.pp);
         if (ui->tty && !ui->raw) {
-            chat_redraw_during_gen(ui->cs, ui->cur_turn, &ui->st, NULL, 0, 0, ui->raw, ui->pp_toks,
-                                   (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0, ui->ctx,
-                                   ui_get_pos, &ui->ui_ctx_pos, ui->t1, ui->gen, 0);
-        } else if (ui->st.raw || !ui->tty) {
+            chat_renderer_redraw(ui->cs, ui);
+        } else if (r->st.raw || !ui->tty) {
             ui_emit_raw_tool_responses(ui, ev);
         }
         break;
+    }
     case CEV_TOOL_PREFILL_END:
         if (!ui->in_gen_phase) break;
-        ui->in_prefill = 0;
-        ui->pp_drawn = 0;
         ui->ui_ctx_pos = ev->ctx_pos;
-        streamer_on_tool_call_end(&ui->st, ev->a, ev->b, ev->d0);
+        ui->lf.type = FOOTER_GEN;
+        ui->lf.u.gen.on_cur_line = 0;
+        ui->lf.u.gen.pp_toks = ev->b;
+        ui->lf.u.gen.pp_speed = ev->d0;
+        ui->lf.u.gen.ctx_pos = ev->ctx_pos;
+        streamer_on_tool_call_end(&r->st, ev->a, ev->b, ev->d0);
         break;
     case CEV_TURN_DONE:
         ui->worker_done = 1;
@@ -2839,23 +3016,29 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
     chat_state cs;
     memset(&cs, 0, sizeof cs);
-    cs.mode = DISPLAY_MODE_STANDARD;
+    cs.r.mode = DISPLAY_MODE_STANDARD;
     if (o->display) {
-        display_mode_parse(o->display, &cs.mode);
+        display_mode_parse(o->display, &cs.r.mode);
     }
-    cs.tty = tty;
-    cs.think = think;
+    cs.r.tty = tty;
+    cs.r.raw = raw;
+    cs.r.think = think;
     cs.ngram = o->ngram;
     cs.mtp = mtp_on;
-    cs.is_light = streamer_detect_light_theme();
-    cs.sync_output = tty ? streamer_detect_sync_output() : 0;
-    cs.cols = streamer_get_terminal_cols();
+    cs.r.ngram = cs.ngram;
+    cs.r.mtp = cs.mtp;
+    cs.r.is_light = streamer_detect_light_theme();
+    cs.r.sync_output = tty ? streamer_detect_sync_output() : 0;
+    cs.r.cols = streamer_get_terminal_cols();
     g_chat_ctx = &cs;
     atexit(chat_term_restore);
 
-    lfm_ckpt * history[128] = { 0 };
-    int hist_lens[128] = { 0 };
-    int n_hist = 0;
+    typedef struct {
+        lfm_ckpt *ck;
+        int tok_hist_len;
+    } chat_ckpt_entry;
+    chat_ckpt_entry *history = NULL;
+    int n_hist = 0, cap_hist = 0;
 
     int max_draft = o->ngram_draft > 0 ? o->ngram_draft : 6;
     if (max_draft > 15) max_draft = 15;
@@ -2873,7 +3056,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
     lfm_chat_fmt fmt;
     tools_get_chat_fmt(model_chat_style(m), &fmt);
-    cs.fmt = &fmt;
+    cs.r.fmt = &fmt;
 
     int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
     if (bos >= 0) {
@@ -2882,7 +3065,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         lfm_forward(s, &bos, 1, NULL);
     }
     int has_tools = (o->tools && !strcmp(o->tools, "read"));
-    cs.has_tools = has_tools;
+    cs.r.has_tools = has_tools;
     if ((fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
         char sys_open[32];
         snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
@@ -2907,12 +3090,12 @@ static int cmd_chat(lfm_model *m, const opts *o) {
     int base_hist_len = cs.tok_hist_len;
 
     if (tty) {
-        snprintf(cs.banner_prefix, sizeof cs.banner_prefix,
+        snprintf(cs.r.banner_prefix, sizeof cs.r.banner_prefix,
                  "lfmolith chat [%s, %d threads, ctx %d, temp %g, top-p %g, top-k %d, repeat-pen %g",
                  lfm_engine_kernel(e), lfm_engine_threads(e), ctx, temp, o->topp, o->topk, o->repeat_penalty);
-        chat_print_banner(&cs, cs.cols);
+        chat_print_banner(&cs.r, cs.r.cols);
         fflush(stdout);
-        cs.conv_lines = line_tracker_phys_rows(&cs.lines, cs.cols);
+        cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, cs.r.cols);
     }
 
     int32_t tc_start_tok = -1, tc_end_tok = -1, tc_yield_tok = -1;
@@ -2969,11 +3152,11 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         }
         int term_cols = streamer_get_terminal_cols();
         if (term_cols < 10) term_cols = 80;
-        cs.cols = term_cols;
+        cs.r.cols = term_cols;
         if (line[0] == 0) {
             if (tty) {
-                line_tracker_push(&cs.lines, 2);
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                line_tracker_push(&cs.r.lines, 2);
+                cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
             }
             free(line);
             continue;
@@ -2982,69 +3165,62 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
         if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) { free(line); break; }
 
-        int lines_count_pre = cs.lines.count;
-        int conv_lines_pre = cs.conv_lines;
+        int lines_count_pre = cs.r.lines.count;
+        int conv_lines_pre = cs.r.conv_lines;
         if (tty) {
-            line_tracker_add_text(&cs.lines, line, 2, term_cols);
-            cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+            line_tracker_add_text(&cs.r.lines, line, 2, term_cols);
+            cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
         }
 
         if (!strcmp(line, "/display") || !strncmp(line, "/display ", 9)) {
             if (!strcmp(line, "/display") || !strcmp(line, "/display next") || !strcmp(line, "/display cycle")) {
-                cs.mode = (cs.mode + 1) % DISPLAY_MODE_COUNT;
+                cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
             } else {
                 const char *arg = line + 9;
                 while (*arg == ' ') arg++;
-                if (!strcmp(arg, "compact")) cs.mode = DISPLAY_MODE_COMPACT;
-                else if (!strcmp(arg, "standard")) cs.mode = DISPLAY_MODE_STANDARD;
-                else if (!strcmp(arg, "full")) cs.mode = DISPLAY_MODE_FULL;
+                if (!strcmp(arg, "compact")) cs.r.mode = DISPLAY_MODE_COMPACT;
+                else if (!strcmp(arg, "standard")) cs.r.mode = DISPLAY_MODE_STANDARD;
+                else if (!strcmp(arg, "full")) cs.r.mode = DISPLAY_MODE_FULL;
                 else {
                     if (tty) {
                         char ebuf[160];
                         snprintf(ebuf, sizeof ebuf, "[unknown display mode '%s'; use compact, standard, or full]", arg);
-                        fprintf(stderr, "%s\n", ebuf);
-                        line_tracker_push(&cs.lines, utf8_visible_cols(ebuf, (int)strlen(ebuf)));
-                        cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                        chat_emit_notice(&cs, ebuf, 0, 1);
                     }
                     free(line);
                     continue;
                 }
             }
             free(line);
-            cs.show_mode_msg = 1;
-            chat_redraw_conversation(&cs);
+            cs.r.show_mode_msg = 1;
+            chat_renderer_redraw(&cs, NULL);
             continue;
         }
         if (!strcmp(line, "/lines")) {
             free(line);
             if (tty) {
                 char lbuf[96];
-                snprintf(lbuf, sizeof lbuf, "[conversation lines: %d]", cs.conv_lines);
-                fprintf(stderr, "%s\n", lbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(lbuf, (int)strlen(lbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                snprintf(lbuf, sizeof lbuf, "[conversation lines: %d]", cs.r.conv_lines);
+                chat_emit_notice(&cs, lbuf, 0, 1);
             }
             continue;
         }
         if (!strcmp(line, "/reset") || !strcmp(line, "/clear")) {
             free(line);
             clear_staged_images(staged_imgs, &n_staged);
-            while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
-            for (int t = 0; t < cs.n_turns; t++) turn_free(&cs.turns[t]);
-            cs.n_turns = 0;
+            while (n_hist > 0) lfm_ckpt_free(history[--n_hist].ck);
+            chat_log_clear(&cs.log);
             cs.tok_hist_len = base_hist_len;
             lfm_ckpt_restore(s, base_ckpt);
             sp = base_sp;
             if (tty) {
-                cs.show_mode_msg = 0;
-                chat_redraw_conversation(&cs);
+                cs.r.show_mode_msg = 0;
+                chat_renderer_redraw(&cs, NULL);
                 char rbuf[96];
                 snprintf(rbuf, sizeof rbuf, "[reset to pos %d]", lfm_session_pos(s));
-                fprintf(stderr, "%s\n", rbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(rbuf, (int)strlen(rbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, rbuf, 0, 1);
             } else {
-                cs.conv_lines = 0;
+                cs.r.conv_lines = 0;
             }
             continue;
         }
@@ -3052,53 +3228,45 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             free(line);
             if (n_hist > 0) {
                 n_hist--;
-                lfm_ckpt *ck = history[n_hist];
-                if (cs.n_turns > 0) {
-                    turn_free(&cs.turns[--cs.n_turns]);
+                lfm_ckpt *ck = history[n_hist].ck;
+                if (cs.log.n_turns > 0) {
+                    chat_log_truncate(&cs.log, cs.log.turn_starts[--cs.log.n_turns]);
                 }
-                cs.tok_hist_len = hist_lens[n_hist];
+                cs.tok_hist_len = history[n_hist].tok_hist_len;
                 lfm_ckpt_restore(s, ck);
                 lfm_ckpt_free(ck);
                 lfm_sampler_reset(&sp);
                 if (tty) {
-                    cs.show_mode_msg = 0;
-                    chat_redraw_conversation(&cs);
+                    cs.r.show_mode_msg = 0;
+                    chat_renderer_redraw(&cs, NULL);
                     char ubuf[96];
-                    snprintf(ubuf, sizeof ubuf, "[rewound to pos %d | lines %d]", lfm_session_pos(s), cs.conv_lines);
-                    fprintf(stderr, "%s\n", ubuf);
-                    line_tracker_push(&cs.lines, utf8_visible_cols(ubuf, (int)strlen(ubuf)));
-                    cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                    snprintf(ubuf, sizeof ubuf, "[rewound to pos %d | lines %d]", lfm_session_pos(s), cs.r.conv_lines);
+                    chat_emit_notice(&cs, ubuf, 0, 1);
                 }
             } else if (tty) {
-                const char *nbuf = "[nothing to undo]";
-                fprintf(stderr, "%s\n", nbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(nbuf, (int)strlen(nbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, "[nothing to undo]", 0, 1);
             }
             continue;
         }
         if (!strcmp(line, "/think")) {
             free(line);
             think = !think;
-            cs.think = think;
+            cs.r.think = think;
             if (tty) {
                 char tbuf[64];
                 snprintf(tbuf, sizeof tbuf, "[thinking %s]", think ? "on" : "off");
-                fprintf(stderr, "%s\n", tbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(tbuf, (int)strlen(tbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, tbuf, 0, 1);
             }
             continue;
         }
         if (!strcmp(line, "/raw")) {
             free(line);
             raw = !raw;
+            cs.r.raw = raw;
             if (tty) {
                 char rbuf[64];
                 snprintf(rbuf, sizeof rbuf, "[raw output %s]", raw ? "on" : "off");
-                fprintf(stderr, "%s\n", rbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(rbuf, (int)strlen(rbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, rbuf, 0, 1);
             }
             continue;
         }
@@ -3106,12 +3274,11 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             int val = parse_bool(line + 5);
             free(line);
             raw = val;
+            cs.r.raw = raw;
             if (tty) {
                 char rbuf[64];
                 snprintf(rbuf, sizeof rbuf, "[raw output %s]", raw ? "on" : "off");
-                fprintf(stderr, "%s\n", rbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(rbuf, (int)strlen(rbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, rbuf, 0, 1);
             }
             continue;
         }
@@ -3119,10 +3286,12 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             int val = !strcmp(line, "/spec") ? !(cs.ngram || cs.mtp) : parse_bool(line + 6);
             free(line);
             cs.ngram = val;
+            cs.r.ngram = val;
             if (val) {
                 int req = 1;
                 if (init_mtp_for_session(m, s, o, &req, 0) >= 0) {
                     cs.mtp = req;
+                    cs.r.mtp = req;
                     if (cs.mtp) {
                         max_mtp = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
                         if (max_mtp > 15) max_mtp = 15;
@@ -3133,14 +3302,13 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             } else {
                 lfm_session_set_mtp(s, 0);
                 cs.mtp = 0;
+                cs.r.mtp = 0;
             }
             if (tty) {
                 char sbuf[96];
                 snprintf(sbuf, sizeof sbuf, "[speculative decoding: ngram %s, mtp %s]",
                          cs.ngram ? "on" : "off", cs.mtp ? "on" : "off");
-                fprintf(stderr, "%s\n", sbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, sbuf, 0, 1);
             }
             continue;
         }
@@ -3148,14 +3316,13 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             int val = !strcmp(line, "/ngram") ? !cs.ngram : parse_bool(line + 7);
             free(line);
             cs.ngram = val;
+            cs.r.ngram = val;
             if (cs.ngram)
                 ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
             if (tty) {
                 char sbuf[64];
                 snprintf(sbuf, sizeof sbuf, "[ngram speculative decoding %s]", cs.ngram ? "on" : "off");
-                fprintf(stderr, "%s\n", sbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, sbuf, 0, 1);
             }
             continue;
         }
@@ -3166,6 +3333,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 int req = 1;
                 init_mtp_for_session(m, s, o, &req, 1);
                 cs.mtp = req;
+                cs.r.mtp = req;
                 if (cs.mtp) {
                     max_mtp = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
                     if (max_mtp > 15) max_mtp = 15;
@@ -3175,13 +3343,12 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             } else {
                 lfm_session_set_mtp(s, 0);
                 cs.mtp = 0;
+                cs.r.mtp = 0;
             }
             if (tty) {
                 char sbuf[96];
                 snprintf(sbuf, sizeof sbuf, "[MTP speculative decoding %s]", cs.mtp ? "on" : "off");
-                fprintf(stderr, "%s\n", sbuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, sbuf, 0, 1);
             }
             continue;
         }
@@ -3211,13 +3378,12 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             }
             free(line);
             if (tty && *ibuf) {
-                fprintf(stderr, "%s\n", ibuf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(ibuf, (int)strlen(ibuf)));
+                chat_emit_notice(&cs, ibuf, 0, 1);
                 if (show_preview) {
                     int img_rows = term_show_image(&preview, term_cols);
-                    for (int r = 0; r < img_rows; r++) line_tracker_push(&cs.lines, 1);
+                    for (int r = 0; r < img_rows; r++) line_tracker_push(&cs.r.lines, 1);
                 }
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
             }
             lfm_image_free(&preview);
             continue;
@@ -3239,23 +3405,20 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                     "  /image <path|clipboard|list|clear> Stage image(s) for next message [Ctrl-V]\n"
                     "  /help                Show REPL commands\n"
                     "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)";
-                fprintf(stderr, "%s\n", hmsg);
-                line_tracker_add_text(&cs.lines, hmsg, 0, term_cols);
-                cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                chat_emit_notice(&cs, hmsg, 0, 1);
             }
             continue;
         }
 
-        chat_turn cur_turn;
-        memset(&cur_turn, 0, sizeof cur_turn);
-        cur_turn.user_prompt = strdup(line);
+        int turn_start_idx = cs.log.n_blocks;
+        log_add_user(&cs.log, line);
 
         lfm_ckpt *turn_ck = lfm_ckpt_save(s);
 
         int ev_pipe[2] = { -1, -1 };
         if (make_nonblock_pipe(ev_pipe) != 0) {
             free(line);
-            turn_free(&cur_turn);
+            chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
             fprintf(stderr, "error: pipe allocation failed\n");
             break;
@@ -3267,21 +3430,21 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         chat_ui_turn_state ui;
         memset(&ui, 0, sizeof ui);
         ui.cs = &cs;
-        ui.cur_turn = &cur_turn;
         ui.fmt = &fmt;
         ui.tty = tty;
         ui.raw = raw;
         ui.think = think;
         ui.ctx = ctx;
-        ui.in_prefill = 1;
-        ui.st_pp.out = stdout;
-        ui.st_pp.tty = tty;
-        ui.st_pp.raw = raw;
-        ui.st_pp.disp_mode = cs.mode;
-        ui.st_pp.cols = cs.cols;
-        ui.st_pp.is_light = cs.is_light;
-        ui.st_pp.sync_output = cs.sync_output;
+        ui.turn_block0 = cs.log.n_blocks;
+        ui.lf.type = FOOTER_PP;
         ui.ui_ctx_pos = lfm_session_pos(s);
+        cs.r.st.out = stdout;
+        cs.r.st.tty = tty;
+        cs.r.st.raw = raw;
+        cs.r.st.disp_mode = cs.r.mode;
+        cs.r.st.cols = cs.r.cols;
+        cs.r.st.is_light = cs.r.is_light;
+        cs.r.st.sync_output = cs.r.sync_output;
 
         if (tty) { fputs("\r\n\033[A\r", stdout); fflush(stdout); }
         if (tty) chat_term_enter_raw();
@@ -3328,7 +3491,7 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             chat_ev_q_destroy(&evq);
             close(ev_pipe[0]); close(ev_pipe[1]);
             free(line);
-            turn_free(&cur_turn);
+            chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
             fprintf(stderr, "error: pthread_create failed (%d)\n", thr_err);
             break;
@@ -3393,25 +3556,20 @@ static int cmd_chat(lfm_model *m, const opts *o) {
                 turn_abort = 1;
                 ui_interrupted = 1;
                 if (ui.in_gen_phase) {
-                    if (!ui.st.raw && tty && ui.in_tool_call && ui.n_pending_calls < 16 &&
-                        ui.pending_calls[ui.n_pending_calls].tr.in_flight) {
-                        tool_renderer_finish(&ui.pending_calls[ui.n_pending_calls].tr);
+                    chat_block *ab = (!cs.r.st.raw && tty && ui.in_tool_call) ? chat_log_active_tool(&cs.log) : NULL;
+                    if (ab && ab->u.tool.tr.in_flight) {
+                        tool_renderer_finish(&ab->u.tool.tr);
+                        ab->u.tool.in_flight = 0;
                     }
-                    streamer_finish(&ui.st);
+                    streamer_finish(&cs.r.st);
                     if (tty) chat_term_restore();
-                    if (tty) {
-                        const char *imsg = "[interrupted]";
-                        fprintf(stderr, "%s\n", imsg);
-                        line_tracker_push(&cs.lines, utf8_visible_cols(imsg, (int)strlen(imsg)));
-                    }
+                    if (tty) chat_emit_notice(&cs, "[interrupted]", 0, 1);
                 } else {
                     if (tty) chat_term_restore();
                     if (tty) {
                         fputs("\0337\r\n\033[2K\0338", stdout);
                         fflush(stdout);
-                        const char *imsg = "[interrupted]";
-                        fprintf(stderr, "%s\n", imsg);
-                        line_tracker_push(&cs.lines, utf8_visible_cols(imsg, (int)strlen(imsg)));
+                        chat_emit_notice(&cs, "[interrupted]", 0, 1);
                     }
                 }
                 continue;
@@ -3432,31 +3590,21 @@ static int cmd_chat(lfm_model *m, const opts *o) {
 
             if (!ui_interrupted && tty) {
                 int cur_cols = streamer_get_terminal_cols();
-                int resized = (!raw && cur_cols >= 10 && cur_cols != cs.cols);
+                int resized = (!raw && cur_cols >= 10 && cur_cols != cs.r.cols);
                 if (!ui.in_gen_phase) {
                     if (n_toggle > 0) {
-                        for (int k = 0; k < n_toggle; k++) cs.mode = (cs.mode + 1) % DISPLAY_MODE_COUNT;
-                        ui.st_pp.disp_mode = cs.mode;
-                        if (ui.pp_drawn) {
-                            streamer_draw_pp_progress(&ui.st_pp, ui.last_pp_cur, ui.last_pp_total,
-                                                      ui.last_pp_t0, ui.last_pp_pos, ctx);
-                        }
+                        for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
+                        cs.r.st.disp_mode = cs.r.mode;
+                        live_footer_render(&ui.lf, &cs.r.st);
                     }
                 } else if (!raw && (n_toggle > 0 || resized)) {
-                    for (int k = 0; k < n_toggle; k++) cs.mode = (cs.mode + 1) % DISPLAY_MODE_COUNT;
-                    ui.st.disp_mode = cs.mode;
-                    chat_redraw_during_gen(&cs, &cur_turn, &ui.st, ui.pending_calls, ui.n_pending_calls,
-                                           ui.in_tool_call, raw, ui.pp_toks,
-                                           (ui.t1 > ui.t0) ? (ui.pp_toks / (ui.t1 - ui.t0)) : 0.0, ctx,
-                                           ui_get_pos, &ui.ui_ctx_pos, ui.t1, ui.gen, !ui.in_prefill);
-                    if (ui.in_prefill && ui.pp_drawn) {
-                        streamer_draw_pp_progress(&ui.st, ui.last_pp_cur, ui.last_pp_total,
-                                                  ui.last_pp_t0, ui.last_pp_pos, ctx);
-                    }
-                } else if (!ui.in_tool_call && !ui.in_prefill) {
+                    for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
+                    cs.r.st.disp_mode = cs.r.mode;
+                    chat_renderer_redraw(&cs, &ui);
+                } else if (ui.lf.type == FOOTER_GEN) {
                     double tn = now();
-                    if (tn - ui.st.t_last_stat >= 0.08) {
-                        streamer_draw_footer(&ui.st, ui.gen > 0 ? ui.gen + 1 : 0);
+                    if (tn - cs.r.st.t_last_stat >= 0.08) {
+                        live_footer_render(&ui.lf, &cs.r.st);
                     }
                 }
             }
@@ -3474,121 +3622,107 @@ static int cmd_chat(lfm_model *m, const opts *o) {
             if (wargs.outcome == TURN_OUTCOME_ERR_PREFILL) {
                 char ebuf[128];
                 snprintf(ebuf, sizeof ebuf, "[context overflow or error (%d); use /reset or /undo]", wargs.err_rc);
-                fprintf(stderr, "%s\n", ebuf);
-                if (tty) {
-                    line_tracker_push(&cs.lines, utf8_visible_cols(ebuf, (int)strlen(ebuf)));
-                    cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
-                } else {
-                    cs.lines.count = lines_count_pre;
-                    cs.conv_lines = conv_lines_pre;
+                chat_emit_notice(&cs, ebuf, 0, tty);
+                if (!tty) {
+                    chat_log_truncate(&cs.log, turn_start_idx);
+                    cs.r.lines.count = lines_count_pre;
+                    cs.r.conv_lines = conv_lines_pre;
                 }
             } else {
-                if (tty) cs.conv_lines = line_tracker_phys_rows(&cs.lines, term_cols);
+                if (tty) cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
                 else {
-                    cs.lines.count = lines_count_pre;
-                    cs.conv_lines = conv_lines_pre;
+                    chat_log_truncate(&cs.log, turn_start_idx);
+                    cs.r.lines.count = lines_count_pre;
+                    cs.r.conv_lines = conv_lines_pre;
                 }
             }
-            turn_free(&cur_turn);
             if (wargs.outcome == TURN_OUTCOME_ABORTED_PREFILL && g_stop && !tty) break;
             continue;
         }
 
-        if (n_hist < 128) {
-            hist_lens[n_hist] = wargs.pre_turn_hist_len;
-            history[n_hist++] = wargs.turn_ck;
+        chat_log_push_turn(&cs.log, turn_start_idx);
+        LFM_DA_RESERVE(history, cap_hist, n_hist + 1);
+        if (n_hist < cap_hist && history) {
+            history[n_hist].tok_hist_len = wargs.pre_turn_hist_len;
+            history[n_hist++].ck = wargs.turn_ck;
         } else {
             lfm_ckpt_free(wargs.turn_ck);
         }
 
         if (!ui_interrupted) {
-            if (ui.in_gen_phase) streamer_finish(&ui.st);
+            if (ui.in_gen_phase) streamer_finish(&cs.r.st);
             if (wargs.outcome == TURN_OUTCOME_ERR_TOOL_PREFILL && tty) {
                 fputs("\0337\r\n\033[2K\0338", stdout);
-                const char *tovf = "[context overflow during tool response]";
-                fprintf(stderr, "%s\n", tovf);
-                line_tracker_push(&cs.lines, utf8_visible_cols(tovf, (int)strlen(tovf)));
+                chat_emit_notice(&cs, "[context overflow during tool response]", 0, 1);
             } else if (wargs.outcome == TURN_OUTCOME_ABORTED_GEN && tty) {
-                const char *imsg = "[interrupted]";
-                fprintf(stderr, "%s\n", imsg);
-                line_tracker_push(&cs.lines, utf8_visible_cols(imsg, (int)strlen(imsg)));
+                chat_emit_notice(&cs, "[interrupted]", 0, 1);
             } else if (wargs.outcome == TURN_OUTCOME_OK && !wargs.hit_eos && tty) {
                 char smsg[96];
                 snprintf(smsg, sizeof smsg, "[stopped: context full (%d)]", ctx);
-                fprintf(stderr, "%s\n", smsg);
-                line_tracker_push(&cs.lines, utf8_visible_cols(smsg, (int)strlen(smsg)));
+                chat_emit_notice(&cs, smsg, 0, 1);
             }
         }
 
         if (ui.in_gen_phase) {
             int has_text = 0;
-            for (int i = 0; i < cur_turn.n_items; i++) {
-                if (cur_turn.items[i].type == ITEM_TEXT && cur_turn.items[i].text && cur_turn.items[i].text[0]) {
+            for (int i = ui.turn_block0; i < cs.log.n_blocks; i++) {
+                if (cs.log.blocks[i].type == BLK_TEXT && cs.log.blocks[i].u.text.len > 0) {
                     has_text = 1;
                     break;
                 }
             }
-            if (!has_text && cur_turn.n_items > 0 && cur_turn.items[cur_turn.n_items - 1].type == ITEM_THINK) {
-                turn_item *last_it = &cur_turn.items[cur_turn.n_items - 1];
-                if (last_it->text && last_it->text[0]) {
-                    last_it->type = ITEM_TEXT;
+            if (!has_text && cs.log.n_blocks > ui.turn_block0 &&
+                cs.log.blocks[cs.log.n_blocks - 1].type == BLK_THINK) {
+                chat_block *last_b = &cs.log.blocks[cs.log.n_blocks - 1];
+                if (last_b->u.think.text && last_b->u.think.len > 0) {
+                    char *txt = last_b->u.think.text;
+                    int tlen = last_b->u.think.len;
+                    int tcap = last_b->u.think.cap;
+                    last_b->type = BLK_TEXT;
+                    last_b->u.text.text = txt;
+                    last_b->u.text.len = tlen;
+                    last_b->u.text.cap = tcap;
                     if (tty && !raw && !ui_interrupted) {
-                        if (cs.n_turns < 128) {
-                            cs.turns[cs.n_turns] = cur_turn;
-                            cs.n_turns++;
-                            cs.show_mode_msg = 0;
-                            chat_redraw_conversation(&cs);
-                            cs.n_turns--;
-                            ui.st.conv_lines = cs.conv_lines;
-                        }
+                        cs.r.show_mode_msg = 0;
+                        chat_renderer_redraw(&cs, NULL);
+                        cs.r.st.conv_lines = cs.r.conv_lines;
                     }
                 }
             }
         }
 
         double t2 = wargs.t2;
-        int stat_pp_toks = (ui.in_gen_phase && ui.st.pp_toks > 0) ? ui.st.pp_toks : wargs.pp_toks;
-        double stat_pp_speed = (ui.in_gen_phase && ui.st.pp_toks > 0)
-                                   ? ui.st.pp_speed
+        int stat_pp_toks = (ui.in_gen_phase && cs.r.st.pp_toks > 0) ? cs.r.st.pp_toks : wargs.pp_toks;
+        double stat_pp_speed = (ui.in_gen_phase && cs.r.st.pp_toks > 0)
+                                   ? cs.r.st.pp_speed
                                    : ((wargs.t1 > wargs.t0) ? (wargs.pp_toks / (wargs.t1 - wargs.t0)) : 0.0);
         int final_gen = wargs.gen_toks;
+        double tg_spd = final_gen > 0 ? final_gen / (t2 - wargs.t1) : 0.0;
         if (tty && (ui.in_gen_phase || final_gen > 0)) {
             char sbuf[256];
             streamer_format_footer(sbuf, sizeof sbuf, stat_pp_toks, stat_pp_speed,
-                                   final_gen, final_gen > 0 ? final_gen / (t2 - wargs.t1) : 0.0,
+                                   final_gen, tg_spd,
                                    wargs.spec_accept, wargs.spec_draft,
                                    wargs.mtp_accept, wargs.mtp_draft,
                                    wargs.final_ctx_pos, ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
             fflush(stdout);
-            line_tracker_push(&cs.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
+            line_tracker_push(&cs.r.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
+            log_add_stats(&cs.log, stat_pp_toks, stat_pp_speed, final_gen, tg_spd,
+                          wargs.spec_draft, wargs.spec_accept,
+                          wargs.mtp_draft, wargs.mtp_accept,
+                          wargs.final_ctx_pos, ctx);
         }
-        cs.conv_lines = line_tracker_phys_rows(&cs.lines, cs.cols);
+        cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, cs.r.cols);
         int term_rows = streamer_get_terminal_rows();
-        if (term_rows > 1 && cs.conv_lines >= term_rows - 1) {
-            cs.scrolled_viewport = 1;
-        }
-        cur_turn.pp_toks = stat_pp_toks;
-        cur_turn.pp_speed = stat_pp_speed;
-        cur_turn.gen_toks = final_gen;
-        cur_turn.tg_speed = final_gen > 0 ? final_gen / (t2 - wargs.t1) : 0.0;
-        cur_turn.spec_draft = wargs.spec_draft;
-        cur_turn.spec_accept = wargs.spec_accept;
-        cur_turn.mtp_draft = wargs.mtp_draft;
-        cur_turn.mtp_accept = wargs.mtp_accept;
-        cur_turn.ctx_pos = wargs.final_ctx_pos;
-        cur_turn.max_ctx = ctx;
-        cur_turn.valid_stats = tty ? 1 : 0;
-        if (cs.n_turns < 128) {
-            cs.turns[cs.n_turns++] = cur_turn;
-        } else {
-            turn_free(&cur_turn);
+        if (term_rows > 1 && cs.r.conv_lines >= term_rows - 1) {
+            cs.r.scrolled_viewport = 1;
         }
         if (g_stop && !tty) break;
     }
 
-    for (int t = 0; t < cs.n_turns; t++) turn_free(&cs.turns[t]);
-    line_tracker_free(&cs.lines);
+    chat_log_free(&cs.log);
+    line_tracker_free(&cs.r.lines);
     g_chat_ctx = NULL;
     if (g_sig_pipe[0] >= 0) { close(g_sig_pipe[0]); g_sig_pipe[0] = -1; }
     if (g_sig_pipe[1] >= 0) { close(g_sig_pipe[1]); g_sig_pipe[1] = -1; }
@@ -3597,7 +3731,8 @@ static int cmd_chat(lfm_model *m, const opts *o) {
         write_history(hist_path);
         history_truncate_file(hist_path, 1000);
     }
-    while (n_hist > 0) lfm_ckpt_free(history[--n_hist]);
+    while (n_hist > 0) lfm_ckpt_free(history[--n_hist].ck);
+    free(history);
     lfm_ckpt_free(base_ckpt);
     if (tty) fprintf(stderr, "\033]0;\007");
     clear_staged_images(staged_imgs, &n_staged);
@@ -4356,22 +4491,23 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                         (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos)) {
                         break;
                     }
-                    tool_call tc;
+                    tool_call tc = { 0 };
                     int parsed = tools_parse_call(tc_buf, &tc);
-                    if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name[0]) {
+                    if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name && tc.func_name[0]) {
                         parsed = 1;
                     }
                     tc_len = 0;
                     tc_buf[0] = 0;
                     if (parsed) {
                         char *res = malloc(65536);
-                        if (!res) break;
+                        if (!res) { tool_call_free(&tc); break; }
                         tools_execute(&tc, res, 65536);
                         turn_step++;
                         int trc = 0;
                         if (fmt.style == LFM_CHAT_GEMMA4) {
                             char thdr[128];
-                            snprintf(thdr, sizeof thdr, "<|tool_response>response:%s{value:<|\"|>", tc.func_name);
+                            snprintf(thdr, sizeof thdr, "<|tool_response>response:%s{value:<|\"|>",
+                                     tc.func_name ? tc.func_name : "");
                             const char *t_texts[4] = {
                                 thdr, res, "<|\"|>}<tool_response|>",
                                 think ? fmt.think_open : ""
@@ -4399,13 +4535,17 @@ static int cmd_debug_tps(lfm_model *m, const opts *o) {
                                                  turn_step, gen, "tool", tc.func_name);
                         }
                         free(res);
+                        tool_call_free(&tc);
                         if (trc) break;
                         in_think = think ? 1 : 0;
                         tail_len = 0;
                         think_tail[0] = 0;
-                    } else if (is_eos) {
-                        hit_eos = 1;
-                        break;
+                    } else {
+                        tool_call_free(&tc);
+                        if (is_eos) {
+                            hit_eos = 1;
+                            break;
+                        }
                     }
                 }
             }

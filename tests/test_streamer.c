@@ -192,7 +192,7 @@ static void test_streaming_reasoning(void) {
     fclose(mem);
     free(buf);
 
-    /* Test scrolling reasoning (>= 6 lines) replaces first 3 chars with "..." */
+    /* Test scrolling reasoning (>= 5 lines) replaces first 3 chars with "..." */
     buf = NULL;
     sz = 0;
     mem = open_memstream(&buf, &sz);
@@ -210,9 +210,9 @@ static void test_streaming_reasoning(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* Should contain "⧖" in black and "...e 3" (replacing "lin" with "...") */
+    /* Should contain "⧖" in black and "...e 4" (replacing "lin" with "...") */
     CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m ...") != NULL);
-    CHECK(strstr(buf, "...e 3") != NULL);
+    CHECK(strstr(buf, "...e 4") != NULL);
     fclose(mem);
     free(buf);
 
@@ -246,7 +246,7 @@ static void test_streaming_reasoning(void) {
 static void test_streaming_tool_call(void) {
     /* Test streaming XML parsing */
     const char *tc_xml = "<tool_call>\n<function=read_file>\n<parameter=path>src/main.c</parameter>\n<parameter=start_line>1</parameter>\n</tool_call>";
-    tool_call tc;
+    tool_call tc = { 0 };
     int ok = tools_parse_streaming(tc_xml, &tc);
     CHECK(ok == 1);
     CHECK(!strcmp(tc.func_name, "read_file"));
@@ -255,6 +255,7 @@ static void test_streaming_tool_call(void) {
     CHECK(!strcmp(tc.params[0].value, "src/main.c"));
     CHECK(!strcmp(tc.params[1].name, "start_line"));
     CHECK(!strcmp(tc.params[1].value, "1"));
+    tool_call_free(&tc);
 
     /* Test response preview formatting (4+4 lines, not dimmed) */
     char preview[1024];
@@ -374,9 +375,9 @@ static void test_line_count_tracking(void) {
     streamer_write(&st, think_text, (int)strlen(think_text));
     streamer_finish(&st);
 
-    /* 5 finalized thinking rows + 1 newline after </think> + 1 "Done.\n" = 7 lines */
-    CHECK(streamer_total_lines(&st) == 7);
-    CHECK(streamer_conv_lines(&st) == 27);
+    /* 4 finalized thinking rows + 1 newline after </think> + 1 "Done.\n" = 6 lines */
+    CHECK(streamer_total_lines(&st) == 6);
+    CHECK(streamer_conv_lines(&st) == 26);
     fclose(mem);
     free(buf);
 }
@@ -393,16 +394,11 @@ static void test_display_modes(void) {
     FILE *mem = open_memstream(&buf, &sz);
     CHECK(mem != NULL);
 
-    tool_call tc;
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "read_file", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "src/main.c");
-    strcpy(tc.params[1].name, "start_line");
-    strcpy(tc.params[1].value, "10");
-    strcpy(tc.params[2].name, "end_line");
-    strcpy(tc.params[2].value, "25");
-    tc.n_params = 3;
+    tool_call tc = { 0 };
+    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
+    tool_call_add_param(&tc, "start_line", 10, "10", 2);
+    tool_call_add_param(&tc, "end_line", 8, "25", 2);
 
     render_compact_tool_line(mem, &tc, "line 1\nline 2\nline 3\n");
     fflush(mem);
@@ -417,8 +413,11 @@ static void test_display_modes(void) {
     /* read_file with end_line=-1 (whole file and negative slice) */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    strcpy(tc.params[1].value, "1");
-    strcpy(tc.params[2].value, "-1");
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
+    tool_call_add_param(&tc, "start_line", 10, "1", 1);
+    tool_call_add_param(&tc, "end_line", 8, "-1", 2);
     render_compact_tool_line(mem, &tc, "line 1\nline 2\n");
     fflush(mem);
     CHECK(strstr(buf, "src/main.c\033[0m \033[2m(2 lines)") != NULL);
@@ -427,8 +426,11 @@ static void test_display_modes(void) {
 
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    strcpy(tc.params[1].value, "-10");
-    strcpy(tc.params[2].value, "-1");
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
+    tool_call_add_param(&tc, "start_line", 10, "-10", 3);
+    tool_call_add_param(&tc, "end_line", 8, "-1", 2);
     render_compact_tool_line(mem, &tc, "line 1\nline 2\n");
     fflush(mem);
     CHECK(strstr(buf, ":-10..EOF") != NULL);
@@ -438,13 +440,10 @@ static void test_display_modes(void) {
     /* glob_files */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "glob_files", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "*.c");
-    strcpy(tc.params[1].name, "path");
-    strcpy(tc.params[1].value, "src");
-    tc.n_params = 2;
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "glob_files", 10);
+    tool_call_add_param(&tc, "pattern", 7, "*.c", 3);
+    tool_call_add_param(&tc, "path", 4, "src", 3);
     render_compact_tool_line(mem, &tc, "src/main.c\nsrc/engine.c\n");
     fflush(mem);
     CHECK(strstr(buf, "glob_files") != NULL);
@@ -453,17 +452,15 @@ static void test_display_modes(void) {
     CHECK(strstr(buf, "(2 files)") != NULL);
     fclose(mem);
     free(buf);
+    tool_call_free(&tc);
 
     /* grep_files */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "grep_files", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "pattern");
-    strcpy(tc.params[0].value, "streamer");
-    strcpy(tc.params[1].name, "path");
-    strcpy(tc.params[1].value, "src");
-    tc.n_params = 2;
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "grep_files", 10);
+    tool_call_add_param(&tc, "pattern", 7, "streamer", 8);
+    tool_call_add_param(&tc, "path", 4, "src", 3);
     render_compact_tool_line(mem, &tc, "line1\nline2\nline3\nline4\n");
     fflush(mem);
     CHECK(strstr(buf, "grep_files") != NULL);
@@ -476,11 +473,9 @@ static void test_display_modes(void) {
     /* Generic tool */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "bash", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "command");
-    strcpy(tc.params[0].value, "echo hi");
-    tc.n_params = 1;
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "bash", 4);
+    tool_call_add_param(&tc, "command", 7, "echo hi", 7);
     render_compact_tool_line(mem, &tc, "hi\n");
     fflush(mem);
     CHECK(strstr(buf, "bash") != NULL);
@@ -503,24 +498,25 @@ static void test_display_modes(void) {
     fclose(mem);
     free(buf);
 
-    /* STANDARD mode (< 6 lines): icon black, first line dimmed */
-    const char *short_think = "short 1\nshort 2\n";
+    /* STANDARD mode (< 5 lines): icon black, first line dimmed, no "..." */
+    const char *short_think = "short 1\nshort 2\nshort 3\nshort 4\n";
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_STANDARD, short_think, (int)strlen(short_think), 1.0);
     fflush(mem);
-    CHECK(lines == 2);
+    CHECK(lines == 4);
     CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m short 1\033[0m\n") != NULL);
-    CHECK(strstr(buf, "\033[2m  short 2\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  short 4\033[0m\n") != NULL);
+    CHECK(strstr(buf, "...") == NULL);
     fclose(mem);
     free(buf);
 
-    /* STANDARD mode (>= 6 lines): tail 5 lines with "..." indicator, icon black, text dimmed */
+    /* STANDARD mode (>= 5 lines): tail 4 lines with "..." indicator, icon black, text dimmed */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_STANDARD, think_text, think_len, 2.34);
     fflush(mem);
-    CHECK(lines == 5);
+    CHECK(lines == 4);
     CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m ...") != NULL);
     CHECK(strstr(buf, "think 7") != NULL);
     fclose(mem);
@@ -539,11 +535,9 @@ static void test_display_modes(void) {
 
     /* 4. streamer_render_tool_call across modes */
     const char *long_res = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
-    memset(&tc, 0, sizeof tc);
-    strncpy(tc.func_name, "read_file", sizeof(tc.func_name) - 1);
-    strcpy(tc.params[0].name, "path");
-    strcpy(tc.params[0].value, "src/foo.c");
-    tc.n_params = 1;
+    tool_call_free(&tc);
+    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/foo.c", 9);
 
     display_mode dm;
     CHECK(display_mode_parse("compact", &dm) == 0 && dm == DISPLAY_MODE_COMPACT);
@@ -670,7 +664,7 @@ static void test_live_display_mode_toggle(void) {
     /* Start thinking */
     streamer_write(&st, "<think>step 1\nstep 2\nstep 3\nstep 4\nstep 5\nstep 6\nstep 7\n", 56);
     CHECK(st.in_think == 1);
-    CHECK(st.think_rendered_lines == 5);
+    CHECK(st.think_rendered_lines == 4);
 
     /* Live toggle to FULL */
     st.disp_mode = DISPLAY_MODE_FULL;
@@ -685,7 +679,7 @@ static void test_live_display_mode_toggle(void) {
     /* Live toggle back to STANDARD */
     st.disp_mode = DISPLAY_MODE_STANDARD;
     streamer_render_think(&st);
-    CHECK(st.think_rendered_lines == 5);
+    CHECK(st.think_rendered_lines == 4);
 
     /* Live toggle tool renderer during flight and response */
     tool_renderer tr;
@@ -849,6 +843,21 @@ static void test_thinking_multi_turn_tool_flow(void) {
     /* Ensure answer text rendered cleanly */
     CHECK(strstr(buf, "A self-contained C inference engine.") != NULL);
 
+    fclose(mem);
+    free(buf);
+
+    /* 6. Whitespace between </think> and tool call is omitted (no extra blank lines) */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_write(&st, "step 1\n</think>\n\n", 17);
+    int lines_after_think = st.total_lines;
+    streamer_on_tool_call_start(&st);
+    CHECK(st.total_lines == lines_after_think);
+    CHECK(st.n_post_think_ws == 0);
+    streamer_finish(&st);
     fclose(mem);
     free(buf);
 }
