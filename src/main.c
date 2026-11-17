@@ -3,6 +3,7 @@
 #include "tok.h"
 #include "chat_fmt.h"
 #include "streamer.h"
+#include "gen_stream.h"
 #include "sbuf.h"
 #include "vendor/stb_ds.h"
 #include "serve.h"
@@ -2175,27 +2176,13 @@ static const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think) 
 
 static void think_tail_update(int *in_think, char *tail, int *tail_len,
                               const char *buf, int bl, const lfm_chat_fmt *fmt) {
-    if (!buf || bl <= 0 || !fmt) return;
-    int tlen = *tail_len;
-    for (int i = 0; i < bl; i++) {
-        if (tlen < 63) {
-            tail[tlen++] = buf[i];
-        } else {
-            memmove(tail, tail + 1, 62);
-            tail[62] = buf[i];
-        }
-        tail[tlen] = 0;
-        if (*in_think && fmt->think_close && fmt->think_close[0] && strstr(tail, fmt->think_close)) {
-            *in_think = 0;
-            tlen = 0;
-            tail[0] = 0;
-        } else if (!*in_think && fmt->think_open && fmt->think_open[0] && strstr(tail, fmt->think_open)) {
-            *in_think = 1;
-            tlen = 0;
-            tail[0] = 0;
-        }
-    }
-    *tail_len = tlen;
+    lfm_think_tail_state st = { *in_think, {0}, *tail_len };
+    if (*tail_len > 0) memcpy(st.tail, tail, (size_t)*tail_len);
+    lfm_think_tail_update(&st, buf, bl, fmt);
+    *in_think = st.in_think;
+    *tail_len = st.tail_len;
+    if (st.tail_len > 0) memcpy(tail, st.tail, (size_t)st.tail_len + 1);
+    else tail[0] = 0;
 }
 
 typedef struct {
@@ -2411,48 +2398,28 @@ static void *chat_worker_fn(void *arg) {
                     push_ev_tool_prefill_begin(w->q, n_pending, pending_tcs, pending_res);
                 }
 
-                const char **pp_segs = NULL;
-                char **gemma_thdrs = NULL;
+                lfm_sbuf tr_buf;
+                lfm_sbuf_init(&tr_buf);
                 for (int pi = 0; pi < n_pending; pi++) {
-                    if (w->fmt->style == LFM_CHAT_GEMMA4) {
-                        char *hdr = malloc(160);
-                        snprintf(hdr, 160,
-                                 "<|tool_response>response:%.64s{value:<|\"|>",
-                                 pending[pi].tc.func_name ? pending[pi].tc.func_name : "");
-                        arrput(gemma_thdrs, hdr);
-                        arrput(pp_segs, hdr);
-                        arrput(pp_segs, pending_res[pi] ? pending_res[pi] : "");
-                        arrput(pp_segs, "<|\"|>}<tool_response|>");
-                    } else if (w->fmt->style == LFM_CHAT_QWEN35) {
-                        arrput(pp_segs, (pi == 0) ? "<|im_end|>\n<|im_start|>user\n<tool_response>\n"
-                                                  : "\n<tool_response>\n");
-                        arrput(pp_segs, pending_res[pi] ? pending_res[pi] : "");
-                        arrput(pp_segs, (pi + 1 == n_pending) ? "\n</tool_response><|im_end|>\n"
-                                                              : "\n</tool_response>");
-                    } else {
-                        arrput(pp_segs, (pi == 0) ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n"
-                                                  : "<|im_start|>tool\n<tool_response>\n");
-                        arrput(pp_segs, pending_res[pi] ? pending_res[pi] : "");
-                        arrput(pp_segs, "\n</tool_response><|im_end|>\n");
-                    }
+                    lfm_format_tool_response(&tr_buf, w->fmt,
+                                             pending[pi].tc.func_name,
+                                             pending_res[pi], pi, n_pending);
                 }
                 const char *asst_start = chat_asst_continue(w->fmt, w->think);
                 if (asst_start) {
-                    arrput(pp_segs, asst_start);
+                    lfm_sbuf_puts(&tr_buf, asst_start);
                 }
 
                 int total_pp_toks = 0;
                 double t_pp_start = now();
-                int n_pp_segs = (int)arrlen(pp_segs);
-                if (trc == 0 && n_pp_segs > 0) {
+                if (trc == 0 && tr_buf.len > 0) {
+                    const char *seg = tr_buf.data;
                     int pos_pp0 = lfm_session_pos(w->s);
-                    trc = feed_prompt_progress_w(w->s, w->tk, pp_segs, n_pp_segs, w->lg, w->sp, w->cs,
+                    trc = feed_prompt_progress_w(w->s, w->tk, &seg, 1, w->lg, w->sp, w->cs,
                                                  w->abort_flag, w->q, w->tty);
                     total_pp_toks = lfm_session_pos(w->s) - pos_pp0;
                 }
-                arrfree(pp_segs);
-                for (int gi = 0; gi < (int)arrlen(gemma_thdrs); gi++) free(gemma_thdrs[gi]);
-                arrfree(gemma_thdrs);
+                lfm_sbuf_free(&tr_buf);
 
                 double t_pp_end = now();
                 double pp_dt = t_pp_end - t_pp_start;
