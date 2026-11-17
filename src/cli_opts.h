@@ -1,0 +1,49 @@
+#ifndef LFM_CLI_OPTS_H
+#define LFM_CLI_OPTS_H
+
+#include "chat_fmt.h"
+#include "engine.h"
+#include "model.h"
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#ifndef LFM_DA_RESERVE
+#define LFM_DA_RESERVE(ptr, cap, need) do { \
+    if ((need) > (cap)) { \
+        int _ncap = (cap) ? (cap) * 2 : 16; \
+        while (_ncap < (need)) _ncap *= 2; \
+        void *_np = realloc((ptr), sizeof(*(ptr)) * (size_t)_ncap); \
+        if (_np) { (ptr) = _np; (cap) = _ncap; } \
+    } \
+} while (0)
+#endif
+
+typedef struct opts {
+    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
+    int ngram, ngram_n, ngram_draft, mtp, mtp_explicit, mtp_draft, n_images, image_max_size;
+    float temp, topp, minp, repeat_penalty, mtp_p_min; uint64_t seed;
+    const char *ids, *prompt, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *images[16];
+} opts;
+
+extern volatile sig_atomic_t g_stop;
+extern int g_sig_pipe[2];
+extern int g_chat_has_vision;
+
+void on_sigint(int s);
+int make_nonblock_pipe(int fds[2]);
+void drain_pipe_fd(int fd);
+int parse_bool(const char *v);
+int parse_ids(const char *s, int32_t **out);
+double median(double *a, int n);
+int init_mtp_for_session(lfm_model *m, lfm_session *s, const opts *o, int *mtp_enabled, int warn_if_missing);
+const char *resolve_mmproj(const opts *o, char *buf, size_t cap);
+int ensure_spec_bufs(const lfm_session *s, int V, int need_slots,
+                     float **spec_lg, float **conv_snaps, size_t *conv_bytes, int *alloc_slots);
+char **chat_completion(const char *text, int start, int end);
+lfm_chat_style model_chat_style(const lfm_model *m);
+const char *chat_user_open(const lfm_chat_fmt *fmt);
+const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think);
+const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think);
+
+#endif

@@ -11,7 +11,7 @@ else ifeq ($(GPU),auto)
 else
   USE_GPU := 0
 endif
-SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c src/serve.c src/vision.c src/gen_stream.c src/streamer.c
+SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c src/serve.c src/vision.c src/gen_stream.c src/streamer.c src/chat_ui.c src/cmd_bench.c
 OBJ     = $(SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_streamer tests/test_serve tests/test_spec tests/test_vision
 BENCHES = bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx
