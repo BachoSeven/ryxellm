@@ -649,9 +649,9 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         int in_think = (tk && think && fmt.style != LFM_CHAT_GEMMA4) ? 1 : 0;
         int think_toks = 0;
         int in_tool_call = 0;
-        char tc_buf[4096];
-        int tc_len = 0;
-        tc_buf[0] = 0;
+        lfm_sbuf tc_buf;
+        lfm_sbuf_init(&tc_buf);
+        lfm_sbuf_puts(&tc_buf, "");
         char think_tail[96];
         int tail_len = 0;
         think_tail[0] = 0;
@@ -724,10 +724,8 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             } else if (in_tool_call && !is_eos) {
                 const char *chunk = (bl > 0) ? buf : raw_str;
                 int clen = (bl > 0) ? bl : raw_len;
-                if (clen > 0 && tc_len + clen < (int)sizeof(tc_buf) - 1) {
-                    memcpy(tc_buf + tc_len, chunk, (size_t)clen);
-                    tc_len += clen;
-                    tc_buf[tc_len] = 0;
+                if (clen > 0) {
+                    lfm_sbuf_append(&tc_buf, chunk, (size_t)clen);
                 }
             }
 
@@ -776,7 +774,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                          1, dt, avg_tg, ts1 - trk.t_run0, phase, "");
 
             if (in_tool_call) {
-                int tool_ended = (is_eos || (tc_end_tok >= 0 && tok == tc_end_tok) || strstr(tc_buf, fmt.tool_close) != NULL);
+                int tool_ended = (is_eos || (tc_end_tok >= 0 && tok == tc_end_tok) || (tc_buf.data && strstr(tc_buf.data, fmt.tool_close) != NULL));
                 if (tool_ended) {
                     in_tool_call = 0;
                     if ((max_tokens > 0 && gen >= max_tokens) ||
@@ -784,12 +782,13 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                         break;
                     }
                     tool_call tc = { 0 };
-                    int parsed = tools_parse_call(tc_buf, &tc);
-                    if (!parsed && tools_parse_streaming(tc_buf, &tc) && tc.func_name && tc.func_name[0]) {
+                    const char *tcd = tc_buf.data ? tc_buf.data : "";
+                    int parsed = tools_parse_call(tcd, &tc);
+                    if (!parsed && tools_parse_streaming(tcd, &tc) && tc.func_name && tc.func_name[0]) {
                         parsed = 1;
                     }
-                    tc_len = 0;
-                    tc_buf[0] = 0;
+                    tc_buf.len = 0;
+                    if (tc_buf.data) tc_buf.data[0] = 0;
                     if (parsed) {
                         char *res = malloc(65536);
                         if (!res) { tool_call_free(&tc); break; }

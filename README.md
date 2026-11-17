@@ -2,7 +2,7 @@
 
 A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN), and **Gemma-4** GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
 
-* **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus optional `libpng`/`libjpeg` for image decoding, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
+* **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
 * **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens).
 * **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
   * **Prefill (`pp`)**: Quantized INT8 DPAS XMX pipeline (`Q4_0`/`Q4_1`/`Q5_K`/`Q8_0` SLM64 tiling with `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, adaptive `8 MiB` L2 workgroup swizzling, GPU ShortConv & GDN recurrence/norm-gate, and `D=128/256/512` XMX FlashAttention with optional `LFMX_GPU_F16=1` FP16 systolic fallback). Reaches **2,000 tok/s** on `LFM3-1.7B` at `pp1024`.

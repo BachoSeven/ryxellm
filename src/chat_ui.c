@@ -2000,6 +2000,27 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     }
 }
 
+typedef struct {
+    pthread_t thr;
+    chat_worker_args wargs;
+    chat_ev_q evq;
+    int ev_pipe[2];
+    volatile sig_atomic_t abort_flag;
+} active_turn_t;
+
+static void join_pending_turn(active_turn_t **pt, lfm_session *s) {
+    if (!pt || !*pt) return;
+    active_turn_t *t = *pt;
+    t->abort_flag = 1;
+    pthread_join(t->thr, NULL);
+    lfm_session_set_abort(s, &g_stop);
+    chat_ev_q_destroy(&t->evq);
+    close(t->ev_pipe[0]);
+    close(t->ev_pipe[1]);
+    free(t);
+    *pt = NULL;
+}
+
 int cmd_chat(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
@@ -2154,6 +2175,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
         }
     }
 
+    active_turn_t *pending_turn = NULL;
     for (;;) {
         g_stop = 0;
         drain_pipe_fd(g_sig_pipe[0]);
@@ -2234,6 +2256,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/reset") || !strcmp(line, "/clear")) {
+            join_pending_turn(&pending_turn, s);
             free(line);
             clear_staged_images(staged_imgs, &n_staged);
             while (n_hist > 0) lfm_ckpt_free(history[--n_hist].ck);
@@ -2253,6 +2276,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
         if (!strcmp(line, "/undo")) {
+            join_pending_turn(&pending_turn, s);
             free(line);
             if (n_hist > 0) {
                 n_hist--;
@@ -2638,6 +2662,26 @@ int cmd_chat(lfm_model *m, const opts *o) {
             }
         }
 
+        if (ui_interrupted) {
+            if (tty) chat_term_restore();
+            pending_turn = calloc(1, sizeof *pending_turn);
+            if (pending_turn) {
+                pending_turn->thr = worker_thr;
+                pending_turn->wargs = wargs;
+                pending_turn->evq = evq;
+                pending_turn->ev_pipe[0] = ev_pipe[0];
+                pending_turn->ev_pipe[1] = ev_pipe[1];
+                pending_turn->abort_flag = 1;
+            } else {
+                pthread_join(worker_thr, NULL);
+                lfm_session_set_abort(s, &g_stop);
+                chat_ev_q_destroy(&evq);
+                close(ev_pipe[0]);
+                close(ev_pipe[1]);
+            }
+            if (tty) cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
+            continue;
+        }
         pthread_join(worker_thr, NULL);
         lfm_session_set_abort(s, &g_stop);
         chat_ev_q_destroy(&evq);

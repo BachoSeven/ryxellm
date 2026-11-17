@@ -825,82 +825,33 @@ int parse_one_tool_call(const char *body, size_t body_len, const jval *root,
     }
 
     /* Format 2: XML-style <function=name> <parameter=key>val</parameter> </function> */
-    const char *fn_tag = memmem(s, (size_t)(end - s), "<function", 9);
-    if (!fn_tag) return 0;
-    const char *p = fn_tag + 9;
-    while (p < end && (*p == ' ' || *p == '\t')) p++;
-    if ((size_t)(end - p) >= 4 && !strncmp(p, "name", 4)) {
-        p += 4;
-        while (p < end && (*p == ' ' || *p == '\t')) p++;
+    sbuf wrapped;
+    sbuf_init(&wrapped);
+    sbuf_puts(&wrapped, "<tool_call>");
+    sbuf_append(&wrapped, s, (size_t)(end - s));
+    sbuf_puts(&wrapped, "</tool_call>");
+
+    tool_call tc = { 0 };
+    int ok = wrapped.data ? tools_parse_call(wrapped.data, &tc) : 0;
+    sbuf_free(&wrapped);
+    if (!ok || !tc.func_name || !tc.func_name[0]) {
+        tool_call_free(&tc);
+        return 0;
     }
-    if (p < end && *p == '=') p++;
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')) p++;
-    const char *fn_start = p;
-    while (p < end && *p != '>' && *p != ' ' && *p != '\t' && *p != '"' && *p != '\'' && *p != '\r' && *p != '\n') p++;
-    size_t fn_len = (size_t)(p - fn_start);
-    if (fn_len == 0) return 0;
-    sbuf_append(&out->name, fn_start, fn_len);
 
-    const char *gt = memchr(p, '>', (size_t)(end - p));
-    if (!gt) { parsed_tool_call_free(out); return 0; }
-    p = gt + 1;
-
-    const char *fn_close = memmem(p, (size_t)(end - p), "</function>", 11);
-    const char *body_end = fn_close ? fn_close : end;
-
+    sbuf_puts(&out->name, tc.func_name);
     sbuf_puts(&out->arguments, "{");
-    int n_params = 0;
-
-    while (p < body_end) {
-        const char *ptag = memmem(p, (size_t)(body_end - p), "<parameter", 10);
-        if (!ptag) break;
-        const char *kp = ptag + 10;
-        while (kp < body_end && (*kp == ' ' || *kp == '\t')) kp++;
-        if ((size_t)(body_end - kp) >= 4 && !strncmp(kp, "name", 4)) {
-            kp += 4;
-            while (kp < body_end && (*kp == ' ' || *kp == '\t')) kp++;
-        }
-        if (kp < body_end && *kp == '=') kp++;
-        while (kp < body_end && (*kp == ' ' || *kp == '\t' || *kp == '"' || *kp == '\'')) kp++;
-        const char *kstart = kp;
-        while (kp < body_end && *kp != '>' && *kp != ' ' && *kp != '\t' && *kp != '"' && *kp != '\'' && *kp != '\r' && *kp != '\n') kp++;
-        size_t klen = (size_t)(kp - kstart);
-        const char *kgt = memchr(kp, '>', (size_t)(body_end - kp));
-        if (!kgt || klen == 0) break;
-
-        const char *vstart = kgt + 1;
-        const char *pclose = memmem(vstart, (size_t)(body_end - vstart), "</parameter>", 12);
-        const char *vend = pclose;
-        if (!vend) {
-            const char *next_p = memmem(vstart, (size_t)(body_end - vstart), "<parameter", 10);
-            vend = next_p ? next_p : body_end;
-        }
-
-        const char *vs = vstart;
-        const char *ve = vend;
-        if (vs < ve && *vs == '\r') vs++;
-        if (vs < ve && *vs == '\n') vs++;
-        if (ve > vs && *(ve - 1) == '\n') ve--;
-        if (ve > vs && *(ve - 1) == '\r') ve--;
-
-        if (n_params > 0) sbuf_puts(&out->arguments, ",");
-        sbuf_append_json_str(&out->arguments, kstart, klen);
+    for (int i = 0; i < tc.n_params; i++) {
+        if (i > 0) sbuf_puts(&out->arguments, ",");
+        const char *k = tc.params[i].name ? tc.params[i].name : "";
+        const char *v = tc.params[i].value ? tc.params[i].value : "";
+        sbuf_puts_json_str(&out->arguments, k);
         sbuf_puts(&out->arguments, ":");
-
-        char kname[128];
-        size_t kl = klen < sizeof(kname) - 1 ? klen : sizeof(kname) - 1;
-        memcpy(kname, kstart, kl);
-        kname[kl] = '\0';
-
         char stype[64];
-        lookup_param_schema_type(root, sys_prompt, out->name.data, kname, stype, sizeof stype);
-        append_param_json_value(&out->arguments, vs, (size_t)(ve - vs), stype);
-        n_params++;
-
-        p = pclose ? (pclose + 12) : vend;
+        lookup_param_schema_type(root, sys_prompt, out->name.data, k, stype, sizeof stype);
+        append_param_json_value(&out->arguments, v, strlen(v), stype);
     }
-
     sbuf_puts(&out->arguments, "}");
+    tool_call_free(&tc);
     return 1;
 }
-
