@@ -9,13 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef LFMX_HAVE_PNG
-#include <png.h>
-#endif
-#ifdef LFMX_HAVE_JPEG
-#include <jpeglib.h>
-#include <setjmp.h>
-#endif
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNM
+#define STBI_NO_STDIO
+#include "vendor/stb_image.h"
 
 /* ---------- Image Decoding (PPM/PGM, PNG, JPEG, Base64 Data URL) ---------- */
 
@@ -211,17 +210,19 @@ int lfm_image_load_mem(const void *data, size_t len, lfm_image *out) {
     if (!data || !len || !out) return -1;
     memset(out, 0, sizeof *out);
     const uint8_t *p = (const uint8_t *)data;
-#ifdef LFMX_HAVE_PNG
-    if (len >= 8 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G')
-        return decode_png(p, len, out);
-#endif
-#ifdef LFMX_HAVE_JPEG
-    if (len >= 3 && p[0] == 0xff && p[1] == 0xd8)
-        return decode_jpeg(p, len, out);
-#endif
-    if (len >= 3 && p[0] == 'P')
-        return decode_pnm(p, len, out);
-    return -1;
+    if (len >= 3 && p[0] == 'P') {
+        if (decode_pnm(p, len, out) == 0) return 0;
+    }
+    int w = 0, h = 0, comp = 0;
+    stbi_uc *rgb = stbi_load_from_memory((const stbi_uc *)p, (int)len, &w, &h, &comp, 3);
+    if (!rgb || w <= 0 || h <= 0) {
+        if (rgb) stbi_image_free(rgb);
+        return -1;
+    }
+    out->width = w;
+    out->height = h;
+    out->rgb = rgb;
+    return 0;
 }
 
 int lfm_image_load_file(const char *path, lfm_image *out) {
