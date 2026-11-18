@@ -2,7 +2,7 @@
 
 A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN), and **Gemma-4** GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
 
-* **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus optional `libpng`/`libjpeg` for image decoding, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
+* **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
 * **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens).
 * **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
   * **Prefill (`pp`)**: Quantized INT8 DPAS XMX pipeline (`Q4_0`/`Q4_1`/`Q5_K`/`Q8_0` SLM64 tiling with `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, adaptive `8 MiB` L2 workgroup swizzling, GPU ShortConv & GDN recurrence/norm-gate, and `D=128/256/512` XMX FlashAttention with optional `LFMX_GPU_F16=1` FP16 systolic fallback). Reaches **2,000 tok/s** on `LFM3-1.7B` at `pp1024`.
@@ -98,11 +98,13 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `src/gpu.c`, `src/gpu.cl`, `src/gpu.h` | Intel Level Zero runtime & OpenCL C kernels (INT8/FP16 XMX GEMM, fused Gate+Up+Act+Q8, ShortConv, GDN, RoPE, tiled FlashAttention) |
 | `src/pool.c`, `src/pool.h` | Hybrid futex/spin fork-join worker thread pool |
 | `src/ops.c`, `src/engine.c` | Forward pass, hybrid CPU/GPU dispatch, sessions, exact ShortConv/GDN + KV checkpoints, sampler (`src/engine.h`, `src/engine_int.h`) |
-| `src/vision.c`, `src/vision.h` | LFM3-VL multimodal vision encoder & PNG/JPEG/BMP/PPM image loader (`--mmproj`) |
+| `src/vision.c`, `src/vision.h` | LFM3-VL multimodal vision encoder & PNG/JPEG/PNM image loader via `stb_image.h` (`--mmproj`) |
 | `src/tok.c`, `src/tok.h` | GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens) |
-| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h` | Read-only agentic tools (`read_file`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 templates |
-| `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
-| `src/serve.c`, `src/serve.h` | OpenAI-compatible HTTP server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) |
+| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h`, `src/gen_stream.c` | Read-only agentic tools (`read_file`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 templates & think/tool stream helpers |
+| `src/streamer.c`, `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
+| `src/chat_ui.c`, `src/cmd_bench.c`, `src/main.c` | CLI entrypoint, interactive ChatML REPL UI/worker, benchmarks & debug harnesses |
+| `src/serve.c`, `src/serve_openai.c`, `src/serve.h` | OpenAI-compatible HTTP server & JSON/prompt codec (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) |
+| `src/sbuf.h`, `src/vendor/` | Dynamic string builder and vendored single-header libraries (`stb_ds.h`, `stb_image.h`, `json.h`) |
 | `src/synth.c`, `src/synth.h` | Synthetic GGUF writer (`full` and `tiny` layouts for tests and benchmarks) |
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |

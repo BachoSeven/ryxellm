@@ -1,6 +1,10 @@
 #define _GNU_SOURCE
 #include "serve.h"
 #include "chat_fmt.h"
+#include "sbuf.h"
+#include "vendor/json.h"
+#define STB_DS_IMPLEMENTATION
+#include "vendor/stb_ds.h"
 #include "vision.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -31,389 +35,83 @@ static double serve_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-/* ---------- growable byte buffer ---------- */
+/* ---------- growable byte buffer (from sbuf.h) ---------- */
 
-typedef struct {
-    char  *data;
-    size_t len;
-    size_t cap;
-} sbuf;
+typedef lfm_sbuf sbuf;
+#define sbuf_init            lfm_sbuf_init
+#define sbuf_free            lfm_sbuf_free
+#define sbuf_reserve         lfm_sbuf_reserve
+#define sbuf_append          lfm_sbuf_append
+#define sbuf_puts            lfm_sbuf_puts
+#define sbuf_printf          lfm_sbuf_printf
+#define sbuf_append_json_str lfm_sbuf_append_json_str
+#define sbuf_puts_json_str   lfm_sbuf_puts_json_str
 
-static void sbuf_init(sbuf *b) {
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
-}
+/* ---------- JSON parser (sheredom/json.h) ---------- */
 
-static void sbuf_free(sbuf *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = b->cap = 0;
-}
-
-static int sbuf_reserve(sbuf *b, size_t add) {
-    if (b->len + add + 1 <= b->cap) return 0;
-    size_t ncap = b->cap ? b->cap * 2 : 1024;
-    while (ncap < b->len + add + 1) ncap *= 2;
-    char *nd = realloc(b->data, ncap);
-    if (!nd) return -1;
-    b->data = nd;
-    b->cap = ncap;
-    return 0;
-}
-
-static int sbuf_append(sbuf *b, const void *src, size_t n) {
-    if (sbuf_reserve(b, n) != 0) return -1;
-    if (n > 0) memcpy(b->data + b->len, src, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-    return 0;
-}
-
-static int sbuf_puts(sbuf *b, const char *s) {
-    return s ? sbuf_append(b, s, strlen(s)) : 0;
-}
-
-static int sbuf_printf(sbuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static int sbuf_printf(sbuf *b, const char *fmt, ...) {
-    va_list ap, ap2;
-    va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int need = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if (need < 0) { va_end(ap2); return -1; }
-    if (sbuf_reserve(b, (size_t)need) != 0) { va_end(ap2); return -1; }
-    vsnprintf(b->data + b->len, (size_t)need + 1, fmt, ap2);
-    va_end(ap2);
-    b->len += (size_t)need;
-    return 0;
-}
-
-static int sbuf_append_json_str(sbuf *b, const char *s, size_t len) {
-    if (sbuf_append(b, "\"", 1) != 0) return -1;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        switch (c) {
-            case '"':  if (sbuf_append(b, "\\\"", 2) != 0) return -1; break;
-            case '\\': if (sbuf_append(b, "\\\\", 2) != 0) return -1; break;
-            case '\b': if (sbuf_append(b, "\\b", 2) != 0) return -1; break;
-            case '\f': if (sbuf_append(b, "\\f", 2) != 0) return -1; break;
-            case '\n': if (sbuf_append(b, "\\n", 2) != 0) return -1; break;
-            case '\r': if (sbuf_append(b, "\\r", 2) != 0) return -1; break;
-            case '\t': if (sbuf_append(b, "\\t", 2) != 0) return -1; break;
-            default:
-                if (c < 0x20) {
-                    if (sbuf_printf(b, "\\u%04x", (unsigned)c) != 0) return -1;
-                } else {
-                    if (sbuf_append(b, &c, 1) != 0) return -1;
-                }
-                break;
-        }
-    }
-    return sbuf_append(b, "\"", 1);
-}
-
-static int sbuf_puts_json_str(sbuf *b, const char *s) {
-    if (!s) return sbuf_puts(b, "null");
-    return sbuf_append_json_str(b, s, strlen(s));
-}
-
-/* ---------- minimal JSON parser ---------- */
-
-typedef enum {
-    J_NULL = 0,
-    J_BOOL,
-    J_NUM,
-    J_STR,
-    J_ARR,
-    J_OBJ
-} jtype;
-
-typedef struct jval jval;
-
-struct jval {
-    jtype  type;
-    int    bval;
-    double nval;
-    char  *sval;
-    size_t slen;
-    /* array / object children */
-    char **keys;
-    jval **vals;
-    int    count;
-    int    cap;
-};
-
-static jval *jval_new(jtype t) {
-    jval *v = calloc(1, sizeof(jval));
-    if (v) v->type = t;
-    return v;
-}
+typedef struct json_value_s jval;
 
 static void jval_free(jval *v) {
-    if (!v) return;
-    free(v->sval);
-    for (int i = 0; i < v->count; i++) {
-        if (v->keys) free(v->keys[i]);
-        jval_free(v->vals[i]);
-    }
-    free(v->keys);
-    free(v->vals);
     free(v);
-}
-
-static void j_skip_ws(const char **p) {
-    const char *s = *p;
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
-    *p = s;
-}
-
-static int j_hex4(const char *s, unsigned *out) {
-    unsigned v = 0;
-    for (int i = 0; i < 4; i++) {
-        char c = s[i];
-        v <<= 4;
-        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
-        else return -1;
-    }
-    *out = v;
-    return 0;
-}
-
-static void sbuf_append_utf8(sbuf *b, unsigned cp) {
-    unsigned char u[4];
-    if (cp <= 0x7F) {
-        u[0] = (unsigned char)cp;
-        sbuf_append(b, u, 1);
-    } else if (cp <= 0x7FF) {
-        u[0] = (unsigned char)(0xC0 | (cp >> 6));
-        u[1] = (unsigned char)(0x80 | (cp & 0x3F));
-        sbuf_append(b, u, 2);
-    } else if (cp <= 0xFFFF) {
-        u[0] = (unsigned char)(0xE0 | (cp >> 12));
-        u[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
-        u[2] = (unsigned char)(0x80 | (cp & 0x3F));
-        sbuf_append(b, u, 3);
-    } else if (cp <= 0x10FFFF) {
-        u[0] = (unsigned char)(0xF0 | (cp >> 18));
-        u[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
-        u[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
-        u[3] = (unsigned char)(0x80 | (cp & 0x3F));
-        sbuf_append(b, u, 4);
-    }
-}
-
-static char *j_parse_raw_str(const char **p, size_t *out_len) {
-    const char *s = *p;
-    if (*s != '"') return NULL;
-    s++;
-    sbuf b;
-    sbuf_init(&b);
-    if (sbuf_reserve(&b, 32) != 0) return NULL;
-    b.data[0] = '\0';
-
-    while (*s && *s != '"') {
-        if (*s == '\\') {
-            s++;
-            if (!*s) { sbuf_free(&b); return NULL; }
-            switch (*s) {
-                case '"':  sbuf_append(&b, "\"", 1); s++; break;
-                case '\\': sbuf_append(&b, "\\", 1); s++; break;
-                case '/':  sbuf_append(&b, "/", 1); s++; break;
-                case 'b':  sbuf_append(&b, "\b", 1); s++; break;
-                case 'f':  sbuf_append(&b, "\f", 1); s++; break;
-                case 'n':  sbuf_append(&b, "\n", 1); s++; break;
-                case 'r':  sbuf_append(&b, "\r", 1); s++; break;
-                case 't':  sbuf_append(&b, "\t", 1); s++; break;
-                case 'u': {
-                    s++;
-                    unsigned cp = 0;
-                    if (j_hex4(s, &cp) != 0) { sbuf_free(&b); return NULL; }
-                    s += 4;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && s[0] == '\\' && s[1] == 'u') {
-                        unsigned lo = 0;
-                        if (j_hex4(s + 2, &lo) == 0 && lo >= 0xDC00 && lo <= 0xDFFF) {
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                            s += 6;
-                        }
-                    }
-                    sbuf_append_utf8(&b, cp);
-                    break;
-                }
-                default:
-                    sbuf_append(&b, s, 1);
-                    s++;
-                    break;
-            }
-        } else {
-            const char *start = s;
-            while (*s && *s != '"' && *s != '\\') s++;
-            sbuf_append(&b, start, (size_t)(s - start));
-        }
-    }
-    if (*s != '"') { sbuf_free(&b); return NULL; }
-    s++;
-    *p = s;
-    if (out_len) *out_len = b.len;
-    return b.data;
-}
-
-static jval *j_parse_val(const char **p, int depth);
-
-static jval *j_parse_arr(const char **p, int depth) {
-    const char *s = *p;
-    if (*s != '[') return NULL;
-    s++;
-    j_skip_ws(&s);
-    jval *arr = jval_new(J_ARR);
-    if (!arr) return NULL;
-    if (*s == ']') { *p = s + 1; return arr; }
-
-    for (;;) {
-        j_skip_ws(&s);
-        jval *el = j_parse_val(&s, depth + 1);
-        if (!el) { jval_free(arr); return NULL; }
-        if (arr->count == arr->cap) {
-            int ncap = arr->cap ? arr->cap * 2 : 8;
-            jval **nv = realloc(arr->vals, sizeof(jval *) * (size_t)ncap);
-            if (!nv) { jval_free(el); jval_free(arr); return NULL; }
-            arr->vals = nv;
-            arr->cap = ncap;
-        }
-        arr->vals[arr->count++] = el;
-        j_skip_ws(&s);
-        if (*s == ',') { s++; continue; }
-        if (*s == ']') { *p = s + 1; return arr; }
-        jval_free(arr);
-        return NULL;
-    }
-}
-
-static jval *j_parse_obj(const char **p, int depth) {
-    const char *s = *p;
-    if (*s != '{') return NULL;
-    s++;
-    j_skip_ws(&s);
-    jval *obj = jval_new(J_OBJ);
-    if (!obj) return NULL;
-    if (*s == '}') { *p = s + 1; return obj; }
-
-    for (;;) {
-        j_skip_ws(&s);
-        char *key = j_parse_raw_str(&s, NULL);
-        if (!key) { jval_free(obj); return NULL; }
-        j_skip_ws(&s);
-        if (*s != ':') { free(key); jval_free(obj); return NULL; }
-        s++;
-        j_skip_ws(&s);
-        jval *val = j_parse_val(&s, depth + 1);
-        if (!val) { free(key); jval_free(obj); return NULL; }
-        if (obj->count == obj->cap) {
-            int ncap = obj->cap ? obj->cap * 2 : 8;
-            char **nk = realloc(obj->keys, sizeof(char *) * (size_t)ncap);
-            jval **nv = realloc(obj->vals, sizeof(jval *) * (size_t)ncap);
-            if (!nk || !nv) {
-                free(nk); free(nv); free(key); jval_free(val); jval_free(obj);
-                return NULL;
-            }
-            obj->keys = nk;
-            obj->vals = nv;
-            obj->cap = ncap;
-        }
-        obj->keys[obj->count] = key;
-        obj->vals[obj->count] = val;
-        obj->count++;
-        j_skip_ws(&s);
-        if (*s == ',') { s++; continue; }
-        if (*s == '}') { *p = s + 1; return obj; }
-        jval_free(obj);
-        return NULL;
-    }
-}
-
-static jval *j_parse_val(const char **p, int depth) {
-    if (depth > 64) return NULL;
-    j_skip_ws(p);
-    const char *s = *p;
-    if (!*s) return NULL;
-    if (*s == '{') return j_parse_obj(p, depth);
-    if (*s == '[') return j_parse_arr(p, depth);
-    if (*s == '"') {
-        size_t len = 0;
-        char *str = j_parse_raw_str(p, &len);
-        if (!str) return NULL;
-        jval *v = jval_new(J_STR);
-        if (!v) { free(str); return NULL; }
-        v->sval = str;
-        v->slen = len;
-        return v;
-    }
-    if (!strncmp(s, "true", 4) && !isalnum((unsigned char)s[4])) {
-        jval *v = jval_new(J_BOOL);
-        if (v) v->bval = 1;
-        *p = s + 4;
-        return v;
-    }
-    if (!strncmp(s, "false", 5) && !isalnum((unsigned char)s[5])) {
-        jval *v = jval_new(J_BOOL);
-        if (v) v->bval = 0;
-        *p = s + 5;
-        return v;
-    }
-    if (!strncmp(s, "null", 4) && !isalnum((unsigned char)s[4])) {
-        jval *v = jval_new(J_NULL);
-        *p = s + 4;
-        return v;
-    }
-    if (*s == '-' || (*s >= '0' && *s <= '9')) {
-        char *end = NULL;
-        double d = strtod(s, &end);
-        if (end == s) return NULL;
-        jval *v = jval_new(J_NUM);
-        if (v) v->nval = d;
-        *p = end;
-        return v;
-    }
-    return NULL;
 }
 
 static jval *j_parse(const char *src) {
     if (!src) return NULL;
-    const char *p = src;
-    jval *v = j_parse_val(&p, 0);
-    if (!v) return NULL;
-    j_skip_ws(&p);
-    if (*p != '\0') { jval_free(v); return NULL; }
-    return v;
+    return json_parse(src, strlen(src));
 }
 
 static const jval *j_get(const jval *obj, const char *key) {
-    if (!obj || obj->type != J_OBJ || !key) return NULL;
-    for (int i = 0; i < obj->count; i++) {
-        if (!strcmp(obj->keys[i], key)) return obj->vals[i];
+    if (!obj || obj->type != json_type_object || !key) return NULL;
+    const struct json_object_s *o = (const struct json_object_s *)obj->payload;
+    for (const struct json_object_element_s *e = o->start; e; e = e->next) {
+        if (strcmp(e->name->string, key) == 0) return e->value;
     }
     return NULL;
 }
 
 static const char *j_str(const jval *v, const char *def) {
-    return (v && v->type == J_STR && v->sval) ? v->sval : def;
+    if (!v || v->type != json_type_string) return def;
+    const struct json_string_s *s = (const struct json_string_s *)v->payload;
+    return s && s->string ? s->string : def;
+}
+
+static size_t j_slen(const jval *v) {
+    if (!v || v->type != json_type_string) return 0;
+    const struct json_string_s *s = (const struct json_string_s *)v->payload;
+    return s ? s->string_size : 0;
 }
 
 static double j_num(const jval *v, double def) {
-    return (v && v->type == J_NUM) ? v->nval : def;
+    if (!v || v->type != json_type_number) return def;
+    const struct json_number_s *n = (const struct json_number_s *)v->payload;
+    return n && n->number ? strtod(n->number, NULL) : def;
 }
 
 static int j_int(const jval *v, int def) {
-    return (v && v->type == J_NUM) ? (int)v->nval : def;
+    return (int)j_num(v, (double)def);
 }
 
 static int j_bool(const jval *v, int def) {
     if (!v) return def;
-    if (v->type == J_BOOL) return v->bval;
-    if (v->type == J_NUM) return v->nval != 0.0;
+    if (v->type == json_type_true) return 1;
+    if (v->type == json_type_false) return 0;
+    if (v->type == json_type_number) return j_num(v, 0.0) != 0.0;
     return def;
+}
+
+static int j_arr_len(const jval *arr) {
+    if (!arr || arr->type != json_type_array) return 0;
+    return (int)((const struct json_array_s *)arr->payload)->length;
+}
+
+static const jval *j_arr_get(const jval *arr, int idx) {
+    if (!arr || arr->type != json_type_array || idx < 0) return NULL;
+    const struct json_array_s *a = (const struct json_array_s *)arr->payload;
+    int i = 0;
+    for (const struct json_array_element_s *e = a->start; e; e = e->next, i++) {
+        if (i == idx) return e->value;
+    }
+    return NULL;
 }
 
 /* ---------- server state & prefix checkpoints ---------- */
@@ -626,17 +324,23 @@ static void parse_stop_list(const jval *root, stop_list *sl) {
     memset(sl, 0, sizeof *sl);
     const jval *st = j_get(root, "stop");
     if (!st) return;
-    if (st->type == J_STR && st->sval && st->slen > 0) {
-        sl->seqs[0] = st->sval;
-        sl->lens[0] = st->slen;
-        sl->n = 1;
-    } else if (st->type == J_ARR) {
-        for (int i = 0; i < st->count && sl->n < MAX_STOP_SEQS; i++) {
-            const jval *el = st->vals[i];
-            if (el && el->type == J_STR && el->sval && el->slen > 0) {
-                sl->seqs[sl->n] = el->sval;
-                sl->lens[sl->n] = el->slen;
-                sl->n++;
+    if (st->type == json_type_string) {
+        const struct json_string_s *s = (const struct json_string_s *)st->payload;
+        if (s && s->string && s->string_size > 0) {
+            sl->seqs[0] = s->string;
+            sl->lens[0] = s->string_size;
+            sl->n = 1;
+        }
+    } else if (st->type == json_type_array) {
+        const struct json_array_s *a = (const struct json_array_s *)st->payload;
+        for (const struct json_array_element_s *e = a->start; e && sl->n < MAX_STOP_SEQS; e = e->next) {
+            if (e->value && e->value->type == json_type_string) {
+                const struct json_string_s *s = (const struct json_string_s *)e->value->payload;
+                if (s && s->string && s->string_size > 0) {
+                    sl->seqs[sl->n] = s->string;
+                    sl->lens[sl->n] = s->string_size;
+                    sl->n++;
+                }
             }
         }
     }
@@ -688,828 +392,7 @@ static int check_stop_seqs(const char *buf, size_t len, const stop_list *sl,
     return 0;
 }
 
-/* ---------- message extraction, tool schemas & ChatML formatting ---------- */
-
-static int sbuf_append_jval(sbuf *b, const jval *v) {
-    if (!v || v->type == J_NULL) return sbuf_puts(b, "null");
-    switch (v->type) {
-        case J_BOOL:
-            return sbuf_puts(b, v->bval ? "true" : "false");
-        case J_NUM: {
-            double d = v->nval;
-            long long ll = (long long)d;
-            if ((double)ll == d && d >= -9007199254740992.0 && d <= 9007199254740992.0) {
-                return sbuf_printf(b, "%lld", ll);
-            }
-            return sbuf_printf(b, "%.15g", d);
-        }
-        case J_STR:
-            return sbuf_append_json_str(b, v->sval ? v->sval : "", v->slen);
-        case J_ARR:
-            if (sbuf_puts(b, "[") != 0) return -1;
-            for (int i = 0; i < v->count; i++) {
-                if (i > 0 && sbuf_puts(b, ",") != 0) return -1;
-                if (sbuf_append_jval(b, v->vals[i]) != 0) return -1;
-            }
-            return sbuf_puts(b, "]");
-        case J_OBJ:
-            if (sbuf_puts(b, "{") != 0) return -1;
-            for (int i = 0; i < v->count; i++) {
-                if (i > 0 && sbuf_puts(b, ",") != 0) return -1;
-                if (sbuf_puts_json_str(b, v->keys[i]) != 0) return -1;
-                if (sbuf_puts(b, ":") != 0) return -1;
-                if (sbuf_append_jval(b, v->vals[i]) != 0) return -1;
-            }
-            return sbuf_puts(b, "}");
-        default:
-            return sbuf_puts(b, "null");
-    }
-}
-
-static int sbuf_put_g4_str(sbuf *out, const char *s, size_t n) {
-    if (sbuf_puts(out, "<|\"|>") != 0) return -1;
-    if (s && n > 0 && sbuf_append(out, s, n) != 0) return -1;
-    return sbuf_puts(out, "<|\"|>");
-}
-
-static int sbuf_put_upper(sbuf *out, const char *s) {
-    for (const char *p = s; p && *p; p++) {
-        char c = (char)toupper((unsigned char)*p);
-        if (sbuf_append(out, &c, 1) != 0) return -1;
-    }
-    return 0;
-}
-
-static int append_gemma4_arg(sbuf *out, const jval *v, int escape_keys) {
-    if (!v || v->type == J_NULL) return sbuf_puts(out, "null");
-    if (v->type == J_STR) return sbuf_put_g4_str(out, v->sval, v->slen);
-    if (v->type == J_BOOL) return sbuf_puts(out, v->bval ? "true" : "false");
-    if (v->type == J_NUM) return sbuf_append_jval(out, v);
-    if (v->type == J_ARR) {
-        if (sbuf_puts(out, "[") != 0) return -1;
-        for (int i = 0; i < v->count; i++) {
-            if (i > 0 && sbuf_puts(out, ",") != 0) return -1;
-            if (append_gemma4_arg(out, v->vals[i], escape_keys) != 0) return -1;
-        }
-        return sbuf_puts(out, "]");
-    }
-    if (v->type == J_OBJ) {
-        if (sbuf_puts(out, "{") != 0) return -1;
-        for (int i = 0; i < v->count; i++) {
-            if (i > 0 && sbuf_puts(out, ",") != 0) return -1;
-            const char *k = v->keys[i] ? v->keys[i] : "";
-            if (escape_keys) { if (sbuf_put_g4_str(out, k, strlen(k)) != 0) return -1; }
-            else { if (sbuf_puts(out, k) != 0) return -1; }
-            if (sbuf_puts(out, ":") != 0) return -1;
-            if (append_gemma4_arg(out, v->vals[i], escape_keys) != 0) return -1;
-        }
-        return sbuf_puts(out, "}");
-    }
-    return 0;
-}
-
-static int append_gemma4_schema_obj(sbuf *out, const jval *obj) {
-    if (!obj || obj->type != J_OBJ) return 0;
-    const jval *props = j_get(obj, "properties");
-    const jval *req = j_get(obj, "required");
-    const char *ptype = j_str(j_get(obj, "type"), NULL);
-    const char *desc = j_str(j_get(obj, "description"), NULL);
-    int comma = 0;
-    if (sbuf_puts(out, "{") != 0) return -1;
-    if (desc) {
-        if (sbuf_puts(out, "description:") != 0 || sbuf_put_g4_str(out, desc, strlen(desc)) != 0) return -1;
-        comma = 1;
-    }
-    if (props && props->type == J_OBJ) {
-        if (comma && sbuf_puts(out, ",") != 0) return -1;
-        if (sbuf_puts(out, "properties:{") != 0) return -1;
-        for (int i = 0; i < props->count; i++) {
-            if (i > 0 && sbuf_puts(out, ",") != 0) return -1;
-            if (sbuf_puts(out, props->keys[i]) != 0 || sbuf_puts(out, ":") != 0) return -1;
-            if (append_gemma4_schema_obj(out, props->vals[i]) != 0) return -1;
-        }
-        if (sbuf_puts(out, "}") != 0) return -1;
-        comma = 1;
-    }
-    if (req && req->type == J_ARR && req->count > 0) {
-        if (comma && sbuf_puts(out, ",") != 0) return -1;
-        if (sbuf_puts(out, "required:[") != 0) return -1;
-        for (int i = 0; i < req->count; i++) {
-            const char *rs = j_str(req->vals[i], NULL);
-            if (i > 0 && sbuf_puts(out, ",") != 0) return -1;
-            if (rs && sbuf_put_g4_str(out, rs, strlen(rs)) != 0) return -1;
-        }
-        if (sbuf_puts(out, "]") != 0) return -1;
-        comma = 1;
-    }
-    if (ptype) {
-        if (comma && sbuf_puts(out, ",") != 0) return -1;
-        if (sbuf_puts(out, "type:<|\"|>") != 0 || sbuf_put_upper(out, ptype) != 0 || sbuf_puts(out, "<|\"|>") != 0) return -1;
-    }
-    return sbuf_puts(out, "}");
-}
-
-static int append_tools_schema(sbuf *out, const jval *tools, lfm_chat_style style) {
-    if (!tools || tools->type != J_ARR || tools->count == 0) return 0;
-    if (style == LFM_CHAT_GEMMA4) {
-        for (int i = 0; i < tools->count; i++) {
-            const jval *el = tools->vals[i];
-            if (!el || el->type != J_OBJ) continue;
-            const jval *fn = j_get(el, "function");
-            if (!fn || fn->type != J_OBJ) fn = el;
-            const char *name = j_str(j_get(fn, "name"), NULL);
-            const char *desc = j_str(j_get(fn, "description"), "");
-            const jval *params = j_get(fn, "parameters");
-            if (!name || !*name) continue;
-            if (sbuf_printf(out, "<|tool>declaration:%s{description:", name) != 0) return -1;
-            if (sbuf_put_g4_str(out, desc, strlen(desc)) != 0) return -1;
-            if (params && params->type == J_OBJ) {
-                if (sbuf_puts(out, ",parameters:") != 0 || append_gemma4_schema_obj(out, params) != 0) return -1;
-            }
-            if (sbuf_puts(out, "}<tool|>") != 0) return -1;
-        }
-        return 0;
-    }
-    if (style == LFM_CHAT_QWEN35) {
-        if (sbuf_puts(out, "# Tools\n\nYou have access to the following functions:\n\n") != 0) return -1;
-    }
-    if (sbuf_puts(out, "<tools>\n") != 0) return -1;
-    for (int i = 0; i < tools->count; i++) {
-        const jval *el = tools->vals[i];
-        if (!el || el->type != J_OBJ) continue;
-        const jval *fn = j_get(el, "function");
-        if (!fn || fn->type != J_OBJ) fn = el;
-        if (sbuf_append_jval(out, fn) != 0) return -1;
-        if (sbuf_puts(out, "\n") != 0) return -1;
-    }
-    if (style == LFM_CHAT_QWEN35) {
-        return sbuf_puts(out,
-            "</tools>\n\n"
-            "If you choose to call a function only reply in the following format with NO suffix:\n\n"
-            "<tool_call>\n<function=example_function>\n<parameter=example_parameter>\nvalue\n"
-            "</parameter>\n</function>\n</tool_call>\n\n"
-            "<IMPORTANT>\nReminder:\n"
-            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
-            "- Required parameters MUST be specified\n"
-            "- You may provide optional extra parameters\n"
-            "- You MUST NOT include any other text in the response if you call a function\n"
-            "</IMPORTANT>\n");
-    }
-    return sbuf_puts(out, "</tools>\n");
-}
-
-static int append_assistant_tool_calls(sbuf *out, const jval *tool_calls, lfm_chat_style style) {
-    if (!tool_calls || tool_calls->type != J_ARR) return 0;
-    for (int i = 0; i < tool_calls->count; i++) {
-        const jval *tc = tool_calls->vals[i];
-        if (!tc || tc->type != J_OBJ) continue;
-        const jval *fn = j_get(tc, "function");
-        const char *name = fn ? j_str(j_get(fn, "name"), NULL) : j_str(j_get(tc, "name"), NULL);
-        if (!name || !*name) continue;
-        const jval *args_v = fn ? j_get(fn, "arguments") : j_get(tc, "arguments");
-        jval *parsed_args = NULL;
-        const jval *args_obj = NULL;
-        if (args_v && args_v->type == J_STR && args_v->sval) {
-            parsed_args = j_parse(args_v->sval);
-            if (parsed_args && parsed_args->type == J_OBJ) args_obj = parsed_args;
-        } else if (args_v && args_v->type == J_OBJ) {
-            args_obj = args_v;
-        }
-        if (style == LFM_CHAT_GEMMA4) {
-            sbuf_printf(out, "<|tool_call>call:%s{", name);
-            if (args_obj) {
-                for (int k = 0; k < args_obj->count; k++) {
-                    const char *pkey = args_obj->keys[k];
-                    const jval *pval = args_obj->vals[k];
-                    if (!pkey || !pval) continue;
-                    if (k > 0) sbuf_puts(out, ",");
-                    sbuf_printf(out, "%s:", pkey);
-                    append_gemma4_arg(out, pval, 1);
-                }
-            } else if (args_v && args_v->type == J_STR && args_v->sval) {
-                const char *as = args_v->sval;
-                size_t al = args_v->slen;
-                while (al > 0 && isspace((unsigned char)*as)) { as++; al--; }
-                while (al > 0 && isspace((unsigned char)as[al - 1])) al--;
-                if (al >= 2 && as[0] == '{' && as[al - 1] == '}') { as++; al -= 2; }
-                sbuf_append(out, as, al);
-            }
-            sbuf_puts(out, "}<tool_call|>");
-        } else {
-            sbuf_printf(out, "<tool_call>\n<function=%s>\n", name);
-            if (args_obj) {
-                for (int k = 0; k < args_obj->count; k++) {
-                    const char *pkey = args_obj->keys[k];
-                    const jval *pval = args_obj->vals[k];
-                    if (!pkey || !pval) continue;
-                    sbuf_printf(out, "<parameter=%s>\n", pkey);
-                    if (pval->type == J_STR) {
-                        if (pval->sval && pval->slen > 0) sbuf_append(out, pval->sval, pval->slen);
-                    } else {
-                        sbuf_append_jval(out, pval);
-                    }
-                    sbuf_puts(out, "\n</parameter>\n");
-                }
-            }
-            sbuf_puts(out, "</function>\n</tool_call>\n");
-        }
-        jval_free(parsed_args);
-    }
-    return 0;
-}
-
-typedef struct {
-    const char *urls[16];
-    int n;
-} serve_imgs;
-
-static int append_message_content_ex(sbuf *out, const jval *content, serve_imgs *imgs) {
-    if (!content || content->type == J_NULL) return 0;
-    if (content->type == J_STR) {
-        return sbuf_append(out, content->sval, content->slen);
-    }
-    if (content->type == J_ARR) {
-        for (int i = 0; i < content->count; i++) {
-            const jval *part = content->vals[i];
-            if (!part) continue;
-            if (part->type == J_STR) {
-                if (sbuf_append(out, part->sval, part->slen) != 0) return -1;
-            } else if (part->type == J_OBJ) {
-                const char *ptype = j_str(j_get(part, "type"), "text");
-                if (!strcmp(ptype, "text") || !strcmp(ptype, "input_text")) {
-                    const jval *txt = j_get(part, "text");
-                    if (txt && txt->type == J_STR) {
-                        if (sbuf_append(out, txt->sval, txt->slen) != 0) return -1;
-                    }
-                } else if (!strcmp(ptype, "image_url") || !strcmp(ptype, "input_image")) {
-                    const jval *iu = j_get(part, "image_url");
-                    const char *url = NULL;
-                    if (iu && iu->type == J_OBJ) url = j_str(j_get(iu, "url"), NULL);
-                    else if (iu && iu->type == J_STR) url = iu->sval;
-                    if (url && imgs && imgs->n < 16) {
-                        imgs->urls[imgs->n++] = url;
-                        if (sbuf_puts(out, "<|vision_start|><|image|><|vision_end|>") != 0) return -1;
-                    }
-                }
-            }
-        }
-        return 0;
-    }
-    return 0;
-}
-
-static int append_message_content(sbuf *out, const jval *content) {
-    return append_message_content_ex(out, content, NULL);
-}
-
-static const char *find_tool_name_for_msg(const jval *messages, int tool_idx) {
-    const jval *tmsg = messages->vals[tool_idx];
-    const char *explicit_name = j_str(j_get(tmsg, "name"), NULL);
-    if (explicit_name && *explicit_name) return explicit_name;
-    const char *tcid = j_str(j_get(tmsg, "tool_call_id"), NULL);
-    for (int j = tool_idx - 1; j >= 0; j--) {
-        const jval *pm = messages->vals[j];
-        if (!pm || pm->type != J_OBJ) continue;
-        const char *r = j_str(j_get(pm, "role"), "");
-        if (!strcmp(r, "tool")) continue;
-        if (!strcmp(r, "assistant")) {
-            const jval *tcs = j_get(pm, "tool_calls");
-            if (tcs && tcs->type == J_ARR) {
-                for (int k = 0; k < tcs->count; k++) {
-                    const jval *tc = tcs->vals[k];
-                    const char *id = j_str(j_get(tc, "id"), NULL);
-                    if (!tcid || (id && !strcmp(id, tcid))) {
-                        const jval *fn = j_get(tc, "function");
-                        const char *nm = fn ? j_str(j_get(fn, "name"), NULL) : j_str(j_get(tc, "name"), NULL);
-                        if (nm && *nm) return nm;
-                    }
-                }
-            }
-        }
-        break;
-    }
-    return "unknown";
-}
-
-static int build_gemma4_prompt(const lfm_server *srv, const jval *tools, const jval *messages, int think,
-                               sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
-                               int *gen_in_think_out) {
-    int has_req_tools = (tools && tools->type == J_ARR && tools->count > 0);
-    int first_is_sys = 0;
-    const jval *m0 = messages->vals[0];
-    if (m0 && m0->type == J_OBJ) {
-        const char *r0 = j_str(j_get(m0, "role"), "");
-        if (!strcmp(r0, "system") || !strcmp(r0, "developer")) first_is_sys = 1;
-    }
-    int start_idx = first_is_sys ? 1 : 0;
-    int has_sys_text = (srv->cfg.system_prompt && *srv->cfg.system_prompt) || first_is_sys;
-    if (think || has_req_tools || has_sys_text) {
-        sbuf_puts(prompt_out, "<|turn>system\n");
-        if (think) sbuf_puts(prompt_out, "<|think|>\n");
-        if (first_is_sys) {
-            if (append_message_content_ex(prompt_out, j_get(m0, "content"), imgs) != 0) return -1;
-        } else if (srv->cfg.system_prompt && *srv->cfg.system_prompt) {
-            sbuf_puts(prompt_out, srv->cfg.system_prompt);
-        }
-        if (has_req_tools) append_tools_schema(prompt_out, tools, LFM_CHAT_GEMMA4);
-        sbuf_puts(prompt_out, "<turn|>\n");
-        if (prefix_chars_out && start_idx == 1) *prefix_chars_out = prompt_out->len;
-    }
-
-    int last_user_idx = -1;
-    for (int i = start_idx; i < messages->count; i++) {
-        const jval *m = messages->vals[i];
-        if (m && m->type == J_OBJ && !strcmp(j_str(j_get(m, "role"), ""), "user")) last_user_idx = i;
-    }
-
-    const char *prev_role = "";
-    const char *last_role = "";
-    for (int i = start_idx; i < messages->count; i++) {
-        if (i == messages->count - 1 && i > start_idx && prefix_chars_out) {
-            *prefix_chars_out = prompt_out->len;
-        }
-        const jval *msg = messages->vals[i];
-        if (!msg || msg->type != J_OBJ) return -1;
-        const char *role = j_str(j_get(msg, "role"), "user");
-        const char *next_role = (i + 1 < messages->count && messages->vals[i + 1] && messages->vals[i + 1]->type == J_OBJ)
-            ? j_str(j_get(messages->vals[i + 1], "role"), "user") : NULL;
-
-        if (!strcmp(role, "tool")) {
-            if (strcmp(prev_role, "assistant") != 0 && strcmp(prev_role, "tool") != 0) {
-                sbuf_puts(prompt_out, "<|turn>model\n");
-            }
-            const char *tname = find_tool_name_for_msg(messages, i);
-            sbuf tc_c;
-            sbuf_init(&tc_c);
-            sbuf_puts(&tc_c, "");
-            append_message_content(&tc_c, j_get(msg, "content"));
-            sbuf_printf(prompt_out, "<|tool_response>response:%s{value:", tname);
-            sbuf_put_g4_str(prompt_out, tc_c.data, tc_c.len);
-            sbuf_puts(prompt_out, "}<tool_response|>");
-            sbuf_free(&tc_c);
-            if (next_role && strcmp(next_role, "tool") != 0 && strcmp(next_role, "assistant") != 0) {
-                sbuf_puts(prompt_out, "<turn|>\n");
-            }
-        } else if (!strcmp(role, "assistant")) {
-            if (strcmp(prev_role, "assistant") != 0 && strcmp(prev_role, "tool") != 0) {
-                sbuf_puts(prompt_out, "<|turn>model\n");
-            }
-            const jval *reasoning = j_get(msg, "reasoning_content");
-            if (!reasoning) reasoning = j_get(msg, "thinking");
-            if (i > last_user_idx && reasoning && reasoning->type == J_STR && reasoning->slen > 0) {
-                sbuf_puts(prompt_out, "<|channel>thought\n");
-                sbuf_append(prompt_out, reasoning->sval, reasoning->slen);
-                sbuf_puts(prompt_out, "\n<channel|>");
-            }
-            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
-            const jval *tcs = j_get(msg, "tool_calls");
-            int has_tcs = (tcs && tcs->type == J_ARR && tcs->count > 0);
-            if (has_tcs) append_assistant_tool_calls(prompt_out, tcs, LFM_CHAT_GEMMA4);
-            if (!next_role || (strcmp(next_role, "tool") != 0 && strcmp(next_role, "assistant") != 0)) {
-                sbuf_puts(prompt_out, "<turn|>\n");
-            }
-        } else {
-            const char *g4_role = (!strcmp(role, "developer")) ? "system" : role;
-            sbuf_printf(prompt_out, "<|turn>%s\n", g4_role);
-            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
-            sbuf_puts(prompt_out, "<turn|>\n");
-        }
-        prev_role = role;
-        last_role = role;
-    }
-
-    if (!strcmp(last_role, "tool")) {
-        if (think) sbuf_puts(prompt_out, "<|channel>thought\n");
-        if (gen_in_think_out) *gen_in_think_out = think ? 1 : 0;
-    } else {
-        sbuf_puts(prompt_out, "<|turn>model\n");
-        if (!think) sbuf_puts(prompt_out, "<|channel>thought\n<channel|>");
-        if (gen_in_think_out) *gen_in_think_out = 0;
-    }
-    return 0;
-}
-
-static int build_chatml_prompt_ex(const lfm_server *srv, const jval *root, const jval *messages, int think,
-                                  sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
-                                  int *gen_in_think_out) {
-    if (!messages || messages->type != J_ARR || messages->count == 0) return -1;
-    if (prefix_chars_out) *prefix_chars_out = 0;
-
-    const jval *tools = root ? j_get(root, "tools") : NULL;
-    lfm_chat_style style = srv_chat_style(srv);
-    if (style == LFM_CHAT_GEMMA4) {
-        return build_gemma4_prompt(srv, tools, messages, think, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
-    }
-    if (gen_in_think_out) *gen_in_think_out = think ? 1 : 0;
-
-    int has_req_tools = (tools && tools->type == J_ARR && tools->count > 0);
-
-    int first_is_sys = 0;
-    const jval *m0 = messages->vals[0];
-    if (m0 && m0->type == J_OBJ) {
-        const char *r0 = j_str(j_get(m0, "role"), "");
-        if (!strcmp(r0, "system") || !strcmp(r0, "developer")) first_is_sys = 1;
-    }
-
-    if (!first_is_sys && ((srv->cfg.system_prompt && *srv->cfg.system_prompt) || has_req_tools)) {
-        sbuf_puts(prompt_out, "<|im_start|>system\n");
-        if (has_req_tools) {
-            append_tools_schema(prompt_out, tools, style);
-        }
-        if (srv->cfg.system_prompt && *srv->cfg.system_prompt) {
-            if (style == LFM_CHAT_QWEN35 && has_req_tools) sbuf_puts(prompt_out, "\n");
-            sbuf_puts(prompt_out, srv->cfg.system_prompt);
-        }
-        sbuf_puts(prompt_out, "<|im_end|>\n");
-        if (prefix_chars_out) *prefix_chars_out = prompt_out->len;
-    }
-
-    int in_qwen_tool_group = 0;
-    for (int i = 0; i < messages->count; i++) {
-        if (i == messages->count - 1 && i > 0 && prefix_chars_out) {
-            *prefix_chars_out = prompt_out->len;
-        }
-        const jval *msg = messages->vals[i];
-        if (!msg || msg->type != J_OBJ) return -1;
-        const char *role = j_str(j_get(msg, "role"), "user");
-        if (!strcmp(role, "developer")) role = "system";
-
-        if (style == LFM_CHAT_QWEN35 && !strcmp(role, "tool")) {
-            if (!in_qwen_tool_group) {
-                sbuf_puts(prompt_out, "<|im_start|>user\n");
-                in_qwen_tool_group = 1;
-            } else {
-                sbuf_puts(prompt_out, "\n");
-            }
-            sbuf tc_c;
-            sbuf_init(&tc_c);
-            sbuf_puts(&tc_c, "");
-            append_message_content(&tc_c, j_get(msg, "content"));
-            int already_wrapped = (tc_c.len >= 15 && tc_c.data && !strncmp(tc_c.data, "<tool_response>", 15));
-            if (!already_wrapped) sbuf_puts(prompt_out, "<tool_response>\n");
-            if (tc_c.len > 0) {
-                sbuf_append(prompt_out, tc_c.data, tc_c.len);
-                if (!already_wrapped && tc_c.data[tc_c.len - 1] != '\n') sbuf_puts(prompt_out, "\n");
-            }
-            if (!already_wrapped) sbuf_puts(prompt_out, "</tool_response>");
-            sbuf_free(&tc_c);
-            const char *next_role = NULL;
-            if (i + 1 < messages->count && messages->vals[i + 1] && messages->vals[i + 1]->type == J_OBJ) {
-                next_role = j_str(j_get(messages->vals[i + 1], "role"), "user");
-            }
-            if (!next_role || strcmp(next_role, "tool") != 0) {
-                sbuf_puts(prompt_out, "<|im_end|>\n");
-                in_qwen_tool_group = 0;
-            }
-            continue;
-        }
-
-        sbuf_printf(prompt_out, "<|im_start|>%s\n", role);
-        if (i == 0 && first_is_sys && has_req_tools) {
-            sbuf sys_c;
-            sbuf_init(&sys_c);
-            sbuf_puts(&sys_c, "");
-            append_message_content(&sys_c, j_get(msg, "content"));
-            if (!strstr(sys_c.data, "<tools>")) {
-                append_tools_schema(prompt_out, tools, style);
-                if (style == LFM_CHAT_QWEN35 && sys_c.len > 0) sbuf_puts(prompt_out, "\n");
-            }
-            if (sys_c.len > 0) sbuf_append(prompt_out, sys_c.data, sys_c.len);
-            sbuf_free(&sys_c);
-            sbuf_puts(prompt_out, "<|im_end|>\n");
-            continue;
-        }
-        const jval *reasoning = j_get(msg, "reasoning_content");
-        if (!reasoning) reasoning = j_get(msg, "thinking");
-        if (!strcmp(role, "assistant") && reasoning && reasoning->type == J_STR && reasoning->slen > 0) {
-            if (style == LFM_CHAT_QWEN35) {
-                sbuf_puts(prompt_out, "<think>\n");
-                sbuf_append(prompt_out, reasoning->sval, reasoning->slen);
-                sbuf_puts(prompt_out, "\n</think>\n\n");
-            } else {
-                sbuf_puts(prompt_out, "<think>");
-                sbuf_append(prompt_out, reasoning->sval, reasoning->slen);
-                sbuf_puts(prompt_out, "</think>");
-            }
-        }
-        if (!strcmp(role, "tool")) {
-            sbuf tc_c;
-            sbuf_init(&tc_c);
-            sbuf_puts(&tc_c, "");
-            append_message_content(&tc_c, j_get(msg, "content"));
-            int already_wrapped = (tc_c.len >= 15 && tc_c.data && !strncmp(tc_c.data, "<tool_response>", 15));
-            if (!already_wrapped) sbuf_puts(prompt_out, "<tool_response>\n");
-            if (tc_c.len > 0) {
-                sbuf_append(prompt_out, tc_c.data, tc_c.len);
-                if (!already_wrapped && tc_c.data[tc_c.len - 1] != '\n') sbuf_puts(prompt_out, "\n");
-            }
-            if (!already_wrapped) sbuf_puts(prompt_out, "</tool_response>");
-            sbuf_free(&tc_c);
-        } else {
-            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
-            if (!strcmp(role, "assistant")) {
-                append_assistant_tool_calls(prompt_out, j_get(msg, "tool_calls"), style);
-            }
-        }
-        sbuf_puts(prompt_out, "<|im_end|>\n");
-    }
-
-    if (style == LFM_CHAT_QWEN35) {
-        sbuf_puts(prompt_out, think ? "<|im_start|>assistant\n<think>\n"
-                                    : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
-    } else if (think) {
-        sbuf_puts(prompt_out, "<|im_start|>assistant\n<think>");
-    } else {
-        sbuf_puts(prompt_out, "<|im_start|>assistant\n<think></think>");
-    }
-    return 0;
-}
-
-static int build_chatml_prompt(const lfm_server *srv, const jval *root, const jval *messages, int think,
-                               sbuf *prompt_out, size_t *prefix_chars_out) {
-    return build_chatml_prompt_ex(srv, root, messages, think, prompt_out, prefix_chars_out, NULL, NULL);
-}
-
-/* ---------- <tool_call> output parser ---------- */
-
-typedef struct {
-    char id[64];
-    sbuf name;
-    sbuf arguments;
-} parsed_tool_call;
-
-static void parsed_tool_call_free(parsed_tool_call *tc) {
-    if (!tc) return;
-    sbuf_free(&tc->name);
-    sbuf_free(&tc->arguments);
-}
-
-static size_t prefix_hold_len(const char *buf, size_t len, const char *tag, size_t tag_len) {
-    if (!buf || len == 0 || !tag || tag_len <= 1) return 0;
-    size_t max_k = (tag_len - 1 < len) ? (tag_len - 1) : len;
-    for (size_t k = max_k; k >= 1; k--) {
-        if (memcmp(buf + len - k, tag, k) == 0) return k;
-    }
-    return 0;
-}
-
-static const char *lookup_param_type_in_schema_obj(const jval *fn_obj, const char *param_name) {
-    if (!fn_obj || fn_obj->type != J_OBJ || !param_name) return NULL;
-    const jval *params = j_get(fn_obj, "parameters");
-    if (!params || params->type != J_OBJ) return NULL;
-    const jval *props = j_get(params, "properties");
-    if (!props || props->type != J_OBJ) return NULL;
-    const jval *prop = j_get(props, param_name);
-    if (!prop || prop->type != J_OBJ) return NULL;
-    return j_str(j_get(prop, "type"), NULL);
-}
-
-static void lookup_param_schema_type(const jval *root, const char *sys_prompt,
-                                     const char *func_name, const char *param_name,
-                                     char *type_out, size_t type_cap) {
-    type_out[0] = '\0';
-    if (!func_name || !param_name || type_cap == 0) return;
-
-    const jval *tools = root ? j_get(root, "tools") : NULL;
-    if (tools && tools->type == J_ARR) {
-        for (int i = 0; i < tools->count; i++) {
-            const jval *el = tools->vals[i];
-            if (!el || el->type != J_OBJ) continue;
-            const jval *fn = j_get(el, "function");
-            if (!fn || fn->type != J_OBJ) fn = el;
-            const char *nm = j_str(j_get(fn, "name"), "");
-            if (!strcmp(nm, func_name)) {
-                const char *tp = lookup_param_type_in_schema_obj(fn, param_name);
-                if (tp) snprintf(type_out, type_cap, "%s", tp);
-                return;
-            }
-        }
-    }
-
-    /* Also check <tools>...</tools> embedded in system message or srv->cfg.system_prompt */
-    const char *sources[2] = { sys_prompt, NULL };
-    const jval *msgs = root ? j_get(root, "messages") : NULL;
-    if (msgs && msgs->type == J_ARR && msgs->count > 0) {
-        const jval *m0 = msgs->vals[0];
-        if (m0 && m0->type == J_OBJ) {
-            const jval *c0 = j_get(m0, "content");
-            if (c0 && c0->type == J_STR) sources[1] = c0->sval;
-        }
-    }
-    for (int s = 0; s < 2; s++) {
-        const char *src = sources[s];
-        if (!src) continue;
-        const char *ts = strstr(src, "<tools>");
-        const char *te = ts ? strstr(ts, "</tools>") : NULL;
-        if (!ts || !te) continue;
-        const char *p = ts + 7;
-        while (p < te) {
-            while (p < te && (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')) p++;
-            if (p >= te) break;
-            const char *nl = memchr(p, '\n', (size_t)(te - p));
-            size_t llen = nl ? (size_t)(nl - p) : (size_t)(te - p);
-            if (llen > 2 && *p == '{') {
-                char *line = strndup(p, llen);
-                if (line) {
-                    jval *obj = j_parse(line);
-                    free(line);
-                    if (obj && obj->type == J_OBJ) {
-                        const jval *fn = j_get(obj, "function");
-                        if (!fn || fn->type != J_OBJ) fn = obj;
-                        const char *nm = j_str(j_get(fn, "name"), "");
-                        if (!strcmp(nm, func_name)) {
-                            const char *tp = lookup_param_type_in_schema_obj(fn, param_name);
-                            if (tp) snprintf(type_out, type_cap, "%s", tp);
-                            jval_free(obj);
-                            return;
-                        }
-                    }
-                    jval_free(obj);
-                }
-            }
-            p += llen + 1;
-        }
-    }
-}
-
-static void append_param_json_value(sbuf *args_out, const char *val, size_t val_len, const char *schema_type) {
-    if (schema_type && !strcmp(schema_type, "string")) {
-        sbuf_append_json_str(args_out, val, val_len);
-        return;
-    }
-
-    const char *ts = val;
-    const char *te = val + val_len;
-    while (ts < te && (*ts == ' ' || *ts == '\t' || *ts == '\r' || *ts == '\n')) ts++;
-    while (te > ts && (*(te - 1) == ' ' || *(te - 1) == '\t' || *(te - 1) == '\r' || *(te - 1) == '\n')) te--;
-    size_t tlen = (size_t)(te - ts);
-
-    if (tlen > 0) {
-        int has_nl = (memchr(ts, '\n', tlen) != NULL);
-        /* Avoid treating zero-padded strings like "0123" as numbers when schema_type is unknown */
-        int leading_zero_num = (tlen > 1 && ts[0] == '0' && isdigit((unsigned char)ts[1]));
-        if (!leading_zero_num && (!has_nl || *ts == '[' || *ts == '{')) {
-            char *tmp = strndup(ts, tlen);
-            if (tmp) {
-                jval *jv = j_parse(tmp);
-                free(tmp);
-                if (jv) {
-                    int match = 0;
-                    if (schema_type && *schema_type) {
-                        if ((!strcmp(schema_type, "integer") || !strcmp(schema_type, "number")) && jv->type == J_NUM) match = 1;
-                        else if (!strcmp(schema_type, "boolean") && jv->type == J_BOOL) match = 1;
-                        else if (!strcmp(schema_type, "array") && jv->type == J_ARR) match = 1;
-                        else if (!strcmp(schema_type, "object") && jv->type == J_OBJ) match = 1;
-                    } else {
-                        if (jv->type == J_BOOL || jv->type == J_NUM || jv->type == J_ARR || jv->type == J_OBJ) match = 1;
-                    }
-                    if (match) {
-                        sbuf_append_jval(args_out, jv);
-                        jval_free(jv);
-                        return;
-                    }
-                    jval_free(jv);
-                }
-            }
-        }
-    }
-    sbuf_append_json_str(args_out, val, val_len);
-}
-
-static int parse_one_tool_call(const char *body, size_t body_len, const jval *root,
-                               const char *sys_prompt, uint64_t req_seq, int call_idx,
-                               parsed_tool_call *out) {
-    memset(out, 0, sizeof *out);
-    snprintf(out->id, sizeof out->id, "call_%llu_%d", (unsigned long long)req_seq, call_idx);
-    sbuf_init(&out->name);
-    sbuf_init(&out->arguments);
-
-    const char *s = body;
-    const char *end = body + body_len;
-    while (s < end && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
-    while (end > s && (*(end - 1) == ' ' || *(end - 1) == '\t' || *(end - 1) == '\r' || *(end - 1) == '\n')) end--;
-    if (s >= end) return 0;
-
-    /* Format 0: Gemma-4 DSL call:name{k:<|"|>v<|"|>} */
-    if ((size_t)(end - s) >= 5 && (!memcmp(s, "call:", 5) || !memcmp(s, "<|tool_call>", 12))) {
-        char gname[128] = { 0 };
-        char gargs[8192] = { 0 };
-        if (tools_gemma4_call_to_json(s, (size_t)(end - s), gname, sizeof gname, gargs, sizeof gargs)) {
-            sbuf_puts(&out->name, gname);
-            sbuf_puts(&out->arguments, gargs[0] ? gargs : "{}");
-            return 1;
-        }
-    }
-
-    /* Format 1: JSON object inside <tool_call>{"name": "...", "arguments": ...}</tool_call> */
-    if (*s == '{') {
-        char *jtxt = strndup(s, (size_t)(end - s));
-        if (jtxt) {
-            jval *jo = j_parse(jtxt);
-            free(jtxt);
-            if (jo && jo->type == J_OBJ) {
-                const jval *fn = j_get(jo, "function");
-                const char *nm = (fn && fn->type == J_OBJ)
-                    ? j_str(j_get(fn, "name"), NULL)
-                    : j_str(j_get(jo, "name"), j_str(fn, NULL));
-                if (nm && *nm) {
-                    sbuf_puts(&out->name, nm);
-                    const jval *av = (fn && fn->type == J_OBJ) ? j_get(fn, "arguments") : j_get(jo, "arguments");
-                    if (!av) av = j_get(jo, "parameters");
-                    if (av && av->type == J_STR && av->sval) {
-                        sbuf_append(&out->arguments, av->sval, av->slen);
-                    } else if (av && av->type == J_OBJ) {
-                        sbuf_append_jval(&out->arguments, av);
-                    } else {
-                        sbuf_puts(&out->arguments, "{}");
-                    }
-                    jval_free(jo);
-                    return 1;
-                }
-            }
-            jval_free(jo);
-        }
-    }
-
-    /* Format 2: XML-style <function=name> <parameter=key>val</parameter> </function> */
-    const char *fn_tag = memmem(s, (size_t)(end - s), "<function", 9);
-    if (!fn_tag) return 0;
-    const char *p = fn_tag + 9;
-    while (p < end && (*p == ' ' || *p == '\t')) p++;
-    if ((size_t)(end - p) >= 4 && !strncmp(p, "name", 4)) {
-        p += 4;
-        while (p < end && (*p == ' ' || *p == '\t')) p++;
-    }
-    if (p < end && *p == '=') p++;
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')) p++;
-    const char *fn_start = p;
-    while (p < end && *p != '>' && *p != ' ' && *p != '\t' && *p != '"' && *p != '\'' && *p != '\r' && *p != '\n') p++;
-    size_t fn_len = (size_t)(p - fn_start);
-    if (fn_len == 0) return 0;
-    sbuf_append(&out->name, fn_start, fn_len);
-
-    const char *gt = memchr(p, '>', (size_t)(end - p));
-    if (!gt) { parsed_tool_call_free(out); return 0; }
-    p = gt + 1;
-
-    const char *fn_close = memmem(p, (size_t)(end - p), "</function>", 11);
-    const char *body_end = fn_close ? fn_close : end;
-
-    sbuf_puts(&out->arguments, "{");
-    int n_params = 0;
-
-    while (p < body_end) {
-        const char *ptag = memmem(p, (size_t)(body_end - p), "<parameter", 10);
-        if (!ptag) break;
-        const char *kp = ptag + 10;
-        while (kp < body_end && (*kp == ' ' || *kp == '\t')) kp++;
-        if ((size_t)(body_end - kp) >= 4 && !strncmp(kp, "name", 4)) {
-            kp += 4;
-            while (kp < body_end && (*kp == ' ' || *kp == '\t')) kp++;
-        }
-        if (kp < body_end && *kp == '=') kp++;
-        while (kp < body_end && (*kp == ' ' || *kp == '\t' || *kp == '"' || *kp == '\'')) kp++;
-        const char *kstart = kp;
-        while (kp < body_end && *kp != '>' && *kp != ' ' && *kp != '\t' && *kp != '"' && *kp != '\'' && *kp != '\r' && *kp != '\n') kp++;
-        size_t klen = (size_t)(kp - kstart);
-        const char *kgt = memchr(kp, '>', (size_t)(body_end - kp));
-        if (!kgt || klen == 0) break;
-
-        const char *vstart = kgt + 1;
-        const char *pclose = memmem(vstart, (size_t)(body_end - vstart), "</parameter>", 12);
-        const char *vend = pclose;
-        if (!vend) {
-            const char *next_p = memmem(vstart, (size_t)(body_end - vstart), "<parameter", 10);
-            vend = next_p ? next_p : body_end;
-        }
-
-        const char *vs = vstart;
-        const char *ve = vend;
-        if (vs < ve && *vs == '\r') vs++;
-        if (vs < ve && *vs == '\n') vs++;
-        if (ve > vs && *(ve - 1) == '\n') ve--;
-        if (ve > vs && *(ve - 1) == '\r') ve--;
-
-        if (n_params > 0) sbuf_puts(&out->arguments, ",");
-        sbuf_append_json_str(&out->arguments, kstart, klen);
-        sbuf_puts(&out->arguments, ":");
-
-        char kname[128];
-        size_t kl = klen < sizeof(kname) - 1 ? klen : sizeof(kname) - 1;
-        memcpy(kname, kstart, kl);
-        kname[kl] = '\0';
-
-        char stype[64];
-        lookup_param_schema_type(root, sys_prompt, out->name.data, kname, stype, sizeof stype);
-        append_param_json_value(&out->arguments, vs, (size_t)(ve - vs), stype);
-        n_params++;
-
-        p = pclose ? (pclose + 12) : vend;
-    }
-
-    sbuf_puts(&out->arguments, "}");
-    return 1;
-}
+#include "serve_openai.h"
 
 /* ---------- prefix cache lookup & prefill ---------- */
 
@@ -2116,14 +999,14 @@ static void parse_sampling_params(const lfm_server *srv, const jval *root,
     float repeat_pen = (float)j_num(j_get(root, "repeat_penalty"), srv->cfg.repeat_penalty);
     int pen_last_n = j_int(j_get(root, "repeat_last_n"), srv->cfg.penalty_last_n);
     const jval *seed_v = j_get(root, "seed");
-    uint64_t seed = (seed_v && seed_v->type == J_NUM) ? (uint64_t)seed_v->nval : srv->cfg.seed;
+    uint64_t seed = (seed_v && seed_v->type == json_type_number) ? (uint64_t)j_num(seed_v, 0.0) : srv->cfg.seed;
 
     lfm_sampler_init(sp, temp, top_k, top_p, min_p, repeat_pen, pen_last_n, seed);
 
     int max_toks = srv->cfg.max_tokens;
     const jval *mt = j_get(root, "max_completion_tokens");
     if (!mt) mt = j_get(root, "max_tokens");
-    if (mt && mt->type == J_NUM) max_toks = (int)mt->nval;
+    if (mt && mt->type == json_type_number) max_toks = j_int(mt, max_toks);
     *max_tokens_out = max_toks;
 
     int think = srv->cfg.think;
@@ -2136,7 +1019,7 @@ static void parse_sampling_params(const lfm_server *srv, const jval *root,
 
     int inc_usage = 0;
     const jval *so = j_get(root, "stream_options");
-    if (so && so->type == J_OBJ) {
+    if (so && so->type == json_type_object) {
         inc_usage = j_bool(j_get(so, "include_usage"), 0);
     }
     if (!inc_usage) {
@@ -2165,7 +1048,7 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     serve_imgs imgs = { .n = 0 };
     if (is_chat) {
         const jval *messages = j_get(root, "messages");
-        if (build_chatml_prompt_ex(srv, root, messages, think, &prompt, &prefix_chars, &imgs, &gen_in_think) != 0) {
+        if (build_chatml_prompt_ex(srv->cfg.system_prompt, srv_chat_style(srv), root, messages, think, &prompt, &prefix_chars, &imgs, &gen_in_think) != 0) {
             sbuf_free(&prompt);
             return send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Missing or invalid 'messages' array");
@@ -2177,12 +1060,12 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         }
     } else {
         const jval *p_val = j_get(root, "prompt");
-        if (!p_val || p_val->type != J_STR) {
+        if (!p_val || p_val->type != json_type_string) {
             sbuf_free(&prompt);
             return send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Missing or invalid 'prompt' string");
         }
-        sbuf_append(&prompt, p_val->sval, p_val->slen);
+        sbuf_append(&prompt, j_str(p_val, ""), j_slen(p_val));
     }
 
     int prefix_tok_len = 0;
@@ -2222,11 +1105,11 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         if (is_chat) {
             int n_msg = 0, n_sys = 0, n_user = 0, n_asst = 0, n_tool = 0;
             const jval *messages = j_get(root, "messages");
-            if (messages && messages->type == J_ARR) {
-                n_msg = messages->count;
+            if (messages && messages->type == json_type_array) {
+                n_msg = j_arr_len(messages);
                 for (int i = 0; i < n_msg; i++) {
-                    const jval *m = messages->vals[i];
-                    if (!m || m->type != J_OBJ) continue;
+                    const jval *m = j_arr_get(messages, i);
+                    if (!m || m->type != json_type_object) continue;
                     const char *r = j_str(j_get(m, "role"), "");
                     if (!strcmp(r, "system")) n_sys++;
                     else if (!strcmp(r, "user")) n_user++;
@@ -2235,7 +1118,7 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                 }
             }
             const jval *tools_val = j_get(root, "tools");
-            int n_tools_def = (tools_val && tools_val->type == J_ARR) ? tools_val->count : 0;
+            int n_tools_def = j_arr_len(tools_val);
             fprintf(stderr,
                     "[serve] %s recv chat: %d messages (sys: %d, user: %d, asst: %d, tool: %d; %d tools def) | %d prompt tokens\n",
                     req_id, n_msg, n_sys, n_user, n_asst, n_tool, n_tools_def, n_prompt);
@@ -2325,7 +1208,7 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     int gen = 0;
     const char *finish_reason = "length";
 
-    parsed_tool_call tool_calls[16];
+    parsed_tool_call *tool_calls = NULL;
     int n_tool_calls = 0;
 
     sbuf think_buf, content_buf, pending;
@@ -2437,10 +1320,12 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                 const char *tc_end = strstr(pending.data, fmt.tool_close);
                 if (!tc_end) break; /* Wait for more tokens until tool close tag */
                 size_t body_len = (size_t)(tc_end - pending.data);
-                if (n_tool_calls < 16) {
-                    parsed_tool_call *ptc = &tool_calls[n_tool_calls];
+                {
+                    parsed_tool_call ptc_tmp;
                     if (parse_one_tool_call(pending.data, body_len, root, srv->cfg.system_prompt,
-                                            cur_seq, n_tool_calls, ptc)) {
+                                            cur_seq, n_tool_calls, &ptc_tmp)) {
+                        arrput(tool_calls, ptc_tmp);
+                        parsed_tool_call *ptc = &tool_calls[n_tool_calls];
                         if (stream && !tc_st.announced) {
                             if (send_chat_tool_call_start_sse_chunk(fd, req_id, created, srv->model_id,
                                                                     n_tool_calls, ptc->id,
@@ -2613,10 +1498,12 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                                     pending.data, pending.len, NULL, 0, NULL);
             }
         } else if (in_tool_call) {
-            if (n_tool_calls < 16) {
-                parsed_tool_call *ptc = &tool_calls[n_tool_calls];
+            {
+                parsed_tool_call ptc_tmp;
                 if (parse_one_tool_call(pending.data, pending.len, root, srv->cfg.system_prompt,
-                                        cur_seq, n_tool_calls, ptc)) {
+                                        cur_seq, n_tool_calls, &ptc_tmp)) {
+                    arrput(tool_calls, ptc_tmp);
+                    parsed_tool_call *ptc = &tool_calls[n_tool_calls];
                     if (stream) {
                         if (!tc_st.announced) {
                             send_chat_tool_call_start_sse_chunk(fd, req_id, created, srv->model_id,
@@ -2770,6 +1657,7 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     for (int ti = 0; ti < n_tool_calls; ti++) {
         parsed_tool_call_free(&tool_calls[ti]);
     }
+    arrfree(tool_calls);
     free(all_ids);
     free(prompt_ids);
     sbuf_free(&think_buf);
@@ -2799,7 +1687,8 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
     const jval *msgs = j_get(root, "messages");
     if (!msgs) {
         const jval *inp = j_get(root, "input");
-        if (inp && inp->type == J_ARR && inp->count > 0 && inp->vals[0] && inp->vals[0]->type == J_OBJ) {
+        const jval *inp0 = j_arr_get(inp, 0);
+        if (inp0 && inp0->type == json_type_object) {
             msgs = inp;
         }
     }
@@ -2812,8 +1701,8 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
     if (as) add_bos = j_bool(as, add_bos);
 
     int has_input = 0;
-    if (msgs && msgs->type == J_ARR && msgs->count > 0) {
-        if (build_chatml_prompt(srv, root, msgs, srv->cfg.think, &text_buf, NULL) != 0) {
+    if (j_arr_len(msgs) > 0) {
+        if (build_chatml_prompt(srv->cfg.system_prompt, srv_chat_style(srv), root, msgs, srv->cfg.think, &text_buf, NULL) != 0) {
             sbuf_free(&text_buf);
             return send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Failed to build chat prompt from 'messages'");
@@ -2825,16 +1714,17 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
         if (!p) p = j_get(root, "input");
         if (!p) p = j_get(root, "text");
 
-        if (p && p->type == J_STR) {
-            sbuf_append(&text_buf, p->sval, p->slen);
+        if (p && p->type == json_type_string) {
+            sbuf_append(&text_buf, j_str(p, ""), j_slen(p));
             has_input = 1;
-        } else if (p && p->type == J_ARR) {
+        } else if (p && p->type == json_type_array) {
             has_input = 1;
-            for (int i = 0; i < p->count; i++) {
-                const jval *elem = p->vals[i];
-                if (elem && elem->type == J_STR) {
+            const struct json_array_s *pa = (const struct json_array_s *)p->payload;
+            for (const struct json_array_element_s *pe = pa->start; pe; pe = pe->next) {
+                const jval *elem = pe->value;
+                if (elem && elem->type == json_type_string) {
                     if (text_buf.len > 0) sbuf_puts(&text_buf, " ");
-                    sbuf_append(&text_buf, elem->sval, elem->slen);
+                    sbuf_append(&text_buf, j_str(elem, ""), j_slen(elem));
                 }
             }
         }
@@ -2997,7 +1887,7 @@ int lfm_server_handle_fd(lfm_server *srv, int client_fd) {
     if (!strcmp(method, "POST") && (is_chat_ep || is_cmpl_ep || is_tokens_ep)) {
         const char *body = req.data + hdr_end;
         jval *root = j_parse(body);
-        if (!root || root->type != J_OBJ) {
+        if (!root || root->type != json_type_object) {
             jval_free(root);
             sbuf_free(&req);
             return send_http_error(client_fd, 400, "Bad Request", "invalid_request_error",

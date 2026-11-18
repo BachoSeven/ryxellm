@@ -296,6 +296,7 @@ static void test_streaming_tool_call(void) {
     /* Live pp progress is ephemeral: nothing persistent after finish */
     CHECK(tr.progress_line[0] == 0);
 
+    tool_call_free(&tr.tc);
     streamer_finish(&st);
     fclose(mem);
     free(buf);
@@ -578,6 +579,7 @@ static void test_display_modes(void) {
     CHECK(strstr(buf, "  l12\n") != NULL);
     fclose(mem);
     free(buf);
+    tool_call_free(&tc);
 
     /* 5. Streaming in COMPACT mode: live line is dimmed with black icon while reasoning, only black when done showing duration */
     buf = NULL;
@@ -638,6 +640,7 @@ static void test_display_modes(void) {
     /* 8. Compact mode tool prompt processing progress */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     st.disp_mode = DISPLAY_MODE_COMPACT;
     tool_renderer tr_c;
     tool_renderer_init(&tr_c, &st);
@@ -647,6 +650,8 @@ static void test_display_modes(void) {
     fflush(mem);
     CHECK(strstr(buf, "[pp [") != NULL);
     CHECK(strstr(buf, "50/100") != NULL);
+    tool_call_free(&tr_c.tc);
+    streamer_finish(&st);
     fclose(mem);
     free(buf);
 }
@@ -698,6 +703,7 @@ static void test_live_display_mode_toggle(void) {
     tool_renderer_render(&tr);
     CHECK(tr.rendered_lines > 1);
 
+    tool_call_free(&tr.tc);
     streamer_finish(&st);
     fclose(mem);
     free(buf);
@@ -757,6 +763,8 @@ static void test_multi_tool_and_intermediate_text(void) {
     CHECK(strstr(buf, "src/model.c") != NULL);
     CHECK(strstr(buf, "src/tools.h") != NULL);
 
+    tool_call_free(&tr1.tc);
+    tool_call_free(&tr2.tc);
     fclose(mem);
     free(buf);
 }
@@ -981,6 +989,7 @@ static void test_sync_output_and_multiline_clear(void) {
     /* Multi-line clear sequence must be present */
     CHECK(strstr(buf, "\033[2A\r\033[J") != NULL);
 
+    tool_call_free(&tr.tc);
     fclose(mem);
     free(buf);
 }
@@ -1182,6 +1191,7 @@ static void test_tool_renderer_streaming_wrap_and_newlines(void) {
     tool_renderer_update_stream(&tr, "<tool_call>\n<function=glob_files>\n<parameter=pattern>\n**/*\n</parameter>\n<parameter=path>\n.\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n</tool_call>");
     CHECK(tr.rendered_lines == 1);
     tool_renderer_finish(&tr);
+    tool_call_free(&tr.tc);
     streamer_finish(&st);
     fclose(mem);
 
@@ -1200,6 +1210,7 @@ static void test_tool_renderer_streaming_wrap_and_newlines(void) {
     /* "○ grep_files pattern very_long_pattern_exceeding_thirty_columns" is > 60 cols at cols=30 -> 3 physical rows */
     CHECK(tr.rendered_lines >= 2);
     tool_renderer_finish(&tr);
+    tool_call_free(&tr.tc);
     streamer_finish(&st);
     fclose(mem);
     free(buf);

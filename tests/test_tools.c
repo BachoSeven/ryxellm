@@ -202,7 +202,7 @@ static void test_exec_read_file(void) {
 
 static void test_exec_glob(void) {
     tool_call tc = {0};
-    make_tc3(&tc, "glob_files", "pattern", "src/*.h", NULL, NULL, NULL, NULL);
+    make_tc3(&tc, "glob_files", "pattern", "src/*.h", "limit", "50", NULL, NULL);
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);

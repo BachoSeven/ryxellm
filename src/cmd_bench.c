@@ -1,0 +1,827 @@
+#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include "cli_opts.h"
+#include "chat_fmt.h"
+#include "engine.h"
+#include "gen_stream.h"
+#include "model.h"
+#include "quant.h"
+#include "sbuf.h"
+#include "streamer.h"
+#include "tok.h"
+#include "tools.h"
+#include "vendor/stb_ds.h"
+#include "vision.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <readline/history.h>
+#include <readline/readline.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+#include "cmd_bench.h"
+
+int cmd_bench(lfm_model *m, const opts *o) {
+    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_kv_f16(e, o->kv_f16);
+    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
+    lfm_engine_set_profile(e, o->profile);
+    if (!e) { fprintf(stderr, "engine init failed\n"); return 1; }
+    const int V = m->cfg.n_vocab;
+    float *lg = malloc(sizeof(float) * (size_t)V);
+    int32_t *tok = malloc(sizeof(int32_t) * (size_t)(o->pp > 1 ? o->pp : 1));
+    for (int i = 0; i < o->pp; i++) tok[i] = (int32_t)((i * 2654435761u) % (unsigned)V);
+    if (o->batch > 0)
+        printf("kernel=%s threads=%d batch=%d  (synthetic/real weights; throughput only)\n",
+               lfm_engine_kernel(e), lfm_engine_threads(e), lfm_engine_batch(e));
+    else
+        printf("kernel=%s threads=%d batch=auto(<=%d)  (synthetic/real weights; throughput only)\n",
+               lfm_engine_kernel(e), lfm_engine_threads(e), lfm_engine_max_batch(e));
+    for (const char *p = o->depth; *p;) {
+        char *end; int depth = (int)strtol(p, &end, 10);
+        if (end == p) break;
+        p = *end == ',' ? end + 1 : end;
+        int ctx = depth + o->pp + o->tg + 8;
+        lfm_session *s = lfm_session_new(e, ctx);
+        if (!s) { fprintf(stderr, "session alloc failed for ctx %d\n", ctx); break; }
+        lfm_engine_reset_profile(e);
+        double pp[16], tg[16]; int reps = o->reps > 16 ? 16 : o->reps < 1 ? 1 : o->reps;
+        for (int r = 0; r < reps; r++) {
+            lfm_session_reset(s); lfm_session_fake_fill(s, depth, 7);
+            double t0 = now();
+            if (o->pp > 0) lfm_forward(s, tok, o->pp, lg);
+            double t1 = now();
+            int32_t nt = 1;
+            for (int i = 0; i < o->tg; i++) { lfm_forward(s, &nt, 1, lg); nt = (nt * 1103515245 + 12345) & 0x7fffffff; nt %= V; }
+            double t2 = now();
+            pp[r] = o->pp > 0 ? o->pp / (t1 - t0) : 0.0;
+            tg[r] = o->tg > 0 ? o->tg / (t2 - t1) : 0.0;
+        }
+        printf("depth %6d: pp%-4d %8.2f tok/s   tg%-3d %7.2f tok/s   (median of %d)\n", depth, o->pp, median(pp, reps), o->tg, median(tg, reps), reps);
+        if (o->profile) lfm_engine_print_profile(e, stdout);
+        lfm_session_free(s);
+    }
+    free(lg); free(tok); lfm_engine_free(e);
+    return 0;
+}
+
+int cmd_debug_markdown_renderer(double tps, int theme_override) {
+    int tty = isatty(STDOUT_FILENO);
+    chat_streamer st;
+    streamer_init(&st, stdout, tty, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+    if (theme_override >= 0) st.is_light = theme_override;
+
+    const char *sample =
+        "# Overview of lfmolith\n\n"
+        "This is a demonstration of the streaming **markdown renderer** with *italic emphasis*, "
+        "and inline code `lfm_forward(session, tokens, n, logits)`.\n\n"
+        "## C Inference Kernel\n\n"
+        "```c\n"
+        "#include <stdio.h>\n"
+        "#include \"engine.h\"\n\n"
+        "int main(void) {\n"
+        "    printf(\"Fast quantized inference ready!\\n\");\n"
+        "    return 0;\n"
+        "}\n"
+        "```\n\n"
+        "And a Python example:\n\n"
+        "```python\n"
+        "def benchmark(model, tokens=64):\n"
+        "    print(f\"Running decode benchmark for {tokens} tokens...\")\n"
+        "    return 62.04\n"
+        "```\n\n"
+        "### Key Capabilities\n\n"
+        "* AVX2 and AVX-VNNI quantized matrix multiplication\n"
+        "* Automatic light/dark terminal detection via OSC 11 and COLORFGBG\n"
+        "* Full-width code block rectangles with right-aligned language badges\n"
+        "* Blue background with pure white text for headings\n\n";
+
+    long delay_ns = (tps > 0.1) ? (long)(1e9 / tps) : 3000000;
+    size_t slen = strlen(sample);
+    for (size_t i = 0; i < slen; ) {
+        size_t chunk = 1 + (rand() % 4);
+        if (i + chunk > slen) chunk = slen - i;
+        while (i + chunk < slen && ((unsigned char)sample[i + chunk] & 0xc0) == 0x80) chunk++;
+        streamer_write(&st, sample + i, (int)chunk);
+        i += chunk;
+        if (tty) {
+            fflush(stdout);
+            struct timespec ts = { 0, delay_ns };
+            nanosleep(&ts, NULL);
+        }
+    }
+    streamer_finish(&st);
+    return 0;
+}
+
+static void debug_stream_text(chat_streamer *st, const char *text, int chunk_max, long delay_ns) {
+    int tty = st->tty;
+    size_t len = strlen(text);
+    for (size_t i = 0; i < len; ) {
+        size_t c = 1 + (rand() % (chunk_max > 1 ? chunk_max : 1));
+        if (i + c > len) c = len - i;
+        /* Never split a multibyte UTF-8 codepoint across streaming chunks */
+        while (i + c < len && ((unsigned char)text[i + c] & 0xc0) == 0x80) c++;
+        st->gen++;
+        streamer_write(st, text + i, (int)c);
+        i += c;
+        streamer_draw_footer(st, st->gen);
+        if (tty && delay_ns > 0) { struct timespec ts = { 0, delay_ns }; nanosleep(&ts, NULL); }
+    }
+}
+
+int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
+    int tty = isatty(STDOUT_FILENO);
+    chat_streamer st;
+    streamer_init(&st, stdout, tty, 1, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+    st.disp_mode = mode;
+    if (theme_override >= 0) st.is_light = theme_override;
+
+    if (tps <= 0.1) tps = 25.0;
+    long delay_tok = (long)(1e9 / tps);
+    long delay_tc = delay_tok / 2;
+    if (delay_tc > 40000000) delay_tc = 40000000;
+    if (delay_tc < 5000000) delay_tc = 5000000;
+    long delay_pp = delay_tok / 2;
+    if (delay_pp > 30000000) delay_pp = 30000000;
+    if (delay_pp < 5000000) delay_pp = 5000000;
+
+    /* Step 1: Reasoning before first tool call */
+    const char *think1 =
+        "The user is asking to inspect the streamer implementation and verify tool calling behavior.\n"
+        "First, let's explore the repository structure to locate where tool rendering is handled.\n"
+        "We have several tools at our disposal:\n"
+        "- glob_files: find matching source files across subdirectories\n"
+        "- grep_files: search for identifiers and pattern occurrences\n"
+        "- read_file: inspect specific file contents within bounded line ranges\n"
+        "Before reading function bodies, let's list the relevant header files in src/.\n"
+        "Let's invoke glob_files for pattern 'src/*.h' to discover the available interfaces.\n";
+    debug_stream_text(&st, think1, 5, delay_tok);
+
+    /* Step 2: First tool call (glob_files) */
+    streamer_on_tool_call_start(&st);
+    tool_renderer tr1;
+    tool_renderer_init(&tr1, &st);
+    tr1.in_flight = 1;
+
+    const char *chunks1[] = {
+        "<tool_call>\n<function=glob",
+        "_files>\n<parameter=pattern>src/*.h",
+        "</parameter>\n</tool_call>"
+    };
+    char tc_buf1[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks1) / sizeof(chunks1[0]); i++) {
+        strcat(tc_buf1, chunks1[i]);
+        if (tty) {
+            tool_renderer_update_stream(&tr1, tc_buf1);
+            struct timespec ts = { 0, delay_tc };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!tty) tool_renderer_update_stream(&tr1, tc_buf1);
+
+    const char *res1 =
+        "src/engine.h\n"
+        "src/gguf.h\n"
+        "src/model.h\n"
+        "src/ops.h\n"
+        "src/pool.h\n"
+        "src/quant.h\n"
+        "src/streamer.h\n"
+        "src/synth.h\n"
+        "src/tok.h\n"
+        "src/tools.h\n";
+    tool_renderer_set_response(&tr1, res1);
+    if (tty) { struct timespec ts = { 0, delay_tok }; nanosleep(&ts, NULL); }
+
+    if (tty) {
+        for (int p = 1; p <= 3; p++) {
+            tool_call_pp_callback(&tr1, p * 32, 96, streamer_now() - 0.05, 0, 4096);
+            struct timespec ts = { 0, delay_pp };
+            nanosleep(&ts, NULL);
+        }
+    }
+    tool_renderer_finish(&tr1);
+
+    /* Step 3: Reasoning before second tool call */
+    streamer_on_tool_call_end(&st, 1, 96, 2150.0);
+    const char *think2 =
+        "From the header list, src/streamer.h and src/tools.h are the core components.\n"
+        "Let's inspect src/streamer.h to see how tool call rendering and display modes are implemented.\n"
+        "Specifically, I want to verify:\n"
+        "1. The display_mode enumeration (compact, standard, full)\n"
+        "2. How tool parameters are extracted and formatted inline\n"
+        "3. The progress callback and status line integration\n"
+        "Let's read lines 1 through 35 of src/streamer.h to examine the definitions.\n";
+    debug_stream_text(&st, think2, 5, delay_tok);
+
+    /* Step 4: Second tool call (read_file) */
+    streamer_on_tool_call_start(&st);
+    tool_renderer tr2;
+    tool_renderer_init(&tr2, &st);
+    tr2.in_flight = 1;
+
+    const char *chunks2[] = {
+        "<tool_call>\n<function=read",
+        "_file>\n<parameter=path>src/st",
+        "reamer.h</parameter>\n<parameter=start_line>1</parameter>\n",
+        "<parameter=end_line>35</parameter>\n</tool_call>"
+    };
+    char tc_buf2[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks2) / sizeof(chunks2[0]); i++) {
+        strcat(tc_buf2, chunks2[i]);
+        if (tty) {
+            tool_renderer_update_stream(&tr2, tc_buf2);
+            struct timespec ts = { 0, delay_tc };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!tty) tool_renderer_update_stream(&tr2, tc_buf2);
+
+    const char *res2 =
+        "1: /* Minimal streaming markdown renderer and live status line */\n"
+        "2: #ifndef LFMX_STREAMER_H\n"
+        "3: #define LFMX_STREAMER_H\n"
+        "4: #include <stdio.h>\n"
+        "5: #include <stdlib.h>\n"
+        "6: #include \"tools.h\"\n"
+        "7: #include <string.h>\n"
+        "8: #include <time.h>\n"
+        "9: #include <unistd.h>\n"
+        "10: #include <sys/ioctl.h>\n"
+        "24: typedef enum {\n"
+        "25:     DISPLAY_MODE_STANDARD = 0,\n"
+        "26:     DISPLAY_MODE_FULL,\n"
+        "27:     DISPLAY_MODE_COMPACT,\n"
+        "28:     DISPLAY_MODE_COUNT\n"
+        "29: } display_mode;\n"
+        "30: \n"
+        "31: static inline const char *display_mode_name(display_mode mode);\n"
+        "32: static inline int display_mode_parse(const char *str, display_mode *out);\n";
+    tool_renderer_set_response(&tr2, res2);
+    if (tty) { struct timespec ts = { 0, delay_tok }; nanosleep(&ts, NULL); }
+
+    if (tty) {
+        for (int p = 1; p <= 4; p++) {
+            tool_call_pp_callback(&tr2, p * 64, 256, streamer_now() - 0.1, 0, 4096);
+            struct timespec ts = { 0, delay_pp };
+            nanosleep(&ts, NULL);
+        }
+    }
+    tool_renderer_finish(&tr2);
+
+    /* Step 5: Reasoning before third tool call */
+    streamer_on_tool_call_end(&st, 1, 256, 1920.4);
+    const char *think3 =
+        "Now that we see the display_mode definitions and structs, let's search for\n"
+        "where tool_param_val_color is implemented and how short parameters are handled.\n"
+        "I need to locate the definition of tool_param_val_color and all its call sites.\n"
+        "Let's use grep_files with pattern 'tool_param_val_color' in src/.\n"
+        "This will confirm whether numbers and strings are styled consistently.\n";
+    debug_stream_text(&st, think3, 5, delay_tok);
+
+    /* Step 6: Third tool call (grep_files) */
+    streamer_on_tool_call_start(&st);
+    tool_renderer tr3;
+    tool_renderer_init(&tr3, &st);
+    tr3.in_flight = 1;
+
+    const char *chunks3[] = {
+        "<tool_call>\n<function=grep",
+        "_files>\n<parameter=pattern>tool_param_val_color",
+        "</parameter>\n<parameter=path>src",
+        "</parameter>\n</tool_call>"
+    };
+    char tc_buf3[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks3) / sizeof(chunks3[0]); i++) {
+        strcat(tc_buf3, chunks3[i]);
+        if (tty) {
+            tool_renderer_update_stream(&tr3, tc_buf3);
+            struct timespec ts = { 0, delay_tc };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!tty) tool_renderer_update_stream(&tr3, tc_buf3);
+
+    const char *res3 =
+        "src/streamer.h:880: static inline const char *tool_param_val_color(const char *val)\n"
+        "src/streamer.h:933:                 tool_param_val_color(val_buf),\n"
+        "src/streamer.h:1037:                 tool_param_val_color(val_buf),\n";
+    tool_renderer_set_response(&tr3, res3);
+    if (tty) { struct timespec ts = { 0, delay_tok }; nanosleep(&ts, NULL); }
+
+    if (tty) {
+        for (int p = 1; p <= 3; p++) {
+            tool_call_pp_callback(&tr3, p * 42, 128, streamer_now() - 0.1, 0, 4096);
+            struct timespec ts = { 0, delay_pp };
+            nanosleep(&ts, NULL);
+        }
+    }
+    tool_renderer_finish(&tr3);
+
+    /* Step 7: Reasoning before fourth tool call */
+    streamer_on_tool_call_end(&st, 1, 128, 2240.0);
+    const char *think4 =
+        "The grep results show that tool_param_val_color is defined at line 880 of src/streamer.h\n"
+        "and referenced in tool_renderer_render and streamer_render_tool_call.\n"
+        "Let's read the implementation around line 880 to verify color codes.\n"
+        "Specifically, numbers should use blue escape sequences (\\033[34m).\n"
+        "Let's call read_file on src/streamer.h with line range 878 to 898.\n";
+    debug_stream_text(&st, think4, 5, delay_tok);
+
+    /* Step 8: Fourth tool call (read_file) */
+    streamer_on_tool_call_start(&st);
+    tool_renderer tr4;
+    tool_renderer_init(&tr4, &st);
+    tr4.in_flight = 1;
+
+    const char *chunks4[] = {
+        "<tool_call>\n<function=read",
+        "_file>\n<parameter=path>src/streamer.h",
+        "</parameter>\n<parameter=start_line>878</parameter>\n",
+        "<parameter=end_line>898</parameter>\n</tool_call>"
+    };
+    char tc_buf4[512] = { 0 };
+    for (size_t i = 0; i < sizeof(chunks4) / sizeof(chunks4[0]); i++) {
+        strcat(tc_buf4, chunks4[i]);
+        if (tty) {
+            tool_renderer_update_stream(&tr4, tc_buf4);
+            struct timespec ts = { 0, delay_tc };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (!tty) tool_renderer_update_stream(&tr4, tc_buf4);
+
+    const char *res4 =
+        "878: static inline const char *tool_param_val_color(const char *val) {\n"
+        "879:     if (!val || !*val) return \"\\033[0m\";\n"
+        "880:     char *end = NULL;\n"
+        "881:     (void)strtod(val, &end);\n"
+        "882:     if (end && *end == '\\0') return \"\\033[34m\"; /* numbers in blue */\n"
+        "883:     return \"\\033[32m\"; /* default strings in green */\n"
+        "884: }\n";
+    tool_renderer_set_response(&tr4, res4);
+    if (tty) { struct timespec ts = { 0, delay_tok }; nanosleep(&ts, NULL); }
+
+    if (tty) {
+        for (int p = 1; p <= 3; p++) {
+            tool_call_pp_callback(&tr4, p * 40, 120, streamer_now() - 0.05, 0, 4096);
+            struct timespec ts = { 0, delay_pp };
+            nanosleep(&ts, NULL);
+        }
+    }
+    tool_renderer_finish(&tr4);
+
+    /* Step 9: Final reasoning */
+    streamer_on_tool_call_end(&st, 1, 120, 2400.0);
+    const char *think5 =
+        "All components have been thoroughly inspected and verified:\n"
+        "- glob_files revealed all available header files in src/\n"
+        "- read_file confirmed display_mode enum and structure declarations\n"
+        "- grep_files tracked down all parameter styling call sites\n"
+        "- Second read_file confirmed numbers are highlighted in blue (\\033[34m)\n"
+        "I have sufficient information to provide a comprehensive response.\n"
+        "</think>\n";
+    debug_stream_text(&st, think5, 5, delay_tok);
+
+    /* Step 10: Final markdown output */
+    const char *resp =
+        "# Analysis of streamer.h\n\n"
+        "The streaming tool renderer is configured with the following characteristics:\n\n"
+        "* **Display Modes**: Supports `compact`, `standard`, and `full` rendering.\n"
+        "* **Thinking Traces**: Rendered with black hourglass icons `⧖`/`⧗`, with rolling 5-line previews.\n"
+        "* **Tool Calling**: `○` in flight and `●` completed, with inline short parameters and blue numbers.\n"
+        "* **Verification**: Verified across `glob_files`, `grep_files`, and `read_file`.\n\n"
+        "```c\n"
+        "/* tool_param_val_color: returns blue for numbers, green for strings */\n"
+        "if (end && *end == '\\0') return \"\\033[34m\";\n"
+        "```\n";
+    debug_stream_text(&st, resp, 4, delay_tok);
+
+    streamer_finish(&st);
+    return 0;
+}
+
+typedef struct {
+    double t_run0;
+    long total_pp_toks;
+    double total_pp_s;
+    long total_tg_toks;
+    double total_tg_s;
+    int max_pos;
+} tps_tracker;
+
+static void emit_tps_csv(const char *event, int turn_step, int gen_tok, int ctx_pos,
+                         int tokens, double dt_s, double avg_tps, double elapsed_s,
+                         const char *phase, const char *detail) {
+    char clean_detail[64] = { 0 };
+    if (detail && *detail) {
+        size_t j = 0;
+        for (size_t i = 0; detail[i] && j + 1 < sizeof(clean_detail); i++) {
+            char c = detail[i];
+            if (c == ',' || c == '\r' || c == '\n') c = '_';
+            clean_detail[j++] = c;
+        }
+        clean_detail[j] = 0;
+    }
+    double tps = (dt_s > 0.0) ? ((double)tokens / dt_s) : 0.0;
+    printf("%s,%d,%d,%d,%d,%.3f,%.2f,%.2f,%.4f,%s,%s\n",
+           event, turn_step, gen_tok, ctx_pos, tokens,
+           dt_s * 1e3, tps, avg_tps, elapsed_s,
+           phase ? phase : "", clean_detail);
+    fflush(stdout);
+}
+
+static int feed_ids_tps(lfm_session *s, const int32_t *all_ids, int total_toks,
+                        float *lg, lfm_sampler *sp, tps_tracker *trk,
+                        int turn_step, int gen_tok, const char *phase, const char *detail) {
+    int pos0 = lfm_session_pos(s);
+    if (trk->max_pos > 0) {
+        int rem = trk->max_pos - pos0;
+        if (rem <= 0) return 0;
+        if (total_toks > rem) total_toks = rem;
+    }
+    if (total_toks <= 0) return 0;
+    if (sp) lfm_sampler_accept_many(sp, all_ids, total_toks);
+    int chunk_size = lfm_session_batch(s);
+    if (chunk_size < 1) chunk_size = 256;
+    double t0 = now();
+    int rc = 0;
+    for (int off = 0; off < total_toks; off += chunk_size) {
+        if (g_stop) { rc = -1; break; }
+        int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
+        float *cur_lg = (off + cn == total_toks) ? lg : NULL;
+        rc = lfm_forward(s, all_ids + off, cn, cur_lg);
+        if (rc) break;
+    }
+    double t1 = now();
+    int pp_toks = lfm_session_pos(s) - pos0;
+    if (pp_toks > 0) {
+        double dt = t1 - t0;
+        trk->total_pp_toks += pp_toks;
+        trk->total_pp_s += dt;
+        double avg_pp = (trk->total_pp_s > 0.0) ? ((double)trk->total_pp_toks / trk->total_pp_s) : 0.0;
+        emit_tps_csv("pp", turn_step, gen_tok, lfm_session_pos(s),
+                     pp_toks, dt, avg_pp, t1 - trk->t_run0, phase, detail);
+    }
+    return rc;
+}
+
+static int feed_texts_tps(lfm_session *s, const lfm_tok *tk, int32_t prepend_bos,
+                          const char **texts, int n_texts, float *lg, lfm_sampler *sp,
+                          tps_tracker *trk, int turn_step, int gen_tok,
+                          const char *phase, const char *detail) {
+    size_t total_chars = 0;
+    for (int i = 0; i < n_texts; i++) {
+        if (texts[i]) total_chars += strlen(texts[i]);
+    }
+    int cap = (int)total_chars + 32;
+    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)cap);
+    if (!all_ids) return -1;
+    int total_toks = 0;
+    if (prepend_bos >= 0) {
+        all_ids[total_toks++] = prepend_bos;
+    }
+    for (int i = 0; i < n_texts; i++) {
+        if (!texts[i] || !*texts[i]) continue;
+        int n = lfm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, cap - total_toks);
+        if (n > 0) total_toks += n;
+    }
+    int rc = feed_ids_tps(s, all_ids, total_toks, lg, sp, trk, turn_step, gen_tok, phase, detail);
+    free(all_ids);
+    return rc;
+}
+
+static void mask_logit_id(float *lg, int V, int32_t id) {
+    if (id >= 0 && id < V) lg[id] = -1e30f;
+}
+
+int cmd_debug_tps(lfm_model *m, const opts *o) {
+    if (!o->prompt && !o->ids) {
+        fprintf(stderr, "error: debug tps requires -p PROMPT or --ids ID,...\n");
+        return 2;
+    }
+    lfm_tok *tk = o->prompt ? lfm_tok_new(&m->gguf) : NULL;
+    if (o->prompt && !tk) {
+        fprintf(stderr, "error: model has no BPE tokenizer in GGUF metadata (use --ids)\n");
+        return 1;
+    }
+
+    int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
+    int max_tokens = o->has_n ? o->n : (o->ids ? 32 : 0);
+    float temp = o->has_temp ? o->temp : 0.1f;
+    int think = o->think;
+    int has_tools = (tk && o->tools && !strcmp(o->tools, "read"));
+    const int V = m->cfg.n_vocab;
+
+    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    if (!e) { lfm_tok_free(tk); fprintf(stderr, "error: engine init failed\n"); return 1; }
+    lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_kv_f16(e, o->kv_f16);
+    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
+
+    lfm_session *s = lfm_session_new(e, ctx);
+    float *lg = malloc(sizeof(float) * (size_t)V);
+    if (!s || !lg) {
+        free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+        fprintf(stderr, "error: out of memory allocating session (ctx=%d)\n", ctx);
+        return 1;
+    }
+
+    lfm_sampler sp;
+    lfm_sampler_init(&sp, temp, o->topk, o->topp, o->minp, o->repeat_penalty, o->penalty_last_n, o->seed);
+
+    struct sigaction sa = { 0 };
+    sa.sa_handler = on_sigint;
+    sigaction(SIGINT, &sa, NULL);
+    g_stop = 0;
+    lfm_session_set_abort(s, &g_stop);
+
+    if (o->header) {
+        printf("event,turn_step,gen_tok,ctx_pos,tokens,dt_ms,tps,avg_tps,elapsed_s,phase,detail\n");
+        fflush(stdout);
+    }
+
+    tps_tracker trk = { .t_run0 = now(), .max_pos = o->max_pos };
+    int rc = 0;
+
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(model_chat_style(m), &fmt);
+
+    if (o->ids) {
+        int32_t *ids = NULL;
+        int n_ids = parse_ids(o->ids, &ids);
+        if (n_ids < 1) {
+            fprintf(stderr, "error: invalid --ids '%s'\n", o->ids);
+            free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+            return 2;
+        }
+        rc = feed_ids_tps(s, ids, n_ids, lg, &sp, &trk, 0, 0, "user", "ids");
+        free(ids);
+    } else {
+        int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
+        if ((fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
+            char sys_open[32];
+            snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
+            const char *sys_texts[7];
+            int ns = 0;
+            sys_texts[ns++] = sys_open;
+            if (fmt.think_sys_marker && think) sys_texts[ns++] = fmt.think_sys_marker;
+            if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
+            if (has_tools) {
+                sys_texts[ns++] = tools_read_schema_for_style(fmt.style);
+                if (fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = "\n";
+            }
+            if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
+            sys_texts[ns++] = fmt.turn_close;
+            rc = feed_texts_tps(s, tk, bos, sys_texts, ns, NULL, &sp, &trk, 0, 0, "system", "init");
+            bos = -1;
+        }
+        if (!rc) {
+            const char *p_texts[3] = {
+                chat_user_open(&fmt),
+                o->prompts[0],
+                chat_user_to_asst_suffix(&fmt, think)
+            };
+            rc = feed_texts_tps(s, tk, bos, p_texts, 3, lg, &sp, &trk, 0, 0, "user", "prompt");
+        }
+    }
+
+    if (rc) {
+        fprintf(stderr, "error: prompt prefill failed (%d)\n", rc);
+        free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+        return 1;
+    }
+
+    int32_t tc_start_tok = -1, tc_end_tok = -1, tc_yield_tok = -1;
+    int32_t think_end_ids[8];
+    int n_think_end = 0;
+    if (tk) {
+        if (has_tools) {
+            if (lfm_tok_encode(tk, fmt.tool_open, (int)strlen(fmt.tool_open), 1, &tc_start_tok, 1) != 1) tc_start_tok = -1;
+            if (lfm_tok_encode(tk, fmt.tool_close, (int)strlen(fmt.tool_close), 1, &tc_end_tok, 1) != 1) tc_end_tok = -1;
+            if (fmt.tool_resp_yield &&
+                lfm_tok_encode(tk, fmt.tool_resp_yield, (int)strlen(fmt.tool_resp_yield), 1, &tc_yield_tok, 1) != 1) {
+                tc_yield_tok = -1;
+            }
+        }
+        n_think_end = lfm_tok_encode(tk, fmt.think_close, (int)strlen(fmt.think_close), 1, think_end_ids, 8);
+    }
+
+    int n_turns = o->ids ? 1 : (o->n_prompts > 0 ? o->n_prompts : 1);
+    int turn_step = 0;
+    int gen = 0;
+    int hit_eos = 0;
+
+    for (int p_idx = 0; p_idx < n_turns; p_idx++) {
+        if (p_idx > 0) {
+            if (g_stop || !hit_eos) break;
+            if (max_tokens > 0 && gen >= max_tokens) break;
+            if (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos) break;
+            turn_step++;
+            char uopen_next[64];
+            snprintf(uopen_next, sizeof uopen_next, "%s%s", fmt.turn_close, chat_user_open(&fmt));
+            const char *p_texts[3] = {
+                uopen_next,
+                o->prompts[p_idx],
+                chat_user_to_asst_suffix(&fmt, think)
+            };
+            if (feed_texts_tps(s, tk, -1, p_texts, 3, lg, &sp, &trk,
+                               turn_step, gen, "user", "prompt") != 0) {
+                break;
+            }
+        }
+
+        int in_think = (tk && think && fmt.style != LFM_CHAT_GEMMA4) ? 1 : 0;
+        int think_toks = 0;
+        int in_tool_call = 0;
+        lfm_sbuf tc_buf;
+        lfm_sbuf_init(&tc_buf);
+        lfm_sbuf_puts(&tc_buf, "");
+        char think_tail[96];
+        int tail_len = 0;
+        think_tail[0] = 0;
+        hit_eos = 0;
+
+        while (!g_stop &&
+               (max_tokens <= 0 || gen < max_tokens) &&
+               (o->max_pos <= 0 || lfm_session_pos(s) < o->max_pos)) {
+            double ts0 = now();
+
+            if (tk && o->min_think > 0 && in_think && !in_tool_call && think_toks < o->min_think) {
+                mask_logit_id(lg, V, lfm_tok_eos(tk));
+                mask_logit_id(lg, V, lfm_tok_im_end(tk));
+                mask_logit_id(lg, V, lfm_tok_eot(tk));
+                if (tc_start_tok >= 0) mask_logit_id(lg, V, tc_start_tok);
+                if (tc_yield_tok >= 0) mask_logit_id(lg, V, tc_yield_tok);
+                if (n_think_end == 1) {
+                    mask_logit_id(lg, V, think_end_ids[0]);
+                } else if (n_think_end > 1 && tail_len >= 2 && strstr(think_tail, "</") != NULL) {
+                    for (int k = 0; k < n_think_end; k++) mask_logit_id(lg, V, think_end_ids[k]);
+                }
+            }
+
+            int32_t tok = lfm_sample(&sp, lg, V);
+            int is_eos = tk ? lfm_tok_is_eos(tk, tok) : 0;
+            int is_tool_yield = (tk && has_tools && !in_tool_call && tc_yield_tok >= 0 && tok == tc_yield_tok);
+            if ((is_eos || is_tool_yield) && !in_tool_call) {
+                hit_eos = 1;
+                break;
+            }
+
+            char raw_str[256] = { 0 };
+            int raw_len = 0;
+            char buf[256] = { 0 };
+            int bl = 0;
+            if (tk) {
+                raw_len = lfm_tok_decode(tk, tok, 0, raw_str, sizeof raw_str);
+                if (raw_len < 0) raw_len = 0;
+                raw_str[raw_len] = 0;
+                bl = lfm_tok_decode(tk, tok, 1, buf, sizeof buf);
+                if (bl < 0) bl = 0;
+                buf[bl] = 0;
+            }
+
+            if (has_tools && !in_tool_call) {
+                if ((tc_start_tok >= 0 && tok == tc_start_tok) ||
+                    strstr(raw_str, fmt.tool_open) != NULL || strstr(buf, fmt.tool_open) != NULL) {
+                    in_tool_call = 1;
+                    in_think = 0;
+                    tc_buf.len = 0;
+                    if (tc_buf.data) tc_buf.data[0] = 0;
+                    const char *src = strstr(buf, fmt.tool_open) ? buf : raw_str;
+                    int src_len = (src == buf) ? bl : raw_len;
+                    const char *tc_in_src = strstr(src, fmt.tool_open);
+                    if (tc_in_src) {
+                        size_t offset = (size_t)(tc_in_src - src);
+                        if (src_len > (int)offset) {
+                            lfm_sbuf_append(&tc_buf, tc_in_src, (size_t)(src_len - (int)offset));
+                        }
+                    } else {
+                        lfm_sbuf_puts(&tc_buf, fmt.tool_open);
+                    }
+                }
+            } else if (in_tool_call && !is_eos) {
+                const char *chunk = (bl > 0) ? buf : raw_str;
+                int clen = (bl > 0) ? bl : raw_len;
+                if (clen > 0) {
+                    lfm_sbuf_append(&tc_buf, chunk, (size_t)clen);
+                }
+            }
+
+            const char *phase = in_tool_call ? "tool_call" : (in_think ? "think" : "text");
+
+            if (tk && !in_tool_call && raw_len > 0) {
+                if (tail_len + raw_len >= (int)sizeof(think_tail)) {
+                    int keep = 24;
+                    if (keep > tail_len) keep = tail_len;
+                    memmove(think_tail, think_tail + tail_len - keep, (size_t)keep);
+                    tail_len = keep;
+                }
+                int copy_n = raw_len;
+                if (tail_len + copy_n >= (int)sizeof(think_tail)) {
+                    copy_n = (int)sizeof(think_tail) - tail_len - 1;
+                }
+                if (copy_n > 0) {
+                    memcpy(think_tail + tail_len, raw_str, (size_t)copy_n);
+                    tail_len += copy_n;
+                    think_tail[tail_len] = 0;
+                }
+                if (in_think) {
+                    think_toks++;
+                    if ((n_think_end == 1 && tok == think_end_ids[0]) || strstr(think_tail, fmt.think_close) != NULL) {
+                        in_think = 0;
+                        tail_len = 0;
+                        think_tail[0] = 0;
+                    }
+                } else if (strstr(think_tail, fmt.think_open) != NULL) {
+                    in_think = 1;
+                    tail_len = 0;
+                    think_tail[0] = 0;
+                }
+            } else if (in_think) {
+                think_toks++;
+            }
+
+            if (lfm_forward(s, &tok, 1, lg)) break;
+            double ts1 = now();
+            double dt = ts1 - ts0;
+            gen++;
+            trk.total_tg_toks++;
+            trk.total_tg_s += dt;
+            double avg_tg = (trk.total_tg_s > 0.0) ? ((double)trk.total_tg_toks / trk.total_tg_s) : 0.0;
+            emit_tps_csv("tg", turn_step, gen, lfm_session_pos(s),
+                         1, dt, avg_tg, ts1 - trk.t_run0, phase, "");
+
+            if (in_tool_call) {
+                int tool_ended = (is_eos || (tc_end_tok >= 0 && tok == tc_end_tok) || (tc_buf.data && strstr(tc_buf.data, fmt.tool_close) != NULL));
+                if (tool_ended) {
+                    in_tool_call = 0;
+                    if ((max_tokens > 0 && gen >= max_tokens) ||
+                        (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos)) {
+                        break;
+                    }
+                    tool_call tc = { 0 };
+                    const char *tcd = tc_buf.data ? tc_buf.data : "";
+                    int parsed = tools_parse_call(tcd, &tc);
+                    if (!parsed && tools_parse_streaming(tcd, &tc) && tc.func_name && tc.func_name[0]) {
+                        parsed = 1;
+                    }
+                    tc_buf.len = 0;
+                    if (tc_buf.data) tc_buf.data[0] = 0;
+                    if (parsed) {
+                        char *res = malloc(65536);
+                        if (!res) { tool_call_free(&tc); break; }
+                        tools_execute(&tc, res, 65536);
+                        turn_step++;
+                        lfm_sbuf tres;
+                        lfm_sbuf_init(&tres);
+                        lfm_format_tool_response(&tres, &fmt, tc.func_name, res, 0, 1);
+                        const char *t_texts[2] = {
+                            tres.data ? tres.data : "",
+                            (fmt.style == LFM_CHAT_GEMMA4) ? (think ? fmt.think_open : "") : chat_asst_continue(&fmt, think)
+                        };
+                        int nt = (fmt.style == LFM_CHAT_GEMMA4 && !think) ? 1 : 2;
+                        int trc = feed_texts_tps(s, tk, -1, t_texts, nt, lg, &sp, &trk,
+                                                 turn_step, gen, "tool", tc.func_name);
+                        lfm_sbuf_free(&tres);
+                        free(res);
+                        tool_call_free(&tc);
+                        if (trc) break;
+                        in_think = think ? 1 : 0;
+                        tail_len = 0;
+                        think_tail[0] = 0;
+                    } else {
+                        tool_call_free(&tc);
+                        if (is_eos) {
+                            hit_eos = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        lfm_sbuf_free(&tc_buf);
+    }
+
+    free(lg);
+    lfm_session_free(s);
+    lfm_engine_free(e);
+    lfm_tok_free(tk);
+    return 0;
+}
+
