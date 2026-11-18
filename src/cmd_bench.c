@@ -37,6 +37,7 @@ static double now(void) {
 int cmd_bench(lfm_model *m, const opts *o) {
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_act_f16(e, o->act_f16);
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_profile(e, o->profile);
@@ -532,6 +533,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     if (!e) { lfm_tok_free(tk); fprintf(stderr, "error: engine init failed\n"); return 1; }
     lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_act_f16(e, o->act_f16);
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
 

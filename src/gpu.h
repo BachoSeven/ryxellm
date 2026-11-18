@@ -72,6 +72,14 @@ int lfm_gpu_mm_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                    const void *ha, int ld_ha, int n_tok);
 int lfm_gpu_mm_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                          const void *ha, int ld_ha, int n_tok);
+/* On-the-fly dequantized Quantized-Weight x FP16-Activation XMX DPAS routines (zero fp16_b_buf): */
+int lfm_gpu_mm_q_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                     const void *ha, int ld_ha, int n_tok);
+int lfm_gpu_mm_q_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                           const void *ha, int ld_ha, int n_tok);
+int lfm_gpu_mm_q4_f16_gate_up_act_async(lfm_gpu *g, const qmat *gate, const qmat *up,
+                                        const void *ha, int ld_ha,
+                                        void *dst_f16, int ld_dst, int n_tok, int act_type);
 int lfm_gpu_rmsnorm_f16(lfm_gpu *g, const float *x, int ldx, const float *w,
                         void *dst, int ld_dst, int n_tok, int E, float eps);
 int lfm_gpu_fused_add_rmsnorm_scale_f16(lfm_gpu *g, float *x, int ldx,

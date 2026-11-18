@@ -24,7 +24,7 @@ static int imax(int a, int b) { return a > b ? a : b; }
 static void refresh_kernel_desc(lfm_engine *e) {
     if (!e) return;
     if (e->fp16) snprintf(e->kernel_desc, sizeof e->kernel_desc, "fp16");
-    else if (lfm_engine_gpu_active(e)) snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s+xmx", e->kernel);
+    else if (lfm_engine_gpu_active(e)) snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s+xmx%s", e->kernel, e->act_f16 ? "-f16a" : "");
     else snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s", e->kernel);
 }
 
@@ -129,6 +129,8 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->m = m; e->nt = nthreads; e->kv_f16 = 1;
+    const char *act_f16_env = getenv("LFMX_ACT_F16");
+    e->act_f16 = (act_f16_env && *act_f16_env == '1') ? 1 : 0;
     e->gpu_mode = lfm_gpu_env_mode();
     e->gpu_min_n = lfm_gpu_min_n();
     if (m->repack_is_gpu && lfm_gpu_available()) e->gpu = lfm_gpu_new();
@@ -211,6 +213,16 @@ int lfm_engine_max_batch(const lfm_engine *e) { return e ? e->B_cap : 0; }
 void lfm_engine_set_fp16(lfm_engine *e, int fp16) {
     if (!e) return;
     e->fp16 = fp16 != 0;
+    refresh_kernel_desc(e);
+}
+void lfm_engine_set_act_f16(lfm_engine *e, int act_f16) {
+    if (!e) return;
+    if (act_f16 < 0) {
+        const char *env = getenv("LFMX_ACT_F16");
+        e->act_f16 = (env && *env == '1') ? 1 : 0;
+    } else {
+        e->act_f16 = act_f16 != 0;
+    }
     refresh_kernel_desc(e);
 }
 void lfm_engine_set_gpu(lfm_engine *e, int mode) {
@@ -673,15 +685,25 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     }
     const int f16_env_ok = is_q4_0_model ? (gpu_f16_env && *gpu_f16_env == '1')
                                          : (!gpu_f16_env || *gpu_f16_env != '0');
-    const int gpu_sys_f16 = lfm_engine_gpu_active(e) && e->gpu_mode >= 1 && f->m->fp16_b_buf &&
+    const int has_trace = (f->s && f->s->trace_cb != NULL);
+    const int gpu_sys_f16 = !has_trace && !e->act_f16 &&
+                            lfm_engine_gpu_active(e) && e->gpu_mode >= 1 && f->m->fp16_b_buf &&
                             f16_env_ok &&
                             f->n >= e->gpu_min_n && f->n >= 32 && !e->fp16 &&
                             c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % 64) == 0 && (FF % 64) == 0;
+    const int gpu_act_f16 = !has_trace && !gpu_sys_f16 && e->act_f16 &&
+                            !f->kc_override && !f->kv_readonly &&
+                            lfm_engine_gpu_active(e) && e->gpu_mode >= 1 &&
+                            f->n >= e->gpu_min_n && !e->fp16 &&
+                            c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % QK) == 0 && (FF % QK) == 0;
     const char *ev_env = getenv("LFMX_GPU_EVENTS");
-    const int gpu_layer_events = (gpu_pipe || gpu_sys_f16) && f->n > 1 && !f->conv_snaps && f->s &&
+    const int gpu_layer_events = (gpu_pipe || gpu_sys_f16 || gpu_act_f16) && f->n > 1 && !f->conv_snaps && f->s &&
                                  (f->s->layer_cb || (ev_env && *ev_env == '1'));
     if (gpu_layer_events) lfm_gpu_events_reset(e->gpu, c->n_layer);
-    if (gpu_sys_f16) {
+    if (gpu_sys_f16 || gpu_act_f16) {
+#define GPU_MM_F16(tasks, nt, ha_ptr, ld_ha) \
+        (gpu_sys_f16 ? lfm_gpu_mm_f16_async(e->gpu, (tasks), (nt), (ha_ptr), (ld_ha), f->n) \
+                     : lfm_gpu_mm_q_f16_async(e->gpu, (tasks), (nt), (ha_ptr), (ld_ha), f->n))
         const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
         const int gdn_on_gpu = (!f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0'));
         lfm_gpu_rmsnorm_f16(e->gpu, e->x, E, f->m->layer[0].attn_norm, e->ha, E, f->n, E, c->eps);
@@ -697,13 +719,13 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             float *res;
             if (c->kind[l] == L_CONV) {
                 mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
-                lfm_gpu_mm_f16_async(e->gpu, t1, 1, e->ha, E, f->n);
+                GPU_MM_F16(t1, 1, e->ha, E);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
                 float *st = f->s->conv + (size_t)f->s->conv_idx[l] * (c->conv_k - 1) * E;
                 lfm_gpu_short_conv(e->gpu, b0, 3 * E, e->ha, E, st, L->conv, f->n, E, c->conv_k);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(conv); }
                 mm_task t2[] = { { &L->out_proj, b2, E } };
-                lfm_gpu_mm_f16_async(e->gpu, t2, 1, e->ha, E, f->n);
+                GPU_MM_F16(t2, 1, e->ha, E);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
                 res = b2;
             } else if (c->kind[l] == L_GDN) {
@@ -713,7 +735,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                 lfm_gpu_gdn_prep_alpha_beta(e->gpu, e->ha, E, L->ssm_alpha, L->ssm_beta,
                                             L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv);
                 mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
-                lfm_gpu_mm_f16_async(e->gpu, t1, 2, e->ha, E, f->n);
+                GPU_MM_F16(t1, 2, e->ha, E);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
                 const int gi = f->s->gdn_idx[l];
                 float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
@@ -730,7 +752,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                 if (pr) { if (gdn_on_gpu) lfm_gpu_sync(e->gpu); PT(conv); }
                 lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, e->ha, DI, NULL, 0, NULL, 0, f->n, Hv, S, c->eps);
                 mm_task t2[] = { { &L->out_proj, b0, E } };
-                lfm_gpu_mm_f16_async(e->gpu, t2, 1, e->ha, DI, f->n);
+                GPU_MM_F16(t2, 1, e->ha, DI);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
                 res = b0;
             } else {
@@ -743,7 +765,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                 t1[nt1++] = (mm_task){ &L->k, b1, kvd_l };
                 if (L->v.w)    t1[nt1++] = (mm_task){ &L->v, b2, kvd_l };
                 if (L->gate.w) t1[nt1++] = (mm_task){ &L->gate, b3, c->n_head };
-                lfm_gpu_mm_f16_async(e->gpu, t1, nt1, e->ha, E, f->n);
+                GPU_MM_F16(t1, nt1, e->ha, E);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(mm_attn); }
                 int a = f->s->attn_idx[l];
                 const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
@@ -768,7 +790,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                                    f->n, c->n_head, kv_l, d_l);
                 if (pr) { lfm_gpu_sync(e->gpu); if (c->window[l]) PT(attn_swa); else PT(attn_glob); }
                 mm_task t2[] = { { &L->o, b0, E } };
-                lfm_gpu_mm_f16_async(e->gpu, t2, 1, e->ha, hd_l, f->n);
+                GPU_MM_F16(t2, 1, e->ha, hd_l);
                 if (pr) { lfm_gpu_sync(e->gpu); PT(mm_attn); }
                 res = b0;
             }
@@ -777,12 +799,21 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             lfm_gpu_fused_add_rmsnorm_f16(e->gpu, e->x, E, res, E, post_op_w, ffn_in_w, e->ha, E, f->n, E, c->eps);
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
 
-            lfm_gpu_gemm_gate_up_act_f16_async(e->gpu, e->ha, E, L->ffn_gate.fp16_b, L->ffn_up.fp16_b,
-                                               e->hb, FF, f->n, E, FF, c->ffn_act);
+            if (gpu_sys_f16) {
+                lfm_gpu_gemm_gate_up_act_f16_async(e->gpu, e->ha, E, L->ffn_gate.fp16_b, L->ffn_up.fp16_b,
+                                                   e->hb, FF, f->n, E, FF, c->ffn_act);
+            } else if (L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0) {
+                lfm_gpu_mm_q4_f16_gate_up_act_async(e->gpu, &L->ffn_gate, &L->ffn_up,
+                                                    e->ha, E, e->hb, FF, f->n, c->ffn_act);
+            } else {
+                mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
+                lfm_gpu_mm_q_f16_async(e->gpu, t3, 2, e->ha, E, f->n);
+                lfm_gpu_act_mul_f16(e->gpu, b0, FF, b1, FF, e->hb, FF, f->n, FF, c->ffn_act);
+            }
             if (pr) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
             mm_task t4[] = { { &L->ffn_down, b2, E } };
-            lfm_gpu_mm_f16_async(e->gpu, t4, 1, e->hb, FF, f->n);
-            if (pr) { lfm_gpu_sync(e->gpu); PT(silu_q); }
+            GPU_MM_F16(t4, 1, e->hb, FF);
+            if (pr) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
 
             const float *next_w = l + 1 < c->n_layer ? f->m->layer[l + 1].attn_norm : f->m->out_norm;
             const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
@@ -790,6 +821,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
             if (gpu_layer_events) lfm_gpu_signal_layer(e->gpu, l);
         }
+#undef GPU_MM_F16
         lfm_gpu_sync(e->gpu);
         PT(mm_ffn);
         if (f->s && f->s->abort_flag &&

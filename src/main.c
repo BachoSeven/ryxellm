@@ -112,7 +112,8 @@ static void usage_run(FILE *f) {
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n\n"
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
+        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n\n"
         "Speculative Decoding Options:\n"
         "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
         "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
@@ -152,7 +153,8 @@ static void usage_chat(FILE *f) {
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n\n"
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
+        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n\n"
         "Speculative Decoding Options:\n"
         "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
         "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
@@ -231,7 +233,8 @@ static void usage_bench(FILE *f) {
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
+        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
+        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n");
 }
 
 static void usage_debug(FILE *f) {
@@ -374,6 +377,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .raw = 0,
         .verbose = 0,
         .fp16 = 0,
+        .act_f16 = -1,
         .kv_f16 = -1,
         .has_temp = 0,
         .temp = -1.0f,
@@ -434,6 +438,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-verbose")) { o->verbose = 0; continue; }
         if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
         if (!strcmp(a, "--no-fp16")) { o->fp16 = 0; continue; }
+        if (!strcmp(a, "--act-f16")) { o->act_f16 = 1; continue; }
+        if (!strcmp(a, "--no-act-f16")) { o->act_f16 = 0; continue; }
         if (!strcmp(a, "--kv-f16")) { o->kv_f16 = 1; continue; }
         if (!strcmp(a, "--no-kv-f16")) { o->kv_f16 = 0; continue; }
         if (!strcmp(a, "--profile")) { o->profile = 1; continue; }
@@ -484,6 +490,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-verbose")) o->verbose = !parse_bool(v);
         else if (!strcmp(opt, "--fp16")) o->fp16 = parse_bool(v);
         else if (!strcmp(opt, "--no-fp16")) o->fp16 = !parse_bool(v);
+        else if (!strcmp(opt, "--act-f16")) o->act_f16 = parse_bool(v);
+        else if (!strcmp(opt, "--no-act-f16")) o->act_f16 = !parse_bool(v);
         else if (!strcmp(opt, "--kv-f16")) o->kv_f16 = parse_bool(v);
         else if (!strcmp(opt, "--no-kv-f16")) o->kv_f16 = !parse_bool(v);
         else if (!strcmp(opt, "--profile")) o->profile = parse_bool(v);
@@ -700,6 +708,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         return 1;
     }
     lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_act_f16(e, o->act_f16);
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
 
@@ -769,6 +778,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     if (ctx < n + o->n) { fprintf(stderr, "--ctx %d too small for %d prompt + %d new tokens\n", ctx, n, o->n); free(ids); lfm_tok_free(tk); return 2; }
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_act_f16(e, o->act_f16);
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
@@ -1108,6 +1118,7 @@ static int cmd_logits(lfm_model *m, const opts *o) {
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     if (e) {
         lfm_engine_set_fp16(e, o->fp16);
+        lfm_engine_set_act_f16(e, o->act_f16);
         lfm_engine_set_kv_f16(e, o->kv_f16);
         if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     }
