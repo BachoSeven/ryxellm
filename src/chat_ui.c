@@ -680,18 +680,6 @@ static void on_log_text_append(void *user, const char *text, int len) {
     if (log) log_add_text(log, text, len);
 }
 
-static char *g_rl_prefill = NULL;
-
-static int on_rl_startup(void) {
-    if (g_rl_prefill) {
-        rl_insert_text(g_rl_prefill);
-        rl_point = rl_end;
-        free(g_rl_prefill);
-        g_rl_prefill = NULL;
-    }
-    return 0;
-}
-
 static int check_sigint(void) {
     if (g_stop) {
         rl_done = 1;
@@ -2279,7 +2267,6 @@ int cmd_chat(lfm_model *m, const opts *o) {
         rl_initialize();
         rl_attempted_completion_function = chat_completion;
         rl_event_hook = check_sigint;
-        rl_startup_hook = on_rl_startup;
         rl_bind_key(15, on_ctrl_o); /* Ctrl-O (0x0F) cycles display mode */
         if (vis) {
             rl_variable_bind("bind-tty-special-chars", "off");
@@ -2308,16 +2295,12 @@ int cmd_chat(lfm_model *m, const opts *o) {
                                (last_aggressive_abort_t > 0.0 && now() - last_aggressive_abort_t < 2.0))) {
                     chat_term_restore();
                     free(line);
-                    free(g_rl_prefill);
-                    g_rl_prefill = NULL;
                     fputc('\n', stdout);
                     fflush(stdout);
                     _exit(130);
                 }
                 join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
                 free(line);
-                free(g_rl_prefill);
-                g_rl_prefill = NULL;
                 fputc('\n', stdout);
                 break;
             }
@@ -2603,7 +2586,6 @@ int cmd_chat(lfm_model *m, const opts *o) {
 
         join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
 
-        char *saved_prompt = tty ? strdup(line) : NULL;
         int turn_start_idx = cs.log.n_blocks;
         log_add_user(&cs.log, line);
 
@@ -2611,7 +2593,6 @@ int cmd_chat(lfm_model *m, const opts *o) {
 
         active_turn_t *turn = calloc(1, sizeof *turn);
         if (!turn) {
-            free(saved_prompt);
             free(line);
             chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
@@ -2621,7 +2602,6 @@ int cmd_chat(lfm_model *m, const opts *o) {
         turn->ev_pipe[0] = turn->ev_pipe[1] = -1;
         if (make_nonblock_pipe(turn->ev_pipe) != 0) {
             free(turn);
-            free(saved_prompt);
             free(line);
             chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
@@ -2693,7 +2673,6 @@ int cmd_chat(lfm_model *m, const opts *o) {
             chat_ev_q_destroy(&turn->evq);
             close(turn->ev_pipe[0]); close(turn->ev_pipe[1]);
             free(turn);
-            free(saved_prompt);
             free(line);
             chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
@@ -2771,7 +2750,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
                         fflush(stdout);
                     }
                 } else if (abort_stage == 1) {
-                    /* Stage 2: aggressive abort, roll back turn, restore prompt in readline */
+                    /* Stage 2: aggressive abort, roll back turn, return to fresh prompt */
                     abort_stage = 2;
                     turn->abort_flag = 2;
                     last_aggressive_abort_t = now();
@@ -2804,9 +2783,6 @@ int cmd_chat(lfm_model *m, const opts *o) {
                             fputs("\n[aborted]\n", stdout);
                             fflush(stdout);
                         }
-                        free(g_rl_prefill);
-                        g_rl_prefill = saved_prompt;
-                        saved_prompt = NULL;
                     }
                     break;
                 }
@@ -2850,8 +2826,6 @@ int cmd_chat(lfm_model *m, const opts *o) {
             }
         }
 
-        free(saved_prompt);
-        saved_prompt = NULL;
         if (ui_aggressive_abort && tty) {
             if (tty) chat_term_restore();
             pending_turn = turn;
