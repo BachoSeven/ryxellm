@@ -120,6 +120,8 @@ typedef struct {
     const char *think_close; /* optional override (default "</think>") */
     void (*on_text_cb)(void *user, const char *text, int len);
     void *text_user;
+    double pp_est_tps;       /* microbenchmark + live-corrected pp tok/s prior */
+    int stopping;            /* 1 when polite stop is queued after first Ctrl+C */
 } chat_streamer;
 
 const char *streamer_think_open(const chat_streamer *st);

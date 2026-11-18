@@ -395,11 +395,34 @@ void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0,
     }
     double tn = streamer_now();
     double dt = tn - t0;
-    double speed = (dt > 0.0 && cur > 0) ? cur / dt : 0.0;
+    if (dt < 0.0) dt = 0.0;
+    double measured_tps = (dt > 0.002 && cur > 0) ? (cur / dt) : 0.0;
+    double prior_tps = st->pp_est_tps;
+    double eff_tps = 0.0;
+    if (cur > 0 && measured_tps > 0.0) {
+        if (prior_tps > 0.0 && total > 0) {
+            double w = (double)cur / (double)total;
+            if (w < 0.0) w = 0.0;
+            if (w > 1.0) w = 1.0;
+            if (dt > 0.12 && w < 0.5) w = 0.5;
+            eff_tps = (1.0 - w) * prior_tps + w * measured_tps;
+        } else {
+            eff_tps = measured_tps;
+        }
+    } else {
+        eff_tps = prior_tps;
+    }
+    double speed = (cur > 0 && measured_tps > 0.0) ? measured_tps : eff_tps;
+
+    int bar_cur = cur;
+    if (bar_cur == 0 && dt > 0.0 && eff_tps > 0.0 && total > 1) {
+        bar_cur = (int)(dt * eff_tps);
+        if (bar_cur >= total) bar_cur = total - 1;
+    }
 
     /* 10-step progress bar */
     int bar_width = 10;
-    int filled = (total > 0) ? (cur * bar_width) / total : 0;
+    int filled = (total > 0) ? (bar_cur * bar_width) / total : 0;
     if (filled > bar_width) filled = bar_width;
     if (filled < 0) filled = 0;
 
@@ -417,11 +440,21 @@ void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0,
     }
     bar[bpos] = 0;
 
+    char time_part[64] = { 0 };
+    if (eff_tps > 0.0 && total > 0) {
+        int rem_toks = (total > cur) ? (total - cur) : 0;
+        double rem_s = (double)rem_toks / eff_tps;
+        double est_total_s = (cur > 0) ? (dt + rem_s) : ((double)total / eff_tps);
+        if (est_total_s < dt) est_total_s = dt;
+        snprintf(time_part, sizeof time_part, " %.1fs/~%.1fs", dt, est_total_s);
+    }
+    const char *stop_part = st->stopping ? " | stopping... (Ctrl+C to abort)" : "";
+
     streamer_sync_begin(st);
-    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s] %d/%d @ %.1f tok/s | ctx %d/%d]\033[0m\0338",
-            bar, cur, total, speed, ctx_pos, max_ctx);
+    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s]%s %d/%d @ %.1f tok/s | ctx %d/%d%s]\033[0m\0338",
+            bar, time_part, cur, total, speed, ctx_pos, max_ctx, stop_part);
     streamer_reapply_styles(st);
-    fprintf(stderr, "\033]0;lfmolith chat [pp %d/%d | %.1f tok/s]\007", cur, total, speed);
+    fprintf(stderr, "\033]0;lfmolith chat [pp %d/%d%s | %.1f tok/s]\007", cur, total, time_part, speed);
     streamer_sync_end(st);
     st->t_last_stat = tn;
 }
@@ -455,10 +488,16 @@ void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
     double tn = streamer_now();
     double tps = (tn > st->t_start && gen > 0) ? gen / (tn - st->t_start) : 0.0;
     int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
-    char fbuf[256];
+    char fbuf[320];
     streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, gen, tps,
                            st->spec_accept, st->spec_draft,
                            st->mtp_accept, st->mtp_draft, pos, st->ctx);
+    if (st->stopping) {
+        size_t flen = strlen(fbuf);
+        if (flen > 0 && fbuf[flen - 1] == ']') {
+            snprintf(fbuf + flen - 1, sizeof(fbuf) - (flen - 1), " | stopping... (Ctrl+C to abort)]");
+        }
+    }
     streamer_sync_begin(st);
     fprintf(st->out, on_cur_line ? "\0337\033[0m\r\033[2K\033[2m%s\033[0m\0338"
                                  : "\0337\033[0m\r\n\033[2K\033[2m%s\033[0m\0338",
@@ -759,10 +798,16 @@ static void render_think_rows(FILE *out, const char *hg, const markdown_palette 
 static void render_think_live_footer(chat_streamer *st, double tn) {
     double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
     int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
-    char fbuf[256];
+    char fbuf[320];
     streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, st->gen, tps,
                            st->spec_accept, st->spec_draft,
                            st->mtp_accept, st->mtp_draft, pos, st->ctx);
+    if (st->stopping) {
+        size_t flen = strlen(fbuf);
+        if (flen > 0 && fbuf[flen - 1] == ']') {
+            snprintf(fbuf + flen - 1, sizeof(fbuf) - (flen - 1), " | stopping... (Ctrl+C to abort)]");
+        }
+    }
     fprintf(st->out, "\033[2m%s\033[0m", fbuf);
     fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
     streamer_sync_end(st);

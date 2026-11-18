@@ -36,6 +36,8 @@ size_t       lfm_session_state_bytes(const lfm_session *s);   /* allocated KV + 
  * last token. Returns 0, or negative: -1 bad argument/token id, -2 context overflow, -3 aborted.
  * On error the session is unchanged. */
 void lfm_session_set_abort(lfm_session *s, const volatile sig_atomic_t *abort_flag);
+void lfm_session_set_layer_cb(lfm_session *s, void (*cb)(void *user, int cur_layer, int n_layers), void *user);
+double lfm_estimate_pp_tps(const lfm_model *m, const lfm_engine *e, int pp_toks, int depth);
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);
 
 /* Feeds n >= 1 pre-computed embeddings [n x n_embd] at the current position. */

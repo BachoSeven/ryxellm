@@ -67,6 +67,8 @@ struct lfm_session {
     int max_chunks;
     uint64_t *ph;              /* prefix hashes, cap+1 */
     const volatile sig_atomic_t *abort_flag;
+    void (*layer_cb)(void *user, int cur_layer, int n_layers);
+    void *layer_cb_user;
     /* Speculative MTP runtime state */
     int mtp_on;
     int mtp_cap, mtp_pos;

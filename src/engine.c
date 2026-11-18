@@ -526,6 +526,75 @@ void lfm_session_set_abort(lfm_session *s, const volatile sig_atomic_t *abort_fl
     if (s) s->abort_flag = abort_flag;
 }
 
+void lfm_session_set_layer_cb(lfm_session *s, void (*cb)(void *user, int cur_layer, int n_layers), void *user) {
+    if (!s) return;
+    s->layer_cb = cb;
+    s->layer_cb_user = user;
+}
+
+static double interp_pp4(int n, double t128, double t256, double t512, double t1024) {
+    if (n <= 0) return t128;
+    if (n < 128) {
+        double x = (double)n;
+        return t128 * (x / (36.0 + 0.71875 * x));
+    }
+    if (n <= 256)  return t128 + (t256  - t128) * ((double)(n - 128) / 128.0);
+    if (n <= 512)  return t256 + (t512  - t256) * ((double)(n - 256) / 256.0);
+    if (n <= 1024) return t512 + (t1024 - t512) * ((double)(n - 512) / 512.0);
+    return t1024;
+}
+
+double lfm_estimate_pp_tps(const lfm_model *m, const lfm_engine *e, int pp_toks, int depth) {
+    if (!m) return 500.0;
+    const lfm_config *c = &m->cfg;
+    if (pp_toks < 1) pp_toks = 1;
+    if (depth < 0) depth = 0;
+
+    double model_work = (double)c->n_layer * (double)c->n_embd * (2.0 * (double)c->n_embd + 3.0 * (double)c->n_ff);
+    if (model_work <= 0.0) model_work = 1.0;
+
+    int on_gpu = e ? lfm_engine_gpu_active(e) : 0;
+    if (on_gpu) {
+        double base_tps = 1000.0;
+        double ref_work = model_work;
+        double depth_scale = 1.0;
+        if (c->arch == ARCH_QWEN35) {
+            /* Microbenchmark curve: Qwen3.5-9B-Q4_0 (32L, E=4096, FF=12288) */
+            base_tps = interp_pp4(pp_toks, 368.24, 402.91, 416.25, 422.56);
+            ref_work = 32.0 * 4096.0 * (2.0 * 4096.0 + 3.0 * 12288.0);
+            depth_scale = 1.0 / (1.0 + (double)depth / 36000.0);
+        } else if (c->arch == ARCH_GEMMA4) {
+            /* Microbenchmark curve: gemma-4-12B QAT UD-Q4_K_XL (40L, E=3840, FF=15360) */
+            base_tps = interp_pp4(pp_toks, 268.91, 282.70, 288.06, 280.00);
+            ref_work = 40.0 * 3840.0 * (2.0 * 3840.0 + 3.0 * 15360.0);
+            depth_scale = 1.0 / (1.0 + (double)depth / 7500.0);
+        } else {
+            /* Microbenchmark curve: LFM3-1.7B Q4_0 (24L, E=2048, FF=7680) */
+            base_tps = interp_pp4(pp_toks, 1285.19, 1743.68, 1865.17, 2000.21);
+            ref_work = 24.0 * 2048.0 * (2.0 * 2048.0 + 3.0 * 7680.0);
+            depth_scale = 1.0 / (1.0 + (double)depth / 16000.0);
+        }
+        double scale = ref_work / model_work;
+        if (scale < 0.05) scale = 0.05;
+        if (scale > 20.0) scale = 20.0;
+        return base_tps * scale * depth_scale;
+    }
+
+    /* CPU microbenchmark curve from RESEARCH.md (LFM3-1.7B, 14 fast cores: B=32..512 -> 143..229 tok/s) */
+    double cpu_base;
+    if (pp_toks <= 32)       cpu_base = 143.11 * ((double)pp_toks / (8.0 + 0.75 * pp_toks));
+    else if (pp_toks <= 64)  cpu_base = 143.11 + (171.87 - 143.11) * ((double)(pp_toks - 32) / 32.0);
+    else if (pp_toks <= 128) cpu_base = 171.87 + (198.36 - 171.87) * ((double)(pp_toks - 64) / 64.0);
+    else if (pp_toks <= 256) cpu_base = 198.36 + (212.34 - 198.36) * ((double)(pp_toks - 128) / 128.0);
+    else                     cpu_base = 228.78;
+    double ref_work = 24.0 * 2048.0 * (2.0 * 2048.0 + 3.0 * 7680.0);
+    double nt_scale = e ? ((double)e->nt / 14.0) : 1.0;
+    if (nt_scale < 0.1) nt_scale = 0.1;
+    if (nt_scale > 1.5) nt_scale = 1.5;
+    double depth_scale = 1.0 / (1.0 + (double)depth / 12000.0);
+    return cpu_base * (ref_work / model_work) * nt_scale * depth_scale;
+}
+
 /* ---------- forward ---------- */
 static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e; const lfm_config *c = f->c;
@@ -565,7 +634,8 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
         lfm_gpu_rmsnorm_f16(e->gpu, e->x, E, f->m->layer[0].attn_norm, e->ha, E, f->n, E, c->eps);
 
         for (int l = 0; l < c->n_layer; l++) {
-            if (f->n > 1 && !f->conv_snaps && f->s && f->s->abort_flag && *f->s->abort_flag) {
+            if (f->s && f->s->abort_flag &&
+                (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
                 lfm_gpu_sync(e->gpu);
                 return -3;
             }
@@ -665,14 +735,23 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
             lfm_gpu_fused_add_rmsnorm_scale_f16(e->gpu, e->x, E, b2, E, L->post_ffn_norm, next_w, e->ha, E, f->n, E, c->eps, out_scale);
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
+            if (f->n > 1 && !f->conv_snaps && f->s &&
+                (f->s->layer_cb && ((l & 3) == 3 || l + 1 == c->n_layer || (f->s->abort_flag && *f->s->abort_flag)))) {
+                lfm_gpu_sync(e->gpu);
+                f->s->layer_cb(f->s->layer_cb_user, l + 1, c->n_layer);
+            }
         }
         lfm_gpu_sync(e->gpu);
         PT(mm_ffn);
+        if (f->s && f->s->abort_flag &&
+            (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) return -3;
         if (logits) { ops_head(f, logits); PT(head); }
+        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
         return 0;
     }
     for (int l = 0; l < c->n_layer; l++) {
-        if (f->n > 1 && !f->conv_snaps && f->s && f->s->abort_flag && *f->s->abort_flag) {
+        if (f->s && f->s->abort_flag &&
+            (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
             if (gpu_pipe) lfm_gpu_sync(e->gpu);
             return -3;
         }
@@ -821,9 +900,17 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
         }
         const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
         ops_postnorm_res_scale(f, b2, E, L->post_ffn_norm, out_scale); PT(postnorm);
+        if (f->n > 1 && !f->conv_snaps && f->s &&
+            (f->s->layer_cb && (!gpu_pipe || (l & 3) == 3 || l + 1 == c->n_layer || (f->s->abort_flag && *f->s->abort_flag)))) {
+            if (gpu_pipe) lfm_gpu_sync(e->gpu);
+            f->s->layer_cb(f->s->layer_cb_user, l + 1, c->n_layer);
+        }
     }
     if (gpu_pipe) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
+    if (f->s && f->s->abort_flag &&
+        (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) return -3;
     if (logits) { ops_head(f, logits); PT(head); }
+    if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
 #undef PT
     return 0;
 }

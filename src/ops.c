@@ -441,6 +441,7 @@ static void mm_job(void *c, int tid, int nth) {
     const int max_g = 64, min_g = 16;
     int lo, hi;
     while (pool_next_guided(e->pool, j->total, max_g, min_g, &lo, &hi)) {
+        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) break;
         if (e->fp16) {
             for (int tb = 0; tb < f->n; tb += TB) {
                 int nbt = f->n - tb < TB ? f->n - tb : TB;
@@ -551,6 +552,7 @@ static void head_job(void *c, int tid, int nth) {
     const size_t row_b = gguf_row_bytes(etype, E);
     const float softcap = j->f->c->final_logit_softcap;
     while (pool_next_guided(e->pool, V, 256, 16, &lo, &hi)) {
+        if (j->f->s && j->f->s->abort_flag && *j->f->s->abort_flag >= 2) break;
         if (e->fp16 || (etype != GT_Q8_0 && etype != GT_Q4_0 && etype != GT_Q6_K)) {
             for (int r = lo; r < hi; r++) {
                 const void *row = (const uint8_t *)out_w + (size_t)r * row_b;
@@ -1423,6 +1425,7 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
     const int stride_p = D + 2, total = j->NG * j->n_chunks;
     int lo, hi;
     while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
+        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) break;
         for (int idx = lo; idx < hi; idx++) {
             const int hg = idx / j->n_chunks, ch = idx % j->n_chunks;
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
@@ -1448,6 +1451,7 @@ static void attn_pp_global_job(void *c, int tid, int nth) {
     const int total = j->n_tb * j->NG;
     int lo, hi;
     while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
+        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) break;
         for (int idx = lo; idx < hi; idx++) {
             const int tb = (idx % j->n_tb) * ATTN_BT, hg = idx / j->n_tb;
             const int bt = n - tb < ATTN_BT ? n - tb : ATTN_BT;
@@ -1479,6 +1483,7 @@ static void attn_local_job(void *c, int tid, int nth) {
     const int total = j->NG * n, grain = n > 1 ? 8 : 1;
     int lo, hi;
     while (pool_next(f->e->pool, total, grain, &lo, &hi)) {
+        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) break;
         for (int idx = lo; idx < hi; idx++) {
             const int hg = idx / n, t = idx % n;
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;

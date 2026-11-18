@@ -90,12 +90,26 @@ static void test_pp_progress(void) {
     memset(&st, 0, sizeof st);
     st.out = mem;
     st.tty = 1;
+    st.pp_est_tps = 200.0;
 
+    /* 1. Initial cur=0 uses microbenchmark prior for ETA */
+    streamer_draw_pp_progress(&st, 0, 100, streamer_now(), 150, 1024);
+    fflush(mem);
+    CHECK(strstr(buf, "[pp [") != NULL);
+    CHECK(strstr(buf, "0.0s/~0.5s") != NULL);
+    CHECK(strstr(buf, "0/100") != NULL);
+    CHECK(strstr(buf, "ctx 150/1024") != NULL);
+
+    /* 2. Incoming pp progress blends timing and shows stopping message when queued */
+    rewind(mem);
+    buf[0] = 0;
+    st.stopping = 1;
     streamer_draw_pp_progress(&st, 50, 100, streamer_now() - 0.5, 150, 1024);
     fflush(mem);
     CHECK(strstr(buf, "[pp [") != NULL);
+    CHECK(strstr(buf, "0.5s/~") != NULL);
     CHECK(strstr(buf, "50/100") != NULL);
-    CHECK(strstr(buf, "ctx 150/1024") != NULL);
+    CHECK(strstr(buf, "stopping... (Ctrl+C to abort)") != NULL);
 
     fclose(mem);
     free(buf);

@@ -244,11 +244,13 @@ typedef enum {
 
 typedef struct {
     live_footer_type type;
+    int stopping;
     union {
         struct {
             int cur;
             int total;
             double t0;
+            double est_tps;
             int ctx_pos;
             int max_ctx;
             int drawn;
@@ -271,7 +273,9 @@ typedef struct {
 
 static void live_footer_render(const live_footer *lf, chat_streamer *st) {
     if (!lf || !st || !st->tty || lf->type == FOOTER_NONE) return;
+    st->stopping = lf->stopping;
     if (lf->type == FOOTER_PP) {
+        st->pp_est_tps = lf->u.pp.est_tps;
         streamer_draw_pp_progress(st, lf->u.pp.cur, lf->u.pp.total, lf->u.pp.t0,
                                   lf->u.pp.ctx_pos, lf->u.pp.max_ctx);
         return;
@@ -341,7 +345,31 @@ typedef struct {
     int32_t *tok_hist;
     int tok_hist_len;
     int tok_hist_cap;
+    const lfm_model *m;
+    const lfm_engine *e;
+    double pp_speed_scale;
 } chat_state;
+
+static double chat_estimate_pp_tps(const chat_state *cs, int total_toks, int ctx_pos) {
+    if (!cs || !cs->m) return 0.0;
+    double base = lfm_estimate_pp_tps(cs->m, cs->e, total_toks, ctx_pos);
+    double sc = cs->pp_speed_scale > 0.0 ? cs->pp_speed_scale : 1.0;
+    return base * sc;
+}
+
+static void chat_update_pp_calibration(chat_state *cs, int toks, int ctx_pos, double dt) {
+    if (!cs || !cs->m || toks < 4 || dt <= 0.002) return;
+    double measured = (double)toks / dt;
+    double pred = lfm_estimate_pp_tps(cs->m, cs->e, toks, ctx_pos);
+    if (pred <= 0.0) return;
+    double ratio = measured / pred;
+    if (ratio < 0.05) ratio = 0.05;
+    if (ratio > 20.0) ratio = 20.0;
+    double w = (toks >= 64) ? 0.65 : ((double)toks / 100.0);
+    if (w < 0.2) w = 0.2;
+    if (cs->pp_speed_scale <= 0.0) cs->pp_speed_scale = 1.0;
+    cs->pp_speed_scale = (1.0 - w) * cs->pp_speed_scale + w * ratio;
+}
 
 typedef struct {
     chat_state *cs;
@@ -652,6 +680,18 @@ static void on_log_text_append(void *user, const char *text, int len) {
     if (log) log_add_text(log, text, len);
 }
 
+static char *g_rl_prefill = NULL;
+
+static int on_rl_startup(void) {
+    if (g_rl_prefill) {
+        rl_insert_text(g_rl_prefill);
+        rl_point = rl_end;
+        free(g_rl_prefill);
+        g_rl_prefill = NULL;
+    }
+    return 0;
+}
+
 static int check_sigint(void) {
     if (g_stop) {
         rl_done = 1;
@@ -828,12 +868,16 @@ static chat_ev_node *ev_alloc(chat_ev_type type) {
     return n;
 }
 
-static void push_ev_pp_prog(chat_ev_q *q, int cur, int total, int ctx_pos, double t0) {
+static void push_ev_pp_prog_ex(chat_ev_q *q, int cur, int total, int ctx_pos, double t0, double exact_cur) {
     if (!q) return;
     chat_ev_node *n = ev_alloc(CEV_PP_PROGRESS);
     if (!n) return;
-    n->a = cur; n->b = total; n->ctx_pos = ctx_pos; n->d0 = t0;
+    n->a = cur; n->b = total; n->ctx_pos = ctx_pos; n->d0 = t0; n->d1 = exact_cur;
     chat_ev_q_push(q, n);
+}
+
+static void push_ev_pp_prog(chat_ev_q *q, int cur, int total, int ctx_pos, double t0) {
+    push_ev_pp_prog_ex(q, cur, total, ctx_pos, t0, (double)cur);
 }
 
 static void push_ev_gen_begin(chat_ev_q *q, int pp_toks, int ctx_pos, double t0, double t1) {
@@ -961,6 +1005,24 @@ static void push_ev_turn_done(chat_ev_q *q, turn_outcome_t outcome, int rc,
     chat_ev_q_push(q, n);
 }
 
+typedef struct {
+    chat_ev_q *q;
+    int off;
+    int total;
+    int ctx_pos;
+    double t0;
+} layer_pp_ctx;
+
+static void on_layer_pp_w(void *user, int cur_layer, int n_layers) {
+    layer_pp_ctx *lp = (layer_pp_ctx *)user;
+    if (!lp || !lp->q || n_layers <= 0) return;
+    /* Report progress within the current chunk [off, off + chunk_n] */
+    double exact = (double)lp->off + ((double)lp->ctx_pos * (double)cur_layer) / (double)n_layers;
+    int cur_i = (int)(exact + 0.5);
+    if (cur_i > lp->total) cur_i = lp->total;
+    push_ev_pp_prog_ex(lp->q, cur_i, lp->total, 0, lp->t0, exact);
+}
+
 static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char **texts, int n_texts,
                                   float *lg, lfm_sampler *sp, chat_state *cs,
                                   const volatile sig_atomic_t *abort_flag,
@@ -988,10 +1050,11 @@ static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char 
     if (cs && total_toks > 0) chat_push_tokens(cs, all_ids, total_toks);
 
     int chunk_size = lfm_session_batch(s);
+    int pos_start = lfm_session_pos(s);
     double t0 = streamer_now();
 
     if (emit_pp && total_toks > 0) {
-        push_ev_pp_prog(q, 0, total_toks, lfm_session_pos(s), t0);
+        push_ev_pp_prog(q, 0, total_toks, pos_start, t0);
     }
 
     int rc = 0;
@@ -999,11 +1062,19 @@ static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char 
         if (abort_flag && *abort_flag) { rc = -3; break; }
         int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
         float *cur_lg = (off + cn == total_toks) ? lg : NULL;
+        layer_pp_ctx lctx = { q, off, total_toks, cn, t0 };
+        if (emit_pp && cn > 1) {
+            lfm_session_set_layer_cb(s, on_layer_pp_w, &lctx);
+        }
         rc = lfm_forward(s, all_ids + off, cn, cur_lg);
+        lfm_session_set_layer_cb(s, NULL, NULL);
         if (rc) break;
         if (emit_pp) {
             push_ev_pp_prog(q, off + cn, total_toks, lfm_session_pos(s), t0);
         }
+    }
+    if (rc == 0 && total_toks >= 4) {
+        chat_update_pp_calibration(cs, total_toks, pos_start, streamer_now() - t0);
     }
     free(all_ids);
     return rc;
@@ -1704,9 +1775,12 @@ static void *chat_worker_fn(void *arg) {
     }
 
     lfm_session_set_abort(w->s, NULL);
+    lfm_session_set_layer_cb(w->s, NULL, NULL);
     if (w->vis) lfm_vision_set_abort(w->vis, NULL);
     tools_set_abort(NULL);
-    feed_text(w->s, w->tk, w->fmt->turn_close, NULL, w->sp, w->cs);
+    if (*w->abort_flag < 2) {
+        feed_text(w->s, w->tk, w->fmt->turn_close, NULL, w->sp, w->cs);
+    }
     w->t2 = now();
     w->gen_toks = gen;
     w->hit_eos = hit_eos;
@@ -1793,12 +1867,13 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     chat_log *log = &ui->cs->log;
     switch (ev->type) {
     case CEV_PP_PROGRESS:
-        ui->ui_ctx_pos = ev->ctx_pos;
+        if (ev->ctx_pos > 0) ui->ui_ctx_pos = ev->ctx_pos;
         ui->lf.type = FOOTER_PP;
         ui->lf.u.pp.cur = ev->a;
         ui->lf.u.pp.total = ev->b;
         ui->lf.u.pp.t0 = ev->d0;
-        ui->lf.u.pp.ctx_pos = ev->ctx_pos;
+        ui->lf.u.pp.est_tps = chat_estimate_pp_tps(ui->cs, ev->b, ui->ui_ctx_pos);
+        ui->lf.u.pp.ctx_pos = ui->ui_ctx_pos;
         ui->lf.u.pp.max_ctx = ui->ctx;
         ui->lf.u.pp.drawn = 1;
         live_footer_render(&ui->lf, &r->st);
@@ -2045,7 +2120,12 @@ static void join_pending_turn(active_turn_t **pt, lfm_session *s, chat_state *cs
                 lfm_ckpt_free(t->wargs.turn_ck);
             }
         } else {
-            lfm_ckpt_free(t->wargs.turn_ck);
+            if (t->wargs.turn_ck) {
+                lfm_ckpt_restore(s, t->wargs.turn_ck);
+                *t->wargs.sp = t->wargs.pre_turn_sp;
+                cs->tok_hist_len = t->wargs.pre_turn_hist_len;
+                lfm_ckpt_free(t->wargs.turn_ck);
+            }
         }
     } else if (t->wargs.turn_ck) {
         lfm_ckpt_free(t->wargs.turn_ck);
@@ -2098,6 +2178,9 @@ int cmd_chat(lfm_model *m, const opts *o) {
 
     chat_state cs;
     memset(&cs, 0, sizeof cs);
+    cs.m = m;
+    cs.e = e;
+    cs.pp_speed_scale = 1.0;
     cs.r.mode = DISPLAY_MODE_STANDARD;
     if (o->display) {
         display_mode_parse(o->display, &cs.r.mode);
@@ -2196,6 +2279,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
         rl_initialize();
         rl_attempted_completion_function = chat_completion;
         rl_event_hook = check_sigint;
+        rl_startup_hook = on_rl_startup;
         rl_bind_key(15, on_ctrl_o); /* Ctrl-O (0x0F) cycles display mode */
         if (vis) {
             rl_variable_bind("bind-tty-special-chars", "off");
@@ -2205,6 +2289,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
     }
 
     active_turn_t *pending_turn = NULL;
+    double last_aggressive_abort_t = 0.0;
     for (;;) {
         g_stop = 0;
         drain_pipe_fd(g_sig_pipe[0]);
@@ -2219,8 +2304,20 @@ int cmd_chat(lfm_model *m, const opts *o) {
             }
             line = readline("\001\033[1;32m\002▶ \001\033[0m\002");
             if (g_stop || !line) {
+                if (g_stop && (pending_turn != NULL ||
+                               (last_aggressive_abort_t > 0.0 && now() - last_aggressive_abort_t < 2.0))) {
+                    chat_term_restore();
+                    free(line);
+                    free(g_rl_prefill);
+                    g_rl_prefill = NULL;
+                    fputc('\n', stdout);
+                    fflush(stdout);
+                    _exit(130);
+                }
                 join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
                 free(line);
+                free(g_rl_prefill);
+                g_rl_prefill = NULL;
                 fputc('\n', stdout);
                 break;
             }
@@ -2504,8 +2601,9 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
 
-        join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
+        join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
 
+        char *saved_prompt = tty ? strdup(line) : NULL;
         int turn_start_idx = cs.log.n_blocks;
         log_add_user(&cs.log, line);
 
@@ -2513,6 +2611,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
 
         active_turn_t *turn = calloc(1, sizeof *turn);
         if (!turn) {
+            free(saved_prompt);
             free(line);
             chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
@@ -2522,6 +2621,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
         turn->ev_pipe[0] = turn->ev_pipe[1] = -1;
         if (make_nonblock_pipe(turn->ev_pipe) != 0) {
             free(turn);
+            free(saved_prompt);
             free(line);
             chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
@@ -2593,6 +2693,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             chat_ev_q_destroy(&turn->evq);
             close(turn->ev_pipe[0]); close(turn->ev_pipe[1]);
             free(turn);
+            free(saved_prompt);
             free(line);
             chat_log_truncate(&cs.log, turn_start_idx);
             lfm_ckpt_free(turn_ck);
@@ -2600,7 +2701,8 @@ int cmd_chat(lfm_model *m, const opts *o) {
             break;
         }
 
-        int ui_interrupted = 0;
+        int abort_stage = 0;
+        int ui_aggressive_abort = 0;
         int tty_in_closed = 0;
         while (!ui.worker_done) {
             struct pollfd pfds[3];
@@ -2611,14 +2713,14 @@ int cmd_chat(lfm_model *m, const opts *o) {
             pfds[idx_ev].revents = 0;
 
             int idx_sig = -1;
-            if (!ui_interrupted && g_sig_pipe[0] >= 0) {
+            if (g_sig_pipe[0] >= 0) {
                 idx_sig = nfds++;
                 pfds[idx_sig].fd = g_sig_pipe[0];
                 pfds[idx_sig].events = POLLIN;
                 pfds[idx_sig].revents = 0;
             }
             int idx_in = -1;
-            if (tty && !ui_interrupted && !tty_in_closed) {
+            if (tty && !tty_in_closed) {
                 idx_in = nfds++;
                 pfds[idx_in].fd = STDIN_FILENO;
                 pfds[idx_in].events = POLLIN;
@@ -2655,28 +2757,59 @@ int cmd_chat(lfm_model *m, const opts *o) {
                 }
             }
 
-            if (got_interrupt && !ui_interrupted) {
-                turn->abort_flag = 1;
-                ui_interrupted = 1;
-                if (ui.in_gen_phase) {
-                    chat_block *ab = (!cs.r.st.raw && tty && ui.in_tool_call) ? chat_log_active_tool(&cs.log) : NULL;
-                    if (ab && ab->u.tool.tr.in_flight) {
-                        tool_renderer_finish(&ab->u.tool.tr);
-                        ab->u.tool.in_flight = 0;
-                    }
-                    streamer_finish(&cs.r.st);
-                    if (tty) chat_term_restore();
-                    if (tty) chat_emit_notice(&cs, "[interrupted]", 0, 1);
-                } else {
-                    if (tty) chat_term_restore();
+            if (got_interrupt) {
+                g_stop = 0;
+                drain_pipe_fd(g_sig_pipe[0]);
+                if (abort_stage == 0) {
+                    /* Stage 1: queue polite stop at next layer/token and show status in footer */
+                    abort_stage = 1;
+                    turn->abort_flag = 1;
+                    ui.lf.stopping = 1;
+                    cs.r.st.stopping = 1;
                     if (tty) {
-                        fputs("\0337\r\n\033[2K\0338", stdout);
+                        live_footer_render(&ui.lf, &cs.r.st);
                         fflush(stdout);
-                        chat_emit_notice(&cs, "[interrupted]", 0, 1);
                     }
+                } else if (abort_stage == 1) {
+                    /* Stage 2: aggressive abort, roll back turn, restore prompt in readline */
+                    abort_stage = 2;
+                    turn->abort_flag = 2;
+                    last_aggressive_abort_t = now();
+                    ui_aggressive_abort = 1;
+                    if (tty) {
+                        int active_extra = 0;
+                        if (ui.in_gen_phase) {
+                            if (cs.r.st.in_think && !cs.r.st.raw) {
+                                active_extra = cs.r.st.think_rendered_lines;
+                            } else if (ui.in_tool_call && !cs.r.st.raw) {
+                                chat_block *ab = chat_log_active_tool(&cs.log);
+                                if (ab) active_extra = ab->u.tool.tr.rendered_lines;
+                            } else if (cs.r.st.col > 0 && cs.r.cols > 0) {
+                                active_extra = (cs.r.st.col - 1) / cs.r.cols;
+                            }
+                        }
+                        cs.r.extra_up += active_extra;
+                        chat_log_truncate(&cs.log, turn_start_idx);
+                        free(cs.r.st.think_buf);
+                        cs.r.st.think_buf = NULL;
+                        cs.r.st.in_think = 0;
+                        cs.r.st.think_len = 0;
+                        cs.r.st.think_cap = 0;
+                        cs.r.st.think_rendered_lines = 0;
+                        cs.r.st.stopping = 0;
+                        chat_term_restore();
+                        if (!raw) {
+                            chat_renderer_redraw(&cs, NULL);
+                        } else {
+                            fputs("\n[aborted]\n", stdout);
+                            fflush(stdout);
+                        }
+                        free(g_rl_prefill);
+                        g_rl_prefill = saved_prompt;
+                        saved_prompt = NULL;
+                    }
+                    break;
                 }
-                if (tty) break;
-                continue;
             }
 
             if (pfds[idx_ev].revents & (POLLIN | POLLHUP)) {
@@ -2684,15 +2817,13 @@ int cmd_chat(lfm_model *m, const opts *o) {
                 chat_ev_node *batch = chat_ev_q_pop_all(&turn->evq);
                 while (batch) {
                     chat_ev_node *nxt = batch->next;
-                    if (!ui_interrupted || batch->type == CEV_TURN_DONE) {
-                        ui_handle_event(&ui, batch);
-                    }
+                    ui_handle_event(&ui, batch);
                     chat_ev_node_free(batch);
                     batch = nxt;
                 }
             }
 
-            if (!ui_interrupted && tty) {
+            if (tty) {
                 int cur_cols = streamer_get_terminal_cols();
                 int resized = (!raw && cur_cols >= 10 && cur_cols != cs.r.cols);
                 if (!ui.in_gen_phase) {
@@ -2700,6 +2831,11 @@ int cmd_chat(lfm_model *m, const opts *o) {
                         for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
                         cs.r.st.disp_mode = cs.r.mode;
                         live_footer_render(&ui.lf, &cs.r.st);
+                    } else if (ui.lf.type == FOOTER_PP && ui.lf.u.pp.drawn) {
+                        double tn = now();
+                        if (tn - cs.r.st.t_last_stat >= 0.08) {
+                            live_footer_render(&ui.lf, &cs.r.st);
+                        }
                     }
                 } else if (!raw && (n_toggle > 0 || resized)) {
                     for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
@@ -2714,7 +2850,9 @@ int cmd_chat(lfm_model *m, const opts *o) {
             }
         }
 
-        if (ui_interrupted && tty) {
+        free(saved_prompt);
+        saved_prompt = NULL;
+        if (ui_aggressive_abort && tty) {
             if (tty) chat_term_restore();
             pending_turn = turn;
             if (tty) cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
@@ -2731,7 +2869,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
         if (tty) chat_term_restore();
 
         if (wargs.outcome == TURN_OUTCOME_ABORTED_PREFILL || wargs.outcome == TURN_OUTCOME_ERR_PREFILL) {
-            if (!ui_interrupted && tty) fputs("\0337\r\n\033[2K\0338", stdout);
+            if (tty) fputs("\0337\r\n\033[2K\0338", stdout);
             if (wargs.outcome == TURN_OUTCOME_ERR_PREFILL) {
                 char ebuf[128];
                 snprintf(ebuf, sizeof ebuf, "[context overflow or error (%d); use /reset or /undo]", wargs.err_rc);
@@ -2742,8 +2880,10 @@ int cmd_chat(lfm_model *m, const opts *o) {
                     cs.r.conv_lines = conv_lines_pre;
                 }
             } else {
-                if (tty) cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
-                else {
+                if (tty) {
+                    chat_emit_notice(&cs, "[interrupted]", 0, 1);
+                    cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
+                } else {
                     chat_log_truncate(&cs.log, turn_start_idx);
                     cs.r.lines.count = lines_count_pre;
                     cs.r.conv_lines = conv_lines_pre;
@@ -2762,18 +2902,16 @@ int cmd_chat(lfm_model *m, const opts *o) {
             lfm_ckpt_free(wargs.turn_ck);
         }
 
-        if (!ui_interrupted) {
-            if (ui.in_gen_phase) streamer_finish(&cs.r.st);
-            if (wargs.outcome == TURN_OUTCOME_ERR_TOOL_PREFILL && tty) {
-                fputs("\0337\r\n\033[2K\0338", stdout);
-                chat_emit_notice(&cs, "[context overflow during tool response]", 0, 1);
-            } else if (wargs.outcome == TURN_OUTCOME_ABORTED_GEN && tty) {
-                chat_emit_notice(&cs, "[interrupted]", 0, 1);
-            } else if (wargs.outcome == TURN_OUTCOME_OK && !wargs.hit_eos && tty) {
-                char smsg[96];
-                snprintf(smsg, sizeof smsg, "[stopped: context full (%d)]", ctx);
-                chat_emit_notice(&cs, smsg, 0, 1);
-            }
+        if (ui.in_gen_phase) streamer_finish(&cs.r.st);
+        if (wargs.outcome == TURN_OUTCOME_ERR_TOOL_PREFILL && tty) {
+            fputs("\0337\r\n\033[2K\0338", stdout);
+            chat_emit_notice(&cs, "[context overflow during tool response]", 0, 1);
+        } else if (wargs.outcome == TURN_OUTCOME_ABORTED_GEN && tty) {
+            chat_emit_notice(&cs, "[interrupted]", 0, 1);
+        } else if (wargs.outcome == TURN_OUTCOME_OK && !wargs.hit_eos && tty) {
+            char smsg[96];
+            snprintf(smsg, sizeof smsg, "[stopped: context full (%d)]", ctx);
+            chat_emit_notice(&cs, smsg, 0, 1);
         }
 
         if (ui.in_gen_phase) {
@@ -2795,7 +2933,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
                     last_b->u.text.text = txt;
                     last_b->u.text.len = tlen;
                     last_b->u.text.cap = tcap;
-                    if (tty && !raw && !ui_interrupted) {
+                    if (tty && !raw) {
                         cs.r.show_mode_msg = 0;
                         chat_renderer_redraw(&cs, NULL);
                         cs.r.st.conv_lines = cs.r.conv_lines;
