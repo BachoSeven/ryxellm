@@ -1412,9 +1412,182 @@ static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const 
 
 typedef struct {
     fw_t *f; const float *q, *gate; float *out;
-    int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate;
+    int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate, kv_start;
     float scale;
 } aj_t;
+
+/* Single-token (bt == 1) 256-key FlashAttention-2 chunk: 4 KiB stack (no vf_tile[64][512]). */
+static void attn_chunk_tile_tg1(const fw_t *f, int a, int win, int cap_a, int kvh, int h0, int nh,
+                                int kp_lo, int kp_hi, const float *q_all, float scale,
+                                float m_out[4], float l_out[4], float acc_out[4][LFM_MAX_HEAD_DIM], int *has_out) {
+    const int KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), kv_eb = f->s->kv_eb;
+    const void *kc = f->kc_override ? f->kc_override : f->s->kc[a];
+    const void *vc = f->vc_override ? f->vc_override : f->s->vc[a];
+    const int clen = kp_hi - kp_lo;
+    int lim = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
+    if (lim > kp_hi) lim = kp_hi;
+    const int vl = lim > kp_lo ? lim - kp_lo : 0;
+    *has_out = vl > 0;
+    if (vl <= 0) return;
+
+    const float *qp[4];
+    for (int r = 0; r < 4; r++) {
+        int hr = r < nh ? r : 0;
+        qp[r] = q_all + (size_t)(h0 + hr) * D;
+    }
+
+    _Alignas(32) float sc[4][LFM_KV_CHUNK];
+    int i = 0;
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m128 vscale = _mm_set1_ps(scale);
+    if (kv_eb == 2) {
+        const float *q0 = qp[0], *q1 = qp[1], *q2 = qp[2], *q3 = qp[3];
+        for (; i + 2 <= vl; i += 2) {
+            const int kp0 = kp_lo + i, slot0 = win ? (kp0 % cap_a) : kp0;
+            const int kp1 = kp_lo + i + 1, slot1 = win ? (kp1 % cap_a) : kp1;
+            const uint16_t *k0_ptr = (const uint16_t *)kc + ((size_t)slot0 * KV + kvh) * D;
+            const uint16_t *k1_ptr = (const uint16_t *)kc + ((size_t)slot1 * KV + kvh) * D;
+            __m256 s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps();
+            __m256 s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps();
+            __m256 s20 = _mm256_setzero_ps(), s21 = _mm256_setzero_ps();
+            __m256 s30 = _mm256_setzero_ps(), s31 = _mm256_setzero_ps();
+            for (int d = 0; d < D; d += 8) {
+                __m256 kv0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0_ptr + d)));
+                __m256 kv1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1_ptr + d)));
+                __m256 qv0 = _mm256_loadu_ps(q0 + d);
+                s00 = _mm256_fmadd_ps(qv0, kv0, s00);
+                s01 = _mm256_fmadd_ps(qv0, kv1, s01);
+                if (nh > 1) {
+                    __m256 qv1 = _mm256_loadu_ps(q1 + d);
+                    s10 = _mm256_fmadd_ps(qv1, kv0, s10);
+                    s11 = _mm256_fmadd_ps(qv1, kv1, s11);
+                }
+                if (nh > 2) {
+                    __m256 qv2 = _mm256_loadu_ps(q2 + d);
+                    s20 = _mm256_fmadd_ps(qv2, kv0, s20);
+                    s21 = _mm256_fmadd_ps(qv2, kv1, s21);
+                }
+                if (nh > 3) {
+                    __m256 qv3 = _mm256_loadu_ps(q3 + d);
+                    s30 = _mm256_fmadd_ps(qv3, kv0, s30);
+                    s31 = _mm256_fmadd_ps(qv3, kv1, s31);
+                }
+            }
+            __m128 sum00 = _mm_add_ps(_mm256_castps256_ps128(s00), _mm256_extractf128_ps(s00, 1));
+            __m128 sum10 = _mm_add_ps(_mm256_castps256_ps128(s10), _mm256_extractf128_ps(s10, 1));
+            __m128 sum20 = _mm_add_ps(_mm256_castps256_ps128(s20), _mm256_extractf128_ps(s20, 1));
+            __m128 sum30 = _mm_add_ps(_mm256_castps256_ps128(s30), _mm256_extractf128_ps(s30, 1));
+            _MM_TRANSPOSE4_PS(sum00, sum10, sum20, sum30);
+            __m128 vs0 = _mm_mul_ps(_mm_add_ps(_mm_add_ps(sum00, sum20), _mm_add_ps(sum10, sum30)), vscale);
+
+            __m128 sum01 = _mm_add_ps(_mm256_castps256_ps128(s01), _mm256_extractf128_ps(s01, 1));
+            __m128 sum11 = _mm_add_ps(_mm256_castps256_ps128(s11), _mm256_extractf128_ps(s11, 1));
+            __m128 sum21 = _mm_add_ps(_mm256_castps256_ps128(s21), _mm256_extractf128_ps(s21, 1));
+            __m128 sum31 = _mm_add_ps(_mm256_castps256_ps128(s31), _mm256_extractf128_ps(s31, 1));
+            _MM_TRANSPOSE4_PS(sum01, sum11, sum21, sum31);
+            __m128 vs1 = _mm_mul_ps(_mm_add_ps(_mm_add_ps(sum01, sum21), _mm_add_ps(sum11, sum31)), vscale);
+
+            float t0[4], t1[4];
+            _mm_storeu_ps(t0, vs0); _mm_storeu_ps(t1, vs1);
+            for (int r = 0; r < nh; r++) { sc[r][i] = t0[r]; sc[r][i + 1] = t1[r]; }
+        }
+    }
+#endif
+    for (; i < vl; i++) {
+        const int kp = kp_lo + i, slot = win ? (kp % cap_a) : kp;
+        const size_t off = ((size_t)slot * KV + kvh) * D;
+        float kf_buf[LFM_MAX_HEAD_DIM];
+        const float *kf;
+        if (kv_eb == 4) kf = (const float *)kc + off;
+        else { unpack_kv_f32(kc, off, D, kv_eb, kf_buf); kf = kf_buf; }
+#if defined(__AVX2__)
+        const float *q0 = qp[0], *q1 = qp[1], *q2 = qp[2], *q3 = qp[3];
+        __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+        __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+        for (int d = 0; d < D; d += 8) {
+            __m256 kv = _mm256_loadu_ps(kf + d);
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), kv, s0);
+            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), kv, s1);
+            s2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), kv, s2);
+            s3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), kv, s3);
+        }
+        __m128 vs = _mm_mul_ps(hsum4_256_ps(s0, s1, s2, s3), vscale);
+        float tmp[4]; _mm_storeu_ps(tmp, vs);
+        for (int r = 0; r < nh; r++) sc[r][i] = tmp[r];
+#else
+        for (int r = 0; r < nh; r++) sc[r][i] = dot_f32(qp[r], kf, D) * scale;
+#endif
+    }
+
+    for (int r = 0; r < nh; r++) {
+        float *sr = sc[r];
+#if defined(__AVX2__)
+        __m256 vmax = _mm256_set1_ps(-INFINITY);
+        int k = 0;
+        for (; k + 8 <= vl; k += 8) vmax = _mm256_max_ps(vmax, _mm256_load_ps(sr + k));
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+        float mx = _mm_cvtss_f32(m128);
+        for (; k < vl; k++) if (sr[k] > mx) mx = sr[k];
+        for (int pad = vl; pad < ((vl + 7) & ~7); pad++) sr[pad] = -INFINITY;
+        __m256 vmx = _mm256_set1_ps(mx), vsum = _mm256_setzero_ps();
+        for (k = 0; k < vl; k += 8) {
+            __m256 p = exp256_ps(_mm256_sub_ps(_mm256_load_ps(sr + k), vmx));
+            _mm256_store_ps(sr + k, p);
+            vsum = _mm256_add_ps(vsum, p);
+        }
+        m_out[r] = mx;
+        l_out[r] = hsum256_ps(vsum);
+#else
+        float mx = -INFINITY;
+        for (int k = 0; k < vl; k++) if (sr[k] > mx) mx = sr[k];
+        float sum = 0.0f;
+        for (int k = 0; k < vl; k++) { sr[k] = exp_fast1(sr[k] - mx); sum += sr[k]; }
+        m_out[r] = mx;
+        l_out[r] = sum;
+#endif
+    }
+
+    for (int r = 0; r < nh; r++) memset(acc_out[r], 0, sizeof(float) * (size_t)D);
+#if defined(__AVX2__) && defined(__F16C__)
+    if (kv_eb == 2) {
+        for (int k = 0; k < vl; k++) {
+            const int kp = kp_lo + k, slot = win ? (kp % cap_a) : kp;
+            const uint16_t *vp = (const uint16_t *)vc + ((size_t)slot * KV + kvh) * D;
+            for (int r = 0; r < nh; r++) {
+                float w = sc[r][k];
+                if (w == 0.0f) continue;
+                __m256 vw = _mm256_set1_ps(w);
+                float *ao = acc_out[r];
+                int d = 0;
+                for (; d + 16 <= D; d += 16) {
+                    __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vp + d)));
+                    __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vp + d + 8)));
+                    _mm256_storeu_ps(ao + d,     _mm256_fmadd_ps(vw, v0, _mm256_loadu_ps(ao + d)));
+                    _mm256_storeu_ps(ao + d + 8, _mm256_fmadd_ps(vw, v1, _mm256_loadu_ps(ao + d + 8)));
+                }
+                for (; d < D; d++) ao[d] += w * lf_f16_to_f32(vp[d]);
+            }
+        }
+        return;
+    }
+#endif
+    (void)clen;
+    for (int k = 0; k < vl; k++) {
+        const int kp = kp_lo + k, slot = win ? (kp % cap_a) : kp;
+        const size_t off = ((size_t)slot * KV + kvh) * D;
+        float vf_buf[LFM_MAX_HEAD_DIM];
+        const float *vp;
+        if (kv_eb == 4) vp = (const float *)vc + off;
+        else { unpack_kv_f32(vc, off, D, kv_eb, vf_buf); vp = vf_buf; }
+        for (int r = 0; r < nh; r++) {
+            float w = sc[r][k];
+            if (w == 0.0f) continue;
+            for (int d = 0; d < D; d++) acc_out[r][d] += w * vp[d];
+        }
+    }
+}
 
 /* Mode 1: TG long-context Flash-Decoding across (hg, chunk) on all fast cores */
 static void attn_tg_decode_job(void *c, int tid, int nth) {
@@ -1430,14 +1603,14 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
             const int hg = idx / j->n_chunks, ch = idx % j->n_chunks;
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
             const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
-            const int kp_lo = ch * LFM_KV_CHUNK;
+            const int kp_lo = j->kv_start + ch * LFM_KV_CHUNK;
             const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
-            float mc[1][4], lc[1][4], acc_c[1][4][LFM_MAX_HEAD_DIM]; int has[1];
-            attn_chunk_tile(f, j->a, 0, j->cap_a, kvh, h0, nh, 0, 1, kp_lo, kp_hi, j->q, j->scale, mc, lc, acc_c, has);
+            float mc[4], lc[4], acc_c[4][LFM_MAX_HEAD_DIM]; int has = 0;
+            attn_chunk_tile_tg1(f, j->a, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->q, j->scale, mc, lc, acc_c, &has);
             for (int r = 0; r < nh; r++) {
                 float *dst = f->s->attn_part + ((size_t)ch * H + h0 + r) * stride_p;
-                dst[0] = mc[0][r]; dst[1] = lc[0][r];
-                memcpy(dst + 2, acc_c[0][r], sizeof(float) * (size_t)D);
+                dst[0] = mc[r]; dst[1] = lc[r];
+                memcpy(dst + 2, acc_c[r], sizeof(float) * (size_t)D);
             }
         }
     }
@@ -1492,13 +1665,25 @@ static void attn_local_job(void *c, int tid, int nth) {
             const int start = (j->win && kv_end > j->win) ? kv_end - j->win : 0;
             const int len = kv_end - start, nch = (len + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
             float m_tot[4], l_tot[4], acc_tot[4][LFM_MAX_HEAD_DIM];
-            float m_c[1][4], l_c[1][4], acc_c[1][4][LFM_MAX_HEAD_DIM];
-            int init = 0, has[1];
-            for (int ch = 0; ch < nch; ch++) {
-                const int kp_lo = start + ch * LFM_KV_CHUNK;
-                const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
-                attn_chunk_tile(f, j->a, j->win, j->cap_a, kvh, h0, nh, t, 1, kp_lo, kp_hi, j->q, j->scale, m_c, l_c, acc_c, has);
-                if (has[0]) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, m_c[0], l_c[0], acc_c[0], &init);
+            int init = 0;
+            if (n == 1) {
+                float mc[4], lc[4], acc_c[4][LFM_MAX_HEAD_DIM];
+                int has = 0;
+                for (int ch = 0; ch < nch; ch++) {
+                    const int kp_lo = start + ch * LFM_KV_CHUNK;
+                    const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
+                    attn_chunk_tile_tg1(f, j->a, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->q, j->scale, mc, lc, acc_c, &has);
+                    if (has) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, mc, lc, acc_c, &init);
+                }
+            } else {
+                float m_c[1][4], l_c[1][4], acc_c[1][4][LFM_MAX_HEAD_DIM];
+                int has[1];
+                for (int ch = 0; ch < nch; ch++) {
+                    const int kp_lo = start + ch * LFM_KV_CHUNK;
+                    const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
+                    attn_chunk_tile(f, j->a, j->win, j->cap_a, kvh, h0, nh, t, 1, kp_lo, kp_hi, j->q, j->scale, m_c, l_c, acc_c, has);
+                    if (has[0]) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, m_c[0], l_c[0], acc_c[0], &init);
+                }
             }
             attn_write_out_4h(H, D, t, h0, nh, j->gate, j->ld_gate, l_tot, acc_tot, j->out);
         }
@@ -1538,13 +1723,15 @@ void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, f
     const int gpk = (grp + 3) / 4, NG = KV * gpk;
     const float scale = cf->attn_scale > 0.0f ? cf->attn_scale : 1.0f / sqrtf((float)D);
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
-    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, scale };
+    const int kv_start = (win && kv_end > win) ? kv_end - win : 0;
+    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, scale };
     if (f->kv_limit > 0 && kv_end <= 0) {
         memset(out, 0, sizeof(float) * (size_t)f->n * H * D);
         return;
     }
-    if (win == 0 && f->n == 1) {
-        const int nch = (kv_end + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
+    if (f->n == 1) {
+        const int kv_len = kv_end - kv_start;
+        const int nch = (kv_len + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
         if (nch > 1 && pool_size(f->e->pool) > 1) {
             j.n_chunks = nch;
             pool_run(f->e->pool, attn_tg_decode_job, &j);
