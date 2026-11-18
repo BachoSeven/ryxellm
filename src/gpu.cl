@@ -2518,7 +2518,7 @@ __kernel void gdn_prep_alpha_beta_q8(
     __global float * restrict beta_out,
     int n_tok, int E, int H_v)
 {
-    __local float xs[2][8][256];
+    __local half xs[2][8][256];
     const int tb = (int)get_group_id(0) * 8;
     const int hb = (int)get_group_id(1) * 16;
     const int sg = get_sub_group_id();
@@ -2547,7 +2547,7 @@ __kernel void gdn_prep_alpha_beta_q8(
                 float da = *(__global const float *)ab;
                 ushort2 pq = vload2(0, (__global const ushort *)(ab + 6 + lane * 4));
                 float4 fv4 = convert_float4(as_char4(pq)) * da;
-                vstore4(fv4, 0, &xs[0][k][sg * 32 + lane * 4]);
+                vstore4(convert_half4(fv4), 0, &xs[0][k][sg * 32 + lane * 4]);
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -2566,7 +2566,7 @@ __kernel void gdn_prep_alpha_beta_q8(
                     float da = *(__global const float *)ab;
                     ushort2 pq = vload2(0, (__global const ushort *)(ab + 6 + lane * 4));
                     float4 fv4 = convert_float4(as_char4(pq)) * da;
-                    vstore4(fv4, 0, &xs[next_bi][k][sg * 32 + lane * 4]);
+                    vstore4(convert_half4(fv4), 0, &xs[next_bi][k][sg * 32 + lane * 4]);
                 }
             }
         }
@@ -2578,7 +2578,7 @@ __kernel void gdn_prep_alpha_beta_q8(
             float4 aw1 = v1 ? vload4(0, alpha_w + (size_t)hv1 * E + elem) : (float4)0.0f;
             float4 bw1 = v1 ? vload4(0, beta_w  + (size_t)hv1 * E + elem) : (float4)0.0f;
             for (int k = 0; k < nbt; k++) {
-                float4 xv = vload4(0, &xs[bi][k][blk * 32 + lane * 4]);
+                float4 xv = convert_float4(vload4(0, &xs[bi][k][blk * 32 + lane * 4]));
                 acc_a0[k] += dot(aw0, xv);
                 acc_b0[k] += dot(bw0, xv);
                 acc_a1[k] += dot(aw1, xv);
@@ -2910,7 +2910,7 @@ __kernel void gdn_norm_gate(
 #define SLMN_POST_NODSIG(acc, d, ws, wm, da, ds) \
     (acc) = fma(convert_float8((d)), (da) * (ws), (acc))
 
-#define SLMN_STEP_PAIR(tA, tB, NT_TILES, s0A, s1A, s0B, s1B, DPAS_FN, POST_MACRO) \
+#define SLMN_STEP_PAIR(tA, tB, NT_TILES, s0A, s1A, s0B, s1B, DPAS_FN, POST_MACRO, USE_DSIG) \
     if ((NT_TILES) > (tA)) { \
         int8 _q0 = as_int8(intel_sub_group_block_read8((__local const uint *)&slm_q[bi][(tA) << 6])); \
         int8 _q1 = as_int8(intel_sub_group_block_read8((__local const uint *)&slm_q[bi][(tB) << 6])); \
@@ -2920,10 +2920,12 @@ __kernel void gdn_norm_gate(
         int8 _d3 = DPAS_FN(_q1, wb1, (int8)0); \
         float8 _da0 = vload8(0, &slm_d[bi][(tA) * 8]); \
         float8 _da1 = vload8(0, &slm_d[bi][(tB) * 8]); \
-        POST_MACRO(s0A, _d0, ws0, wm0, _da0, vload8(0, &slm_dsig[bi][(tA) * 8])); \
-        POST_MACRO(s1A, _d1, ws1, wm1, _da0, vload8(0, &slm_dsig[bi][(tA) * 8])); \
-        POST_MACRO(s0B, _d2, ws0, wm0, _da1, vload8(0, &slm_dsig[bi][(tB) * 8])); \
-        POST_MACRO(s1B, _d3, ws1, wm1, _da1, vload8(0, &slm_dsig[bi][(tB) * 8])); \
+        float8 _ds0 = (USE_DSIG) ? vload8(0, &slm_dsig[(USE_DSIG) ? (bi) : 0][(USE_DSIG) ? ((tA) * 8) : 0]) : (float8)0.0f; \
+        float8 _ds1 = (USE_DSIG) ? vload8(0, &slm_dsig[(USE_DSIG) ? (bi) : 0][(USE_DSIG) ? ((tB) * 8) : 0]) : (float8)0.0f; \
+        POST_MACRO(s0A, _d0, ws0, wm0, _da0, _ds0); \
+        POST_MACRO(s1A, _d1, ws1, wm1, _da0, _ds0); \
+        POST_MACRO(s0B, _d2, ws0, wm0, _da1, _ds1); \
+        POST_MACRO(s1B, _d3, ws1, wm1, _da1, _ds1); \
     }
 
 #define SLMN_STEP_TILE_ONE(t, NT_TILES, s0x, DPAS_FN, POST_MACRO) \
@@ -2997,10 +2999,10 @@ __kernel void gemm_##SUFFIX##_xmx_slm##NT_TOK( \
                 if (valid_g1) { \
                     WB_TYPE wb1; float ws1, wm1; \
                     { LOAD_MACRO(b, wp1, dp1, wb1, ws1, wm1); } \
-                    SLMN_STEP_PAIR(0, 1, NT_TILES, s00, s10, s01, s11, DPAS_FN, POST_MACRO) \
-                    SLMN_STEP_PAIR(2, 3, NT_TILES, s02, s12, s03, s13, DPAS_FN, POST_MACRO) \
-                    SLMN_STEP_PAIR(4, 5, NT_TILES, s04, s14, s05, s15, DPAS_FN, POST_MACRO) \
-                    SLMN_STEP_PAIR(6, 7, NT_TILES, s06, s16, s07, s17, DPAS_FN, POST_MACRO) \
+                    SLMN_STEP_PAIR(0, 1, NT_TILES, s00, s10, s01, s11, DPAS_FN, POST_MACRO, USE_DSIG) \
+                    SLMN_STEP_PAIR(2, 3, NT_TILES, s02, s12, s03, s13, DPAS_FN, POST_MACRO, USE_DSIG) \
+                    SLMN_STEP_PAIR(4, 5, NT_TILES, s04, s14, s05, s15, DPAS_FN, POST_MACRO, USE_DSIG) \
+                    SLMN_STEP_PAIR(6, 7, NT_TILES, s06, s16, s07, s17, DPAS_FN, POST_MACRO, USE_DSIG) \
                 } else { \
                     SLMN_STEP_TILE_ONE(0, NT_TILES, s00, DPAS_FN, POST_MACRO) \
                     SLMN_STEP_TILE_ONE(1, NT_TILES, s01, DPAS_FN, POST_MACRO) \
