@@ -27,6 +27,11 @@ int lfm_gpu_sync(lfm_gpu *g);
 /* Insert an execution & cache barrier into the GPU command list. */
 int lfm_gpu_barrier(lfm_gpu *g);
 
+/* Lightweight per-layer completion events (zero GPU/CPU stall). */
+void lfm_gpu_events_reset(lfm_gpu *g, int n);
+void lfm_gpu_signal_layer(lfm_gpu *g, int layer);
+int  lfm_gpu_completed_layers(lfm_gpu *g, int n);
+
 /* Parse LFMX_GPU environment default: 0 = off, 1 = auto, 2 = force. */
 int lfm_gpu_env_mode(void);
 int lfm_gpu_min_n(void);

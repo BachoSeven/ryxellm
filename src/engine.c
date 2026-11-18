@@ -532,6 +532,14 @@ void lfm_session_set_layer_cb(lfm_session *s, void (*cb)(void *user, int cur_lay
     s->layer_cb_user = user;
 }
 
+int lfm_session_completed_layers(const lfm_session *s, int *n_layers_out) {
+    if (!s || !s->e || !s->e->m) return 0;
+    int nl = s->e->m->cfg.n_layer;
+    if (n_layers_out) *n_layers_out = nl;
+    if (!s->e->gpu) return 0;
+    return lfm_gpu_completed_layers(s->e->gpu, nl);
+}
+
 static double interp_pp4(int n, double t128, double t256, double t512, double t1024) {
     if (n <= 0) return t128;
     if (n < 128) {
@@ -628,6 +636,10 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                             f16_env_ok &&
                             f->n >= e->gpu_min_n && f->n >= 32 && !e->fp16 &&
                             c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % 64) == 0 && (FF % 64) == 0;
+    const char *ev_env = getenv("LFMX_GPU_EVENTS");
+    const int gpu_layer_events = (gpu_pipe || gpu_sys_f16) && f->n > 1 && !f->conv_snaps && f->s &&
+                                 (f->s->layer_cb || (ev_env && *ev_env == '1'));
+    if (gpu_layer_events) lfm_gpu_events_reset(e->gpu, c->n_layer);
     if (gpu_sys_f16) {
         const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
         const int gdn_on_gpu = (!f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0'));
@@ -735,11 +747,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
             lfm_gpu_fused_add_rmsnorm_scale_f16(e->gpu, e->x, E, b2, E, L->post_ffn_norm, next_w, e->ha, E, f->n, E, c->eps, out_scale);
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
-            if (f->n > 1 && !f->conv_snaps && f->s &&
-                (f->s->layer_cb && ((l & 3) == 3 || l + 1 == c->n_layer || (f->s->abort_flag && *f->s->abort_flag)))) {
-                lfm_gpu_sync(e->gpu);
-                f->s->layer_cb(f->s->layer_cb_user, l + 1, c->n_layer);
-            }
+            if (gpu_layer_events) lfm_gpu_signal_layer(e->gpu, l);
         }
         lfm_gpu_sync(e->gpu);
         PT(mm_ffn);
@@ -900,9 +908,9 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
         }
         const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
         ops_postnorm_res_scale(f, b2, E, L->post_ffn_norm, out_scale); PT(postnorm);
-        if (f->n > 1 && !f->conv_snaps && f->s &&
-            (f->s->layer_cb && (!gpu_pipe || (l & 3) == 3 || l + 1 == c->n_layer || (f->s->abort_flag && *f->s->abort_flag)))) {
-            if (gpu_pipe) lfm_gpu_sync(e->gpu);
+        if (gpu_layer_events) {
+            lfm_gpu_signal_layer(e->gpu, l);
+        } else if (!gpu_pipe && f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
             f->s->layer_cb(f->s->layer_cb_user, l + 1, c->n_layer);
         }
     }

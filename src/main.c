@@ -97,12 +97,12 @@ static void usage_run(FILE *f) {
         "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
         "  -n TOKENS            Number of tokens to generate (default: 32)\n\n"
         "Sampling Options:\n"
-        "      --temp inherit|FLOAT           Sampling temperature; 0 = greedy argmax (default: inherit)\n"
-        "      --top-k, --topk inherit|INT    Top-K sampling cutoff; 0 = disabled (default: inherit)\n"
-        "      --top-p, --topp inherit|FLOAT  Top-P cumulative probability; 1.0 = disabled (default: inherit)\n"
-        "      --min-p, --minp inherit|FLOAT  Min-P probability threshold; 0.0 = disabled (default: inherit)\n"
-        "      --repeat-penalty inherit|FLOAT Repetition penalty; 1.0 = disabled (default: inherit)\n"
-        "      --repeat-last-n inherit|INT    Window of recent tokens to penalize (default: inherit)\n"
+        "      --temp inherit|off|FLOAT           Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
+        "      --top-k, --topk inherit|off|INT    Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
+        "      --top-p, --topp inherit|off|FLOAT  Top-P cumulative probability; off/1.0 = disabled (default: inherit)\n"
+        "      --min-p, --minp inherit|off|FLOAT  Min-P probability threshold; off/0.0 = disabled (default: inherit)\n"
+        "      --repeat-penalty inherit|off|FLOAT Repetition penalty; off/1.0 = disabled (default: inherit)\n"
+        "      --repeat-last-n inherit|off|INT    Window of recent tokens to penalize; off/0 = disabled (default: inherit)\n"
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
@@ -137,12 +137,12 @@ static void usage_chat(FILE *f) {
         "      --think, --no-think Enable <think> reasoning traces by default (default: --think)\n"
         "      --raw, --no-raw  Output raw tool calls and responses without minimal UI (default: --no-raw)\n\n"
         "Sampling Options:\n"
-        "      --temp inherit|FLOAT           Sampling temperature; 0 = greedy argmax (default: inherit)\n"
-        "      --top-k, --topk inherit|INT    Top-K sampling cutoff; 0 = disabled (default: inherit)\n"
-        "      --top-p, --topp inherit|FLOAT  Top-P cumulative probability; 1.0 = disabled (default: inherit)\n"
-        "      --min-p, --minp inherit|FLOAT  Min-P probability threshold; 0.0 = disabled (default: inherit)\n"
-        "      --repeat-penalty inherit|FLOAT Repetition penalty; 1.0 = disabled (default: inherit)\n"
-        "      --repeat-last-n inherit|INT    Window of recent tokens to penalize (default: inherit)\n"
+        "      --temp inherit|off|FLOAT           Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
+        "      --top-k, --topk inherit|off|INT    Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
+        "      --top-p, --topp inherit|off|FLOAT  Top-P cumulative probability; off/1.0 = disabled (default: inherit)\n"
+        "      --min-p, --minp inherit|off|FLOAT  Min-P probability threshold; off/0.0 = disabled (default: inherit)\n"
+        "      --repeat-penalty inherit|off|FLOAT Repetition penalty; off/1.0 = disabled (default: inherit)\n"
+        "      --repeat-last-n inherit|off|INT    Window of recent tokens to penalize; off/0 = disabled (default: inherit)\n"
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
@@ -197,12 +197,12 @@ static void usage_serve(FILE *f) {
         "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n"
         "  -v, --verbose, --no-verbose Detailed conversation sizes, speeds, and live progress (default: --no-verbose)\n\n"
         "Default Sampling Options:\n"
-        "      --temp inherit|FLOAT            Sampling temperature; 0 = greedy argmax (default: inherit)\n"
-        "      --top-k, --topk inherit|INT     Top-K sampling cutoff; 0 = disabled (default: inherit)\n"
-        "      --top-p, --topp inherit|FLOAT   Top-P cumulative probability; 1.0 = disabled (default: inherit)\n"
-        "      --min-p, --minp inherit|FLOAT   Min-P probability threshold; 0.0 = disabled (default: inherit)\n"
-        "      --repeat-penalty inherit|FLOAT  Repetition penalty; 1.0 = disabled (default: inherit)\n"
-        "      --repeat-last-n inherit|INT     Window of recent tokens to penalize (default: inherit)\n"
+        "      --temp inherit|off|FLOAT            Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
+        "      --top-k, --topk inherit|off|INT     Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
+        "      --top-p, --topp inherit|off|FLOAT   Top-P cumulative probability; off/1.0 = disabled (default: inherit)\n"
+        "      --min-p, --minp inherit|off|FLOAT   Min-P probability threshold; off/0.0 = disabled (default: inherit)\n"
+        "      --repeat-penalty inherit|off|FLOAT  Repetition penalty; off/1.0 = disabled (default: inherit)\n"
+        "      --repeat-last-n inherit|off|INT     Window of recent tokens to penalize; off/0 = disabled (default: inherit)\n"
         "      --seed UINT64                   RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS    Max context length (default: inherit)\n"
@@ -270,12 +270,12 @@ static void usage_debug_tps(FILE *f) {
         "      --no-min-think       Disable minimum thinking token floor\n"
         "      --header, --no-header Print CSV header row on stdout (default: --header)\n\n"
         "Sampling Options:\n"
-        "      --temp inherit|FLOAT           Sampling temperature; 0 = greedy argmax (default: inherit)\n"
-        "      --top-k, --topk inherit|INT    Top-K sampling cutoff; 0 = disabled (default: inherit)\n"
-        "      --top-p, --topp inherit|FLOAT  Top-P cumulative probability; 1.0 = disabled (default: inherit)\n"
-        "      --min-p, --minp inherit|FLOAT  Min-P probability threshold; 0.0 = disabled (default: inherit)\n"
-        "      --repeat-penalty inherit|FLOAT Repetition penalty; 1.0 = disabled (default: inherit)\n"
-        "      --repeat-last-n inherit|INT    Window of recent tokens to penalize (default: inherit)\n"
+        "      --temp inherit|off|FLOAT           Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
+        "      --top-k, --topk inherit|off|INT    Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
+        "      --top-p, --topp inherit|off|FLOAT  Top-P cumulative probability; off/1.0 = disabled (default: inherit)\n"
+        "      --min-p, --minp inherit|off|FLOAT  Min-P probability threshold; off/0.0 = disabled (default: inherit)\n"
+        "      --repeat-penalty inherit|off|FLOAT Repetition penalty; off/1.0 = disabled (default: inherit)\n"
+        "      --repeat-last-n inherit|off|INT    Window of recent tokens to penalize; off/0 = disabled (default: inherit)\n"
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
@@ -501,15 +501,19 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--depth")) o->depth = v;
         else if (!strcmp(opt, "--temp")) {
             if (!strcasecmp(v, "inherit")) { o->has_temp = 0; o->temp = -1.0f; }
+            else if (!strcasecmp(v, "off")) { o->has_temp = 1; o->temp = 0.0f; }
             else { o->temp = (float)atof(v); o->has_temp = 1; }
         }
-        else if (!strcmp(opt, "--top-k") || !strcmp(opt, "--topk")) o->topk = !strcasecmp(v, "inherit") ? -1 : atoi(v);
-        else if (!strcmp(opt, "--top-p") || !strcmp(opt, "--topp")) o->topp = !strcasecmp(v, "inherit") ? -1.0f : (float)atof(v);
-        else if (!strcmp(opt, "--min-p") || !strcmp(opt, "--minp")) o->minp = !strcasecmp(v, "inherit") ? -1.0f : (float)atof(v);
+        else if (!strcmp(opt, "--top-k") || !strcmp(opt, "--topk"))
+            o->topk = !strcasecmp(v, "inherit") ? -1 : (!strcasecmp(v, "off") ? 0 : atoi(v));
+        else if (!strcmp(opt, "--top-p") || !strcmp(opt, "--topp"))
+            o->topp = !strcasecmp(v, "inherit") ? -1.0f : (!strcasecmp(v, "off") ? 1.0f : (float)atof(v));
+        else if (!strcmp(opt, "--min-p") || !strcmp(opt, "--minp"))
+            o->minp = !strcasecmp(v, "inherit") ? -1.0f : (!strcasecmp(v, "off") ? 0.0f : (float)atof(v));
         else if (!strcmp(opt, "--repeat-penalty") || !strcmp(opt, "--repeat_penalty") || !strcmp(opt, "--repeat-pen"))
-            o->repeat_penalty = !strcasecmp(v, "inherit") ? -1.0f : (float)atof(v);
+            o->repeat_penalty = !strcasecmp(v, "inherit") ? -1.0f : (!strcasecmp(v, "off") ? 1.0f : (float)atof(v));
         else if (!strcmp(opt, "--repeat-last-n") || !strcmp(opt, "--repeat_last_n") || !strcmp(opt, "--penalty-last-n"))
-            o->penalty_last_n = !strcasecmp(v, "inherit") ? -1 : atoi(v);
+            o->penalty_last_n = !strcasecmp(v, "inherit") ? -1 : (!strcasecmp(v, "off") ? 0 : atoi(v));
         else if (!strcmp(opt, "--seed")) o->seed = strtoull(v, NULL, 10);
         else if (!strcmp(opt, "--host")) o->host = v;
         else if (!strcmp(opt, "-P") || !strcmp(opt, "--port")) o->port = atoi(v);
@@ -628,14 +632,15 @@ void opts_resolve_sampling(const lfm_model *m, const opts *o, float fallback_tem
                            int *ctx_out, float *temp_out, int *topk_out,
                            float *topp_out, float *minp_out,
                            float *repeat_pen_out, int *penalty_last_n_out) {
+    (void)fallback_temp;
     const lfm_config *c = m ? &m->cfg : NULL;
     if (ctx_out) *ctx_out = (o->ctx > 0) ? o->ctx : (c ? c->n_ctx : 0);
-    if (temp_out) *temp_out = o->has_temp ? o->temp : ((c && c->has_def_temp) ? c->def_temp : fallback_temp);
-    if (topk_out) *topk_out = (o->topk >= 0) ? o->topk : ((c && c->has_def_topk) ? c->def_topk : 50);
+    if (temp_out) *temp_out = o->has_temp ? o->temp : ((c && c->has_def_temp) ? c->def_temp : 0.0f);
+    if (topk_out) *topk_out = (o->topk >= 0) ? o->topk : ((c && c->has_def_topk) ? c->def_topk : 0);
     if (topp_out) *topp_out = (o->topp >= 0.0f) ? o->topp : ((c && c->has_def_topp) ? c->def_topp : 1.0f);
     if (minp_out) *minp_out = (o->minp >= 0.0f) ? o->minp : ((c && c->has_def_minp) ? c->def_minp : 0.0f);
-    if (repeat_pen_out) *repeat_pen_out = (o->repeat_penalty > 0.0f) ? o->repeat_penalty : ((c && c->has_def_repeat_penalty) ? c->def_repeat_penalty : 1.1f);
-    if (penalty_last_n_out) *penalty_last_n_out = (o->penalty_last_n >= 0) ? o->penalty_last_n : ((c && c->has_def_penalty_last_n) ? c->def_penalty_last_n : 64);
+    if (repeat_pen_out) *repeat_pen_out = (o->repeat_penalty > 0.0f) ? o->repeat_penalty : ((c && c->has_def_repeat_penalty) ? c->def_repeat_penalty : 1.0f);
+    if (penalty_last_n_out) *penalty_last_n_out = (o->penalty_last_n >= 0) ? o->penalty_last_n : ((c && c->has_def_penalty_last_n) ? c->def_penalty_last_n : 0);
 }
 
 static int cmd_serve(lfm_model *m, const opts *o) {

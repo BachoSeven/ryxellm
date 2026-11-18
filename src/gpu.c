@@ -30,6 +30,13 @@ typedef ze_result_t (*pfn_zeKernelCreate)(ze_module_handle_t, const ze_kernel_de
 typedef ze_result_t (*pfn_zeKernelDestroy)(ze_kernel_handle_t);
 typedef ze_result_t (*pfn_zeKernelSetGroupSize)(ze_kernel_handle_t, uint32_t, uint32_t, uint32_t);
 typedef ze_result_t (*pfn_zeKernelSetArgumentValue)(ze_kernel_handle_t, uint32_t, size_t, const void *);
+typedef ze_result_t (*pfn_zeEventPoolCreate)(ze_context_handle_t, const ze_event_pool_desc_t *, uint32_t, ze_device_handle_t *, ze_event_pool_handle_t *);
+typedef ze_result_t (*pfn_zeEventPoolDestroy)(ze_event_pool_handle_t);
+typedef ze_result_t (*pfn_zeEventCreate)(ze_event_pool_handle_t, const ze_event_desc_t *, ze_event_handle_t *);
+typedef ze_result_t (*pfn_zeEventDestroy)(ze_event_handle_t);
+typedef ze_result_t (*pfn_zeEventHostReset)(ze_event_handle_t);
+typedef ze_result_t (*pfn_zeEventQueryStatus)(ze_event_handle_t);
+typedef ze_result_t (*pfn_zeCommandListAppendSignalEvent)(ze_command_list_handle_t, ze_event_handle_t);
 
 static struct {
     int ok;
@@ -57,6 +64,13 @@ static struct {
     pfn_zeKernelDestroy KernelDestroy;
     pfn_zeKernelSetGroupSize KernelSetGroupSize;
     pfn_zeKernelSetArgumentValue KernelSetArgumentValue;
+    pfn_zeEventPoolCreate EventPoolCreate;
+    pfn_zeEventPoolDestroy EventPoolDestroy;
+    pfn_zeEventCreate EventCreate;
+    pfn_zeEventDestroy EventDestroy;
+    pfn_zeEventHostReset EventHostReset;
+    pfn_zeEventQueryStatus EventQueryStatus;
+    pfn_zeCommandListAppendSignalEvent CommandListAppendSignalEvent;
 } g_ze;
 
 static pthread_once_t g_ze_once = PTHREAD_ONCE_INIT;
@@ -93,6 +107,8 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_gdn_l2;
     ze_kernel_handle_t krn_gdn_rec;
     ze_kernel_handle_t krn_gdn_norm;
+    ze_event_pool_handle_t ev_pool;
+    ze_event_handle_t ev[LFM_MAX_LAYERS];
 };
 
 static int env_explicitly_off(void) {
@@ -117,6 +133,13 @@ static void ze_global_init(void) {
     LOAD(CommandListAppendLaunchKernel); LOAD(CommandListAppendBarrier); LOAD(CommandListHostSynchronize);
     LOAD(KernelCreate); LOAD(KernelDestroy); LOAD(KernelSetGroupSize); LOAD(KernelSetArgumentValue);
 #undef LOAD
+    *(void **)(&g_ze.EventPoolCreate) = dlsym(lib, "zeEventPoolCreate");
+    *(void **)(&g_ze.EventPoolDestroy) = dlsym(lib, "zeEventPoolDestroy");
+    *(void **)(&g_ze.EventCreate) = dlsym(lib, "zeEventCreate");
+    *(void **)(&g_ze.EventDestroy) = dlsym(lib, "zeEventDestroy");
+    *(void **)(&g_ze.EventHostReset) = dlsym(lib, "zeEventHostReset");
+    *(void **)(&g_ze.EventQueryStatus) = dlsym(lib, "zeEventQueryStatus");
+    *(void **)(&g_ze.CommandListAppendSignalEvent) = dlsym(lib, "zeCommandListAppendSignalEvent");
 
     if (g_ze.Init(ZE_INIT_FLAG_GPU_ONLY) != ZE_RESULT_SUCCESS) return;
     uint32_t ndrv = 0;
@@ -343,6 +366,28 @@ lfm_gpu *lfm_gpu_new(void) {
             return NULL;
         }
     }
+    if (g_ze.EventPoolCreate && g_ze.EventPoolDestroy && g_ze.EventCreate &&
+        g_ze.EventDestroy && g_ze.EventHostReset && g_ze.EventQueryStatus &&
+        g_ze.CommandListAppendSignalEvent) {
+        ze_event_pool_desc_t epd = {
+            .stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
+            .flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE,
+            .count = LFM_MAX_LAYERS
+        };
+        if (g_ze.EventPoolCreate(g_ze.ctx, &epd, 1, &g_ze.dev, &g->ev_pool) == ZE_RESULT_SUCCESS) {
+            for (int i = 0; i < LFM_MAX_LAYERS; i++) {
+                ze_event_desc_t ed = {
+                    .stype = ZE_STRUCTURE_TYPE_EVENT_DESC,
+                    .index = (uint32_t)i,
+                    .signal = ZE_EVENT_SCOPE_FLAG_HOST,
+                    .wait = ZE_EVENT_SCOPE_FLAG_HOST
+                };
+                if (g_ze.EventCreate(g->ev_pool, &ed, &g->ev[i]) != ZE_RESULT_SUCCESS) {
+                    g->ev[i] = NULL;
+                }
+            }
+        }
+    }
     return g;
 }
 
@@ -389,8 +434,37 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_gdn_l2)         g_ze.KernelDestroy(g->krn_gdn_l2);
     if (g->krn_gdn_rec)        g_ze.KernelDestroy(g->krn_gdn_rec);
     if (g->krn_gdn_norm)       g_ze.KernelDestroy(g->krn_gdn_norm);
+    for (int i = 0; i < LFM_MAX_LAYERS; i++) {
+        if (g->ev[i] && g_ze.EventDestroy) g_ze.EventDestroy(g->ev[i]);
+    }
+    if (g->ev_pool && g_ze.EventPoolDestroy) g_ze.EventPoolDestroy(g->ev_pool);
     if (g->cl)    g_ze.CommandListDestroy(g->cl);
     free(g);
+}
+
+void lfm_gpu_events_reset(lfm_gpu *g, int n) {
+    if (!g || !g->ev_pool || !g_ze.EventHostReset) return;
+    if (n > LFM_MAX_LAYERS) n = LFM_MAX_LAYERS;
+    for (int i = 0; i < n; i++) {
+        if (g->ev[i]) (void)g_ze.EventHostReset(g->ev[i]);
+    }
+}
+
+void lfm_gpu_signal_layer(lfm_gpu *g, int layer) {
+    if (!g || layer < 0 || layer >= LFM_MAX_LAYERS || !g->ev[layer] || !g_ze.CommandListAppendSignalEvent) return;
+    (void)g_ze.CommandListAppendSignalEvent(g->cl, g->ev[layer]);
+}
+
+int lfm_gpu_completed_layers(lfm_gpu *g, int n) {
+    if (!g || !g->ev_pool || !g_ze.EventQueryStatus) return 0;
+    if (n > LFM_MAX_LAYERS) n = LFM_MAX_LAYERS;
+    int done = 0;
+    for (int i = 0; i < n; i++) {
+        if (!g->ev[i]) break;
+        if (g_ze.EventQueryStatus(g->ev[i]) == ZE_RESULT_SUCCESS) done = i + 1;
+        else break;
+    }
+    return done;
 }
 
 int lfm_gpu_sync(lfm_gpu *g) {
@@ -1365,6 +1439,9 @@ int lfm_gpu_gdn_norm_gate(lfm_gpu *g, const float *o, int ld_o,
     (void)out_f32; (void)ld_f32; (void)qa_out; (void)qstride; (void)n_tok; (void)H_v; (void)S; (void)eps;
     return -1;
 }
+void lfm_gpu_events_reset(lfm_gpu *g, int n) { (void)g; (void)n; }
+void lfm_gpu_signal_layer(lfm_gpu *g, int layer) { (void)g; (void)layer; }
+int  lfm_gpu_completed_layers(lfm_gpu *g, int n) { (void)g; (void)n; return 0; }
 
 #endif /* LFMX_HAVE_GPU */
 

@@ -381,6 +381,7 @@ typedef struct {
     int turn_block0;
     int n_pending_tools;
     int pp_toks;
+    int pp_chunk_off, pp_chunk_n;
     double t0, t1;
     int ui_ctx_pos;
     int worker_done;
@@ -868,6 +869,16 @@ static void push_ev_pp_prog(chat_ev_q *q, int cur, int total, int ctx_pos, doubl
     push_ev_pp_prog_ex(q, cur, total, ctx_pos, t0, (double)cur);
 }
 
+static void push_ev_pp_prog_chunk(chat_ev_q *q, int cur, int total, int ctx_pos, double t0,
+                                  int chunk_off, int chunk_n) {
+    if (!q) return;
+    chat_ev_node *n = ev_alloc(CEV_PP_PROGRESS);
+    if (!n) return;
+    n->a = cur; n->b = total; n->c = chunk_n; n->spec_draft = chunk_off;
+    n->ctx_pos = ctx_pos; n->d0 = t0; n->d1 = (double)cur;
+    chat_ev_q_push(q, n);
+}
+
 static void push_ev_gen_begin(chat_ev_q *q, int pp_toks, int ctx_pos, double t0, double t1) {
     chat_ev_node *n = ev_alloc(CEV_GEN_BEGIN);
     if (!n) return;
@@ -1053,6 +1064,7 @@ static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char 
         layer_pp_ctx lctx = { q, off, total_toks, cn, t0 };
         if (emit_pp && cn > 1) {
             lfm_session_set_layer_cb(s, on_layer_pp_w, &lctx);
+            push_ev_pp_prog_chunk(q, off, total_toks, pos_start + off, t0, off, cn);
         }
         rc = lfm_forward(s, all_ids + off, cn, cur_lg);
         lfm_session_set_layer_cb(s, NULL, NULL);
@@ -1850,12 +1862,25 @@ static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_nod
     fflush(stdout);
 }
 
+static void ui_poll_gpu_pp(chat_ui_turn_state *ui, const lfm_session *s) {
+    if (!ui || ui->lf.type != FOOTER_PP || ui->pp_chunk_n <= 0) return;
+    int nl = 0;
+    int dl = lfm_session_completed_layers(s, &nl);
+    if (dl > 0 && nl > 0) {
+        int cur = ui->pp_chunk_off + (int)(((double)ui->pp_chunk_n * (double)dl) / (double)nl + 0.5);
+        if (cur > ui->lf.u.pp.total) cur = ui->lf.u.pp.total;
+        if (cur > ui->lf.u.pp.cur) ui->lf.u.pp.cur = cur;
+    }
+}
+
 static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     chat_renderer *r = &ui->cs->r;
     chat_log *log = &ui->cs->log;
     switch (ev->type) {
     case CEV_PP_PROGRESS:
         if (ev->ctx_pos > 0) ui->ui_ctx_pos = ev->ctx_pos;
+        ui->pp_chunk_off = ev->spec_draft;
+        ui->pp_chunk_n = ev->c;
         ui->lf.type = FOOTER_PP;
         ui->lf.u.pp.cur = ev->a;
         ui->lf.u.pp.total = ev->b;
@@ -2832,10 +2857,12 @@ int cmd_chat(lfm_model *m, const opts *o) {
                     if (n_toggle > 0) {
                         for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
                         cs.r.st.disp_mode = cs.r.mode;
+                        ui_poll_gpu_pp(&ui, s);
                         live_footer_render(&ui.lf, &cs.r.st);
                     } else if (ui.lf.type == FOOTER_PP && ui.lf.u.pp.drawn) {
                         double tn = now();
                         if (tn - cs.r.st.t_last_stat >= 0.08) {
+                            ui_poll_gpu_pp(&ui, s);
                             live_footer_render(&ui.lf, &cs.r.st);
                         }
                     }
@@ -2843,6 +2870,12 @@ int cmd_chat(lfm_model *m, const opts *o) {
                     for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
                     cs.r.st.disp_mode = cs.r.mode;
                     chat_renderer_redraw(&cs, &ui);
+                } else if (ui.lf.type == FOOTER_PP && ui.lf.u.pp.drawn) {
+                    double tn = now();
+                    if (tn - cs.r.st.t_last_stat >= 0.08) {
+                        ui_poll_gpu_pp(&ui, s);
+                        live_footer_render(&ui.lf, &cs.r.st);
+                    }
                 } else if (ui.lf.type == FOOTER_GEN) {
                     double tn = now();
                     if (tn - cs.r.st.t_last_stat >= 0.08) {
