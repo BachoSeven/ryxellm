@@ -314,7 +314,7 @@ static void chat_emit_token_text(chat_streamer *st, chat_log *log, const char *b
                 log_add_text(log, after, (int)(buf + bl - after));
             }
         }
-        fflush(stdout);
+        if (*streamer_global_sync_depth() == 0) fflush(stdout);
     }
 }
 
@@ -1914,15 +1914,18 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         r->st.spec_accept = ev->spec_accept;
         r->st.mtp_draft = ev->mtp_draft;
         r->st.mtp_accept = ev->mtp_accept;
+        int prev_lines = r->st.total_lines;
+        if (ui->tty) streamer_sync_begin(&r->st);
         chat_emit_token_text(&r->st, log, ev->text, ev->text_len, ev->b, ev->c);
         if (!ev->b && !(ui->n_pending_tools > 0 && is_all_whitespace(ev->text, ev->text_len))) {
             ui->lf.u.gen.on_cur_line = 0;
         }
         if (ui->tty) {
             double tn = now();
-            if (ev->a == 0 || tn - r->st.t_last_stat >= 0.08) {
+            if (ev->a == 0 || r->st.total_lines != prev_lines || tn - r->st.t_last_stat >= 0.08) {
                 live_footer_render(&ui->lf, &r->st);
             }
+            streamer_sync_end(&r->st);
         }
         break;
     case CEV_STATS_TICK:
@@ -1964,6 +1967,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         if (!r->st.raw && ui->tty) {
             ui->lf.u.gen.on_cur_line = 1;
             if (tb) {
+                streamer_sync_begin(&r->st);
                 tool_renderer_init(&tb->u.tool.tr, &r->st);
                 tb->u.tool.tr.in_flight = 1;
                 if (ev->text && ev->text_len > 0) {
@@ -1972,6 +1976,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
                 if (ui->lf.type == FOOTER_GEN) {
                     live_footer_render(&ui->lf, &r->st);
                 }
+                streamer_sync_end(&r->st);
             }
         } else {
             ui_emit_raw_tool_chunk(ui, ev->text, ev->text_len);
@@ -1983,10 +1988,12 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         chat_block *tb = chat_log_active_tool(log);
         if (!r->st.raw && ui->tty) {
             if (tb && ev->text) {
+                streamer_sync_begin(&r->st);
                 tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
                 if (ui->lf.type == FOOTER_GEN) {
                     live_footer_render(&ui->lf, &r->st);
                 }
+                streamer_sync_end(&r->st);
             }
         } else {
             ui_emit_raw_tool_chunk(ui, ev->text2, ev->text2_len);
@@ -2001,6 +2008,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
             tool_call_copy(&tb->u.tool.tc, &ev->tc);
             tool_call_copy(&tb->u.tool.tr.tc, &ev->tc);
             if (!r->st.raw && ui->tty) {
+                streamer_sync_begin(&r->st);
                 int tlines = tool_renderer_render(&tb->u.tool.tr);
                 r->st.total_lines += tlines;
                 r->st.conv_lines += tlines;
@@ -2011,6 +2019,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
                 if (ui->lf.type == FOOTER_GEN) {
                     live_footer_render(&ui->lf, &r->st);
                 }
+                streamer_sync_end(&r->st);
             }
             ui->n_pending_tools++;
         } else {
@@ -2076,6 +2085,7 @@ typedef struct {
     volatile sig_atomic_t abort_flag;
     int n_staged_copy;
     int turn_start_idx;
+    int keep_turn;
 } active_turn_t;
 
 static void join_pending_turn(active_turn_t **pt, lfm_session *s, chat_state *cs,
@@ -2098,7 +2108,7 @@ static void join_pending_turn(active_turn_t **pt, lfm_session *s, chat_state *cs
     *n_staged = t->n_staged_copy;
     if (t->wargs.outcome != TURN_OUTCOME_ABORTED_PREFILL &&
         t->wargs.outcome != TURN_OUTCOME_ERR_PREFILL) {
-        if (keep_turn) {
+        if (keep_turn && t->keep_turn) {
             chat_log_push_turn(&cs->log, t->turn_start_idx);
             LFM_DA_RESERVE(*history, *cap_hist, *n_hist + 1);
             if (*n_hist < *cap_hist && *history) {
@@ -2299,7 +2309,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
                     fflush(stdout);
                     _exit(130);
                 }
-                join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
+                join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
                 free(line);
                 fputc('\n', stdout);
                 break;
@@ -2308,7 +2318,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             size_t lcap = 0;
             ssize_t ll = getline(&line, &lcap, stdin);
             if (g_stop || ll < 0) {
-                join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
+                join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
                 free(line);
                 break;
             }
@@ -2584,7 +2594,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             continue;
         }
 
-        join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
+        join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
 
         int turn_start_idx = cs.log.n_blocks;
         log_add_user(&cs.log, line);
@@ -2750,11 +2760,12 @@ int cmd_chat(lfm_model *m, const opts *o) {
                         fflush(stdout);
                     }
                 } else if (abort_stage == 1) {
-                    /* Stage 2: aggressive abort, roll back turn, return to fresh prompt */
+                    /* Stage 2: aggressive abort; keep completed turn blocks, drop only active/last tool call */
                     abort_stage = 2;
                     turn->abort_flag = 2;
                     last_aggressive_abort_t = now();
                     ui_aggressive_abort = 1;
+                    turn->keep_turn = ui.in_gen_phase ? 1 : 0;
                     if (tty) {
                         int active_extra = 0;
                         if (ui.in_gen_phase) {
@@ -2768,7 +2779,21 @@ int cmd_chat(lfm_model *m, const opts *o) {
                             }
                         }
                         cs.r.extra_up += active_extra;
-                        chat_log_truncate(&cs.log, turn_start_idx);
+                        if (!ui.in_gen_phase) {
+                            chat_log_truncate(&cs.log, turn_start_idx);
+                        } else {
+                            if (ui.in_tool_call || ui.lf.type == FOOTER_PP) {
+                                for (int bi = cs.log.n_blocks - 1; bi >= turn_start_idx; bi--) {
+                                    if (cs.log.blocks[bi].type == BLK_TOOL) {
+                                        chat_log_truncate(&cs.log, bi);
+                                        break;
+                                    }
+                                }
+                            } else if (cs.r.st.in_think && cs.r.st.think_buf && cs.r.st.think_len > 0) {
+                                log_add_think(&cs.log, cs.r.st.think_buf, cs.r.st.think_len, 0.0);
+                            }
+                            log_add_notice(&cs.log, "[aborted]", 0);
+                        }
                         free(cs.r.st.think_buf);
                         cs.r.st.think_buf = NULL;
                         cs.r.st.in_think = 0;

@@ -454,7 +454,7 @@ void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0,
     fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s]%s %d/%d @ %.1f tok/s | ctx %d/%d%s]\033[0m\0338",
             bar, time_part, cur, total, speed, ctx_pos, max_ctx, stop_part);
     streamer_reapply_styles(st);
-    fprintf(stderr, "\033]0;lfmolith chat [pp %d/%d%s | %.1f tok/s]\007", cur, total, time_part, speed);
+    fprintf(st->out, "\033]0;lfmolith chat [pp %d/%d%s | %.1f tok/s]\007", cur, total, time_part, speed);
     streamer_sync_end(st);
     st->t_last_stat = tn;
 }
@@ -503,7 +503,7 @@ void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
                                  : "\0337\033[0m\r\n\033[2K\033[2m%s\033[0m\0338",
             fbuf);
     streamer_reapply_styles(st);
-    fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
+    fprintf(st->out, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
     streamer_sync_end(st);
     st->t_last_stat = tn;
 }
@@ -809,7 +809,7 @@ static void render_think_live_footer(chat_streamer *st, double tn) {
         }
     }
     fprintf(st->out, "\033[2m%s\033[0m", fbuf);
-    fprintf(stderr, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
+    fprintf(st->out, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
     streamer_sync_end(st);
     st->t_last_stat = tn;
 }
