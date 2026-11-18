@@ -857,6 +857,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                 if (pr) lfm_gpu_sync(e->gpu);
                 PT(qk_prep);
                 float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
+                f->qstride = hd_l / QK;
                 lfm_gpu_attn_flash_q8(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
                                       b2, hd_l, NULL, e->qa, f->qstride,
                                       f->pos0, c->window[l], f->s->cap_a[a], sc,
