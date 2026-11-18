@@ -333,6 +333,26 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
     if (gguf_get_u32(g, key, &u) && u > 0) c->ssm_dt_rank = (int)u;
     snprintf(key, sizeof key, "%s.ssm.inner_size", arch);
     if (gguf_get_u32(g, key, &u) && u > 0) c->ssm_d_inner = (int)u;
+
+    /* Sampling defaults from GGUF general.sampling.* */
+    if (gguf_get_f32(g, "general.sampling.temp", &f) && f >= 0.0f) {
+        c->def_temp = f; c->has_def_temp = 1;
+    }
+    if (gguf_get_u32(g, "general.sampling.top_k", &u)) {
+        c->def_topk = (int)u; c->has_def_topk = 1;
+    }
+    if (gguf_get_f32(g, "general.sampling.top_p", &f) && f >= 0.0f) {
+        c->def_topp = f; c->has_def_topp = 1;
+    }
+    if (gguf_get_f32(g, "general.sampling.min_p", &f) && f >= 0.0f) {
+        c->def_minp = f; c->has_def_minp = 1;
+    }
+    if (gguf_get_f32(g, "general.sampling.penalty_repeat", &f) && f > 0.0f) {
+        c->def_repeat_penalty = f; c->has_def_repeat_penalty = 1;
+    }
+    if (gguf_get_u32(g, "general.sampling.penalty_last_n", &u)) {
+        c->def_penalty_last_n = (int)u; c->has_def_penalty_last_n = 1;
+    }
 }
 
 static qmat mk(const gguf_file *g, int l, const char *suffix) {

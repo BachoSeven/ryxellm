@@ -2135,8 +2135,9 @@ static void join_pending_turn(active_turn_t **pt, lfm_session *s, chat_state *cs
 int cmd_chat(lfm_model *m, const opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
-    int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
-    float temp = o->has_temp ? o->temp : 0.1f;
+    int ctx, topk, penalty_last_n;
+    float temp, topp, minp, repeat_penalty;
+    opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
     int think = o->think;
     int raw = o->raw;
     const int V = m->cfg.n_vocab;
@@ -2167,7 +2168,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
             fprintf(stderr, "%s\n", imsg);
     }
     lfm_sampler sp;
-    lfm_sampler_init(&sp, temp, o->topk, o->topp, o->minp, o->repeat_penalty, o->penalty_last_n, o->seed);
+    lfm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, o->seed);
 
     int tty = isatty(STDIN_FILENO);
     make_nonblock_pipe(g_sig_pipe);
@@ -2251,7 +2252,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
     if (tty) {
         snprintf(cs.r.banner_prefix, sizeof cs.r.banner_prefix,
                  "lfmolith chat [%s, %d threads, ctx %d, temp %g, top-p %g, top-k %d, repeat-pen %g",
-                 lfm_engine_kernel(e), lfm_engine_threads(e), ctx, temp, o->topp, o->topk, o->repeat_penalty);
+                 lfm_engine_kernel(e), lfm_engine_threads(e), ctx, temp, topp, topk, repeat_penalty);
         chat_print_banner(&cs.r, cs.r.cols);
         fflush(stdout);
         cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, cs.r.cols);

@@ -45,5 +45,9 @@ lfm_chat_style model_chat_style(const lfm_model *m);
 const char *chat_user_open(const lfm_chat_fmt *fmt);
 const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think);
 const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think);
+void opts_resolve_sampling(const lfm_model *m, const opts *o, float fallback_temp,
+                           int *ctx_out, float *temp_out, int *topk_out,
+                           float *topp_out, float *minp_out,
+                           float *repeat_pen_out, int *penalty_last_n_out);
 
 #endif

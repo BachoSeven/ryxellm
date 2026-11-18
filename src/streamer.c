@@ -449,12 +449,15 @@ void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0,
         snprintf(time_part, sizeof time_part, " %.1fs/~%.1fs", dt, est_total_s);
     }
     const char *stop_part = st->stopping ? " | stopping... (Ctrl+C to abort)" : "";
+    char spd_part[32];
+    if (cur > 0 && measured_tps > 0.0) snprintf(spd_part, sizeof spd_part, "%.1f", speed);
+    else                               snprintf(spd_part, sizeof spd_part, "~%.1f", speed);
 
     streamer_sync_begin(st);
-    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s]%s %d/%d @ %.1f tok/s | ctx %d/%d%s]\033[0m\0338",
-            bar, time_part, cur, total, speed, ctx_pos, max_ctx, stop_part);
+    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s]%s %d/%d @ %s tok/s | ctx %d/%d%s]\033[0m\0338",
+            bar, time_part, cur, total, spd_part, ctx_pos, max_ctx, stop_part);
     streamer_reapply_styles(st);
-    fprintf(st->out, "\033]0;lfmolith chat [pp %d/%d%s | %.1f tok/s]\007", cur, total, time_part, speed);
+    fprintf(st->out, "\033]0;lfmolith chat [pp %d/%d%s | %s tok/s]\007", cur, total, time_part, spd_part);
     streamer_sync_end(st);
     st->t_last_stat = tn;
 }

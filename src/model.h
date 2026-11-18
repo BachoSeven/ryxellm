@@ -37,6 +37,10 @@ typedef struct {
     float rope_base_swa;              /* RoPE base for SWA layers  [ASSUMED unless metadata present] */
     /* provenance of unverified values: 1 = read from GGUF metadata, 0 = default guess */
     int eps_from_meta, base_from_meta, base_swa_from_meta, window_from_meta, swa_pattern_from_meta, ctx_from_meta;
+    /* optional sampling defaults from GGUF general.sampling.* metadata */
+    float def_temp, def_topp, def_minp, def_repeat_penalty;
+    int   def_topk, def_penalty_last_n;
+    int   has_def_temp, has_def_topk, has_def_topp, has_def_minp, has_def_repeat_penalty, has_def_penalty_last_n;
 } lfm_config;
 
 static inline int lfm_layer_kv_head(const lfm_config *c, int l) {

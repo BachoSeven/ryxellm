@@ -521,9 +521,10 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         return 1;
     }
 
-    int ctx = o->ctx > 0 ? o->ctx : m->cfg.n_ctx;
+    int ctx, topk, penalty_last_n;
+    float temp, topp, minp, repeat_penalty;
+    opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
     int max_tokens = o->has_n ? o->n : (o->ids ? 32 : 0);
-    float temp = o->has_temp ? o->temp : 0.1f;
     int think = o->think;
     int has_tools = (tk && o->tools && !strcmp(o->tools, "read"));
     const int V = m->cfg.n_vocab;
@@ -543,7 +544,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     }
 
     lfm_sampler sp;
-    lfm_sampler_init(&sp, temp, o->topk, o->topp, o->minp, o->repeat_penalty, o->penalty_last_n, o->seed);
+    lfm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, o->seed);
 
     struct sigaction sa = { 0 };
     sa.sa_handler = on_sigint;
