@@ -88,12 +88,12 @@ int main(void) {
     printf("   Intel Arc Level Zero FlashAttention Microbenchmark (lfm_gpu_attn_flash)       \n");
     printf("=================================================================================\n");
 
-    enum { MAX_TOK = 1024, MAX_H = 16, MAX_KV = 8, MAX_D = 512 };
+    enum { MAX_TOK = 1024, MAX_POS = 2048, MAX_H = 16, MAX_KV = 8, MAX_D = 512 };
     int ig_q = 0, ig_g = 0, ig_kc = 0, ig_vc = 0, ig_out = 0;
     float *q      = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * MAX_D * sizeof(float), 64, &ig_q);
     float *gate   = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * sizeof(float), 64, &ig_g);
-    uint16_t *kc  = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_kc);
-    uint16_t *vc  = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_vc);
+    uint16_t *kc  = lfm_gpu_alloc_host((size_t)MAX_POS * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_kc);
+    uint16_t *vc  = lfm_gpu_alloc_host((size_t)MAX_POS * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_vc);
     float *out    = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * MAX_D * sizeof(float), 64, &ig_out);
     float *out_ref = malloc((size_t)64 * MAX_H * MAX_D * sizeof(float));
 
@@ -106,7 +106,7 @@ int main(void) {
         rnd = rnd * 6364136223846793005ull + 1442695040888963407ull;
         gate[i] = (float)((int8_t)(rnd >> 24)) * 0.05f;
     }
-    for (size_t i = 0; i < (size_t)MAX_TOK * MAX_KV * MAX_D; i++) {
+    for (size_t i = 0; i < (size_t)MAX_POS * MAX_KV * MAX_D; i++) {
         rnd = rnd * 6364136223846793005ull + 1442695040888963407ull;
         kc[i] = lf_f32_to_f16((float)((int8_t)(rnd >> 24)) * 0.02f);
         rnd = rnd * 6364136223846793005ull + 1442695040888963407ull;
@@ -117,15 +117,17 @@ int main(void) {
         { 128, 16, 4,    0, "D=128 H=16 KV=4 (full)" },
         { 256, 16, 4,    0, "D=256 H=16 KV=4 (Qwen3.5)" },
         { 256, 16, 8,    0, "D=256 H=16 KV=8 (Gemma-4 full)" },
+        { 256, 16, 8,  512, "D=256 H=16 KV=8 (Gemma-4 SWA=512)" },
         { 256, 16, 8, 1024, "D=256 H=16 KV=8 (Gemma-4 SWA=1024)" },
         { 512, 16, 8,    0, "D=512 H=16 KV=8 (Gemma-4 glob)" },
     };
     const int n_shapes = (int)(sizeof(shapes) / sizeof(shapes[0]));
-    const int n_list[2] = { 512, 1024 };
+    const int n_list[] = { 128, 256, 512, 1024 };
+    const int pos_list[] = { 0, 512, 1024 };
 
-    printf("%-36s | %-6s | %-10s | %-10s | %-10s\n",
-           "Shape", "n_tok", "Time (ms)", "TFLOP/s", "Max Err");
-    printf("---------------------------------------------------------------------------------\n");
+    printf("%-36s | %-5s | %-5s | %-9s | %-9s | %-10s\n",
+           "Shape", "depth", "n_tok", "Time (ms)", "TFLOP/s", "Max Err");
+    printf("-------------------------------------------------------------------------------------------\n");
 
     for (int si = 0; si < n_shapes; si++) {
         int D   = shapes[si].D;
@@ -135,43 +137,47 @@ int main(void) {
         float scale = 1.0f / sqrtf((float)D);
         int ld_q = H * D, ld_out = H * D;
 
-        int ref_toks = 64;
-        cpu_attn_reference(q, ld_q, kc, vc, gate, H, out_ref, ld_out,
-                           0, win, MAX_TOK, scale, ref_toks, H, KV, D);
+        for (int pi = 0; pi < 3; pi++) {
+            int pos0 = pos_list[pi];
+            int ref_toks = 64;
+            cpu_attn_reference(q, ld_q, kc, vc, gate, H, out_ref, ld_out,
+                               pos0, win, MAX_POS, scale, ref_toks, H, KV, D);
 
-        for (int ni = 0; ni < 2; ni++) {
-            int n_tok = n_list[ni];
-            double total_flops = 0.0;
-            for (int t = 0; t < n_tok; t++) {
-                int k_start = (win > 0 && t + 1 > win) ? t + 1 - win : 0;
-                int k_len = t + 1 - k_start;
-                total_flops += 4.0 * (double)D * (double)k_len * (double)H;
-            }
+            for (int ni = 0; ni < 4; ni++) {
+                int n_tok = n_list[ni];
+                double total_flops = 0.0;
+                for (int t = 0; t < n_tok; t++) {
+                    int p = pos0 + t;
+                    int k_start = (win > 0 && p + 1 > win) ? p + 1 - win : 0;
+                    int k_len = p + 1 - k_start;
+                    total_flops += 4.0 * (double)D * (double)k_len * (double)H;
+                }
 
-            for (int w = 0; w < 3; w++) {
-                lfm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
-                                   0, win, MAX_TOK, scale, n_tok, H, KV, D);
-                lfm_gpu_sync(g);
-            }
+                for (int w = 0; w < 2; w++) {
+                    lfm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
+                                       pos0, win, MAX_POS, scale, n_tok, H, KV, D);
+                    lfm_gpu_sync(g);
+                }
 
-            float max_err = 0.0f;
-            for (size_t i = 0; i < (size_t)ref_toks * H * D; i++) {
-                float err = fabsf(out[i] - out_ref[i]);
-                if (err > max_err) max_err = err;
-            }
+                float max_err = 0.0f;
+                for (size_t i = 0; i < (size_t)ref_toks * H * D; i++) {
+                    float err = fabsf(out[i] - out_ref[i]);
+                    if (err > max_err) max_err = err;
+                }
 
-            double best_s = 1e9;
-            for (int r = 0; r < 5; r++) {
-                double t0 = get_time_sec();
-                lfm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
-                                   0, win, MAX_TOK, scale, n_tok, H, KV, D);
-                lfm_gpu_sync(g);
-                double dt = get_time_sec() - t0;
-                if (dt < best_s) best_s = dt;
+                double best_s = 1e9;
+                for (int r = 0; r < 3; r++) {
+                    double t0 = get_time_sec();
+                    lfm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
+                                       pos0, win, MAX_POS, scale, n_tok, H, KV, D);
+                    lfm_gpu_sync(g);
+                    double dt = get_time_sec() - t0;
+                    if (dt < best_s) best_s = dt;
+                }
+                double tflops = (total_flops / best_s) * 1e-12;
+                printf("%-36s | %5d | %5d | %6.3f ms | %6.2f T | %.3e\n",
+                       shapes[si].name, pos0, n_tok, best_s * 1e3, tflops, max_err);
             }
-            double tflops = (total_flops / best_s) * 1e-12;
-            printf("%-36s | %6d | %7.3f ms | %7.2f T | %.3e\n",
-                   shapes[si].name, n_tok, best_s * 1e3, tflops, max_err);
         }
     }
 

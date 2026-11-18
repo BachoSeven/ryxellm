@@ -119,6 +119,13 @@ int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
                        float *out, int ld_out, void *out_f16,
                        int pos0, int win, int cap_a, float scale,
                        int n_tok, int H, int KV, int D);
+int lfm_gpu_attn_flash_q8(lfm_gpu *g, const float *q, int ld_q,
+                          const void *kc, const void *vc,
+                          const float *gate, int ld_gate,
+                          float *out, int ld_out, void *out_f16,
+                          void *out_q8, int qstride,
+                          int pos0, int win, int cap_a, float scale,
+                          int n_tok, int H, int KV, int D);
 int lfm_gpu_split_q_gate(lfm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
                          int n_tok, int H, int D);
 int lfm_gpu_gdn_prep_alpha_beta(lfm_gpu *g, const void *ha, int ld_ha,

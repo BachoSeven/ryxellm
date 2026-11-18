@@ -789,6 +789,25 @@ static inline void store_q8_block4(float4 v, int lane, __global uchar *out_bytes
     }
 }
 
+static inline void store_q8_block_4x8(float v0, float v1, float v2, float v3, int lane, __global uchar *out_bytes) {
+    float lmax = fmax(fmax(fabs(v0), fabs(v1)), fmax(fabs(v2), fabs(v3)));
+    float d    = sub_group_reduce_max(lmax) / 127.0f;
+    float id   = d != 0.0f ? (1.0f / d) : 0.0f;
+    char q0 = convert_char_rte(v0 * id);
+    char q1 = convert_char_rte(v1 * id);
+    char q2 = convert_char_rte(v2 * id);
+    char q3 = convert_char_rte(v3 * id);
+    int sig = sub_group_reduce_add((int)q0 + (int)q1 + (int)q2 + (int)q3);
+    out_bytes[6 +      lane] = as_uchar(q0);
+    out_bytes[6 +  8 + lane] = as_uchar(q1);
+    out_bytes[6 + 16 + lane] = as_uchar(q2);
+    out_bytes[6 + 24 + lane] = as_uchar(q3);
+    if (lane == 0) {
+        *(__global float *)out_bytes       = d;
+        *(__global short *)(out_bytes + 4) = (short)sig;
+    }
+}
+
 __attribute__((intel_reqd_sub_group_size(8)))
 __kernel void rmsnorm_quant(
     __global const float *x, int ldx,
@@ -2216,7 +2235,8 @@ __kernel void attn_flash_xmx(
     __global float *out, int ld_out,
     __global half *out_f16,
     int pos0, int win, int cap_a, float scale,
-    int n_tok, int H, int KV, int D)
+    int n_tok, int H, int KV, int D,
+    __global uchar *out_q8, int qstride_bytes)
 {
     __local uint k_slm[2][8][8][8];
     __local uint v_slm[16][8][8];
@@ -2379,6 +2399,23 @@ __kernel void attn_flash_xmx(
             int elem_gate = (gate && ld_gate > H);
             __global const float *gptr = elem_gate ? (gate + (size_t)t * ld_gate + (size_t)h * 2 * D + D) : 0;
 
+            if (out_q8) {
+                __global uchar *qb = out_q8 + (size_t)t * qstride_bytes + (size_t)((h * D) >> 5) * 40;
+                #pragma unroll
+                for (int b = 0; b < 4; b++) {
+                    float v0 = ((float *)&out_acc[b * 4 + 0])[r] * sc_base;
+                    float v1 = ((float *)&out_acc[b * 4 + 1])[r] * sc_base;
+                    float v2 = ((float *)&out_acc[b * 4 + 2])[r] * sc_base;
+                    float v3 = ((float *)&out_acc[b * 4 + 3])[r] * sc_base;
+                    if (elem_gate) {
+                        v0 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 0) * 8 + lane]));
+                        v1 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 1) * 8 + lane]));
+                        v2 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 2) * 8 + lane]));
+                        v3 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 3) * 8 + lane]));
+                    }
+                    store_q8_block_4x8(v0, v1, v2, v3, lane, qb + (size_t)b * 40);
+                }
+            }
             if (out_f16) {
                 __global half *out_h = out_f16 + (size_t)t * ld_out + (size_t)h * D;
                 #pragma unroll
@@ -3161,7 +3198,8 @@ __kernel void attn_flash_xmx_d256(
     __global float *out, int ld_out,
     __global half *out_f16,
     int pos0, int win, int cap_a, float scale,
-    int n_tok, int H, int KV, int D, int heads_per_wg)
+    int n_tok, int H, int KV, int D, int heads_per_wg,
+    __global uchar *out_q8, int qstride_bytes)
 {
     __local uint  k_slm[2][16][8][8];
     __local uint  v_slm[32][8][8];
@@ -3325,6 +3363,23 @@ __kernel void attn_flash_xmx_d256(
             float sc_base = (gate && ld_gate == H) ? (inv_l * native_recip(1.0f + native_exp(-gate[(size_t)t * ld_gate + h]))) : inv_l;
             int elem_gate = (gate && ld_gate > H);
             __global const float *gptr = elem_gate ? (gate + (size_t)t * ld_gate + (size_t)h * 512 + 256 + d_off) : 0;
+            if (out_q8) {
+                __global uchar *qb = out_q8 + (size_t)t * qstride_bytes + (size_t)((h * 256 + d_off) >> 5) * 40;
+                #pragma unroll
+                for (int b = 0; b < 4; b++) {
+                    float v0 = ((float *)&out_acc[b * 4 + 0])[r] * sc_base;
+                    float v1 = ((float *)&out_acc[b * 4 + 1])[r] * sc_base;
+                    float v2 = ((float *)&out_acc[b * 4 + 2])[r] * sc_base;
+                    float v3 = ((float *)&out_acc[b * 4 + 3])[r] * sc_base;
+                    if (elem_gate) {
+                        v0 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 0) * 8 + lane]));
+                        v1 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 1) * 8 + lane]));
+                        v2 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 2) * 8 + lane]));
+                        v3 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 3) * 8 + lane]));
+                    }
+                    store_q8_block_4x8(v0, v1, v2, v3, lane, qb + (size_t)b * 40);
+                }
+            }
             if (out_f16) {
                 __global half *out_h = out_f16 + (size_t)t * ld_out + (size_t)h * 256 + d_off;
                 #pragma unroll
@@ -3356,7 +3411,8 @@ __kernel void attn_flash_xmx_d512(
     __global float *out, int ld_out,
     __global half *out_f16,
     int pos0, int win, int cap_a, float scale,
-    int n_tok, int H, int KV, int D, int heads_per_wg)
+    int n_tok, int H, int KV, int D, int heads_per_wg,
+    __global uchar *out_q8, int qstride_bytes)
 {
     __local uint  k_slm[2][32][8][8];
     __local uint  v_slm[64][8][8];
@@ -3522,6 +3578,23 @@ __kernel void attn_flash_xmx_d512(
             float sc_base = (gate && ld_gate == H) ? (inv_l * native_recip(1.0f + native_exp(-gate[(size_t)t * ld_gate + h]))) : inv_l;
             int elem_gate = (gate && ld_gate > H);
             __global const float *gptr = elem_gate ? (gate + (size_t)t * ld_gate + (size_t)h * 1024 + 512 + d_off) : 0;
+            if (out_q8) {
+                __global uchar *qb = out_q8 + (size_t)t * qstride_bytes + (size_t)((h * 512 + d_off) >> 5) * 40;
+                #pragma unroll
+                for (int b = 0; b < 4; b++) {
+                    float v0 = ((float *)&out_acc[b * 4 + 0])[r] * sc_base;
+                    float v1 = ((float *)&out_acc[b * 4 + 1])[r] * sc_base;
+                    float v2 = ((float *)&out_acc[b * 4 + 2])[r] * sc_base;
+                    float v3 = ((float *)&out_acc[b * 4 + 3])[r] * sc_base;
+                    if (elem_gate) {
+                        v0 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 0) * 8 + lane]));
+                        v1 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 1) * 8 + lane]));
+                        v2 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 2) * 8 + lane]));
+                        v3 *= native_recip(1.0f + native_exp(-gptr[(b * 4 + 3) * 8 + lane]));
+                    }
+                    store_q8_block_4x8(v0, v1, v2, v3, lane, qb + (size_t)b * 40);
+                }
+            }
             if (out_f16) {
                 __global half *out_h = out_f16 + (size_t)t * ld_out + (size_t)h * 512 + d_off;
                 #pragma unroll

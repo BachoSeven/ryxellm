@@ -857,9 +857,10 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                 if (pr) lfm_gpu_sync(e->gpu);
                 PT(qk_prep);
                 float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
-                lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
-                                   b2, hd_l, NULL, f->pos0, c->window[l], f->s->cap_a[a], sc,
-                                   f->n, c->n_head, kv_l, d_l);
+                lfm_gpu_attn_flash_q8(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
+                                      b2, hd_l, NULL, e->qa, f->qstride,
+                                      f->pos0, c->window[l], f->s->cap_a[a], sc,
+                                      f->n, c->n_head, kv_l, d_l);
                 if (pr) lfm_gpu_sync(e->gpu);
                 if (c->window[l]) PT(attn_swa); else PT(attn_glob);
             } else {
@@ -871,8 +872,8 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                 ops_qk_prep(f, q_ptr, b1, v_in); PT(qk_prep);
                 ops_attention_ex(f, q_ptr, g_in, ld_gate, b2);
                 if (c->window[l]) PT(attn_swa); else PT(attn_glob);
+                ops_quant(f, b2, hd_l, hd_l);
             }
-            ops_quant(f, b2, hd_l, hd_l);
             if (pr && gpu_pipe) lfm_gpu_sync(e->gpu);
             PT(norm_q);
             mm_task t2[] = { { &L->o, b0, E } };
