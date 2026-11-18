@@ -108,6 +108,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `src/synth.c`, `src/synth.h` | Synthetic GGUF writer (`full` and `tiny` layouts for tests and benchmarks) |
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
+| `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
 | `tests/` | 11 C suites + Python tests: layout, quant/pool, GGUF robustness, tokenizer, engine/GPU invariants, reference oracle, tools, streamer, HTTP server, spec decode, vision |
 
 ## Notes & License

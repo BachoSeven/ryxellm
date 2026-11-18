@@ -252,6 +252,30 @@ static void test_abort(void) {
     lfm_engine_free(e);
 }
 
+static void test_all_pos_logits(void) {
+    const int vocab = M.cfg.n_vocab;
+    const int N = 16;
+    int32_t prompt[16];
+    for (int i = 0; i < N; i++) prompt[i] = (i * 7 + 3) % (vocab - 3) + 3;
+
+    lfm_engine *e1 = mk_engine(1, 0);
+    lfm_session *s1 = lfm_session_new(e1, 64);
+    float *all_lg = malloc(sizeof(float) * (size_t)N * (size_t)vocab);
+    CHECK(lfm_forward_spec(s1, prompt, N, all_lg, NULL) == 0);
+
+    lfm_engine *e2 = mk_engine(1, 0);
+    lfm_session *s2 = lfm_session_new(e2, 64);
+    float *step_lg = malloc(sizeof(float) * (size_t)vocab);
+    for (int i = 0; i < N; i++) {
+        CHECK(lfm_forward(s2, &prompt[i], 1, step_lg) == 0);
+        CHECK_MSG(same(all_lg + (size_t)i * (size_t)vocab, step_lg), "all_pos logit mismatch vs 1-tok step");
+    }
+    free(all_lg);
+    free(step_lg);
+    lfm_session_free(s1); lfm_engine_free(e1);
+    lfm_session_free(s2); lfm_engine_free(e2);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -259,7 +283,7 @@ int main(void) {
     make_tokens();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
-    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch(); test_abort();
+    test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch(); test_abort(); test_all_pos_logits();
     lfm_model_close(&M); remove(PATH);
     DONE("test_engine");
 }

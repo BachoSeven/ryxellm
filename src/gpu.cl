@@ -1211,15 +1211,15 @@ __kernel void attn_qk_prep(
                 float8 s2 = fma(x0, x0, x1 * x1);
                 sum += s2.s0 + s2.s1 + s2.s2 + s2.s3 + s2.s4 + s2.s5 + s2.s6 + s2.s7;
             }
-            inv_rms = rsqrt(sub_group_reduce_add(sum) * inv_d + eps);
+            inv_rms = 1.0f / sqrt(sub_group_reduce_add(sum) * inv_d + eps);
         }
         if (rd == D) {
             for (int c = 0; c < nc; c++) {
                 int i0 = c * 64 + lane * 8;
                 int i1 = i0 + h2;
                 float8 a  = (float)p * vload8(0, ifreq + i0);
-                float8 cs = native_cos(a);
-                float8 sn = native_sin(a);
+                float8 cs = cos(a);
+                float8 sn = sin(a);
                 float8 x0 = vload8(0, qh + i0);
                 float8 x1 = vload8(0, qh + i1);
                 if (q_norm) {
@@ -1244,8 +1244,8 @@ __kernel void attn_qk_prep(
                 if (i0 < r2) {
                     int i1 = i0 + r2;
                     float8 a  = (float)p * vload8(0, ifreq + i0);
-                    float8 cs = native_cos(a);
-                    float8 sn = native_sin(a);
+                    float8 cs = cos(a);
+                    float8 sn = sin(a);
                     float8 x0 = vload8(0, qh + i0);
                     float8 x1 = vload8(0, qh + i1);
                     vstore8(fma(x0, cs, -x1 * sn), 0, qh + i0);
@@ -1270,7 +1270,7 @@ __kernel void attn_qk_prep(
                 float8 s2 = fma(k0, k0, k1 * k1);
                 sum += s2.s0 + s2.s1 + s2.s2 + s2.s3 + s2.s4 + s2.s5 + s2.s6 + s2.s7;
             }
-            inv_rms = rsqrt(sub_group_reduce_add(sum) * inv_d + eps);
+            inv_rms = 1.0f / sqrt(sub_group_reduce_add(sum) * inv_d + eps);
         }
         float inv_v_rms = 1.0f;
         if (v_norm) {
@@ -1282,7 +1282,7 @@ __kernel void attn_qk_prep(
                 float8 s2 = fma(v0, v0, v1 * v1);
                 vsum += s2.s0 + s2.s1 + s2.s2 + s2.s3 + s2.s4 + s2.s5 + s2.s6 + s2.s7;
             }
-            inv_v_rms = rsqrt(sub_group_reduce_add(vsum) * inv_d + eps);
+            inv_v_rms = 1.0f / sqrt(sub_group_reduce_add(vsum) * inv_d + eps);
         }
         const size_t off = ((size_t)slot * KV + kvh) * D;
         if (rd == D) {
@@ -1290,8 +1290,8 @@ __kernel void attn_qk_prep(
                 int i0 = c * 64 + lane * 8;
                 int i1 = i0 + h2;
                 float8 a  = (float)p * vload8(0, ifreq + i0);
-                float8 cs = native_cos(a);
-                float8 sn = native_sin(a);
+                float8 cs = cos(a);
+                float8 sn = sin(a);
                 float8 k0 = vload8(0, kh + i0);
                 float8 k1 = vload8(0, kh + i1);
                 if (k_norm) {
@@ -1324,8 +1324,8 @@ __kernel void attn_qk_prep(
                 if (i0 < r2) {
                     int i1 = i0 + r2;
                     float8 a  = (float)p * vload8(0, ifreq + i0);
-                    float8 cs = native_cos(a);
-                    float8 sn = native_sin(a);
+                    float8 cs = cos(a);
+                    float8 sn = sin(a);
                     float8 k0 = convert_float8(vload8(0, kc + off + i0));
                     float8 k1 = convert_float8(vload8(0, kc + off + i1));
                     vstore8(convert_half8(fma(k0, cs, -k1 * sn)), 0, kc + off + i0);

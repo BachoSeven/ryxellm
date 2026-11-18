@@ -37,6 +37,9 @@ size_t       lfm_session_state_bytes(const lfm_session *s);   /* allocated KV + 
  * On error the session is unchanged. */
 void lfm_session_set_abort(lfm_session *s, const volatile sig_atomic_t *abort_flag);
 void lfm_session_set_layer_cb(lfm_session *s, void (*cb)(void *user, int cur_layer, int n_layers), void *user);
+void lfm_session_set_trace(lfm_session *s, int trace_pos,
+                           void (*cb)(void *user, int layer, const char *tag, const float *vec, int len),
+                           void *user);
 int  lfm_session_completed_layers(const lfm_session *s, int *n_layers_out);
 double lfm_estimate_pp_tps(const lfm_model *m, const lfm_engine *e, int pp_toks, int depth);
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);

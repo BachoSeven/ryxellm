@@ -1,11 +1,14 @@
 .worktrees/
 build/
 build-asan/
+build-cov/
 bin/
+docs/verify/.cache/
 
 models
 
 tools/mkgguf
+tools/sycl_diverge
 
 tests/test_layout
 tests/test_quant

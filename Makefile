@@ -45,6 +45,25 @@ bin/lfmolith: src/main.c $(OBJ) $(CLI_OBJ)
 tools/mkgguf: tools/mkgguf.c $(OBJ)
 	$(CC) $(CFLAGS) -Isrc -o $@ $^ $(LDLIBS)
 
+LLAMA_SYCL     ?=
+LLAMA_SRC      ?= $(shell test -f "$(LLAMA_SYCL)/CMakeCache.txt" && sed -n 's/^CMAKE_HOME_DIRECTORY:[^=]*=//p' "$(LLAMA_SYCL)/CMakeCache.txt" | head -n1)
+SYCL_BIN       := $(shell test -f "$(LLAMA_SYCL)/libllama.so" && echo "$(LLAMA_SYCL)" || echo "$(LLAMA_SYCL)/bin")
+ONEAPI_SETVARS ?= /opt/intel/oneapi/setvars.sh
+
+tools/sycl_diverge: tools/sycl_diverge.c $(OBJ)
+	@test -n "$(LLAMA_SYCL)" || { echo "error: pass LLAMA_SYCL=/path/to/llama.cpp/build-sycl-full"; exit 2; }
+	@test -f "$(LLAMA_SRC)/include/llama.h" || { echo "error: set LLAMA_SRC=/path/to/llama.cpp (include/llama.h not found)"; exit 2; }
+	@bash -ec '\
+	  set +u; \
+	  [ -f "$(ONEAPI_SETVARS)" ] && source "$(ONEAPI_SETVARS)" --force >/dev/null 2>&1 || true; \
+	  $(CC) $(CFLAGS) -Wno-strict-prototypes -Isrc -I"$(LLAMA_SRC)/include" -I"$(LLAMA_SRC)/ggml/include" -c $< -o build/sycl_diverge.o; \
+	  ld -r build/sycl_diverge.o $(OBJ) -o build/sycl_diverge_bundle.o; \
+	  objcopy -G main build/sycl_diverge_bundle.o; \
+	  RFLAGS="-Wl,-rpath,$(SYCL_BIN)"; \
+	  IFS=: read -ra _dirs <<< "$${LD_LIBRARY_PATH:-}"; \
+	  for _d in "$${_dirs[@]}"; do [ -d "$$_d" ] && RFLAGS="$$RFLAGS -Wl,-rpath,$$_d -L$$_d"; done; \
+	  exec $(CC) $(CFLAGS) -o $@ build/sycl_diverge_bundle.o $(LDLIBS) -L"$(SYCL_BIN)" $$RFLAGS -Wl,--allow-shlib-undefined -lllama -lggml -lggml-base'
+
 tests/%: tests/%.c tests/check.h $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $< $(OBJ) $(LDLIBS)
 
@@ -69,6 +88,36 @@ bench: $(BENCHES) bin/lfmolith tools/mkgguf
 	./bin/lfmolith bench build/synth-full.gguf --pp 128 --tg 32 --depth 0,1024,4096 -t 2 --batch 128
 
 clean:
-	rm -rf build build-asan bin lfmx tools/mkgguf $(TESTS) $(BENCHES)
+	rm -rf build build-asan build-cov bin lfmx tools/mkgguf tools/sycl_diverge $(TESTS) $(BENCHES)
 
-.PHONY: all check check-asan bench clean
+COV_DIR    = build-cov
+COV_CFLAGS = -O2 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread --coverage -fprofile-abs-path
+COV_OBJ    = $(SRC:src/%.c=$(COV_DIR)/%.o)
+COV_CLIOBJ = $(CLI_SRC:src/%.c=$(COV_DIR)/%.o)
+
+ifeq ($(USE_GPU),1)
+$(COV_DIR)/gpu.o: src/gpu.c build/gpu_spv.h $(wildcard src/*.h)
+	@mkdir -p $(COV_DIR)
+	$(CC) $(COV_CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c src/gpu.c -o $@
+endif
+
+$(COV_DIR)/%.o: src/%.c $(wildcard src/*.h)
+	@mkdir -p $(COV_DIR)
+	$(CC) $(COV_CFLAGS) -c $< -o $@
+
+bin/lfmolith-cov: $(COV_DIR)/main.o $(COV_OBJ) $(COV_CLIOBJ)
+	@mkdir -p bin
+	$(CC) $(COV_CFLAGS) -o $@ $^ $(LDLIBS)
+
+coverage-bin: bin/lfmolith-cov
+
+coverage-reset:
+	rm -f $(COV_DIR)/*.gcda $(COV_DIR)/tests/*.gcda
+
+check-cov: bin/lfmolith-cov
+	@mkdir -p $(COV_DIR)/tests
+	@set -e; for t in $(notdir $(TESTS)); do \
+		$(CC) $(COV_CFLAGS) -o $(COV_DIR)/tests/$$t tests/$$t.c $(COV_OBJ) $(LDLIBS); \
+		./$(COV_DIR)/tests/$$t; done
+
+.PHONY: all check check-asan bench clean coverage-bin coverage-reset check-cov

@@ -69,6 +69,9 @@ struct lfm_session {
     const volatile sig_atomic_t *abort_flag;
     void (*layer_cb)(void *user, int cur_layer, int n_layers);
     void *layer_cb_user;
+    int trace_pos;
+    void (*trace_cb)(void *user, int layer, const char *tag, const float *vec, int len);
+    void *trace_user;
     /* Speculative MTP runtime state */
     int mtp_on;
     int mtp_cap, mtp_pos;
