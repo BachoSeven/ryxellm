@@ -607,10 +607,10 @@ __kernel void gemm_q4_xmx_slm64(
     ADAPTIVE_SWIZZLE_WG_T_R(wg_t, wg_r, nb);
     SELECT_TASK(wg_r);
 
-    const int sg_id = get_sub_group_id();       /* 0..7 */
+    const int sg_id = get_sub_group_id();       /* 0..15 */
     const int lane  = get_sub_group_local_id(); /* 0..7 */
-    const int lid   = sg_id * 8 + lane;         /* 0..63 */
-    const int g0    = (local_wg * 8 + sg_id) * 2;
+    const int lid   = sg_id * 8 + lane;         /* 0..127 */
+    const int g0    = (local_wg * 16 + sg_id) * 2;
     const int tb    = wg_t * 64;
     const int valid_g0 = (g0 * 8 < out_rows);
     const int valid_g1 = (g0 * 8 + 8 < out_rows);
@@ -649,7 +649,7 @@ __kernel void gemm_q4_xmx_slm64(
 
     for (int b0 = 0; b0 < nb; b0 += 8) {
         const int bk = nb - b0 < 8 ? nb - b0 : 8;
-        for (int idx = lid; idx < 512; idx += 64) {
+        for (int idx = lid; idx < 512; idx += 128) {
             int bi = idx & 7, ti = idx >> 3;
             int tile = ti >> 3, tm = ti & 7;
             int qoff = (tile << 6) | (tm << 3);
@@ -869,16 +869,17 @@ __kernel void gemm_q4_gate_up_act_slm64(
     __global uchar * restrict qa_out,
     int qstride_out_bytes, int qstride_bytes, int n_tok, int nb, int FF, int act_type)
 {
-    __local uint  slm_q[8][512];
-    __local float slm_d[8][64];
+    __local uint slm_buf[8192];
+    __local uint  (*slm_q)[512] = (__local uint  (*)[512])slm_buf;
+    __local float (*slm_d)[64]  = (__local float (*)[64])(slm_buf + 4096);
 
     const int wg_t = (int)get_group_id(0);
     const int wg_r = (int)get_group_id(1);
 
-    const int sg_id = get_sub_group_id();       /* 0..7 */
+    const int sg_id = get_sub_group_id();       /* 0..15 */
     const int lane  = get_sub_group_local_id(); /* 0..7 */
-    const int lid   = sg_id * 8 + lane;         /* 0..63 */
-    const int g0    = wg_r * 8 + sg_id;
+    const int lid   = sg_id * 8 + lane;         /* 0..127 */
+    const int g0    = wg_r * 16 + sg_id;
     const int tb    = wg_t * 64;
     const int valid_g0 = (g0 * 8 < FF);
     const int nbt = n_tok - tb < 64 ? n_tok - tb : 64;
@@ -918,7 +919,7 @@ __kernel void gemm_q4_gate_up_act_slm64(
 
     for (int b0 = 0; b0 < nb; b0 += 8) {
         const int bk = nb - b0 < 8 ? nb - b0 : 8;
-        for (int idx = lid; idx < 512; idx += 64) {
+        for (int idx = lid; idx < 512; idx += 128) {
             int bi = idx & 7, ti = idx >> 3;
             int tile = ti >> 3, tm = ti & 7;
             int qoff = (tile << 6) | (tm << 3);
@@ -973,23 +974,23 @@ __kernel void gemm_q4_gate_up_act_slm64(
 #undef GU_PAIR
 #undef GU_STEP
 #undef UNPACK_Q4_I8
-    __local float *slm_tile = (__local float *)slm_q;
+    __local float *slm_tile = (__local float *)slm_buf;
     const int col_local  = (sg_id << 3) | lane;
-    const int col_global = (wg_r << 6) | col_local;
+    const int col_global = (wg_r << 7) | col_local;
     const int col_valid  = (col_global < FF);
 
 #define STAGE_GU_TILE8(t_base, vg, vu) do { \
     if ((t_base) < nbt) { \
         float8 _act = col_valid ? act_mul8((vg), (vu), act_type) : (float8)0.0f; \
-        __local float *sp = &slm_tile[((t_base) << 6) | col_local]; \
-        sp[0 * 64] = _act.s0; \
-        if ((t_base) + 1 < nbt) sp[1 * 64] = _act.s1; \
-        if ((t_base) + 2 < nbt) sp[2 * 64] = _act.s2; \
-        if ((t_base) + 3 < nbt) sp[3 * 64] = _act.s3; \
-        if ((t_base) + 4 < nbt) sp[4 * 64] = _act.s4; \
-        if ((t_base) + 5 < nbt) sp[5 * 64] = _act.s5; \
-        if ((t_base) + 6 < nbt) sp[6 * 64] = _act.s6; \
-        if ((t_base) + 7 < nbt) sp[7 * 64] = _act.s7; \
+        __local float *sp = &slm_tile[((t_base) << 7) | col_local]; \
+        sp[0 * 128] = _act.s0; \
+        if ((t_base) + 1 < nbt) sp[1 * 128] = _act.s1; \
+        if ((t_base) + 2 < nbt) sp[2 * 128] = _act.s2; \
+        if ((t_base) + 3 < nbt) sp[3 * 128] = _act.s3; \
+        if ((t_base) + 4 < nbt) sp[4 * 128] = _act.s4; \
+        if ((t_base) + 5 < nbt) sp[5 * 128] = _act.s5; \
+        if ((t_base) + 6 < nbt) sp[6 * 128] = _act.s6; \
+        if ((t_base) + 7 < nbt) sp[7 * 128] = _act.s7; \
     } \
 } while (0)
 
@@ -1005,13 +1006,13 @@ __kernel void gemm_q4_gate_up_act_slm64(
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const int n_blks_wg = nbt << 1;
-    for (int idx = sg_id; idx < n_blks_wg; idx += 8) {
-        const int tm  = idx >> 1;
-        const int b   = idx & 1;
-        const int blk = (wg_r << 1) + b;
+    const int n_blks_wg = nbt << 2;
+    for (int idx = sg_id; idx < n_blks_wg; idx += 16) {
+        const int tm  = idx >> 2;
+        const int b   = idx & 3;
+        const int blk = (wg_r << 2) + b;
         if ((blk << 5) < FF) {
-            float4 v = vload4(0, &slm_tile[(tm << 6) | (b << 5) | (lane << 2)]);
+            float4 v = vload4(0, &slm_tile[(tm << 7) | (b << 5) | (lane << 2)]);
             store_q8_block4(v, lane, qa_out + (size_t)(tb + tm) * qstride_out_bytes + (size_t)blk * 40);
         }
     }
@@ -2958,7 +2959,7 @@ __kernel void gemm_##SUFFIX##_xmx_slm##NT_TOK( \
     const int sg_id = get_sub_group_id(); \
     const int lane  = get_sub_group_local_id(); \
     const int lid   = sg_id * 8 + lane; \
-    const int g0    = (local_wg * 8 + sg_id) * 2; \
+    const int g0    = (local_wg * ((NT_TOK) == 64 ? 16 : 8) + sg_id) * 2; \
     const int tb    = _sw_t * (NT_TOK); \
     const int valid_g0 = (g0 * 8 < out_rows); \
     const int valid_g1 = (g0 * 8 + 8 < out_rows); \
@@ -2972,7 +2973,7 @@ __kernel void gemm_##SUFFIX##_xmx_slm##NT_TOK( \
     float8 s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f, s14 = 0.0f, s15 = 0.0f, s16 = 0.0f, s17 = 0.0f; \
     for (int b0 = 0; b0 < nb; b0 += (BK_STEP)) { \
         const int bk = nb - b0 < (BK_STEP) ? nb - b0 : (BK_STEP); \
-        for (int idx = lid; idx < (IDX_LIM); idx += 64) { \
+        for (int idx = lid; idx < (IDX_LIM); idx += ((NT_TOK) == 64 ? 128 : 64)) { \
             int bi = idx & ((BK_STEP) - 1); \
             int ti = idx >> ((BK_STEP) == 16 ? 4 : 3); \
             int tile = ti >> 3, tm = ti & 7; \
