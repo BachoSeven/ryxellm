@@ -20,7 +20,7 @@
 #endif
 
 typedef struct opts {
-    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, act_f16, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
+    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, act_f16, act_f32, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
     int ngram, ngram_n, ngram_draft, mtp, mtp_explicit, mtp_draft, n_images, image_max_size;
     int dump_tokens, all_pos, gen;
     float temp, topp, minp, repeat_penalty, mtp_p_min; uint64_t seed;

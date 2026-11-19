@@ -24,8 +24,9 @@ struct lfm_engine {
     int maxk, maxout, qstride; /* qstride = blocks per token row in qa */
     int fp16;                  /* 1 = unquantized f32 activations (precision oracle) */
     int act_f16;               /* 1 = GPU XMX FP16 activations with on-the-fly quantized weight dequant */
+    int act_f32;               /* 1 = GPU XMX F32 (split-FP16) activations with on-the-fly quantized weight dequant */
     int kv_f16, kv_f16_set;    /* 1 = FP16 attention KV cache (default, matching llama.cpp) */
-    int x_is_gpu, qa_is_gpu, b_is_gpu[4];
+    int x_is_gpu, qa_is_gpu, fa_is_gpu, b_is_gpu[4];
     float *x;                  /* [B][E] residual stream */
     block_q8 *qa;              /* [B][qstride] quantized activations */
     float *fa;                 /* [B][maxk] unquantized activations (for --fp16) */

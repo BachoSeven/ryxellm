@@ -24,19 +24,21 @@ static int imax(int a, int b) { return a > b ? a : b; }
 static void refresh_kernel_desc(lfm_engine *e) {
     if (!e) return;
     if (e->fp16) snprintf(e->kernel_desc, sizeof e->kernel_desc, "fp16");
-    else if (lfm_engine_gpu_active(e)) snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s+xmx%s", e->kernel, e->act_f16 ? "-f16a" : "");
+    else if (lfm_engine_gpu_active(e)) snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s+xmx%s",
+                                                e->kernel, e->act_f32 ? "-f32a" : (e->act_f16 ? "-f16a" : ""));
     else snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s", e->kernel);
 }
 
 static void free_scratch_buffers(float *x, int x_gpu, block_q8 *qa, int qa_gpu,
                                  void *ha, int ha_gpu, void *hb, int hb_gpu,
-                                 float *b[4], int b_gpu[4], float *fa, float *hlast, void *hq) {
+                                 float *b[4], int b_gpu[4], float *fa, int fa_gpu, float *hlast, void *hq) {
     lfm_gpu_free_host(x, x_gpu);
     lfm_gpu_free_host(qa, qa_gpu);
     if (ha) lfm_gpu_free_host(ha, ha_gpu);
     if (hb) lfm_gpu_free_host(hb, hb_gpu);
     for (int i = 0; i < 4; i++) lfm_gpu_free_host(b[i], b_gpu[i]);
-    free(fa); free(hlast); free(hq);
+    lfm_gpu_free_host(fa, fa_gpu);
+    free(hlast); free(hq);
 }
 
 static size_t engine_scratch_per_tok(const lfm_engine *e) {
@@ -63,7 +65,7 @@ static int engine_max_pow2_batch(const lfm_engine *e) {
 
 static int engine_alloc_scratch(lfm_engine *e, int batch) {
     const int E = e->m->cfg.n_embd;
-    int nx_gpu = 0, nqa_gpu = 0, nha_gpu = 0, nhb_gpu = 0, nb_gpu[4] = { 0 };
+    int nx_gpu = 0, nqa_gpu = 0, nha_gpu = 0, nhb_gpu = 0, nfa_gpu = 0, nb_gpu[4] = { 0 };
     float *nx = NULL, *nb[4] = { NULL }, *nfa = NULL, *nhlast = NULL;
     block_q8 *nqa = NULL;
     void *nha = NULL, *nhb = NULL, *nhq = NULL;
@@ -72,32 +74,33 @@ static int engine_alloc_scratch(lfm_engine *e, int batch) {
         nqa = lfm_gpu_alloc_host(sizeof(block_q8) * (size_t)batch * e->qstride, 4096, &nqa_gpu);
         nha = lfm_gpu_alloc_host(sizeof(uint16_t) * (size_t)batch * e->maxk, 4096, &nha_gpu);
         nhb = lfm_gpu_alloc_host(sizeof(uint16_t) * (size_t)batch * e->maxk, 4096, &nhb_gpu);
+        nfa = lfm_gpu_alloc_host(sizeof(float) * (size_t)batch * e->maxk, 4096, &nfa_gpu);
         for (int i = 0; i < 4; i++)
             nb[i] = lfm_gpu_alloc_host(sizeof(float) * (size_t)batch * e->maxout, 4096, &nb_gpu[i]);
     } else {
         nx  = xalloc(sizeof(float) * (size_t)batch * E);
         nqa = xalloc(sizeof(block_q8) * (size_t)batch * e->qstride);
+        nfa = xalloc(sizeof(float) * (size_t)batch * e->maxk);
         for (int i = 0; i < 4; i++) nb[i] = xalloc(sizeof(float) * (size_t)batch * e->maxout);
     }
-    nfa = xalloc(sizeof(float) * (size_t)batch * e->maxk);
     int max_h = batch > 16 ? batch : 16;
     nhlast = xalloc(sizeof(float) * (size_t)max_h * E);
     nhq = xalloc(e->hq_row * (size_t)max_h);
     if (!nx || !nqa || (e->gpu && (!nha || !nhb)) || !nb[0] || !nb[1] || !nb[2] || !nb[3] ||
         !nfa || !nhlast || !nhq) {
         free_scratch_buffers(nx, nx_gpu, nqa, nqa_gpu, nha, nha_gpu, nhb, nhb_gpu,
-                             nb, nb_gpu, nfa, nhlast, nhq);
+                             nb, nb_gpu, nfa, nfa_gpu, nhlast, nhq);
         return -1;
     }
     if (e->gpu) lfm_gpu_sync(e->gpu);
     free_scratch_buffers(e->x, e->x_is_gpu, e->qa, e->qa_is_gpu, e->ha, e->ha_is_gpu,
-                         e->hb, e->hb_is_gpu, e->b, e->b_is_gpu, e->fa, e->hlast, e->hq);
+                         e->hb, e->hb_is_gpu, e->b, e->b_is_gpu, e->fa, e->fa_is_gpu, e->hlast, e->hq);
     e->x = nx; e->x_is_gpu = nx_gpu;
     e->qa = nqa; e->qa_is_gpu = nqa_gpu;
     e->ha = nha; e->ha_is_gpu = nha_gpu;
     e->hb = nhb; e->hb_is_gpu = nhb_gpu;
     for (int i = 0; i < 4; i++) { e->b[i] = nb[i]; e->b_is_gpu[i] = nb_gpu[i]; }
-    e->fa = nfa; e->hlast = nhlast; e->hq = nhq;
+    e->fa = nfa; e->fa_is_gpu = nfa_gpu; e->hlast = nhlast; e->hq = nhq;
     e->B = batch;
     return 0;
 }
@@ -131,6 +134,8 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->m = m; e->nt = nthreads; e->kv_f16 = 1;
     const char *act_f16_env = getenv("LFMX_ACT_F16");
     e->act_f16 = (act_f16_env && *act_f16_env == '1') ? 1 : 0;
+    const char *act_f32_env = getenv("LFMX_ACT_F32");
+    e->act_f32 = (act_f32_env && *act_f32_env == '1') ? 1 : 0;
     e->gpu_mode = lfm_gpu_env_mode();
     e->gpu_min_n = lfm_gpu_min_n();
     if (m->repack_is_gpu && lfm_gpu_available()) e->gpu = lfm_gpu_new();
@@ -196,7 +201,7 @@ void lfm_engine_free(lfm_engine *e) {
     if (!e) return;
     if (e->pool) pool_destroy(e->pool);
     free_scratch_buffers(e->x, e->x_is_gpu, e->qa, e->qa_is_gpu, e->ha, e->ha_is_gpu,
-                         e->hb, e->hb_is_gpu, e->b, e->b_is_gpu, e->fa, e->hlast, e->hq);
+                         e->hb, e->hb_is_gpu, e->b, e->b_is_gpu, e->fa, e->fa_is_gpu, e->hlast, e->hq);
     if (e->gpu) lfm_gpu_free(e->gpu);
     lfm_gpu_free_host(e->inv_freq_f32, e->inv_freq_is_gpu);
     lfm_gpu_free_host(e->inv_freq_swa_f32, e->inv_freq_is_gpu);
@@ -222,6 +227,16 @@ void lfm_engine_set_act_f16(lfm_engine *e, int act_f16) {
         e->act_f16 = (env && *env == '1') ? 1 : 0;
     } else {
         e->act_f16 = act_f16 != 0;
+    }
+    refresh_kernel_desc(e);
+}
+void lfm_engine_set_act_f32(lfm_engine *e, int act_f32) {
+    if (!e) return;
+    if (act_f32 < 0) {
+        const char *env = getenv("LFMX_ACT_F32");
+        e->act_f32 = (env && *env == '1') ? 1 : 0;
+    } else {
+        e->act_f32 = act_f32 != 0;
     }
     refresh_kernel_desc(e);
 }
@@ -686,20 +701,150 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     const int f16_env_ok = is_q4_0_model ? (gpu_f16_env && *gpu_f16_env == '1')
                                          : (!gpu_f16_env || *gpu_f16_env != '0');
     const int has_trace = (f->s && f->s->trace_cb != NULL);
-    const int gpu_sys_f16 = !has_trace && !e->act_f16 &&
+    const int gpu_act_f32 = !has_trace && e->act_f32 && e->fa_is_gpu &&
+                            !f->kc_override && !f->kv_readonly &&
+                            lfm_engine_gpu_active(e) && e->gpu_mode >= 1 &&
+                            f->n >= e->gpu_min_n && !e->fp16 &&
+                            c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % QK) == 0 && (FF % QK) == 0;
+    const int gpu_sys_f16 = !has_trace && !gpu_act_f32 && !e->act_f16 &&
                             lfm_engine_gpu_active(e) && e->gpu_mode >= 1 && f->m->fp16_b_buf &&
                             f16_env_ok &&
                             f->n >= e->gpu_min_n && f->n >= 32 && !e->fp16 &&
                             c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % 64) == 0 && (FF % 64) == 0;
-    const int gpu_act_f16 = !has_trace && !gpu_sys_f16 && e->act_f16 &&
+    const int gpu_act_f16 = !has_trace && !gpu_act_f32 && !gpu_sys_f16 && e->act_f16 &&
                             !f->kc_override && !f->kv_readonly &&
                             lfm_engine_gpu_active(e) && e->gpu_mode >= 1 &&
                             f->n >= e->gpu_min_n && !e->fp16 &&
                             c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % QK) == 0 && (FF % QK) == 0;
     const char *ev_env = getenv("LFMX_GPU_EVENTS");
-    const int gpu_layer_events = (gpu_pipe || gpu_sys_f16 || gpu_act_f16) && f->n > 1 && !f->conv_snaps && f->s &&
+    const int gpu_layer_events = (gpu_pipe || gpu_sys_f16 || gpu_act_f16 || gpu_act_f32) && f->n > 1 && !f->conv_snaps && f->s &&
                                  (f->s->layer_cb || (ev_env && *ev_env == '1'));
     if (gpu_layer_events) lfm_gpu_events_reset(e->gpu, c->n_layer);
+    if (gpu_act_f32) {
+        const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
+        const int gdn_on_gpu = (!f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0'));
+        lfm_gpu_rmsnorm_f32(e->gpu, e->x, E, f->m->layer[0].attn_norm, e->fa, E, f->n, E, c->eps);
+
+        for (int l = 0; l < c->n_layer; l++) {
+            if (f->s && f->s->abort_flag &&
+                (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
+                lfm_gpu_sync(e->gpu);
+                return -3;
+            }
+            const lfm_layer *L = &f->m->layer[l];
+            f->L = L; f->layer = l;
+            float *res;
+            if (c->kind[l] == L_CONV) {
+                mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
+                lfm_gpu_mm_q_f32_async(e->gpu, t1, 1, e->fa, E, f->n);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
+                float *st = f->s->conv + (size_t)f->s->conv_idx[l] * (c->conv_k - 1) * E;
+                lfm_gpu_short_conv_f32(e->gpu, b0, 3 * E, e->fa, E, st, L->conv, f->n, E, c->conv_k);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(conv); }
+                mm_task t2[] = { { &L->out_proj, b2, E } };
+                lfm_gpu_mm_q_f32_async(e->gpu, t2, 1, e->fa, E, f->n);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
+                res = b2;
+            } else if (c->kind[l] == L_GDN) {
+                const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
+                const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
+                float *dec = b3, *bet = b3 + (size_t)f->n * Hv;
+                lfm_gpu_gdn_prep_alpha_beta_f32(e->gpu, e->fa, E, L->ssm_alpha, L->ssm_beta,
+                                                L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv);
+                mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
+                lfm_gpu_mm_q_f32_async(e->gpu, t1, 2, e->fa, E, f->n);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
+                const int gi = f->s->gdn_idx[l];
+                float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
+                float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
+                lfm_gpu_gdn_conv_silu(e->gpu, b0, CC, g_conv, L->conv_t, f->n, CC, c->conv_k);
+                lfm_gpu_gdn_l2_norm_qk(e->gpu, b0, CC, f->n, Hk, S, c->eps, 1.0f / sqrtf((float)S));
+                if (gdn_on_gpu) {
+                    lfm_gpu_gdn_recurrence(e->gpu, b0, CC, b0 + Hk * S, CC, b0 + 2 * Hk * S, CC,
+                                           dec, bet, g_st, b2, DI, f->n, Hk, Hv, S);
+                } else {
+                    lfm_gpu_sync(e->gpu);
+                    ops_gdn_step(f, b0, dec, bet, g_st, b2);
+                }
+                if (pr) { if (gdn_on_gpu) lfm_gpu_sync(e->gpu); PT(conv); }
+                lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, NULL, 0, e->fa, DI, NULL, 0, f->n, Hv, S, c->eps);
+                mm_task t2[] = { { &L->out_proj, b0, E } };
+                lfm_gpu_mm_q_f32_async(e->gpu, t2, 1, e->fa, DI, f->n);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_conv); }
+                res = b0;
+            } else {
+                const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
+                const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
+                const int q_mult = c->q_gate[l] ? 2 : 1;
+                mm_task t1[4];
+                int nt1 = 0;
+                t1[nt1++] = (mm_task){ &L->q, b0, q_mult * hd_l };
+                t1[nt1++] = (mm_task){ &L->k, b1, kvd_l };
+                if (L->v.w)    t1[nt1++] = (mm_task){ &L->v, b2, kvd_l };
+                if (L->gate.w) t1[nt1++] = (mm_task){ &L->gate, b3, c->n_head };
+                lfm_gpu_mm_q_f32_async(e->gpu, t1, nt1, e->fa, E, f->n);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_attn); }
+                int a = f->s->attn_idx[l];
+                const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
+                const float *v_in = L->v.w ? b2 : b1;
+                float *q_ptr = b0;
+                const float *g_in = L->gate.w ? b3 : NULL;
+                int ld_gate = c->n_head;
+                if (c->q_gate[l]) {
+                    lfm_gpu_split_q_gate(e->gpu, b0, 2 * hd_l, b3, hd_l, f->n, c->n_head, d_l);
+                    q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
+                }
+                const int r_dim = c->window[l] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : d_l)
+                                               : (c->rope_dim > 0 ? c->rope_dim : d_l);
+                lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
+                                          ifreq, f->s->kc[a], f->s->vc[a],
+                                          f->pos0, c->window[l], f->s->cap_a[a],
+                                          f->n, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(qk_prep); }
+                float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
+                lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
+                                   e->fa, hd_l, NULL, f->pos0, c->window[l], f->s->cap_a[a], sc,
+                                   f->n, c->n_head, kv_l, d_l);
+                if (pr) { lfm_gpu_sync(e->gpu); if (c->window[l]) PT(attn_swa); else PT(attn_glob); }
+                mm_task t2[] = { { &L->o, b0, E } };
+                lfm_gpu_mm_q_f32_async(e->gpu, t2, 1, e->fa, hd_l, f->n);
+                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_attn); }
+                res = b0;
+            }
+            const float *post_op_w = L->ffn_norm ? L->post_attn_norm : NULL;
+            const float *ffn_in_w  = L->ffn_norm ? L->ffn_norm : L->post_attn_norm;
+            lfm_gpu_fused_add_rmsnorm_f32(e->gpu, e->x, E, res, E, post_op_w, ffn_in_w, e->fa, E, f->n, E, c->eps);
+            if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
+
+            float *ffn_in = b0;
+            if (L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0) {
+                lfm_gpu_mm_q4_f32_gate_up_act_async(e->gpu, &L->ffn_gate, &L->ffn_up,
+                                                    e->fa, E, b0, FF, f->n, c->ffn_act);
+            } else {
+                mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
+                lfm_gpu_mm_q_f32_async(e->gpu, t3, 2, e->fa, E, f->n);
+                lfm_gpu_act_mul_f32(e->gpu, b0, FF, b1, FF, b3, FF, f->n, FF, c->ffn_act);
+                ffn_in = b3;
+            }
+            if (pr) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
+            mm_task t4[] = { { &L->ffn_down, b2, E } };
+            lfm_gpu_mm_q_f32_async(e->gpu, t4, 1, ffn_in, FF, f->n);
+            if (pr) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
+
+            const float *next_w = l + 1 < c->n_layer ? f->m->layer[l + 1].attn_norm : f->m->out_norm;
+            const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
+            lfm_gpu_fused_add_rmsnorm_scale_f32(e->gpu, e->x, E, b2, E, L->post_ffn_norm, next_w, e->fa, E, f->n, E, c->eps, out_scale);
+            if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
+            if (gpu_layer_events) lfm_gpu_signal_layer(e->gpu, l);
+        }
+        lfm_gpu_sync(e->gpu);
+        PT(mm_ffn);
+        if (f->s && f->s->abort_flag &&
+            (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) return -3;
+        if (logits) { ops_head(f, logits); PT(head); }
+        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
+        return 0;
+    }
     if (gpu_sys_f16 || gpu_act_f16) {
 #define GPU_MM_F16(tasks, nt, ha_ptr, ld_ha) \
         (gpu_sys_f16 ? lfm_gpu_mm_f16_async(e->gpu, (tasks), (nt), (ha_ptr), (ld_ha), f->n) \

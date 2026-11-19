@@ -645,6 +645,51 @@ static void test_gpu_quant_parity(void) {
             lfm_gpu_free_host(hb, ig_hb);
         }
 
+        int ig_fa = 0;
+        float *fa = lfm_gpu_alloc_host((size_t)70 * K * sizeof(float), 64, &ig_fa);
+        for (int i = 0; i < 70 * K; i++)
+            fa[i] = frand() * 2.0f;
+        double max_qf32 = 0.0;
+        for (int ni = 0; ni < 4; ni++) {
+            int nt = nt_list[ni];
+            CHECK_MSG(lfm_gpu_mm_q_f32(g, &task, 1, fa, K, nt) == 0, "gpu_mm_q_f32 type=%d nt=%d", tp, nt);
+            for (int t = 0; t < nt; t++) for (int r = 0; r < R; r++) {
+                double ref = 0;
+                for (int i = 0; i < K; i++)
+                    ref += (double)w_ref[r * K + i] * (double)fa[t * K + i];
+                double d = fabs((double)y_gpu[t * R + r] - ref);
+                if (d > max_qf32) max_qf32 = d;
+                CHECK_MSG(fabsf(y_gpu[t * R + r] - (float)ref) <= 1e-3f * (fabsf((float)ref) + 1.0f),
+                          "gpu_mm_q_f32 parity type=%d nt=%d t=%d r=%d gpu=%g ref=%g", tp, nt, t, r, y_gpu[t * R + r], (float)ref);
+            }
+        }
+        printf("  gpu_mm_q_f32 %s (R=%d, n=8/16/32/70): max_diff=%.3e\n", tnames[ti], R, max_qf32);
+        if (tp == GT_Q4_0) {
+            int ig_fb = 0;
+            float *fb = lfm_gpu_alloc_host((size_t)70 * R * sizeof(float), 64, &ig_fb);
+            for (int act_type = 0; act_type <= 1; act_type++) {
+                CHECK_MSG(lfm_gpu_mm_q4_f32_gate_up_act_async(g, &qm, &qm, fa, K, fb, R, 70, act_type) == 0 &&
+                          lfm_gpu_sync(g) == 0, "gpu_mm_q4_f32_gate_up_act act=%d", act_type);
+                double max_act_diff = 0.0;
+                for (int t = 0; t < 70; t++) for (int r = 0; r < R; r++) {
+                    double ref = 0;
+                    for (int i = 0; i < K; i++)
+                        ref += (double)w_ref[r * K + i] * (double)fa[t * K + i];
+                    float gv = (float)ref, uv = (float)ref, av;
+                    if (act_type == 0) av = (gv / (1.0f + expf(-gv))) * uv;
+                    else av = (0.5f * gv * (1.0f + tanhf(0.7978845608f * (gv + 0.044715f * gv * gv * gv)))) * uv;
+                    float got = fb[t * R + r];
+                    double d = fabs((double)got - (double)av);
+                    if (d > max_act_diff) max_act_diff = d;
+                    CHECK_MSG(fabsf(got - av) <= 1e-3f * (fabsf(av) + 1.0f),
+                              "gpu_mm_q4_f32_gate_up_act parity act=%d t=%d r=%d gpu=%g ref=%g", act_type, t, r, got, av);
+                }
+                printf("  gpu_mm_q4_f32_gate_up_act act=%d (R=%d, n=70): max_diff=%.3e\n", act_type, R, max_act_diff);
+            }
+            lfm_gpu_free_host(fb, ig_fb);
+        }
+        lfm_gpu_free_host(fa, ig_fa);
+
         free(w_raw);
         free(w_ref);
         lfm_gpu_free_host(rqs, ig_qs);

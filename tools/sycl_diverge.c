@@ -38,6 +38,7 @@ static void usage(FILE *f) {
         "      --gpu | --no-gpu      Enable or disable lfmolith XMX GPU (default: on)\n"
         "      --fp16 | --no-fp16    Enable or disable lfmolith FP16 reference mode (default: off)\n"
         "      --act-f16 | --no-act-f16 Enable or disable GPU XMX FP16 activation path (default: env/off)\n"
+        "      --act-f32 | --no-act-f32 Enable or disable GPU XMX F32 split-FP16 path (default: env/off)\n"
         "      --kl-thresh F         Stop when KL(oracle || lfm) > F (default: 0.50)\n"
         "      --cos-thresh F        Stop when cosine < F (default: 0.95)\n"
         "      --stop-on-top1 | --no-stop-on-top1  Also stop on any top-1 mismatch (default: off)\n"
@@ -308,7 +309,7 @@ int main(int argc, char **argv) {
     const char *ids_file = NULL;
     const char *suite = "medium";
     int chunk = 64, lfm_chunk = -1, gen = 16, ctx_len = 4096, threads = 14, ngl = 999;
-    int use_gpu = 1, fp16 = 0, act_f16 = -1, stop_on_top1 = 0, stop_on_div = 1;
+    int use_gpu = 1, fp16 = 0, act_f16 = -1, act_f32 = -1, stop_on_top1 = 0, stop_on_div = 1;
     int trace_pos = -1, trace_ref_fp16 = -1;
     double kl_thresh = 0.50, cos_thresh = 0.95;
 
@@ -321,6 +322,8 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--no-fp16")) { fp16 = 0; continue; }
         if (!strcmp(a, "--act-f16")) { act_f16 = 1; continue; }
         if (!strcmp(a, "--no-act-f16")) { act_f16 = 0; continue; }
+        if (!strcmp(a, "--act-f32")) { act_f32 = 1; continue; }
+        if (!strcmp(a, "--no-act-f32")) { act_f32 = 0; continue; }
         if (!strcmp(a, "--stop-on-top1")) { stop_on_top1 = 1; continue; }
         if (!strcmp(a, "--no-stop-on-top1")) { stop_on_top1 = 0; continue; }
         if (!strcmp(a, "--stop-on-div")) { stop_on_div = 1; continue; }
@@ -497,6 +500,7 @@ int main(int argc, char **argv) {
     if (eng) {
         lfm_engine_set_fp16(eng, fp16);
         lfm_engine_set_act_f16(eng, act_f16);
+        lfm_engine_set_act_f32(eng, act_f32);
         lfm_engine_set_gpu(eng, use_gpu ? 1 : 0);
     }
     lfm_session *ls = eng ? lfm_session_new(eng, ctx_len) : NULL;

@@ -80,6 +80,31 @@ int lfm_gpu_mm_q_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
 int lfm_gpu_mm_q4_f16_gate_up_act_async(lfm_gpu *g, const qmat *gate, const qmat *up,
                                         const void *ha, int ld_ha,
                                         void *dst_f16, int ld_dst, int n_tok, int act_type);
+/* On-the-fly dequantized Quantized-Weight x F32-Activation (split-FP16 XMX) routines: */
+int lfm_gpu_mm_q_f32(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                     const float *fa, int ld_fa, int n_tok);
+int lfm_gpu_mm_q_f32_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                           const float *fa, int ld_fa, int n_tok);
+int lfm_gpu_mm_q4_f32_gate_up_act_async(lfm_gpu *g, const qmat *gate, const qmat *up,
+                                        const float *fa, int ld_fa,
+                                        float *dst_f32, int ld_dst, int n_tok, int act_type);
+int lfm_gpu_rmsnorm_f32(lfm_gpu *g, const float *x, int ldx, const float *w,
+                        float *dst, int ld_dst, int n_tok, int E, float eps);
+int lfm_gpu_fused_add_rmsnorm_scale_f32(lfm_gpu *g, float *x, int ldx,
+                                        const float *res, int ld_res,
+                                        const float *post_w, const float *next_w,
+                                        float *dst, int ld_dst, int n_tok, int E, float eps, float out_scale);
+int lfm_gpu_fused_add_rmsnorm_f32(lfm_gpu *g, float *x, int ldx,
+                                  const float *res, int ld_res,
+                                  const float *post_w, const float *next_w,
+                                  float *dst, int ld_dst, int n_tok, int E, float eps);
+int lfm_gpu_act_mul_f32(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
+                        float *dst, int ld_dst, int n_tok, int FF, int act_type);
+int lfm_gpu_gdn_prep_alpha_beta_f32(lfm_gpu *g, const float *fa, int ld_fa,
+                                    const float *alpha_w, const float *beta_w,
+                                    const float *ssm_dt, const float *ssm_a,
+                                    float *decay_out, float *beta_out,
+                                    int n_tok, int E, int H_v);
 int lfm_gpu_rmsnorm_f16(lfm_gpu *g, const float *x, int ldx, const float *w,
                         void *dst, int ld_dst, int n_tok, int E, float eps);
 int lfm_gpu_fused_add_rmsnorm_scale_f16(lfm_gpu *g, float *x, int ldx,
