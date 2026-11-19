@@ -5,7 +5,7 @@ A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI h
 * **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
 * **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens).
 * **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
-  * **Prefill (`pp`)**: Quantized INT8 DPAS XMX pipeline (`Q4_0`/`Q4_1`/`Q5_K`/`Q8_0` 128-thread SLM64 tiling with `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, adaptive `8 MiB` L2 workgroup swizzling, GPU ShortConv & GDN recurrence/norm-gate, and `D=128/256/512` XMX FlashAttention with fused `q8` epilogue and optional `LFMX_GPU_F16=1` FP16 systolic fallback). Reaches **2,370 tok/s** on `LFM3-1.7B` at `pp1024`.
+  * **Prefill (`pp`)**: Quantized INT8 DPAS XMX pipeline (`Q4_0`/`Q4_1`/`Q5_K`/`Q8_0` 128-thread SLM64 tiling with `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, adaptive `8 MiB` L2 workgroup swizzling, GPU ShortConv & GDN recurrence/norm-gate, `D=128/256/512` XMX FlashAttention with fused `q8` epilogue, plus `--act-f16` on-the-fly dequant FP16-activation and `--act-f32` split-FP16 XMX modes). Reaches **2,325 tok/s** on `LFM3-1.7B` at `pp1024`.
   * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context).
 * **Agentic Chat REPL & OpenAI HTTP Server**:
   * Interactive multi-turn ChatML REPL (`lfmolith chat`) with streaming Markdown, collapsible `<think>` blocks, read-only agentic tools (`--tools read`: `read_file`, `glob_files`, `grep_files`), `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
@@ -13,25 +13,25 @@ A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI h
 
 ## Benchmarks (`lfmolith` vs `llama.cpp`)
 
-Measured on **Intel Core Ultra 7 255H** (Arrow Lake-H, AVX-VNNI) + **Intel Arc 140T** (`0x7d51`, XMX, shared LPDDR5x) using [`tools/bench_compare.py`](tools/bench_compare.py) (`lfmolith` `9212097` for `pp`, `8c7919a` for `tg`, vs `llama.cpp` `f2f85fb3` Vulkan & SYCL, 14 CPU threads):
+Measured on **Intel Core Ultra 7 255H** (Arrow Lake-H, AVX-VNNI) + **Intel Arc 140T** (`0x7d51`, XMX, shared LPDDR5x) using [`tools/bench_compare.py`](tools/bench_compare.py) (`lfmolith` `2b2a473` for `pp`, `8c7919a` for `tg`, vs `llama.cpp` `f2f85fb3` Vulkan & SYCL, 14 CPU threads):
 
-| Model | Backend | `tg` 4K Avg (tok/s) | 4K Wall (s) | `pp512` @ d=0 | `pp1024` @ d=0 |
-|---|---|---:|---:|---:|---:|
-| **LFM3-1.7B Q4_0** | **`lfmolith`** | **73.4** | **55.8** | **2,193** | **2,370** |
-| | `llama.cpp` (Vulkan) | 36.4 | 112.8 | 779 | 954 |
-| | `llama.cpp` (SYCL) | 36.0 | 115.0 | 1,849 | 1,922 |
-| **Qwen3.5-9B-Q4_0** | **`lfmolith`** | **17.3** | **236.2** | **482** | **506** |
-| | `llama.cpp` (Vulkan) | 10.5 | 390.3 | 313 | 278 |
-| | `llama.cpp` (SYCL) | 10.2 | 402.4 | 430 | 436 |
-| **gemma-4-12B QAT UD-Q4_K_XL** | **`lfmolith`** | **11.5** | **357.0** | **337** | **336** |
-| | `llama.cpp` (Vulkan) | 7.2 | 567.8 | 198 | 171 |
-| | `llama.cpp` (SYCL) | 5.7 | 727.5 | 254 | 266 |
+| Model | Backend | `tg` 4K Avg (tok/s) | 4K Wall (s) | `pp16` @ d=0 | `pp512` @ d=0 | `pp1024` @ d=0 |
+|---|---|---:|---:|---:|---:|---:|
+| **LFM3-1.7B Q4_0** | **`lfmolith`** | **73.4** | **55.8** | **719** | **2,101** | **2,325** |
+| | `llama.cpp` (Vulkan) | 36.4 | 112.8 | 270 | 779 | 954 |
+| | `llama.cpp` (SYCL) | 36.0 | 115.0 | 103 | 1,849 | 1,922 |
+| **Qwen3.5-9B-Q4_0** | **`lfmolith`** | **17.3** | **236.2** | **164** | **493** | **512** |
+| | `llama.cpp` (Vulkan) | 10.5 | 390.3 | 65 | 313 | 278 |
+| | `llama.cpp` (SYCL) | 10.2 | 402.4 | 24 | 430 | 436 |
+| **gemma-4-12B QAT UD-Q4_K_XL** | **`lfmolith`** | **11.5** | **357.0** | **116** | **344** | **347** |
+| | `llama.cpp` (Vulkan) | 7.2 | 567.8 | 50 | 198 | 171 |
+| | `llama.cpp` (SYCL) | 5.7 | 727.5 | 15 | 254 | 266 |
 
-Across 4,096 generated tokens (`ctx = 5120`), `lfmolith` delivers **1.59x–2.04x** higher decode throughput than both `llama.cpp` Vulkan and SYCL across all three models, and beats both Vulkan and SYCL across every prefill size and depth (`pp128–pp1024`, up to **2.6–2.8x** vs SYCL at `pp128`). Full CSVs are in [`docs/bench/`](docs/bench/).
+Across 4,096 generated tokens (`ctx = 5120`), `lfmolith` delivers **1.59x–2.04x** higher decode throughput than both `llama.cpp` Vulkan and SYCL across all three models, and beats both Vulkan and SYCL across the full prefill range (`pp2–pp1024`, including small MTP chunks where `lfmolith` is **2.3–2.7x** faster than Vulkan and **4.8–7.8x** faster than SYCL at `pp16`). Full CSVs are in [`docs/bench/`](docs/bench/).
 
 ![Token Generation Speed vs Context (~4K tokens)](docs/bench/20261114_1808_tg_compare_lfmolith-8c7919a_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
 
-![Prefill Throughput Comparison (size x KV depth)](docs/bench/20261118_1918_pp_compare_lfmolith-9212097_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
+![Prefill Throughput Comparison — lfmolith vs llama.cpp](docs/bench/20261119_1923_pp_compare_lfmolith-2b2a473_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
 
 ## Build, test, run
 
