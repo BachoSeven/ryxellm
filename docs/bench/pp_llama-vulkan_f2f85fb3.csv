@@ -35,3 +35,15 @@ llama-vulkan,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,1024,3,259.329,8.
 llama-vulkan,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,1024,3,241.555,6.858
 llama-vulkan,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,1024,3,263.572,16.735
 llama-vulkan,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,1024,1024,3,284.959,1.333
+llama-vulkan,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,2,0,3,121.929,0.709
+llama-vulkan,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,4,0,3,180.702,11.16
+llama-vulkan,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,8,0,3,276.748,2.561
+llama-vulkan,f2f85fb3,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,16,0,3,270.146,1.668
+llama-vulkan,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,2,0,3,30.493,0.751
+llama-vulkan,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,4,0,3,56.007,0.078
+llama-vulkan,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,8,0,3,66.198,6.534
+llama-vulkan,f2f85fb3,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,16,0,3,65.077,0.413
+llama-vulkan,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,2,0,3,23.576,0.461
+llama-vulkan,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,4,0,3,39.329,0.407
+llama-vulkan,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,8,0,3,49.393,0.985
+llama-vulkan,f2f85fb3,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,16,0,3,49.737,0.439

@@ -1459,7 +1459,8 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                     font_size=8.0,
                 )
             )
-        return alt.layer(*layers).properties(width=220, height=168, title=panel_title)
+        panel_w = max(220, 34 * len(pp_order)) if single_depth else 220
+        return alt.layer(*layers).properties(width=panel_w, height=168, title=panel_title)
 
     # Facet manually so each model keeps an independent Y scale.
     model_rows: list[alt.TopLevelMixin] = []
@@ -1796,8 +1797,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--pp-sizes",
-        default="128,256,512,1024",
-        help="Comma-separated prefill sizes (default: 128,256,512,1024)",
+        default="2,4,8,16,128,256,512,1024",
+        help="Comma-separated prefill sizes (default: 2,4,8,16,128,256,512,1024)",
     )
     p.add_argument(
         "--pp-depths",
