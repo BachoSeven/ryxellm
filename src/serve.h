@@ -24,6 +24,11 @@ typedef struct {
     float       repeat_penalty;
     int         penalty_last_n;
     uint64_t    seed;
+    int         mtp;
+    int         mtp_explicit;
+    int         mtp_draft;
+    float       mtp_p_min;
+    const char *mtp_file;
 } lfm_serve_cfg;
 
 typedef struct lfm_server lfm_server;

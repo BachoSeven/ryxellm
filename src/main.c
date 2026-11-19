@@ -198,7 +198,11 @@ static void usage_serve(FILE *f) {
         "      --think, --no-think     Enable <think> reasoning trace by default (default: --think)\n"
         "      --raw, --no-raw         Keep raw <think> tags inside content instead of reasoning_content (default: --no-raw)\n"
         "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n"
-        "  -v, --verbose, --no-verbose Detailed conversation sizes, speeds, and live progress (default: --no-verbose)\n\n"
+        "  -v, --verbose, --no-verbose Detailed conversation sizes, speeds, and live progress (default: --no-verbose)\n"
+        "      --mtp, --no-mtp         Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
+        "      --mtp-file FILE         Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
+        "      --mtp-draft INT         Max MTP draft tokens; 0 = model default (default: 0)\n"
+        "      --mtp-p-min FLOAT       Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n\n"
         "Default Sampling Options:\n"
         "      --temp inherit|off|FLOAT            Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
         "      --top-k, --topk inherit|off|INT     Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
@@ -732,6 +736,30 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         mname = default_name;
     }
 
+    char mtp_buf[1024] = { 0 };
+    const char *mtp_file = o->mtp ? resolve_mtp_file(m, o, mtp_buf, sizeof mtp_buf) : o->mtp_file;
+    int mtp_on = o->mtp;
+    if (mtp_on && m->mtp.kind == LFM_MTP_NONE) {
+        if (!mtp_file && !(m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) {
+            if (o->mtp_file && *o->mtp_file) {
+                fprintf(stderr, "error: MTP file '%s' not found\n", o->mtp_file);
+                lfm_engine_free(e);
+                lfm_tok_free(tk);
+                return 1;
+            }
+            if (o->mtp_explicit)
+                fprintf(stderr, "warning: --mtp requested but no embedded NextN or companion mtp-*.gguf found; disabling MTP\n");
+            mtp_on = 0;
+        } else {
+            char err[256] = { 0 };
+            if (lfm_model_load_mtp(m, mtp_file, err, sizeof err) != 0) {
+                if (o->mtp_explicit)
+                    fprintf(stderr, "warning: MTP load failed (%s); disabling MTP\n", err);
+                mtp_on = 0;
+            }
+        }
+    }
+
     char mm_buf[1024] = { 0 };
     lfm_serve_cfg cfg = {
         .host = o->host,
@@ -750,7 +778,12 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         .min_p = minp,
         .repeat_penalty = repeat_penalty,
         .penalty_last_n = penalty_last_n,
-        .seed = o->seed
+        .seed = o->seed,
+        .mtp = mtp_on,
+        .mtp_explicit = o->mtp_explicit,
+        .mtp_draft = o->mtp_draft,
+        .mtp_p_min = o->mtp_p_min,
+        .mtp_file = mtp_file
     };
 
     int rc = lfm_serve_run(e, m, tk, ctx, &cfg);

@@ -506,6 +506,50 @@ int main(void) {
         free(r_cnt);
     }
 
+    /* 11. cfg.mtp = 1 graceful fallback on synthetic model without MTP */
+    {
+        lfm_serve_cfg mtp_cfg = cfg;
+        mtp_cfg.mtp = 1;
+        mtp_cfg.mtp_explicit = 0;
+        mtp_cfg.mtp_draft = 0;
+        mtp_cfg.mtp_p_min = -1.0f;
+        lfm_server *srv_mtp = lfm_server_new(e, &m, tk, 256, &mtp_cfg);
+        CHECK(srv_mtp != NULL);
+
+        const char *body =
+            "{\"model\":\"test-serve\",\"max_tokens\":2,\"temperature\":0,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}";
+        char req[1024];
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        char *r_mtp = roundtrip_http(srv_mtp, req);
+        CHECK(r_mtp != NULL);
+        CHECK(strstr(r_mtp, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r_mtp, "\"completion_tokens\":2") != NULL);
+        free(r_mtp);
+
+        const char *sbody =
+            "{\"model\":\"test-serve\",\"max_tokens\":2,\"temperature\":0,\"stream\":true,"
+            "\"stream_options\":{\"include_usage\":true},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}";
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(sbody), sbody);
+        char *r_smtp = roundtrip_http(srv_mtp, req);
+        CHECK(r_smtp != NULL);
+        CHECK(strstr(r_smtp, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r_smtp, "\"completion_tokens\":2") != NULL);
+        CHECK(strstr(r_smtp, "data: [DONE]") != NULL);
+        free(r_smtp);
+
+        lfm_server_free(srv_mtp);
+    }
+
     lfm_server_free(srv);
     lfm_engine_free(e);
     lfm_tok_free(tk);

@@ -140,6 +140,11 @@ struct lfm_server {
     int32_t          think_end_ids[8];
     int              n_think_end;
     cached_prefix    cache[MAX_CACHED_CKPTS];
+    int              mtp_on;
+    int              max_mtp;
+    float           *spec_lg;
+    float           *conv_snaps;
+    size_t           conv_bytes;
 };
 
 static void cache_slot_clear(cached_prefix *cp) {
@@ -216,6 +221,41 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
     lfm_chat_fmt fmt;
     tools_get_chat_fmt(srv_chat_style(srv), &fmt);
     srv->n_think_end = lfm_tok_encode(tk, fmt.think_close, (int)strlen(fmt.think_close), 1, srv->think_end_ids, 8);
+
+    if (cfg->mtp) {
+        if (m->mtp.kind == LFM_MTP_NONE) {
+            if ((cfg->mtp_file && *cfg->mtp_file) ||
+                (m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) {
+                char err[256] = { 0 };
+                if (lfm_model_load_mtp((lfm_model *)m, cfg->mtp_file, err, sizeof err) != 0) {
+                    if (cfg->mtp_explicit)
+                        fprintf(stderr, "warning: MTP load failed (%s); disabling MTP\n", err);
+                }
+            } else if (cfg->mtp_explicit) {
+                fprintf(stderr, "warning: --mtp requested but no embedded NextN or companion mtp-*.gguf found; disabling MTP\n");
+            }
+        }
+        if (m->mtp.kind != LFM_MTP_NONE) {
+            lfm_session_set_mtp(srv->s, 1);
+            if (lfm_session_has_mtp(srv->s)) {
+                int max_mtp = cfg->mtp_draft > 0 ? cfg->mtp_draft : lfm_mtp_default_draft(m);
+                if (max_mtp > 15) max_mtp = 15;
+                if (max_mtp > 0) {
+                    size_t cb = lfm_session_conv_bytes(srv->s);
+                    srv->spec_lg = malloc(sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_mtp + 1));
+                    srv->conv_snaps = malloc(cb > 0 ? cb * (size_t)(max_mtp + 1) : 64);
+                    srv->conv_bytes = cb;
+                    if (srv->spec_lg && srv->conv_snaps) {
+                        srv->mtp_on = 1;
+                        srv->max_mtp = max_mtp;
+                    } else {
+                        free(srv->spec_lg); srv->spec_lg = NULL;
+                        free(srv->conv_snaps); srv->conv_snaps = NULL;
+                    }
+                }
+            }
+        }
+    }
     return srv;
 }
 
@@ -224,6 +264,8 @@ void lfm_server_free(lfm_server *srv) {
     for (int i = 0; i < MAX_CACHED_CKPTS; i++) {
         cache_slot_clear(&srv->cache[i]);
     }
+    free(srv->spec_lg);
+    free(srv->conv_snaps);
     free(srv->lg);
     lfm_vision_close(srv->vis);
     lfm_session_free(srv->s);
@@ -1028,6 +1070,308 @@ static void parse_sampling_params(const lfm_server *srv, const jval *root,
     if (include_usage_out) *include_usage_out = inc_usage;
 }
 
+typedef struct {
+    lfm_server        *srv;
+    int                fd;
+    const char        *req_id;
+    long               created;
+    uint64_t           cur_seq;
+    int                is_chat;
+    int                stream;
+    int                parse_tags;
+    int                limit;
+    const jval        *root;
+    lfm_chat_fmt       fmt;
+    size_t             think_open_len;
+    size_t             think_close_len;
+    size_t             tool_open_len;
+    size_t             tool_close_len;
+    size_t             tool_yield_len;
+    const stop_list   *stops;
+    lfm_sampler       *sp;
+    int32_t           *all_ids;
+    int                n_all;
+    double             t1;
+    double             t_first_tok;
+    double             last_prog_t;
+    int                last_prog_gen;
+    int                in_think;
+    int                in_tool_call;
+    int                strip_post_think_ws;
+    tool_stream_state  tc_st;
+    int                gen;
+    int                think_toks;
+    int                content_toks;
+    int                tool_call_toks;
+    const char        *finish_reason;
+    int                client_closed;
+    int                hit_eos;
+    parsed_tool_call  *tool_calls;
+    int                n_tool_calls;
+    sbuf               think_buf;
+    sbuf               content_buf;
+    sbuf               pending;
+} serve_gen_state;
+
+/* Process one accepted token: update buffers/SSE/stats. Returns 1 if generation should stop, 0 to continue. */
+static int serve_emit_token(serve_gen_state *gs, int32_t tok) {
+    lfm_server *srv = gs->srv;
+    if (gs->t_first_tok == 0.0) gs->t_first_tok = serve_now();
+    if (gs->in_think) gs->think_toks++;
+    else if (gs->in_tool_call) gs->tool_call_toks++;
+    else gs->content_toks++;
+
+    if (lfm_tok_is_eos(srv->tk, tok)) {
+        gs->gen++;
+        gs->finish_reason = "stop";
+        gs->hit_eos = 1;
+        return 1;
+    }
+    lfm_sampler_accept(gs->sp, tok);
+    if (gs->all_ids) gs->all_ids[gs->n_all++] = tok;
+
+    char tok_str[256];
+    int bl = lfm_tok_decode(srv->tk, tok, 0, tok_str, sizeof tok_str);
+    if (bl > 0) {
+        sbuf_append(&gs->pending, tok_str, (size_t)bl);
+    }
+
+    if (srv->cfg.verbose) {
+        double now_t = serve_now();
+        if ((gs->gen + 1 - gs->last_prog_gen >= 32) || (now_t - gs->last_prog_t >= 2.0 && gs->gen + 1 - gs->last_prog_gen >= 16)) {
+            double cur_tg_dt = now_t - gs->t1;
+            double cur_tps = (cur_tg_dt > 0.0) ? (gs->gen + 1) / cur_tg_dt : 0.0;
+            const char *phase = gs->in_think ? "think" : (gs->in_tool_call ? "tool" : "content");
+            fprintf(stderr, "[serve] %s decode: %d tokens (%.1f tok/s, phase: %s, ctx %d/%d)\n",
+                    gs->req_id, gs->gen + 1, cur_tps, phase,
+                    lfm_session_pos(srv->s), srv->ctx);
+            gs->last_prog_t = now_t;
+            gs->last_prog_gen = gs->gen + 1;
+        }
+    }
+
+    if (gs->in_think) {
+        const char *end_tag = strstr(gs->pending.data, gs->fmt.think_close);
+        if (end_tag) {
+            size_t th_part = (size_t)(end_tag - gs->pending.data);
+            if (th_part > 0) {
+                sbuf_append(&gs->think_buf, gs->pending.data, th_part);
+                if (gs->stream) {
+                    if (send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
+                                            gs->pending.data, th_part, NULL, 0, NULL) != 0) {
+                        gs->client_closed = 1;
+                    }
+                }
+            }
+            if (!gs->client_closed) {
+                size_t rem_len = gs->pending.len - (th_part + gs->think_close_len);
+                memmove(gs->pending.data, end_tag + gs->think_close_len, rem_len + 1);
+                gs->pending.len = rem_len;
+                gs->in_think = 0;
+                gs->strip_post_think_ws = 1;
+            }
+        } else {
+            /* Hold back up to think_close_len-1 bytes in case close tag is split across tokens */
+            size_t max_hold = gs->think_close_len > 0 ? gs->think_close_len - 1 : 0;
+            size_t hold = gs->pending.len < max_hold ? gs->pending.len : max_hold;
+            size_t emit_len = gs->pending.len - hold;
+            if (emit_len > 0) {
+                size_t inc = utf8_incomplete_tail(gs->pending.data, emit_len);
+                emit_len -= inc;
+            }
+            if (emit_len > 0) {
+                sbuf_append(&gs->think_buf, gs->pending.data, emit_len);
+                if (gs->stream) {
+                    if (send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
+                                            gs->pending.data, emit_len, NULL, 0, NULL) != 0) {
+                        gs->client_closed = 1;
+                    }
+                }
+                if (!gs->client_closed) {
+                    size_t rem_len = gs->pending.len - emit_len;
+                    memmove(gs->pending.data, gs->pending.data + emit_len, rem_len + 1);
+                    gs->pending.len = rem_len;
+                }
+            }
+        }
+    }
+
+    while (!gs->in_think && !gs->client_closed && gs->pending.len > 0) {
+        if (gs->in_tool_call) {
+            if (gs->stream) {
+                stream_tool_call_progress(srv, gs->fd, gs->req_id, gs->created, gs->root, gs->cur_seq, gs->n_tool_calls,
+                                          gs->pending.data, gs->pending.len,
+                                          &gs->tc_st, &gs->client_closed);
+                if (gs->client_closed) break;
+            }
+
+            const char *tc_end = strstr(gs->pending.data, gs->fmt.tool_close);
+            if (!tc_end) break; /* Wait for more tokens until tool close tag */
+            size_t body_len = (size_t)(tc_end - gs->pending.data);
+            {
+                parsed_tool_call ptc_tmp;
+                if (parse_one_tool_call(gs->pending.data, body_len, gs->root, srv->cfg.system_prompt,
+                                        gs->cur_seq, gs->n_tool_calls, &ptc_tmp)) {
+                    arrput(gs->tool_calls, ptc_tmp);
+                    parsed_tool_call *ptc = &gs->tool_calls[gs->n_tool_calls];
+                    if (gs->stream && !gs->tc_st.announced) {
+                        if (send_chat_tool_call_start_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
+                                                                gs->n_tool_calls, ptc->id,
+                                                                ptc->name.data, ptc->name.len) != 0 ||
+                            send_chat_tool_call_arg_delta_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
+                                                                    gs->n_tool_calls, ptc->arguments.data,
+                                                                    ptc->arguments.len) != 0) {
+                            gs->client_closed = 1;
+                        }
+                    }
+                    gs->n_tool_calls++;
+                }
+            }
+            size_t rem_len = gs->pending.len - (body_len + gs->tool_close_len);
+            memmove(gs->pending.data, tc_end + gs->tool_close_len, rem_len + 1);
+            gs->pending.len = rem_len;
+            gs->in_tool_call = 0;
+            gs->strip_post_think_ws = 1;
+            continue;
+        }
+
+        if (gs->strip_post_think_ws) {
+            size_t ws = 0;
+            while (ws < gs->pending.len && (gs->pending.data[ws] == '\n' || gs->pending.data[ws] == '\r')) ws++;
+            if (ws > 0) {
+                memmove(gs->pending.data, gs->pending.data + ws, gs->pending.len - ws + 1);
+                gs->pending.len -= ws;
+            }
+            if (gs->pending.len > 0) gs->strip_post_think_ws = 0;
+            if (gs->pending.len == 0) break;
+        }
+
+        if (gs->parse_tags) {
+            const char *th_start = strstr(gs->pending.data, gs->fmt.think_open);
+            const char *tc_start = strstr(gs->pending.data, gs->fmt.tool_open);
+            const char *ty_start = (gs->fmt.tool_resp_yield && gs->n_tool_calls > 0)
+                ? strstr(gs->pending.data, gs->fmt.tool_resp_yield) : NULL;
+            if (ty_start && (!th_start || ty_start < th_start) && (!tc_start || ty_start < tc_start)) {
+                gs->finish_reason = "stop";
+                gs->pending.len = 0;
+                if (gs->pending.data) gs->pending.data[0] = '\0';
+                break;
+            }
+            if (th_start && (!tc_start || th_start < tc_start)) {
+                size_t pre_len = (size_t)(th_start - gs->pending.data);
+                if (pre_len > 0) {
+                    sbuf_append(&gs->content_buf, gs->pending.data, pre_len);
+                    if (gs->stream) {
+                        if (send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
+                                                NULL, 0, gs->pending.data, pre_len, NULL) != 0) {
+                            gs->client_closed = 1;
+                            break;
+                        }
+                    }
+                }
+                size_t rem_len = gs->pending.len - (pre_len + gs->think_open_len);
+                memmove(gs->pending.data, th_start + gs->think_open_len, rem_len + 1);
+                gs->pending.len = rem_len;
+                gs->in_think = 1;
+                /* Process think contents immediately on the same token buffer if closed inside it */
+                const char *end_tag = strstr(gs->pending.data, gs->fmt.think_close);
+                if (end_tag) {
+                    size_t th_part = (size_t)(end_tag - gs->pending.data);
+                    if (th_part > 0) {
+                        sbuf_append(&gs->think_buf, gs->pending.data, th_part);
+                        if (gs->stream && send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
+                                                              gs->pending.data, th_part, NULL, 0, NULL) != 0) {
+                            gs->client_closed = 1;
+                            break;
+                        }
+                    }
+                    size_t rem2 = gs->pending.len - (th_part + gs->think_close_len);
+                    memmove(gs->pending.data, end_tag + gs->think_close_len, rem2 + 1);
+                    gs->pending.len = rem2;
+                    gs->in_think = 0;
+                    gs->strip_post_think_ws = 1;
+                    continue;
+                }
+                break;
+            }
+            if (tc_start) {
+                size_t pre_len = (size_t)(tc_start - gs->pending.data);
+                /* Trim trailing whitespace before tool call tag */
+                size_t trim_pre = pre_len;
+                while (trim_pre > 0 && (gs->pending.data[trim_pre - 1] == '\n' || gs->pending.data[trim_pre - 1] == '\r' ||
+                                        gs->pending.data[trim_pre - 1] == ' ' || gs->pending.data[trim_pre - 1] == '\t')) {
+                    trim_pre--;
+                }
+                if (trim_pre > 0) {
+                    sbuf_append(&gs->content_buf, gs->pending.data, trim_pre);
+                    if (gs->stream) {
+                        if (send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
+                                                NULL, 0, gs->pending.data, trim_pre, NULL) != 0) {
+                            gs->client_closed = 1;
+                            break;
+                        }
+                    }
+                }
+                size_t rem_len = gs->pending.len - (pre_len + gs->tool_open_len);
+                memmove(gs->pending.data, tc_start + gs->tool_open_len, rem_len + 1);
+                gs->pending.len = rem_len;
+                gs->in_tool_call = 1;
+                memset(&gs->tc_st, 0, sizeof gs->tc_st);
+                snprintf(gs->tc_st.id, sizeof gs->tc_st.id, "call_%llu_%d", (unsigned long long)gs->cur_seq, gs->n_tool_calls);
+                continue;
+            }
+        }
+
+        size_t matched_pos = gs->pending.len, safe_len = gs->pending.len;
+        int hit_stop = check_stop_seqs(gs->pending.data, gs->pending.len, gs->stops, &matched_pos, &safe_len);
+        if (!hit_stop && gs->parse_tags && safe_len > 0) {
+            size_t hold = prefix_hold_len(gs->pending.data, safe_len, gs->fmt.tool_open, gs->tool_open_len);
+            size_t th_hold = prefix_hold_len(gs->pending.data, safe_len, gs->fmt.think_open, gs->think_open_len);
+            if (th_hold > hold) hold = th_hold;
+            if (gs->fmt.tool_resp_yield && gs->n_tool_calls > 0) {
+                size_t ty_hold = prefix_hold_len(gs->pending.data, safe_len, gs->fmt.tool_resp_yield, gs->tool_yield_len);
+                if (ty_hold > hold) hold = ty_hold;
+            }
+            if (hold <= safe_len) safe_len -= hold;
+        }
+        if (safe_len > 0) {
+            size_t inc = hit_stop ? 0 : utf8_incomplete_tail(gs->pending.data, safe_len);
+            size_t emit_len = safe_len - inc;
+            if (emit_len > 0) {
+                sbuf_append(&gs->content_buf, gs->pending.data, emit_len);
+                if (gs->stream) {
+                    int s_rc = gs->is_chat
+                        ? send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
+                                              NULL, 0, gs->pending.data, emit_len, NULL)
+                        : send_text_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
+                                              gs->pending.data, emit_len, NULL);
+                    if (s_rc != 0) {
+                        gs->client_closed = 1;
+                        break;
+                    }
+                }
+                size_t rem_len = gs->pending.len - emit_len;
+                memmove(gs->pending.data, gs->pending.data + emit_len, rem_len + 1);
+                gs->pending.len = rem_len;
+            }
+        }
+        if (hit_stop) {
+            gs->finish_reason = "stop";
+            gs->pending.len = 0;
+            if (gs->pending.data) gs->pending.data[0] = '\0';
+        }
+        break;
+    }
+
+    gs->gen++;
+    if (gs->client_closed || !strcmp(gs->finish_reason, "stop")) return 1;
+    if (gs->gen >= gs->limit) {
+        gs->finish_reason = "length";
+        return 1;
+    }
+    return 0;
+}
+
 static int handle_completions_common(lfm_server *srv, int fd, const jval *root, int is_chat) {
     lfm_sampler sp;
     int max_tokens = 0, think = srv->cfg.think, stream = 0, include_usage = 0;
@@ -1195,299 +1539,129 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
 
     const int V = srv->m->cfg.n_vocab;
     int parse_tags = (is_chat && !srv->cfg.raw) ? 1 : 0;
-    int in_think = (parse_tags && gen_in_think) ? 1 : 0;
-    const size_t think_open_len = strlen(fmt.think_open);
-    const size_t think_close_len = strlen(fmt.think_close);
-    const size_t tool_open_len = strlen(fmt.tool_open);
-    const size_t tool_close_len = strlen(fmt.tool_close);
-    const size_t tool_yield_len = fmt.tool_resp_yield ? strlen(fmt.tool_resp_yield) : 0;
-    int in_tool_call = 0;
-    tool_stream_state tc_st;
-    memset(&tc_st, 0, sizeof tc_st);
-    int strip_post_think_ws = 0;
-    int gen = 0;
-    const char *finish_reason = "length";
+    serve_gen_state gs;
+    memset(&gs, 0, sizeof gs);
+    gs.srv = srv;
+    gs.fd = fd;
+    gs.req_id = req_id;
+    gs.created = created;
+    gs.cur_seq = cur_seq;
+    gs.is_chat = is_chat;
+    gs.stream = stream;
+    gs.parse_tags = parse_tags;
+    gs.limit = limit;
+    gs.root = root;
+    gs.fmt = fmt;
+    gs.think_open_len = strlen(fmt.think_open);
+    gs.think_close_len = strlen(fmt.think_close);
+    gs.tool_open_len = strlen(fmt.tool_open);
+    gs.tool_close_len = strlen(fmt.tool_close);
+    gs.tool_yield_len = fmt.tool_resp_yield ? strlen(fmt.tool_resp_yield) : 0;
+    gs.stops = &stops;
+    gs.sp = &sp;
+    gs.all_ids = malloc(sizeof(int32_t) * (size_t)(n_prompt + limit + 8));
+    gs.n_all = n_prompt;
+    if (gs.all_ids) memcpy(gs.all_ids, prompt_ids, sizeof(int32_t) * (size_t)n_prompt);
+    gs.t1 = t1;
+    gs.last_prog_t = t1;
+    gs.in_think = (parse_tags && gen_in_think) ? 1 : 0;
+    gs.finish_reason = "length";
+    sbuf_init(&gs.think_buf);
+    sbuf_init(&gs.content_buf);
+    sbuf_init(&gs.pending);
+    sbuf_puts(&gs.think_buf, "");
+    sbuf_puts(&gs.content_buf, "");
+    sbuf_puts(&gs.pending, "");
 
-    parsed_tool_call *tool_calls = NULL;
-    int n_tool_calls = 0;
+    const int use_mtp = (srv->mtp_on && lfm_session_has_mtp(srv->s) &&
+                         srv->spec_lg && srv->conv_snaps && srv->max_mtp > 0);
+    const float mtp_p_min = srv->cfg.mtp_p_min >= 0.0f
+        ? srv->cfg.mtp_p_min : (srv->max_mtp > 1 ? 0.5f : 0.0f);
+    int mtp_drafted = 0, mtp_accepted = 0;
 
-    sbuf think_buf, content_buf, pending;
-    sbuf_init(&think_buf);
-    sbuf_init(&content_buf);
-    sbuf_init(&pending);
-    sbuf_puts(&think_buf, "");
-    sbuf_puts(&content_buf, "");
-    sbuf_puts(&pending, "");
-
-    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)(n_prompt + limit + 8));
-    int n_all = n_prompt;
-    if (all_ids) memcpy(all_ids, prompt_ids, sizeof(int32_t) * (size_t)n_prompt);
-
-    int client_closed = 0;
-    int think_toks = 0, content_toks = 0, tool_call_toks = 0;
-    double t_first_tok = 0.0;
-    double last_prog_t = t1;
-    int last_prog_gen = 0;
-
-    for (; gen < limit && !g_serve_stop; gen++) {
+    while (gs.gen < limit && !g_serve_stop) {
         int32_t tok = lfm_sample(&sp, srv->lg, V);
-        if (t_first_tok == 0.0) t_first_tok = serve_now();
-        if (in_think) think_toks++;
-        else if (in_tool_call) tool_call_toks++;
-        else content_toks++;
+        if (serve_emit_token(&gs, tok)) break;
 
-        if (lfm_tok_is_eos(srv->tk, tok)) {
-            gen++;
-            finish_reason = "stop";
-            break;
-        }
-        lfm_sampler_accept(&sp, tok);
-        if (all_ids) all_ids[n_all++] = tok;
-
-        char tok_str[256];
-        int bl = lfm_tok_decode(srv->tk, tok, 0, tok_str, sizeof tok_str);
-        if (bl > 0) {
-            sbuf_append(&pending, tok_str, (size_t)bl);
+        if (!use_mtp) {
+            if (lfm_forward(srv->s, &tok, 1, srv->lg) != 0) break;
+            continue;
         }
 
-        if (srv->cfg.verbose) {
-            double now_t = serve_now();
-            if ((gen + 1 - last_prog_gen >= 32) || (now_t - last_prog_t >= 2.0 && gen + 1 - last_prog_gen >= 16)) {
-                double cur_tg_dt = now_t - t1;
-                double cur_tps = (cur_tg_dt > 0.0) ? (gen + 1) / cur_tg_dt : 0.0;
-                const char *phase = in_think ? "think" : (in_tool_call ? "tool" : "content");
-                fprintf(stderr, "[serve] %s decode: %d tokens (%.1f tok/s, phase: %s, ctx %d/%d)\n",
-                        req_id, gen + 1, cur_tps, phase,
-                        lfm_session_pos(srv->s), srv->ctx);
-                last_prog_t = now_t;
-                last_prog_gen = gen + 1;
-            }
+        int rem = limit - gs.gen;
+        int lim = srv->max_mtp < rem ? srv->max_mtp : rem;
+        int32_t drafts[16];
+        int K = lfm_mtp_draft(srv->s, tok, lim, mtp_p_min, drafts);
+        if (K <= 0) {
+            if (lfm_forward(srv->s, &tok, 1, srv->lg) != 0) break;
+            continue;
         }
+        if (K > rem) K = rem;
 
-        if (in_think) {
-            const char *end_tag = strstr(pending.data, fmt.think_close);
-            if (end_tag) {
-                size_t th_part = (size_t)(end_tag - pending.data);
-                if (th_part > 0) {
-                    sbuf_append(&think_buf, pending.data, th_part);
-                    if (stream) {
-                        if (send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL,
-                                                pending.data, th_part, NULL, 0, NULL) != 0) {
-                            client_closed = 1;
-                            break;
-                        }
+        int32_t batch[20];
+        batch[0] = tok;
+        for (int k = 0; k < K; k++) batch[k + 1] = drafts[k];
+        int batch_n = K + 1;
+        int pos_before = lfm_session_pos(srv->s);
+
+        if (lfm_forward_spec(srv->s, batch, batch_n, srv->spec_lg, srv->conv_snaps) != 0) break;
+        mtp_drafted += K;
+
+        int accepted = 0, stopped = 0;
+        for (int i = 0; i < K; i++) {
+            float *cur_lg = srv->spec_lg + (size_t)i * V;
+            int32_t pred = lfm_sample(&sp, cur_lg, V);
+            if (pred == drafts[i]) {
+                accepted++;
+                mtp_accepted++;
+                if (serve_emit_token(&gs, pred)) {
+                    if (gs.hit_eos) {
+                        lfm_session_rollback(srv->s, pos_before + accepted,
+                                             srv->conv_snaps + (size_t)(accepted - 1) * (srv->conv_bytes / sizeof(float)));
+                        lfm_mtp_on_accept(srv->s, batch, accepted);
+                    } else if (accepted < K) {
+                        lfm_session_rollback(srv->s, pos_before + accepted + 1,
+                                             srv->conv_snaps + (size_t)accepted * (srv->conv_bytes / sizeof(float)));
+                        lfm_mtp_on_accept(srv->s, batch, accepted + 1);
+                    } else {
+                        lfm_mtp_on_accept(srv->s, batch, K + 1);
                     }
+                    stopped = 1;
+                    break;
                 }
-                size_t rem_len = pending.len - (th_part + think_close_len);
-                memmove(pending.data, end_tag + think_close_len, rem_len + 1);
-                pending.len = rem_len;
-                in_think = 0;
-                strip_post_think_ws = 1;
             } else {
-                /* Hold back up to think_close_len-1 bytes in case close tag is split across tokens */
-                size_t max_hold = think_close_len > 0 ? think_close_len - 1 : 0;
-                size_t hold = pending.len < max_hold ? pending.len : max_hold;
-                size_t emit_len = pending.len - hold;
-                if (emit_len > 0) {
-                    size_t inc = utf8_incomplete_tail(pending.data, emit_len);
-                    emit_len -= inc;
-                }
-                if (emit_len > 0) {
-                    sbuf_append(&think_buf, pending.data, emit_len);
-                    if (stream) {
-                        if (send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL,
-                                                pending.data, emit_len, NULL, 0, NULL) != 0) {
-                            client_closed = 1;
-                            break;
-                        }
-                    }
-                    size_t rem_len = pending.len - emit_len;
-                    memmove(pending.data, pending.data + emit_len, rem_len + 1);
-                    pending.len = rem_len;
-                }
+                int last_idx = accepted;
+                lfm_session_rollback(srv->s, pos_before + last_idx + 1,
+                                     srv->conv_snaps + (size_t)last_idx * (srv->conv_bytes / sizeof(float)));
+                lfm_mtp_on_accept(srv->s, batch, last_idx + 1);
+                memcpy(srv->lg, cur_lg, sizeof(float) * (size_t)V);
+                break;
             }
         }
-
-        while (!in_think && !client_closed && pending.len > 0) {
-            if (in_tool_call) {
-                if (stream) {
-                    stream_tool_call_progress(srv, fd, req_id, created, root, cur_seq, n_tool_calls,
-                                              pending.data, pending.len,
-                                              &tc_st, &client_closed);
-                    if (client_closed) break;
-                }
-
-                const char *tc_end = strstr(pending.data, fmt.tool_close);
-                if (!tc_end) break; /* Wait for more tokens until tool close tag */
-                size_t body_len = (size_t)(tc_end - pending.data);
-                {
-                    parsed_tool_call ptc_tmp;
-                    if (parse_one_tool_call(pending.data, body_len, root, srv->cfg.system_prompt,
-                                            cur_seq, n_tool_calls, &ptc_tmp)) {
-                        arrput(tool_calls, ptc_tmp);
-                        parsed_tool_call *ptc = &tool_calls[n_tool_calls];
-                        if (stream && !tc_st.announced) {
-                            if (send_chat_tool_call_start_sse_chunk(fd, req_id, created, srv->model_id,
-                                                                    n_tool_calls, ptc->id,
-                                                                    ptc->name.data, ptc->name.len) != 0 ||
-                                send_chat_tool_call_arg_delta_sse_chunk(fd, req_id, created, srv->model_id,
-                                                                        n_tool_calls, ptc->arguments.data,
-                                                                        ptc->arguments.len) != 0) {
-                                client_closed = 1;
-                            }
-                        }
-                        n_tool_calls++;
-                    }
-                }
-                size_t rem_len = pending.len - (body_len + tool_close_len);
-                memmove(pending.data, tc_end + tool_close_len, rem_len + 1);
-                pending.len = rem_len;
-                in_tool_call = 0;
-                strip_post_think_ws = 1;
-                continue;
-            }
-
-            if (strip_post_think_ws) {
-                size_t ws = 0;
-                while (ws < pending.len && (pending.data[ws] == '\n' || pending.data[ws] == '\r')) ws++;
-                if (ws > 0) {
-                    memmove(pending.data, pending.data + ws, pending.len - ws + 1);
-                    pending.len -= ws;
-                }
-                if (pending.len > 0) strip_post_think_ws = 0;
-                if (pending.len == 0) break;
-            }
-
-            if (parse_tags) {
-                const char *th_start = strstr(pending.data, fmt.think_open);
-                const char *tc_start = strstr(pending.data, fmt.tool_open);
-                const char *ty_start = (fmt.tool_resp_yield && n_tool_calls > 0)
-                    ? strstr(pending.data, fmt.tool_resp_yield) : NULL;
-                if (ty_start && (!th_start || ty_start < th_start) && (!tc_start || ty_start < tc_start)) {
-                    gen++;
-                    finish_reason = "stop";
-                    pending.len = 0;
-                    if (pending.data) pending.data[0] = '\0';
-                    break;
-                }
-                if (th_start && (!tc_start || th_start < tc_start)) {
-                    size_t pre_len = (size_t)(th_start - pending.data);
-                    if (pre_len > 0) {
-                        sbuf_append(&content_buf, pending.data, pre_len);
-                        if (stream) {
-                            if (send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL,
-                                                    NULL, 0, pending.data, pre_len, NULL) != 0) {
-                                client_closed = 1;
-                                break;
-                            }
-                        }
-                    }
-                    size_t rem_len = pending.len - (pre_len + think_open_len);
-                    memmove(pending.data, th_start + think_open_len, rem_len + 1);
-                    pending.len = rem_len;
-                    in_think = 1;
-                    /* Process think contents immediately on the same token buffer if closed inside it */
-                    const char *end_tag = strstr(pending.data, fmt.think_close);
-                    if (end_tag) {
-                        size_t th_part = (size_t)(end_tag - pending.data);
-                        if (th_part > 0) {
-                            sbuf_append(&think_buf, pending.data, th_part);
-                            if (stream && send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL,
-                                                              pending.data, th_part, NULL, 0, NULL) != 0) {
-                                client_closed = 1;
-                                break;
-                            }
-                        }
-                        size_t rem2 = pending.len - (th_part + think_close_len);
-                        memmove(pending.data, end_tag + think_close_len, rem2 + 1);
-                        pending.len = rem2;
-                        in_think = 0;
-                        strip_post_think_ws = 1;
-                        continue;
-                    }
-                    break;
-                }
-                if (tc_start) {
-                    size_t pre_len = (size_t)(tc_start - pending.data);
-                    /* Trim trailing whitespace before tool call tag */
-                    size_t trim_pre = pre_len;
-                    while (trim_pre > 0 && (pending.data[trim_pre - 1] == '\n' || pending.data[trim_pre - 1] == '\r' ||
-                                            pending.data[trim_pre - 1] == ' ' || pending.data[trim_pre - 1] == '\t')) {
-                        trim_pre--;
-                    }
-                    if (trim_pre > 0) {
-                        sbuf_append(&content_buf, pending.data, trim_pre);
-                        if (stream) {
-                            if (send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL,
-                                                    NULL, 0, pending.data, trim_pre, NULL) != 0) {
-                                client_closed = 1;
-                                break;
-                            }
-                        }
-                    }
-                    size_t rem_len = pending.len - (pre_len + tool_open_len);
-                    memmove(pending.data, tc_start + tool_open_len, rem_len + 1);
-                    pending.len = rem_len;
-                    in_tool_call = 1;
-                    memset(&tc_st, 0, sizeof tc_st);
-                    snprintf(tc_st.id, sizeof tc_st.id, "call_%llu_%d", (unsigned long long)cur_seq, n_tool_calls);
-                    continue;
-                }
-            }
-
-            size_t matched_pos = pending.len, safe_len = pending.len;
-            int hit_stop = check_stop_seqs(pending.data, pending.len, &stops, &matched_pos, &safe_len);
-            if (!hit_stop && parse_tags && safe_len > 0) {
-                size_t hold = prefix_hold_len(pending.data, safe_len, fmt.tool_open, tool_open_len);
-                size_t th_hold = prefix_hold_len(pending.data, safe_len, fmt.think_open, think_open_len);
-                if (th_hold > hold) hold = th_hold;
-                if (fmt.tool_resp_yield && n_tool_calls > 0) {
-                    size_t ty_hold = prefix_hold_len(pending.data, safe_len, fmt.tool_resp_yield, tool_yield_len);
-                    if (ty_hold > hold) hold = ty_hold;
-                }
-                if (hold <= safe_len) safe_len -= hold;
-            }
-            if (safe_len > 0) {
-                size_t inc = hit_stop ? 0 : utf8_incomplete_tail(pending.data, safe_len);
-                size_t emit_len = safe_len - inc;
-                if (emit_len > 0) {
-                    sbuf_append(&content_buf, pending.data, emit_len);
-                    if (stream) {
-                        int s_rc = is_chat
-                            ? send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL,
-                                                  NULL, 0, pending.data, emit_len, NULL)
-                            : send_text_sse_chunk(fd, req_id, created, srv->model_id,
-                                                  pending.data, emit_len, NULL);
-                        if (s_rc != 0) {
-                            client_closed = 1;
-                            break;
-                        }
-                    }
-                    size_t rem_len = pending.len - emit_len;
-                    memmove(pending.data, pending.data + emit_len, rem_len + 1);
-                    pending.len = rem_len;
-                }
-            }
-            if (hit_stop) {
-                gen++;
-                finish_reason = "stop";
-                pending.len = 0;
-                if (pending.data) pending.data[0] = '\0';
-            }
-            break;
-        }
-        if (client_closed || !strcmp(finish_reason, "stop")) break;
-
-        if (gen + 1 >= limit) {
-            gen++;
-            finish_reason = "length";
-            break;
-        }
-        if (lfm_forward(srv->s, &tok, 1, srv->lg) != 0) {
-            gen++;
-            break;
+        if (stopped) break;
+        if (accepted == K) {
+            lfm_mtp_on_accept(srv->s, batch, K + 1);
+            memcpy(srv->lg, srv->spec_lg + (size_t)K * V, sizeof(float) * (size_t)V);
         }
     }
+
+    int in_think = gs.in_think;
+    int in_tool_call = gs.in_tool_call;
+    tool_stream_state tc_st = gs.tc_st;
+    int gen = gs.gen;
+    const char *finish_reason = gs.finish_reason;
+    parsed_tool_call *tool_calls = gs.tool_calls;
+    int n_tool_calls = gs.n_tool_calls;
+    sbuf think_buf = gs.think_buf;
+    sbuf content_buf = gs.content_buf;
+    sbuf pending = gs.pending;
+    int32_t *all_ids = gs.all_ids;
+    int n_all = gs.n_all;
+    int client_closed = gs.client_closed;
+    int think_toks = gs.think_toks;
+    int content_toks = gs.content_toks;
+    int tool_call_toks = gs.tool_call_toks;
+    double t_first_tok = gs.t_first_tok;
 
     /* Flush any remaining buffered bytes at end of generation */
     if (!client_closed && pending.len > 0) {
@@ -1582,12 +1756,17 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                 req_id, pp_tps, pp_dt, tg_tps, tg_dt, ttft, total_dt, finish_reason);
     }
 
+    char mtp_log[64] = { 0 };
+    if (use_mtp && mtp_drafted > 0) {
+        snprintf(mtp_log, sizeof mtp_log, ", mtp %d/%d (%.1f%%)",
+                 mtp_accepted, mtp_drafted, (100.0 * mtp_accepted) / mtp_drafted);
+    }
     fprintf(stderr,
-            "[serve] POST %s 200 (%s, pp %d+%d cached @ %.1f tok/s, tg %d @ %.1f tok/s, ctx %d/%d)\n",
+            "[serve] POST %s 200 (%s, pp %d+%d cached @ %.1f tok/s, tg %d @ %.1f tok/s, ctx %d/%d%s)\n",
             is_chat ? "/v1/chat/completions" : "/v1/completions",
             stream ? "stream" : "json",
             pp_toks, reused_toks, pp_tps, gen, tg_tps,
-            lfm_session_pos(srv->s), srv->ctx);
+            lfm_session_pos(srv->s), srv->ctx, mtp_log);
 
     int out_rc = 0;
     if (stream && !client_closed) {
@@ -1968,9 +2147,10 @@ int lfm_serve_run(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const
     g_serve_stop = 0;
 
     fprintf(stderr,
-            "lfmolith serve listening on http://%s:%d/v1 (model: %s, kernel: %s, %d threads, ctx: %d, think: %s%s)\n",
+            "lfmolith serve listening on http://%s:%d/v1 (model: %s, kernel: %s, %d threads, ctx: %d, think: %s%s%s)\n",
             host, port, srv->model_id, lfm_engine_kernel(e), lfm_engine_threads(e),
             srv->ctx, srv->cfg.think ? "on" : "off",
+            srv->mtp_on ? ", mtp: on" : "",
             srv->cfg.verbose ? ", verbose: on" : "");
 
     while (!g_serve_stop) {
