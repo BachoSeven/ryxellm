@@ -1385,16 +1385,89 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
     backends_present = list(dict.fromkeys(r.backend for r in pp_rows))
     models_present = list(dict.fromkeys(r.model for r in pp_rows))
     depths_present = sorted({r.depth for r in pp_rows})
+    single_depth = len(depths_present) == 1
     color_scale = _backend_color_scale(backends_present)
 
-    # Facet manually with vconcat per model row so each model keeps an independent Y scale.
-    model_rows: list[alt.Chart] = []
+    def _build_panel(
+        m_rows: list[PpRow],
+        pp_order: list[str],
+        y_domain: list[float],
+        depth_v: int,
+        spread: dict[str, float],
+        anchor_pp: int,
+        show_x_title: bool,
+        show_y_axis: bool,
+        show_y_title: bool,
+        panel_title: str | alt.TitleParams,
+    ) -> alt.TopLevelMixin:
+        d_data = [
+            {
+                "series": _backend_legend_label(r.backend),
+                "depth": r.depth,
+                "pp_size": str(r.pp_size),
+                "pp_num": r.pp_size,
+                "tps_median": r.tps_median,
+            }
+            for r in m_rows
+            if r.depth == depth_v
+        ]
+        src = alt.InlineData(values=d_data)
+        y_axis = alt.Axis() if show_y_axis else alt.Axis(labels=False, ticks=False, domain=False)
+        y_title = "Prefill (pp tok/s)" if show_y_title else None
+
+        base = alt.Chart(src)
+        lines = base.mark_line(strokeWidth=2.0).encode(
+            x=alt.X(
+                "pp_size:O",
+                sort=pp_order,
+                title="Prompt Size (tokens)" if show_x_title else None,
+                axis=alt.Axis(labelAngle=0),
+            ),
+            y=alt.Y("tps_median:Q", title=y_title, axis=y_axis, scale=alt.Scale(domain=y_domain)),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+        )
+        pts = base.mark_circle(size=42, opacity=0.95).encode(
+            x=alt.X("pp_size:O", sort=pp_order, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("tps_median:Q", scale=alt.Scale(domain=y_domain)),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+            tooltip=[
+                alt.Tooltip("series:N", title="Backend"),
+                alt.Tooltip("depth:Q", title="KV Depth"),
+                alt.Tooltip("pp_num:Q", title="PP Size"),
+                alt.Tooltip("tps_median:Q", title="PP tok/s", format=".1f"),
+            ],
+        )
+        layers: list[alt.Chart | alt.LayerChart] = [lines, pts]
+        if spread:
+            label_data = [
+                {
+                    "pp_size": str(anchor_pp),
+                    "label_y": spread[lbl],
+                    "label": lbl,
+                    "series": lbl,
+                }
+                for lbl in spread
+            ]
+            lbl_src = alt.InlineData(values=label_data)
+            layers.append(
+                _text_layer_with_halo(
+                    lbl_src,
+                    alt.X("pp_size:O", sort=pp_order),
+                    color_scale,
+                    align="right",
+                    dx=-4,
+                    font_size=8.0,
+                )
+            )
+        return alt.layer(*layers).properties(width=220, height=168, title=panel_title)
+
+    # Facet manually so each model keeps an independent Y scale.
+    model_rows: list[alt.TopLevelMixin] = []
     for m_idx, model_name in enumerate(models_present):
         m_rows = [r for r in pp_rows if r.model == model_name]
         pp_order = [str(p) for p in sorted({r.pp_size for r in m_rows})]
         max_y = max((r.tps_median for r in m_rows), default=1.0)
         y_domain = [0.0, max_y * 1.14]
-        show_x_title = m_idx == len(models_present) - 1
 
         # Compute direct in-plot labels per depth column clearing each panel's right-half curve band.
         anchor_pp = int(pp_order[-1])
@@ -1420,82 +1493,53 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             y_domain[0] = min(0.0, min(all_lbl_ys) - max_y * 0.06)
             y_domain[1] = max(y_domain[1], max(all_lbl_ys) + max_y * 0.07)
 
-        col_charts: list[alt.TopLevelMixin] = []
-        for d_idx, depth_v in enumerate(depths_present):
-            d_label = f"depth = {depth_v}"
-            d_data = [
-                {
-                    "series": _backend_legend_label(r.backend),
-                    "depth": r.depth,
-                    "pp_size": str(r.pp_size),
-                    "pp_num": r.pp_size,
-                    "tps_median": r.tps_median,
-                }
-                for r in m_rows
-                if r.depth == depth_v
-            ]
-            src = alt.InlineData(values=d_data)
-            y_axis = alt.Axis() if d_idx == 0 else alt.Axis(labels=False, ticks=False, domain=False)
-            y_title = "Prefill (pp tok/s)" if d_idx == 0 else None
-
-            base = alt.Chart(src)
-            lines = base.mark_line(strokeWidth=2.0).encode(
-                x=alt.X(
-                    "pp_size:O",
-                    sort=pp_order,
-                    title="Prompt Size (tokens)" if show_x_title else None,
-                    axis=alt.Axis(labelAngle=0),
-                ),
-                y=alt.Y("tps_median:Q", title=y_title, axis=y_axis, scale=alt.Scale(domain=y_domain)),
-                color=alt.Color("series:N", scale=color_scale, legend=None),
+        if single_depth:
+            depth_v = depths_present[0]
+            panel = _build_panel(
+                m_rows=m_rows,
+                pp_order=pp_order,
+                y_domain=y_domain,
+                depth_v=depth_v,
+                spread=spread_by_depth.get(depth_v, {}),
+                anchor_pp=anchor_pp,
+                show_x_title=True,
+                show_y_axis=True,
+                show_y_title=(m_idx == 0),
+                panel_title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6),
             )
-            pts = base.mark_circle(size=42, opacity=0.95).encode(
-                x=alt.X("pp_size:O", sort=pp_order, axis=alt.Axis(labelAngle=0)),
-                y=alt.Y("tps_median:Q", scale=alt.Scale(domain=y_domain)),
-                color=alt.Color("series:N", scale=color_scale, legend=None),
-                tooltip=[
-                    alt.Tooltip("series:N", title="Backend"),
-                    alt.Tooltip("depth:Q", title="KV Depth"),
-                    alt.Tooltip("pp_num:Q", title="PP Size"),
-                    alt.Tooltip("tps_median:Q", title="PP tok/s", format=".1f"),
-                ],
-            )
-            layers: list[alt.Chart | alt.LayerChart] = [lines, pts]
-            spread = spread_by_depth.get(depth_v, {})
-            if spread:
-                label_data = [
-                    {
-                        "pp_size": str(anchor_pp),
-                        "label_y": spread[lbl],
-                        "label": lbl,
-                        "series": lbl,
-                    }
-                    for lbl in spread
-                ]
-                lbl_src = alt.InlineData(values=label_data)
-                layers.append(
-                    _text_layer_with_halo(
-                        lbl_src,
-                        alt.X("pp_size:O", sort=pp_order),
-                        color_scale,
-                        align="right",
-                        dx=-4,
-                        font_size=8.0,
+            model_rows.append(panel)
+        else:
+            show_x_title = m_idx == len(models_present) - 1
+            col_charts: list[alt.TopLevelMixin] = []
+            for d_idx, depth_v in enumerate(depths_present):
+                col_title = f"depth = {depth_v}" if m_idx == 0 else ""
+                col_charts.append(
+                    _build_panel(
+                        m_rows=m_rows,
+                        pp_order=pp_order,
+                        y_domain=y_domain,
+                        depth_v=depth_v,
+                        spread=spread_by_depth.get(depth_v, {}),
+                        anchor_pp=anchor_pp,
+                        show_x_title=show_x_title,
+                        show_y_axis=(d_idx == 0),
+                        show_y_title=(d_idx == 0),
+                        panel_title=col_title,
                     )
                 )
+            row_chart = alt.hconcat(*col_charts, spacing=16).properties(
+                title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6)
+            )
+            model_rows.append(row_chart)
 
-            col_title = d_label if m_idx == 0 else ""
-            col_chart = alt.layer(*layers).properties(width=220, height=168, title=col_title)
-            col_charts.append(col_chart)
-
-        row_chart = alt.hconcat(*col_charts, spacing=16).properties(
-            title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6)
+    if single_depth:
+        combined = alt.hconcat(*model_rows, spacing=18).properties(
+            title=f"Prefill Throughput Comparison (depth = {depths_present[0]}) — lfmolith vs llama.cpp"
         )
-        model_rows.append(row_chart)
-
-    combined = alt.vconcat(*model_rows, spacing=18).properties(
-        title="Prefill Throughput Comparison — lfmolith vs llama.cpp"
-    )
+    else:
+        combined = alt.vconcat(*model_rows, spacing=18).properties(
+            title="Prefill Throughput Comparison — lfmolith vs llama.cpp"
+        )
     return _minimal_config(combined)
 
 
@@ -1754,8 +1798,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--pp-depths",
-        default="0,512,1024",
-        help="Comma-separated KV depths for prefill sweep (default: 0,512,1024)",
+        default=None,
+        help="Comma-separated KV depths for prefill sweep (overrides --pp-depth-sweep; default: 0, or 0,512,1024 with --pp-depth-sweep)",
+    )
+    p.add_argument(
+        "--pp-depth-sweep",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Sweep multiple KV depths (0,512,1024) instead of depth 0 only (default: --no-pp-depth-sweep)",
     )
     p.add_argument(
         "--tg-tokens",
@@ -1827,6 +1877,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit tg_*.csv file(s) to plot when using --plot-only",
     )
     p.add_argument(
+        "--timestamp",
+        default=None,
+        help="Override YYYYMMDD_HHMM timestamp prefix for --plot-only output filenames",
+    )
+    p.add_argument(
         "--lfmolith-arg",
         action="append",
         default=[],
@@ -1869,16 +1924,21 @@ def main(argv: list[str] | None = None) -> int:
     tg_rows_all: list[TgTraceRow] = []
     tg_summaries_all: list[TgSummaryRow] = []
 
+    pp_depths_raw = args.pp_depths if args.pp_depths is not None else ("0,512,1024" if args.pp_depth_sweep else "0")
+    pp_depths = parse_int_list(pp_depths_raw, "--pp-depths")
+
     if args.plot_only:
-        pp_csvs = list(args.csv_pp) if args.csv_pp else sorted(out_dir.glob("pp_*.csv"))
-        tg_csvs = list(args.csv_tg) if args.csv_tg else sorted(p for p in out_dir.glob("tg_*.csv") if not p.name.startswith("tg_summary_"))
-        sum_csvs = sorted(out_dir.glob("tg_summary_*.csv")) if not args.csv_tg else []
+        has_explicit_csv = bool(args.csv_pp or args.csv_tg)
+        pp_csvs = list(args.csv_pp) if args.csv_pp else ([] if has_explicit_csv else sorted(out_dir.glob("pp_*.csv")))
+        tg_csvs = list(args.csv_tg) if args.csv_tg else ([] if has_explicit_csv else sorted(p for p in out_dir.glob("tg_*.csv") if not p.name.startswith("tg_summary_")))
+        sum_csvs = [] if has_explicit_csv else sorted(out_dir.glob("tg_summary_*.csv"))
         if not pp_csvs and not tg_csvs:
             raise SystemExit(f"error: no pp_*.csv or tg_*.csv files found in {out_dir}")
         LOG.info("Plot-only mode: loading %d PP CSV(s) and %d TG CSV(s)", len(pp_csvs), len(tg_csvs))
         models = [parse_model_spec(raw) for raw in args.models] if args.models else []
         aliases = build_model_alias_map(models)
         pp_rows_all, _ = dedup_pp_rows(read_pp_csvs(pp_csvs), aliases)
+        pp_rows_all = [r for r in pp_rows_all if r.depth in set(pp_depths)]
         tg_rows_all, _ = dedup_tg_trace_rows(read_tg_trace_csvs(tg_csvs), aliases)
         tg_summaries_all, _ = dedup_tg_summary_rows(read_tg_summary_csvs(sum_csvs), aliases)
         if models:
@@ -1887,6 +1947,8 @@ def main(argv: list[str] | None = None) -> int:
             tg_rows_all = [r for r in tg_rows_all if r.model_file in wanted_files]
             tg_summaries_all = [s for s in tg_summaries_all if s.model_file in wanted_files]
         ts_prefix, snap_tag = _resolve_plot_snap_tag(pp_rows_all, tg_rows_all, out_dir)
+        if args.timestamp:
+            ts_prefix = args.timestamp
     else:
         if not args.models:
             raise SystemExit("error: at least one --model PATH is required (no default model directory is assumed)")
@@ -1897,7 +1959,6 @@ def main(argv: list[str] | None = None) -> int:
         aliases = build_model_alias_map(models)
 
         pp_sizes = parse_int_list(args.pp_sizes, "--pp-sizes")
-        pp_depths = parse_int_list(args.pp_depths, "--pp-depths")
         backends = resolve_backends(args)
         server_ctx = max(args.ctx, args.tg_tokens + 768)
 
@@ -2076,15 +2137,19 @@ def main(argv: list[str] | None = None) -> int:
                             write_tg_summary_csv(sum_path, tg_sum_by_backend[b.key])
 
         wanted_files = {m.filename for m in models}
+        wanted_depths = set(pp_depths)
         for b in backends:
-            pp_rows_all.extend(r for r in pp_by_backend[b.key] if r.model_file in wanted_files)
-            tg_rows_all.extend(r for r in tg_by_backend[b.key] if r.model_file in wanted_files)
-            tg_summaries_all.extend(
-                s
-                for s in tg_sum_by_backend[b.key]
-                if s.model_file in wanted_files
-                and (s.tg_target in (0, args.tg_tokens))
+            pp_rows_all.extend(
+                r for r in pp_by_backend[b.key] if r.model_file in wanted_files and r.depth in wanted_depths
             )
+            if args.tg_tokens > 0:
+                tg_rows_all.extend(r for r in tg_by_backend[b.key] if r.model_file in wanted_files)
+                tg_summaries_all.extend(
+                    s
+                    for s in tg_sum_by_backend[b.key]
+                    if s.model_file in wanted_files
+                    and (s.tg_target in (0, args.tg_tokens))
+                )
 
         ts_commit = next((b.commit for b in backends if b.key == "lfmolith"), backends[0].commit if backends else None)
         ts_prefix = find_git_commit_timestamp(ts_commit)
@@ -2093,8 +2158,15 @@ def main(argv: list[str] | None = None) -> int:
     print_summary_table(pp_rows_all, tg_summaries_all)
 
     if pp_rows_all:
+        depths_present = sorted({r.depth for r in pp_rows_all})
+        if len(depths_present) > 1:
+            pp_suffix = "_depths"
+        elif len(depths_present) == 1 and depths_present[0] != 0:
+            pp_suffix = f"_d{depths_present[0]}"
+        else:
+            pp_suffix = ""
         pp_chart = build_pp_chart(pp_rows_all)
-        render_chart(pp_chart, out_dir / f"{ts_prefix}_pp_compare_{snap_tag}.png")
+        render_chart(pp_chart, out_dir / f"{ts_prefix}_pp_compare_{snap_tag}{pp_suffix}.png")
     if tg_rows_all:
         tg_chart = build_tg_chart(tg_rows_all)
         render_chart(tg_chart, out_dir / f"{ts_prefix}_tg_compare_{snap_tag}.png")
