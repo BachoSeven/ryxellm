@@ -1,0 +1,4 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+lfmolith,c3193e0,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,106,1024,645.91,79.93,12.81,1024,2048,1
+lfmolith,c3193e0,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,105,1024,351.3,17.8,57.53,1024,2048,1
+lfmolith,c3193e0,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,114,1024,237.92,12.44,82.31,1024,2048,1

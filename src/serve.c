@@ -208,11 +208,9 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
     srv->lg = malloc(sizeof(float) * (size_t)m->cfg.n_vocab);
     if (cfg->mmproj_path && *cfg->mmproj_path) {
         srv->vis = lfm_vision_open(cfg->mmproj_path, lfm_engine_threads(e));
-        if (!srv->vis) {
-            lfm_server_free(srv);
-            return NULL;
+        if (srv->vis && cfg->image_max_size != 0) {
+            lfm_vision_set_max_size(srv->vis, cfg->image_max_size);
         }
-        if (cfg->image_max_size != 0) lfm_vision_set_max_size(srv->vis, cfg->image_max_size);
     }
     if (!srv->s || !srv->lg) {
         lfm_server_free(srv);

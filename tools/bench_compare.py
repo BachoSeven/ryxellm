@@ -63,13 +63,15 @@ DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "bench"
 FONT_SANS = "Inter, -apple-system, BlinkMacSystemFont, sans-serif"
 FONT_MONO = "Iosevka, ui-monospace, SFMono-Regular, Menlo, monospace"
 
-BACKEND_ORDER = ("lfmolith", "llama-vulkan", "llama-sycl")
+BACKEND_ORDER = ("lfmolith-mtp", "lfmolith", "llama-vulkan", "llama-sycl")
 BACKEND_LABELS = {
+    "lfmolith-mtp": "lfmolith (MTP)",
     "lfmolith": "lfmolith",
     "llama-vulkan": "llama.cpp (Vulkan)",
     "llama-sycl": "llama.cpp (SYCL)",
 }
 BACKEND_COLORS = {
+    "lfmolith-mtp": "#7c3aed",
     "lfmolith": "#2563eb",
     "llama-vulkan": "#ea580c",
     "llama-sycl": "#0d9488",
@@ -344,6 +346,18 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
         if not (lfm_bin.is_file() and os.access(lfm_bin, os.X_OK)):
             raise SystemExit(f"error: lfmolith binary not executable: {lfm_bin}")
         commit = find_git_commit(lfm_bin) or find_git_commit(REPO_ROOT) or "unknown"
+        if args.lfmolith_mtp:
+            backends.append(
+                BackendSpec(
+                    key="lfmolith-mtp",
+                    display_name=BACKEND_LABELS["lfmolith-mtp"],
+                    bench_bin=lfm_bin,
+                    server_bin=lfm_bin,
+                    commit=commit,
+                    env=dict(base_env),
+                    extra_args=tuple(args.lfmolith_arg),
+                )
+            )
         backends.append(
             BackendSpec(
                 key="lfmolith",
@@ -690,7 +704,7 @@ def spawn_server(
     log_path: Path,
 ) -> tuple[subprocess.Popen[str], object]:
     assert backend.server_bin is not None
-    if backend.key == "lfmolith":
+    if backend.key in ("lfmolith", "lfmolith-mtp"):
         cmd = [
             str(backend.server_bin),
             "serve",
@@ -703,6 +717,8 @@ def spawn_server(
             str(ctx_size),
             "--think" if think else "--no-think",
         ]
+        if backend.key == "lfmolith-mtp":
+            cmd.append("--mtp")
         if threads > 0:
             cmd.extend(["-t", str(threads)])
     else:
@@ -842,7 +858,7 @@ def run_tg_server_stream(
     progress: Progress,
     stage_task: TaskID,
     overall_task: TaskID,
-) -> tuple[list[TgTraceRow], TgSummaryRow]:
+) -> tuple[list[TgTraceRow], TgSummaryRow | None]:
     host = "127.0.0.1"
     safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model.label)
     log_path = out_dir / "logs" / f"server_{backend.key}_{backend.commit}_{safe_model}.log"
@@ -853,6 +869,18 @@ def run_tg_server_stream(
         wait_for_server_health(host, port, proc, log_path, timeout_s=240.0)
         LOG.info("%s server ready on port %d", backend.key, port)
 
+        if backend.key == "lfmolith-mtp":
+            srv_log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+            if "mtp: on" not in srv_log:
+                LOG.info(
+                    "  mtp unavailable | %-12s | %-24s | skipping duplicate trace (no 'mtp: on' in server log)",
+                    backend.key,
+                    model.label,
+                )
+                progress.advance(stage_task, tg_target)
+                progress.advance(overall_task, 1)
+                return [], None
+
         messages: list[dict[str, str]] = [{"role": "user", "content": DEFAULT_TG_PROMPT}]
         total_gen = 0
         total_prompt = 0
@@ -862,7 +890,6 @@ def run_tg_server_stream(
         turn = 0
         max_turns = 8
         last_ctx_pos = 0
-        recent_tps: list[float] = []
         w = max(1, window)
         reported_progress = 0
 
@@ -928,6 +955,8 @@ def run_tg_server_stream(
             # First token timestamp marks transition after prompt prefill; start per-token dt from index 1.
             turn_start_ts = events[0][0] if events else 0.0
             turn_ctx_base = turn_prompt if turn_prompt > 0 else max(total_prompt, last_ctx_pos)
+            turn_ev_history: list[tuple[float, int]] = []
+            turn_avg_fallback = (turn_gen / (turn_pred_ms / 1000.0)) if turn_pred_ms > 0 else 0.0
             for idx, (ts, phase, _) in enumerate(events):
                 gen_tok = total_gen + max(1, round((idx + 1) * tok_per_ev))
                 ctx_pos = turn_ctx_base + max(1, round((idx + 1) * tok_per_ev))
@@ -937,10 +966,14 @@ def run_tg_server_stream(
                     dt_ms = max(0.05, (ts - prev_ts) * 1000.0)
                 prev_ts = ts
                 inst_tps = (1000.0 * tok_per_ev) / max(dt_ms, 0.05)
-                recent_tps.append(inst_tps)
-                if len(recent_tps) > w:
-                    recent_tps.pop(0)
-                roll = statistics.median(recent_tps)
+                turn_ev_history.append((ts, gen_tok))
+                if idx < 2 or (idx < w and (ts - turn_start_ts) < 0.05):
+                    roll = turn_avg_fallback if turn_avg_fallback > 0 else inst_tps
+                elif idx < w:
+                    roll = (gen_tok - turn_base_gen) / max(ts - turn_start_ts, 1e-4)
+                else:
+                    prev_w_ts, prev_w_gen_tok = turn_ev_history[idx - w]
+                    roll = (gen_tok - prev_w_gen_tok) / max(ts - prev_w_ts, 1e-4)
                 turn_elapsed_s = max(ts - turn_start_ts, 1e-4)
                 avg_tps = (idx * tok_per_ev) / turn_elapsed_s if idx > 0 else inst_tps
 
@@ -1281,7 +1314,7 @@ def _resolve_plot_snap_tag(
     logs_dir = out_dir / "logs"
     if logs_dir.is_dir():
         for log_file in sorted(logs_dir.glob("*.log")):
-            m = re.match(r"^(?:pp|server)_(lfmolith|llama-vulkan|llama-sycl)_([^_]+)_", log_file.name)
+            m = re.match(r"^(?:pp|server)_(lfmolith-mtp|lfmolith|llama-vulkan|llama-sycl)_([^_]+)_", log_file.name)
             if m and m.group(2) != "unknown" and m.group(1) not in commit_by_backend:
                 commit_by_backend[m.group(1)] = m.group(2)
 
@@ -1549,10 +1582,12 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
 
 def _pick_tg_anchor_labels(
     per_series: dict[str, list[TgTraceRow]],
+    x_field: str = "ctx_pos",
 ) -> tuple[list[dict[str, str | int | float]], float, float]:
     """Choose a clean X position near the right half and de-conflict series labels vertically."""
-    all_y = [r.rolling_tps for s in per_series.values() for r in s]
-    all_x = [r.ctx_pos for s in per_series.values() for r in s]
+    steady_y = [r.rolling_tps for s in per_series.values() for r in s if r.gen_tok >= 16]
+    all_y = steady_y if steady_y else [r.rolling_tps for s in per_series.values() for r in s]
+    all_x = [int(getattr(r, x_field)) for s in per_series.values() for r in s]
     y_min, y_max = min(all_y), max(all_y)
     x_min, x_max = min(all_x), max(all_x)
 
@@ -1563,7 +1598,7 @@ def _pick_tg_anchor_labels(
         cx = x_min + (x_max - x_min) * frac
         ys_at: list[float] = []
         for rows in per_series.values():
-            nearest = min(rows, key=lambda r: abs(r.ctx_pos - cx))
+            nearest = min(rows, key=lambda r: abs(int(getattr(r, x_field)) - cx))
             ys_at.append(nearest.rolling_tps)
         ys_at.sort()
         min_gap = min((ys_at[i + 1] - ys_at[i] for i in range(len(ys_at) - 1)), default=(y_max - y_min))
@@ -1575,23 +1610,23 @@ def _pick_tg_anchor_labels(
     anchor_x_map: dict[str, int] = {}
     for b_key, rows in per_series.items():
         lbl = _backend_legend_label(b_key)
-        idx = min(range(len(rows)), key=lambda i: abs(rows[i].ctx_pos - best_x))
+        idx = min(range(len(rows)), key=lambda i: abs(int(getattr(rows[i], x_field)) - best_x))
         win_slice = [rows[j].rolling_tps for j in range(max(0, idx - 60), min(len(rows), idx + 5))]
         items.append((lbl, rows[idx].rolling_tps, min(win_slice), max(win_slice)))
-        anchor_x_map[lbl] = rows[idx].ctx_pos
+        anchor_x_map[lbl] = int(getattr(rows[idx], x_field))
 
     span = max(y_max - y_min, 1e-6)
     spread = _spread_label_ys(items, y_min, y_max, min_frac=0.13)
     out = [
         {
-            "ctx_pos": anchor_x_map[lbl],
+            x_field: anchor_x_map[lbl],
             "label_y": spread[lbl],
             "label": lbl,
             "series": lbl,
         }
         for lbl in spread
     ]
-    lo = min(y_min - span * 0.12, min((d["label_y"] for d in out), default=y_min) - span * 0.07)
+    lo = max(0.0, min(y_min - span * 0.12, min((d["label_y"] for d in out), default=y_min) - span * 0.07))
     hi = max(y_max + span * 0.12, max((d["label_y"] for d in out), default=y_max) + span * 0.07)
     return out, lo, hi
 
@@ -1694,6 +1729,95 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
     return _minimal_config(combined)
 
 
+def build_tg_per_model_chart(
+    model_name: str,
+    m_rows: list[TgTraceRow],
+    tg_tokens: int,
+    downsample_max: int = 2500,
+) -> alt.TopLevelMixin:
+    alt.data_transformers.disable_max_rows()
+    backends_present = list(dict.fromkeys(r.backend for r in m_rows))
+    color_scale = _backend_color_scale(backends_present)
+
+    per_series: dict[str, list[TgTraceRow]] = {}
+    for r in m_rows:
+        per_series.setdefault(r.backend, []).append(r)
+
+    label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series, x_field="gen_tok")
+    y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
+
+    values: list[dict[str, str | int | float]] = []
+    raw_values: list[dict[str, str | int | float]] = []
+    for b_key, s_rows in per_series.items():
+        stride = max(1, len(s_rows) // downsample_max)
+        raw_stride = max(1, len(s_rows) // 600)
+        s_label = _backend_legend_label(b_key)
+        for idx, r in enumerate(s_rows):
+            if idx % stride == 0 or idx == len(s_rows) - 1:
+                values.append(
+                    {
+                        "series": s_label,
+                        "segment": f"{s_label}#t{r.turn}",
+                        "gen_tok": r.gen_tok,
+                        "rolling_tps": r.rolling_tps,
+                        "tps": r.tps,
+                        "avg_tps": r.avg_tps,
+                    }
+                )
+            if idx % raw_stride == 0 and 0.0 <= r.tps <= y_hi:
+                raw_values.append(
+                    {
+                        "series": s_label,
+                        "gen_tok": r.gen_tok,
+                        "tps": r.tps,
+                    }
+                )
+
+    raw_pts = (
+        alt.Chart(alt.InlineData(values=raw_values))
+        .mark_circle(size=8, opacity=0.08, clip=True)
+        .encode(
+            x=alt.X("gen_tok:Q", title="Generated Tokens"),
+            y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=y_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+        )
+    )
+    smooth_line = (
+        alt.Chart(alt.InlineData(values=values))
+        .mark_line(strokeWidth=2.0, clip=True)
+        .encode(
+            x=alt.X("gen_tok:Q", title="Generated Tokens"),
+            y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=y_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+            detail=alt.Detail("segment:N"),
+            tooltip=[
+                alt.Tooltip("series:N", title="Backend"),
+                alt.Tooltip("gen_tok:Q", title="Generated Tokens"),
+                alt.Tooltip("rolling_tps:Q", title="Rolling Window tok/s", format=".1f"),
+                alt.Tooltip("avg_tps:Q", title="Turn Avg tok/s", format=".1f"),
+            ],
+        )
+    )
+    layers: list[alt.Chart | alt.LayerChart] = [raw_pts, smooth_line]
+    if label_data:
+        lbl_src = alt.InlineData(values=label_data)
+        layers.append(
+            _text_layer_with_halo(
+                lbl_src,
+                alt.X("gen_tok:Q"),
+                color_scale,
+                align="right",
+                dx=-4,
+            )
+        )
+    chart = alt.layer(*layers).properties(
+        width=680,
+        height=260,
+        title=f"Token Generation Speed ({model_name}, ~{tg_tokens} tok, temp=0)",
+    )
+    return _minimal_config(chart)
+
+
 def render_chart(chart: alt.TopLevelMixin, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.suffix.lower() == ".png":
@@ -1774,6 +1898,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip benchmarking lfmolith",
     )
     p.add_argument(
+        "--lfmolith-mtp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Also benchmark lfmolith serve --mtp as 'lfmolith (MTP)' (default: --no-lfmolith-mtp)",
+    )
+    p.add_argument(
         "--vulkan",
         default=None,
         help="Path to llama.cpp build-vulkan directory (or bin/ / llama-bench executable)",
@@ -1794,6 +1924,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_OUT_DIR,
         help="Output directory inside the repository for CSVs & plots (default: docs/bench)",
+    )
+    p.add_argument(
+        "--pp",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run prefill (pp) sweep; --no-pp skips prefill completely (default: --pp)",
     )
     p.add_argument(
         "--pp-sizes",
@@ -1852,7 +1988,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--window",
         type=int,
         default=32,
-        help="Rolling median window in tokens for TG trace smoothing (default: 32)",
+        help="Sliding window in events for TG trace throughput smoothing (default: 32)",
+    )
+    p.add_argument(
+        "--tg-per-model-plots",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Render 1 separate TG PNG per model instead of a combined multi-panel PNG (default: --no-tg-per-model-plots)",
     )
     p.add_argument(
         "--cache",
@@ -1930,14 +2072,24 @@ def main(argv: list[str] | None = None) -> int:
 
     pp_depths_raw = args.pp_depths if args.pp_depths is not None else ("0,512,1024" if args.pp_depth_sweep else "0")
     pp_depths = parse_int_list(pp_depths_raw, "--pp-depths")
+    tg_prefix = "tg_" if args.tg_tokens == 4096 else f"tg{args.tg_tokens}_"
+    tg_sum_prefix = "tg_summary_" if args.tg_tokens == 4096 else f"tg{args.tg_tokens}_summary_"
 
     if args.plot_only:
         has_explicit_csv = bool(args.csv_pp or args.csv_tg)
-        pp_csvs = list(args.csv_pp) if args.csv_pp else ([] if has_explicit_csv else sorted(out_dir.glob("pp_*.csv")))
-        tg_csvs = list(args.csv_tg) if args.csv_tg else ([] if has_explicit_csv else sorted(p for p in out_dir.glob("tg_*.csv") if not p.name.startswith("tg_summary_")))
-        sum_csvs = [] if has_explicit_csv else sorted(out_dir.glob("tg_summary_*.csv"))
+        pp_csvs = (
+            list(args.csv_pp)
+            if args.csv_pp
+            else ([] if (has_explicit_csv or not args.pp) else sorted(out_dir.glob("pp_*.csv")))
+        )
+        tg_csvs = (
+            list(args.csv_tg)
+            if args.csv_tg
+            else ([] if has_explicit_csv else sorted(p for p in out_dir.glob(f"{tg_prefix}*.csv") if not p.name.startswith(tg_sum_prefix)))
+        )
+        sum_csvs = [] if has_explicit_csv else sorted(out_dir.glob(f"{tg_sum_prefix}*.csv"))
         if not pp_csvs and not tg_csvs:
-            raise SystemExit(f"error: no pp_*.csv or tg_*.csv files found in {out_dir}")
+            raise SystemExit(f"error: no pp_*.csv or {tg_prefix}*.csv files found in {out_dir}")
         LOG.info("Plot-only mode: loading %d PP CSV(s) and %d TG CSV(s)", len(pp_csvs), len(tg_csvs))
         models = [parse_model_spec(raw) for raw in args.models] if args.models else []
         aliases = build_model_alias_map(models)
@@ -1972,9 +2124,12 @@ def main(argv: list[str] | None = None) -> int:
         for m in models:
             LOG.info("Model   %-24s file=%s", m.label, m.path)
 
-        pp_cells_per_pair = len(pp_sizes) * len(pp_depths)
+        pp_cells_per_pair = (len(pp_sizes) * len(pp_depths)) if args.pp else 0
         tg_steps_per_pair = 1 if args.tg_tokens > 0 else 0
-        total_overall_steps = len(backends) * len(models) * (pp_cells_per_pair + tg_steps_per_pair)
+        total_overall_steps = sum(
+            len(models) * ((pp_cells_per_pair if b.key != "lfmolith-mtp" else 0) + tg_steps_per_pair)
+            for b in backends
+        )
 
         pp_by_backend: dict[str, list[PpRow]] = {}
         tg_by_backend: dict[str, list[TgTraceRow]] = {}
@@ -1982,10 +2137,10 @@ def main(argv: list[str] | None = None) -> int:
 
         for b in backends:
             pp_path = out_dir / f"pp_{b.key}_{b.commit}.csv"
-            tg_path = out_dir / f"tg_{b.key}_{b.commit}.csv"
-            sum_path = out_dir / f"tg_summary_{b.key}_{b.commit}.csv"
+            tg_path = out_dir / f"{tg_prefix}{b.key}_{b.commit}.csv"
+            sum_path = out_dir / f"{tg_sum_prefix}{b.key}_{b.commit}.csv"
 
-            raw_pp = read_pp_csvs([pp_path]) if pp_path.is_file() else []
+            raw_pp = read_pp_csvs([pp_path]) if (args.pp and b.key != "lfmolith-mtp" and pp_path.is_file()) else []
             raw_tg = read_tg_trace_csvs([tg_path]) if tg_path.is_file() else []
             raw_sum = read_tg_summary_csvs([sum_path]) if sum_path.is_file() else []
 
@@ -2021,50 +2176,51 @@ def main(argv: list[str] | None = None) -> int:
 
             for b in backends:
                 pp_path = out_dir / f"pp_{b.key}_{b.commit}.csv"
-                tg_path = out_dir / f"tg_{b.key}_{b.commit}.csv"
-                sum_path = out_dir / f"tg_summary_{b.key}_{b.commit}.csv"
+                tg_path = out_dir / f"{tg_prefix}{b.key}_{b.commit}.csv"
+                sum_path = out_dir / f"{tg_sum_prefix}{b.key}_{b.commit}.csv"
 
                 for m in models:
                     LOG.info("=== Benchmarking %s (%s) on %s ===", b.display_name, b.commit, m.label)
-                    progress.reset(stage_task, total=pp_cells_per_pair, description=f"[cyan]{b.key}[/cyan] PP sweep: {m.label}")
+                    if args.pp and b.key != "lfmolith-mtp":
+                        progress.reset(stage_task, total=pp_cells_per_pair, description=f"[cyan]{b.key}[/cyan] PP sweep: {m.label}")
 
-                    existing_pp_keys = {
-                        (r.backend, r.commit, r.model_file, r.pp_size, r.depth, r.reps)
-                        for r in pp_by_backend[b.key]
-                    }
-                    all_pairs = [(p_sz, d_v) for d_v in pp_depths for p_sz in pp_sizes]
-                    if args.cache:
-                        missing_pairs = [
-                            (p_sz, d_v)
-                            for (p_sz, d_v) in all_pairs
-                            if (b.key, b.commit, m.filename, p_sz, d_v, args.reps) not in existing_pp_keys
-                        ]
-                    else:
-                        missing_pairs = list(all_pairs)
-
-                    cached_pp_cnt = len(all_pairs) - len(missing_pairs)
-                    if cached_pp_cnt > 0:
-                        LOG.info(
-                            "  pp cache hit | %-12s | %-24s | %d/%d matrix cells already cached",
-                            b.key,
-                            m.label,
-                            cached_pp_cnt,
-                            len(all_pairs),
-                        )
-                        progress.advance(stage_task, cached_pp_cnt)
-                        progress.advance(overall_task, cached_pp_cnt)
-
-                    if missing_pairs:
-                        if b.key == "lfmolith":
-                            new_pp = run_pp_lfmolith(
-                                b, m, missing_pairs, args.reps, args.threads, out_dir, progress, stage_task, overall_task
-                            )
+                        existing_pp_keys = {
+                            (r.backend, r.commit, r.model_file, r.pp_size, r.depth, r.reps)
+                            for r in pp_by_backend[b.key]
+                        }
+                        all_pairs = [(p_sz, d_v) for d_v in pp_depths for p_sz in pp_sizes]
+                        if args.cache:
+                            missing_pairs = [
+                                (p_sz, d_v)
+                                for (p_sz, d_v) in all_pairs
+                                if (b.key, b.commit, m.filename, p_sz, d_v, args.reps) not in existing_pp_keys
+                            ]
                         else:
-                            new_pp = run_pp_llama_bench(
-                                b, m, missing_pairs, args.reps, args.threads, out_dir, progress, stage_task, overall_task
+                            missing_pairs = list(all_pairs)
+
+                        cached_pp_cnt = len(all_pairs) - len(missing_pairs)
+                        if cached_pp_cnt > 0:
+                            LOG.info(
+                                "  pp cache hit | %-12s | %-24s | %d/%d matrix cells already cached",
+                                b.key,
+                                m.label,
+                                cached_pp_cnt,
+                                len(all_pairs),
                             )
-                        pp_by_backend[b.key], _ = dedup_pp_rows(pp_by_backend[b.key] + new_pp, aliases)
-                        write_pp_csv(pp_path, pp_by_backend[b.key])
+                            progress.advance(stage_task, cached_pp_cnt)
+                            progress.advance(overall_task, cached_pp_cnt)
+
+                        if missing_pairs:
+                            if b.key == "lfmolith":
+                                new_pp = run_pp_lfmolith(
+                                    b, m, missing_pairs, args.reps, args.threads, out_dir, progress, stage_task, overall_task
+                                )
+                            else:
+                                new_pp = run_pp_llama_bench(
+                                    b, m, missing_pairs, args.reps, args.threads, out_dir, progress, stage_task, overall_task
+                                )
+                            pp_by_backend[b.key], _ = dedup_pp_rows(pp_by_backend[b.key] + new_pp, aliases)
+                            write_pp_csv(pp_path, pp_by_backend[b.key])
 
                     if args.tg_tokens > 0:
                         progress.reset(
@@ -2117,28 +2273,29 @@ def main(argv: list[str] | None = None) -> int:
                                 stage_task=stage_task,
                                 overall_task=overall_task,
                             )
-                            if not args.cache:
-                                tg_by_backend[b.key] = [
-                                    r
-                                    for r in tg_by_backend[b.key]
-                                    if not (r.backend == b.key and r.commit == b.commit and r.model_file == m.filename)
-                                ]
-                                tg_sum_by_backend[b.key] = [
-                                    s
-                                    for s in tg_sum_by_backend[b.key]
-                                    if not (
-                                        s.backend == b.key
-                                        and s.commit == b.commit
-                                        and s.model_file == m.filename
-                                        and s.tg_target in (0, args.tg_tokens)
-                                    )
-                                ]
-                            tg_by_backend[b.key], _ = dedup_tg_trace_rows(tg_by_backend[b.key] + tg_rows, aliases)
-                            tg_sum_by_backend[b.key], _ = dedup_tg_summary_rows(
-                                tg_sum_by_backend[b.key] + [tg_sum], aliases
-                            )
-                            write_tg_trace_csv(tg_path, tg_by_backend[b.key])
-                            write_tg_summary_csv(sum_path, tg_sum_by_backend[b.key])
+                            if tg_sum is not None:
+                                if not args.cache:
+                                    tg_by_backend[b.key] = [
+                                        r
+                                        for r in tg_by_backend[b.key]
+                                        if not (r.backend == b.key and r.commit == b.commit and r.model_file == m.filename)
+                                    ]
+                                    tg_sum_by_backend[b.key] = [
+                                        s
+                                        for s in tg_sum_by_backend[b.key]
+                                        if not (
+                                            s.backend == b.key
+                                            and s.commit == b.commit
+                                            and s.model_file == m.filename
+                                            and s.tg_target in (0, args.tg_tokens)
+                                        )
+                                    ]
+                                tg_by_backend[b.key], _ = dedup_tg_trace_rows(tg_by_backend[b.key] + tg_rows, aliases)
+                                tg_sum_by_backend[b.key], _ = dedup_tg_summary_rows(
+                                    tg_sum_by_backend[b.key] + [tg_sum], aliases
+                                )
+                                write_tg_trace_csv(tg_path, tg_by_backend[b.key])
+                                write_tg_summary_csv(sum_path, tg_sum_by_backend[b.key])
 
         wanted_files = {m.filename for m in models}
         wanted_depths = set(pp_depths)
@@ -2172,8 +2329,20 @@ def main(argv: list[str] | None = None) -> int:
         pp_chart = build_pp_chart(pp_rows_all)
         render_chart(pp_chart, out_dir / f"{ts_prefix}_pp_compare_{snap_tag}{pp_suffix}.png")
     if tg_rows_all:
-        tg_chart = build_tg_chart(tg_rows_all)
-        render_chart(tg_chart, out_dir / f"{ts_prefix}_tg_compare_{snap_tag}.png")
+        if args.tg_per_model_plots:
+            for model_name in dict.fromkeys(r.model for r in tg_rows_all):
+                m_rows = [r for r in tg_rows_all if r.model == model_name]
+                safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name)
+                m_chart = build_tg_per_model_chart(model_name, m_rows, args.tg_tokens)
+                render_chart(m_chart, out_dir / f"{ts_prefix}_tg{args.tg_tokens}_compare_{safe_model}_{snap_tag}.png")
+        else:
+            tg_chart = build_tg_chart(tg_rows_all)
+            tg_name = (
+                f"{ts_prefix}_tg_compare_{snap_tag}.png"
+                if args.tg_tokens == 4096
+                else f"{ts_prefix}_tg{args.tg_tokens}_compare_{snap_tag}.png"
+            )
+            render_chart(tg_chart, out_dir / tg_name)
 
     return 0
 
