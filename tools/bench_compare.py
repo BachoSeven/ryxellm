@@ -1797,8 +1797,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--pp-sizes",
-        default="2,4,8,16,128,256,512,1024",
-        help="Comma-separated prefill sizes (default: 2,4,8,16,128,256,512,1024)",
+        default="2,4,8,16,32,64,128,256,512,1024",
+        help="Comma-separated prefill sizes (default: 2,4,8,16,32,64,128,256,512,1024)",
     )
     p.add_argument(
         "--pp-depths",

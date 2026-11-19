@@ -3,6 +3,8 @@ lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,2,0,3,160.67,0.0
 lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,4,0,3,291.66,0.0
 lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,8,0,3,517.5,0.0
 lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,16,0,3,719.16,0.0
+lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,32,0,3,705.46,0.0
+lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,64,0,3,1335.92,0.0
 lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,128,0,3,1796.34,0.0
 lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,256,0,3,2072.15,0.0
 lfmolith,2b2a473,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,512,0,3,2100.54,0.0
@@ -11,6 +13,8 @@ lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,2,0,3,30.43,0.0
 lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,4,0,3,60.02,0.0
 lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,8,0,3,110.05,0.0
 lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,16,0,3,163.55,0.0
+lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,32,0,3,213.05,0.0
+lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,64,0,3,372.34,0.0
 lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,0,3,421.54,0.0
 lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,0,3,451.21,0.0
 lfmolith,2b2a473,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,0,3,493.44,0.0
@@ -19,6 +23,8 @@ lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,2
 lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,4,0,3,43.81,0.0
 lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,8,0,3,80.95,0.0
 lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,16,0,3,116.47,0.0
+lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,32,0,3,160.2,0.0
+lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,64,0,3,282.74,0.0
 lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,128,0,3,314.7,0.0
 lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,256,0,3,327.92,0.0
 lfmolith,2b2a473,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,512,0,3,343.74,0.0
