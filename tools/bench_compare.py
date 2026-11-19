@@ -1533,9 +1533,12 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             model_rows.append(row_chart)
 
     if single_depth:
-        combined = alt.hconcat(*model_rows, spacing=18).properties(
-            title=f"Prefill Throughput Comparison (depth = {depths_present[0]}) — lfmolith vs llama.cpp"
+        title = (
+            f"Prefill Throughput Comparison (depth = {depths_present[0]}) — lfmolith vs llama.cpp"
+            if depths_present[0] != 0
+            else "Prefill Throughput Comparison — lfmolith vs llama.cpp"
         )
+        combined = alt.hconcat(*model_rows, spacing=18).properties(title=title)
     else:
         combined = alt.vconcat(*model_rows, spacing=18).properties(
             title="Prefill Throughput Comparison — lfmolith vs llama.cpp"
