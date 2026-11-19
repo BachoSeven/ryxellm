@@ -1230,6 +1230,62 @@ static void test_tool_renderer_streaming_wrap_and_newlines(void) {
     free(buf);
 }
 
+static void test_live_footer_nonzero_tps(void) {
+    /* (a) streamer_draw_pp_progress with total <= 0 emits nothing */
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    memset(&st, 0, sizeof st);
+    st.out = mem;
+    st.tty = 1;
+    streamer_draw_pp_progress(&st, 0, 0, streamer_now(), 0, 1024);
+    streamer_draw_pp_progress(&st, 0, -5, streamer_now(), 0, 1024);
+    fflush(mem);
+    CHECK(sz == 0);
+    CHECK(strstr(buf, "0/0 @ 0.0 tok/s") == NULL);
+    fclose(mem);
+    free(buf);
+
+    /* (b) streamer_on_tool_call_end followed by streamer_draw_footer_ex with preserved t_start renders non-zero tg tok/s */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.t_start = streamer_now() - 0.5;
+    st.gen = 15;
+    st.ctx = 4096;
+    streamer_on_tool_call_end(&st, 0, 42, 321.0);
+    rewind(mem);
+    buf[0] = 0;
+    streamer_draw_footer_ex(&st, 16, 0);
+    fflush(mem);
+    CHECK(strstr(buf, "tg 16 @ ") != NULL);
+    CHECK(strstr(buf, "tg 16 @ 0.0 tok/s") == NULL);
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+
+    /* (c) streamer_write inside <think> with st.gen = 1 and st.t_start < streamer_now() renders non-zero tg tok/s */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.t_start = streamer_now() - 0.1;
+    st.gen = 1;
+    streamer_write(&st, "<think>Hello", 12);
+    fflush(mem);
+    CHECK(strstr(buf, "tg 1 @ ") != NULL);
+    CHECK(strstr(buf, "tg 1 @ 0.0 tok/s") == NULL);
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1253,5 +1309,6 @@ int main(void) {
     test_footer_spec_stats();
     test_gemma4_think_channel_tags();
     test_tool_renderer_streaming_wrap_and_newlines();
+    test_live_footer_nonzero_tps();
     DONE("test_streamer");
 }

@@ -245,7 +245,7 @@ typedef enum {
 typedef struct {
     live_footer_type type;
     int stopping;
-    union {
+    struct {
         struct {
             int cur;
             int total;
@@ -383,6 +383,7 @@ typedef struct {
     int pp_toks;
     int pp_chunk_off, pp_chunk_n;
     double t0, t1;
+    double tool_pause_t0;
     int ui_ctx_pos;
     int worker_done;
 } chat_ui_turn_state;
@@ -1934,7 +1935,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         ui->lf.u.gen.mtp_draft = ev->mtp_draft;
         ui->lf.u.gen.mtp_accept = ev->mtp_accept;
         ui->lf.u.gen.ctx_pos = ev->ctx_pos;
-        r->st.gen = ev->a;
+        r->st.gen = ev->a + 1;
         r->st.spec_draft = ev->spec_draft;
         r->st.spec_accept = ev->spec_accept;
         r->st.mtp_draft = ev->mtp_draft;
@@ -1969,6 +1970,12 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         r->st.spec_accept = ev->spec_accept;
         r->st.mtp_draft = ev->mtp_draft;
         r->st.mtp_accept = ev->mtp_accept;
+        if (ui->tty && ui->lf.type == FOOTER_GEN) {
+            double tn = now();
+            if (tn - r->st.t_last_stat >= 0.08) {
+                live_footer_render(&ui->lf, &r->st);
+            }
+        }
         break;
     case CEV_TOOL_START: {
         if (!ui->in_gen_phase) break;
@@ -2072,8 +2079,9 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
             }
         }
         ui->n_pending_tools = 0;
-        ui->lf.type = FOOTER_PP;
+        ui->lf.type = FOOTER_NONE;
         memset(&ui->lf.u.pp, 0, sizeof ui->lf.u.pp);
+        if (ui->tool_pause_t0 <= 0.0) ui->tool_pause_t0 = now();
         if (ui->tty && !ui->raw) {
             chat_renderer_redraw(ui->cs, ui);
         } else if (r->st.raw || !ui->tty) {
@@ -2084,11 +2092,17 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     case CEV_TOOL_PREFILL_END:
         if (!ui->in_gen_phase) break;
         ui->ui_ctx_pos = ev->ctx_pos;
+        if (ui->tool_pause_t0 > 0.0) {
+            ui->lf.u.gen.t_start += (now() - ui->tool_pause_t0);
+            ui->tool_pause_t0 = 0.0;
+        }
         ui->lf.type = FOOTER_GEN;
         ui->lf.u.gen.on_cur_line = 0;
         ui->lf.u.gen.pp_toks = ev->b;
         ui->lf.u.gen.pp_speed = ev->d0;
         ui->lf.u.gen.ctx_pos = ev->ctx_pos;
+        r->st.t_start = ui->lf.u.gen.t_start;
+        r->st.ctx = ui->lf.u.gen.max_ctx;
         streamer_on_tool_call_end(&r->st, ev->a, ev->b, ev->d0);
         break;
     case CEV_TURN_DONE:

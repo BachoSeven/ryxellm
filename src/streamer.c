@@ -388,7 +388,7 @@ double streamer_now(void) {
 }
 
 void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx) {
-    if (!st || !st->tty) return;
+    if (!st || !st->tty || total <= 0) return;
     if (st->pp_cb) {
         st->pp_cb(st->pp_user, cur, total, t0, ctx_pos, max_ctx);
         return;
