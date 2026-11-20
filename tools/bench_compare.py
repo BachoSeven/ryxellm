@@ -63,17 +63,28 @@ DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "bench"
 FONT_SANS = "Inter, -apple-system, BlinkMacSystemFont, sans-serif"
 FONT_MONO = "Iosevka, ui-monospace, SFMono-Regular, Menlo, monospace"
 
-BACKEND_ORDER = ("lfmolith-mtp", "lfmolith", "llama-vulkan", "llama-sycl")
+BACKEND_ORDER = (
+    "lfmolith-mtp",
+    "lfmolith",
+    "llama-vulkan-mtp",
+    "llama-vulkan",
+    "llama-sycl-mtp",
+    "llama-sycl",
+)
 BACKEND_LABELS = {
     "lfmolith-mtp": "lfmolith (MTP)",
     "lfmolith": "lfmolith",
+    "llama-vulkan-mtp": "llama.cpp (Vulkan, MTP)",
     "llama-vulkan": "llama.cpp (Vulkan)",
+    "llama-sycl-mtp": "llama.cpp (SYCL, MTP)",
     "llama-sycl": "llama.cpp (SYCL)",
 }
 BACKEND_COLORS = {
     "lfmolith-mtp": "#7c3aed",
     "lfmolith": "#2563eb",
+    "llama-vulkan-mtp": "#dc2626",
     "llama-vulkan": "#ea580c",
+    "llama-sycl-mtp": "#059669",
     "llama-sycl": "#0d9488",
 }
 
@@ -389,6 +400,19 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
             llama_env = load_oneapi_env(args.oneapi_setvars, base_env)
         env = build_backend_env(llama_env, bench_bin.parent)
         commit = find_git_commit(bench_bin) or find_git_commit(p) or probe_llama_version_commit(bench_bin, env)
+        if args.llama_mtp:
+            mtp_key = f"{key}-mtp"
+            backends.append(
+                BackendSpec(
+                    key=mtp_key,
+                    display_name=BACKEND_LABELS[mtp_key],
+                    bench_bin=bench_bin,
+                    server_bin=server_bin,
+                    commit=commit,
+                    env=dict(env),
+                    extra_args=tuple(extra),
+                )
+            )
         backends.append(
             BackendSpec(
                 key=key,
@@ -739,6 +763,11 @@ def spawn_server(
         ]
         if threads > 0:
             cmd.extend(["-t", str(threads)])
+        if backend.key in ("llama-vulkan-mtp", "llama-sycl-mtp"):
+            cmd.extend(["--spec-type", "draft-mtp"])
+            mtp_files = sorted(model.path.parent.glob("mtp-*.gguf"))
+            if mtp_files:
+                cmd.extend(["-md", str(mtp_files[0]), "-ngld", "99"])
 
     cmd.extend(backend.extra_args)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -874,6 +903,17 @@ def run_tg_server_stream(
             if "mtp: on" not in srv_log:
                 LOG.info(
                     "  mtp unavailable | %-12s | %-24s | skipping duplicate trace (no 'mtp: on' in server log)",
+                    backend.key,
+                    model.label,
+                )
+                progress.advance(stage_task, tg_target)
+                progress.advance(overall_task, 1)
+                return [], None
+        elif backend.key in ("llama-vulkan-mtp", "llama-sycl-mtp"):
+            srv_log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+            if "creating MTP draft context" not in srv_log and "loading draft model" not in srv_log:
+                LOG.info(
+                    "  mtp unavailable | %-12s | %-24s | skipping duplicate trace (no MTP init in server log)",
                     backend.key,
                     model.label,
                 )
@@ -1616,7 +1656,8 @@ def _pick_tg_anchor_labels(
         anchor_x_map[lbl] = int(getattr(rows[idx], x_field))
 
     span = max(y_max - y_min, 1e-6)
-    spread = _spread_label_ys(items, y_min, y_max, min_frac=0.13)
+    min_frac = 0.14 if len(per_series) >= 5 else 0.13
+    spread = _spread_label_ys(items, y_min, y_max, min_frac=min_frac)
     out = [
         {
             x_field: anchor_x_map[lbl],
@@ -1810,9 +1851,10 @@ def build_tg_per_model_chart(
                 dx=-4,
             )
         )
+    chart_height = 320 if len(per_series) >= 5 else 260
     chart = alt.layer(*layers).properties(
         width=680,
-        height=260,
+        height=chart_height,
         title=f"Token Generation Speed ({model_name}, ~{tg_tokens} tok, temp=0)",
     )
     return _minimal_config(chart)
@@ -1912,6 +1954,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--sycl",
         default=None,
         help="Path to llama.cpp build-sycl-full directory (or bin/ / llama-bench executable)",
+    )
+    p.add_argument(
+        "--llama-mtp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Also benchmark llama.cpp server with --spec-type draft-mtp for --vulkan / --sycl (default: --no-llama-mtp)",
     )
     p.add_argument(
         "--oneapi-setvars",
@@ -2127,7 +2175,7 @@ def main(argv: list[str] | None = None) -> int:
         pp_cells_per_pair = (len(pp_sizes) * len(pp_depths)) if args.pp else 0
         tg_steps_per_pair = 1 if args.tg_tokens > 0 else 0
         total_overall_steps = sum(
-            len(models) * ((pp_cells_per_pair if b.key != "lfmolith-mtp" else 0) + tg_steps_per_pair)
+            len(models) * ((pp_cells_per_pair if not b.key.endswith("-mtp") else 0) + tg_steps_per_pair)
             for b in backends
         )
 
@@ -2140,7 +2188,7 @@ def main(argv: list[str] | None = None) -> int:
             tg_path = out_dir / f"{tg_prefix}{b.key}_{b.commit}.csv"
             sum_path = out_dir / f"{tg_sum_prefix}{b.key}_{b.commit}.csv"
 
-            raw_pp = read_pp_csvs([pp_path]) if (args.pp and b.key != "lfmolith-mtp" and pp_path.is_file()) else []
+            raw_pp = read_pp_csvs([pp_path]) if (args.pp and not b.key.endswith("-mtp") and pp_path.is_file()) else []
             raw_tg = read_tg_trace_csvs([tg_path]) if tg_path.is_file() else []
             raw_sum = read_tg_summary_csvs([sum_path]) if sum_path.is_file() else []
 
@@ -2181,7 +2229,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 for m in models:
                     LOG.info("=== Benchmarking %s (%s) on %s ===", b.display_name, b.commit, m.label)
-                    if args.pp and b.key != "lfmolith-mtp":
+                    if args.pp and not b.key.endswith("-mtp"):
                         progress.reset(stage_task, total=pp_cells_per_pair, description=f"[cyan]{b.key}[/cyan] PP sweep: {m.label}")
 
                         existing_pp_keys = {
@@ -2259,20 +2307,31 @@ def main(argv: list[str] | None = None) -> int:
                             progress.advance(stage_task, args.tg_tokens)
                             progress.advance(overall_task, 1)
                         else:
-                            tg_rows, tg_sum = run_tg_server_stream(
-                                backend=b,
-                                model=m,
-                                port=args.port,
-                                ctx_size=server_ctx,
-                                tg_target=args.tg_tokens,
-                                threads=args.threads,
-                                think=args.think,
-                                window=args.window,
-                                out_dir=out_dir,
-                                progress=progress,
-                                stage_task=stage_task,
-                                overall_task=overall_task,
-                            )
+                            try:
+                                tg_rows, tg_sum = run_tg_server_stream(
+                                    backend=b,
+                                    model=m,
+                                    port=args.port,
+                                    ctx_size=server_ctx,
+                                    tg_target=args.tg_tokens,
+                                    threads=args.threads,
+                                    think=args.think,
+                                    window=args.window,
+                                    out_dir=out_dir,
+                                    progress=progress,
+                                    stage_task=stage_task,
+                                    overall_task=overall_task,
+                                )
+                            except Exception as exc:
+                                LOG.error(
+                                    "  tg failed    | %-12s | %-24s | %s",
+                                    b.key,
+                                    m.label,
+                                    exc,
+                                )
+                                progress.advance(stage_task, args.tg_tokens)
+                                progress.advance(overall_task, 1)
+                                tg_rows, tg_sum = [], None
                             if tg_sum is not None:
                                 if not args.cache:
                                     tg_by_backend[b.key] = [
