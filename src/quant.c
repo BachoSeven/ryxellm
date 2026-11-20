@@ -416,6 +416,91 @@ dot2x4_q4_fn quant_pick_q4_kernel2x4(void) {
     return f == dot_q4_0_ref ? dot2x4_q4_0_ref : f == dot_q4_0_avx2 ? dot2x4_q4_0_avx2 : dot2x4_q4_0_vnni;
 }
 
+/* ---- 2-row x N-token (1..6) single-pass kernels ---- */
+void dot2xN_q4_0_ref(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]) {
+    for (int t = 0; t < ntok; t++)
+        for (int r = 0; r < 2; r++)
+            out[t][r] = dot_q4_0_ref(nb, w + (size_t)r * wstride, a + (size_t)t * astride);
+}
+void dot2xN_q4_0_avx2(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]) {
+    int t = 0;
+    for (; t + 4 <= ntok; t += 4)
+        dot2x4_q4_0_avx2(nb, w, wstride, a + (size_t)t * astride, astride, out + t);
+    for (; t < ntok; t++) {
+        out[t][0] = dot_q4_0_avx2(nb, w,           a + (size_t)t * astride);
+        out[t][1] = dot_q4_0_avx2(nb, w + wstride, a + (size_t)t * astride);
+    }
+}
+#if defined(__AVX2__) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+#define DOT2XN_TOK(R, T) do { \
+        __m256i qy = _mm256_loadu_si256((const __m256i *)a##T[b].qs); \
+        __m256i sy = _mm256_sign_epi8(qy, qx); \
+        __m256i p = VNNI_DP; \
+        acc##T##R = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(dw * a##T[b].d), acc##T##R); \
+    } while (0)
+#define DOT2XN_ROW(R, N) do { \
+        const block_q4_0 *wr = w + (size_t)(R) * wstride + b; \
+        _mm_prefetch((const char *)(wr + Q4_PF_BLOCKS), _MM_HINT_T0); \
+        __m256i qx, ax; unpack_q4(wr, &qx, &ax); \
+        float dw = lf_f16_to_f32(wr->d); \
+        DOT2XN_TOK(R, 0); \
+        if ((N) > 1) DOT2XN_TOK(R, 1); \
+        if ((N) > 2) DOT2XN_TOK(R, 2); \
+        if ((N) > 3) DOT2XN_TOK(R, 3); \
+        if ((N) > 4) DOT2XN_TOK(R, 4); \
+        if ((N) > 5) DOT2XN_TOK(R, 5); \
+    } while (0)
+#define DOT2XN_FN(N) \
+static __attribute__((noinline)) void dot2x##N##_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[][2]) { \
+    __m256 acc00 = _mm256_setzero_ps(), acc10 = acc00, acc20 = acc00, acc30 = acc00, acc40 = acc00, acc50 = acc00; \
+    __m256 acc01 = acc00, acc11 = acc00, acc21 = acc00, acc31 = acc00, acc41 = acc00, acc51 = acc00; \
+    const block_q8 *a0 = a; \
+    const block_q8 *a1 = (N) > 1 ? a + 1 * (size_t)astride : a; \
+    const block_q8 *a2 = (N) > 2 ? a + 2 * (size_t)astride : a; \
+    const block_q8 *a3 = (N) > 3 ? a + 3 * (size_t)astride : a; \
+    const block_q8 *a4 = (N) > 4 ? a + 4 * (size_t)astride : a; \
+    const block_q8 *a5 = (N) > 5 ? a + 5 * (size_t)astride : a; \
+    for (int b = 0; b < nb; b++) { \
+        DOT2XN_ROW(0, N); \
+        DOT2XN_ROW(1, N); \
+    } \
+    out[0][0] = hsum256(acc00); out[0][1] = hsum256(acc01); \
+    if ((N) > 1) { out[1][0] = hsum256(acc10); out[1][1] = hsum256(acc11); } \
+    if ((N) > 2) { out[2][0] = hsum256(acc20); out[2][1] = hsum256(acc21); } \
+    if ((N) > 3) { out[3][0] = hsum256(acc30); out[3][1] = hsum256(acc31); } \
+    if ((N) > 4) { out[4][0] = hsum256(acc40); out[4][1] = hsum256(acc41); } \
+    if ((N) > 5) { out[5][0] = hsum256(acc50); out[5][1] = hsum256(acc51); } \
+}
+DOT2XN_FN(2)
+DOT2XN_FN(3)
+DOT2XN_FN(5)
+DOT2XN_FN(6)
+void dot2xN_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]) {
+    switch (ntok) {
+    case 2: dot2x2_q4_0_vnni(nb, w, wstride, a, astride, out); return;
+    case 3: dot2x3_q4_0_vnni(nb, w, wstride, a, astride, out); return;
+    case 4: dot2x4_q4_0_vnni(nb, w, wstride, a, astride, out); return;
+    case 5: dot2x5_q4_0_vnni(nb, w, wstride, a, astride, out); return;
+    case 6: dot2x6_q4_0_vnni(nb, w, wstride, a, astride, out); return;
+    default:
+        for (int t = 0; t < ntok; t++) {
+            out[t][0] = dot_q4_0_vnni(nb, w,           a + (size_t)t * astride);
+            out[t][1] = dot_q4_0_vnni(nb, w + wstride, a + (size_t)t * astride);
+        }
+        return;
+    }
+}
+#else
+void dot2xN_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]) {
+    dot2xN_q4_0_avx2(nb, w, wstride, a, astride, ntok, out);
+}
+#endif
+
+dot2xN_q4_fn quant_pick_q4_kernel2xN(void) {
+    const char *nm; dot_q4_fn f = quant_pick_q4_kernel(&nm);
+    return f == dot_q4_0_ref ? dot2xN_q4_0_ref : f == dot_q4_0_avx2 ? dot2xN_q4_0_avx2 : dot2xN_q4_0_vnni;
+}
+
 /* ---- 8-row repacked Q4_0 kernels (unsigned nibbles + Q8 sigma correction) ---- */
 void repack_q4_0(const block_q4_0 *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst) {
     int groups = (out + 7) / 8;
@@ -866,7 +951,77 @@ void dot8x4_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd, const bloc
     _mm256_storeu_ps(out[3], sum3);
 }
 
-void gemm8_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd,
+#define GEMM8_SMALL_FN(N) \
+static __attribute__((noinline)) void gemm8_q4_0_vnni_##N(int nb, const uint8_t *wqs, const uint16_t *wd, \
+                                                          const block_q8 *a, int astride, float *y, int ldy, int r_off, int nout) { \
+    const __m256i m4 = _mm256_set1_epi8(15); \
+    __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0; \
+    const block_q8 *a0 = a; \
+    const block_q8 *a1 = (N) > 1 ? a + 1 * (size_t)astride : a; \
+    const block_q8 *a2 = (N) > 2 ? a + 2 * (size_t)astride : a; \
+    const block_q8 *a3 = (N) > 3 ? a + 3 * (size_t)astride : a; \
+    const block_q8 *a4 = (N) > 4 ? a + 4 * (size_t)astride : a; \
+    const block_q8 *a5 = (N) > 5 ? a + 5 * (size_t)astride : a; \
+    for (int b = 0; b < nb; b++) { \
+        const uint8_t *qs = wqs + (size_t)b * 128; \
+        _mm_prefetch((const char *)(qs + RP_PF_BLK * 128), _MM_HINT_T0); \
+        _mm_prefetch((const char *)(qs + RP_PF_BLK * 128 + 64), _MM_HINT_T0); \
+        if ((b & 3) == 0) _mm_prefetch((const char *)(wd + (size_t)(b + RP_PF_BLK) * 8), _MM_HINT_T0); \
+        __m256i ac0 = _mm256_set1_epi32(-8 * (int32_t)a0[b].sigma); \
+        __m256i ac1 = (N) > 1 ? _mm256_set1_epi32(-8 * (int32_t)a1[b].sigma) : _mm256_setzero_si256(); \
+        __m256i ac2 = (N) > 2 ? _mm256_set1_epi32(-8 * (int32_t)a2[b].sigma) : _mm256_setzero_si256(); \
+        __m256i ac3 = (N) > 3 ? _mm256_set1_epi32(-8 * (int32_t)a3[b].sigma) : _mm256_setzero_si256(); \
+        __m256i ac4 = (N) > 4 ? _mm256_set1_epi32(-8 * (int32_t)a4[b].sigma) : _mm256_setzero_si256(); \
+        __m256i ac5 = (N) > 5 ? _mm256_set1_epi32(-8 * (int32_t)a5[b].sigma) : _mm256_setzero_si256(); \
+        for (int c = 0; c < 4; c++) { \
+            __m256i pk = _mm256_loadu_si256((const __m256i *)(qs + c * 32)); \
+            __m256i lo = _mm256_and_si256(pk, m4); \
+            ac0 = DP8(ac0, lo, _mm256_set1_epi32(load_i32(a0[b].qs + c * 4))); \
+            if ((N) > 1) ac1 = DP8(ac1, lo, _mm256_set1_epi32(load_i32(a1[b].qs + c * 4))); \
+            if ((N) > 2) ac2 = DP8(ac2, lo, _mm256_set1_epi32(load_i32(a2[b].qs + c * 4))); \
+            if ((N) > 3) ac3 = DP8(ac3, lo, _mm256_set1_epi32(load_i32(a3[b].qs + c * 4))); \
+            if ((N) > 4) ac4 = DP8(ac4, lo, _mm256_set1_epi32(load_i32(a4[b].qs + c * 4))); \
+            if ((N) > 5) ac5 = DP8(ac5, lo, _mm256_set1_epi32(load_i32(a5[b].qs + c * 4))); \
+            __m256i hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), m4); \
+            ac0 = DP8(ac0, hi, _mm256_set1_epi32(load_i32(a0[b].qs + 16 + c * 4))); \
+            if ((N) > 1) ac1 = DP8(ac1, hi, _mm256_set1_epi32(load_i32(a1[b].qs + 16 + c * 4))); \
+            if ((N) > 2) ac2 = DP8(ac2, hi, _mm256_set1_epi32(load_i32(a2[b].qs + 16 + c * 4))); \
+            if ((N) > 3) ac3 = DP8(ac3, hi, _mm256_set1_epi32(load_i32(a3[b].qs + 16 + c * 4))); \
+            if ((N) > 4) ac4 = DP8(ac4, hi, _mm256_set1_epi32(load_i32(a4[b].qs + 16 + c * 4))); \
+            if ((N) > 5) ac5 = DP8(ac5, hi, _mm256_set1_epi32(load_i32(a5[b].qs + 16 + c * 4))); \
+        } \
+        __m256 wscale = load_f16x8(wd + (size_t)b * 8); \
+        s0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac0), _mm256_mul_ps(wscale, _mm256_set1_ps(a0[b].d)), s0); \
+        if ((N) > 1) s1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac1), _mm256_mul_ps(wscale, _mm256_set1_ps(a1[b].d)), s1); \
+        if ((N) > 2) s2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac2), _mm256_mul_ps(wscale, _mm256_set1_ps(a2[b].d)), s2); \
+        if ((N) > 3) s3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac3), _mm256_mul_ps(wscale, _mm256_set1_ps(a3[b].d)), s3); \
+        if ((N) > 4) s4 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac4), _mm256_mul_ps(wscale, _mm256_set1_ps(a4[b].d)), s4); \
+        if ((N) > 5) s5 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac5), _mm256_mul_ps(wscale, _mm256_set1_ps(a5[b].d)), s5); \
+    } \
+    if (r_off == 0 && nout == 8) { \
+        _mm256_storeu_ps(y + (size_t)0 * ldy, s0); \
+        if ((N) > 1) _mm256_storeu_ps(y + (size_t)1 * ldy, s1); \
+        if ((N) > 2) _mm256_storeu_ps(y + (size_t)2 * ldy, s2); \
+        if ((N) > 3) _mm256_storeu_ps(y + (size_t)3 * ldy, s3); \
+        if ((N) > 4) _mm256_storeu_ps(y + (size_t)4 * ldy, s4); \
+        if ((N) > 5) _mm256_storeu_ps(y + (size_t)5 * ldy, s5); \
+    } else { \
+        float tmp[8]; \
+        _mm256_storeu_ps(tmp, s0); memcpy(y + (size_t)0 * ldy, tmp + r_off, (size_t)nout * sizeof(float)); \
+        if ((N) > 1) { _mm256_storeu_ps(tmp, s1); memcpy(y + (size_t)1 * ldy, tmp + r_off, (size_t)nout * sizeof(float)); } \
+        if ((N) > 2) { _mm256_storeu_ps(tmp, s2); memcpy(y + (size_t)2 * ldy, tmp + r_off, (size_t)nout * sizeof(float)); } \
+        if ((N) > 3) { _mm256_storeu_ps(tmp, s3); memcpy(y + (size_t)3 * ldy, tmp + r_off, (size_t)nout * sizeof(float)); } \
+        if ((N) > 4) { _mm256_storeu_ps(tmp, s4); memcpy(y + (size_t)4 * ldy, tmp + r_off, (size_t)nout * sizeof(float)); } \
+        if ((N) > 5) { _mm256_storeu_ps(tmp, s5); memcpy(y + (size_t)5 * ldy, tmp + r_off, (size_t)nout * sizeof(float)); } \
+    } \
+}
+GEMM8_SMALL_FN(2)
+GEMM8_SMALL_FN(3)
+GEMM8_SMALL_FN(4)
+GEMM8_SMALL_FN(5)
+GEMM8_SMALL_FN(6)
+
+static __attribute__((noinline)) void gemm8_q4_0_vnni_large(int nb, const uint8_t *wqs, const uint16_t *wd,
                      const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout) {
     const __m256i m4 = _mm256_set1_epi8(15);
     _Alignas(32) uint8_t u_qs[16][256];
@@ -978,7 +1133,32 @@ void gemm8_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd,
     }
 }
 
-void gemm16_q4_0_vnni(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+void gemm8_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd,
+                     const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout) {
+    if (ntok <= 0) return;
+    if (ntok == 1) {
+        if (r_off == 0 && nout == 8) {
+            dot8_q4_0_vnni(nb, wqs, wd, a, y);
+        } else {
+            float tmp[8];
+            dot8_q4_0_vnni(nb, wqs, wd, a, tmp);
+            memcpy(y, tmp + r_off, (size_t)nout * sizeof(float));
+        }
+        return;
+    }
+    if (ntok <= 6) {
+        switch (ntok) {
+        case 2: gemm8_q4_0_vnni_2(nb, wqs, wd, a, astride, y, ldy, r_off, nout); return;
+        case 3: gemm8_q4_0_vnni_3(nb, wqs, wd, a, astride, y, ldy, r_off, nout); return;
+        case 4: gemm8_q4_0_vnni_4(nb, wqs, wd, a, astride, y, ldy, r_off, nout); return;
+        case 5: gemm8_q4_0_vnni_5(nb, wqs, wd, a, astride, y, ldy, r_off, nout); return;
+        case 6: gemm8_q4_0_vnni_6(nb, wqs, wd, a, astride, y, ldy, r_off, nout); return;
+        }
+    }
+    gemm8_q4_0_vnni_large(nb, wqs, wd, a, astride, ntok, y, ldy, r_off, nout);
+}
+
+static __attribute__((noinline)) void gemm16_q4_0_vnni_large(int nb, const uint8_t *wqs0, const uint16_t *wd0,
                       const uint8_t *wqs1, const uint16_t *wd1,
                       const block_q8 *a, int astride, int ntok, float *y, int ldy) {
     const __m256i m4 = _mm256_set1_epi8(15);
@@ -1080,6 +1260,17 @@ void gemm16_q4_0_vnni(int nb, const uint8_t *wqs0, const uint16_t *wd0,
             _mm256_storeu_ps(yt + 8, _mm256_load_ps(sum[t] + 8));
         }
     }
+}
+
+void gemm16_q4_0_vnni(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                      const uint8_t *wqs1, const uint16_t *wd1,
+                      const block_q8 *a, int astride, int ntok, float *y, int ldy) {
+    if (ntok <= 6) {
+        gemm8_q4_0_vnni(nb, wqs0, wd0, a, astride, ntok, y,     ldy, 0, 8);
+        gemm8_q4_0_vnni(nb, wqs1, wd1, a, astride, ntok, y + 8, ldy, 0, 8);
+        return;
+    }
+    gemm16_q4_0_vnni_large(nb, wqs0, wd0, wqs1, wd1, a, astride, ntok, y, ldy);
 }
 #else
 void dot8_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {

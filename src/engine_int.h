@@ -14,6 +14,7 @@ struct lfm_engine {
     dot_q4_fn dot;
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;
+    dot2xN_q4_fn dot2xN;
     dot8_q4_fn dot8;
     dot16_q4_fn dot16;
     dot8x4_q4_fn dot8x4;

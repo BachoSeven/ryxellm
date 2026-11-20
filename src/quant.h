@@ -59,6 +59,13 @@ void dot2x4_q4_0_avx2(int nb, const block_q4_0 *w, int wstride, const block_q8 *
 void dot2x4_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]);
 dot2x4_q4_fn quant_pick_q4_kernel2x4(void);
 
+/* Two weight rows x ntok (1..6) activation tokens in a single pass over w. */
+typedef void (*dot2xN_q4_fn)(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]);
+void dot2xN_q4_0_ref(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]);
+void dot2xN_q4_0_avx2(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]);
+void dot2xN_q4_0_vnni(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]);
+dot2xN_q4_fn quant_pick_q4_kernel2xN(void);
+
 /* Repack `out` rows of `nb` Q4_0 blocks into 8-row interleaved unsigned nibbles and scales.
  * `qs_dst` holds ((out + 7) / 8) * nb * 128 bytes; `d_dst` holds ((out + 7) / 8) * nb * 8 uint16_t. */
 void repack_q4_0(const block_q4_0 *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst);

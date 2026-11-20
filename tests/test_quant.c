@@ -183,6 +183,64 @@ static void test_dot8_repack(void) {
     }
 }
 
+static void test_small_batch_q4(void) {
+    for (int nb = 1; nb <= 40; nb += (nb < 6 ? 1 : 11)) {
+        block_q4_0 w16[16 * 40]; uint8_t wqs16[2 * 40 * 128]; uint16_t wd16[2 * 40 * 8];
+        for (int i = 0; i < 16 * nb; i++) {
+            w16[i].d = lf_f32_to_f16(frand() * 0.2f);
+            for (int j = 0; j < 16; j++) w16[i].qs[j] = (uint8_t)rnd64();
+        }
+        repack_q4_0(w16, nb, 16, wqs16, wd16);
+        float x[8 * 40 * QK]; block_q8 a[8 * 40];
+        for (int i = 0; i < 8 * nb * QK; i++) x[i] = frand() * 2.0f;
+        quantize_q8(x, a, 8 * nb * QK);
+
+        for (int ntok = 1; ntok <= 8; ntok++) {
+            float g8_ref[8][8], g8_2[8][8], g8_3[8][8];
+            gemm8_q4_0_ref(nb, wqs16, wd16, a, nb, ntok, &g8_ref[0][0], 8, 0, 8);
+            gemm8_q4_0_avx2(nb, wqs16, wd16, a, nb, ntok, &g8_2[0][0], 8, 0, 8);
+            gemm8_q4_0_vnni(nb, wqs16, wd16, a, nb, ntok, &g8_3[0][0], 8, 0, 8);
+            for (int t = 0; t < ntok; t++) {
+                for (int r = 0; r < 8; r++) {
+                    CHECK_MSG(memcmp(&g8_ref[t][r], &g8_2[t][r], 4) == 0, "gemm8 avx2 ntok=%d t=%d r=%d", ntok, t, r);
+                    CHECK_MSG(memcmp(&g8_ref[t][r], &g8_3[t][r], 4) == 0, "gemm8 vnni ntok=%d t=%d r=%d", ntok, t, r);
+                }
+            }
+            /* partial r_off / nout slice */
+            float gp_ref[8][5], gp_3[8][5];
+            gemm8_q4_0_ref(nb, wqs16, wd16, a, nb, ntok, &gp_ref[0][0], 5, 2, 5);
+            gemm8_q4_0_vnni(nb, wqs16, wd16, a, nb, ntok, &gp_3[0][0], 5, 2, 5);
+            for (int t = 0; t < ntok; t++)
+                for (int r = 0; r < 5; r++)
+                    CHECK_MSG(memcmp(&gp_ref[t][r], &gp_3[t][r], 4) == 0, "gemm8 partial ntok=%d t=%d r=%d", ntok, t, r);
+
+            float g16_ref[8][16], g16_2[8][16], g16_3[8][16];
+            gemm16_q4_0_ref(nb, wqs16, wd16, wqs16 + nb * 128, wd16 + nb * 8, a, nb, ntok, &g16_ref[0][0], 16);
+            gemm16_q4_0_avx2(nb, wqs16, wd16, wqs16 + nb * 128, wd16 + nb * 8, a, nb, ntok, &g16_2[0][0], 16);
+            gemm16_q4_0_vnni(nb, wqs16, wd16, wqs16 + nb * 128, wd16 + nb * 8, a, nb, ntok, &g16_3[0][0], 16);
+            for (int t = 0; t < ntok; t++) {
+                for (int r = 0; r < 16; r++) {
+                    CHECK_MSG(memcmp(&g16_ref[t][r], &g16_2[t][r], 4) == 0, "gemm16 avx2 ntok=%d t=%d r=%d", ntok, t, r);
+                    CHECK_MSG(memcmp(&g16_ref[t][r], &g16_3[t][r], 4) == 0, "gemm16 vnni ntok=%d t=%d r=%d", ntok, t, r);
+                }
+            }
+
+            float d2_ref[8][2], d2_2[8][2], d2_3[8][2], d2_p[8][2];
+            dot2xN_q4_0_ref(nb, w16, nb, a, nb, ntok, d2_ref);
+            dot2xN_q4_0_avx2(nb, w16, nb, a, nb, ntok, d2_2);
+            dot2xN_q4_0_vnni(nb, w16, nb, a, nb, ntok, d2_3);
+            quant_pick_q4_kernel2xN()(nb, w16, nb, a, nb, ntok, d2_p);
+            for (int t = 0; t < ntok; t++) {
+                for (int r = 0; r < 2; r++) {
+                    CHECK_MSG(memcmp(&d2_ref[t][r], &d2_2[t][r], 4) == 0, "dot2xN avx2 ntok=%d t=%d r=%d", ntok, t, r);
+                    CHECK_MSG(memcmp(&d2_ref[t][r], &d2_3[t][r], 4) == 0, "dot2xN vnni ntok=%d t=%d r=%d", ntok, t, r);
+                    CHECK_MSG(memcmp(&d2_ref[t][r], &d2_p[t][r], 4) == 0, "dot2xN pick ntok=%d t=%d r=%d", ntok, t, r);
+                }
+            }
+        }
+    }
+}
+
 /* inverse of the Q6_K layout: pack chosen values (0..63 means q-32) and scales into a block */
 static void pack_q6(block_q6_K *b, const int v[256], const int8_t sc[16], float d) {
     memset(b, 0, sizeof *b);
@@ -919,6 +977,7 @@ static void test_gpu_quant_parity(void) {
 
 int main(void) {
     test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
+    test_small_batch_q4();
     test_q8_0_kernels(); test_q4_1_kernels(); test_q5_K_kernels(); test_gpu_quant_parity();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     DONE("test_quant");

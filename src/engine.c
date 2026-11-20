@@ -145,6 +145,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
     e->dot2x4 = quant_pick_q4_kernel2x4();
+    e->dot2xN = quant_pick_q4_kernel2xN();
     e->dot8 = quant_pick_q4_kernel8();
     e->dot16 = quant_pick_q4_kernel16();
     e->dot8x4 = quant_pick_q4_kernel8x4();
