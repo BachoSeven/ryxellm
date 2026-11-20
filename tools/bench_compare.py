@@ -1771,37 +1771,30 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
     return _minimal_config(combined)
 
 
-def _smooth_tg_series(rows: list[TgTraceRow], sigma: float = 4.0) -> list[TgTraceRow]:
-    """Smooth per-token throughput via centered Gaussian-weighted tokens/time (harmonic mean of speed)."""
-    if len(rows) <= 2 or sigma <= 0.0:
+def _smooth_tg_series(rows: list[TgTraceRow], window: int = 6) -> list[TgTraceRow]:
+    """Smooth per-token throughput via simple moving average of tokens/time over `window` tokens."""
+    if len(rows) <= 2 or window <= 1:
         return rows
     by_turn: dict[int, list[TgTraceRow]] = {}
     for r in rows:
         by_turn.setdefault(r.turn, []).append(r)
 
-    radius = max(1, int(3.0 * sigma))
-    inv_2s2 = -0.5 / (sigma * sigma)
-    kernel = [math.exp(inv_2s2 * (d * d)) for d in range(radius + 1)]
-
+    half = window // 2
     out: list[TgTraceRow] = []
     for turn_rows in by_turn.values():
         n = len(turn_rows)
         if n <= 2:
             out.extend(turn_rows)
             continue
-        # Skip idx 0 (prefill->decode transition) to avoid left-edge startup spikes.
         start_j = 1
         dt_arr = [r.dt_ms for r in turn_rows]
         dk_arr = [1] + [max(1, turn_rows[j].gen_tok - turn_rows[j - 1].gen_tok) for j in range(1, n)]
         for i, r in enumerate(turn_rows):
-            lo = max(start_j, i - radius)
-            hi = min(n - 1, i + radius)
-            w_tok = 0.0
-            w_ms = 0.0
-            for j in range(lo, hi + 1):
-                w = kernel[abs(j - i)]
-                w_tok += w * dk_arr[j]
-                w_ms += w * dt_arr[j]
+            lo = max(start_j, i - half)
+            hi = min(n - 1, lo + window - 1)
+            lo = max(start_j, hi - window + 1)
+            w_tok = sum(dk_arr[lo : hi + 1])
+            w_ms = sum(dt_arr[lo : hi + 1])
             smooth_tps = (1000.0 * w_tok) / max(w_ms, 1e-3)
             out.append(
                 TgTraceRow(
@@ -1835,7 +1828,7 @@ def build_tg_per_model_chart(
     per_series: dict[str, list[TgTraceRow]] = {}
     for r in m_rows:
         per_series.setdefault(r.backend, []).append(r)
-    per_series = {b: _smooth_tg_series(s_rows, sigma=4.0) for b, s_rows in per_series.items()}
+    per_series = {b: _smooth_tg_series(s_rows, window=6) for b, s_rows in per_series.items()}
 
     label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series, x_field="gen_tok")
     y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
