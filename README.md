@@ -6,10 +6,10 @@ A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI h
 * **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens).
 * **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
   * **Prefill (`pp`)**: Quantized INT8 DPAS XMX pipeline (`Q4_0`/`Q4_1`/`Q5_K`/`Q8_0` 128-thread SLM64 tiling with `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, adaptive `8 MiB` L2 workgroup swizzling, GPU ShortConv & GDN recurrence/norm-gate, `D=128/256/512` XMX FlashAttention with fused `q8` epilogue, plus `--act-f16` on-the-fly dequant FP16-activation and `--act-f32` split-FP16 XMX modes). Reaches **2,325 tok/s** on `LFM3-1.7B` at `pp1024`.
-  * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context).
+  * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec + zero-stack small-batch (`n=2..6`) verify kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context), and **21.7 tok/s** on `Qwen3.5-9B` with `--mtp` (**+25%** over `llama.cpp` MTP).
 * **Agentic Chat REPL & OpenAI HTTP Server**:
   * Interactive multi-turn ChatML REPL (`lfmolith chat`) with streaming Markdown, collapsible `<think>` blocks, read-only agentic tools (`--tools read`: `read_file`, `glob_files`, `grep_files`), `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
-  * OpenAI-compatible HTTP server (`lfmolith serve`) supporting `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming (`stream: true`), `reasoning_content`, and automatic prefix checkpoint caching.
+  * OpenAI-compatible HTTP server (`lfmolith serve`) supporting `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming (`stream: true`), `reasoning_content`, `--mtp` speculative decoding, and automatic prefix checkpoint caching.
 
 ## Benchmarks (`lfmolith` vs `llama.cpp`)
 
