@@ -1577,8 +1577,11 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         ? srv->cfg.mtp_p_min : (srv->max_mtp > 1 ? 0.5f : 0.0f);
     int mtp_drafted = 0, mtp_accepted = 0;
 
+    int have_next_tok = 0;
+    int32_t next_tok = 0;
     while (gs.gen < limit && !g_serve_stop) {
-        int32_t tok = lfm_sample(&sp, srv->lg, V);
+        int32_t tok = have_next_tok ? next_tok : lfm_sample(&sp, srv->lg, V);
+        have_next_tok = 0;
         if (serve_emit_token(&gs, tok)) break;
 
         if (!use_mtp) {
@@ -1632,14 +1635,16 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                 lfm_session_rollback(srv->s, pos_before + last_idx + 1,
                                      srv->conv_snaps + (size_t)last_idx * (srv->conv_bytes / sizeof(float)));
                 lfm_mtp_on_accept(srv->s, batch, last_idx + 1);
-                memcpy(srv->lg, cur_lg, sizeof(float) * (size_t)V);
+                next_tok = pred;
+                have_next_tok = 1;
                 break;
             }
         }
         if (stopped) break;
         if (accepted == K) {
             lfm_mtp_on_accept(srv->s, batch, K + 1);
-            memcpy(srv->lg, srv->spec_lg + (size_t)K * V, sizeof(float) * (size_t)V);
+            next_tok = lfm_sample(&sp, srv->spec_lg + (size_t)K * V, V);
+            have_next_tok = 1;
         }
     }
 

@@ -1206,7 +1206,10 @@ int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
             const int E = c->n_embd;
             if (m->mtp.kind == LFM_MTP_GEMMA4_AST) {
                 if (off + cn == n) {
-                    ops_rmsnorm(e->x + (size_t)(cn - 1) * E, m->out_norm, s->mtp_pending_h, E, c->eps);
+                    if (logits != NULL && !e->fp16)
+                        memcpy(s->mtp_pending_h, e->hlast, sizeof(float) * (size_t)E);
+                    else
+                        ops_rmsnorm(e->x + (size_t)(cn - 1) * E, m->out_norm, s->mtp_pending_h, E, c->eps);
                     s->mtp_has_pending = 1;
                 }
             } else if (m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
@@ -1291,8 +1294,12 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
         if (run_chunk(&f, tokens + off, NULL, logits ? logits + (size_t)off * c->n_vocab : NULL) != 0) return -3;
         if (s->mtp_on) {
             const int E = c->n_embd;
-            for (int t = 0; t < cn; t++)
-                ops_rmsnorm(e->x + (size_t)t * E, m->out_norm, s->mtp_h_buf + (size_t)(s->mtp_h_n + t) * E, E, c->eps);
+            if (logits != NULL) {
+                memcpy(s->mtp_h_buf + (size_t)s->mtp_h_n * E, e->hlast, sizeof(float) * (size_t)cn * E);
+            } else {
+                for (int t = 0; t < cn; t++)
+                    ops_rmsnorm(e->x + (size_t)t * E, m->out_norm, s->mtp_h_buf + (size_t)(s->mtp_h_n + t) * E, E, c->eps);
+            }
             s->mtp_h_n += cn;
         }
         for (int i = 0; i < cn; i++)
@@ -1487,6 +1494,7 @@ static int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_pre
                 ops_rmsnorm(e->x + (size_t)(cn - 1) * E, mtp->shared_head_norm, h_next_out, E, mc.eps);
             if (logits) {
                 mf.head_w = m->output_w;
+                mf.head_qm = &m->output_qm;
                 mf.head_type = m->output_type;
                 mf.head_norm = mtp->shared_head_norm;
                 ops_head(&mf, logits);
@@ -1494,6 +1502,26 @@ static int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_pre
         }
     }
     return 0;
+}
+
+static void mtp_post_proj_gemma4(lfm_session *s, float *h_next_out) {
+    lfm_engine *e = s->e;
+    const lfm_model *m = e->m;
+    const lfm_mtp *mtp = &m->mtp;
+    const int E = mtp->n_embd, E_tr = mtp->n_embd_out;
+    lfm_config mc = m->cfg;
+    mc.n_embd = E;
+    fw_t mf = { 0 };
+    mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = 1;
+    if (!e->fp16 && (mtp->output_type == GT_Q8_0 || mtp->output_type == GT_Q4_0 ||
+                      mtp->output_type == GT_Q4_1 || mtp->output_type == GT_Q5_K)) {
+        memcpy(e->qa, e->hq, sizeof(block_q8) * (size_t)(E / QK));
+        mf.qstride = E / QK;
+    } else {
+        ops_quant(&mf, e->hlast, E, E);
+    }
+    mm_task tpost[] = { { &mtp->post_proj, h_next_out, E_tr } };
+    ops_mm(&mf, tpost, 1);
 }
 
 static int mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int pos_q,
@@ -1549,14 +1577,13 @@ static int mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int
     }
 
     mf.head_w = mtp->output_w;
+    mf.head_qm = &mtp->output_qm;
     mf.head_type = mtp->output_type;
     mf.head_norm = mtp->out_norm;
     ops_head(&mf, logits);
 
     if (h_next_out) {
-        ops_quant(&mf, e->hlast, E, E);
-        mm_task tpost[] = { { &mtp->post_proj, h_next_out, E_tr } };
-        ops_mm(&mf, tpost, 1);
+        mtp_post_proj_gemma4(s, h_next_out);
     }
     return 0;
 }
@@ -1646,7 +1673,7 @@ int lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, 
             if (k == 0) { s->mtp_draft0_tok = cur_tok; s->mtp_draft0_pos = step_pos; }
             s->mtp_pos = step_pos + 1;
         } else {
-            rc = mtp_step_gemma4(s, cur_tok, cur_h, base_pos, base_pos, s->mtp_logits, next_h);
+            rc = mtp_step_gemma4(s, cur_tok, cur_h, base_pos, base_pos, s->mtp_logits, NULL);
             if (rc != 0) break;
         }
 
@@ -1718,6 +1745,9 @@ int lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, 
             if ((1.0 / sum) < (double)p_min) break;
         }
         draft_out[cnt++] = best;
+        if (m->mtp.kind == LFM_MTP_GEMMA4_AST && next_h != NULL) {
+            mtp_post_proj_gemma4(s, next_h);
+        }
         cur_tok = best;
         cur_h = next_h;
     }
@@ -1949,9 +1979,37 @@ int lfm_sample(lfm_sampler *sp, float *lg, int V) {
     /* 2. Greedy sampling (temperature <= 0) */
     if (sp->temperature <= 0.0f) {
         int b = 0;
-        for (int i = 1; i < V; i++) {
-            if (lg[i] > lg[b]) b = i;
+        float mx = lg[0];
+#if defined(__AVX2__)
+        {
+            __m256 m0 = _mm256_set1_ps(mx), m1 = m0, m2 = m0, m3 = m0;
+            int i = 0;
+            for (; i + 32 <= V; i += 32) {
+                m0 = _mm256_max_ps(m0, _mm256_loadu_ps(lg + i));
+                m1 = _mm256_max_ps(m1, _mm256_loadu_ps(lg + i + 8));
+                m2 = _mm256_max_ps(m2, _mm256_loadu_ps(lg + i + 16));
+                m3 = _mm256_max_ps(m3, _mm256_loadu_ps(lg + i + 24));
+            }
+            m0 = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+            __m128 h = _mm_max_ps(_mm256_castps256_ps128(m0), _mm256_extractf128_ps(m0, 1));
+            h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+            h = _mm_max_ss(h, _mm_shuffle_ps(h, h, 1));
+            mx = _mm_cvtss_f32(h);
+            for (; i < V; i++) if (lg[i] > mx) mx = lg[i];
+            __m256 vmx = _mm256_set1_ps(mx);
+            for (i = 0; i + 8 <= V; i += 8) {
+                int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + i), vmx, _CMP_EQ_OQ));
+                if (mask) { b = i + __builtin_ctz(mask); break; }
+            }
+            if (i + 8 > V) {
+                for (; i < V; i++) if (lg[i] == mx) { b = i; break; }
+            }
         }
+#else
+        for (int i = 1; i < V; i++) {
+            if (lg[i] > mx) { mx = lg[i]; b = i; }
+        }
+#endif
         lfm_sampler_accept(sp, b);
         return b;
     }

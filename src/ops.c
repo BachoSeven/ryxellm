@@ -135,6 +135,15 @@ static inline __m256 gelu256_ps(__m256 v) {
     __m256 neg2z = _mm256_mul_ps(_mm256_set1_ps(-1.5957691216f), _mm256_mul_ps(v, poly));
     return _mm256_div_ps(v, _mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg2z)));
 }
+static inline __m256 softcap256_ps(__m256 x, __m256 vsc, __m256 v_neg2_inv_sc) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 sgn = _mm256_and_ps(x, sign_mask);
+    __m256 ax = _mm256_andnot_ps(sign_mask, x);
+    __m256 e = exp256_ps(_mm256_mul_ps(ax, v_neg2_inv_sc));
+    __m256 t = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+    return _mm256_mul_ps(_mm256_or_ps(t, sgn), vsc);
+}
 #endif
 
 typedef struct { fw_t *f; void (*fn)(fw_t *, int); } tj_t;
@@ -549,11 +558,62 @@ static void head_job(void *c, int tid, int nth) {
     int n_toks = j->n_toks;
     const void *out_w = j->f->head_w ? j->f->head_w : (j->f->m->output_w ? j->f->m->output_w : j->f->m->embd);
     const int etype = j->f->head_w ? j->f->head_type : (j->f->m->output_w ? j->f->m->output_type : j->f->m->embd_type);
+    const qmat *hqm = j->f->head_qm ? j->f->head_qm : (j->f->head_w ? NULL : &j->f->m->output_qm);
+    const int use_qm = (!e->fp16 && hqm && hqm->qs && hqm->d && hqm->in == E && hqm->out == V);
     const size_t row_b = gguf_row_bytes(etype, E);
     const float softcap = j->f->c->final_logit_softcap;
-    while (pool_next_guided(e->pool, V, 256, 16, &lo, &hi)) {
+    const int max_g = use_qm ? 64 : 256;
+    while (pool_next_guided(e->pool, V, max_g, 16, &lo, &hi)) {
         if (j->f->s && j->f->s->abort_flag && *j->f->s->abort_flag >= 2) break;
-        if (e->fp16 || (etype != GT_Q8_0 && etype != GT_Q4_0 && etype != GT_Q6_K)) {
+        if (use_qm) {
+            size_t qs_step, d_step;
+            mm_repack_steps(etype, nb, &qs_step, &d_step);
+            if (n_toks == 1) {
+                const block_q8 *aq = (const block_q8 *)e->hq;
+                for (int r = lo; r < hi;) {
+                    int avail = hi - r;
+                    int g = r >> 3;
+                    const uint8_t *wqs = hqm->qs + (size_t)g * qs_step;
+                    const uint16_t *wd = hqm->d + (size_t)g * d_step;
+                    if ((r & 7) == 0 && avail >= 16) {
+                        mm_dot16(e, etype, nb, wqs, wd, wqs + qs_step, wd + d_step, aq, j->logits + r);
+                        r += 16;
+                    } else if ((r & 7) == 0 && avail >= 8) {
+                        mm_dot8(e, etype, nb, wqs, wd, aq, j->logits + r);
+                        r += 8;
+                    } else {
+                        int take = avail < 8 - (r & 7) ? avail : 8 - (r & 7);
+                        float o[8];
+                        mm_dot8(e, etype, nb, wqs, wd, aq, o);
+                        memcpy(j->logits + r, o + (r & 7), (size_t)take * sizeof(float));
+                        r += take;
+                    }
+                }
+            } else {
+                for (int tb = 0; tb < n_toks; tb += 32) {
+                    int nbt = n_toks - tb < 32 ? n_toks - tb : 32;
+                    const block_q8 *aq = (const block_q8 *)e->hq + (size_t)tb * nb;
+                    for (int r = lo; r < hi;) {
+                        int avail = hi - r;
+                        int g = r >> 3;
+                        const uint8_t *wqs = hqm->qs + (size_t)g * qs_step;
+                        const uint16_t *wd = hqm->d + (size_t)g * d_step;
+                        float *yt = j->logits + (size_t)tb * V + r;
+                        if ((r & 7) == 0 && avail >= 16) {
+                            mm_gemm16(e, etype, nb, wqs, wd, wqs + qs_step, wd + d_step, aq, nb, nbt, yt, V);
+                            r += 16;
+                        } else if ((r & 7) == 0 && avail >= 8) {
+                            mm_gemm8(e, etype, nb, wqs, wd, aq, nb, nbt, yt, V, 0, 8);
+                            r += 8;
+                        } else {
+                            int take = avail < 8 - (r & 7) ? avail : 8 - (r & 7);
+                            mm_gemm8(e, etype, nb, wqs, wd, aq, nb, nbt, yt, V, r & 7, take);
+                            r += take;
+                        }
+                    }
+                }
+            }
+        } else if (e->fp16 || (etype != GT_Q8_0 && etype != GT_Q4_0 && etype != GT_Q6_K)) {
             for (int r = lo; r < hi; r++) {
                 const void *row = (const uint8_t *)out_w + (size_t)r * row_b;
                 quant_dequant_row(etype, row, row_tmp, E);
@@ -628,10 +688,22 @@ static void head_job(void *c, int tid, int nth) {
         }
         if (softcap > 0.0f) {
             const float inv_sc = 1.0f / softcap;
+        #if defined(__AVX2__)
+            const __m256 vsc = _mm256_set1_ps(softcap);
+            const __m256 v_neg2_isc = _mm256_set1_ps(-2.0f * inv_sc);
+            for (int t = 0; t < n_toks; t++) {
+                float *row = j->logits + (size_t)t * V;
+                int r = lo;
+                for (; r + 8 <= hi; r += 8)
+                    _mm256_storeu_ps(row + r, softcap256_ps(_mm256_loadu_ps(row + r), vsc, v_neg2_isc));
+                for (; r < hi; r++) row[r] = softcap * tanhf(row[r] * inv_sc);
+            }
+        #else
             for (int t = 0; t < n_toks; t++) {
                 float *row = j->logits + (size_t)t * V;
                 for (int r = lo; r < hi; r++) row[r] = softcap * tanhf(row[r] * inv_sc);
             }
+        #endif
         }
     }
 }
@@ -644,7 +716,7 @@ void ops_head(fw_t *f, float *logits) {
         int src_tok = f->all_logits ? t : (f->n - 1);
         rmsnorm(f->e->x + (size_t)src_tok * E, norm_w, f->e->hlast + (size_t)t * E, E, f->c->eps);
         if (!f->e->fp16) {
-            if (etype == GT_Q8_0 || etype == GT_Q4_0)
+            if (etype == GT_Q8_0 || etype == GT_Q4_0 || etype == GT_Q4_1 || etype == GT_Q5_K)
                 quantize_q8(f->e->hlast + (size_t)t * E, (block_q8 *)f->e->hq + (size_t)t * nb, E);
             else if (etype == GT_Q6_K)
                 quantize_q8K(f->e->hlast + (size_t)t * E, (block_q8K *)f->e->hq + (size_t)t * nbk, E);

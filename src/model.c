@@ -524,8 +524,8 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         }
     }
     const size_t max_slab_bytes = (size_t)1536u << 20; /* <= 1.5 GiB per USM allocation (under 4 GiB iGPU limit) */
-    int slab_end[16], n_slabs = 0;
-    size_t slab_qs[16], tot_alloc = 0;
+    int slab_end[18], n_slabs = 0;
+    size_t slab_qs[18], tot_alloc = 0;
     for (int l0 = 0; l0 < m->cfg.n_layer;) {
         size_t s_qs = 0, s_d = 0, dummy_f16 = 0;
         int l1 = l0;
@@ -619,12 +619,43 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         }
     }
 
-    rp_entry *ent = malloc(sizeof(rp_entry) * (size_t)(m->cfg.n_layer * 8 + 1));
+    const gguf_tensor *emb_t = gguf_find_tensor(g, "token_embd.weight");
+    const gguf_tensor *out_t = gguf_find_tensor(g, "output.weight");
+    const gguf_tensor *rf_t  = gguf_find_tensor(g, "rope_freqs.weight");
+    m->embd = emb_t->data;
+    m->embd_type = emb_t->type;
+    m->output_w = out_t ? out_t->data : emb_t->data;
+    m->output_type = out_t ? out_t->type : emb_t->type;
+    m->out_norm = (const float *)gguf_find_tensor(g, "output_norm.weight")->data;
+    m->rope_freqs = rf_t ? (const float *)rf_t->data : NULL;
+
+    int n_layer_slabs = n_slabs;
+    size_t o_qs = 0, o_d = 0, o_f16 = 0;
+    if (m->output_type == GT_Q4_0 || m->output_type == GT_Q4_1 ||
+        m->output_type == GT_Q5_K || m->output_type == GT_Q8_0) {
+        m->output_qm = (qmat){ m->output_w, NULL, NULL, NULL, m->cfg.n_embd, m->cfg.n_vocab, m->output_type };
+        qmat_accum_bytes(&m->output_qm, &o_qs, &o_d, &o_f16);
+        size_t qs_b = ((o_qs ? o_qs : 64) + 4095) & ~(size_t)4095;
+        size_t d_b  = ((o_d ? o_d * sizeof(uint16_t) : 64) + 4095) & ~(size_t)4095;
+        size_t raw_b = qs_b + d_b;
+        size_t align = raw_b >= (1u << 21) ? (1u << 21) : 64;
+        size_t alloc_b = align == (1u << 21) ? ((raw_b + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_b;
+        int is_gpu = 0;
+        void *slab = lfm_gpu_alloc_host(alloc_b, align, &is_gpu);
+        if (!slab) { lfm_model_close(m); ERR("out of memory repacking weights"); }
+        m->repack_slabs[n_slabs] = slab;
+        m->repack_slab_gpu[n_slabs] = is_gpu;
+        m->n_repack_slabs = n_slabs + 1;
+        m->repack_bytes += alloc_b;
+        if (!is_gpu) m->repack_is_gpu = 0;
+    }
+
+    rp_entry *ent = malloc(sizeof(rp_entry) * (size_t)(m->cfg.n_layer * 8 + 2));
     if (!ent) { lfm_model_close(m); ERR("out of memory"); }
     int n_ent = 0, tot_grp = 0;
     uint32_t *f16_cur = m->fp16_b_buf;
     int l_start = 0;
-    for (int s = 0; s < n_slabs; s++) {
+    for (int s = 0; s < n_layer_slabs; s++) {
         size_t qs_b = ((slab_qs[s] ? slab_qs[s] : 64) + 4095) & ~(size_t)4095;
         uint8_t *qs_cur = (uint8_t *)m->repack_slabs[s];
         uint16_t *d_cur = (uint16_t *)((uint8_t *)m->repack_slabs[s] + qs_b);
@@ -650,6 +681,12 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         }
         l_start = slab_end[s];
     }
+    if (m->output_qm.w) {
+        size_t qs_b = ((o_qs ? o_qs : 64) + 4095) & ~(size_t)4095;
+        uint8_t *qs_cur = (uint8_t *)m->repack_slabs[n_layer_slabs];
+        uint16_t *d_cur = (uint16_t *)((uint8_t *)m->repack_slabs[n_layer_slabs] + qs_b);
+        qmat_plan_repack(&m->output_qm, &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
+    }
     int rth = tot_grp >= 65536 ? pool_default_threads() : 1;
     pool *rp = pool_create(rth, 0);
     if (rp) {
@@ -661,16 +698,6 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
     }
     free(ent);
-
-    const gguf_tensor *emb_t = gguf_find_tensor(g, "token_embd.weight");
-    const gguf_tensor *out_t = gguf_find_tensor(g, "output.weight");
-    const gguf_tensor *rf_t  = gguf_find_tensor(g, "rope_freqs.weight");
-    m->embd = emb_t->data;
-    m->embd_type = emb_t->type;
-    m->output_w = out_t ? out_t->data : emb_t->data;
-    m->output_type = out_t ? out_t->type : emb_t->type;
-    m->out_norm = (const float *)gguf_find_tensor(g, "output_norm.weight")->data;
-    m->rope_freqs = rf_t ? (const float *)rf_t->data : NULL;
 
     {
         const int E = m->cfg.n_embd, K = m->cfg.conv_k;
@@ -830,6 +857,7 @@ int lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap
             mtp_close(mtp);
             ERR("out of memory repacking Qwen3.5 NextN weights");
         }
+        mtp->output_qm = m->output_qm;
         return 0;
     }
 
@@ -904,10 +932,15 @@ int lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap
         ERR("gemma4-assistant missing required projection/output tensors");
     }
 
-    qmat *mats[LFM_MTP_MAX_LAYERS * 6 + 2];
+    qmat *mats[LFM_MTP_MAX_LAYERS * 6 + 4];
     int n_mats = 0;
     mats[n_mats++] = &mtp->pre_proj;
     mats[n_mats++] = &mtp->post_proj;
+    if (mtp->output_type == GT_Q4_0 || mtp->output_type == GT_Q4_1 ||
+        mtp->output_type == GT_Q5_K || mtp->output_type == GT_Q8_0) {
+        mtp->output_qm = (qmat){ mtp->output_w, NULL, NULL, NULL, mtp->n_embd, m->cfg.n_vocab, mtp->output_type };
+        mats[n_mats++] = &mtp->output_qm;
+    }
     for (int l = 0; l < mtp->n_layers; l++) {
         int is_swa = has_pat ? pat_arr[l] : (l < mtp->n_layers - 1);
         mtp->window[l] = is_swa ? win_swa : 0;

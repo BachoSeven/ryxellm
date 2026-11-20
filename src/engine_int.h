@@ -120,6 +120,7 @@ typedef struct {
     int kv_limit, kv_readonly;
     const double *ifreq_override;
     const void *head_w;
+    const qmat *head_qm;
     int head_type;
     const float *head_norm;
 } fw_t;

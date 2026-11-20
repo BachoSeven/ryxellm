@@ -906,8 +906,11 @@ static int cmd_run(lfm_model *m, const opts *o) {
         ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
     }
 
+    int have_next_tok = 0;
+    int32_t next_tok = 0;
     while (gen < o->n) {
-        int32_t tok = lfm_sample(&sp, lg, V);
+        int32_t tok = have_next_tok ? next_tok : lfm_sample(&sp, lg, V);
+        have_next_tok = 0;
         if (tk) {
             if (lfm_tok_is_eos(tk, tok)) { gen++; break; }
             char buf[256];
@@ -998,7 +1001,8 @@ static int cmd_run(lfm_model *m, const opts *o) {
                 lfm_session_rollback(s, pos_before + last_idx + 1,
                                      conv_snaps + (size_t)last_idx * (conv_bytes / sizeof(float)));
                 lfm_mtp_on_accept(s, batch, last_idx + 1);
-                memcpy(lg, cur_lg, sizeof(float) * (size_t)V);
+                next_tok = pred;
+                have_next_tok = 1;
                 break;
             }
         }
@@ -1007,7 +1011,8 @@ static int cmd_run(lfm_model *m, const opts *o) {
         }
         if (accepted == K && !hit_eos_spec) {
             lfm_mtp_on_accept(s, batch, K + 1);
-            memcpy(lg, spec_lg + (size_t)K * V, sizeof(float) * (size_t)V);
+            next_tok = lfm_sample(&sp, spec_lg + (size_t)K * V, V);
+            have_next_tok = 1;
         }
     }
     double t2 = now();

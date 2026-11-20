@@ -95,6 +95,7 @@ typedef struct {
     const float *out_norm, *rope_freqs;
     const void *output_w;
     int    output_type;
+    qmat   output_qm;
 
     lfm_layer layer[LFM_MTP_MAX_LAYERS];
     gguf_file gguf;
@@ -111,11 +112,12 @@ typedef struct {
     int embd_type;                    /* GT_Q4_0, GT_Q6_K, or GT_Q8_0 */
     const void *output_w;             /* untied output head, or == embd when tied */
     int output_type;
+    qmat output_qm;
     const float *out_norm, *rope_freqs;
     gguf_file gguf;
     int owns_gguf;
-    void *repack_slabs[16];
-    int repack_slab_gpu[16];
+    void *repack_slabs[18];
+    int repack_slab_gpu[18];
     int n_repack_slabs;
     size_t repack_bytes;
     int repack_is_gpu;

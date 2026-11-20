@@ -1480,8 +1480,11 @@ static void *chat_worker_fn(void *arg) {
     int aborted_mid_tool = 0;
     int tool_prefill_err = 0;
 
+    int have_next_tok = 0;
+    int32_t next_tok = 0;
     for (; !(*w->abort_flag); gen++) {
-        int32_t tok = lfm_sample(w->sp, w->lg, V);
+        int32_t tok = have_next_tok ? next_tok : lfm_sample(w->sp, w->lg, V);
+        have_next_tok = 0;
         int is_eos = lfm_tok_is_eos(w->tk, tok);
         int is_tool_yield = (w->has_tools && n_pending > 0 && w->tc_yield_tok >= 0 && tok == w->tc_yield_tok);
         if ((is_eos || is_tool_yield) && !in_tool_call) {
@@ -1717,23 +1720,6 @@ static void *chat_worker_fn(void *arg) {
         int accepted = 0, rolled_back = 0;
         for (int i = 0; i < K; i++) {
             float *cur_lg = w->spec_lg + (size_t)i * V;
-            lfm_sampler sp_snap = *w->sp;
-            float saved_vals[LFM_SAMPLER_MAX_PREV];
-            int saved_toks[LFM_SAMPLER_MAX_PREV];
-            int n_saved = 0;
-            if (w->sp->repeat_penalty != 1.0f && w->sp->penalty_last_n > 0 && w->sp->n_prev > 0) {
-                int n_check = w->sp->n_prev < w->sp->penalty_last_n ? w->sp->n_prev : w->sp->penalty_last_n;
-                for (int p = 0; p < n_check; p++) {
-                    int pidx = (w->sp->prev_head - 1 - p + LFM_SAMPLER_MAX_PREV) % LFM_SAMPLER_MAX_PREV;
-                    int32_t pt = w->sp->prev[pidx];
-                    if (pt >= 0 && pt < V) {
-                        saved_toks[n_saved] = pt;
-                        saved_vals[n_saved] = cur_lg[pt];
-                        n_saved++;
-                    }
-                }
-            }
-
             int32_t pred = lfm_sample(w->sp, cur_lg, V);
             if (pred == drafts[i]) {
                 accepted++;
@@ -1750,22 +1736,20 @@ static void *chat_worker_fn(void *arg) {
                                  w->spec_draft, w->spec_accept, w->mtp_draft, w->mtp_accept,
                                  pos_before + accepted + 1);
             } else {
-                *w->sp = sp_snap;
-                for (int p = 0; p < n_saved; p++) {
-                    cur_lg[saved_toks[p]] = saved_vals[p];
-                }
                 int last_idx = accepted;
                 lfm_session_rollback(w->s, pos_before + last_idx + 1,
                                      w->conv_snaps + (size_t)last_idx * (w->conv_bytes / sizeof(float)));
                 lfm_mtp_on_accept(w->s, batch, last_idx + 1);
                 rolled_back = 1;
-                memcpy(w->lg, cur_lg, sizeof(float) * (size_t)V);
+                next_tok = pred;
+                have_next_tok = 1;
                 break;
             }
         }
         if (!rolled_back && accepted == K) {
             lfm_mtp_on_accept(w->s, batch, K + 1);
-            memcpy(w->lg, w->spec_lg + (size_t)K * V, sizeof(float) * (size_t)V);
+            next_tok = lfm_sample(w->sp, w->spec_lg + (size_t)K * V, V);
+            have_next_tok = 1;
         }
         push_ev_stats(w->q, gen, w->spec_draft, w->spec_accept, w->mtp_draft, w->mtp_accept, lfm_session_pos(w->s));
     }
