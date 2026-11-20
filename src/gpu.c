@@ -555,7 +555,7 @@ static int gpu_mm_same_type(lfm_gpu *g, const mm_task *tasks, int n_tasks,
         else if (n_tok <= 32) { krn = g->krn_q5_k_32; rtile = 128; ttile = 32; }
         else                  { krn = g->krn_q5_k_64; rtile = 256; ttile = 64; }
     } else if (mtype == GT_Q4_0) {
-        if (n_tok <= 8)       { krn = g->krn8;  rtile = 32;  ttile = 8; }
+        if (n_tok <= 8)       { krn = g->krn8;  rtile = 64;  ttile = 8; }
         else if (n_tok <= 16) { krn = g->krn16; rtile = 128; ttile = 16; }
         else if (n_tok <= 32) { krn = g->krn32; rtile = 128; ttile = 32; }
         else                  { krn = g->krn64; rtile = 256; ttile = 64; }
