@@ -1771,7 +1771,7 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
     return _minimal_config(combined)
 
 
-def _smooth_tg_series(rows: list[TgTraceRow], sigma: float = 9.0) -> list[TgTraceRow]:
+def _smooth_tg_series(rows: list[TgTraceRow], sigma: float = 4.0) -> list[TgTraceRow]:
     """Smooth per-token throughput via centered Gaussian-weighted tokens/time (harmonic mean of speed)."""
     if len(rows) <= 2 or sigma <= 0.0:
         return rows
@@ -1835,7 +1835,7 @@ def build_tg_per_model_chart(
     per_series: dict[str, list[TgTraceRow]] = {}
     for r in m_rows:
         per_series.setdefault(r.backend, []).append(r)
-    per_series = {b: _smooth_tg_series(s_rows, sigma=9.0) for b, s_rows in per_series.items()}
+    per_series = {b: _smooth_tg_series(s_rows, sigma=4.0) for b, s_rows in per_series.items()}
 
     label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series, x_field="gen_tok")
     y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
