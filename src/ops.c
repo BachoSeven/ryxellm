@@ -570,7 +570,19 @@ static void head_job(void *c, int tid, int nth) {
             int r = lo;
             for (; r + 4 <= hi; r += 4) {
                 const block_q4_0 *wr = (const block_q4_0 *)out_w + (size_t)r * nb;
-                for (int t = 0; t < n_toks; t++) {
+                int t = 0;
+                for (; t + 4 <= n_toks; t += 4) {
+                    const block_q8 *hq_t = (const block_q8 *)e->hq + (size_t)t * nb;
+                    float o0[4][2], o1[4][2];
+                    e->dot2x4(nb, wr,          nb, hq_t, nb, o0);
+                    e->dot2x4(nb, wr + 2 * nb, nb, hq_t, nb, o1);
+                    for (int k = 0; k < 4; k++) {
+                        float *dst = j->logits + (size_t)(t + k) * V + r;
+                        dst[0] = o0[k][0]; dst[1] = o0[k][1];
+                        dst[2] = o1[k][0]; dst[3] = o1[k][1];
+                    }
+                }
+                for (; t < n_toks; t++) {
                     float o[4];
                     e->dot4(nb, wr, nb, (const block_q8 *)e->hq + (size_t)t * nb, o);
                     for (int k = 0; k < 4; k++) j->logits[(size_t)t * V + r + k] = o[k];

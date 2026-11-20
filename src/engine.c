@@ -5,6 +5,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 static inline double prof_now(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9;
@@ -1648,17 +1651,69 @@ int lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, 
 
         int best = 0;
         float mx = s->mtp_logits[0];
+#if defined(__AVX2__)
+        {
+            const float *lg = s->mtp_logits;
+            __m256 m0 = _mm256_set1_ps(mx), m1 = m0, m2 = m0, m3 = m0;
+            int i = 0;
+            for (; i + 32 <= V; i += 32) {
+                m0 = _mm256_max_ps(m0, _mm256_loadu_ps(lg + i));
+                m1 = _mm256_max_ps(m1, _mm256_loadu_ps(lg + i + 8));
+                m2 = _mm256_max_ps(m2, _mm256_loadu_ps(lg + i + 16));
+                m3 = _mm256_max_ps(m3, _mm256_loadu_ps(lg + i + 24));
+            }
+            m0 = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+            __m128 h = _mm_max_ps(_mm256_castps256_ps128(m0), _mm256_extractf128_ps(m0, 1));
+            h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+            h = _mm_max_ss(h, _mm_shuffle_ps(h, h, 1));
+            mx = _mm_cvtss_f32(h);
+            for (; i < V; i++) if (lg[i] > mx) mx = lg[i];
+            __m256 vmx = _mm256_set1_ps(mx);
+            for (i = 0; i + 8 <= V; i += 8) {
+                int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + i), vmx, _CMP_EQ_OQ));
+                if (mask) { best = i + __builtin_ctz(mask); break; }
+            }
+            if (i + 8 > V) {
+                for (; i < V; i++) if (lg[i] == mx) { best = i; break; }
+            }
+        }
+#else
         for (int i = 1; i < V; i++) {
             if (s->mtp_logits[i] > mx) { mx = s->mtp_logits[i]; best = i; }
         }
+#endif
         if (p_min > 0.0f) {
             double sum = 0.0;
             const double inv_pmin = 1.0 / (double)p_min;
+#if defined(__AVX2__)
+            const float *lg = s->mtp_logits;
+            const __m256 vth = _mm256_set1_ps(mx - 20.0f);
+            int i = 0;
+            for (; i + 8 <= V; i += 8) {
+                int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + i), vth, _CMP_GT_OQ));
+                if (mask) {
+                    while (mask) {
+                        int bit = __builtin_ctz(mask);
+                        mask &= mask - 1;
+                        sum += exp((double)(lg[i + bit] - mx));
+                    }
+                    if (sum > inv_pmin) break;
+                }
+            }
+            if (sum <= inv_pmin) {
+                for (; i < V; i++) {
+                    float d = lg[i] - mx;
+                    if (d > -20.0f) sum += exp((double)d);
+                    if (sum > inv_pmin) break;
+                }
+            }
+#else
             for (int i = 0; i < V; i++) {
                 float d = s->mtp_logits[i] - mx;
                 if (d > -20.0f) sum += exp((double)d);
                 if (sum > inv_pmin) break;
             }
+#endif
             if ((1.0 / sum) < (double)p_min) break;
         }
         draft_out[cnt++] = best;
