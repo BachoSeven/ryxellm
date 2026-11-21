@@ -712,6 +712,41 @@ void ops_head(fw_t *f, float *logits) {
     const int etype = f->head_w ? f->head_type : (f->m->output_w ? f->m->output_type : f->m->embd_type);
     const float *norm_w = f->head_norm ? f->head_norm : f->m->out_norm;
     int n_toks = f->all_logits ? f->n : 1;
+    lfm_engine *e = f->e;
+    const qmat *qm = &f->m->output_qm;
+    if (f->all_logits && f->n > 1 && !f->head_w && !e->fp16 &&
+        lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n) &&
+        e->x_is_gpu && e->hlast_is_gpu && e->hq_is_gpu && f->m->vec_is_gpu &&
+        f->m->repack_is_gpu && qm->qs && qm->d && qm->in == E && qm->out == f->c->n_vocab &&
+        (etype == GT_Q4_0 || etype == GT_Q4_1 || etype == GT_Q5_K || etype == GT_Q8_0)) {
+        const size_t count = (size_t)n_toks * f->c->n_vocab;
+        if (count <= SIZE_MAX / sizeof(float) && count > e->head_logits_cap) {
+            int is_gpu = 0;
+            float *buf = lfm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
+            if (buf && is_gpu) {
+                lfm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
+                e->head_logits = buf; e->head_logits_is_gpu = is_gpu;
+                e->head_logits_cap = count;
+            } else {
+                lfm_gpu_free_host(buf, is_gpu);
+            }
+        }
+        if (count <= e->head_logits_cap) {
+            mm_task task = { qm, e->head_logits, f->c->n_vocab };
+            if (lfm_gpu_head_norm_quant(e->gpu, e->x, E, norm_w, e->hq, e->hlast,
+                                       n_toks, E, f->c->eps) == 0 &&
+                lfm_gpu_mm_async(e->gpu, &task, 1, e->hq, nb, n_toks) == 0 &&
+                lfm_gpu_softcap(e->gpu, e->head_logits, n_toks, f->c->n_vocab,
+                                f->c->final_logit_softcap) == 0 &&
+                lfm_gpu_sync(e->gpu) == 0) {
+                memcpy(logits, e->head_logits, count * sizeof(float));
+                return;
+            }
+        }
+    }
+    /* The trunk or a failed head launch may still have queued work. */
+    if (f->all_logits && lfm_engine_gpu_active(e) &&
+        (e->gpu_mode == 2 || f->n >= e->gpu_min_n)) lfm_gpu_sync(e->gpu);
     for (int t = 0; t < n_toks; t++) {
         int src_tok = f->all_logits ? t : (f->n - 1);
         rmsnorm(f->e->x + (size_t)src_tok * E, norm_w, f->e->hlast + (size_t)t * E, E, f->c->eps);

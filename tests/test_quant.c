@@ -1,5 +1,6 @@
 #include "../src/quant.h"
 #include "../src/gpu.h"
+#include "../src/engine_int.h"
 #include "../src/pool.h"
 #include "check.h"
 #include <math.h>
@@ -558,6 +559,69 @@ static void test_q5_K_kernels(void) {
     free(d);
 }
 
+/* Exercise the complete speculative head, including preserved MTP hidden rows,
+ * CPU fallback, lazy GPU logits growth, and softcap. */
+static void test_gpu_head(lfm_gpu *g, const qmat *qm) {
+    const int E = qm->in, V = qm->out, N = 8;
+    lfm_model m = { 0 };
+    m.cfg.n_embd = E; m.cfg.n_vocab = V; m.cfg.eps = 1e-5f;
+    m.output_qm = *qm; m.output_w = qm->w; m.output_type = qm->type;
+    m.repack_is_gpu = 1; m.vec_is_gpu = 1;
+    lfm_engine e = { 0 };
+    e.m = &m; e.gpu = g; e.gpu_min_n = 4;
+    e.dot8 = quant_pick_q4_kernel8();
+    e.dot16 = quant_pick_q4_kernel16();
+    e.gemm8 = quant_pick_q4_gemm8();
+    e.gemm16 = quant_pick_q4_gemm16();
+    e.pool = pool_create(2, 0);
+    CHECK(e.pool != NULL);
+    int norm_gpu = 0;
+    float *norm = lfm_gpu_alloc_host(sizeof(float) * E, 4096, &norm_gpu);
+    e.x = lfm_gpu_alloc_host(sizeof(float) * N * E, 4096, &e.x_is_gpu);
+    e.hlast = lfm_gpu_alloc_host(sizeof(float) * N * E, 4096, &e.hlast_is_gpu);
+    e.hq = lfm_gpu_alloc_host(sizeof(block_q8) * N * (E / QK), 4096, &e.hq_is_gpu);
+    e.tmp = malloc(sizeof(float) * 2 * E);
+    float *ref = malloc(sizeof(float) * N * V), *got = malloc(sizeof(float) * N * V);
+    float *hidden = malloc(sizeof(float) * N * E);
+    CHECK(norm && e.x && e.hlast && e.hq && e.tmp && ref && got && hidden);
+    CHECK(norm_gpu && e.x_is_gpu && e.hlast_is_gpu && e.hq_is_gpu);
+    /* The head only needs x/hq; alias the unused trunk scratch so the engine's
+     * GPU availability predicate reflects these actual USM allocations. */
+    e.qa = e.hq; e.qa_is_gpu = e.hq_is_gpu;
+    for (int i = 0; i < 4; i++) { e.b[i] = e.x; e.b_is_gpu[i] = e.x_is_gpu; }
+    m.out_norm = norm;
+    for (int i = 0; i < E; i++) norm[i] = 1.0f + 0.2f * frand();
+    for (int i = 0; i < N * E; i++) e.x[i] = frand();
+    fw_t f = { .e = &e, .m = &m, .c = &m.cfg, .all_logits = 1 };
+    const int sizes[] = { 2, 3, 4, 5, 6, 8 };
+    for (int mode = 1; mode <= 2; mode++) for (int cap = 0; cap < 2; cap++) {
+        m.cfg.final_logit_softcap = cap ? 7.0f : 0.0f;
+        for (unsigned ni = 0; ni < sizeof sizes / sizeof *sizes; ni++) {
+            f.n = sizes[ni];
+            e.gpu_mode = 0;
+            ops_head(&f, ref);
+            memcpy(hidden, e.hlast, sizeof(float) * f.n * E);
+            e.gpu_mode = mode;
+            ops_head(&f, got);
+            if (mode == 2 || f.n >= 4) CHECK(e.head_logits_cap >= (size_t)f.n * V);
+            for (int i = 0; i < f.n * E; i++)
+                CHECK_MSG(fabsf(hidden[i] - e.hlast[i]) < 3e-5f,
+                          "head hidden type=%d n=%d i=%d", qm->type, f.n, i);
+            for (int i = 0; i < f.n * V; i++)
+                CHECK_MSG(fabsf(ref[i] - got[i]) < 2e-2f * (1.0f + fabsf(ref[i])),
+                          "head logits type=%d n=%d cap=%d i=%d cpu=%g gpu=%g",
+                          qm->type, f.n, cap, i, ref[i], got[i]);
+        }
+    }
+    lfm_gpu_free_host(e.x, e.x_is_gpu);
+    lfm_gpu_free_host(e.hlast, e.hlast_is_gpu);
+    lfm_gpu_free_host(e.hq, e.hq_is_gpu);
+    lfm_gpu_free_host(e.head_logits, e.head_logits_is_gpu);
+    lfm_gpu_free_host(norm, norm_gpu);
+    pool_destroy(e.pool);
+    free(e.tmp); free(ref); free(got); free(hidden);
+}
+
 static void test_gpu_quant_parity(void) {
     if (!lfm_gpu_available()) return;
     lfm_gpu *g = lfm_gpu_new();
@@ -638,6 +702,7 @@ static void test_gpu_quant_parity(void) {
 
         qmat qm = { .w = w_raw, .qs = rqs, .d = rd, .fp16_b = fp16_b, .in = K, .out = R, .type = tp };
         mm_task task = { .m = &qm, .y = y_gpu, .ld = R };
+        test_gpu_head(g, &qm);
 
         double max_diff = 0.0;
         for (int ni = 0; ni < 4; ni++) {

@@ -66,6 +66,14 @@ make bench                 # kernel micro-benchmarks + synthetic full-size model
   --pp 512 --tg 128 --depth 0,4096,8192,12288 --profile
 ```
 
+`--gpu-min-n N` selects the minimum token batch for automatic GPU dispatch
+(CLI override, then `LFMX_GPU_MIN_N`, then 4). GPU-off and forced-GPU modes
+retain their existing behavior. Batched speculative verification can keep its
+output head on the GPU: fused RMSNorm/Q8 preparation retains the hidden states
+needed by MTP, followed by quantized GEMM and logit softcap. Unsupported output
+formats and single-token assistant drafting use the CPU path. MTP draft length
+continues to use model metadata; the automatic confidence cutoff is unchanged.
+
 ### OpenAI-Compatible Server (`lfmolith serve`)
 
 ```sh

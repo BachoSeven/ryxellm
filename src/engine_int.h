@@ -43,6 +43,10 @@ struct lfm_engine {
     int inv_freq_is_gpu;
     float *hlast;              /* [E] final normed hidden */
     void *hq;                  /* [E/256] block_q8K or [E/32] block_q8 quantized for head */
+    int hlast_is_gpu, hq_is_gpu;
+    float *head_logits;        /* lazy USM scratch for speculative GPU output head */
+    size_t head_logits_cap;    /* floats */
+    int head_logits_is_gpu;
     float *tmp;                /* [nt][E] row dequant scratch for the head */
     int prof_on;
     struct {

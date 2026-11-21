@@ -811,7 +811,7 @@ __kernel void rmsnorm_quant(
     __global const float *x, int ldx,
     __global const float *w,
     __global uchar *qa_bytes, int qstride_bytes,
-    int n_tok, int E, float eps)
+    int n_tok, int E, float eps, __global float *norm_out)
 {
     const int tok = (int)get_group_id(0);
     if (tok >= n_tok) return;
@@ -834,7 +834,16 @@ __kernel void rmsnorm_quant(
     for (int b = sg_id; b < nb; b += 8) {
         int i = (b << 5) + lane * 4;
         float4 v = vload4(0, xt + i) * inv_rms * vload4(0, w + i);
+        if (norm_out) vstore4(v, 0, norm_out + (size_t)tok * E + i);
         store_q8_block4(v, lane, qbase + (size_t)b * 40);
+    }
+}
+
+__kernel void head_softcap(__global float *logits, int vocab, int n_tok, float cap) {
+    const int r = (int)get_global_id(0), t = (int)get_global_id(1);
+    if (r < vocab && t < n_tok) {
+        const size_t i = (size_t)t * vocab + r;
+        logits[i] = cap * tanh(logits[i] / cap);
     }
 }
 

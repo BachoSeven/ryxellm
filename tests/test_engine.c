@@ -1,6 +1,7 @@
 /* Engine invariants on the tiny synthetic model (real layout, small dims):
  * bitwise determinism across threads / kernels / chunking, exact rewind, error handling, sampler. */
 #include "../src/engine.h"
+#include "../src/engine_int.h"
 #include "../src/synth.h"
 #include "check.h"
 #include <math.h>
@@ -22,6 +23,31 @@ static lfm_engine *mk_engine(int nt, int batch) {
 static int all_finite(const float *x, int n) { for (int i = 0; i < n; i++) if (!isfinite(x[i])) return 0; return 1; }
 static int same(const float *a, const float *b) { return memcmp(a, b, sizeof(float) * V) == 0; }
 static float lg_ref[V];
+
+static void test_gpu_min_n(void) {
+    const char *env = getenv("LFMX_GPU_MIN_N");
+    char *saved = env ? strdup(env) : NULL;
+    unsetenv("LFMX_GPU_MIN_N");
+    lfm_engine *e = mk_engine(1, 64);
+    CHECK(e->gpu_min_n == 4);
+    setenv("LFMX_GPU_MIN_N", "7", 1);
+    lfm_engine_set_gpu_min_n(e, 0);
+    CHECK(e->gpu_min_n == 7);
+    lfm_engine_set_gpu_min_n(e, 3);
+    CHECK(e->gpu_min_n == 3);
+    lfm_engine_set_gpu_min_n(e, -1);
+    CHECK(e->gpu_min_n == 7);
+    lfm_engine_free(e);
+    e = mk_engine(1, 64);
+    CHECK(e->gpu_min_n == 7);
+    setenv("LFMX_GPU_MIN_N", "0", 1);
+    lfm_engine_set_gpu_min_n(e, 0);
+    CHECK(e->gpu_min_n == 4);
+    lfm_engine_set_gpu_min_n(NULL, 3);
+    lfm_engine_free(e);
+    if (saved) { setenv("LFMX_GPU_MIN_N", saved, 1); free(saved); }
+    else unsetenv("LFMX_GPU_MIN_N");
+}
 
 static void feed_all(lfm_session *s, int n, float *out) { CHECK(lfm_forward(s, toks, n, out) == 0); }
 
@@ -281,6 +307,7 @@ int main(void) {
     char err[256]; synth_spec sp = synth_spec_tiny();
     if (synth_write(PATH, &sp, err, sizeof err) || lfm_model_open(&M, PATH, err, sizeof err)) { fprintf(stderr, "setup: %s\n", err); return 1; }
     make_tokens();
+    test_gpu_min_n();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
     test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch(); test_abort(); test_all_pos_logits();
