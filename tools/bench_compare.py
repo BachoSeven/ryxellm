@@ -1706,7 +1706,7 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
                             "avg_tps": r.avg_tps,
                         }
                     )
-                if idx % raw_stride == 0:
+                if not b_key.endswith("-mtp") and idx % raw_stride == 0:
                     raw_values.append(
                         {
                             "series": s_label,
@@ -1857,7 +1857,7 @@ def build_tg_per_model_chart(
                         "avg_tps": r.avg_tps,
                     }
                 )
-            if idx % raw_stride == 0 and 0.0 <= r.tps <= y_hi:
+            if not b_key.endswith("-mtp") and idx % raw_stride == 0 and 0.0 <= r.tps <= y_hi:
                 raw_values.append(
                     {
                         "series": s_label,
