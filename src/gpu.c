@@ -93,6 +93,7 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_q4_1_16, krn_q4_1_32, krn_q4_1_64;
     ze_kernel_handle_t krn_q5_k_16, krn_q5_k_32, krn_q5_k_64;
     ze_kernel_handle_t krn_q8_16, krn_q8_32, krn_q8_64;
+    ze_kernel_handle_t krn_q4_gate_up_act_8;
     ze_kernel_handle_t krn_q4_gate_up_act_64;
     ze_kernel_handle_t krn_f16_systolic;
     ze_kernel_handle_t krn_rmsnorm_f16;
@@ -306,6 +307,7 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_q8_16,               "gemm_q8_0_xmx_slm16" },
         { &g->krn_q8_32,               "gemm_q8_0_xmx_slm32" },
         { &g->krn_q8_64,               "gemm_q8_0_xmx_slm64" },
+        { &g->krn_q4_gate_up_act_8,    "gemm_q4_gate_up_act_slm8" },
         { &g->krn_q4_gate_up_act_64,   "gemm_q4_gate_up_act_slm64" },
         { &g->krn_q4_f16_64,           "gemm_q4_f16_xmx_slm64" },
         { &g->krn_q4_1_f16_64,         "gemm_q4_1_f16_xmx_slm64" },
@@ -323,10 +325,10 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_gdn_prep_f32,        "gdn_prep_alpha_beta_f32" },
     };
 
-    if (g_ze.KernelCreate(g_ze.mod, &kd8,   &g->krn8)  != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &kd_q4_1_8, &g->krn_q4_1_8) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &kd_q5_k_8, &g->krn_q5_k_8) != ZE_RESULT_SUCCESS ||
-        g_ze.KernelCreate(g_ze.mod, &kd_q8_8, &g->krn_q8_8) != ZE_RESULT_SUCCESS ||
+    if (g_ze.KernelCreate(g_ze.mod_fast, &kd8,   &g->krn8)  != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &kd_q4_1_8, &g->krn_q4_1_8) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &kd_q5_k_8, &g->krn_q5_k_8) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &kd_q8_8, &g->krn_q8_8) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd16,  &g->krn16) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd32,  &g->krn32) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd64,  &g->krn64) != ZE_RESULT_SUCCESS ||
@@ -402,7 +404,8 @@ lfm_gpu *lfm_gpu_new(void) {
                        extra_krns[i].dst == &g->krn_q5_k_f32_64 ||
                        extra_krns[i].dst == &g->krn_q8_f32_64 ||
                        extra_krns[i].dst == &g->krn_q4_f32_gate_up_act_64) ? 128 : 64;
-        if (g_ze.KernelCreate(g_ze.mod, &kd, extra_krns[i].dst) != ZE_RESULT_SUCCESS ||
+        ze_module_handle_t mod = (extra_krns[i].dst == &g->krn_q4_gate_up_act_8) ? g_ze.mod_fast : g_ze.mod;
+        if (g_ze.KernelCreate(mod, &kd, extra_krns[i].dst) != ZE_RESULT_SUCCESS ||
             g_ze.KernelSetGroupSize(*extra_krns[i].dst, gx, 1, 1) != ZE_RESULT_SUCCESS) {
             lfm_gpu_free(g);
             return NULL;
@@ -462,6 +465,7 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_q8_16)          g_ze.KernelDestroy(g->krn_q8_16);
     if (g->krn_q8_32)          g_ze.KernelDestroy(g->krn_q8_32);
     if (g->krn_q8_64)          g_ze.KernelDestroy(g->krn_q8_64);
+    if (g->krn_q4_gate_up_act_8)  g_ze.KernelDestroy(g->krn_q4_gate_up_act_8);
     if (g->krn_q4_gate_up_act_64) g_ze.KernelDestroy(g->krn_q4_gate_up_act_64);
     if (g->krn_f16_systolic)   g_ze.KernelDestroy(g->krn_f16_systolic);
     if (g->krn_rmsnorm_f16)    g_ze.KernelDestroy(g->krn_rmsnorm_f16);
@@ -643,28 +647,28 @@ int lfm_gpu_gemm_q4_gate_up_act_async(lfm_gpu *g,
                                       const block_q8 *qa, int qstride,
                                       block_q8 *qa_out, int qstride_out,
                                       int n_tok, int K, int FF, int act_type) {
-    if (!g || !g->krn_q4_gate_up_act_64 || n_tok < 1 || (K % QK) != 0 || FF < 1 || (FF % QK) != 0) return -1;
+    const int use8 = (n_tok <= 8 && g->krn_q4_gate_up_act_8 != NULL);
+    ze_kernel_handle_t krn = use8 ? g->krn_q4_gate_up_act_8 : g->krn_q4_gate_up_act_64;
+    if (!g || !krn || n_tok < 1 || (K % QK) != 0 || FF < 1 || (FF % QK) != 0) return -1;
     int32_t qsb_out = qstride_out * (int32_t)sizeof(block_q8);
     int32_t qsb = qstride * (int32_t)sizeof(block_q8);
     int32_t nt = n_tok, nb = K / QK, ff = FF, act = act_type;
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 0, sizeof(void *), &wqs_gate);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 1, sizeof(void *), &wd_gate);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 2, sizeof(void *), &wqs_up);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 3, sizeof(void *), &wd_up);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 4, sizeof(void *), &qa);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 5, sizeof(void *), &qa_out);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 6, sizeof(qsb_out), &qsb_out);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 7, sizeof(qsb), &qsb);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 8, sizeof(nt), &nt);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 9, sizeof(nb), &nb);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 10, sizeof(ff), &ff);
-    g_ze.KernelSetArgumentValue(g->krn_q4_gate_up_act_64, 11, sizeof(act), &act);
-    ze_group_count_t gc = {
-        .groupCountX = (uint32_t)((n_tok + 63) / 64),
-        .groupCountY = (uint32_t)((FF + 127) / 128),
-        .groupCountZ = 1
-    };
-    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_q4_gate_up_act_64, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+    g_ze.KernelSetArgumentValue(krn, 0, sizeof(void *), &wqs_gate);
+    g_ze.KernelSetArgumentValue(krn, 1, sizeof(void *), &wd_gate);
+    g_ze.KernelSetArgumentValue(krn, 2, sizeof(void *), &wqs_up);
+    g_ze.KernelSetArgumentValue(krn, 3, sizeof(void *), &wd_up);
+    g_ze.KernelSetArgumentValue(krn, 4, sizeof(void *), &qa);
+    g_ze.KernelSetArgumentValue(krn, 5, sizeof(void *), &qa_out);
+    g_ze.KernelSetArgumentValue(krn, 6, sizeof(qsb_out), &qsb_out);
+    g_ze.KernelSetArgumentValue(krn, 7, sizeof(qsb), &qsb);
+    g_ze.KernelSetArgumentValue(krn, 8, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(krn, 9, sizeof(nb), &nb);
+    g_ze.KernelSetArgumentValue(krn, 10, sizeof(ff), &ff);
+    g_ze.KernelSetArgumentValue(krn, 11, sizeof(act), &act);
+    ze_group_count_t gc = use8
+        ? (ze_group_count_t){ .groupCountX = (uint32_t)((n_tok + 7) / 8),  .groupCountY = (uint32_t)((FF + 63) / 64),   .groupCountZ = 1 }
+        : (ze_group_count_t){ .groupCountX = (uint32_t)((n_tok + 63) / 64), .groupCountY = (uint32_t)((FF + 127) / 128), .groupCountZ = 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
     return lfm_gpu_barrier(g);
 }

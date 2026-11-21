@@ -164,7 +164,7 @@ static inline int gpu_pipeline_active(fw_t *f) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
     return !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
-           f->n >= e->gpu_min_n && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
+           (e->gpu_mode == 2 || f->n >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
            e->gpu_mode >= 1;
 }
 

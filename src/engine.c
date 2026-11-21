@@ -140,7 +140,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     const char *act_f32_env = getenv("LFMX_ACT_F32");
     e->act_f32 = (act_f32_env && *act_f32_env == '1') ? 1 : 0;
     e->gpu_mode = lfm_gpu_env_mode();
-    e->gpu_min_n = lfm_gpu_min_n();
+    e->gpu_min_n = 4;
     if (m->repack_is_gpu && lfm_gpu_available()) e->gpu = lfm_gpu_new();
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
@@ -680,7 +680,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     lfm_engine *e = f->e; const lfm_config *c = f->c;
     const int gpu_chunk = lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n);
     const int gpu_pipe = !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
-                         f->n >= e->gpu_min_n && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
+                         (e->gpu_mode == 2 || f->n >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
                          e->gpu_mode >= 1;
     pool_set_spin(e->pool, !gpu_chunk);
     const int E = c->n_embd, FF = c->n_ff;
@@ -1142,7 +1142,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
         }
         ops_norm_quant(f, e->x, E, ffn_in_w); PT(norm_q);
         mm_task t4[] = { { &L->ffn_down, b2, E } };
-        if (gpu_pipe && f->n >= 32 && L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
+        if (gpu_pipe && L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
             lfm_gpu_gemm_q4_gate_up_act_async(e->gpu, L->ffn_gate.qs, L->ffn_gate.d,
                                               L->ffn_up.qs, L->ffn_up.d,
                                               e->qa, f->qstride, (block_q8 *)b0, FF / QK,
