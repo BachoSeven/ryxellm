@@ -111,6 +111,7 @@ static void usage_run(FILE *f) {
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --profile, --no-profile Print timing breakdown (default: --no-profile)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
@@ -855,6 +856,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
     lfm_engine_set_gpu_head(e, o->gpu_head);
+    lfm_engine_set_profile(e, o->profile);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
@@ -1068,6 +1070,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     fprintf(tk ? stderr : stdout, "\nprefill %d tok in %.3fs (%.1f tok/s)  decode %d tok in %.3fs (%.2f tok/s)  [%s, %d threads%s]\n",
             n, t1 - t0, n / (t1 - t0), gen, t2 - t1, gen > 1 ? (gen - 1) / (t2 - t1) : 0.0,
             lfm_engine_kernel(e), lfm_engine_threads(e), spec_str);
+    if (o->profile) lfm_engine_print_profile(e, stderr);
     free(hist); free(spec_lg); free(conv_snaps);
     free(lg); free(ids); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
     return 0;

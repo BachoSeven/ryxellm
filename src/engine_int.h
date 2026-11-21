@@ -50,6 +50,7 @@ struct lfm_engine {
     int head_logits_is_gpu;
     float *tmp;                /* [nt][E] row dequant scratch for the head */
     int prof_on;
+    struct { double assistant, assistant_head, verify, verify_head; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
     struct {
         double embed, norm_q, mm_conv, conv, mm_attn, qk_prep, attn_swa, attn_glob, mm_ffn, silu_q, postnorm, head;
         int calls, toks;
@@ -138,6 +139,7 @@ void ops_quant(fw_t *f, const float *src, int ld, int k);                       
 void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, float scale);
 void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
 void ops_mm(fw_t *f, const mm_task *t, int nt);
+int ops_ffn_gate_up_quant(fw_t *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out);
 void ops_conv(fw_t *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
 void ops_split_q_gate(fw_t *f, const float *src, float *dst, int ld_dst);
 void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet);

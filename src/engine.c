@@ -268,9 +268,16 @@ void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
     else { e->kv_f16 = kv_f16 != 0; e->kv_f16_set = 1; }
 }
 void lfm_engine_set_profile(lfm_engine *e, int enable) { if (e) e->prof_on = enable != 0; }
-void lfm_engine_reset_profile(lfm_engine *e) { if (e) memset(e->prof, 0, sizeof e->prof); }
+void lfm_engine_reset_profile(lfm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); } }
 void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
     if (!e || !out) return;
+    if (e->mtp_prof.drafts) {
+        fprintf(out, "  profile mtp: %d draft calls, %d drafted; %d accept calls, %d accepted (excluding input token)\n", e->mtp_prof.drafts, e->mtp_prof.draft_tokens, e->mtp_prof.accepts, e->mtp_prof.accepted_tokens);
+        fprintf(out, "    assistant=%.2f ms  assistant_head=%.2f ms  verify_trunk=%.2f ms  verify_head=%.2f ms (totals)\n", 1000 * e->mtp_prof.assistant, 1000 * e->mtp_prof.assistant_head, 1000 * (e->mtp_prof.verify - e->mtp_prof.verify_head), 1000 * e->mtp_prof.verify_head);
+        fprintf(out, "    verify batch sizes:");
+        for (int i = 1; i <= 16; i++) if (e->mtp_prof.verify_batch[i]) fprintf(out, " %d:%d", i, e->mtp_prof.verify_batch[i]);
+        fprintf(out, "\n    timings are wall time; assistant includes pre-projection and layers; verify trunk includes bookkeeping.\n");
+    }
     for (int m = 1; m >= 0; m--) {
         if (!e->prof[m].calls) continue;
         const double inv = 1000.0 / e->prof[m].calls;
@@ -1298,6 +1305,8 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
     engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     if (s->mtp_on && mtp_ensure_h_buf(s, n)) return -2;
+    double mtp_t = e->prof_on && s->mtp_on ? prof_now() : 0;
+    double mtp_head = e->prof_on && s->mtp_on ? e->prof[0].head + e->prof[1].head : 0;
     s->mtp_h_n = 0;
     const size_t snap_bytes = lfm_session_conv_bytes(s);
     const size_t conv_floats = snap_bytes / sizeof(float);
@@ -1323,6 +1332,11 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
         for (int i = 0; i < cn; i++)
             s->ph[s->pos + i + 1] = (s->ph[s->pos + i] ^ (uint64_t)(tokens[off + i] + 1)) * FNV_PRIME;
         s->pos += cn;
+    }
+    if (e->prof_on && s->mtp_on) {
+        e->mtp_prof.verify += prof_now() - mtp_t;
+        e->mtp_prof.verify_head += e->prof[0].head + e->prof[1].head - mtp_head;
+        if (n <= 16) e->mtp_prof.verify_batch[n]++;
     }
     return 0;
 }
@@ -1557,6 +1571,7 @@ static int mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int
     fw_t mf = { 0 };
     mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = 1; mf.pos0 = pos_q;
 
+    double mtp_t = e->prof_on ? prof_now() : 0;
     ops_embed_to(m, &tok, 1, mtp->embd_scale, b3, E_tr);
     memcpy(b3 + E_tr, h_prev, sizeof(float) * (size_t)E_tr);
     ops_quant(&mf, b3, 2 * E_tr, 2 * E_tr);
@@ -1585,20 +1600,31 @@ static int mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int
         ops_postnorm_res(&mf, b0, E, L->post_attn_norm);
 
         ops_norm_quant(&mf, e->x, E, L->ffn_norm);
-        mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
-        ops_mm(&mf, t3, 2);
-        ops_act_mul_quant(&mf, b0, b1, FF, mc.ffn_act);
+        block_q8 *saved_qa = e->qa;
+        const int saved_stride = mf.qstride;
+        if (ops_ffn_gate_up_quant(&mf, &L->ffn_gate, &L->ffn_up,
+                                 mc.ffn_act, (block_q8 *)b0) == 0) {
+            e->qa = (block_q8 *)b0;
+        } else {
+            mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
+            ops_mm(&mf, t3, 2);
+            ops_act_mul_quant(&mf, b0, b1, FF, mc.ffn_act);
+        }
         mm_task t4[] = { { &L->ffn_down, b2, E } };
         ops_mm(&mf, t4, 1);
+        e->qa = saved_qa;
+        mf.qstride = saved_stride;
         const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
         ops_postnorm_res_scale(&mf, b2, E, L->post_ffn_norm, out_scale);
     }
 
+    if (e->prof_on) { e->mtp_prof.assistant += prof_now() - mtp_t; mtp_t = prof_now(); }
     mf.head_w = mtp->output_w;
     mf.head_qm = &mtp->output_qm;
     mf.head_type = mtp->output_type;
     mf.head_norm = mtp->out_norm;
     ops_head(&mf, logits);
+    if (e->prof_on) e->mtp_prof.assistant_head += prof_now() - mtp_t;
 
     if (h_next_out) {
         mtp_post_proj_gemma4(s, h_next_out);
@@ -1769,12 +1795,14 @@ int lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, 
         cur_tok = best;
         cur_h = next_h;
     }
+    if (s->e->prof_on) { s->e->mtp_prof.drafts++; s->e->mtp_prof.draft_tokens += cnt; }
     return cnt;
 }
 
 void lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept) {
     if (!lfm_session_has_mtp(s) || !tokens || n_accept < 1 || s->mtp_h_n < n_accept) return;
     lfm_engine *e = s->e;
+    if (e->prof_on) { e->mtp_prof.accepts++; e->mtp_prof.accepted_tokens += n_accept - 1; }
     const lfm_model *m = e->m;
     const int E = m->cfg.n_embd;
 

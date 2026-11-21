@@ -548,6 +548,62 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
     pool_run(e->pool, mm_job, &j);
 }
 
+/* One output block per worker claim keeps input qa read-only until all dots finish. */
+typedef struct { fw_t *f; const qmat *gate, *up; lfm_act act; block_q8 *out; } ffnq_job_t;
+static void ffnq_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    ffnq_job_t *j = ctx; lfm_engine *e = j->f->e;
+    int nb = j->gate->in / QK, lo, hi;
+    size_t gqs, gd, uqs, ud;
+    mm_repack_steps(j->gate->type, nb, &gqs, &gd);
+    mm_repack_steps(j->up->type, nb, &uqs, &ud);
+    while (pool_next_guided(e->pool, j->gate->out / QK, 4, 1, &lo, &hi)) {
+        if (j->f->s && j->f->s->abort_flag && *j->f->s->abort_flag >= 2) break;
+        for (int b = lo; b < hi; b++) {
+            float g[QK], u[QK];
+            for (int k = 0; k < 2; k++) {
+                size_t group = (size_t)b * 4 + (size_t)k * 2;
+                const uint8_t *gq = j->gate->qs + group * gqs, *uq = j->up->qs + group * uqs;
+                const uint16_t *gw = j->gate->d + group * gd, *uw = j->up->d + group * ud;
+                mm_dot16(e, j->gate->type, nb, gq, gw, gq + gqs, gw + gd, e->qa, g + k * 16);
+                mm_dot16(e, j->up->type, nb, uq, uw, uq + uqs, uw + ud, e->qa, u + k * 16);
+            }
+#if defined(__AVX2__)
+            __m256 v[4];
+            for (int k = 0; k < 4; k++) {
+                __m256 x = _mm256_loadu_ps(g + k * 8);
+                x = j->act == LFM_ACT_GELU_TANH ? gelu256_ps(x) : silu256_ps(x);
+                v[k] = _mm256_mul_ps(x, _mm256_loadu_ps(u + k * 8));
+            }
+            quantize_4ymm_q8(v[0], v[1], v[2], v[3], j->out + b);
+#else
+            float v[QK];
+            for (int k = 0; k < QK; k++) v[k] = (j->act == LFM_ACT_GELU_TANH ? gelu_tanh(g[k]) : silu(g[k])) * u[k];
+            quantize_q8(v, j->out + b, QK);
+#endif
+        }
+    }
+}
+int ops_ffn_gate_up_quant(fw_t *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out) {
+    lfm_engine *e = f->e;
+    if (f->n != 1 || e->fp16 || !out || out == e->qa ||
+        (lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n)) ||
+        (act != LFM_ACT_GELU_TANH && act != LFM_ACT_SILU) ||
+        gate->in <= 0 || gate->in % QK || gate->in != up->in ||
+        gate->out <= 0 || gate->out % QK || gate->out != up->out || gate->out != f->c->n_ff ||
+        !gate->qs || !gate->d || !up->qs || !up->d) return -1;
+    const int types[] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
+    int gok = 0, uok = 0;
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        gok |= gate->type == types[i]; uok |= up->type == types[i];
+    }
+    if (!gok || !uok || ((gate->type == GT_Q5_K || up->type == GT_Q5_K) && gate->in % 256)) return -1;
+    ffnq_job_t j = { f, gate, up, act, out };
+    pool_run(e->pool, ffnq_job, &j);
+    f->qstride = gate->out / QK;
+    return 0;
+}
+
 /* ---------- output head (tied embedding or output.weight) ---------- */
 typedef struct { fw_t *f; float *logits; int n_toks; } hj_t;
 static void head_job(void *c, int tid, int nth) {
