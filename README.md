@@ -68,11 +68,20 @@ make bench                 # kernel micro-benchmarks + synthetic full-size model
 
 `--gpu-min-n N` selects the minimum token batch for automatic GPU dispatch
 (CLI override, then `LFMX_GPU_MIN_N`, then 4). GPU-off and forced-GPU modes
-retain their existing behavior. Batched speculative verification can keep its
-output head on the GPU: fused RMSNorm/Q8 preparation retains the hidden states
+retain their existing behavior. `--gpu-head` enables the experimental batched
+speculative verification output head (default: `--no-gpu-head`). Fused
+RMSNorm/Q8 preparation retains the hidden states
 needed by MTP, followed by quantized GEMM and logit softcap. Unsupported output
 formats and single-token assistant drafting use the CPU path. MTP draft length
 continues to use model metadata; the automatic confidence cutoff is unchanged.
+
+Gemma TG1024 measurements on this branch found no consistent GPU-head gain:
+three alternating runs gave median **17.47 tok/s** for the baseline and
+**16.95 tok/s** with the GPU head. It therefore stays opt-in. See the
+[measurements and reproduction notes](docs/bench/gemma_gpu_head_2e2ff48/RESULTS.md)
+and the new comparison plot (GPU head enabled; llama.cpp traces are historical):
+
+![Gemma TG1024 GPU-head experiment](docs/bench/20261121_0209_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-2e2ff48_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
 
 ### OpenAI-Compatible Server (`lfmolith serve`)
 

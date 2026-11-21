@@ -42,6 +42,7 @@ int cmd_bench(lfm_model *m, const opts *o) {
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+    lfm_engine_set_gpu_head(e, o->gpu_head);
     lfm_engine_set_profile(e, o->profile);
     if (!e) { fprintf(stderr, "engine init failed\n"); return 1; }
     const int V = m->cfg.n_vocab;
@@ -540,6 +541,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+    lfm_engine_set_gpu_head(e, o->gpu_head);
 
     lfm_session *s = lfm_session_new(e, ctx);
     float *lg = malloc(sizeof(float) * (size_t)V);

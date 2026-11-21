@@ -11,6 +11,7 @@ struct lfm_engine {
     int nt, B, B_auto, B_cap;  /* threads, active batch, auto dynamic flag, max power-of-2 batch */
     size_t hq_row;
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
+    int gpu_head;             /* opt-in GPU speculative verification head */
     dot_q4_fn dot;
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;

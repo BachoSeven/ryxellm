@@ -30,6 +30,11 @@ static void test_gpu_min_n(void) {
     unsetenv("LFMX_GPU_MIN_N");
     lfm_engine *e = mk_engine(1, 64);
     CHECK(e->gpu_min_n == 4);
+    CHECK(e->gpu_head == 0);
+    lfm_engine_set_gpu_head(e, 1);
+    CHECK(e->gpu_head == 1);
+    lfm_engine_set_gpu_head(e, 0);
+    CHECK(e->gpu_head == 0);
     setenv("LFMX_GPU_MIN_N", "7", 1);
     lfm_engine_set_gpu_min_n(e, 0);
     CHECK(e->gpu_min_n == 7);

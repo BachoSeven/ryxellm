@@ -568,7 +568,7 @@ static void test_gpu_head(lfm_gpu *g, const qmat *qm) {
     m.output_qm = *qm; m.output_w = qm->w; m.output_type = qm->type;
     m.repack_is_gpu = 1; m.vec_is_gpu = 1;
     lfm_engine e = { 0 };
-    e.m = &m; e.gpu = g; e.gpu_min_n = 4;
+    e.m = &m; e.gpu = g; e.gpu_min_n = 4; e.gpu_head = 1;
     e.dot8 = quant_pick_q4_kernel8();
     e.dot16 = quant_pick_q4_kernel16();
     e.gemm8 = quant_pick_q4_gemm8();

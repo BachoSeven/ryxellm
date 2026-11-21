@@ -259,6 +259,9 @@ void lfm_engine_set_gpu(lfm_engine *e, int mode) {
 void lfm_engine_set_gpu_min_n(lfm_engine *e, int n) {
     if (e) e->gpu_min_n = n > 0 ? n : lfm_gpu_min_n();
 }
+void lfm_engine_set_gpu_head(lfm_engine *e, int enable) {
+    if (e) e->gpu_head = enable != 0;
+}
 void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
     if (!e) return;
     if (kv_f16 < 0) { e->kv_f16 = 1; e->kv_f16_set = 0; }
@@ -1187,7 +1190,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     }
     /* A speculative GPU head can follow the trunk without a host barrier.
      * ops_head synchronizes before CPU fallback and before returning logits. */
-    if (gpu_pipe && (!logits || !f->all_logits)) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
+    if (gpu_pipe && (!e->gpu_head || !logits || !f->all_logits)) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
     if (f->s && f->s->abort_flag &&
         (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
         if (gpu_pipe) lfm_gpu_sync(e->gpu);

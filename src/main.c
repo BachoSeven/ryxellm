@@ -113,6 +113,7 @@ static void usage_run(FILE *f) {
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n\n"
@@ -155,6 +156,7 @@ static void usage_chat(FILE *f) {
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n\n"
@@ -221,6 +223,7 @@ static void usage_serve(FILE *f) {
         "      --pin, --no-pin         Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N           Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16   Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16       Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
@@ -241,6 +244,7 @@ static void usage_bench(FILE *f) {
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n"
@@ -298,6 +302,7 @@ static void usage_debug_tps(FILE *f) {
         "      --pin, --no-pin      Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N        Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16    Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
@@ -330,6 +335,7 @@ static int usage_cmd(const char *cmd, FILE *f) {
             "  -t N                      CPU worker threads (default: 14)\n"
             "      --gpu | --no-gpu      Enable or disable Intel Level Zero XMX GPU\n"
             "      --gpu-min-n N         Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+            "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
             "      --fp16 | --no-fp16    Force FP16 reference path\n"
             "      --kv-f16 | --no-kv-f16 Control FP16 KV cache\n");
         return 0;
@@ -386,6 +392,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .pin = 1,
         .gpu = -1,
         .gpu_min_n = 0,
+        .gpu_head = 0,
         .think = 1,
         .raw = 0,
         .verbose = 0,
@@ -444,6 +451,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
         if (!strcmp(a, "--gpu")) { o->gpu = 1; continue; }
         if (!strcmp(a, "--no-gpu")) { o->gpu = 0; continue; }
+        if (!strcmp(a, "--gpu-head")) { o->gpu_head = 1; continue; }
+        if (!strcmp(a, "--no-gpu-head")) { o->gpu_head = 0; continue; }
         if (!strcmp(a, "--think")) { o->think = 1; continue; }
         if (!strcmp(a, "--no-think")) { o->think = 0; continue; }
         if (!strcmp(a, "--raw")) { o->raw = 1; continue; }
@@ -497,6 +506,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(opt, "--pin")) o->pin = parse_bool(v);
         else if (!strcmp(opt, "--no-pin")) o->pin = !parse_bool(v);
         else if (!strcmp(opt, "--gpu")) o->gpu = parse_gpu_mode(v);
+        else if (!strcmp(opt, "--gpu-head")) o->gpu_head = parse_bool(v);
+        else if (!strcmp(opt, "--no-gpu-head")) o->gpu_head = !parse_bool(v);
         else if (!strcmp(opt, "--gpu-min-n")) {
             char *end;
             errno = 0;
@@ -741,6 +752,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+    lfm_engine_set_gpu_head(e, o->gpu_head);
 
     char default_name[256] = { 0 };
     const char *mname = o->model_name;
@@ -842,6 +854,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+    lfm_engine_set_gpu_head(e, o->gpu_head);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
@@ -1189,6 +1202,7 @@ static int cmd_logits(lfm_model *m, const opts *o) {
         lfm_engine_set_kv_f16(e, o->kv_f16);
         if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
         lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+        lfm_engine_set_gpu_head(e, o->gpu_head);
     }
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     const int n_prompt_out = o->all_pos ? n : 1;

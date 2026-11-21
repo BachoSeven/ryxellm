@@ -714,7 +714,7 @@ void ops_head(fw_t *f, float *logits) {
     int n_toks = f->all_logits ? f->n : 1;
     lfm_engine *e = f->e;
     const qmat *qm = &f->m->output_qm;
-    if (f->all_logits && f->n > 1 && !f->head_w && !e->fp16 &&
+    if (e->gpu_head && f->all_logits && f->n > 1 && !f->head_w && !e->fp16 &&
         lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n) &&
         e->x_is_gpu && e->hlast_is_gpu && e->hq_is_gpu && f->m->vec_is_gpu &&
         f->m->repack_is_gpu && qm->qs && qm->d && qm->in == E && qm->out == f->c->n_vocab &&
@@ -745,7 +745,7 @@ void ops_head(fw_t *f, float *logits) {
         }
     }
     /* The trunk or a failed head launch may still have queued work. */
-    if (f->all_logits && lfm_engine_gpu_active(e) &&
+    if (e->gpu_head && f->all_logits && lfm_engine_gpu_active(e) &&
         (e->gpu_mode == 2 || f->n >= e->gpu_min_n)) lfm_gpu_sync(e->gpu);
     for (int t = 0; t < n_toks; t++) {
         int src_tok = f->all_logits ? t : (f->n - 1);
