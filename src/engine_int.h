@@ -10,6 +10,7 @@ struct lfm_engine {
     lfm_gpu *gpu;
     int nt, B, B_auto, B_cap;  /* threads, active batch, auto dynamic flag, max power-of-2 batch */
     size_t hq_row;
+    int mtp_fused_ffn;         /* experimental CPU assistant fusion, opt-in */
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
     int gpu_head;             /* opt-in GPU speculative verification head */
     dot_q4_fn dot;

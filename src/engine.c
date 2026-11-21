@@ -141,6 +141,8 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->m = m; e->nt = nthreads; e->kv_f16 = 1;
+    const char *mtp_fused_env = getenv("LFMX_MTP_FUSED_FFN");
+    e->mtp_fused_ffn = mtp_fused_env && !strcmp(mtp_fused_env, "1");
     const char *act_f16_env = getenv("LFMX_ACT_F16");
     e->act_f16 = (act_f16_env && *act_f16_env == '1') ? 1 : 0;
     const char *act_f32_env = getenv("LFMX_ACT_F32");
@@ -1602,7 +1604,7 @@ static int mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int
         ops_norm_quant(&mf, e->x, E, L->ffn_norm);
         block_q8 *saved_qa = e->qa;
         const int saved_stride = mf.qstride;
-        if (ops_ffn_gate_up_quant(&mf, &L->ffn_gate, &L->ffn_up,
+        if (e->mtp_fused_ffn && ops_ffn_gate_up_quant(&mf, &L->ffn_gate, &L->ffn_up,
                                  mc.ffn_act, (block_q8 *)b0) == 0) {
             e->qa = (block_q8 *)b0;
         } else {

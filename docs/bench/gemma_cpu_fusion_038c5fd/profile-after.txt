@@ -1,0 +1,12 @@
+
+prefill 8 tok in 0.194s (41.3 tok/s)  decode 64 tok in 2.739s (23.00 tok/s)  [vnni+xmx, 14 threads, mtp 46/67 (68.7%)]
+  profile mtp: 18 draft calls, 67 drafted; 17 accept calls, 46 accepted (excluding input token)
+    assistant=95.63 ms  assistant_head=114.33 ms  verify_trunk=2284.48 ms  verify_head=115.51 ms (totals)
+    verify batch sizes: 4:1 5:16
+    timings are wall time; assistant includes pre-projection and layers; verify trunk includes bookkeeping.
+  profile pp (18 calls, 92 toks, 144.08 ms/call):
+    mm_ffn= 74.29 ms (51.6%)  mm_conv= 0.00 ms ( 0.0%)  mm_attn=29.60 ms (20.5%)  head= 6.77 ms ( 4.7%)
+    attn_g=  1.55 ms ( 1.1%)  attn_sw= 6.60 ms ( 4.6%)  conv= 0.00 ms  qk= 7.48 ms  down= 0.00 ms  norm= 8.68 ms
+  profile tg (1 calls, 1 toks, 117.42 ms/call):
+    mm_ffn= 77.34 ms (65.9%)  mm_conv= 0.00 ms ( 0.0%)  mm_attn=28.39 ms (24.2%)  head= 5.77 ms ( 4.9%)
+    attn_g=  0.39 ms ( 0.3%)  attn_sw= 3.75 ms ( 3.2%)  conv= 0.00 ms  qk= 0.86 ms  down= 0.56 ms  norm= 0.17 ms

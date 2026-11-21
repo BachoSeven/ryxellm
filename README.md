@@ -75,6 +75,19 @@ needed by MTP, followed by quantized GEMM and logit softcap. Unsupported output
 formats and single-token assistant drafting use the CPU path. MTP draft length
 continues to use model metadata; the automatic confidence cutoff is unchanged.
 
+Experimental Gemma MTP assistant FFNs fuse CPU gate/up matvecs, GELU/SiLU and Q8
+quantization into one worker-pool operation, with separate input/output scratch.
+Enable with `LFMX_MTP_FUSED_FFN=1` (default off; `0` disables it). The immediate
+TG1024 pair measured 23.15 tok/s baseline versus 21.39 with fusion, so it remains
+opt-in rather than a claimed speedup.
+Unsupported shapes, reference activations and GPU-routed execution retain their
+existing paths. `run --mtp --profile` now reports assistant, assistant-head,
+verification-trunk and verification-head times, plus verification batch sizes.
+Profile timings include instrumentation overhead; assistant phase totals omit
+post-projection and token selection. See [CPU fusion results](docs/bench/gemma_cpu_fusion_038c5fd/RESULTS.md).
+
+![Gemma TG1024 CPU fusion experiment](docs/bench/20261121_0958_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-038c5fd_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+
 Gemma TG1024 measurements on this branch found no consistent GPU-head gain:
 three alternating runs gave median **17.47 tok/s** for the baseline and
 **16.95 tok/s** with the GPU head. It therefore stays opt-in. See the
