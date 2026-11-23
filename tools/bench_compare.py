@@ -1765,6 +1765,64 @@ def _bin_tg_series(
     return out, round(mean_tps, 2)
 
 
+def _unbinned_tg_points(rows: list[TgTraceRow]) -> list[tuple[int, int, float]]:
+    """Collapse sub-2ms SSE speculative bursts into per-step (gen_tok, ctx_pos, tps) points."""
+    by_turn: dict[int, list[TgTraceRow]] = {}
+    for r in rows:
+        by_turn.setdefault(r.turn, []).append(r)
+
+    pts: list[tuple[int, int, float]] = []
+    for turn_id in sorted(by_turn):
+        turn_rows = by_turn[turn_id]
+        cur_tok = 0
+        cur_ms = 0.0
+        last_r: TgTraceRow | None = None
+        started = False
+        for j in range(1, len(turn_rows)):
+            cur = turn_rows[j]
+            prev = turn_rows[j - 1]
+            dk = max(1, cur.gen_tok - prev.gen_tok)
+            dt = float(cur.dt_ms)
+            if dt >= 2.0:
+                if started and last_r is not None and cur_ms >= 2.0:
+                    pts.append((last_r.gen_tok, last_r.ctx_pos, round((1000.0 * cur_tok) / cur_ms, 2)))
+                started = True
+                cur_tok = dk
+                cur_ms = dt
+                last_r = cur
+            elif started:
+                cur_tok += dk
+                cur_ms += dt
+                last_r = cur
+        if started and last_r is not None and cur_ms >= 2.0:
+            pts.append((last_r.gen_tok, last_r.ctx_pos, round((1000.0 * cur_tok) / cur_ms, 2)))
+    return pts
+
+
+def _collect_unbinned_raw_values(
+    raw_per_series: dict[str, list[TgTraceRow]],
+    x_field: str,
+    y_lo: float,
+    y_hi: float,
+    max_pts: int = 800,
+) -> list[dict[str, str | int | float]]:
+    out: list[dict[str, str | int | float]] = []
+    for b_key, s_rows in raw_per_series.items():
+        pts = _unbinned_tg_points(s_rows)
+        stride = max(1, len(pts) // max_pts)
+        s_label = _backend_legend_label(b_key)
+        for idx, (gen_tok, ctx_pos, tps) in enumerate(pts):
+            if idx % stride == 0 and y_lo <= tps <= y_hi:
+                out.append(
+                    {
+                        "series": s_label,
+                        x_field: gen_tok if x_field == "gen_tok" else ctx_pos,
+                        "tps": tps,
+                    }
+                )
+    return out
+
+
 def _summary_means_for_model(
     tg_summaries: list[TgSummaryRow] | None,
     model_name: str,
@@ -1804,7 +1862,6 @@ def build_tg_chart(
             mean_by_backend[b_key] = summary_means.get(b_key, calc_mean)
 
         values: list[dict[str, str | int | float]] = []
-        raw_values: list[dict[str, str | int | float]] = []
         for b_key, s_rows in per_series.items():
             s_label = _backend_legend_label(b_key)
             for r in s_rows:
@@ -1819,20 +1876,9 @@ def build_tg_chart(
                         "avg_tps": r.avg_tps,
                     }
                 )
-        for b_key, s_rows in raw_per_series.items():
-            raw_stride = max(1, len(s_rows) // 600)
-            s_label = _backend_legend_label(b_key)
-            for idx, r in enumerate(s_rows):
-                if not b_key.endswith("-mtp") and idx % raw_stride == 0:
-                    raw_values.append(
-                        {
-                            "series": s_label,
-                            "ctx_pos": r.ctx_pos,
-                            "tps": r.tps,
-                        }
-                    )
 
         label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series, mean_by_backend=mean_by_backend)
+        raw_values = _collect_unbinned_raw_values(raw_per_series, "ctx_pos", y_lo, y_hi)
         y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
         show_x = m_idx == len(models_present) - 1
         x_title = "Context Position (tokens)" if show_x else None
@@ -1851,7 +1897,7 @@ def build_tg_chart(
         )
         raw_pts = (
             alt.Chart(alt.InlineData(values=raw_values))
-            .mark_circle(size=8, opacity=0.10, clip=True)
+            .mark_circle(size=12, opacity=0.16, clip=True)
             .encode(
                 x=alt.X("ctx_pos:Q", title=x_title),
                 y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=y_scale),
@@ -1927,7 +1973,6 @@ def build_tg_per_model_chart(
     y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
 
     values: list[dict[str, str | int | float]] = []
-    raw_values: list[dict[str, str | int | float]] = []
     for b_key, s_rows in per_series.items():
         s_label = _backend_legend_label(b_key)
         for r in s_rows:
@@ -1941,18 +1986,7 @@ def build_tg_per_model_chart(
                     "avg_tps": r.avg_tps,
                 }
             )
-    for b_key, s_rows in raw_per_series.items():
-        raw_stride = max(1, len(s_rows) // 600)
-        s_label = _backend_legend_label(b_key)
-        for idx, r in enumerate(s_rows):
-            if not b_key.endswith("-mtp") and idx % raw_stride == 0 and 0.0 <= r.tps <= y_hi:
-                raw_values.append(
-                    {
-                        "series": s_label,
-                        "gen_tok": r.gen_tok,
-                        "tps": r.tps,
-                    }
-                )
+    raw_values = _collect_unbinned_raw_values(raw_per_series, "gen_tok", y_lo, y_hi)
 
     mean_values = [
         {"series": _backend_legend_label(b), "mean_tps": mean_by_backend[b]}
@@ -1968,7 +2002,7 @@ def build_tg_per_model_chart(
     )
     raw_pts = (
         alt.Chart(alt.InlineData(values=raw_values))
-        .mark_circle(size=8, opacity=0.10, clip=True)
+        .mark_circle(size=12, opacity=0.16, clip=True)
         .encode(
             x=alt.X("gen_tok:Q", title="Generated Tokens"),
             y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=y_scale),
