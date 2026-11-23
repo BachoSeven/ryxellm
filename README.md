@@ -75,6 +75,10 @@ needed by MTP, followed by quantized GEMM and logit softcap. Unsupported output
 formats and single-token assistant drafting use the CPU path. MTP draft length
 continues to use model metadata; the automatic confidence cutoff is unchanged.
 
+Gemma-4 12B (`gemma-4-12B QAT UD-Q4_K_XL`) with hybrid `6P+2E` L2-clustered pool, `fused_add_rmsnorm_q8`, 64-token KV sharding, and GGUF repack eviction reaches **23.84 tok/s** on TG1024 MTP (`0c54e14`, `-t 0` on battery):
+
+![Gemma TG1024 MTP 0c54e14](docs/bench/20261123_1340_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-0c54e14_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+
 Experimental Gemma MTP assistant FFNs fuse CPU gate/up matvecs, GELU/SiLU and Q8
 quantization into one worker-pool operation, with separate input/output scratch.
 Enable with `LFMX_MTP_FUSED_FFN=1` (default off; `0` disables it). The immediate
