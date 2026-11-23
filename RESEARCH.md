@@ -101,3 +101,11 @@ Empirical findings on **Gemma-4 12B QAT (`Q4_K_XL`)** with companion 4-layer `ge
 
 ### 5.4 Source GGUF Page Eviction After Repacking (`MADV_DONTNEED`)
 - Because all 2D layer matrices are repacked into page-aligned Level Zero USM Host-Cached slabs at load time (`src/model.c`), calling `madvise(..., MADV_DONTNEED)` on the source GGUF `mmap` ranges of repacked matrices (excluding `token_embd.weight`) immediately releases duplicate clean file-backed page-cache pages from RSS on shared-memory laptops while remaining transparent to on-demand page faults if fallback paths read `qm->w`.
+
+### 5.5 End-to-End Gemma-4 12B `tg1024` Comparison (`0c54e14`)
+- **Battery Thermal Stability (`6P + 2E = 8` Threads)**: Running the standard 1024-token `gemma-4-12B QAT UD-Q4_K_XL` (`ctx=2048`, `temp=0`, `--think`) benchmark on battery power (`Discharging`) with `-t 0` (`8` threads) raised package temperature (`x86_pkg_temp`) only **`54 °C -> 58 °C`**, completely avoiding thermal throttling.
+- **Throughput Summary (`0c54e14` vs Baseline & `llama.cpp`)**:
+  - **`lfmolith (MTP, 0c54e14, -t 8)`**: **`23.84 tok/s`** (`42.95 s` wall, **`244.44 tok/s` prefill**, `686/1144 = 60.0%` MTP acceptance; **`23.99 tok/s`** with `LFMX_MTP_FUSED_FFN=0` in matched `51 -> 57 °C` run).
+  - **`lfmolith (MTP, f2be487 / main)`**: `18.79 tok/s` (`54.50 s` wall, `225.43 tok/s` prefill) -> **`+26.9%` faster**.
+  - **`llama.cpp (Vulkan, MTP, f2f85fb3)`**: `16.48 tok/s` (`63.26 s` wall, `102.62 tok/s` prefill) -> **`+44.7%` faster TG (`2.38×` PP)**.
+  - **`llama.cpp (SYCL, MTP, f2f85fb3)`**: `14.65 tok/s` (`71.94 s` wall, `56.03 tok/s` prefill) -> **`+62.7%` faster TG (`4.36×` PP)**.
