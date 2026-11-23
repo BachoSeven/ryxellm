@@ -1998,7 +1998,7 @@ def build_tg_chart(
         panels.append(panel)
 
     combined = alt.vconcat(*panels, spacing=18, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared"))).properties(
-        title="Token Generation Speed vs Context (~4K tokens, cumulative avg + 16-tok bin) — lfmolith vs llama.cpp"
+        title="Token Generation Speed vs Context (~4K tokens) — lfmolith vs llama.cpp"
     )
     return _minimal_config(combined)
 
@@ -2026,7 +2026,7 @@ def build_tg_per_model_chart(
     chart = alt.layer(*layers).properties(
         width=680,
         height=chart_height,
-        title=f"Token Generation Speed ({model_name}, ~{tg_tokens} tok, temp=0{mtp_tag} · cumulative avg + 16-tok bin)",
+        title=f"Token Generation Speed ({model_name}, ~{tg_tokens} tok, temp=0{mtp_tag})",
     )
     return _minimal_config(chart)
 
