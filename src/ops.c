@@ -40,14 +40,9 @@ static inline __m256 exp256_ps(__m256 x) {
     return _mm256_blendv_ps(res, _mm256_set1_ps(INFINITY), _mm256_cmp_ps(x, vmax, _CMP_GT_OQ));
 }
 
-static inline __m256 rcp_nr256_ps(__m256 d) {
-    __m256 r = _mm256_rcp_ps(d);
-    return _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
-}
-
 static inline __m256 silu256_ps(__m256 v) {
     __m256 neg = _mm256_xor_ps(v, _mm256_set1_ps(-0.0f));
-    return _mm256_mul_ps(v, rcp_nr256_ps(_mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg))));
+    return _mm256_div_ps(v, _mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg)));
 }
 
 static inline void quantize_4ymm_q8(__m256 v0, __m256 v1, __m256 v2, __m256 v3, block_q8 *yb) {
@@ -138,7 +133,7 @@ static inline __m256 gelu256_ps(__m256 v) {
     __m256 v2 = _mm256_mul_ps(v, v);
     __m256 poly = _mm256_fmadd_ps(_mm256_set1_ps(0.044715f), v2, _mm256_set1_ps(1.0f));
     __m256 neg2z = _mm256_mul_ps(_mm256_set1_ps(-1.5957691216f), _mm256_mul_ps(v, poly));
-    return _mm256_mul_ps(v, rcp_nr256_ps(_mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg2z))));
+    return _mm256_div_ps(v, _mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg2z)));
 }
 static inline __m256 softcap256_ps(__m256 x, __m256 vsc, __m256 v_neg2_inv_sc) {
     const __m256 sign_mask = _mm256_set1_ps(-0.0f);
