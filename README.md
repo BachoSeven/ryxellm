@@ -5,7 +5,7 @@ A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI h
 * **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
 * **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens).
 * **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
-  * **Prefill (`pp`)**: Quantized INT8 DPAS XMX pipeline (`Q4_0`/`Q4_1`/`Q5_K`/`Q8_0` 128-thread SLM64 tiling with `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, adaptive `8 MiB` L2 workgroup swizzling, GPU ShortConv & GDN recurrence/norm-gate, `D=128/256/512` XMX FlashAttention with fused `q8` epilogue, plus `--act-f16` on-the-fly dequant FP16-activation and `--act-f32` split-FP16 XMX modes). Reaches **2,325 tok/s** on `LFM3-1.7B` at `pp1024`.
+  * **Prefill (`pp`)**: Defaults to **GPU XMX FP16 activations with on-the-fly quantized weight dequantization** (`--act-f16`, matching `llama.cpp` numerical precision while avoiding `Q8_0` outlier drift and `fp16_b_buf` memory bloat, and running faster at small batches like `pp16` and within `0–6%` up to `pp512`), alongside GPU ShortConv & GDN recurrence/norm-gate and `D=128/256/512` XMX FlashAttention. Users can optionally enable the quantized **INT8 DPAS `Q8_0` activation path** (`--act-q8` / `--no-act-f16` / `LFMX_ACT_Q8=1`, with 128-thread SLM64 tiling, `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, and adaptive `8 MiB` L2 workgroup swizzling) for peak `pp1024` throughput (**2,325 tok/s** on `LFM3-1.7B`), or `--act-f32` for split-FP16 F32 activations.
   * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec + zero-stack small-batch (`n=2..6`) verify kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context), and **21.7 tok/s** on `Qwen3.5-9B` with `--mtp` (**+25%** over `llama.cpp` MTP).
 * **Agentic Chat REPL & OpenAI HTTP Server**:
   * Interactive multi-turn ChatML REPL (`lfmolith chat`) with streaming Markdown, collapsible `<think>` blocks, read-only agentic tools (`--tools read`: `read_file`, `glob_files`, `grep_files`), `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
@@ -65,6 +65,12 @@ make bench                 # kernel micro-benchmarks + synthetic full-size model
 ./bin/lfmolith bench models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf \
   --pp 512 --tg 128 --depth 0,4096,8192,12288 --profile
 ```
+
+`--act-f16` (GPU XMX FP16 activations with on-the-fly weight dequantization, enabled
+by default) matches `llama.cpp` numerical precision out of the box with zero extra
+weight memory; pass `--act-q8` (or `--no-act-f16` / `LFMX_ACT_Q8=1` / `LFMX_ACT_F16=0`)
+to opt into the quantized INT8 DPAS `Q8_0` prefill path for peak `pp1024` throughput,
+or `--act-f32` (`LFMX_ACT_F32=1`) for split-FP16 F32 activations.
 
 `--gpu-min-n N` selects the minimum token batch for automatic GPU dispatch
 (CLI override, then `LFMX_GPU_MIN_N`, then 4). GPU-off and forced-GPU modes

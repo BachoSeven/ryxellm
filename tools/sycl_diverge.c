@@ -37,7 +37,8 @@ static void usage(FILE *f) {
         "      --ngl N               llama.cpp n_gpu_layers (default: 999; 0 = CPU)\n"
         "      --gpu | --no-gpu      Enable or disable lfmolith XMX GPU (default: on)\n"
         "      --fp16 | --no-fp16    Enable or disable lfmolith FP16 reference mode (default: off)\n"
-        "      --act-f16 | --no-act-f16 Enable or disable GPU XMX FP16 activation path (default: env/off)\n"
+        "      --act-f16 | --no-act-f16 Enable or disable GPU XMX FP16 activation path (default: env/on)\n"
+        "      --act-q8 | --no-act-q8   Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: off)\n"
         "      --act-f32 | --no-act-f32 Enable or disable GPU XMX F32 split-FP16 path (default: env/off)\n"
         "      --kl-thresh F         Stop when KL(oracle || lfm) > F (default: 0.50)\n"
         "      --cos-thresh F        Stop when cosine < F (default: 0.95)\n"
@@ -320,8 +321,10 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--no-gpu")) { use_gpu = 0; continue; }
         if (!strcmp(a, "--fp16")) { fp16 = 1; continue; }
         if (!strcmp(a, "--no-fp16")) { fp16 = 0; continue; }
-        if (!strcmp(a, "--act-f16")) { act_f16 = 1; continue; }
+        if (!strcmp(a, "--act-f16")) { act_f16 = 1; act_f32 = 0; continue; }
         if (!strcmp(a, "--no-act-f16")) { act_f16 = 0; continue; }
+        if (!strcmp(a, "--act-q8")) { act_f16 = 0; act_f32 = 0; continue; }
+        if (!strcmp(a, "--no-act-q8")) { act_f16 = 1; continue; }
         if (!strcmp(a, "--act-f32")) { act_f32 = 1; continue; }
         if (!strcmp(a, "--no-act-f32")) { act_f32 = 0; continue; }
         if (!strcmp(a, "--stop-on-top1")) { stop_on_top1 = 1; continue; }

@@ -127,6 +127,13 @@ static void engine_ensure_batch(lfm_engine *e, int need) {
     }
 }
 
+static int default_act_f16_from_env(void) {
+    const char *q8_env = getenv("LFMX_ACT_Q8");
+    if (q8_env && *q8_env) return *q8_env == '0' ? 1 : 0;
+    const char *env = getenv("LFMX_ACT_F16");
+    return (!env || *env != '0') ? 1 : 0;
+}
+
 lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin) {
     if (!m) return NULL;
     const lfm_config *c = &m->cfg;
@@ -143,8 +150,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     e->m = m; e->nt = nthreads; e->kv_f16 = 1;
     const char *mtp_fused_env = getenv("LFMX_MTP_FUSED_FFN");
     e->mtp_fused_ffn = !mtp_fused_env || strcmp(mtp_fused_env, "0") != 0;
-    const char *act_f16_env = getenv("LFMX_ACT_F16");
-    e->act_f16 = (act_f16_env && *act_f16_env == '1') ? 1 : 0;
+    e->act_f16 = default_act_f16_from_env();
     const char *act_f32_env = getenv("LFMX_ACT_F32");
     e->act_f32 = (act_f32_env && *act_f32_env == '1') ? 1 : 0;
     e->gpu_mode = lfm_gpu_env_mode();
@@ -236,8 +242,7 @@ void lfm_engine_set_fp16(lfm_engine *e, int fp16) {
 void lfm_engine_set_act_f16(lfm_engine *e, int act_f16) {
     if (!e) return;
     if (act_f16 < 0) {
-        const char *env = getenv("LFMX_ACT_F16");
-        e->act_f16 = (env && *env == '1') ? 1 : 0;
+        e->act_f16 = default_act_f16_from_env();
     } else {
         e->act_f16 = act_f16 != 0;
     }

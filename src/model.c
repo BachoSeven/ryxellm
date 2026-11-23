@@ -602,8 +602,12 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             is_q4_0 = 0;
         }
     }
-    int f16_enabled = is_q4_0 ? (gpu_f16_env && *gpu_f16_env == '1')
-                              : (!gpu_f16_env || *gpu_f16_env != '0');
+    const char *act_q8_env = getenv("LFMX_ACT_Q8");
+    const char *act_f16_env = getenv("LFMX_ACT_F16");
+    const int use_q8_default = (act_q8_env && *act_q8_env && *act_q8_env != '0') ||
+                               (act_f16_env && *act_f16_env == '0');
+    int f16_enabled = (gpu_f16_env && *gpu_f16_env == '1') ||
+                      (use_q8_default && !is_q4_0 && (!gpu_f16_env || *gpu_f16_env != '0'));
     int allow_f16 = m->repack_is_gpu && f16_enabled &&
                     (avail == 0 || (f16_alloc + tot_alloc <= (avail * 3u) / 4u));
     if (allow_f16) {
