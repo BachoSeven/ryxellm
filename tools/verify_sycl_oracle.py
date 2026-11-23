@@ -92,6 +92,54 @@ def git_is_clean() -> bool:
         return False
 
 
+def git_dirty_paths_outside(allowed: list[Path]) -> list[str]:
+    """Return repo-relative dirty/untracked paths not in `allowed`."""
+    allowed_rel: set[str] = set()
+    for p in allowed:
+        try:
+            allowed_rel.add(p.resolve().relative_to(REPO_ROOT.resolve()).as_posix())
+        except ValueError:
+            pass
+    try:
+        out = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=REPO_ROOT, text=True
+        )
+    except Exception:
+        return ["<git status failed>"]
+    other: list[str] = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        rel = rel.strip('"')
+        if rel not in allowed_rel:
+            other.append(rel)
+    return other
+
+
+def git_commit_paths(paths: list[Path], subject: str, body_lines: list[str] | None = None) -> str | None:
+    """Stage `paths` inside REPO_ROOT and create a commit; returns new short commit hash or None."""
+    rels: list[str] = []
+    for p in paths:
+        if not p.exists():
+            continue
+        try:
+            rels.append(p.resolve().relative_to(REPO_ROOT.resolve()).as_posix())
+        except ValueError:
+            pass
+    if not rels:
+        return None
+    subprocess.run(["git", "add", "--", *rels], cwd=REPO_ROOT, check=True)
+    diff_rc = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=REPO_ROOT).returncode
+    if diff_rc == 0:
+        return git_short_commit()
+    msg = subject if not body_lines else subject + "\n\n" + "\n".join(body_lines)
+    subprocess.run(["git", "commit", "-m", msg], cwd=REPO_ROOT, check=True)
+    return git_short_commit()
+
+
 def load_oneapi_env(setvars_path: Path, base_env: dict[str, str]) -> dict[str, str]:
     if not setvars_path.is_file():
         CONSOLE.print(f"[yellow]warn:[/] oneAPI setvars not found at {setvars_path}; continuing with current env")
@@ -747,8 +795,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-top20", type=float, default=0.85, help="Minimum top-20 overlap gate (default: 0.85)")
     p.add_argument("--max-kl", type=float, default=0.05, help="Maximum mean KL divergence gate in nats (default: 0.05)")
     p.add_argument("--min-cosine", type=float, default=0.995, help="Minimum mean logit cosine similarity gate (default: 0.995)")
+    p.add_argument("--commit", action=argparse.BooleanOptionalAction, default=None, help="Commit generated docs/verify artifacts (default: auto when --tag is passed)")
     p.add_argument("--tag", action=argparse.BooleanOptionalAction, default=False, help="Force-update git tag 'verified' if all gates pass")
-    p.add_argument("--allow-dirty-tag", action=argparse.BooleanOptionalAction, default=False, help="Allow --tag even when git working tree is dirty")
+    p.add_argument("--allow-dirty-tag", action=argparse.BooleanOptionalAction, default=False, help="Allow --commit/--tag even when unrelated git working tree changes exist")
     return p
 
 
@@ -1184,6 +1233,7 @@ def main() -> int:
     CONSOLE.print(f"[green]Wrote[/] {sum_csv}")
     CONSOLE.print(f"[green]Wrote[/] {pos_csv}")
     CONSOLE.print(f"[green]Wrote[/] {drift_png}")
+    generated_files: list[Path] = [sum_csv, pos_csv, drift_png]
 
     # Coverage report
     if cov_rows:
@@ -1228,6 +1278,34 @@ def main() -> int:
         )
         CONSOLE.print(f"[green]Wrote[/] {cov_csv}")
         CONSOLE.print(f"[green]Wrote[/] {cov_png}")
+        generated_files.extend([cov_csv, cov_png])
+
+    summary_lines = [f"Verified against llama.cpp SYCL oracle on {commit}:"]
+    for s in summary_rows:
+        summary_lines.append(
+            f"- {s['model']} [{s['case']}]: kl={s['mean_kl']:.5f}, cos={s['mean_cos']:.5f}, top1={100*s['top1']:.1f}%, top20={100*s['top20']:.1f}%"
+        )
+
+    # Optional standardized commit of generated verification artifacts
+    want_commit = args.commit is True or (args.commit is None and args.tag and all_passed)
+    target_commit = commit
+    if want_commit:
+        other_dirty = git_dirty_paths_outside(generated_files)
+        if other_dirty and not args.allow_dirty_tag:
+            CONSOLE.print(
+                f"[red]Not committing verification artifacts: unrelated git changes exist ({', '.join(other_dirty[:5])}).[/]"
+            )
+            if args.tag:
+                all_passed = False
+        else:
+            new_commit = git_commit_paths(
+                generated_files,
+                f"verify: record SYCL oracle results for {commit}",
+                summary_lines,
+            )
+            if new_commit:
+                target_commit = new_commit
+                CONSOLE.print(f"[green]Committed verification artifacts -> {target_commit}[/]")
 
     # Optional git tag `verified`
     if args.tag:
@@ -1237,17 +1315,12 @@ def main() -> int:
             CONSOLE.print("[red]Not tagging 'verified': git working tree is dirty (commit first or pass --allow-dirty-tag).[/]")
             all_passed = False
         else:
-            lines = [f"Verified against llama.cpp SYCL oracle on {commit}:"]
-            for s in summary_rows:
-                lines.append(
-                    f"- {s['model']} [{s['case']}]: kl={s['mean_kl']:.5f}, cos={s['mean_cos']:.5f}, top1={100*s['top1']:.1f}%, top20={100*s['top20']:.1f}%"
-                )
             subprocess.run(
-                ["git", "tag", "-f", "-a", "verified", "-m", "\n".join(lines)],
+                ["git", "tag", "-f", "-a", "verified", "-m", "\n".join(summary_lines)],
                 cwd=REPO_ROOT,
                 check=True,
             )
-            CONSOLE.print(f"[green]Updated git tag 'verified' -> {commit}[/]")
+            CONSOLE.print(f"[green]Updated git tag 'verified' -> {target_commit}[/]")
 
     return 0 if all_passed else 1
 

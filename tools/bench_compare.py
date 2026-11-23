@@ -1081,6 +1081,33 @@ def run_tg_server_stream(
         log_f.close()
 
 
+_WRITTEN_FILES: list[Path] = []
+
+
+def _record_written(path: Path) -> None:
+    if path not in _WRITTEN_FILES:
+        _WRITTEN_FILES.append(path)
+
+
+def _git_commit_written(paths: list[Path], subject: str) -> str | None:
+    rels: list[str] = []
+    for p in paths:
+        if not p.exists():
+            continue
+        try:
+            rels.append(p.resolve().relative_to(REPO_ROOT.resolve()).as_posix())
+        except ValueError:
+            pass
+    if not rels:
+        return None
+    subprocess.run(["git", "add", "--", *rels], cwd=REPO_ROOT, check=True)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=REPO_ROOT).returncode == 0:
+        return None
+    subprocess.run(["git", "commit", "-m", subject], cwd=REPO_ROOT, check=True)
+    out = subprocess.check_output(["git", "rev-parse", "--short=7", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+    return out or None
+
+
 def write_pp_csv(path: Path, rows: Iterable[PpRow]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
@@ -1088,6 +1115,7 @@ def write_pp_csv(path: Path, rows: Iterable[PpRow]) -> None:
         w.writerow(["backend", "commit", "model", "model_file", "pp_size", "depth", "reps", "tps_median", "tps_std"])
         for r in rows:
             w.writerow([r.backend, r.commit, r.model, r.model_file, r.pp_size, r.depth, r.reps, r.tps_median, r.tps_std])
+    _record_written(path)
 
 
 def write_tg_trace_csv(path: Path, rows: Iterable[TgTraceRow]) -> None:
@@ -1101,6 +1129,7 @@ def write_tg_trace_csv(path: Path, rows: Iterable[TgTraceRow]) -> None:
             w.writerow(
                 [r.backend, r.commit, r.model, r.model_file, r.turn, r.gen_tok, r.ctx_pos, r.dt_ms, r.tps, r.rolling_tps, r.avg_tps, r.phase]
             )
+    _record_written(path)
 
 
 def write_tg_summary_csv(path: Path, rows: Iterable[TgSummaryRow]) -> None:
@@ -1140,6 +1169,7 @@ def write_tg_summary_csv(path: Path, rows: Iterable[TgSummaryRow]) -> None:
                     int(r.think),
                 ]
             )
+    _record_written(path)
 
 
 def read_pp_csvs(paths: Iterable[Path]) -> list[PpRow]:
@@ -2038,6 +2068,7 @@ def render_chart(chart: alt.TopLevelMixin, out_path: Path) -> None:
     else:
         chart.save(str(out_path))
     LOG.info("Wrote plot: %s", out_path)
+    _record_written(out_path)
 
 
 def print_summary_table(pp_rows: list[PpRow], tg_summaries: list[TgSummaryRow]) -> None:
@@ -2242,6 +2273,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit tg_*.csv file(s) to plot when using --plot-only",
     )
     p.add_argument(
+        "--commit",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Commit generated benchmark CSVs and plots in a standardized git commit (default: --no-commit)",
+    )
+    p.add_argument(
         "--timestamp",
         default=None,
         help="Override YYYYMMDD_HHMM timestamp prefix for --plot-only output filenames",
@@ -2275,6 +2312,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _WRITTEN_FILES.clear()
+    ts_commit: str | None = None
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     setup_logging(args.verbose)
@@ -2585,6 +2624,12 @@ def main(argv: list[str] | None = None) -> int:
                 else f"{ts_prefix}_tg{args.tg_tokens}_compare_{snap_tag}.png"
             )
             render_chart(tg_chart, out_dir / tg_name)
+
+    if args.commit and _WRITTEN_FILES:
+        tag_label = ts_commit or snap_tag
+        new_commit = _git_commit_written(_WRITTEN_FILES, f"bench: record benchmark results for {tag_label}")
+        if new_commit:
+            LOG.info("Committed benchmark artifacts -> %s", new_commit)
 
     return 0
 
