@@ -79,9 +79,10 @@ struct lfm_gpu {
     ze_command_list_handle_t cl;
     ze_kernel_handle_t krn8, krn16, krn32, krn64;
     ze_kernel_handle_t krn_q4_1_8, krn_q5_k_8, krn_q8_8;
-    ze_kernel_handle_t krn_norm_quant;
+    ze_kernel_handle_t krn_norm_quant, krn_head_softcap;
     ze_kernel_handle_t krn_silu_mul_quant;
     ze_kernel_handle_t krn_postnorm_res;
+    ze_kernel_handle_t krn_fused_add_rmsnorm_q8;
     ze_kernel_handle_t krn_quant_q8;
     ze_kernel_handle_t krn_short_conv;
     ze_kernel_handle_t krn_attn_qk_prep;
@@ -274,6 +275,7 @@ lfm_gpu *lfm_gpu_new(void) {
     ze_kernel_desc_t kd32  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm32" };
     ze_kernel_desc_t kd64  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gemm_q4_xmx_slm64" };
     ze_kernel_desc_t k_norm  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "rmsnorm_quant" };
+    ze_kernel_desc_t k_head_cap = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "head_softcap" };
     ze_kernel_desc_t k_silu  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "silu_mul_quant" };
     ze_kernel_desc_t k_post  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "postnorm_res" };
     ze_kernel_desc_t k_quant = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "quant_q8" };
@@ -296,6 +298,7 @@ lfm_gpu *lfm_gpu_new(void) {
     ze_kernel_desc_t k_gdn_rec  = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gdn_recurrence_v2" };
     ze_kernel_desc_t k_gdn_norm = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "gdn_norm_gate" };
     struct { ze_kernel_handle_t *dst; const char *name; } extra_krns[] = {
+        { &g->krn_fused_add_rmsnorm_q8, "fused_add_rmsnorm_q8" },
         { &g->krn_attn_flash_xmx_d256, "attn_flash_xmx_d256" },
         { &g->krn_attn_flash_xmx_d512, "attn_flash_xmx_d512" },
         { &g->krn_q4_1_16,             "gemm_q4_1_xmx_slm16" },
@@ -333,6 +336,7 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelCreate(g_ze.mod, &kd32,  &g->krn32) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod, &kd64,  &g->krn64) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_norm,  &g->krn_norm_quant)  != ZE_RESULT_SUCCESS ||
+        g_ze.KernelCreate(g_ze.mod_fast, &k_head_cap, &g->krn_head_softcap) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_silu,  &g->krn_silu_mul_quant) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_post,  &g->krn_postnorm_res) != ZE_RESULT_SUCCESS ||
         g_ze.KernelCreate(g_ze.mod_fast, &k_quant, &g->krn_quant_q8) != ZE_RESULT_SUCCESS ||
@@ -362,6 +366,7 @@ lfm_gpu *lfm_gpu_new(void) {
         g_ze.KernelSetGroupSize(g->krn32, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn64, 128, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_norm_quant,  64, 1, 1) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetGroupSize(g->krn_head_softcap, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_silu_mul_quant, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_postnorm_res, 64, 1, 1) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetGroupSize(g->krn_quant_q8, 64, 1, 1) != ZE_RESULT_SUCCESS ||
@@ -404,7 +409,8 @@ lfm_gpu *lfm_gpu_new(void) {
                        extra_krns[i].dst == &g->krn_q5_k_f32_64 ||
                        extra_krns[i].dst == &g->krn_q8_f32_64 ||
                        extra_krns[i].dst == &g->krn_q4_f32_gate_up_act_64) ? 128 : 64;
-        ze_module_handle_t mod = (extra_krns[i].dst == &g->krn_q4_gate_up_act_8) ? g_ze.mod_fast : g_ze.mod;
+        ze_module_handle_t mod = (extra_krns[i].dst == &g->krn_q4_gate_up_act_8 ||
+                                  extra_krns[i].dst == &g->krn_fused_add_rmsnorm_q8) ? g_ze.mod_fast : g_ze.mod;
         if (g_ze.KernelCreate(mod, &kd, extra_krns[i].dst) != ZE_RESULT_SUCCESS ||
             g_ze.KernelSetGroupSize(*extra_krns[i].dst, gx, 1, 1) != ZE_RESULT_SUCCESS) {
             lfm_gpu_free(g);
@@ -446,8 +452,10 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn32) g_ze.KernelDestroy(g->krn32);
     if (g->krn64) g_ze.KernelDestroy(g->krn64);
     if (g->krn_norm_quant)     g_ze.KernelDestroy(g->krn_norm_quant);
+    if (g->krn_head_softcap) g_ze.KernelDestroy(g->krn_head_softcap);
     if (g->krn_silu_mul_quant) g_ze.KernelDestroy(g->krn_silu_mul_quant);
     if (g->krn_postnorm_res)   g_ze.KernelDestroy(g->krn_postnorm_res);
+    if (g->krn_fused_add_rmsnorm_q8) g_ze.KernelDestroy(g->krn_fused_add_rmsnorm_q8);
     if (g->krn_quant_q8)       g_ze.KernelDestroy(g->krn_quant_q8);
     if (g->krn_short_conv)     g_ze.KernelDestroy(g->krn_short_conv);
     if (g->krn_attn_qk_prep)   g_ze.KernelDestroy(g->krn_attn_qk_prep);
@@ -673,8 +681,8 @@ int lfm_gpu_gemm_q4_gate_up_act_async(lfm_gpu *g,
     return lfm_gpu_barrier(g);
 }
 
-int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
-                          block_q8 *qa, int qstride, int n_tok, int E, float eps) {
+static int gpu_norm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
+                          block_q8 *qa, int qstride, int n_tok, int E, float eps, float *hidden) {
     if (!g || !g->krn_norm_quant || n_tok < 1) return -1;
     int32_t qsb = qstride * (int32_t)sizeof(block_q8);
     int32_t nt = n_tok, e_dim = E, ld = ldx;
@@ -686,8 +694,33 @@ int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
     g_ze.KernelSetArgumentValue(g->krn_norm_quant, 5, sizeof(nt), &nt);
     g_ze.KernelSetArgumentValue(g->krn_norm_quant, 6, sizeof(e_dim), &e_dim);
     g_ze.KernelSetArgumentValue(g->krn_norm_quant, 7, sizeof(eps), &eps);
+    g_ze.KernelSetArgumentValue(g->krn_norm_quant, 8, sizeof(void *), &hidden);
     ze_group_count_t gc = { (uint32_t)n_tok, 1, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_norm_quant, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
+                          block_q8 *qa, int qstride, int n_tok, int E, float eps) {
+    return gpu_norm_quant(g, x, ldx, w, qa, qstride, n_tok, E, eps, NULL);
+}
+
+int lfm_gpu_head_norm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
+                            block_q8 *qa, float *hidden, int n_tok, int E, float eps) {
+    return gpu_norm_quant(g, x, ldx, w, qa, E / QK, n_tok, E, eps, hidden);
+}
+
+int lfm_gpu_softcap(lfm_gpu *g, float *logits, int n_tok, int vocab, float softcap) {
+    if (!g || !g->krn_head_softcap || n_tok < 1 || vocab < 1) return -1;
+    if (softcap <= 0.0f) return 0;
+    int32_t nt = n_tok, v = vocab;
+    g_ze.KernelSetArgumentValue(g->krn_head_softcap, 0, sizeof(void *), &logits);
+    g_ze.KernelSetArgumentValue(g->krn_head_softcap, 1, sizeof(v), &v);
+    g_ze.KernelSetArgumentValue(g->krn_head_softcap, 2, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(g->krn_head_softcap, 3, sizeof(softcap), &softcap);
+    ze_group_count_t gc = { (uint32_t)((vocab + 63) / 64), (uint32_t)n_tok, 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_head_softcap, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
     return lfm_gpu_barrier(g);
 }
@@ -739,6 +772,29 @@ int lfm_gpu_postnorm_res_scale(lfm_gpu *g, float *x, int ldx, const float *res, 
 int lfm_gpu_postnorm_res(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
                          const float *w, int n_tok, int E, float eps) {
     return lfm_gpu_postnorm_res_scale(g, x, ldx, res, ld_res, w, n_tok, E, eps, 1.0f);
+}
+
+int lfm_gpu_fused_add_rmsnorm_q8(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
+                                 const float *post_w, const float *next_w,
+                                 block_q8 *qa, int qstride, int n_tok, int E, float eps, float out_scale) {
+    if ((E & 31) != 0 || !g || !g->krn_fused_add_rmsnorm_q8 || n_tok < 1) return -1;
+    int ld_x = ldx, ldr = ld_res, qs_bytes = qstride * (int)sizeof(block_q8), nt = n_tok, e_dim = E;
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 0, sizeof(void *), &x);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 1, sizeof(ld_x), &ld_x);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 2, sizeof(void *), &res);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 3, sizeof(ldr), &ldr);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 4, sizeof(void *), &post_w);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 5, sizeof(void *), &next_w);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 6, sizeof(void *), &qa);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 7, sizeof(qs_bytes), &qs_bytes);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 8, sizeof(nt), &nt);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 9, sizeof(e_dim), &e_dim);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 10, sizeof(eps), &eps);
+    g_ze.KernelSetArgumentValue(g->krn_fused_add_rmsnorm_q8, 11, sizeof(out_scale), &out_scale);
+    ze_group_count_t gc = { (uint32_t)n_tok, 1, 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_fused_add_rmsnorm_q8, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return 0;
 }
 
 int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
@@ -1639,6 +1695,15 @@ int lfm_gpu_gemm_q4_gate_up_act_async(lfm_gpu *g,
     (void)qa; (void)qstride; (void)qa_out; (void)qstride_out; (void)n_tok; (void)K; (void)FF; (void)act_type;
     return -1;
 }
+int lfm_gpu_head_norm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
+                            block_q8 *qa, float *hidden, int n_tok, int E, float eps) {
+    (void)g; (void)x; (void)ldx; (void)w; (void)qa; (void)hidden; (void)n_tok; (void)E; (void)eps;
+    return -1;
+}
+int lfm_gpu_softcap(lfm_gpu *g, float *logits, int n_tok, int vocab, float softcap) {
+    (void)g; (void)logits; (void)n_tok; (void)vocab; (void)softcap;
+    return -1;
+}
 int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
                           block_q8 *qa, int qstride, int n_tok, int E, float eps) {
     (void)g; (void)x; (void)ldx; (void)w; (void)qa; (void)qstride; (void)n_tok; (void)E; (void)eps;
@@ -1662,6 +1727,13 @@ int lfm_gpu_postnorm_res_scale(lfm_gpu *g, float *x, int ldx, const float *res, 
 int lfm_gpu_postnorm_res(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
                          const float *w, int n_tok, int E, float eps) {
     (void)g; (void)x; (void)ldx; (void)res; (void)ld_res; (void)w; (void)n_tok; (void)E; (void)eps;
+    return -1;
+}
+int lfm_gpu_fused_add_rmsnorm_q8(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
+                                 const float *post_w, const float *next_w,
+                                 block_q8 *qa, int qstride, int n_tok, int E, float eps, float out_scale) {
+    (void)g; (void)x; (void)ldx; (void)res; (void)ld_res; (void)post_w; (void)next_w;
+    (void)qa; (void)qstride; (void)n_tok; (void)E; (void)eps; (void)out_scale;
     return -1;
 }
 int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,

@@ -370,17 +370,18 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
                     extra_args=tuple(args.lfmolith_arg),
                 )
             )
-        backends.append(
-            BackendSpec(
-                key="lfmolith",
-                display_name=BACKEND_LABELS["lfmolith"],
-                bench_bin=lfm_bin,
-                server_bin=lfm_bin,
-                commit=commit,
-                env=dict(base_env),
-                extra_args=tuple(args.lfmolith_arg),
+        if getattr(args, "enable_lfmolith", True):
+            backends.append(
+                BackendSpec(
+                    key="lfmolith",
+                    display_name=BACKEND_LABELS["lfmolith"],
+                    bench_bin=lfm_bin,
+                    server_bin=lfm_bin,
+                    commit=commit,
+                    env=dict(base_env),
+                    extra_args=tuple(args.lfmolith_arg),
+                )
             )
-        )
 
     for key, raw_path, extra in (
         ("llama-vulkan", args.vulkan, args.vulkan_arg),
@@ -1624,10 +1625,13 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
 def _pick_tg_anchor_labels(
     per_series: dict[str, list[TgTraceRow]],
     x_field: str = "ctx_pos",
+    mean_by_backend: dict[str, float] | None = None,
 ) -> tuple[list[dict[str, str | int | float]], float, float]:
     """Choose a clean X position near the right half and de-conflict series labels vertically."""
     steady_y = [r.rolling_tps for s in per_series.values() for r in s if r.gen_tok >= 16]
     all_y = steady_y if steady_y else [r.rolling_tps for s in per_series.values() for r in s]
+    if mean_by_backend:
+        all_y = all_y + list(mean_by_backend.values())
     all_x = [int(getattr(r, x_field)) for s in per_series.values() for r in s]
     y_min, y_max = min(all_y), max(all_y)
     x_min, x_max = min(all_x), max(all_x)
@@ -1649,12 +1653,17 @@ def _pick_tg_anchor_labels(
 
     items: list[tuple[str, float, float, float]] = []
     anchor_x_map: dict[str, int] = {}
+    text_by_series: dict[str, str] = {}
     for b_key, rows in per_series.items():
         lbl = _backend_legend_label(b_key)
         idx = min(range(len(rows)), key=lambda i: abs(int(getattr(rows[i], x_field)) - best_x))
-        win_slice = [rows[j].rolling_tps for j in range(max(0, idx - 60), min(len(rows), idx + 5))]
+        win_slice = [rows[j].rolling_tps for j in range(max(0, idx - 3), min(len(rows), idx + 2))]
         items.append((lbl, rows[idx].rolling_tps, min(win_slice), max(win_slice)))
         anchor_x_map[lbl] = int(getattr(rows[idx], x_field))
+        if mean_by_backend and b_key in mean_by_backend:
+            text_by_series[lbl] = f"{lbl} ({mean_by_backend[b_key]:.1f} tok/s)"
+        else:
+            text_by_series[lbl] = lbl
 
     span = max(y_max - y_min, 1e-6)
     min_frac = 0.14 if len(per_series) >= 5 else 0.13
@@ -1663,7 +1672,7 @@ def _pick_tg_anchor_labels(
         {
             x_field: anchor_x_map[lbl],
             "label_y": spread[lbl],
-            "label": lbl,
+            "label": text_by_series[lbl],
             "series": lbl,
         }
         for lbl in spread
@@ -1673,7 +1682,299 @@ def _pick_tg_anchor_labels(
     return out, lo, hi
 
 
-def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt.TopLevelMixin:
+def _bin_tg_series(
+    rows: list[TgTraceRow],
+    bin_size: int = 64,
+) -> tuple[list[TgTraceRow], float]:
+    """Aggregate per-token trace rows into exact harmonic tok/s bins plus overall mean."""
+    if not rows:
+        return [], 0.0
+    by_turn: dict[int, list[TgTraceRow]] = {}
+    for r in rows:
+        by_turn.setdefault(r.turn, []).append(r)
+
+    total_tok = 0.0
+    total_ms = 0.0
+    out: list[TgTraceRow] = []
+    for turn_id in sorted(by_turn):
+        turn_rows = by_turn[turn_id]
+        n = len(turn_rows)
+        if n <= 1:
+            r0 = turn_rows[0]
+            out.append(r0)
+            total_tok += 1.0
+            total_ms += max(r0.dt_ms, 1e-3)
+            continue
+
+        bins: dict[int, tuple[float, float, TgTraceRow]] = {}
+        for j in range(1, n):
+            cur = turn_rows[j]
+            prev = turn_rows[j - 1]
+            dk = float(max(1, cur.gen_tok - prev.gen_tok))
+            dt = float(cur.dt_ms)
+            total_tok += dk
+            total_ms += dt
+            bin_idx = max(0, cur.gen_tok - 1) // bin_size
+            b_tok, b_ms, _ = bins.get(bin_idx, (0.0, 0.0, cur))
+            bins[bin_idx] = (b_tok + dk, b_ms + dt, cur)
+
+        sorted_bins = sorted(bins.items())
+        if not sorted_bins:
+            out.extend(turn_rows)
+            continue
+
+        _, (first_tok, first_ms, _) = sorted_bins[0]
+        first_tps = round((1000.0 * first_tok) / max(first_ms, 1e-3), 2)
+        r0 = turn_rows[0]
+        out.append(
+            TgTraceRow(
+                backend=r0.backend,
+                commit=r0.commit,
+                model=r0.model,
+                model_file=r0.model_file,
+                turn=r0.turn,
+                gen_tok=0 if r0.turn == 0 else r0.gen_tok,
+                ctx_pos=max(0, r0.ctx_pos - r0.gen_tok) if r0.turn == 0 else r0.ctx_pos,
+                dt_ms=r0.dt_ms,
+                tps=r0.tps,
+                rolling_tps=first_tps,
+                avg_tps=r0.avg_tps,
+                phase=r0.phase,
+            )
+        )
+        for _, (b_tok, b_ms, r_last) in sorted_bins:
+            b_tps = round((1000.0 * b_tok) / max(b_ms, 1e-3), 2)
+            out.append(
+                TgTraceRow(
+                    backend=r_last.backend,
+                    commit=r_last.commit,
+                    model=r_last.model,
+                    model_file=r_last.model_file,
+                    turn=r_last.turn,
+                    gen_tok=r_last.gen_tok,
+                    ctx_pos=r_last.ctx_pos,
+                    dt_ms=r_last.dt_ms,
+                    tps=r_last.tps,
+                    rolling_tps=b_tps,
+                    avg_tps=r_last.avg_tps,
+                    phase=r_last.phase,
+                )
+            )
+
+    mean_tps = (1000.0 * total_tok) / max(total_ms, 1e-3) if total_tok > 0.0 else rows[0].rolling_tps
+    return out, round(mean_tps, 2)
+
+
+def _extract_tg_steps(
+    rows: list[TgTraceRow],
+) -> list[tuple[int, int, int, int, float, float]]:
+    """Collapse sub-2ms SSE bursts into complete steps: (turn, gen_tok, ctx_pos, dk, dt_ms, cum_tps)."""
+    by_turn: dict[int, list[TgTraceRow]] = {}
+    for r in rows:
+        by_turn.setdefault(r.turn, []).append(r)
+
+    steps: list[tuple[int, int, int, int, float, float]] = []
+    for turn_id in sorted(by_turn):
+        turn_rows = by_turn[turn_id]
+        cur_tok = 0
+        cur_ms = 0.0
+        cum_tok = 0
+        cum_ms = 0.0
+        last_r: TgTraceRow | None = None
+        started = False
+        for j in range(1, len(turn_rows)):
+            cur = turn_rows[j]
+            prev = turn_rows[j - 1]
+            dk = max(1, cur.gen_tok - prev.gen_tok)
+            dt = float(cur.dt_ms)
+            if dt >= 2.0:
+                if started and last_r is not None and cur_ms >= 2.0:
+                    cum_tok += cur_tok
+                    cum_ms += cur_ms
+                    steps.append((turn_id, last_r.gen_tok, last_r.ctx_pos, cur_tok, cur_ms, (1000.0 * cum_tok) / cum_ms))
+                started = True
+                cur_tok = dk
+                cur_ms = dt
+                last_r = cur
+            elif started:
+                cur_tok += dk
+                cur_ms += dt
+                last_r = cur
+        if started and last_r is not None and cur_ms >= 2.0:
+            cum_tok += cur_tok
+            cum_ms += cur_ms
+            steps.append((turn_id, last_r.gen_tok, last_r.ctx_pos, cur_tok, cur_ms, (1000.0 * cum_tok) / cum_ms))
+    return steps
+
+
+def _cumulative_tg_series(rows: list[TgTraceRow]) -> list[TgTraceRow]:
+    """Build per-turn cumulative running average series anchored from the start of each turn."""
+    steps = _extract_tg_steps(rows)
+    if not steps:
+        return rows
+    base = rows[0]
+    by_turn_first: dict[int, TgTraceRow] = {}
+    for r in rows:
+        if r.turn not in by_turn_first:
+            by_turn_first[r.turn] = r
+
+    out: list[TgTraceRow] = []
+    seen_turns: set[int] = set()
+    for t_id, gt, cp, dk, dt, cum_tps in steps:
+        step_tps = round((1000.0 * dk) / dt, 2)
+        cum_r = round(cum_tps, 2)
+        if t_id not in seen_turns:
+            seen_turns.add(t_id)
+            first_r = by_turn_first[t_id]
+            start_cp = max(0, first_r.ctx_pos - first_r.gen_tok)
+            out.append(
+                TgTraceRow(
+                    backend=base.backend,
+                    commit=base.commit,
+                    model=base.model,
+                    model_file=base.model_file,
+                    turn=t_id,
+                    gen_tok=0,
+                    ctx_pos=start_cp,
+                    dt_ms=dt,
+                    tps=step_tps,
+                    rolling_tps=cum_r,
+                    avg_tps=cum_r,
+                    phase=base.phase,
+                )
+            )
+        out.append(
+            TgTraceRow(
+                backend=base.backend,
+                commit=base.commit,
+                model=base.model,
+                model_file=base.model_file,
+                turn=t_id,
+                gen_tok=gt,
+                ctx_pos=cp,
+                dt_ms=dt,
+                tps=step_tps,
+                rolling_tps=cum_r,
+                avg_tps=cum_r,
+                phase=base.phase,
+            )
+        )
+    return out
+
+
+def _tg_rows_to_dicts(
+    per_series: dict[str, list[TgTraceRow]],
+    x_field: str,
+) -> list[dict[str, str | int | float]]:
+    values: list[dict[str, str | int | float]] = []
+    for b_key, s_rows in per_series.items():
+        s_label = _backend_legend_label(b_key)
+        for r in s_rows:
+            values.append(
+                {
+                    "series": s_label,
+                    "segment": f"{s_label}#t{r.turn}",
+                    x_field: int(getattr(r, x_field)),
+                    "gen_tok": r.gen_tok,
+                    "rolling_tps": r.rolling_tps,
+                    "tps": r.tps,
+                    "avg_tps": r.avg_tps,
+                }
+            )
+    return values
+
+
+def _build_tg_panel_layers(
+    raw_per_series: dict[str, list[TgTraceRow]],
+    x_field: str,
+    x_title: str | None,
+    color_scale: alt.Scale,
+    summary_means: dict[str, float],
+) -> tuple[list[alt.Chart | alt.LayerChart], int]:
+    """Build overlay layers: 16-tok binned background line + cumulative avg main line + mean rule."""
+    b16_per_series: dict[str, list[TgTraceRow]] = {}
+    cum_per_series: dict[str, list[TgTraceRow]] = {}
+    mean_by_backend: dict[str, float] = {}
+    for b_key, s_rows in raw_per_series.items():
+        b16, calc_mean = _bin_tg_series(s_rows, bin_size=16)
+        b16_per_series[b_key] = b16
+        cum_per_series[b_key] = _cumulative_tg_series(s_rows)
+        mean_by_backend[b_key] = summary_means.get(b_key, calc_mean)
+
+    _, b_lo, b_hi = _pick_tg_anchor_labels(b16_per_series, x_field=x_field, mean_by_backend=mean_by_backend)
+    label_data, c_lo, c_hi = _pick_tg_anchor_labels(cum_per_series, x_field=x_field, mean_by_backend=mean_by_backend)
+    y_scale = alt.Scale(domain=[min(b_lo, c_lo), max(b_hi, c_hi)], zero=False)
+
+    b16_values = _tg_rows_to_dicts(b16_per_series, x_field)
+    cum_values = _tg_rows_to_dicts(cum_per_series, x_field)
+    mean_values = [{"series": _backend_legend_label(b), "mean_tps": mean_by_backend[b]} for b in cum_per_series]
+
+    x_enc = alt.X(f"{x_field}:Q", title=x_title)
+    mean_rule = (
+        alt.Chart(alt.InlineData(values=mean_values))
+        .mark_rule(strokeDash=[5, 4], strokeWidth=1.2, opacity=0.55)
+        .encode(
+            y=alt.Y("mean_tps:Q", scale=y_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+        )
+    )
+    b16_line = (
+        alt.Chart(alt.InlineData(values=b16_values))
+        .mark_line(strokeWidth=1.4, opacity=0.35, clip=True)
+        .encode(
+            x=x_enc,
+            y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=y_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+            detail=alt.Detail("segment:N"),
+        )
+    )
+    cum_line = (
+        alt.Chart(alt.InlineData(values=cum_values))
+        .mark_line(strokeWidth=2.3, clip=True)
+        .encode(
+            x=x_enc,
+            y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=y_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+            detail=alt.Detail("segment:N"),
+            tooltip=[
+                alt.Tooltip("series:N", title="Backend"),
+                alt.Tooltip(f"{x_field}:Q", title="Context Pos" if x_field == "ctx_pos" else "Generated Tokens"),
+                alt.Tooltip("rolling_tps:Q", title="Cumulative Avg tok/s", format=".1f"),
+            ],
+        )
+    )
+    layers: list[alt.Chart | alt.LayerChart] = [mean_rule, b16_line, cum_line]
+    if label_data:
+        layers.append(
+            _text_layer_with_halo(
+                alt.InlineData(values=label_data),
+                alt.X(f"{x_field}:Q"),
+                color_scale,
+                align="right",
+                dx=-4,
+            )
+        )
+    return layers, len(cum_per_series)
+
+
+def _summary_means_for_model(
+    tg_summaries: list[TgSummaryRow] | None,
+    model_name: str,
+) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if not tg_summaries:
+        return out
+    for s in tg_summaries:
+        if s.model == model_name and s.tg_tps > 0.0:
+            out[s.backend] = s.tg_tps
+    return out
+
+
+def build_tg_chart(
+    tg_rows: list[TgTraceRow],
+    downsample_max: int = 2500,
+    tg_summaries: list[TgSummaryRow] | None = None,
+) -> alt.TopLevelMixin:
     alt.data_transformers.disable_max_rows()
     backends_present = list(dict.fromkeys(r.backend for r in tg_rows))
     models_present = list(dict.fromkeys(r.model for r in tg_rows))
@@ -1682,82 +1983,13 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
     panels: list[alt.Chart] = []
     for m_idx, model_name in enumerate(models_present):
         m_rows = [r for r in tg_rows if r.model == model_name]
-        # Keep chart payloads compact while preserving trace shape across 4K tokens.
-        per_series: dict[str, list[TgTraceRow]] = {}
+        raw_per_series: dict[str, list[TgTraceRow]] = {}
         for r in m_rows:
-            per_series.setdefault(r.backend, []).append(r)
+            raw_per_series.setdefault(r.backend, []).append(r)
 
-        values: list[dict[str, str | int | float]] = []
-        raw_values: list[dict[str, str | int | float]] = []
-        for b_key, s_rows in per_series.items():
-            stride = max(1, len(s_rows) // downsample_max)
-            raw_stride = max(1, len(s_rows) // 600)
-            s_label = _backend_legend_label(b_key)
-            for idx, r in enumerate(s_rows):
-                if idx % stride == 0 or idx == len(s_rows) - 1:
-                    values.append(
-                        {
-                            "series": s_label,
-                            "segment": f"{s_label}#t{r.turn}",
-                            "ctx_pos": r.ctx_pos,
-                            "gen_tok": r.gen_tok,
-                            "rolling_tps": r.rolling_tps,
-                            "tps": r.tps,
-                            "avg_tps": r.avg_tps,
-                        }
-                    )
-                if idx % raw_stride == 0:
-                    raw_values.append(
-                        {
-                            "series": s_label,
-                            "ctx_pos": r.ctx_pos,
-                            "tps": r.tps,
-                        }
-                    )
-
-        label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series)
-        y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
-        show_x = m_idx == len(models_present) - 1
-        x_title = "Context Position (tokens)" if show_x else None
-
-        raw_pts = (
-            alt.Chart(alt.InlineData(values=raw_values))
-            .mark_circle(size=8, opacity=0.10)
-            .encode(
-                x=alt.X("ctx_pos:Q", title=x_title),
-                y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=y_scale),
-                color=alt.Color("series:N", scale=color_scale, legend=None),
-            )
-        )
-        smooth_line = (
-            alt.Chart(alt.InlineData(values=values))
-            .mark_line(strokeWidth=2.0)
-            .encode(
-                x=alt.X("ctx_pos:Q", title=x_title),
-                y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=y_scale),
-                color=alt.Color("series:N", scale=color_scale, legend=None),
-                detail=alt.Detail("segment:N"),
-                tooltip=[
-                    alt.Tooltip("series:N", title="Backend"),
-                    alt.Tooltip("ctx_pos:Q", title="Context Pos"),
-                    alt.Tooltip("gen_tok:Q", title="Generated Tokens"),
-                    alt.Tooltip("rolling_tps:Q", title="Rolling Median tok/s", format=".1f"),
-                    alt.Tooltip("avg_tps:Q", title="Turn Avg tok/s", format=".1f"),
-                ],
-            )
-        )
-        layers: list[alt.Chart | alt.LayerChart] = [raw_pts, smooth_line]
-        if label_data:
-            lbl_src = alt.InlineData(values=label_data)
-            layers.append(
-                _text_layer_with_halo(
-                    lbl_src,
-                    alt.X("ctx_pos:Q"),
-                    color_scale,
-                    align="right",
-                    dx=-4,
-                )
-            )
+        summary_means = _summary_means_for_model(tg_summaries, model_name)
+        x_title = "Context Position (tokens)" if m_idx == len(models_present) - 1 else None
+        layers, _ = _build_tg_panel_layers(raw_per_series, "ctx_pos", x_title, color_scale, summary_means)
         panel = alt.layer(*layers).properties(
             width=820,
             height=205,
@@ -1771,139 +2003,24 @@ def build_tg_chart(tg_rows: list[TgTraceRow], downsample_max: int = 2500) -> alt
     return _minimal_config(combined)
 
 
-def _smooth_tg_series(rows: list[TgTraceRow], sigma: float = 16.0) -> list[TgTraceRow]:
-    """Smooth per-token throughput via centered Gaussian-weighted tokens/time."""
-    if len(rows) <= 2 or sigma <= 0.0:
-        return rows
-    by_turn: dict[int, list[TgTraceRow]] = {}
-    for r in rows:
-        by_turn.setdefault(r.turn, []).append(r)
-
-    radius = max(1, int(3.0 * sigma))
-    inv_2s2 = -0.5 / (sigma * sigma)
-    kernel = [math.exp(inv_2s2 * (d * d)) for d in range(radius + 1)]
-
-    out: list[TgTraceRow] = []
-    for turn_rows in by_turn.values():
-        n = len(turn_rows)
-        if n <= 2:
-            out.extend(turn_rows)
-            continue
-        start_j = 1
-        dt_arr = [r.dt_ms for r in turn_rows]
-        dk_arr = [1] + [max(1, turn_rows[j].gen_tok - turn_rows[j - 1].gen_tok) for j in range(1, n)]
-        for i, r in enumerate(turn_rows):
-            lo = max(start_j, i - radius)
-            hi = min(n - 1, i + radius)
-            w_tok = 0.0
-            w_ms = 0.0
-            for j in range(lo, hi + 1):
-                w = kernel[abs(j - i)]
-                w_tok += w * dk_arr[j]
-                w_ms += w * dt_arr[j]
-            smooth_tps = (1000.0 * w_tok) / max(w_ms, 1e-3)
-            out.append(
-                TgTraceRow(
-                    backend=r.backend,
-                    commit=r.commit,
-                    model=r.model,
-                    model_file=r.model_file,
-                    turn=r.turn,
-                    gen_tok=r.gen_tok,
-                    ctx_pos=r.ctx_pos,
-                    dt_ms=r.dt_ms,
-                    tps=r.tps,
-                    rolling_tps=round(smooth_tps, 2),
-                    avg_tps=r.avg_tps,
-                    phase=r.phase,
-                )
-            )
-    return out
-
-
 def build_tg_per_model_chart(
     model_name: str,
     m_rows: list[TgTraceRow],
     tg_tokens: int,
     downsample_max: int = 2500,
+    tg_summaries: list[TgSummaryRow] | None = None,
 ) -> alt.TopLevelMixin:
     alt.data_transformers.disable_max_rows()
     backends_present = list(dict.fromkeys(r.backend for r in m_rows))
     color_scale = _backend_color_scale(backends_present)
 
-    per_series: dict[str, list[TgTraceRow]] = {}
+    raw_per_series: dict[str, list[TgTraceRow]] = {}
     for r in m_rows:
-        per_series.setdefault(r.backend, []).append(r)
-    per_series = {b: _smooth_tg_series(s_rows, sigma=16.0) for b, s_rows in per_series.items()}
+        raw_per_series.setdefault(r.backend, []).append(r)
 
-    label_data, y_lo, y_hi = _pick_tg_anchor_labels(per_series, x_field="gen_tok")
-    y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
-
-    values: list[dict[str, str | int | float]] = []
-    raw_values: list[dict[str, str | int | float]] = []
-    for b_key, s_rows in per_series.items():
-        stride = max(1, len(s_rows) // downsample_max)
-        raw_stride = max(1, len(s_rows) // 600)
-        s_label = _backend_legend_label(b_key)
-        for idx, r in enumerate(s_rows):
-            if idx % stride == 0 or idx == len(s_rows) - 1:
-                values.append(
-                    {
-                        "series": s_label,
-                        "segment": f"{s_label}#t{r.turn}",
-                        "gen_tok": r.gen_tok,
-                        "rolling_tps": r.rolling_tps,
-                        "tps": r.tps,
-                        "avg_tps": r.avg_tps,
-                    }
-                )
-            if idx % raw_stride == 0 and 0.0 <= r.tps <= y_hi:
-                raw_values.append(
-                    {
-                        "series": s_label,
-                        "gen_tok": r.gen_tok,
-                        "tps": r.tps,
-                    }
-                )
-
-    raw_pts = (
-        alt.Chart(alt.InlineData(values=raw_values))
-        .mark_circle(size=8, opacity=0.10, clip=True)
-        .encode(
-            x=alt.X("gen_tok:Q", title="Generated Tokens"),
-            y=alt.Y("tps:Q", title="Decode (tg tok/s)", scale=y_scale),
-            color=alt.Color("series:N", scale=color_scale, legend=None),
-        )
-    )
-    smooth_line = (
-        alt.Chart(alt.InlineData(values=values))
-        .mark_line(strokeWidth=2.0, clip=True)
-        .encode(
-            x=alt.X("gen_tok:Q", title="Generated Tokens"),
-            y=alt.Y("rolling_tps:Q", title="Decode (tg tok/s)", scale=y_scale),
-            color=alt.Color("series:N", scale=color_scale, legend=None),
-            detail=alt.Detail("segment:N"),
-            tooltip=[
-                alt.Tooltip("series:N", title="Backend"),
-                alt.Tooltip("gen_tok:Q", title="Generated Tokens"),
-                alt.Tooltip("rolling_tps:Q", title="Gaussian Smooth tok/s", format=".1f"),
-                alt.Tooltip("avg_tps:Q", title="Turn Avg tok/s", format=".1f"),
-            ],
-        )
-    )
-    layers: list[alt.Chart | alt.LayerChart] = [raw_pts, smooth_line]
-    if label_data:
-        lbl_src = alt.InlineData(values=label_data)
-        layers.append(
-            _text_layer_with_halo(
-                lbl_src,
-                alt.X("gen_tok:Q"),
-                color_scale,
-                align="right",
-                dx=-4,
-            )
-        )
-    chart_height = 320 if len(per_series) >= 5 else 260
+    summary_means = _summary_means_for_model(tg_summaries, model_name)
+    layers, n_series = _build_tg_panel_layers(raw_per_series, "gen_tok", "Generated Tokens", color_scale, summary_means)
+    chart_height = 320 if n_series >= 5 else 260
     all_mtp = bool(backends_present) and all(b.endswith("-mtp") for b in backends_present)
     mtp_tag = ", MTP only" if all_mtp else ""
     chart = alt.layer(*layers).properties(
@@ -2071,8 +2188,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-t",
         "--threads",
         type=int,
-        default=14,
-        help="CPU worker thread count; 0 leaves backend default (default: 14)",
+        default=0,
+        help="CPU worker thread count; 0 leaves backend default (default: 0)",
     )
     p.add_argument(
         "--port",
@@ -2162,7 +2279,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     setup_logging(args.verbose)
 
-    if not args.enable_lfmolith:
+    if not args.enable_lfmolith and not args.lfmolith_mtp:
         args.lfmolith = None
 
     out_dir: Path = args.out_dir.expanduser().resolve()
@@ -2189,7 +2306,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.csv_tg
             else ([] if has_explicit_csv else sorted(p for p in out_dir.glob(f"{tg_prefix}*.csv") if not p.name.startswith(tg_sum_prefix)))
         )
-        sum_csvs = [] if has_explicit_csv else sorted(out_dir.glob(f"{tg_sum_prefix}*.csv"))
+        if args.csv_tg:
+            sum_csvs = [
+                cand
+                for p in tg_csvs
+                for cand in (
+                    p.with_name(re.sub(r"^(tg\d*_)", lambda m: f"{m.group(1)}summary_", p.name)),
+                )
+                if cand != p and cand.is_file()
+            ]
+        else:
+            sum_csvs = [] if has_explicit_csv else sorted(out_dir.glob(f"{tg_sum_prefix}*.csv"))
         if not pp_csvs and not tg_csvs:
             raise SystemExit(f"error: no pp_*.csv or {tg_prefix}*.csv files found in {out_dir}")
         LOG.info("Plot-only mode: loading %d PP CSV(s) and %d TG CSV(s)", len(pp_csvs), len(tg_csvs))
@@ -2446,10 +2573,12 @@ def main(argv: list[str] | None = None) -> int:
             for model_name in dict.fromkeys(r.model for r in tg_rows_all):
                 m_rows = [r for r in tg_rows_all if r.model == model_name]
                 safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name)
-                m_chart = build_tg_per_model_chart(model_name, m_rows, args.tg_tokens)
+                m_chart = build_tg_per_model_chart(
+                    model_name, m_rows, args.tg_tokens, tg_summaries=tg_summaries_all
+                )
                 render_chart(m_chart, out_dir / f"{ts_prefix}_tg{args.tg_tokens}_compare_{safe_model}_{snap_tag}.png")
         else:
-            tg_chart = build_tg_chart(tg_rows_all)
+            tg_chart = build_tg_chart(tg_rows_all, tg_summaries=tg_summaries_all)
             tg_name = (
                 f"{ts_prefix}_tg_compare_{snap_tag}.png"
                 if args.tg_tokens == 4096

@@ -548,6 +548,62 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
     pool_run(e->pool, mm_job, &j);
 }
 
+/* One output block per worker claim keeps input qa read-only until all dots finish. */
+typedef struct { fw_t *f; const qmat *gate, *up; lfm_act act; block_q8 *out; } ffnq_job_t;
+static void ffnq_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    ffnq_job_t *j = ctx; lfm_engine *e = j->f->e;
+    int nb = j->gate->in / QK, lo, hi;
+    size_t gqs, gd, uqs, ud;
+    mm_repack_steps(j->gate->type, nb, &gqs, &gd);
+    mm_repack_steps(j->up->type, nb, &uqs, &ud);
+    while (pool_next_guided(e->pool, j->gate->out / QK, 4, 1, &lo, &hi)) {
+        if (j->f->s && j->f->s->abort_flag && *j->f->s->abort_flag >= 2) break;
+        for (int b = lo; b < hi; b++) {
+            float g[QK], u[QK];
+            for (int k = 0; k < 2; k++) {
+                size_t group = (size_t)b * 4 + (size_t)k * 2;
+                const uint8_t *gq = j->gate->qs + group * gqs, *uq = j->up->qs + group * uqs;
+                const uint16_t *gw = j->gate->d + group * gd, *uw = j->up->d + group * ud;
+                mm_dot16(e, j->gate->type, nb, gq, gw, gq + gqs, gw + gd, e->qa, g + k * 16);
+                mm_dot16(e, j->up->type, nb, uq, uw, uq + uqs, uw + ud, e->qa, u + k * 16);
+            }
+#if defined(__AVX2__)
+            __m256 v[4];
+            for (int k = 0; k < 4; k++) {
+                __m256 x = _mm256_loadu_ps(g + k * 8);
+                x = j->act == LFM_ACT_GELU_TANH ? gelu256_ps(x) : silu256_ps(x);
+                v[k] = _mm256_mul_ps(x, _mm256_loadu_ps(u + k * 8));
+            }
+            quantize_4ymm_q8(v[0], v[1], v[2], v[3], j->out + b);
+#else
+            float v[QK];
+            for (int k = 0; k < QK; k++) v[k] = (j->act == LFM_ACT_GELU_TANH ? gelu_tanh(g[k]) : silu(g[k])) * u[k];
+            quantize_q8(v, j->out + b, QK);
+#endif
+        }
+    }
+}
+int ops_ffn_gate_up_quant(fw_t *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out) {
+    lfm_engine *e = f->e;
+    if (f->n != 1 || e->fp16 || !out || out == e->qa ||
+        (lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n)) ||
+        (act != LFM_ACT_GELU_TANH && act != LFM_ACT_SILU) ||
+        gate->in <= 0 || gate->in % QK || gate->in != up->in ||
+        gate->out <= 0 || gate->out % QK || gate->out != up->out || gate->out != f->c->n_ff ||
+        !gate->qs || !gate->d || !up->qs || !up->d) return -1;
+    const int types[] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
+    int gok = 0, uok = 0;
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        gok |= gate->type == types[i]; uok |= up->type == types[i];
+    }
+    if (!gok || !uok || ((gate->type == GT_Q5_K || up->type == GT_Q5_K) && gate->in % 256)) return -1;
+    ffnq_job_t j = { f, gate, up, act, out };
+    pool_run(e->pool, ffnq_job, &j);
+    f->qstride = gate->out / QK;
+    return 0;
+}
+
 /* ---------- output head (tied embedding or output.weight) ---------- */
 typedef struct { fw_t *f; float *logits; int n_toks; } hj_t;
 static void head_job(void *c, int tid, int nth) {
@@ -712,6 +768,41 @@ void ops_head(fw_t *f, float *logits) {
     const int etype = f->head_w ? f->head_type : (f->m->output_w ? f->m->output_type : f->m->embd_type);
     const float *norm_w = f->head_norm ? f->head_norm : f->m->out_norm;
     int n_toks = f->all_logits ? f->n : 1;
+    lfm_engine *e = f->e;
+    const qmat *qm = &f->m->output_qm;
+    if (e->gpu_head && f->all_logits && f->n > 1 && !f->head_w && !e->fp16 &&
+        lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n) &&
+        e->x_is_gpu && e->hlast_is_gpu && e->hq_is_gpu && f->m->vec_is_gpu &&
+        f->m->repack_is_gpu && qm->qs && qm->d && qm->in == E && qm->out == f->c->n_vocab &&
+        (etype == GT_Q4_0 || etype == GT_Q4_1 || etype == GT_Q5_K || etype == GT_Q8_0)) {
+        const size_t count = (size_t)n_toks * f->c->n_vocab;
+        if (count <= SIZE_MAX / sizeof(float) && count > e->head_logits_cap) {
+            int is_gpu = 0;
+            float *buf = lfm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
+            if (buf && is_gpu) {
+                lfm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
+                e->head_logits = buf; e->head_logits_is_gpu = is_gpu;
+                e->head_logits_cap = count;
+            } else {
+                lfm_gpu_free_host(buf, is_gpu);
+            }
+        }
+        if (count <= e->head_logits_cap) {
+            mm_task task = { qm, e->head_logits, f->c->n_vocab };
+            if (lfm_gpu_head_norm_quant(e->gpu, e->x, E, norm_w, e->hq, e->hlast,
+                                       n_toks, E, f->c->eps) == 0 &&
+                lfm_gpu_mm_async(e->gpu, &task, 1, e->hq, nb, n_toks) == 0 &&
+                lfm_gpu_softcap(e->gpu, e->head_logits, n_toks, f->c->n_vocab,
+                                f->c->final_logit_softcap) == 0 &&
+                lfm_gpu_sync(e->gpu) == 0) {
+                memcpy(logits, e->head_logits, count * sizeof(float));
+                return;
+            }
+        }
+    }
+    /* The trunk or a failed head launch may still have queued work. */
+    if (e->gpu_head && f->all_logits && lfm_engine_gpu_active(e) &&
+        (e->gpu_mode == 2 || f->n >= e->gpu_min_n)) lfm_gpu_sync(e->gpu);
     for (int t = 0; t < n_toks; t++) {
         int src_tok = f->all_logits ? t : (f->n - 1);
         rmsnorm(f->e->x + (size_t)src_tok * E, norm_w, f->e->hlast + (size_t)t * E, E, f->c->eps);
@@ -1522,7 +1613,7 @@ static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const 
 
 typedef struct {
     fw_t *f; const float *q, *gate; float *out;
-    int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate, kv_start;
+    int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate, kv_start, chunk_sz;
     float scale;
 } aj_t;
 
@@ -1713,8 +1804,8 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
             const int hg = idx / j->n_chunks, ch = idx % j->n_chunks;
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
             const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
-            const int kp_lo = j->kv_start + ch * LFM_KV_CHUNK;
-            const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
+            const int kp_lo = j->kv_start + ch * j->chunk_sz;
+            const int kp_hi = kp_lo + j->chunk_sz < kv_end ? kp_lo + j->chunk_sz : kv_end;
             float mc[4], lc[4], acc_c[4][LFM_MAX_HEAD_DIM]; int has = 0;
             attn_chunk_tile_tg1(f, j->a, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->q, j->scale, mc, lc, acc_c, &has);
             for (int r = 0; r < nh; r++) {
@@ -1834,14 +1925,20 @@ void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, f
     const float scale = cf->attn_scale > 0.0f ? cf->attn_scale : 1.0f / sqrtf((float)D);
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
     const int kv_start = (win && kv_end > win) ? kv_end - win : 0;
-    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, scale };
+    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, LFM_KV_CHUNK, scale };
     if (f->kv_limit > 0 && kv_end <= 0) {
         memset(out, 0, sizeof(float) * (size_t)f->n * H * D);
         return;
     }
     if (f->n == 1) {
         const int kv_len = kv_end - kv_start;
-        const int nch = (kv_len + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
+        int chunk_sz = (NG < pool_size(f->e->pool) && D >= 256) ? LFM_KV_MIN_CHUNK : LFM_KV_CHUNK;
+        int nch = (kv_len + chunk_sz - 1) / chunk_sz;
+        if (nch > f->s->max_chunks) {
+            chunk_sz = LFM_KV_CHUNK;
+            nch = (kv_len + chunk_sz - 1) / chunk_sz;
+        }
+        j.chunk_sz = chunk_sz;
         if (nch > 1 && pool_size(f->e->pool) > 1) {
             j.n_chunks = nch;
             pool_run(f->e->pool, attn_tg_decode_job, &j);

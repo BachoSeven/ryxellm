@@ -7,9 +7,8 @@
 typedef struct lfm_gpu lfm_gpu;
 typedef struct { const qmat *m; float *y; int ld; } mm_task;
 
-/* Minimum batch size for automatic GPU XMX dispatch in hybrid mode (empirically tuned:
- * on Core Ultra 9 285H + Arc 140T, 14-core CPU VNNI wins for n <= 16 and XMX wins for n >= 24). */
-#define LFM_GPU_MIN_N 24
+/* Default minimum batch size for automatic GPU XMX dispatch in hybrid mode. */
+#define LFM_GPU_MIN_N 4
 
 /* Allocate zero-copy USM Host-Cached memory when Level Zero is available; falls back
  * transparently to aligned CPU memory (+ THP for >= 2 MiB). Sets *is_gpu = 1 if USM. */
@@ -56,6 +55,10 @@ int lfm_gpu_gemm_q4_gate_up_act_async(lfm_gpu *g,
 /* Elementwise and activation pipeline kernels on Level Zero: */
 int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
                           block_q8 *qa, int qstride, int n_tok, int E, float eps);
+/* Head preparation also retains normalized float hidden states for MTP. */
+int lfm_gpu_head_norm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
+                            block_q8 *qa, float *hidden, int n_tok, int E, float eps);
+int lfm_gpu_softcap(lfm_gpu *g, float *logits, int n_tok, int vocab, float softcap);
 int lfm_gpu_silu_mul_quant(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
                            block_q8 *qa, int qstride, int n_tok, int FF);
 int lfm_gpu_act_mul_quant(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
@@ -64,6 +67,9 @@ int lfm_gpu_postnorm_res_scale(lfm_gpu *g, float *x, int ldx, const float *res, 
                                const float *w, int n_tok, int E, float eps, float out_scale);
 int lfm_gpu_postnorm_res(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
                          const float *w, int n_tok, int E, float eps);
+int lfm_gpu_fused_add_rmsnorm_q8(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
+                                 const float *post_w, const float *next_w,
+                                 block_q8 *qa, int qstride, int n_tok, int E, float eps, float out_scale);
 int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
                   block_q8 *qa, int qstride, int n_tok, int K);
 

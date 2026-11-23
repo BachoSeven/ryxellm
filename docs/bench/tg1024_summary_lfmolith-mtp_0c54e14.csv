@@ -1,0 +1,2 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+lfmolith-mtp,0c54e14,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,114,1024,244.44,23.84,42.95,1024,2048,1

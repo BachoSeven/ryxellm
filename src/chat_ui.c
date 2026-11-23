@@ -2169,6 +2169,8 @@ int cmd_chat(lfm_model *m, const opts *o) {
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
+    lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+    lfm_engine_set_gpu_head(e, o->gpu_head);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory\n"); return 1; }

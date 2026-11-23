@@ -1,5 +1,6 @@
 #include "../src/quant.h"
 #include "../src/gpu.h"
+#include "../src/engine_int.h"
 #include "../src/pool.h"
 #include "check.h"
 #include <math.h>
@@ -558,10 +559,139 @@ static void test_q5_K_kernels(void) {
     free(d);
 }
 
+/* Exercise the complete speculative head, including preserved MTP hidden rows,
+ * CPU fallback, lazy GPU logits growth, and softcap. */
+static void test_gpu_head(lfm_gpu *g, const qmat *qm) {
+    const int E = qm->in, V = qm->out, N = 8;
+    lfm_model m = { 0 };
+    m.cfg.n_embd = E; m.cfg.n_vocab = V; m.cfg.eps = 1e-5f;
+    m.output_qm = *qm; m.output_w = qm->w; m.output_type = qm->type;
+    m.repack_is_gpu = 1; m.vec_is_gpu = 1;
+    lfm_engine e = { 0 };
+    e.m = &m; e.gpu = g; e.gpu_min_n = 4; e.gpu_head = 1;
+    e.dot8 = quant_pick_q4_kernel8();
+    e.dot16 = quant_pick_q4_kernel16();
+    e.gemm8 = quant_pick_q4_gemm8();
+    e.gemm16 = quant_pick_q4_gemm16();
+    e.pool = pool_create(2, 0);
+    CHECK(e.pool != NULL);
+    int norm_gpu = 0;
+    float *norm = lfm_gpu_alloc_host(sizeof(float) * E, 4096, &norm_gpu);
+    e.x = lfm_gpu_alloc_host(sizeof(float) * N * E, 4096, &e.x_is_gpu);
+    e.hlast = lfm_gpu_alloc_host(sizeof(float) * N * E, 4096, &e.hlast_is_gpu);
+    e.hq = lfm_gpu_alloc_host(sizeof(block_q8) * N * (E / QK), 4096, &e.hq_is_gpu);
+    e.tmp = malloc(sizeof(float) * 2 * E);
+    float *ref = malloc(sizeof(float) * N * V), *got = malloc(sizeof(float) * N * V);
+    float *hidden = malloc(sizeof(float) * N * E);
+    CHECK(norm && e.x && e.hlast && e.hq && e.tmp && ref && got && hidden);
+    CHECK(norm_gpu && e.x_is_gpu && e.hlast_is_gpu && e.hq_is_gpu);
+    /* The head only needs x/hq; alias the unused trunk scratch so the engine's
+     * GPU availability predicate reflects these actual USM allocations. */
+    e.qa = e.hq; e.qa_is_gpu = e.hq_is_gpu;
+    for (int i = 0; i < 4; i++) { e.b[i] = e.x; e.b_is_gpu[i] = e.x_is_gpu; }
+    m.out_norm = norm;
+    for (int i = 0; i < E; i++) norm[i] = 1.0f + 0.2f * frand();
+    for (int i = 0; i < N * E; i++) e.x[i] = frand();
+    fw_t f = { .e = &e, .m = &m, .c = &m.cfg, .all_logits = 1 };
+    const int sizes[] = { 2, 3, 4, 5, 6, 8 };
+    for (int mode = 1; mode <= 2; mode++) for (int cap = 0; cap < 2; cap++) {
+        m.cfg.final_logit_softcap = cap ? 7.0f : 0.0f;
+        for (unsigned ni = 0; ni < sizeof sizes / sizeof *sizes; ni++) {
+            f.n = sizes[ni];
+            e.gpu_mode = 0;
+            ops_head(&f, ref);
+            memcpy(hidden, e.hlast, sizeof(float) * f.n * E);
+            e.gpu_mode = mode;
+            ops_head(&f, got);
+            if (mode == 2 || f.n >= 4) CHECK(e.head_logits_cap >= (size_t)f.n * V);
+            for (int i = 0; i < f.n * E; i++)
+                CHECK_MSG(fabsf(hidden[i] - e.hlast[i]) < 3e-5f,
+                          "head hidden type=%d n=%d i=%d", qm->type, f.n, i);
+            for (int i = 0; i < f.n * V; i++)
+                CHECK_MSG(fabsf(ref[i] - got[i]) < 2e-2f * (1.0f + fabsf(ref[i])),
+                          "head logits type=%d n=%d cap=%d i=%d cpu=%g gpu=%g",
+                          qm->type, f.n, cap, i, ref[i], got[i]);
+        }
+    }
+    lfm_gpu_free_host(e.x, e.x_is_gpu);
+    lfm_gpu_free_host(e.hlast, e.hlast_is_gpu);
+    lfm_gpu_free_host(e.hq, e.hq_is_gpu);
+    lfm_gpu_free_host(e.head_logits, e.head_logits_is_gpu);
+    lfm_gpu_free_host(norm, norm_gpu);
+    pool_destroy(e.pool);
+    free(e.tmp); free(ref); free(got); free(hidden);
+}
+
+static void test_gpu_fused_add_rmsnorm_q8(lfm_gpu *g) {
+    enum { N_TOK = 4, E = 256, NB = E / QK };
+    int ig_x = 0, ig_r = 0, ig_pw = 0, ig_nw = 0, ig_qa = 0;
+    float *x   = lfm_gpu_alloc_host((size_t)N_TOK * E * sizeof(float), 64, &ig_x);
+    float *res = lfm_gpu_alloc_host((size_t)N_TOK * E * sizeof(float), 64, &ig_r);
+    float *pw  = lfm_gpu_alloc_host((size_t)E * sizeof(float), 64, &ig_pw);
+    float *nw  = lfm_gpu_alloc_host((size_t)E * sizeof(float), 64, &ig_nw);
+    block_q8 *qa = lfm_gpu_alloc_host((size_t)N_TOK * NB * sizeof(block_q8), 64, &ig_qa);
+    float x_ref[N_TOK * E];
+    const float eps = 1e-5f;
+
+    for (int i = 0; i < E; i++) {
+        pw[i] = 0.8f + 0.4f * sinf((float)i * 0.13f);
+        nw[i] = 1.1f - 0.3f * cosf((float)i * 0.07f);
+    }
+
+    for (int mode = 0; mode < 2; mode++) {
+        const float *post_w = (mode == 0) ? pw : NULL;
+        const float out_scale = (mode == 0) ? 0.75f : 1.0f;
+        for (int t = 0; t < N_TOK; t++) {
+            for (int i = 0; i < E; i++) {
+                x[t * E + i]   = 0.5f * cosf((float)(t * 31 + i) * 0.11f);
+                res[t * E + i] = 0.3f * sinf((float)(t * 17 + i) * 0.19f);
+                x_ref[t * E + i] = x[t * E + i];
+            }
+        }
+        CHECK(lfm_gpu_fused_add_rmsnorm_q8(g, x, E, res, E, post_w, nw, qa, NB, N_TOK, E, eps, out_scale) == 0);
+        lfm_gpu_sync(g);
+
+        for (int t = 0; t < N_TOK; t++) {
+            double inv_rms_res = 1.0;
+            if (post_w) {
+                double sr = 0.0;
+                for (int i = 0; i < E; i++) sr += (double)res[t * E + i] * res[t * E + i];
+                inv_rms_res = 1.0 / sqrt(sr / (double)E + (double)eps);
+            }
+            double sx = 0.0;
+            for (int i = 0; i < E; i++) {
+                double rn = post_w ? ((double)res[t * E + i] * inv_rms_res) * (double)post_w[i] : (double)res[t * E + i];
+                double xn = ((double)x_ref[t * E + i] + rn) * (double)out_scale;
+                x_ref[t * E + i] = (float)xn;
+                sx += xn * xn;
+                CHECK_MSG(fabsf(x[t * E + i] - x_ref[t * E + i]) <= 1e-4f, "fused x mode=%d t=%d i=%d", mode, t, i);
+            }
+            double inv_rms_x = 1.0 / sqrt(sx / (double)E + (double)eps);
+            for (int b = 0; b < NB; b++) {
+                float qd = qa[t * NB + b].d;
+                for (int j = 0; j < QK; j++) {
+                    int i = b * QK + j;
+                    float v_ref = (float)((double)x_ref[t * E + i] * inv_rms_x * (double)nw[i]);
+                    float v_q = qd * (float)qa[t * NB + b].qs[j];
+                    CHECK_MSG(fabsf(v_q - v_ref) <= 2e-2f * (fabsf(v_ref) + 1.0f),
+                              "fused q8 mode=%d t=%d i=%d q=%g ref=%g", mode, t, i, v_q, v_ref);
+                }
+            }
+        }
+    }
+
+    lfm_gpu_free_host(x, ig_x);
+    lfm_gpu_free_host(res, ig_r);
+    lfm_gpu_free_host(pw, ig_pw);
+    lfm_gpu_free_host(nw, ig_nw);
+    lfm_gpu_free_host(qa, ig_qa);
+}
+
 static void test_gpu_quant_parity(void) {
     if (!lfm_gpu_available()) return;
     lfm_gpu *g = lfm_gpu_new();
     if (!g) return;
+    test_gpu_fused_add_rmsnorm_q8(g);
 
     enum { QK_K = 256, K = 256, NB = K / QK, NB_K = K / QK_K, R = 64, R_F16 = R, N_TOK = 70 };
     int ig_qa = 0, ig_ha = 0, ig_y = 0;
@@ -638,6 +768,7 @@ static void test_gpu_quant_parity(void) {
 
         qmat qm = { .w = w_raw, .qs = rqs, .d = rd, .fp16_b = fp16_b, .in = K, .out = R, .type = tp };
         mm_task task = { .m = &qm, .y = y_gpu, .ld = R };
+        test_gpu_head(g, &qm);
 
         double max_diff = 0.0;
         for (int ni = 0; ni < 4; ni++) {
@@ -975,8 +1106,58 @@ static void test_gpu_quant_parity(void) {
     lfm_gpu_free(g);
 }
 
+static void test_ffn_fused(void) {
+    uint64_t saved_rs = rs;
+    enum { K = 256, NB = K / QK, R = 128 };
+    const int types[] = { GT_Q4_0, GT_Q4_1, GT_Q5_K, GT_Q8_0 };
+    float input[K], g[R], u[R]; block_q8 qa[NB], original[NB], ref[R / QK], out[R / QK];
+    for (int i = 0; i < K; i++) input[i] = frand();
+    quantize_q8(input, qa, K); memcpy(original, qa, sizeof qa);
+    lfm_config c = {0}; c.n_ff = R;
+    lfm_engine e = {0}; e.qa = qa; e.dot8 = quant_pick_q4_kernel8(); e.dot16 = quant_pick_q4_kernel16();
+    fw_t f = { .e = &e, .c = &c, .n = 1, .qstride = NB };
+    for (int threads = 1; threads <= 4; threads += 3) {
+        e.pool = pool_create(threads, 0);
+        for (int t = 0; t < 4; t++) {
+            int type = types[t], qsstep = type == GT_Q8_0 ? 256 : type == GT_Q5_K ? 160 : 128;
+            int dstep = type == GT_Q4_1 ? 16 : type == GT_Q5_K ? 10 : 8;
+            size_t bs = type == GT_Q4_0 ? sizeof(block_q4_0) : type == GT_Q4_1 ? sizeof(block_q4_1) : type == GT_Q5_K ? sizeof(block_q5_K) : sizeof(block_q8_0);
+            size_t count = (size_t)R * (type == GT_Q5_K ? 1 : NB);
+            qmat mats[2] = {0}; void *raw[2]; uint8_t *qs[2]; uint16_t *d[2];
+            for (int m = 0; m < 2; m++) {
+                raw[m] = calloc(count, bs); qs[m] = malloc((R / 8) * NB * qsstep); d[m] = malloc((R / 8) * NB * dstep * sizeof(uint16_t));
+                for (int r = 0; r < R; r++) {
+                    float w[K]; for (int i = 0; i < K; i++) w[i] = frand() * 0.2f;
+                    if (type == GT_Q4_0) quantize_row_q4_0(w, (block_q4_0 *)raw[m] + r * NB, K);
+                    else if (type == GT_Q4_1) quantize_row_q4_1(w, (block_q4_1 *)raw[m] + r * NB, K);
+                    else if (type == GT_Q8_0) { block_q8_0 *b = (block_q8_0 *)raw[m] + r * NB; for (int k = 0; k < NB; k++) { b[k].d = lf_f32_to_f16(0.001f); for (int i = 0; i < QK; i++) b[k].qs[i] = (int8_t)((int)(rnd64() % 255) - 127); } }
+                    else { block_q5_K *b = (block_q5_K *)raw[m] + r; b->d = lf_f32_to_f16(0.001f); b->dmin = lf_f32_to_f16(0.001f); for (int i = 0; i < 12; i++) b->scales[i] = (uint8_t)rnd64(); for (int i = 0; i < 256 / 8; i++) b->qh[i] = (uint8_t)rnd64(); for (int i = 0; i < 256 / 2; i++) b->qs[i] = (uint8_t)rnd64(); }
+                }
+                if (type == GT_Q4_0) repack_q4_0(raw[m], NB, R, qs[m], d[m]);
+                else if (type == GT_Q4_1) repack_q4_1(raw[m], NB, R, qs[m], d[m]);
+                else if (type == GT_Q5_K) repack_q5_K(raw[m], NB, R, qs[m], d[m]);
+                else repack_q8_0(raw[m], NB, R, qs[m], d[m]);
+                mats[m] = (qmat){ .w = raw[m], .qs = qs[m], .d = d[m], .in = K, .out = R, .type = type };
+            }
+            for (int a = 0; a < 2; a++) {
+                lfm_act act = a ? LFM_ACT_GELU_TANH : LFM_ACT_SILU;
+                mm_task tasks[] = { { &mats[0], g, R }, { &mats[1], u, R } };
+                memcpy(qa, original, sizeof qa); f.qstride = NB; ops_mm(&f, tasks, 2); ops_act_mul_quant(&f, g, u, R, act); memcpy(ref, qa, sizeof ref);
+                memcpy(qa, original, sizeof qa); f.qstride = NB;
+                CHECK(ops_ffn_gate_up_quant(&f, &mats[0], &mats[1], act, out) == 0);
+                for (int b = 0; b < R / QK; b++) { CHECK(ref[b].d == out[b].d); CHECK(ref[b].sigma == out[b].sigma); CHECK(memcmp(ref[b].qs, out[b].qs, QK) == 0); }
+                CHECK(memcmp(qa, original, sizeof qa) == 0);
+                CHECK(ops_ffn_gate_up_quant(&f, &mats[0], &mats[1], act, qa) != 0);
+            }
+            for (int m = 0; m < 2; m++) { free(raw[m]); free(qs[m]); free(d[m]); }
+        }
+        pool_destroy(e.pool);
+    }
+    rs = saved_rs;
+}
+
 int main(void) {
-    test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
+    test_ffn_fused(); test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
     test_small_batch_q4();
     test_q8_0_kernels(); test_q4_1_kernels(); test_q5_K_kernels(); test_gpu_quant_parity();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();

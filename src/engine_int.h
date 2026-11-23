@@ -10,7 +10,9 @@ struct lfm_engine {
     lfm_gpu *gpu;
     int nt, B, B_auto, B_cap;  /* threads, active batch, auto dynamic flag, max power-of-2 batch */
     size_t hq_row;
+    int mtp_fused_ffn;         /* experimental CPU assistant fusion, opt-in */
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
+    int gpu_head;             /* opt-in GPU speculative verification head */
     dot_q4_fn dot;
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;
@@ -43,8 +45,13 @@ struct lfm_engine {
     int inv_freq_is_gpu;
     float *hlast;              /* [E] final normed hidden */
     void *hq;                  /* [E/256] block_q8K or [E/32] block_q8 quantized for head */
+    int hlast_is_gpu, hq_is_gpu;
+    float *head_logits;        /* lazy USM scratch for speculative GPU output head */
+    size_t head_logits_cap;    /* floats */
+    int head_logits_is_gpu;
     float *tmp;                /* [nt][E] row dequant scratch for the head */
     int prof_on;
+    struct { double assistant, assistant_head, verify, verify_head; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
     struct {
         double embed, norm_q, mm_conv, conv, mm_attn, qk_prep, attn_swa, attn_glob, mm_ffn, silu_q, postnorm, head;
         int calls, toks;
@@ -52,6 +59,7 @@ struct lfm_engine {
 };
 
 #define LFM_KV_CHUNK 256
+#define LFM_KV_MIN_CHUNK 64
 
 struct lfm_session {
     lfm_engine *e;
@@ -133,6 +141,7 @@ void ops_quant(fw_t *f, const float *src, int ld, int k);                       
 void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, float scale);
 void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
 void ops_mm(fw_t *f, const mm_task *t, int nt);
+int ops_ffn_gate_up_quant(fw_t *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out);
 void ops_conv(fw_t *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
 void ops_split_q_gate(fw_t *f, const float *src, float *dst, int ld_dst);
 void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet);

@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <locale.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -107,10 +108,13 @@ static void usage_run(FILE *f) {
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --profile, --no-profile Print timing breakdown (default: --no-profile)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
+        "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n\n"
@@ -148,10 +152,12 @@ static void usage_chat(FILE *f) {
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
+        "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n\n"
@@ -213,10 +219,12 @@ static void usage_serve(FILE *f) {
         "      --seed UINT64                   RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS    Max context length (default: inherit)\n"
-        "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS          Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin         Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
+        "      --gpu-min-n N           Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16   Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16       Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
@@ -232,10 +240,12 @@ static void usage_bench(FILE *f) {
         "      --reps N         Repetitions per depth; reports median (default: 3)\n"
         "      --profile, --no-profile Print per-operator timing breakdown (default: --no-profile)\n\n"
         "Engine Options:\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
+        "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n"
@@ -288,10 +298,12 @@ static void usage_debug_tps(FILE *f) {
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS       Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin      Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
+        "      --gpu-min-n N        Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+        "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16    Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
 }
@@ -321,8 +333,10 @@ static int usage_cmd(const char *cmd, FILE *f) {
             "      --ctx inherit|TOKENS  Context size (default: inherit)\n"
             "      --chunk-size N        Override prefill chunk batch size (default: auto)\n"
             "      --batch N             Alias for --chunk-size\n"
-            "  -t N                      CPU worker threads (default: 14)\n"
+            "  -t N                      CPU worker threads (default: 0 = auto)\n"
             "      --gpu | --no-gpu      Enable or disable Intel Level Zero XMX GPU\n"
+            "      --gpu-min-n N         Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
+            "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
             "      --fp16 | --no-fp16    Force FP16 reference path\n"
             "      --kv-f16 | --no-kv-f16 Control FP16 KV cache\n");
         return 0;
@@ -365,7 +379,7 @@ static int parse_gpu_mode(const char *v) {
 
 static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
     *o = (opts){
-        .threads = 14,
+        .threads = 0,
         .ctx = -1,
         .n = 32,
         .has_n = 0,
@@ -378,6 +392,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .topk = -1,
         .pin = 1,
         .gpu = -1,
+        .gpu_min_n = 0,
+        .gpu_head = 0,
         .think = 1,
         .raw = 0,
         .verbose = 0,
@@ -436,6 +452,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
         if (!strcmp(a, "--gpu")) { o->gpu = 1; continue; }
         if (!strcmp(a, "--no-gpu")) { o->gpu = 0; continue; }
+        if (!strcmp(a, "--gpu-head")) { o->gpu_head = 1; continue; }
+        if (!strcmp(a, "--no-gpu-head")) { o->gpu_head = 0; continue; }
         if (!strcmp(a, "--think")) { o->think = 1; continue; }
         if (!strcmp(a, "--no-think")) { o->think = 0; continue; }
         if (!strcmp(a, "--raw")) { o->raw = 1; continue; }
@@ -489,6 +507,18 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(opt, "--pin")) o->pin = parse_bool(v);
         else if (!strcmp(opt, "--no-pin")) o->pin = !parse_bool(v);
         else if (!strcmp(opt, "--gpu")) o->gpu = parse_gpu_mode(v);
+        else if (!strcmp(opt, "--gpu-head")) o->gpu_head = parse_bool(v);
+        else if (!strcmp(opt, "--no-gpu-head")) o->gpu_head = !parse_bool(v);
+        else if (!strcmp(opt, "--gpu-min-n")) {
+            char *end;
+            errno = 0;
+            long n = strtol(v, &end, 10);
+            if (v == end || *end || errno == ERANGE || n < 1 || n > INT_MAX) {
+                fprintf(stderr, "error: --gpu-min-n requires a positive integer\n");
+                return -1;
+            }
+            o->gpu_min_n = (int)n;
+        }
         else if (!strcmp(opt, "--no-gpu")) o->gpu = !parse_bool(v);
         else if (!strcmp(opt, "--think")) o->think = parse_bool(v);
         else if (!strcmp(opt, "--no-think")) o->think = !parse_bool(v);
@@ -722,6 +752,8 @@ static int cmd_serve(lfm_model *m, const opts *o) {
     lfm_engine_set_act_f32(e, o->act_f32);
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
+    lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+    lfm_engine_set_gpu_head(e, o->gpu_head);
 
     char default_name[256] = { 0 };
     const char *mname = o->model_name;
@@ -822,6 +854,9 @@ static int cmd_run(lfm_model *m, const opts *o) {
     lfm_engine_set_act_f32(e, o->act_f32);
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
+    lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+    lfm_engine_set_gpu_head(e, o->gpu_head);
+    lfm_engine_set_profile(e, o->profile);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
@@ -1035,6 +1070,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     fprintf(tk ? stderr : stdout, "\nprefill %d tok in %.3fs (%.1f tok/s)  decode %d tok in %.3fs (%.2f tok/s)  [%s, %d threads%s]\n",
             n, t1 - t0, n / (t1 - t0), gen, t2 - t1, gen > 1 ? (gen - 1) / (t2 - t1) : 0.0,
             lfm_engine_kernel(e), lfm_engine_threads(e), spec_str);
+    if (o->profile) lfm_engine_print_profile(e, stderr);
     free(hist); free(spec_lg); free(conv_snaps);
     free(lg); free(ids); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
     return 0;
@@ -1168,6 +1204,8 @@ static int cmd_logits(lfm_model *m, const opts *o) {
         lfm_engine_set_act_f32(e, o->act_f32);
         lfm_engine_set_kv_f16(e, o->kv_f16);
         if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
+        lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
+        lfm_engine_set_gpu_head(e, o->gpu_head);
     }
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     const int n_prompt_out = o->all_pos ? n : 1;

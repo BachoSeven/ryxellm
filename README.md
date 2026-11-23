@@ -66,6 +66,40 @@ make bench                 # kernel micro-benchmarks + synthetic full-size model
   --pp 512 --tg 128 --depth 0,4096,8192,12288 --profile
 ```
 
+`--gpu-min-n N` selects the minimum token batch for automatic GPU dispatch
+(CLI override, then `LFMX_GPU_MIN_N`, then 4). GPU-off and forced-GPU modes
+retain their existing behavior. `--gpu-head` enables the experimental batched
+speculative verification output head (default: `--no-gpu-head`). Fused
+RMSNorm/Q8 preparation retains the hidden states
+needed by MTP, followed by quantized GEMM and logit softcap. Unsupported output
+formats and single-token assistant drafting use the CPU path. MTP draft length
+continues to use model metadata; the automatic confidence cutoff is unchanged.
+
+Gemma-4 12B (`gemma-4-12B QAT UD-Q4_K_XL`) with hybrid `6P+2E` L2-clustered pool, `fused_add_rmsnorm_q8`, 64-token KV sharding, and GGUF repack eviction reaches **23.84 tok/s** on TG1024 MTP (`0c54e14`, `-t 0` on battery):
+
+![Gemma TG1024 MTP 0c54e14](docs/bench/20261123_1340_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-0c54e14_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+
+Experimental Gemma MTP assistant FFNs fuse CPU gate/up matvecs, GELU/SiLU and Q8
+quantization into one worker-pool operation, with separate input/output scratch.
+Enable with `LFMX_MTP_FUSED_FFN=1` (default off; `0` disables it). The immediate
+TG1024 pair measured 23.15 tok/s baseline versus 21.39 with fusion, so it remains
+opt-in rather than a claimed speedup.
+Unsupported shapes, reference activations and GPU-routed execution retain their
+existing paths. `run --mtp --profile` now reports assistant, assistant-head,
+verification-trunk and verification-head times, plus verification batch sizes.
+Profile timings include instrumentation overhead; assistant phase totals omit
+post-projection and token selection. See [CPU fusion results](docs/bench/gemma_cpu_fusion_038c5fd/RESULTS.md).
+
+![Gemma TG1024 CPU fusion experiment](docs/bench/20261121_0958_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-038c5fd_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+
+Gemma TG1024 measurements on this branch found no consistent GPU-head gain:
+three alternating runs gave median **17.47 tok/s** for the baseline and
+**16.95 tok/s** with the GPU head. It therefore stays opt-in. See the
+[measurements and reproduction notes](docs/bench/gemma_gpu_head_2e2ff48/RESULTS.md)
+and the new comparison plot (GPU head enabled; llama.cpp traces are historical):
+
+![Gemma TG1024 GPU-head experiment](docs/bench/20261121_0209_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-2e2ff48_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+
 ### OpenAI-Compatible Server (`lfmolith serve`)
 
 ```sh

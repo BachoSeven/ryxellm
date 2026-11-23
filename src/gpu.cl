@@ -811,7 +811,7 @@ __kernel void rmsnorm_quant(
     __global const float *x, int ldx,
     __global const float *w,
     __global uchar *qa_bytes, int qstride_bytes,
-    int n_tok, int E, float eps)
+    int n_tok, int E, float eps, __global float *norm_out)
 {
     const int tok = (int)get_group_id(0);
     if (tok >= n_tok) return;
@@ -834,7 +834,16 @@ __kernel void rmsnorm_quant(
     for (int b = sg_id; b < nb; b += 8) {
         int i = (b << 5) + lane * 4;
         float4 v = vload4(0, xt + i) * inv_rms * vload4(0, w + i);
+        if (norm_out) vstore4(v, 0, norm_out + (size_t)tok * E + i);
         store_q8_block4(v, lane, qbase + (size_t)b * 40);
+    }
+}
+
+__kernel void head_softcap(__global float *logits, int vocab, int n_tok, float cap) {
+    const int r = (int)get_global_id(0), t = (int)get_global_id(1);
+    if (r < vocab && t < n_tok) {
+        const size_t i = (size_t)t * vocab + r;
+        logits[i] = cap * tanh(logits[i] / cap);
     }
 }
 
@@ -1167,6 +1176,51 @@ __kernel void postnorm_res(
     for (int i = lid * 4; i < E; i += 256) {
         float4 xn = vload4(0, xt + i) + (vload4(0, rt + i) * inv_rms) * vload4(0, w + i);
         vstore4(xn * out_scale, 0, xt + i);
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void fused_add_rmsnorm_q8(
+    __global float *x, int ldx,
+    __global const float *res, int ld_res,
+    __global const float *post_w,
+    __global const float *next_w,
+    __global uchar *qa_bytes, int qstride_bytes,
+    int n_tok, int E, float eps, float out_scale)
+{
+    const int tok = (int)get_group_id(0);
+    if (tok >= n_tok) return;
+
+    __local float slm_sum[8];
+    const int sg_id = get_sub_group_id();
+    const int lane  = get_sub_group_local_id();
+    const int lid   = sg_id * 8 + lane;
+    __global float *xt = x + (size_t)tok * ldx;
+    __global const float *rt = res + (size_t)tok * ld_res;
+
+    float inv_rms_res = 1.0f;
+    if (post_w) {
+        float sum_res = 0.0f;
+        for (int i = lid * 4; i < E; i += 256) {
+            float4 v = vload4(0, rt + i);
+            sum_res += dot(v, v);
+        }
+        inv_rms_res = rsqrt(reduce_wg_sum64(sum_res, sg_id, lane, slm_sum) / (float)E + eps);
+    }
+
+    float sum_x = 0.0f;
+    for (int i = lid * 4; i < E; i += 256) {
+        float4 rn = post_w ? (vload4(0, rt + i) * inv_rms_res) * vload4(0, post_w + i) : vload4(0, rt + i);
+        float4 xn = (vload4(0, xt + i) + rn) * out_scale;
+        vstore4(xn, 0, xt + i);
+        sum_x += dot(xn, xn);
+    }
+    float inv_rms_x = rsqrt(reduce_wg_sum64(sum_x, sg_id, lane, slm_sum) / (float)E + eps);
+
+    for (int b = sg_id; b < (E >> 5); b += 8) {
+        int i = (b << 5) + lane * 4;
+        float4 v = vload4(0, xt + i) * inv_rms_x * (next_w ? vload4(0, next_w + i) : (float4)1.0f);
+        store_q8_block4(v, lane, qa_bytes + (size_t)tok * qstride_bytes + (size_t)b * 40);
     }
 }
 
