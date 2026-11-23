@@ -2167,6 +2167,8 @@ int cmd_chat(lfm_model *m, const opts *o) {
 
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
+    lfm_engine_set_act_f16(e, o->act_f16);
+    lfm_engine_set_act_f32(e, o->act_f32);
     lfm_engine_set_kv_f16(e, o->kv_f16);
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_gpu_min_n(e, o->gpu_min_n);

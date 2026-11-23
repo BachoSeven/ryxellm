@@ -52,6 +52,32 @@ static void test_gpu_min_n(void) {
     lfm_engine_free(e);
     if (saved) { setenv("LFMX_GPU_MIN_N", saved, 1); free(saved); }
     else unsetenv("LFMX_GPU_MIN_N");
+
+    /* Default GPU activation path is --act-f16, with --act-q8 / LFMX_ACT_Q8=1 opt-in */
+    const char *env_q8 = getenv("LFMX_ACT_Q8");
+    const char *env_f16 = getenv("LFMX_ACT_F16");
+    char *saved_q8 = env_q8 ? strdup(env_q8) : NULL;
+    char *saved_f16 = env_f16 ? strdup(env_f16) : NULL;
+    unsetenv("LFMX_ACT_Q8");
+    unsetenv("LFMX_ACT_F16");
+    e = mk_engine(1, 64);
+    CHECK(e->act_f16 == 1);
+    lfm_engine_set_act_f16(e, 0);
+    CHECK(e->act_f16 == 0);
+    lfm_engine_set_act_f16(e, 1);
+    CHECK(e->act_f16 == 1);
+    setenv("LFMX_ACT_Q8", "1", 1);
+    lfm_engine_set_act_f16(e, -1);
+    CHECK(e->act_f16 == 0);
+    unsetenv("LFMX_ACT_Q8");
+    setenv("LFMX_ACT_F16", "0", 1);
+    lfm_engine_set_act_f16(e, -1);
+    CHECK(e->act_f16 == 0);
+    lfm_engine_free(e);
+    if (saved_q8) { setenv("LFMX_ACT_Q8", saved_q8, 1); free(saved_q8); }
+    else unsetenv("LFMX_ACT_Q8");
+    if (saved_f16) { setenv("LFMX_ACT_F16", saved_f16, 1); free(saved_f16); }
+    else unsetenv("LFMX_ACT_F16");
 }
 
 static void feed_all(lfm_session *s, int n, float *out) { CHECK(lfm_forward(s, toks, n, out) == 0); }

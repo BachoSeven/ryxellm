@@ -117,7 +117,9 @@ static void usage_run(FILE *f) {
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
-        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n\n"
+        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
+        "      --act-q8, --no-act-q8 Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
+        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n\n"
         "Speculative Decoding Options:\n"
         "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
         "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
@@ -160,7 +162,9 @@ static void usage_chat(FILE *f) {
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
-        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n\n"
+        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
+        "      --act-q8, --no-act-q8 Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
+        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n\n"
         "Speculative Decoding Options:\n"
         "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
         "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
@@ -226,7 +230,10 @@ static void usage_serve(FILE *f) {
         "      --gpu-min-n N           Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16   Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16       Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
+        "      --fp16, --no-fp16       Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
+        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
+        "      --act-q8, --no-act-q8   Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
+        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n");
 }
 
 static void usage_bench(FILE *f) {
@@ -248,7 +255,8 @@ static void usage_bench(FILE *f) {
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
-        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --no-act-f16)\n"
+        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
+        "      --act-q8, --no-act-q8 Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
         "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n");
 }
 
@@ -305,7 +313,10 @@ static void usage_debug_tps(FILE *f) {
         "      --gpu-min-n N        Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16    Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n");
+        "      --fp16, --no-fp16    Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
+        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
+        "      --act-q8, --no-act-q8  Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
+        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n");
 }
 
 static int usage_cmd(const char *cmd, FILE *f) {
@@ -338,6 +349,9 @@ static int usage_cmd(const char *cmd, FILE *f) {
             "      --gpu-min-n N         Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
             "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
             "      --fp16 | --no-fp16    Force FP16 reference path\n"
+            "      --act-f16 | --no-act-f16 GPU XMX FP16 activations (default: on)\n"
+            "      --act-q8 | --no-act-q8   Use quantized INT8 Q8_0 GPU XMX DPAS activations (default: off)\n"
+            "      --act-f32 | --no-act-f32 GPU XMX F32 split-FP16 activations (default: off)\n"
             "      --kv-f16 | --no-kv-f16 Control FP16 KV cache\n");
         return 0;
     }
@@ -462,8 +476,10 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-verbose")) { o->verbose = 0; continue; }
         if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
         if (!strcmp(a, "--no-fp16")) { o->fp16 = 0; continue; }
-        if (!strcmp(a, "--act-f16")) { o->act_f16 = 1; continue; }
+        if (!strcmp(a, "--act-f16")) { o->act_f16 = 1; o->act_f32 = 0; continue; }
         if (!strcmp(a, "--no-act-f16")) { o->act_f16 = 0; continue; }
+        if (!strcmp(a, "--act-q8")) { o->act_f16 = 0; o->act_f32 = 0; continue; }
+        if (!strcmp(a, "--no-act-q8")) { o->act_f16 = 1; continue; }
         if (!strcmp(a, "--act-f32")) { o->act_f32 = 1; continue; }
         if (!strcmp(a, "--no-act-f32")) { o->act_f32 = 0; continue; }
         if (!strcmp(a, "--kv-f16")) { o->kv_f16 = 1; continue; }
@@ -528,8 +544,10 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-verbose")) o->verbose = !parse_bool(v);
         else if (!strcmp(opt, "--fp16")) o->fp16 = parse_bool(v);
         else if (!strcmp(opt, "--no-fp16")) o->fp16 = !parse_bool(v);
-        else if (!strcmp(opt, "--act-f16")) o->act_f16 = parse_bool(v);
+        else if (!strcmp(opt, "--act-f16")) { int b = parse_bool(v); o->act_f16 = b; if (b) o->act_f32 = 0; }
         else if (!strcmp(opt, "--no-act-f16")) o->act_f16 = !parse_bool(v);
+        else if (!strcmp(opt, "--act-q8")) { int b = parse_bool(v); o->act_f16 = !b; if (b) o->act_f32 = 0; }
+        else if (!strcmp(opt, "--no-act-q8")) o->act_f16 = parse_bool(v);
         else if (!strcmp(opt, "--act-f32")) o->act_f32 = parse_bool(v);
         else if (!strcmp(opt, "--no-act-f32")) o->act_f32 = !parse_bool(v);
         else if (!strcmp(opt, "--kv-f16")) o->kv_f16 = parse_bool(v);
