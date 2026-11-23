@@ -59,6 +59,7 @@ struct lfm_engine {
 };
 
 #define LFM_KV_CHUNK 256
+#define LFM_KV_MIN_CHUNK 64
 
 struct lfm_session {
     lfm_engine *e;

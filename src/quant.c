@@ -855,6 +855,7 @@ void gemm16_q4_0_avx2(int nb, const uint8_t *wqs0, const uint16_t *wd0,
 void dot8_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {
     __m256 sum = _mm256_setzero_ps();
     const __m256i m4 = _mm256_set1_epi8(15);
+#pragma GCC unroll 2
     for (int b = 0; b < nb; b++) {
         const uint8_t *qs = wqs + (size_t)b * 128;
         _mm_prefetch((const char *)(qs + RP_PF_BLK * 128), _MM_HINT_T0);
@@ -863,6 +864,7 @@ void dot8_q4_0_vnni(int nb, const uint8_t *wqs, const uint16_t *wd, const block_
         const int8_t *qa = a[b].qs;
         __m256i acc0 = _mm256_set1_epi32(-8 * (int32_t)a[b].sigma);
         __m256i acc1 = _mm256_setzero_si256();
+#pragma GCC unroll 4
         for (int c = 0; c < 4; c++) {
             __m256i pk = _mm256_loadu_si256((const __m256i *)(qs + c * 32));
             __m256i lo = _mm256_and_si256(pk, m4);
@@ -881,6 +883,7 @@ void dot16_q4_0_vnni(int nb, const uint8_t *wqs0, const uint16_t *wd0,
                      const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]) {
     __m256 sum0 = _mm256_setzero_ps(), sum1 = _mm256_setzero_ps();
     const __m256i m4 = _mm256_set1_epi8(15);
+#pragma GCC unroll 2
     for (int b = 0; b < nb; b++) {
         const uint8_t *qs0 = wqs0 + (size_t)b * 128, *qs1 = wqs1 + (size_t)b * 128;
         _mm_prefetch((const char *)(qs0 + RP_PF_BLK * 128), _MM_HINT_T0);
@@ -894,6 +897,7 @@ void dot16_q4_0_vnni(int nb, const uint8_t *wqs0, const uint16_t *wd0,
         const int8_t *qa = a[b].qs;
         __m256i acc0_l = _mm256_set1_epi32(-8 * (int32_t)a[b].sigma), acc0_h = _mm256_setzero_si256();
         __m256i acc1_l = acc0_l,                                      acc1_h = _mm256_setzero_si256();
+#pragma GCC unroll 4
         for (int c = 0; c < 4; c++) {
             __m256i qal = _mm256_set1_epi32(load_i32(qa + c * 4));
             __m256i qah = _mm256_set1_epi32(load_i32(qa + 16 + c * 4));

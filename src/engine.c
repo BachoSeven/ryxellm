@@ -142,7 +142,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     if (!e) return NULL;
     e->m = m; e->nt = nthreads; e->kv_f16 = 1;
     const char *mtp_fused_env = getenv("LFMX_MTP_FUSED_FFN");
-    e->mtp_fused_ffn = mtp_fused_env && !strcmp(mtp_fused_env, "1");
+    e->mtp_fused_ffn = !mtp_fused_env || strcmp(mtp_fused_env, "0") != 0;
     const char *act_f16_env = getenv("LFMX_ACT_F16");
     e->act_f16 = (act_f16_env && *act_f16_env == '1') ? 1 : 0;
     const char *act_f32_env = getenv("LFMX_ACT_F32");
@@ -449,7 +449,7 @@ static int session_reserve(lfm_session *s, int need) {
             }
         }
     }
-    int mch = (ncap + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
+    int mch = (ncap + LFM_KV_MIN_CHUNK - 1) / LFM_KV_MIN_CHUNK;
     if (mch < 1) mch = 1;
     if (mch > s->max_chunks || !s->attn_part) {
         size_t pbytes = (size_t)mch * c->n_head * (c->head_dim + 2) * sizeof(float);
@@ -1001,6 +1001,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
         if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
         return 0;
     }
+    int norm_q_ready = 0;
     for (int l = 0; l < c->n_layer; l++) {
         if (f->s && f->s->abort_flag &&
             (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
@@ -1013,7 +1014,9 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
         const int tt = trace_on ? (f->s->trace_pos - f->pos0) : 0;
         const float *post_op_w = L->ffn_norm ? L->post_attn_norm : NULL;
         const float *ffn_in_w  = L->ffn_norm ? L->ffn_norm : L->post_attn_norm;
-        ops_norm_quant(f, e->x, E, L->attn_norm); PT(norm_q);
+        int ffn_nq_done = 0;
+        if (!norm_q_ready) { ops_norm_quant(f, e->x, E, L->attn_norm); PT(norm_q); }
+        norm_q_ready = 0;
         if (trace_on) trace_emit_q8(f, gpu_pipe, l, "norm_q8", e->qa + (size_t)tt * f->qstride, E);
         if (c->kind[l] == L_CONV) {
             mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
@@ -1030,7 +1033,15 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             ops_quant(f, b1, E, E); PT(norm_q);
             mm_task t2[] = { { &L->out_proj, b2, E } };
             ops_mm(f, t2, 1); PT(mm_conv);
-            ops_postnorm_res(f, b2, E, post_op_w); PT(postnorm);
+            if (gpu_pipe && !has_trace && (E % QK) == 0 &&
+                lfm_gpu_fused_add_rmsnorm_q8(e->gpu, e->x, E, b2, E, post_op_w, ffn_in_w,
+                                             e->qa, E / QK, f->n, E, c->eps, 1.0f) == 0) {
+                f->qstride = E / QK;
+                ffn_nq_done = 1;
+            } else {
+                ops_postnorm_res(f, b2, E, post_op_w);
+            }
+            PT(postnorm);
         } else if (c->kind[l] == L_GDN) {
             const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
             const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
@@ -1075,7 +1086,14 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             if (pr && gpu_pipe) lfm_gpu_sync(e->gpu);
             PT(mm_conv);
             if (trace_on) trace_emit_f32(f, gpu_pipe, l, "gdn_o", b2 + (size_t)tt * E, E);
-            ops_postnorm_res(f, b2, E, post_op_w);
+            if (gpu_pipe && !has_trace && (E % QK) == 0 &&
+                lfm_gpu_fused_add_rmsnorm_q8(e->gpu, e->x, E, b2, E, post_op_w, ffn_in_w,
+                                             e->qa, E / QK, f->n, E, c->eps, 1.0f) == 0) {
+                f->qstride = E / QK;
+                ffn_nq_done = 1;
+            } else {
+                ops_postnorm_res(f, b2, E, post_op_w);
+            }
             if (pr && gpu_pipe) lfm_gpu_sync(e->gpu);
             PT(postnorm);
             if (trace_on) trace_emit_f32(f, gpu_pipe, l, "post_attn", e->x + (size_t)tt * E, E);
@@ -1157,12 +1175,19 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             if (pr && gpu_pipe) lfm_gpu_sync(e->gpu);
             PT(mm_attn);
             if (trace_on) trace_emit_f32(f, gpu_pipe, l, "attn_o", b0 + (size_t)tt * E, E);
-            ops_postnorm_res(f, b0, E, post_op_w);
+            if (gpu_pipe && !has_trace && (E % QK) == 0 &&
+                lfm_gpu_fused_add_rmsnorm_q8(e->gpu, e->x, E, b0, E, post_op_w, ffn_in_w,
+                                             e->qa, E / QK, f->n, E, c->eps, 1.0f) == 0) {
+                f->qstride = E / QK;
+                ffn_nq_done = 1;
+            } else {
+                ops_postnorm_res(f, b0, E, post_op_w);
+            }
             if (pr && gpu_pipe) lfm_gpu_sync(e->gpu);
             PT(postnorm);
             if (trace_on) trace_emit_f32(f, gpu_pipe, l, "post_attn", e->x + (size_t)tt * E, E);
         }
-        ops_norm_quant(f, e->x, E, ffn_in_w); PT(norm_q);
+        if (!ffn_nq_done) { ops_norm_quant(f, e->x, E, ffn_in_w); PT(norm_q); }
         mm_task t4[] = { { &L->ffn_down, b2, E } };
         if (gpu_pipe && L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
             lfm_gpu_gemm_q4_gate_up_act_async(e->gpu, L->ffn_gate.qs, L->ffn_gate.d,
@@ -1180,13 +1205,34 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             }
             PT(mm_ffn);
         } else {
-            mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
-            ops_mm(f, t3, 2); PT(mm_ffn);
-            ops_act_mul_quant(f, b0, b1, FF, c->ffn_act); PT(silu_q);
-            ops_mm(f, t4, 1); PT(mm_ffn);
+            if (!gpu_pipe && !trace_on && f->n == 1 && e->mtp_fused_ffn &&
+                ops_ffn_gate_up_quant(f, &L->ffn_gate, &L->ffn_up, c->ffn_act, (block_q8 *)b0) == 0) {
+                PT(mm_ffn);
+                block_q8 *saved_qa = e->qa;
+                int saved_qs = f->qstride;
+                e->qa = (block_q8 *)b0;
+                f->qstride = FF / QK;
+                ops_mm(f, t4, 1); PT(mm_ffn);
+                e->qa = saved_qa;
+                f->qstride = saved_qs;
+            } else {
+                mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
+                ops_mm(f, t3, 2); PT(mm_ffn);
+                ops_act_mul_quant(f, b0, b1, FF, c->ffn_act); PT(silu_q);
+                ops_mm(f, t4, 1); PT(mm_ffn);
+            }
         }
         const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
-        ops_postnorm_res_scale(f, b2, E, L->post_ffn_norm, out_scale); PT(postnorm);
+        if (gpu_pipe && !has_trace && (E % QK) == 0 && l + 1 < c->n_layer &&
+            lfm_gpu_fused_add_rmsnorm_q8(e->gpu, e->x, E, b2, E, L->post_ffn_norm,
+                                         f->m->layer[l + 1].attn_norm, e->qa, E / QK,
+                                         f->n, E, c->eps, out_scale) == 0) {
+            f->qstride = E / QK;
+            norm_q_ready = 1;
+            PT(postnorm);
+        } else {
+            ops_postnorm_res_scale(f, b2, E, L->post_ffn_norm, out_scale); PT(postnorm);
+        }
         if (trace_on) {
             trace_emit_f32(f, gpu_pipe, l, "ffn_down", b2 + (size_t)tt * E, E);
             trace_emit_f32(f, gpu_pipe, l, "post_ffn", e->x + (size_t)tt * E, E);

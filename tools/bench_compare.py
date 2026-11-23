@@ -370,17 +370,18 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
                     extra_args=tuple(args.lfmolith_arg),
                 )
             )
-        backends.append(
-            BackendSpec(
-                key="lfmolith",
-                display_name=BACKEND_LABELS["lfmolith"],
-                bench_bin=lfm_bin,
-                server_bin=lfm_bin,
-                commit=commit,
-                env=dict(base_env),
-                extra_args=tuple(args.lfmolith_arg),
+        if getattr(args, "enable_lfmolith", True):
+            backends.append(
+                BackendSpec(
+                    key="lfmolith",
+                    display_name=BACKEND_LABELS["lfmolith"],
+                    bench_bin=lfm_bin,
+                    server_bin=lfm_bin,
+                    commit=commit,
+                    env=dict(base_env),
+                    extra_args=tuple(args.lfmolith_arg),
+                )
             )
-        )
 
     for key, raw_path, extra in (
         ("llama-vulkan", args.vulkan, args.vulkan_arg),
@@ -2071,8 +2072,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-t",
         "--threads",
         type=int,
-        default=14,
-        help="CPU worker thread count; 0 leaves backend default (default: 14)",
+        default=0,
+        help="CPU worker thread count; 0 leaves backend default (default: 0)",
     )
     p.add_argument(
         "--port",
@@ -2162,7 +2163,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     setup_logging(args.verbose)
 
-    if not args.enable_lfmolith:
+    if not args.enable_lfmolith and not args.lfmolith_mtp:
         args.lfmolith = None
 
     out_dir: Path = args.out_dir.expanduser().resolve()

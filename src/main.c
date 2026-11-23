@@ -108,7 +108,7 @@ static void usage_run(FILE *f) {
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --profile, --no-profile Print timing breakdown (default: --no-profile)\n"
@@ -152,7 +152,7 @@ static void usage_chat(FILE *f) {
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
@@ -219,7 +219,7 @@ static void usage_serve(FILE *f) {
         "      --seed UINT64                   RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS    Max context length (default: inherit)\n"
-        "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS          Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin         Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
@@ -240,7 +240,7 @@ static void usage_bench(FILE *f) {
         "      --reps N         Repetitions per depth; reports median (default: 3)\n"
         "      --profile, --no-profile Print per-operator timing breakdown (default: --no-profile)\n\n"
         "Engine Options:\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
@@ -298,7 +298,7 @@ static void usage_debug_tps(FILE *f) {
         "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
         "Engine Options:\n"
         "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 14)\n"
+        "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS       Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin      Pin worker threads to logical CPUs (default: --pin)\n"
         "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
@@ -333,7 +333,7 @@ static int usage_cmd(const char *cmd, FILE *f) {
             "      --ctx inherit|TOKENS  Context size (default: inherit)\n"
             "      --chunk-size N        Override prefill chunk batch size (default: auto)\n"
             "      --batch N             Alias for --chunk-size\n"
-            "  -t N                      CPU worker threads (default: 14)\n"
+            "  -t N                      CPU worker threads (default: 0 = auto)\n"
             "      --gpu | --no-gpu      Enable or disable Intel Level Zero XMX GPU\n"
             "      --gpu-min-n N         Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
             "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
@@ -379,7 +379,7 @@ static int parse_gpu_mode(const char *v) {
 
 static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
     *o = (opts){
-        .threads = 14,
+        .threads = 0,
         .ctx = -1,
         .n = 32,
         .has_n = 0,

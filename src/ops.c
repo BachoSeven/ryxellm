@@ -40,9 +40,14 @@ static inline __m256 exp256_ps(__m256 x) {
     return _mm256_blendv_ps(res, _mm256_set1_ps(INFINITY), _mm256_cmp_ps(x, vmax, _CMP_GT_OQ));
 }
 
+static inline __m256 rcp_nr256_ps(__m256 d) {
+    __m256 r = _mm256_rcp_ps(d);
+    return _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
+}
+
 static inline __m256 silu256_ps(__m256 v) {
     __m256 neg = _mm256_xor_ps(v, _mm256_set1_ps(-0.0f));
-    return _mm256_div_ps(v, _mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg)));
+    return _mm256_mul_ps(v, rcp_nr256_ps(_mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg))));
 }
 
 static inline void quantize_4ymm_q8(__m256 v0, __m256 v1, __m256 v2, __m256 v3, block_q8 *yb) {
@@ -133,7 +138,7 @@ static inline __m256 gelu256_ps(__m256 v) {
     __m256 v2 = _mm256_mul_ps(v, v);
     __m256 poly = _mm256_fmadd_ps(_mm256_set1_ps(0.044715f), v2, _mm256_set1_ps(1.0f));
     __m256 neg2z = _mm256_mul_ps(_mm256_set1_ps(-1.5957691216f), _mm256_mul_ps(v, poly));
-    return _mm256_div_ps(v, _mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg2z)));
+    return _mm256_mul_ps(v, rcp_nr256_ps(_mm256_add_ps(_mm256_set1_ps(1.0f), exp256_ps(neg2z))));
 }
 static inline __m256 softcap256_ps(__m256 x, __m256 vsc, __m256 v_neg2_inv_sc) {
     const __m256 sign_mask = _mm256_set1_ps(-0.0f);
@@ -1613,7 +1618,7 @@ static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const 
 
 typedef struct {
     fw_t *f; const float *q, *gate; float *out;
-    int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate, kv_start;
+    int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate, kv_start, chunk_sz;
     float scale;
 } aj_t;
 
@@ -1804,8 +1809,8 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
             const int hg = idx / j->n_chunks, ch = idx % j->n_chunks;
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
             const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
-            const int kp_lo = j->kv_start + ch * LFM_KV_CHUNK;
-            const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
+            const int kp_lo = j->kv_start + ch * j->chunk_sz;
+            const int kp_hi = kp_lo + j->chunk_sz < kv_end ? kp_lo + j->chunk_sz : kv_end;
             float mc[4], lc[4], acc_c[4][LFM_MAX_HEAD_DIM]; int has = 0;
             attn_chunk_tile_tg1(f, j->a, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->q, j->scale, mc, lc, acc_c, &has);
             for (int r = 0; r < nh; r++) {
@@ -1925,14 +1930,20 @@ void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, f
     const float scale = cf->attn_scale > 0.0f ? cf->attn_scale : 1.0f / sqrtf((float)D);
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
     const int kv_start = (win && kv_end > win) ? kv_end - win : 0;
-    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, scale };
+    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, LFM_KV_CHUNK, scale };
     if (f->kv_limit > 0 && kv_end <= 0) {
         memset(out, 0, sizeof(float) * (size_t)f->n * H * D);
         return;
     }
     if (f->n == 1) {
         const int kv_len = kv_end - kv_start;
-        const int nch = (kv_len + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
+        int chunk_sz = (NG < pool_size(f->e->pool) && D >= 256) ? LFM_KV_MIN_CHUNK : LFM_KV_CHUNK;
+        int nch = (kv_len + chunk_sz - 1) / chunk_sz;
+        if (nch > f->s->max_chunks) {
+            chunk_sz = LFM_KV_CHUNK;
+            nch = (kv_len + chunk_sz - 1) / chunk_sz;
+        }
+        j.chunk_sz = chunk_sz;
         if (nch > 1 && pool_size(f->e->pool) > 1) {
             j.n_chunks = nch;
             pool_run(f->e->pool, attn_tg_decode_job, &j);

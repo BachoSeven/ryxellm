@@ -67,6 +67,9 @@ int lfm_gpu_postnorm_res_scale(lfm_gpu *g, float *x, int ldx, const float *res, 
                                const float *w, int n_tok, int E, float eps, float out_scale);
 int lfm_gpu_postnorm_res(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
                          const float *w, int n_tok, int E, float eps);
+int lfm_gpu_fused_add_rmsnorm_q8(lfm_gpu *g, float *x, int ldx, const float *res, int ld_res,
+                                 const float *post_w, const float *next_w,
+                                 block_q8 *qa, int qstride, int n_tok, int E, float eps, float out_scale);
 int lfm_gpu_quant(lfm_gpu *g, const float *src, int ld_src,
                   block_q8 *qa, int qstride, int n_tok, int K);
 

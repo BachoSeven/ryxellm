@@ -9,6 +9,20 @@
 
 #define ERR(...) do { snprintf(err, cap, __VA_ARGS__); return 1; } while (0)
 
+static void evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *keep1) {
+    const char *env = getenv("LFMX_EVICT_GGUF");
+    if (env && *env == '0') return;
+    if (!g || !g->map || !g->size || !qm || !qm->w || !qm->qs || !qm->d || qm->w == keep1) return;
+    size_t nbytes = (size_t)qm->out * gguf_row_bytes(qm->type, qm->in);
+    if (nbytes < 65536) return;
+    const uint8_t *p = (const uint8_t *)qm->w;
+    const uint8_t *map_lo = g->map, *map_hi = g->map + g->size;
+    if (p < map_lo || p > map_hi || nbytes > (size_t)(map_hi - p)) return;
+    uintptr_t a = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
+    uintptr_t b = ((uintptr_t)(p + nbytes)) & ~(uintptr_t)4095u;
+    if (b > a) madvise((void *)a, (size_t)(b - a), MADV_DONTNEED);
+}
+
 static const gguf_tensor *find(const gguf_tensor *t, int n, const char *name) {
     for (int i = 0; i < n; i++) if (!strcmp(t[i].name, name)) return &t[i];
     return NULL;
@@ -697,6 +711,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         for (int i = 0; i < n_ent; i++)
             repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
     }
+    for (int i = 0; i < n_ent; i++) evict_repacked_qmat(g, ent[i].qm, m->embd);
     free(ent);
 
     {
@@ -766,7 +781,7 @@ static const float *vec_named(const gguf_file *g, const char *name) {
     return (t && t->type == GT_F32) ? (const float *)t->data : NULL;
 }
 
-static int mtp_repack_mats(lfm_mtp *mtp, qmat **mats, int n_mats) {
+static int mtp_repack_mats(lfm_mtp *mtp, const gguf_file *g, const void *keep_emb, qmat **mats, int n_mats) {
     size_t s_qs = 0, s_d = 0, dummy_f16 = 0;
     for (int i = 0; i < n_mats; i++) qmat_accum_bytes(mats[i], &s_qs, &s_d, &dummy_f16);
     size_t qs_b = ((s_qs ? s_qs : 64) + 4095) & ~(size_t)4095;
@@ -798,6 +813,7 @@ static int mtp_repack_mats(lfm_mtp *mtp, qmat **mats, int n_mats) {
         for (int i = 0; i < n_ent; i++)
             repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
     }
+    for (int i = 0; i < n_ent; i++) evict_repacked_qmat(g, ent[i].qm, keep_emb);
     free(ent);
     return 0;
 }
@@ -853,7 +869,7 @@ int lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap
             ERR("qwen35 NextN block missing required tensors");
         }
         qmat *mats[] = { &mtp->eh_proj, &y->q, &y->k, &y->v, &y->o, &y->ffn_gate, &y->ffn_up, &y->ffn_down };
-        if (mtp_repack_mats(mtp, mats, 8) != 0) {
+        if (mtp_repack_mats(mtp, &m->gguf, m->embd, mats, 8) != 0) {
             mtp_close(mtp);
             ERR("out of memory repacking Qwen3.5 NextN weights");
         }
@@ -972,7 +988,7 @@ int lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap
         mats[n_mats++] = &y->ffn_up;
         mats[n_mats++] = &y->ffn_down;
     }
-    if (mtp_repack_mats(mtp, mats, n_mats) != 0) {
+    if (mtp_repack_mats(mtp, &mtp->gguf, emb_t ? emb_t->data : NULL, mats, n_mats) != 0) {
         mtp_close(mtp);
         ERR("out of memory repacking gemma4-assistant weights");
     }
