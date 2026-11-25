@@ -9,24 +9,32 @@
 #define LFM_MAX_HEAD_DIM 512
 
 typedef enum { L_CONV = 0, L_ATTN = 1, L_GDN = 2 } lfm_kind;
-typedef enum { LFM_ACT_SILU = 0, LFM_ACT_GELU_TANH = 1 } lfm_act;
-typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2 } lfm_arch;
+typedef enum { LFM_ACT_SILU = 0, LFM_ACT_GELU_TANH = 1, LFM_ACT_SITU = 2 } lfm_act;
+typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2, ARCH_INKLING2 = 3, ARCH_INKLING2_LOOP = 4 } lfm_arch;
 
 typedef struct {
     lfm_arch arch;
-    int n_embd, n_vocab, n_ff, n_layer, n_ctx;
+    int n_embd, n_vocab, n_vocab_padded, n_ff, n_layer, n_phys_layer, n_ctx;
     int n_head, n_kv_head, head_dim;
     int head_dim_swa;                 /* SWA head_dim when different from global (0 -> head_dim) */
     int rope_dim, rope_dim_swa;       /* rotary dims (0 -> layer head_dim) */
     int conv_k;                       /* short-conv kernel size (7) */
     int n_rope_freqs;                 /* length of rope_freqs.weight (head_dim/2) */
-    lfm_act ffn_act;                  /* gated FFN activation (LFM_ACT_SILU or LFM_ACT_GELU_TANH) */
+    lfm_act ffn_act;                  /* gated FFN activation (LFM_ACT_SILU, LFM_ACT_GELU_TANH, or LFM_ACT_SITU) */
     float attn_scale;                 /* attention QK scale (0 -> default 1/sqrt(D)) */
     float embd_scale;                 /* token embedding multiplier (0 -> 1.0f) */
     float final_logit_softcap;        /* 0 -> disabled, >0 -> cap*tanh(x/cap) */
     int v_norm;                       /* 1 -> per-head RMSNorm without weights on V */
     int ssm_d_state, ssm_n_group, ssm_dt_rank, ssm_d_inner, ssm_conv_channels;
     int nextn_layer;                  /* -1 if none, else GGUF block index of NextN MTP layer */
+    /* Inkling2 / Inkling2-Loop parameters */
+    int n_expert, n_expert_used, n_ff_exp;
+    float expert_weights_scale;
+    float situ_beta, situ_linear_beta;
+    int attn_res_block_size;
+    int n_rel, n_rel_extent, log_scale_floor;
+    float qk_clip, rel_clip, log_scale_alpha;
+    int loop_start, loop_end, loop_count, loop_gate_rank, loop_varying;
     lfm_kind kind[LFM_MAX_LAYERS];
     int window[LFM_MAX_LAYERS];       /* attention layers: 0 = global, else sliding window length */
     int kv_head[LFM_MAX_LAYERS];      /* per-layer KV head count (0 -> n_kv_head) */
@@ -49,8 +57,14 @@ static inline int lfm_layer_kv_head(const lfm_config *c, int l) {
 static inline int lfm_layer_head_dim(const lfm_config *c, int l) {
     return c->head_dim_l[l] > 0 ? c->head_dim_l[l] : c->head_dim;
 }
+static inline int lfm_layer_phys(const lfm_config *c, int il) {
+    int np = c->n_phys_layer > 0 ? c->n_phys_layer : c->n_layer;
+    if (il < np || c->loop_end <= c->loop_start) return il;
+    return c->loop_start + (il - np) % (c->loop_end - c->loop_start);
+}
 
 typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; } qmat;
+typedef struct { const void *w; int in, out, n_exp, type; size_t expert_bytes; } qexps;
 
 typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
@@ -61,6 +75,16 @@ typedef struct {
     const float *ssm_alpha, *ssm_beta, *ssm_dt, *ssm_a, *ssm_norm;
     /* attention layers */
     qmat q, k, v, o, gate; const float *q_norm, *k_norm;
+    /* inkling2 / inkling2_loop */
+    qmat sink_proj, attn_rel, k_conv_proj, v_conv_proj;
+    const float *q_clip, *rel_bias, *rel_clip;
+    const float *k_conv, *v_conv, *attn_post_conv, *ffn_post_conv;
+    const float *q_inp_norm, *k_inp_norm, *v_inp_norm;
+    const float *attn_res_query, *ffn_res_query;
+    const float *ffn_gate_inp, *exp_probs_b;
+    qexps ffn_gate_up_exps, ffn_down_exps;
+    const float *loop_msg_query;
+    const float *loop_ctrl_down[4], *loop_ctrl_gain[4], *loop_ctrl_forget[4];
 } lfm_layer;
 
 typedef enum {
@@ -114,6 +138,7 @@ typedef struct {
     int output_type;
     qmat output_qm;
     const float *out_norm, *rope_freqs;
+    const float *tok_embd_norm, *output_res_query;
     gguf_file gguf;
     int owns_gguf;
     void *repack_slabs[18];

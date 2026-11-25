@@ -15,10 +15,11 @@ struct lfm_tok {
     uint32_t m_mask;
     spec_tok *specs;           /* control/user-defined tokens (type 3 or 4), longest first */
     int n_specs;
-    int32_t bos_id, eos_id, eot_id, im_start_id, im_end_id;
+    int32_t bos_id, eos_id, eot_id, im_start_id, im_end_id, model_end_id;
     int ignore_merges;
     int spm_bpe;               /* 1 = SPM-style raw UTF-8 BPE (gemma4: ' '->U+2581, <0xXX> byte fallback) */
     int single_digit;          /* 1 = qwen35/qwen2: split \p{N} one digit at a time */
+    int gpt4o;                 /* 1 = gpt-4o / inkling2 case-aware regex pre-tokenizer */
     int add_bos;
     uint8_t spec_start[256];   /* first byte bitmap for quick special token match */
     uint16_t b2u[256];         /* GPT-2 byte -> unicode codepoint */
@@ -159,22 +160,27 @@ lfm_tok *lfm_tok_new(const gguf_file *g) {
     char pre[32] = "", tmodel[32] = "";
     gguf_get_str(g, "tokenizer.ggml.pre", pre, sizeof pre);
     gguf_get_str(g, "tokenizer.ggml.model", tmodel, sizeof tmodel);
+    int is_inkling2 = !strcmp(pre, "inkling2");
     t->spm_bpe = (!strcmp(tmodel, "gemma4") || !strcmp(pre, "gemma4"));
-    t->ignore_merges = (!strcmp(pre, "lfm2") || !strcmp(pre, "llama3") || !strcmp(pre, "llama-bpe"));
+    t->gpt4o = (is_inkling2 || !strcmp(pre, "gpt-4o"));
+    t->ignore_merges = (!strcmp(pre, "lfm2") || !strcmp(pre, "llama3") || !strcmp(pre, "llama-bpe") || is_inkling2);
     t->single_digit = (!strcmp(pre, "qwen35") || !strcmp(pre, "qwen2"));
 
     uint32_t u;
     int add_bos = 1;
-    t->bos_id = gguf_get_u32(g, "tokenizer.ggml.bos_token_id", &u) ? (int32_t)u : lookup_str(t, "<|startoftext|>", 15);
+    t->bos_id = gguf_get_u32(g, "tokenizer.ggml.bos_token_id", &u) ? (int32_t)u :
+                (is_inkling2 ? -1 : lookup_str(t, "<|startoftext|>", 15));
     t->eos_id = gguf_get_u32(g, "tokenizer.ggml.eos_token_id", &u) ? (int32_t)u : lookup_str(t, "<|im_end|>", 10);
     t->eot_id = gguf_get_u32(g, "tokenizer.ggml.eot_token_id", &u) ? (int32_t)u : lookup_str(t, "<|endoftext|>", 13);
     t->im_start_id = lookup_str(t, "<|im_start|>", 12);
     t->im_end_id = lookup_str(t, "<|im_end|>", 10);
+    t->model_end_id = lookup_str(t, "<|content_model_end_sampling|>", 30);
     if (gguf_get_bool(g, "tokenizer.ggml.add_bos_token", &add_bos))
         t->add_bos = add_bos;
     else
         t->add_bos = (t->bos_id >= 0);
     if (t->spm_bpe && t->bos_id >= 0) t->add_bos = 1;
+    if (is_inkling2) { t->bos_id = -1; t->add_bos = 0; }
     return t;
 }
 
@@ -190,7 +196,9 @@ int32_t lfm_tok_im_end(const lfm_tok *t) { return t->im_end_id; }
 int32_t lfm_tok_eot(const lfm_tok *t) { return t->eot_id; }
 int     lfm_tok_add_bos(const lfm_tok *t) { return t ? t->add_bos : 0; }
 int lfm_tok_is_eos(const lfm_tok *t, int32_t id) {
-    return id == t->eos_id || (t->eot_id >= 0 && id == t->eot_id) || (t->im_end_id >= 0 && id == t->im_end_id);
+    return id == t->eos_id || (t->eot_id >= 0 && id == t->eot_id) ||
+           (t->im_end_id >= 0 && id == t->im_end_id) ||
+           (t->model_end_id >= 0 && id == t->model_end_id);
 }
 int lfm_tok_is_special(const lfm_tok *t, int32_t id) {
     return id >= 0 && id < t->n_vocab && t->vocab[id].type >= 3;
@@ -217,7 +225,7 @@ static int utf8_next(const char *s, int len, uint32_t *cp) {
     return 1;
 }
 
-enum { CC_NL = 1, CC_WS = 2, CC_L = 3, CC_N = 4, CC_OTHER = 5 };
+enum { CC_NL = 1, CC_WS = 2, CC_L = 3, CC_N = 4, CC_OTHER = 5, CC_M = 6 };
 
 static int classify_cp(uint32_t cp) {
     if (cp == '\r' || cp == '\n') return CC_NL;
@@ -227,6 +235,9 @@ static int classify_cp(uint32_t cp) {
     if (cp >= '0' && cp <= '9') return CC_N;
     if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return CC_L;
     if (cp < 0x80) return CC_OTHER;
+    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F)) return CC_M;
     if (cp == 0xB2 || cp == 0xB3 || cp == 0xB9 || (cp >= 0xBC && cp <= 0xBE) ||
         (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9) ||
         (cp >= 0x0966 && cp <= 0x096F) || (cp >= 0xFF10 && cp <= 0xFF19)) return CC_N;
@@ -236,6 +247,19 @@ static int classify_cp(uint32_t cp) {
         (cp >= 0x3040 && cp <= 0xD7FF) || (cp >= 0xF900 && cp <= 0xFDCF) ||
         (cp >= 0xFDF0 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x1EFFF)) return CC_L;
     return CC_OTHER;
+}
+
+static int match_contraction(const char *s, int len) {
+    if (len >= 2 && s[0] == '\'') {
+        char c1 = s[1] | 32;
+        if (len >= 3) {
+            char c2 = s[2] | 32;
+            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l'))
+                return 3;
+        }
+        if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    }
+    return 0;
 }
 
 /* Matches Llama-3 / LFM2 regex:
@@ -324,6 +348,104 @@ static int next_chunk_len(const char *s, int len, int single_digit) {
         if (last_nl > 0) return last_nl;
         if (off < len) {
             /* \s+(?!\S) vs \s+: if followed by non-whitespace and >1 whitespace char, leave the last space for the next word */
+            int prev = 0, cur = 0;
+            while (cur < off) {
+                uint32_t cp; int n = utf8_next(s + cur, off - cur, &cp);
+                if (cur + n == off) break;
+                cur += n; prev = cur;
+            }
+            if (prev > 0) return prev;
+        }
+        return off;
+    }
+    return n0;
+}
+
+static int is_lm(uint32_t cp) {
+    int cc = classify_cp(cp);
+    return cc == CC_L || cc == CC_M;
+}
+
+static int next_chunk_len_gpt4o(const char *s, int len) {
+    if (len <= 0) return 0;
+    uint32_t cp0; int n0 = utf8_next(s, len, &cp0), cc0 = classify_cp(cp0);
+
+    /* 1 & 2. [^\r\n\p{L}\p{N}]? U* L+ (?:'s|...)? | [^\r\n\p{L}\p{N}]? U+ L* (?:'s|...)? */
+    int w_off = -1;
+    if (is_lm(cp0)) {
+        w_off = 0;
+    } else if (cc0 != CC_NL && cc0 != CC_N && cc0 != CC_L && n0 < len) {
+        uint32_t cp1; utf8_next(s + n0, len - n0, &cp1);
+        if (is_lm(cp1)) w_off = n0;
+    }
+    if (w_off >= 0) {
+        int off = w_off;
+        while (off < len) {
+            uint32_t cp; int n = utf8_next(s + off, len - off, &cp);
+            if (!is_lm(cp) || (cp >= 'a' && cp <= 'z')) break;
+            off += n;
+        }
+        int u_end = off;
+        while (off < len) {
+            uint32_t cp; int n = utf8_next(s + off, len - off, &cp);
+            if (!is_lm(cp) || (cp >= 'A' && cp <= 'Z')) break;
+            off += n;
+        }
+        if (off == u_end) {
+            /* Alt 1 (U* L+) backtracks U* to the last contiguous non-(A-Z) run if any */
+            int p = w_off, last_l_end = -1;
+            while (p < u_end) {
+                uint32_t cp; int n = utf8_next(s + p, u_end - p, &cp);
+                if (!(cp >= 'A' && cp <= 'Z')) last_l_end = p + n;
+                p += n;
+            }
+            if (last_l_end > w_off) off = last_l_end;
+        }
+        off += match_contraction(s + off, len - off);
+        return off;
+    }
+
+    /* 3. \p{N}{1,3} */
+    if (cc0 == CC_N) {
+        int off = n0, cnt = 1;
+        while (cnt < 3 && off < len) {
+            uint32_t cp; int n = utf8_next(s + off, len - off, &cp);
+            if (classify_cp(cp) != CC_N) break;
+            off += n; cnt++;
+        }
+        return off;
+    }
+
+    /* 4.  ?[^\s\p{L}\p{N}]+[\r\n/]* */
+    if (cc0 == CC_OTHER || cc0 == CC_M || (s[0] == ' ' && n0 < len)) {
+        int off = (s[0] == ' ') ? 1 : 0;
+        uint32_t cp; int n = utf8_next(s + off, len - off, &cp);
+        int cc = classify_cp(cp);
+        if (off < len && (cc == CC_OTHER || cc == CC_M)) {
+            off += n;
+            while (off < len) {
+                n = utf8_next(s + off, len - off, &cp);
+                cc = classify_cp(cp);
+                if (cc != CC_OTHER && cc != CC_M) break;
+                off += n;
+            }
+            while (off < len && (s[off] == '\r' || s[off] == '\n' || s[off] == '/')) off++;
+            return off;
+        }
+    }
+
+    /* 5, 6, 7. Whitespace & newlines: \s*[\r\n]+ | \s+(?!\S) | \s+ */
+    if (cc0 == CC_WS || cc0 == CC_NL) {
+        int off = 0, last_nl = 0;
+        while (off < len) {
+            uint32_t cp; int n = utf8_next(s + off, len - off, &cp);
+            int cc = classify_cp(cp);
+            if (cc != CC_WS && cc != CC_NL) break;
+            off += n;
+            if (cc == CC_NL) last_nl = off;
+        }
+        if (last_nl > 0) return last_nl;
+        if (off < len) {
             int prev = 0, cur = 0;
             while (cur < off) {
                 uint32_t cp; int n = utf8_next(s + cur, off - cur, &cp);
@@ -511,7 +633,8 @@ static int encode_plain(const lfm_tok *t, const char *s, int len, int32_t *out, 
     if (t->spm_bpe) return encode_plain_spm(t, s, len, out, cap, n_out);
     int off = 0;
     while (off < len) {
-        int clen = next_chunk_len(s + off, len - off, t->single_digit);
+        int clen = t->gpt4o ? next_chunk_len_gpt4o(s + off, len - off)
+                            : next_chunk_len(s + off, len - off, t->single_digit);
         if (clen <= 0) clen = 1;
         if (encode_chunk(t, s + off, clen, out, cap, n_out) < 0) return -1;
         off += clen;

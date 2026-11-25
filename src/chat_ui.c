@@ -1270,16 +1270,22 @@ lfm_chat_style model_chat_style(const lfm_model *m) {
     if (!m) return LFM_CHAT_CHATML;
     if (m->cfg.arch == ARCH_GEMMA4) return LFM_CHAT_GEMMA4;
     if (m->cfg.arch == ARCH_QWEN35) return LFM_CHAT_QWEN35;
+    if (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP) return LFM_CHAT_INKLING2;
     return LFM_CHAT_CHATML;
 }
 
 const char *chat_user_open(const lfm_chat_fmt *fmt) {
-    return (fmt && fmt->style == LFM_CHAT_GEMMA4) ? "<|turn>user\n" : "<|im_start|>user\n";
+    if (fmt && fmt->style == LFM_CHAT_GEMMA4) return "<|turn>user\n";
+    if (fmt && fmt->style == LFM_CHAT_INKLING2) return "<|message_user|><|content_text|>";
+    return "<|im_start|>user\n";
 }
 
 const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think) {
     if (fmt && fmt->style == LFM_CHAT_GEMMA4) {
         return think ? fmt->think_open : NULL;
+    }
+    if (fmt && fmt->style == LFM_CHAT_INKLING2) {
+        return "<|message_model|>";
     }
     if (fmt && fmt->style == LFM_CHAT_QWEN35) {
         return think ? "<|im_start|>assistant\n<think>\n"
@@ -1293,6 +1299,9 @@ const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think) {
     if (fmt && fmt->style == LFM_CHAT_GEMMA4) {
         return think ? "<turn|>\n<|turn>model\n"
                      : "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+    }
+    if (fmt && fmt->style == LFM_CHAT_INKLING2) {
+        return "<|end_message|><|message_model|>";
     }
     if (fmt && fmt->style == LFM_CHAT_QWEN35) {
         return think ? "<|im_end|>\n<|im_start|>assistant\n<think>\n"
@@ -1474,7 +1483,7 @@ static void *chat_worker_fn(void *arg) {
     lfm_sbuf tc_buf;
     lfm_sbuf_init(&tc_buf);
     lfm_sbuf_puts(&tc_buf, "");
-    int w_in_think = (w->fmt->style == LFM_CHAT_GEMMA4) ? 0 : w->think;
+    int w_in_think = (w->fmt->style == LFM_CHAT_GEMMA4 || w->fmt->style == LFM_CHAT_INKLING2) ? 0 : w->think;
     char think_tail[64] = { 0 };
     int think_tail_len = 0;
     int aborted_mid_tool = 0;
@@ -1598,7 +1607,7 @@ static void *chat_worker_fn(void *arg) {
         }
 
         char buf[256];
-        int bl = lfm_tok_decode(w->tk, tok, 1, buf, sizeof buf);
+        int bl = lfm_tok_decode(w->tk, tok, w->fmt->style == LFM_CHAT_INKLING2 ? 0 : 1, buf, sizeof buf);
         if (bl < 0) bl = 0;
         buf[bl] = 0;
 
@@ -1816,6 +1825,13 @@ static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_nod
             fputs("\033[2m", stdout);
             fputs(fmt->think_open, stdout);
         }
+    } else if (fmt->style == LFM_CHAT_INKLING2) {
+        for (int pi = 0; pi < ev->n_tools; pi++) {
+            fprintf(stdout, "<|message_tool|>%s<|content_text|>%s<|end_message|>",
+                    ev->tools[pi].tc.func_name ? ev->tools[pi].tc.func_name : "",
+                    ev->tools[pi].resp ? ev->tools[pi].resp : "");
+        }
+        fputs("<|message_model|>", stdout);
     } else if (fmt->style == LFM_CHAT_QWEN35) {
         fputs("<|im_end|>\n<|im_start|>user\n", stdout);
         for (int pi = 0; pi < ev->n_tools; pi++) {
@@ -1882,7 +1898,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         ui->t0 = ev->d0;
         ui->t1 = ev->d1;
         double pp_speed0 = (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0;
-        int init_think = (ui->fmt->style == LFM_CHAT_GEMMA4) ? 0 : ui->think;
+        int init_think = (ui->fmt->style == LFM_CHAT_GEMMA4 || ui->fmt->style == LFM_CHAT_INKLING2) ? 0 : ui->think;
         streamer_init(&r->st, stdout, ui->tty, init_think, ui->raw, ui->pp_toks, pp_speed0,
                       ui->ctx, ui_get_pos, &ui->ui_ctx_pos, ui->t1);
         streamer_set_think_tags(&r->st, ui->fmt->think_open, ui->fmt->think_close);
@@ -2253,7 +2269,21 @@ int cmd_chat(lfm_model *m, const opts *o) {
     }
     int has_tools = (o->tools && !strcmp(o->tools, "read"));
     cs.r.has_tools = has_tools;
-    if ((fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
+    if (fmt.style == LFM_CHAT_INKLING2) {
+        if (has_tools) {
+            feed_text(s, tk, "<|message_system|>tool_declare<|content_xml|>", NULL, &sp, &cs);
+            feed_text(s, tk, tools_read_schema_for_style(fmt.style), NULL, &sp, &cs);
+            feed_text(s, tk, "<|end_message|>", NULL, &sp, &cs);
+        }
+        if (o->system && *o->system) {
+            feed_text(s, tk, "<|message_system|><|content_text|>", NULL, &sp, &cs);
+            feed_text(s, tk, o->system, NULL, &sp, &cs);
+            feed_text(s, tk, "<|end_message|>", NULL, &sp, &cs);
+        }
+        feed_text(s, tk, "<|message_system|><|content_text|>Thinking effort level: ", NULL, &sp, &cs);
+        feed_text(s, tk, think ? "0.9" : "0", NULL, &sp, &cs);
+        feed_text(s, tk, "<|end_message|>", NULL, &sp, &cs);
+    } else if ((fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
         char sys_open[32];
         snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
         feed_text(s, tk, sys_open, NULL, &sp, &cs);

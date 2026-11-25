@@ -480,6 +480,135 @@ static int build_gemma4_prompt(const char *sys_prompt, const jval *tools, const 
     return 0;
 }
 
+static int build_inkling2_prompt(const char *sys_prompt, const jval *tools, const jval *messages, int think,
+                                 sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
+                                 int *gen_in_think_out) {
+    (void)imgs;
+    int n_msgs = j_arr_len(messages);
+    if (n_msgs == 0) return -1;
+    if (prefix_chars_out) *prefix_chars_out = 0;
+    if (gen_in_think_out) *gen_in_think_out = 0;
+
+    if (tools && tools->type == json_type_array) {
+        const struct json_array_s *ta = (const struct json_array_s *)tools->payload;
+        if (ta->length > 0) {
+            sbuf_puts(prompt_out, "<|message_system|>tool_declare<|content_xml|>[");
+            int first = 1;
+            for (const struct json_array_element_s *e = ta->start; e; e = e->next) {
+                const jval *el = e->value;
+                if (!el || el->type != json_type_object) continue;
+                const jval *fn = j_get(el, "function");
+                if (!fn || fn->type != json_type_object) fn = el;
+                const char *name = j_str(j_get(fn, "name"), NULL);
+                if (!name || !*name) continue;
+                const char *desc = j_str(j_get(fn, "description"), "");
+                const jval *params = j_get(fn, "parameters");
+                const char *ttype = j_str(j_get(el, "type"), "function");
+                if (!first) sbuf_puts(prompt_out, ",");
+                first = 0;
+                sbuf_puts(prompt_out, "{\"description\":");
+                sbuf_append_json_str(prompt_out, desc, strlen(desc));
+                sbuf_puts(prompt_out, ",\"name\":");
+                sbuf_append_json_str(prompt_out, name, strlen(name));
+                sbuf_puts(prompt_out, ",\"parameters\":");
+                if (params && params->type == json_type_object) sbuf_append_jval(prompt_out, params);
+                else sbuf_puts(prompt_out, "{}");
+                sbuf_puts(prompt_out, ",\"type\":");
+                sbuf_append_json_str(prompt_out, ttype, strlen(ttype));
+                sbuf_puts(prompt_out, "}");
+            }
+            sbuf_puts(prompt_out, "]<|end_message|>");
+        }
+    }
+
+    int effort_emitted = 0;
+    int first_is_sys = 0;
+    const jval *m0 = j_arr_get(messages, 0);
+    if (m0 && m0->type == json_type_object) {
+        const char *r0 = j_str(j_get(m0, "role"), "");
+        if (!strcmp(r0, "system") || !strcmp(r0, "developer")) first_is_sys = 1;
+    }
+    if (!first_is_sys && sys_prompt && *sys_prompt) {
+        sbuf_puts(prompt_out, "<|message_system|><|content_text|>");
+        sbuf_puts(prompt_out, sys_prompt);
+        sbuf_puts(prompt_out, "<|end_message|>");
+        if (prefix_chars_out) *prefix_chars_out = prompt_out->len;
+    }
+
+    for (int i = 0; i < n_msgs; i++) {
+        if (i == n_msgs - 1 && i > 0 && prefix_chars_out) *prefix_chars_out = prompt_out->len;
+        const jval *msg = j_arr_get(messages, i);
+        if (!msg || msg->type != json_type_object) return -1;
+        const char *role = j_str(j_get(msg, "role"), "user");
+        if (!strcmp(role, "developer")) role = "system";
+
+        if (!effort_emitted && strcmp(role, "system") != 0) {
+            sbuf_printf(prompt_out, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>",
+                        think ? "0.9" : "0");
+            effort_emitted = 1;
+        }
+
+        if (!strcmp(role, "system")) {
+            sbuf_puts(prompt_out, "<|message_system|><|content_text|>");
+            if (append_message_content(prompt_out, j_get(msg, "content")) != 0) return -1;
+            sbuf_puts(prompt_out, "<|end_message|>");
+        } else if (!strcmp(role, "user")) {
+            sbuf_puts(prompt_out, "<|message_user|><|content_text|>");
+            if (append_message_content(prompt_out, j_get(msg, "content")) != 0) return -1;
+            sbuf_puts(prompt_out, "<|end_message|>");
+        } else if (!strcmp(role, "tool")) {
+            const char *tname = j_str(j_get(msg, "name"), "");
+            sbuf_printf(prompt_out, "<|message_tool|>%s<|content_text|>", tname);
+            if (append_message_content(prompt_out, j_get(msg, "content")) != 0) return -1;
+            sbuf_puts(prompt_out, "<|end_message|>");
+        } else if (!strcmp(role, "assistant")) {
+            const jval *reasoning = j_get(msg, "reasoning_content");
+            if (!reasoning) reasoning = j_get(msg, "thinking");
+            if (reasoning && reasoning->type == json_type_string && j_slen(reasoning) > 0) {
+                sbuf_puts(prompt_out, "<|message_model|><|content_thinking|>");
+                sbuf_append(prompt_out, j_str(reasoning, ""), j_slen(reasoning));
+                sbuf_puts(prompt_out, "<|end_message|>");
+            }
+            const jval *tcs = j_get(msg, "tool_calls");
+            int has_tcs = (j_arr_len(tcs) > 0);
+            sbuf ac; sbuf_init(&ac); sbuf_puts(&ac, "");
+            if (append_message_content(&ac, j_get(msg, "content")) != 0) { sbuf_free(&ac); return -1; }
+            if (ac.len > 0 || (!has_tcs && (!reasoning || j_slen(reasoning) == 0))) {
+                sbuf_puts(prompt_out, "<|message_model|><|content_text|>");
+                sbuf_append(prompt_out, ac.data, ac.len);
+                sbuf_puts(prompt_out, "<|end_message|>");
+            }
+            sbuf_free(&ac);
+            if (has_tcs) {
+                const struct json_array_s *ta = (const struct json_array_s *)tcs->payload;
+                for (const struct json_array_element_s *te = ta->start; te; te = te->next) {
+                    const jval *tc = te->value;
+                    if (!tc || tc->type != json_type_object) continue;
+                    const jval *fn = j_get(tc, "function");
+                    const char *name = fn ? j_str(j_get(fn, "name"), NULL) : j_str(j_get(tc, "name"), NULL);
+                    if (!name || !*name) continue;
+                    const jval *av = fn ? j_get(fn, "arguments") : j_get(tc, "arguments");
+                    sbuf_printf(prompt_out, "<|message_model|>%s<|content_invoke_tool_json|>{\"name\":", name);
+                    sbuf_append_json_str(prompt_out, name, strlen(name));
+                    sbuf_puts(prompt_out, ",\"args\":");
+                    if (av && av->type == json_type_object) sbuf_append_jval(prompt_out, av);
+                    else if (av && av->type == json_type_string && j_str(av, NULL) && j_str(av, "")[0] == '{')
+                        sbuf_append(prompt_out, j_str(av, ""), j_slen(av));
+                    else sbuf_puts(prompt_out, "{}");
+                    sbuf_puts(prompt_out, "}<|end_message|>");
+                }
+            }
+            sbuf_puts(prompt_out, "<|content_model_end_sampling|>");
+        }
+    }
+    if (!effort_emitted) {
+        sbuf_printf(prompt_out, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>",
+                    think ? "0.9" : "0");
+    }
+    sbuf_puts(prompt_out, "<|message_model|>");
+    return 0;
+}
+
 int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const jval *root, const jval *messages, int think,
                                   sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
                                   int *gen_in_think_out) {
@@ -490,6 +619,9 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
     const jval *tools = root ? j_get(root, "tools") : NULL;
     if (style == LFM_CHAT_GEMMA4) {
         return build_gemma4_prompt(sys_prompt, tools, messages, think, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
+    }
+    if (style == LFM_CHAT_INKLING2) {
+        return build_inkling2_prompt(sys_prompt, tools, messages, think, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
     }
     if (gen_in_think_out) *gen_in_think_out = think ? 1 : 0;
 
@@ -809,6 +941,7 @@ int parse_one_tool_call(const char *body, size_t body_len, const jval *root,
                     sbuf_puts(&out->name, nm);
                     const jval *av = (fn && fn->type == json_type_object) ? j_get(fn, "arguments") : j_get(jo, "arguments");
                     if (!av) av = j_get(jo, "parameters");
+                    if (!av) av = j_get(jo, "args");
                     if (av && av->type == json_type_string && j_str(av, NULL)) {
                         sbuf_append(&out->arguments, j_str(av, ""), j_slen(av));
                     } else if (av && av->type == json_type_object) {

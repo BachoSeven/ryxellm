@@ -1726,6 +1726,36 @@ void streamer_write(chat_streamer *st, const char *raw_buf, int raw_len) {
                 }
             }
 
+            /* Strip Inkling-2 framing tags outside thinking */
+            if (!st->in_think && !strcmp(topen, "<|content_thinking|>")) {
+                static const char *const ink_tags[4] = {
+                    "<|message_model|>", "<|content_text|>", "<|end_message|>", "<|content_model_end_sampling|>"
+                };
+                int matched_ink = 0;
+                for (int ti = 0; ti < 4; ti++) {
+                    int tl = (int)strlen(ink_tags[ti]);
+                    if ((end - p >= tl) && !strncmp(p, ink_tags[ti], (size_t)tl)) {
+                        p += tl;
+                        matched_ink = 1;
+                        break;
+                    }
+                    if ((end - p < tl) && !strncmp(p, ink_tags[ti], (size_t)(end - p))) {
+                        int defer = (int)(end - p);
+                        if (defer < (int)sizeof(st->pending)) {
+                            memcpy(st->pending, p, (size_t)defer);
+                            st->n_pending = defer;
+                            p = end;
+                            matched_ink = 1;
+                            break;
+                        }
+                    }
+                }
+                if (matched_ink) {
+                    if (p == end) break;
+                    continue;
+                }
+            }
+
             /* If inside thinking and !raw */
             if (st->in_think && !st->raw && st->tty) {
                 const char *ct = strstr(p, tclose);

@@ -453,11 +453,41 @@ static void test_dynamic_tool_params(void) {
     free(big);
 }
 
+static void test_inkling2_chat_fmt(void) {
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(LFM_CHAT_INKLING2, &fmt);
+    CHECK(fmt.style == LFM_CHAT_INKLING2);
+    CHECK(!strcmp(fmt.asst_role, "model"));
+    CHECK(!strcmp(fmt.think_open, "<|content_thinking|>"));
+    CHECK(!strcmp(fmt.think_close, "<|end_message|>"));
+    CHECK(!strcmp(fmt.tool_open, "<|content_invoke_tool_json|>"));
+    CHECK(!strcmp(fmt.tool_close, "<|end_message|>"));
+
+    const char *schema = tools_read_schema_for_style(LFM_CHAT_INKLING2);
+    CHECK(schema && schema[0] == '[');
+    CHECK(strstr(schema, "\"name\":\"read_file\"") != NULL);
+
+    tool_call tc = {0};
+    const char *raw = "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"src/main.c\",\"start_line\":10}}<|end_message|>";
+    CHECK(tools_parse_call(raw, &tc) == 1);
+    CHECK(tc.func_name && !strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/main.c"));
+    CHECK(!strcmp(tool_get_param(&tc, "start_line", ""), "10"));
+    tool_call_free(&tc);
+
+    const char *partial = "<|content_invoke_tool_json|>{\"name\":\"glob_files\",\"args\":{\"pattern\":\"*.c\"";
+    CHECK(tools_parse_streaming(partial, &tc) == 1);
+    CHECK(tc.func_name && !strcmp(tc.func_name, "glob_files"));
+    CHECK(!strcmp(tool_get_param(&tc, "pattern", ""), "*.c"));
+    tool_call_free(&tc);
+}
+
 int main(void) {
     test_schema();
     test_parse();
     test_exec_read_file();
     test_exec_glob();
+    test_inkling2_chat_fmt();
     test_exec_grep();
     test_gemma4_tools_and_fmt();
     test_qwen35_tools_and_fmt();

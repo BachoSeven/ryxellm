@@ -62,6 +62,13 @@ static const char *READ_TOOLS_SCHEMA_QWEN35 =
 "- You MUST NOT include any other text in the response if you call a function\n"
 "</IMPORTANT>";
 
+static const char *READ_TOOLS_SCHEMA_INKLING2 =
+"["
+"{\"description\":\"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\",\"type\":\"integer\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"},\"start_line\":{\"description\":\"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"description\":\"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\",\"name\":\"glob_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum number of files to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Base directory to search in (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob pattern to match file paths\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"description\":\"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\",\"name\":\"grep_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum matches to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Directory or file path to search in (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Search pattern or regular expression (e.g. '^#+' for markdown headers)\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}"
+"]";
+
 const char *tools_read_schema(void) {
     return READ_TOOLS_SCHEMA;
 }
@@ -69,6 +76,7 @@ const char *tools_read_schema(void) {
 const char *tools_read_schema_for_style(lfm_chat_style style) {
     if (style == LFM_CHAT_GEMMA4) return READ_TOOLS_SCHEMA_GEMMA4;
     if (style == LFM_CHAT_QWEN35) return READ_TOOLS_SCHEMA_QWEN35;
+    if (style == LFM_CHAT_INKLING2) return READ_TOOLS_SCHEMA_INKLING2;
     return READ_TOOLS_SCHEMA;
 }
 
@@ -85,6 +93,17 @@ void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
         fmt->tool_open = "<|tool_call>";
         fmt->tool_close = "<tool_call|>";
         fmt->tool_resp_yield = "<|tool_response>";
+    } else if (style == LFM_CHAT_INKLING2) {
+        fmt->style = LFM_CHAT_INKLING2;
+        fmt->turn_open_fmt = "<|message_%s|><|content_text|>";
+        fmt->turn_close = "<|end_message|>";
+        fmt->asst_role = "model";
+        fmt->think_sys_marker = "Thinking effort level: 0.9";
+        fmt->think_open = "<|content_thinking|>";
+        fmt->think_close = "<|end_message|>";
+        fmt->tool_open = "<|content_invoke_tool_json|>";
+        fmt->tool_close = "<|end_message|>";
+        fmt->tool_resp_yield = NULL;
     } else if (style == LFM_CHAT_QWEN35) {
         fmt->style = LFM_CHAT_QWEN35;
         fmt->turn_open_fmt = "<|im_start|>%s\n";
@@ -528,9 +547,143 @@ int tools_gemma4_call_to_json(const char *body, size_t body_len,
     return 1;
 }
 
+static const char *skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *parse_json_str(const char *p, const char *end, char *out, size_t cap, size_t *len_out) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    size_t len = 0;
+    while (p < end && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && p < end) {
+            char e = *p++;
+            switch (e) {
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            default: c = e; break;
+            }
+        }
+        if (out && len + 1 < cap) out[len] = c;
+        len++;
+    }
+    if (out && cap > 0) out[len < cap ? len : cap - 1] = 0;
+    if (len_out) *len_out = len < cap ? len : (cap > 0 ? cap - 1 : 0);
+    if (p >= end || *p != '"') return NULL;
+    return p + 1;
+}
+
+static const char *skip_json_val(const char *p, const char *end) {
+    p = skip_ws(p, end);
+    if (p >= end) return p;
+    if (*p == '"') {
+        p++;
+        while (p < end && *p != '"') {
+            if (*p == '\\' && p + 1 < end) p += 2;
+            else p++;
+        }
+        return p < end ? p + 1 : end;
+    }
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = (open == '{') ? '}' : ']';
+        int depth = 0, in_str = 0;
+        while (p < end) {
+            if (in_str) {
+                if (*p == '\\' && p + 1 < end) p += 2;
+                else { if (*p == '"') in_str = 0; p++; }
+            } else {
+                if (*p == '"') in_str = 1;
+                else if (*p == open) depth++;
+                else if (*p == close && --depth == 0) return p + 1;
+                p++;
+            }
+        }
+        return end;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static int parse_inkling2_json(const char *text, int streaming, tool_call *call) {
+    const char *tag = strstr(text, "<|content_invoke_tool_json|>");
+    const char *p = tag ? tag + 28 : text;
+    const char *end = p + strlen(p);
+    if (tag) {
+        const char *em = strstr(p, "<|end_message|>");
+        if (em) end = em;
+        else if (!streaming) return 0;
+    }
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') return 0;
+    p++;
+    int has_close = 0;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end) break;
+        if (*p == '}') { has_close = 1; break; }
+        if (*p == ',') { p++; continue; }
+        char key[128]; size_t klen = 0;
+        const char *np = parse_json_str(p, end, key, sizeof key, &klen);
+        if (!np) break;
+        p = skip_ws(np, end);
+        if (p >= end || *p != ':') break;
+        p = skip_ws(p + 1, end);
+        if (p >= end) break;
+        if (!strcmp(key, "name")) {
+            char fn[256]; size_t flen = 0;
+            const char *vp = parse_json_str(p, end, fn, sizeof fn, &flen);
+            if (!vp) break;
+            if (flen > 0) tool_call_set_func(call, fn, flen);
+            p = vp;
+        } else if (!strcmp(key, "args") && *p == '{') {
+            p++;
+            while (p < end) {
+                p = skip_ws(p, end);
+                if (p >= end) break;
+                if (*p == '}') { p++; break; }
+                if (*p == ',') { p++; continue; }
+                char pk[128]; size_t pklen = 0;
+                const char *kp = parse_json_str(p, end, pk, sizeof pk, &pklen);
+                if (!kp) break;
+                p = skip_ws(kp, end);
+                if (p >= end || *p != ':') break;
+                p = skip_ws(p + 1, end);
+                if (p >= end) break;
+                if (*p == '"') {
+                    char *vbuf = malloc((size_t)(end - p) + 1);
+                    if (!vbuf) break;
+                    size_t vlen = 0;
+                    const char *vp = parse_json_str(p, end, vbuf, (size_t)(end - p) + 1, &vlen);
+                    if (vp || streaming) tool_call_add_param(call, pk, pklen, vbuf, vlen);
+                    free(vbuf);
+                    if (!vp) break;
+                    p = vp;
+                } else {
+                    const char *vp = skip_json_val(p, end);
+                    if (vp > p) tool_call_add_param(call, pk, pklen, p, (size_t)(vp - p));
+                    p = vp;
+                }
+            }
+        } else {
+            p = skip_json_val(p, end);
+        }
+    }
+    if (!call->func_name || !call->func_name[0]) return 0;
+    return (streaming || has_close) ? 1 : 0;
+}
+
 int tools_parse_call(const char *text, tool_call *call) {
     tool_call_free(call);
     if (!text || !call) return 0;
+    const char *ink = strstr(text, "<|content_invoke_tool_json|>");
+    if (ink) {
+        return parse_inkling2_json(ink, 0, call);
+    }
     const char *g4 = strstr(text, "<|tool_call>");
     if (g4) {
         return parse_gemma4_dsl(g4, strlen(g4), 0, call, NULL, 0);
@@ -605,6 +758,10 @@ int tools_parse_call(const char *text, tool_call *call) {
 int tools_parse_streaming(const char *text, tool_call *call) {
     tool_call_free(call);
     if (!text || !call) return 0;
+    const char *ink = strstr(text, "<|content_invoke_tool_json|>");
+    if (ink || (text[0] == '{' && strstr(text, "\"name\""))) {
+        return parse_inkling2_json(ink ? ink : text, 1, call);
+    }
     const char *g4 = strstr(text, "<|tool_call>");
     if (g4 || !strncmp(text, "call:", 5)) {
         const char *s = g4 ? g4 : text;

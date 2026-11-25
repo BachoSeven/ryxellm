@@ -163,5 +163,42 @@ int main(void) {
 
         lfm_tok_free(tk); gguf_close(&g); remove(spath);
     }
+
+    /* Inkling-2 (GPT4O pre-tokenizer, ignore_merges=1, no BOS, <|content_model_end_sampling|> EOS) */
+    {
+        const char *ipath = "/tmp/lfmx_tok_ink_test.gguf";
+        const char *ivoc[] = {
+            "<|end_message|>", "<|content_model_end_sampling|>", "<|message_user|>", "<|content_text|>",
+            "c", "a", "m", "e", "l", "C", "s", "H", "T", "M", "L", "I", "t", "'", "\xc4\xa0", "1", "2", "3", "4", "/",
+            "camel", "Case", "HTML", "It", "'s", "123", "//"
+        };
+        const int nv = (int)(sizeof ivoc / sizeof *ivoc);
+        FILE *f = fopen(ipath, "wb");
+        fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, 0); w64(f, 6);
+        wstr(f, "tokenizer.ggml.model"); w32(f, GV_STR); wstr(f, "gpt2");
+        wstr(f, "tokenizer.ggml.pre"); w32(f, GV_STR); wstr(f, "inkling2");
+        wstr(f, "tokenizer.ggml.eos_token_id"); w32(f, GV_U32); w32(f, 0);
+        wstr(f, "tokenizer.ggml.eot_token_id"); w32(f, GV_U32); w32(f, 0);
+        wstr(f, "tokenizer.ggml.tokens"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, (uint64_t)nv);
+        for (int i = 0; i < nv; i++) wstr(f, ivoc[i]);
+        wstr(f, "tokenizer.ggml.token_type"); w32(f, GV_ARR); w32(f, GV_I32); w64(f, (uint64_t)nv);
+        for (int i = 0; i < nv; i++) w32(f, i < 4 ? 3 : 1);
+        char pad[32] = { 0 }; fwrite(pad, 1, sizeof pad, f);
+        fclose(f);
+
+        CHECK_MSG(gguf_open(&g, ipath, err, sizeof err) == 0, "%s", err);
+        tk = lfm_tok_new(&g);
+        CHECK(tk != NULL);
+        CHECK(lfm_tok_bos(tk) == -1 && lfm_tok_add_bos(tk) == 0 && lfm_tok_eos(tk) == 0);
+        CHECK(lfm_tok_is_eos(tk, 0) && lfm_tok_is_eos(tk, 1));
+
+        const char *imsg = "<|message_user|><|content_text|>camelCase HTML 1234//<|end_message|><|content_model_end_sampling|>";
+        n = lfm_tok_encode(tk, imsg, -1, 1, ids, 64);
+        /* <|message_user|>(2), <|content_text|>(3), camel(24), Case(25), ' '(18), H,T,M,L(11..14), ' '(18), 123(29), 4(22), //(30), <|end_message|>(0), <|content_model_end_sampling|>(1) */
+        CHECK_MSG(n == 15, "inkling2 encoded n=%d (expected 15)", n);
+        CHECK(ids[0] == 2 && ids[1] == 3 && ids[2] == 24 && ids[3] == 25);
+        CHECK(ids[10] == 29 && ids[11] == 22 && ids[12] == 30 && ids[13] == 0 && ids[14] == 1);
+        lfm_tok_free(tk); gguf_close(&g); remove(ipath);
+    }
     DONE("test_tok");
 }
