@@ -40,11 +40,11 @@ Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`Inkling-2-Mini-IQ
 
 | Backend | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `tg64` (tok/s) |
 |---|---:|---:|---:|---:|
-| **`lfmolith` GPU (`--gpu --act-f16`)** | 13.05 | 48.69 | 91.63 | 14.57 |
+| **`lfmolith` GPU (`--gpu --act-f16`)** | 32.71 | 48.22 | 78.33 | 12.94 |
 | **`lfmolith` CPU (`--no-gpu`)** | **35.13** | 41.34 | 39.66 | **14.58** |
 | `llama.cpp` (SYCL) | 22.34 | **78.39** | **106.55** | 6.72 |
 
-`lfmolith` delivers **2.17x** higher decode (`tg64`) throughput than `llama.cpp` SYCL and **1.57x** faster small-batch `pp16` on CPU.
+`lfmolith` delivers **~1.9x–2.2x** higher decode (`tg64`) throughput than `llama.cpp` SYCL and **1.46x–1.57x** faster small-batch `pp16` (auto-dispatched to CPU via default `gpu_min_n = 96` for `inkling2` / `inkling2_loop` MoE).
 
 ## Build, test, run
 
