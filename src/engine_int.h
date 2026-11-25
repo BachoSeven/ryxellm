@@ -52,6 +52,10 @@ struct lfm_engine {
     float *tmp;                /* [nt][E] row dequant scratch for the head */
     float *ink_buf;            /* Inkling2 / Inkling2-Loop per-chunk scratch */
     size_t ink_buf_bytes;
+    int ink_is_gpu;
+    void *moe_stage;           /* <= 128 MiB USM host staging buffer for hybrid MoE */
+    size_t moe_stage_bytes;
+    int moe_stage_is_gpu;
     int prof_on;
     struct { double assistant, assistant_head, verify, verify_head; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
     struct {
@@ -169,6 +173,7 @@ void ops_ink_clip_tau(fw_t *f, float *cur, int dim, int n_heads, const float *sc
 void ops_ink_kv_store(fw_t *f, const float *k, float *v);
 void ops_ink_attn(fw_t *f, const float *q, const float *r, const float *sinks, const float *gate,
                   float *out, float *table_tmp);
+void ops_ink_moe_route(fw_t *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp);
 void ops_ink_moe(fw_t *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
                  float *weights_tmp, float *h_tmp, block_q8 *hq_tmp);
 

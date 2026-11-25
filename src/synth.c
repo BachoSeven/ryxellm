@@ -161,9 +161,9 @@ int synth_write(const char *path, const synth_spec *sp, char *err, size_t cap) {
 }
 
 int synth_write_inkling2(const char *path, uint32_t seed, int looped, char *err, size_t cap) {
-    const int E = 64, V_pad = 64, V_unpad = 60, n_phys = 6;
-    const int H = 4, KV = 2, D = 32, K = 4, n_rel = 8, n_ext = 16, n_swa = 8;
-    const int n_exp = 8, n_exp_used = 2, n_ff_exp = 64, blk_sz = 2;
+    const int E = 128, V_pad = 64, V_unpad = 60, n_phys = 6;
+    const int H = 4, KV = 2, D = 128, K = 4, n_rel = 8, n_ext = 16, n_swa = 8;
+    const int n_exp = 8, n_exp_used = 2, n_ff_exp = 128, blk_sz = 2;
     const int loop_start = 2, loop_end = 4, loop_count = 3, gate_rank = 16;
     const int n_slot = looped ? (n_phys + (loop_count - 1) * (loop_end - loop_start)) : n_phys;
     const char *arch = looped ? "inkling2_loop" : "inkling2";

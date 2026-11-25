@@ -353,7 +353,7 @@ static void test_inkling2(int looped) {
     float *lg_fp16 = calloc((size_t)iv, sizeof(float));
 
     lfm_engine *e1 = lfm_engine_new(&im, 1, 16, 0);
-    lfm_engine_set_gpu(e1, 2);
+    lfm_engine_set_gpu(e1, 0);
     CHECK(lfm_engine_gpu_active(e1) == 0);
     lfm_session *s1 = lfm_session_new(e1, 64);
     CHECK(lfm_forward(s1, itoks, 20, lg_pp) == 0);
@@ -373,6 +373,7 @@ static void test_inkling2(int looped) {
 
     /* Multi-thread determinism */
     lfm_engine *e4 = lfm_engine_new(&im, 4, 16, 0);
+    lfm_engine_set_gpu(e4, 0);
     lfm_session *s4 = lfm_session_new(e4, 64);
     CHECK(lfm_forward(s4, itoks, 20, lg_nt4) == 0);
     double nt_diff = 0.0;
@@ -412,6 +413,59 @@ static void test_inkling2(int looped) {
     lfm_engine_set_fp16(e1, 1);
     CHECK(lfm_forward(s1, itoks, 20, lg_fp16) == 0);
     CHECK(all_finite(lg_fp16, iv));
+
+    /* GPU --act-f16 XMX + hybrid MoE parity (prefill + decode + checkpoint/rollback) */
+    if (lfm_gpu_available()) {
+        lfm_engine *eg = lfm_engine_new(&im, 4, 16, 0);
+        CHECK(eg != NULL);
+        lfm_engine_set_gpu(eg, 2);
+        lfm_engine_set_act_f16(eg, 1);
+        CHECK(lfm_engine_gpu_active(eg) == 1);
+        lfm_session *sg = lfm_session_new(eg, 64);
+        CHECK(sg != NULL);
+
+        float *lg_gpu = calloc((size_t)iv, sizeof(float));
+        float *lg_mix = calloc((size_t)iv, sizeof(float));
+        CHECK(lfm_forward(sg, itoks, 20, lg_gpu) == 0);
+        CHECK(all_finite(lg_gpu, iv));
+
+        double dot = 0.0, na = 0.0, nb = 0.0, gmax = 0.0;
+        for (int i = 0; i < iv; i++) {
+            double a = lg_pp[i], b = lg_gpu[i];
+            dot += a * b; na += a * a; nb += b * b;
+            double d = fabs(a - b);
+            if (d > gmax) gmax = d;
+        }
+        double cos_sim = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+        double cos_min = looped ? 0.975 : 0.995;
+        CHECK_MSG(cos_sim > cos_min, "inkling2 looped=%d GPU vs CPU cos=%.6f max_diff=%g", looped, cos_sim, gmax);
+
+        /* Hybrid: GPU prefill (12) + 1-by-1 decode (8) */
+        lfm_session_reset(sg);
+        lfm_engine_set_gpu(eg, 1);
+        lfm_engine_set_gpu_min_n(eg, 4);
+        CHECK(lfm_forward(sg, itoks, 12, NULL) == 0);
+        lfm_ckpt *gck = lfm_ckpt_save(sg);
+        CHECK(gck != NULL);
+        for (int i = 12; i < 20; i++) CHECK(lfm_forward(sg, &itoks[i], 1, lg_mix) == 0);
+        double dot2 = 0.0, na2 = 0.0, nb2 = 0.0;
+        for (int i = 0; i < iv; i++) {
+            double a = lg_pp[i], b = lg_mix[i];
+            dot2 += a * b; na2 += a * a; nb2 += b * b;
+        }
+        double cos2 = dot2 / (sqrt(na2) * sqrt(nb2) + 1e-12);
+        CHECK_MSG(cos2 > cos_min, "inkling2 looped=%d GPU prefill + CPU decode cos=%.6f", looped, cos2);
+
+        /* Checkpoint restore after GPU prefill */
+        CHECK(lfm_ckpt_restore(sg, gck) == 0);
+        float *lg_mix2 = calloc((size_t)iv, sizeof(float));
+        for (int i = 12; i < 20; i++) CHECK(lfm_forward(sg, &itoks[i], 1, lg_mix2) == 0);
+        CHECK_MSG(memcmp(lg_mix, lg_mix2, (size_t)iv * sizeof(float)) == 0, "inkling2 GPU ckpt restore mismatch");
+        lfm_ckpt_free(gck);
+
+        free(lg_gpu); free(lg_mix); free(lg_mix2);
+        lfm_session_free(sg); lfm_engine_free(eg);
+    }
 
     free(lg_pp); free(lg_1b1); free(lg_nt4); free(lg_fp16);
     lfm_session_free(s4); lfm_engine_free(e4);

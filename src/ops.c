@@ -2698,8 +2698,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_ink_moe(fw_t *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
-                 float *weights_tmp, float *h_tmp, block_q8 *hq_tmp) {
+void ops_ink_moe_route(fw_t *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp) {
     const int E = f->c->n_embd, n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
     const float *gate_w = f->L->ffn_gate_inp;
     const float *exp_b  = f->L->exp_probs_b;
@@ -2733,6 +2732,12 @@ void ops_ink_moe(fw_t *f, const float *x_norm, float *out, float *logits_tmp, in
         const float inv = w_scale / (w_sum + 1e-20f);
         for (int k = 0; k < K; k++) t_w[k] *= inv;
     }
+}
+
+void ops_ink_moe(fw_t *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
+                 float *weights_tmp, float *h_tmp, block_q8 *hq_tmp) {
+    const int E = f->c->n_embd, n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
+    ops_ink_moe_route(f, x_norm, logits_tmp, ids_tmp, weights_tmp);
 
     if (!f->e->fp16) ops_quant(f, x_norm, E, E);
 

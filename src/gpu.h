@@ -194,4 +194,32 @@ int lfm_gpu_gdn_norm_gate(lfm_gpu *g, const float *o, int ld_o,
                           block_q8 *qa_out, int qstride,
                           int n_tok, int H_v, int S, float eps);
 
+/* Inkling2 / Inkling2-Loop GPU kernels (async in command list + barrier): */
+int lfm_gpu_copy_f32(lfm_gpu *g, float *dst, const float *src, size_t count);
+int lfm_gpu_add_f32(lfm_gpu *g, float *dst, const float *a, const float *b, size_t count);
+int lfm_gpu_ink_mix(lfm_gpu *g, const float *blocks_base, int n_blocks, const float *cur,
+                    const float *query, int n_q, float *out, int n_tok, int E);
+int lfm_gpu_ink_control(lfm_gpu *g, const float *cur, const float *msg,
+                        const float *w_down, const float *w_gain, const float *w_fgt,
+                        float *out, float *gate_tmp, float *gf_tmp,
+                        int n_tok, int E, int rank);
+int lfm_gpu_ink_convolve(lfm_gpu *g, float *cur, int C, const float *weight, const float *dynamic,
+                         int n_heads, float *state, int sconv_stride, int ch_off, int n_tok, int K);
+int lfm_gpu_ink_clip_tau(lfm_gpu *g, float *cur, int dim, int n_heads, const float *scale,
+                         float threshold, int apply_tau, int pos0, float alpha, float inv_floor, int n_tok);
+int lfm_gpu_ink_kv_store_f16(lfm_gpu *g, const float *k, float *v, void *kc, void *vc,
+                             int pos0, int win, int cap_a, float eps, int n_tok, int KV, int D);
+int lfm_gpu_ink_rel_table(lfm_gpu *g, const float *r, const float *rel_bias, const float *sinks,
+                          float *table_tmp, int pos0, int n_tok, int H, int n_rel, int n_ext);
+int lfm_gpu_ink_attn_flash(lfm_gpu *g, const float *q, int ld_q, const void *kc, const void *vc,
+                           const float *table_tmp, int n_ext, const float *sinks,
+                           const float *gate, int ld_gate, float *out, int ld_out, void *out_f16,
+                           int pos0, int win, int cap_a, float scale,
+                           int n_tok, int H, int KV, int D);
+int lfm_gpu_ink_situ_f16(lfm_gpu *g, const float *gu, void *dst_f16,
+                         int n_pairs, int FF, float beta, float linear_beta);
+int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
+                                const int32_t *tok_batch_slot, const float *weights,
+                                int n_tok, int K, int E, int zero_init);
+
 #endif
