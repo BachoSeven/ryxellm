@@ -1,12 +1,13 @@
 # lfmolith
 
-A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN), and **Gemma-4** GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
+A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN), **Gemma-4**, and **Inkling-2** (`inkling2`, `inkling2_loop`) GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
 
 * **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
-* **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens).
+* **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`; vision omitted for `inkling2`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens).
+* **Inkling-2 MoE & Looped Architecture (`inkling2`, `inkling2_loop`)**: Supports `IQ4_NL` quantization, looped core layers (`loop.core` multi-pass execution with gate-projected recurrence), block attention residuals (`attn_res_block`), relative-position sink attention, and top-8 MoE routing with `SiTU` activation and hybrid USM staging.
 * **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
   * **Prefill (`pp`)**: Defaults to **GPU XMX FP16 activations with on-the-fly quantized weight dequantization** (`--act-f16`, matching `llama.cpp` numerical precision while avoiding `Q8_0` outlier drift and `fp16_b_buf` memory bloat, and running faster at small batches like `pp16` and within `0–6%` up to `pp512`), alongside GPU ShortConv & GDN recurrence/norm-gate and `D=128/256/512` XMX FlashAttention. Users can optionally enable the quantized **INT8 DPAS `Q8_0` activation path** (`--act-q8` / `--no-act-f16` / `LFMX_ACT_Q8=1`, with 128-thread SLM64 tiling, `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, and adaptive `8 MiB` L2 workgroup swizzling) for peak `pp1024` throughput (**2,325 tok/s** on `LFM3-1.7B`), or `--act-f32` for split-FP16 F32 activations.
-  * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec + zero-stack small-batch (`n=2..6`) verify kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context), and **21.7 tok/s** on `Qwen3.5-9B` with `--mtp` (**+25%** over `llama.cpp` MTP).
+  * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `IQ4_NL`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec + zero-stack small-batch (`n=2..6`) verify kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context), and **21.7 tok/s** on `Qwen3.5-9B` with `--mtp` (**+25%** over `llama.cpp` MTP).
 * **Agentic Chat REPL & OpenAI HTTP Server**:
   * Interactive multi-turn ChatML REPL (`lfmolith chat`) with streaming Markdown, collapsible `<think>` blocks, read-only agentic tools (`--tools read`: `read_file`, `glob_files`, `grep_files`), `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
   * OpenAI-compatible HTTP server (`lfmolith serve`) supporting `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming (`stream: true`), `reasoning_content`, `--mtp` speculative decoding, and automatic prefix checkpoint caching.
@@ -32,6 +33,18 @@ Across 4,096 generated tokens (`ctx = 5120`), `lfmolith` delivers **1.59x–2.04
 ![Token Generation Speed vs Context (~4K tokens)](docs/bench/20261114_1808_tg_compare_lfmolith-8c7919a_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
 
 ![Prefill Throughput Comparison — lfmolith vs llama.cpp](docs/bench/20261119_1923_pp_compare_lfmolith-2b2a473_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
+
+### Inkling-2 Mini (`inkling2_loop`, `IQ4_NL`, 26B-A MoE)
+
+Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`Inkling-2-Mini-IQ4_NL.gguf`, `lfmolith bench` median of 3 vs `llama-bench` SYCL `c212d25a` `-r 3`):
+
+| Backend | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `tg64` (tok/s) |
+|---|---:|---:|---:|---:|
+| **`lfmolith` GPU (`--gpu --act-f16`)** | 13.05 | 48.69 | 91.63 | 14.57 |
+| **`lfmolith` CPU (`--no-gpu`)** | **35.13** | 41.34 | 39.66 | **14.58** |
+| `llama.cpp` (SYCL) | 22.34 | **78.39** | **106.55** | 6.72 |
+
+`lfmolith` delivers **2.17x** higher decode (`tg64`) throughput than `llama.cpp` SYCL and **1.57x** faster small-batch `pp16` on CPU.
 
 ## Build, test, run
 
@@ -133,14 +146,14 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | File | Role |
 |---|---|
 | `src/gguf.c`, `src/gguf.h` | Bounds-checked GGUF v3 reader |
-| `src/model.c`, `src/model.h` | Architecture config (`lfm2`/`lfm3`, `qwen35`, `gemma4`), layout verification, weight binding & GPU repacking |
-| `src/quant.c`, `src/quant.h` | FP16, Q4_0 / Q4_1 / Q5_K / Q6_K / Q8_0 / Q8_K formats and scalar / AVX2 / AVX-VNNI kernels |
-| `src/gpu.c`, `src/gpu.cl`, `src/gpu.h` | Intel Level Zero runtime & OpenCL C kernels (INT8/FP16 XMX GEMM, fused Gate+Up+Act+Q8, ShortConv, GDN, RoPE, tiled FlashAttention) |
+| `src/model.c`, `src/model.h` | Architecture config (`lfm2`/`lfm3`, `qwen35`, `gemma4`, `inkling2`/`inkling2_loop`), layout verification, weight binding & GPU repacking |
+| `src/quant.c`, `src/quant.h` | FP16, Q4_0 / Q4_1 / IQ4_NL / Q5_K / Q6_K / Q8_0 / Q8_K formats and scalar / AVX2 / AVX-VNNI kernels |
+| `src/gpu.c`, `src/gpu.cl`, `src/gpu.h` | Intel Level Zero runtime & OpenCL C kernels (INT8/FP16 XMX GEMM, fused Gate+Up+Act+Q8, ShortConv, GDN, RoPE, tiled FlashAttention, MoE/SiTU & rel-pos sink attention) |
 | `src/pool.c`, `src/pool.h` | Hybrid futex/spin fork-join worker thread pool |
 | `src/ops.c`, `src/engine.c` | Forward pass, hybrid CPU/GPU dispatch, sessions, exact ShortConv/GDN + KV checkpoints, sampler (`src/engine.h`, `src/engine_int.h`) |
 | `src/vision.c`, `src/vision.h` | LFM3-VL multimodal vision encoder & PNG/JPEG/PNM image loader via `stb_image.h` (`--mmproj`) |
-| `src/tok.c`, `src/tok.h` | GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` pre-tokenizers + special tokens) |
-| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h`, `src/gen_stream.c` | Read-only agentic tools (`read_file`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 templates & think/tool stream helpers |
+| `src/tok.c`, `src/tok.h` | GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens) |
+| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h`, `src/gen_stream.c` | Read-only agentic tools (`read_file`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 / Inkling-2 templates & think/tool stream helpers |
 | `src/streamer.c`, `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
 | `src/chat_ui.c`, `src/cmd_bench.c`, `src/main.c` | CLI entrypoint, interactive ChatML REPL UI/worker, benchmarks & debug harnesses |
 | `src/serve.c`, `src/serve_openai.c`, `src/serve.h` | OpenAI-compatible HTTP server & JSON/prompt codec (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) |
@@ -149,7 +162,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 11 C suites + Python tests: layout, quant/pool, GGUF robustness, tokenizer, engine/GPU invariants, reference oracle, tools, streamer, HTTP server, spec decode, vision |
+| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 448,612, `test_gguf`: 33, `test_tok`: 62, `test_engine`: 656, `test_reference`: 6, `test_tools`: 193, `test_streamer`: 248, `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
 
 ## Notes & License
 

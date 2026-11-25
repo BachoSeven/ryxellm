@@ -249,6 +249,7 @@ def discover_default_models() -> list[Path]:
         REPO_ROOT / "models/liquidai-lfm3-1.7b-gguf/LFM3-1.7B-QAD-Q4_0.gguf",
         Path.home() / ".local/run/hf-models/unsloth-qwen3.5-9b-mtp-gguf/Qwen3.5-9B-Q4_0.gguf",
         Path.home() / ".local/run/hf-models/unsloth-gemma-4-12b-it-qat-gguf/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
+        REPO_ROOT / "models/ggml-org-inkling-2-mini-gguf/Inkling-2-Mini-IQ4_NL.gguf",
     ]
     return [p for p in candidates if p.is_file()]
 
