@@ -1,4 +1,5 @@
 #include "../src/quant.h"
+#include "../src/gguf.h"
 #include "../src/gpu.h"
 #include "../src/engine_int.h"
 #include "../src/pool.h"
@@ -1156,10 +1157,169 @@ static void test_ffn_fused(void) {
     rs = saved_rs;
 }
 
+static void test_iq4_nl_kernels(void) {
+    static const int8_t kval[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+    CHECK(gguf_type_block(GT_IQ4_NL) == 32);
+    CHECK(gguf_row_bytes(GT_IQ4_NL, 32) == 18);
+    CHECK(gguf_row_bytes(GT_IQ4_NL, 64) == 36);
+    CHECK(gguf_row_bytes(GT_IQ4_NL, 33) == 0);
+    CHECK(strcmp(gguf_type_name(GT_IQ4_NL), "IQ4_NL") == 0);
+
+    /* dequant_row_iq4_nl & quant_dequant_row */
+    {
+        block_iq4_nl b[4]; float y[128], y2[128];
+        for (int k = 0; k < 4; k++) {
+            b[k].d = lf_f32_to_f16(0.05f * (float)(k + 1));
+            for (int j = 0; j < 16; j++) b[k].qs[j] = (uint8_t)(((j + k) & 15) | (((15 - j + k) & 15) << 4));
+        }
+        dequant_row_iq4_nl(b, y, 128);
+        quant_dequant_row(GT_IQ4_NL, b, y2, 128);
+        CHECK(memcmp(y, y2, sizeof y) == 0);
+        for (int k = 0; k < 4; k++) {
+            float d = lf_f16_to_f32(b[k].d);
+            for (int j = 0; j < 16; j++) {
+                CHECK(y[k * 32 + j] == (float)kval[b[k].qs[j] & 15] * d);
+                CHECK(y[k * 32 + j + 16] == (float)kval[b[k].qs[j] >> 4] * d);
+            }
+        }
+    }
+
+    /* dot_iq4_nl_f32, dot4_iq4_nl_f32, dot_iq4_nl_q8, dot4_iq4_nl_q8, dot2xN_iq4_nl_q8 */
+    const int nbs[] = { 1, 2, 7, 17, 64 };
+    for (unsigned ni = 0; ni < sizeof nbs / sizeof *nbs; ni++) {
+        int nb = nbs[ni];
+        for (int trial = 0; trial < 12; trial++) {
+            block_iq4_nl w[4 * 64]; float xf[64 * QK]; block_q8 a[8 * 64];
+            for (int r = 0; r < 4; r++) {
+                for (int b = 0; b < nb; b++) {
+                    w[r * nb + b].d = lf_f32_to_f16(frand() * 0.15f);
+                    for (int j = 0; j < 16; j++) {
+                        w[r * nb + b].qs[j] = trial == 0 ? 0x00 : trial == 1 ? 0xFF : (uint8_t)rnd64();
+                    }
+                }
+            }
+            for (int i = 0; i < nb * QK; i++) xf[i] = frand() * 1.5f;
+            for (int t = 0; t < 8; t++) {
+                for (int b = 0; b < nb; b++) {
+                    a[t * nb + b].d = frand() * 0.1f;
+                    int sig = 0;
+                    for (int j = 0; j < QK; j++) {
+                        int8_t v = (int8_t)(trial == 0 ? -128 : trial == 1 ? 127 : (int)(rnd64() % 255) - 127);
+                        a[t * nb + b].qs[j] = v;
+                        sig += v;
+                    }
+                    a[t * nb + b].sigma = (int16_t)sig;
+                }
+            }
+
+            /* f32 dots */
+            float o4f[4];
+            dot4_iq4_nl_f32(nb, w, nb, xf, o4f);
+            for (int r = 0; r < 4; r++) {
+                float r1 = dot_iq4_nl_f32(nb, w + (size_t)r * nb, xf);
+                CHECK_MSG(memcmp(&r1, &o4f[r], 4) == 0, "iq4_nl f32 x4 mismatch r=%d nb=%d", r, nb);
+                double ex = 0, mag = 0;
+                for (int b = 0; b < nb; b++) {
+                    double wd = lf_f16_to_f32(w[r * nb + b].d);
+                    for (int j = 0; j < 16; j++) {
+                        double t0 = wd * kval[w[r * nb + b].qs[j] & 15] * xf[b * QK + j];
+                        double t1 = wd * kval[w[r * nb + b].qs[j] >> 4] * xf[b * QK + j + 16];
+                        ex += t0 + t1; mag += fabs(t0) + fabs(t1);
+                    }
+                }
+                CHECK_MSG(fabs((double)r1 - ex) <= 2e-6 * mag + 1e-8, "iq4_nl_f32 %g vs %g", r1, ex);
+            }
+
+            /* q8 dots: 1-row, 4-row */
+            float o4q[4];
+            dot4_iq4_nl_q8(nb, w, nb, a, o4q);
+            for (int r = 0; r < 4; r++) {
+                float r1 = dot_iq4_nl_q8(nb, w + (size_t)r * nb, a);
+                float scalar = 0.0f; double ex = 0, mag = 0;
+                for (int b = 0; b < nb; b++) {
+                    int s = 0;
+                    for (int j = 0; j < 16; j++) {
+                        s += (int)kval[w[r * nb + b].qs[j] & 15] * (int)a[b].qs[j];
+                        s += (int)kval[w[r * nb + b].qs[j] >> 4] * (int)a[b].qs[j + 16];
+                    }
+                    float wd = lf_f16_to_f32(w[r * nb + b].d);
+                    scalar = fmaf(wd * a[b].d, (float)s, scalar);
+                    double term = (double)wd * (double)a[b].d * (double)s;
+                    ex += term; mag += fabs(term);
+                }
+                CHECK_MSG(memcmp(&r1, &scalar, 4) == 0, "iq4_nl_q8 r=%d nb=%d %a vs %a", r, nb, r1, scalar);
+                CHECK_MSG(memcmp(&o4q[r], &scalar, 4) == 0, "dot4_iq4_nl_q8 r=%d nb=%d", r, nb);
+                CHECK(fabs((double)r1 - ex) <= 2e-6 * mag + 1e-9);
+            }
+
+            /* dot2xN_iq4_nl_q8 for n = 1..8 */
+            for (int ntok = 1; ntok <= 8; ntok++) {
+                float out2[8][2];
+                dot2xN_iq4_nl_q8(nb, w, nb, a, nb, ntok, out2);
+                for (int t = 0; t < ntok; t++) {
+                    for (int r = 0; r < 2; r++) {
+                        float r1 = dot_iq4_nl_q8(nb, w + (size_t)r * nb, a + (size_t)t * nb);
+                        CHECK_MSG(memcmp(&out2[t][r], &r1, 4) == 0,
+                                  "dot2xN_iq4_nl_q8 ntok=%d t=%d r=%d nb=%d", ntok, t, r, nb);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void test_dot2xN_q8_0_q8(void) {
+    const int nbs[] = { 1, 3, 16, 48 };
+    for (unsigned ni = 0; ni < sizeof nbs / sizeof *nbs; ni++) {
+        int nb = nbs[ni];
+        for (int trial = 0; trial < 8; trial++) {
+            block_q8_0 w[2 * 48]; block_q8 a[8 * 48];
+            for (int r = 0; r < 2; r++) {
+                for (int b = 0; b < nb; b++) {
+                    w[r * nb + b].d = lf_f32_to_f16(frand() * 0.1f);
+                    for (int j = 0; j < QK; j++)
+                        w[r * nb + b].qs[j] = (int8_t)(trial == 0 ? -128 : trial == 1 ? 127 : (int)(rnd64() % 255) - 127);
+                }
+            }
+            for (int t = 0; t < 8; t++) {
+                for (int b = 0; b < nb; b++) {
+                    a[t * nb + b].d = frand() * 0.1f;
+                    int sig = 0;
+                    for (int j = 0; j < QK; j++) {
+                        int8_t v = (int8_t)(trial == 0 ? -128 : trial == 1 ? 127 : (int)(rnd64() % 255) - 127);
+                        a[t * nb + b].qs[j] = v;
+                        sig += v;
+                    }
+                    a[t * nb + b].sigma = (int16_t)sig;
+                }
+            }
+            for (int ntok = 1; ntok <= 8; ntok++) {
+                float out2[8][2];
+                dot2xN_q8_0_q8(nb, w, nb, a, nb, ntok, out2);
+                for (int t = 0; t < ntok; t++) {
+                    for (int r = 0; r < 2; r++) {
+                        double ex = 0, mag = 0;
+                        for (int b = 0; b < nb; b++) {
+                            int s = 0;
+                            for (int j = 0; j < QK; j++) s += (int)w[r * nb + b].qs[j] * (int)a[t * nb + b].qs[j];
+                            double term = (double)lf_f16_to_f32(w[r * nb + b].d) * (double)a[t * nb + b].d * (double)s;
+                            ex += term; mag += fabs(term);
+                        }
+                        CHECK_MSG(fabs((double)out2[t][r] - ex) <= 2e-6 * mag + 1e-9,
+                                  "dot2xN_q8_0_q8 ntok=%d t=%d r=%d nb=%d: %g vs %g",
+                                  ntok, t, r, nb, out2[t][r], ex);
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main(void) {
     test_ffn_fused(); test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
     test_small_batch_q4();
     test_q8_0_kernels(); test_q4_1_kernels(); test_q5_K_kernels(); test_gpu_quant_parity();
+    test_iq4_nl_kernels(); test_dot2xN_q8_0_q8();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     DONE("test_quant");
 }

@@ -38,7 +38,7 @@ static void skip_value(cur_t *c, int t) {
 int gguf_type_block(int t) {
     switch (t) {
     case GT_F32: case GT_F16: case GT_BF16: return 1;
-    case GT_Q4_0: case GT_Q4_1: case GT_Q8_0: return 32;
+    case GT_Q4_0: case GT_Q4_1: case GT_Q8_0: case GT_IQ4_NL: return 32;
     case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: return 256;
     }
     return 0;
@@ -46,7 +46,7 @@ int gguf_type_block(int t) {
 static size_t type_bytes(int t) {
     switch (t) {
     case GT_F32: return 4; case GT_F16: case GT_BF16: return 2;
-    case GT_Q4_0: return 18; case GT_Q4_1: return 20; case GT_Q8_0: return 34;
+    case GT_Q4_0: case GT_IQ4_NL: return 18; case GT_Q4_1: return 20; case GT_Q8_0: return 34;
     case GT_Q4_K: return 144; case GT_Q5_K: return 176; case GT_Q6_K: return 210;
     }
     return 0;
@@ -61,6 +61,7 @@ const char *gguf_type_name(int t) {
     case GT_F32: return "F32"; case GT_F16: return "F16"; case GT_BF16: return "BF16";
     case GT_Q4_0: return "Q4_0"; case GT_Q4_1: return "Q4_1"; case GT_Q8_0: return "Q8_0";
     case GT_Q4_K: return "Q4_K"; case GT_Q5_K: return "Q5_K"; case GT_Q6_K: return "Q6_K";
+    case GT_IQ4_NL: return "IQ4_NL";
     }
     return "?";
 }
