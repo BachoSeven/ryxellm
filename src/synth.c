@@ -16,7 +16,7 @@ synth_spec synth_spec_tiny(void) {
 }
 int synth_is_attn(int l) { return l >= 2 && l % 2 == 0; }
 
-typedef struct { char name[96]; int type; int64_t ne0, ne1; uint64_t off; size_t bytes; } td_t;
+typedef struct { char name[96]; int type; int64_t ne0, ne1, ne2; uint64_t off; size_t bytes; } td_t;
 
 static uint64_t rng_next(uint64_t *s) {
     uint64_t x = *s; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; *s = x;
@@ -33,10 +33,11 @@ static void pad_to(FILE *f, uint64_t align) {
 }
 
 /* writes one tensor's data: random blocks with sane magnitudes */
-static void write_data(FILE *f, const td_t *t, uint64_t *rng, const synth_spec *sp) {
-    const int64_t in = t->ne0, rows = t->ne1 ? t->ne1 : 1;
+static void write_data(FILE *f, const td_t *t, uint64_t *rng, float emb_std) {
+    const int64_t in = t->ne0, rows = (t->ne1 ? t->ne1 : 1) * (t->ne2 ? t->ne2 : 1);
     if (t->type == GT_F32) {
-        int is_norm = strstr(t->name, "norm") != NULL, is_rope = strstr(t->name, "rope_freqs") != NULL;
+        int is_norm = strstr(t->name, "norm") != NULL || strstr(t->name, "clip") != NULL;
+        int is_rope = strstr(t->name, "rope_freqs") != NULL;
         float *v = malloc(sizeof(float) * (size_t)in);
         for (int64_t r = 0; r < rows; r++) {
             for (int64_t i = 0; i < in; i++)
@@ -44,7 +45,7 @@ static void write_data(FILE *f, const td_t *t, uint64_t *rng, const synth_spec *
             fwrite(v, sizeof(float), (size_t)in, f);
         }
         free(v);
-    } else if (t->type == GT_Q4_0) {
+    } else if (t->type == GT_Q4_0 || t->type == GT_IQ4_NL) {
         const int nb = (int)(in / QK);
         block_q4_0 *b = malloc(sizeof(block_q4_0) * (size_t)nb);
         const float d = 1.0f / (4.6f * sqrtf((float)in));       /* weight std ~ 1/sqrt(in) */
@@ -56,10 +57,22 @@ static void write_data(FILE *f, const td_t *t, uint64_t *rng, const synth_spec *
             fwrite(b, sizeof(block_q4_0), (size_t)nb, f);
         }
         free(b);
+    } else if (t->type == GT_Q8_0) {
+        const int nb = (int)(in / QK);
+        block_q8_0 *b = malloc(sizeof(block_q8_0) * (size_t)nb);
+        const float d = 1.0f / (64.0f * sqrtf((float)in));
+        for (int64_t r = 0; r < rows; r++) {
+            for (int i = 0; i < nb; i++) {
+                b[i].d = lf_f32_to_f16(d * (0.75f + 0.5f * (rng_unit(rng) + 0.5f)));
+                for (int j = 0; j < QK; j++) b[i].qs[j] = (int8_t)((int)(rng_next(rng) % 127) - 63);
+            }
+            fwrite(b, sizeof(block_q8_0), (size_t)nb, f);
+        }
+        free(b);
     } else if (t->type == GT_Q6_K) {
         const int nb = (int)(in / 256);
         block_q6_K *b = malloc(sizeof(block_q6_K) * (size_t)nb);
-        const float d = sp->emb_std / 92.0f;                     /* std(q-32)~18.5, std(sc)~5 */
+        const float d = emb_std / 92.0f;                     /* std(q-32)~18.5, std(sc)~5 */
         for (int64_t r = 0; r < rows; r++) {
             for (int i = 0; i < nb; i++) {
                 for (int j = 0; j < 128; j += 8) { uint64_t x = rng_next(rng); memcpy(&b[i].ql[j], &x, 8); }
@@ -138,7 +151,157 @@ int synth_write(const char *path, const synth_spec *sp, char *err, size_t cap) {
     pad_to(f, 32);
     uint64_t rng = 0x1234567ull * (sp->seed | 1) + 88172645463325252ull;
     for (int i = 0; i < n; i++) {
-        write_data(f, &T[i], &rng, sp);
+        write_data(f, &T[i], &rng, sp->emb_std);
+        pad_to(f, 32);
+    }
+    int bad = ferror(f); if (fclose(f)) bad = 1;
+    free(T);
+    if (bad) { snprintf(err, cap, "write error"); return 1; }
+    return 0;
+}
+
+int synth_write_inkling2(const char *path, uint32_t seed, int looped, char *err, size_t cap) {
+    const int E = 64, V_pad = 64, V_unpad = 60, n_phys = 6;
+    const int H = 4, KV = 2, D = 32, K = 4, n_rel = 8, n_ext = 16, n_swa = 8;
+    const int n_exp = 8, n_exp_used = 2, n_ff_exp = 64, blk_sz = 2;
+    const int loop_start = 2, loop_end = 4, loop_count = 3, gate_rank = 16;
+    const int n_slot = looped ? (n_phys + (loop_count - 1) * (loop_end - loop_start)) : n_phys;
+    const char *arch = looped ? "inkling2_loop" : "inkling2";
+
+    const int maxt = 40 * n_phys + 16;
+    td_t *T = calloc((size_t)maxt, sizeof *T);
+    int n = 0;
+#define IADDN(nm, ty, a, b, c) do { snprintf(T[n].name, sizeof T[n].name, "%s", nm); T[n].type = (ty); T[n].ne0 = (a); T[n].ne1 = (b); T[n].ne2 = (c); n++; } while (0)
+    IADDN("token_embd.weight", GT_Q8_0, E, V_pad, 0);
+    IADDN("token_embd_norm.weight", GT_F32, E, 0, 0);
+    IADDN("output.weight", GT_Q8_0, E, V_pad, 0);
+    IADDN("output_norm.weight", GT_F32, E, 0, 0);
+    IADDN("output_res_query.weight", GT_F32, E, 0, 0);
+
+    for (int l = 0; l < n_phys; l++) {
+        char nm[96];
+        int is_swa = (l % 2 == 0);
+        int ext = is_swa ? n_swa : n_ext;
+        int exps_ty = (l % 2 == 0) ? GT_IQ4_NL : GT_Q8_0;
+#define ILT(suffix, ty, a, b, c) do { snprintf(nm, sizeof nm, "blk.%d." suffix, l); IADDN(nm, ty, a, b, c); } while (0)
+        ILT("attn_q.weight", GT_Q8_0, E, H * D, 0);
+        ILT("attn_k.weight", GT_Q8_0, E, KV * D, 0);
+        ILT("attn_v.weight", GT_Q8_0, E, KV * D, 0);
+        ILT("attn_output.weight", GT_Q8_0, H * D, E, 0);
+        ILT("attn_gate.weight", GT_Q8_0, E, H * D, 0);
+        ILT("attn_q_clip.weight", GT_F32, D, H, 0);
+        ILT("attn_sink_proj.weight", GT_Q8_0, E, H, 0);
+        ILT("attn_rel.weight", GT_Q8_0, E, n_rel * H, 0);
+        ILT("attn_rel_bias.weight", GT_F32, n_rel, ext, 0);
+        ILT("attn_rel_clip.weight", GT_F32, n_rel, H, 0);
+        ILT("attn_k_conv.weight", GT_F32, K, KV * D, 0);
+        ILT("attn_v_conv.weight", GT_F32, K, KV * D, 0);
+        ILT("attn_post_conv.weight", GT_F32, K, E, 0);
+        ILT("ffn_post_conv.weight", GT_F32, K, E, 0);
+        if (is_swa) {
+            ILT("attn_norm.weight", GT_F32, E, 0, 0);
+        } else {
+            ILT("attn_q_inp_norm.weight", GT_F32, E, 0, 0);
+            ILT("attn_k_inp_norm.weight", GT_F32, E, 0, 0);
+            ILT("attn_v_inp_norm.weight", GT_F32, E, 0, 0);
+            ILT("attn_k_conv_proj.weight", GT_Q8_0, E, K * KV, 0);
+            ILT("attn_v_conv_proj.weight", GT_Q8_0, E, K * KV, 0);
+        }
+        if (l > 0) ILT("attn_res_query.weight", GT_F32, E, is_swa ? 0 : 3, 0);
+        ILT("ffn_res_query.weight", GT_F32, E, 0, 0);
+        ILT("ffn_norm.weight", GT_F32, E, 0, 0);
+        ILT("ffn_gate_inp.weight", GT_F32, E, n_exp, 0);
+        ILT("exp_probs_b.bias", GT_F32, n_exp, 0, 0);
+        ILT("ffn_gate_up_exps.weight", exps_ty, E, 2 * n_ff_exp, n_exp);
+        ILT("ffn_down_exps.weight", exps_ty, n_ff_exp, E, n_exp);
+        if (looped && l >= loop_start && l < loop_end) {
+            ILT("loop_msg_query.weight", GT_F32, E, 4, 0);
+            ILT("loop_q_ctrl_down.weight", GT_F32, 2 * E, gate_rank, 0);
+            ILT("loop_q_ctrl_gain.weight", GT_F32, gate_rank, E, 0);
+            ILT("loop_q_ctrl_forget.weight", GT_F32, gate_rank, E, 0);
+            ILT("loop_k_ctrl_down.weight", GT_F32, 2 * E, gate_rank, 0);
+            ILT("loop_k_ctrl_gain.weight", GT_F32, gate_rank, E, 0);
+            ILT("loop_k_ctrl_forget.weight", GT_F32, gate_rank, E, 0);
+            ILT("loop_v_ctrl_down.weight", GT_F32, 2 * E, gate_rank, 0);
+            ILT("loop_v_ctrl_gain.weight", GT_F32, gate_rank, E, 0);
+            ILT("loop_v_ctrl_forget.weight", GT_F32, gate_rank, E, 0);
+            ILT("loop_ffn_ctrl_down.weight", GT_F32, 2 * E, gate_rank, 0);
+            ILT("loop_ffn_ctrl_gain.weight", GT_F32, gate_rank, E, 0);
+            ILT("loop_ffn_ctrl_forget.weight", GT_F32, gate_rank, E, 0);
+        }
+#undef ILT
+    }
+#undef IADDN
+
+    uint64_t off = 0;
+    for (int i = 0; i < n; i++) {
+        T[i].bytes = gguf_row_bytes(T[i].type, T[i].ne0) *
+                     (size_t)(T[i].ne1 ? T[i].ne1 : 1) *
+                     (size_t)(T[i].ne2 ? T[i].ne2 : 1);
+        T[i].off = off; off += (T[i].bytes + 31) / 32 * 32;
+    }
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { snprintf(err, cap, "cannot create %s", path); free(T); return 1; }
+    fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, (uint64_t)n);
+    int nkv = looped ? 30 : 26;
+    w64(f, (uint64_t)nkv);
+
+    char key[160];
+#define KV_U32(k, val) do { snprintf(key, sizeof key, "%s.%s", arch, k); wstr(f, key); w32(f, GV_U32); w32(f, (uint32_t)(val)); } while (0)
+#define KV_F32(k, val) do { snprintf(key, sizeof key, "%s.%s", arch, k); wstr(f, key); w32(f, GV_F32); { float _v = (val); fwrite(&_v, 4, 1, f); } } while (0)
+    wstr(f, "general.architecture"); w32(f, GV_STR); wstr(f, arch);
+    wstr(f, "tokenizer.ggml.tokens"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, V_unpad);
+    for (int i = 0; i < V_unpad; i++) { char t[16]; snprintf(t, sizeof t, "t%d", i); wstr(f, t); }
+    KV_U32("context_length", 128);
+    KV_U32("vocab_size", V_pad);
+    KV_U32("vocab_size_unpadded", V_unpad);
+    KV_F32("attention.layer_norm_rms_epsilon", 1e-6f);
+    KV_F32("final_logit_softcapping", 30.0f);
+    KV_U32("attention.head_count", H);
+    KV_U32("attention.key_length", D);
+    KV_U32("attention.sliding_window", n_swa);
+    snprintf(key, sizeof key, "%s.attention.sliding_window_pattern", arch);
+    wstr(f, key); w32(f, GV_ARR); w32(f, GV_I32); w64(f, n_slot);
+    for (int i = 0; i < n_slot; i++) { int p = i < n_phys ? i : loop_start + (i - n_phys) % (loop_end - loop_start); w32(f, (uint32_t)(p % 2 == 0)); }
+    snprintf(key, sizeof key, "%s.attention.head_count_kv", arch);
+    wstr(f, key); w32(f, GV_ARR); w32(f, GV_I32); w64(f, n_slot);
+    for (int i = 0; i < n_slot; i++) w32(f, KV);
+    KV_U32("expert_count", n_exp);
+    KV_U32("expert_used_count", n_exp_used);
+    KV_U32("expert_feed_forward_length", n_ff_exp);
+    KV_F32("expert_weights_scale", 2.0f);
+    KV_F32("activation.situ_beta", 4.0f);
+    KV_F32("activation.situ_linear_beta", 25.0f);
+    KV_U32("attn_res.block_size", blk_sz);
+    KV_U32("shortconv.l_cache", K);
+    KV_U32("attention.relative_length", n_rel);
+    KV_U32("attention.relative_extent", n_ext);
+    KV_F32("attention.qk_clip", 25.0f);
+    KV_F32("attention.relative_clip", 25.0f);
+    KV_U32("attention.log_scale_floor", 4);
+    KV_F32("attention.log_scale_alpha", 0.1f);
+    if (looped) {
+        KV_U32("loop.start", loop_start);
+        KV_U32("loop.end", loop_end);
+        KV_U32("loop.count", loop_count);
+        KV_U32("loop.gate_rank", gate_rank);
+    }
+#undef KV_U32
+#undef KV_F32
+
+    for (int i = 0; i < n; i++) {
+        wstr(f, T[i].name);
+        int nd = T[i].ne2 ? 3 : (T[i].ne1 ? 2 : 1);
+        w32(f, (uint32_t)nd); w64(f, (uint64_t)T[i].ne0);
+        if (nd >= 2) w64(f, (uint64_t)T[i].ne1);
+        if (nd >= 3) w64(f, (uint64_t)T[i].ne2);
+        w32(f, (uint32_t)T[i].type); w64(f, T[i].off);
+    }
+    pad_to(f, 32);
+    uint64_t rng = 0x1234567ull * (seed | 1) + 88172645463325252ull;
+    for (int i = 0; i < n; i++) {
+        write_data(f, &T[i], &rng, 0.05f);
         pad_to(f, 32);
     }
     int bad = ferror(f); if (fclose(f)) bad = 1;

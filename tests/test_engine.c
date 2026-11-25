@@ -333,6 +333,93 @@ static void test_all_pos_logits(void) {
     lfm_session_free(s2); lfm_engine_free(e2);
 }
 
+static void test_inkling2(int looped) {
+    const char *ipath = looped ? "build/test-ink2-loop.gguf" : "build/test-ink2.gguf";
+    char err[256];
+    lfm_model im;
+    CHECK_MSG(synth_write_inkling2(ipath, 42u + (uint32_t)looped, looped, err, sizeof err) == 0, "%s", err);
+    CHECK_MSG(lfm_model_open(&im, ipath, err, sizeof err) == 0, "%s", err);
+    const int iv = im.cfg.n_vocab;
+    CHECK(iv == 60 && im.cfg.n_vocab_padded == 64);
+    CHECK(im.cfg.arch == (looped ? ARCH_INKLING2_LOOP : ARCH_INKLING2));
+    CHECK(im.cfg.n_layer == (looped ? 10 : 6));
+
+    int32_t itoks[20];
+    for (int i = 0; i < 20; i++) itoks[i] = (i * 13 + 5) % iv;
+
+    float *lg_pp = calloc((size_t)iv, sizeof(float));
+    float *lg_1b1 = calloc((size_t)iv, sizeof(float));
+    float *lg_nt4 = calloc((size_t)iv, sizeof(float));
+    float *lg_fp16 = calloc((size_t)iv, sizeof(float));
+
+    lfm_engine *e1 = lfm_engine_new(&im, 1, 16, 0);
+    lfm_engine_set_gpu(e1, 2);
+    CHECK(lfm_engine_gpu_active(e1) == 0);
+    lfm_session *s1 = lfm_session_new(e1, 64);
+    CHECK(lfm_forward(s1, itoks, 20, lg_pp) == 0);
+    CHECK(all_finite(lg_pp, iv));
+
+    /* 1-by-1 decode parity */
+    lfm_session_reset(s1);
+    for (int i = 0; i < 20; i++) {
+        CHECK(lfm_forward(s1, &itoks[i], 1, lg_1b1) == 0);
+    }
+    double max_diff = 0.0;
+    for (int i = 0; i < iv; i++) {
+        double d = fabs((double)lg_pp[i] - (double)lg_1b1[i]);
+        if (d > max_diff) max_diff = d;
+    }
+    CHECK_MSG(max_diff < 1e-4, "inkling2 looped=%d pp vs 1b1 max_diff=%g", looped, max_diff);
+
+    /* Multi-thread determinism */
+    lfm_engine *e4 = lfm_engine_new(&im, 4, 16, 0);
+    lfm_session *s4 = lfm_session_new(e4, 64);
+    CHECK(lfm_forward(s4, itoks, 20, lg_nt4) == 0);
+    double nt_diff = 0.0;
+    for (int i = 0; i < iv; i++) {
+        double d = fabs((double)lg_pp[i] - (double)lg_nt4[i]);
+        if (d > nt_diff) nt_diff = d;
+    }
+    CHECK_MSG(nt_diff < 1e-5, "inkling2 looped=%d nt1 vs nt4 diff=%g", looped, nt_diff);
+
+    /* Checkpoint save/restore parity */
+    lfm_session_reset(s1);
+    CHECK(lfm_forward(s1, itoks, 12, NULL) == 0);
+    lfm_ckpt *ck = lfm_ckpt_save(s1);
+    CHECK(ck != NULL && lfm_ckpt_pos(ck) == 12);
+    CHECK(lfm_forward(s1, itoks + 12, 8, lg_1b1) == 0);
+    CHECK(lfm_ckpt_restore(s1, ck) == 0);
+    CHECK(lfm_session_pos(s1) == 12);
+    CHECK(lfm_forward(s1, itoks + 12, 8, lg_nt4) == 0);
+    CHECK_MSG(memcmp(lg_1b1, lg_nt4, (size_t)iv * sizeof(float)) == 0, "inkling2 ckpt restore mismatch");
+    lfm_ckpt_free(ck);
+
+    /* Speculative conv_snaps + rollback parity */
+    lfm_session_reset(s1);
+    CHECK(lfm_forward(s1, itoks, 10, NULL) == 0);
+    size_t cbytes = lfm_session_conv_bytes(s1);
+    CHECK(cbytes > 0);
+    float *snaps = malloc(6 * cbytes);
+    CHECK(lfm_forward_spec(s1, itoks + 10, 6, NULL, snaps) == 0);
+    lfm_session_rollback(s1, 12, snaps + (size_t)1 * (cbytes / sizeof(float)));
+    CHECK(lfm_session_pos(s1) == 12);
+    CHECK(lfm_forward(s1, itoks + 12, 8, lg_nt4) == 0);
+    CHECK_MSG(memcmp(lg_1b1, lg_nt4, (size_t)iv * sizeof(float)) == 0, "inkling2 rollback mismatch");
+    free(snaps);
+
+    /* --fp16 precision mode */
+    lfm_session_reset(s1);
+    lfm_engine_set_fp16(e1, 1);
+    CHECK(lfm_forward(s1, itoks, 20, lg_fp16) == 0);
+    CHECK(all_finite(lg_fp16, iv));
+
+    free(lg_pp); free(lg_1b1); free(lg_nt4); free(lg_fp16);
+    lfm_session_free(s4); lfm_engine_free(e4);
+    lfm_session_free(s1); lfm_engine_free(e1);
+    lfm_model_close(&im);
+    remove(ipath);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -343,5 +430,7 @@ int main(void) {
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
     test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch(); test_abort(); test_all_pos_logits();
     lfm_model_close(&M); remove(PATH);
+    test_inkling2(0);
+    test_inkling2(1);
     DONE("test_engine");
 }

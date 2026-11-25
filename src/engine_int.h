@@ -50,6 +50,8 @@ struct lfm_engine {
     size_t head_logits_cap;    /* floats */
     int head_logits_is_gpu;
     float *tmp;                /* [nt][E] row dequant scratch for the head */
+    float *ink_buf;            /* Inkling2 / Inkling2-Loop per-chunk scratch */
+    size_t ink_buf_bytes;
     int prof_on;
     struct { double assistant, assistant_head, verify, verify_head; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
     struct {
@@ -154,5 +156,20 @@ void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, f
 void ops_act_mul_quant(fw_t *f, const float *g, const float *u, int ld, lfm_act act);
 void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld);
 void ops_head(fw_t *f, float *logits);                                          /* last token of chunk */
+
+/* Inkling2 / Inkling2-Loop operators */
+void ops_ink_mix(fw_t *f, const float *const *blocks, int n_blocks, const float *cur,
+                 const float *query, int n_q, float *out);
+void ops_ink_control(fw_t *f, const float *cur, const float *msg, int ctrl, float *out,
+                     float *gate_tmp, float *gf_tmp);
+void ops_ink_convolve(fw_t *f, float *cur, int C, const float *weight, const float *dynamic,
+                      int n_heads, float *state, int sconv_stride, int ch_off);
+void ops_ink_clip_tau(fw_t *f, float *cur, int dim, int n_heads, const float *scale,
+                      float threshold, int apply_tau);
+void ops_ink_kv_store(fw_t *f, const float *k, float *v);
+void ops_ink_attn(fw_t *f, const float *q, const float *r, const float *sinks, const float *gate,
+                  float *out, float *table_tmp);
+void ops_ink_moe(fw_t *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
+                 float *weights_tmp, float *h_tmp, block_q8 *hq_tmp);
 
 #endif
