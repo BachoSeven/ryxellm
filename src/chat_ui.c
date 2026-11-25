@@ -747,6 +747,23 @@ static int feed_text(lfm_session *s, const lfm_tok *tk, const char *str, float *
     return rc;
 }
 
+static int append_encoded_text(const lfm_tok *tk, const char *str, int32_t **ids, int *len, int *cap) {
+    if (!str || !*str) return 0;
+    int need = (int)strlen(str) + 16;
+    if (*len + need > *cap) {
+        int ncap = *cap ? *cap * 2 : 512;
+        while (ncap < *len + need) ncap *= 2;
+        int32_t *nb = realloc(*ids, sizeof(int32_t) * (size_t)ncap);
+        if (!nb) return -1;
+        *ids = nb;
+        *cap = ncap;
+    }
+    int n = lfm_tok_encode(tk, str, -1, 1, *ids + *len, *cap - *len);
+    if (n < 0) return -1;
+    *len += n;
+    return n;
+}
+
 typedef enum {
     CEV_PP_PROGRESS = 0,
     CEV_GEN_BEGIN,
@@ -2197,8 +2214,8 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
     if (pct < lb->last_pct) pct = lb->last_pct;
     const char *lbl = (label && *label) ? label : "loading";
     double tn = now();
-    int label_changed = strcmp(lb->last_label, lbl) != 0;
-    if (pct != 100 && !label_changed && lb->t_last > 0.0 && (tn - lb->t_last) < 0.04) return;
+    int stage_changed = (strncmp(lb->last_label, lbl, 6) != 0);
+    if (pct != 100 && !stage_changed && lb->t_last > 0.0 && (tn - lb->t_last) < 0.04) return;
 
     char bar[64];
     int bpos = 0;
@@ -2236,18 +2253,39 @@ void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total)
     if (frac < 0.0) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
     if (!strcmp(stage, "gguf")) {
-        chat_load_bar_update(lb, (int)(frac * 8.0 + 0.5), "reading gguf");
+        chat_load_bar_update(lb, (int)(frac * 6.0 + 0.5), "reading gguf");
     } else if (!strcmp(stage, "alloc")) {
-        chat_load_bar_update(lb, 8 + (int)(frac * 6.0 + 0.5), "allocating slabs");
+        chat_load_bar_update(lb, 6 + (int)(frac * 6.0 + 0.5), "allocating slabs");
     } else if (!strcmp(stage, "repack")) {
-        chat_load_bar_update(lb, 14 + (int)(frac * 52.0 + 0.5), "repacking weights");
+        chat_load_bar_update(lb, 12 + (int)(frac * 48.0 + 0.5), "repacking weights");
     } else if (!strcmp(stage, "vectors")) {
-        chat_load_bar_update(lb, 66 + (int)(frac * 4.0 + 0.5), "copying vectors");
+        chat_load_bar_update(lb, 60 + (int)(frac * 4.0 + 0.5), "copying vectors");
     }
 }
 
+typedef struct {
+    chat_load_bar *lb;
+    int prev_layer;
+    int chunks_done;
+    int n_chunks;
+} chat_load_sys_state;
+
+static void chat_load_sys_cb(void *user, int cur_layer, int n_layers) {
+    chat_load_sys_state *st = (chat_load_sys_state *)user;
+    if (!st || !st->lb || !st->lb->enabled || n_layers <= 0) return;
+    if (cur_layer <= st->prev_layer && st->prev_layer > 0) st->chunks_done++;
+    st->prev_layer = cur_layer;
+    int denom = st->n_chunks * n_layers;
+    double frac = (denom > 0) ? ((double)(st->chunks_done * n_layers + cur_layer) / (double)denom) : 1.0;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    char lbl[32];
+    snprintf(lbl, sizeof lbl, "sys prompt %d/%d", cur_layer, n_layers);
+    chat_load_bar_update(st->lb, 80 + (int)(frac * 20.0 + 0.5), lbl);
+}
+
 int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
-    chat_load_bar_update(lb, 72, "tokenizer");
+    chat_load_bar_update(lb, 66, "tokenizer");
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) {
         chat_load_bar_clear(lb);
@@ -2261,7 +2299,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     int raw = o->raw;
     const int V = m->cfg.n_vocab;
 
-    chat_load_bar_update(lb, 76, "engine & gpu");
+    chat_load_bar_update(lb, 70, "engine & gpu");
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_act_f16(e, o->act_f16);
@@ -2270,7 +2308,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
     lfm_engine_set_gpu_head(e, o->gpu_head);
-    chat_load_bar_update(lb, 86, "session cache");
+    chat_load_bar_update(lb, 75, "session cache");
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) {
@@ -2279,7 +2317,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         return 1;
     }
     int mtp_on = o->mtp;
-    if (mtp_on) chat_load_bar_update(lb, 90, "mtp head");
+    if (mtp_on) chat_load_bar_update(lb, 77, "mtp head");
     if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
         chat_load_bar_clear(lb);
         free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
@@ -2287,7 +2325,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     }
     char mm_buf[1024] = { 0 };
     const char *mm_path = resolve_mmproj(o, mm_buf, sizeof mm_buf);
-    if (mm_path) chat_load_bar_update(lb, 93, "vision encoder");
+    if (mm_path) chat_load_bar_update(lb, 79, "vision encoder");
     lfm_vision *vis = mm_path ? lfm_vision_open(mm_path, o->threads) : NULL;
     if (mm_path && !vis && o->mmproj) {
         if (lb && lb->enabled) { fputs("\r\033[2K", stdout); fflush(stdout); }
@@ -2355,48 +2393,58 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
 
     int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
     int has_tools = (o->tools && !strcmp(o->tools, "read"));
-    if (bos >= 0 || fmt.style == LFM_CHAT_INKLING2 || (fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
-        chat_load_bar_update(lb, 96, "system prompt");
-    }
-    if (bos >= 0) {
-        lfm_sampler_accept(&sp, bos);
-        chat_push_token(&cs, bos);
-        lfm_forward(s, &bos, 1, NULL);
-    }
     cs.r.has_tools = has_tools;
+
+    int32_t *sys_ids = NULL;
+    int n_sys = 0, cap_sys = 0;
+    if (bos >= 0) {
+        cap_sys = 512;
+        sys_ids = malloc(sizeof(int32_t) * (size_t)cap_sys);
+        if (sys_ids) sys_ids[n_sys++] = bos;
+    }
     if (fmt.style == LFM_CHAT_INKLING2) {
         if (has_tools) {
-            feed_text(s, tk, "<|message_system|>tool_declare<|content_xml|>", NULL, &sp, &cs);
-            feed_text(s, tk, tools_read_schema_for_style(fmt.style), NULL, &sp, &cs);
-            feed_text(s, tk, "<|end_message|>", NULL, &sp, &cs);
+            append_encoded_text(tk, "<|message_system|>tool_declare<|content_xml|>", &sys_ids, &n_sys, &cap_sys);
+            append_encoded_text(tk, tools_read_schema_for_style(fmt.style), &sys_ids, &n_sys, &cap_sys);
+            append_encoded_text(tk, "<|end_message|>", &sys_ids, &n_sys, &cap_sys);
         }
         if (o->system && *o->system) {
-            feed_text(s, tk, "<|message_system|><|content_text|>", NULL, &sp, &cs);
-            feed_text(s, tk, o->system, NULL, &sp, &cs);
-            feed_text(s, tk, "<|end_message|>", NULL, &sp, &cs);
+            append_encoded_text(tk, "<|message_system|><|content_text|>", &sys_ids, &n_sys, &cap_sys);
+            append_encoded_text(tk, o->system, &sys_ids, &n_sys, &cap_sys);
+            append_encoded_text(tk, "<|end_message|>", &sys_ids, &n_sys, &cap_sys);
         }
-        feed_text(s, tk, "<|message_system|><|content_text|>Thinking effort level: ", NULL, &sp, &cs);
-        feed_text(s, tk, think ? "0.9" : "0", NULL, &sp, &cs);
-        feed_text(s, tk, "<|end_message|>", NULL, &sp, &cs);
+        append_encoded_text(tk, "<|message_system|><|content_text|>Thinking effort level: ", &sys_ids, &n_sys, &cap_sys);
+        append_encoded_text(tk, think ? "0.9" : "0", &sys_ids, &n_sys, &cap_sys);
+        append_encoded_text(tk, "<|end_message|>", &sys_ids, &n_sys, &cap_sys);
     } else if ((fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
         char sys_open[32];
         snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
-        feed_text(s, tk, sys_open, NULL, &sp, &cs);
+        append_encoded_text(tk, sys_open, &sys_ids, &n_sys, &cap_sys);
         if (fmt.think_sys_marker && think) {
-            feed_text(s, tk, fmt.think_sys_marker, NULL, &sp, &cs);
+            append_encoded_text(tk, fmt.think_sys_marker, &sys_ids, &n_sys, &cap_sys);
         }
         if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) {
-            feed_text(s, tk, o->system, NULL, &sp, &cs);
+            append_encoded_text(tk, o->system, &sys_ids, &n_sys, &cap_sys);
         }
         if (has_tools) {
-            feed_text(s, tk, tools_read_schema_for_style(fmt.style), NULL, &sp, &cs);
-            if (fmt.style != LFM_CHAT_GEMMA4) feed_text(s, tk, "\n", NULL, &sp, &cs);
+            append_encoded_text(tk, tools_read_schema_for_style(fmt.style), &sys_ids, &n_sys, &cap_sys);
+            if (fmt.style != LFM_CHAT_GEMMA4) append_encoded_text(tk, "\n", &sys_ids, &n_sys, &cap_sys);
         }
         if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) {
-            feed_text(s, tk, o->system, NULL, &sp, &cs);
+            append_encoded_text(tk, o->system, &sys_ids, &n_sys, &cap_sys);
         }
-        feed_text(s, tk, fmt.turn_close, NULL, &sp, &cs);
+        append_encoded_text(tk, fmt.turn_close, &sys_ids, &n_sys, &cap_sys);
     }
+    if (n_sys > 0 && sys_ids) {
+        lfm_sampler_accept_many(&sp, sys_ids, n_sys);
+        chat_push_tokens(&cs, sys_ids, n_sys);
+        chat_load_bar_update(lb, 80, "sys prompt");
+        chat_load_sys_state sys_prog = { lb, 0, 0, 1 };
+        lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
+        lfm_forward(s, sys_ids, n_sys, NULL);
+        lfm_session_set_layer_cb(s, NULL, NULL);
+    }
+    free(sys_ids);
     lfm_ckpt *base_ckpt = lfm_ckpt_save(s);
     lfm_sampler base_sp = sp;
     int base_hist_len = cs.tok_hist_len;

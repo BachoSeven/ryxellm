@@ -1347,8 +1347,10 @@ static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, fl
         (void)il;
         if (gpu_ink) run_ink_layer_gpu(f, ip, ip, cur, blocks, &n_blocks, NULL, &ws);
         else         run_ink_layer(f, ip, ip, cur, blocks, &n_blocks, NULL, &ws);
-        if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb)
-            f->s->layer_cb(f->s->layer_cb_user, ip + 1, c->n_layer);
+        if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
+            int done = (is_loop ? start + n_passes * (end - start) + (ip - end) : ip) + 1;
+            f->s->layer_cb(f->s->layer_cb_user, done, c->n_layer);
+        }
     }
 
     if (gpu_ink) {
