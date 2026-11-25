@@ -474,6 +474,42 @@ static void test_inkling2(int looped) {
     remove(ipath);
 }
 
+typedef struct {
+    int stage_idx;
+    int seen[4];
+    int last_done[4];
+    int bad;
+} open_prog_state;
+
+static void on_open_progress(void *user, const char *stage, size_t cur, size_t total) {
+    open_prog_state *st = (open_prog_state *)user;
+    static const char *names[4] = { "gguf", "alloc", "repack", "vectors" };
+    int idx = -1;
+    for (int i = 0; i < 4; i++) {
+        if (stage && !strcmp(stage, names[i])) { idx = i; break; }
+    }
+    if (idx < 0 || total == 0 || cur > total || idx < st->stage_idx) {
+        st->bad = 1;
+        return;
+    }
+    st->stage_idx = idx;
+    st->seen[idx] = 1;
+    if (cur == total) st->last_done[idx] = 1;
+}
+
+static void test_model_open_progress(void) {
+    lfm_model pm;
+    char err[256];
+    open_prog_state pst = { 0 };
+    CHECK(lfm_model_open_ex(&pm, PATH, err, sizeof err, on_open_progress, &pst) == 0);
+    CHECK(pst.bad == 0);
+    for (int i = 0; i < 4; i++) {
+        CHECK(pst.seen[i] == 1);
+        CHECK(pst.last_done[i] == 1);
+    }
+    lfm_model_close(&pm);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -483,6 +519,7 @@ int main(void) {
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
     test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch(); test_abort(); test_all_pos_logits();
+    test_model_open_progress();
     lfm_model_close(&M); remove(PATH);
     test_inkling2(0);
     test_inkling2(1);

@@ -587,6 +587,51 @@ int line_tracker_add_text(term_line_tracker *lt, const char *text, int first_pre
     return total_rows;
 }
 
+/* Returns byte offset to wrap a newline-free line at <= max_w visible columns without splitting UTF-8 codepoints. */
+static int utf8_wrap_break(const char *p, int line_len, int max_w) {
+    int i = 0;
+    int cols = 0;
+    int last_space = -1;
+    int last_space_cols = 0;
+    while (i < line_len) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '\033') {
+            int j = i + 1;
+            if (j < line_len && p[j] == '[') {
+                j++;
+                while (j < line_len && ((unsigned char)p[j] < 0x40 || (unsigned char)p[j] > 0x7e)) j++;
+                if (j < line_len) j++;
+            } else if (j < line_len && p[j] == ']') {
+                j++;
+                while (j < line_len && p[j] != '\007') {
+                    if (p[j] == '\033' && j + 1 < line_len && p[j + 1] == '\\') { j += 2; break; }
+                    j++;
+                }
+                if (j < line_len && p[j] == '\007') j++;
+            } else if (j < line_len) {
+                j++;
+            }
+            i = j;
+            continue;
+        }
+        int clen = utf8_char_len(c);
+        if (i + clen > line_len) clen = line_len - i;
+        int w = (c >= 0x20) ? 1 : 0;
+        if (cols + w > max_w && i > 0) {
+            if (cols == max_w && (c == ' ' || c == '\t')) return i;
+            if (last_space > 0 && last_space_cols >= max_w / 2) return last_space;
+            return i;
+        }
+        if (c == ' ' || c == '\t') {
+            last_space = i;
+            last_space_cols = cols;
+        }
+        cols += w;
+        i += clen;
+    }
+    return line_len;
+}
+
 int streamer_wrap_rows(const char *text, int text_len, int max_w, think_text_row *rows, int max_rows, int *total_rows_out) {
     if (total_rows_out) *total_rows_out = 0;
     if (text_len <= 0 || max_w <= 0) return 0;
@@ -614,7 +659,7 @@ int streamer_wrap_rows(const char *text, int text_len, int max_w, think_text_row
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         int line_len = nl ? (int)(nl - p) : (int)(end - p);
 
-        if (line_len <= max_w) {
+        if (utf8_visible_cols(p, line_len) <= max_w) {
             total++;
             if (n < max_rows) {
                 rows[n].p = p;
@@ -628,13 +673,7 @@ int streamer_wrap_rows(const char *text, int text_len, int max_w, think_text_row
             p += line_len;
             if (p < end && *p == '\n') p++;
         } else {
-            int break_at = max_w;
-            for (int i = max_w; i >= max_w / 2; i--) {
-                if (p[i] == ' ' || p[i] == '\t') {
-                    break_at = i;
-                    break;
-                }
-            }
+            int break_at = utf8_wrap_break(p, line_len, max_w);
             total++;
             if (n < max_rows) {
                 rows[n].p = p;
@@ -828,6 +867,42 @@ void streamer_render_think(chat_streamer *st) {
     markdown_palette pal = streamer_get_palette(st->is_light, 1);
 
     if (st->disp_mode == DISPLAY_MODE_FULL) {
+        int fd = fileno(st->out);
+        struct winsize ws;
+        int term_rows = (fd >= 0 && ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) ? (int)ws.ws_row : 0;
+        if (term_rows >= 4) {
+            int max_live = term_rows - 2;
+            think_text_row stack_rows[64];
+            think_text_row *rows = stack_rows;
+            think_text_row *heap_rows = NULL;
+            if (max_live > (int)(sizeof(stack_rows) / sizeof(stack_rows[0]))) {
+                heap_rows = (think_text_row *)malloc(sizeof(think_text_row) * (size_t)max_live);
+                if (heap_rows) rows = heap_rows;
+                else max_live = (int)(sizeof(stack_rows) / sizeof(stack_rows[0]));
+            }
+            int total_rows = 0;
+            int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, max_live, &total_rows);
+            streamer_sync_begin(st);
+            streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
+            int rendered = 0;
+            if (total_rows > max_live && n >= 2) {
+                int hidden = total_rows - (n - 1);
+                fprintf(st->out, "\033[30m%s\033[0m\033[2m ... (+%d lines)\033[0m\n", hg, hidden);
+                rendered = 1;
+                for (int i = 1; i < n; i++) {
+                    fputs("\033[2m  ", st->out);
+                    streamer_render_markdown_slice(st->out, rows[i].p, rows[i].len, &pal, 1);
+                    fputs("\033[0m\n", st->out);
+                    rendered++;
+                }
+            } else {
+                rendered = streamer_render_full_think(st->out, st->think_buf, st->think_len, max_w, &pal, hg);
+            }
+            render_think_live_footer(st, tn);
+            st->think_rendered_lines = rendered;
+            free(heap_rows);
+            return;
+        }
         streamer_sync_begin(st);
         streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
         int n = streamer_render_full_think(st->out, st->think_buf, st->think_len, max_w, &pal, hg);
@@ -868,7 +943,7 @@ int streamer_render_full_think_ex(FILE *out, const char *text, int text_len, int
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         int line_len = nl ? (int)(nl - p) : (int)(end - p);
 
-        if (line_len <= max_w) {
+        if (utf8_visible_cols(p, line_len) <= max_w) {
             if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m\033[2m ", icon);
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, line_len, pal, 1);
@@ -878,13 +953,7 @@ int streamer_render_full_think_ex(FILE *out, const char *text, int text_len, int
             p += line_len;
             if (p < end && *p == '\n') p++;
         } else {
-            int break_at = max_w;
-            for (int i = max_w; i >= max_w / 2; i--) {
-                if (p[i] == ' ' || p[i] == '\t') {
-                    break_at = i;
-                    break;
-                }
-            }
+            int break_at = utf8_wrap_break(p, line_len, max_w);
             if (line_idx == 0) fprintf(out, "\033[30m%s\033[0m\033[2m ", icon);
             else fputs("\033[2m  ", out);
             streamer_render_markdown_slice(out, p, break_at, pal, 1);

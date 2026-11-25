@@ -163,7 +163,11 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *cfg, char *er
  * sliding-window vs global is NOT stored in tensor shapes; see model.c for the guess. */
 void lfm_config_apply_metadata(lfm_config *cfg, const gguf_file *g);
 
+typedef void (*lfm_load_progress_fn)(void *user, const char *stage, size_t cur, size_t total);
+
 int  lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap);
+int  lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
+                       lfm_load_progress_fn progress_cb, void *progress_user);
 int  lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap);
 void lfm_model_close(lfm_model *m);
 void lfm_model_describe(const lfm_model *m, FILE *out);

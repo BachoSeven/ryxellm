@@ -3,7 +3,21 @@
 
 #include "model.h"
 
+typedef struct {
+    int enabled;
+    double t0;
+    double t_last;
+    int last_pct;
+    char model_name[128];
+    char last_label[32];
+} chat_load_bar;
+
+void chat_load_bar_init(chat_load_bar *lb, const char *model_path, int enabled);
+void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label);
+void chat_load_bar_clear(chat_load_bar *lb);
+void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total);
+
 struct opts;
-int cmd_chat(lfm_model *m, const struct opts *o);
+int cmd_chat(lfm_model *m, const struct opts *o, chat_load_bar *lb);
 
 #endif

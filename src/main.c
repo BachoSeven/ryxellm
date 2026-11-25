@@ -1473,12 +1473,19 @@ int main(int argc, char **argv) {
     opts o;
     if (parse_opts(argc, argv, &o)) { usage_cmd(argv[1], stderr); return 2; }
     if (o.gpu == 0) setenv("LFMX_GPU", "0", 0);
+    int is_chat = !strcmp(argv[1], "chat");
+    chat_load_bar lb;
+    chat_load_bar_init(&lb, o.model_path, is_chat && !o.raw && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO));
     lfm_model m; char err[512];
-    if (lfm_model_open(&m, o.model_path, err, sizeof err)) { fprintf(stderr, "error: %s\n", err); return 1; }
+    if (lfm_model_open_ex(&m, o.model_path, err, sizeof err, lb.enabled ? chat_load_model_cb : NULL, &lb)) {
+        chat_load_bar_clear(&lb);
+        fprintf(stderr, "error: %s\n", err);
+        return 1;
+    }
     int rc;
     if (!strcmp(argv[1], "info")) { lfm_model_describe(&m, stdout); rc = 0; }
     else if (!strcmp(argv[1], "run")) rc = cmd_run(&m, &o);
-    else if (!strcmp(argv[1], "chat")) rc = cmd_chat(&m, &o);
+    else if (is_chat) rc = cmd_chat(&m, &o, &lb);
     else if (!strcmp(argv[1], "serve")) rc = cmd_serve(&m, &o);
     else if (!strcmp(argv[1], "bench")) rc = cmd_bench(&m, &o);
     else if (!strcmp(argv[1], "logits")) rc = cmd_logits(&m, &o);

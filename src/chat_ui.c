@@ -723,7 +723,10 @@ static void chat_term_enter_raw(void) {
     if (g_term_raw_active) return;
     if (tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
         struct termios raw_t = g_orig_termios;
-        raw_t.c_lflag &= ~(ICANON | ECHO);
+        raw_t.c_lflag &= ~(ICANON | ECHO | IEXTEN);
+#if defined(VDISCARD) && defined(_POSIX_VDISABLE)
+        raw_t.c_cc[VDISCARD] = _POSIX_VDISABLE;
+#endif
         raw_t.c_cc[VMIN] = 0;
         raw_t.c_cc[VTIME] = 0;
         if (tcsetattr(STDIN_FILENO, TCSANOW, &raw_t) == 0) {
@@ -2171,9 +2174,86 @@ static void join_pending_turn(active_turn_t **pt, lfm_session *s, chat_state *cs
     *pt = NULL;
 }
 
-int cmd_chat(lfm_model *m, const opts *o) {
+void chat_load_bar_init(chat_load_bar *lb, const char *model_path, int enabled) {
+    if (!lb) return;
+    memset(lb, 0, sizeof *lb);
+    lb->enabled = enabled ? 1 : 0;
+    lb->last_pct = -1;
+    lb->t0 = now();
+    const char *base = model_path ? strrchr(model_path, '/') : NULL;
+    const char *name = (base && base[1]) ? (base + 1) : (model_path ? model_path : "model");
+    size_t len = strlen(name);
+    if (len <= 24) {
+        snprintf(lb->model_name, sizeof lb->model_name, "%s", name);
+    } else {
+        snprintf(lb->model_name, sizeof lb->model_name, "%.21s...", name);
+    }
+}
+
+void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
+    if (!lb || !lb->enabled) return;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (pct < lb->last_pct) pct = lb->last_pct;
+    const char *lbl = (label && *label) ? label : "loading";
+    double tn = now();
+    int label_changed = strcmp(lb->last_label, lbl) != 0;
+    if (pct != 100 && !label_changed && lb->t_last > 0.0 && (tn - lb->t_last) < 0.04) return;
+
+    char bar[64];
+    int bpos = 0;
+    int filled = (pct * 10) / 100;
+    if (filled < 0) filled = 0;
+    if (filled > 10) filled = 10;
+    for (int i = 0; i < filled; i++) {
+        bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x88;
+    }
+    for (int i = filled; i < 10; i++) {
+        bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x91;
+    }
+    bar[bpos] = 0;
+
+    fprintf(stdout, "\r\033[2K\033[2m[loading %s [%s] %3d%%  %s  %.1fs]\033[0m"
+                    "\033]0;lfmolith chat [loading %d%%]\007",
+            lb->model_name, bar, pct, lbl, tn - lb->t0, pct);
+    fflush(stdout);
+    lb->last_pct = pct;
+    lb->t_last = tn;
+    snprintf(lb->last_label, sizeof lb->last_label, "%s", lbl);
+}
+
+void chat_load_bar_clear(chat_load_bar *lb) {
+    if (!lb || !lb->enabled) return;
+    fputs("\r\033[2K\033]0;lfmolith chat\007", stdout);
+    fflush(stdout);
+    lb->enabled = 0;
+}
+
+void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total) {
+    chat_load_bar *lb = (chat_load_bar *)user;
+    if (!lb || !lb->enabled || !stage) return;
+    double frac = (total > 0) ? ((double)cur / (double)total) : 1.0;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    if (!strcmp(stage, "gguf")) {
+        chat_load_bar_update(lb, (int)(frac * 8.0 + 0.5), "reading gguf");
+    } else if (!strcmp(stage, "alloc")) {
+        chat_load_bar_update(lb, 8 + (int)(frac * 6.0 + 0.5), "allocating slabs");
+    } else if (!strcmp(stage, "repack")) {
+        chat_load_bar_update(lb, 14 + (int)(frac * 52.0 + 0.5), "repacking weights");
+    } else if (!strcmp(stage, "vectors")) {
+        chat_load_bar_update(lb, 66 + (int)(frac * 4.0 + 0.5), "copying vectors");
+    }
+}
+
+int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
+    chat_load_bar_update(lb, 72, "tokenizer");
     lfm_tok *tk = lfm_tok_new(&m->gguf);
-    if (!tk) { fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n"); return 1; }
+    if (!tk) {
+        chat_load_bar_clear(lb);
+        fprintf(stderr, "model has no BPE tokenizer in GGUF metadata\n");
+        return 1;
+    }
     int ctx, topk, penalty_last_n;
     float temp, topp, minp, repeat_penalty;
     opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
@@ -2181,6 +2261,7 @@ int cmd_chat(lfm_model *m, const opts *o) {
     int raw = o->raw;
     const int V = m->cfg.n_vocab;
 
+    chat_load_bar_update(lb, 76, "engine & gpu");
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_act_f16(e, o->act_f16);
@@ -2189,18 +2270,29 @@ int cmd_chat(lfm_model *m, const opts *o) {
     if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
     lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
     lfm_engine_set_gpu_head(e, o->gpu_head);
+    chat_load_bar_update(lb, 86, "session cache");
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
-    if (!s || !lg) { fprintf(stderr, "out of memory\n"); return 1; }
+    if (!s || !lg) {
+        chat_load_bar_clear(lb);
+        fprintf(stderr, "out of memory\n");
+        return 1;
+    }
     int mtp_on = o->mtp;
+    if (mtp_on) chat_load_bar_update(lb, 90, "mtp head");
     if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
+        chat_load_bar_clear(lb);
         free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
         return 1;
     }
     char mm_buf[1024] = { 0 };
     const char *mm_path = resolve_mmproj(o, mm_buf, sizeof mm_buf);
+    if (mm_path) chat_load_bar_update(lb, 93, "vision encoder");
     lfm_vision *vis = mm_path ? lfm_vision_open(mm_path, o->threads) : NULL;
-    if (mm_path && !vis && o->mmproj) fprintf(stderr, "warning: failed to load mmproj '%s'\n", mm_path);
+    if (mm_path && !vis && o->mmproj) {
+        if (lb && lb->enabled) { fputs("\r\033[2K", stdout); fflush(stdout); }
+        fprintf(stderr, "warning: failed to load mmproj '%s'\n", mm_path);
+    }
     if (vis) lfm_vision_set_max_size(vis, o->image_max_size);
     g_chat_has_vision = (vis != NULL);
     staged_img_t staged_imgs[16];
@@ -2262,12 +2354,15 @@ int cmd_chat(lfm_model *m, const opts *o) {
     cs.r.fmt = &fmt;
 
     int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
+    int has_tools = (o->tools && !strcmp(o->tools, "read"));
+    if (bos >= 0 || fmt.style == LFM_CHAT_INKLING2 || (fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
+        chat_load_bar_update(lb, 96, "system prompt");
+    }
     if (bos >= 0) {
         lfm_sampler_accept(&sp, bos);
         chat_push_token(&cs, bos);
         lfm_forward(s, &bos, 1, NULL);
     }
-    int has_tools = (o->tools && !strcmp(o->tools, "read"));
     cs.r.has_tools = has_tools;
     if (fmt.style == LFM_CHAT_INKLING2) {
         if (has_tools) {
@@ -2306,6 +2401,9 @@ int cmd_chat(lfm_model *m, const opts *o) {
     lfm_sampler base_sp = sp;
     int base_hist_len = cs.tok_hist_len;
 
+    chat_load_bar_update(lb, 100, "ready");
+    chat_load_bar_clear(lb);
+
     if (tty) {
         snprintf(cs.r.banner_prefix, sizeof cs.r.banner_prefix,
                  "lfmolith chat [%s, %d threads, ctx %d, temp %g, top-p %g, top-k %d, repeat-pen %g",
@@ -2333,11 +2431,12 @@ int cmd_chat(lfm_model *m, const opts *o) {
     }
     if (tty) {
         rl_initialize();
+        rl_variable_bind("bind-tty-special-chars", "off");
         rl_attempted_completion_function = chat_completion;
         rl_event_hook = check_sigint;
         rl_bind_key(15, on_ctrl_o); /* Ctrl-O (0x0F) cycles display mode */
+        rl_bind_keyseq("\033[111;5u", on_ctrl_o); /* Kitty keyboard protocol Ctrl-O */
         if (vis) {
-            rl_variable_bind("bind-tty-special-chars", "off");
             rl_bind_key(22, on_ctrl_v); /* Ctrl-V (0x16) pastes image via /image clipboard */
             rl_bind_keyseq("\033[118;5u", on_ctrl_v); /* Kitty keyboard protocol Ctrl-V */
         }
@@ -2787,17 +2886,24 @@ int cmd_chat(lfm_model *m, const opts *o) {
             int n_toggle = 0;
             if (idx_in >= 0) {
                 if (pfds[idx_in].revents & POLLIN) {
-                    unsigned char ch = 0;
+                    unsigned char buf[64];
                     ssize_t nr;
-                    while ((nr = read(STDIN_FILENO, &ch, 1)) > 0) {
-                        if (ch == 3) { /* Ctrl-C byte */
-                            got_interrupt = 1;
-                            g_stop = 1;
-                        } else if (ch == 15) { /* Ctrl-O byte */
-                            n_toggle++;
+                    int got_any = 0;
+                    while ((nr = read(STDIN_FILENO, buf, sizeof buf)) > 0) {
+                        got_any = 1;
+                        for (ssize_t bi = 0; bi < nr; bi++) {
+                            if (buf[bi] == 3) { /* Ctrl-C byte */
+                                got_interrupt = 1;
+                                g_stop = 1;
+                            } else if (buf[bi] == 15) { /* Ctrl-O byte */
+                                n_toggle++;
+                            } else if (buf[bi] == 27 && bi + 7 < nr && !memcmp(buf + bi, "\033[111;5u", 8)) {
+                                n_toggle++;
+                                bi += 7;
+                            }
                         }
                     }
-                    if (nr == 0) tty_in_closed = 1;
+                    if (!got_any && nr == 0) tty_in_closed = 1;
                 }
                 if (pfds[idx_in].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                     tty_in_closed = 1;
@@ -2890,7 +2996,11 @@ int cmd_chat(lfm_model *m, const opts *o) {
                         for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
                         cs.r.st.disp_mode = cs.r.mode;
                         ui_poll_gpu_pp(&ui, s);
-                        live_footer_render(&ui.lf, &cs.r.st);
+                        if (!raw) {
+                            chat_renderer_redraw(&cs, &ui);
+                        } else {
+                            live_footer_render(&ui.lf, &cs.r.st);
+                        }
                     } else if (ui.lf.type == FOOTER_PP && ui.lf.u.pp.drawn) {
                         double tn = now();
                         if (tn - cs.r.st.t_last_stat >= 0.08) {

@@ -1286,6 +1286,51 @@ static void test_live_footer_nonzero_tps(void) {
     free(buf);
 }
 
+static void test_utf8_full_think_wrapping(void) {
+    /* Multibyte UTF-8 sequences (3-byte em-dash and 2-byte accented chars) must never split mid-codepoint */
+    const char *txt = "café—resumé—αβγδεζηθικλμνξ";
+    int tlen = (int)strlen(txt);
+    think_text_row rows[16];
+    int total = 0;
+    int n = streamer_wrap_rows(txt, tlen, 10, rows, 16, &total);
+    CHECK(n >= 3);
+    CHECK(total == n);
+    for (int i = 0; i < n; i++) {
+        CHECK(rows[i].len > 0);
+        CHECK(((unsigned char)rows[i].p[0] & 0xC0) != 0x80);
+        const char *endp = rows[i].p + rows[i].len;
+        if (endp < txt + tlen) CHECK(((unsigned char)*endp & 0xC0) != 0x80);
+        CHECK(utf8_visible_cols(rows[i].p, rows[i].len) <= 10);
+    }
+
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    int rendered = streamer_render_think_block(mem, 14, 0, DISPLAY_MODE_FULL, txt, tlen, 0.5);
+    fflush(mem);
+    CHECK(rendered == n);
+    CHECK(strstr(buf, "café") != NULL);
+    CHECK(strstr(buf, "αβγ") != NULL);
+
+    /* Toggling FULL -> COMPACT -> STANDARD with UTF-8 content updates think_rendered_lines cleanly */
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.cols = 20;
+    st.disp_mode = DISPLAY_MODE_FULL;
+    streamer_write(&st, txt, tlen);
+    CHECK(st.think_rendered_lines >= 2);
+    st.disp_mode = DISPLAY_MODE_COMPACT;
+    streamer_render_think(&st);
+    CHECK(st.think_rendered_lines == 1);
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+    streamer_render_think(&st);
+    CHECK(st.think_rendered_lines >= 2);
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1310,5 +1355,6 @@ int main(void) {
     test_gemma4_think_channel_tags();
     test_tool_renderer_streaming_wrap_and_newlines();
     test_live_footer_nonzero_tps();
+    test_utf8_full_think_wrapping();
     DONE("test_streamer");
 }

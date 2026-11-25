@@ -681,7 +681,15 @@ static void repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, u
 }
 
 typedef struct { qmat *qm; uint8_t *qs; uint16_t *d; uint32_t *fp16_b; int groups; } rp_entry;
-typedef struct { rp_entry *ent; int n_ent, total_groups; pool *p; } rp_ctx;
+typedef struct {
+    rp_entry *ent;
+    int n_ent, total_groups;
+    pool *p;
+    size_t done_groups;
+    int cb_busy;
+    lfm_load_progress_fn cb;
+    void *cb_user;
+} rp_ctx;
 
 static void repack_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
@@ -701,6 +709,13 @@ static void repack_job(void *c, int tid, int nt) {
             qmat_rp_strides(qm, &qs_g, &d_g, NULL);
             repack_qmat_slice(qm, row0, rows, e->qs + (size_t)g0 * qs_g, e->d + (size_t)g0 * d_g, e->fp16_b);
             g += take;
+            size_t done = __atomic_add_fetch(&rc->done_groups, (size_t)take, __ATOMIC_RELAXED);
+            (void)done;
+            if (rc->cb && !__atomic_exchange_n(&rc->cb_busy, 1, __ATOMIC_ACQUIRE)) {
+                size_t cur_done = __atomic_load_n(&rc->done_groups, __ATOMIC_RELAXED);
+                rc->cb(rc->cb_user, "repack", cur_done, (size_t)rc->total_groups);
+                __atomic_store_n(&rc->cb_busy, 0, __ATOMIC_RELEASE);
+            }
         }
     }
 }
@@ -749,7 +764,14 @@ static qexps mk_exps(const gguf_file *g, int l, const char *suffix) {
 }
 
 int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
+    return lfm_model_open_ex(m, path, err, cap, NULL, NULL);
+}
+
+int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
+                      lfm_load_progress_fn progress_cb, void *progress_user) {
+    #define LOAD_PROG(st, c, t) do { if (progress_cb) progress_cb(progress_user, (st), (size_t)(c), (size_t)(t)); } while (0)
     memset(m, 0, sizeof *m);
+    LOAD_PROG("gguf", 0, 1);
     if (gguf_open(&m->gguf, path, err, cap)) return 1;
     m->owns_gguf = 1;
     if (lfm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
@@ -757,6 +779,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
     size_t avail = lfm_mem_available_bytes();
     if (m->gguf.size >= (1u << 20) && (avail == 0 || m->gguf.size <= avail / 2))
         madvise((void *)m->gguf.map, m->gguf.size, MADV_WILLNEED);
+    LOAD_PROG("gguf", 1, 1);
     const gguf_file *g = &m->gguf;
     const int is_ink = (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP);
     const int n_phys = m->cfg.n_phys_layer > 0 ? m->cfg.n_phys_layer : m->cfg.n_layer;
@@ -857,6 +880,7 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             qmat_accum_bytes(&y->gate, &total_qs_bytes, &total_d_u16, &total_f16_gb);
         }
     }
+    LOAD_PROG("alloc", 0, 1);
     const size_t max_slab_bytes = (size_t)1536u << 20; /* <= 1.5 GiB per USM allocation (under 4 GiB iGPU limit) */
     int slab_end[18], n_slabs = 0;
     size_t slab_qs[18], tot_alloc = 0;
@@ -1043,17 +1067,26 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
         qmat_plan_repack(&m->output_qm, &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
     }
     int rth = tot_grp >= 65536 ? pool_default_threads() : 1;
+    LOAD_PROG("alloc", 1, 1);
+    LOAD_PROG("repack", 0, tot_grp > 0 ? tot_grp : 1);
     pool *rp = pool_create(rth, 0);
     if (rp) {
-        rp_ctx rc = { ent, n_ent, tot_grp, rp };
+        rp_ctx rc = { ent, n_ent, tot_grp, rp, 0, 0, progress_cb, progress_user };
         pool_run(rp, repack_job, &rc);
         pool_destroy(rp);
     } else {
-        for (int i = 0; i < n_ent; i++)
+        size_t done = 0;
+        for (int i = 0; i < n_ent; i++) {
             repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
+            done += (size_t)ent[i].groups;
+            LOAD_PROG("repack", done, tot_grp > 0 ? tot_grp : 1);
+        }
     }
+    LOAD_PROG("repack", tot_grp > 0 ? tot_grp : 1, tot_grp > 0 ? tot_grp : 1);
     for (int i = 0; i < n_ent; i++) evict_repacked_qmat(g, ent[i].qm, m->embd);
     free(ent);
+
+    LOAD_PROG("vectors", 0, 1);
 
     {
         const int E = m->cfg.n_embd, K = m->cfg.conv_k;
@@ -1155,9 +1188,11 @@ int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
             #undef COPY_VEC
         }
     }
+    LOAD_PROG("vectors", 1, 1);
     for (int il = n_phys; il < m->cfg.n_layer; il++) {
         m->layer[il] = m->layer[lfm_layer_phys(&m->cfg, il)];
     }
+    #undef LOAD_PROG
     return 0;
 }
 
@@ -1204,7 +1239,7 @@ static int mtp_repack_mats(lfm_mtp *mtp, const gguf_file *g, const void *keep_em
     int rth = tot_grp >= 8192 ? pool_default_threads() : 1;
     pool *rp = pool_create(rth, 0);
     if (rp) {
-        rp_ctx rc = { ent, n_ent, tot_grp, rp };
+        rp_ctx rc = { ent, n_ent, tot_grp, rp, 0, 0, NULL, NULL };
         pool_run(rp, repack_job, &rc);
         pool_destroy(rp);
     } else {
