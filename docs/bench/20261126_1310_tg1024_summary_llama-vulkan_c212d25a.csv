@@ -1,0 +1,2 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+llama-vulkan,c212d25a,Inkling-2-Mini,Inkling-2-Mini-IQ4_NL.gguf,117,1024,24.9,9.24,115.55,1024,2048,1

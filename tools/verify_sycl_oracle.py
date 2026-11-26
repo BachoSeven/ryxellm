@@ -1217,13 +1217,13 @@ def main() -> int:
     CONSOLE.print(tbl)
 
     # Save CSVs & drift plot
-    pos_csv = out_dir / f"sycl_oracle_positions_{commit}.csv"
+    pos_csv = out_dir / f"{ts}_sycl_oracle_positions_{commit}.csv"
     with open(pos_csv, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(all_pos_rows[0].keys()))
         w.writeheader()
         w.writerows(all_pos_rows)
 
-    sum_csv = out_dir / f"sycl_oracle_summary_{commit}.csv"
+    sum_csv = out_dir / f"{ts}_sycl_oracle_summary_{commit}.csv"
     with open(sum_csv, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
         w.writeheader()
@@ -1268,7 +1268,7 @@ def main() -> int:
         )
         CONSOLE.print(ctbl)
 
-        cov_csv = out_dir / f"sycl_oracle_coverage_{commit}.csv"
+        cov_csv = out_dir / f"{ts}_sycl_oracle_coverage_{commit}.csv"
         with open(cov_csv, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(cov_rows[0].keys()))
             w.writeheader()

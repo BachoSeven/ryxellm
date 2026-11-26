@@ -2311,6 +2311,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+_TS_PREFIX_RE = re.compile(r"^\d{8}_\d{4}_")
+
+
+def _glob_bench_csvs(out_dir: Path, prefix: str, exclude_prefix: str | None = None) -> list[Path]:
+    """Find timestamped (YYYYMMDD_HHMM_<prefix>*.csv) and legacy (<prefix>*.csv) files in out_dir."""
+    out: list[Path] = []
+    for p in sorted(out_dir.glob("*.csv")):
+        stem = _TS_PREFIX_RE.sub("", p.name)
+        if not stem.startswith(prefix):
+            continue
+        if exclude_prefix and stem.startswith(exclude_prefix):
+            continue
+        out.append(p)
+    return out
+
+
+def _resolve_backend_csv_path(
+    out_dir: Path,
+    prefix: str,
+    backend_key: str,
+    commit: str,
+    ts_override: str | None,
+) -> Path:
+    """Return existing timestamped/legacy CSV for (prefix, backend, commit) or a new timestamped path."""
+    suffix = f"{prefix}{backend_key}_{commit}.csv"
+    matches = [p for p in sorted(out_dir.glob("*.csv")) if _TS_PREFIX_RE.sub("", p.name) == suffix]
+    if matches:
+        return matches[-1]
+    ts = ts_override or find_git_commit_timestamp(commit)
+    return out_dir / f"{ts}_{suffix}"
+
+
 def main(argv: list[str] | None = None) -> int:
     _WRITTEN_FILES.clear()
     ts_commit: str | None = None
@@ -2338,24 +2370,24 @@ def main(argv: list[str] | None = None) -> int:
         pp_csvs = (
             list(args.csv_pp)
             if args.csv_pp
-            else ([] if (has_explicit_csv or not args.pp) else sorted(out_dir.glob("pp_*.csv")))
+            else ([] if (has_explicit_csv or not args.pp) else _glob_bench_csvs(out_dir, "pp_"))
         )
         tg_csvs = (
             list(args.csv_tg)
             if args.csv_tg
-            else ([] if has_explicit_csv else sorted(p for p in out_dir.glob(f"{tg_prefix}*.csv") if not p.name.startswith(tg_sum_prefix)))
+            else ([] if has_explicit_csv else _glob_bench_csvs(out_dir, tg_prefix, exclude_prefix=tg_sum_prefix))
         )
         if args.csv_tg:
             sum_csvs = [
                 cand
                 for p in tg_csvs
                 for cand in (
-                    p.with_name(re.sub(r"^(tg\d*_)", lambda m: f"{m.group(1)}summary_", p.name)),
+                    p.with_name(re.sub(r"^((?:\d{8}_\d{4}_)?tg\d*_)", lambda m: f"{m.group(1)}summary_", p.name)),
                 )
                 if cand != p and cand.is_file()
             ]
         else:
-            sum_csvs = [] if has_explicit_csv else sorted(out_dir.glob(f"{tg_sum_prefix}*.csv"))
+            sum_csvs = [] if has_explicit_csv else _glob_bench_csvs(out_dir, tg_sum_prefix)
         if not pp_csvs and not tg_csvs:
             raise SystemExit(f"error: no pp_*.csv or {tg_prefix}*.csv files found in {out_dir}")
         LOG.info("Plot-only mode: loading %d PP CSV(s) and %d TG CSV(s)", len(pp_csvs), len(tg_csvs))
@@ -2402,11 +2434,13 @@ def main(argv: list[str] | None = None) -> int:
         pp_by_backend: dict[str, list[PpRow]] = {}
         tg_by_backend: dict[str, list[TgTraceRow]] = {}
         tg_sum_by_backend: dict[str, list[TgSummaryRow]] = {}
+        csv_paths_by_backend: dict[str, tuple[Path, Path, Path]] = {}
 
         for b in backends:
-            pp_path = out_dir / f"pp_{b.key}_{b.commit}.csv"
-            tg_path = out_dir / f"{tg_prefix}{b.key}_{b.commit}.csv"
-            sum_path = out_dir / f"{tg_sum_prefix}{b.key}_{b.commit}.csv"
+            pp_path = _resolve_backend_csv_path(out_dir, "pp_", b.key, b.commit, args.timestamp)
+            tg_path = _resolve_backend_csv_path(out_dir, tg_prefix, b.key, b.commit, args.timestamp)
+            sum_path = _resolve_backend_csv_path(out_dir, tg_sum_prefix, b.key, b.commit, args.timestamp)
+            csv_paths_by_backend[b.key] = (pp_path, tg_path, sum_path)
 
             raw_pp = read_pp_csvs([pp_path]) if (args.pp and not b.key.endswith("-mtp") and pp_path.is_file()) else []
             raw_tg = read_tg_trace_csvs([tg_path]) if tg_path.is_file() else []
@@ -2443,9 +2477,7 @@ def main(argv: list[str] | None = None) -> int:
             stage_task = progress.add_task("Idle", total=1)
 
             for b in backends:
-                pp_path = out_dir / f"pp_{b.key}_{b.commit}.csv"
-                tg_path = out_dir / f"{tg_prefix}{b.key}_{b.commit}.csv"
-                sum_path = out_dir / f"{tg_sum_prefix}{b.key}_{b.commit}.csv"
+                pp_path, tg_path, sum_path = csv_paths_by_backend[b.key]
 
                 for m in models:
                     LOG.info("=== Benchmarking %s (%s) on %s ===", b.display_name, b.commit, m.label)

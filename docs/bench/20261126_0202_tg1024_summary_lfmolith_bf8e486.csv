@@ -1,0 +1,2 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+lfmolith,bf8e486,Inkling-2-Mini,Inkling-2-Mini-IQ4_NL.gguf,131,1024,20.37,13.1,78.16,1024,2048,1
