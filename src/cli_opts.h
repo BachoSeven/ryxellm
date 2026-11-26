@@ -24,7 +24,7 @@ typedef struct opts {
     int ngram, ngram_n, ngram_draft, mtp, mtp_explicit, mtp_draft, n_images, image_max_size;
     int dump_tokens, all_pos, gen, gpu_min_n, gpu_head;
     float temp, topp, minp, repeat_penalty, mtp_p_min; uint64_t seed;
-    const char *ids, *ids_file, *prompt, *prompt_file, *out_path, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *think_effort, *images[16];
+    const char *ids, *ids_file, *prompt, *prompt_file, *out_path, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *think_effort, *moe_trace, *images[16];
 } opts;
 
 extern volatile sig_atomic_t g_stop;

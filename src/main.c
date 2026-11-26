@@ -112,6 +112,7 @@ static void usage_run(FILE *f) {
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
         "      --profile, --no-profile Print timing breakdown (default: --no-profile)\n"
+        "      --moe-trace FILE, --no-moe-trace Log per-token MoE experts/weights as TSV ('-' = stderr)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
@@ -544,6 +545,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-kv-f16")) { o->kv_f16 = 0; continue; }
         if (!strcmp(a, "--profile")) { o->profile = 1; continue; }
         if (!strcmp(a, "--no-profile")) { o->profile = 0; continue; }
+        if (!strcmp(a, "--no-moe-trace")) { o->moe_trace = NULL; continue; }
         if (!strcmp(a, "--header")) { o->header = 1; continue; }
         if (!strcmp(a, "--no-header")) { o->header = 0; continue; }
         if (!strcmp(a, "--no-min-think")) { o->min_think = 0; continue; }
@@ -699,6 +701,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--host")) o->host = v;
         else if (!strcmp(opt, "-P") || !strcmp(opt, "--port")) o->port = atoi(v);
         else if (!strcmp(opt, "--model-name") || !strcmp(opt, "--alias")) o->model_name = v;
+        else if (!strcmp(opt, "--moe-trace")) o->moe_trace = v;
         else if (!strcmp(opt, "--mmproj")) o->mmproj = v;
         else if (!strcmp(opt, "--image")) {
             if (o->n_images < 16) o->images[o->n_images++] = v;
@@ -926,6 +929,21 @@ static int cmd_serve(lfm_model *m, const opts *o) {
     return rc;
 }
 
+static void run_moe_trace_cb(void *user, int pos, int n_tok, int phys_layer, int eff_step,
+                             int n_expert, int k_used, const int32_t *ids, const float *weights) {
+    FILE *fp = (FILE *)user;
+    if (!fp || !ids || !weights) return;
+    for (int t = 0; t < n_tok; t++) {
+        fprintf(fp, "%d\t%d\t%d\t%d\t%d\t", pos + t, phys_layer, eff_step, n_expert, k_used);
+        const int32_t *ti = ids + (size_t)t * k_used;
+        const float *tw = weights + (size_t)t * k_used;
+        for (int k = 0; k < k_used; k++) fprintf(fp, "%s%d", k ? "," : "", ti[k]);
+        fputc('\t', fp);
+        for (int k = 0; k < k_used; k++) fprintf(fp, "%s%.6g", k ? "," : "", tw[k]);
+        fputc('\n', fp);
+    }
+}
+
 static int cmd_run(lfm_model *m, const opts *o) {
     lfm_tok *tk = o->prompt ? lfm_tok_new(&m->gguf) : NULL;
     int32_t *ids = NULL; int n = -1;
@@ -963,6 +981,17 @@ static int cmd_run(lfm_model *m, const opts *o) {
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
     lfm_session_set_abort(s, &g_stop);
+    FILE *moe_fp = NULL;
+    if (o->moe_trace && *o->moe_trace) {
+        moe_fp = !strcmp(o->moe_trace, "-") ? stderr : fopen(o->moe_trace, "w");
+        if (!moe_fp) {
+            fprintf(stderr, "error: cannot open --moe-trace '%s'\n", o->moe_trace);
+            free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+            return 1;
+        }
+        fprintf(moe_fp, "# pos\tphys_layer\teff_step\tn_expert\tk_used\texperts\tweights\n");
+        lfm_session_set_moe_trace(s, run_moe_trace_cb, moe_fp);
+    }
     int mtp_on = o->mtp;
     if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
         free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
@@ -1173,6 +1202,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
             n, t1 - t0, n / (t1 - t0), gen, t2 - t1, gen > 1 ? (gen - 1) / (t2 - t1) : 0.0,
             lfm_engine_kernel(e), lfm_engine_threads(e), spec_str);
     if (o->profile) lfm_engine_print_profile(e, stderr);
+    if (moe_fp && moe_fp != stderr) fclose(moe_fp);
     free(hist); free(spec_lg); free(conv_snaps);
     free(lg); free(ids); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
     return 0;

@@ -44,6 +44,9 @@ void lfm_session_set_layer_cb(lfm_session *s, void (*cb)(void *user, int cur_lay
 void lfm_session_set_trace(lfm_session *s, int trace_pos,
                            void (*cb)(void *user, int layer, const char *tag, const float *vec, int len),
                            void *user);
+typedef void (*lfm_moe_trace_fn)(void *user, int pos, int n_tok, int phys_layer, int eff_step,
+                                 int n_expert, int k_used, const int32_t *ids, const float *weights);
+void lfm_session_set_moe_trace(lfm_session *s, lfm_moe_trace_fn cb, void *user);
 int  lfm_session_completed_layers(const lfm_session *s, int *n_layers_out);
 double lfm_estimate_pp_tps(const lfm_model *m, const lfm_engine *e, int pp_toks, int depth);
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);

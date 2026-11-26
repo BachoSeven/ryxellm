@@ -653,6 +653,12 @@ void lfm_session_set_trace(lfm_session *s, int trace_pos,
     s->trace_user = user;
 }
 
+void lfm_session_set_moe_trace(lfm_session *s, lfm_moe_trace_fn cb, void *user) {
+    if (!s) return;
+    s->moe_trace_cb = cb;
+    s->moe_trace_user = user;
+}
+
 static void trace_emit_f32(fw_t *f, int gpu_sync, int layer, const char *tag, const float *v, int len) {
     if (gpu_sync) lfm_gpu_sync(f->e->gpu);
     f->s->trace_cb(f->s->trace_user, layer, tag, v, len);
@@ -764,8 +770,14 @@ typedef struct {
     float *moe_weights, *moe_h;
     block_q8 *moe_hq;
     float *moe_out, *ctrl_gate, *ctrl_gf;
-    int max_blocks, sconv_stride;
+    int max_blocks, sconv_stride, eff_step;
 } ink_ws_t;
+
+static inline void ink_emit_moe_trace(const fw_t *f, int phys_layer, const ink_ws_t *ws) {
+    if (f->s && f->s->moe_trace_cb)
+        f->s->moe_trace_cb(f->s->moe_trace_user, f->pos0, f->n, phys_layer, ws->eff_step,
+                           f->c->n_expert, f->c->n_expert_used, ws->moe_ids, ws->moe_weights);
+}
 
 static void run_ink_layer(fw_t *f, int il, int ip, float *cur, float **blocks, int *n_blocks,
                           const float *messages, ink_ws_t *ws) {
@@ -895,6 +907,7 @@ static void run_ink_layer(fw_t *f, int il, int ip, float *cur, float **blocks, i
     for (int t = 0; t < n; t++)
         ops_rmsnorm(b0 + (size_t)t * E, L->ffn_norm, b1 + (size_t)t * E, E, c->eps);
     ops_ink_moe(f, b1, ws->moe_out, ws->moe_logits, ws->moe_ids, ws->moe_weights, ws->moe_h, ws->moe_hq);
+    ink_emit_moe_trace(f, ip, ws);
     ops_ink_convolve(f, ws->moe_out, E, L->ffn_post_conv, NULL, 0, sconv_st, ws->sconv_stride, 2 * KVD + E);
     for (int i = 0; i < n * E; i++) cur[i] = ws->cur_save[i] + ws->moe_out[i];
 }
@@ -1202,6 +1215,7 @@ static int run_ink_layer_gpu(fw_t *f, int il, int ip, float *cur, float **blocks
     if (ink_moe_gpu(f, b1, ws->moe_out, ws) != 0) {
         ops_ink_moe(f, b1, ws->moe_out, ws->moe_logits, ws->moe_ids, ws->moe_weights, ws->moe_h, ws->moe_hq);
     }
+    ink_emit_moe_trace(f, ip, ws);
     lfm_gpu_ink_convolve(e->gpu, ws->moe_out, E, L->ffn_post_conv, NULL, 0, sconv_st, ws->sconv_stride, 2 * KVD + E, n, c->conv_k);
     lfm_gpu_add_f32(e->gpu, cur, ws->cur_save, ws->moe_out, (size_t)n * E);
     return 0;
@@ -1266,6 +1280,7 @@ static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, fl
             if (gpu_ink) lfm_gpu_sync(e->gpu);
             return -3;
         }
+        ws.eff_step = il;
         if (gpu_ink) run_ink_layer_gpu(f, il, il, cur, blocks, &n_blocks, NULL, &ws);
         else         run_ink_layer(f, il, il, cur, blocks, &n_blocks, NULL, &ws);
         if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb)
@@ -1327,6 +1342,7 @@ static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, fl
                                              f->m->layer[ip].loop_msg_query, 4, ws.messages);
                     msgs = ws.messages;
                 }
+                ws.eff_step = start + pass * (end - start) + (ip - start);
                 if (gpu_ink) run_ink_layer_gpu(f, il, ip, cur, blocks, &n_blocks, msgs, &ws);
                 else         run_ink_layer(f, il, ip, cur, blocks, &n_blocks, msgs, &ws);
                 if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
@@ -1345,6 +1361,7 @@ static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, fl
         int il = is_loop ? (n_phys + (n_passes - 1) * (end - start) + (ip - end)) : ip;
         /* Wait: in inkling2-loop.cpp, postlude uses il = ip (18..23), NOT n_phys + ...! */
         (void)il;
+        ws.eff_step = is_loop ? start + n_passes * (end - start) + (ip - end) : ip;
         if (gpu_ink) run_ink_layer_gpu(f, ip, ip, cur, blocks, &n_blocks, NULL, &ws);
         else         run_ink_layer(f, ip, ip, cur, blocks, &n_blocks, NULL, &ws);
         if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
