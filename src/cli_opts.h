@@ -20,16 +20,18 @@
 #endif
 
 typedef struct opts {
-    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, raw, verbose, fp16, act_f16, act_f32, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
+    int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, think_budget, raw, verbose, fp16, act_f16, act_f32, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
     int ngram, ngram_n, ngram_draft, mtp, mtp_explicit, mtp_draft, n_images, image_max_size;
     int dump_tokens, all_pos, gen, gpu_min_n, gpu_head;
     float temp, topp, minp, repeat_penalty, mtp_p_min; uint64_t seed;
-    const char *ids, *ids_file, *prompt, *prompt_file, *out_path, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *images[16];
+    const char *ids, *ids_file, *prompt, *prompt_file, *out_path, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *think_effort, *images[16];
 } opts;
 
 extern volatile sig_atomic_t g_stop;
 extern int g_sig_pipe[2];
 extern int g_chat_has_vision;
+extern int g_chat_has_mtp;
+extern int g_chat_has_effort;
 
 void on_sigint(int s);
 int make_nonblock_pipe(int fds[2]);
@@ -37,6 +39,7 @@ void drain_pipe_fd(int fd);
 int parse_bool(const char *v);
 int parse_ids(const char *s, int32_t **out);
 double median(double *a, int n);
+int model_has_mtp_available(const lfm_model *m, const opts *o);
 int init_mtp_for_session(lfm_model *m, lfm_session *s, const opts *o, int *mtp_enabled, int warn_if_missing);
 const char *resolve_mmproj(const opts *o, char *buf, size_t cap);
 int ensure_spec_bufs(const lfm_session *s, int V, int need_slots,

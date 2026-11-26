@@ -24,6 +24,21 @@ typedef struct {
     const char *tool_resp_yield;  /* NULL or "<|tool_response>" */
 } lfm_chat_fmt;
 
+typedef struct {
+    int enabled;          /* 0 = off, 1 = on */
+    int budget;           /* -1 = unlimited, 0 = off, >0 = max thinking tokens (binary models) */
+    char effort_name[16]; /* Inkling-2: "off", "minimal", "low", "medium", "high", "xhigh", "max", or float str */
+    char effort_val[16];  /* Inkling-2 numeric string: "0", "0.1", "0.2", "0.7", "0.9", "0.99", etc. */
+} lfm_think_cfg;
+
+void lfm_think_init(lfm_think_cfg *cfg, lfm_chat_style style, int enabled,
+                    const char *effort_arg, int budget_arg);
+int  lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *arg,
+                         char *msg, size_t msg_cap);
+void lfm_think_format_short(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap);
+void lfm_think_format_status(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap);
+int  lfm_utf8_complete(const char *s, int len);
+
 void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt);
 const char *tools_read_schema_for_style(lfm_chat_style style);
 

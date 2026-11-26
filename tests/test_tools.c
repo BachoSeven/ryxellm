@@ -482,6 +482,70 @@ static void test_inkling2_chat_fmt(void) {
     tool_call_free(&tc);
 }
 
+static void test_think_cfg_and_utf8(void) {
+    lfm_think_cfg cfg;
+    char msg[256], sbuf[64];
+
+    /* Inkling-2 default + llama.cpp effort_map aliases & floats */
+    lfm_think_init(&cfg, LFM_CHAT_INKLING2, 1, NULL, -1);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1);
+    CHECK(!strcmp(cfg.effort_name, "high"));
+    CHECK(!strcmp(cfg.effort_val, "0.9"));
+    lfm_think_format_short(&cfg, LFM_CHAT_INKLING2, sbuf, sizeof sbuf);
+    CHECK(!strcmp(sbuf, "high (0.9)"));
+    lfm_think_format_status(&cfg, LFM_CHAT_INKLING2, msg, sizeof msg);
+    CHECK(strstr(msg, "high (0.9)") != NULL && strstr(msg, "minimal") != NULL && strstr(msg, "xhigh") != NULL);
+
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "off", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 0 && !strcmp(cfg.effort_val, "0"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "none", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 0 && !strcmp(cfg.effort_val, "0"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "minimal", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.1"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "low", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.2"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "medium", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.7"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "on", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.9"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "xhigh", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.99"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "max", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.99"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.50", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.5"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "1.2", msg, sizeof msg) != 0);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "-0.1", msg, sizeof msg) != 0);
+
+    /* Binary models: token budget + helpful rejection on effort names */
+    lfm_think_init(&cfg, LFM_CHAT_CHATML, 1, NULL, -1);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1);
+    lfm_think_format_short(&cfg, LFM_CHAT_CHATML, sbuf, sizeof sbuf);
+    CHECK(!strcmp(sbuf, "on"));
+    lfm_think_format_status(&cfg, LFM_CHAT_CHATML, msg, sizeof msg);
+    CHECK(strstr(msg, "max token count") != NULL);
+
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "low", msg, sizeof msg) != 0);
+    CHECK(strstr(msg, "max token count") != NULL);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "256", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == 256);
+    lfm_think_format_short(&cfg, LFM_CHAT_CHATML, sbuf, sizeof sbuf);
+    CHECK(!strcmp(sbuf, "max 256 tok"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "off", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 0 && cfg.budget == 0);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "unlimited", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1);
+
+    /* UTF-8 completeness check */
+    CHECK(lfm_utf8_complete("hello", 5) == 1);
+    CHECK(lfm_utf8_complete("café", (int)strlen("café")) == 1);
+    CHECK(lfm_utf8_complete("—", 3) == 1);
+    CHECK(lfm_utf8_complete("—", 2) == 0);
+    CHECK(lfm_utf8_complete("é", 1) == 0);
+    CHECK(lfm_utf8_complete("😊", 4) == 1);
+    CHECK(lfm_utf8_complete("😊", 3) == 0);
+}
+
 int main(void) {
     test_schema();
     test_parse();
@@ -493,5 +557,6 @@ int main(void) {
     test_qwen35_tools_and_fmt();
     test_streaming_partial_tags_and_abort();
     test_dynamic_tool_params();
+    test_think_cfg_and_utf8();
     DONE("test_tools");
 }

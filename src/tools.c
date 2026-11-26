@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <glob.h>
+#include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <regex.h>
 #include <signal.h>
@@ -127,6 +129,260 @@ void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
         fmt->tool_close = "</tool_call>";
         fmt->tool_resp_yield = NULL;
     }
+}
+
+void lfm_think_init(lfm_think_cfg *cfg, lfm_chat_style style, int enabled,
+                    const char *effort_arg, int budget_arg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof *cfg);
+    if (enabled) {
+        cfg->enabled = 1;
+        cfg->budget = -1;
+        snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s",
+                 style == LFM_CHAT_INKLING2 ? "high" : "on");
+        snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s",
+                 style == LFM_CHAT_INKLING2 ? "0.9" : "1");
+    } else {
+        cfg->enabled = 0;
+        cfg->budget = 0;
+        snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
+        snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+    }
+    if (effort_arg && *effort_arg) {
+        lfm_think_cfg tmp = *cfg;
+        char dummy[192];
+        if (lfm_think_parse_arg(&tmp, style, effort_arg, dummy, sizeof dummy) == 0) {
+            *cfg = tmp;
+        } else if (!strcasecmp(effort_arg, "off") || !strcasecmp(effort_arg, "none")) {
+            cfg->enabled = 0;
+            cfg->budget = 0;
+            snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
+            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+        }
+    }
+    if (budget_arg >= 0) {
+        if (budget_arg == 0) {
+            cfg->enabled = 0;
+            cfg->budget = 0;
+            snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
+            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+        } else {
+            cfg->enabled = 1;
+            cfg->budget = budget_arg;
+        }
+    }
+}
+
+int lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *arg,
+                        char *msg, size_t msg_cap) {
+    if (!cfg) return -1;
+    char a[64] = { 0 };
+    if (arg) {
+        while (*arg == ' ' || *arg == '\t') arg++;
+        size_t len = strlen(arg);
+        while (len > 0 && (arg[len - 1] == ' ' || arg[len - 1] == '\t' ||
+                           arg[len - 1] == '\r' || arg[len - 1] == '\n')) len--;
+        if (len >= sizeof a) len = sizeof a - 1;
+        if (len > 0) memcpy(a, arg, len);
+        a[len] = 0;
+    }
+    if (!a[0]) {
+        lfm_think_format_status(cfg, style, msg, msg_cap);
+        return -1;
+    }
+
+    if (style == LFM_CHAT_INKLING2) {
+        static const struct {
+            const char *alias;
+            const char *name;
+            const char *val;
+            int enabled;
+        } ink_map[] = {
+            { "off",     "off",     "0",    0 },
+            { "none",    "off",     "0",    0 },
+            { "minimal", "minimal", "0.1",  1 },
+            { "low",     "low",     "0.2",  1 },
+            { "medium",  "medium",  "0.7",  1 },
+            { "high",    "high",    "0.9",  1 },
+            { "on",      "high",    "0.9",  1 },
+            { "default", "high",    "0.9",  1 },
+            { "xhigh",   "xhigh",   "0.99", 1 },
+            { "max",     "max",     "0.99", 1 },
+        };
+        for (size_t i = 0; i < sizeof(ink_map) / sizeof(ink_map[0]); i++) {
+            if (!strcasecmp(a, ink_map[i].alias)) {
+                cfg->enabled = ink_map[i].enabled;
+                cfg->budget = ink_map[i].enabled ? -1 : 0;
+                snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", ink_map[i].name);
+                snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", ink_map[i].val);
+                if (msg && msg_cap > 0) {
+                    snprintf(msg, msg_cap, "[thinking effort: %s (%s)]",
+                             cfg->effort_name, cfg->effort_val);
+                }
+                return 0;
+            }
+        }
+        char *end = NULL;
+        double v = strtod(a, &end);
+        if (end && end != a && *end == 0 && isfinite(v)) {
+            if (v >= 0.0 && v <= 0.99 + 1e-9) {
+                if (v <= 1e-6) {
+                    cfg->enabled = 0;
+                    cfg->budget = 0;
+                    snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
+                    snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+                    if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: off (0)]");
+                    return 0;
+                }
+                if (v > 0.99) v = 0.99;
+                char fbuf[16];
+                snprintf(fbuf, sizeof fbuf, "%.4f", v);
+                size_t fl = strlen(fbuf);
+                while (fl > 0 && fbuf[fl - 1] == '0') fbuf[--fl] = 0;
+                if (fl > 0 && fbuf[fl - 1] == '.') fbuf[--fl] = 0;
+                cfg->enabled = 1;
+                cfg->budget = -1;
+                snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", fbuf);
+                snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", fbuf);
+                if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: %s]", fbuf);
+                return 0;
+            }
+            if (msg && msg_cap > 0) {
+                snprintf(msg, msg_cap,
+                         "[invalid effort '%s'; use off|minimal|low|medium|high|xhigh|max or 0.0..0.99]", a);
+            }
+            return -1;
+        }
+        if (msg && msg_cap > 0) {
+            snprintf(msg, msg_cap,
+                     "[unknown effort '%s'; use off|minimal|low|medium|high|xhigh|max or 0.0..0.99]", a);
+        }
+        return -1;
+    }
+
+    /* Binary-thinking models (LFM3, Qwen3.5, Gemma 4): /think <off|on|unlimited|N> */
+    if (!strcasecmp(a, "off") || !strcasecmp(a, "none")) {
+        cfg->enabled = 0;
+        cfg->budget = 0;
+        snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
+        snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+        if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking off]");
+        return 0;
+    }
+    if (!strcasecmp(a, "on") || !strcasecmp(a, "unlimited") || !strcasecmp(a, "default")) {
+        cfg->enabled = 1;
+        cfg->budget = -1;
+        snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "on");
+        snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "1");
+        if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking on (unlimited)]");
+        return 0;
+    }
+    if (!strcasecmp(a, "minimal") || !strcasecmp(a, "low") || !strcasecmp(a, "medium") ||
+        !strcasecmp(a, "high") || !strcasecmp(a, "xhigh") || !strcasecmp(a, "max")) {
+        if (msg && msg_cap > 0) {
+            snprintf(msg, msg_cap,
+                     "[this model does not support effort levels; thinking level is a max token count — use /think <off|on|N>, e.g. /think 256]");
+        }
+        return -1;
+    }
+    char *end = NULL;
+    long n = strtol(a, &end, 10);
+    if (end && end != a && *end == 0) {
+        if (n == 0) {
+            cfg->enabled = 0;
+            cfg->budget = 0;
+            snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
+            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+            if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking off]");
+            return 0;
+        }
+        if (n == -1) {
+            cfg->enabled = 1;
+            cfg->budget = -1;
+            snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "on");
+            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "1");
+            if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking on (unlimited)]");
+            return 0;
+        }
+        if (n > 0 && n <= INT_MAX) {
+            cfg->enabled = 1;
+            cfg->budget = (int)n;
+            snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "budget");
+            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%ld", n);
+            if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking on (max %d tok)]", cfg->budget);
+            return 0;
+        }
+        if (msg && msg_cap > 0) {
+            snprintf(msg, msg_cap, "[invalid thinking budget '%s'; use off, on, unlimited, or a positive integer]", a);
+        }
+        return -1;
+    }
+    if (msg && msg_cap > 0) {
+        snprintf(msg, msg_cap,
+                 "[unknown /think value '%s'; this model uses a max token count — use /think <off|on|N>]", a);
+    }
+    return -1;
+}
+
+void lfm_think_format_short(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    if (!cfg || !cfg->enabled) {
+        snprintf(buf, cap, "off");
+        return;
+    }
+    if (style == LFM_CHAT_INKLING2) {
+        if (strcmp(cfg->effort_name, cfg->effort_val) == 0) {
+            snprintf(buf, cap, "%s", cfg->effort_val);
+        } else {
+            snprintf(buf, cap, "%s (%s)", cfg->effort_name, cfg->effort_val);
+        }
+        return;
+    }
+    if (cfg->budget > 0) snprintf(buf, cap, "max %d tok", cfg->budget);
+    else                 snprintf(buf, cap, "on");
+}
+
+void lfm_think_format_status(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    if (style == LFM_CHAT_INKLING2) {
+        char sh[48];
+        lfm_think_format_short(cfg, style, sh, sizeof sh);
+        if (!cfg || !cfg->enabled) {
+            snprintf(buf, cap,
+                     "[thinking effort: off (0) — usage: /think <off|minimal|low|medium|high|xhigh|max|0.0..0.99>]");
+        } else {
+            snprintf(buf, cap,
+                     "[thinking effort: %s — usage: /think <off|minimal|low|medium|high|xhigh|max|0.0..0.99>]", sh);
+        }
+        return;
+    }
+    if (!cfg || !cfg->enabled) {
+        snprintf(buf, cap,
+                 "[thinking: off — this model uses a max token count: /think <off|on|N>]");
+    } else if (cfg->budget > 0) {
+        snprintf(buf, cap,
+                 "[thinking: max %d tok — this model uses a max token count: /think <off|on|N>]",
+                 cfg->budget);
+    } else {
+        snprintf(buf, cap,
+                 "[thinking: on (unlimited) — this model uses a max token count: /think <off|on|N>]");
+    }
+}
+
+int lfm_utf8_complete(const char *s, int len) {
+    if (!s || len <= 0) return 1;
+    int i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        int need = 1;
+        if ((c & 0x80) == 0) need = 1;
+        else if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        if (i + need > len) return 0;
+        i += need;
+    }
+    return 1;
 }
 
 static void trim_quotes(char *s) {

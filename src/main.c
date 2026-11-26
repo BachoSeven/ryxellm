@@ -142,7 +142,9 @@ static void usage_chat(FILE *f) {
         "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
         "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
         "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
-        "      --think, --no-think Enable <think> reasoning traces by default (default: --think)\n"
+        "      --think [VAL], --no-think Reasoning trace: off, on/unlimited, effort (minimal..max), or token budget N\n"
+        "      --reasoning-effort LEVEL  Reasoning effort level (off|minimal|low|medium|high|xhigh|max|0.0..0.99)\n"
+        "      --reasoning-budget N      Max thinking tokens per reasoning block (-1 = unlimited, 0 = off)\n"
         "      --raw, --no-raw  Output raw tool calls and responses without minimal UI (default: --no-raw)\n\n"
         "Sampling Options:\n"
         "      --temp inherit|off|FLOAT           Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
@@ -177,7 +179,8 @@ static void usage_chat(FILE *f) {
         "REPL Slash Commands:\n"
         "  /reset, /clear       Clear conversation history back to system prompt\n"
         "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
-        "  /think [on|off]      Toggle or set <think> reasoning mode\n"
+        "  /display [mode]      Set/cycle display mode (compact, standard, full) [Ctrl-O]\n"
+        "  /think [level|N]     Show or set reasoning effort / max token budget\n"
         "  /spec [on|off]       Toggle all speculative decoding (/ngram and /mtp)\n"
         "  /ngram [on|off]      Toggle prompt-lookup n-gram speculative decoding\n"
         "  /mtp [on|off]        Toggle Multi-Token Prediction speculative decoding\n"
@@ -391,6 +394,52 @@ static int parse_gpu_mode(const char *v) {
     return parse_bool(v);
 }
 
+static int is_think_cli_val(const char *s) {
+    if (!s || !*s) return 0;
+    static const char * const names[] = {
+        "off", "none", "on", "unlimited", "minimal", "low", "medium",
+        "high", "xhigh", "max", "default", "true", "false"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (!strcasecmp(s, names[i])) return 1;
+    }
+    const char *p = s;
+    if (*p == '+' || *p == '-') p++;
+    if (!isdigit((unsigned char)*p)) return 0;
+    int dots = 0;
+    for (; *p; p++) {
+        if (*p == '.') { if (++dots > 1) return 0; }
+        else if (!isdigit((unsigned char)*p)) return 0;
+    }
+    return 1;
+}
+
+static void apply_think_cli_val(opts *o, const char *v) {
+    if (!v || !*v) return;
+    if (!strcasecmp(v, "off") || !strcasecmp(v, "none") || !strcasecmp(v, "false") || !strcmp(v, "0")) {
+        o->think = 0;
+        o->think_effort = "off";
+        o->think_budget = 0;
+        return;
+    }
+    if (!strcasecmp(v, "true") || !strcasecmp(v, "on") || !strcasecmp(v, "unlimited") ||
+        !strcasecmp(v, "default") || !strcmp(v, "-1")) {
+        o->think = 1;
+        o->think_effort = NULL;
+        o->think_budget = -1;
+        return;
+    }
+    o->think = 1;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end && end != v && *end == 0 && n > 0 && n <= INT_MAX) {
+        o->think_budget = (int)n;
+        o->think_effort = v;
+        return;
+    }
+    o->think_effort = v;
+}
+
 static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
     *o = (opts){
         .threads = 0,
@@ -409,6 +458,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .gpu_min_n = 0,
         .gpu_head = 0,
         .think = 1,
+        .think_budget = -1,
+        .think_effort = NULL,
         .raw = 0,
         .verbose = 0,
         .fp16 = 0,
@@ -468,8 +519,15 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-gpu")) { o->gpu = 0; continue; }
         if (!strcmp(a, "--gpu-head")) { o->gpu_head = 1; continue; }
         if (!strcmp(a, "--no-gpu-head")) { o->gpu_head = 0; continue; }
-        if (!strcmp(a, "--think")) { o->think = 1; continue; }
-        if (!strcmp(a, "--no-think")) { o->think = 0; continue; }
+        if (!strcmp(a, "--think")) {
+            if (i + 1 < argc && is_think_cli_val(argv[i + 1])) {
+                apply_think_cli_val(o, argv[++i]);
+            } else {
+                o->think = 1;
+            }
+            continue;
+        }
+        if (!strcmp(a, "--no-think")) { o->think = 0; o->think_effort = "off"; o->think_budget = 0; continue; }
         if (!strcmp(a, "--raw")) { o->raw = 1; continue; }
         if (!strcmp(a, "--no-raw")) { o->raw = 0; continue; }
         if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) { o->verbose = 1; continue; }
@@ -536,8 +594,25 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
             o->gpu_min_n = (int)n;
         }
         else if (!strcmp(opt, "--no-gpu")) o->gpu = !parse_bool(v);
-        else if (!strcmp(opt, "--think")) o->think = parse_bool(v);
-        else if (!strcmp(opt, "--no-think")) o->think = !parse_bool(v);
+        else if (!strcmp(opt, "--think")) apply_think_cli_val(o, v);
+        else if (!strcmp(opt, "--no-think")) {
+            int dis = parse_bool(v);
+            o->think = !dis;
+            if (dis) { o->think_effort = "off"; o->think_budget = 0; }
+        }
+        else if (!strcmp(opt, "--reasoning-effort")) apply_think_cli_val(o, v);
+        else if (!strcmp(opt, "--reasoning-budget")) {
+            char *end = NULL;
+            errno = 0;
+            long nb = strtol(v, &end, 10);
+            if (!*v || (end && *end) || errno == ERANGE || nb < -1 || nb > INT_MAX) {
+                fprintf(stderr, "error: --reasoning-budget requires >= -1\n");
+                return -1;
+            }
+            o->think_budget = (int)nb;
+            o->think = (nb == 0) ? 0 : 1;
+            if (nb == 0) o->think_effort = "off";
+        }
         else if (!strcmp(opt, "--raw")) o->raw = parse_bool(v);
         else if (!strcmp(opt, "--no-raw")) o->raw = !parse_bool(v);
         else if (!strcmp(opt, "-v") || !strcmp(opt, "--verbose")) o->verbose = parse_bool(v);
@@ -689,6 +764,15 @@ static const char *resolve_mtp_file(const lfm_model *m, const opts *o, char *buf
     }
     closedir(dp);
     return res;
+}
+
+int model_has_mtp_available(const lfm_model *m, const opts *o) {
+    if (!m) return 0;
+    if (m->mtp.kind != LFM_MTP_NONE) return 1;
+    if (m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0) return 1;
+    char buf[1024];
+    if (o && resolve_mtp_file(m, o, buf, sizeof buf) != NULL) return 1;
+    return 0;
 }
 
 int init_mtp_for_session(lfm_model *m, lfm_session *s, const opts *o, int *mtp_enabled, int warn_if_missing) {
@@ -1281,6 +1365,8 @@ static int cmd_logits(lfm_model *m, const opts *o) {
 }
 
 int g_chat_has_vision = 0;
+int g_chat_has_mtp = 0;
+int g_chat_has_effort = 0;
 
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
@@ -1294,6 +1380,29 @@ static char *chat_cmd_generator(const char *text, int state) {
     while (cmds[idx]) {
         const char *name = cmds[idx++];
         if (!g_chat_has_vision && !strcmp(name, "/image")) continue;
+        if (!g_chat_has_mtp && (!strcmp(name, "/mtp") || !strcmp(name, "/spec"))) continue;
+        if (strncmp(name, text, (size_t)len) == 0) {
+            return strdup(name);
+        }
+    }
+    return NULL;
+}
+
+static char *think_arg_generator(const char *text, int state) {
+    static const char * const effort_opts[] = {
+        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", NULL
+    };
+    static const char * const budget_opts[] = {
+        "off", "on", "unlimited", "128", "256", "512", "1024", NULL
+    };
+    static int idx, len;
+    const char * const *list = g_chat_has_effort ? effort_opts : budget_opts;
+    if (!state) {
+        idx = 0;
+        len = (int)strlen(text);
+    }
+    while (list[idx]) {
+        const char *name = list[idx++];
         if (strncmp(name, text, (size_t)len) == 0) {
             return strdup(name);
         }
@@ -1324,6 +1433,9 @@ char **chat_completion(const char *text, int start, int end) {
     }
     if (start > 0 && rl_line_buffer && !strncmp(rl_line_buffer, "/display ", 9)) {
         return rl_completion_matches(text, display_mode_generator);
+    }
+    if (start > 0 && rl_line_buffer && !strncmp(rl_line_buffer, "/think ", 7)) {
+        return rl_completion_matches(text, think_arg_generator);
     }
     return NULL;
 }

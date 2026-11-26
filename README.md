@@ -162,7 +162,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 448,612, `test_gguf`: 33, `test_tok`: 62, `test_engine`: 666, `test_reference`: 6, `test_tools`: 193, `test_streamer`: 268, `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
+| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 448,612, `test_gguf`: 33, `test_tok`: 62, `test_engine`: 666, `test_reference`: 6, `test_tools`: 237, `test_streamer`: 268, `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
 
 ## Notes & License
 
