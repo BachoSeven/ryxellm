@@ -50,15 +50,15 @@ Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`Inkling-2-Mini-IQ
 
 Supports `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` (5,933.5 MiB packed / 6,490.0 MiB repacked) with 8-row repacked 2-bit ternary weights (`repack_ptq1_0`), explicit signed block Walsh-Hadamard transforms, inverse embedding lookup, grouped GDN output projection (`gdn_v_grouped`), **CPU AVX-VNNI `Q8` decode** (`dot8_ptq1_0`/`dot16_ptq1_0`), **Intel Arc GPU XMX prefill** (`gemm_ptq1_0_f16_xmx_slm64` / `gemm_ptq1_0_f32_xmx_slm64` + `hadamard_f16` / `hadamard_f32`), and **NextN MTP** (`--mtp`, 1-layer predictor). Vision encoding for Bonsai is not supported.
 
-Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`-t 8 --reps 3 --depth 0`, median of 3):
+Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`-t 10 --reps 3 --depth 0`, median of 3):
 
 | Backend | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `tg32` (tok/s) |
 |---|---:|---:|---:|---:|
-| **`lfmolith` Auto (GPU `--act-f16` pp + CPU Q8 tg)** | **42.01** | **113.03** | 124.32 | **11.83** |
-| **`lfmolith` GPU (`--gpu --act-f16`)** | 41.84 | 110.55 | **124.73** | 11.67 |
-| **`lfmolith` CPU (`--no-gpu`)** | 34.05 | 34.78 | 32.30 | 11.45 |
+| **`lfmolith` Auto (`gpu_min_n = 20`: GPU `--act-f16` pp + CPU Q8 tg)** | **43.96** | **114.99** | **125.81** | 12.28 |
+| **`lfmolith` GPU (`--gpu --act-f16`)** | 41.14 | 108.36 | 124.98 | 12.42 |
+| **`lfmolith` CPU (`--no-gpu`)** | 43.93 | 43.34 | 41.35 | **12.54** |
 
-With `--mtp` (`--temp 0 -n 128`), Bonsai achieves **71.6%–81.4%** draft acceptance (**13.81–13.88 tok/s** with `--no-gpu --mtp` vs **11.98 tok/s** without MTP). In `./bench/bench_ptq` (median of 3), repacked `dot16_ptq1_0` delivers **23.03×–26.93×** speedup over row dequantization + `dot_f32` across widths 5120–17408. See [Bonsai verification & benchmark results](docs/bench/bonsai_cpu/RESULTS.md).
+With `--mtp` (`-t 10 --mtp --mtp-draft 3 --mtp-p-min 0.5 --temp 0 -n 128`), Bonsai achieves **78.7%–87.6%** draft acceptance: **17.34–19.71 tok/s** with `--no-gpu` and **17.07–17.29 tok/s** in default auto mode (vs **12.54 tok/s** without MTP). In `./bench/bench_ptq` (median of 3), repacked `dot16_ptq1_0` delivers **26.31×–30.29×** speedup over row dequantization + `dot_f32` across widths 5120–17408. See [Bonsai verification & benchmark results](docs/bench/bonsai_cpu/RESULTS.md).
 
 ## Build, test, run
 

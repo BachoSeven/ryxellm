@@ -169,13 +169,14 @@ static int default_act_f16_from_env(void) {
     return (!env || *env != '0') ? 1 : 0;
 }
 
-static int default_gpu_min_n(const lfm_config *c) {
+static int default_gpu_min_n(const lfm_model *m) {
     const char *s = getenv("LFMX_GPU_MIN_N");
     if (s && *s) {
         int v = atoi(s);
         if (v >= 1) return v;
     }
-    if (c && (c->arch == ARCH_INKLING2 || c->arch == ARCH_INKLING2_LOOP)) return 96;
+    if (m && (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP)) return 96;
+    if (m && m->had_block) return 20;
     return lfm_gpu_min_n();
 }
 
@@ -200,7 +201,7 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     const char *act_f32_env = getenv("LFMX_ACT_F32");
     e->act_f32 = (act_f32_env && *act_f32_env == '1') ? 1 : 0;
     e->gpu_mode = lfm_gpu_env_mode();
-    e->gpu_min_n = default_gpu_min_n(c);
+    e->gpu_min_n = default_gpu_min_n(m);
     if (m->repack_is_gpu && lfm_gpu_available() && (!m->had_block || (m->had_block <= 4096 && m->had_sign_is_gpu))) e->gpu = lfm_gpu_new();
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
@@ -315,7 +316,7 @@ void lfm_engine_set_gpu(lfm_engine *e, int mode) {
     refresh_kernel_desc(e);
 }
 void lfm_engine_set_gpu_min_n(lfm_engine *e, int n) {
-    if (e) e->gpu_min_n = n > 0 ? n : default_gpu_min_n(&e->m->cfg);
+    if (e) e->gpu_min_n = n > 0 ? n : default_gpu_min_n(e->m);
 }
 void lfm_engine_set_gpu_head(lfm_engine *e, int enable) {
     if (e) e->gpu_head = enable != 0;
