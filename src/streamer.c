@@ -1585,7 +1585,7 @@ void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_po
     char bar[128];
     int bpos = 0;
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", filled); /* █ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x81", bar_width - filled); /* ▁ */
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xc2\xb7", bar_width - filled); /* · */
     bar[bpos] = 0;
     snprintf(tr->progress_line, sizeof(tr->progress_line),
              "\033[2m[pp %s%s\033[0m", bar, suffix);

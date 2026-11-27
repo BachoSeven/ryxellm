@@ -681,7 +681,7 @@ static void test_display_modes(void) {
         memcpy(bar_only, bs, bl);
         bar_only[bl] = 0;
         CHECK(count_substr(bar_only, "\xe2\x96\x88") == 10);
-        CHECK(count_substr(bar_only, "\xe2\x96\x81") == 10);
+        CHECK(count_substr(bar_only, "\xc2\xb7") == 10);
     }
     tool_call_free(&tr_c.tc);
     streamer_finish(&st);

@@ -2550,7 +2550,7 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
         bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x88;
     }
     for (int i = filled; i < bar_width; i++) {
-        bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x81;
+        bar[bpos++] = (char)0xc2; bar[bpos++] = (char)0xb7;
     }
     bar[bpos] = 0;
 
