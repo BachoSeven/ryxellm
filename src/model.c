@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #define ERR(...) do { snprintf(err, cap, __VA_ARGS__); return 1; } while (0)
 
@@ -47,7 +50,7 @@ static const gguf_tensor *want(const gguf_tensor *t, int n, int l, const char *s
 }
 
 static int is_supported_linear_type(int type) {
-    return type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q5_K || type == GT_Q8_0;
+    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q5_K || type == GT_Q8_0;
 }
 
 static const gguf_tensor *want3d(const gguf_tensor *t, int n, int l, const char *suffix, int type,
@@ -70,16 +73,16 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     memset(c, 0, sizeof *c);
     const gguf_tensor *emb = find(t, n, "token_embd.weight");
     if (!emb) ERR("missing tensor token_embd.weight");
-    if (emb->type != GT_Q4_0 && emb->type != GT_Q6_K && emb->type != GT_Q8_0)
-        ERR("token_embd.weight must be Q4_0, Q6_K or Q8_0 (got %s)", gguf_type_name(emb->type));
+    if (emb->type != GT_PTQ1_0 && emb->type != GT_Q4_0 && emb->type != GT_Q6_K && emb->type != GT_Q8_0)
+        ERR("token_embd.weight must be PTQ1_0, Q4_0, Q6_K or Q8_0 (got %s)", gguf_type_name(emb->type));
     if (emb->n_dims != 2) ERR("token_embd.weight must be 2-D");
     c->n_embd = (int)emb->ne[0]; c->n_vocab = (int)emb->ne[1]; c->n_vocab_padded = c->n_vocab;
     if (c->n_embd % QK || c->n_embd <= 0 || c->n_vocab <= 0) ERR("bad embedding shape");
 
     const gguf_tensor *out_t = find(t, n, "output.weight");
     if (out_t) {
-        if (out_t->type != GT_Q4_0 && out_t->type != GT_Q6_K && out_t->type != GT_Q8_0)
-            ERR("output.weight must be Q4_0, Q6_K or Q8_0 (got %s)", gguf_type_name(out_t->type));
+        if (out_t->type != GT_PTQ1_0 && out_t->type != GT_Q4_0 && out_t->type != GT_Q6_K && out_t->type != GT_Q8_0)
+            ERR("output.weight must be PTQ1_0, Q4_0, Q6_K or Q8_0 (got %s)", gguf_type_name(out_t->type));
         if (out_t->n_dims != 2 || out_t->ne[0] != c->n_embd || out_t->ne[1] != c->n_vocab)
             ERR("bad output.weight shape");
     }
@@ -620,7 +623,7 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
 static qmat mk(const gguf_file *g, int l, const char *suffix) {
     char nm[96]; snprintf(nm, sizeof nm, "blk.%d.%s", l, suffix);
     const gguf_tensor *t = gguf_find_tensor(g, nm);
-    qmat m = { t ? t->data : NULL, NULL, NULL, NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0, t ? t->type : GT_Q4_0 };
+    qmat m = { t ? t->data : NULL, NULL, NULL, NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0, t ? t->type : GT_Q4_0, NULL, 0 };
     return m;
 }
 static const float *vec(const gguf_file *g, int l, const char *suffix) {
@@ -633,10 +636,11 @@ static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, s
     size_t nb = (size_t)(qm->in / QK);
     if (f16_per_fg) *f16_per_fg = nb * 128;
     switch (qm->type) {
-    case GT_Q8_0: *qs_per_g = nb * 256; *d_per_g = nb * 8;  break;
-    case GT_Q4_1: *qs_per_g = nb * 128; *d_per_g = nb * 16; break;
-    case GT_Q5_K: *qs_per_g = nb * 160; *d_per_g = nb * 10; break;
-    default:      *qs_per_g = nb * 128; *d_per_g = nb * 8;  break; /* GT_Q4_0 */
+    case GT_Q8_0:   *qs_per_g = nb * 256; *d_per_g = nb * 8;        break;
+    case GT_Q4_1:   *qs_per_g = nb * 128; *d_per_g = nb * 16;       break;
+    case GT_Q5_K:   *qs_per_g = nb * 160; *d_per_g = nb * 10;       break;
+    case GT_PTQ1_0: *qs_per_g = nb * 64;  *d_per_g = (nb / 4) * 8;  break;
+    default:        *qs_per_g = nb * 128; *d_per_g = nb * 8;        break; /* GT_Q4_0 */
     }
 }
 
@@ -669,6 +673,11 @@ static void repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, u
         const block_q5_K *src = (const block_q5_K *)qm->w + (size_t)row0 * (nb / 8);
         repack_q5_K(src, nb, rows, qs, d);
         if (fp16_b) repack_q5_K_f16(src, nb, rows, row0, fp16_b);
+        break;
+    }
+    case GT_PTQ1_0: {
+        const block_ptq1_0 *src = (const block_ptq1_0 *)qm->w + (size_t)row0 * (nb / 4);
+        repack_ptq1_0(src, nb, rows, qs, d);
         break;
     }
     default: {
@@ -727,13 +736,13 @@ static void qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t 
     size_t qs_g, d_g;
     qmat_rp_strides(qm, &qs_g, &d_g, NULL);
     qm->qs = *qs_p; qm->d = *d_p;
-    qm->fp16_b = (f16_p && *f16_p) ? *f16_p : NULL;
+    qm->fp16_b = (qm->type != GT_PTQ1_0 && f16_p && *f16_p) ? *f16_p : NULL;
     ent[*n_ent] = (rp_entry){ qm, *qs_p, *d_p, (uint32_t *)qm->fp16_b, groups };
     (*n_ent)++;
     *tot_grp += groups;
     *qs_p += (size_t)groups * qs_g;
     *d_p  += (size_t)groups * d_g;
-    if (f16_p && *f16_p) *f16_p += (size_t)f16_groups * nb * 128;
+    if (qm->type != GT_PTQ1_0 && f16_p && *f16_p) *f16_p += (size_t)f16_groups * nb * 128;
 }
 
 size_t lfm_mem_available_bytes(void) {
@@ -761,6 +770,166 @@ static qexps mk_exps(const gguf_file *g, int l, const char *suffix) {
         e.expert_bytes = (size_t)e.out * gguf_row_bytes(e.type, e.in);
     }
     return e;
+}
+
+/* Orthogonal block transform: forward H(Sx), inverse S(Hx). */
+void lfm_hadamard(float *x, int n, int block, const int8_t *sign, int inverse) {
+    if (!inverse && sign) {
+        int i = 0;
+#if defined(__AVX2__)
+        for (; i + 8 <= n; i += 8) {
+            __m128i s8 = _mm_loadl_epi64((const __m128i *)(sign + i));
+            __m256 fs = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8));
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), fs));
+        }
+#endif
+        for (; i < n; i++) x[i] *= sign[i];
+    }
+    float scale = 1.0f / sqrtf((float)block);
+#if defined(__AVX2__)
+    __m256 vscale = _mm256_set1_ps(scale);
+#endif
+    for (int b = 0; b < n; b += block) {
+        float *xb = x + b;
+        for (int span = 1; span < block; span *= 2) {
+            if (span >= 8) {
+#if defined(__AVX2__)
+                for (int k = 0; k < block; k += 2 * span) {
+                    for (int j = 0; j < span; j += 8) {
+                        __m256 va = _mm256_loadu_ps(xb + k + j);
+                        __m256 vb = _mm256_loadu_ps(xb + k + j + span);
+                        _mm256_storeu_ps(xb + k + j,        _mm256_add_ps(va, vb));
+                        _mm256_storeu_ps(xb + k + j + span, _mm256_sub_ps(va, vb));
+                    }
+                }
+                continue;
+#endif
+            }
+            for (int k = 0; k < block; k += 2 * span)
+                for (int j = 0; j < span; j++) {
+                    float a = xb[k + j], v = xb[k + j + span];
+                    xb[k + j] = a + v; xb[k + j + span] = a - v;
+                }
+        }
+        int j = 0;
+#if defined(__AVX2__)
+        for (; j + 8 <= block; j += 8)
+            _mm256_storeu_ps(xb + j, _mm256_mul_ps(_mm256_loadu_ps(xb + j), vscale));
+#endif
+        for (; j < block; j++) xb[j] *= scale;
+    }
+    if (inverse && sign) {
+        int i = 0;
+#if defined(__AVX2__)
+        for (; i + 8 <= n; i += 8) {
+            __m128i s8 = _mm_loadl_epi64((const __m128i *)(sign + i));
+            __m256 fs = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8));
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), fs));
+        }
+#endif
+        for (; i < n; i++) x[i] *= sign[i];
+    }
+}
+
+static int bonsai_bind(lfm_model *m, char *err, size_t cap) {
+    const gguf_file *g = &m->gguf;
+    uint32_t version, block;
+    if (!gguf_find_kv(g, "prism.hadamard.version")) {
+        for (uint64_t i = 0; i < g->n_tensors; i++)
+            if (g->tensors[i].type == GT_PTQ1_0) ERR("PTQ1_0 Bonsai requires Hadamard metadata");
+        return 0;
+    }
+    const char *scalar_keys[] = { "prism.hadamard.version", "prism.hadamard.block_size" };
+    for (int i=0;i<2;i++) {
+        const gguf_kv *kv=gguf_find_kv(g,scalar_keys[i]);
+        if (!kv || kv->type!=GV_U32) ERR("invalid %s",scalar_keys[i]);
+    }
+    const gguf_kv *wk=gguf_find_kv(g,"prism.hadamard.sign_widths");
+    if (!wk || wk->type!=GV_ARR || wk->arr_n>32 || wk->arr_type!=GV_I32)
+        ERR("invalid Hadamard width array");
+    char val[96];
+    if (!gguf_get_u32(g, "prism.hadamard.version", &version) || version != 1 ||
+        !gguf_get_u32(g, "prism.hadamard.block_size", &block) || block < 2 || block > 32768 || (block & (block-1)))
+        ERR("unsupported Prism Hadamard version/block size");
+    const char *keys[] = { "transform", "axis", "sign_mode" };
+    const char *values[] = { "normalized-sylvester-walsh-hadamard", "input-last-dimension", "explicit" };
+    for (int i = 0; i < 3; i++) {
+        char key[96]; snprintf(key, sizeof key, "prism.hadamard.%s", keys[i]);
+        if (!gguf_get_str(g, key, val, sizeof val) || strcmp(val, values[i])) ERR("unsupported %s", key);
+    }
+    int32_t widths[32]; size_t offsets[32], total = 0;
+    int nw = gguf_get_i32_arr(g, "prism.hadamard.sign_widths", widths, 32);
+    if (nw < 1 || nw > 32) ERR("invalid Hadamard sign widths");
+    for (int i = 0; i < nw; i++) {
+        if (widths[i] <= 0 || widths[i] > 1048576 || widths[i] % block) ERR("invalid Hadamard sign width");
+        for (int j = 0; j < i; j++) if (widths[i] == widths[j]) ERR("duplicate Hadamard width");
+        offsets[i] = total; total += widths[i];
+    }
+    const gguf_kv *sv = gguf_find_kv(g, "prism.hadamard.sign_values");
+    if (!sv || sv->type != GV_ARR || sv->arr_n != total || sv->arr_type != GV_I32) ERR("invalid Hadamard signs");
+    int32_t *tmp = malloc(total * sizeof *tmp);
+    m->had_sign_data = (int8_t *)lfm_gpu_alloc_host(total, 64, &m->had_sign_is_gpu);
+    if (!tmp || !m->had_sign_data) { free(tmp); ERR("out of memory loading signs"); }
+    if (gguf_get_i32_arr(g, "prism.hadamard.sign_values", tmp, (int)total) != (int)total) { free(tmp); ERR("invalid Hadamard sign array"); }
+    for (size_t i = 0; i < total; i++) {
+        if (tmp[i] != -1 && tmp[i] != 1) { free(tmp); ERR("Hadamard signs must be +/-1"); }
+        m->had_sign_data[i] = (int8_t)tmp[i];
+    }
+    free(tmp); m->had_block = (int)block;
+    const gguf_kv *grouped = gguf_find_kv(g,"prism.hadamard.gdn_v_grouped");
+    if (grouped && (grouped->type != GV_BOOL ||
+        !gguf_get_bool(g, "prism.hadamard.gdn_v_grouped", &m->cfg.gdn_v_grouped)))
+        ERR("invalid grouped GDN flag");
+    if (!m->output_qm.w)
+        m->output_qm = (qmat){ .w=m->output_w, .in=m->cfg.n_embd, .out=m->cfg.n_vocab, .type=m->output_type };
+    for (int inverse = 0; inverse < 2; inverse++) {
+        const gguf_kv *kv = gguf_find_kv(g, inverse ? "prism.hadamard.inverse_weight_names" : "prism.hadamard.weight_names");
+        if (!kv || kv->type != GV_ARR || kv->arr_type != GV_STR || !kv->arr_n) ERR("invalid Hadamard weight names");
+        const uint8_t *p = kv->val;
+        for (uint64_t i = 0; i < kv->arr_n; i++) {
+            uint64_t len; memcpy(&len, p, 8); p += 8;
+            char name[96]; if (len >= sizeof name) ERR("Hadamard weight name too long");
+            memcpy(name,p,len); name[len]=0; p += len;
+            const gguf_tensor *t = gguf_find_tensor(g,name);
+            if (!t || t->n_dims != 2 || t->ne[0] % block) ERR("invalid Hadamard weight %s",name);
+            const int8_t *sign = NULL;
+            for (int j=0;j<nw;j++) if (widths[j]==t->ne[0]) sign=m->had_sign_data+offsets[j];
+            if (!sign) ERR("missing Hadamard signs for %s",name);
+            if (inverse) {
+                if (strcmp(name,"token_embd.weight")) ERR("unsupported inverse weight %s",name);
+                m->embd_had_sign=sign;
+            } else {
+                int found=0;
+                for (int l=0;l<m->cfg.n_layer;l++) {
+                    lfm_layer *y=&m->layer[l];
+                    qmat *mat[]={&y->q,&y->k,&y->v,&y->o,&y->gate,&y->in_proj,&y->out_proj,&y->ffn_gate,&y->ffn_up,&y->ffn_down};
+                    for (unsigned k=0;k<sizeof mat/sizeof *mat;k++) if(mat[k]->w==t->data) {
+                        mat[k]->had_sign=sign; mat[k]->had_block=block; found=1;
+                    }
+                }
+                if (m->output_qm.w==t->data) {m->output_qm.had_sign=sign;m->output_qm.had_block=block;found=1;}
+                if (!found) ERR("unsupported Hadamard weight %s",name);
+            }
+        }
+    }
+    if (!m->embd_had_sign) ERR("missing inverse embedding transform");
+    for (int l=0;l<m->cfg.n_layer;l++) {
+        lfm_layer *y=&m->layer[l];
+        qmat *mat[]={&y->q,&y->k,&y->v,&y->o,&y->gate,&y->in_proj,&y->out_proj,&y->ffn_gate,&y->ffn_up,&y->ffn_down};
+        for (unsigned k=0;k<sizeof mat/sizeof *mat;k++)
+            if (mat[k]->w && mat[k]->type==GT_PTQ1_0 && !mat[k]->had_sign)
+                ERR("missing PTQ1_0 transform on layer %d",l);
+    }
+    if (m->output_type==GT_PTQ1_0 && !m->output_qm.had_sign) ERR("missing output transform");
+    if (m->cfg.gdn_v_grouped) {
+        if (m->cfg.ssm_n_group <= 0 || m->cfg.ssm_dt_rank <= 0 ||
+            m->cfg.ssm_dt_rank % m->cfg.ssm_n_group) ERR("invalid grouped GDN geometry");
+        for (int l = 0; l < m->cfg.n_layer; l++) {
+            if (m->cfg.kind[l] == L_GDN && m->layer[l].out_proj.in % m->cfg.ssm_dt_rank != 0)
+                ERR("invalid grouped GDN geometry");
+        }
+    }
+    return 0;
 }
 
 int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
@@ -942,14 +1111,17 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
     size_t f16_align = f16_bytes >= (1u << 21) ? (1u << 21) : 64;
     size_t f16_alloc = f16_align == (1u << 21) ? ((f16_bytes + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : f16_bytes;
     const char *gpu_f16_env = getenv("LFMX_GPU_F16");
-    int is_q4_0 = (n_phys > 0);
-    for (int l = 0; l < n_phys && is_q4_0; l++) {
+    int is_q4_0 = (n_phys > 0), has_ptq1_0 = (gguf_find_kv(g, "prism.hadamard.version") != NULL);
+    for (int l = 0; l < n_phys; l++) {
         const lfm_layer *y = &m->layer[l];
         if ((y->ffn_gate.w && y->ffn_gate.type != GT_Q4_0) ||
             (y->ffn_up.w   && y->ffn_up.type   != GT_Q4_0) ||
             (y->ffn_down.w && y->ffn_down.type != GT_Q4_0)) {
             is_q4_0 = 0;
         }
+        qmat chk[] = { y->q, y->k, y->v, y->o, y->gate, y->in_proj, y->out_proj, y->ffn_gate, y->ffn_up, y->ffn_down };
+        for (unsigned k = 0; k < sizeof chk / sizeof *chk; k++)
+            if (chk[k].w && chk[k].type == GT_PTQ1_0) has_ptq1_0 = 1;
     }
     const char *act_q8_env = getenv("LFMX_ACT_Q8");
     const char *act_f16_env = getenv("LFMX_ACT_F16");
@@ -957,7 +1129,7 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
                                (act_f16_env && *act_f16_env == '0');
     int f16_enabled = (gpu_f16_env && *gpu_f16_env == '1') ||
                       (use_q8_default && !is_q4_0 && (!gpu_f16_env || *gpu_f16_env != '0'));
-    int allow_f16 = m->repack_is_gpu && f16_enabled &&
+    int allow_f16 = !has_ptq1_0 && m->repack_is_gpu && f16_enabled &&
                     (avail == 0 || (f16_alloc + tot_alloc <= (avail * 3u) / 4u));
     if (allow_f16) {
         m->fp16_b_buf = (uint32_t *)lfm_gpu_alloc_host(f16_alloc, f16_align, &m->fp16_b_is_gpu);
@@ -1005,8 +1177,9 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
     int n_layer_slabs = n_slabs;
     size_t o_qs = 0, o_d = 0, o_f16 = 0;
     if (m->output_type == GT_Q4_0 || m->output_type == GT_Q4_1 ||
-        m->output_type == GT_Q5_K || m->output_type == GT_Q8_0) {
-        m->output_qm = (qmat){ m->output_w, NULL, NULL, NULL, m->cfg.n_embd, m->cfg.n_vocab, m->output_type };
+        m->output_type == GT_Q5_K || m->output_type == GT_Q8_0 ||
+        m->output_type == GT_PTQ1_0) {
+        m->output_qm = (qmat){ m->output_w, NULL, NULL, NULL, m->cfg.n_embd, m->cfg.n_vocab, m->output_type, NULL, 0 };
         qmat_accum_bytes(&m->output_qm, &o_qs, &o_d, &o_f16);
         size_t qs_b = ((o_qs ? o_qs : 64) + 4095) & ~(size_t)4095;
         size_t d_b  = ((o_d ? o_d * sizeof(uint16_t) : 64) + 4095) & ~(size_t)4095;
@@ -1192,6 +1365,7 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
     for (int il = n_phys; il < m->cfg.n_layer; il++) {
         m->layer[il] = m->layer[lfm_layer_phys(&m->cfg, il)];
     }
+    if (bonsai_bind(m, err, cap)) { lfm_model_close(m); return 1; }
     #undef LOAD_PROG
     return 0;
 }
@@ -1205,7 +1379,7 @@ static void mtp_close(lfm_mtp *mtp) {
 
 static qmat mk_named(const gguf_file *g, const char *name) {
     const gguf_tensor *t = gguf_find_tensor(g, name);
-    qmat m = { t ? t->data : NULL, NULL, NULL, NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0, t ? t->type : GT_Q4_0 };
+    qmat m = { t ? t->data : NULL, NULL, NULL, NULL, t ? (int)t->ne[0] : 0, t ? (int)t->ne[1] : 0, t ? t->type : GT_Q4_0, NULL, 0 };
     return m;
 }
 
@@ -1387,7 +1561,7 @@ int lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap
     mats[n_mats++] = &mtp->post_proj;
     if (mtp->output_type == GT_Q4_0 || mtp->output_type == GT_Q4_1 ||
         mtp->output_type == GT_Q5_K || mtp->output_type == GT_Q8_0) {
-        mtp->output_qm = (qmat){ mtp->output_w, NULL, NULL, NULL, mtp->n_embd, m->cfg.n_vocab, mtp->output_type };
+        mtp->output_qm = (qmat){ mtp->output_w, NULL, NULL, NULL, mtp->n_embd, m->cfg.n_vocab, mtp->output_type, NULL, 0 };
         mats[n_mats++] = &mtp->output_qm;
     }
     for (int l = 0; l < mtp->n_layers; l++) {
@@ -1430,6 +1604,7 @@ int lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap
 
 void lfm_model_close(lfm_model *m) {
     mtp_close(&m->mtp);
+    lfm_gpu_free_host(m->had_sign_data, m->had_sign_is_gpu);
     for (int s = 0; s < m->n_repack_slabs; s++)
         lfm_gpu_free_host(m->repack_slabs[s], m->repack_slab_gpu[s]);
     if (m->fp16_b_buf) lfm_gpu_free_host(m->fp16_b_buf, m->fp16_b_is_gpu);

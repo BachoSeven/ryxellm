@@ -22,6 +22,73 @@ static int try_open(const char *path) {
     return rc;
 }
 
+static void put32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void put64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void putstr(FILE *f, const char *s) { put64(f, strlen(s)); fwrite(s, 1, strlen(s), f); }
+static void had_key(FILE *f, const char *suffix, uint32_t type) {
+    char key[96]; snprintf(key, sizeof key, "prism.hadamard.%s", suffix);
+    putstr(f, key); put32(f, type);
+}
+
+/* Insert metadata in a multiple of GGUF's alignment, preserving tensor offsets. */
+static void test_hadamard_metadata(const char *path, const uint8_t *base, size_t size) {
+    const char *errors[] = { NULL, "version/block", "version/block", "Hadamard signs",
+                            "Hadamard signs", "width array", "grouped GDN flag",
+                            "missing PTQ1_0 transform", NULL };
+    for (int mode = 0; mode < 9; mode++) {
+        FILE *f = tmpfile(); CHECK(f != NULL); if (!f) return;
+        had_key(f, "version", GV_U32); put32(f, mode == 1 ? 2 : 1);
+        had_key(f, "block_size", GV_U32); put32(f, mode == 2 ? 96 : 128);
+        had_key(f, "transform", GV_STR); putstr(f, "normalized-sylvester-walsh-hadamard");
+        had_key(f, "axis", GV_STR); putstr(f, "input-last-dimension");
+        had_key(f, "sign_mode", GV_STR); putstr(f, "explicit");
+        had_key(f, "sign_widths", GV_ARR); put32(f, GV_I32); put64(f, mode == 5 ? 33 : 1);
+        for (int i = 0; i < (mode == 5 ? 33 : 1); i++) put32(f, 256);
+        had_key(f, "sign_values", GV_ARR); put32(f, GV_I32);
+        int ns = mode == 3 ? 255 : mode == 4 ? 257 : 256;
+        put64(f, mode == 8 ? UINT64_MAX : (uint64_t)ns);
+        for (int i = 0; i < ns; i++) put32(f, i & 1 ? 1 : (uint32_t)-1);
+        had_key(f, "gdn_v_grouped", mode == 6 ? GV_U32 : GV_BOOL);
+        if (mode == 6) put32(f, 0); else fputc(0, f);
+        had_key(f, "weight_names", GV_ARR); put32(f, GV_STR); put64(f, 1);
+        putstr(f, "blk.0.shortconv.in_proj.weight");
+        had_key(f, "inverse_weight_names", GV_ARR); put32(f, GV_STR); put64(f, 1);
+        putstr(f, "token_embd.weight");
+        putstr(f, "test.padding"); put32(f, GV_STR);
+        size_t pad = (32 - ((size_t)ftell(f) + 8) % 32) % 32;
+        put64(f, pad); for (size_t i = 0; i < pad; i++) fputc('x', f);
+        size_t extra = (size_t)ftell(f);
+        uint8_t *data = malloc(size + extra); CHECK(data != NULL);
+        if (!data) { fclose(f); return; }
+        memcpy(data, base, 24); rewind(f); CHECK(fread(data + 24, 1, extra, f) == extra); fclose(f);
+        memcpy(data + 24 + extra, base + 24, size - 24);
+        uint64_t count; memcpy(&count, data + 16, 8); count += 11; memcpy(data + 16, &count, 8);
+        if (mode == 7) {
+            const char *name = "blk.0.ffn_gate.weight"; size_t len = strlen(name); int found = 0;
+            for (size_t i = 24 + extra; i + len + 24 < size + extra; i++) {
+                if (!memcmp(data + i, name, len)) {
+                    uint32_t dims; memcpy(&dims, data + i + len, 4);
+                    CHECK(dims == 2);
+                    uint32_t type = GT_PTQ1_0; memcpy(data + i + len + 4 + 8 * dims, &type, 4);
+                    found = 1; break;
+                }
+            }
+            CHECK(found);
+        }
+        spit(path, data, size + extra); free(data);
+        char err[256] = ""; lfm_model m;
+        int rc = lfm_model_open(&m, path, err, sizeof err);
+        if (mode == 0) {
+            CHECK_MSG(rc == 0, "valid Hadamard fixture: %s", err);
+            if (!rc) { CHECK(m.had_block == 128 && m.embd_had_sign && m.layer[0].in_proj.had_sign); lfm_model_close(&m); }
+        } else {
+            CHECK_MSG(rc != 0, "malformed Hadamard mode %d accepted", mode);
+            if (!rc) lfm_model_close(&m);
+            if (errors[mode]) CHECK_MSG(strstr(err, errors[mode]) != NULL, "mode %d unexpected error: %s", mode, err);
+        }
+    }
+}
+
 static void test_gguf_kv_extras(const char *path) {
     uint8_t buf[512];
     memset(buf, 0, sizeof buf);
@@ -57,6 +124,99 @@ static void test_gguf_kv_extras(const char *path) {
     CHECK(gguf_row_bytes(GT_Q5_K, 256) == 176);
     CHECK(gguf_row_bytes(GT_BF16, 32) == 64);
     gguf_close(&g);
+}
+
+static void write_grouped_gdn_bonsai_gguf(const char *path, uint32_t dt_rank) {
+    enum { E = 256, FF = 256, V = 64, H = 4, KV = 2, D = 64, K = 4, S = 32, Hv = 8, Hk = 2, DI = Hv * S, CC = DI + 2 * Hk * S };
+    struct { const char *name; int type; int64_t ne0, ne1; uint64_t off; size_t bytes; } T[27] = {
+        { "token_embd.weight",             GT_Q4_0,   E, V,       0, 0 },
+        { "output_norm.weight",            GT_F32,    E, 0,       0, 0 },
+        { "blk.0.attn_norm.weight",        GT_F32,    E, 0,       0, 0 },
+        { "blk.0.post_attention_norm.weight", GT_F32, E, 0,       0, 0 },
+        { "blk.0.ffn_gate.weight",         GT_Q4_0,   E, FF,      0, 0 },
+        { "blk.0.ffn_up.weight",           GT_Q4_0,   E, FF,      0, 0 },
+        { "blk.0.ffn_down.weight",         GT_Q4_0,   FF, E,      0, 0 },
+        { "blk.0.ssm_conv1d.weight",       GT_F32,    K, CC,      0, 0 },
+        { "blk.0.ssm_alpha.weight",        GT_F32,    E, Hv,      0, 0 },
+        { "blk.0.ssm_beta.weight",         GT_F32,    E, Hv,      0, 0 },
+        { "blk.0.ssm_dt.bias",             GT_F32,    Hv, 0,      0, 0 },
+        { "blk.0.ssm_a",                   GT_F32,    Hv, 0,      0, 0 },
+        { "blk.0.ssm_norm.weight",         GT_F32,    S, 0,       0, 0 },
+        { "blk.0.attn_qkv.weight",         GT_Q4_0,   E, CC,      0, 0 },
+        { "blk.0.attn_gate.weight",        GT_Q4_0,   E, DI,      0, 0 },
+        { "blk.0.ssm_out.weight",          GT_PTQ1_0, DI, E,      0, 0 },
+        { "blk.1.attn_norm.weight",        GT_F32,    E, 0,       0, 0 },
+        { "blk.1.post_attention_norm.weight", GT_F32, E, 0,       0, 0 },
+        { "blk.1.ffn_gate.weight",         GT_Q4_0,   E, FF,      0, 0 },
+        { "blk.1.ffn_up.weight",           GT_Q4_0,   E, FF,      0, 0 },
+        { "blk.1.ffn_down.weight",         GT_Q4_0,   FF, E,      0, 0 },
+        { "blk.1.attn_q.weight",           GT_Q4_0,   E, 2 * H * D, 0, 0 },
+        { "blk.1.attn_k.weight",           GT_Q4_0,   E, KV * D,  0, 0 },
+        { "blk.1.attn_v.weight",           GT_Q4_0,   E, KV * D,  0, 0 },
+        { "blk.1.attn_output.weight",      GT_Q4_0,   H * D, E,   0, 0 },
+        { "blk.1.attn_q_norm.weight",      GT_F32,    D, 0,       0, 0 },
+        { "blk.1.attn_k_norm.weight",      GT_F32,    D, 0,       0, 0 },
+    };
+    const uint64_t nt = sizeof T / sizeof *T;
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < nt; i++) {
+        T[i].bytes = gguf_row_bytes(T[i].type, T[i].ne0) * (size_t)(T[i].ne1 ? T[i].ne1 : 1);
+        T[i].off = off;
+        off += (T[i].bytes + 31) & ~(uint64_t)31;
+    }
+
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    fwrite("GGUF", 1, 4, f); put32(f, 3); put64(f, nt); put64(f, 13);
+    putstr(f, "general.architecture"); put32(f, GV_STR); putstr(f, "qwen35");
+    putstr(f, "qwen35.ssm.group_count"); put32(f, GV_U32); put32(f, Hk);
+    putstr(f, "qwen35.ssm.time_step_rank"); put32(f, GV_U32); put32(f, dt_rank);
+    had_key(f, "version", GV_U32); put32(f, 1);
+    had_key(f, "block_size", GV_U32); put32(f, 128);
+    had_key(f, "transform", GV_STR); putstr(f, "normalized-sylvester-walsh-hadamard");
+    had_key(f, "axis", GV_STR); putstr(f, "input-last-dimension");
+    had_key(f, "sign_mode", GV_STR); putstr(f, "explicit");
+    had_key(f, "sign_widths", GV_ARR); put32(f, GV_I32); put64(f, 1); put32(f, DI);
+    had_key(f, "sign_values", GV_ARR); put32(f, GV_I32); put64(f, DI);
+    for (int i = 0; i < DI; i++) put32(f, (i & 1) ? 1 : (uint32_t)-1);
+    had_key(f, "gdn_v_grouped", GV_BOOL); fputc(1, f);
+    had_key(f, "weight_names", GV_ARR); put32(f, GV_STR); put64(f, 1); putstr(f, "blk.0.ssm_out.weight");
+    had_key(f, "inverse_weight_names", GV_ARR); put32(f, GV_STR); put64(f, 1); putstr(f, "token_embd.weight");
+
+    for (uint64_t i = 0; i < nt; i++) {
+        putstr(f, T[i].name);
+        uint32_t nd = T[i].ne1 ? 2 : 1;
+        put32(f, nd); put64(f, (uint64_t)T[i].ne0);
+        if (nd == 2) put64(f, (uint64_t)T[i].ne1);
+        put32(f, (uint32_t)T[i].type); put64(f, T[i].off);
+    }
+    long pos = ftell(f);
+    while (pos % 32) { fputc(0, f); pos++; }
+    uint8_t *zeros = calloc(1, off);
+    CHECK(zeros != NULL);
+    if (zeros) { CHECK(fwrite(zeros, 1, off, f) == off); free(zeros); }
+    fclose(f);
+}
+
+static void test_grouped_gdn_out_proj_div(const char *path) {
+    char err[256] = "";
+    lfm_model m;
+    /* Baseline valid grouped GDN Bonsai GGUF (out_proj.in=256, dt_rank=8 -> 256 % 8 == 0) */
+    write_grouped_gdn_bonsai_gguf(path, 8);
+    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "valid grouped GDN Bonsai failed: %s", err);
+    if (m.owns_gguf) {
+        CHECK(m.cfg.gdn_v_grouped == 1 && m.cfg.ssm_dt_rank == 8 && m.layer[0].out_proj.in == 256);
+        lfm_model_close(&m);
+    }
+
+    /* Negative case: out_proj.in (256) % ssm_dt_rank (6) != 0 must be rejected cleanly */
+    err[0] = 0;
+    write_grouped_gdn_bonsai_gguf(path, 6);
+    int rc = lfm_model_open(&m, path, err, sizeof err);
+    CHECK_MSG(rc != 0, "grouped GDN Bonsai with out_proj.in %% ssm_dt_rank != 0 was accepted");
+    if (rc == 0) lfm_model_close(&m);
+    CHECK_MSG(strstr(err, "invalid grouped GDN geometry") != NULL, "unexpected error: %s", err);
 }
 
 int main(void) {
@@ -125,8 +285,10 @@ int main(void) {
     printf("corruption sweep: %d accepted, %d rejected (no crash)\n", ok, rej);
     CHECK(rej > 100);
 
+    test_hadamard_metadata(bad, buf, n);
     free(m2); free(buf);
     test_gguf_kv_extras(bad);
+    test_grouped_gdn_out_proj_div(bad);
     remove(good); remove(bad);
     DONE("test_gguf");
 }

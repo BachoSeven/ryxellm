@@ -1,6 +1,6 @@
 # lfmolith
 
-A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN), **Gemma-4**, and **Inkling-2** (`inkling2`, `inkling2_loop`) GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
+A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN), **Gemma-4**, **Ternary Bonsai 2.5 27B** (`PTQ1_0`), and **Inkling-2** (`inkling2`, `inkling2_loop`) GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
 
 * **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
 * **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`; vision omitted for `inkling2`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens).
@@ -45,6 +45,20 @@ Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`Inkling-2-Mini-IQ
 | `llama.cpp` (SYCL) | 22.34 | **78.39** | **106.55** | 6.72 |
 
 `lfmolith` delivers **~1.9x–2.2x** higher decode (`tg64`) throughput than `llama.cpp` SYCL and **1.46x–1.57x** faster small-batch `pp16` (auto-dispatched to CPU via default `gpu_min_n = 96` for `inkling2` / `inkling2_loop` MoE).
+
+### Ternary Bonsai 2.5 27B (`qwen35`, `PTQ1_0`)
+
+Supports `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` (5,933.5 MiB packed / 6,490.0 MiB repacked) with 8-row repacked 2-bit ternary weights (`repack_ptq1_0`), explicit signed block Walsh-Hadamard transforms, inverse embedding lookup, grouped GDN output projection (`gdn_v_grouped`), **CPU AVX-VNNI `Q8` decode** (`dot8_ptq1_0`/`dot16_ptq1_0`), **Intel Arc GPU XMX prefill** (`gemm_ptq1_0_f16_xmx_slm64` / `gemm_ptq1_0_f32_xmx_slm64` + `hadamard_f16` / `hadamard_f32`), and **NextN MTP** (`--mtp`, 1-layer predictor). Vision encoding for Bonsai is not supported.
+
+Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`-t 8 --reps 3 --depth 0`, median of 3):
+
+| Backend | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `tg32` (tok/s) |
+|---|---:|---:|---:|---:|
+| **`lfmolith` Auto (GPU `--act-f16` pp + CPU Q8 tg)** | **42.01** | **113.03** | 124.32 | **11.83** |
+| **`lfmolith` GPU (`--gpu --act-f16`)** | 41.84 | 110.55 | **124.73** | 11.67 |
+| **`lfmolith` CPU (`--no-gpu`)** | 34.05 | 34.78 | 32.30 | 11.45 |
+
+With `--mtp` (`--temp 0 -n 128`), Bonsai achieves **71.6%–81.4%** draft acceptance (**13.81–13.88 tok/s** with `--no-gpu --mtp` vs **11.98 tok/s** without MTP). In `./bench/bench_ptq` (median of 3), repacked `dot16_ptq1_0` delivers **23.03×–26.93×** speedup over row dequantization + `dot_f32` across widths 5120–17408. See [Bonsai verification & benchmark results](docs/bench/bonsai_cpu/RESULTS.md).
 
 ## Build, test, run
 
@@ -146,9 +160,9 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | File | Role |
 |---|---|
 | `src/gguf.c`, `src/gguf.h` | Bounds-checked GGUF v3 reader |
-| `src/model.c`, `src/model.h` | Architecture config (`lfm2`/`lfm3`, `qwen35`, `gemma4`, `inkling2`/`inkling2_loop`), layout verification, weight binding & GPU repacking |
-| `src/quant.c`, `src/quant.h` | FP16, Q4_0 / Q4_1 / IQ4_NL / Q5_K / Q6_K / Q8_0 / Q8_K formats and scalar / AVX2 / AVX-VNNI kernels |
-| `src/gpu.c`, `src/gpu.cl`, `src/gpu.h` | Intel Level Zero runtime & OpenCL C kernels (INT8/FP16 XMX GEMM, fused Gate+Up+Act+Q8, ShortConv, GDN, RoPE, tiled FlashAttention, MoE/SiTU & rel-pos sink attention) |
+| `src/model.c`, `src/model.h` | Architecture config (`lfm2`/`lfm3`, `qwen35`, `gemma4`, `inkling2`/`inkling2_loop`), layout verification, Prism Hadamard metadata, weight binding & GPU repacking |
+| `src/quant.c`, `src/quant.h` | FP16, Q4_0 / Q4_1 / IQ4_NL / Q5_K / Q6_K / Q8_0 / Q8_K / PTQ1_0 formats and scalar / AVX2 / AVX-VNNI kernels |
+| `src/gpu.c`, `src/gpu.cl`, `src/gpu.h` | Intel Level Zero runtime & OpenCL C kernels (INT8/FP16/PTQ1_0 XMX GEMM, Walsh-Hadamard + grouped GDN transform, fused Gate+Up+Act+Q8, ShortConv, GDN, RoPE, tiled FlashAttention, MoE/SiTU & rel-pos sink attention) |
 | `src/pool.c`, `src/pool.h` | Hybrid futex/spin fork-join worker thread pool |
 | `src/ops.c`, `src/engine.c` | Forward pass, hybrid CPU/GPU dispatch, sessions, exact ShortConv/GDN + KV checkpoints, sampler (`src/engine.h`, `src/engine_int.h`) |
 | `src/vision.c`, `src/vision.h` | LFM3-VL multimodal vision encoder & PNG/JPEG/PNM image loader via `stb_image.h` (`--mmproj`) |
@@ -162,7 +176,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 448,612, `test_gguf`: 33, `test_tok`: 62, `test_engine`: 666, `test_reference`: 6, `test_tools`: 237, `test_streamer`: 268, `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
+| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 807,013, `test_gguf`: 89, `test_tok`: 62, `test_engine`: 1,506, `test_reference`: 6, `test_tools`: 237, `test_streamer`: 268, `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
 
 ## Notes & License
 

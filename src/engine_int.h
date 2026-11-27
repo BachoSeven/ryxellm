@@ -33,6 +33,8 @@ struct lfm_engine {
     float *x;                  /* [B][E] residual stream */
     block_q8 *qa;              /* [B][qstride] quantized activations */
     float *fa;                 /* [B][maxk] unquantized activations (for --fp16) */
+    float *had;                /* [max(B,16)][maxk] transformed inputs, preserving fa/hlast */
+    int had_is_gpu;
     void *ha;                  /* [B][maxk] FP16 activations for GPU systolic DPAS */
     int ha_is_gpu;
     void *hb;                  /* [B][maxk] FP16 activations for fused Gate+Up output */

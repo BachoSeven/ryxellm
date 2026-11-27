@@ -26,6 +26,7 @@ typedef struct {
     float final_logit_softcap;        /* 0 -> disabled, >0 -> cap*tanh(x/cap) */
     int v_norm;                       /* 1 -> per-head RMSNorm without weights on V */
     int ssm_d_state, ssm_n_group, ssm_dt_rank, ssm_d_inner, ssm_conv_channels;
+    int gdn_v_grouped;
     int nextn_layer;                  /* -1 if none, else GGUF block index of NextN MTP layer */
     /* Inkling2 / Inkling2-Loop parameters */
     int n_expert, n_expert_used, n_ff_exp;
@@ -63,7 +64,7 @@ static inline int lfm_layer_phys(const lfm_config *c, int il) {
     return c->loop_start + (il - np) % (c->loop_end - c->loop_start);
 }
 
-typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; } qmat;
+typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; const int8_t *had_sign; int had_block; } qmat;
 typedef struct { const void *w; int in, out, n_exp, type; size_t expert_bytes; } qexps;
 
 typedef struct {
@@ -153,6 +154,10 @@ typedef struct {
     int conv_is_gpu;
     float *vec_buf;
     int vec_is_gpu;
+    const int8_t *embd_had_sign;
+    int had_block;
+    int8_t *had_sign_data;
+    int had_sign_is_gpu;
     lfm_mtp mtp;
 } lfm_model;
 
@@ -164,6 +169,8 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *cfg, char *er
 void lfm_config_apply_metadata(lfm_config *cfg, const gguf_file *g);
 
 typedef void (*lfm_load_progress_fn)(void *user, const char *stage, size_t cur, size_t total);
+
+void lfm_hadamard(float *x, int n, int block, const int8_t *sign, int inverse);
 
 int  lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap);
 int  lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,

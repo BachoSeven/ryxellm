@@ -16,7 +16,7 @@ CLI_SRC = src/chat_ui.c src/cmd_bench.c
 OBJ     = $(SRC:src/%.c=build/%.o)
 CLI_OBJ = $(CLI_SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_streamer tests/test_serve tests/test_spec tests/test_vision
-BENCHES = bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx
+BENCHES = bench/bench_ptq bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx
 
 all: bin/lfmolith tools/mkgguf
 

@@ -5,6 +5,15 @@
 #include <stdint.h>
 
 #define QK 32
+#define QK_PTQ1_0 128
+
+/* Five-trit bytes in 16- and 8-wide planes, then two four-trit bytes; scale last. */
+typedef struct { uint8_t qs[24], qh[2]; uint16_t d; } block_ptq1_0;
+_Static_assert(sizeof(block_ptq1_0) == 28, "ptq1_0 size");
+void dequant_row_ptq1_0(const block_ptq1_0 *x, float *y, int n);
+/* nb counts 128-weight blocks. Activations stay in float, without quantization. */
+float dot_ptq1_0_f32_ref(int nb, const block_ptq1_0 *w, const float *a);
+float dot_ptq1_0_f32(int nb, const block_ptq1_0 *w, const float *a);
 
 typedef struct { uint16_t d; uint8_t qs[16]; } block_q4_0;                          /* 18 bytes */
 typedef struct { uint16_t d; uint8_t qs[16]; } block_iq4_nl;                        /* 18 bytes */
@@ -20,6 +29,17 @@ _Static_assert(sizeof(block_q4_1) == 20, "q4_1 size");
 _Static_assert(sizeof(block_q8_0) == 34, "q8_0 size");
 _Static_assert(sizeof(block_q5_K) == 176, "q5_K size");
 _Static_assert(sizeof(block_q6_K) == 210, "q6_K size");
+
+/* 8-row repacked 2-bit ternary weights x Q8 activations (nb32 = in / QK). */
+void  repack_ptq1_0(const block_ptq1_0 *w, int nb32, int out, uint8_t *qs_dst, uint16_t *d_dst);
+void  dot8_ptq1_0(int nb32, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
+void  dot16_ptq1_0(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                   const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]);
+void  gemm8_ptq1_0(int nb32, const uint8_t *wqs, const uint16_t *wd,
+                   const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout);
+void  gemm16_ptq1_0(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                    const uint8_t *wqs1, const uint16_t *wd1,
+                    const block_q8 *a, int astride, int ntok, float *y, int ldy);
 
 float  lf_f16_to_f32(uint16_t h);
 uint16_t lf_f32_to_f16(float f);

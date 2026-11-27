@@ -24,6 +24,147 @@ static int all_finite(const float *x, int n) { for (int i = 0; i < n; i++) if (!
 static int same(const float *a, const float *b) { return memcmp(a, b, sizeof(float) * V) == 0; }
 static float lg_ref[V];
 
+/* Dense Sylvester matrix oracle, independent of the butterfly implementation. */
+static void had_reference(const float *x, float *y, int n, int block, const int8_t *sign, int inverse) {
+    for (int base = 0; base < n; base += block) {
+        for (int r = 0; r < block; r++) {
+            double sum = 0;
+            for (int c = 0; c < block; c++) {
+                unsigned bits = (unsigned)(r & c), parity = 0;
+                while (bits) { parity ^= bits & 1u; bits >>= 1; }
+                sum += (parity ? -1.0 : 1.0) * x[base + c] * (inverse ? 1 : sign[base + c]);
+            }
+            y[base + r] = (float)(sum / sqrt((double)block)) * (inverse ? sign[base + r] : 1);
+        }
+    }
+}
+
+static void check_bonsai_dot_parity(float got, int type, const void *row_w, const float *x,
+                                    const block_q8 *qx, int n, int q8_mode) {
+    float weights[256];
+    quant_dequant_row(type, row_w, weights, n);
+    double sum = 0.0, sum_q8 = 0.0, bnd = 0.0;
+    const int nb32 = n / QK;
+    for (int b32 = 0; b32 < nb32; b32++) {
+        double bl1 = 0.0;
+        for (int j = 0; j < QK; j++) {
+            int i = b32 * QK + j;
+            sum += (double)weights[i] * x[i];
+            if (q8_mode) {
+                sum_q8 += (double)weights[i] * ((double)qx[b32].d * qx[b32].qs[j]);
+                bl1 += fabs((double)weights[i]);
+            }
+        }
+        if (q8_mode) bnd += bl1 * (0.52 * fabs((double)qx[b32].d) + 1e-6);
+    }
+    if (q8_mode) {
+        CHECK(fabs(got - sum_q8) < 1e-4 * (fabs(sum_q8) + 1.0));
+        CHECK(fabs(got - sum) < bnd + 1e-4);
+    } else {
+        CHECK(fabs(got - sum) < 1e-5);
+    }
+}
+
+static void test_bonsai_runtime(void) {
+    enum { N = 256, B = 128, ROWS = 3, NB32 = N / QK, NB128 = N / QK_PTQ1_0 };
+    int8_t signs[N]; float src[2][N], expected[N], actual[N], grouped[N], weights[N];
+    for (int i = 0; i < N; i++) {
+        signs[i] = (i % 7 < 3) ? -1 : 1;
+        src[0][i] = sinf((float)i * 0.13f); src[1][i] = cosf((float)i * 0.19f);
+    }
+    memcpy(actual, src[0], sizeof actual);
+    had_reference(src[0], expected, N, B, signs, 0);
+    lfm_hadamard(actual, N, B, signs, 0);
+    for (int i = 0; i < N; i++) CHECK(fabsf(actual[i] - expected[i]) < 2e-6f);
+    lfm_hadamard(actual, N, B, signs, 1);
+    for (int i = 0; i < N; i++) CHECK(fabsf(actual[i] - src[0][i]) < 2e-6f);
+
+    block_ptq1_0 w[ROWS * N / B];
+    for (int b = 0; b < ROWS * N / B; b++) {
+        for (int k = 0; k < 24; k++) w[b].qs[k] = (uint8_t)((k * 17 + b * 29) % 243);
+        w[b].qh[0] = (uint8_t)(b * 7); w[b].qh[1] = (uint8_t)(80 - b);
+        w[b].d = lf_f32_to_f16(0.125f + b * 0.03125f);
+    }
+    block_q4_0 qw[NB32];
+    for (int b = 0; b < NB32; b++) {
+        qw[b].d = lf_f32_to_f16(0.0625f);
+        for (int k = 0; k < 16; k++) qw[b].qs[k] = (uint8_t)(b * 13 + k);
+    }
+    uint8_t  ptq_qs[NB32 * 64];
+    uint16_t ptq_d[NB128 * 8];
+    uint8_t  q4_qs[NB32 * 128];
+    uint16_t q4_d[NB32 * 8];
+    repack_ptq1_0(w, NB32, ROWS, ptq_qs, ptq_d);
+    repack_q4_0(qw, NB32, 1, q4_qs, q4_d);
+
+    lfm_model model = M;
+    model.had_block = B;
+    model.cfg.gdn_v_grouped = 1; model.cfg.kind[0] = L_GDN;
+    model.cfg.ssm_n_group = 2; model.cfg.ssm_dt_rank = 4;
+    model.layer[0].out_proj = (qmat){ .w = w, .qs = ptq_qs, .d = ptq_d, .in = N, .out = ROWS,
+                                      .type = GT_PTQ1_0, .had_sign = signs, .had_block = B };
+    lfm_engine *e = lfm_engine_new(&model, 2, 2, 0);
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(e->fp16 == 0);
+    lfm_engine_set_fp16(e, 0); lfm_engine_set_gpu(e, 2);
+    CHECK(e->fp16 == 0 && !lfm_engine_gpu_active(e));
+
+    qmat plain = { .w = qw, .qs = q4_qs, .d = q4_d, .in = N, .out = 1, .type = GT_Q4_0 };
+    float out[2][ROWS], plain_out[2];
+    mm_task tasks[] = { { &model.layer[0].out_proj, &out[0][0], ROWS }, { &plain, plain_out, 1 } };
+    float norm[N]; for (int i = 0; i < N; i++) norm[i] = 1.0f;
+    model.embd = w; model.embd_type = GT_PTQ1_0; model.embd_had_sign = signs;
+    model.output_w = w; model.output_type = GT_PTQ1_0; model.out_norm = norm;
+    model.output_qm = model.layer[0].out_proj; model.cfg.n_vocab = ROWS;
+
+    /* Test repacked Q8 (fp16=0 across n=1 dot8 & n=2 gemm8) and --fp16 (fp16=1, n=2) */
+    const int mode_fp16[3] = { 0, 0, 1 };
+    const int mode_n[3]    = { 1, 2, 2 };
+    for (int mi = 0; mi < 3; mi++) {
+        int fp16 = mode_fp16[mi], n = mode_n[mi];
+        lfm_engine_set_fp16(e, fp16);
+        CHECK(e->fp16 == fp16);
+
+        fw_t f = { .e = e, .m = &model, .c = &model.cfg, .L = &model.layer[0], .n = n, .layer = 0 };
+        for (int t = 0; t < n; t++) memcpy(e->fa + (size_t)t * e->maxk, src[t], sizeof src[t]);
+        ops_mm(&f, tasks, 2);
+        for (int t = 0; t < n; t++) {
+            /* Four tiled heads become [0,2,1,3], without changing recurrence indexing. */
+            const int order[] = { 0, 2, 1, 3 };
+            for (int h = 0; h < 4; h++) memcpy(grouped + h * 64, src[t] + order[h] * 64, 64 * sizeof(float));
+            had_reference(grouped, expected, N, B, signs, 0);
+            block_q8 qexp[NB32], qsrc[NB32];
+            if (!fp16) { quantize_q8(expected, qexp, N); quantize_q8(src[t], qsrc, N); }
+            for (int r = 0; r < ROWS; r++)
+                check_bonsai_dot_parity(out[t][r], GT_PTQ1_0, w + r * N / B, expected, qexp, N, !fp16);
+            check_bonsai_dot_parity(plain_out[t], GT_Q4_0, qw, src[t], qsrc, N, !fp16);
+            CHECK(memcmp(e->fa + (size_t)t * e->maxk, src[t], sizeof src[t]) == 0);
+        }
+
+        memcpy(e->x, src, (size_t)n * sizeof src[0]);
+        f.all_logits = 1;
+        ops_head(&f, &out[0][0]);
+        for (int t = 0; t < n; t++) {
+            ops_rmsnorm(src[t], norm, actual, N, model.cfg.eps);
+            CHECK(memcmp(e->hlast + t * N, actual, sizeof actual) == 0);
+            had_reference(actual, expected, N, B, signs, 0);
+            block_q8 qexp[NB32];
+            if (!fp16) quantize_q8(expected, qexp, N);
+            for (int r = 0; r < ROWS; r++)
+                check_bonsai_dot_parity(out[t][r], GT_PTQ1_0, w + r * N / B, expected, qexp, N, !fp16);
+        }
+    }
+
+    int32_t token = 1;
+    ops_embed_to(&model, &token, 1, 1.0f, actual, N);
+    quant_dequant_row(GT_PTQ1_0, w + N / B, weights, N);
+    had_reference(weights, expected, N, B, signs, 1);
+    for (int i = 0; i < N; i++) CHECK(fabsf(actual[i] - expected[i]) < 2e-6f);
+
+    lfm_engine_free(e);
+}
+
 static void test_gpu_min_n(void) {
     const char *env = getenv("LFMX_GPU_MIN_N");
     char *saved = env ? strdup(env) : NULL;
@@ -515,6 +656,7 @@ int main(void) {
     char err[256]; synth_spec sp = synth_spec_tiny();
     if (synth_write(PATH, &sp, err, sizeof err) || lfm_model_open(&M, PATH, err, sizeof err)) { fprintf(stderr, "setup: %s\n", err); return 1; }
     make_tokens();
+    test_bonsai_runtime();
     test_gpu_min_n();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;

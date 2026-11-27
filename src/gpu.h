@@ -221,5 +221,11 @@ int lfm_gpu_ink_situ_f16(lfm_gpu *g, const float *gu, void *dst_f16,
 int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
                                 const int32_t *tok_batch_slot, const float *weights,
                                 int n_tok, int K, int E, int zero_init);
+int lfm_gpu_hadamard_f16(lfm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
+                         const int8_t *sign, int width, int block_size,
+                         int nk, int rep, int hd, int n_tok);
+int lfm_gpu_hadamard_f32(lfm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
+                         const int8_t *sign, int width, int block_size,
+                         int nk, int rep, int hd, int n_tok);
 
 #endif

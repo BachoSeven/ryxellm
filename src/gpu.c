@@ -124,6 +124,8 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_silu_mul_f32;
     ze_kernel_handle_t krn_gdn_prep_f32;
     ze_kernel_handle_t krn_iq4_nl_f16_64;
+    ze_kernel_handle_t krn_ptq1_0_f16_64, krn_ptq1_0_f32_64;
+    ze_kernel_handle_t krn_hadamard_f16, krn_hadamard_f32;
     ze_kernel_handle_t krn_ink_copy, krn_ink_add, krn_ink_mix;
     ze_kernel_handle_t krn_ink_ctrl_norm, krn_ink_ctrl_down, krn_ink_ctrl_apply;
     ze_kernel_handle_t krn_ink_conv1d, krn_ink_clip_tau, krn_ink_kv_store;
@@ -332,6 +334,10 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_silu_mul_f32,        "silu_mul_to_f32" },
         { &g->krn_gdn_prep_f32,        "gdn_prep_alpha_beta_f32" },
         { &g->krn_iq4_nl_f16_64,       "gemm_iq4_nl_f16_xmx_slm64" },
+        { &g->krn_ptq1_0_f16_64,       "gemm_ptq1_0_f16_xmx_slm64" },
+        { &g->krn_ptq1_0_f32_64,       "gemm_ptq1_0_f32_xmx_slm64" },
+        { &g->krn_hadamard_f16,        "hadamard_f16" },
+        { &g->krn_hadamard_f32,        "hadamard_f32" },
         { &g->krn_ink_copy,            "inkling_copy_f32" },
         { &g->krn_ink_add,             "inkling_add_f32" },
         { &g->krn_ink_mix,             "inkling_mix_f32" },
@@ -428,10 +434,14 @@ lfm_gpu *lfm_gpu_new(void) {
                        extra_krns[i].dst == &g->krn_q5_k_f32_64 ||
                        extra_krns[i].dst == &g->krn_q8_f32_64 ||
                        extra_krns[i].dst == &g->krn_q4_f32_gate_up_act_64 ||
-                       extra_krns[i].dst == &g->krn_iq4_nl_f16_64) ? 128 :
+                       extra_krns[i].dst == &g->krn_iq4_nl_f16_64 ||
+                       extra_krns[i].dst == &g->krn_ptq1_0_f16_64 ||
+                       extra_krns[i].dst == &g->krn_ptq1_0_f32_64) ? 128 :
                       (extra_krns[i].dst == &g->krn_ink_mix ||
                        extra_krns[i].dst == &g->krn_ink_ctrl_norm ||
-                       extra_krns[i].dst == &g->krn_ink_ctrl_down) ? 256 :
+                       extra_krns[i].dst == &g->krn_ink_ctrl_down ||
+                       extra_krns[i].dst == &g->krn_hadamard_f16 ||
+                       extra_krns[i].dst == &g->krn_hadamard_f32) ? 256 :
                       (extra_krns[i].dst == &g->krn_ink_clip_tau ||
                        extra_krns[i].dst == &g->krn_ink_kv_store) ? 32 : 64;
         ze_module_handle_t mod = (extra_krns[i].dst == &g->krn_q4_gate_up_act_8 ||
@@ -528,6 +538,10 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_silu_mul_f32)   g_ze.KernelDestroy(g->krn_silu_mul_f32);
     if (g->krn_gdn_prep_f32)   g_ze.KernelDestroy(g->krn_gdn_prep_f32);
     if (g->krn_iq4_nl_f16_64)  g_ze.KernelDestroy(g->krn_iq4_nl_f16_64);
+    if (g->krn_ptq1_0_f16_64)  g_ze.KernelDestroy(g->krn_ptq1_0_f16_64);
+    if (g->krn_ptq1_0_f32_64)  g_ze.KernelDestroy(g->krn_ptq1_0_f32_64);
+    if (g->krn_hadamard_f16)   g_ze.KernelDestroy(g->krn_hadamard_f16);
+    if (g->krn_hadamard_f32)   g_ze.KernelDestroy(g->krn_hadamard_f32);
     if (g->krn_ink_copy)       g_ze.KernelDestroy(g->krn_ink_copy);
     if (g->krn_ink_add)        g_ze.KernelDestroy(g->krn_ink_add);
     if (g->krn_ink_mix)        g_ze.KernelDestroy(g->krn_ink_mix);
@@ -1122,6 +1136,7 @@ static int gpu_mm_q_f16_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     else if (type == GT_Q5_K) krn = g->krn_q5_k_f16_64;
     else if (type == GT_Q8_0) krn = g->krn_q8_f16_64;
     else if (type == GT_IQ4_NL) krn = g->krn_iq4_nl_f16_64;
+    else if (type == GT_PTQ1_0) krn = g->krn_ptq1_0_f16_64;
     if (!krn) return -1;
 
     const int rtile = 256;
@@ -1227,6 +1242,7 @@ static int gpu_mm_q_f32_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     else if (type == GT_Q4_1) krn = g->krn_q4_1_f32_64;
     else if (type == GT_Q5_K) krn = g->krn_q5_k_f32_64;
     else if (type == GT_Q8_0) krn = g->krn_q8_f32_64;
+    else if (type == GT_PTQ1_0) krn = g->krn_ptq1_0_f32_64;
     if (!krn) return -1;
 
     const int rtile = 256;
@@ -1938,6 +1954,42 @@ int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
     return lfm_gpu_barrier(g);
 }
 
+static int gpu_launch_hadamard(lfm_gpu *g, ze_kernel_handle_t krn, const void *src, int ld_src,
+                               void *dst, int ld_dst, const int8_t *sign,
+                               int width, int block_size, int nk, int rep, int hd, int n_tok) {
+    if (!g || !krn || !src || !dst || n_tok < 1 || block_size < 2 || block_size > 4096 ||
+        (block_size & (block_size - 1)) || width <= 0 || (width % block_size))
+        return -1;
+    int32_t lds = ld_src, ldd = ld_dst, bs = block_size, nkv = nk, repv = rep, hdv = hd;
+    g_ze.KernelSetArgumentValue(krn, 0, sizeof(void *), &src);
+    g_ze.KernelSetArgumentValue(krn, 1, sizeof(void *), &dst);
+    g_ze.KernelSetArgumentValue(krn, 2, sizeof(void *), &sign);
+    g_ze.KernelSetArgumentValue(krn, 3, sizeof(lds), &lds);
+    g_ze.KernelSetArgumentValue(krn, 4, sizeof(ldd), &ldd);
+    g_ze.KernelSetArgumentValue(krn, 5, sizeof(bs), &bs);
+    g_ze.KernelSetArgumentValue(krn, 6, sizeof(nkv), &nkv);
+    g_ze.KernelSetArgumentValue(krn, 7, sizeof(repv), &repv);
+    g_ze.KernelSetArgumentValue(krn, 8, sizeof(hdv), &hdv);
+    ze_group_count_t gc = { (uint32_t)(width / block_size), (uint32_t)n_tok, 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_barrier(g);
+}
+
+int lfm_gpu_hadamard_f16(lfm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
+                         const int8_t *sign, int width, int block_size,
+                         int nk, int rep, int hd, int n_tok) {
+    return gpu_launch_hadamard(g, g ? g->krn_hadamard_f16 : NULL, src, ld_src, dst, ld_dst,
+                               sign, width, block_size, nk, rep, hd, n_tok);
+}
+
+int lfm_gpu_hadamard_f32(lfm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
+                         const int8_t *sign, int width, int block_size,
+                         int nk, int rep, int hd, int n_tok) {
+    return gpu_launch_hadamard(g, g ? g->krn_hadamard_f32 : NULL, src, ld_src, dst, ld_dst,
+                               sign, width, block_size, nk, rep, hd, n_tok);
+}
+
 #else /* !LFMX_HAVE_GPU */
 
 int lfm_gpu_available(void) { return 0; }
@@ -2323,6 +2375,20 @@ int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
                                 int n_tok, int K, int E, int zero_init) {
     (void)g; (void)moe_out; (void)dn_out; (void)tok_batch_slot; (void)weights;
     (void)n_tok; (void)K; (void)E; (void)zero_init;
+    return -1;
+}
+int lfm_gpu_hadamard_f16(lfm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
+                         const int8_t *sign, int width, int block_size,
+                         int nk, int rep, int hd, int n_tok) {
+    (void)g; (void)src; (void)ld_src; (void)dst; (void)ld_dst; (void)sign;
+    (void)width; (void)block_size; (void)nk; (void)rep; (void)hd; (void)n_tok;
+    return -1;
+}
+int lfm_gpu_hadamard_f32(lfm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
+                         const int8_t *sign, int width, int block_size,
+                         int nk, int rep, int hd, int n_tok) {
+    (void)g; (void)src; (void)ld_src; (void)dst; (void)ld_dst; (void)sign;
+    (void)width; (void)block_size; (void)nk; (void)rep; (void)hd; (void)n_tok;
     return -1;
 }
 

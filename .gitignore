@@ -30,3 +30,5 @@ bench/bench_long_ctx
 __pycache__/
 *.pyc
 docs/bench/logs/
+
+bench/bench_ptq
