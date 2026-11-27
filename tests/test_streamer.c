@@ -1452,9 +1452,9 @@ static void test_pp_progress_two_tone_and_layers(void) {
                                  512, 512, 12, 24, now - 0.6);
     fflush(mem);
     CHECK(strstr(buf, "512 (+ 512 \xc3\x97 12/24) / 2048") != NULL);
-    CHECK(strstr(buf, "\033[36m") != NULL);
+    CHECK(strstr(buf, "\033[36m") == NULL);
     int n_solid = count_substr(buf, "\xe2\x96\x88");
-    int n_active = count_substr(buf, "\xe2\x96\x92");
+    int n_active = count_substr(buf, "\xe2\xa3\xbf");
     int n_rem = count_substr(buf, "\xe2\x96\x91");
     CHECK(n_solid == 5);
     CHECK(n_active >= 2 && n_active <= 3);
@@ -1468,7 +1468,7 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "768/2048") != NULL);
     CHECK(strstr(buf, "\xc3\x97") == NULL);
-    CHECK(count_substr(buf, "\xe2\x96\x92") >= 2);
+    CHECK(count_substr(buf, "\xe2\xa3\xbf") >= 2);
 
     /* 3. Chunk completion (cur_layer == 0): no active shaded segment, solid fill only */
     rewind(mem);
@@ -1478,7 +1478,7 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "1024/2048") != NULL);
     CHECK(count_substr(buf, "\xe2\x96\x88") == 10);
-    CHECK(count_substr(buf, "\xe2\x96\x92") == 0);
+    CHECK(count_substr(buf, "\xe2\xa3\xbf") == 0);
     CHECK(count_substr(buf, "\xe2\x96\x91") == 10);
 
     /* 4. Terminal width clamping prevents wrapping on narrow terminals */
@@ -1495,7 +1495,7 @@ static void test_pp_progress_two_tone_and_layers(void) {
     int vis_w = utf8_visible_cols(line_start, (int)(line_end - line_start));
     CHECK(vis_w <= st.cols);
     int clamped_bar = count_substr(buf, "\xe2\x96\x88") +
-                      count_substr(buf, "\xe2\x96\x92") +
+                      count_substr(buf, "\xe2\xa3\xbf") +
                       count_substr(buf, "\xe2\x96\x91");
     CHECK(clamped_bar > 0 && clamped_bar < 20);
 

@@ -601,16 +601,23 @@ int lfm_gpu_sync(lfm_gpu *g) {
     return g_ze.CommandListHostSynchronize(g->cl, UINT64_MAX) == ZE_RESULT_SUCCESS ? 0 : -1;
 }
 
-int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_layers), void *user) {
+int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_layers), void *user,
+                    const volatile sig_atomic_t *abort_flag) {
     if (!g) return -1;
     if (cb && g->ev_pool && g->ev_count > 0 && g_ze.EventHostSynchronize) {
         int n = g->ev_count;
         for (int i = 0; i < n; i++) {
             if (!g->ev[i]) break;
-            if (g_ze.EventHostSynchronize(g->ev[i], UINT64_MAX) != ZE_RESULT_SUCCESS) break;
+            if (abort_flag && *abort_flag) return -2;
+            ze_result_t r;
+            while ((r = g_ze.EventHostSynchronize(g->ev[i], 50000000ULL)) == ZE_RESULT_NOT_READY) {
+                if (abort_flag && *abort_flag) return -2;
+            }
+            if (r != ZE_RESULT_SUCCESS) return -1;
             cb(user, i + 1, n);
         }
     }
+    if (abort_flag && *abort_flag) return -2;
     return lfm_gpu_sync(g);
 }
 
@@ -2031,8 +2038,9 @@ int lfm_gpu_mm(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     return -1;
 }
 int lfm_gpu_sync(lfm_gpu *g) { (void)g; return -1; }
-int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_layers), void *user) {
-    (void)g; (void)cb; (void)user;
+int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_layers), void *user,
+                    const volatile sig_atomic_t *abort_flag) {
+    (void)g; (void)cb; (void)user; (void)abort_flag;
     return -1;
 }
 int lfm_gpu_barrier(lfm_gpu *g) { (void)g; return -1; }

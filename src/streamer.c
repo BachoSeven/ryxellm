@@ -500,11 +500,7 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     char bar[256];
     int bpos = 0;
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", solid_cols); /* █ */
-    if (active_cols > 0) {
-        bar_append_glyph(bar, &bpos, (int)sizeof bar, "\033[36m", 1);
-        bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x92", active_cols); /* ▒ */
-        bar_append_glyph(bar, &bpos, (int)sizeof bar, "\033[39m", 1);
-    }
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\xa3\xbf", active_cols); /* ⣿ */
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x91", rem_cols); /* ░ */
     bar[bpos] = 0;
 

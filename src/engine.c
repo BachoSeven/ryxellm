@@ -84,6 +84,10 @@ static int engine_max_pow2_batch(const lfm_engine *e) {
     if (max_tok < 1) return 1;
     int p = 1;
     while ((size_t)p <= max_tok / 2 && p <= (1 << 14)) p <<= 1;
+    if (e->gpu && e->gpu_mode > 0 && e->m &&
+        (e->m->had_block > 0 || e->m->cfg.n_layer >= 48) && p > 512) {
+        p = 512;
+    }
     return p;
 }
 
@@ -1651,10 +1655,12 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
             if (gpu_layer_events) lfm_gpu_signal_layer(e->gpu, l);
         }
-        if (gpu_layer_events && f->s && f->s->layer_cb)
-            lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user);
-        else
+        if (gpu_layer_events && f->s && f->s->layer_cb) {
+            if (lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user, f->s->abort_flag) != 0)
+                return -3;
+        } else {
             lfm_gpu_sync(e->gpu);
+        }
         PT(mm_ffn);
         if (f->s && f->s->abort_flag &&
             (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) return -3;
@@ -1782,10 +1788,12 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
             if (gpu_layer_events) lfm_gpu_signal_layer(e->gpu, l);
         }
-        if (gpu_layer_events && f->s && f->s->layer_cb)
-            lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user);
-        else
+        if (gpu_layer_events && f->s && f->s->layer_cb) {
+            if (lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user, f->s->abort_flag) != 0)
+                return -3;
+        } else {
             lfm_gpu_sync(e->gpu);
+        }
         PT(mm_ffn);
         if (f->s && f->s->abort_flag &&
             (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) return -3;
@@ -2038,10 +2046,12 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     /* A speculative GPU head can follow the trunk without a host barrier.
      * ops_head synchronizes before CPU fallback and before returning logits. */
     if (gpu_pipe && (!e->gpu_head || !logits || !f->all_logits || (gpu_layer_events && f->s && f->s->layer_cb))) {
-        if (gpu_layer_events && f->s && f->s->layer_cb)
-            lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user);
-        else
+        if (gpu_layer_events && f->s && f->s->layer_cb) {
+            if (lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user, f->s->abort_flag) != 0)
+                return -3;
+        } else {
             lfm_gpu_sync(e->gpu);
+        }
         PT(mm_ffn);
     }
     if (f->s && f->s->abort_flag &&
