@@ -856,6 +856,32 @@ static void render_think_live_footer(chat_streamer *st, double tn) {
     st->t_last_stat = tn;
 }
 
+static void streamer_trim_think_slice(const char *text, int text_len, const char **out_p, int *out_len) {
+    if (!text || text_len <= 0) {
+        *out_p = text;
+        *out_len = 0;
+        return;
+    }
+    const char *p = text;
+    const char *end = text + text_len;
+    /* Trim leading blank lines (spaces/tabs/\r up to \n) */
+    while (p < end) {
+        const char *q = p;
+        while (q < end && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
+        if (q < end && *q == '\n') {
+            p = q + 1;
+        } else {
+            break;
+        }
+    }
+    /* Trim trailing whitespace and newlines */
+    while (end > p && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) {
+        end--;
+    }
+    *out_p = p;
+    *out_len = (int)(end - p);
+}
+
 void streamer_render_think(chat_streamer *st) {
     if (!st->tty || st->raw) return;
     int max_w = st->cols - 4;
@@ -865,6 +891,10 @@ void streamer_render_think(chat_streamer *st) {
     double frac = tn * 2.0 - (long long)(tn * 2.0);
     const char *hg = (frac < 0.5) ? "⧗" : "⧖";
     markdown_palette pal = streamer_get_palette(st->is_light, 1);
+
+    const char *tp = NULL;
+    int tlen = 0;
+    streamer_trim_think_slice(st->think_buf, st->think_len, &tp, &tlen);
 
     if (st->disp_mode == DISPLAY_MODE_FULL) {
         int fd = fileno(st->out);
@@ -881,7 +911,7 @@ void streamer_render_think(chat_streamer *st) {
                 else max_live = (int)(sizeof(stack_rows) / sizeof(stack_rows[0]));
             }
             int total_rows = 0;
-            int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, max_live, &total_rows);
+            int n = streamer_wrap_rows(tp, tlen, max_w, rows, max_live, &total_rows);
             streamer_sync_begin(st);
             streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
             int rendered = 0;
@@ -896,7 +926,7 @@ void streamer_render_think(chat_streamer *st) {
                     rendered++;
                 }
             } else {
-                rendered = streamer_render_full_think(st->out, st->think_buf, st->think_len, max_w, &pal, hg);
+                rendered = streamer_render_full_think(st->out, tp, tlen, max_w, &pal, hg);
             }
             render_think_live_footer(st, tn);
             st->think_rendered_lines = rendered;
@@ -905,7 +935,7 @@ void streamer_render_think(chat_streamer *st) {
         }
         streamer_sync_begin(st);
         streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
-        int n = streamer_render_full_think(st->out, st->think_buf, st->think_len, max_w, &pal, hg);
+        int n = streamer_render_full_think(st->out, tp, tlen, max_w, &pal, hg);
         render_think_live_footer(st, tn);
         st->think_rendered_lines = n;
         return;
@@ -914,7 +944,7 @@ void streamer_render_think(chat_streamer *st) {
     int max_rows = (st->disp_mode == DISPLAY_MODE_COMPACT) ? 1 : 4;
     think_text_row rows[4];
     int total_rows = 0;
-    int n = streamer_wrap_rows(st->think_buf, st->think_len, max_w, rows, max_rows, &total_rows);
+    int n = streamer_wrap_rows(tp, tlen, max_w, rows, max_rows, &total_rows);
 
     streamer_sync_begin(st);
     streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
@@ -982,13 +1012,16 @@ int streamer_render_think_block_ex(FILE *out, int cols, int is_light, display_mo
     markdown_palette pal = streamer_get_palette(is_light, 1);
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;
+    const char *tp = NULL;
+    int tlen = 0;
+    streamer_trim_think_slice(think_text, think_len, &tp, &tlen);
     if (mode == DISPLAY_MODE_FULL) {
-        return streamer_render_full_think_ex(out, think_text, think_len, max_w, &pal, NULL, lt);
+        return streamer_render_full_think_ex(out, tp, tlen, max_w, &pal, NULL, lt);
     }
     /* DISPLAY_MODE_STANDARD */
     think_text_row rows[4];
     int total_rows = 0;
-    int n = streamer_wrap_rows(think_text, think_len, max_w, rows, 4, &total_rows);
+    int n = streamer_wrap_rows(tp, tlen, max_w, rows, 4, &total_rows);
     render_think_rows(out, "⧖", &pal, rows, n, total_rows, lt);
     return n;
 }
@@ -1546,14 +1579,24 @@ void streamer_flush_post_think_ws(chat_streamer *st) {
     st->n_post_think_ws = 0;
     char tmp[64];
     memcpy(tmp, st->post_think_ws, (size_t)n);
-    if (st->on_text_cb) st->on_text_cb(st->text_user, tmp, n);
+    int last_nl = -1;
     for (int i = 0; i < n; i++) {
-        if (tmp[i] == '\n') streamer_newline(st);
-        else if (tmp[i] != '\r') {
-            fputc(tmp[i], st->out);
-            st->col++;
-            st->at_line_start = 0;
+        if (tmp[i] == '\n') last_nl = i;
+    }
+    if (last_nl < 0) return;
+    char out_ws[64];
+    int out_len = 0;
+    for (int i = last_nl + 1; i < n; i++) {
+        if (tmp[i] == ' ' || tmp[i] == '\t') {
+            out_ws[out_len++] = tmp[i];
         }
+    }
+    if (out_len <= 0) return;
+    if (st->on_text_cb) st->on_text_cb(st->text_user, out_ws, out_len);
+    for (int i = 0; i < out_len; i++) {
+        fputc(out_ws[i], st->out);
+        st->col++;
+        st->at_line_start = 0;
     }
 }
 

@@ -390,9 +390,9 @@ static void test_line_count_tracking(void) {
     streamer_write(&st, think_text, (int)strlen(think_text));
     streamer_finish(&st);
 
-    /* 4 finalized thinking rows + 1 newline after </think> + 1 "Done.\n" = 6 lines */
-    CHECK(streamer_total_lines(&st) == 6);
-    CHECK(streamer_conv_lines(&st) == 26);
+    /* 4 finalized thinking rows + 0 blank lines after </think> + 1 "Done.\n" = 5 lines */
+    CHECK(streamer_total_lines(&st) == 5);
+    CHECK(streamer_conv_lines(&st) == 25);
     fclose(mem);
     free(buf);
 }
@@ -611,8 +611,8 @@ static void test_display_modes(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* In compact mode: 1 line for "Thought for" (colored black) + 1 newline after think + 1 "Done.\n" = 3 lines */
-    CHECK(streamer_total_lines(&st) == 3);
+    /* In compact mode: 1 line for "Thought for" (colored black) + 0 blank lines after think + 1 "Done.\n" = 2 lines */
+    CHECK(streamer_total_lines(&st) == 2);
     CHECK(strstr(buf, "\033[30m⧖ Thought for") != NULL);
     CHECK(strstr(buf, "Done.") != NULL);
 
@@ -629,10 +629,10 @@ static void test_display_modes(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* In full mode: 9 lines for thinking (empty first line + 8 steps) + 1 newline after think + 1 "Done.\n" = 11 lines */
-    CHECK(streamer_total_lines(&st) == 11);
-    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m \033[0m\n") != NULL);
-    CHECK(strstr(buf, "\033[2m  step 1\033[0m\n") != NULL);
+    /* In full mode: 8 lines for thinking (leading blank line trimmed) + 0 blank lines after think + 1 "Done.\n" = 9 lines */
+    CHECK(streamer_total_lines(&st) == 9);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m step 1\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  step 2\033[0m\n") != NULL);
     CHECK(strstr(buf, "step 8") != NULL);
     CHECK(strstr(buf, "Thought for") == NULL);
     CHECK(strstr(buf, "...") == NULL);
@@ -1331,6 +1331,109 @@ static void test_utf8_full_think_wrapping(void) {
     free(buf);
 }
 
+static void test_think_trim_and_post_think_ws(void) {
+    /* 1. Short (<4 line) thinking with leading/trailing blank lines renders only content lines */
+    const char *padded_think = "\n  \nFirst thought line\nSecond thought line\n\n";
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    int lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_STANDARD,
+                                            padded_think, (int)strlen(padded_think), 0.5);
+    fflush(mem);
+    CHECK(lines == 2);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m First thought line\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  Second thought line\033[0m\n") != NULL);
+    CHECK(strstr(buf, "...") == NULL);
+    fclose(mem);
+    free(buf);
+
+    /* Same in FULL mode */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    lines = streamer_render_think_block(mem, 80, 0, DISPLAY_MODE_FULL,
+                                        padded_think, (int)strlen(padded_think), 0.5);
+    fflush(mem);
+    CHECK(lines == 2);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m First thought line\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  Second thought line\033[0m\n") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 2. Live streaming: <think>\nline 1\nline 2\n\n</think>\n\nHiii! emits 0 blank lines */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    text_cap_t tcap = { {0}, 0 };
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+    st.on_text_cb = cap_on_text;
+    st.text_user = &tcap;
+
+    const char *s1 = "<think>\nline 1\nline 2\n\n</think>\n\nHiii!\n";
+    streamer_write(&st, s1, (int)strlen(s1));
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* 2 think rows + 0 blank lines + 1 "Hiii!\n" = 3 lines total */
+    CHECK(streamer_total_lines(&st) == 3);
+    CHECK(strcmp(tcap.buf, "Hiii!\n") == 0);
+    CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m line 1\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[2m  line 2\033[0m\n") != NULL);
+    CHECK(strstr(buf, "Hiii!") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 3. </think>\n\n    indented preserves leading spaces after the last \n */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    memset(&tcap, 0, sizeof(tcap));
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+    st.on_text_cb = cap_on_text;
+    st.text_user = &tcap;
+
+    const char *s2 = "quick thought\n</think>\n\n    indented\n";
+    streamer_write(&st, s2, (int)strlen(s2));
+    streamer_finish(&st);
+    fflush(mem);
+
+    /* 1 think row + 0 blank lines + 1 "    indented\n" = 2 lines total */
+    CHECK(streamer_total_lines(&st) == 2);
+    CHECK(strcmp(tcap.buf, "    indented\n") == 0);
+    CHECK(strstr(buf, "    indented") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 4. </think>   no-newline whitespace strips leading spaces; all-whitespace think stays clean */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    memset(&tcap, 0, sizeof(tcap));
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+    st.on_text_cb = cap_on_text;
+    st.text_user = &tcap;
+
+    streamer_write(&st, "  \n\n", 4);
+    CHECK(st.think_rendered_lines == 0);
+    streamer_write(&st, "</think>   Hello\n", 17);
+    streamer_finish(&st);
+    fflush(mem);
+
+    CHECK(streamer_total_lines(&st) == 1);
+    CHECK(strcmp(tcap.buf, "Hello\n") == 0);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1356,5 +1459,6 @@ int main(void) {
     test_tool_renderer_streaming_wrap_and_newlines();
     test_live_footer_nonzero_tps();
     test_utf8_full_think_wrapping();
+    test_think_trim_and_post_think_ws();
     DONE("test_streamer");
 }
