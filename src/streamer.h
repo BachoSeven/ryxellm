@@ -219,7 +219,7 @@ typedef struct {
     tool_call tc;
     char resp_preview[2048];
     const char *full_resp;
-    char progress_line[128];
+    char progress_line[256];
     int rendered_lines;
     int in_flight;
 } tool_renderer;

@@ -2526,22 +2526,37 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
     int stage_changed = (strncmp(lb->last_label, lbl, 6) != 0);
     if (pct != 100 && !stage_changed && lb->t_last > 0.0 && (tn - lb->t_last) < 0.04) return;
 
-    char bar[64];
+    double elapsed = tn - lb->t0;
+    char prefix[160];
+    char suffix[160];
+    snprintf(prefix, sizeof prefix, "[loading %s [", lb->model_name);
+    snprintf(suffix, sizeof suffix, "] %3d%%  %s  %.1fs]", pct, lbl, elapsed);
+    int bar_width = 20;
+    int term_cols = streamer_get_terminal_cols();
+    if (term_cols > 0) {
+        int prefix_cols = utf8_visible_cols(prefix, (int)strlen(prefix));
+        int suf_cols = utf8_visible_cols(suffix, (int)strlen(suffix));
+        int avail = term_cols - prefix_cols - suf_cols - 1;
+        if (avail < bar_width) {
+            bar_width = (avail > 0) ? avail : 0;
+        }
+    }
+    char bar[128];
     int bpos = 0;
-    int filled = (pct * 10) / 100;
+    int filled = (bar_width > 0) ? (pct * bar_width) / 100 : 0;
     if (filled < 0) filled = 0;
-    if (filled > 10) filled = 10;
+    if (filled > bar_width) filled = bar_width;
     for (int i = 0; i < filled; i++) {
         bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x88;
     }
-    for (int i = filled; i < 10; i++) {
-        bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x91;
+    for (int i = filled; i < bar_width; i++) {
+        bar[bpos++] = ' ';
     }
     bar[bpos] = 0;
 
-    fprintf(stdout, "\r\033[2K\033[2m[loading %s [%s] %3d%%  %s  %.1fs]\033[0m"
+    fprintf(stdout, "\r\033[2K\033[2m%s%s%s\033[0m"
                     "\033]0;lfmolith chat [loading %d%%]\007",
-            lb->model_name, bar, pct, lbl, tn - lb->t0, pct);
+            prefix, bar, suffix, pct);
     fflush(stdout);
     lb->last_pct = pct;
     lb->t_last = tn;

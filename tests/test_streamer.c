@@ -7,6 +7,8 @@ static int mock_session_pos(const void *p) {
     return 100;
 }
 
+static int count_substr(const char *haystack, const char *needle);
+
 static void test_markdown_formatting(void) {
     char *buf = NULL;
     size_t sz = 0;
@@ -664,6 +666,20 @@ static void test_display_modes(void) {
     fflush(mem);
     CHECK(strstr(buf, "[pp [") != NULL);
     CHECK(strstr(buf, "50/100") != NULL);
+    {
+        const char *bs = strstr(buf, "[pp [");
+        CHECK(bs != NULL);
+        bs += 5;
+        const char *be = strchr(bs, ']');
+        CHECK(be != NULL);
+        size_t bl = (size_t)(be - bs);
+        char bar_only[256];
+        CHECK(bl < sizeof bar_only);
+        memcpy(bar_only, bs, bl);
+        bar_only[bl] = 0;
+        CHECK(count_substr(bar_only, "\xe2\x96\x88") == 10);
+        CHECK(count_substr(bar_only, " ") == 10);
+    }
     tool_call_free(&tr_c.tc);
     streamer_finish(&st);
     fclose(mem);
@@ -1453,12 +1469,24 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "512 (+ 512 \xc3\x97 12/24) / 2048") != NULL);
     CHECK(strstr(buf, "\033[36m") == NULL);
-    int n_solid = count_substr(buf, "\xe2\x96\x88");
-    int n_active = count_substr(buf, "\xe2\xa3\xbf");
-    int n_rem = count_substr(buf, "\xe2\x96\x91");
-    CHECK(n_solid == 5);
-    CHECK(n_active >= 2 && n_active <= 3);
-    CHECK(n_solid + n_active + n_rem == 20);
+    {
+        const char *bs = strstr(buf, "[pp [");
+        CHECK(bs != NULL);
+        bs += 5;
+        const char *be = strchr(bs, ']');
+        CHECK(be != NULL);
+        size_t bl = (size_t)(be - bs);
+        char bar_only[256];
+        CHECK(bl < sizeof bar_only);
+        memcpy(bar_only, bs, bl);
+        bar_only[bl] = 0;
+        int n_solid = count_substr(bar_only, "\xe2\x96\x88");
+        int n_active = count_substr(bar_only, "\xe2\x96\x93");
+        int n_rem = count_substr(bar_only, " ");
+        CHECK(n_solid == 5);
+        CHECK(n_active >= 2 && n_active <= 3);
+        CHECK(n_solid + n_active + n_rem == 20);
+    }
 
     /* 2. Fast batch (< 500ms): compact cur/total format, still renders two-tone bar */
     rewind(mem);
@@ -1468,7 +1496,7 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "768/2048") != NULL);
     CHECK(strstr(buf, "\xc3\x97") == NULL);
-    CHECK(count_substr(buf, "\xe2\xa3\xbf") >= 2);
+    CHECK(count_substr(buf, "\xe2\x96\x93") >= 2);
 
     /* 3. Chunk completion (cur_layer == 0): no active shaded segment, solid fill only */
     rewind(mem);
@@ -1477,9 +1505,21 @@ static void test_pp_progress_two_tone_and_layers(void) {
                                  1024, 0, 0, 0, now - 0.8);
     fflush(mem);
     CHECK(strstr(buf, "1024/2048") != NULL);
-    CHECK(count_substr(buf, "\xe2\x96\x88") == 10);
-    CHECK(count_substr(buf, "\xe2\xa3\xbf") == 0);
-    CHECK(count_substr(buf, "\xe2\x96\x91") == 10);
+    {
+        const char *bs = strstr(buf, "[pp [");
+        CHECK(bs != NULL);
+        bs += 5;
+        const char *be = strchr(bs, ']');
+        CHECK(be != NULL);
+        size_t bl = (size_t)(be - bs);
+        char bar_only[256];
+        CHECK(bl < sizeof bar_only);
+        memcpy(bar_only, bs, bl);
+        bar_only[bl] = 0;
+        CHECK(count_substr(bar_only, "\xe2\x96\x88") == 10);
+        CHECK(count_substr(bar_only, "\xe2\x96\x93") == 0);
+        CHECK(count_substr(bar_only, " ") == 10);
+    }
 
     /* 4. Terminal width clamping prevents wrapping on narrow terminals */
     rewind(mem);
@@ -1494,10 +1534,20 @@ static void test_pp_progress_two_tone_and_layers(void) {
     CHECK(line_end != NULL);
     int vis_w = utf8_visible_cols(line_start, (int)(line_end - line_start));
     CHECK(vis_w <= st.cols);
-    int clamped_bar = count_substr(buf, "\xe2\x96\x88") +
-                      count_substr(buf, "\xe2\xa3\xbf") +
-                      count_substr(buf, "\xe2\x96\x91");
-    CHECK(clamped_bar > 0 && clamped_bar < 20);
+    {
+        const char *bs = line_start + 5;
+        const char *be = strchr(bs, ']');
+        CHECK(be != NULL);
+        size_t bl = (size_t)(be - bs);
+        char bar_only[256];
+        CHECK(bl < sizeof bar_only);
+        memcpy(bar_only, bs, bl);
+        bar_only[bl] = 0;
+        int clamped_bar = count_substr(bar_only, "\xe2\x96\x88") +
+                          count_substr(bar_only, "\xe2\x96\x93") +
+                          count_substr(bar_only, " ");
+        CHECK(clamped_bar > 0 && clamped_bar < 20);
+    }
 
     fclose(mem);
     free(buf);

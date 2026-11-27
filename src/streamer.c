@@ -500,8 +500,8 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     char bar[256];
     int bpos = 0;
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", solid_cols); /* █ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\xa3\xbf", active_cols); /* ⣿ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x91", rem_cols); /* ░ */
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x93", active_cols); /* ▓ */
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, " ", rem_cols);
     bar[bpos] = 0;
 
     streamer_sync_begin(st);
@@ -1568,21 +1568,27 @@ void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_po
     double tn = streamer_now();
     double dt = tn - t0;
     double speed = (dt > 0.0 && cur > 0) ? cur / dt : 0.0;
-    int bar_width = 10;
-    int filled = (total > 0) ? (cur * bar_width) / total : 0;
+    char suffix[64];
+    snprintf(suffix, sizeof suffix, " %d/%d @ %.1f tok/s]", cur, total, speed);
+    int bar_width = 20;
+    if (tr->st && tr->st->cols > 0) {
+        int prefix_cols = 7; /* "  [pp [" */
+        int suf_cols = (int)strlen(suffix);
+        int avail = tr->st->cols - prefix_cols - suf_cols - 1;
+        if (avail < bar_width) {
+            bar_width = (avail > 0) ? avail : 0;
+        }
+    }
+    int filled = (total > 0 && bar_width > 0) ? (cur * bar_width) / total : 0;
     if (filled > bar_width) filled = bar_width;
     if (filled < 0) filled = 0;
-    char bar[64];
+    char bar[128];
     int bpos = 0;
-    for (int i = 0; i < filled; i++) {
-        bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x88;
-    }
-    for (int i = filled; i < bar_width; i++) {
-        bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x91;
-    }
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", filled); /* █ */
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, " ", bar_width - filled);
     bar[bpos] = 0;
     snprintf(tr->progress_line, sizeof(tr->progress_line),
-             "\033[2m[pp [%s] %d/%d @ %.1f tok/s]\033[0m", bar, cur, total, speed);
+             "\033[2m[pp [%s]%s\033[0m", bar, suffix);
     tool_renderer_render(tr);
 }
 
