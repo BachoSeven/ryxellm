@@ -593,7 +593,7 @@ static void mm_prep_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
     mm_prep_j_t *j = ctx;
     int lo, hi;
-    while (pool_next(j->f->e->pool, j->f->n, 2, &lo, &hi))
+    while (pool_next(j->f->e->pool, j->f->n, 1, &lo, &hi))
         for (int tok = lo; tok < hi; tok++) mm_prep_tok(j, tok);
 }
 
@@ -621,7 +621,7 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
             if (do_quant) f->qstride = m->in / QK;
             if (m->had_block || do_quant) {
                 mm_prep_j_t pj = { f, m, grouped, do_quant };
-                if (f->n >= 4 && pool_size(e->pool) > 1)
+                if (f->n >= 2 && pool_size(e->pool) > 1)
                     pool_run(e->pool, mm_prep_job, &pj);
                 else
                     for (int tok = 0; tok < f->n; tok++) mm_prep_tok(&pj, tok);

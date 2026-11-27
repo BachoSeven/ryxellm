@@ -774,60 +774,77 @@ static qexps mk_exps(const gguf_file *g, int l, const char *suffix) {
 
 /* Orthogonal block transform: forward H(Sx), inverse S(Hx). */
 void lfm_hadamard(float *x, int n, int block, const int8_t *sign, int inverse) {
-    if (!inverse && sign) {
-        int i = 0;
-#if defined(__AVX2__)
-        for (; i + 8 <= n; i += 8) {
-            __m128i s8 = _mm_loadl_epi64((const __m128i *)(sign + i));
-            __m256 fs = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8));
-            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), fs));
-        }
-#endif
-        for (; i < n; i++) x[i] *= sign[i];
-    }
     float scale = 1.0f / sqrtf((float)block);
 #if defined(__AVX2__)
-    __m256 vscale = _mm256_set1_ps(scale);
-#endif
-    for (int b = 0; b < n; b += block) {
-        float *xb = x + b;
-        for (int span = 1; span < block; span *= 2) {
-            if (span >= 8) {
-#if defined(__AVX2__)
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256 s1 = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+    const __m256 s2 = _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f);
+    const __m256 s4 = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, -0.0f, -0.0f, -0.0f, -0.0f);
+    if (block >= 8) {
+        for (int b = 0; b < n; b += block) {
+            float *xb = x + b;
+            const int8_t *sb = sign ? sign + b : NULL;
+            for (int j = 0; j < block; j += 8) {
+                __m256 v = _mm256_loadu_ps(xb + j);
+                if (!inverse && sb) {
+                    __m128i s8 = _mm_loadl_epi64((const __m128i *)(sb + j));
+                    v = _mm256_mul_ps(v, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8)));
+                }
+                v = _mm256_add_ps(_mm256_xor_ps(v, s1), _mm256_permute_ps(v, 0xB1));
+                v = _mm256_add_ps(_mm256_xor_ps(v, s2), _mm256_permute_ps(v, 0x4E));
+                v = _mm256_add_ps(_mm256_xor_ps(v, s4), _mm256_permute2f128_ps(v, v, 0x01));
+                if (block == 8) {
+                    v = _mm256_mul_ps(v, vscale);
+                    if (inverse && sb) {
+                        __m128i s8 = _mm_loadl_epi64((const __m128i *)(sb + j));
+                        v = _mm256_mul_ps(v, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8)));
+                    }
+                }
+                _mm256_storeu_ps(xb + j, v);
+            }
+            for (int span = 8; span < block; span *= 2) {
+                const int is_last = (span * 2 == block);
                 for (int k = 0; k < block; k += 2 * span) {
                     for (int j = 0; j < span; j += 8) {
                         __m256 va = _mm256_loadu_ps(xb + k + j);
                         __m256 vb = _mm256_loadu_ps(xb + k + j + span);
-                        _mm256_storeu_ps(xb + k + j,        _mm256_add_ps(va, vb));
-                        _mm256_storeu_ps(xb + k + j + span, _mm256_sub_ps(va, vb));
+                        __m256 r0 = _mm256_add_ps(va, vb);
+                        __m256 r1 = _mm256_sub_ps(va, vb);
+                        if (is_last) {
+                            r0 = _mm256_mul_ps(r0, vscale);
+                            r1 = _mm256_mul_ps(r1, vscale);
+                            if (inverse && sb) {
+                                __m128i s8_0 = _mm_loadl_epi64((const __m128i *)(sb + k + j));
+                                __m128i s8_1 = _mm_loadl_epi64((const __m128i *)(sb + k + j + span));
+                                r0 = _mm256_mul_ps(r0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8_0)));
+                                r1 = _mm256_mul_ps(r1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8_1)));
+                            }
+                        }
+                        _mm256_storeu_ps(xb + k + j,        r0);
+                        _mm256_storeu_ps(xb + k + j + span, r1);
                     }
                 }
-                continue;
-#endif
             }
+        }
+        return;
+    }
+#endif
+    if (!inverse && sign) {
+        for (int i = 0; i < n; i++) x[i] *= sign[i];
+    }
+    for (int b = 0; b < n; b += block) {
+        float *xb = x + b;
+        for (int span = 1; span < block; span *= 2) {
             for (int k = 0; k < block; k += 2 * span)
                 for (int j = 0; j < span; j++) {
                     float a = xb[k + j], v = xb[k + j + span];
                     xb[k + j] = a + v; xb[k + j + span] = a - v;
                 }
         }
-        int j = 0;
-#if defined(__AVX2__)
-        for (; j + 8 <= block; j += 8)
-            _mm256_storeu_ps(xb + j, _mm256_mul_ps(_mm256_loadu_ps(xb + j), vscale));
-#endif
-        for (; j < block; j++) xb[j] *= scale;
+        for (int j = 0; j < block; j++) xb[j] *= scale;
     }
     if (inverse && sign) {
-        int i = 0;
-#if defined(__AVX2__)
-        for (; i + 8 <= n; i += 8) {
-            __m128i s8 = _mm_loadl_epi64((const __m128i *)(sign + i));
-            __m256 fs = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8));
-            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), fs));
-        }
-#endif
-        for (; i < n; i++) x[i] *= sign[i];
+        for (int i = 0; i < n; i++) x[i] *= sign[i];
     }
 }
 
