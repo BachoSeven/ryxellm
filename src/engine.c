@@ -2321,6 +2321,7 @@ static int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_pre
         mf.L = L; mf.layer = 0;
         mf.kc_override = s->mtp_kc; mf.vc_override = s->mtp_vc; mf.kv_cap_override = s->mtp_cap;
         mf.ifreq_override = s->mtp_inv_freq;
+        mf.no_had = (L->q.had_block == 0);
 
         ops_embed_to(m, tok + off, cn, 1.0f, b0, E);
         for (int t = 0; t < cn; t++) {

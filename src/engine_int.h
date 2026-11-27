@@ -141,7 +141,12 @@ typedef struct {
     const qmat *head_qm;
     int head_type;
     const float *head_norm;
+    int no_had;                /* 1 when active layer weights (e.g. NextN) have had_block == 0 */
 } fw_t;
+
+static inline int fw_had_block(const fw_t *f) {
+    return (f->m && !f->no_had) ? f->m->had_block : 0;
+}
 
 void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
 void ops_rmsnorm(const float *x, const float *w, float *y, int n, float eps);

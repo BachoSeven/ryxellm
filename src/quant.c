@@ -3014,6 +3014,87 @@ static void gemm16_ptq1_0_2(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
     _mm256_storeu_ps(y1 + 8, sum11);
 }
 
+static void gemm16_ptq1_0_3(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                            const uint8_t *wqs1, const uint16_t *wd1,
+                            const block_q8 *a, int astride, float *y, int ldy) {
+    const int nb128 = nb32 / 4;
+    const __m256i m2 = _mm256_set1_epi8(3);
+    __m256 sum0[3], sum1[3];
+    for (int t = 0; t < 3; t++) { sum0[t] = _mm256_setzero_ps(); sum1[t] = _mm256_setzero_ps(); }
+    const block_q8 *a0 = a, *a1 = a + astride, *a2 = a + 2 * astride;
+    for (int b128 = 0; b128 < nb128; b128++) {
+        __m256 bsum00 = _mm256_setzero_ps(), bsum01 = _mm256_setzero_ps(), bsum02 = _mm256_setzero_ps();
+        __m256 bsum10 = _mm256_setzero_ps(), bsum11 = _mm256_setzero_ps(), bsum12 = _mm256_setzero_ps();
+        if ((b128 & 1) == 0) {
+            _mm_prefetch((const char *)(wd0 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
+            _mm_prefetch((const char *)(wd1 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
+        }
+        for (int s = 0; s < 4; s++) {
+            int b = b128 * 4 + s;
+            const uint8_t *qs0 = wqs0 + (size_t)b * 64, *qs1 = wqs1 + (size_t)b * 64;
+            _mm_prefetch((const char *)(qs0 + RP_PF_BLK * 64), _MM_HINT_T0);
+            _mm_prefetch((const char *)(qs1 + RP_PF_BLK * 64), _MM_HINT_T0);
+            const int8_t *qa0 = a0[b].qs, *qa1 = a1[b].qs, *qa2 = a2[b].qs;
+
+            /* Group 0 */
+            __m256i ac0 = _mm256_set1_epi32(-(int32_t)a0[b].sigma);
+            __m256i ac1 = _mm256_set1_epi32(-(int32_t)a1[b].sigma);
+            __m256i ac2 = _mm256_set1_epi32(-(int32_t)a2[b].sigma);
+            __m256i p = _mm256_loadu_si256((const __m256i *)qs0);
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8;
+                ac0 = q_dp_u8_i8(ac0, u, _mm256_set1_epi32(load_i32(qa0 + off)));
+                ac1 = q_dp_u8_i8(ac1, u, _mm256_set1_epi32(load_i32(qa1 + off)));
+                ac2 = q_dp_u8_i8(ac2, u, _mm256_set1_epi32(load_i32(qa2 + off)));
+            }
+            p = _mm256_loadu_si256((const __m256i *)(qs0 + 32));
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8 + 4;
+                ac0 = q_dp_u8_i8(ac0, u, _mm256_set1_epi32(load_i32(qa0 + off)));
+                ac1 = q_dp_u8_i8(ac1, u, _mm256_set1_epi32(load_i32(qa1 + off)));
+                ac2 = q_dp_u8_i8(ac2, u, _mm256_set1_epi32(load_i32(qa2 + off)));
+            }
+            bsum00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac0), _mm256_set1_ps(a0[b].d), bsum00);
+            bsum01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac1), _mm256_set1_ps(a1[b].d), bsum01);
+            bsum02 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac2), _mm256_set1_ps(a2[b].d), bsum02);
+
+            /* Group 1 */
+            ac0 = _mm256_set1_epi32(-(int32_t)a0[b].sigma);
+            ac1 = _mm256_set1_epi32(-(int32_t)a1[b].sigma);
+            ac2 = _mm256_set1_epi32(-(int32_t)a2[b].sigma);
+            p = _mm256_loadu_si256((const __m256i *)qs1);
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8;
+                ac0 = q_dp_u8_i8(ac0, u, _mm256_set1_epi32(load_i32(qa0 + off)));
+                ac1 = q_dp_u8_i8(ac1, u, _mm256_set1_epi32(load_i32(qa1 + off)));
+                ac2 = q_dp_u8_i8(ac2, u, _mm256_set1_epi32(load_i32(qa2 + off)));
+            }
+            p = _mm256_loadu_si256((const __m256i *)(qs1 + 32));
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8 + 4;
+                ac0 = q_dp_u8_i8(ac0, u, _mm256_set1_epi32(load_i32(qa0 + off)));
+                ac1 = q_dp_u8_i8(ac1, u, _mm256_set1_epi32(load_i32(qa1 + off)));
+                ac2 = q_dp_u8_i8(ac2, u, _mm256_set1_epi32(load_i32(qa2 + off)));
+            }
+            bsum10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac0), _mm256_set1_ps(a0[b].d), bsum10);
+            bsum11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac1), _mm256_set1_ps(a1[b].d), bsum11);
+            bsum12 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac2), _mm256_set1_ps(a2[b].d), bsum12);
+        }
+        __m256 w0 = load_f16x8(wd0 + (size_t)b128 * 8), w1 = load_f16x8(wd1 + (size_t)b128 * 8);
+        sum0[0] = _mm256_fmadd_ps(bsum00, w0, sum0[0]); sum1[0] = _mm256_fmadd_ps(bsum10, w1, sum1[0]);
+        sum0[1] = _mm256_fmadd_ps(bsum01, w0, sum0[1]); sum1[1] = _mm256_fmadd_ps(bsum11, w1, sum1[1]);
+        sum0[2] = _mm256_fmadd_ps(bsum02, w0, sum0[2]); sum1[2] = _mm256_fmadd_ps(bsum12, w1, sum1[2]);
+    }
+    for (int t = 0; t < 3; t++) {
+        _mm256_storeu_ps(y + (size_t)t * ldy, sum0[t]);
+        _mm256_storeu_ps(y + (size_t)t * ldy + 8, sum1[t]);
+    }
+}
+
 static void gemm16_ptq1_0_4(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
                             const uint8_t *wqs1, const uint16_t *wd1,
                             const block_q8 *a, int astride, float *y, int ldy) {
@@ -3109,10 +3190,14 @@ void gemm16_ptq1_0(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
     if (ntok == 1) { dot16_ptq1_0(nb32, wqs0, wd0, wqs1, wd1, a, y); return; }
 #if defined(__AVX2__)
     if (ntok == 2) { gemm16_ptq1_0_2(nb32, wqs0, wd0, wqs1, wd1, a, a + astride, y, y + ldy); return; }
+    if (ntok == 3) { gemm16_ptq1_0_3(nb32, wqs0, wd0, wqs1, wd1, a, astride, y, ldy); return; }
     int tb = 0;
     for (; tb + 4 <= ntok; tb += 4)
         gemm16_ptq1_0_4(nb32, wqs0, wd0, wqs1, wd1, a + (size_t)tb * astride, astride, y + (size_t)tb * ldy, ldy);
-    if (ntok - tb >= 2) {
+    if (ntok - tb == 3) {
+        gemm16_ptq1_0_3(nb32, wqs0, wd0, wqs1, wd1, a + (size_t)tb * astride, astride, y + (size_t)tb * ldy, ldy);
+        tb += 3;
+    } else if (ntok - tb >= 2) {
         gemm16_ptq1_0_2(nb32, wqs0, wd0, wqs1, wd1,
                         a + (size_t)tb * astride, a + (size_t)(tb + 1) * astride,
                         y + (size_t)tb * ldy, y + (size_t)(tb + 1) * ldy);

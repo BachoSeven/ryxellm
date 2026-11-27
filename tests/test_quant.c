@@ -1601,7 +1601,7 @@ static void test_ptq1_0(void) {
 static void test_ptq1_0_repack(void) {
     const int nbs128[] = { 1, 2, 5, 16 };
     const int outs[] = { 1, 5, 13, 19, 24 };
-    const int ntoks[] = { 1, 2, 7, 8, 9, 17 };
+    const int ntoks[] = { 1, 2, 3, 4, 5, 7, 8, 9, 17 };
     const int max_tok = 17;
 
     for (unsigned ni = 0; ni < sizeof nbs128 / sizeof *nbs128; ni++) {
