@@ -2495,12 +2495,7 @@ void chat_load_bar_init(chat_load_bar *lb, const char *model_path, int enabled) 
     lb->t0 = now();
     const char *base = model_path ? strrchr(model_path, '/') : NULL;
     const char *name = (base && base[1]) ? (base + 1) : (model_path ? model_path : "model");
-    size_t len = strlen(name);
-    if (len <= 24) {
-        snprintf(lb->model_name, sizeof lb->model_name, "%s", name);
-    } else {
-        snprintf(lb->model_name, sizeof lb->model_name, "%.21s...", name);
-    }
+    snprintf(lb->model_name, sizeof lb->model_name, "%s", name);
 }
 
 void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
