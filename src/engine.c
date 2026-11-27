@@ -1644,7 +1644,10 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
             if (gpu_layer_events) lfm_gpu_signal_layer(e->gpu, l);
         }
-        lfm_gpu_sync(e->gpu);
+        if (gpu_layer_events && f->s && f->s->layer_cb)
+            lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user);
+        else
+            lfm_gpu_sync(e->gpu);
         PT(mm_ffn);
         if (f->s && f->s->abort_flag &&
             (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) return -3;
@@ -1772,7 +1775,10 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
             if (pr) { lfm_gpu_sync(e->gpu); PT(postnorm); }
             if (gpu_layer_events) lfm_gpu_signal_layer(e->gpu, l);
         }
-        lfm_gpu_sync(e->gpu);
+        if (gpu_layer_events && f->s && f->s->layer_cb)
+            lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user);
+        else
+            lfm_gpu_sync(e->gpu);
         PT(mm_ffn);
         if (f->s && f->s->abort_flag &&
             (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) return -3;
@@ -2024,7 +2030,13 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     }
     /* A speculative GPU head can follow the trunk without a host barrier.
      * ops_head synchronizes before CPU fallback and before returning logits. */
-    if (gpu_pipe && (!e->gpu_head || !logits || !f->all_logits)) { lfm_gpu_sync(e->gpu); PT(mm_ffn); }
+    if (gpu_pipe && (!e->gpu_head || !logits || !f->all_logits || (gpu_layer_events && f->s && f->s->layer_cb))) {
+        if (gpu_layer_events && f->s && f->s->layer_cb)
+            lfm_gpu_sync_cb(e->gpu, f->s->layer_cb, f->s->layer_cb_user);
+        else
+            lfm_gpu_sync(e->gpu);
+        PT(mm_ffn);
+    }
     if (f->s && f->s->abort_flag &&
         (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
         if (gpu_pipe) lfm_gpu_sync(e->gpu);

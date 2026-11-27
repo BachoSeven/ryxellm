@@ -35,6 +35,7 @@ typedef ze_result_t (*pfn_zeEventPoolDestroy)(ze_event_pool_handle_t);
 typedef ze_result_t (*pfn_zeEventCreate)(ze_event_pool_handle_t, const ze_event_desc_t *, ze_event_handle_t *);
 typedef ze_result_t (*pfn_zeEventDestroy)(ze_event_handle_t);
 typedef ze_result_t (*pfn_zeEventHostReset)(ze_event_handle_t);
+typedef ze_result_t (*pfn_zeEventHostSynchronize)(ze_event_handle_t, uint64_t);
 typedef ze_result_t (*pfn_zeEventQueryStatus)(ze_event_handle_t);
 typedef ze_result_t (*pfn_zeCommandListAppendSignalEvent)(ze_command_list_handle_t, ze_event_handle_t);
 
@@ -69,6 +70,7 @@ static struct {
     pfn_zeEventCreate EventCreate;
     pfn_zeEventDestroy EventDestroy;
     pfn_zeEventHostReset EventHostReset;
+    pfn_zeEventHostSynchronize EventHostSynchronize;
     pfn_zeEventQueryStatus EventQueryStatus;
     pfn_zeCommandListAppendSignalEvent CommandListAppendSignalEvent;
 } g_ze;
@@ -132,6 +134,7 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_ink_rel_table, krn_ink_attn, krn_ink_situ, krn_ink_scatter;
     ze_event_pool_handle_t ev_pool;
     ze_event_handle_t ev[LFM_MAX_LAYERS];
+    int ev_count;
 };
 
 static int env_explicitly_off(void) {
@@ -161,6 +164,7 @@ static void ze_global_init(void) {
     *(void **)(&g_ze.EventCreate) = dlsym(lib, "zeEventCreate");
     *(void **)(&g_ze.EventDestroy) = dlsym(lib, "zeEventDestroy");
     *(void **)(&g_ze.EventHostReset) = dlsym(lib, "zeEventHostReset");
+    *(void **)(&g_ze.EventHostSynchronize) = dlsym(lib, "zeEventHostSynchronize");
     *(void **)(&g_ze.EventQueryStatus) = dlsym(lib, "zeEventQueryStatus");
     *(void **)(&g_ze.CommandListAppendSignalEvent) = dlsym(lib, "zeCommandListAppendSignalEvent");
 
@@ -564,8 +568,11 @@ void lfm_gpu_free(lfm_gpu *g) {
 }
 
 void lfm_gpu_events_reset(lfm_gpu *g, int n) {
-    if (!g || !g->ev_pool || !g_ze.EventHostReset) return;
+    if (!g) return;
+    if (n < 0) n = 0;
     if (n > LFM_MAX_LAYERS) n = LFM_MAX_LAYERS;
+    g->ev_count = n;
+    if (!g->ev_pool || !g_ze.EventHostReset) return;
     for (int i = 0; i < n; i++) {
         if (g->ev[i]) (void)g_ze.EventHostReset(g->ev[i]);
     }
@@ -591,6 +598,19 @@ int lfm_gpu_completed_layers(lfm_gpu *g, int n) {
 int lfm_gpu_sync(lfm_gpu *g) {
     if (!g) return -1;
     return g_ze.CommandListHostSynchronize(g->cl, UINT64_MAX) == ZE_RESULT_SUCCESS ? 0 : -1;
+}
+
+int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_layers), void *user) {
+    if (!g) return -1;
+    if (cb && g->ev_pool && g->ev_count > 0 && g_ze.EventHostSynchronize) {
+        int n = g->ev_count;
+        for (int i = 0; i < n; i++) {
+            if (!g->ev[i]) break;
+            if (g_ze.EventHostSynchronize(g->ev[i], UINT64_MAX) != ZE_RESULT_SUCCESS) break;
+            cb(user, i + 1, n);
+        }
+    }
+    return lfm_gpu_sync(g);
 }
 
 int lfm_gpu_barrier(lfm_gpu *g) {
@@ -2010,6 +2030,10 @@ int lfm_gpu_mm(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     return -1;
 }
 int lfm_gpu_sync(lfm_gpu *g) { (void)g; return -1; }
+int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_layers), void *user) {
+    (void)g; (void)cb; (void)user;
+    return -1;
+}
 int lfm_gpu_barrier(lfm_gpu *g) { (void)g; return -1; }
 int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                      const block_q8 *qa, int qstride, int n_tok) {

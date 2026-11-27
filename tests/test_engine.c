@@ -638,6 +638,57 @@ static void on_open_progress(void *user, const char *stage, size_t cur, size_t t
     if (cur == total) st->last_done[idx] = 1;
 }
 
+typedef struct {
+    int count;
+    int expected_n;
+    int bad;
+} layer_cb_rec;
+
+static void on_layer_cb_rec(void *user, int cur_layer, int n_layers) {
+    layer_cb_rec *r = (layer_cb_rec *)user;
+    r->count++;
+    if (n_layers != r->expected_n || cur_layer != r->count) r->bad = 1;
+}
+
+static void test_gpu_layer_cb(void) {
+    if (!lfm_gpu_available()) return;
+    const char *gpath = "build/test-engine-gpu-cb.gguf";
+    char err[256];
+    synth_spec sp = synth_spec_tiny();
+    sp.n_head = 2;
+    sp.n_kv_head = 2;
+    sp.head_dim = 128;
+    lfm_model gm;
+    CHECK(synth_write(gpath, &sp, err, sizeof err) == 0);
+    CHECK(lfm_model_open(&gm, gpath, err, sizeof err) == 0);
+
+    /* Test all three GPU prefill paths: gpu_pipe (0), gpu_act_f16 (1), gpu_act_f32 (2). */
+    for (int mode = 0; mode < 3; mode++) {
+        lfm_engine *e = lfm_engine_new(&gm, 2, 64, 0);
+        CHECK(e != NULL);
+        lfm_engine_set_gpu(e, 2);
+        lfm_engine_set_gpu_min_n(e, 4);
+        lfm_engine_set_act_f16(e, mode == 1 ? 1 : 0);
+        lfm_engine_set_act_f32(e, mode == 2 ? 1 : 0);
+        if (lfm_engine_gpu_active(e)) {
+            lfm_session *s = lfm_session_new(e, 64);
+            CHECK(s != NULL);
+            layer_cb_rec rec = { 0, gm.cfg.n_layer, 0 };
+            lfm_session_set_layer_cb(s, on_layer_cb_rec, &rec);
+            CHECK(lfm_forward(s, toks, 8, NULL) == 0);
+            lfm_session_set_layer_cb(s, NULL, NULL);
+            CHECK_MSG(rec.bad == 0 && rec.count == gm.cfg.n_layer,
+                      "gpu mode=%d layer_cb bad=%d count=%d expected=%d",
+                      mode, rec.bad, rec.count, gm.cfg.n_layer);
+            lfm_session_free(s);
+        }
+        lfm_engine_free(e);
+    }
+
+    lfm_model_close(&gm);
+    remove(gpath);
+}
+
 static void test_model_open_progress(void) {
     lfm_model pm;
     char err[256];
@@ -662,6 +713,7 @@ int main(void) {
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;
     test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch(); test_abort(); test_all_pos_logits();
     test_model_open_progress();
+    test_gpu_layer_cb();
     lfm_model_close(&M); remove(PATH);
     test_inkling2(0);
     test_inkling2(1);

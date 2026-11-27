@@ -22,6 +22,8 @@ void     lfm_gpu_free(lfm_gpu *g);
 
 /* Synchronize host with GPU command list (blocks until pending commands finish). */
 int lfm_gpu_sync(lfm_gpu *g);
+/* Synchronize host with GPU command list, invoking cb(user, l+1, n_layers) as each layer completes. */
+int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_layers), void *user);
 
 /* Insert an execution & cache barrier into the GPU command list. */
 int lfm_gpu_barrier(lfm_gpu *g);

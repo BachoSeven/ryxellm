@@ -2681,7 +2681,9 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             lfm_sampler_accept_many(&sp, pre_ids, n_pre);
             chat_push_tokens(&cs, pre_ids, n_pre);
             chat_load_bar_update(lb, 80, "sys prompt");
-            chat_load_sys_state sys_prog = { lb, 0, 0, 1 };
+            int sb = lfm_session_batch(s);
+            if (sb < 1) sb = 1;
+            chat_load_sys_state sys_prog = { lb, 0, 0, (n_pre + sb - 1) / sb };
             lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
             lfm_forward(s, pre_ids, n_pre, NULL);
             lfm_session_set_layer_cb(s, NULL, NULL);
@@ -2739,7 +2741,9 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             lfm_sampler_accept_many(&sp, sys_ids, n_sys);
             chat_push_tokens(&cs, sys_ids, n_sys);
             chat_load_bar_update(lb, 80, "sys prompt");
-            chat_load_sys_state sys_prog = { lb, 0, 0, 1 };
+            int sb = lfm_session_batch(s);
+            if (sb < 1) sb = 1;
+            chat_load_sys_state sys_prog = { lb, 0, 0, (n_sys + sb - 1) / sb };
             lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
             lfm_forward(s, sys_ids, n_sys, NULL);
             lfm_session_set_layer_cb(s, NULL, NULL);
