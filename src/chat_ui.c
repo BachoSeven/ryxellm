@@ -2178,19 +2178,6 @@ static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_nod
     fflush(stdout);
 }
 
-static void ui_poll_gpu_pp(chat_ui_turn_state *ui, const lfm_session *s) {
-    if (!ui || ui->lf.type != FOOTER_PP || ui->pp_chunk_n <= 0) return;
-    int nl = 0;
-    int dl = lfm_session_completed_layers(s, &nl);
-    if (dl > 0 && nl > 0) {
-        int cur = ui->pp_chunk_off + (int)(((double)ui->pp_chunk_n * (double)dl) / (double)nl + 0.5);
-        if (cur > ui->lf.u.pp.total) cur = ui->lf.u.pp.total;
-        if (cur > ui->lf.u.pp.cur) ui->lf.u.pp.cur = cur;
-        ui->lf.u.pp.cur_layer = dl;
-        ui->lf.u.pp.n_layers = nl;
-    }
-}
-
 static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     chat_renderer *r = &ui->cs->r;
     chat_log *log = &ui->cs->log;
@@ -3512,7 +3499,6 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                     if (n_toggle > 0) {
                         for (int k = 0; k < n_toggle; k++) cs.r.mode = (cs.r.mode + 1) % DISPLAY_MODE_COUNT;
                         cs.r.st.disp_mode = cs.r.mode;
-                        ui_poll_gpu_pp(&ui, s);
                         if (!raw) {
                             chat_renderer_redraw(&cs, &ui);
                         } else {
@@ -3521,7 +3507,6 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                     } else if (ui.lf.type == FOOTER_PP && ui.lf.u.pp.drawn) {
                         double tn = now();
                         if (tn - cs.r.st.t_last_stat >= 0.08) {
-                            ui_poll_gpu_pp(&ui, s);
                             live_footer_render(&ui.lf, &cs.r.st);
                         }
                     }
@@ -3532,7 +3517,6 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 } else if (ui.lf.type == FOOTER_PP && ui.lf.u.pp.drawn) {
                     double tn = now();
                     if (tn - cs.r.st.t_last_stat >= 0.08) {
-                        ui_poll_gpu_pp(&ui, s);
                         live_footer_render(&ui.lf, &cs.r.st);
                     }
                 } else if (ui.lf.type == FOOTER_GEN) {
