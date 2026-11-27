@@ -276,6 +276,8 @@ void lfm_engine_free(lfm_engine *e) {
     lfm_gpu_free_host(e->inv_freq_swa_f32, e->inv_freq_is_gpu);
     lfm_gpu_free_host(e->ink_buf, e->ink_is_gpu);
     lfm_gpu_free_host(e->moe_stage, e->moe_stage_is_gpu);
+    lfm_gpu_free_host(e->gdn_verify, e->gdn_verify_is_gpu);
+    free(e->gdn_log);
     lfm_gpu_free_host(e->had, e->had_is_gpu); free(e->tmp); free(e->inv_freq); free(e->inv_freq_swa); free(e);
 }
 int lfm_engine_gpu_active(const lfm_engine *e) {
@@ -601,6 +603,7 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
 }
 void lfm_session_free(lfm_session *s) {
     if (!s) return;
+    if (s->e && s->e->gdn_verify_owner == s) s->e->gdn_verify_owner = NULL;
     for (int a = 0; s->kc && s->vc && a < s->n_attn; a++) {
         lfm_gpu_free_host(s->kc[a], s->kc_is_gpu ? s->kc_is_gpu[a] : 0);
         lfm_gpu_free_host(s->vc[a], s->vc_is_gpu ? s->vc_is_gpu[a] : 0);
@@ -614,6 +617,8 @@ void lfm_session_free(lfm_session *s) {
     lfm_gpu_free_host(s->mtp_vc, s->mtp_vc_is_gpu);
     free(s->mtp_pending_h);
     free(s->mtp_h_buf);
+    free(s->mtp_pend_toks);
+    free(s->mtp_pend_h);
     free(s->mtp_logits);
     free(s->conv_idx); free(s->gdn_idx); free(s->attn_idx); free(s->attn_part); free(s->ph);
     free(s);
@@ -621,7 +626,9 @@ void lfm_session_free(lfm_session *s) {
 void lfm_session_reset(lfm_session *s) {
     size_t cbytes = conv_state_bytes(s), gc = gdn_conv_bytes(s), gm = gdn_mat_bytes(s);
     s->pos = 0; s->ph[0] = FNV_BASIS;
-    s->mtp_pos = 0; s->mtp_has_pending = 0; s->mtp_h_n = 0;
+    s->gdn_verify_pending = 0;
+    if (s->e && s->e->gdn_verify_owner == s) s->e->gdn_verify_owner = NULL;
+    s->mtp_pos = 0; s->mtp_has_pending = 0; s->mtp_h_n = 0; s->mtp_pend_n = 0;
     s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1;
     if (s->conv && cbytes > 0) memset(s->conv, 0, cbytes);
     if (s->gdn_conv && gc > 0) memset(s->gdn_conv, 0, gc);
@@ -2052,11 +2059,74 @@ static int mtp_ensure_h_buf(lfm_session *s, int need);
 static int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int n,
                           int pos0, float *logits, float *h_next_out);
 
+static void gdn_verify_commit(lfm_session *s) {
+    if (!s || !s->gdn_verify_pending) return;
+    lfm_engine *e = s->e;
+    if (e && e->gdn_verify && e->gdn_verify_owner == s) {
+        float *tmp = s->gdn; s->gdn = e->gdn_verify; e->gdn_verify = tmp;
+        int tg = s->gdn_is_gpu; s->gdn_is_gpu = e->gdn_verify_is_gpu; e->gdn_verify_is_gpu = tg;
+        e->gdn_verify_owner = NULL;
+    }
+    s->gdn_verify_pending = 0;
+}
+
+static int gdn_verify_ensure(lfm_session *s, int n) {
+    if (!s || s->n_gdn <= 0) return 0;
+    lfm_engine *e = s->e;
+    if (e->gdn_verify_owner && e->gdn_verify_owner != s && e->gdn_verify_owner->gdn_verify_pending)
+        gdn_verify_commit(e->gdn_verify_owner);
+    const size_t gm = gdn_mat_bytes(s);
+    if (gm > e->gdn_verify_bytes) {
+        int is_gpu = 0;
+        float *nb = lfm_gpu_alloc_host(gm, 4096, &is_gpu);
+        if (!nb) return -1;
+        lfm_gpu_free_host(e->gdn_verify, e->gdn_verify_is_gpu);
+        e->gdn_verify = nb;
+        e->gdn_verify_is_gpu = is_gpu;
+        e->gdn_verify_bytes = gm;
+    }
+    if (n > e->gdn_log_cap) {
+        const lfm_config *c = &e->m->cfg;
+        int ncap = n < 16 ? 16 : n;
+        size_t per_tok = (size_t)c->ssm_conv_channels + 2 * (size_t)c->ssm_dt_rank;
+        float *nl = realloc(e->gdn_log, (size_t)s->n_gdn * (size_t)ncap * per_tok * sizeof(float));
+        if (!nl) return -1;
+        e->gdn_log = nl;
+        e->gdn_log_cap = ncap;
+    }
+    return 0;
+}
+
+static int mtp_ensure_pend_buf(lfm_session *s, int need) {
+    if (need <= s->mtp_pend_cap) return 0;
+    int ncap = need < 16 ? 16 : need;
+    const int E = s->e->m->cfg.n_embd;
+    int32_t *nt = realloc(s->mtp_pend_toks, (size_t)ncap * sizeof(int32_t));
+    if (!nt) return -1;
+    s->mtp_pend_toks = nt;
+    float *nh = realloc(s->mtp_pend_h, (size_t)ncap * (size_t)E * sizeof(float));
+    if (!nh) return -1;
+    s->mtp_pend_h = nh;
+    s->mtp_pend_cap = ncap;
+    return 0;
+}
+
+static void mtp_flush_pending(lfm_session *s) {
+    if (!s || s->mtp_pend_n <= 0) return;
+    if (s->mtp_on && s->e && s->e->m && s->e->m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
+        mtp_run_qwen35(s, s->mtp_pend_toks, s->mtp_pend_h, s->mtp_pend_n, s->mtp_pos, NULL, NULL);
+        s->mtp_pos += s->mtp_pend_n;
+    }
+    s->mtp_pend_n = 0;
+}
+
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
     lfm_engine *e = s->e; const lfm_model *m = e->m; const lfm_config *c = &m->cfg;
     if (n < 1 || !tokens) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= c->n_vocab) return -1;
     if (n > s->ctx - s->pos) return -2;
+    gdn_verify_commit(s);
+    if (s->mtp_pend_n > 0) mtp_flush_pending(s);
     engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     if (s->mtp_on && m->mtp.kind == LFM_MTP_QWEN35_NEXTN && mtp_ensure_h_buf(s, e->B + 2)) return -2;
@@ -2141,9 +2211,14 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
     if (n < 1 || !tokens) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= c->n_vocab) return -1;
     if (n > s->ctx - s->pos) return -2;
+    gdn_verify_commit(s);
+    if (s->mtp_pend_n > 0) mtp_flush_pending(s);
     engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     if (s->mtp_on && mtp_ensure_h_buf(s, n)) return -2;
+    const int cov_gdn = (conv_snaps != NULL && s->n_gdn > 0);
+    if (cov_gdn && gdn_verify_ensure(s, n) != 0) return -2;
+    const int pos_before = s->pos;
     double mtp_t = e->prof_on && s->mtp_on ? prof_now() : 0;
     double mtp_head = e->prof_on && s->mtp_on ? e->prof[0].head + e->prof[1].head : 0;
     s->mtp_h_n = 0;
@@ -2157,6 +2232,13 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
         f.all_logits = (logits != NULL);
         f.conv_snaps = conv_snaps ? conv_snaps + (size_t)off * conv_floats : NULL;
         f.conv_bytes = snap_bytes;
+        if (cov_gdn) {
+            f.gdn_in_state = (off == 0) ? s->gdn : e->gdn_verify;
+            f.gdn_verify = e->gdn_verify;
+            f.gdn_log = e->gdn_log;
+            f.gdn_log_t0 = off;
+            f.gdn_log_cap = e->gdn_log_cap;
+        }
         if (run_chunk(&f, tokens + off, NULL, logits ? logits + (size_t)off * c->n_vocab : NULL) != 0) return -3;
         if (s->mtp_on) {
             const int E = c->n_embd;
@@ -2172,6 +2254,12 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
             s->ph[s->pos + i + 1] = (s->ph[s->pos + i] ^ (uint64_t)(tokens[off + i] + 1)) * FNV_PRIME;
         s->pos += cn;
     }
+    if (cov_gdn) {
+        s->gdn_verify_pending = 1;
+        s->gdn_verify_pos0 = pos_before;
+        s->gdn_verify_n = n;
+        e->gdn_verify_owner = s;
+    }
     if (e->prof_on && s->mtp_on) {
         e->mtp_prof.verify += prof_now() - mtp_t;
         e->mtp_prof.verify_head += e->prof[0].head + e->prof[1].head - mtp_head;
@@ -2183,12 +2271,44 @@ int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits
 void lfm_session_rollback(lfm_session *s, int target_pos, const float *saved_conv) {
     if (!s || target_pos < 0 || target_pos > s->pos) return;
     if (saved_conv) {
-        const size_t cb = conv_state_bytes(s), gc = gdn_conv_bytes(s), gm = gdn_mat_bytes(s);
+        const size_t cb = conv_state_bytes(s), gc = gdn_conv_bytes(s);
         const char *src = (const char *)saved_conv;
         if (cb > 0 && s->conv)     { memcpy(s->conv, src, cb); src += cb; }
-        if (gc > 0 && s->gdn_conv) { memcpy(s->gdn_conv, src, gc); src += gc; }
-        if (gm > 0 && s->gdn)      { memcpy(s->gdn, src, gm); }
+        if (gc > 0 && s->gdn_conv) { memcpy(s->gdn_conv, src, gc); }
     }
+    if (s->gdn_verify_pending) {
+        int keep = target_pos - s->gdn_verify_pos0;
+        if (keep >= s->gdn_verify_n) {
+            gdn_verify_commit(s);
+        } else if (keep > 0 && s->e && s->e->gdn_log) {
+            lfm_engine *e = s->e;
+            const lfm_model *m = e->m;
+            const lfm_config *c = &m->cfg;
+            const int C = c->ssm_conv_channels, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
+            const int cap = e->gdn_log_cap;
+            const size_t layer_stride = (size_t)cap * (size_t)(C + 2 * Hv);
+            engine_ensure_batch(e, keep);
+            fw_t rf = { 0 };
+            rf.e = e; rf.s = s; rf.m = m; rf.c = c; rf.n = keep;
+            for (int l = 0; l < c->n_layer; l++) {
+                if (c->kind[l] != L_GDN) continue;
+                rf.layer = l; rf.L = &m->layer[l];
+                const int gi = s->gdn_idx[l];
+                const float *base = e->gdn_log + (size_t)gi * layer_stride;
+                const float *lq = base;
+                const float *ld = base + (size_t)cap * C;
+                const float *lb = base + (size_t)cap * (C + Hv);
+                float *g_st = s->gdn + (size_t)gi * Hv * S * S;
+                ops_gdn_step(&rf, lq, ld, lb, g_st, e->b[2]);
+            }
+            s->gdn_verify_pending = 0;
+            if (e->gdn_verify_owner == s) e->gdn_verify_owner = NULL;
+        } else {
+            s->gdn_verify_pending = 0;
+            if (s->e && s->e->gdn_verify_owner == s) s->e->gdn_verify_owner = NULL;
+        }
+    }
+    s->mtp_pend_n = 0;
     int max_mtp = target_pos > 0 ? target_pos - 1 : 0;
     if (s->mtp_pos > max_mtp) s->mtp_pos = max_mtp;
     if (s->mtp_draft0_pos + 1 != s->mtp_pos) { s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1; }
@@ -2197,7 +2317,7 @@ void lfm_session_rollback(lfm_session *s, int target_pos, const float *saved_con
 
 size_t lfm_session_conv_bytes(const lfm_session *s) {
     if (!s || !s->e || !s->e->m) return 0;
-    return conv_state_bytes(s) + gdn_conv_bytes(s) + gdn_mat_bytes(s);
+    return conv_state_bytes(s) + gdn_conv_bytes(s);
 }
 
 int lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_draft, int32_t *draft_out) {
@@ -2550,12 +2670,30 @@ int lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, 
         float *next_h = (k + 1 < max_draft) ? ((k & 1) ? h_step_a : h_step_b) : NULL;
         int rc = 0;
         if (m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
-            if (s->mtp_pos >= s->ctx) break;
-            int step_pos = s->mtp_pos;
-            rc = mtp_run_qwen35(s, &cur_tok, cur_h, 1, step_pos, s->mtp_logits, next_h);
-            if (rc != 0) break;
-            if (k == 0) { s->mtp_draft0_tok = cur_tok; s->mtp_draft0_pos = step_pos; }
-            s->mtp_pos = step_pos + 1;
+            if (k == 0 && s->mtp_pend_n > 0) {
+                int batch_n = s->mtp_pend_n + 1;
+                if (s->mtp_pos + batch_n > s->ctx) {
+                    mtp_flush_pending(s);
+                    break;
+                }
+                if (mtp_ensure_pend_buf(s, batch_n) != 0) break;
+                s->mtp_pend_toks[s->mtp_pend_n] = cur_tok;
+                memcpy(s->mtp_pend_h + (size_t)s->mtp_pend_n * E, cur_h, sizeof(float) * (size_t)E);
+                int step_pos = s->mtp_pos;
+                rc = mtp_run_qwen35(s, s->mtp_pend_toks, s->mtp_pend_h, batch_n, step_pos, s->mtp_logits, next_h);
+                s->mtp_pend_n = 0;
+                if (rc != 0) break;
+                s->mtp_draft0_tok = cur_tok;
+                s->mtp_draft0_pos = step_pos + batch_n - 1;
+                s->mtp_pos = step_pos + batch_n;
+            } else {
+                if (s->mtp_pos >= s->ctx) break;
+                int step_pos = s->mtp_pos;
+                rc = mtp_run_qwen35(s, &cur_tok, cur_h, 1, step_pos, s->mtp_logits, next_h);
+                if (rc != 0) break;
+                if (k == 0) { s->mtp_draft0_tok = cur_tok; s->mtp_draft0_pos = step_pos; }
+                s->mtp_pos = step_pos + 1;
+            }
         } else {
             rc = mtp_step_gemma4(s, cur_tok, cur_h, base_pos, base_pos, s->mtp_logits, NULL);
             if (rc != 0) break;
@@ -2647,6 +2785,7 @@ void lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept) {
     const int E = m->cfg.n_embd;
 
     if (m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
+        s->mtp_pend_n = 0;
         const int start_trunk_pos = s->pos - n_accept;
         const int base_mtp_pos = start_trunk_pos > 0 ? start_trunk_pos - 1 : 0;
         int start_i = 0;
@@ -2660,29 +2799,17 @@ void lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept) {
         }
         int rem = n_accept - start_i;
         if (rem > 0) {
-            if (mtp_ensure_h_buf(s, n_accept + 1)) return;
-            /* Place prev_pending at mtp_h_buf[n_accept] temporarily? No: save final h first?
-             * Wait: if start_i == 0 we need [mtp_pending_h, h_0 .. h_{n_accept-2}]; if start_i >= 1 we use h_{0 .. n_accept-2}. */
-            const float *h_src = NULL;
+            if (mtp_ensure_pend_buf(s, rem + 1)) return;
+            memcpy(s->mtp_pend_toks, tokens + start_i, (size_t)rem * sizeof(int32_t));
             if (start_i == 0) {
-                /* Shift h_0..h_{n_accept-1} up by 1 slot so slot 0 holds old pending_h */
-                memmove(s->mtp_h_buf + E, s->mtp_h_buf, sizeof(float) * (size_t)n_accept * E);
-                memcpy(s->mtp_h_buf, s->mtp_pending_h, sizeof(float) * (size_t)E);
-                memcpy(s->mtp_pending_h, s->mtp_h_buf + (size_t)n_accept * E, sizeof(float) * (size_t)E);
-                h_src = s->mtp_h_buf;
+                memcpy(s->mtp_pend_h, s->mtp_pending_h, sizeof(float) * (size_t)E);
+                if (rem > 1)
+                    memcpy(s->mtp_pend_h + E, s->mtp_h_buf, sizeof(float) * (size_t)(rem - 1) * E);
             } else {
-                h_src = s->mtp_h_buf + (size_t)(start_i - 1) * E;
-                float *last_h = s->mtp_h_buf + (size_t)(n_accept - 1) * E;
-                /* Save pending_h after reading h_src (non-overlapping with pending_h!) */
-                mtp_run_qwen35(s, tokens + start_i, h_src, rem, s->mtp_pos, NULL, NULL);
-                s->mtp_pos += rem;
-                memcpy(s->mtp_pending_h, last_h, sizeof(float) * (size_t)E);
-                s->mtp_has_pending = 1;
-                s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1; s->mtp_h_n = 0;
-                return;
+                memcpy(s->mtp_pend_h, s->mtp_h_buf + (size_t)(start_i - 1) * E, sizeof(float) * (size_t)rem * E);
             }
-            mtp_run_qwen35(s, tokens + start_i, h_src, rem, s->mtp_pos, NULL, NULL);
-            s->mtp_pos += rem;
+            s->mtp_pend_n = rem;
+            memcpy(s->mtp_pending_h, s->mtp_h_buf + (size_t)(n_accept - 1) * E, sizeof(float) * (size_t)E);
             s->mtp_has_pending = 1;
             s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1; s->mtp_h_n = 0;
             return;
@@ -2716,7 +2843,8 @@ lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
     if (conv_bytes > 0 && s->conv) memcpy(k->data, s->conv, conv_bytes);
     uint8_t *dst = k->data + conv_bytes;
     if (gc_bytes > 0 && s->gdn_conv) { memcpy(dst, s->gdn_conv, gc_bytes); dst += gc_bytes; }
-    if (gm_bytes > 0 && s->gdn)      { memcpy(dst, s->gdn,      gm_bytes); dst += gm_bytes; }
+    const float *gdn_src = (s->gdn_verify_pending && s->e && s->e->gdn_verify) ? s->e->gdn_verify : s->gdn;
+    if (gm_bytes > 0 && gdn_src)      { memcpy(dst, gdn_src,      gm_bytes); dst += gm_bytes; }
     for (int a = 0; a < s->n_attn; a++) {
         if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
             const size_t row_bytes = s->kvd_a[a] * (size_t)s->kv_eb;
@@ -2739,6 +2867,9 @@ int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
     if (!k || k->conv_bytes != conv_bytes || k->gdn_bytes != gdn_bytes || k->kv_eb != s->kv_eb ||
         k->pos > s->pos || s->ph[k->pos] != k->hash)
         return -1;
+    s->gdn_verify_pending = 0;
+    if (s->e && s->e->gdn_verify_owner == s) s->e->gdn_verify_owner = NULL;
+    s->mtp_pend_n = 0;
     if (conv_bytes > 0 && s->conv) memcpy(s->conv, k->data, conv_bytes);
     const uint8_t *src = k->data + conv_bytes;
     if (gc_bytes > 0 && s->gdn_conv) { memcpy(s->gdn_conv, src, gc_bytes); src += gc_bytes; }

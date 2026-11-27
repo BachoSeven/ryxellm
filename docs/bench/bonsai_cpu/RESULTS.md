@@ -59,6 +59,9 @@ Small-`pp` CPU vs GPU crossover (`-t 10 --reps 3 --depth 0`, median of 3):
     - `K=1, p_min=0.0`: 16.10 tok/s (P1, 76.4%), 17.05 tok/s (P2, 81.4%)
     - `K=2, p_min=0.0/0.3/0.5/0.7`: 16.80 / 16.45 / 13.96 / 16.48 tok/s (P1); 16.57 / 16.65 / 17.57 / 17.47 tok/s (P2)
     - `K=3, p_min=0.0/0.3/0.5/0.7`: 16.30 / 16.94 / **17.34** / 16.48 tok/s (P1); 17.69 / 18.55 / **19.71** / 18.60 tok/s (P2)
+  - **Bet 1 (`perf/bonsai-bet1`, `-t 10`, `balanced` profile, Copy-on-Verify GDN + merged NextN pass)**:
+    - `lfmolith bench` (`--reps 3 --depth 0`): `--no-gpu pp3` **14.13 tok/s** (`tg32` **9.17 tok/s**), `--no-gpu pp16` **15.52 tok/s** (`tg32` **9.35 tok/s**), `auto pp128` **72.28 tok/s** (`tg32` **9.11 tok/s**).
+    - `MTP K=3, p_min=0.5` (`--temp 0 -n 128 -t 10`): P1 `--no-gpu` **9.99 tok/s** (`68/83, 81.9%`), `auto` **10.23 tok/s** (`68/83, 81.9%`); P2 `--no-gpu` **10.47 tok/s** (`78/89, 87.6%`), `auto` **10.13 tok/s** (`70/89, 78.7%`).
 
 ## Greedy Parity & Validation
 

@@ -1262,17 +1262,17 @@ static void gdn_step_job(void *ctx, int tid, int nth) {
     gdn_step_j_t *j = ctx; fw_t *f = j->f; const lfm_config *c = f->c;
     const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state, C = c->ssm_conv_channels;
     const int n = f->n, qk_off = Hk * S, v_off = 2 * Hk * S;
-    const size_t conv_floats = f->conv_bytes / sizeof(float);
-    const size_t gdn_mat_base = (size_t)f->s->n_conv * (c->conv_k - 1) * c->n_embd +
-                                (size_t)f->s->n_gdn * (c->conv_k - 1) * C;
-    const size_t layer_head_base = f->conv_snaps
-        ? gdn_mat_base + (size_t)f->s->gdn_idx[f->layer] * Hv * S * S : 0;
+    const size_t gi_off = (f->gdn_in_state || f->gdn_verify)
+        ? (size_t)f->s->gdn_idx[f->layer] * Hv * S * S : 0;
+    const float *src_state = f->gdn_in_state ? (f->gdn_in_state + gi_off) : j->state;
+    float *dst_state = f->gdn_verify ? (f->gdn_verify + gi_off) : j->state;
     const int RB = 8;
     int lo, hi;
     while (pool_next_guided(f->e->pool, Hv, 2, 1, &lo, &hi)) {
         for (int hv = lo; hv < hi; hv++) {
             const int hk = hv % Hk;
-            float *M = j->state + (size_t)hv * S * S;
+            const float *src_M = src_state + (size_t)hv * S * S;
+            float *dst_M = dst_state + (size_t)hv * S * S;
             for (int r0 = 0; r0 < S; r0 += RB) {
                 const int r1 = r0 + RB < S ? r0 + RB : S;
                 for (int t = 0; t < n; t++) {
@@ -1283,29 +1283,30 @@ static void gdn_step_job(void *ctx, int tid, int nth) {
                     const float bet  = j->bet[(size_t)t * Hv + hv];
                     float *ot = j->out + ((size_t)t * Hv + hv) * S;
                     for (int r = r0; r < r1; r++) {
-                        float *row = M + (size_t)r * S;
+                        const float *in_row = (t == 0 ? src_M : dst_M) + (size_t)r * S;
+                        float *out_row = dst_M + (size_t)r * S;
                         float mk = 0.0f, dj, oq = 0.0f;
 #if defined(__AVX2__)
                         __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
                         int i = 0;
                         for (; i + 16 <= S; i += 16) {
-                            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i),     _mm256_loadu_ps(kt + i),     s0);
-                            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 8), _mm256_loadu_ps(kt + i + 8), s1);
+                            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(in_row + i),     _mm256_loadu_ps(kt + i),     s0);
+                            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(in_row + i + 8), _mm256_loadu_ps(kt + i + 8), s1);
                         }
                         __m256 hs = _mm256_add_ps(s0, s1);
                         __m128 h4 = _mm_add_ps(_mm256_castps256_ps128(hs), _mm256_extractf128_ps(hs, 1));
                         h4 = _mm_hadd_ps(h4, h4); h4 = _mm_hadd_ps(h4, h4);
                         mk = _mm_cvtss_f32(h4);
-                        for (; i < S; i++) mk += row[i] * kt[i];
+                        for (; i < S; i++) mk += in_row[i] * kt[i];
                         dj = (vt[r] - dec * mk) * bet;
                         __m256 vdec = _mm256_set1_ps(dec), vdj = _mm256_set1_ps(dj);
                         __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
                         i = 0;
                         for (; i + 16 <= S; i += 16) {
-                            __m256 r0v = _mm256_fmadd_ps(vdec, _mm256_loadu_ps(row + i),     _mm256_mul_ps(vdj, _mm256_loadu_ps(kt + i)));
-                            __m256 r1v = _mm256_fmadd_ps(vdec, _mm256_loadu_ps(row + i + 8), _mm256_mul_ps(vdj, _mm256_loadu_ps(kt + i + 8)));
-                            _mm256_storeu_ps(row + i,     r0v);
-                            _mm256_storeu_ps(row + i + 8, r1v);
+                            __m256 r0v = _mm256_fmadd_ps(vdec, _mm256_loadu_ps(in_row + i),     _mm256_mul_ps(vdj, _mm256_loadu_ps(kt + i)));
+                            __m256 r1v = _mm256_fmadd_ps(vdec, _mm256_loadu_ps(in_row + i + 8), _mm256_mul_ps(vdj, _mm256_loadu_ps(kt + i + 8)));
+                            _mm256_storeu_ps(out_row + i,     r0v);
+                            _mm256_storeu_ps(out_row + i + 8, r1v);
                             q0 = _mm256_fmadd_ps(r0v, _mm256_loadu_ps(qt + i),     q0);
                             q1 = _mm256_fmadd_ps(r1v, _mm256_loadu_ps(qt + i + 8), q1);
                         }
@@ -1314,24 +1315,18 @@ static void gdn_step_job(void *ctx, int tid, int nth) {
                         q4 = _mm_hadd_ps(q4, q4); q4 = _mm_hadd_ps(q4, q4);
                         oq = _mm_cvtss_f32(q4);
                         for (; i < S; i++) {
-                            float rv = dec * row[i] + dj * kt[i];
-                            row[i] = rv; oq += rv * qt[i];
+                            float rv = dec * in_row[i] + dj * kt[i];
+                            out_row[i] = rv; oq += rv * qt[i];
                         }
 #else
-                        for (int i = 0; i < S; i++) mk += row[i] * kt[i];
+                        for (int i = 0; i < S; i++) mk += in_row[i] * kt[i];
                         dj = (vt[r] - dec * mk) * bet;
                         for (int i = 0; i < S; i++) {
-                            float rv = dec * row[i] + dj * kt[i];
-                            row[i] = rv; oq += rv * qt[i];
+                            float rv = dec * in_row[i] + dj * kt[i];
+                            out_row[i] = rv; oq += rv * qt[i];
                         }
 #endif
                         ot[r] = oq;
-                    }
-                    if (f->conv_snaps) {
-                        float *dst_m = f->conv_snaps + (size_t)t * conv_floats +
-                                       layer_head_base + (size_t)hv * S * S;
-                        memcpy(dst_m + (size_t)r0 * S, M + (size_t)r0 * S,
-                               (size_t)(r1 - r0) * S * sizeof(float));
                     }
                 }
             }
@@ -1339,6 +1334,20 @@ static void gdn_step_job(void *ctx, int tid, int nth) {
     }
 }
 void ops_gdn_step(fw_t *f, const float *qkv, const float *dec, const float *bet, float *state, float *out) {
+    if (f->gdn_log && f->n > 0) {
+        const lfm_config *c = f->c;
+        const int C = c->ssm_conv_channels, Hv = c->ssm_dt_rank;
+        const int gi = f->s->gdn_idx[f->layer];
+        const int cap = f->gdn_log_cap;
+        const size_t layer_stride = (size_t)cap * (size_t)(C + 2 * Hv);
+        float *base = f->gdn_log + (size_t)gi * layer_stride;
+        float *lq = base + (size_t)f->gdn_log_t0 * C;
+        float *ld = base + (size_t)cap * C + (size_t)f->gdn_log_t0 * Hv;
+        float *lb = base + (size_t)cap * (C + Hv) + (size_t)f->gdn_log_t0 * Hv;
+        memcpy(lq, qkv, (size_t)f->n * C * sizeof(float));
+        memcpy(ld, dec, (size_t)f->n * Hv * sizeof(float));
+        memcpy(lb, bet, (size_t)f->n * Hv * sizeof(float));
+    }
     gdn_step_j_t j = { f, qkv, dec, bet, state, out };
     pool_run(f->e->pool, gdn_step_job, &j);
 }

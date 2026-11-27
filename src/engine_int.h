@@ -58,6 +58,12 @@ struct lfm_engine {
     void *moe_stage;           /* <= 128 MiB USM host staging buffer for hybrid MoE */
     size_t moe_stage_bytes;
     int moe_stage_is_gpu;
+    float *gdn_verify;
+    int gdn_verify_is_gpu;
+    size_t gdn_verify_bytes;
+    lfm_session *gdn_verify_owner;
+    float *gdn_log;
+    int gdn_log_cap;
     int prof_on;
     struct { double assistant, assistant_head, verify, verify_head; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
     struct {
@@ -74,6 +80,7 @@ struct lfm_session {
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
     int kv_eb;                 /* bytes per KV element: 2 (FP16) or 4 (FP32) */
     int n_conv, n_gdn, n_attn, conv_is_gpu, gdn_is_gpu;
+    int gdn_verify_pending, gdn_verify_pos0, gdn_verify_n;
     float *conv;               /* [n_conv][(K-1)*E] */
     float *gdn;                /* [n_gdn][Hv * S * S] */
     float *gdn_conv;           /* [n_gdn][(K-1) * C] */
@@ -108,6 +115,9 @@ struct lfm_session {
     float *mtp_h_buf;          /* [mtp_h_cap][E_trunk] trunk hidden states for PP/spec capture */
     int mtp_h_cap;             /* allocated token capacity of mtp_h_buf */
     int mtp_h_n;               /* number of valid vectors currently in mtp_h_buf */
+    int32_t *mtp_pend_toks;    /* [mtp_pend_cap] buffered accepted tokens awaiting draft[0] */
+    float *mtp_pend_h;         /* [mtp_pend_cap * E_trunk] buffered hidden states */
+    int mtp_pend_n, mtp_pend_cap;
     float *mtp_logits;         /* [n_vocab] reusable draft logits buffer */
 };
 
@@ -132,6 +142,10 @@ typedef struct {
     int all_logits;
     float *conv_snaps;
     size_t conv_bytes;
+    const float *gdn_in_state;
+    float *gdn_verify;
+    float *gdn_log;
+    int gdn_log_t0, gdn_log_cap;
     /* MTP overrides (NULL / 0 for normal trunk forward) */
     const void *kc_override, *vc_override;
     int kv_cap_override;

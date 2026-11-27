@@ -252,8 +252,9 @@ void *lfm_gpu_alloc_host(size_t size, size_t align, int *is_gpu) {
     }
     void *p = NULL;
     size_t ca = align < 64 ? 64 : align;
+    if (sz >= (2u << 20) && ca < (2u << 20)) ca = (2u << 20);
     if (posix_memalign(&p, ca, sz)) return NULL;
-    if (ca >= (2u << 20)) madvise(p, sz, MADV_HUGEPAGE);
+    if (sz >= (2u << 20)) madvise(p, sz, MADV_HUGEPAGE);
     return p;
 }
 

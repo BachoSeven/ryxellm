@@ -105,13 +105,12 @@ Baseline commit: `3d8811d` (`main`, `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `-
 
 ## 3. Prioritized Roadmap
 
-- [ ] **Bet 1 — Fix MTP & Small-Batch Bugs/Bottlenecks (TG-2 + TG-3 + TG-4 partial)** | *Low complexity, Immediate ROI*
-  - Zero-copy Copy-on-Verify GDN rollback (`-1.255 GB` RFO) + drop dead `conv_snaps[n-1]`
-  - Merge `lfm_mtp_on_accept` + `lfm_mtp_draft[0]` NextN pass + `mf` `had_block=0` fix
-  - Restore 2 MiB THP host allocs in `auto` mode (`zexDriverImportExternalPointer` / hugepage session alloc)
-  - Parallelize `ops_gdn_prep_alpha_beta` over `hv` via `pool_next_guided` + `pool_next_guided` L1-tiled `ops_gdn_step`
-  - Add zero-spill `gemm16_ptq1_0_3`
-  - *Target*: **MTP `19.7 -> ~26–29 tok/s` (`auto` `17.1 -> ~27+ tok/s`), `tg32` `12.5 -> ~13.6 tok/s`**
+- [x] **Bet 1 — Fix MTP & Small-Batch Bugs/Bottlenecks (TG-2 + TG-3 + TG-4 partial)** | *Low complexity, Immediate ROI*
+  - Zero-copy Copy-on-Verify GDN rollback (`e->gdn_verify` + `e->gdn_log`, `-1.255 GB` RFO; `lfm_session_conv_bytes` reduced from `156.9 MB/tok` to `5.9 MB/tok`)
+  - Merge `lfm_mtp_on_accept` + `lfm_mtp_draft[0]` NextN pass + `mf` `had_block=0` fix (`19c6968`)
+  - Tested `zexDriverImportExternalPointer` on Arc 140T (`0x7d51`): `zeCommandListAppendMemoryCopy` succeeds, but `zeKernelSetArgumentValue` reads zeros on this driver; kept `zeMemAllocHost` for GPU-accessible buffers and applied `2 MiB` alignment + `MADV_HUGEPAGE` for host-only `>= 2 MiB` allocations
+  - Parallelized `ops_gdn_prep_alpha_beta` over `hv` via `pool_next_guided` + `pool_next_guided` L1-tiled `ops_gdn_step` + zero-spill `gemm16_ptq1_0_3` (`19c6968`)
+  - *Measured (`-t 10`, `balanced` profile)*: `pp3=14.13`, `pp16=15.52`, `tg32=9.17–9.35`, `auto pp128=72.28`, `MTP K=3` P1 `9.99` (`--no-gpu`, 81.9%) / `10.23` (`auto`, 81.9%), P2 `10.47` (`--no-gpu`, 87.6%) / `10.13 tok/s` (`auto`, 78.7%)
 - [ ] **Bet 2 — Break the Memory Wall (`repack_ptq1_0_v5` 5-trit/byte + `block_q8_128` + BF16 GDN State, TG-1 + TG-4)** | *Medium complexity, Universal Gain*
   - Cuts active DRAM traffic per pass from `7.20 GB -> 5.80 GB` (`-19.4%`) across CPU and GPU USM
   - *Target*: **`tg32 -> ~15.5–16.5 tok/s`, MTP `-> ~31–35 tok/s`**, `-1.22 GiB` memory
