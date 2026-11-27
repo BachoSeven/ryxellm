@@ -2529,8 +2529,8 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
     double elapsed = tn - lb->t0;
     char prefix[160];
     char suffix[160];
-    snprintf(prefix, sizeof prefix, "[loading %s [", lb->model_name);
-    snprintf(suffix, sizeof suffix, "] %3d%%  %s  %.1fs]", pct, lbl, elapsed);
+    snprintf(prefix, sizeof prefix, "[loading %s ", lb->model_name);
+    snprintf(suffix, sizeof suffix, " %3d%%  %s  %.1fs]", pct, lbl, elapsed);
     int bar_width = 20;
     int term_cols = streamer_get_terminal_cols();
     if (term_cols > 0) {
@@ -2550,7 +2550,7 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
         bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x88;
     }
     for (int i = filled; i < bar_width; i++) {
-        bar[bpos++] = ' ';
+        bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x81;
     }
     bar[bpos] = 0;
 

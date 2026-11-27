@@ -463,7 +463,7 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     /* 20-step progress bar (2x wider than 10), safely clamped to terminal cols */
     int bar_width = 20;
     if (st->cols > 0) {
-        int prefix_cols = 5; /* "[pp [" */
+        int prefix_cols = 4; /* "[pp " */
         int suf_cols = utf8_visible_cols(suffix, (int)strlen(suffix));
         int avail = st->cols - prefix_cols - suf_cols - 1;
         if (avail < bar_width) {
@@ -500,12 +500,12 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     char bar[256];
     int bpos = 0;
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", solid_cols); /* █ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x93", active_cols); /* ▓ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, " ", rem_cols);
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x84", active_cols); /* ▄ */
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x81", rem_cols); /* ▁ */
     bar[bpos] = 0;
 
     streamer_sync_begin(st);
-    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s]%s\033[0m\0338", bar, suffix);
+    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp %s%s\033[0m\0338", bar, suffix);
     streamer_reapply_styles(st);
     fprintf(st->out, "\033]0;lfmolith chat [pp %d/%d%s | %s tok/s]\007", cur, total, time_part, spd_part);
     streamer_sync_end(st);
@@ -1572,7 +1572,7 @@ void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_po
     snprintf(suffix, sizeof suffix, " %d/%d @ %.1f tok/s]", cur, total, speed);
     int bar_width = 20;
     if (tr->st && tr->st->cols > 0) {
-        int prefix_cols = 7; /* "  [pp [" */
+        int prefix_cols = 6; /* "  [pp " */
         int suf_cols = (int)strlen(suffix);
         int avail = tr->st->cols - prefix_cols - suf_cols - 1;
         if (avail < bar_width) {
@@ -1585,10 +1585,10 @@ void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_po
     char bar[128];
     int bpos = 0;
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", filled); /* █ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, " ", bar_width - filled);
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x81", bar_width - filled); /* ▁ */
     bar[bpos] = 0;
     snprintf(tr->progress_line, sizeof(tr->progress_line),
-             "\033[2m[pp [%s]%s\033[0m", bar, suffix);
+             "\033[2m[pp %s%s\033[0m", bar, suffix);
     tool_renderer_render(tr);
 }
 

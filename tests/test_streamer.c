@@ -97,7 +97,8 @@ static void test_pp_progress(void) {
     /* 1. Initial cur=0 uses microbenchmark prior for ETA and marks estimates with ~ */
     streamer_draw_pp_progress(&st, 0, 100, streamer_now(), 150, 1024);
     fflush(mem);
-    CHECK(strstr(buf, "[pp [") != NULL);
+    CHECK(strstr(buf, "[pp ") != NULL);
+    CHECK(strstr(buf, "[pp [") == NULL);
     CHECK(strstr(buf, "0.0s/~0.5s") != NULL);
     CHECK(strstr(buf, "0/100 @ ~200.0 tok/s") != NULL);
     CHECK(strstr(buf, "ctx 150/1024") != NULL);
@@ -108,7 +109,8 @@ static void test_pp_progress(void) {
     st.stopping = 1;
     streamer_draw_pp_progress(&st, 50, 100, streamer_now() - 0.5, 150, 1024);
     fflush(mem);
-    CHECK(strstr(buf, "[pp [") != NULL);
+    CHECK(strstr(buf, "[pp ") != NULL);
+    CHECK(strstr(buf, "[pp [") == NULL);
     CHECK(strstr(buf, "0.5s/~") != NULL);
     CHECK(strstr(buf, "50/100") != NULL);
     CHECK(strstr(buf, "stopping... (Ctrl+C to abort)") != NULL);
@@ -664,13 +666,14 @@ static void test_display_modes(void) {
     tool_renderer_set_response(&tr_c, "int main(){}\n");
     tool_call_pp_callback(&tr_c, 50, 100, streamer_now() - 0.1, 0, 4096);
     fflush(mem);
-    CHECK(strstr(buf, "[pp [") != NULL);
+    CHECK(strstr(buf, "[pp \xe2\x96\x88") != NULL);
+    CHECK(strstr(buf, "[pp [") == NULL);
     CHECK(strstr(buf, "50/100") != NULL);
     {
-        const char *bs = strstr(buf, "[pp [");
+        const char *bs = strstr(buf, "[pp \xe2\x96\x88");
         CHECK(bs != NULL);
-        bs += 5;
-        const char *be = strchr(bs, ']');
+        bs += 4;
+        const char *be = strchr(bs, ' ');
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];
@@ -678,7 +681,7 @@ static void test_display_modes(void) {
         memcpy(bar_only, bs, bl);
         bar_only[bl] = 0;
         CHECK(count_substr(bar_only, "\xe2\x96\x88") == 10);
-        CHECK(count_substr(bar_only, " ") == 10);
+        CHECK(count_substr(bar_only, "\xe2\x96\x81") == 10);
     }
     tool_call_free(&tr_c.tc);
     streamer_finish(&st);
@@ -1469,11 +1472,12 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "512 (+ 512 \xc3\x97 12/24) / 2048") != NULL);
     CHECK(strstr(buf, "\033[36m") == NULL);
+    CHECK(strstr(buf, "[pp [") == NULL);
     {
-        const char *bs = strstr(buf, "[pp [");
+        const char *bs = strstr(buf, "[pp ");
         CHECK(bs != NULL);
-        bs += 5;
-        const char *be = strchr(bs, ']');
+        bs += 4;
+        const char *be = strchr(bs, ' ');
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];
@@ -1481,8 +1485,8 @@ static void test_pp_progress_two_tone_and_layers(void) {
         memcpy(bar_only, bs, bl);
         bar_only[bl] = 0;
         int n_solid = count_substr(bar_only, "\xe2\x96\x88");
-        int n_active = count_substr(bar_only, "\xe2\x96\x93");
-        int n_rem = count_substr(bar_only, " ");
+        int n_active = count_substr(bar_only, "\xe2\x96\x84");
+        int n_rem = count_substr(bar_only, "\xe2\x96\x81");
         CHECK(n_solid == 5);
         CHECK(n_active >= 2 && n_active <= 3);
         CHECK(n_solid + n_active + n_rem == 20);
@@ -1496,7 +1500,7 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "768/2048") != NULL);
     CHECK(strstr(buf, "\xc3\x97") == NULL);
-    CHECK(count_substr(buf, "\xe2\x96\x93") >= 2);
+    CHECK(count_substr(buf, "\xe2\x96\x84") >= 2);
 
     /* 3. Chunk completion (cur_layer == 0): no active shaded segment, solid fill only */
     rewind(mem);
@@ -1506,10 +1510,10 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "1024/2048") != NULL);
     {
-        const char *bs = strstr(buf, "[pp [");
+        const char *bs = strstr(buf, "[pp ");
         CHECK(bs != NULL);
-        bs += 5;
-        const char *be = strchr(bs, ']');
+        bs += 4;
+        const char *be = strchr(bs, ' ');
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];
@@ -1517,8 +1521,8 @@ static void test_pp_progress_two_tone_and_layers(void) {
         memcpy(bar_only, bs, bl);
         bar_only[bl] = 0;
         CHECK(count_substr(bar_only, "\xe2\x96\x88") == 10);
-        CHECK(count_substr(bar_only, "\xe2\x96\x93") == 0);
-        CHECK(count_substr(bar_only, " ") == 10);
+        CHECK(count_substr(bar_only, "\xe2\x96\x84") == 0);
+        CHECK(count_substr(bar_only, "\xe2\x96\x81") == 10);
     }
 
     /* 4. Terminal width clamping prevents wrapping on narrow terminals */
@@ -1528,15 +1532,15 @@ static void test_pp_progress_two_tone_and_layers(void) {
     streamer_draw_pp_progress_ex(&st, 768, 2048, now - 0.8, 1024, 4096,
                                  512, 512, 12, 24, now - 0.6);
     fflush(mem);
-    const char *line_start = strstr(buf, "[pp [");
+    const char *line_start = strstr(buf, "[pp ");
     CHECK(line_start != NULL);
     const char *line_end = strstr(line_start, "\033[0m");
     CHECK(line_end != NULL);
     int vis_w = utf8_visible_cols(line_start, (int)(line_end - line_start));
     CHECK(vis_w <= st.cols);
     {
-        const char *bs = line_start + 5;
-        const char *be = strchr(bs, ']');
+        const char *bs = line_start + 4;
+        const char *be = strchr(bs, ' ');
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];
@@ -1544,8 +1548,8 @@ static void test_pp_progress_two_tone_and_layers(void) {
         memcpy(bar_only, bs, bl);
         bar_only[bl] = 0;
         int clamped_bar = count_substr(bar_only, "\xe2\x96\x88") +
-                          count_substr(bar_only, "\xe2\x96\x93") +
-                          count_substr(bar_only, " ");
+                          count_substr(bar_only, "\xe2\x96\x84") +
+                          count_substr(bar_only, "\xe2\x96\x81");
         CHECK(clamped_bar > 0 && clamped_bar < 20);
     }
 
