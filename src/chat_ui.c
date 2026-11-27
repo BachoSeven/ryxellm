@@ -254,6 +254,11 @@ typedef struct {
             int ctx_pos;
             int max_ctx;
             int drawn;
+            int chunk_off;
+            int chunk_n;
+            int cur_layer;
+            int n_layers;
+            double chunk_t0;
         } pp;
         struct {
             int pp_toks;
@@ -276,8 +281,11 @@ static void live_footer_render(const live_footer *lf, chat_streamer *st) {
     st->stopping = lf->stopping;
     if (lf->type == FOOTER_PP) {
         st->pp_est_tps = lf->u.pp.est_tps;
-        streamer_draw_pp_progress(st, lf->u.pp.cur, lf->u.pp.total, lf->u.pp.t0,
-                                  lf->u.pp.ctx_pos, lf->u.pp.max_ctx);
+        streamer_draw_pp_progress_ex(st, lf->u.pp.cur, lf->u.pp.total, lf->u.pp.t0,
+                                     lf->u.pp.ctx_pos, lf->u.pp.max_ctx,
+                                     lf->u.pp.chunk_off, lf->u.pp.chunk_n,
+                                     lf->u.pp.cur_layer, lf->u.pp.n_layers,
+                                     lf->u.pp.chunk_t0);
         return;
     }
     st->pp_toks = lf->u.gen.pp_toks;
@@ -926,7 +934,8 @@ typedef struct chat_ev_node {
     int a, b, c;
     int spec_draft, spec_accept, mtp_draft, mtp_accept;
     int ctx_pos;
-    double d0, d1;
+    int chunk_off, chunk_n, cur_layer, n_layers;
+    double d0, d1, chunk_t0;
     char *text;
     int text_len;
     char *text2;
@@ -1016,26 +1025,25 @@ static chat_ev_node *ev_alloc(chat_ev_type type) {
     return n;
 }
 
-static void push_ev_pp_prog_ex(chat_ev_q *q, int cur, int total, int ctx_pos, double t0, double exact_cur) {
+static void push_ev_pp_prog_ex(chat_ev_q *q, int cur, int total, int ctx_pos, double t0, double exact_cur,
+                               int chunk_off, int chunk_n, int cur_layer, int n_layers, double chunk_t0) {
     if (!q) return;
     chat_ev_node *n = ev_alloc(CEV_PP_PROGRESS);
     if (!n) return;
     n->a = cur; n->b = total; n->ctx_pos = ctx_pos; n->d0 = t0; n->d1 = exact_cur;
+    n->chunk_off = chunk_off; n->chunk_n = chunk_n;
+    n->cur_layer = cur_layer; n->n_layers = n_layers;
+    n->chunk_t0 = chunk_t0;
     chat_ev_q_push(q, n);
 }
 
 static void push_ev_pp_prog(chat_ev_q *q, int cur, int total, int ctx_pos, double t0) {
-    push_ev_pp_prog_ex(q, cur, total, ctx_pos, t0, (double)cur);
+    push_ev_pp_prog_ex(q, cur, total, ctx_pos, t0, (double)cur, cur, 0, 0, 0, t0);
 }
 
 static void push_ev_pp_prog_chunk(chat_ev_q *q, int cur, int total, int ctx_pos, double t0,
-                                  int chunk_off, int chunk_n) {
-    if (!q) return;
-    chat_ev_node *n = ev_alloc(CEV_PP_PROGRESS);
-    if (!n) return;
-    n->a = cur; n->b = total; n->c = chunk_n; n->spec_draft = chunk_off;
-    n->ctx_pos = ctx_pos; n->d0 = t0; n->d1 = (double)cur;
-    chat_ev_q_push(q, n);
+                                  int chunk_off, int chunk_n, double chunk_t0) {
+    push_ev_pp_prog_ex(q, cur, total, ctx_pos, t0, (double)cur, chunk_off, chunk_n, 0, 0, chunk_t0);
 }
 
 static void push_ev_gen_begin(chat_ev_q *q, int pp_toks, int ctx_pos, double t0, double t1) {
@@ -1167,18 +1175,20 @@ typedef struct {
     chat_ev_q *q;
     int off;
     int total;
-    int ctx_pos;
+    int chunk_n;
     double t0;
+    double chunk_t0;
 } layer_pp_ctx;
 
 static void on_layer_pp_w(void *user, int cur_layer, int n_layers) {
     layer_pp_ctx *lp = (layer_pp_ctx *)user;
     if (!lp || !lp->q || n_layers <= 0) return;
     /* Report progress within the current chunk [off, off + chunk_n] */
-    double exact = (double)lp->off + ((double)lp->ctx_pos * (double)cur_layer) / (double)n_layers;
+    double exact = (double)lp->off + ((double)lp->chunk_n * (double)cur_layer) / (double)n_layers;
     int cur_i = (int)(exact + 0.5);
     if (cur_i > lp->total) cur_i = lp->total;
-    push_ev_pp_prog_ex(lp->q, cur_i, lp->total, 0, lp->t0, exact);
+    push_ev_pp_prog_ex(lp->q, cur_i, lp->total, 0, lp->t0, exact,
+                       lp->off, lp->chunk_n, cur_layer, n_layers, lp->chunk_t0);
 }
 
 static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char **texts, int n_texts,
@@ -1220,10 +1230,11 @@ static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char 
         if (abort_flag && *abort_flag) { rc = -3; break; }
         int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
         float *cur_lg = (off + cn == total_toks) ? lg : NULL;
-        layer_pp_ctx lctx = { q, off, total_toks, cn, t0 };
+        double chunk_t0 = streamer_now();
+        layer_pp_ctx lctx = { q, off, total_toks, cn, t0, chunk_t0 };
         if (emit_pp && cn > 1) {
             lfm_session_set_layer_cb(s, on_layer_pp_w, &lctx);
-            push_ev_pp_prog_chunk(q, off, total_toks, pos_start + off, t0, off, cn);
+            push_ev_pp_prog_chunk(q, off, total_toks, pos_start + off, t0, off, cn, chunk_t0);
         }
         rc = lfm_forward(s, all_ids + off, cn, cur_lg);
         lfm_session_set_layer_cb(s, NULL, NULL);
@@ -2175,6 +2186,8 @@ static void ui_poll_gpu_pp(chat_ui_turn_state *ui, const lfm_session *s) {
         int cur = ui->pp_chunk_off + (int)(((double)ui->pp_chunk_n * (double)dl) / (double)nl + 0.5);
         if (cur > ui->lf.u.pp.total) cur = ui->lf.u.pp.total;
         if (cur > ui->lf.u.pp.cur) ui->lf.u.pp.cur = cur;
+        ui->lf.u.pp.cur_layer = dl;
+        ui->lf.u.pp.n_layers = nl;
     }
 }
 
@@ -2184,12 +2197,17 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     switch (ev->type) {
     case CEV_PP_PROGRESS:
         if (ev->ctx_pos > 0) ui->ui_ctx_pos = ev->ctx_pos;
-        ui->pp_chunk_off = ev->spec_draft;
-        ui->pp_chunk_n = ev->c;
+        ui->pp_chunk_off = ev->chunk_off;
+        ui->pp_chunk_n = ev->chunk_n;
         ui->lf.type = FOOTER_PP;
         ui->lf.u.pp.cur = ev->a;
         ui->lf.u.pp.total = ev->b;
         ui->lf.u.pp.t0 = ev->d0;
+        ui->lf.u.pp.chunk_off = ev->chunk_off;
+        ui->lf.u.pp.chunk_n = ev->chunk_n;
+        ui->lf.u.pp.cur_layer = ev->cur_layer;
+        ui->lf.u.pp.n_layers = ev->n_layers;
+        ui->lf.u.pp.chunk_t0 = ev->chunk_t0;
         ui->lf.u.pp.est_tps = chat_estimate_pp_tps(ui->cs, ev->b, ui->ui_ctx_pos);
         ui->lf.u.pp.ctx_pos = ui->ui_ctx_pos;
         ui->lf.u.pp.max_ctx = ui->ctx;

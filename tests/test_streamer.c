@@ -1434,6 +1434,75 @@ static void test_think_trim_and_post_think_ws(void) {
     free(buf);
 }
 
+static void test_pp_progress_two_tone_and_layers(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    memset(&st, 0, sizeof st);
+    st.out = mem;
+    st.tty = 1;
+    st.pp_est_tps = 500.0;
+    double now = streamer_now();
+
+    /* 1. Slow batch (>= 500ms) with active layer progress: two-tone 20-col bar + detailed format */
+    streamer_draw_pp_progress_ex(&st, 768, 2048, now - 0.8, 1024, 4096,
+                                 512, 512, 12, 24, now - 0.6);
+    fflush(mem);
+    CHECK(strstr(buf, "512 (+ 512 \xc3\x97 12/24) / 2048") != NULL);
+    CHECK(strstr(buf, "\033[36m") != NULL);
+    int n_solid = count_substr(buf, "\xe2\x96\x88");
+    int n_active = count_substr(buf, "\xe2\x96\x92");
+    int n_rem = count_substr(buf, "\xe2\x96\x91");
+    CHECK(n_solid == 5);
+    CHECK(n_active >= 2 && n_active <= 3);
+    CHECK(n_solid + n_active + n_rem == 20);
+
+    /* 2. Fast batch (< 500ms): compact cur/total format, still renders two-tone bar */
+    rewind(mem);
+    buf[0] = 0;
+    streamer_draw_pp_progress_ex(&st, 768, 2048, now - 0.1, 1024, 4096,
+                                 512, 512, 12, 24, now - 0.1);
+    fflush(mem);
+    CHECK(strstr(buf, "768/2048") != NULL);
+    CHECK(strstr(buf, "\xc3\x97") == NULL);
+    CHECK(count_substr(buf, "\xe2\x96\x92") >= 2);
+
+    /* 3. Chunk completion (cur_layer == 0): no active shaded segment, solid fill only */
+    rewind(mem);
+    buf[0] = 0;
+    streamer_draw_pp_progress_ex(&st, 1024, 2048, now - 0.8, 1024, 4096,
+                                 1024, 0, 0, 0, now - 0.8);
+    fflush(mem);
+    CHECK(strstr(buf, "1024/2048") != NULL);
+    CHECK(count_substr(buf, "\xe2\x96\x88") == 10);
+    CHECK(count_substr(buf, "\xe2\x96\x92") == 0);
+    CHECK(count_substr(buf, "\xe2\x96\x91") == 10);
+
+    /* 4. Terminal width clamping prevents wrapping on narrow terminals */
+    rewind(mem);
+    buf[0] = 0;
+    st.cols = 85;
+    streamer_draw_pp_progress_ex(&st, 768, 2048, now - 0.8, 1024, 4096,
+                                 512, 512, 12, 24, now - 0.6);
+    fflush(mem);
+    const char *line_start = strstr(buf, "[pp [");
+    CHECK(line_start != NULL);
+    const char *line_end = strstr(line_start, "\033[0m");
+    CHECK(line_end != NULL);
+    int vis_w = utf8_visible_cols(line_start, (int)(line_end - line_start));
+    CHECK(vis_w <= st.cols);
+    int clamped_bar = count_substr(buf, "\xe2\x96\x88") +
+                      count_substr(buf, "\xe2\x96\x92") +
+                      count_substr(buf, "\xe2\x96\x91");
+    CHECK(clamped_bar > 0 && clamped_bar < 20);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1460,5 +1529,6 @@ int main(void) {
     test_live_footer_nonzero_tps();
     test_utf8_full_think_wrapping();
     test_think_trim_and_post_think_ws();
+    test_pp_progress_two_tone_and_layers();
     DONE("test_streamer");
 }

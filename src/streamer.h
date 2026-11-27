@@ -168,6 +168,9 @@ double streamer_now(void);
 
 void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx);
 
+void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx,
+                                  int chunk_off, int chunk_n, int cur_layer, int n_layers, double chunk_t0);
+
 void streamer_render_think(chat_streamer *st);
 
 void streamer_format_footer(char *buf, size_t cap, int pp_toks, double pp_speed,

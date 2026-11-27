@@ -387,7 +387,17 @@ double streamer_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx) {
+static void bar_append_glyph(char *bar, int *bpos, int cap, const char *glyph, int count) {
+    size_t glen = strlen(glyph);
+    for (int i = 0; i < count; i++) {
+        if (*bpos + (int)glen >= cap) break;
+        memcpy(bar + *bpos, glyph, glen);
+        *bpos += (int)glen;
+    }
+}
+
+void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx,
+                                  int chunk_off, int chunk_n, int cur_layer, int n_layers, double chunk_t0) {
     if (!st || !st->tty || total <= 0) return;
     if (st->pp_cb) {
         st->pp_cb(st->pp_user, cur, total, t0, ctx_pos, max_ctx);
@@ -396,6 +406,9 @@ void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0,
     double tn = streamer_now();
     double dt = tn - t0;
     if (dt < 0.0) dt = 0.0;
+    double chunk_dt = (chunk_t0 > 0.0) ? (tn - chunk_t0) : dt;
+    if (chunk_dt < 0.0) chunk_dt = 0.0;
+
     double measured_tps = (dt > 0.002 && cur > 0) ? (cur / dt) : 0.0;
     double prior_tps = st->pp_est_tps;
     double eff_tps = 0.0;
@@ -420,26 +433,6 @@ void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0,
         if (bar_cur >= total) bar_cur = total - 1;
     }
 
-    /* 10-step progress bar */
-    int bar_width = 10;
-    int filled = (total > 0) ? (bar_cur * bar_width) / total : 0;
-    if (filled > bar_width) filled = bar_width;
-    if (filled < 0) filled = 0;
-
-    char bar[64];
-    int bpos = 0;
-    for (int i = 0; i < filled; i++) {
-        bar[bpos++] = (char)0xe2;
-        bar[bpos++] = (char)0x96;
-        bar[bpos++] = (char)0x88; // █
-    }
-    for (int i = filled; i < bar_width; i++) {
-        bar[bpos++] = (char)0xe2;
-        bar[bpos++] = (char)0x96;
-        bar[bpos++] = (char)0x91; // ░
-    }
-    bar[bpos] = 0;
-
     char time_part[64] = { 0 };
     if (eff_tps > 0.0 && total > 0) {
         int rem_toks = (total > cur) ? (total - cur) : 0;
@@ -453,13 +446,78 @@ void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0,
     if (cur > 0 && measured_tps > 0.0) snprintf(spd_part, sizeof spd_part, "%.1f", speed);
     else                               snprintf(spd_part, sizeof spd_part, "~%.1f", speed);
 
+    int show_layer_detail = (chunk_dt >= 0.5 || dt >= 0.5) &&
+                            (n_layers > 0 && cur_layer > 0 && chunk_n > 1);
+    char tok_part[96];
+    if (show_layer_detail) {
+        snprintf(tok_part, sizeof tok_part, "%d (+ %d \xc3\x97 %d/%d) / %d",
+                 chunk_off, chunk_n, cur_layer, n_layers, total);
+    } else {
+        snprintf(tok_part, sizeof tok_part, "%d/%d", cur, total);
+    }
+
+    char suffix[256];
+    snprintf(suffix, sizeof suffix, "%s %s @ %s tok/s | ctx %d/%d%s]",
+             time_part, tok_part, spd_part, ctx_pos, max_ctx, stop_part);
+
+    /* 20-step progress bar (2x wider than 10), safely clamped to terminal cols */
+    int bar_width = 20;
+    if (st->cols > 0) {
+        int prefix_cols = 5; /* "[pp [" */
+        int suf_cols = utf8_visible_cols(suffix, (int)strlen(suffix));
+        int avail = st->cols - prefix_cols - suf_cols - 1;
+        if (avail < bar_width) {
+            bar_width = (avail > 0) ? avail : 0;
+        }
+    }
+
+    double solid_toks = 0.0;
+    double active_toks = 0.0;
+    if (cur_layer > 0 && n_layers > 0 && chunk_n > 0) {
+        solid_toks = (double)chunk_off;
+        active_toks = ((double)chunk_n * (double)cur_layer) / (double)n_layers;
+    } else {
+        solid_toks = (double)bar_cur;
+    }
+    if (solid_toks < 0.0) solid_toks = 0.0;
+    if (solid_toks > (double)total) solid_toks = (double)total;
+    if (active_toks < 0.0) active_toks = 0.0;
+    if (solid_toks + active_toks > (double)total) active_toks = (double)total - solid_toks;
+
+    int solid_cols = (total > 0 && bar_width > 0) ? (int)((solid_toks * bar_width) / (double)total) : 0;
+    if (solid_cols > bar_width) solid_cols = bar_width;
+    if (solid_cols < 0) solid_cols = 0;
+
+    int total_cols = (total > 0 && bar_width > 0) ? (int)(((solid_toks + active_toks) * bar_width + 0.5) / (double)total) : 0;
+    if (active_toks > 0.0 && total_cols <= solid_cols && solid_cols < bar_width) {
+        total_cols = solid_cols + 1;
+    }
+    if (total_cols > bar_width) total_cols = bar_width;
+    if (total_cols < solid_cols) total_cols = solid_cols;
+    int active_cols = total_cols - solid_cols;
+    int rem_cols = bar_width - total_cols;
+
+    char bar[256];
+    int bpos = 0;
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", solid_cols); /* █ */
+    if (active_cols > 0) {
+        bar_append_glyph(bar, &bpos, (int)sizeof bar, "\033[36m", 1);
+        bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x92", active_cols); /* ▒ */
+        bar_append_glyph(bar, &bpos, (int)sizeof bar, "\033[39m", 1);
+    }
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x91", rem_cols); /* ░ */
+    bar[bpos] = 0;
+
     streamer_sync_begin(st);
-    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s]%s %d/%d @ %s tok/s | ctx %d/%d%s]\033[0m\0338",
-            bar, time_part, cur, total, spd_part, ctx_pos, max_ctx, stop_part);
+    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp [%s]%s\033[0m\0338", bar, suffix);
     streamer_reapply_styles(st);
     fprintf(st->out, "\033]0;lfmolith chat [pp %d/%d%s | %s tok/s]\007", cur, total, time_part, spd_part);
     streamer_sync_end(st);
     st->t_last_stat = tn;
+}
+
+void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx) {
+    streamer_draw_pp_progress_ex(st, cur, total, t0, ctx_pos, max_ctx, cur, 0, 0, 0, t0);
 }
 
 void streamer_render_think(chat_streamer *st);
