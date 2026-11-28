@@ -141,7 +141,8 @@ static void usage_chat(FILE *f) {
         "      --mmproj FILE    Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
         "      --image FILE     Pre-stage an image for the first message (repeatable)\n"
         "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
-        "      --tools read     Enable read-only tool calling (read_file, glob_files, grep_files)\n"
+        "      --tools MODES    Enable tool calling: read, write, read,write (default: --no-tools)\n"
+        "      --no-tools       Disable tool calling\n"
         "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
         "      --think [VAL], --no-think Reasoning trace: off, on/unlimited, effort (minimal..max), or token budget N\n"
         "      --reasoning-effort LEVEL  Reasoning effort level (off|minimal|low|medium|high|xhigh|max|0.0..0.99)\n"
@@ -292,7 +293,8 @@ static void usage_debug_tps(FILE *f) {
         "  -p, --prompt TEXT        User prompt string (repeatable for multi-turn sessions)\n"
         "  -s, --system TEXT        Optional system prompt prepended to conversation\n"
         "      --ids 1,2,3          Raw comma-separated token IDs (bypasses ChatML/BPE)\n"
-        "      --tools read         Enable read-only agentic tool loop (read_file, glob_files, grep_files)\n"
+        "      --tools MODES        Enable agentic tool loop: read, write, read,write (default: --no-tools)\n"
+        "      --no-tools           Disable agentic tool calling\n"
         "      --think, --no-think  Enable <think> reasoning trace (default: --think)\n"
         "  -n, --max-tokens TOKENS  Max generated tokens; 0 = until EOS/completion (default: 0)\n"
         "      --max-pos TOKENS     Stop once KV context position reaches TOKENS; 0 = disabled (default: 0)\n"
@@ -486,6 +488,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .system = NULL,
         .depth = "0",
         .tools = NULL,
+        .tools_flags = 0,
         .display = NULL,
         .model_path = NULL,
         .host = "127.0.0.1",
@@ -649,11 +652,35 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--mtp-draft")) o->mtp_draft = atoi(v);
         else if (!strcmp(opt, "--mtp-p-min")) o->mtp_p_min = (float)atof(v);
         else if (!strcmp(opt, "--tools")) {
-            if (strcmp(v, "read") != 0) {
-                fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read)\n", v);
+            int flags = 0;
+            const char *p = v;
+            if (!p || !*p) {
+                fprintf(stderr, "error: --tools requires a mode (supported: read, write, read,write)\n");
                 return -1;
             }
+            while (*p) {
+                const char *comma = strchr(p, ',');
+                size_t len = comma ? (size_t)(comma - p) : strlen(p);
+                if (len == 4 && !strncmp(p, "read", 4)) {
+                    flags |= LFM_TOOLS_READ;
+                } else if (len == 5 && !strncmp(p, "write", 5)) {
+                    flags |= LFM_TOOLS_WRITE;
+                } else {
+                    fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, read,write)\n", v);
+                    return -1;
+                }
+                if (!comma) break;
+                p = comma + 1;
+                if (!*p) {
+                    fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, read,write)\n", v);
+                    return -1;
+                }
+            }
             o->tools = v;
+            o->tools_flags = flags;
+        }
+        else if (!strcmp(opt, "--no-tools")) {
+            if (parse_bool(v)) { o->tools = NULL; o->tools_flags = 0; }
         }
         else if (!strcmp(opt, "--display")) {
             display_mode dm;

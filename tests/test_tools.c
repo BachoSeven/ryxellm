@@ -117,41 +117,41 @@ static void test_exec_read_file(void) {
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    45 | #endif") != NULL);
+    CHECK(strstr(out, "    60 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative start_line and end_line: last 5 lines (-5..-1) of 45-line src/tools.h -> lines 41..45 */
+    /* Negative start_line and end_line: last 5 lines (-5..-1) of 60-line src/tools.h -> lines 56..60 */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    40 |") == NULL);
-    CHECK(strstr(out, "    41 |") != NULL);
-    CHECK(strstr(out, "    45 | #endif") != NULL);
+    CHECK(strstr(out, "    55 |") == NULL);
+    CHECK(strstr(out, "    56 |") != NULL);
+    CHECK(strstr(out, "    60 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative slice excluding last line (-5..-2) -> lines 41..44 with has_more notice */
+    /* Negative slice excluding last line (-5..-2) -> lines 56..59 with has_more notice */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    41 |") != NULL);
-    CHECK(strstr(out, "    44 |") != NULL);
-    CHECK(strstr(out, "    45 |") == NULL);
-    CHECK(strstr(out, "lines 41-44 of 45 total lines") != NULL);
+    CHECK(strstr(out, "    56 |") != NULL);
+    CHECK(strstr(out, "    59 |") != NULL);
+    CHECK(strstr(out, "    60 |") == NULL);
+    CHECK(strstr(out, "lines 56-59 of 60 total lines") != NULL);
 
-    /* Negative start_line with omitted end_line (-4 -> 42..45) */
+    /* Negative start_line with omitted end_line (-4 -> 57..60) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    41 |") == NULL);
-    CHECK(strstr(out, "    42 |") != NULL);
-    CHECK(strstr(out, "    45 | #endif") != NULL);
+    CHECK(strstr(out, "    56 |") == NULL);
+    CHECK(strstr(out, "    57 |") != NULL);
+    CHECK(strstr(out, "    60 | #endif") != NULL);
 
-    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..45) */
+    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..60) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    45 | #endif") != NULL);
+    CHECK(strstr(out, "    60 | #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-2", "end_line", "-5");
@@ -546,6 +546,279 @@ static void test_think_cfg_and_utf8(void) {
     CHECK(lfm_utf8_complete("😊", 3) == 0);
 }
 
+static void exec_mock_xml(const char *xml, char *out, size_t cap) {
+    tool_call tc = {0};
+    CHECK(tools_parse_call(xml, &tc) == 1);
+    tools_execute(&tc, out, cap);
+    tool_call_free(&tc);
+}
+
+static int exec_mock_xml_rc(const char *xml, char *out, size_t cap) {
+    tool_call tc = {0};
+    CHECK(tools_parse_call(xml, &tc) == 1);
+    int rc = tools_execute(&tc, out, cap);
+    tool_call_free(&tc);
+    return rc;
+}
+
+static void test_schema_flags_and_gating(void) {
+    /* Verify read-only vs read+write across all 4 styles */
+    lfm_chat_style styles[] = {
+        LFM_CHAT_CHATML, LFM_CHAT_GEMMA4, LFM_CHAT_QWEN35, LFM_CHAT_INKLING2
+    };
+    for (int i = 0; i < 4; i++) {
+        const char *sr = tools_schema_for_style(styles[i], LFM_TOOLS_READ);
+        CHECK(sr != NULL && strstr(sr, "read_file") != NULL);
+        CHECK(strstr(sr, "write_file") == NULL);
+        CHECK(strstr(sr, "edit_file") == NULL);
+
+        const char *sw = tools_schema_for_style(styles[i], LFM_TOOLS_WRITE);
+        CHECK(sw != NULL && strstr(sw, "read_file") == NULL);
+        CHECK(strstr(sw, "write_file") != NULL);
+        CHECK(strstr(sw, "edit_file") != NULL);
+
+        const char *srw = tools_schema_for_style(styles[i], LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+        CHECK(srw != NULL && strstr(srw, "read_file") != NULL);
+        CHECK(strstr(srw, "glob_files") != NULL);
+        CHECK(strstr(srw, "grep_files") != NULL);
+        CHECK(strstr(srw, "write_file") != NULL);
+        CHECK(strstr(srw, "edit_file") != NULL);
+    }
+
+    /* Gating: write_file / edit_file fail when LFM_TOOLS_WRITE is off */
+    char out[1024];
+    tools_set_flags(LFM_TOOLS_READ);
+    CHECK(tools_get_flags() == LFM_TOOLS_READ);
+    tool_call tc = {0};
+    make_tc3(&tc, "write_file", "path", "foo.txt", "content", "hi", NULL, NULL);
+    CHECK(tools_execute(&tc, out, sizeof out) != 0);
+    CHECK(strstr(out, "disabled") != NULL);
+    make_tc3(&tc, "edit_file", "path", "foo.txt", "old_text", "a", "new_text", "b");
+    CHECK(tools_execute(&tc, out, sizeof out) != 0);
+    CHECK(strstr(out, "disabled") != NULL);
+
+    /* Gating: read_file fails when LFM_TOOLS_READ is off */
+    tools_set_flags(LFM_TOOLS_WRITE);
+    make_tc3(&tc, "read_file", "path", "src/tools.h", NULL, NULL, NULL, NULL);
+    CHECK(tools_execute(&tc, out, sizeof out) != 0);
+    CHECK(strstr(out, "disabled") != NULL);
+
+    tools_set_flags(LFM_TOOLS_READ);
+    tool_call_free(&tc);
+}
+
+static void test_mock_workflow_write_and_approve(void) {
+    char orig_cwd[1024];
+    CHECK(getcwd(orig_cwd, sizeof orig_cwd) != NULL);
+    char tmpl[] = "/tmp/lfmolith_vfs_t1_XXXXXX";
+    char *tmp = mkdtemp(tmpl);
+    CHECK(tmp != NULL);
+    CHECK(chdir(tmp) == 0);
+
+    tools_vfs_discard();
+    tools_set_flags(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    char out[8192];
+
+    /* Step 1: model calls write_file to create a new virtual file in a subdir */
+    int rc = exec_mock_xml_rc(
+        "<tool_call>\n<function=write_file>\n"
+        "<parameter=path>sub/hello.txt</parameter>\n"
+        "<parameter=content>line one\nmagic_token_42\nline three\n</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(rc == 0);
+    CHECK(strstr(out, "pending /approve") != NULL);
+    CHECK(tools_vfs_count() == 1);
+    /* Must NOT exist on disk yet */
+    CHECK(access("sub/hello.txt", F_OK) != 0);
+
+    /* Step 2: glob_files sees the new virtual file */
+    exec_mock_xml(
+        "<tool_call>\n<function=glob_files>\n"
+        "<parameter=pattern>*.txt</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(strstr(out, "sub/hello.txt") != NULL);
+
+    /* Step 3: read_file with ./ prefix normalizes path and reads VFS buffer */
+    exec_mock_xml(
+        "<tool_call>\n<function=read_file>\n"
+        "<parameter=path>./sub/hello.txt</parameter>\n"
+        "<parameter=end_line>-1</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(strstr(out, "1 | line one") != NULL);
+    CHECK(strstr(out, "2 | magic_token_42") != NULL);
+    CHECK(strstr(out, "3 | line three") != NULL);
+
+    /* Step 4: grep_files finds magic_token_42 in the virtual file */
+    exec_mock_xml(
+        "<tool_call>\n<function=grep_files>\n"
+        "<parameter=pattern>magic_token_42</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(strstr(out, "sub/hello.txt:2: magic_token_42") != NULL);
+
+    /* Step 5: summary & diff before approve */
+    CHECK(tools_vfs_summary(out, sizeof out) == 1);
+    CHECK(strstr(out, "[A] sub/hello.txt") != NULL);
+    CHECK(tools_vfs_diff(out, sizeof out) == 1);
+    CHECK(strstr(out, "+++ b/sub/hello.txt") != NULL);
+    CHECK(strstr(out, "+magic_token_42") != NULL);
+
+    /* Step 6: /approve (tools_vfs_apply) writes to disk & clears VFS */
+    CHECK(tools_vfs_apply(out, sizeof out) == 1);
+    CHECK(tools_vfs_count() == 0);
+    CHECK(strstr(out, "applied: sub/hello.txt") != NULL);
+    CHECK(access("sub/hello.txt", F_OK) == 0);
+
+    FILE *f = fopen("sub/hello.txt", "rb");
+    CHECK(f != NULL);
+    char disk[256] = {0};
+    size_t nr = fread(disk, 1, sizeof disk - 1, f);
+    fclose(f);
+    CHECK(nr > 0);
+    CHECK(!strcmp(disk, "line one\nmagic_token_42\nline three"));
+
+    unlink("sub/hello.txt");
+    rmdir("sub");
+    CHECK(chdir(orig_cwd) == 0);
+    rmdir(tmp);
+    tools_set_flags(LFM_TOOLS_READ);
+}
+
+static void test_mock_workflow_edit_and_discard(void) {
+    char orig_cwd[1024];
+    CHECK(getcwd(orig_cwd, sizeof orig_cwd) != NULL);
+    char tmpl[] = "/tmp/lfmolith_vfs_t2_XXXXXX";
+    char *tmp = mkdtemp(tmpl);
+    CHECK(tmp != NULL);
+    CHECK(chdir(tmp) == 0);
+
+    const char *initial = "alpha\nfoo = 1\nbar = 2\nfoo = 3\nomega\n";
+    FILE *f = fopen("app.c", "wb");
+    CHECK(f != NULL);
+    fwrite(initial, 1, strlen(initial), f);
+    fclose(f);
+
+    tools_vfs_discard();
+    tools_set_flags(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    char out[8192];
+
+    /* 0-match old_text -> explicit error */
+    int rc = exec_mock_xml_rc(
+        "<tool_call>\n<function=edit_file>\n"
+        "<parameter=path>app.c</parameter>\n"
+        "<parameter=old_text>nonexistent_xyz</parameter>\n"
+        "<parameter=new_text>zzz</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(rc != 0);
+    CHECK(strstr(out, "not found") != NULL);
+    CHECK(tools_vfs_count() == 0);
+
+    /* Ambiguous multi-match with replace_all=false -> explicit error */
+    rc = exec_mock_xml_rc(
+        "<tool_call>\n<function=edit_file>\n"
+        "<parameter=path>app.c</parameter>\n"
+        "<parameter=old_text>foo</parameter>\n"
+        "<parameter=new_text>baz</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(rc != 0);
+    CHECK(strstr(out, "matched 2 times") != NULL);
+    CHECK(tools_vfs_count() == 0);
+
+    /* Scoped search-and-replace on line 2 only -> succeeds */
+    rc = exec_mock_xml_rc(
+        "<tool_call>\n<function=edit_file>\n"
+        "<parameter=path>app.c</parameter>\n"
+        "<parameter=old_text>foo</parameter>\n"
+        "<parameter=new_text>scoped_foo</parameter>\n"
+        "<parameter=start_line>2</parameter>\n"
+        "<parameter=end_line>2</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(rc == 0);
+    CHECK(tools_vfs_count() == 1);
+
+    /* replace_all=true on remaining 'foo' or '=' */
+    rc = exec_mock_xml_rc(
+        "<tool_call>\n<function=edit_file>\n"
+        "<parameter=path>app.c</parameter>\n"
+        "<parameter=old_text>=</parameter>\n"
+        "<parameter=new_text>:=</parameter>\n"
+        "<parameter=replace_all>true</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(rc == 0);
+    CHECK(strstr(out, "3 replacements") != NULL);
+
+    /* grep_files sees updated VFS content, NOT stale disk content */
+    exec_mock_xml(
+        "<tool_call>\n<function=grep_files>\n"
+        "<parameter=pattern>scoped_foo := 1</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(strstr(out, "app.c:2: scoped_foo := 1") != NULL);
+
+    /* Line-range edit out of bounds -> explicit error */
+    rc = exec_mock_xml_rc(
+        "<tool_call>\n<function=edit_file>\n"
+        "<parameter=path>app.c</parameter>\n"
+        "<parameter=start_line>10</parameter>\n"
+        "<parameter=end_line>12</parameter>\n"
+        "<parameter=new_text>oops</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(rc != 0);
+    CHECK(strstr(out, "out of bounds") != NULL);
+
+    /* Valid line-range edit on line 1 */
+    rc = exec_mock_xml_rc(
+        "<tool_call>\n<function=edit_file>\n"
+        "<parameter=path>app.c</parameter>\n"
+        "<parameter=start_line>1</parameter>\n"
+        "<parameter=end_line>1</parameter>\n"
+        "<parameter=new_text>ALPHA_V2</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(rc == 0);
+
+    /* read_file shows updated numbered lines */
+    exec_mock_xml(
+        "<tool_call>\n<function=read_file>\n"
+        "<parameter=path>app.c</parameter>\n"
+        "<parameter=end_line>-1</parameter>\n"
+        "</function>\n</tool_call>",
+        out, sizeof out);
+    CHECK(strstr(out, "1 | ALPHA_V2") != NULL);
+    CHECK(strstr(out, "2 | scoped_foo := 1") != NULL);
+    CHECK(strstr(out, "4 | foo := 3") != NULL);
+
+    /* diff shows --- a/app.c and +++ b/app.c */
+    CHECK(tools_vfs_diff(out, sizeof out) == 1);
+    CHECK(strstr(out, "--- a/app.c") != NULL);
+    CHECK(strstr(out, "+++ b/app.c") != NULL);
+    CHECK(strstr(out, "-alpha") != NULL);
+    CHECK(strstr(out, "+ALPHA_V2") != NULL);
+
+    /* Discard leaves disk completely untouched */
+    tools_vfs_discard();
+    CHECK(tools_vfs_count() == 0);
+    f = fopen("app.c", "rb");
+    CHECK(f != NULL);
+    char disk[256] = {0};
+    fread(disk, 1, sizeof disk - 1, f);
+    fclose(f);
+    CHECK(!strcmp(disk, initial));
+
+    unlink("app.c");
+    CHECK(chdir(orig_cwd) == 0);
+    rmdir(tmp);
+    tools_set_flags(LFM_TOOLS_READ);
+}
+
 int main(void) {
     test_schema();
     test_parse();
@@ -558,5 +831,8 @@ int main(void) {
     test_streaming_partial_tags_and_abort();
     test_dynamic_tool_params();
     test_think_cfg_and_utf8();
+    test_schema_flags_and_gating();
+    test_mock_workflow_write_and_approve();
+    test_mock_workflow_edit_and_discard();
     DONE("test_tools");
 }

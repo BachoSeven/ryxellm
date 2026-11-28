@@ -1285,6 +1285,43 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
             }
         }
         fprintf(out, " \033[2m(%d matches)\033[0m\n", cnt);
+    } else if (!strcmp(fn, "write_file")) {
+        char path_buf[512];
+        tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
+        if (path_buf[0]) {
+            fprintf(out, " \033[36m%s\033[0m", path_buf);
+        }
+        const char *content = tool_get_param(tc, "content", NULL);
+        int lcnt = 0;
+        if (content) {
+            for (const char *cp = content; *cp; cp++) if (*cp == '\n') lcnt++;
+            if (*content && content[strlen(content) - 1] != '\n') lcnt++;
+        }
+        if (res && !strncmp(res, "error:", 6)) {
+            fprintf(out, " \033[31m(error)\033[0m\n");
+        } else {
+            fprintf(out, " \033[2m(%d lines, buffered)\033[0m\n", lcnt);
+        }
+    } else if (!strcmp(fn, "edit_file")) {
+        char path_buf[512], s_buf[32], e_buf[32];
+        tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
+        const char *raw_start = tool_get_param(tc, "start_line", NULL);
+        const char *raw_end = tool_get_param(tc, "end_line", NULL);
+        tool_sanitize_inline(raw_start ? raw_start : "", s_buf, sizeof s_buf, 0);
+        tool_sanitize_inline(raw_end ? raw_end : "", e_buf, sizeof e_buf, 0);
+        if (path_buf[0]) {
+            fprintf(out, " \033[36m%s\033[0m", path_buf);
+        }
+        if (s_buf[0] && e_buf[0]) {
+            fprintf(out, "\033[34m:%s-%s\033[0m", s_buf, e_buf);
+        } else if (s_buf[0]) {
+            fprintf(out, "\033[34m:%s+\033[0m", s_buf);
+        }
+        if (res && !strncmp(res, "error:", 6)) {
+            fprintf(out, " \033[31m(error)\033[0m\n");
+        } else {
+            fprintf(out, " \033[2m(buffered)\033[0m\n");
+        }
     } else {
         for (int i = 0; i < tc->n_params && i < 2; i++) {
             char nb[64], vb[256];
@@ -1305,7 +1342,11 @@ void tool_renderer_init(tool_renderer *tr, chat_streamer *st) {
 
 int tool_param_is_short(const char *fn, const char *param_name) {
     if (!param_name) return 1;
-    if (fn && !strcmp(fn, "edit_file") && !strcmp(param_name, "content")) {
+    if (fn && !strcmp(fn, "write_file") && !strcmp(param_name, "content")) {
+        return 0;
+    }
+    if (fn && !strcmp(fn, "edit_file") &&
+        (!strcmp(param_name, "content") || !strcmp(param_name, "old_text") || !strcmp(param_name, "new_text"))) {
         return 0;
     }
     return 1;

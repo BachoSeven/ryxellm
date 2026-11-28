@@ -2,6 +2,7 @@
 #include "chat_fmt.h"
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <glob.h>
@@ -71,15 +72,123 @@ static const char *READ_TOOLS_SCHEMA_INKLING2 =
 "{\"description\":\"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\",\"name\":\"grep_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum matches to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Directory or file path to search in (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Search pattern or regular expression (e.g. '^#+' for markdown headers)\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}"
 "]";
 
+static const char *WRITE_TOOL_CHATML_WRITE_FILE =
+"{\"name\": \"write_file\", \"description\": \"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"content\": {\"type\": \"string\", \"description\": \"Full file content to write\"}}, \"required\": [\"path\", \"content\"]}}";
+
+static const char *WRITE_TOOL_CHATML_EDIT_FILE =
+"{\"name\": \"edit_file\", \"description\": \"Edit an existing file in the buffered virtual workspace (applied on /approve). Supports search-and-replace (old_text + new_text, optionally scoped by start_line/end_line) or line-range replacement (start_line + end_line + new_text without old_text).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"new_text\": {\"type\": \"string\", \"description\": \"Replacement text\"}, \"old_text\": {\"type\": \"string\", \"description\": \"Exact text to search and replace (omit for line-range edit mode)\"}, \"replace_all\": {\"type\": \"boolean\", \"description\": \"If true, replace all occurrences of old_text (default: false)\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive)\"}}, \"required\": [\"path\", \"new_text\"]}}";
+
+static const char *WRITE_TOOL_GEMMA4 =
+"<|tool>declaration:write_file{description:<|\"|>Create or overwrite a file in the buffered virtual workspace (applied on /approve).<|\"|>,parameters:{properties:{content:{description:<|\"|>Full file content to write<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>Relative or absolute path to the file<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:edit_file{description:<|\"|>Edit an existing file in the buffered virtual workspace (applied on /approve). Supports search-and-replace (old_text + new_text, optionally scoped by start_line/end_line) or line-range replacement (start_line + end_line + new_text without old_text).<|\"|>,parameters:{properties:{end_line:{description:<|\"|>1-based ending line number (inclusive)<|\"|>,type:<|\"|>INTEGER<|\"|>},new_text:{description:<|\"|>Replacement text<|\"|>,type:<|\"|>STRING<|\"|>},old_text:{description:<|\"|>Exact text to search and replace (omit for line-range edit mode)<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>Relative or absolute path to the file<|\"|>,type:<|\"|>STRING<|\"|>},replace_all:{description:<|\"|>If true, replace all occurrences of old_text (default: false)<|\"|>,type:<|\"|>BOOLEAN<|\"|>},start_line:{description:<|\"|>1-based starting line number (inclusive)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>new_text<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+
+static const char *WRITE_TOOL_INKLING2 =
+"{\"description\":\"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"description\":\"Edit an existing file in the buffered virtual workspace (applied on /approve). Supports search-and-replace (old_text + new_text, optionally scoped by start_line/end_line) or line-range replacement (start_line + end_line + new_text without old_text).\",\"name\":\"edit_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"1-based ending line number (inclusive)\",\"type\":\"integer\"},\"new_text\":{\"description\":\"Replacement text\",\"type\":\"string\"},\"old_text\":{\"description\":\"Exact text to search and replace (omit for line-range edit mode)\",\"type\":\"string\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"},\"replace_all\":{\"description\":\"If true, replace all occurrences of old_text (default: false)\",\"type\":\"boolean\"},\"start_line\":{\"description\":\"1-based starting line number (inclusive)\",\"type\":\"integer\"}},\"required\":[\"path\",\"new_text\"],\"type\":\"object\"},\"type\":\"function\"}";
+
+static int g_tools_flags = LFM_TOOLS_READ;
+static char g_schema_buf[16384];
+
+void tools_set_flags(int flags) {
+    g_tools_flags = flags;
+}
+
+int tools_get_flags(void) {
+    return g_tools_flags;
+}
+
 const char *tools_read_schema(void) {
     return READ_TOOLS_SCHEMA;
 }
 
+const char *tools_schema_for_style(lfm_chat_style style, int flags) {
+    if (flags == 0) return "";
+    if (flags == LFM_TOOLS_READ) {
+        if (style == LFM_CHAT_GEMMA4) return READ_TOOLS_SCHEMA_GEMMA4;
+        if (style == LFM_CHAT_QWEN35) return READ_TOOLS_SCHEMA_QWEN35;
+        if (style == LFM_CHAT_INKLING2) return READ_TOOLS_SCHEMA_INKLING2;
+        return READ_TOOLS_SCHEMA;
+    }
+
+    int has_r = (flags & LFM_TOOLS_READ) != 0;
+    int has_w = (flags & LFM_TOOLS_WRITE) != 0;
+    size_t pos = 0;
+    size_t cap = sizeof(g_schema_buf);
+    g_schema_buf[0] = '\0';
+
+    if (style == LFM_CHAT_GEMMA4) {
+        if (has_r) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", READ_TOOLS_SCHEMA_GEMMA4);
+        if (has_w) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", WRITE_TOOL_GEMMA4);
+        return g_schema_buf;
+    }
+
+    if (style == LFM_CHAT_INKLING2) {
+        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "[");
+        if (has_r) {
+            size_t rlen = strlen(READ_TOOLS_SCHEMA_INKLING2);
+            /* Strip leading '[' and trailing ']' */
+            if (rlen >= 2) {
+                pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
+                                         "%.*s", (int)(rlen - 2), READ_TOOLS_SCHEMA_INKLING2 + 1);
+            }
+        }
+        if (has_r && has_w) {
+            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, ",");
+        }
+        if (has_w) {
+            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", WRITE_TOOL_INKLING2);
+        }
+        snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "]");
+        return g_schema_buf;
+    }
+
+    if (style == LFM_CHAT_QWEN35) {
+        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
+            "# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+        if (has_r) {
+            /* Extract inner lines of READ_TOOLS_SCHEMA between "<tools>\n" and "</tools>" */
+            const char *inner = READ_TOOLS_SCHEMA + 8; /* skip "<tools>\n" */
+            const char *end = strstr(inner, "</tools>");
+            if (end) {
+                pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
+                                         "%.*s", (int)(end - inner), inner);
+            }
+        }
+        if (has_w) {
+            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
+                                     "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
+        }
+        const char *qwen_tail = strstr(READ_TOOLS_SCHEMA_QWEN35, "</tools>");
+        if (qwen_tail) {
+            snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", qwen_tail);
+        }
+        return g_schema_buf;
+    }
+
+    /* Default / LFM_CHAT_CHATML */
+    pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "<tools>\n");
+    if (has_r) {
+        const char *inner = READ_TOOLS_SCHEMA + 8;
+        const char *end = strstr(inner, "</tools>");
+        if (end) {
+            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
+                                     "%.*s", (int)(end - inner), inner);
+        }
+    }
+    if (has_w) {
+        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
+                                 "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
+    }
+    snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "</tools>");
+    return g_schema_buf;
+}
+
+const char *tools_schema_for(int flags) {
+    return tools_schema_for_style(LFM_CHAT_CHATML, flags);
+}
+
 const char *tools_read_schema_for_style(lfm_chat_style style) {
-    if (style == LFM_CHAT_GEMMA4) return READ_TOOLS_SCHEMA_GEMMA4;
-    if (style == LFM_CHAT_QWEN35) return READ_TOOLS_SCHEMA_QWEN35;
-    if (style == LFM_CHAT_INKLING2) return READ_TOOLS_SCHEMA_INKLING2;
-    return READ_TOOLS_SCHEMA;
+    return tools_schema_for_style(style, LFM_TOOLS_READ);
 }
 
 void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
@@ -1287,6 +1396,370 @@ static int count_file_lines(FILE *f) {
     return lines;
 }
 
+/* ---------- In-Memory VFS Overlay ---------- */
+typedef struct {
+    char *path;
+    char *data;
+    size_t len;
+    int existed_on_disk;
+} vfs_entry;
+
+static vfs_entry *g_vfs = NULL;
+static int g_vfs_count = 0;
+static int g_vfs_cap = 0;
+
+static void vfs_norm_path(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!path || !*path) {
+        snprintf(out, cap, ".");
+        return;
+    }
+    int is_abs = (path[0] == '/');
+    const char *segs[128];
+    size_t seg_lens[128];
+    int n_segs = 0;
+
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != '/') q++;
+        size_t slen = (size_t)(q - p);
+        if (slen == 1 && p[0] == '.') {
+            /* skip */
+        } else if (slen == 2 && p[0] == '.' && p[1] == '.') {
+            if (n_segs > 0 && !(seg_lens[n_segs - 1] == 2 && segs[n_segs - 1][0] == '.' && segs[n_segs - 1][1] == '.')) {
+                n_segs--;
+            } else if (!is_abs && n_segs < 128) {
+                segs[n_segs] = p;
+                seg_lens[n_segs] = slen;
+                n_segs++;
+            }
+        } else if (n_segs < 128) {
+            segs[n_segs] = p;
+            seg_lens[n_segs] = slen;
+            n_segs++;
+        }
+        p = q;
+    }
+
+    size_t pos = 0;
+    if (is_abs) {
+        if (pos + 1 < cap) out[pos++] = '/';
+    }
+    for (int i = 0; i < n_segs; i++) {
+        if (i > 0 && pos + 1 < cap) out[pos++] = '/';
+        size_t copy = seg_lens[i];
+        if (pos + copy >= cap) copy = (cap > pos + 1) ? (cap - pos - 1) : 0;
+        if (copy > 0) {
+            memcpy(out + pos, segs[i], copy);
+            pos += copy;
+        }
+    }
+    if (pos == 0) {
+        snprintf(out, cap, "%s", is_abs ? "/" : ".");
+    } else {
+        out[pos] = '\0';
+    }
+}
+
+static vfs_entry *vfs_find(const char *path) {
+    char norm[1024];
+    vfs_norm_path(path, norm, sizeof norm);
+    for (int i = 0; i < g_vfs_count; i++) {
+        if (!strcmp(g_vfs[i].path, norm)) return &g_vfs[i];
+    }
+    return NULL;
+}
+
+static int vfs_set(const char *path, const char *data, size_t len, int existed_on_disk) {
+    char norm[1024];
+    vfs_norm_path(path, norm, sizeof norm);
+    char *copy = malloc(len + 1);
+    if (!copy) return -1;
+    if (len > 0 && data) memcpy(copy, data, len);
+    copy[len] = '\0';
+
+    vfs_entry *existing = vfs_find(norm);
+    if (existing) {
+        free(existing->data);
+        existing->data = copy;
+        existing->len = len;
+        return 0;
+    }
+
+    if (g_vfs_count >= g_vfs_cap) {
+        int ncap = g_vfs_cap ? g_vfs_cap * 2 : 8;
+        vfs_entry *next = realloc(g_vfs, (size_t)ncap * sizeof(vfs_entry));
+        if (!next) {
+            free(copy);
+            return -1;
+        }
+        g_vfs = next;
+        g_vfs_cap = ncap;
+    }
+    g_vfs[g_vfs_count].path = strdup(norm);
+    if (!g_vfs[g_vfs_count].path) {
+        free(copy);
+        return -1;
+    }
+    g_vfs[g_vfs_count].data = copy;
+    g_vfs[g_vfs_count].len = len;
+    g_vfs[g_vfs_count].existed_on_disk = existed_on_disk;
+    g_vfs_count++;
+    return 0;
+}
+
+static int count_buf_lines(const char *data, size_t len) {
+    if (!data || len == 0) return 0;
+    int lines = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (data[i] == '\n') lines++;
+    }
+    if (data[len - 1] != '\n') lines++;
+    return lines;
+}
+
+static int read_disk_file_all(const char *path, char **out_data, size_t *out_len) {
+    *out_data = NULL;
+    *out_len = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return -1; }
+    fseek(f, 0, SEEK_SET);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return -1; }
+    size_t nr = (sz > 0) ? fread(buf, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    buf[nr] = '\0';
+    *out_data = buf;
+    *out_len = nr;
+    return 0;
+}
+
+static int vfs_path_under_dir(const char *vpath, const char *base_dir) {
+    char nbase[1024];
+    vfs_norm_path(base_dir, nbase, sizeof nbase);
+    if (!strcmp(nbase, ".")) {
+        return vpath[0] != '/';
+    }
+    if (!strcmp(vpath, nbase)) return 1;
+    size_t blen = strlen(nbase);
+    if (blen > 0 && nbase[blen - 1] == '/') {
+        return strncmp(vpath, nbase, blen) == 0;
+    }
+    return strncmp(vpath, nbase, blen) == 0 && vpath[blen] == '/';
+}
+
+int tools_vfs_count(void) {
+    return g_vfs_count;
+}
+
+void tools_vfs_discard(void) {
+    for (int i = 0; i < g_vfs_count; i++) {
+        free(g_vfs[i].path);
+        free(g_vfs[i].data);
+    }
+    free(g_vfs);
+    g_vfs = NULL;
+    g_vfs_count = 0;
+    g_vfs_cap = 0;
+}
+
+int tools_vfs_summary(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    if (g_vfs_count == 0) {
+        snprintf(out, cap, "No pending writes.\n");
+        return 0;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < g_vfs_count; i++) {
+        int lines = count_buf_lines(g_vfs[i].data, g_vfs[i].len);
+        int n = snprintf(out + pos, cap > pos ? cap - pos : 0,
+                         "  [%s] %s (%d lines, %zu bytes)\n",
+                         g_vfs[i].existed_on_disk ? "M" : "A",
+                         g_vfs[i].path, lines, g_vfs[i].len);
+        if (n > 0) pos += (size_t)n;
+        if (pos >= cap - 1) break;
+    }
+    return g_vfs_count;
+}
+
+static int split_lines_view(const char *data, size_t len, const char ***out_ptrs, size_t **out_lens) {
+    int cap = 32, cnt = 0;
+    const char **ptrs = malloc((size_t)cap * sizeof(char *));
+    size_t *lens = malloc((size_t)cap * sizeof(size_t));
+    if (!ptrs || !lens) { free(ptrs); free(lens); return -1; }
+    size_t i = 0;
+    while (i < len) {
+        size_t s = i;
+        while (i < len && data[i] != '\n') i++;
+        size_t l = i - s;
+        if (i < len && data[i] == '\n') i++;
+        if (cnt >= cap) {
+            cap *= 2;
+            const char **np = realloc(ptrs, (size_t)cap * sizeof(char *));
+            size_t *nl = realloc(lens, (size_t)cap * sizeof(size_t));
+            if (!np || !nl) { free(np ? np : ptrs); free(nl ? nl : lens); return -1; }
+            ptrs = np;
+            lens = nl;
+        }
+        ptrs[cnt] = data + s;
+        lens[cnt] = l;
+        cnt++;
+    }
+    *out_ptrs = ptrs;
+    *out_lens = lens;
+    return cnt;
+}
+
+int tools_vfs_diff(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    if (g_vfs_count == 0) {
+        snprintf(out, cap, "No pending writes.\n");
+        return 0;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < g_vfs_count && pos + 64 < cap; i++) {
+        vfs_entry *ve = &g_vfs[i];
+        int n = snprintf(out + pos, cap - pos, "--- %s%s\n+++ b/%s\n",
+                         ve->existed_on_disk ? "a/" : "",
+                         ve->existed_on_disk ? ve->path : "/dev/null",
+                         ve->path);
+        if (n > 0) pos += (size_t)n;
+        if (pos + 32 >= cap) break;
+
+        const char **new_p = NULL;
+        size_t *new_l = NULL;
+        int n_new = split_lines_view(ve->data, ve->len, &new_p, &new_l);
+
+        if (!ve->existed_on_disk) {
+            for (int j = 0; j < n_new && pos + 32 < cap; j++) {
+                n = snprintf(out + pos, cap - pos, "+%.*s\n", (int)new_l[j], new_p[j]);
+                if (n > 0) pos += (size_t)n;
+            }
+        } else {
+            char *old_data = NULL;
+            size_t old_len = 0;
+            if (read_disk_file_all(ve->path, &old_data, &old_len) == 0) {
+                const char **old_p = NULL;
+                size_t *old_l = NULL;
+                int n_old = split_lines_view(old_data, old_len, &old_p, &old_l);
+                int max_n = n_old > n_new ? n_old : n_new;
+                int p_old = 0, p_new = 0;
+                /* Trim common prefix */
+                while (p_old < n_old && p_new < n_new &&
+                       old_l[p_old] == new_l[p_new] &&
+                       memcmp(old_p[p_old], new_p[p_new], old_l[p_old]) == 0) {
+                    p_old++;
+                    p_new++;
+                }
+                /* Trim common suffix */
+                int e_old = n_old, e_new = n_new;
+                while (e_old > p_old && e_new > p_new &&
+                       old_l[e_old - 1] == new_l[e_new - 1] &&
+                       memcmp(old_p[e_old - 1], new_p[e_new - 1], old_l[e_old - 1]) == 0) {
+                    e_old--;
+                    e_new--;
+                }
+                if (p_old == e_old && p_new == e_new) {
+                    n = snprintf(out + pos, cap - pos, "  (no changes, %d lines)\n", max_n);
+                    if (n > 0) pos += (size_t)n;
+                } else {
+                    n = snprintf(out + pos, cap - pos, "@@ -%d,%d +%d,%d @@\n",
+                                 p_old + 1, e_old - p_old, p_new + 1, e_new - p_new);
+                    if (n > 0) pos += (size_t)n;
+                    for (int j = p_old; j < e_old && pos + 32 < cap; j++) {
+                        n = snprintf(out + pos, cap - pos, "-%.*s\n", (int)old_l[j], old_p[j]);
+                        if (n > 0) pos += (size_t)n;
+                    }
+                    for (int j = p_new; j < e_new && pos + 32 < cap; j++) {
+                        n = snprintf(out + pos, cap - pos, "+%.*s\n", (int)new_l[j], new_p[j]);
+                        if (n > 0) pos += (size_t)n;
+                    }
+                }
+                free(old_p);
+                free(old_l);
+                free(old_data);
+            } else {
+                for (int j = 0; j < n_new && pos + 32 < cap; j++) {
+                    n = snprintf(out + pos, cap - pos, "+%.*s\n", (int)new_l[j], new_p[j]);
+                    if (n > 0) pos += (size_t)n;
+                }
+            }
+        }
+        free(new_p);
+        free(new_l);
+    }
+    if (pos + 64 >= cap && cap > 32) {
+        snprintf(out + cap - 32, 32, "\n... [diff truncated]\n");
+    }
+    return g_vfs_count;
+}
+
+static int mkdir_p_parent(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    char *slash = strrchr(tmp, '/');
+    if (!slash || slash == tmp) return 0;
+    *slash = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+int tools_vfs_apply(char *out, size_t cap) {
+    if (g_vfs_count == 0) {
+        if (out && cap > 0) snprintf(out, cap, "No pending writes to apply.\n");
+        return 0;
+    }
+    size_t pos = 0;
+    int applied = 0;
+    for (int i = 0; i < g_vfs_count; i++) {
+        vfs_entry *ve = &g_vfs[i];
+        if (mkdir_p_parent(ve->path) != 0) {
+            if (out && cap > 0) {
+                snprintf(out, cap, "error: failed to create parent directory for '%s': %s",
+                         ve->path, strerror(errno));
+            }
+            return -1;
+        }
+        FILE *f = fopen(ve->path, "wb");
+        if (!f) {
+            if (out && cap > 0) {
+                snprintf(out, cap, "error: failed to write '%s': %s", ve->path, strerror(errno));
+            }
+            return -1;
+        }
+        size_t nw = (ve->len > 0) ? fwrite(ve->data, 1, ve->len, f) : 0;
+        if (fclose(f) != 0 || nw != ve->len) {
+            if (out && cap > 0) {
+                snprintf(out, cap, "error: short write for '%s'", ve->path);
+            }
+            return -1;
+        }
+        applied++;
+        if (out && cap > pos + 1) {
+            int lines = count_buf_lines(ve->data, ve->len);
+            int n = snprintf(out + pos, cap - pos, "applied: %s (%s, %d lines)\n",
+                             ve->path, ve->existed_on_disk ? "modified" : "new", lines);
+            if (n > 0) pos += (size_t)n;
+        }
+    }
+    tools_vfs_discard();
+    return applied;
+}
+
 static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {
@@ -1300,7 +1773,18 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     int raw_start = start_line_omitted ? 1 : atoi(s_line);
     int raw_end = end_line_omitted ? 0 : atoi(e_line);
 
-    FILE *f = fopen(path, "rb");
+    vfs_entry *ve = vfs_find(path);
+    FILE *f = NULL;
+    if (ve) {
+        if (ve->len == 0) {
+            snprintf(out, cap, "[empty file or start_line %d beyond end of file (0 lines)]\n",
+                     raw_start < 1 ? 1 : raw_start);
+            return 0;
+        }
+        f = fmemopen(ve->data, ve->len, "rb");
+    } else {
+        f = fopen(path, "rb");
+    }
     if (!f) {
         snprintf(out, cap, "error: cannot open file '%s'", path);
         return 1;
@@ -1623,6 +2107,22 @@ static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
         recursive_walk(base_dir, pattern, &ctx);
     }
 
+    /* Union newly created virtual files (or any VFS match not already in ctx.paths) */
+    for (int i = 0; i < g_vfs_count && ctx.count < limit && !tools_aborted(); i++) {
+        vfs_entry *ve = &g_vfs[i];
+        if (!vfs_path_under_dir(ve->path, base_dir)) continue;
+        if (!match_glob_file(pattern, ve->path)) continue;
+        int dup = 0;
+        for (int j = 0; j < ctx.count; j++) {
+            char n_existing[1024];
+            vfs_norm_path(ctx.paths[j], n_existing, sizeof n_existing);
+            if (!strcmp(n_existing, ve->path)) { dup = 1; break; }
+        }
+        if (!dup) {
+            ctx.paths[ctx.count++] = strdup(ve->path);
+        }
+    }
+
     if (tools_aborted()) {
         for (int i = 0; i < ctx.count; i++) free(ctx.paths[i]);
         free(ctx.paths);
@@ -1659,7 +2159,14 @@ typedef struct {
 
 static void grep_file(const char *path, grep_ctx *gc) {
     if (gc->count >= gc->max) return;
-    FILE *f = fopen(path, "rb");
+    vfs_entry *ve = vfs_find(path);
+    FILE *f = NULL;
+    if (ve) {
+        if (ve->len == 0) return;
+        f = fmemopen(ve->data, ve->len, "rb");
+    } else {
+        f = fopen(path, "rb");
+    }
     if (!f) return;
     char head[512];
     size_t nr = fread(head, 1, sizeof head, f);
@@ -1761,6 +2268,15 @@ static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
         grep_walk(path, &gc, include_ignored);
     }
 
+    /* Also scan newly created virtual files in the VFS overlay */
+    for (int i = 0; i < g_vfs_count && gc.count < gc.max && !tools_aborted(); i++) {
+        vfs_entry *ve = &g_vfs[i];
+        if (ve->existed_on_disk) continue;
+        if (vfs_path_under_dir(ve->path, path)) {
+            grep_file(ve->path, &gc);
+        }
+    }
+
     if (is_re) regfree(&re);
 
     if (tools_aborted()) {
@@ -1777,17 +2293,307 @@ static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
     return 0;
 }
 
+/* ---------- tool: write_file & edit_file (VFS-buffered) ---------- */
+static int exec_write_file(const tool_call *call, char *out, size_t cap) {
+    const char *path = tool_get_param(call, "path", "");
+    if (!path || !*path) {
+        snprintf(out, cap, "error: missing required parameter 'path'");
+        return 1;
+    }
+    const char *content = tool_get_param(call, "content", NULL);
+    if (!content) {
+        snprintf(out, cap, "error: missing required parameter 'content'");
+        return 1;
+    }
+
+    char norm[1024];
+    vfs_norm_path(path, norm, sizeof norm);
+
+    vfs_entry *existing = vfs_find(norm);
+    int existed = 0;
+    if (existing) {
+        existed = existing->existed_on_disk;
+    } else {
+        struct stat st;
+        if (stat(norm, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                snprintf(out, cap, "error: '%s' is a directory", norm);
+                return 1;
+            }
+            existed = 1;
+        }
+    }
+
+    size_t clen = strlen(content);
+    if (vfs_set(norm, content, clen, existed) != 0) {
+        snprintf(out, cap, "error: out of memory buffering '%s'", norm);
+        return 1;
+    }
+    int lines = count_buf_lines(content, clen);
+    snprintf(out, cap, "ok: buffered %s '%s' (%d lines, %zu bytes) [pending /approve]",
+             existed ? "overwrite" : "new file", norm, lines, clen);
+    return 0;
+}
+
+static void line_byte_bounds(const char *data, size_t len, int sl, int el,
+                             size_t *out_s, size_t *out_e) {
+    size_t s = 0, e = len;
+    int line = 1;
+    size_t i = 0;
+    while (i <= len) {
+        if (line == sl) { s = i; break; }
+        if (i == len) { s = len; break; }
+        if (data[i] == '\n') line++;
+        i++;
+    }
+    line = 1;
+    i = 0;
+    while (i < len) {
+        if (data[i] == '\n') {
+            if (line == el) { e = i + 1; break; }
+            line++;
+        }
+        i++;
+    }
+    if (i == len) e = len;
+    *out_s = s;
+    *out_e = e;
+}
+
+static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
+    const char *path = tool_get_param(call, "path", "");
+    if (!path || !*path) {
+        snprintf(out, cap, "error: missing required parameter 'path'");
+        return 1;
+    }
+    const char *new_text = tool_get_param(call, "new_text", NULL);
+    if (!new_text) {
+        snprintf(out, cap, "error: missing required parameter 'new_text'");
+        return 1;
+    }
+    const char *old_text = tool_get_param(call, "old_text", NULL);
+    const char *s_str = tool_get_param(call, "start_line", NULL);
+    const char *e_str = tool_get_param(call, "end_line", NULL);
+    int replace_all = parse_bool_param(tool_get_param(call, "replace_all", "false"));
+
+    char norm[1024];
+    vfs_norm_path(path, norm, sizeof norm);
+
+    char *cur_data = NULL;
+    size_t cur_len = 0;
+    int existed = 0;
+    vfs_entry *existing = vfs_find(norm);
+    if (existing) {
+        cur_len = existing->len;
+        cur_data = malloc(cur_len + 1);
+        if (!cur_data) {
+            snprintf(out, cap, "error: out of memory");
+            return 1;
+        }
+        if (cur_len > 0) memcpy(cur_data, existing->data, cur_len);
+        cur_data[cur_len] = '\0';
+        existed = existing->existed_on_disk;
+    } else {
+        if (read_disk_file_all(norm, &cur_data, &cur_len) != 0) {
+            snprintf(out, cap, "error: cannot open file '%s'", norm);
+            return 1;
+        }
+        if (is_binary_buffer((const unsigned char *)cur_data, cur_len > 1024 ? 1024 : cur_len)) {
+            free(cur_data);
+            snprintf(out, cap, "error: '%s' appears to be a binary file", norm);
+            return 1;
+        }
+        existed = 1;
+    }
+
+    int total_lines = count_buf_lines(cur_data, cur_len);
+    size_t new_tlen = strlen(new_text);
+
+    if (old_text && *old_text) {
+        size_t old_len = strlen(old_text);
+        size_t search_s = 0, search_e = cur_len;
+        if ((s_str && *s_str) || (e_str && *e_str)) {
+            int sl = (s_str && *s_str) ? atoi(s_str) : 1;
+            int el = (e_str && *e_str) ? atoi(e_str) : total_lines;
+            if (sl < 1 || el < sl || el > total_lines) {
+                free(cur_data);
+                snprintf(out, cap, "error: line range %d-%d out of bounds (file '%s' has %d lines)",
+                         sl, el, norm, total_lines);
+                return 1;
+            }
+            line_byte_bounds(cur_data, cur_len, sl, el, &search_s, &search_e);
+        }
+
+        int matches = 0;
+        const char *p = cur_data + search_s;
+        const char *end = cur_data + search_e;
+        while (p + old_len <= end) {
+            const char *hit = memmem(p, (size_t)(end - p), old_text, old_len);
+            if (!hit) break;
+            matches++;
+            p = hit + old_len;
+        }
+
+        if (matches == 0) {
+            free(cur_data);
+            snprintf(out, cap, "error: old_text not found in '%s'", norm);
+            return 1;
+        }
+        if (matches > 1 && !replace_all) {
+            free(cur_data);
+            snprintf(out, cap,
+                     "error: old_text matched %d times in '%s'; pass replace_all=true or provide more surrounding context",
+                     matches, norm);
+            return 1;
+        }
+
+        int rep_count = replace_all ? matches : 1;
+        ssize_t delta = (ssize_t)new_tlen - (ssize_t)old_len;
+        size_t out_len = (size_t)((ssize_t)cur_len + delta * rep_count);
+        char *out_buf = malloc(out_len + 1);
+        if (!out_buf) {
+            free(cur_data);
+            snprintf(out, cap, "error: out of memory");
+            return 1;
+        }
+
+        size_t wpos = 0;
+        if (search_s > 0) {
+            memcpy(out_buf, cur_data, search_s);
+            wpos += search_s;
+        }
+        p = cur_data + search_s;
+        int done = 0;
+        while (done < rep_count && p + old_len <= end) {
+            const char *hit = memmem(p, (size_t)(end - p), old_text, old_len);
+            if (!hit) break;
+            size_t pre = (size_t)(hit - p);
+            if (pre > 0) {
+                memcpy(out_buf + wpos, p, pre);
+                wpos += pre;
+            }
+            if (new_tlen > 0) {
+                memcpy(out_buf + wpos, new_text, new_tlen);
+                wpos += new_tlen;
+            }
+            p = hit + old_len;
+            done++;
+        }
+        if (p < cur_data + cur_len) {
+            size_t rem = (size_t)((cur_data + cur_len) - p);
+            memcpy(out_buf + wpos, p, rem);
+            wpos += rem;
+        }
+        out_buf[wpos] = '\0';
+
+        if (vfs_set(norm, out_buf, wpos, existed) != 0) {
+            free(out_buf);
+            free(cur_data);
+            snprintf(out, cap, "error: out of memory buffering '%s'", norm);
+            return 1;
+        }
+        int new_lines = count_buf_lines(out_buf, wpos);
+        free(out_buf);
+        free(cur_data);
+        snprintf(out, cap, "ok: buffered edit to '%s' (%d replacement%s, %d lines) [pending /approve]",
+                 norm, rep_count, rep_count == 1 ? "" : "s", new_lines);
+        return 0;
+    }
+
+    /* Line-range edit mode */
+    if (!(s_str && *s_str) || !(e_str && *e_str)) {
+        free(cur_data);
+        snprintf(out, cap, "error: edit_file requires 'old_text' or both 'start_line' and 'end_line'");
+        return 1;
+    }
+    int sl = atoi(s_str);
+    int el = atoi(e_str);
+
+    size_t rep_s = 0, rep_e = 0;
+    int need_pre_nl = 0, need_post_nl = 0;
+    if (sl == total_lines + 1 && el == total_lines + 1) {
+        rep_s = cur_len;
+        rep_e = cur_len;
+        if (cur_len > 0 && cur_data[cur_len - 1] != '\n' && new_tlen > 0) need_pre_nl = 1;
+        if (new_tlen > 0 && new_text[new_tlen - 1] != '\n') need_post_nl = 1;
+    } else if (sl < 1 || el < sl || el > total_lines) {
+        free(cur_data);
+        snprintf(out, cap, "error: line range %d-%d out of bounds (file '%s' has %d lines)",
+                 sl, el, norm, total_lines);
+        return 1;
+    } else {
+        line_byte_bounds(cur_data, cur_len, sl, el, &rep_s, &rep_e);
+        if (new_tlen > 0 && new_text[new_tlen - 1] != '\n' &&
+            (rep_e < cur_len || (rep_e > rep_s && cur_data[rep_e - 1] == '\n'))) {
+            need_post_nl = 1;
+        }
+    }
+
+    size_t tail_len = cur_len - rep_e;
+    size_t out_len = rep_s + (size_t)need_pre_nl + new_tlen + (size_t)need_post_nl + tail_len;
+    char *out_buf = malloc(out_len + 1);
+    if (!out_buf) {
+        free(cur_data);
+        snprintf(out, cap, "error: out of memory");
+        return 1;
+    }
+    size_t wpos = 0;
+    if (rep_s > 0) { memcpy(out_buf + wpos, cur_data, rep_s); wpos += rep_s; }
+    if (need_pre_nl) out_buf[wpos++] = '\n';
+    if (new_tlen > 0) { memcpy(out_buf + wpos, new_text, new_tlen); wpos += new_tlen; }
+    if (need_post_nl) out_buf[wpos++] = '\n';
+    if (tail_len > 0) { memcpy(out_buf + wpos, cur_data + rep_e, tail_len); wpos += tail_len; }
+    out_buf[wpos] = '\0';
+
+    if (vfs_set(norm, out_buf, wpos, existed) != 0) {
+        free(out_buf);
+        free(cur_data);
+        snprintf(out, cap, "error: out of memory buffering '%s'", norm);
+        return 1;
+    }
+    int new_lines = count_buf_lines(out_buf, wpos);
+    free(out_buf);
+    free(cur_data);
+    snprintf(out, cap, "ok: buffered line-range edit to '%s' (lines %d-%d -> %d lines) [pending /approve]",
+             norm, sl, el, new_lines);
+    return 0;
+}
+
 int tools_execute(const tool_call *call, char *out, size_t cap) {
     if (tools_aborted()) {
         snprintf(out, cap, "[aborted]\n");
         return -1;
     }
     if (!strcmp(call->func_name, "read_file")) {
+        if (!(g_tools_flags & LFM_TOOLS_READ)) {
+            snprintf(out, cap, "error: tool 'read_file' is disabled (enable with --tools read)");
+            return 1;
+        }
         return exec_read_file(call, out, cap);
     } else if (!strcmp(call->func_name, "glob_files")) {
+        if (!(g_tools_flags & LFM_TOOLS_READ)) {
+            snprintf(out, cap, "error: tool 'glob_files' is disabled (enable with --tools read)");
+            return 1;
+        }
         return exec_glob_files(call, out, cap);
     } else if (!strcmp(call->func_name, "grep_files")) {
+        if (!(g_tools_flags & LFM_TOOLS_READ)) {
+            snprintf(out, cap, "error: tool 'grep_files' is disabled (enable with --tools read)");
+            return 1;
+        }
         return exec_grep_files(call, out, cap);
+    } else if (!strcmp(call->func_name, "write_file")) {
+        if (!(g_tools_flags & LFM_TOOLS_WRITE)) {
+            snprintf(out, cap, "error: tool 'write_file' is disabled (enable with --tools write or --tools read,write)");
+            return 1;
+        }
+        return exec_write_file(call, out, cap);
+    } else if (!strcmp(call->func_name, "edit_file")) {
+        if (!(g_tools_flags & LFM_TOOLS_WRITE)) {
+            snprintf(out, cap, "error: tool 'edit_file' is disabled (enable with --tools write or --tools read,write)");
+            return 1;
+        }
+        return exec_edit_file(call, out, cap);
     } else {
         snprintf(out, cap, "error: unknown function '%s'", call->func_name);
         return 1;

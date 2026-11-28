@@ -1,8 +1,11 @@
-/* Read-only tools for LFM3 chat: read_file, glob_files, grep_files. */
+/* Tools for LFM3 chat: read_file, glob_files, grep_files, write_file, edit_file. */
 #ifndef LFMX_TOOLS_H
 #define LFMX_TOOLS_H
 #include <stddef.h>
 #include <signal.h>
+
+#define LFM_TOOLS_READ  1
+#define LFM_TOOLS_WRITE 2
 
 typedef struct {
     char *name;
@@ -24,6 +27,11 @@ int tool_call_add_param(tool_call *call, const char *name, size_t name_len,
 
 /* Returns schema definitions wrapped in <tools>...</tools> for system prompt */
 const char *tools_read_schema(void);
+const char *tools_schema_for(int flags);
+
+/* Set/get enabled tool capability bitmask (LFM_TOOLS_READ | LFM_TOOLS_WRITE). */
+void tools_set_flags(int flags);
+int  tools_get_flags(void);
 
 /* Parse a string containing <tool_call>...</tool_call>.
  * Returns 1 on success and fills call, 0 if not a valid tool call. */
@@ -41,5 +49,12 @@ void tools_set_abort(const volatile sig_atomic_t *flag);
 
 /* Execute a tool call. Returns 0 on success, fills out (capped to cap). */
 int tools_execute(const tool_call *call, char *out, size_t cap);
+
+/* In-memory VFS overlay lifecycle APIs for buffered write_file / edit_file. */
+int  tools_vfs_count(void);
+int  tools_vfs_summary(char *out, size_t cap);
+int  tools_vfs_diff(char *out, size_t cap);
+int  tools_vfs_apply(char *out, size_t cap);
+void tools_vfs_discard(void);
 
 #endif

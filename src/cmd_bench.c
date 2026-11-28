@@ -530,7 +530,8 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
     int max_tokens = o->has_n ? o->n : (o->ids ? 32 : 0);
     int think = o->think;
-    int has_tools = (tk && o->tools && !strcmp(o->tools, "read"));
+    int has_tools = (tk && o->tools_flags != 0);
+    if (has_tools) tools_set_flags(o->tools_flags);
     const int V = m->cfg.n_vocab;
 
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
@@ -592,7 +593,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             if (fmt.think_sys_marker && think) sys_texts[ns++] = fmt.think_sys_marker;
             if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
             if (has_tools) {
-                sys_texts[ns++] = tools_read_schema_for_style(fmt.style);
+                sys_texts[ns++] = tools_schema_for_style(fmt.style, o->tools_flags);
                 if (fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = "\n";
             }
             if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;

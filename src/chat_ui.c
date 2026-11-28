@@ -530,7 +530,15 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
     snprintf(samp_buf, sizeof samp_buf, "temp %g · top-p %g", temp, topp);
     snprintf(pen_buf, sizeof pen_buf, "top-k %d · rep %g", topk, repeat_penalty);
     lfm_think_format_short(&r->think_cfg, r->fmt ? r->fmt->style : LFM_CHAT_CHATML, th_buf, sizeof th_buf);
-    snprintf(sess_buf, sizeof sess_buf, "think %s%s", th_buf, r->has_tools ? " · tools: read" : "");
+    const char *tools_lbl = "";
+    if ((r->has_tools & (LFM_TOOLS_READ | LFM_TOOLS_WRITE)) == (LFM_TOOLS_READ | LFM_TOOLS_WRITE)) {
+        tools_lbl = " · tools: read,write";
+    } else if (r->has_tools & LFM_TOOLS_READ) {
+        tools_lbl = " · tools: read";
+    } else if (r->has_tools & LFM_TOOLS_WRITE) {
+        tools_lbl = " · tools: write";
+    }
+    snprintf(sess_buf, sizeof sess_buf, "think %s%s", th_buf, tools_lbl);
     snprintf(disp_buf, sizeof disp_buf, "%s%s%s", display_mode_name(r->mode),
              r->mtp ? " · mtp" : (r->ngram ? " · ngram" : ""),
              r->has_vision ? " · vis" : "");
@@ -564,6 +572,9 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
     cmd_print_row("/raw", "Toggle raw token output", NULL);
     cmd_print_row("/undo", "Rewind last turn (exact KV + conv restore)", NULL);
     cmd_print_row("/reset", "Clear chat back to system prompt", NULL);
+    if (r->has_tools & LFM_TOOLS_WRITE) {
+        cmd_print_row("/approve · /ok", "Apply pending VFS writes to disk (/diff, /discard)", NULL);
+    }
     cmd_print_row("/help · /quit", "All commands · exit REPL", "[Ctrl-C]");
 }
 
@@ -2699,8 +2710,10 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     cs.r.fmt = &fmt;
 
     int has_mtp_avail = model_has_mtp_available(m, o);
-    int has_tools = (o->tools && !strcmp(o->tools, "read"));
-    cs.r.has_tools = has_tools;
+    int tools_flags = o->tools_flags;
+    int has_tools = (tools_flags != 0);
+    if (has_tools) tools_set_flags(tools_flags);
+    cs.r.has_tools = tools_flags;
     cs.r.has_mtp_avail = has_mtp_avail;
     cs.r.has_vision = (vis != NULL);
     g_chat_has_mtp = has_mtp_avail;
@@ -2736,7 +2749,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         }
         if (has_tools) {
             append_encoded_text(tk, "<|message_system|>tool_declare<|content_xml|>", &pre_ids, &n_pre, &cap_pre);
-            append_encoded_text(tk, tools_read_schema_for_style(fmt.style), &pre_ids, &n_pre, &cap_pre);
+            append_encoded_text(tk, tools_schema_for_style(fmt.style, tools_flags), &pre_ids, &n_pre, &cap_pre);
             append_encoded_text(tk, "<|end_message|>", &pre_ids, &n_pre, &cap_pre);
         }
         if (o->system && *o->system) {
@@ -2796,7 +2809,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 append_encoded_text(tk, o->system, &sys_ids, &n_sys, &cap_sys);
             }
             if (has_tools) {
-                append_encoded_text(tk, tools_read_schema_for_style(fmt.style), &sys_ids, &n_sys, &cap_sys);
+                append_encoded_text(tk, tools_schema_for_style(fmt.style, tools_flags), &sys_ids, &n_sys, &cap_sys);
                 if (fmt.style != LFM_CHAT_GEMMA4) append_encoded_text(tk, "\n", &sys_ids, &n_sys, &cap_sys);
             }
             if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) {
@@ -2960,6 +2973,8 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         if (!strcmp(line, "/reset") || !strcmp(line, "/clear")) {
             join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
             free(line);
+            int vfs_disc = tools_vfs_count();
+            if (vfs_disc > 0) tools_vfs_discard();
             clear_staged_images(staged_imgs, &n_staged);
             while (n_hist > 0) lfm_ckpt_free(history[--n_hist].ck);
             chat_log_clear(&cs.log);
@@ -2995,11 +3010,75 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             if (tty) {
                 cs.r.show_mode_msg = 0;
                 chat_renderer_redraw(&cs, NULL);
+                if (vfs_disc > 0) {
+                    char dbuf[96];
+                    snprintf(dbuf, sizeof dbuf, "[discarded %d pending write%s]", vfs_disc, vfs_disc == 1 ? "" : "s");
+                    chat_emit_notice(&cs, dbuf, 1, 0);
+                }
                 char rbuf[96];
                 snprintf(rbuf, sizeof rbuf, "[reset to pos %d]", lfm_session_pos(s));
                 chat_emit_notice(&cs, rbuf, 0, 1);
             } else {
                 cs.r.conv_lines = 0;
+            }
+            continue;
+        }
+        if (!strcmp(line, "/approve") || !strcmp(line, "/ok")) {
+            free(line);
+            int cnt = tools_vfs_count();
+            if (cnt == 0) {
+                if (tty) chat_emit_notice(&cs, "[no pending writes]", 1, 1);
+            } else {
+                char abuf[8192];
+                int rc = tools_vfs_apply(abuf, sizeof abuf);
+                if (tty) {
+                    if (rc < 0) {
+                        chat_emit_notice(&cs, abuf, 0, 1);
+                    } else {
+                        char hdr[8300];
+                        snprintf(hdr, sizeof hdr, "[applied %d file%s]\n%s", rc, rc == 1 ? "" : "s", abuf);
+                        size_t hlen = strlen(hdr);
+                        if (hlen > 0 && hdr[hlen - 1] == '\n') hdr[hlen - 1] = '\0';
+                        chat_emit_notice(&cs, hdr, 0, 1);
+                    }
+                    cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
+                }
+            }
+            continue;
+        }
+        if (!strcmp(line, "/diff")) {
+            free(line);
+            int cnt = tools_vfs_count();
+            if (cnt == 0) {
+                if (tty) chat_emit_notice(&cs, "[no pending writes]", 1, 1);
+            } else {
+                char *dbuf = malloc(65536);
+                if (dbuf) {
+                    tools_vfs_diff(dbuf, 65536);
+                    if (tty) {
+                        size_t dlen = strlen(dbuf);
+                        if (dlen > 0 && dbuf[dlen - 1] == '\n') dbuf[dlen - 1] = '\0';
+                        chat_emit_notice(&cs, dbuf, 0, 1);
+                        cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
+                    }
+                    free(dbuf);
+                }
+            }
+            continue;
+        }
+        if (!strcmp(line, "/discard")) {
+            free(line);
+            int cnt = tools_vfs_count();
+            if (cnt == 0) {
+                if (tty) chat_emit_notice(&cs, "[no pending writes]", 1, 1);
+            } else {
+                tools_vfs_discard();
+                if (tty) {
+                    char dbuf[96];
+                    snprintf(dbuf, sizeof dbuf, "[discarded %d pending write%s]", cnt, cnt == 1 ? "" : "s");
+                    chat_emit_notice(&cs, dbuf, 0, 1);
+                    cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
+                }
             }
             continue;
         }
@@ -3223,6 +3302,12 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 hpos += snprintf(hmsg + hpos, sizeof hmsg - (size_t)hpos,
                     "  /ngram [on|off]    Toggle prompt-lookup n-gram speculative decoding\n"
                     "  /raw [on|off]      Toggle raw tool calling / thinking output\n");
+                if (tools_flags & LFM_TOOLS_WRITE) {
+                    hpos += snprintf(hmsg + hpos, sizeof hmsg - (size_t)hpos,
+                        "  /approve, /ok      Apply pending VFS writes to disk\n"
+                        "  /diff              Preview pending VFS changes vs disk\n"
+                        "  /discard           Discard pending VFS writes without modifying disk\n");
+                }
                 if (vis) {
                     hpos += snprintf(hmsg + hpos, sizeof hmsg - (size_t)hpos,
                         "  /image <arg>       Stage image(s) (path|clipboard|list|clear) [Ctrl-V]\n");
@@ -3641,6 +3726,13 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                           wargs.spec_draft, wargs.spec_accept,
                           wargs.mtp_draft, wargs.mtp_accept,
                           wargs.final_ctx_pos, ctx);
+        }
+        if (tty && tools_vfs_count() > 0) {
+            int pvc = tools_vfs_count();
+            char pvbuf[160];
+            snprintf(pvbuf, sizeof pvbuf, "[%d pending write%s — /approve (/ok) to apply, /diff, /discard]",
+                     pvc, pvc == 1 ? "" : "s");
+            chat_emit_notice(&cs, pvbuf, 1, 0);
         }
         cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, cs.r.cols);
         int term_rows = streamer_get_terminal_rows();
