@@ -4,6 +4,10 @@ Date: 2026-11-28. Feature branch: `perf/bonsai-mtp-exact`.
 Starting point: `771db31`, branched from `perf/bonsai-bet1`.
 Status: implementation plan; no new optimization results claimed.
 
+Follow-up: [profile-guided next experiments](BONSAI_MTP_NEXT_PLAN.md) updates
+the priority order using the completed phase/FFN profiles and rejected kernel
+experiments. The constraints below remain applicable.
+
 ## Objective and constraints
 
 Improve CPU Bonsai speculative decode and its small-batch verification path on
