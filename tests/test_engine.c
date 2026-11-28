@@ -702,12 +702,34 @@ static void test_model_open_progress(void) {
     lfm_model_close(&pm);
 }
 
+static void test_gdn_project_exact(void) {
+    const int widths[] = {16, 31, 128, 5120};
+    const float offsets[] = {-24.0f, 0.0f, 20.0f, 24.0f};
+    float x[8 * 5120], aw[5120], bw[5120];
+    for (int i = 0; i < 8 * 5120; i++) x[i] = sinf(i * 0.13f);
+    for (int i = 0; i < 5120; i++) {
+        aw[i] = (i % 19 - 9) * 0.001f;
+        bw[i] = (i % 23 - 11) * 0.002f;
+    }
+    for (unsigned w = 0; w < sizeof widths / sizeof *widths; w++)
+        for (int n = 1; n <= 8; n++)
+            for (unsigned o = 0; o < sizeof offsets / sizeof *offsets; o++) {
+                float d[8 * 3], b[8 * 3], rd[8 * 3], rb[8 * 3];
+                for (int i = 0; i < 24; i++) d[i] = b[i] = rd[i] = rb[i] = -123.0f;
+                ops_gdn_project(x, aw, bw, widths[w], n, offsets[o], -0.5f, rd, rb, 3, 0);
+                ops_gdn_project(x, aw, bw, widths[w], n, offsets[o], -0.5f, d, b, 3, 1);
+                CHECK(memcmp(d, rd, sizeof d) == 0);
+                CHECK(memcmp(b, rb, sizeof b) == 0);
+            }
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
     if (synth_write(PATH, &sp, err, sizeof err) || lfm_model_open(&M, PATH, err, sizeof err)) { fprintf(stderr, "setup: %s\n", err); return 1; }
     make_tokens();
     test_bonsai_runtime();
+    test_gdn_project_exact();
     test_gpu_min_n();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;

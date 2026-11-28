@@ -173,6 +173,8 @@ void ops_mm(fw_t *f, const mm_task *t, int nt);
 int ops_ffn_gate_up_quant(fw_t *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out);
 void ops_conv(fw_t *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
 void ops_split_q_gate(fw_t *f, const float *src, float *dst, int ld_dst);
+void ops_gdn_project(const float *xn, const float *aw, const float *bw, int E, int n,
+                     float dt, float a, float *dec, float *bet, int stride, int batched);
 void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet);
 void ops_gdn_conv_silu_qk(fw_t *f, float *qkv, float *conv_state);
 void ops_gdn_step(fw_t *f, const float *qkv, const float *dec, const float *bet, float *state, float *out);

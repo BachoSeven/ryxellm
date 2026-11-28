@@ -1131,6 +1131,47 @@ static void gdn_prep_dot(const float *xn, const float *aw, const float *bw, int 
     *dec_out = expf(sp * a);
     *bet_out = 1.0f / (1.0f + expf(-(float)sb));
 }
+/* Internal oracle/candidate interface for exact projection microbenchmarks. */
+void ops_gdn_project(const float *xn, const float *aw, const float *bw, int E,
+                     int n, float dt, float a, float *dec, float *bet, int stride, int batched) {
+#if defined(__AVX2__)
+    if (batched && n >= 2 && n <= 4 && E % 16 == 0) {
+        /* Separate alpha/beta passes bound register pressure at n=4. */
+        float sums[2][4];
+        for (int which = 0; which < 2; which++) {
+            const float *w = which ? bw : aw;
+            __m256 acc0[4], acc1[4];
+            for (int t = 0; t < n; t++) acc0[t] = acc1[t] = _mm256_setzero_ps();
+            for (int i = 0; i < E; i += 16) {
+                __m256 w0 = _mm256_loadu_ps(w+i), w1 = _mm256_loadu_ps(w+i+8);
+                for (int t = 0; t < n; t++) {
+                    const float *x = xn + (size_t)t * E + i;
+                    acc0[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), acc0[t]);
+                    acc1[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x+8), acc1[t]);
+                }
+            }
+            for (int t = 0; t < n; t++) {
+                __m256 h = _mm256_add_ps(acc0[t], acc1[t]);
+                __m128 v = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h,1));
+                v = _mm_hadd_ps(v,v); v = _mm_hadd_ps(v,v);
+                sums[which][t] = _mm_cvtss_f32(v);
+            }
+        }
+        for (int t = 0; t < n; t++) {
+            float ab = sums[0][t] + dt;
+            float sp = ab > 20.0f ? ab : log1pf(expf(ab));
+            dec[(size_t)t*stride] = expf(sp*a);
+            bet[(size_t)t*stride] = 1.0f/(1.0f+expf(-sums[1][t]));
+        }
+        return;
+    }
+#else
+    (void)batched;
+#endif
+    for (int t=0;t<n;t++)
+        gdn_prep_dot(xn+(size_t)t*E,aw,bw,E,dt,a,dec+(size_t)t*stride,bet+(size_t)t*stride);
+}
+
 static void job_gdn_prep_xn(fw_t *f, int t) {
     const int E = f->c->n_embd;
     rmsnorm(f->e->x + (size_t)t * E, f->L->attn_norm, f->dst + (size_t)t * E, E, f->c->eps);
@@ -1147,10 +1188,8 @@ static void gdn_prep_job(void *ctx, int tid, int nth) {
             const float *aw = L->ssm_alpha + (size_t)hv * E;
             const float *bw = L->ssm_beta  + (size_t)hv * E;
             const float dt = L->ssm_dt[hv], a = L->ssm_a[hv];
-            for (int t = 0; t < n; t++) {
-                gdn_prep_dot(j->xn + (size_t)t * E, aw, bw, E, dt, a,
-                             &j->dec[(size_t)t * Hv + hv], &j->bet[(size_t)t * Hv + hv]);
-            }
+            ops_gdn_project(j->xn, aw, bw, E, n, dt, a,
+                            j->dec + hv, j->bet + hv, Hv, 1);
         }
     }
 }
