@@ -404,6 +404,54 @@ static void bar_append_glyph(char *bar, int *bpos, int cap, const char *glyph, i
     }
 }
 
+void streamer_format_vbar(char *out, size_t cap, int bar_width, double solid_frac, double active_end_frac, int active_lv) {
+    if (!out || cap == 0) return;
+    if (bar_width <= 0) {
+        out[0] = 0;
+        return;
+    }
+    if (solid_frac < 0.0) solid_frac = 0.0;
+    if (solid_frac > 1.0) solid_frac = 1.0;
+    if (active_end_frac < solid_frac) active_end_frac = solid_frac;
+    if (active_end_frac > 1.0) active_end_frac = 1.0;
+    if (active_lv < 0) active_lv = 0;
+    if (active_lv > 8) active_lv = 8;
+
+    int solid_cols = (int)(solid_frac * (double)bar_width + 1e-9);
+    if (solid_cols > bar_width) solid_cols = bar_width;
+    if (solid_cols < 0) solid_cols = 0;
+
+    int total_cols = solid_cols;
+    if (active_end_frac > solid_frac) {
+        total_cols = (int)(active_end_frac * (double)bar_width + 0.5);
+        if (total_cols <= solid_cols && solid_cols < bar_width) {
+            total_cols = solid_cols + 1;
+        }
+        if (total_cols > bar_width) total_cols = bar_width;
+        if (total_cols < solid_cols) total_cols = solid_cols;
+    }
+    int active_cols = total_cols - solid_cols;
+    int rem_cols = bar_width - total_cols;
+
+    static const char *const vbars[9] = {
+        " ",
+        "\xe2\x96\x81", /* ▁ */
+        "\xe2\x96\x82", /* ▂ */
+        "\xe2\x96\x83", /* ▃ */
+        "\xe2\x96\x84", /* ▄ */
+        "\xe2\x96\x85", /* ▅ */
+        "\xe2\x96\x86", /* ▆ */
+        "\xe2\x96\x87", /* ▇ */
+        "\xe2\x96\x88", /* █ */
+    };
+
+    int bpos = 0;
+    bar_append_glyph(out, &bpos, (int)cap, "\xe2\x96\x88", solid_cols); /* █ */
+    bar_append_glyph(out, &bpos, (int)cap, vbars[active_lv], active_cols);
+    bar_append_glyph(out, &bpos, (int)cap, " ", rem_cols);
+    out[bpos] = 0;
+}
+
 void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx,
                                   int chunk_off, int chunk_n, int cur_layer, int n_layers, double chunk_t0) {
     if (!st || !st->tty || total <= 0) return;
@@ -498,42 +546,13 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     if (chunk_end_toks < solid_toks) chunk_end_toks = solid_toks;
     if (chunk_end_toks > (double)total) chunk_end_toks = (double)total;
 
-    int solid_cols = (total > 0 && bar_width > 0) ? (int)((solid_toks * bar_width) / (double)total) : 0;
-    if (solid_cols > bar_width) solid_cols = bar_width;
-    if (solid_cols < 0) solid_cols = 0;
-
-    int total_cols = solid_cols;
-    if (has_active_chunk && total > 0 && bar_width > 0) {
-        total_cols = (int)((chunk_end_toks * bar_width + 0.5) / (double)total);
-        if (total_cols <= solid_cols && solid_cols < bar_width) {
-            total_cols = solid_cols + 1;
-        }
-        if (total_cols > bar_width) total_cols = bar_width;
-        if (total_cols < solid_cols) total_cols = solid_cols;
-    }
-    int active_cols = total_cols - solid_cols;
-    int rem_cols = bar_width - total_cols;
-
-    static const char *const vbars[9] = {
-        " ",
-        "\xe2\x96\x81", /* ▁ */
-        "\xe2\x96\x82", /* ▂ */
-        "\xe2\x96\x83", /* ▃ */
-        "\xe2\x96\x84", /* ▄ */
-        "\xe2\x96\x85", /* ▅ */
-        "\xe2\x96\x86", /* ▆ */
-        "\xe2\x96\x87", /* ▇ */
-        "\xe2\x96\x88", /* █ */
-    };
+    double solid_frac = (total > 0) ? (solid_toks / (double)total) : 0.0;
+    double active_end_frac = (total > 0) ? (chunk_end_toks / (double)total) : 0.0;
 
     const char *bar_bg = st->is_light ? "\033[48;5;254m" : "\033[48;5;236m";
 
     char bar[256];
-    int bpos = 0;
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", solid_cols); /* █ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, vbars[active_lv], active_cols);
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, " ", rem_cols);
-    bar[bpos] = 0;
+    streamer_format_vbar(bar, sizeof bar, bar_width, solid_frac, active_end_frac, active_lv);
 
     streamer_sync_begin(st);
     fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp %s%s\033[49m%s\033[0m\0338",

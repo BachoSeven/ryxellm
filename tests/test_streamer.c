@@ -1566,6 +1566,58 @@ static void test_pp_progress_two_tone_and_layers(void) {
     free(buf);
 }
 
+static void test_streamer_format_vbar(void) {
+    char bar[256];
+    static const char *const vbars[9] = {
+        " ",
+        "\xe2\x96\x81", "\xe2\x96\x82", "\xe2\x96\x83", "\xe2\x96\x84",
+        "\xe2\x96\x85", "\xe2\x96\x86", "\xe2\x96\x87", "\xe2\x96\x88"
+    };
+
+    /* 1. Completed + vertically rising active span (lv = 0..8) + empty remainder */
+    for (int lv = 0; lv <= 8; lv++) {
+        streamer_format_vbar(bar, sizeof bar, 20, 0.25, 0.50, lv);
+        CHECK(utf8_visible_cols(bar, (int)strlen(bar)) == 20);
+        int n_solid = count_substr(bar, "\xe2\x96\x88");
+        int n_rem = count_substr(bar, " ");
+        if (lv == 0) {
+            CHECK(n_solid == 5);
+            CHECK(n_rem == 15);
+        } else if (lv == 8) {
+            CHECK(n_solid == 10);
+            CHECK(n_rem == 10);
+        } else {
+            CHECK(n_solid == 5);
+            CHECK(count_substr(bar, vbars[lv]) == 5);
+            CHECK(n_rem == 10);
+        }
+    }
+
+    /* 2. Sub-column active span still gets at least 1 active col when solid_cols < bar_width */
+    streamer_format_vbar(bar, sizeof bar, 20, 0.25, 0.26, 4);
+    CHECK(utf8_visible_cols(bar, (int)strlen(bar)) == 20);
+    CHECK(count_substr(bar, "\xe2\x96\x88") == 5);
+    CHECK(count_substr(bar, "\xe2\x96\x84") == 1);
+    CHECK(count_substr(bar, " ") == 14);
+
+    /* 3. Edge clamping: out-of-range fractions, levels, inverted active_end, zero width */
+    streamer_format_vbar(bar, sizeof bar, 20, -0.5, 1.5, 99);
+    CHECK(utf8_visible_cols(bar, (int)strlen(bar)) == 20);
+    CHECK(count_substr(bar, "\xe2\x96\x88") == 20);
+
+    streamer_format_vbar(bar, sizeof bar, 20, 0.5, 0.2, -3);
+    CHECK(utf8_visible_cols(bar, (int)strlen(bar)) == 20);
+    CHECK(count_substr(bar, "\xe2\x96\x88") == 10);
+    CHECK(count_substr(bar, " ") == 10);
+
+    streamer_format_vbar(bar, sizeof bar, 20, 1.2, 1.5, 4);
+    CHECK(utf8_visible_cols(bar, (int)strlen(bar)) == 20);
+    CHECK(count_substr(bar, "\xe2\x96\x88") == 20);
+
+    streamer_format_vbar(bar, sizeof bar, 0, 0.5, 0.8, 4);
+    CHECK(bar[0] == '\0');
+}
+
 static void test_live_edit_and_write_diff_preview(void) {
     /* 1. Streaming edit_file: old_text arrives first (red -), then new_text (green + word diff) */
     char *buf = NULL;
@@ -1926,6 +1978,7 @@ int main(void) {
     test_utf8_full_think_wrapping();
     test_think_trim_and_post_think_ws();
     test_pp_progress_two_tone_and_layers();
+    test_streamer_format_vbar();
     test_live_edit_and_write_diff_preview();
     test_themed_tool_rerender_and_refresh();
     test_inkling2_post_tool_think_no_leak();

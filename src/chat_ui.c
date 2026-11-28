@@ -2697,11 +2697,23 @@ void chat_load_bar_init(chat_load_bar *lb, const char *model_path, int enabled) 
     snprintf(lb->model_name, sizeof lb->model_name, "%s", name);
 }
 
-void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
+void chat_load_bar_update_ex(chat_load_bar *lb, double base_pct, double span_pct,
+                             int cur_step, int total_steps, const char *label) {
     if (!lb || !lb->enabled) return;
+    if (base_pct < 0.0) base_pct = 0.0;
+    if (base_pct > 100.0) base_pct = 100.0;
+    if (span_pct < 0.0) span_pct = 0.0;
+    double step_frac = 0.0;
+    if (total_steps > 0) {
+        step_frac = (double)cur_step / (double)total_steps;
+        if (step_frac < 0.0) step_frac = 0.0;
+        if (step_frac > 1.0) step_frac = 1.0;
+    }
+    int pct = (int)(base_pct + span_pct * step_frac + 0.5);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     if (pct < lb->last_pct) pct = lb->last_pct;
+
     const char *lbl = (label && *label) ? label : "loading";
     double tn = now();
     int stage_changed = (strncmp(lb->last_label, lbl, 6) != 0);
@@ -2723,17 +2735,27 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
         }
     }
     char bar[128];
-    int bpos = 0;
-    int filled = (bar_width > 0) ? (pct * bar_width) / 100 : 0;
-    if (filled < 0) filled = 0;
-    if (filled > bar_width) filled = bar_width;
-    for (int i = 0; i < filled; i++) {
-        bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x88;
+    if (bar_width <= 0) {
+        bar[0] = 0;
+    } else if (span_pct > 0.0 && total_steps > 0) {
+        double eff_base = base_pct;
+        if (lb->last_pct >= 0 && eff_base < (double)lb->last_pct && pct == lb->last_pct) {
+            eff_base = (double)lb->last_pct;
+        }
+        double active_end = eff_base + span_pct;
+        if (active_end > 100.0) active_end = 100.0;
+        int lv = (cur_step * 8) / total_steps;
+        streamer_format_vbar(bar, sizeof bar, bar_width, eff_base / 100.0, active_end / 100.0, lv);
+    } else {
+        double eff_base = base_pct;
+        if (lb->last_pct >= 0 && eff_base < (double)lb->last_pct) eff_base = (double)lb->last_pct;
+        double exact_cols = (eff_base / 100.0) * (double)bar_width;
+        double solid = floor(exact_cols);
+        int lv = (int)((exact_cols - solid) * 8.0);
+        double solid_frac = solid / (double)bar_width;
+        double active_end_frac = (lv > 0) ? (solid + 1.0) / (double)bar_width : solid_frac;
+        streamer_format_vbar(bar, sizeof bar, bar_width, solid_frac, active_end_frac, lv);
     }
-    for (int i = filled; i < bar_width; i++) {
-        bar[bpos++] = ' ';
-    }
-    bar[bpos] = 0;
     const char *bar_bg = streamer_detect_light_theme() ? "\033[48;5;254m" : "\033[48;5;236m";
 
     fprintf(stdout, "\r\033[2K\033[2m%s%s%s\033[49m%s\033[0m"
@@ -2743,6 +2765,10 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
     lb->last_pct = pct;
     lb->t_last = tn;
     snprintf(lb->last_label, sizeof lb->last_label, "%s", lbl);
+}
+
+void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
+    chat_load_bar_update_ex(lb, (double)pct, 0.0, 0, 0, label);
 }
 
 void chat_load_bar_clear(chat_load_bar *lb) {
@@ -2759,13 +2785,16 @@ void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total)
     if (frac < 0.0) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
     if (!strcmp(stage, "gguf")) {
-        chat_load_bar_update(lb, (int)(frac * 6.0 + 0.5), "reading gguf");
+        chat_load_bar_update_ex(lb, frac * 6.0, 0.0, 0, 0, "reading gguf");
     } else if (!strcmp(stage, "alloc")) {
-        chat_load_bar_update(lb, 6 + (int)(frac * 6.0 + 0.5), "allocating slabs");
+        chat_load_bar_update_ex(lb, 6.0 + frac * 6.0, 0.0, 0, 0, "allocating slabs");
     } else if (!strcmp(stage, "repack")) {
-        chat_load_bar_update(lb, 12 + (int)(frac * 48.0 + 0.5), "repacking weights");
+        char lbl[64];
+        if (total > 1) snprintf(lbl, sizeof lbl, "repacking weights %zu/%zu", cur, total);
+        else           snprintf(lbl, sizeof lbl, "repacking weights");
+        chat_load_bar_update_ex(lb, 12.0 + frac * 48.0, 0.0, 0, 0, lbl);
     } else if (!strcmp(stage, "vectors")) {
-        chat_load_bar_update(lb, 60 + (int)(frac * 4.0 + 0.5), "copying vectors");
+        chat_load_bar_update_ex(lb, 60.0 + frac * 4.0, 0.0, 0, 0, "copying vectors");
     }
 }
 
@@ -2781,13 +2810,14 @@ static void chat_load_sys_cb(void *user, int cur_layer, int n_layers) {
     if (!st || !st->lb || !st->lb->enabled || n_layers <= 0) return;
     if (cur_layer <= st->prev_layer && st->prev_layer > 0) st->chunks_done++;
     st->prev_layer = cur_layer;
-    int denom = st->n_chunks * n_layers;
-    double frac = (denom > 0) ? ((double)(st->chunks_done * n_layers + cur_layer) / (double)denom) : 1.0;
-    if (frac < 0.0) frac = 0.0;
-    if (frac > 1.0) frac = 1.0;
+    int n_chunks = (st->n_chunks > 0) ? st->n_chunks : 1;
+    double span = 20.0 / (double)n_chunks;
+    double base = 80.0 + (double)st->chunks_done * span;
+    if (base > 100.0) base = 100.0;
+    if (base + span > 100.0) span = 100.0 - base;
     char lbl[32];
     snprintf(lbl, sizeof lbl, "sys prompt %d/%d", cur_layer, n_layers);
-    chat_load_bar_update(st->lb, 80 + (int)(frac * 20.0 + 0.5), lbl);
+    chat_load_bar_update_ex(st->lb, base, span, cur_layer, n_layers, lbl);
 }
 
 int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
