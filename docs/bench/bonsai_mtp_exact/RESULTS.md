@@ -66,3 +66,11 @@ speedup or end-to-end gain is claimed. Raw samples: `norm_reuse.csv`.
 [Sequential TG512 comparison](e2e/RESULTS.md): baseline median 24.65 tok/s,
 optimized 24.38 tok/s (-1.1%). No end-to-end win measured; complete captured
 reasoning/content matched for the final pair.
+
+## Next candidate after measurement
+
+[Verification bandwidth diagnostic](verify_roofline/RESULTS.md) recommends
+measuring an8row x4token PTQ kernel before compact repacking. Two serial
+synthetic runs put n4 at72–81GB/s effective weight bandwidth versus113–118GB/s
+for read-only scans, with vector stack traffic in the current four-token path.
+No candidate implementation or end-to-end gain is claimed.
