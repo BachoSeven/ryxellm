@@ -48,6 +48,10 @@ Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`Inkling-2-Mini-IQ
 
 ### Ternary Bonsai 2.5 27B (`qwen35`, `PTQ1_0`)
 
+Latest exact-projection MTP TG512 comparison: baseline **24.65 tok/s**, optimized **24.38 tok/s** (-1.1%; no measured end-to-end gain). Complete reasoning/answer text matched for the captured pair. See [results and configuration](docs/bench/bonsai_mtp_exact/e2e/RESULTS.md).
+
+![Bonsai TG512 exact-projection comparison](docs/bench/bonsai_mtp_exact/e2e/tg512_compare.png)
+
 Supports `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` (5,933.5 MiB packed / 6,490.0 MiB repacked) with 8-row repacked 2-bit ternary weights (`repack_ptq1_0`), explicit signed block Walsh-Hadamard transforms, inverse embedding lookup, grouped GDN output projection (`gdn_v_grouped`), **CPU AVX-VNNI `Q8` decode** (`dot8_ptq1_0`/`dot16_ptq1_0`), **Intel Arc GPU XMX prefill** (`gemm_ptq1_0_f16_xmx_slm64` / `gemm_ptq1_0_f32_xmx_slm64` + `hadamard_f16` / `hadamard_f32`), and **NextN MTP** (`--mtp`, 1-layer predictor). Vision encoding for Bonsai is not supported.
 
 Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`-t 10 --reps 3 --depth 0`, median of 3):

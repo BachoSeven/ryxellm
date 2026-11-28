@@ -1,0 +1,80 @@
+{
+  "runs": {
+    "base1": {
+      "backend": "lfmolith-mtp",
+      "commit": "f19d205",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "45.28",
+      "tg_tps": "24.65",
+      "wall_s": "20.77",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    },
+    "optimized1": {
+      "backend": "lfmolith-mtp",
+      "commit": "8e3c308",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "44.53",
+      "tg_tps": "24.36",
+      "wall_s": "21.01",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    },
+    "base2": {
+      "backend": "lfmolith-mtp",
+      "commit": "f19d205",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "45.05",
+      "tg_tps": "24.88",
+      "wall_s": "20.58",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    },
+    "optimized2": {
+      "backend": "lfmolith-mtp",
+      "commit": "8e3c308",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "44.94",
+      "tg_tps": "24.4",
+      "wall_s": "20.98",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    },
+    "base3": {
+      "backend": "lfmolith-mtp",
+      "commit": "f19d205",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "43.61",
+      "tg_tps": "24.59",
+      "wall_s": "20.82",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    }
+  },
+  "complete_response_equal": true,
+  "baseline_response_sha256": "04b7ca29245283f87dcfc68e65414350185e89747218317b7d20a3e4ad4c2c58",
+  "optimized_response_sha256": "04b7ca29245283f87dcfc68e65414350185e89747218317b7d20a3e4ad4c2c58",
+  "baseline_median_tps": 24.65,
+  "optimized_median_tps": 24.38,
+  "change_percent": -1.0953346855983703
+}

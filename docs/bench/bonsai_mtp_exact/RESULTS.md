@@ -60,3 +60,9 @@ Ten-thread preparation improves ~39–53%; one-thread gains are only ~2–3%,
 inside the plan's 5% promotion threshold. CPU Bonsai reuse removes deterministic
 redundant work without changing arithmetic, but no significant single-thread
 speedup or end-to-end gain is claimed. Raw samples: `norm_reuse.csv`.
+
+## End-to-end qualification
+
+[Sequential TG512 comparison](e2e/RESULTS.md): baseline median 24.65 tok/s,
+optimized 24.38 tok/s (-1.1%). No end-to-end win measured; complete captured
+reasoning/content matched for the final pair.

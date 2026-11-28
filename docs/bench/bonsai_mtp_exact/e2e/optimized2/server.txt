@@ -1,0 +1,4 @@
+lfmolith serve listening on http://127.0.0.1:18080/v1 (model: Ternary-Bonsai-2.5-27B-PTQ1_0-mtp, kernel: vnni, 10 threads, ctx: 2048, think: on, mtp: on)
+[serve] POST /v1/chat/completions 200 (stream, pp 105+0 cached @ 44.9 tok/s, tg 512 @ 24.4 tok/s, ctx 617/2048, mtp 352/402 (87.6%))
+
+lfmolith serve shutting down.

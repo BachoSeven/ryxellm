@@ -1,0 +1,2 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+lfmolith-mtp,8e3c308,Bonsai-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,105,512,44.53,24.36,21.01,512,2048,1
