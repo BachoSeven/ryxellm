@@ -125,7 +125,7 @@ static void usage_run(FILE *f) {
         "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
         "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
         "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 5)\n"
-        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: 6)\n"
+        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: 2*mtp-draft, or 6)\n"
         "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
         "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
@@ -173,7 +173,7 @@ static void usage_chat(FILE *f) {
         "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
         "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
         "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 5)\n"
-        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: 6)\n"
+        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: 2*mtp-draft, or 6)\n"
         "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
         "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
@@ -499,7 +499,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .model_name = NULL,
         .ngram = 0,
         .ngram_n = 5,
-        .ngram_draft = 6,
+        .ngram_draft = 0,
         .mtp = 0,
         .mtp_explicit = 0,
         .mtp_draft = 0,
@@ -1084,10 +1084,10 @@ static int cmd_run(lfm_model *m, const opts *o) {
     float *conv_snaps = NULL;
     size_t conv_bytes = 0;
     int spec_alloc_slots = 0;
-    int max_draft = o->ngram_draft > 0 ? o->ngram_draft : 6;
-    if (max_draft > 15) max_draft = 15;
     int max_mtp = mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0;
     if (max_mtp > 15) max_mtp = 15;
+    int max_draft = o->ngram_draft > 0 ? o->ngram_draft : (max_mtp > 0 ? 2 * max_mtp : 6);
+    if (max_draft > 15) max_draft = 15;
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
     int ngram = o->ngram_n > 0 ? o->ngram_n : 5;
 
