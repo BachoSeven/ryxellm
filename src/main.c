@@ -1134,7 +1134,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
         if (K <= 0 && mtp_on) {
             int rem = o->n - gen;
             int lim = max_mtp < rem ? max_mtp : rem;
-            float p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
+            float p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : 0.0f;
             K = lfm_mtp_draft(s, tok, lim, p_min, drafts);
             used_mtp = 1;
         }

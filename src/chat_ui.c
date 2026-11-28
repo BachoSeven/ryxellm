@@ -398,6 +398,9 @@ typedef struct {
     term_line_tracker lines;
     lfm_think_cfg think_cfg;
     int ngram, mtp;
+    int ngram_n, ngram_draft;
+    int mtp_draft;
+    float mtp_p_min;
     const lfm_chat_fmt *fmt;
     chat_streamer st;
 } chat_renderer;
@@ -406,6 +409,9 @@ typedef struct {
     chat_log log;
     chat_renderer r;
     int ngram, mtp;
+    int ngram_n, ngram_draft;
+    int mtp_draft;
+    float mtp_p_min;
     int32_t *tok_hist;
     int tok_hist_len;
     int tok_hist_cap;
@@ -593,9 +599,20 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
         tools_lbl = " · tools: write";
     }
     snprintf(sess_buf, sizeof sess_buf, "think %s%s", th_buf, tools_lbl);
-    snprintf(disp_buf, sizeof disp_buf, "%s%s%s", display_mode_name(r->mode),
-             r->mtp ? " · mtp" : (r->ngram ? " · ngram" : ""),
+    snprintf(disp_buf, sizeof disp_buf, "%s%s", display_mode_name(r->mode),
              r->has_vision ? " · vis" : "");
+
+    char mtp_buf[64], ngram_buf[64];
+    if (r->mtp) {
+        snprintf(mtp_buf, sizeof mtp_buf, "on (k=%d, p_min=%g)", r->mtp_draft, r->mtp_p_min);
+    } else {
+        snprintf(mtp_buf, sizeof mtp_buf, "off");
+    }
+    if (r->ngram) {
+        snprintf(ngram_buf, sizeof ngram_buf, "on (n=%d, d=%d)", r->ngram_n, r->ngram_draft);
+    } else {
+        snprintf(ngram_buf, sizeof ngram_buf, "off");
+    }
 
     const char *kern = g_chat_ctx && g_chat_ctx->e ? lfm_engine_kernel(g_chat_ctx->e) : "cpu";
     int nthr = g_chat_ctx && g_chat_ctx->e ? lfm_engine_threads(g_chat_ctx->e) : 1;
@@ -604,6 +621,7 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
     card_print_row(inner_w, "Engine", eng_buf, "Context", ctx_buf);
     card_print_row(inner_w, "Sampling", samp_buf, "Penalty", pen_buf);
     card_print_row(inner_w, "Session", sess_buf, "Display", disp_buf);
+    card_print_row(inner_w, "MTP", mtp_buf, "N-gram", ngram_buf);
 
     fputs("\033[2m╰", stdout);
     for (int i = 0; i < inner_w; i++) fputs("─", stdout);
@@ -2911,6 +2929,11 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     int max_draft = o->ngram_draft > 0 ? o->ngram_draft : (max_mtp > 0 ? 2 * max_mtp : 6);
     if (max_draft > 15) max_draft = 15;
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
+    float mtp_p_min_val = o->mtp_p_min >= 0.0f ? o->mtp_p_min : 0.0f;
+    cs.r.ngram_n = ngram;
+    cs.r.ngram_draft = max_draft;
+    cs.r.mtp_draft = max_mtp;
+    cs.r.mtp_p_min = mtp_p_min_val;
     size_t conv_bytes = 0;
     float *spec_lg = NULL;
     float *conv_snaps = NULL;
@@ -3657,7 +3680,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         turn->wargs.ngram = ngram;
         turn->wargs.max_draft = max_draft;
         turn->wargs.max_mtp = max_mtp;
-        turn->wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
+        turn->wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : 0.0f;
         turn->wargs.line = line;
         turn->wargs.staged_imgs = staged_imgs;
         turn->wargs.n_staged = &turn->n_staged_copy;
