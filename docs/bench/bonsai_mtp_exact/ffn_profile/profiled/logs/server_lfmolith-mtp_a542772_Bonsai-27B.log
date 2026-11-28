@@ -1,0 +1,28 @@
+lfmolith serve listening on http://127.0.0.1:18080/v1 (model: Ternary-Bonsai-2.5-27B-PTQ1_0-mtp, kernel: vnni, 10 threads, ctx: 2048, think: on, mtp: on)
+  decode window: wall_ms=20591.119 emitted=512 cycles=160 full=120 partial=33
+  cycle classes: full_ms=15640.682 partial_ms=4343.844 fallback_ms=606.454 fallback_cycles=7 accepted_prefix: 0:9 1:30 2:20 3:94
+  client phases ms: sampling=13.754 emit=21.183
+  mtp phases ms: draft=2871.284 verify=16988.956 rollback=133.697 accept=0.867 fallback=560.916
+  mtp nested ms: nextn_trunk=1209.933 nextn_head=1616.457 selection=44.408 replay=117.498 commit=0.022 replay_calls=33 replay_tokens=68
+  nextn batch sizes: 1:302 2:17 3:21 4:105
+  ffn detail: role=gate_up n=1 calls=448 matrices=896 in=5120 out=34816 prep_ms=1.145 gemm_ms=224.648 weight_bytes=21212692480
+  ffn detail: role=gate_up n=2 calls=1280 matrices=2560 in=5120 out=34816 prep_ms=6.794 gemm_ms=669.282 weight_bytes=60607692800
+  ffn detail: role=gate_up n=3 calls=1088 matrices=2176 in=5120 out=34816 prep_ms=8.352 gemm_ms=638.409 weight_bytes=51516538880
+  ffn detail: role=gate_up n=4 calls=7424 matrices=14848 in=5120 out=34816 prep_ms=55.958 gemm_ms=5127.209 weight_bytes=351524618240
+  ffn detail: role=down n=1 calls=448 matrices=448 in=17408 out=5120 prep_ms=3.966 gemm_ms=112.428 weight_bytes=10606346240
+  ffn detail: role=down n=2 calls=1280 matrices=1280 in=17408 out=5120 prep_ms=19.755 gemm_ms=329.491 weight_bytes=30303846400
+  ffn detail: role=down n=3 calls=1088 matrices=1088 in=17408 out=5120 prep_ms=20.534 gemm_ms=297.353 weight_bytes=25758269440
+  ffn detail: role=down n=4 calls=7424 matrices=7424 in=17408 out=5120 prep_ms=169.243 gemm_ms=2392.282 weight_bytes=175762309120
+  profile mtp: 160 draft calls, 402 drafted; 153 accept calls, 352 accepted (excluding input token)
+    assistant=0.00 ms  assistant_head=0.00 ms  verify_trunk=16249.94 ms  verify_head=738.39 ms (totals)
+    verify batch sizes: 2:20 3:17 4:116
+    timings are wall time; assistant includes pre-projection and layers; verify trunk includes bookkeeping.
+  profile pp (153 calls, 555 toks, 111.03 ms/call):
+    mm_ffn= 63.64 ms (57.3%)  mm_conv=21.49 ms (19.4%)  mm_attn= 6.62 ms ( 6.0%)  head= 4.83 ms ( 4.3%)
+    attn_g=  2.83 ms ( 2.5%)  attn_sw= 0.00 ms ( 0.0%)  conv= 8.75 ms  qk= 0.22 ms  down= 1.19 ms  norm= 0.34 ms
+  profile tg (7 calls, 7 toks, 80.12 ms/call):
+    mm_ffn= 48.90 ms (61.0%)  mm_conv=16.44 ms (20.5%)  mm_attn= 4.83 ms ( 6.0%)  head= 3.67 ms ( 4.6%)
+    attn_g=  1.04 ms ( 1.3%)  attn_sw= 0.00 ms ( 0.0%)  conv= 4.27 ms  qk= 0.10 ms  down= 0.40 ms  norm= 0.09 ms
+[serve] POST /v1/chat/completions 200 (stream, pp 105+0 cached @ 45.1 tok/s, tg 512 @ 24.8 tok/s, ctx 617/2048, mtp 352/402 (87.6%))
+
+lfmolith serve shutting down.

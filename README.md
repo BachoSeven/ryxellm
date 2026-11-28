@@ -143,7 +143,7 @@ and client sampling/emission. Counters reset after prefill. Bonsai CPU FFN diagn
 from pooled GEMM by batch size (1–16), with shapes and logical weight bytes.
 Nested timings are
 subsets of API totals and must not be added twice; profiling adds overhead.
-`--no-profile` is the default. [Bonsai TG512 phase profile](docs/bench/bonsai_mtp_exact/phase_profile/RESULTS.md) attributes 82.6% of decode time to target verification and about 48.9% to target FFN projections; profiling overhead was approximately 0.95% in one bracketed comparison.
+`--no-profile` is the default. [Bonsai TG512 phase profile](docs/bench/bonsai_mtp_exact/phase_profile/RESULTS.md) attributes 82.6% of decode time to target verification and about 48.9% to target FFN projections; profiling overhead was approximately 0.95% in one bracketed comparison. The [detailed FFN split](docs/bench/bonsai_mtp_exact/ffn_profile/RESULTS.md) attributes 32.34% to gate/up pooled GEMM, 15.21% to down pooled GEMM, and only 1.39% to preparation.
 
 ### OpenAI-Compatible Server (`lfmolith serve`)
 
@@ -188,7 +188,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 807,013, `test_gguf`: 89, `test_tok`: 62, `test_engine`: 1,506, `test_reference`: 6, `test_tools`: 237, `test_streamer`: 268, `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
+| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 819,349 `test_gguf`: 89, `test_tok`: 62, `test_engine`: 1,813 `test_reference`: 6, `test_tools`: 380 `test_streamer`: 1,021 `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
 
 ## Notes & License
 

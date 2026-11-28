@@ -97,3 +97,10 @@ and register-pressure benefit. Production code remains unchanged.
 Target FFN projections account for approximately48.9% of decode. Captured
 reasoning/content and acceptance match all controls; estimated profiling overhead
 is0.95%. Next measurement should separate FFN gate/up/down and preparation/GEMM.
+
+## Detailed FFN profile
+
+[Matched gate/up/down profiling](ffn_profile/RESULTS.md): gate/up pooled GEMM
+32.34% of decode, down pooled GEMM 15.21%, combined preparation only 1.39%.
+Four-token grouped gate/up GEMM alone is 24.90% and is the next measurement
+target. Complete captured outputs and acceptance match all controls.

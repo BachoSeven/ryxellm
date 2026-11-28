@@ -1,0 +1,50 @@
+{
+  "revision": "a542772",
+  "runs": {
+    "control1": {
+      "backend": "lfmolith-mtp",
+      "commit": "a542772",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "45.77",
+      "tg_tps": "24.89",
+      "wall_s": "20.57",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    },
+    "profiled": {
+      "backend": "lfmolith-mtp",
+      "commit": "a542772",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "45.12",
+      "tg_tps": "24.87",
+      "wall_s": "20.59",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    },
+    "control2": {
+      "backend": "lfmolith-mtp",
+      "commit": "a542772",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "44.59",
+      "tg_tps": "24.88",
+      "wall_s": "20.58",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    }
+  },
+  "complete_response_equal": true,
+  "response_sha256": "04b7ca29245283f87dcfc68e65414350185e89747218317b7d20a3e4ad4c2c58",
+  "profile_time_overhead_percent": 0.060313630880570734
+}
