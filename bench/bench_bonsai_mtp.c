@@ -593,6 +593,276 @@ static void gemm16_ptq1_0_4_pf(int nb32, const uint8_t *wqs0, const uint16_t *wd
         _mm256_storeu_ps(y + (size_t)t * ldy + 8, sum1[t]);
     }
 }
+
+#ifndef RP_PF_BLK
+#define RP_PF_BLK 12
+#endif
+
+__attribute__((noinline))
+static void gemm16_ptq1_0_4_cand1(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                                  const uint8_t *wqs1, const uint16_t *wd1,
+                                  const block_q8 *a, int astride, float *y, int ldy) {
+    const int nb128 = nb32 / 4;
+    const __m256i m2 = _mm256_set1_epi8(3);
+    __m256 sum0[4], sum1[4];
+    for (int t = 0; t < 4; t++) { sum0[t] = _mm256_setzero_ps(); sum1[t] = _mm256_setzero_ps(); }
+    const block_q8 *a0 = a, *a1 = a + astride, *a2 = a + 2 * astride, *a3 = a + 3 * astride;
+    for (int b128 = 0; b128 < nb128; b128++) {
+        __m256 bsum00 = _mm256_setzero_ps(), bsum01 = _mm256_setzero_ps(), bsum02 = _mm256_setzero_ps(), bsum03 = _mm256_setzero_ps();
+        __m256 bsum10 = _mm256_setzero_ps(), bsum11 = _mm256_setzero_ps(), bsum12 = _mm256_setzero_ps(), bsum13 = _mm256_setzero_ps();
+        if ((b128 & 1) == 0) {
+            _mm_prefetch((const char *)(wd0 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
+            _mm_prefetch((const char *)(wd1 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
+        }
+        for (int s = 0; s < 4; s++) {
+            int b = b128 * 4 + s;
+            const uint8_t *qs0 = wqs0 + (size_t)b * 64, *qs1 = wqs1 + (size_t)b * 64;
+            _mm_prefetch((const char *)(qs0 + RP_PF_BLK * 64), _MM_HINT_T0);
+            _mm_prefetch((const char *)(qs1 + RP_PF_BLK * 64), _MM_HINT_T0);
+            const int8_t *qa0 = a0[b].qs, *qa1 = a1[b].qs, *qa2 = a2[b].qs, *qa3 = a3[b].qs;
+            __m256i ac00 = _mm256_set1_epi32(-(int32_t)a0[b].sigma), ac10 = ac00;
+            __m256i ac01 = _mm256_set1_epi32(-(int32_t)a1[b].sigma), ac11 = ac01;
+            __m256i ac02 = _mm256_set1_epi32(-(int32_t)a2[b].sigma), ac12 = ac02;
+            __m256i ac03 = _mm256_set1_epi32(-(int32_t)a3[b].sigma), ac13 = ac03;
+
+            __m256i p0 = _mm256_loadu_si256((const __m256i *)qs0);
+            __m256i p1 = _mm256_loadu_si256((const __m256i *)qs1);
+            for (int k = 0; k < 4; k++) {
+                int off = k * 8;
+                __m256i q0 = _mm256_set1_epi32(sw_load_i32(qa0 + off));
+                __m256i q1 = _mm256_set1_epi32(sw_load_i32(qa1 + off));
+                __m256i q2 = _mm256_set1_epi32(sw_load_i32(qa2 + off));
+                __m256i q3 = _mm256_set1_epi32(sw_load_i32(qa3 + off));
+                __m256i u0 = _mm256_and_si256(k ? _mm256_srli_epi16(p0, k * 2) : p0, m2);
+                ac00 = sw_dp_u8_i8(ac00, u0, q0);
+                ac01 = sw_dp_u8_i8(ac01, u0, q1);
+                ac02 = sw_dp_u8_i8(ac02, u0, q2);
+                ac03 = sw_dp_u8_i8(ac03, u0, q3);
+                __m256i u1 = _mm256_and_si256(k ? _mm256_srli_epi16(p1, k * 2) : p1, m2);
+                ac10 = sw_dp_u8_i8(ac10, u1, q0);
+                ac11 = sw_dp_u8_i8(ac11, u1, q1);
+                ac12 = sw_dp_u8_i8(ac12, u1, q2);
+                ac13 = sw_dp_u8_i8(ac13, u1, q3);
+            }
+            p0 = _mm256_loadu_si256((const __m256i *)(qs0 + 32));
+            p1 = _mm256_loadu_si256((const __m256i *)(qs1 + 32));
+            for (int k = 0; k < 4; k++) {
+                int off = k * 8 + 4;
+                __m256i q0 = _mm256_set1_epi32(sw_load_i32(qa0 + off));
+                __m256i q1 = _mm256_set1_epi32(sw_load_i32(qa1 + off));
+                __m256i q2 = _mm256_set1_epi32(sw_load_i32(qa2 + off));
+                __m256i q3 = _mm256_set1_epi32(sw_load_i32(qa3 + off));
+                __m256i u0 = _mm256_and_si256(k ? _mm256_srli_epi16(p0, k * 2) : p0, m2);
+                ac00 = sw_dp_u8_i8(ac00, u0, q0);
+                ac01 = sw_dp_u8_i8(ac01, u0, q1);
+                ac02 = sw_dp_u8_i8(ac02, u0, q2);
+                ac03 = sw_dp_u8_i8(ac03, u0, q3);
+                __m256i u1 = _mm256_and_si256(k ? _mm256_srli_epi16(p1, k * 2) : p1, m2);
+                ac10 = sw_dp_u8_i8(ac10, u1, q0);
+                ac11 = sw_dp_u8_i8(ac11, u1, q1);
+                ac12 = sw_dp_u8_i8(ac12, u1, q2);
+                ac13 = sw_dp_u8_i8(ac13, u1, q3);
+            }
+            __m256 d0 = _mm256_set1_ps(a0[b].d), d1 = _mm256_set1_ps(a1[b].d);
+            __m256 d2 = _mm256_set1_ps(a2[b].d), d3 = _mm256_set1_ps(a3[b].d);
+            bsum00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac00), d0, bsum00);
+            bsum01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac01), d1, bsum01);
+            bsum02 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac02), d2, bsum02);
+            bsum03 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac03), d3, bsum03);
+            bsum10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac10), d0, bsum10);
+            bsum11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac11), d1, bsum11);
+            bsum12 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac12), d2, bsum12);
+            bsum13 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac13), d3, bsum13);
+        }
+        __m256 w0 = sw_load_f16x8(wd0 + (size_t)b128 * 8), w1 = sw_load_f16x8(wd1 + (size_t)b128 * 8);
+        sum0[0] = _mm256_fmadd_ps(bsum00, w0, sum0[0]); sum1[0] = _mm256_fmadd_ps(bsum10, w1, sum1[0]);
+        sum0[1] = _mm256_fmadd_ps(bsum01, w0, sum0[1]); sum1[1] = _mm256_fmadd_ps(bsum11, w1, sum1[1]);
+        sum0[2] = _mm256_fmadd_ps(bsum02, w0, sum0[2]); sum1[2] = _mm256_fmadd_ps(bsum12, w1, sum1[2]);
+        sum0[3] = _mm256_fmadd_ps(bsum03, w0, sum0[3]); sum1[3] = _mm256_fmadd_ps(bsum13, w1, sum1[3]);
+    }
+    for (int t = 0; t < 4; t++) {
+        _mm256_storeu_ps(y + (size_t)t * ldy, sum0[t]);
+        _mm256_storeu_ps(y + (size_t)t * ldy + 8, sum1[t]);
+    }
+}
+
+__attribute__((noinline))
+static void gemm16_ptq1_0_4_cand2(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                                  const uint8_t *wqs1, const uint16_t *wd1,
+                                  const block_q8 *a, int astride, float *y, int ldy) {
+    const int nb128 = nb32 / 4;
+    const __m256i m2 = _mm256_set1_epi8(3);
+    __m256 sum0[4], sum1[4];
+    for (int t = 0; t < 4; t++) { sum0[t] = _mm256_setzero_ps(); sum1[t] = _mm256_setzero_ps(); }
+    const block_q8 *a0 = a, *a1 = a + astride, *a2 = a + 2 * astride, *a3 = a + 3 * astride;
+    for (int b128 = 0; b128 < nb128; b128++) {
+        __m256 bsum00 = _mm256_setzero_ps(), bsum01 = _mm256_setzero_ps(), bsum02 = _mm256_setzero_ps(), bsum03 = _mm256_setzero_ps();
+        __m256 bsum10 = _mm256_setzero_ps(), bsum11 = _mm256_setzero_ps(), bsum12 = _mm256_setzero_ps(), bsum13 = _mm256_setzero_ps();
+        if ((b128 & 1) == 0) {
+            _mm_prefetch((const char *)(wd0 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
+            _mm_prefetch((const char *)(wd1 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
+        }
+        for (int s = 0; s < 4; s++) {
+            int b = b128 * 4 + s;
+            const uint8_t *qs0 = wqs0 + (size_t)b * 64, *qs1 = wqs1 + (size_t)b * 64;
+            _mm_prefetch((const char *)(qs0 + RP_PF_BLK * 64), _MM_HINT_T0);
+            _mm_prefetch((const char *)(qs1 + RP_PF_BLK * 64), _MM_HINT_T0);
+            const int8_t *qa0 = a0[b].qs, *qa1 = a1[b].qs, *qa2 = a2[b].qs, *qa3 = a3[b].qs;
+            __m256i ac00 = _mm256_set1_epi32(-(int32_t)a0[b].sigma), ac10 = ac00;
+            __m256i ac01 = _mm256_set1_epi32(-(int32_t)a1[b].sigma), ac11 = ac01;
+            __m256i ac02 = _mm256_set1_epi32(-(int32_t)a2[b].sigma), ac12 = ac02;
+            __m256i ac03 = _mm256_set1_epi32(-(int32_t)a3[b].sigma), ac13 = ac03;
+
+            __m256i p0 = _mm256_loadu_si256((const __m256i *)qs0);
+            __m256i p1 = _mm256_loadu_si256((const __m256i *)qs1);
+            for (int k = 0; k < 4; k++) {
+                int off = k * 8;
+                __m256i u0 = _mm256_and_si256(k ? _mm256_srli_epi16(p0, k * 2) : p0, m2);
+                __m256i u1 = _mm256_and_si256(k ? _mm256_srli_epi16(p1, k * 2) : p1, m2);
+                __m256i q = _mm256_set1_epi32(sw_load_i32(qa0 + off));
+                ac00 = sw_dp_u8_i8(ac00, u0, q); ac10 = sw_dp_u8_i8(ac10, u1, q);
+                q = _mm256_set1_epi32(sw_load_i32(qa1 + off));
+                ac01 = sw_dp_u8_i8(ac01, u0, q); ac11 = sw_dp_u8_i8(ac11, u1, q);
+                q = _mm256_set1_epi32(sw_load_i32(qa2 + off));
+                ac02 = sw_dp_u8_i8(ac02, u0, q); ac12 = sw_dp_u8_i8(ac12, u1, q);
+                q = _mm256_set1_epi32(sw_load_i32(qa3 + off));
+                ac03 = sw_dp_u8_i8(ac03, u0, q); ac13 = sw_dp_u8_i8(ac13, u1, q);
+            }
+            p0 = _mm256_loadu_si256((const __m256i *)(qs0 + 32));
+            p1 = _mm256_loadu_si256((const __m256i *)(qs1 + 32));
+            for (int k = 0; k < 4; k++) {
+                int off = k * 8 + 4;
+                __m256i u0 = _mm256_and_si256(k ? _mm256_srli_epi16(p0, k * 2) : p0, m2);
+                __m256i u1 = _mm256_and_si256(k ? _mm256_srli_epi16(p1, k * 2) : p1, m2);
+                __m256i q = _mm256_set1_epi32(sw_load_i32(qa0 + off));
+                ac00 = sw_dp_u8_i8(ac00, u0, q); ac10 = sw_dp_u8_i8(ac10, u1, q);
+                q = _mm256_set1_epi32(sw_load_i32(qa1 + off));
+                ac01 = sw_dp_u8_i8(ac01, u0, q); ac11 = sw_dp_u8_i8(ac11, u1, q);
+                q = _mm256_set1_epi32(sw_load_i32(qa2 + off));
+                ac02 = sw_dp_u8_i8(ac02, u0, q); ac12 = sw_dp_u8_i8(ac12, u1, q);
+                q = _mm256_set1_epi32(sw_load_i32(qa3 + off));
+                ac03 = sw_dp_u8_i8(ac03, u0, q); ac13 = sw_dp_u8_i8(ac13, u1, q);
+            }
+            __m256 d0 = _mm256_set1_ps(a0[b].d), d1 = _mm256_set1_ps(a1[b].d);
+            __m256 d2 = _mm256_set1_ps(a2[b].d), d3 = _mm256_set1_ps(a3[b].d);
+            bsum00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac00), d0, bsum00);
+            bsum01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac01), d1, bsum01);
+            bsum02 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac02), d2, bsum02);
+            bsum03 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac03), d3, bsum03);
+            bsum10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac10), d0, bsum10);
+            bsum11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac11), d1, bsum11);
+            bsum12 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac12), d2, bsum12);
+            bsum13 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac13), d3, bsum13);
+        }
+        __m256 w0 = sw_load_f16x8(wd0 + (size_t)b128 * 8), w1 = sw_load_f16x8(wd1 + (size_t)b128 * 8);
+        sum0[0] = _mm256_fmadd_ps(bsum00, w0, sum0[0]); sum1[0] = _mm256_fmadd_ps(bsum10, w1, sum1[0]);
+        sum0[1] = _mm256_fmadd_ps(bsum01, w0, sum0[1]); sum1[1] = _mm256_fmadd_ps(bsum11, w1, sum1[1]);
+        sum0[2] = _mm256_fmadd_ps(bsum02, w0, sum0[2]); sum1[2] = _mm256_fmadd_ps(bsum12, w1, sum1[2]);
+        sum0[3] = _mm256_fmadd_ps(bsum03, w0, sum0[3]); sum1[3] = _mm256_fmadd_ps(bsum13, w1, sum1[3]);
+    }
+    for (int t = 0; t < 4; t++) {
+        _mm256_storeu_ps(y + (size_t)t * ldy, sum0[t]);
+        _mm256_storeu_ps(y + (size_t)t * ldy + 8, sum1[t]);
+    }
+}
+
+__attribute__((noinline))
+static void gemm16_ptq1_0_4_cand3(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                                  const uint8_t *wqs1, const uint16_t *wd1,
+                                  const block_q8 *a, int astride, float *y, int ldy) {
+    const int nb128 = nb32 / 4;
+    const __m256i m2 = _mm256_set1_epi8(3);
+    __m256 sum0[4], sum1[4];
+    for (int t = 0; t < 4; t++) { sum0[t] = _mm256_setzero_ps(); sum1[t] = _mm256_setzero_ps(); }
+    const block_q8 *a0 = a, *a1 = a + astride, *a2 = a + 2 * astride, *a3 = a + 3 * astride;
+    for (int b128 = 0; b128 < nb128; b128++) {
+        if ((b128 & 1) == 0) {
+            _mm_prefetch((const char *)(wd0 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
+            _mm_prefetch((const char *)(wd1 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
+        }
+        __m256 bsum00 = _mm256_setzero_ps(), bsum01 = _mm256_setzero_ps(), bsum02 = _mm256_setzero_ps(), bsum03 = _mm256_setzero_ps();
+        for (int s = 0; s < 4; s++) {
+            int b = b128 * 4 + s;
+            const uint8_t *qs0 = wqs0 + (size_t)b * 64;
+            _mm_prefetch((const char *)(qs0 + RP_PF_BLK * 64), _MM_HINT_T0);
+            const int8_t *qa0 = a0[b].qs, *qa1 = a1[b].qs, *qa2 = a2[b].qs, *qa3 = a3[b].qs;
+            __m256i ac0 = _mm256_set1_epi32(-(int32_t)a0[b].sigma);
+            __m256i ac1 = _mm256_set1_epi32(-(int32_t)a1[b].sigma);
+            __m256i ac2 = _mm256_set1_epi32(-(int32_t)a2[b].sigma);
+            __m256i ac3 = _mm256_set1_epi32(-(int32_t)a3[b].sigma);
+            __m256i p = _mm256_loadu_si256((const __m256i *)qs0);
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8;
+                ac0 = sw_dp_u8_i8(ac0, u, _mm256_set1_epi32(sw_load_i32(qa0 + off)));
+                ac1 = sw_dp_u8_i8(ac1, u, _mm256_set1_epi32(sw_load_i32(qa1 + off)));
+                ac2 = sw_dp_u8_i8(ac2, u, _mm256_set1_epi32(sw_load_i32(qa2 + off)));
+                ac3 = sw_dp_u8_i8(ac3, u, _mm256_set1_epi32(sw_load_i32(qa3 + off)));
+            }
+            p = _mm256_loadu_si256((const __m256i *)(qs0 + 32));
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8 + 4;
+                ac0 = sw_dp_u8_i8(ac0, u, _mm256_set1_epi32(sw_load_i32(qa0 + off)));
+                ac1 = sw_dp_u8_i8(ac1, u, _mm256_set1_epi32(sw_load_i32(qa1 + off)));
+                ac2 = sw_dp_u8_i8(ac2, u, _mm256_set1_epi32(sw_load_i32(qa2 + off)));
+                ac3 = sw_dp_u8_i8(ac3, u, _mm256_set1_epi32(sw_load_i32(qa3 + off)));
+            }
+            bsum00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac0), _mm256_set1_ps(a0[b].d), bsum00);
+            bsum01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac1), _mm256_set1_ps(a1[b].d), bsum01);
+            bsum02 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac2), _mm256_set1_ps(a2[b].d), bsum02);
+            bsum03 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac3), _mm256_set1_ps(a3[b].d), bsum03);
+        }
+        __m256 w0 = sw_load_f16x8(wd0 + (size_t)b128 * 8);
+        sum0[0] = _mm256_fmadd_ps(bsum00, w0, sum0[0]);
+        sum0[1] = _mm256_fmadd_ps(bsum01, w0, sum0[1]);
+        sum0[2] = _mm256_fmadd_ps(bsum02, w0, sum0[2]);
+        sum0[3] = _mm256_fmadd_ps(bsum03, w0, sum0[3]);
+
+        __m256 bsum10 = _mm256_setzero_ps(), bsum11 = _mm256_setzero_ps(), bsum12 = _mm256_setzero_ps(), bsum13 = _mm256_setzero_ps();
+        for (int s = 0; s < 4; s++) {
+            int b = b128 * 4 + s;
+            const uint8_t *qs1 = wqs1 + (size_t)b * 64;
+            _mm_prefetch((const char *)(qs1 + RP_PF_BLK * 64), _MM_HINT_T0);
+            const int8_t *qa0 = a0[b].qs, *qa1 = a1[b].qs, *qa2 = a2[b].qs, *qa3 = a3[b].qs;
+            __m256i ac0 = _mm256_set1_epi32(-(int32_t)a0[b].sigma);
+            __m256i ac1 = _mm256_set1_epi32(-(int32_t)a1[b].sigma);
+            __m256i ac2 = _mm256_set1_epi32(-(int32_t)a2[b].sigma);
+            __m256i ac3 = _mm256_set1_epi32(-(int32_t)a3[b].sigma);
+            __m256i p = _mm256_loadu_si256((const __m256i *)qs1);
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8;
+                ac0 = sw_dp_u8_i8(ac0, u, _mm256_set1_epi32(sw_load_i32(qa0 + off)));
+                ac1 = sw_dp_u8_i8(ac1, u, _mm256_set1_epi32(sw_load_i32(qa1 + off)));
+                ac2 = sw_dp_u8_i8(ac2, u, _mm256_set1_epi32(sw_load_i32(qa2 + off)));
+                ac3 = sw_dp_u8_i8(ac3, u, _mm256_set1_epi32(sw_load_i32(qa3 + off)));
+            }
+            p = _mm256_loadu_si256((const __m256i *)(qs1 + 32));
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8 + 4;
+                ac0 = sw_dp_u8_i8(ac0, u, _mm256_set1_epi32(sw_load_i32(qa0 + off)));
+                ac1 = sw_dp_u8_i8(ac1, u, _mm256_set1_epi32(sw_load_i32(qa1 + off)));
+                ac2 = sw_dp_u8_i8(ac2, u, _mm256_set1_epi32(sw_load_i32(qa2 + off)));
+                ac3 = sw_dp_u8_i8(ac3, u, _mm256_set1_epi32(sw_load_i32(qa3 + off)));
+            }
+            bsum10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac0), _mm256_set1_ps(a0[b].d), bsum10);
+            bsum11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac1), _mm256_set1_ps(a1[b].d), bsum11);
+            bsum12 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac2), _mm256_set1_ps(a2[b].d), bsum12);
+            bsum13 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac3), _mm256_set1_ps(a3[b].d), bsum13);
+        }
+        __m256 w1 = sw_load_f16x8(wd1 + (size_t)b128 * 8);
+        sum1[0] = _mm256_fmadd_ps(bsum10, w1, sum1[0]);
+        sum1[1] = _mm256_fmadd_ps(bsum11, w1, sum1[1]);
+        sum1[2] = _mm256_fmadd_ps(bsum12, w1, sum1[2]);
+        sum1[3] = _mm256_fmadd_ps(bsum13, w1, sum1[3]);
+    }
+    for (int t = 0; t < 4; t++) {
+        _mm256_storeu_ps(y + (size_t)t * ldy, sum0[t]);
+        _mm256_storeu_ps(y + (size_t)t * ldy + 8, sum1[t]);
+    }
+}
 #endif
 
 typedef struct {
@@ -600,6 +870,7 @@ typedef struct {
     const mm_task *t;
     int nt, total, n, qstride, max_g, min_g, pf_blk;
     const block_q8 *qa;
+    int cand_id;
 } cand_mm_j_t;
 
 static void cand_mm_job(void *ctx, int tid, int nth) {
@@ -624,9 +895,24 @@ static void cand_mm_job(void *ctx, int tid, int nth) {
                 float *yt = tk->y + (size_t)tb * tk->ld + row;
                 if ((row & 7) == 0 && avail >= 16) {
 #if defined(__AVX2__)
-                    if (j->pf_blk >= 0 && nbt == 4)
+                    if (j->cand_id > 0 && nbt >= 4) {
+                        int t4 = 0;
+                        for (; t4 + 4 <= nbt; t4 += 4) {
+                            const block_q8 *a4 = aq + (size_t)t4 * j->qstride;
+                            float *y4 = yt + (size_t)t4 * tk->ld;
+                            if (j->cand_id == 1)
+                                gemm16_ptq1_0_4_cand1(nb, wqs, wd, wqs + qs_step, wd + d_step, a4, j->qstride, y4, tk->ld);
+                            else if (j->cand_id == 2)
+                                gemm16_ptq1_0_4_cand2(nb, wqs, wd, wqs + qs_step, wd + d_step, a4, j->qstride, y4, tk->ld);
+                            else
+                                gemm16_ptq1_0_4_cand3(nb, wqs, wd, wqs + qs_step, wd + d_step, a4, j->qstride, y4, tk->ld);
+                        }
+                        if (t4 < nbt)
+                            gemm16_ptq1_0(nb, wqs, wd, wqs + qs_step, wd + d_step,
+                                          aq + (size_t)t4 * j->qstride, j->qstride, nbt - t4, yt + (size_t)t4 * tk->ld, tk->ld);
+                    } else if (j->pf_blk >= 0 && nbt == 4) {
                         gemm16_ptq1_0_4_pf(nb, wqs, wd, wqs + qs_step, wd + d_step, aq, j->qstride, yt, tk->ld, j->pf_blk);
-                    else
+                    } else
 #endif
                         gemm16_ptq1_0(nb, wqs, wd, wqs + qs_step, wd + d_step, aq, j->qstride, nbt, yt, tk->ld);
                     r += 16;
@@ -787,7 +1073,7 @@ static int bench_sweep_sched_pf(int mode, int nt) {
                     { &qms[si][0], y0, sh->ld },
                     { &qms[si][sh->n_mats > 1 ? 1 : 0], y1, sh->ld }
                 };
-                cand_mm_j_t cj = { p, ctasks, sh->n_mats, sh->n_mats * sh->out, sh->n, e.qstride, max_g, min_g, pf_blk, qa };
+                cand_mm_j_t cj = { p, ctasks, sh->n_mats, sh->n_mats * sh->out, sh->n, e.qstride, max_g, min_g, pf_blk, qa, 0 };
                 pool_run(p, cand_mm_job, &cj);
                 if (memcmp(ref0, y0, (size_t)sh->n * sh->ld * sizeof(float)) ||
                     (sh->n_mats > 1 && memcmp(ref1, y1, (size_t)sh->n * sh->ld * sizeof(float)))) {
@@ -807,7 +1093,7 @@ static int bench_sweep_sched_pf(int mode, int nt) {
                                 { &qms[si][slot * sh->n_mats + (sh->n_mats > 1 ? 1 : 0)], y1, sh->ld }
                             };
                             if (arm == 1) {
-                                cand_mm_j_t j = { p, tasks, sh->n_mats, sh->n_mats * sh->out, sh->n, e.qstride, max_g, min_g, pf_blk, qa };
+                                cand_mm_j_t j = { p, tasks, sh->n_mats, sh->n_mats * sh->out, sh->n, e.qstride, max_g, min_g, pf_blk, qa, 0 };
                                 pool_run(p, cand_mm_job, &j);
                             } else {
                                 ops_mm(&fw, tasks, sh->n_mats);
@@ -844,9 +1130,194 @@ static int bench_sweep_sched_pf(int mode, int nt) {
     return 0;
 }
 
+static int bench_3a(int argc, char **argv) {
+    int nt = 10, samples = 6, seqs = 1, cand_only = 0, do_all_shapes = 0;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--threads") && i + 1 < argc) nt = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--samples") && i + 1 < argc) samples = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--seqs") && i + 1 < argc) seqs = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cand") && i + 1 < argc) cand_only = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--all")) do_all_shapes = 1;
+        else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
+    }
+    size_t llc_bytes = read_llc_bytes();
+    lfm_model model;
+    memset(&model, 0, sizeof model);
+    model.had_block = 128;
+
+    const ffn_shape_t all_shapes[] = {
+        { "gate_up",     2, 5120,  17408, 17408,      4, 16 },
+        { "down_n4",     1, 17408, 5120,  5120,       4, 32 },
+        { "down_n5",     1, 17408, 5120,  5120,       5, 32 },
+        { "down_n8",     1, 17408, 5120,  5120,       8, 24 },
+        { "down_n4_pad", 1, 17408, 5120,  5120 + 64,  4, 32 },
+        { "down_n1",     1, 17408, 5120,  5120,       1, 32 },
+        { "down_n2",     1, 17408, 5120,  5120,       2, 32 },
+        { "down_n3",     1, 17408, 5120,  5120,       3, 32 },
+    };
+    int n_shapes = do_all_shapes ? 8 : 2;
+
+    const int maxk = 17408, maxout = 17472;
+    float *fa = alloc64_touched(8 * (size_t)maxk * sizeof(float));
+    float *had = alloc64_touched(16 * (size_t)maxk * sizeof(float));
+    block_q8 *qa = alloc64_touched(8 * (size_t)(maxk / QK) * sizeof(block_q8));
+    float *y0 = alloc64_touched(8 * (size_t)maxout * sizeof(float));
+    float *y1 = alloc64_touched(8 * (size_t)maxout * sizeof(float));
+    float *ref0 = alloc64_touched(8 * (size_t)maxout * sizeof(float));
+    float *ref1 = alloc64_touched(8 * (size_t)maxout * sizeof(float));
+    int8_t *had_sign = malloc(maxk);
+    if (!fa || !had || !qa || !y0 || !y1 || !ref0 || !ref1 || !had_sign) return 1;
+    for (int i = 0; i < 8 * maxk; i++) fa[i] = sinf(i * 0.017f) * 1.3f + cosf(i * 0.005f) * 0.7f;
+    for (int i = 0; i < maxk; i++) had_sign[i] = (i * 7 + 3) & 1 ? 1 : -1;
+
+    lfm_engine e;
+    memset(&e, 0, sizeof e);
+    e.maxk = maxk; e.qstride = maxk / QK;
+    e.fa = fa; e.had = had; e.qa = qa;
+    for (int t = 0; t < 8; t++) quantize_q8(fa + (size_t)t * maxk, qa + (size_t)t * e.qstride, maxk);
+
+    const size_t cap_bytes = 512u * 1024u * 1024u;
+    const size_t min_stream = 4u * llc_bytes;
+    qmat *qms[8]; uint8_t **rqss[8]; uint16_t **rds[8]; int rings[8];
+    for (int si = 0; si < n_shapes; si++) {
+        const ffn_shape_t *sh = &all_shapes[si];
+        size_t one_bytes = (size_t)sh->n_mats * ((size_t)(sh->out / 8) * (size_t)(sh->in / QK) * 64 +
+                           (size_t)(sh->out / 8) * (size_t)(sh->in / 128) * 8);
+        int ring = (int)((min_stream + one_bytes - 1) / one_bytes);
+        if (ring < 1) ring = 1;
+        while (ring > 1 && (size_t)ring * one_bytes > cap_bytes / 3) ring--;
+        rings[si] = ring;
+        qms[si] = calloc((size_t)ring * sh->n_mats, sizeof(qmat));
+        rqss[si] = calloc((size_t)ring * sh->n_mats, sizeof(uint8_t *));
+        rds[si] = calloc((size_t)ring * sh->n_mats, sizeof(uint16_t *));
+        for (int s = 0; s < ring; s++) for (int m = 0; m < sh->n_mats; m++) {
+            size_t nqs = (size_t)(sh->out / 8) * (size_t)(sh->in / QK) * 64;
+            size_t nd = (size_t)(sh->out / 8) * (size_t)(sh->in / 128) * 8;
+            rqss[si][s * sh->n_mats + m] = alloc64_touched(nqs);
+            rds[si][s * sh->n_mats + m] = alloc64_touched(nd * sizeof(uint16_t));
+            uint8_t *qs = rqss[si][s * sh->n_mats + m];
+            uint16_t *d = rds[si][s * sh->n_mats + m];
+            uint32_t rng = 0x1234567u + (uint32_t)(si * 97 + s * 31 + m * 13);
+            for (size_t k = 0; k < nqs; k += 8) { rng = rng * 1664525u + 1013904223u; uint64_t v = ((uint64_t)rng << 32) | (rng ^ 0x9e3779b9u); memcpy(qs + k, &v, 8); }
+            for (size_t k = 0; k < nd; k++) { rng = rng * 1664525u + 1013904223u; d[k] = (uint16_t)(0x3800u + (rng & 0x03ffu)); }
+            qms[si][s * sh->n_mats + m] = (qmat){ .type = GT_PTQ1_0, .in = sh->in, .out = sh->out, .qs = qs, .d = d, .had_sign = had_sign, .had_block = 128 };
+        }
+    }
+
+    pool *p = pool_create(nt, 1);
+    if (!p) return 1;
+    e.pool = p;
+    print_pool_affinity(p);
+
+    /* Tail-row + nonuniform scale exactness check (in=512, out=53, ld=64, n=4) */
+    {
+        const int tin = 512, tout = 53, tld = 64, tn = 4;
+        int tg = (tout + 7) / 8;
+        size_t nqs = (size_t)tg * (tin / QK) * 64, nd = (size_t)tg * (tin / 128) * 8;
+        uint8_t *tqs = alloc64_touched(nqs);
+        uint16_t *td = alloc64_touched(nd * sizeof(uint16_t));
+        float *tref = alloc64_touched(tn * tld * sizeof(float));
+        float *tcand = alloc64_touched(tn * tld * sizeof(float));
+        uint32_t rng = 0xdeadbeefu;
+        for (size_t k = 0; k < nqs; k++) { rng = rng * 1664525u + 1013904223u; tqs[k] = (uint8_t)(rng >> 24); }
+        for (size_t k = 0; k < nd; k++) { rng = rng * 1664525u + 1013904223u; td[k] = (uint16_t)(0x3000u + (rng & 0x0bffu)); }
+        qmat tm = { .type = GT_PTQ1_0, .in = tin, .out = tout, .qs = tqs, .d = td, .had_sign = had_sign, .had_block = 128 };
+        mm_task rtk = { &tm, tref, tld }, ctk = { &tm, tcand, tld };
+        fw_t fw = { .e = &e, .m = &model, .n = tn, .qstride = e.qstride, .no_had = 1 };
+        memset(tref, 0, tn * tld * sizeof(float));
+        ops_mm(&fw, &rtk, 1);
+        for (int c = 1; c <= 3; c++) {
+            if (cand_only && c != cand_only) continue;
+            memset(tcand, 0, tn * tld * sizeof(float));
+            cand_mm_j_t cj = { p, &ctk, 1, tout, tn, e.qstride, 64, 16, -1, qa, c };
+            pool_run(p, cand_mm_job, &cj);
+            if (memcmp(tref, tcand, tn * tld * sizeof(float))) {
+                fprintf(stderr, "TAIL EXACTNESS FAIL cand=%d\n", c);
+                return 1;
+            }
+        }
+        free(tqs); free(td); free(tref); free(tcand);
+    }
+
+    puts("exp,cand,seq,shape,arm,nt,med_ms,min_ms,max_ms,speedup_vs_ctrl1_pct");
+    volatile float sink = 0;
+    for (int c = 1; c <= 3; c++) {
+        if (cand_only && c != cand_only) continue;
+        for (int si = 0; si < n_shapes; si++) {
+            const ffn_shape_t *sh = &all_shapes[si];
+            mm_task rtasks[2] = {
+                { &qms[si][0], ref0, sh->ld },
+                { &qms[si][sh->n_mats > 1 ? 1 : 0], ref1, sh->ld }
+            };
+            fw_t fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
+            memset(ref0, 0, (size_t)sh->n * sh->ld * sizeof(float));
+            memset(ref1, 0, (size_t)sh->n * sh->ld * sizeof(float));
+            memset(y0, 0, (size_t)sh->n * sh->ld * sizeof(float));
+            memset(y1, 0, (size_t)sh->n * sh->ld * sizeof(float));
+            ops_mm(&fw, rtasks, sh->n_mats);
+            mm_task ctasks[2] = {
+                { &qms[si][0], y0, sh->ld },
+                { &qms[si][sh->n_mats > 1 ? 1 : 0], y1, sh->ld }
+            };
+            cand_mm_j_t cj = { p, ctasks, sh->n_mats, sh->n_mats * sh->out, sh->n, e.qstride, 64, 16, -1, qa, c };
+            pool_run(p, cand_mm_job, &cj);
+            if (memcmp(ref0, y0, (size_t)sh->n * sh->ld * sizeof(float)) ||
+                (sh->n_mats > 1 && memcmp(ref1, y1, (size_t)sh->n * sh->ld * sizeof(float)))) {
+                fprintf(stderr, "EXACTNESS FAIL cand=%d shape=%s\n", c, sh->name);
+                return 1;
+            }
+            for (int seq = 0; seq < seqs; seq++) {
+                double arm_med[3];
+                for (int arm = 0; arm < 3; arm++) {
+                    double times[32];
+                    for (int sample = -1; sample < samples; sample++) {
+                        int nreps = (sample < 0) ? 4 : sh->reps;
+                        double t0 = now();
+                        for (int r = 0; r < nreps; r++) {
+                            int slot = r % rings[si];
+                            mm_task tasks[2] = {
+                                { &qms[si][slot * sh->n_mats + 0], y0, sh->ld },
+                                { &qms[si][slot * sh->n_mats + (sh->n_mats > 1 ? 1 : 0)], y1, sh->ld }
+                            };
+                            if (arm == 1) {
+                                cand_mm_j_t j = { p, tasks, sh->n_mats, sh->n_mats * sh->out, sh->n, e.qstride, 64, 16, -1, qa, c };
+                                pool_run(p, cand_mm_job, &j);
+                            } else {
+                                ops_mm(&fw, tasks, sh->n_mats);
+                            }
+                            sink += y0[0] + (sh->n_mats > 1 ? y1[0] : 0.0f);
+                        }
+                        if (sample >= 0) times[sample] = (now() - t0) * 1000.0 / nreps;
+                    }
+                    qsort(times, samples, sizeof(double), cmp);
+                    arm_med[arm] = (samples % 2 == 0) ? 0.5 * (times[samples / 2 - 1] + times[samples / 2]) : times[samples / 2];
+                    printf("3a,cand%d,%d,%s,%s,%d,%.4f,%.4f,%.4f,%.2f\n",
+                           c, seq, sh->name, arm == 0 ? "ctrl1" : (arm == 1 ? "cand" : "ctrl2"), nt,
+                           arm_med[arm], times[0], times[samples - 1],
+                           arm == 1 ? (arm_med[0] - arm_med[1]) / arm_med[0] * 100.0 : 0.0);
+                }
+                double min_c = arm_med[0] < arm_med[2] ? arm_med[0] : arm_med[2];
+                printf("3a_summary,cand%d,%d,%s,speedup_vs_min_ctrl=%.2f%%\n",
+                       c, seq, sh->name, (min_c - arm_med[1]) / min_c * 100.0);
+                fflush(stdout);
+            }
+        }
+    }
+    fprintf(stderr, "checksum %g\n", sink);
+    pool_destroy(p);
+    for (int si = 0; si < n_shapes; si++) {
+        for (int s = 0; s < rings[si]; s++)
+            for (int m = 0; m < all_shapes[si].n_mats; m++) { free(rqss[si][s * all_shapes[si].n_mats + m]); free(rds[si][s * all_shapes[si].n_mats + m]); }
+        free(qms[si]); free(rqss[si]); free(rds[si]);
+    }
+    free(fa); free(had); free(qa); free(y0); free(y1); free(ref0); free(ref1); free(had_sign);
+    return 0;
+}
+
 int main(int argc,char **argv) {
     int sw_nt = 10;
     for (int i = 2; i < argc - 1; i++) if (!strcmp(argv[i], "--threads")) sw_nt = atoi(argv[i + 1]);
+    if (argc >= 2 && !strcmp(argv[1], "--bench-3a")) return bench_3a(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "--sweep-workers")) return bench_sweep_sched_pf(1, sw_nt);
     if (argc >= 2 && !strcmp(argv[1], "--sweep-grain"))   return bench_sweep_sched_pf(2, sw_nt);
     if (argc >= 2 && !strcmp(argv[1], "--sweep-prefetch")) return bench_sweep_sched_pf(3, sw_nt);
