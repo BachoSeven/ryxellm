@@ -3046,6 +3046,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             continue;
         }
         if (!strcmp(line, "/theme") || !strncmp(line, "/theme ", 7)) {
+            log_add_user(&cs.log, line);
             const char *arg = (!strcmp(line, "/theme")) ? "" : line + 7;
             while (*arg == ' ') arg++;
             if (!*arg) {
@@ -3143,6 +3144,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             continue;
         }
         if (!strcmp(line, "/approve") || !strcmp(line, "/ok")) {
+            log_add_user(&cs.log, line);
             free(line);
             int cnt = tools_vfs_count();
             if (cnt == 0) {
@@ -3161,6 +3163,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             continue;
         }
         if (!strcmp(line, "/diff")) {
+            log_add_user(&cs.log, line);
             free(line);
             int cnt = tools_vfs_count();
             if (cnt == 0) {
@@ -3177,6 +3180,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             continue;
         }
         if (!strcmp(line, "/discard")) {
+            log_add_user(&cs.log, line);
             free(line);
             int cnt = tools_vfs_count();
             if (cnt == 0) {

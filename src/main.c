@@ -270,10 +270,12 @@ static void usage_debug(FILE *f) {
         "Usage:\n"
         "  lfmolith debug markdown-renderer [--tps N] [--theme THEME]\n"
         "  lfmolith debug tool-renderer [--display MODE] [--tps N] [--theme THEME]\n"
+        "  lfmolith debug edits [--display MODE] [--tps N] [--theme THEME]\n"
         "  lfmolith debug tps [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
         "Subcommands:\n"
         "  markdown-renderer  Stream sample markdown through the terminal renderer\n"
         "  tool-renderer      Stream sample thinking + tool calls through the renderer\n"
+        "  edits              Showcase streaming edit_file, write_file, /diff, and /ok\n"
         "  tps                Run inference/agentic loop printing only pp and tg CSV speed data\n\n"
         "Renderer Options:\n"
         "      --display MODE   Display mode: compact, standard, full (default: standard)\n"
@@ -1648,6 +1650,9 @@ int main(int argc, char **argv) {
         }
         if (sub && !strcmp(sub, "tool-renderer")) {
             return cmd_debug_tool_renderer(disp, tps, theme_override);
+        }
+        if (sub && (!strcmp(sub, "edits") || !strcmp(sub, "diff"))) {
+            return cmd_debug_edits(disp, tps, theme_override);
         }
         usage_cmd("debug", stderr);
         return 2;

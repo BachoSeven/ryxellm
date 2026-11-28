@@ -1714,9 +1714,101 @@ static void test_themed_tool_rerender_and_refresh(void) {
     CHECK(strstr(ebuf, "ctx_after") != NULL);
     CHECK(strstr(ebuf, "ctx_far_before") == NULL);
     CHECK(strstr(ebuf, "ctx_far_after") == NULL);
+    CHECK(strstr(ebuf, "  2 ") != NULL);
+    CHECK(strstr(ebuf, "  3 ") != NULL);
+    CHECK(strstr(ebuf, "  4 ") != NULL);
 
     free(ebuf);
+
+    /* FULL mode also includes +-1 context + real line numbers */
+    ebuf = NULL; esz = 0;
+    em = open_memstream(&ebuf, &esz);
+    streamer_render_tool_call_themed(em, 80, 0, DISPLAY_MODE_FULL, &etc, "ok", NULL);
+    fflush(em);
+    fclose(em);
+    CHECK(strstr(ebuf, "ctx_before") != NULL);
+    CHECK(strstr(ebuf, "ctx_after") != NULL);
+    CHECK(strstr(ebuf, "  2 ") != NULL);
+    free(ebuf);
+
+    /* COMPACT mode renders compact 1-line summary with 0 context lines */
+    ebuf = NULL; esz = 0;
+    em = open_memstream(&ebuf, &esz);
+    int lines_cmp = streamer_render_tool_call_themed(em, 80, 0, DISPLAY_MODE_COMPACT, &etc, "ok", NULL);
+    fflush(em);
+    fclose(em);
+    CHECK(lines_cmp == 1);
+    CHECK(strstr(ebuf, "edit_file") != NULL);
+    CHECK(strstr(ebuf, "ctx_before") == NULL);
+    CHECK(strstr(ebuf, "ctx_after") == NULL);
+    free(ebuf);
     tool_call_free(&etc);
+
+    /* Mid-line old_text without leading/trailing newlines still gets +-1 context */
+    FILE *tf2 = fopen(tmp_path, "w");
+    CHECK(tf2 != NULL);
+    fputs("l1\nl2\nl3\nl4\nctx_b\nprefix old_mid suffix\nctx_a\n", tf2);
+    fclose(tf2);
+
+    tool_call mtc;
+    memset(&mtc, 0, sizeof mtc);
+    tool_call_set_func(&mtc, "edit_file", 9);
+    tool_call_add_param(&mtc, "path", 4, tmp_path, strlen(tmp_path));
+    tool_call_add_param(&mtc, "old_text", 8, "old_mid", 7);
+    tool_call_add_param(&mtc, "new_text", 8, "new_mid", 7);
+
+    ebuf = NULL; esz = 0;
+    em = open_memstream(&ebuf, &esz);
+    streamer_render_tool_call_themed(em, 80, 0, DISPLAY_MODE_STANDARD, &mtc, "ok", NULL);
+    fflush(em);
+    fclose(em);
+    CHECK(strstr(ebuf, "ctx_b") != NULL);
+    CHECK(strstr(ebuf, "ctx_a") != NULL);
+    CHECK(strstr(ebuf, "  5 ") != NULL);
+    CHECK(strstr(ebuf, "  6 ") != NULL);
+    CHECK(strstr(ebuf, "  7 ") != NULL);
+    free(ebuf);
+    tool_call_free(&mtc);
+
+    /* Streaming edit_file with old_text-only does not match file or glitch with context/word-diff */
+    ebuf = NULL; esz = 0;
+    em = open_memstream(&ebuf, &esz);
+    chat_streamer est;
+    streamer_init(&est, em, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    est.disp_mode = DISPLAY_MODE_STANDARD;
+    est.cols = 80;
+    tool_renderer etr;
+    tool_renderer_init(&etr, &est);
+
+    char stream_xml[512];
+    snprintf(stream_xml, sizeof stream_xml,
+             "<tool_call>\n<function=edit_file>\n"
+             "<parameter=path>%s</parameter>\n"
+             "<parameter=old_text>old_mid", tmp_path);
+    tool_renderer_update_stream(&etr, stream_xml);
+    fflush(em);
+    CHECK(strstr(ebuf, "\033[31m-\033[0m") != NULL);
+    CHECK(strstr(ebuf, "old_mid") != NULL);
+    CHECK(strstr(ebuf, "ctx_b") == NULL);
+    CHECK(strstr(ebuf, "ctx_a") == NULL);
+    CHECK(strstr(ebuf, "  5 ") == NULL);
+
+    snprintf(stream_xml, sizeof stream_xml,
+             "<tool_call>\n<function=edit_file>\n"
+             "<parameter=path>%s</parameter>\n"
+             "<parameter=old_text>old_mid</parameter>\n"
+             "<parameter=new_text>new_mid</parameter>\n"
+             "</function>\n</tool_call>", tmp_path);
+    tool_renderer_update_stream(&etr, stream_xml);
+    tool_renderer_finish(&etr);
+    fflush(em);
+    CHECK(strstr(ebuf, "ctx_b") != NULL);
+    CHECK(strstr(ebuf, "ctx_a") != NULL);
+    CHECK(strstr(ebuf, "  6 ") != NULL);
+    CHECK(strstr(ebuf, "\033[32m+\033[0m") != NULL);
+    fclose(em);
+    free(ebuf);
+
     remove(tmp_path);
 }
 

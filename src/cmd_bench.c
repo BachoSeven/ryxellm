@@ -420,6 +420,152 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
     return 0;
 }
 
+int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
+    int tty = isatty(STDOUT_FILENO);
+    const char *demo_c = "/tmp/lfmolith_debug_edits_demo.c";
+    const char *demo_h = "/tmp/lfmolith_debug_edits_helper.h";
+
+    remove(demo_c);
+    remove(demo_h);
+    tools_vfs_discard();
+    tools_set_flags(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+
+    FILE *fp = fopen(demo_c, "w");
+    if (!fp) {
+        fprintf(stderr, "error: failed to create %s\n", demo_c);
+        return 1;
+    }
+    fputs(
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "\n"
+        "typedef struct {\n"
+        "    int max_tokens;\n"
+        "    double temp;\n"
+        "    int use_cache;\n"
+        "} engine_cfg;\n"
+        "\n"
+        "static int compute_budget(const engine_cfg *cfg, int prompt_len) {\n"
+        "    if (!cfg || prompt_len < 0) return 0;\n"
+        "    int avail = cfg->max_tokens - prompt_len;\n"
+        "    if (avail < 16) avail = 16;\n"
+        "    return avail;\n"
+        "}\n"
+        "\n"
+        "static void log_cfg(const engine_cfg *cfg) {\n"
+        "    if (!cfg) return;\n"
+        "    printf(\"max=%d temp=%.2f cache=%d\\n\",\n"
+        "           cfg->max_tokens, cfg->temp, cfg->use_cache);\n"
+        "}\n",
+        fp);
+    fclose(fp);
+
+    chat_streamer st;
+    streamer_init(&st, stdout, tty, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+    st.disp_mode = mode;
+    if (theme_override >= 0) st.is_light = theme_override;
+
+    if (tps <= 0.1) tps = 25.0;
+    long delay_tc = (long)(1e9 / tps) / 2;
+    if (delay_tc > 40000000) delay_tc = 40000000;
+    if (delay_tc < 5000000) delay_tc = 5000000;
+
+    printf("\033[1;32m▶ \033[0mRefactor compute_budget, update log_cfg, and add helper header\n");
+
+    /* 1. Streaming edit_file: old_text-only (pure red '-') -> live word-diff with +-1 context */
+    tool_renderer tr1;
+    tool_renderer_init(&tr1, &st);
+    tr1.in_flight = 1;
+
+    char stream_buf[2048];
+    const char *stream_steps[] = {
+        "<tool_call>\n<function=edit_file>\n<parameter=path>/tmp/lfmolith_debug_edits_demo.c</parameter>\n"
+        "<parameter=old_text>    int avail = cfg->max_tokens - prompt_len;\n",
+        "    if (avail < 16) avail = 16;\n</parameter>\n",
+        "<parameter=new_text>    int avail = cfg->max_tokens - prompt_len - 8;\n",
+        "    if (avail < 32) avail = 32;\n</parameter>\n</tool_call>"
+    };
+    stream_buf[0] = '\0';
+    for (size_t i = 0; i < sizeof(stream_steps) / sizeof(stream_steps[0]); i++) {
+        strcat(stream_buf, stream_steps[i]);
+        if (tty || i + 1 == sizeof(stream_steps) / sizeof(stream_steps[0])) {
+            tool_renderer_update_stream(&tr1, stream_buf);
+            if (tty) {
+                struct timespec ts = { 0, delay_tc };
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+    tool_call tc1;
+    memset(&tc1, 0, sizeof tc1);
+    if (tools_parse_call(stream_buf, &tc1)) {
+        char resp1[256];
+        tools_execute(&tc1, resp1, sizeof resp1);
+        tool_renderer_set_response(&tr1, resp1);
+    }
+    tool_renderer_finish(&tr1);
+    tool_call_free(&tc1);
+
+    /* 2. Multi-hunk word-level edit_file on the same file */
+    tool_call tc2;
+    memset(&tc2, 0, sizeof tc2);
+    tool_call_set_func(&tc2, "edit_file", 9);
+    tool_call_add_param(&tc2, "path", 4, demo_c, strlen(demo_c));
+    const char *old2 =
+        "static void log_cfg(const engine_cfg *cfg) {\n"
+        "    if (!cfg) return;\n"
+        "    printf(\"max=%d temp=%.2f cache=%d\\n\",\n"
+        "           cfg->max_tokens, cfg->temp, cfg->use_cache);\n"
+        "}";
+    const char *new2 =
+        "static void log_cfg(const engine_cfg *cfg, const char *tag) {\n"
+        "    if (!cfg) return;\n"
+        "    printf(\"[%s] max=%d temp=%.2f cache=%d\\n\",\n"
+        "           tag ? tag : \"cfg\", cfg->max_tokens, cfg->temp, cfg->use_cache);\n"
+        "}";
+    tool_call_add_param(&tc2, "old_text", 8, old2, strlen(old2));
+    tool_call_add_param(&tc2, "new_text", 8, new2, strlen(new2));
+    char resp2[256];
+    tools_execute(&tc2, resp2, sizeof resp2);
+    streamer_render_tool_call_themed(stdout, st.cols, st.is_light, mode, &tc2, resp2, NULL);
+    tool_call_free(&tc2);
+
+    /* 3. write_file (new file) */
+    tool_call tc3;
+    memset(&tc3, 0, sizeof tc3);
+    tool_call_set_func(&tc3, "write_file", 10);
+    tool_call_add_param(&tc3, "path", 4, demo_h, strlen(demo_h));
+    const char *hdr_content =
+        "#ifndef LFM_DEBUG_EDITS_HELPER_H\n"
+        "#define LFM_DEBUG_EDITS_HELPER_H\n\n"
+        "static inline int clamp_budget(int v, int lo) { return v < lo ? lo : v; }\n\n"
+        "#endif\n";
+    tool_call_add_param(&tc3, "content", 7, hdr_content, strlen(hdr_content));
+    char resp3[256];
+    tools_execute(&tc3, resp3, sizeof resp3);
+    streamer_render_tool_call_themed(stdout, st.cols, st.is_light, mode, &tc3, resp3, NULL);
+    tool_call_free(&tc3);
+
+    /* 4. /diff (2-line context) */
+    printf("\033[1;32m▶ \033[0m/diff\n");
+    char diff_out[16384];
+    tools_vfs_diff_pretty(st.is_light, 1, diff_out, sizeof diff_out);
+    fputs(diff_out, stdout);
+
+    /* 5. /ok (/approve) */
+    printf("\033[1;32m▶ \033[0m/ok\n");
+    char apply_out[4096];
+    tools_vfs_apply_pretty(1, apply_out, sizeof apply_out);
+    fputs(apply_out, stdout);
+
+    tools_vfs_discard();
+    remove(demo_c);
+    remove(demo_h);
+    streamer_finish(&st);
+    return 0;
+}
+
 typedef struct {
     double t_run0;
     long total_pp_toks;

@@ -1527,6 +1527,7 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
     }
 
     if (has_live_diff) {
+        int ctx_lines = (mode == DISPLAY_MODE_COMPACT) ? 0 : 1;
         int max_diff_lines = (mode == DISPLAY_MODE_FULL) ? 0 : 14;
         char *diff_buf = malloc(16384);
         if (diff_buf) {
@@ -1538,65 +1539,75 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                 const char *path = tool_get_param(tc, "path", NULL);
                 const char *old_s = edit_old ? edit_old : "";
                 const char *new_s = edit_new ? edit_new : "";
-                char *orig_data = NULL;
-                size_t orig_len = 0;
-                int used_ctx = 0;
-                if (path && *path && *old_s &&
-                    tools_vfs_read_orig(path, &orig_data, &orig_len) == 0 && orig_data) {
-                    const char *match = strstr(orig_data, old_s);
-                    if (match) {
-                        size_t old_slen = strlen(old_s);
-                        size_t new_slen = strlen(new_s);
-                        const char *ctx_start = match;
-                        if (ctx_start > orig_data && ctx_start[-1] == '\n') ctx_start--;
-                        while (ctx_start > orig_data && ctx_start[-1] != '\n') ctx_start--;
-                        const char *m_end = match + old_slen;
-                        const char *ctx_end = m_end;
-                        if (*ctx_end) {
-                            if (m_end > match && m_end[-1] != '\n') {
-                                while (*ctx_end && *ctx_end != '\n') ctx_end++;
-                                if (*ctx_end == '\n') ctx_end++;
-                            }
-                            if (*ctx_end) {
-                                while (*ctx_end && *ctx_end != '\n') ctx_end++;
-                                if (*ctx_end == '\n') ctx_end++;
-                            }
-                        }
-                        int ctx_lno = 1;
-                        for (const char *p = orig_data; p < ctx_start; p++) {
-                            if (*p == '\n') ctx_lno++;
-                        }
-                        size_t pre_len = (size_t)(match - ctx_start);
-                        size_t post_len = (size_t)(ctx_end - m_end);
-                        size_t old_ctx_len = pre_len + old_slen + post_len;
-                        size_t new_ctx_len = pre_len + new_slen + post_len;
-                        char *old_ctx = malloc(old_ctx_len + 1);
-                        char *new_ctx = malloc(new_ctx_len + 1);
-                        if (old_ctx && new_ctx) {
-                            memcpy(old_ctx, ctx_start, pre_len);
-                            memcpy(old_ctx + pre_len, old_s, old_slen);
-                            memcpy(old_ctx + pre_len + old_slen, m_end, post_len);
-                            old_ctx[old_ctx_len] = '\0';
-
-                            memcpy(new_ctx, ctx_start, pre_len);
-                            memcpy(new_ctx + pre_len, new_s, new_slen);
-                            memcpy(new_ctx + pre_len + new_slen, m_end, post_len);
-                            new_ctx[new_ctx_len] = '\0';
-
-                            tools_format_diff_pretty(NULL, old_ctx, new_ctx,
-                                                     0, ctx_lno, 1, is_light, 1,
-                                                     max_diff_lines, diff_buf, 16384);
-                            used_ctx = 1;
-                        }
-                        free(old_ctx);
-                        free(new_ctx);
-                    }
-                }
-                free(orig_data);
-                if (!used_ctx) {
-                    tools_format_diff_pretty(NULL, old_s, new_s,
-                                             0, start_line, 1, is_light, 1,
+                if (in_flight && (!edit_new || !edit_new[0])) {
+                    /* Streaming old_text only: render pure red '-' lines without partial file-match glitching */
+                    tools_format_diff_pretty(NULL, old_s, "",
+                                             0, start_line, 0, is_light, 1,
                                              max_diff_lines, diff_buf, 16384);
+                } else {
+                    char *orig_data = NULL;
+                    size_t orig_len = 0;
+                    int used_ctx = 0;
+                    if (path && *path && *old_s &&
+                        tools_vfs_read_orig(path, &orig_data, &orig_len) == 0 && orig_data) {
+                        const char *match = strstr(orig_data, old_s);
+                        if (match) {
+                            size_t old_slen = strlen(old_s);
+                            size_t new_slen = strlen(new_s);
+                            const char *ctx_start = match;
+                            while (ctx_start > orig_data && ctx_start[-1] != '\n') ctx_start--;
+                            if (ctx_lines > 0 && ctx_start > orig_data) {
+                                ctx_start--;
+                                while (ctx_start > orig_data && ctx_start[-1] != '\n') ctx_start--;
+                            }
+                            const char *m_end = match + old_slen;
+                            const char *ctx_end = m_end;
+                            if (*ctx_end) {
+                                if (m_end > match && m_end[-1] != '\n') {
+                                    while (*ctx_end && *ctx_end != '\n') ctx_end++;
+                                    if (*ctx_end == '\n') ctx_end++;
+                                }
+                                if (ctx_lines > 0 && *ctx_end) {
+                                    while (*ctx_end && *ctx_end != '\n') ctx_end++;
+                                    if (*ctx_end == '\n') ctx_end++;
+                                }
+                            }
+                            int ctx_lno = 1;
+                            for (const char *p = orig_data; p < ctx_start; p++) {
+                                if (*p == '\n') ctx_lno++;
+                            }
+                            size_t pre_len = (size_t)(match - ctx_start);
+                            size_t post_len = (size_t)(ctx_end - m_end);
+                            size_t old_ctx_len = pre_len + old_slen + post_len;
+                            size_t new_ctx_len = pre_len + new_slen + post_len;
+                            char *old_ctx = malloc(old_ctx_len + 1);
+                            char *new_ctx = malloc(new_ctx_len + 1);
+                            if (old_ctx && new_ctx) {
+                                memcpy(old_ctx, ctx_start, pre_len);
+                                memcpy(old_ctx + pre_len, old_s, old_slen);
+                                memcpy(old_ctx + pre_len + old_slen, m_end, post_len);
+                                old_ctx[old_ctx_len] = '\0';
+
+                                memcpy(new_ctx, ctx_start, pre_len);
+                                memcpy(new_ctx + pre_len, new_s, new_slen);
+                                memcpy(new_ctx + pre_len + new_slen, m_end, post_len);
+                                new_ctx[new_ctx_len] = '\0';
+
+                                tools_format_diff_pretty(NULL, old_ctx, new_ctx,
+                                                         0, ctx_lno, ctx_lines, is_light, 1,
+                                                         max_diff_lines, diff_buf, 16384);
+                                used_ctx = 1;
+                            }
+                            free(old_ctx);
+                            free(new_ctx);
+                        }
+                    }
+                    free(orig_data);
+                    if (!used_ctx) {
+                        tools_format_diff_pretty(NULL, old_s, new_s,
+                                                 0, start_line, ctx_lines, is_light, 1,
+                                                 max_diff_lines, diff_buf, 16384);
+                    }
                 }
             } else {
                 const char *path = tool_get_param(tc, "path", NULL);
@@ -1609,7 +1620,7 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                 tools_format_diff_pretty(NULL,
                                          orig_data ? orig_data : "",
                                          write_content ? write_content : "",
-                                         is_new, 1, 1, is_light, 1,
+                                         is_new, 1, ctx_lines, is_light, 1,
                                          max_diff_lines, diff_buf, 16384);
                 free(orig_data);
             }
