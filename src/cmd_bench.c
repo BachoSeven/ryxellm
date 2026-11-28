@@ -428,7 +428,7 @@ static void debug_sleep_ns(long ns) {
     nanosleep(&ts, NULL);
 }
 
-static void debug_stream_tool_call(chat_streamer *st, const char *raw_xml, long delay_tok, int tty) {
+static void debug_stream_tool_call(chat_streamer *st, const char *raw_xml, long delay_tok, int tty, int resume_think) {
     streamer_on_tool_call_start(st);
     tool_renderer tr;
     tool_renderer_init(&tr, st);
@@ -466,7 +466,7 @@ static void debug_stream_tool_call(chat_streamer *st, const char *raw_xml, long 
         free(buf);
     }
     tool_renderer_finish(&tr);
-    streamer_on_tool_call_end(st, 1, 32, 1200.0);
+    streamer_on_tool_call_end(st, resume_think, 32, 1200.0);
 }
 
 int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
@@ -521,10 +521,11 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
     st.disp_mode = mode;
     if (theme_override >= 0) st.is_light = theme_override;
 
-    /* Brief thinking before first edit */
+    /* Brief thinking + intro message before first edit */
     debug_stream_text(&st,
         "I'll reserve 8 safety tokens in compute_budget and bump the floor to 32, "
-        "then add a tag parameter to log_cfg and create the helper header.\n",
+        "then add a tag parameter to log_cfg and create the helper header.\n</think>\n"
+        "I'll update `compute_budget` first.",
         4, delay_tok);
 
     /* 1. Streaming edit_file: old_text-only (pure red '-') -> live word-diff with +-1 context */
@@ -536,7 +537,12 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
         "<parameter=new_text>    int avail = cfg->max_tokens - prompt_len - 8;\n"
         "    if (avail < 32) avail = 32;</parameter>\n"
         "</tool_call>";
-    debug_stream_tool_call(&st, raw_tc1, delay_tok, tty);
+    debug_stream_tool_call(&st, raw_tc1, delay_tok, tty, 0);
+
+    /* Assistant message between tool calls */
+    debug_stream_text(&st,
+        "Updated `compute_budget`. Next I'll add a `tag` parameter to `log_cfg` and create the helper header.",
+        4, delay_tok);
 
     /* 2. Streaming multi-hunk word-level edit_file on the same file */
     const char *raw_tc2 =
@@ -553,7 +559,7 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
         "           tag ? tag : \"cfg\", cfg->max_tokens, cfg->temp, cfg->use_cache);\n"
         "}</parameter>\n"
         "</tool_call>";
-    debug_stream_tool_call(&st, raw_tc2, delay_tok, tty);
+    debug_stream_tool_call(&st, raw_tc2, delay_tok, tty, 0);
 
     /* 3. Streaming write_file (new file) */
     const char *raw_tc3 =
@@ -564,7 +570,7 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
         "static inline int clamp_budget(int v, int lo) { return v < lo ? lo : v; }\n\n"
         "#endif\n</parameter>\n"
         "</tool_call>";
-    debug_stream_tool_call(&st, raw_tc3, delay_tok, tty);
+    debug_stream_tool_call(&st, raw_tc3, delay_tok, tty, 1);
 
     /* Finish thinking and stream final assistant reply */
     debug_stream_text(&st,
