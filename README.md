@@ -54,13 +54,17 @@ Latest exact-projection MTP TG512 comparison: baseline **24.65 tok/s**, optimize
 
 Supports `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` (5,933.5 MiB packed / 6,490.0 MiB repacked) with 8-row repacked 2-bit ternary weights (`repack_ptq1_0`), explicit signed block Walsh-Hadamard transforms, inverse embedding lookup, grouped GDN output projection (`gdn_v_grouped`), **CPU AVX-VNNI `Q8` decode** (`dot8_ptq1_0`/`dot16_ptq1_0`), **Intel Arc GPU XMX prefill** (`gemm_ptq1_0_f16_xmx_slm64` / `gemm_ptq1_0_f32_xmx_slm64` + `hadamard_f16` / `hadamard_f32`), and **NextN MTP** (`--mtp`, 1-layer predictor). Vision encoding for Bonsai is not supported.
 
-Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`-t 10 --reps 3 --depth 0`, median of 3):
+Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`-t 10 --reps 3 --depth 0`, median of 3; `tg1024` with `--mtp --mtp-draft 3 --mtp-p-min 0.5`):
 
-| Backend | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `tg32` (tok/s) |
-|---|---:|---:|---:|---:|
-| **`lfmolith` Auto (`gpu_min_n = 20`: GPU `--act-f16` pp + CPU Q8 tg)** | **43.96** | **114.99** | **125.81** | 12.28 |
-| **`lfmolith` GPU (`--gpu --act-f16`)** | 41.14 | 108.36 | 124.98 | 12.42 |
-| **`lfmolith` CPU (`--no-gpu`)** | 43.93 | 43.34 | 41.35 | **12.54** |
+| Backend | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `pp1024` (tok/s) | `tg32` (tok/s) | `tg1024` MTP (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`lfmolith` Auto (`--act-q8` XMX INT8 pp + CPU Q8 tg, `ee4ea33`)** | **53.14** | **126.29** | **138.46** | **136.30** | **13.02** | **24.73** |
+| **`lfmolith` GPU (`--gpu --act-f16`)** | 41.14 | 108.36 | 124.98 | — | 12.42 | — |
+| **`lfmolith` CPU (`--no-gpu`)** | 43.93 | 43.34 | 41.35 | — | 12.54 | — |
+
+![Bonsai 2.5 27B Prefill Throughput (pp2..pp1024)](docs/bench/20261128_2145_pp_compare_Bonsai-2.5-27B_lfmolith-ee4ea33.png)
+
+![Bonsai 2.5 27B TG1024 MTP](docs/bench/20261128_2145_tg1024_compare_Bonsai-2.5-27B_lfmolith-mtp-ee4ea33.png)
 
 With `--mtp` (`--no-gpu -t 10 --mtp --mtp-draft 3 --mtp-p-min 0.5 --temp 0`), Bonsai reaches **24.9 tok/s** on the TG512 reasoning bracket (`83.9%` acceptance, **+4.2%** from pairing `qs0`/`qs1` in `gemm16_ptq1_0_{2,3,4}` to eliminate activation spills — [unpack/sched report](docs/bench/bonsai_mtp_exact/gemm16_unpack_sched/RESULTS.md)) and **22.24 eff tok/s** overall across reasoning (`25.79`), code (`22.14`), and prose (`19.63`, `K=3` best of `K=1..4` — [draft sweep](docs/bench/bonsai_mtp_exact/draft_length_sweep/RESULTS.md)), vs **12.54–12.95 tok/s** without MTP. In `./bench/bench_ptq` (median of 3), repacked `dot16_ptq1_0` delivers **26.31×–30.29×** speedup over row dequantization + `dot_f32` across widths 5120–17408. See also [Bonsai MTP projection experiments](docs/bench/bonsai_mtp_exact/RESULTS.md) and [Bonsai verification & benchmark results](docs/bench/bonsai_cpu/RESULTS.md).
 
@@ -188,7 +192,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 819,349 `test_gguf`: 89, `test_tok`: 62, `test_engine`: 1,813 `test_reference`: 6, `test_tools`: 380 `test_streamer`: 1,021 `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
+| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,208,348 `test_gguf`: 89, `test_tok`: 62, `test_engine`: 1,813 `test_reference`: 6, `test_tools`: 380 `test_streamer`: 1,021 `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
 
 ## Notes & License
 
