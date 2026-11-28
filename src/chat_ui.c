@@ -1696,6 +1696,106 @@ typedef struct {
     int final_ctx_pos;
 } chat_turn_worker_args;
 
+typedef struct {
+    int await_content;
+    lfm_sbuf hdr_buf;
+} ink_hdr_state;
+
+/* Update thinking-tag state and emit non-tool token bytes to the UI event queue. */
+static void worker_emit_raw_text(chat_turn_worker_args *w, const char *buf, int bl,
+                                 int gen, int in_tool_call, int n_pending, int ctx_pos,
+                                 int *w_in_think, char *think_tail, int *think_tail_len,
+                                 int *think_toks, int *think_budget_wait,
+                                 char *think_utf8_tail, int *think_utf8_tail_len,
+                                 int *force_close_now) {
+    if (bl <= 0) return;
+    int prev_in_think = *w_in_think;
+    think_tail_update(w_in_think, think_tail, think_tail_len, buf, bl, w->fmt);
+    if (!prev_in_think && *w_in_think) {
+        *think_toks = 0;
+        *think_budget_wait = 0;
+        *think_utf8_tail_len = 0;
+    } else if (prev_in_think && *w_in_think) {
+        (*think_toks)++;
+        think_utf8_tail_push(think_utf8_tail, think_utf8_tail_len, buf, bl);
+    } else if (prev_in_think && !*w_in_think) {
+        *think_toks = 0;
+        *think_budget_wait = 0;
+        *think_utf8_tail_len = 0;
+    }
+    if (force_close_now && *w_in_think && w->think_budget >= 0 && *think_toks >= w->think_budget) {
+        if (lfm_utf8_complete(think_utf8_tail, *think_utf8_tail_len) || *think_budget_wait >= 3) {
+            *force_close_now = 1;
+        } else {
+            (*think_budget_wait)++;
+        }
+    }
+    push_ev_tok_text(w->q, buf, bl, gen, in_tool_call, n_pending,
+                     w->spec_draft, w->spec_accept, w->mtp_draft, w->mtp_accept,
+                     ctx_pos);
+}
+
+/* Buffer Inkling2 post-<|message_model|> header tokens so tool recipient names
+ * (e.g. read_file before <|content_invoke_tool_json|>) never leak as text. */
+static void worker_emit_text_tok(chat_turn_worker_args *w, const char *buf, int bl,
+                                 int gen, int in_tool_call, int n_pending, int ctx_pos,
+                                 int *w_in_think, char *think_tail, int *think_tail_len,
+                                 int *think_toks, int *think_budget_wait,
+                                 char *think_utf8_tail, int *think_utf8_tail_len,
+                                 int *force_close_now, ink_hdr_state *ink) {
+    if (bl <= 0) return;
+    if (w->fmt->style != LFM_CHAT_INKLING2 || !ink) {
+        worker_emit_raw_text(w, buf, bl, gen, in_tool_call, n_pending, ctx_pos,
+                             w_in_think, think_tail, think_tail_len,
+                             think_toks, think_budget_wait,
+                             think_utf8_tail, think_utf8_tail_len, force_close_now);
+        return;
+    }
+    if (ink->await_content) {
+        lfm_sbuf_append(&ink->hdr_buf, buf, (size_t)bl);
+        const char *h = ink->hdr_buf.data ? ink->hdr_buf.data : "";
+        if (strstr(h, "<|content_thinking|>") != NULL ||
+            strstr(h, "<|content_text|>") != NULL ||
+            ink->hdr_buf.len >= 128 ||
+            memchr(buf, ' ', (size_t)bl) != NULL ||
+            memchr(buf, '\n', (size_t)bl) != NULL) {
+            ink->await_content = 0;
+            worker_emit_raw_text(w, h, (int)ink->hdr_buf.len, gen, in_tool_call, n_pending, ctx_pos,
+                                 w_in_think, think_tail, think_tail_len,
+                                 think_toks, think_budget_wait,
+                                 think_utf8_tail, think_utf8_tail_len, force_close_now);
+            ink->hdr_buf.len = 0;
+            if (ink->hdr_buf.data) ink->hdr_buf.data[0] = 0;
+        }
+        return;
+    }
+    const char *mm = strstr(buf, "<|message_model|>");
+    if (mm != NULL) {
+        int pre_len = (int)(mm + 17 - buf);
+        worker_emit_raw_text(w, buf, pre_len, gen, in_tool_call, n_pending, ctx_pos,
+                             w_in_think, think_tail, think_tail_len,
+                             think_toks, think_budget_wait,
+                             think_utf8_tail, think_utf8_tail_len, force_close_now);
+        if (!*w_in_think) {
+            ink->await_content = 1;
+            ink->hdr_buf.len = 0;
+            if (ink->hdr_buf.data) ink->hdr_buf.data[0] = 0;
+            int rest = bl - pre_len;
+            if (rest > 0) {
+                worker_emit_text_tok(w, buf + pre_len, rest, gen, in_tool_call, n_pending, ctx_pos,
+                                     w_in_think, think_tail, think_tail_len,
+                                     think_toks, think_budget_wait,
+                                     think_utf8_tail, think_utf8_tail_len, force_close_now, ink);
+            }
+        }
+        return;
+    }
+    worker_emit_raw_text(w, buf, bl, gen, in_tool_call, n_pending, ctx_pos,
+                         w_in_think, think_tail, think_tail_len,
+                         think_toks, think_budget_wait,
+                         think_utf8_tail, think_utf8_tail_len, force_close_now);
+}
+
 static int worker_run_initial_prefill(chat_turn_worker_args *w) {
     const char *uopen = chat_user_open(w->fmt);
     const char *asst_sfx = chat_user_to_asst_suffix(w->fmt, w->think);
@@ -1825,6 +1925,9 @@ static void *chat_worker_fn(void *arg) {
     int think_utf8_tail_len = 0;
     int aborted_mid_tool = 0;
     int tool_prefill_err = 0;
+    ink_hdr_state ink = { 0 };
+    ink.await_content = (w->fmt->style == LFM_CHAT_INKLING2) ? 1 : 0;
+    lfm_sbuf_init(&ink.hdr_buf);
 
     int have_next_tok = 0;
     int32_t next_tok = 0;
@@ -1932,7 +2035,8 @@ static void *chat_worker_fn(void *arg) {
                     break;
                 }
 
-                push_ev_tool_prefill_end(w->q, w->think, total_pp_toks, pp_speed, lfm_session_pos(w->s));
+                int resume_think = (w->think && w->fmt->style != LFM_CHAT_INKLING2) ? 1 : 0;
+                push_ev_tool_prefill_end(w->q, resume_think, total_pp_toks, pp_speed, lfm_session_pos(w->s));
                 w_in_think = (w->tty && w->think && w->think_budget != 0 &&
                               w->fmt->style != LFM_CHAT_INKLING2) ? 1 : 0;
                 think_tail_len = 0;
@@ -1940,7 +2044,19 @@ static void *chat_worker_fn(void *arg) {
                 think_toks = 0;
                 think_budget_wait = 0;
                 think_utf8_tail_len = 0;
+                ink.await_content = (w->fmt->style == LFM_CHAT_INKLING2) ? 1 : 0;
+                ink.hdr_buf.len = 0;
+                if (ink.hdr_buf.data) ink.hdr_buf.data[0] = 0;
                 continue;
+            }
+            if (is_eos && ink.await_content && ink.hdr_buf.len > 0) {
+                ink.await_content = 0;
+                worker_emit_raw_text(w, ink.hdr_buf.data, (int)ink.hdr_buf.len, gen, in_tool_call, n_pending,
+                                     lfm_session_pos(w->s), &w_in_think, think_tail, &think_tail_len,
+                                     &think_toks, &think_budget_wait, think_utf8_tail, &think_utf8_tail_len,
+                                     NULL);
+                ink.hdr_buf.len = 0;
+                ink.hdr_buf.data[0] = 0;
             }
             gen++;
             hit_eos = 1;
@@ -1964,7 +2080,7 @@ static void *chat_worker_fn(void *arg) {
                 int pre_len = 0;
                 if (tc_in_buf) {
                     size_t offset = (size_t)(tc_in_buf - buf);
-                    if (offset > 0) {
+                    if (offset > 0 && !ink.await_content) {
                         pre_ptr = buf;
                         pre_len = (int)offset;
                     }
@@ -1973,6 +2089,11 @@ static void *chat_worker_fn(void *arg) {
                     }
                 } else {
                     lfm_sbuf_puts(&tc_buf, w->fmt->tool_open);
+                }
+                if (ink.await_content) {
+                    ink.await_content = 0;
+                    ink.hdr_buf.len = 0;
+                    if (ink.hdr_buf.data) ink.hdr_buf.data[0] = 0;
                 }
                 w_in_think = 0;
                 think_tail_len = 0;
@@ -2001,31 +2122,12 @@ static void *chat_worker_fn(void *arg) {
                 continue;
             }
         } else {
-            int prev_in_think = w_in_think;
-            think_tail_update(&w_in_think, think_tail, &think_tail_len, buf, bl, w->fmt);
-            if (!prev_in_think && w_in_think) {
-                think_toks = 0;
-                think_budget_wait = 0;
-                think_utf8_tail_len = 0;
-            } else if (prev_in_think && w_in_think) {
-                think_toks++;
-                think_utf8_tail_push(think_utf8_tail, &think_utf8_tail_len, buf, bl);
-            } else if (prev_in_think && !w_in_think) {
-                think_toks = 0;
-                think_budget_wait = 0;
-                think_utf8_tail_len = 0;
-            }
-            if (w_in_think && w->think_budget >= 0 && think_toks >= w->think_budget) {
-                if (lfm_utf8_complete(think_utf8_tail, think_utf8_tail_len) || think_budget_wait >= 3) {
-                    force_close_now = 1;
-                } else {
-                    think_budget_wait++;
-                }
-            }
             chat_push_token(w->cs, tok);
-            push_ev_tok_text(w->q, buf, bl, gen, in_tool_call, n_pending,
-                             w->spec_draft, w->spec_accept, w->mtp_draft, w->mtp_accept,
-                             lfm_session_pos(w->s));
+            worker_emit_text_tok(w, buf, bl, gen, in_tool_call, n_pending, lfm_session_pos(w->s),
+                                 &w_in_think, think_tail, &think_tail_len,
+                                 &think_toks, &think_budget_wait,
+                                 think_utf8_tail, &think_utf8_tail_len,
+                                 &force_close_now, &ink);
         }
 
         if (force_close_now || (!w->ngram_on && !w->mtp_on) || (!in_tool_call && n_pending > 0) || !w->spec_lg || !w->conv_snaps) {
@@ -2132,23 +2234,12 @@ static void *chat_worker_fn(void *arg) {
                         break;
                     }
                 } else {
-                    int dp = w_in_think;
-                    think_tail_update(&w_in_think, think_tail, &think_tail_len, dbuf, dbl, w->fmt);
-                    if (!dp && w_in_think) {
-                        think_toks = 0;
-                        think_budget_wait = 0;
-                        think_utf8_tail_len = 0;
-                    } else if (dp && w_in_think) {
-                        think_toks++;
-                        think_utf8_tail_push(think_utf8_tail, &think_utf8_tail_len, dbuf, dbl);
-                    } else if (dp && !w_in_think) {
-                        think_toks = 0;
-                        think_budget_wait = 0;
-                        think_utf8_tail_len = 0;
-                    }
-                    push_ev_tok_text(w->q, dbuf, dbl, gen, in_tool_call, n_pending,
-                                     w->spec_draft, w->spec_accept, w->mtp_draft, w->mtp_accept,
-                                     pos_before + accepted + 1);
+                    worker_emit_text_tok(w, dbuf, dbl, gen, in_tool_call, n_pending,
+                                         pos_before + accepted + 1,
+                                         &w_in_think, think_tail, &think_tail_len,
+                                         &think_toks, &think_budget_wait,
+                                         think_utf8_tail, &think_utf8_tail_len,
+                                         NULL, &ink);
                 }
             } else {
                 int last_idx = accepted;
@@ -2169,6 +2260,7 @@ static void *chat_worker_fn(void *arg) {
         push_ev_stats(w->q, gen, w->spec_draft, w->spec_accept, w->mtp_draft, w->mtp_accept, lfm_session_pos(w->s));
     }
 
+    lfm_sbuf_free(&ink.hdr_buf);
     for (int pi = 0; pi < n_pending; pi++) {
         tool_call_free(&pending[pi].tc);
         free(pending[pi].raw_xml);

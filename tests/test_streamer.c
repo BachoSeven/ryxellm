@@ -1812,6 +1812,93 @@ static void test_themed_tool_rerender_and_refresh(void) {
     remove(tmp_path);
 }
 
+static void test_inkling2_post_tool_think_no_leak(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_set_think_tags(&st, "<|content_thinking|>", "<|end_message|>");
+    CHECK(st.in_think == 0);
+
+    const char *turn1 = "<|content_thinking|>First thought<|end_message|>"
+                        "<|message_model|><|content_text|>Checking structure.<|end_message|>"
+                        "<|message_model|>";
+    streamer_write(&st, turn1, (int)strlen(turn1));
+    CHECK(st.in_think == 0);
+
+    streamer_on_tool_call_start(&st);
+    CHECK(st.in_think == 0);
+
+    /* Inkling2 post-tool prefill ends with <|message_model|>, so resume_think is 0 */
+    streamer_on_tool_call_end(&st, 0, 40, 500.0);
+    CHECK(st.in_think == 0);
+
+    const char *turn2 = "<|content_thinking|>Analyzing tool output<|end_message|>"
+                        "<|message_model|><|content_text|>Done.<|end_message|>";
+    streamer_write(&st, turn2, (int)strlen(turn2));
+    CHECK(st.in_think == 0);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    CHECK(strstr(buf, "<|content_thinking|>") == NULL);
+    CHECK(strstr(buf, "<|content_text|>") == NULL);
+    CHECK(strstr(buf, "<|message_model|>") == NULL);
+    CHECK(strstr(buf, "<|end_message|>") == NULL);
+    CHECK(strstr(buf, "Checking structure.") != NULL);
+    CHECK(strstr(buf, "Done.") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
+static void test_inkling2_tool_card_no_leaked_name(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_set_think_tags(&st, "<|content_thinking|>", "<|end_message|>");
+
+    const char *pre = "<|content_text|>Inspecting structure.<|end_message|><|message_model|>";
+    streamer_write(&st, pre, (int)strlen(pre));
+    streamer_on_tool_call_start(&st);
+
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+    tool_renderer_update_stream(&tr, "<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"src/main.c\"}}<|end_message|>");
+    tool_renderer_finish(&tr);
+
+    streamer_on_tool_call_end(&st, 0, 20, 400.0);
+    streamer_on_tool_call_start(&st);
+
+    tool_renderer tr2;
+    tool_renderer_init(&tr2, &st);
+    tool_renderer_update_stream(&tr2, "<|content_invoke_tool_json|>{\"name\":\"glob_files\",\"args\":{\"pattern\":\"*.c\"}}<|end_message|>");
+    tool_renderer_finish(&tr2);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    const char *txt = strstr(buf, "Inspecting structure.");
+    CHECK(txt != NULL);
+    /* No leaked "read_file" immediately attached to "Inspecting structure." */
+    CHECK(strstr(buf, "structure.read_file") == NULL);
+    CHECK(strstr(buf, "<|content_text|>") == NULL);
+    CHECK(strstr(buf, "<|message_model|>") == NULL);
+    CHECK(strstr(buf, "<|end_message|>") == NULL);
+    CHECK(strstr(buf, "read_file") != NULL);
+    CHECK(strstr(buf, "glob_files") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1841,5 +1928,7 @@ int main(void) {
     test_pp_progress_two_tone_and_layers();
     test_live_edit_and_write_diff_preview();
     test_themed_tool_rerender_and_refresh();
+    test_inkling2_post_tool_think_no_leak();
+    test_inkling2_tool_card_no_leaked_name();
     DONE("test_streamer");
 }
