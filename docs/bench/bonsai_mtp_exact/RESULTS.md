@@ -74,3 +74,11 @@ measuring an8row x4token PTQ kernel before compact repacking. Two serial
 synthetic runs put n4 at72–81GB/s effective weight bandwidth versus113–118GB/s
 for read-only scans, with vector stack traffic in the current four-token path.
 No candidate implementation or end-to-end gain is claimed.
+
+## Eight-row four-token candidate verdict
+
+[Implemented and rejected](8x4_candidate/RESULTS.md): bitwise parity passes,
+but two isolated microbenchmark sequences show no repeatable 10-thread win.
+Cached single-thread gains (~8–9%) are outweighed by streaming regressions.
+Production code is unchanged; the experiment patch and measurements are retained.
+No additional full-model benchmark was run after the failed kernel gate.

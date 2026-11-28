@@ -1,0 +1,117 @@
+diff --git a/src/quant.c b/src/quant.c
+index 751679f..b8707e2 100644
+--- a/src/quant.c
++++ b/src/quant.c
+@@ -3181,6 +3181,64 @@ static void gemm16_ptq1_0_4(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+         _mm256_storeu_ps(y + (size_t)t * ldy + 8, sum1[t]);
+     }
+ }
++
++/* Four-token candidate: process eight rows at a time to lower live register count. */
++static void gemm8_ptq1_0_4(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
++                            const block_q8 *a, int astride, float *y, int ldy) {
++    const int nb128 = nb32 / 4;
++    const __m256i m2 = _mm256_set1_epi8(3);
++    __m256 sum0[4];
++    for (int t = 0; t < 4; t++) sum0[t] = _mm256_setzero_ps();
++    const block_q8 *a0 = a, *a1 = a + astride, *a2 = a + 2 * astride, *a3 = a + 3 * astride;
++    for (int b128 = 0; b128 < nb128; b128++) {
++        __m256 bsum00 = _mm256_setzero_ps(), bsum01 = _mm256_setzero_ps(), bsum02 = _mm256_setzero_ps(), bsum03 = _mm256_setzero_ps();
++        if ((b128 & 1) == 0) {
++            _mm_prefetch((const char *)(wd0 + (size_t)(b128 + 4) * 8), _MM_HINT_T0);
++        }
++        for (int s = 0; s < 4; s++) {
++            int b = b128 * 4 + s;
++            const uint8_t *qs0 = wqs0 + (size_t)b * 64;
++            _mm_prefetch((const char *)(qs0 + RP_PF_BLK * 64), _MM_HINT_T0);
++            const int8_t *qa0 = a0[b].qs, *qa1 = a1[b].qs, *qa2 = a2[b].qs, *qa3 = a3[b].qs;
++            __m256i ac0 = _mm256_set1_epi32(-(int32_t)a0[b].sigma);
++            __m256i ac1 = _mm256_set1_epi32(-(int32_t)a1[b].sigma);
++            __m256i ac2 = _mm256_set1_epi32(-(int32_t)a2[b].sigma);
++            __m256i ac3 = _mm256_set1_epi32(-(int32_t)a3[b].sigma);
++            __m256i p = _mm256_loadu_si256((const __m256i *)qs0);
++            for (int k = 0; k < 4; k++) {
++                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
++                int off = k * 8;
++                ac0 = q_dp_u8_i8(ac0, u, _mm256_set1_epi32(load_i32(qa0 + off)));
++                ac1 = q_dp_u8_i8(ac1, u, _mm256_set1_epi32(load_i32(qa1 + off)));
++                ac2 = q_dp_u8_i8(ac2, u, _mm256_set1_epi32(load_i32(qa2 + off)));
++                ac3 = q_dp_u8_i8(ac3, u, _mm256_set1_epi32(load_i32(qa3 + off)));
++            }
++            p = _mm256_loadu_si256((const __m256i *)(qs0 + 32));
++            for (int k = 0; k < 4; k++) {
++                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
++                int off = k * 8 + 4;
++                ac0 = q_dp_u8_i8(ac0, u, _mm256_set1_epi32(load_i32(qa0 + off)));
++                ac1 = q_dp_u8_i8(ac1, u, _mm256_set1_epi32(load_i32(qa1 + off)));
++                ac2 = q_dp_u8_i8(ac2, u, _mm256_set1_epi32(load_i32(qa2 + off)));
++                ac3 = q_dp_u8_i8(ac3, u, _mm256_set1_epi32(load_i32(qa3 + off)));
++            }
++            bsum00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac0), _mm256_set1_ps(a0[b].d), bsum00);
++            bsum01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac1), _mm256_set1_ps(a1[b].d), bsum01);
++            bsum02 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac2), _mm256_set1_ps(a2[b].d), bsum02);
++            bsum03 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac3), _mm256_set1_ps(a3[b].d), bsum03);
++
++
++        }
++        __m256 w0 = load_f16x8(wd0 + (size_t)b128 * 8);
++        sum0[0] = _mm256_fmadd_ps(bsum00, w0, sum0[0]);
++        sum0[1] = _mm256_fmadd_ps(bsum01, w0, sum0[1]);
++        sum0[2] = _mm256_fmadd_ps(bsum02, w0, sum0[2]);
++        sum0[3] = _mm256_fmadd_ps(bsum03, w0, sum0[3]);
++    }
++    for (int t = 0; t < 4; t++) {
++        _mm256_storeu_ps(y + (size_t)t * ldy, sum0[t]);
++    }
++}
+ #endif
+ 
+ void gemm16_ptq1_0(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+@@ -3210,3 +3268,14 @@ void gemm16_ptq1_0(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+     gemm8_ptq1_0(nb32, wqs1, wd1, a, astride, ntok, y + 8, ldy, 0, 8);
+ #endif
+ }
++
++void gemm16_ptq1_0_8x4(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
++                       const uint8_t *wqs1, const uint16_t *wd1,
++                       const block_q8 *a, int astride, float *y, int ldy) {
++#if defined(__AVX2__)
++    gemm8_ptq1_0_4(nb32, wqs0, wd0, a, astride, y, ldy);
++    gemm8_ptq1_0_4(nb32, wqs1, wd1, a, astride, y + 8, ldy);
++#else
++    gemm16_ptq1_0(nb32, wqs0, wd0, wqs1, wd1, a, astride, 4, y, ldy);
++#endif
++}
+diff --git a/src/quant.h b/src/quant.h
+index c1cf773..be695e4 100644
+--- a/src/quant.h
++++ b/src/quant.h
+@@ -37,6 +37,9 @@ void  dot16_ptq1_0(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                    const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]);
+ void  gemm8_ptq1_0(int nb32, const uint8_t *wqs, const uint16_t *wd,
+                    const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout);
++void gemm16_ptq1_0_8x4(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
++                       const uint8_t *wqs1, const uint16_t *wd1,
++                       const block_q8 *a, int astride, float *y, int ldy);
+ void  gemm16_ptq1_0(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                     const uint8_t *wqs1, const uint16_t *wd1,
+                     const block_q8 *a, int astride, int ntok, float *y, int ldy);
+diff --git a/tests/test_quant.c b/tests/test_quant.c
+index ab61eea..5531d33 100644
+--- a/tests/test_quant.c
++++ b/tests/test_quant.c
+@@ -1777,6 +1777,14 @@ static void test_ptq1_0_repack(void) {
+                     for (int i = 0; i < ntok * ldy16; i++) y16[i] = -666.0f;
+                     gemm16_ptq1_0(nb32, wqs, wd, wqs + (size_t)nb32 * 64, wd + (size_t)nb128 * 8,
+                                   qa, astride, ntok, y16, ldy16);
++                    if (ntok == 4) {
++                        float candidate[4 * 20];
++                        for (int i = 0; i < 80; i++) candidate[i] = -666.0f;
++                        gemm16_ptq1_0_8x4(nb32, wqs, wd, wqs + (size_t)nb32 * 64,
++                                          wd + (size_t)nb128 * 8, qa, astride, candidate, ldy16);
++                        CHECK_MSG(memcmp(candidate, y16, sizeof candidate) == 0,
++                                  "8x4 exact parity nb32=%d out=%d", nb32, out);
++                    }
+                     if (ntok == 1) {
+                         float o16[16];
+                         dot16_ptq1_0(nb32, wqs, wd, wqs + (size_t)nb32 * 64, wd + (size_t)nb128 * 8, qa, o16);
