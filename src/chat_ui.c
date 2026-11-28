@@ -2929,7 +2929,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     int max_draft = o->ngram_draft > 0 ? o->ngram_draft : (max_mtp > 0 ? 2 * max_mtp : 6);
     if (max_draft > 15) max_draft = 15;
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
-    float mtp_p_min_val = o->mtp_p_min >= 0.0f ? o->mtp_p_min : 0.0f;
+    float mtp_p_min_val = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
     cs.r.ngram_n = ngram;
     cs.r.ngram_draft = max_draft;
     cs.r.mtp_draft = max_mtp;
@@ -3680,7 +3680,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         turn->wargs.ngram = ngram;
         turn->wargs.max_draft = max_draft;
         turn->wargs.max_mtp = max_mtp;
-        turn->wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : 0.0f;
+        turn->wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
         turn->wargs.line = line;
         turn->wargs.staged_imgs = staged_imgs;
         turn->wargs.n_staged = &turn->n_staged_copy;

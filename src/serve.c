@@ -1575,7 +1575,8 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
 
     const int use_mtp = (srv->mtp_on && lfm_session_has_mtp(srv->s) &&
                          srv->spec_lg && srv->conv_snaps && srv->max_mtp > 0);
-    const float mtp_p_min = srv->cfg.mtp_p_min >= 0.0f ? srv->cfg.mtp_p_min : 0.0f;
+    const float mtp_p_min = srv->cfg.mtp_p_min >= 0.0f
+        ? srv->cfg.mtp_p_min : (srv->max_mtp > 1 ? 0.5f : 0.0f);
     int mtp_drafted = 0, mtp_accepted = 0;
 
     int cycles = 0, full_cycles = 0, reject_cycles = 0, fallback_cycles = 0;
