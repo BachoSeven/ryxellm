@@ -1427,7 +1427,7 @@ int g_chat_has_effort = 0;
 
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
-        "/reset", "/undo", "/think", "/raw", "/display", "/lines", "/spec", "/ngram", "/mtp", "/image", "/quit", "/exit", "/help", "/clear", NULL
+        "/reset", "/undo", "/think", "/raw", "/display", "/theme", "/lines", "/spec", "/ngram", "/mtp", "/image", "/quit", "/exit", "/help", "/clear", NULL
     };
     static int idx, len;
     if (!state) {
@@ -1483,6 +1483,22 @@ static char *display_mode_generator(const char *text, int state) {
     return NULL;
 }
 
+static char *theme_arg_generator(const char *text, int state) {
+    static const char *modes[] = { "light", "dark", "auto", NULL };
+    static int idx, len;
+    if (!state) {
+        idx = 0;
+        len = (int)strlen(text);
+    }
+    while (modes[idx]) {
+        const char *name = modes[idx++];
+        if (strncmp(name, text, (size_t)len) == 0) {
+            return strdup(name);
+        }
+    }
+    return NULL;
+}
+
 char **chat_completion(const char *text, int start, int end) {
     (void)end;
     if (start == 0 && text[0] == '/') {
@@ -1490,6 +1506,9 @@ char **chat_completion(const char *text, int start, int end) {
     }
     if (start > 0 && rl_line_buffer && !strncmp(rl_line_buffer, "/display ", 9)) {
         return rl_completion_matches(text, display_mode_generator);
+    }
+    if (start > 0 && rl_line_buffer && !strncmp(rl_line_buffer, "/theme ", 7)) {
+        return rl_completion_matches(text, theme_arg_generator);
     }
     if (start > 0 && rl_line_buffer && !strncmp(rl_line_buffer, "/think ", 7)) {
         return rl_completion_matches(text, think_arg_generator);

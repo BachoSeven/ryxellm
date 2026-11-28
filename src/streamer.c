@@ -125,10 +125,9 @@ void streamer_update_cols(chat_streamer *st) {
     }
 }
 
-int streamer_detect_light_theme(void) {
-    static int cached = -1;
-    if (cached != -1) return cached;
+static int g_light_theme_cached = -1;
 
+static int probe_light_theme(void) {
     /* Method 1: OSC 11 terminal background query */
     if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
         struct termios oldt, raw;
@@ -163,8 +162,7 @@ int streamer_detect_light_theme(void) {
                                 r >>= 8; g >>= 8; b >>= 8;
                             }
                             int lum = (int)(299 * r + 587 * g + 114 * b) / 1000;
-                            cached = (lum >= 128);
-                            return cached;
+                            return (lum >= 128);
                         }
                     }
                 }
@@ -178,14 +176,24 @@ int streamer_detect_light_theme(void) {
         const char *semi = strrchr(cfg, ';');
         if (semi) {
             int bg = atoi(semi + 1);
-            if (bg == 7 || bg == 15) { cached = 1; return cached; }
-            if (bg >= 0 && bg <= 8)  { cached = 0; return cached; }
+            if (bg == 7 || bg == 15) return 1;
+            if (bg >= 0 && bg <= 8)  return 0;
         }
     }
 
     /* Default fallback: light theme */
-    cached = 1;
-    return cached;
+    return 1;
+}
+
+int streamer_detect_light_theme(void) {
+    if (g_light_theme_cached != -1) return g_light_theme_cached;
+    g_light_theme_cached = probe_light_theme();
+    return g_light_theme_cached;
+}
+
+int streamer_refresh_light_theme(void) {
+    g_light_theme_cached = probe_light_theme();
+    return g_light_theme_cached;
 }
 
 int streamer_detect_sync_output(void) {
@@ -1527,11 +1535,69 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                 const char *s_line_str = tool_get_param(tc, "start_line", "1");
                 int start_line = atoi(s_line_str);
                 if (start_line <= 0) start_line = 1;
-                tools_format_diff_pretty(NULL,
-                                         edit_old ? edit_old : "",
-                                         edit_new ? edit_new : "",
-                                         0, start_line, 2, is_light, 1,
-                                         max_diff_lines, diff_buf, 16384);
+                const char *path = tool_get_param(tc, "path", NULL);
+                const char *old_s = edit_old ? edit_old : "";
+                const char *new_s = edit_new ? edit_new : "";
+                char *orig_data = NULL;
+                size_t orig_len = 0;
+                int used_ctx = 0;
+                if (path && *path && *old_s &&
+                    tools_vfs_read_orig(path, &orig_data, &orig_len) == 0 && orig_data) {
+                    const char *match = strstr(orig_data, old_s);
+                    if (match) {
+                        size_t old_slen = strlen(old_s);
+                        size_t new_slen = strlen(new_s);
+                        const char *ctx_start = match;
+                        if (ctx_start > orig_data && ctx_start[-1] == '\n') ctx_start--;
+                        while (ctx_start > orig_data && ctx_start[-1] != '\n') ctx_start--;
+                        const char *m_end = match + old_slen;
+                        const char *ctx_end = m_end;
+                        if (*ctx_end) {
+                            if (m_end > match && m_end[-1] != '\n') {
+                                while (*ctx_end && *ctx_end != '\n') ctx_end++;
+                                if (*ctx_end == '\n') ctx_end++;
+                            }
+                            if (*ctx_end) {
+                                while (*ctx_end && *ctx_end != '\n') ctx_end++;
+                                if (*ctx_end == '\n') ctx_end++;
+                            }
+                        }
+                        int ctx_lno = 1;
+                        for (const char *p = orig_data; p < ctx_start; p++) {
+                            if (*p == '\n') ctx_lno++;
+                        }
+                        size_t pre_len = (size_t)(match - ctx_start);
+                        size_t post_len = (size_t)(ctx_end - m_end);
+                        size_t old_ctx_len = pre_len + old_slen + post_len;
+                        size_t new_ctx_len = pre_len + new_slen + post_len;
+                        char *old_ctx = malloc(old_ctx_len + 1);
+                        char *new_ctx = malloc(new_ctx_len + 1);
+                        if (old_ctx && new_ctx) {
+                            memcpy(old_ctx, ctx_start, pre_len);
+                            memcpy(old_ctx + pre_len, old_s, old_slen);
+                            memcpy(old_ctx + pre_len + old_slen, m_end, post_len);
+                            old_ctx[old_ctx_len] = '\0';
+
+                            memcpy(new_ctx, ctx_start, pre_len);
+                            memcpy(new_ctx + pre_len, new_s, new_slen);
+                            memcpy(new_ctx + pre_len + new_slen, m_end, post_len);
+                            new_ctx[new_ctx_len] = '\0';
+
+                            tools_format_diff_pretty(NULL, old_ctx, new_ctx,
+                                                     0, ctx_lno, 1, is_light, 1,
+                                                     max_diff_lines, diff_buf, 16384);
+                            used_ctx = 1;
+                        }
+                        free(old_ctx);
+                        free(new_ctx);
+                    }
+                }
+                free(orig_data);
+                if (!used_ctx) {
+                    tools_format_diff_pretty(NULL, old_s, new_s,
+                                             0, start_line, 1, is_light, 1,
+                                             max_diff_lines, diff_buf, 16384);
+                }
             } else {
                 const char *path = tool_get_param(tc, "path", NULL);
                 char *orig_data = NULL;
@@ -1543,7 +1609,7 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                 tools_format_diff_pretty(NULL,
                                          orig_data ? orig_data : "",
                                          write_content ? write_content : "",
-                                         is_new, 1, 2, is_light, 1,
+                                         is_new, 1, 1, is_light, 1,
                                          max_diff_lines, diff_buf, 16384);
                 free(orig_data);
             }
@@ -1664,7 +1730,7 @@ void tool_renderer_set_response(tool_renderer *tr, const char *res) {
     tool_renderer_render(tr);
 }
 
-int streamer_render_tool_call_ex(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res, term_line_tracker *lt) {
+int streamer_render_tool_call_themed(FILE *out, int cols, int is_light, display_mode mode, const tool_call *tc, const char *res, term_line_tracker *lt) {
     if (mode == DISPLAY_MODE_COMPACT) {
         render_compact_tool_line(out, tc, res);
         if (lt) line_tracker_push(lt, cols > 4 ? cols / 2 : 40);
@@ -1677,8 +1743,12 @@ int streamer_render_tool_call_ex(FILE *out, int cols, display_mode mode, const t
     if (!(mode == DISPLAY_MODE_FULL && res && res[0])) {
         format_response_preview(res, max_w, preview, sizeof(preview));
     }
-    return render_tool_card_body(out, cols, mode, 0, streamer_detect_light_theme(),
+    return render_tool_card_body(out, cols, mode, 0, is_light,
                                  "tool", tc, res, preview, NULL, lt);
+}
+
+int streamer_render_tool_call_ex(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res, term_line_tracker *lt) {
+    return streamer_render_tool_call_themed(out, cols, streamer_detect_light_theme(), mode, tc, res, lt);
 }
 
 int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res) {

@@ -40,7 +40,8 @@ typedef enum {
     BLK_TOOL,
     BLK_TEXT,
     BLK_NOTICE,
-    BLK_STATS
+    BLK_STATS,
+    BLK_DIFF
 } chat_block_type;
 
 typedef struct {
@@ -82,6 +83,10 @@ typedef struct {
             int ctx_pos;
             int max_ctx;
         } stats;
+        struct {
+            tools_vfs_diff_item *items;
+            int n_items;
+        } diff;
     } u;
 } chat_block;
 
@@ -107,6 +112,7 @@ static void chat_block_free(chat_block *b) {
     case BLK_TEXT:   free(b->u.text.text); break;
     case BLK_NOTICE: free(b->u.notice.text); break;
     case BLK_STATS:  break;
+    case BLK_DIFF:   tools_vfs_diff_items_free(b->u.diff.items, b->u.diff.n_items); break;
     }
     memset(b, 0, sizeof *b);
 }
@@ -236,6 +242,52 @@ static void log_add_stats(chat_log *log, int pp_toks, double pp_speed, int gen_t
     b->u.stats.max_ctx = max_ctx;
 }
 
+static void log_add_diff(chat_log *log, tools_vfs_diff_item *items, int n_items) {
+    if (!log || !items || n_items <= 0) {
+        tools_vfs_diff_items_free(items, n_items);
+        return;
+    }
+    chat_block *b = chat_log_alloc_block(log, BLK_DIFF);
+    if (!b) {
+        tools_vfs_diff_items_free(items, n_items);
+        return;
+    }
+    b->u.diff.items = items;
+    b->u.diff.n_items = n_items;
+}
+
+static void chat_render_diff_block(FILE *out, int is_light, int cols,
+                                   const tools_vfs_diff_item *items, int n_items,
+                                   term_line_tracker *lt) {
+    if (!out || !items || n_items <= 0) return;
+    const size_t cap = 65536;
+    char *dbuf = malloc(cap);
+    if (!dbuf) return;
+    size_t pos = 0;
+    dbuf[0] = '\0';
+    for (int i = 0; i < n_items && pos + 64 < cap; i++) {
+        if (i > 0 && pos + 1 < cap) {
+            dbuf[pos++] = '\n';
+            dbuf[pos] = '\0';
+        }
+        int n = tools_format_diff_pretty(items[i].path,
+                                         items[i].old_text ? items[i].old_text : "",
+                                         items[i].new_text ? items[i].new_text : "",
+                                         items[i].is_new,
+                                         1, 2, is_light, 1, 0,
+                                         dbuf + pos, cap - pos);
+        if (n > 0) pos += (size_t)n;
+    }
+    if (pos + 64 >= cap && cap > 32) {
+        snprintf(dbuf + cap - 32, 32, "\n... [diff truncated]\n");
+        pos = strlen(dbuf);
+    }
+    if (pos > 0 && dbuf[pos - 1] == '\n') dbuf[--pos] = '\0';
+    fprintf(out, "%s\n", dbuf);
+    if (lt) line_tracker_add_text(lt, dbuf, 0, cols);
+    free(dbuf);
+}
+
 typedef enum {
     FOOTER_NONE = 0,
     FOOTER_PP,
@@ -329,6 +381,7 @@ static void chat_emit_token_text(chat_streamer *st, chat_log *log, const char *b
 typedef struct {
     display_mode mode;
     int is_light;
+    int theme_override; /* -1 = auto, 0 = dark, 1 = light */
     int sync_output;
     int cols;
     int tty;
@@ -341,6 +394,7 @@ typedef struct {
     int scrolled_viewport;
     int extra_up;
     int show_mode_msg;
+    int show_theme_msg;
     term_line_tracker lines;
     lfm_think_cfg think_cfg;
     int ngram, mtp;
@@ -676,10 +730,11 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
         }
         case BLK_TOOL:
             if (!b->u.tool.in_flight) {
-                streamer_render_tool_call_ex(stdout, cols, r->mode, &b->u.tool.tc, b->u.tool.resp, &r->lines);
+                streamer_render_tool_call_themed(stdout, cols, r->is_light, r->mode, &b->u.tool.tc, b->u.tool.resp, &r->lines);
             } else {
                 r->st.disp_mode = r->mode;
                 r->st.cols = cols;
+                r->st.is_light = r->is_light;
                 b->u.tool.tr.st = &r->st;
                 b->u.tool.tr.rendered_lines = 0;
                 int tlines = tool_renderer_render(&b->u.tool.tr);
@@ -718,16 +773,28 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             line_tracker_push(&r->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
             break;
         }
+        case BLK_DIFF:
+            chat_render_diff_block(stdout, r->is_light, cols, b->u.diff.items, b->u.diff.n_items, &r->lines);
+            break;
         }
     }
 
-    /* 2. Transient Ctrl-O / /display banner when idle */
+    /* 2. Transient Ctrl-O / /display / /theme banner when idle */
     if (!ui && r->show_mode_msg) {
         char mbuf[96];
         snprintf(mbuf, sizeof mbuf, "⚙ display mode changed to %s", display_mode_name(r->mode));
         fprintf(stdout, "\033[2m%s\033[0m\n", mbuf);
         line_tracker_push(&r->lines, utf8_visible_cols(mbuf, (int)strlen(mbuf)));
         r->show_mode_msg = 0;
+    }
+    if (!ui && r->show_theme_msg) {
+        char tmbuf[96];
+        snprintf(tmbuf, sizeof tmbuf, "⚙ theme: %s%s",
+                 r->is_light ? "light" : "dark",
+                 r->theme_override < 0 ? " (auto)" : "");
+        fprintf(stdout, "\033[2m%s\033[0m\n", tmbuf);
+        line_tracker_push(&r->lines, utf8_visible_cols(tmbuf, (int)strlen(tmbuf)));
+        r->show_theme_msg = 0;
     }
 
     /* 3. Active live tail + live footer during a turn */
@@ -806,11 +873,23 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
     r->scrolled_viewport = (term_rows > 1 && (r->conv_lines + new_active) >= term_rows - 1) ? 1 : 0;
 }
 
+static int chat_check_auto_theme(chat_state *cs) {
+    if (!cs || !cs->r.tty || cs->r.theme_override >= 0) return 0;
+    int nl = streamer_refresh_light_theme();
+    if (nl != cs->r.is_light) {
+        cs->r.is_light = nl;
+        cs->r.st.is_light = nl;
+        return 1;
+    }
+    return 0;
+}
+
 static int on_ctrl_o(int count, int key) {
     (void)count; (void)key;
     if (g_chat_ctx) {
         int cols = streamer_get_terminal_cols();
         if (cols < 10) cols = 80;
+        chat_check_auto_theme(g_chat_ctx);
         g_chat_ctx->r.mode = (g_chat_ctx->r.mode + 1) % DISPLAY_MODE_COUNT;
         g_chat_ctx->r.extra_up = (rl_line_buffer && cols > 0) ? (2 + rl_point) / cols : 0;
         g_chat_ctx->r.show_mode_msg = 1;
@@ -847,6 +926,7 @@ static int check_sigint(void) {
     if (g_chat_ctx && g_chat_ctx->r.tty) {
         int cur_cols = streamer_get_terminal_cols();
         if (cur_cols >= 10 && cur_cols != g_chat_ctx->r.cols) {
+            chat_check_auto_theme(g_chat_ctx);
             g_chat_ctx->r.extra_up = (rl_line_buffer && cur_cols > 0) ? (2 + rl_point) / cur_cols : 0;
             g_chat_ctx->r.show_mode_msg = 0;
             chat_renderer_redraw(g_chat_ctx, NULL);
@@ -2683,6 +2763,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     cs.r.ngram = cs.ngram;
     cs.r.mtp = cs.mtp;
     cs.r.is_light = streamer_detect_light_theme();
+    cs.r.theme_override = -1;
     cs.r.sync_output = tty ? streamer_detect_sync_output() : 0;
     cs.r.cols = streamer_get_terminal_cols();
     g_chat_ctx = &cs;
@@ -2879,6 +2960,9 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         drain_pipe_fd(g_sig_pipe[0]);
         char *line = NULL;
         if (tty) {
+            if (pending_turn == NULL && chat_check_auto_theme(&cs)) {
+                chat_renderer_redraw(&cs, NULL);
+            }
             if (n_staged > 0) {
                 for (int ii = 0; ii < n_staged; ii++) {
                     fprintf(stderr, "\033[2m[image %d: %s (%dx%d -> %dx%d -> %d tokens)]\033[0m\n",
@@ -2958,6 +3042,41 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             }
             free(line);
             cs.r.show_mode_msg = 1;
+            chat_renderer_redraw(&cs, NULL);
+            continue;
+        }
+        if (!strcmp(line, "/theme") || !strncmp(line, "/theme ", 7)) {
+            const char *arg = (!strcmp(line, "/theme")) ? "" : line + 7;
+            while (*arg == ' ') arg++;
+            if (!*arg) {
+                int probed = streamer_refresh_light_theme();
+                if (cs.r.theme_override < 0 && probed != cs.r.is_light) {
+                    cs.r.is_light = probed;
+                } else {
+                    cs.r.is_light = !cs.r.is_light;
+                    cs.r.theme_override = cs.r.is_light;
+                }
+            } else if (!strcmp(arg, "light")) {
+                cs.r.theme_override = 1;
+                cs.r.is_light = 1;
+            } else if (!strcmp(arg, "dark")) {
+                cs.r.theme_override = 0;
+                cs.r.is_light = 0;
+            } else if (!strcmp(arg, "auto")) {
+                cs.r.theme_override = -1;
+                cs.r.is_light = streamer_refresh_light_theme();
+            } else {
+                if (tty) {
+                    char ebuf[160];
+                    snprintf(ebuf, sizeof ebuf, "[unknown theme '%s'; use light, dark, or auto]", arg);
+                    chat_emit_notice(&cs, ebuf, 0, 1);
+                }
+                free(line);
+                continue;
+            }
+            cs.r.st.is_light = cs.r.is_light;
+            free(line);
+            cs.r.show_theme_msg = 1;
             chat_renderer_redraw(&cs, NULL);
             continue;
         }
@@ -3046,18 +3165,13 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             int cnt = tools_vfs_count();
             if (cnt == 0) {
                 if (tty) chat_emit_notice(&cs, "[no pending writes]", 1, 1);
-            } else {
-                char *dbuf = malloc(65536);
-                if (dbuf) {
-                    tools_vfs_diff_pretty(streamer_detect_light_theme(),
-                                          isatty(STDOUT_FILENO) || tty, dbuf, 65536);
-                    if (tty) {
-                        size_t dlen = strlen(dbuf);
-                        if (dlen > 0 && dbuf[dlen - 1] == '\n') dbuf[dlen - 1] = '\0';
-                        chat_emit_notice(&cs, dbuf, 0, 1);
-                        cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
-                    }
-                    free(dbuf);
+            } else if (tty) {
+                tools_vfs_diff_item *items = NULL;
+                int n_items = 0;
+                if (tools_vfs_snapshot_diff(&items, &n_items) > 0 && items) {
+                    chat_render_diff_block(stderr, cs.r.is_light, term_cols, items, n_items, &cs.r.lines);
+                    log_add_diff(&cs.log, items, n_items);
+                    cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
                 }
             }
             continue;
@@ -3288,6 +3402,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                     "  /reset, /clear     Clear conversation history back to system prompt\n"
                     "  /undo              Rewind last turn (exact conv + KV checkpoint restore)\n"
                     "  /display [mode]    Set/cycle display mode (compact, standard, full) [Ctrl-O]\n"
+                    "  /theme [mode]      Set or toggle theme (light, dark, auto)\n"
                     "  /lines             Show line count of rendered conversation\n"
                     "%s", think_help);
                 if (has_mtp_avail) {

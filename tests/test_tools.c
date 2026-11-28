@@ -117,41 +117,41 @@ static void test_exec_read_file(void) {
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    69 | #endif") != NULL);
+    CHECK(strstr(out, "    79 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative start_line and end_line: last 5 lines (-5..-1) of 69-line src/tools.h -> lines 65..69 */
+    /* Negative start_line and end_line: last 5 lines (-5..-1) of 79-line src/tools.h -> lines 75..79 */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    64 |") == NULL);
-    CHECK(strstr(out, "    65 |") != NULL);
-    CHECK(strstr(out, "    69 | #endif") != NULL);
+    CHECK(strstr(out, "    74 |") == NULL);
+    CHECK(strstr(out, "    75 |") != NULL);
+    CHECK(strstr(out, "    79 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative slice excluding last line (-5..-2) -> lines 65..68 with has_more notice */
+    /* Negative slice excluding last line (-5..-2) -> lines 75..78 with has_more notice */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    65 |") != NULL);
-    CHECK(strstr(out, "    68 |") != NULL);
-    CHECK(strstr(out, "    69 |") == NULL);
-    CHECK(strstr(out, "lines 65-68 of 69 total lines") != NULL);
+    CHECK(strstr(out, "    75 |") != NULL);
+    CHECK(strstr(out, "    78 |") != NULL);
+    CHECK(strstr(out, "    79 |") == NULL);
+    CHECK(strstr(out, "lines 75-78 of 79 total lines") != NULL);
 
-    /* Negative start_line with omitted end_line (-4 -> 66..69) */
+    /* Negative start_line with omitted end_line (-4 -> 76..79) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    65 |") == NULL);
-    CHECK(strstr(out, "    66 |") != NULL);
-    CHECK(strstr(out, "    69 | #endif") != NULL);
+    CHECK(strstr(out, "    75 |") == NULL);
+    CHECK(strstr(out, "    76 |") != NULL);
+    CHECK(strstr(out, "    79 | #endif") != NULL);
 
-    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..69) */
+    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..79) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    69 | #endif") != NULL);
+    CHECK(strstr(out, "    79 | #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-2", "end_line", "-5");
@@ -844,10 +844,10 @@ static void test_pretty_diff_formatter(void) {
     CHECK(strstr(out, "line 7\n") == NULL);
     CHECK(strstr(out, "\xc2\xb7\xc2\xb7\xc2\xb7") != NULL);
     /* Word-level highlight ANSI codes (dark theme) and line resets */
-    CHECK(strstr(out, "\033[48;2;72;28;28m") != NULL);
-    CHECK(strstr(out, "\033[48;2;145;45;45m\033[1mfoo_old") != NULL);
-    CHECK(strstr(out, "\033[48;2;24;68;32m") != NULL);
-    CHECK(strstr(out, "\033[48;2;42;130;58m\033[1mfoo_new") != NULL);
+    CHECK(strstr(out, "\033[48;2;72;28;28;38;2;245;215;215m") != NULL);
+    CHECK(strstr(out, "\033[48;2;145;45;45;38;2;255;245;245m\033[1mfoo_old") != NULL);
+    CHECK(strstr(out, "\033[48;2;24;68;32;38;2;215;245;215m") != NULL);
+    CHECK(strstr(out, "\033[48;2;42;130;58;38;2;240;255;240m\033[1mfoo_new") != NULL);
     CHECK(strstr(out, "\033[0m\n") != NULL);
 
     /* Light theme colors */
@@ -855,10 +855,10 @@ static void test_pretty_diff_formatter(void) {
                                  1 /* light */, 1 /* color */, 0, out, sizeof out);
     CHECK(n > 0);
     CHECK(strstr(out, " 10 ") != NULL);
-    CHECK(strstr(out, "\033[48;2;255;220;220m") != NULL);
-    CHECK(strstr(out, "\033[48;2;255;140;140m\033[1mworld") != NULL);
-    CHECK(strstr(out, "\033[48;2;218;245;218m") != NULL);
-    CHECK(strstr(out, "\033[48;2;130;220;130m\033[1mthere") != NULL);
+    CHECK(strstr(out, "\033[48;2;255;220;220;38;2;55;15;15m") != NULL);
+    CHECK(strstr(out, "\033[48;2;255;140;140;38;2;30;0;0m\033[1mworld") != NULL);
+    CHECK(strstr(out, "\033[48;2;218;245;218;38;2;15;55;15m") != NULL);
+    CHECK(strstr(out, "\033[48;2;130;220;130;38;2;0;30;0m\033[1mthere") != NULL);
 
     /* max_lines truncation */
     n = tools_format_diff_pretty("new.txt", "", "a\nb\nc\nd\ne\n", 1, 1, 2,

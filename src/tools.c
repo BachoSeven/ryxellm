@@ -1898,11 +1898,11 @@ static void emit_diff_change_line(char *out, size_t cap, size_t *pos,
 
     const char *sign_col = is_del ? "\033[31m" : "\033[32m";
     const char *base_bg = is_del
-        ? (is_light ? "\033[48;2;255;220;220m" : "\033[48;2;72;28;28m")
-        : (is_light ? "\033[48;2;218;245;218m" : "\033[48;2;24;68;32m");
+        ? (is_light ? "\033[48;2;255;220;220;38;2;55;15;15m" : "\033[48;2;72;28;28;38;2;245;215;215m")
+        : (is_light ? "\033[48;2;218;245;218;38;2;15;55;15m" : "\033[48;2;24;68;32;38;2;215;245;215m");
     const char *hl_seq = is_del
-        ? (is_light ? "\033[48;2;255;140;140m\033[1m" : "\033[48;2;145;45;45m\033[1m")
-        : (is_light ? "\033[48;2;130;220;130m\033[1m" : "\033[48;2;42;130;58m\033[1m");
+        ? (is_light ? "\033[48;2;255;140;140;38;2;30;0;0m\033[1m" : "\033[48;2;145;45;45;38;2;255;245;245m\033[1m")
+        : (is_light ? "\033[48;2;130;220;130;38;2;0;30;0m\033[1m" : "\033[48;2;42;130;58;38;2;240;255;240m\033[1m");
 
     diff_buf_printf(out, cap, pos, "\033[2m%*d \033[0m%s%c\033[0m%s",
                     num_w, line_no, sign_col, sign, base_bg);
@@ -2273,6 +2273,50 @@ int tools_vfs_read_orig(const char *path, char **out_data, size_t *out_len) {
     char norm[1024];
     vfs_norm_path(path, norm, sizeof norm);
     return read_disk_file_all(norm, out_data, out_len);
+}
+
+void tools_vfs_diff_items_free(tools_vfs_diff_item *items, int count) {
+    if (!items) return;
+    for (int i = 0; i < count; i++) {
+        free(items[i].path);
+        free(items[i].old_text);
+        free(items[i].new_text);
+    }
+    free(items);
+}
+
+int tools_vfs_snapshot_diff(tools_vfs_diff_item **out_items, int *out_count) {
+    if (!out_items || !out_count) return -1;
+    *out_items = NULL;
+    *out_count = 0;
+    if (g_vfs_count <= 0) return 0;
+    tools_vfs_diff_item *items = calloc((size_t)g_vfs_count, sizeof(*items));
+    if (!items) return -1;
+    for (int i = 0; i < g_vfs_count; i++) {
+        vfs_entry *ve = &g_vfs[i];
+        items[i].path = strdup(ve->path ? ve->path : "");
+        items[i].is_new = !ve->existed_on_disk;
+        if (ve->existed_on_disk) {
+            char *old_data = NULL;
+            size_t old_len = 0;
+            if (read_disk_file_all(ve->path, &old_data, &old_len) == 0 && old_data) {
+                items[i].old_text = old_data;
+            } else {
+                free(old_data);
+                items[i].old_text = strdup("");
+            }
+        } else {
+            items[i].old_text = strdup("");
+        }
+        items[i].new_text = strdup(ve->data ? ve->data : "");
+        if (!items[i].path || !items[i].old_text || !items[i].new_text) {
+            tools_vfs_diff_items_free(items, i + 1);
+            return -1;
+        }
+    }
+    *out_items = items;
+    *out_count = g_vfs_count;
+    return g_vfs_count;
 }
 
 int tools_vfs_diff_pretty(int is_light, int use_color, char *out, size_t cap) {

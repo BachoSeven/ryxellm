@@ -142,6 +142,8 @@ void streamer_update_cols(chat_streamer *st);
 
 int streamer_detect_light_theme(void);
 
+int streamer_refresh_light_theme(void);
+
 int streamer_detect_sync_output(void);
 
 int *streamer_global_sync_depth(void);
@@ -245,6 +247,8 @@ int tool_renderer_render(tool_renderer *tr);
 void tool_renderer_update_stream(tool_renderer *tr, const char *tc_buf);
 
 void tool_renderer_set_response(tool_renderer *tr, const char *res);
+
+int streamer_render_tool_call_themed(FILE *out, int cols, int is_light, display_mode mode, const tool_call *tc, const char *res, term_line_tracker *lt);
 
 int streamer_render_tool_call_ex(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res, term_line_tracker *lt);
 

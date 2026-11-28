@@ -60,6 +60,16 @@ int  tools_vfs_apply_pretty(int use_color, char *out, size_t cap);
 void tools_vfs_discard(void);
 int  tools_vfs_read_orig(const char *path, char **out_data, size_t *out_len);
 
+typedef struct {
+    char *path;
+    char *old_text;
+    char *new_text;
+    int is_new;
+} tools_vfs_diff_item;
+
+int  tools_vfs_snapshot_diff(tools_vfs_diff_item **out_items, int *out_count);
+void tools_vfs_diff_items_free(tools_vfs_diff_item *items, int count);
+
 /* Word-level colored diff formatter. Returns bytes written (excluding NUL). */
 int  tools_format_diff_pretty(const char *path, const char *old_text, const char *new_text,
                               int is_new, int start_line_offset, int context_lines,

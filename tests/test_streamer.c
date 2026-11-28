@@ -1637,6 +1637,89 @@ static void test_live_edit_and_write_diff_preview(void) {
     tool_call_free(&tc);
 }
 
+static void test_themed_tool_rerender_and_refresh(void) {
+    /* Refresh respects COLORFGBG in non-tty test environment */
+    const char *orig_cfg = getenv("COLORFGBG");
+    char *saved_cfg = orig_cfg ? strdup(orig_cfg) : NULL;
+
+    setenv("COLORFGBG", "15;0", 1);
+    CHECK(streamer_refresh_light_theme() == 0);
+    CHECK(streamer_detect_light_theme() == 0);
+
+    setenv("COLORFGBG", "0;15", 1);
+    CHECK(streamer_refresh_light_theme() == 1);
+    CHECK(streamer_detect_light_theme() == 1);
+
+    if (saved_cfg) {
+        setenv("COLORFGBG", saved_cfg, 1);
+        free(saved_cfg);
+    } else {
+        unsetenv("COLORFGBG");
+    }
+    streamer_refresh_light_theme();
+
+    /* streamer_render_tool_call_themed renders distinct light/dark diff palettes */
+    tool_call tc;
+    memset(&tc, 0, sizeof tc);
+    tool_call_set_func(&tc, "edit_file", 9);
+    tool_call_add_param(&tc, "path", 4, "src/demo.c", 10);
+    tool_call_add_param(&tc, "old_text", 8, "int a = 1;\n", 11);
+    tool_call_add_param(&tc, "new_text", 8, "int a = 2;\n", 11);
+
+    char *buf_light = NULL; size_t sz_light = 0;
+    FILE *ml = open_memstream(&buf_light, &sz_light);
+    int lines_l = streamer_render_tool_call_themed(ml, 80, 1, DISPLAY_MODE_STANDARD, &tc, "ok", NULL);
+    fflush(ml);
+    fclose(ml);
+
+    char *buf_dark = NULL; size_t sz_dark = 0;
+    FILE *md = open_memstream(&buf_dark, &sz_dark);
+    int lines_d = streamer_render_tool_call_themed(md, 80, 0, DISPLAY_MODE_STANDARD, &tc, "ok", NULL);
+    fflush(md);
+    fclose(md);
+
+    CHECK(lines_l > 2);
+    CHECK(lines_l == lines_d);
+    CHECK(strcmp(buf_light, buf_dark) != 0);
+    CHECK(strstr(buf_light, "48;2;255;220;220;38;2;55;15;15m") != NULL);
+    CHECK(strstr(buf_light, "48;2;218;245;218;38;2;15;55;15m") != NULL);
+    CHECK(strstr(buf_dark, "48;2;72;28;28;38;2;245;215;215m") != NULL);
+    CHECK(strstr(buf_dark, "48;2;24;68;32;38;2;215;245;215m") != NULL);
+
+    free(buf_light);
+    free(buf_dark);
+    tool_call_free(&tc);
+
+    /* edit_file preview on existing file includes +-1 surrounding context line */
+    const char *tmp_path = "/tmp/lfmolith_test_edit_ctx.txt";
+    FILE *tf = fopen(tmp_path, "w");
+    CHECK(tf != NULL);
+    fputs("ctx_far_before\nctx_before\ntarget_old\nctx_after\nctx_far_after\n", tf);
+    fclose(tf);
+
+    tool_call etc;
+    memset(&etc, 0, sizeof etc);
+    tool_call_set_func(&etc, "edit_file", 9);
+    tool_call_add_param(&etc, "path", 4, tmp_path, strlen(tmp_path));
+    tool_call_add_param(&etc, "old_text", 8, "target_old\n", 11);
+    tool_call_add_param(&etc, "new_text", 8, "target_new\n", 11);
+
+    char *ebuf = NULL; size_t esz = 0;
+    FILE *em = open_memstream(&ebuf, &esz);
+    streamer_render_tool_call_themed(em, 80, 0, DISPLAY_MODE_STANDARD, &etc, "ok", NULL);
+    fflush(em);
+    fclose(em);
+
+    CHECK(strstr(ebuf, "ctx_before") != NULL);
+    CHECK(strstr(ebuf, "ctx_after") != NULL);
+    CHECK(strstr(ebuf, "ctx_far_before") == NULL);
+    CHECK(strstr(ebuf, "ctx_far_after") == NULL);
+
+    free(ebuf);
+    tool_call_free(&etc);
+    remove(tmp_path);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1665,5 +1748,6 @@ int main(void) {
     test_think_trim_and_post_think_ws();
     test_pp_progress_two_tone_and_layers();
     test_live_edit_and_write_diff_preview();
+    test_themed_tool_rerender_and_refresh();
     DONE("test_streamer");
 }
