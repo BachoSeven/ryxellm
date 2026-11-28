@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <style>
+    #vis.vega-embed {
+      width: 100%;
+      display: flex;
+    }
+
+    #vis.vega-embed details,
+    #vis.vega-embed details summary {
+      position: relative;
+    }
+  </style>
+  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/vega@6"></script>
+  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/vega-lite@6.4.1"></script>
+  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/vega-embed@7"></script>
+</head>
+<body>
+  <div id="vis"></div>
+  <script>
+    (function(vegaEmbed) {
+      var spec = {"config": {"view": {"continuousWidth": 300, "continuousHeight": 300, "stroke": null}}, "data": {"values": [{"phase": "draft", "total_ms": 2859.681, "percent": 13.836229282410846, "ms_per_cycle": 17.87300625, "ms_per_emitted_token": 5.585314453125}, {"phase": "verify", "total_ms": 17074.537, "percent": 82.61313371072069, "ms_per_cycle": 106.71585625, "ms_per_emitted_token": 33.348705078125}, {"phase": "rollback", "total_ms": 135.42, "percent": 0.6552137002078472, "ms_per_cycle": 0.8463749999999999, "ms_per_emitted_token": 0.2644921875}, {"phase": "accept", "total_ms": 0.888, "percent": 0.004296483280051457, "ms_per_cycle": 0.00555, "ms_per_emitted_token": 0.001734375}, {"phase": "fallback", "total_ms": 562.156, "percent": 2.719925512140323, "ms_per_cycle": 3.5134749999999997, "ms_per_emitted_token": 1.0979609375}, {"phase": "sampling", "total_ms": 14.061, "percent": 0.0680324903162202, "ms_per_cycle": 0.08788125, "ms_per_emitted_token": 0.027462890625}, {"phase": "emit", "total_ms": 20.899, "percent": 0.10111734692544529, "ms_per_cycle": 0.13061875, "ms_per_emitted_token": 0.040818359375}, {"phase": "unaccounted", "total_ms": 0.4239999999990687, "percent": 0.0020514739985786224, "ms_per_cycle": 0.002649999999994179, "ms_per_emitted_token": 0.000828124999998181}]}, "mark": {"type": "bar", "color": "#2563eb"}, "encoding": {"tooltip": [{"field": "phase", "type": "nominal"}, {"field": "total_ms", "format": ".3f", "type": "quantitative"}, {"field": "percent", "format": ".2f", "type": "quantitative"}], "x": {"field": "total_ms", "title": "Total wall time (ms), TG512", "type": "quantitative"}, "y": {"field": "phase", "sort": "-x", "title": null, "type": "nominal"}}, "height": 280, "title": "Bonsai MTP decode phases \u2014 20.668 s, 512 tokens, CPU 10 threads", "width": 760, "$schema": "https://vega.github.io/schema/vega-lite/v6.4.1.json"};
+      var embedOpt = {"mode": "vega-lite"};
+
+      function showError(el, error){
+          el.innerHTML = ('<div style="color:red;">'
+                          + '<p>JavaScript Error: ' + error.message + '</p>'
+                          + "<p>This usually means there's a typo in your chart specification. "
+                          + "See the javascript console for the full traceback.</p>"
+                          + '</div>');
+          throw error;
+      }
+      const el = document.getElementById('vis');
+      vegaEmbed("#vis", spec, embedOpt)
+        .catch(error => showError(el, error));
+    })(vegaEmbed);
+
+  </script>
+</body>
+</html>

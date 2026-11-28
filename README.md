@@ -141,7 +141,7 @@ and the new comparison plot (GPU head enabled; llama.cpp traces are historical):
 API boundaries, NextN trunk/head, selection, GDN replay/commit, cycle classes,
 and client sampling/emission. Counters reset after prefill. Nested timings are
 subsets of API totals and must not be added twice; profiling adds overhead.
-`--no-profile` is the default.
+`--no-profile` is the default. [Bonsai TG512 phase profile](docs/bench/bonsai_mtp_exact/phase_profile/RESULTS.md) attributes 82.6% of decode time to target verification and about 48.9% to target FFN projections; profiling overhead was approximately 0.95% in one bracketed comparison.
 
 ### OpenAI-Compatible Server (`lfmolith serve`)
 

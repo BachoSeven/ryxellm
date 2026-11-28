@@ -1,0 +1,111 @@
+{
+  "revision": "7ad7e22",
+  "runs": {
+    "control1": {
+      "backend": "lfmolith-mtp",
+      "commit": "7ad7e22",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "46.22",
+      "tg_tps": "24.91",
+      "wall_s": "20.55",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    },
+    "profiled": {
+      "backend": "lfmolith-mtp",
+      "commit": "7ad7e22",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "44.84",
+      "tg_tps": "24.77",
+      "wall_s": "20.67",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    },
+    "control2": {
+      "backend": "lfmolith-mtp",
+      "commit": "7ad7e22",
+      "model": "Bonsai-27B",
+      "model_file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "prompt_tokens": "105",
+      "gen_tokens": "512",
+      "pp_tps": "45.91",
+      "tg_tps": "25.1",
+      "wall_s": "20.39",
+      "tg_target": "512",
+      "ctx_size": "2048",
+      "think": "1"
+    }
+  },
+  "phases": [
+    {
+      "phase": "draft",
+      "total_ms": 2859.681,
+      "percent": 13.836229282410846,
+      "ms_per_cycle": 17.87300625,
+      "ms_per_emitted_token": 5.585314453125
+    },
+    {
+      "phase": "verify",
+      "total_ms": 17074.537,
+      "percent": 82.61313371072069,
+      "ms_per_cycle": 106.71585625,
+      "ms_per_emitted_token": 33.348705078125
+    },
+    {
+      "phase": "rollback",
+      "total_ms": 135.42,
+      "percent": 0.6552137002078472,
+      "ms_per_cycle": 0.8463749999999999,
+      "ms_per_emitted_token": 0.2644921875
+    },
+    {
+      "phase": "accept",
+      "total_ms": 0.888,
+      "percent": 0.004296483280051457,
+      "ms_per_cycle": 0.00555,
+      "ms_per_emitted_token": 0.001734375
+    },
+    {
+      "phase": "fallback",
+      "total_ms": 562.156,
+      "percent": 2.719925512140323,
+      "ms_per_cycle": 3.5134749999999997,
+      "ms_per_emitted_token": 1.0979609375
+    },
+    {
+      "phase": "sampling",
+      "total_ms": 14.061,
+      "percent": 0.0680324903162202,
+      "ms_per_cycle": 0.08788125,
+      "ms_per_emitted_token": 0.027462890625
+    },
+    {
+      "phase": "emit",
+      "total_ms": 20.899,
+      "percent": 0.10111734692544529,
+      "ms_per_cycle": 0.13061875,
+      "ms_per_emitted_token": 0.040818359375
+    },
+    {
+      "phase": "unaccounted",
+      "total_ms": 0.4239999999990687,
+      "percent": 0.0020514739985786224,
+      "ms_per_cycle": 0.002649999999994179,
+      "ms_per_emitted_token": 0.000828124999998181
+    }
+  ],
+  "wall_ms": 20668.066,
+  "cycles": 160,
+  "emitted": 512,
+  "complete_response_equal": true,
+  "response_sha256": "04b7ca29245283f87dcfc68e65414350185e89747218317b7d20a3e4ad4c2c58",
+  "profile_time_overhead_percent": 0.948728300363344
+}

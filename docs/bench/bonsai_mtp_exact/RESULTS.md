@@ -89,3 +89,11 @@ No additional full-model benchmark was run after the failed kernel gate.
 carry across K tiles passes bitwise tests, but512–4096-input tiles all lose
 ~6–12% streaming throughput. Repeated unpacking outweighs the hoped-for cache
 and register-pressure benefit. Production code remains unchanged.
+
+## Complete phase profile
+
+[Matched control/profile/control TG512](phase_profile/RESULTS.md) reconciles
+20.668s decode time: verification82.6%, drafting13.8%, rollback0.66%.
+Target FFN projections account for approximately48.9% of decode. Captured
+reasoning/content and acceptance match all controls; estimated profiling overhead
+is0.95%. Next measurement should separate FFN gate/up/down and preparation/GEMM.

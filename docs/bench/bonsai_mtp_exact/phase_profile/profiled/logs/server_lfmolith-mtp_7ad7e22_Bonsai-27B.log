@@ -1,0 +1,20 @@
+lfmolith serve listening on http://127.0.0.1:18080/v1 (model: Ternary-Bonsai-2.5-27B-PTQ1_0-mtp, kernel: vnni, 10 threads, ctx: 2048, think: on, mtp: on)
+  decode window: wall_ms=20668.066 emitted=512 cycles=160 full=120 partial=33
+  cycle classes: full_ms=15699.813 partial_ms=4359.729 fallback_ms=608.410 fallback_cycles=7 accepted_prefix: 0:9 1:30 2:20 3:94
+  client phases ms: sampling=14.061 emit=20.899
+  mtp phases ms: draft=2859.681 verify=17074.537 rollback=135.420 accept=0.888 fallback=562.156
+  mtp nested ms: nextn_trunk=1204.309 nextn_head=1610.154 selection=44.795 replay=118.993 commit=0.008 replay_calls=33 replay_tokens=68
+  nextn batch sizes: 1:302 2:17 3:21 4:105
+  profile mtp: 160 draft calls, 402 drafted; 153 accept calls, 352 accepted (excluding input token)
+    assistant=0.00 ms  assistant_head=0.00 ms  verify_trunk=16332.14 ms  verify_head=741.78 ms (totals)
+    verify batch sizes: 2:20 3:17 4:116
+    timings are wall time; assistant includes pre-projection and layers; verify trunk includes bookkeeping.
+  profile pp (153 calls, 555 toks, 111.59 ms/call):
+    mm_ffn= 63.76 ms (57.1%)  mm_conv=21.53 ms (19.3%)  mm_attn= 6.63 ms ( 5.9%)  head= 4.85 ms ( 4.3%)
+    attn_g=  2.86 ms ( 2.6%)  attn_sw= 0.00 ms ( 0.0%)  conv= 9.07 ms  qk= 0.22 ms  down= 1.19 ms  norm= 0.36 ms
+  profile tg (7 calls, 7 toks, 80.30 ms/call):
+    mm_ffn= 49.05 ms (61.1%)  mm_conv=16.47 ms (20.5%)  mm_attn= 4.82 ms ( 6.0%)  head= 3.66 ms ( 4.6%)
+    attn_g=  1.04 ms ( 1.3%)  attn_sw= 0.00 ms ( 0.0%)  conv= 4.30 ms  qk= 0.10 ms  down= 0.40 ms  norm= 0.09 ms
+[serve] POST /v1/chat/completions 200 (stream, pp 105+0 cached @ 44.8 tok/s, tg 512 @ 24.7 tok/s, ctx 617/2048, mtp 352/402 (87.6%))
+
+lfmolith serve shutting down.
