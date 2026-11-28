@@ -2833,6 +2833,7 @@ int lfm_session_has_mtp(const lfm_session *s) {
 
 int lfm_mtp_default_draft(const lfm_model *m) {
     if (!m || m->mtp.kind == LFM_MTP_NONE) return 0;
+    if (m->had_block > 0 && m->mtp.kind == LFM_MTP_QWEN35_NEXTN) return 3;
     return m->mtp.predict_layers > 0 ? m->mtp.predict_layers :
            (m->mtp.kind == LFM_MTP_GEMMA4_AST ? 4 : 1);
 }
