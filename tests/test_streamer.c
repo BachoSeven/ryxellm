@@ -1984,6 +1984,90 @@ static void test_inkling2_tool_card_no_leaked_name(void) {
     free(buf);
 }
 
+static void test_display_spec_highlighting(void) {
+    /* 1. Palette matrix: light/dark x normal/dim x none/ngram/mtp */
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NONE, 0, 0), "") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NONE, 1, 1), "") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 0), "\033[48;2;255;236;214m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 1), "\033[48;2;252;243;232m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 1, 0), "\033[48;2;222;246;224m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 1, 1), "\033[48;2;237;248;238m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 0), "\033[48;2;68;46;24m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 1), "\033[48;2;50;36;22m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 0, 0), "\033[48;2;26;58;32m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 0, 1), "\033[48;2;22;44;26m") == 0);
+
+    /* 2. Formatted mode: <think> + normal text + newline + bold + inline code */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 80;
+        st.is_light = 0;
+        st.display_spec = 1;
+        st.disp_mode = DISPLAY_MODE_FULL;
+
+        streamer_write_ex(&st, "<think>base ", 12, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "ng_think ", 9, SPEC_SRC_NGRAM);
+        streamer_write_ex(&st, "mtp_think", 9, SPEC_SRC_MTP);
+        streamer_write_ex(&st, "</think>\n", 9, SPEC_SRC_NONE);
+
+        streamer_write_ex(&st, "plain ", 6, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "ngram", 5, SPEC_SRC_NGRAM);
+        streamer_write_ex(&st, "\n", 1, SPEC_SRC_NGRAM);
+        streamer_write_ex(&st, "**", 2, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "bold_mtp", 8, SPEC_SRC_MTP);
+        streamer_write_ex(&st, "** `code`\n", 10, SPEC_SRC_NONE);
+        streamer_finish(&st);
+        fflush(mem);
+
+        /* Dim spec bg inside thinking block */
+        CHECK(strstr(buf, "\033[48;2;50;36;22mng_think \033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;22;44;26mmtp_think\033[49m") != NULL);
+        /* Normal spec bg outside thinking, closed before \n */
+        CHECK(strstr(buf, "\033[48;2;68;46;24mngram\033[49m") != NULL);
+        /* Bold preserves spec bg */
+        CHECK(strstr(buf, "\033[48;2;26;58;32mbold_mtp\033[49m") != NULL);
+        /* No bg bleed across \n: \033[49m must appear before \r\n */
+        const char *ng = strstr(buf, "\033[48;2;68;46;24mngram\033[49m");
+        CHECK(ng != NULL);
+        const char *nl_after = strstr(ng, "\n");
+        CHECK(nl_after != NULL && nl_after > ng + 5);
+
+        fclose(mem);
+        free(buf);
+    }
+
+    /* 3. --raw mode: highlights <think> tags/body and normal text */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 1, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 80;
+        st.is_light = 1;
+        st.display_spec = 1;
+
+        streamer_write_ex(&st, "<think>", 7, SPEC_SRC_NGRAM);
+        streamer_write_ex(&st, "raw_mtp", 7, SPEC_SRC_MTP);
+        streamer_write_ex(&st, "</think>", 8, SPEC_SRC_NGRAM);
+        streamer_write_ex(&st, "out\n", 4, SPEC_SRC_MTP);
+        streamer_finish(&st);
+        fflush(mem);
+
+        CHECK(strstr(buf, "\033[48;2;252;243;232m<think>\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;237;248;238mraw_mtp\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;252;243;232m</think>\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;222;246;224mout\033[49m") != NULL);
+
+        fclose(mem);
+        free(buf);
+    }
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -2016,5 +2100,6 @@ int main(void) {
     test_themed_tool_rerender_and_refresh();
     test_inkling2_post_tool_think_no_leak();
     test_inkling2_tool_card_no_leaked_name();
+    test_display_spec_highlighting();
     DONE("test_streamer");
 }

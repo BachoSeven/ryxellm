@@ -6,6 +6,7 @@
 #include "tools.h"
 #include <ctype.h>
 #include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +68,14 @@ typedef struct {
 
 markdown_palette streamer_get_palette(int is_light, int is_dim);
 
+typedef enum {
+    SPEC_SRC_NONE = 0,
+    SPEC_SRC_NGRAM = 1,
+    SPEC_SRC_MTP = 2
+} spec_src_t;
+
+const char *streamer_spec_bg(spec_src_t src, int is_light, int is_dim);
+
 typedef struct {
     FILE *out;
     int tty;
@@ -77,6 +86,7 @@ typedef struct {
     int in_think;
     int think_rendered_lines;
     char *think_buf;
+    uint8_t *think_src;
     int think_len;
     int think_cap;
     void (*pp_cb)(void *user, int cur, int total, double t0, int ctx_pos, int max_ctx);
@@ -103,6 +113,7 @@ typedef struct {
     int (*get_pos_fn)(const void *);
     const void *session_ptr;
     char pending[32];
+    uint8_t pending_src[32];
     int n_pending;
     char post_think_ws[64];
     int n_post_think_ws;
@@ -113,15 +124,19 @@ typedef struct {
     double t_think_start;
     double think_duration;
     void (*on_think_finish_cb)(void *user, const char *think_text, int len, double duration);
+    void (*on_think_finish_src_cb)(void *user, const char *think_text, const uint8_t *think_src, int len, double duration);
     void *think_finish_user;
     int sync_output; /* 1 if terminal supports DEC Mode 2026 synchronized output */
     term_line_tracker *lt; /* optional line-width tracker for reflow-compensated redraws */
     const char *think_open;  /* optional override (default "<think>") */
     const char *think_close; /* optional override (default "</think>") */
     void (*on_text_cb)(void *user, const char *text, int len);
+    void (*on_text_src_cb)(void *user, const char *text, const uint8_t *src, int len);
     void *text_user;
     double pp_est_tps;       /* microbenchmark + live-corrected pp tok/s prior */
     int stopping;            /* 1 when polite stop is queued after first Ctrl+C */
+    int display_spec;        /* 1 to highlight accepted speculative tokens */
+    spec_src_t cur_spec_src; /* origin of current token being streamed */
 } chat_streamer;
 
 const char *streamer_think_open(const chat_streamer *st);
@@ -206,15 +221,17 @@ int streamer_wrap_rows(const char *text, int text_len, int max_w, think_text_row
 
 void streamer_render_markdown_slice(FILE *out, const char *p, int len, const markdown_palette *pal, int at_line_start);
 
+void streamer_render_markdown_slice_src(FILE *out, const char *p, const uint8_t *src, int len, const markdown_palette *pal, int at_line_start, int is_light);
+
 void streamer_append_think(chat_streamer *st, const char *p, int len);
 
 int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg);
 
-
+int streamer_render_full_think_ex_src(FILE *out, const char *text, const uint8_t *src, int text_len, int max_w, const markdown_palette *pal, const char *hg, term_line_tracker *lt, int is_light);
 
 int streamer_render_full_think_ex(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg, term_line_tracker *lt);
 
-int streamer_render_full_think(FILE *out, const char *text, int text_len, int max_w, const markdown_palette *pal, const char *hg);
+int streamer_render_think_block_ex_src(FILE *out, int cols, int is_light, display_mode mode, const char *think_text, const uint8_t *think_src, int think_len, double duration, term_line_tracker *lt);
 
 int streamer_render_think_block_ex(FILE *out, int cols, int is_light, display_mode mode, const char *think_text, int think_len, double duration, term_line_tracker *lt);
 
@@ -274,6 +291,8 @@ void streamer_on_tool_call_start(chat_streamer *st);
 void streamer_on_tool_call_end(chat_streamer *st, int think, int pp_res_toks, double pp_speed);
 
 void streamer_finish(chat_streamer *st);
+
+void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec_src_t src);
 
 void streamer_write(chat_streamer *st, const char *raw_buf, int raw_len);
 

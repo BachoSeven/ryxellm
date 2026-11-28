@@ -129,7 +129,8 @@ static void usage_run(FILE *f) {
         "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
         "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
-        "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n");
+        "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
+        "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n");
 }
 
 static void usage_chat(FILE *f) {
@@ -177,7 +178,8 @@ static void usage_chat(FILE *f) {
         "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
         "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
-        "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n\n"
+        "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
+        "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n\n"
         "REPL Slash Commands:\n"
         "  /reset, /clear       Clear conversation history back to system prompt\n"
         "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
@@ -562,6 +564,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-ngram")) { o->ngram = 0; continue; }
         if (!strcmp(a, "--mtp")) { o->mtp = 1; o->mtp_explicit = 1; continue; }
         if (!strcmp(a, "--no-mtp")) { o->mtp = 0; o->mtp_explicit = 0; continue; }
+        if (!strcmp(a, "--display-spec")) { o->display_spec = 1; continue; }
+        if (!strcmp(a, "--no-display-spec")) { o->display_spec = 0; continue; }
         if (!strcmp(a, "--dump-tokens")) { o->dump_tokens = 1; continue; }
         if (!strcmp(a, "--no-dump-tokens")) { o->dump_tokens = 0; continue; }
         if (!strcmp(a, "--all-pos")) { o->all_pos = 1; continue; }
@@ -647,6 +651,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-spec")) { int b = !parse_bool(v); o->ngram = b; o->mtp = b; if (!b) o->mtp_explicit = 0; }
         else if (!strcmp(opt, "--ngram")) o->ngram = parse_bool(v);
         else if (!strcmp(opt, "--no-ngram")) o->ngram = !parse_bool(v);
+        else if (!strcmp(opt, "--display-spec")) o->display_spec = parse_bool(v);
+        else if (!strcmp(opt, "--no-display-spec")) o->display_spec = !parse_bool(v);
         else if (!strcmp(opt, "--ngram-n")) o->ngram_n = atoi(v);
         else if (!strcmp(opt, "--ngram-draft")) o->ngram_draft = atoi(v);
         else if (!strcmp(opt, "--mtp")) { int b = parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
@@ -975,6 +981,29 @@ static void run_moe_trace_cb(void *user, int pos, int n_tok, int phys_layer, int
     }
 }
 
+static void run_emit_tok(const char *buf, int bl, spec_src_t src, int display_spec, int is_tty, int is_light) {
+    if (bl <= 0) return;
+    if (!display_spec || !is_tty || src == SPEC_SRC_NONE) {
+        fwrite(buf, 1, (size_t)bl, stdout);
+        return;
+    }
+    const char *bg = streamer_spec_bg(src, is_light, 0);
+    int i = 0;
+    while (i < bl) {
+        if (buf[i] == '\n') {
+            fputc('\n', stdout);
+            i++;
+            continue;
+        }
+        int j = i;
+        while (j < bl && buf[j] != '\n') j++;
+        fputs(bg, stdout);
+        fwrite(buf + i, 1, (size_t)(j - i), stdout);
+        fputs("\033[49m", stdout);
+        i = j;
+    }
+}
+
 static int cmd_run(lfm_model *m, const opts *o) {
     lfm_tok *tk = o->prompt ? lfm_tok_new(&m->gguf) : NULL;
     int32_t *ids = NULL; int n = -1;
@@ -1105,6 +1134,8 @@ static int cmd_run(lfm_model *m, const opts *o) {
         ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
     }
 
+    int is_tty = isatty(STDOUT_FILENO);
+    int is_light = (o->display_spec && is_tty) ? streamer_detect_light_theme() : 0;
     int have_next_tok = 0;
     int32_t next_tok = 0;
     while (gen < o->n) {
@@ -1114,7 +1145,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
             if (lfm_tok_is_eos(tk, tok)) { gen++; break; }
             char buf[256];
             int bl = lfm_tok_decode(tk, tok, 0, buf, sizeof buf);
-            if (bl > 0) fwrite(buf, 1, (size_t)bl, stdout);
+            run_emit_tok(buf, bl, SPEC_SRC_NONE, o->display_spec, is_tty, is_light);
         } else {
             printf(" %d", tok);
         }
@@ -1182,7 +1213,8 @@ static int cmd_run(lfm_model *m, const opts *o) {
                 if (tk) {
                     char buf[256];
                     int bl = lfm_tok_decode(tk, pred, 0, buf, sizeof buf);
-                    if (bl > 0) fwrite(buf, 1, (size_t)bl, stdout);
+                    spec_src_t src = used_mtp ? SPEC_SRC_MTP : SPEC_SRC_NGRAM;
+                    run_emit_tok(buf, bl, src, o->display_spec, is_tty, is_light);
                 } else {
                     printf(" %d", pred);
                 }
