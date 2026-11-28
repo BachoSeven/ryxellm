@@ -82,3 +82,10 @@ but two isolated microbenchmark sequences show no repeatable 10-thread win.
 Cached single-thread gains (~8–9%) are outweighed by streaming regressions.
 Production code is unchanged; the experiment patch and measurements are retained.
 No additional full-model benchmark was run after the failed kernel gate.
+
+## K-tiled two-token verification verdict
+
+[Implemented and rejected](k_tiled_candidate/RESULTS.md): exact accumulator
+carry across K tiles passes bitwise tests, but512–4096-input tiles all lose
+~6–12% streaming throughput. Repeated unpacking outweighs the hoped-for cache
+and register-pressure benefit. Production code remains unchanged.
