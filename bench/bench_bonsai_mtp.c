@@ -8,6 +8,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec*1e-9; }
 static int cmp(const void *a,const void *b) { double x=*(const double*)a,y=*(const double*)b;return (x>y)-(x<y); }
 static int bench_norm_reuse(void) {
@@ -479,7 +482,374 @@ static int bench_grouped_ffn(int argc, char **argv) {
     return 0;
 }
 
+#if defined(__AVX2__)
+static inline __m256 sw_load_f16x8(const uint16_t *d) {
+#if defined(__F16C__)
+    return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)d));
+#else
+    float tmp[8];
+    for (int r = 0; r < 8; r++) tmp[r] = lf_f16_to_f32(d[r]);
+    return _mm256_loadu_ps(tmp);
+#endif
+}
+static inline int32_t sw_load_i32(const int8_t *p) { int32_t v; memcpy(&v, p, 4); return v; }
+static inline __m256i sw_dp_u8_i8(__m256i acc, __m256i u, __m256i s) {
+#if defined(__AVXVNNI__)
+    return _mm256_dpbusd_avx_epi32(acc, u, s);
+#elif defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    return _mm256_dpbusd_epi32(acc, u, s);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1)));
+#endif
+}
+
+static void gemm16_ptq1_0_4_pf(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
+                               const uint8_t *wqs1, const uint16_t *wd1,
+                               const block_q8 *a, int astride, float *y, int ldy, int pf_blk) {
+    const int nb128 = nb32 / 4;
+    const __m256i m2 = _mm256_set1_epi8(3);
+    __m256 sum0[4], sum1[4];
+    for (int t = 0; t < 4; t++) { sum0[t] = _mm256_setzero_ps(); sum1[t] = _mm256_setzero_ps(); }
+    const block_q8 *a0 = a, *a1 = a + astride, *a2 = a + 2 * astride, *a3 = a + 3 * astride;
+    for (int b128 = 0; b128 < nb128; b128++) {
+        __m256 bsum00 = _mm256_setzero_ps(), bsum01 = _mm256_setzero_ps(), bsum02 = _mm256_setzero_ps(), bsum03 = _mm256_setzero_ps();
+        __m256 bsum10 = _mm256_setzero_ps(), bsum11 = _mm256_setzero_ps(), bsum12 = _mm256_setzero_ps(), bsum13 = _mm256_setzero_ps();
+        if (pf_blk > 0 && (b128 & 1) == 0) {
+            int wd_ahead = (pf_blk + 3) / 4;
+            if (wd_ahead < 2) wd_ahead = 2;
+            _mm_prefetch((const char *)(wd0 + (size_t)(b128 + wd_ahead) * 8), _MM_HINT_T0);
+            _mm_prefetch((const char *)(wd1 + (size_t)(b128 + wd_ahead) * 8), _MM_HINT_T0);
+        }
+        for (int s = 0; s < 4; s++) {
+            int b = b128 * 4 + s;
+            const uint8_t *qs0 = wqs0 + (size_t)b * 64, *qs1 = wqs1 + (size_t)b * 64;
+            if (pf_blk > 0) {
+                _mm_prefetch((const char *)(qs0 + (size_t)pf_blk * 64), _MM_HINT_T0);
+                _mm_prefetch((const char *)(qs1 + (size_t)pf_blk * 64), _MM_HINT_T0);
+            }
+            const int8_t *qa0 = a0[b].qs, *qa1 = a1[b].qs, *qa2 = a2[b].qs, *qa3 = a3[b].qs;
+            __m256i ac0 = _mm256_set1_epi32(-(int32_t)a0[b].sigma);
+            __m256i ac1 = _mm256_set1_epi32(-(int32_t)a1[b].sigma);
+            __m256i ac2 = _mm256_set1_epi32(-(int32_t)a2[b].sigma);
+            __m256i ac3 = _mm256_set1_epi32(-(int32_t)a3[b].sigma);
+            __m256i p = _mm256_loadu_si256((const __m256i *)qs0);
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8;
+                ac0 = sw_dp_u8_i8(ac0, u, _mm256_set1_epi32(sw_load_i32(qa0 + off)));
+                ac1 = sw_dp_u8_i8(ac1, u, _mm256_set1_epi32(sw_load_i32(qa1 + off)));
+                ac2 = sw_dp_u8_i8(ac2, u, _mm256_set1_epi32(sw_load_i32(qa2 + off)));
+                ac3 = sw_dp_u8_i8(ac3, u, _mm256_set1_epi32(sw_load_i32(qa3 + off)));
+            }
+            p = _mm256_loadu_si256((const __m256i *)(qs0 + 32));
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8 + 4;
+                ac0 = sw_dp_u8_i8(ac0, u, _mm256_set1_epi32(sw_load_i32(qa0 + off)));
+                ac1 = sw_dp_u8_i8(ac1, u, _mm256_set1_epi32(sw_load_i32(qa1 + off)));
+                ac2 = sw_dp_u8_i8(ac2, u, _mm256_set1_epi32(sw_load_i32(qa2 + off)));
+                ac3 = sw_dp_u8_i8(ac3, u, _mm256_set1_epi32(sw_load_i32(qa3 + off)));
+            }
+            bsum00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac0), _mm256_set1_ps(a0[b].d), bsum00);
+            bsum01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac1), _mm256_set1_ps(a1[b].d), bsum01);
+            bsum02 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac2), _mm256_set1_ps(a2[b].d), bsum02);
+            bsum03 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac3), _mm256_set1_ps(a3[b].d), bsum03);
+
+            ac0 = _mm256_set1_epi32(-(int32_t)a0[b].sigma);
+            ac1 = _mm256_set1_epi32(-(int32_t)a1[b].sigma);
+            ac2 = _mm256_set1_epi32(-(int32_t)a2[b].sigma);
+            ac3 = _mm256_set1_epi32(-(int32_t)a3[b].sigma);
+            p = _mm256_loadu_si256((const __m256i *)qs1);
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8;
+                ac0 = sw_dp_u8_i8(ac0, u, _mm256_set1_epi32(sw_load_i32(qa0 + off)));
+                ac1 = sw_dp_u8_i8(ac1, u, _mm256_set1_epi32(sw_load_i32(qa1 + off)));
+                ac2 = sw_dp_u8_i8(ac2, u, _mm256_set1_epi32(sw_load_i32(qa2 + off)));
+                ac3 = sw_dp_u8_i8(ac3, u, _mm256_set1_epi32(sw_load_i32(qa3 + off)));
+            }
+            p = _mm256_loadu_si256((const __m256i *)(qs1 + 32));
+            for (int k = 0; k < 4; k++) {
+                __m256i u = _mm256_and_si256(k ? _mm256_srli_epi16(p, k * 2) : p, m2);
+                int off = k * 8 + 4;
+                ac0 = sw_dp_u8_i8(ac0, u, _mm256_set1_epi32(sw_load_i32(qa0 + off)));
+                ac1 = sw_dp_u8_i8(ac1, u, _mm256_set1_epi32(sw_load_i32(qa1 + off)));
+                ac2 = sw_dp_u8_i8(ac2, u, _mm256_set1_epi32(sw_load_i32(qa2 + off)));
+                ac3 = sw_dp_u8_i8(ac3, u, _mm256_set1_epi32(sw_load_i32(qa3 + off)));
+            }
+            bsum10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac0), _mm256_set1_ps(a0[b].d), bsum10);
+            bsum11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac1), _mm256_set1_ps(a1[b].d), bsum11);
+            bsum12 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac2), _mm256_set1_ps(a2[b].d), bsum12);
+            bsum13 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ac3), _mm256_set1_ps(a3[b].d), bsum13);
+        }
+        __m256 w0 = sw_load_f16x8(wd0 + (size_t)b128 * 8), w1 = sw_load_f16x8(wd1 + (size_t)b128 * 8);
+        sum0[0] = _mm256_fmadd_ps(bsum00, w0, sum0[0]); sum1[0] = _mm256_fmadd_ps(bsum10, w1, sum1[0]);
+        sum0[1] = _mm256_fmadd_ps(bsum01, w0, sum0[1]); sum1[1] = _mm256_fmadd_ps(bsum11, w1, sum1[1]);
+        sum0[2] = _mm256_fmadd_ps(bsum02, w0, sum0[2]); sum1[2] = _mm256_fmadd_ps(bsum12, w1, sum1[2]);
+        sum0[3] = _mm256_fmadd_ps(bsum03, w0, sum0[3]); sum1[3] = _mm256_fmadd_ps(bsum13, w1, sum1[3]);
+    }
+    for (int t = 0; t < 4; t++) {
+        _mm256_storeu_ps(y + (size_t)t * ldy, sum0[t]);
+        _mm256_storeu_ps(y + (size_t)t * ldy + 8, sum1[t]);
+    }
+}
+#endif
+
+typedef struct {
+    pool *p;
+    const mm_task *t;
+    int nt, total, n, qstride, max_g, min_g, pf_blk;
+    const block_q8 *qa;
+} cand_mm_j_t;
+
+static void cand_mm_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    cand_mm_j_t *j = ctx;
+    int lo, hi;
+    while (pool_next_guided(j->p, j->total, j->max_g, j->min_g, &lo, &hi)) {
+        for (int tb = 0; tb < j->n; tb += 32) {
+            int nbt = j->n - tb < 32 ? j->n - tb : 32;
+            const block_q8 *aq = j->qa + (size_t)tb * j->qstride;
+            int base = 0, ti = 0;
+            for (int r = lo; r < hi;) {
+                while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
+                const mm_task *tk = &j->t[ti];
+                int row = r - base, nb = tk->m->in / QK;
+                int avail = tk->m->out - row;
+                if (hi - r < avail) avail = hi - r;
+                const int g = row >> 3;
+                const size_t qs_step = (size_t)nb * 64, d_step = (size_t)(nb / 4) * 8;
+                const uint8_t *wqs = tk->m->qs + (size_t)g * qs_step;
+                const uint16_t *wd = tk->m->d + (size_t)g * d_step;
+                float *yt = tk->y + (size_t)tb * tk->ld + row;
+                if ((row & 7) == 0 && avail >= 16) {
+#if defined(__AVX2__)
+                    if (j->pf_blk >= 0 && nbt == 4)
+                        gemm16_ptq1_0_4_pf(nb, wqs, wd, wqs + qs_step, wd + d_step, aq, j->qstride, yt, tk->ld, j->pf_blk);
+                    else
+#endif
+                        gemm16_ptq1_0(nb, wqs, wd, wqs + qs_step, wd + d_step, aq, j->qstride, nbt, yt, tk->ld);
+                    r += 16;
+                } else if ((row & 7) == 0 && avail >= 8) {
+                    gemm8_ptq1_0(nb, wqs, wd, aq, j->qstride, nbt, yt, tk->ld, 0, 8);
+                    r += 8;
+                } else {
+                    int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
+                    gemm8_ptq1_0(nb, wqs, wd, aq, j->qstride, nbt, yt, tk->ld, row & 7, take);
+                    r += take;
+                }
+            }
+        }
+    }
+}
+
+static int bench_sweep_sched_pf(int mode, int nt) {
+    /* mode 1: workers (6,8,10,12 vs 10); mode 2: grain; mode 3: prefetch */
+    const int samples = 6;
+    size_t llc_bytes = read_llc_bytes();
+    lfm_model model;
+    memset(&model, 0, sizeof model);
+    model.had_block = 128;
+
+    const ffn_shape_t shapes[2] = {
+        { "gate_up", 2, 5120,  17408, 17408, 4, 16 },
+        { "down_n4", 1, 17408, 5120,  5120,  4, 32 },
+    };
+
+    float *fa = alloc64_touched(4 * (size_t)17408 * sizeof(float));
+    float *had = alloc64_touched(16 * (size_t)17408 * sizeof(float));
+    block_q8 *qa = alloc64_touched(4 * (size_t)(17408 / QK) * sizeof(block_q8));
+    float *y0 = alloc64_touched(4 * (size_t)17408 * sizeof(float));
+    float *y1 = alloc64_touched(4 * (size_t)17408 * sizeof(float));
+    float *ref0 = alloc64_touched(4 * (size_t)17408 * sizeof(float));
+    float *ref1 = alloc64_touched(4 * (size_t)17408 * sizeof(float));
+    int8_t *had_sign = malloc(17408);
+    if (!fa || !had || !qa || !y0 || !y1 || !ref0 || !ref1 || !had_sign) return 1;
+    for (int t = 0; t < 4; t++)
+        for (int i = 0; i < 17408; i++)
+            fa[(size_t)t * 17408 + i] = sinf((float)(t * 17408 + i) * 0.013f);
+
+    /* Allocate rings for both shapes */
+    int rings[2];
+    qmat *qms[2];
+    uint8_t **rqss[2];
+    uint16_t **rds[2];
+    for (int si = 0; si < 2; si++) {
+        const ffn_shape_t *sh = &shapes[si];
+        const int nb32 = sh->in / QK, nb128 = sh->in / QK_PTQ1_0, groups = (sh->out + 7) / 8;
+        const size_t qs_bytes = (size_t)groups * nb32 * 64;
+        const size_t d_bytes = (size_t)groups * nb128 * 8 * sizeof(uint16_t);
+        const size_t slot_bytes = (size_t)sh->n_mats * (qs_bytes + d_bytes);
+        int ring = (int)((4 * llc_bytes + slot_bytes - 1) / slot_bytes);
+        if (ring < 3) ring = 3;
+        rings[si] = ring;
+        size_t n_slots = (size_t)ring * (size_t)sh->n_mats;
+        qms[si] = calloc(n_slots, sizeof(qmat));
+        rqss[si] = calloc(n_slots, sizeof(uint8_t *));
+        rds[si] = calloc(n_slots, sizeof(uint16_t *));
+        for (int m = 0; m < sh->n_mats; m++) {
+            uint8_t *bqs = NULL; uint16_t *bd = NULL;
+            init_ptq_repacked(sh->in, sh->out, had_sign, 128, &bqs, &bd, NULL, NULL, NULL, 0xA000ULL + (uint64_t)(si * 2 + m));
+            for (int s = 0; s < ring; s++) {
+                int idx = s * sh->n_mats + m;
+                if (s == 0) { rqss[si][idx] = bqs; rds[si][idx] = bd; }
+                else {
+                    rqss[si][idx] = alloc64_touched(qs_bytes);
+                    rds[si][idx] = alloc64_touched(d_bytes);
+                    memcpy(rqss[si][idx], bqs, qs_bytes);
+                    memcpy(rds[si][idx], bd, d_bytes);
+                }
+                qms[si][idx] = (qmat){ .qs = rqss[si][idx], .d = rds[si][idx], .in = sh->in, .out = sh->out,
+                                       .type = GT_PTQ1_0, .had_sign = had_sign, .had_block = 128 };
+            }
+        }
+    }
+
+    volatile float sink = 0.0f;
+    puts("exp,shape,param,arm,nt,max_g,min_g,pf_blk,median_ms,min_ms,max_ms,delta_vs_ctrl_pct");
+
+    if (mode == 1) {
+        const int ws[] = { 6, 8, 10, 12 };
+        pool *p_ctrl = pool_create(10, 1);
+        for (size_t wi = 0; wi < 4; wi++) {
+            int w = ws[wi];
+            pool *p_cand = (w == 10) ? p_ctrl : pool_create(w, 1);
+            print_pool_affinity(p_cand);
+            for (int si = 0; si < 2; si++) {
+                const ffn_shape_t *sh = &shapes[si];
+                lfm_engine e = { .pool = NULL, .maxk = 17408, .qstride = sh->in / QK, .fa = fa, .had = had, .qa = qa };
+                for (int t = 0; t < sh->n; t++) {
+                    memcpy(had + (size_t)t * 17408, fa + (size_t)t * 17408, (size_t)sh->in * sizeof(float));
+                    lfm_hadamard(had + (size_t)t * 17408, sh->in, 128, had_sign, 0);
+                    quantize_q8(had + (size_t)t * 17408, qa + (size_t)t * e.qstride, sh->in);
+                }
+                double arm_med[3];
+                for (int arm = 0; arm < 3; arm++) {
+                    e.pool = (arm == 1) ? p_cand : p_ctrl;
+                    fw_t fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
+                    double times[6];
+                    for (int sample = -1; sample < samples; sample++) {
+                        int nreps = (sample < 0) ? 4 : sh->reps;
+                        double t0 = now();
+                        for (int r = 0; r < nreps; r++) {
+                            int slot = r % rings[si];
+                            mm_task tasks[2] = {
+                                { &qms[si][slot * sh->n_mats + 0], y0, sh->ld },
+                                { &qms[si][slot * sh->n_mats + (sh->n_mats > 1 ? 1 : 0)], y1, sh->ld }
+                            };
+                            ops_mm(&fw, tasks, sh->n_mats);
+                            sink += y0[0] + (sh->n_mats > 1 ? y1[0] : 0.0f);
+                        }
+                        if (sample >= 0) times[sample] = (now() - t0) * 1000.0 / nreps;
+                    }
+                    qsort(times, 6, sizeof(double), cmp);
+                    arm_med[arm] = 0.5 * (times[2] + times[3]);
+                    double worst_ctrl = arm == 1 ? (arm_med[0] > 0 ? arm_med[0] : 1.0) : arm_med[arm];
+                    double pct = arm == 1 ? (arm_med[0] - arm_med[1]) / worst_ctrl * 100.0 : 0.0;
+                    printf("workers,%s,nt=%d,%s,%d,64,16,12,%.4f,%.4f,%.4f,%.2f\n",
+                           sh->name, w, arm == 0 ? "ctrl1" : (arm == 1 ? "cand" : "ctrl2"),
+                           arm == 1 ? w : 10, arm_med[arm], times[0], times[5], pct);
+                }
+                double max_c = arm_med[0] < arm_med[2] ? arm_med[0] : arm_med[2];
+                printf("workers_summary,%s,nt=%d,speedup_vs_min_ctrl=%.2f%%\n",
+                       sh->name, w, (max_c - arm_med[1]) / max_c * 100.0);
+                fflush(stdout);
+            }
+            if (p_cand != p_ctrl) pool_destroy(p_cand);
+        }
+        pool_destroy(p_ctrl);
+    } else {
+        pool *p = pool_create(nt, 1);
+        print_pool_affinity(p);
+        const int grains[][2] = { {32,16}, {48,16}, {96,16}, {128,16}, {256,16}, {64,8}, {64,32}, {64,64} };
+        const int pfs[] = { 0, 4, 8, 12, 16, 24 };
+        int n_cases = (mode == 2) ? (int)(sizeof(grains) / sizeof(grains[0])) : (int)(sizeof(pfs) / sizeof(pfs[0]));
+        for (int ci = 0; ci < n_cases; ci++) {
+            int max_g = (mode == 2) ? grains[ci][0] : 64;
+            int min_g = (mode == 2) ? grains[ci][1] : 16;
+            int pf_blk = (mode == 3) ? pfs[ci] : -1;
+            for (int si = 0; si < 2; si++) {
+                const ffn_shape_t *sh = &shapes[si];
+                lfm_engine e = { .pool = p, .maxk = 17408, .qstride = sh->in / QK, .fa = fa, .had = had, .qa = qa };
+                for (int t = 0; t < sh->n; t++) {
+                    memcpy(had + (size_t)t * 17408, fa + (size_t)t * 17408, (size_t)sh->in * sizeof(float));
+                    lfm_hadamard(had + (size_t)t * 17408, sh->in, 128, had_sign, 0);
+                    quantize_q8(had + (size_t)t * 17408, qa + (size_t)t * e.qstride, sh->in);
+                }
+                /* Bitwise exactness check vs ops_mm */
+                mm_task rtasks[2] = {
+                    { &qms[si][0], ref0, sh->ld },
+                    { &qms[si][sh->n_mats > 1 ? 1 : 0], ref1, sh->ld }
+                };
+                fw_t fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
+                ops_mm(&fw, rtasks, sh->n_mats);
+                mm_task ctasks[2] = {
+                    { &qms[si][0], y0, sh->ld },
+                    { &qms[si][sh->n_mats > 1 ? 1 : 0], y1, sh->ld }
+                };
+                cand_mm_j_t cj = { p, ctasks, sh->n_mats, sh->n_mats * sh->out, sh->n, e.qstride, max_g, min_g, pf_blk, qa };
+                pool_run(p, cand_mm_job, &cj);
+                if (memcmp(ref0, y0, (size_t)sh->n * sh->ld * sizeof(float)) ||
+                    (sh->n_mats > 1 && memcmp(ref1, y1, (size_t)sh->n * sh->ld * sizeof(float)))) {
+                    fprintf(stderr, "EXACTNESS FAIL mode=%d shape=%s max_g=%d min_g=%d pf=%d\n", mode, sh->name, max_g, min_g, pf_blk);
+                    return 1;
+                }
+                double arm_med[3];
+                for (int arm = 0; arm < 3; arm++) {
+                    double times[6];
+                    for (int sample = -1; sample < samples; sample++) {
+                        int nreps = (sample < 0) ? 4 : sh->reps;
+                        double t0 = now();
+                        for (int r = 0; r < nreps; r++) {
+                            int slot = r % rings[si];
+                            mm_task tasks[2] = {
+                                { &qms[si][slot * sh->n_mats + 0], y0, sh->ld },
+                                { &qms[si][slot * sh->n_mats + (sh->n_mats > 1 ? 1 : 0)], y1, sh->ld }
+                            };
+                            if (arm == 1) {
+                                cand_mm_j_t j = { p, tasks, sh->n_mats, sh->n_mats * sh->out, sh->n, e.qstride, max_g, min_g, pf_blk, qa };
+                                pool_run(p, cand_mm_job, &j);
+                            } else {
+                                ops_mm(&fw, tasks, sh->n_mats);
+                            }
+                            sink += y0[0] + (sh->n_mats > 1 ? y1[0] : 0.0f);
+                        }
+                        if (sample >= 0) times[sample] = (now() - t0) * 1000.0 / nreps;
+                    }
+                    qsort(times, 6, sizeof(double), cmp);
+                    arm_med[arm] = 0.5 * (times[2] + times[3]);
+                    printf("%s,%s,g=%d/%d_pf=%d,%s,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.2f\n",
+                           mode == 2 ? "grain" : "prefetch", sh->name, max_g, min_g, pf_blk < 0 ? 12 : pf_blk,
+                           arm == 0 ? "ctrl1" : (arm == 1 ? "cand" : "ctrl2"), nt,
+                           max_g, min_g, pf_blk < 0 ? 12 : pf_blk, arm_med[arm], times[0], times[5],
+                           arm == 1 ? (arm_med[0] - arm_med[1]) / arm_med[0] * 100.0 : 0.0);
+                }
+                double min_c = arm_med[0] < arm_med[2] ? arm_med[0] : arm_med[2];
+                printf("%s_summary,%s,g=%d/%d_pf=%d,speedup_vs_min_ctrl=%.2f%%\n",
+                       mode == 2 ? "grain" : "prefetch", sh->name, max_g, min_g, pf_blk < 0 ? 12 : pf_blk,
+                       (min_c - arm_med[1]) / min_c * 100.0);
+                fflush(stdout);
+            }
+        }
+        pool_destroy(p);
+    }
+
+    fprintf(stderr, "checksum %g\n", sink);
+    for (int si = 0; si < 2; si++) {
+        for (int s = 0; s < rings[si]; s++)
+            for (int m = 0; m < shapes[si].n_mats; m++) { free(rqss[si][s * shapes[si].n_mats + m]); free(rds[si][s * shapes[si].n_mats + m]); }
+        free(qms[si]); free(rqss[si]); free(rds[si]);
+    }
+    free(fa); free(had); free(qa); free(y0); free(y1); free(ref0); free(ref1); free(had_sign);
+    return 0;
+}
+
 int main(int argc,char **argv) {
+    int sw_nt = 10;
+    for (int i = 2; i < argc - 1; i++) if (!strcmp(argv[i], "--threads")) sw_nt = atoi(argv[i + 1]);
+    if (argc >= 2 && !strcmp(argv[1], "--sweep-workers")) return bench_sweep_sched_pf(1, sw_nt);
+    if (argc >= 2 && !strcmp(argv[1], "--sweep-grain"))   return bench_sweep_sched_pf(2, sw_nt);
+    if (argc >= 2 && !strcmp(argv[1], "--sweep-prefetch")) return bench_sweep_sched_pf(3, sw_nt);
     if (argc >= 2 && !strcmp(argv[1], "--grouped-ffn")) return bench_grouped_ffn(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "--norm-reuse")) return bench_norm_reuse();
     if(argc>1) {
