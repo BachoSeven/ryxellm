@@ -64,6 +64,11 @@ struct lfm_engine {
     lfm_session *gdn_verify_owner;
     float *gdn_log;
     int gdn_log_cap;
+    struct {
+        double prep, gemm;
+        unsigned long long weight_bytes;
+        int calls, matrices, in, out;
+    } ffn_prof[2][17]; /* target Bonsai gate/up or down; exact batch sizes 1..16 */
     int prof_on;
     struct { double assistant, assistant_head, verify, verify_head; double draft_wall, verify_wall, rollback_wall, accept_wall, forward_wall, qwen_total, qwen_head, selection, replay, commit; int replay_calls, replay_tokens; int qwen_batch[17]; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
     struct {

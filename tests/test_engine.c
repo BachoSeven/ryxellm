@@ -162,6 +162,33 @@ static void test_bonsai_runtime(void) {
     had_reference(weights, expected, N, B, signs, 1);
     for (int i = 0; i < N; i++) CHECK(fabsf(actual[i] - expected[i]) < 2e-6f);
 
+    /* FFN-only timing classification, grouped preparation and disabled/reset behavior. */
+    model.layer[0].ffn_gate = model.layer[0].out_proj;
+    model.layer[0].ffn_up = model.layer[0].out_proj;
+    model.layer[0].ffn_down = model.layer[0].out_proj;
+    lfm_engine_set_fp16(e, 0);
+    fw_t pf = { .e = e, .m = &model, .c = &model.cfg, .L = &model.layer[0], .n = 2 };
+    float gu[2][ROWS], up[2][ROWS], reference[2][ROWS];
+    mm_task gu_tasks[] = { { &model.layer[0].ffn_gate, &gu[0][0], ROWS },
+                          { &model.layer[0].ffn_up, &up[0][0], ROWS } };
+    for (int t = 0; t < 2; t++) memcpy(e->fa + (size_t)t * e->maxk, src[t], sizeof src[t]);
+    ops_mm(&pf, gu_tasks, 2);
+    memcpy(reference, gu, sizeof gu);
+    CHECK(e->ffn_prof[0][2].calls == 0);
+    lfm_engine_set_profile(e, 1);
+    ops_mm(&pf, gu_tasks, 2);
+    CHECK(memcmp(reference, gu, sizeof gu) == 0);
+    CHECK(memcmp(gu, up, sizeof gu) == 0);
+    CHECK(e->ffn_prof[0][2].calls == 1 && e->ffn_prof[0][2].matrices == 2);
+    CHECK(e->ffn_prof[0][2].in == N && e->ffn_prof[0][2].out == 2 * ROWS);
+    CHECK(e->ffn_prof[0][2].prep > 0 && e->ffn_prof[0][2].gemm > 0);
+    CHECK(e->ffn_prof[0][2].weight_bytes == 2 * (NB32 * 64 + NB128 * 8 * 2));
+    mm_task dn = { &model.layer[0].ffn_down, &gu[0][0], ROWS };
+    ops_mm(&pf, &dn, 1);
+    CHECK(e->ffn_prof[1][2].calls == 1 && e->ffn_prof[0][2].calls == 1);
+    lfm_engine_reset_profile(e);
+    CHECK(e->ffn_prof[0][2].calls == 0 && e->ffn_prof[1][2].weight_bytes == 0);
+    lfm_engine_set_profile(e, 0);
     lfm_engine_free(e);
 }
 

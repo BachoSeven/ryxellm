@@ -333,7 +333,7 @@ void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
     else { e->kv_f16 = kv_f16 != 0; e->kv_f16_set = 1; }
 }
 void lfm_engine_set_profile(lfm_engine *e, int enable) { if (e) e->prof_on = enable != 0; }
-void lfm_engine_reset_profile(lfm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); } }
+void lfm_engine_reset_profile(lfm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); memset(e->ffn_prof, 0, sizeof e->ffn_prof); } }
 void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
     if (!e || !out) return;
     fprintf(out, "  mtp phases ms: draft=%.3f verify=%.3f rollback=%.3f accept=%.3f fallback=%.3f\n",
@@ -345,6 +345,14 @@ void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
     fprintf(out, "  nextn batch sizes:");
     for (int i=1;i<=16;i++) if(e->mtp_prof.qwen_batch[i]) fprintf(out," %d:%d",i,e->mtp_prof.qwen_batch[i]);
     fprintf(out,"\n");
+    for (int role = 0; role < 2; role++) for (int n = 1; n <= 16; n++) {
+        if (!e->ffn_prof[role][n].calls) continue;
+        fprintf(out, "  ffn detail: role=%s n=%d calls=%d matrices=%d in=%d out=%d prep_ms=%.3f gemm_ms=%.3f weight_bytes=%llu\n",
+                role ? "down" : "gate_up", n, e->ffn_prof[role][n].calls,
+                e->ffn_prof[role][n].matrices, e->ffn_prof[role][n].in, e->ffn_prof[role][n].out,
+                e->ffn_prof[role][n].prep*1000, e->ffn_prof[role][n].gemm*1000,
+                e->ffn_prof[role][n].weight_bytes);
+    }
     if (e->mtp_prof.drafts) {
         fprintf(out, "  profile mtp: %d draft calls, %d drafted; %d accept calls, %d accepted (excluding input token)\n", e->mtp_prof.drafts, e->mtp_prof.draft_tokens, e->mtp_prof.accepts, e->mtp_prof.accepted_tokens);
         fprintf(out, "    assistant=%.2f ms  assistant_head=%.2f ms  verify_trunk=%.2f ms  verify_head=%.2f ms (totals)\n", 1000 * e->mtp_prof.assistant, 1000 * e->mtp_prof.assistant_head, 1000 * (e->mtp_prof.verify - e->mtp_prof.verify_head), 1000 * e->mtp_prof.verify_head);

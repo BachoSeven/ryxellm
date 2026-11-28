@@ -139,7 +139,9 @@ and the new comparison plot (GPU head enabled; llama.cpp traces are historical):
 
 `serve --profile` enables decode-only MTP phase timing per request: complete
 API boundaries, NextN trunk/head, selection, GDN replay/commit, cycle classes,
-and client sampling/emission. Counters reset after prefill. Nested timings are
+and client sampling/emission. Counters reset after prefill. Bonsai CPU FFN diagnostics also split grouped gate/up and down preparation
+from pooled GEMM by batch size (1–16), with shapes and logical weight bytes.
+Nested timings are
 subsets of API totals and must not be added twice; profiling adds overhead.
 `--no-profile` is the default. [Bonsai TG512 phase profile](docs/bench/bonsai_mtp_exact/phase_profile/RESULTS.md) attributes 82.6% of decode time to target verification and about 48.9% to target FFN projections; profiling overhead was approximately 0.95% in one bracketed comparison.
 

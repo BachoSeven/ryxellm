@@ -1,6 +1,7 @@
 #include "engine_int.h"
 #include <math.h>
 #include <string.h>
+#include <time.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -597,6 +598,12 @@ static void mm_prep_job(void *ctx, int tid, int nth) {
         for (int tok = lo; tok < hi; tok++) mm_prep_tok(j, tok);
 }
 
+static double ops_profile_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
 void ops_mm(fw_t *f, const mm_task *t, int nt) {
     lfm_engine *e = f->e;
     if (fw_had_block(f)) {
@@ -617,6 +624,17 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
                 total += m2->out;
                 i1++;
             }
+            int role = -1;
+            if (e->prof_on && f->L && f->n >= 1 && f->n <= 16) {
+                if (m == &f->L->ffn_gate || m == &f->L->ffn_up) role = 0;
+                if (m == &f->L->ffn_down) role = 1;
+                for (int i = i0; i < i1 && role >= 0; i++) {
+                    const qmat *other = t[i].m;
+                    if ((role == 0 && other != &f->L->ffn_gate && other != &f->L->ffn_up) ||
+                        (role == 1 && other != &f->L->ffn_down)) role = -1;
+                }
+            }
+            double prep_start = role >= 0 ? ops_profile_now() : 0;
             const int do_quant = (!e->fp16 && has_repack);
             if (do_quant) f->qstride = m->in / QK;
             if (m->had_block || do_quant) {
@@ -627,7 +645,23 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
                     for (int tok = 0; tok < f->n; tok++) mm_prep_tok(&pj, tok);
             }
             mmj_t j = { f, t + i0, i1 - i0, total, m->had_block ? e->had : e->fa };
+            double gemm_start = role >= 0 ? ops_profile_now() : 0;
             pool_run(e->pool, mm_job, &j);
+            if (role >= 0) {
+                e->ffn_prof[role][f->n].prep += gemm_start - prep_start;
+                e->ffn_prof[role][f->n].gemm += ops_profile_now() - gemm_start;
+                e->ffn_prof[role][f->n].calls++;
+                e->ffn_prof[role][f->n].matrices += i1 - i0;
+                e->ffn_prof[role][f->n].in = m->in;
+                e->ffn_prof[role][f->n].out = total;
+                for (int i = i0; i < i1; i++) {
+                    size_t qs_step, d_step;
+                    mm_repack_steps(t[i].m->type, t[i].m->in / QK, &qs_step, &d_step);
+                    e->ffn_prof[role][f->n].weight_bytes += do_quant
+                        ? (unsigned long long)((t[i].m->out + 7) / 8) * (qs_step + 2 * d_step)
+                        : (unsigned long long)t[i].m->out * gguf_row_bytes(t[i].m->type, t[i].m->in);
+                }
+            }
             i0 = i1;
         }
         return;
