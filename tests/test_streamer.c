@@ -666,14 +666,16 @@ static void test_display_modes(void) {
     tool_renderer_set_response(&tr_c, "int main(){}\n");
     tool_call_pp_callback(&tr_c, 50, 100, streamer_now() - 0.1, 0, 4096);
     fflush(mem);
-    CHECK(strstr(buf, "[pp \xe2\x96\x88") != NULL);
+    CHECK(strstr(buf, "[pp \033[48;5;") != NULL);
     CHECK(strstr(buf, "[pp [") == NULL);
     CHECK(strstr(buf, "50/100") != NULL);
     {
-        const char *bs = strstr(buf, "[pp \xe2\x96\x88");
+        const char *bs = strstr(buf, "[pp \033[48;5;");
         CHECK(bs != NULL);
-        bs += 4;
-        const char *be = strchr(bs, ' ');
+        bs = strchr(bs, 'm');
+        CHECK(bs != NULL);
+        bs++;
+        const char *be = strstr(bs, "\033[49m");
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];
@@ -681,7 +683,8 @@ static void test_display_modes(void) {
         memcpy(bar_only, bs, bl);
         bar_only[bl] = 0;
         CHECK(count_substr(bar_only, "\xe2\x96\x88") == 10);
-        CHECK(count_substr(bar_only, "\xc2\xb7") == 10);
+        CHECK(count_substr(bar_only, " ") == 10);
+        CHECK(count_substr(bar_only, "\xc2\xb7") == 0);
     }
     tool_call_free(&tr_c.tc);
     streamer_finish(&st);
@@ -1474,10 +1477,12 @@ static void test_pp_progress_two_tone_and_layers(void) {
     CHECK(strstr(buf, "\033[36m") == NULL);
     CHECK(strstr(buf, "[pp [") == NULL);
     {
-        const char *bs = strstr(buf, "[pp ");
+        const char *bs = strstr(buf, "[pp \033[48;5;");
         CHECK(bs != NULL);
-        bs += 4;
-        const char *be = strstr(bs, " 0.8s");
+        bs = strchr(bs, 'm');
+        CHECK(bs != NULL);
+        bs++;
+        const char *be = strstr(bs, "\033[49m");
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];
@@ -1511,10 +1516,12 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "1024/2048") != NULL);
     {
-        const char *bs = strstr(buf, "[pp ");
+        const char *bs = strstr(buf, "[pp \033[48;5;");
         CHECK(bs != NULL);
-        bs += 4;
-        const char *be = strstr(bs, " 0.8s");
+        bs = strchr(bs, 'm');
+        CHECK(bs != NULL);
+        bs++;
+        const char *be = strstr(bs, "\033[49m");
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];

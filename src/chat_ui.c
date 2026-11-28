@@ -2532,13 +2532,14 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
         bar[bpos++] = (char)0xe2; bar[bpos++] = (char)0x96; bar[bpos++] = (char)0x88;
     }
     for (int i = filled; i < bar_width; i++) {
-        bar[bpos++] = (char)0xc2; bar[bpos++] = (char)0xb7;
+        bar[bpos++] = ' ';
     }
     bar[bpos] = 0;
+    const char *bar_bg = streamer_detect_light_theme() ? "\033[48;5;254m" : "\033[48;5;236m";
 
-    fprintf(stdout, "\r\033[2K\033[2m%s%s%s\033[0m"
+    fprintf(stdout, "\r\033[2K\033[2m%s%s%s\033[49m%s\033[0m"
                     "\033]0;lfmolith chat [loading %d%%]\007",
-            prefix, bar, suffix, pct);
+            prefix, bar_bg, bar, suffix, pct);
     fflush(stdout);
     lb->last_pct = pct;
     lb->t_last = tn;

@@ -518,6 +518,8 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
         "\xe2\x96\x88", /* █ */
     };
 
+    const char *bar_bg = st->is_light ? "\033[48;5;254m" : "\033[48;5;236m";
+
     char bar[256];
     int bpos = 0;
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", solid_cols); /* █ */
@@ -526,7 +528,8 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     bar[bpos] = 0;
 
     streamer_sync_begin(st);
-    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp %s%s\033[0m\0338", bar, suffix);
+    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp %s%s\033[49m%s\033[0m\0338",
+            bar_bg, bar, suffix);
     streamer_reapply_styles(st);
     fprintf(st->out, "\033]0;lfmolith chat [pp %d/%d%s | %s tok/s]\007", cur, total, time_part, spd_part);
     streamer_sync_end(st);
@@ -1603,13 +1606,14 @@ void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_po
     int filled = (total > 0 && bar_width > 0) ? (cur * bar_width) / total : 0;
     if (filled > bar_width) filled = bar_width;
     if (filled < 0) filled = 0;
+    const char *bar_bg = (tr->st && tr->st->is_light) ? "\033[48;5;254m" : "\033[48;5;236m";
     char bar[128];
     int bpos = 0;
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", filled); /* █ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xc2\xb7", bar_width - filled); /* · */
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, " ", bar_width - filled);
     bar[bpos] = 0;
     snprintf(tr->progress_line, sizeof(tr->progress_line),
-             "\033[2m[pp %s%s\033[0m", bar, suffix);
+             "\033[2m[pp %s%s\033[49m%s\033[0m", bar_bg, bar, suffix);
     tool_renderer_render(tr);
 }
 
