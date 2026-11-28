@@ -729,6 +729,16 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             break;
         }
         case BLK_TOOL:
+            if (i > 0 && cs->log.blocks[i - 1].type == BLK_TEXT &&
+                cs->log.blocks[i - 1].u.text.text &&
+                !is_all_whitespace(cs->log.blocks[i - 1].u.text.text, cs->log.blocks[i - 1].u.text.len)) {
+                const char *pt = cs->log.blocks[i - 1].u.text.text;
+                int pl = cs->log.blocks[i - 1].u.text.len;
+                if (!(pl >= 2 && pt[pl - 1] == '\n' && pt[pl - 2] == '\n')) {
+                    fputc('\n', stdout);
+                    line_tracker_push(&r->lines, 0);
+                }
+            }
             if (!b->u.tool.in_flight) {
                 streamer_render_tool_call_themed(stdout, cols, r->is_light, r->mode, &b->u.tool.tc, b->u.tool.resp, &r->lines);
             } else {
@@ -752,6 +762,12 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
                 cs->log.blocks[i + 1].type == BLK_TOOL &&
                 b->u.text.text && is_all_whitespace(b->u.text.text, b->u.text.len)) {
                 break;
+            }
+            if (b->u.text.text && !is_all_whitespace(b->u.text.text, b->u.text.len) &&
+                i > 0 && (cs->log.blocks[i - 1].type == BLK_THINK ||
+                          cs->log.blocks[i - 1].type == BLK_TOOL)) {
+                fputc('\n', stdout);
+                line_tracker_push(&r->lines, 0);
             }
             chat_replay_text_block(r, cols, b->u.text.text);
             break;

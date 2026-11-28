@@ -1856,6 +1856,10 @@ void streamer_init(chat_streamer *st, FILE *out, int tty, int think, int raw, in
 void streamer_flush_post_think_ws(chat_streamer *st) {
     if (!st->just_finished_think) return;
     st->just_finished_think = 0;
+    if (!st->raw && st->total_lines > 0) {
+        if (st->col > 0 || !st->at_line_start) streamer_newline(st);
+        streamer_newline(st);
+    }
     if (st->n_post_think_ws <= 0) return;
     int n = st->n_post_think_ws;
     st->n_post_think_ws = 0;
@@ -1908,6 +1912,7 @@ void streamer_on_tool_call_start(chat_streamer *st) {
     }
     if (st->col > 0 || !st->at_line_start) {
         streamer_newline(st);
+        if (!st->raw) streamer_newline(st);
     }
     fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
     streamer_sync_end(st);
@@ -1939,6 +1944,8 @@ void streamer_on_tool_call_end(chat_streamer *st, int think, int pp_res_toks, do
             st->think_rendered_lines = 0;
             st->col = 0;
             st->at_line_start = 1;
+            st->just_finished_think = 1;
+            st->n_post_think_ws = 0;
             streamer_draw_footer(st, st->gen);
         }
         fflush(st->out);
@@ -2071,6 +2078,8 @@ void streamer_write(chat_streamer *st, const char *raw_buf, int raw_len) {
                 if ((end - p >= open_len) && !strncmp(p, topen, (size_t)open_len)) {
                     p += open_len;
                     st->in_think = 1;
+                    st->just_finished_think = 0;
+                    st->n_post_think_ws = 0;
                     st->t_think_start = streamer_now();
                     if (st->raw || !st->tty) {
                         fputs("\033[2m", st->out);

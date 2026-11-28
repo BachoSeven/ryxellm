@@ -394,9 +394,9 @@ static void test_line_count_tracking(void) {
     streamer_write(&st, think_text, (int)strlen(think_text));
     streamer_finish(&st);
 
-    /* 4 finalized thinking rows + 0 blank lines after </think> + 1 "Done.\n" = 5 lines */
-    CHECK(streamer_total_lines(&st) == 5);
-    CHECK(streamer_conv_lines(&st) == 25);
+    /* 4 finalized thinking rows + 1 separator blank line after </think> + 1 "Done.\n" = 6 lines */
+    CHECK(streamer_total_lines(&st) == 6);
+    CHECK(streamer_conv_lines(&st) == 26);
     fclose(mem);
     free(buf);
 }
@@ -615,8 +615,8 @@ static void test_display_modes(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* In compact mode: 1 line for "Thought for" (colored black) + 0 blank lines after think + 1 "Done.\n" = 2 lines */
-    CHECK(streamer_total_lines(&st) == 2);
+    /* In compact mode: 1 line for "Thought for" (colored black) + 1 separator blank line + 1 "Done.\n" = 3 lines */
+    CHECK(streamer_total_lines(&st) == 3);
     CHECK(strstr(buf, "\033[30m⧖ Thought for") != NULL);
     CHECK(strstr(buf, "Done.") != NULL);
 
@@ -633,8 +633,8 @@ static void test_display_modes(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* In full mode: 8 lines for thinking (leading blank line trimmed) + 0 blank lines after think + 1 "Done.\n" = 9 lines */
-    CHECK(streamer_total_lines(&st) == 9);
+    /* In full mode: 8 lines for thinking (leading blank line trimmed) + 1 separator blank line + 1 "Done.\n" = 10 lines */
+    CHECK(streamer_total_lines(&st) == 10);
     CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m step 1\033[0m\n") != NULL);
     CHECK(strstr(buf, "\033[2m  step 2\033[0m\n") != NULL);
     CHECK(strstr(buf, "step 8") != NULL);
@@ -1401,8 +1401,8 @@ static void test_think_trim_and_post_think_ws(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* 2 think rows + 0 blank lines + 1 "Hiii!\n" = 3 lines total */
-    CHECK(streamer_total_lines(&st) == 3);
+    /* 2 think rows + 1 separator blank line + 1 "Hiii!\n" = 4 lines total */
+    CHECK(streamer_total_lines(&st) == 4);
     CHECK(strcmp(tcap.buf, "Hiii!\n") == 0);
     CHECK(strstr(buf, "\033[30m⧖\033[0m\033[2m line 1\033[0m\n") != NULL);
     CHECK(strstr(buf, "\033[2m  line 2\033[0m\n") != NULL);
@@ -1426,8 +1426,8 @@ static void test_think_trim_and_post_think_ws(void) {
     streamer_finish(&st);
     fflush(mem);
 
-    /* 1 think row + 0 blank lines + 1 "    indented\n" = 2 lines total */
-    CHECK(streamer_total_lines(&st) == 2);
+    /* 1 think row + 1 separator blank line + 1 "    indented\n" = 3 lines total */
+    CHECK(streamer_total_lines(&st) == 3);
     CHECK(strcmp(tcap.buf, "    indented\n") == 0);
     CHECK(strstr(buf, "    indented") != NULL);
     fclose(mem);
