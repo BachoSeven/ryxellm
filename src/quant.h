@@ -20,6 +20,7 @@ typedef struct { uint16_t d; uint8_t qs[16]; } block_iq4_nl;                    
 typedef struct { uint16_t d, m; uint8_t qs[16]; } block_q4_1;                       /* 20 bytes */
 typedef struct { uint16_t d; int8_t qs[QK]; } block_q8_0;                           /* 34 bytes, weights */
 typedef struct { float d; int16_t sigma; int8_t qs[QK]; } block_q8;                 /* 40 bytes, activations */
+typedef struct { float d; int8_t qs[QK_PTQ1_0]; } block_q8_128;                      /* 132 bytes, PTQ1_0 activations */
 typedef struct { uint16_t d, dmin; uint8_t scales[12], qh[32], qs[128]; } block_q5_K; /* 176 bytes */
 typedef struct { uint8_t ql[128], qh[64]; int8_t sc[16]; uint16_t d; } block_q6_K;  /* 210 bytes */
 

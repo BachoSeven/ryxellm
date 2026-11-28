@@ -6063,13 +6063,15 @@ __kernel void gemm_ptq1_0_f16_xmx_slm64(
     __local uint slm_a_lo[4][512];
     __local uint slm_a_hi[4][512];
 
-    SELECT_TASK((int)get_group_id(0));
+    int wg_t, wg_r;
+    ADAPTIVE_SWIZZLE_WG_T_R(wg_t, wg_r, nb);
+    SELECT_TASK(wg_r);
 
     const int sg_id = get_sub_group_id();
     const int lane  = get_sub_group_local_id();
     const int lid   = sg_id * 8 + lane;
     const int g0    = (local_wg * 16 + sg_id) * 2;
-    const int tb    = (int)get_group_id(1) * 64;
+    const int tb    = wg_t * 64;
     const int valid_g0 = (g0 * 8 < out_rows);
     const int valid_g1 = (g0 * 8 + 8 < out_rows);
     const int nbt = n_tok - tb < 64 ? n_tok - tb : 64;
@@ -6333,6 +6335,7 @@ __kernel void hadamard_f16(
     int block_size, int nk, int rep, int hd)
 {
     __local float smem[4096];
+    __local float smax[16];
     const int base = (int)get_group_id(0) * block_size;
     const int t    = (int)get_group_id(1);
     const int lid  = (int)get_local_id(0);
@@ -6375,6 +6378,7 @@ __kernel void hadamard_f32(
     int block_size, int nk, int rep, int hd)
 {
     __local float smem[4096];
+    __local float smax[16];
     const int base = (int)get_group_id(0) * block_size;
     const int t    = (int)get_group_id(1);
     const int lid  = (int)get_local_id(0);
@@ -6407,4 +6411,318 @@ __kernel void hadamard_f32(
     __global float *dp = dst + (size_t)t * ld_dst + base;
     for (int i = lid; i < block_size; i += 256)
         dp[i] = smem[i] * sc;
+}
+
+/* Repacked PTQ1_0 x Q8_128 INT8 XMX kernel: local_size = 128, 256 rows x 64 tokens per WG.
+ * Unpacks 2-bit ternary weights directly to int8 {-1,0,+1} for i8*i8 DPAS (2x peak XMX vs FP16),
+ * chaining 4 mad_k32 calls (k=128) into int8 (int32x8) accumulators before a single float8 scale FMA. */
+#define UNPACK_PTQ1_0_I8(pk) as_int8((uint8)( \
+    (uint4)((pk).s0 & 0x03030303u, (pk).s1 & 0x03030303u, ((pk).s0 >> 2) & 0x03030303u, ((pk).s1 >> 2) & 0x03030303u) + 0x7f7f7f7fu, \
+    (uint4)(((pk).s0 >> 4) & 0x03030303u, ((pk).s1 >> 4) & 0x03030303u, ((pk).s0 >> 6) & 0x03030303u, ((pk).s1 >> 6) & 0x03030303u) + 0x7f7f7f7fu) ^ 0x80808080u)
+
+#define PTQ_I8_MAD_PAIR(bi_idx, tA, tB, a0, b0v, a1, b1v) do { \
+    int8 _q0 = as_int8(intel_sub_group_block_read8((__local const uint *)&slm_q[(bi_idx)][(tA) << 6])); \
+    int8 _q1 = as_int8(intel_sub_group_block_read8((__local const uint *)&slm_q[(bi_idx)][(tB) << 6])); \
+    (a0)  = intel_sub_group_i8_i8_matrix_mad_k32(_q0, wb0, (a0)); \
+    (b0v) = intel_sub_group_i8_i8_matrix_mad_k32(_q0, wb1, (b0v)); \
+    (a1)  = intel_sub_group_i8_i8_matrix_mad_k32(_q1, wb0, (a1)); \
+    (b1v) = intel_sub_group_i8_i8_matrix_mad_k32(_q1, wb1, (b1v)); \
+} while (0)
+
+#define PTQ_I8_MAD1(bi_idx, t_idx, a0) do { \
+    int8 _q = as_int8(intel_sub_group_block_read8((__local const uint *)&slm_q[(bi_idx)][(t_idx) << 6])); \
+    (a0) = intel_sub_group_i8_i8_matrix_mad_k32(_q, wb0, (a0)); \
+} while (0)
+
+#define PTQ_SCALE_PAIR(bi128_idx, tA, tB, a0, b0v, a1, b1v, sA0, sB0, sA1, sB1) do { \
+    float8 _da0 = vload8(0, &slm_d[(bi128_idx)][(tA) * 8]); \
+    float8 _da1 = vload8(0, &slm_d[(bi128_idx)][(tB) * 8]); \
+    (sA0) = fma(convert_float8(a0),  _da0 * ws0, (sA0)); \
+    (sB0) = fma(convert_float8(b0v), _da0 * ws1, (sB0)); \
+    (sA1) = fma(convert_float8(a1),  _da1 * ws0, (sA1)); \
+    (sB1) = fma(convert_float8(b1v), _da1 * ws1, (sB1)); \
+} while (0)
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemm_ptq1_0_q8_xmx_slm64(
+    __global const uchar *wqs0, __global const half *wd0, __global float *y0,
+    __global const uchar *wqs1, __global const half *wd1, __global float *y1,
+    __global const uchar *wqs2, __global const half *wd2, __global float *y2,
+    __global const uchar *wqs3, __global const half *wd3, __global float *y3,
+    __global const uchar * restrict qa_bytes,
+    int4 wg_end, int4 out_rows4, int4 ldy4,
+    int nb, int qstride_bytes, int n_tok)
+{
+    __local uint  slm_q[8][512];
+    __local float slm_d[2][64];
+
+    int wg_t, wg_r;
+    ADAPTIVE_SWIZZLE_WG_T_R(wg_t, wg_r, nb);
+    SELECT_TASK(wg_r);
+
+    const int sg_id = get_sub_group_id();
+    const int lane  = get_sub_group_local_id();
+    const int lid   = sg_id * 8 + lane;
+    const int g0    = (local_wg * 16 + sg_id) * 2;
+    const int tb    = wg_t * 64;
+    const int valid_g0 = (g0 * 8 < out_rows);
+    const int valid_g1 = (g0 * 8 + 8 < out_rows);
+    const int nbt = n_tok - tb < 64 ? n_tok - tb : 64;
+    const int nt_tiles = (nbt + 7) >> 3;
+
+    const int nb128 = nb >> 2;
+    __global const uint *wp0 = (__global const uint *)(wqs + (size_t)g0 * nb * 64);
+    __global const uint *wp1 = wp0 + (size_t)nb * 16;
+    __global const half *dp0 = wd + (size_t)g0 * nb128 * 8;
+    __global const half *dp1 = dp0 + (size_t)nb128 * 8;
+
+    float8 s00 = 0.0f, s01 = 0.0f, s02 = 0.0f, s03 = 0.0f, s04 = 0.0f, s05 = 0.0f, s06 = 0.0f, s07 = 0.0f;
+    float8 s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f, s14 = 0.0f, s15 = 0.0f, s16 = 0.0f, s17 = 0.0f;
+
+    const int slm_tile_lim = nt_tiles << 5;
+    for (int b128 = 0; b128 < nb128; b128 += 2) {
+        const int bk128 = nb128 - b128 < 2 ? 1 : 2;
+        {
+            int bi128 = lid >> 6, ti = lid & 63;
+            slm_d[bi128][ti] = (bi128 < bk128 && ti < nbt)
+                ? *(__global const float *)(qa_bytes + (size_t)(tb + ti) * qstride_bytes + (size_t)(b128 + bi128) * 132)
+                : 0.0f;
+        }
+        const int slm_lim = bk128 * slm_tile_lim;
+        for (int idx = lid; idx < slm_lim; idx += 128) {
+            int bi_tot = idx & 7, ti = idx >> 3;
+            int bi128 = (bk128 == 2) ? (bi_tot >> 2) : 0;
+            int bi    = (bk128 == 2) ? (bi_tot & 3)  : (idx & 3);
+            if (bk128 == 1) ti = idx >> 2;
+            int tile = ti >> 3, tm = ti & 7;
+            int qoff = (tile << 6) | (tm << 3);
+            if (ti < nbt) {
+                __global const uchar *ab = qa_bytes + (size_t)(tb + ti) * qstride_bytes + (size_t)(b128 + bi128) * 132;
+                uint8 qu = vload8(0, (__global const uint *)(ab + 4 + bi * 32));
+                vstore8(qu, 0, &slm_q[(bi128 << 2) + bi][qoff]);
+            } else {
+                vstore8((uint8)0, 0, &slm_q[(bi128 << 2) + bi][qoff]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (valid_g0) {
+            if (valid_g1) {
+                for (int bi128 = 0; bi128 < bk128; bi128++) {
+                    const int cur128 = b128 + bi128;
+                    const int qbase = bi128 << 2;
+                    float ws0 = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)cur128 * 8)));
+                    float ws1 = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dp1 + (size_t)cur128 * 8)));
+                    int8 a00 = 0, a01 = 0, a02 = 0, a03 = 0, a04 = 0, a05 = 0, a06 = 0, a07 = 0;
+                    int8 a10 = 0, a11 = 0, a12 = 0, a13 = 0, a14 = 0, a15 = 0, a16 = 0, a17 = 0;
+                    if (nt_tiles == 8) {
+                        for (int bi = 0; bi < 4; bi++) {
+                            const int b = (cur128 << 2) + bi;
+                            uint2 pk0 = intel_sub_group_block_read2(wp0 + (size_t)b * 16);
+                            uint2 pk1 = intel_sub_group_block_read2(wp1 + (size_t)b * 16);
+                            int8 wb0 = UNPACK_PTQ1_0_I8(pk0);
+                            int8 wb1 = UNPACK_PTQ1_0_I8(pk1);
+                            PTQ_I8_MAD_PAIR(qbase + bi, 0, 1, a00, a10, a01, a11);
+                            PTQ_I8_MAD_PAIR(qbase + bi, 2, 3, a02, a12, a03, a13);
+                            PTQ_I8_MAD_PAIR(qbase + bi, 4, 5, a04, a14, a05, a15);
+                            PTQ_I8_MAD_PAIR(qbase + bi, 6, 7, a06, a16, a07, a17);
+                        }
+                        PTQ_SCALE_PAIR(bi128, 0, 1, a00, a10, a01, a11, s00, s10, s01, s11);
+                        PTQ_SCALE_PAIR(bi128, 2, 3, a02, a12, a03, a13, s02, s12, s03, s13);
+                        PTQ_SCALE_PAIR(bi128, 4, 5, a04, a14, a05, a15, s04, s14, s05, s15);
+                        PTQ_SCALE_PAIR(bi128, 6, 7, a06, a16, a07, a17, s06, s16, s07, s17);
+                    } else {
+                        for (int bi = 0; bi < 4; bi++) {
+                            const int b = (cur128 << 2) + bi;
+                            uint2 pk0 = intel_sub_group_block_read2(wp0 + (size_t)b * 16);
+                            uint2 pk1 = intel_sub_group_block_read2(wp1 + (size_t)b * 16);
+                            int8 wb0 = UNPACK_PTQ1_0_I8(pk0);
+                            int8 wb1 = UNPACK_PTQ1_0_I8(pk1);
+                            if (nt_tiles >= 2) PTQ_I8_MAD_PAIR(qbase + bi, 0, 1, a00, a10, a01, a11);
+                            else {
+                                int8 _q0 = as_int8(intel_sub_group_block_read8((__local const uint *)&slm_q[qbase + bi][0]));
+                                a00 = intel_sub_group_i8_i8_matrix_mad_k32(_q0, wb0, a00);
+                                a10 = intel_sub_group_i8_i8_matrix_mad_k32(_q0, wb1, a10);
+                            }
+                            if (nt_tiles > 2) PTQ_I8_MAD_PAIR(qbase + bi, 2, 3, a02, a12, a03, a13);
+                            if (nt_tiles > 4) PTQ_I8_MAD_PAIR(qbase + bi, 4, 5, a04, a14, a05, a15);
+                            if (nt_tiles > 6) PTQ_I8_MAD_PAIR(qbase + bi, 6, 7, a06, a16, a07, a17);
+                        }
+                        if (nt_tiles >= 2) PTQ_SCALE_PAIR(bi128, 0, 1, a00, a10, a01, a11, s00, s10, s01, s11);
+                        else {
+                            float8 _da0 = vload8(0, &slm_d[bi128][0]);
+                            s00 = fma(convert_float8(a00), _da0 * ws0, s00);
+                            s10 = fma(convert_float8(a10), _da0 * ws1, s10);
+                        }
+                        if (nt_tiles > 2) { float8 _d = vload8(0, &slm_d[bi128][16]); s02 = fma(convert_float8(a02), _d * ws0, s02); s12 = fma(convert_float8(a12), _d * ws1, s12); }
+                        if (nt_tiles > 3) { float8 _d = vload8(0, &slm_d[bi128][24]); s03 = fma(convert_float8(a03), _d * ws0, s03); s13 = fma(convert_float8(a13), _d * ws1, s13); }
+                        if (nt_tiles > 4) { float8 _d = vload8(0, &slm_d[bi128][32]); s04 = fma(convert_float8(a04), _d * ws0, s04); s14 = fma(convert_float8(a14), _d * ws1, s14); }
+                        if (nt_tiles > 5) { float8 _d = vload8(0, &slm_d[bi128][40]); s05 = fma(convert_float8(a05), _d * ws0, s05); s15 = fma(convert_float8(a15), _d * ws1, s15); }
+                        if (nt_tiles > 6) { float8 _d = vload8(0, &slm_d[bi128][48]); s06 = fma(convert_float8(a06), _d * ws0, s06); s16 = fma(convert_float8(a16), _d * ws1, s16); }
+                        if (nt_tiles > 7) { float8 _d = vload8(0, &slm_d[bi128][56]); s07 = fma(convert_float8(a07), _d * ws0, s07); s17 = fma(convert_float8(a17), _d * ws1, s17); }
+                    }
+                }
+            } else {
+                for (int bi128 = 0; bi128 < bk128; bi128++) {
+                    const int cur128 = b128 + bi128;
+                    const int qbase = bi128 << 2;
+                    float ws0 = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dp0 + (size_t)cur128 * 8)));
+                    int8 a00 = 0, a01 = 0, a02 = 0, a03 = 0, a04 = 0, a05 = 0, a06 = 0, a07 = 0;
+                    for (int bi = 0; bi < 4; bi++) {
+                        const int b = (cur128 << 2) + bi;
+                        uint2 pk0 = intel_sub_group_block_read2(wp0 + (size_t)b * 16);
+                        int8 wb0 = UNPACK_PTQ1_0_I8(pk0);
+                        PTQ_I8_MAD1(qbase + bi, 0, a00);
+                        if (nt_tiles > 1) PTQ_I8_MAD1(qbase + bi, 1, a01);
+                        if (nt_tiles > 2) PTQ_I8_MAD1(qbase + bi, 2, a02);
+                        if (nt_tiles > 3) PTQ_I8_MAD1(qbase + bi, 3, a03);
+                        if (nt_tiles > 4) PTQ_I8_MAD1(qbase + bi, 4, a04);
+                        if (nt_tiles > 5) PTQ_I8_MAD1(qbase + bi, 5, a05);
+                        if (nt_tiles > 6) PTQ_I8_MAD1(qbase + bi, 6, a06);
+                        if (nt_tiles > 7) PTQ_I8_MAD1(qbase + bi, 7, a07);
+                    }
+                    s00 = fma(convert_float8(a00), vload8(0, &slm_d[bi128][0]) * ws0, s00);
+                    if (nt_tiles > 1) s01 = fma(convert_float8(a01), vload8(0, &slm_d[bi128][ 8]) * ws0, s01);
+                    if (nt_tiles > 2) s02 = fma(convert_float8(a02), vload8(0, &slm_d[bi128][16]) * ws0, s02);
+                    if (nt_tiles > 3) s03 = fma(convert_float8(a03), vload8(0, &slm_d[bi128][24]) * ws0, s03);
+                    if (nt_tiles > 4) s04 = fma(convert_float8(a04), vload8(0, &slm_d[bi128][32]) * ws0, s04);
+                    if (nt_tiles > 5) s05 = fma(convert_float8(a05), vload8(0, &slm_d[bi128][40]) * ws0, s05);
+                    if (nt_tiles > 6) s06 = fma(convert_float8(a06), vload8(0, &slm_d[bi128][48]) * ws0, s06);
+                    if (nt_tiles > 7) s07 = fma(convert_float8(a07), vload8(0, &slm_d[bi128][56]) * ws0, s07);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#undef PTQ_I8_MAD_PAIR
+#undef PTQ_I8_MAD1
+#undef PTQ_SCALE_PAIR
+#undef UNPACK_PTQ1_0_I8
+    if (!valid_g0) return;
+    const int row0 = g0 * 8 + lane, row1 = row0 + 8;
+    WRITE_TILE8( 0, s00, s10);
+    if (nt_tiles > 1) WRITE_TILE8( 8, s01, s11);
+    if (nt_tiles > 2) WRITE_TILE8(16, s02, s12);
+    if (nt_tiles > 3) WRITE_TILE8(24, s03, s13);
+    if (nt_tiles > 4) WRITE_TILE8(32, s04, s14);
+    if (nt_tiles > 5) WRITE_TILE8(40, s05, s15);
+    if (nt_tiles > 6) WRITE_TILE8(48, s06, s16);
+    if (nt_tiles > 7) WRITE_TILE8(56, s07, s17);
+}
+
+/* Zero-SLM subgroup-16 Walsh-Hadamard 128 + Q8_128 quantization from FP16 activations.
+ * local_size = 128 (8 subgroups of 16), 8 blocks of 128 cols per WG. */
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hadamard128_f16_q8_128(
+    __global const half * restrict src,
+    __global uchar * restrict dst_qa,
+    __global const char * restrict sign,
+    int ld_src, int qstride_bytes,
+    int n_blk_total, int nk, int rep, int hd)
+{
+    const int blk_idx = (int)get_group_id(0) * 8 + get_sub_group_id();
+    const int t       = (int)get_group_id(1);
+    if (blk_idx >= n_blk_total) return;
+    const int lane    = get_sub_group_local_id();
+    const int base    = blk_idx * 128;
+    const int col     = base + lane * 8;
+    __global const half *sp = src + (size_t)t * ld_src;
+    float8 v;
+    if (rep > 1) {
+        int d = col % hd, kr = col / hd;
+        int r = kr % rep, k = kr / rep;
+        int src_col = (r * nk + k) * hd + d;
+        v = convert_float8(vload8(0, sp + src_col));
+    } else {
+        v = convert_float8(vload8(0, sp + col));
+    }
+    if (sign) v *= convert_float8(vload8(0, sign + col));
+
+    /* span = 1, 2, 4 in registers */
+    float8 p1 = (float8)(v.s0 + v.s1, v.s0 - v.s1, v.s2 + v.s3, v.s2 - v.s3,
+                         v.s4 + v.s5, v.s4 - v.s5, v.s6 + v.s7, v.s6 - v.s7);
+    float8 p2 = (float8)(p1.s0 + p1.s2, p1.s1 + p1.s3, p1.s0 - p1.s2, p1.s1 - p1.s3,
+                         p1.s4 + p1.s6, p1.s5 + p1.s7, p1.s4 - p1.s6, p1.s5 - p1.s7);
+    v = (float8)(p2.s0 + p2.s4, p2.s1 + p2.s5, p2.s2 + p2.s6, p2.s3 + p2.s7,
+                 p2.s0 - p2.s4, p2.s1 - p2.s5, p2.s2 - p2.s6, p2.s3 - p2.s7);
+
+    /* span = 8, 16, 32, 64 via subgroup shuffle */
+    for (int mask = 1; mask <= 8; mask <<= 1) {
+        float8 partner = intel_sub_group_shuffle_xor(v, mask);
+        v = (lane & mask) ? (partner - v) : (v + partner);
+    }
+    v *= 0.08838834764831844f; /* rsqrt(128.0f) */
+
+    float lmax = fmax(fmax(fmax(fabs(v.s0), fabs(v.s1)), fmax(fabs(v.s2), fabs(v.s3))),
+                      fmax(fmax(fabs(v.s4), fabs(v.s5)), fmax(fabs(v.s6), fabs(v.s7))));
+    float d = sub_group_reduce_max(lmax) / 127.0f;
+    float id = d != 0.0f ? (1.0f / d) : 0.0f;
+    char8 cq = convert_char8_rte(v * id);
+    __global uchar *dp = dst_qa + (size_t)t * qstride_bytes + (size_t)blk_idx * 132;
+    vstore2(as_uint2(cq), lane, (__global uint *)(dp + 4));
+    if (lane == 0) *(__global float *)dp = d;
+}
+
+/* General Walsh-Hadamard block transform on FP16 activations -> block_q8_128 output.
+ * local_size = 128 (16 subgroups of 8), groupCountX = width / block_size, groupCountY = n_tok. */
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void hadamard_f16_q8(
+    __global const half * restrict src,
+    __global uchar * restrict dst_qa,
+    __global const char * restrict sign,
+    int ld_src, int qstride_bytes,
+    int block_size, int nk, int rep, int hd)
+{
+    __local float smem[4096];
+    __local float smax[16];
+    const int base  = (int)get_group_id(0) * block_size;
+    const int t     = (int)get_group_id(1);
+    const int sg_id = get_sub_group_id();
+    const int lane  = get_sub_group_local_id();
+    const int lid   = sg_id * 8 + lane;
+    __global const half *sp = src + (size_t)t * ld_src;
+    for (int i = lid; i < block_size; i += 128) {
+        int col = base + i;
+        int src_col = col;
+        if (rep > 1) {
+            int d = col % hd, kr = col / hd;
+            int r = kr % rep, k = kr / rep;
+            src_col = (r * nk + k) * hd + d;
+        }
+        float v = (float)sp[src_col];
+        if (sign) v *= (float)sign[col];
+        smem[i] = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int span = 1; span < block_size; span <<= 1) {
+        for (int pair = lid; pair < (block_size >> 1); pair += 128) {
+            int k = (pair & ~(span - 1)) << 1;
+            int j = pair & (span - 1);
+            int idx0 = k + j, idx1 = idx0 + span;
+            float a = smem[idx0], b = smem[idx1];
+            smem[idx0] = a + b;
+            smem[idx1] = a - b;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float sc = rsqrt((float)block_size);
+    const int nb_blk = block_size >> 7;
+    __global uchar *dp = dst_qa + (size_t)t * qstride_bytes + (size_t)(base >> 7) * 132;
+    for (int b = 0; b < nb_blk; b++) {
+        float lmax = 0.0f;
+        for (int i = lid; i < 128; i += 128) {
+            float v = smem[b * 128 + i] * sc;
+            smem[b * 128 + i] = v;
+            lmax = fabs(v);
+        }
+        float sg_max = sub_group_reduce_max(lmax);
+        if (lane == 0) smax[sg_id] = sg_max;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float bmax = 0.0f;
+        for (int s = 0; s < 16; s++) bmax = fmax(bmax, smax[s]);
+        float d = bmax / 127.0f;
+        float id = d != 0.0f ? (1.0f / d) : 0.0f;
+        __global uchar *bp = dp + (size_t)b * 132;
+        if (lid == 0) *(__global float *)bp = d;
+        bp[4 + lid] = as_uchar(convert_char_rte(smem[b * 128 + lid] * id));
+    }
 }

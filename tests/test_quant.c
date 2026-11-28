@@ -702,15 +702,16 @@ static void fill_ptq1_0_blocks(block_ptq1_0 *w, int rows, int nb128) {
 
 static void test_gpu_ptq1_0_parity(lfm_gpu *g) {
     const int K = 256, nb128 = K / QK_PTQ1_0, nb32 = K / QK;
-    const int ld_a = K + 16;
+    const int ld_a = K + 16, qstride = nb128 + 2;
     const int out_list[4] = { 261, 13, 5, 32 };
-    const int nt_list[4] = { 1, 7, 16, 65 };
-    const int max_tok = 65;
+    const int nt_list[5] = { 1, 7, 16, 65, 128 };
+    const int max_tok = 128;
 
-    int ig_ha = 0, ig_fa = 0;
+    int ig_ha = 0, ig_fa = 0, ig_qa = 0;
     uint16_t *ha = lfm_gpu_alloc_host((size_t)max_tok * ld_a * sizeof(uint16_t), 64, &ig_ha);
     float *fa = lfm_gpu_alloc_host((size_t)max_tok * ld_a * sizeof(float), 64, &ig_fa);
-    CHECK(ha && fa && ig_ha && ig_fa);
+    block_q8_128 *qa = lfm_gpu_alloc_host((size_t)max_tok * qstride * sizeof(block_q8_128), 64, &ig_qa);
+    CHECK(ha && fa && qa && ig_ha && ig_fa && ig_qa);
     for (int t = 0; t < max_tok; t++) {
         for (int i = 0; i < K; i++) {
             float v = frand() * 1.5f;
@@ -720,6 +721,18 @@ static void test_gpu_ptq1_0_parity(lfm_gpu *g) {
         for (int i = K; i < ld_a; i++) {
             fa[(size_t)t * ld_a + i] = -123.0f;
             ha[(size_t)t * ld_a + i] = lf_f32_to_f16(-123.0f);
+        }
+        for (int b = 0; b < nb128; b++) {
+            float amax = 0.0f;
+            for (int i = 0; i < QK_PTQ1_0; i++) {
+                float av = fabsf(fa[(size_t)t * ld_a + b * QK_PTQ1_0 + i]);
+                if (av > amax) amax = av;
+            }
+            float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+            block_q8_128 *qb = &qa[(size_t)t * qstride + b];
+            qb->d = d;
+            for (int i = 0; i < QK_PTQ1_0; i++)
+                qb->qs[i] = (int8_t)lroundf(fa[(size_t)t * ld_a + b * QK_PTQ1_0 + i] * id);
         }
     }
 
@@ -744,34 +757,48 @@ static void test_gpu_ptq1_0_parity(lfm_gpu *g) {
         tasks[ti] = (mm_task){ .m = &qms[ti], .y = y_ptq[ti], .ld = ldy };
     }
 
-    double max_diff[2] = { 0.0, 0.0 };
-    for (int is_f32 = 0; is_f32 < 2; is_f32++) {
-        const float rtol = is_f32 ? 1e-3f : 2e-2f;
+    float *qa_deq = malloc((size_t)max_tok * K * sizeof(float));
+    CHECK(qa_deq != NULL);
+    for (int t = 0; t < max_tok; t++) {
+        for (int b = 0; b < nb128; b++) {
+            const block_q8_128 *qb = &qa[(size_t)t * qstride + b];
+            for (int i = 0; i < QK_PTQ1_0; i++)
+                qa_deq[(size_t)t * K + b * QK_PTQ1_0 + i] = qb->d * (float)qb->qs[i];
+        }
+    }
+
+    double max_diff[3] = { 0.0, 0.0, 0.0 };
+    for (int mode = 0; mode < 3; mode++) {
+        const float rtol = mode == 1 ? 1e-3f : (mode == 2 ? 1e-4f : 2e-2f);
         for (int batch_mode = 0; batch_mode < 3; batch_mode++) {
             int t0 = (batch_mode == 1) ? 2 : 0;
             int nt_cnt = (batch_mode == 2) ? 4 : 1;
-            for (int ni = 0; ni < 4; ni++) {
+            for (int ni = 0; ni < 5; ni++) {
                 int nt = nt_list[ni];
                 for (int ti = t0; ti < t0 + nt_cnt; ti++) {
                     int ldy = tasks[ti].ld;
                     for (int i = 0; i < nt * ldy; i++) y_ptq[ti][i] = -777.0f;
                 }
-                int rc = is_f32
-                    ? lfm_gpu_mm_q_f32_async(g, &tasks[t0], nt_cnt, fa, ld_a, nt)
-                    : lfm_gpu_mm_q_f16_async(g, &tasks[t0], nt_cnt, ha, ld_a, nt);
+                int rc = (mode == 2)
+                    ? lfm_gpu_mm_async(g, &tasks[t0], nt_cnt, (const block_q8 *)qa, qstride, nt)
+                    : (mode == 1
+                        ? lfm_gpu_mm_q_f32_async(g, &tasks[t0], nt_cnt, fa, ld_a, nt)
+                        : lfm_gpu_mm_q_f16_async(g, &tasks[t0], nt_cnt, ha, ld_a, nt));
+                const char *mname = mode == 2 ? "q8" : (mode == 1 ? "f32" : "f16");
                 CHECK_MSG(rc == 0 && lfm_gpu_sync(g) == 0,
-                          "gpu_mm_q_%s ptq1_0 batch=%d nt=%d", is_f32 ? "f32" : "f16", batch_mode, nt);
+                          "gpu_mm_%s ptq1_0 batch=%d nt=%d", mname, batch_mode, nt);
                 for (int ti = t0; ti < t0 + nt_cnt; ti++) {
                     int out = out_list[ti], ldy = tasks[ti].ld;
                     for (int t = 0; t < nt; t++) {
                         for (int r = 0; r < out; r++) {
-                            float ref = dot_ptq1_0_f32_ref(nb128, w_raw[ti] + (size_t)r * nb128, fa + (size_t)t * ld_a);
+                            const float *a_ref = (mode == 2) ? (qa_deq + (size_t)t * K) : (fa + (size_t)t * ld_a);
+                            float ref = dot_ptq1_0_f32_ref(nb128, w_raw[ti] + (size_t)r * nb128, a_ref);
                             float got = y_ptq[ti][(size_t)t * ldy + r];
                             double d = fabs((double)got - (double)ref);
-                            if (d > max_diff[is_f32]) max_diff[is_f32] = d;
+                            if (d > max_diff[mode]) max_diff[mode] = d;
                             CHECK_MSG(fabsf(got - ref) <= rtol * (fabsf(ref) + 1.0f),
-                                      "gpu_mm_q_%s ptq1_0 batch=%d ti=%d nt=%d t=%d r=%d gpu=%g ref=%g",
-                                      is_f32 ? "f32" : "f16", batch_mode, ti, nt, t, r, got, ref);
+                                      "gpu_mm_%s ptq1_0 batch=%d ti=%d nt=%d t=%d r=%d gpu=%g ref=%g",
+                                      mname, batch_mode, ti, nt, t, r, got, ref);
                         }
                         for (int r = out; r < ldy; r++)
                             CHECK(y_ptq[ti][(size_t)t * ldy + r] == -777.0f);
@@ -780,8 +807,9 @@ static void test_gpu_ptq1_0_parity(lfm_gpu *g) {
             }
         }
     }
-    printf("  gpu_mm_q_f16 PTQ1_0 (1/7/16/65, multi-task + tail): max_diff=%.3e\n", max_diff[0]);
-    printf("  gpu_mm_q_f32 PTQ1_0 (1/7/16/65, multi-task + tail): max_diff=%.3e\n", max_diff[1]);
+    printf("  gpu_mm_q_f16 PTQ1_0 (1/7/16/65/128, multi-task + tail): max_diff=%.3e\n", max_diff[0]);
+    printf("  gpu_mm_q_f32 PTQ1_0 (1/7/16/65/128, multi-task + tail): max_diff=%.3e\n", max_diff[1]);
+    printf("  gpu_mm_q8    PTQ1_0 (1/7/16/65/128, multi-task + tail): max_diff=%.3e\n", max_diff[2]);
 
     for (int ti = 0; ti < 4; ti++) {
         free(w_raw[ti]);
@@ -791,6 +819,8 @@ static void test_gpu_ptq1_0_parity(lfm_gpu *g) {
     }
     lfm_gpu_free_host(ha, ig_ha);
     lfm_gpu_free_host(fa, ig_fa);
+    lfm_gpu_free_host(qa, ig_qa);
+    free(qa_deq);
 }
 
 static void test_gpu_hadamard_parity(lfm_gpu *g) {
@@ -807,18 +837,19 @@ static void test_gpu_hadamard_parity(lfm_gpu *g) {
         { 1024, 1024, 2, 4, 128, 5, 1 },
         { 1024, 1024, 2, 4, 128, 5, 0 },
     };
-    double max_hf32 = 0.0, max_hf16 = 0.0;
+    double max_hf32 = 0.0, max_hf16 = 0.0, max_hq8 = 0.0;
     for (unsigned ci = 0; ci < sizeof cfgs / sizeof *cfgs; ci++) {
         const int W = cfgs[ci].width, BS = cfgs[ci].block_size;
         const int nk = cfgs[ci].nk, rep = cfgs[ci].rep, hd = cfgs[ci].hd;
-        const int ntok = cfgs[ci].n_tok, ld_src = W + 16, ld_dst = W + 8;
-        int ig_sf = 0, ig_df = 0, ig_sh = 0, ig_dh = 0, ig_sg = 0;
+        const int ntok = cfgs[ci].n_tok, ld_src = W + 16, ld_dst = W + 8, qstride = W / QK_PTQ1_0 + 2;
+        int ig_sf = 0, ig_df = 0, ig_sh = 0, ig_dh = 0, ig_dq = 0, ig_sg = 0;
         float *src_f32 = lfm_gpu_alloc_host((size_t)ntok * ld_src * sizeof(float), 64, &ig_sf);
         float *dst_f32 = lfm_gpu_alloc_host((size_t)ntok * ld_dst * sizeof(float), 64, &ig_df);
         uint16_t *src_f16 = lfm_gpu_alloc_host((size_t)ntok * ld_src * sizeof(uint16_t), 64, &ig_sh);
         uint16_t *dst_f16 = lfm_gpu_alloc_host((size_t)ntok * ld_dst * sizeof(uint16_t), 64, &ig_dh);
+        block_q8_128 *dst_q8 = lfm_gpu_alloc_host((size_t)ntok * qstride * sizeof(block_q8_128), 64, &ig_dq);
         int8_t *sign = cfgs[ci].with_sign ? lfm_gpu_alloc_host((size_t)W, 64, &ig_sg) : NULL;
-        CHECK(src_f32 && dst_f32 && src_f16 && dst_f16 && ig_sf && ig_df && ig_sh && ig_dh);
+        CHECK(src_f32 && dst_f32 && src_f16 && dst_f16 && dst_q8 && ig_sf && ig_df && ig_sh && ig_dh && ig_dq);
         if (cfgs[ci].with_sign) CHECK(sign && ig_sg);
 
         for (int t = 0; t < ntok; t++) {
@@ -840,6 +871,8 @@ static void test_gpu_hadamard_parity(lfm_gpu *g) {
                                        sign, W, BS, nk, rep, hd, ntok) == 0 &&
                   lfm_gpu_hadamard_f16(g, src_f16, ld_src, dst_f16, ld_dst,
                                        sign, W, BS, nk, rep, hd, ntok) == 0 &&
+                  lfm_gpu_hadamard_f16_q8(g, src_f16, ld_src, (block_q8 *)dst_q8, qstride,
+                                          sign, W, BS, nk, rep, hd, ntok) == 0 &&
                   lfm_gpu_sync(g) == 0,
                   "gpu_hadamard ci=%u", ci);
 
@@ -876,6 +909,12 @@ static void test_gpu_hadamard_parity(lfm_gpu *g) {
                           "had_f32 ci=%u t=%d i=%d gpu=%g ref=%g", ci, t, i, gf32, ref_f32[i]);
                 CHECK_MSG(fabsf(gf16 - ref_f16[i]) <= 1e-2f * (fabsf(ref_f16[i]) + 1.0f),
                           "had_f16 ci=%u t=%d i=%d gpu=%g ref=%g", ci, t, i, gf16, ref_f16[i]);
+                const block_q8_128 *qb = &dst_q8[(size_t)t * qstride + (i / QK_PTQ1_0)];
+                float gq8 = qb->d * (float)qb->qs[i % QK_PTQ1_0];
+                double dq8 = fabs((double)gq8 - (double)ref_f16[i]);
+                if (dq8 > max_hq8) max_hq8 = dq8;
+                CHECK_MSG(fabsf(gq8 - ref_f16[i]) <= 3e-2f * (fabsf(ref_f16[i]) + 1.0f),
+                          "had_f16_q8 ci=%u t=%d i=%d gpu=%g ref=%g", ci, t, i, gq8, ref_f16[i]);
             }
             for (int i = W; i < ld_dst; i++) {
                 CHECK(dst_f32[(size_t)t * ld_dst + i] == -555.0f);
@@ -888,10 +927,11 @@ static void test_gpu_hadamard_parity(lfm_gpu *g) {
         lfm_gpu_free_host(dst_f32, ig_df);
         lfm_gpu_free_host(src_f16, ig_sh);
         lfm_gpu_free_host(dst_f16, ig_dh);
+        lfm_gpu_free_host(dst_q8, ig_dq);
         if (sign) lfm_gpu_free_host(sign, ig_sg);
     }
-    printf("  gpu_hadamard (bs=128/1024, sign+/-, grouped): max_f32=%.3e max_f16=%.3e\n",
-           max_hf32, max_hf16);
+    printf("  gpu_hadamard (bs=128/1024, sign+/-, grouped): max_f32=%.3e max_f16=%.3e max_q8=%.3e\n",
+           max_hf32, max_hf16, max_hq8);
 }
 
 static void test_gpu_quant_parity(void) {

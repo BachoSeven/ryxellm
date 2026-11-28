@@ -229,6 +229,10 @@ int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
 int lfm_gpu_hadamard_f16(lfm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
                          const int8_t *sign, int width, int block_size,
                          int nk, int rep, int hd, int n_tok);
+int lfm_gpu_hadamard_f16_q8(lfm_gpu *g, const void *src, int ld_src,
+                            block_q8 *dst_qa, int qstride,
+                            const int8_t *sign, int width, int block_size,
+                            int nk, int rep, int hd, int n_tok);
 int lfm_gpu_hadamard_f32(lfm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
                          const int8_t *sign, int width, int block_size,
                          int nk, int rep, int hd, int n_tok);
