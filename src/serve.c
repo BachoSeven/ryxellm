@@ -1511,6 +1511,8 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         rc = prefill_with_cache(srv, prompt_ids, n_prompt, prefix_tok_len, &sp, &reused_toks, req_id, t0);
     }
     double t1 = serve_now();
+    lfm_engine_reset_profile(srv->e);
+    lfm_engine_set_profile(srv->e, srv->cfg.profile);
 
     if (rc != 0) {
         free(prompt_ids);
@@ -1577,12 +1579,21 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         ? srv->cfg.mtp_p_min : (srv->max_mtp > 1 ? 0.5f : 0.0f);
     int mtp_drafted = 0, mtp_accepted = 0;
 
+    int cycles = 0, full_cycles = 0, reject_cycles = 0, fallback_cycles = 0;
+    double full_ms = 0, reject_ms = 0, fallback_ms = 0, sampling_ms = 0, emit_ms = 0;
+    int accepted_hist[17] = {0};
     int have_next_tok = 0;
     int32_t next_tok = 0;
     while (gs.gen < limit && !g_serve_stop) {
+        double cycle_start = srv->cfg.profile ? serve_now() : 0;
+        double sample_start = srv->cfg.profile ? serve_now() : 0;
         int32_t tok = have_next_tok ? next_tok : lfm_sample(&sp, srv->lg, V);
+        if (srv->cfg.profile) sampling_ms += (serve_now()-sample_start)*1000;
         have_next_tok = 0;
-        if (serve_emit_token(&gs, tok)) break;
+        double emit_start = srv->cfg.profile ? serve_now() : 0;
+        int emit_stop = serve_emit_token(&gs, tok);
+        if (srv->cfg.profile) emit_ms += (serve_now()-emit_start)*1000;
+        if (emit_stop) break;
 
         if (!use_mtp) {
             if (lfm_forward(srv->s, &tok, 1, srv->lg) != 0) break;
@@ -1591,10 +1602,13 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
 
         int rem = limit - gs.gen;
         int lim = srv->max_mtp < rem ? srv->max_mtp : rem;
+        cycles++;
         int32_t drafts[16];
         int K = lfm_mtp_draft(srv->s, tok, lim, mtp_p_min, drafts);
         if (K <= 0) {
             if (lfm_forward(srv->s, &tok, 1, srv->lg) != 0) break;
+            fallback_cycles++;
+            if (srv->cfg.profile) fallback_ms += (serve_now()-cycle_start)*1000;
             continue;
         }
         if (K > rem) K = rem;
@@ -1611,11 +1625,16 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         int accepted = 0, stopped = 0;
         for (int i = 0; i < K; i++) {
             float *cur_lg = srv->spec_lg + (size_t)i * V;
+            sample_start = srv->cfg.profile ? serve_now() : 0;
             int32_t pred = lfm_sample(&sp, cur_lg, V);
+            if (srv->cfg.profile) sampling_ms += (serve_now()-sample_start)*1000;
             if (pred == drafts[i]) {
                 accepted++;
                 mtp_accepted++;
-                if (serve_emit_token(&gs, pred)) {
+                emit_start = srv->cfg.profile ? serve_now() : 0;
+                emit_stop = serve_emit_token(&gs, pred);
+                if (srv->cfg.profile) emit_ms += (serve_now()-emit_start)*1000;
+                if (emit_stop) {
                     if (gs.hit_eos) {
                         lfm_session_rollback(srv->s, pos_before + accepted,
                                              srv->conv_snaps + (size_t)(accepted - 1) * (srv->conv_bytes / sizeof(float)));
@@ -1640,12 +1659,26 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                 break;
             }
         }
-        if (stopped) break;
+        if (accepted <= 16) accepted_hist[accepted]++;
+        if (accepted == K) {
+            full_cycles++;
+
+        } else {
+            reject_cycles++;
+
+        }
+        if (stopped) {
+            if (srv->cfg.profile) { if (accepted == K) full_ms += (serve_now()-cycle_start)*1000; else reject_ms += (serve_now()-cycle_start)*1000; }
+            break;
+        }
         if (accepted == K) {
             lfm_mtp_on_accept(srv->s, batch, K + 1);
+            sample_start = srv->cfg.profile ? serve_now() : 0;
             next_tok = lfm_sample(&sp, srv->spec_lg + (size_t)K * V, V);
+            if (srv->cfg.profile) sampling_ms += (serve_now()-sample_start)*1000;
             have_next_tok = 1;
         }
+        if (srv->cfg.profile) { if (accepted == K) full_ms += (serve_now()-cycle_start)*1000; else reject_ms += (serve_now()-cycle_start)*1000; }
     }
 
     int in_think = gs.in_think;
@@ -1734,6 +1767,16 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     }
 
     double t2 = serve_now();
+    if (srv->cfg.profile) {
+        fprintf(stderr, "  decode window: wall_ms=%.3f emitted=%d cycles=%d full=%d partial=%d\n",
+                (t2-t1)*1000, gs.gen, cycles, full_cycles, reject_cycles);
+        fprintf(stderr, "  cycle classes: full_ms=%.3f partial_ms=%.3f fallback_ms=%.3f fallback_cycles=%d accepted_prefix:", full_ms, reject_ms, fallback_ms, fallback_cycles);
+        for (int i=0;i<=16;i++) if (accepted_hist[i]) fprintf(stderr," %d:%d",i,accepted_hist[i]);
+        fprintf(stderr,"\n");
+        fprintf(stderr,"  client phases ms: sampling=%.3f emit=%.3f\n",sampling_ms,emit_ms);
+        lfm_engine_print_profile(srv->e, stderr);
+    }
+    lfm_engine_set_profile(srv->e, 0);
     double pp_dt = t1 - t0;
     double tg_dt = t2 - t1;
     double total_dt = t2 - t0;

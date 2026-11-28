@@ -65,7 +65,7 @@ struct lfm_engine {
     float *gdn_log;
     int gdn_log_cap;
     int prof_on;
-    struct { double assistant, assistant_head, verify, verify_head; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
+    struct { double assistant, assistant_head, verify, verify_head; double draft_wall, verify_wall, rollback_wall, accept_wall, forward_wall, qwen_total, qwen_head, selection, replay, commit; int replay_calls, replay_tokens; int qwen_batch[17]; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
     struct {
         double embed, norm_q, mm_conv, conv, mm_attn, qk_prep, attn_swa, attn_glob, mm_ffn, silu_q, postnorm, head;
         int calls, toks;

@@ -217,7 +217,8 @@ static void usage_serve(FILE *f) {
         "      --mtp, --no-mtp         Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
         "      --mtp-file FILE         Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT         Max MTP draft tokens; 0 = model default (default: 0)\n"
-        "      --mtp-p-min FLOAT       Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n\n"
+        "      --mtp-p-min FLOAT       Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
+        "      --profile, --no-profile Print decode-only phase timings per request (default: off)\n\n"
         "Default Sampling Options:\n"
         "      --temp inherit|off|FLOAT            Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
         "      --top-k, --topk inherit|off|INT     Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
@@ -949,6 +950,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         .mtp_explicit = o->mtp_explicit,
         .mtp_draft = o->mtp_draft,
         .mtp_p_min = o->mtp_p_min,
+        .profile = o->profile,
         .mtp_file = mtp_file
     };
 

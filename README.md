@@ -137,6 +137,12 @@ and the new comparison plot (GPU head enabled; llama.cpp traces are historical):
 
 ![Gemma TG1024 GPU-head experiment](docs/bench/20261121_0209_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-2e2ff48_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
 
+`serve --profile` enables decode-only MTP phase timing per request: complete
+API boundaries, NextN trunk/head, selection, GDN replay/commit, cycle classes,
+and client sampling/emission. Counters reset after prefill. Nested timings are
+subsets of API totals and must not be added twice; profiling adds overhead.
+`--no-profile` is the default.
+
 ### OpenAI-Compatible Server (`lfmolith serve`)
 
 ```sh

@@ -702,6 +702,28 @@ static void test_model_open_progress(void) {
     lfm_model_close(&pm);
 }
 
+static void test_profile_boundaries(void) {
+    lfm_engine *e = lfm_engine_new(&M, 1, 8, 0);
+    CHECK(e != NULL); if (!e) return;
+    lfm_session *s = lfm_session_new(e, 32);
+    CHECK(s != NULL); if (!s) { lfm_engine_free(e); return; }
+    float logits[2 * V];
+    lfm_engine_set_profile(e, 1);
+    CHECK(lfm_forward(s, toks, 2, logits) == 0);
+    CHECK(e->mtp_prof.forward_wall > 0);
+    lfm_engine_reset_profile(e);
+    CHECK(e->mtp_prof.forward_wall == 0 && e->mtp_prof.draft_wall == 0);
+    CHECK(lfm_forward_spec(s, toks + 2, 2, logits, NULL) == 0);
+    CHECK(e->mtp_prof.verify_wall > 0);
+    lfm_session_rollback(s, 2, NULL);
+    CHECK(e->mtp_prof.rollback_wall > 0);
+    lfm_engine_set_profile(e, 0);
+    double before = e->mtp_prof.forward_wall;
+    CHECK(lfm_forward(s, toks, 1, logits) == 0);
+    CHECK(e->mtp_prof.forward_wall == before);
+    lfm_session_free(s); lfm_engine_free(e);
+}
+
 static void test_gdn_norm_reuse(void) {
     lfm_engine *e = lfm_engine_new(&M, 2, 8, 0);
     CHECK(e != NULL); if (!e) return;
@@ -756,6 +778,7 @@ int main(void) {
     test_bonsai_runtime();
     test_gdn_project_exact();
     test_gdn_norm_reuse();
+    test_profile_boundaries();
     test_gpu_min_n();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;

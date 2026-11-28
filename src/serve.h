@@ -28,6 +28,7 @@ typedef struct {
     int         mtp_explicit;
     int         mtp_draft;
     float       mtp_p_min;
+    int         profile;
     const char *mtp_file;
 } lfm_serve_cfg;
 
