@@ -2923,10 +2923,12 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     chat_ckpt_entry *history = NULL;
     int n_hist = 0, cap_hist = 0;
 
-    int ngram = o->ngram_n > 0 ? o->ngram_n : 5;
     int max_mtp = mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0;
     if (max_mtp > 15) max_mtp = 15;
-    int max_draft = o->ngram_draft > 0 ? o->ngram_draft : (max_mtp > 0 ? 2 * max_mtp : 6);
+    int ngram = o->ngram_n > 0 ? o->ngram_n : (max_mtp > 0 ? 2 * max_mtp : 5);
+    if (ngram < 2) ngram = 2;
+    int max_draft = o->ngram_draft > 0 ? o->ngram_draft : (max_mtp > 0 ? (max_mtp * 3) / 2 : 6);
+    if (max_draft < 1) max_draft = 1;
     if (max_draft > 15) max_draft = 15;
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
     float mtp_p_min_val = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
