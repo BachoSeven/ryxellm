@@ -168,7 +168,11 @@ void streamer_newline(chat_streamer *st);
 
 double streamer_now(void);
 
+const char *streamer_vbar_bg(int is_light);
+
 void streamer_format_vbar(char *out, size_t cap, int bar_width, double solid_frac, double active_end_frac, int active_lv);
+
+void streamer_format_vbar_smooth(char *out, size_t cap, int bar_width, double frac);
 
 void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx);
 

@@ -404,6 +404,10 @@ static void bar_append_glyph(char *bar, int *bpos, int cap, const char *glyph, i
     }
 }
 
+const char *streamer_vbar_bg(int is_light) {
+    return is_light ? "\033[48;5;254m" : "\033[48;5;236m";
+}
+
 void streamer_format_vbar(char *out, size_t cap, int bar_width, double solid_frac, double active_end_frac, int active_lv) {
     if (!out || cap == 0) return;
     if (bar_width <= 0) {
@@ -417,7 +421,7 @@ void streamer_format_vbar(char *out, size_t cap, int bar_width, double solid_fra
     if (active_lv < 0) active_lv = 0;
     if (active_lv > 8) active_lv = 8;
 
-    int solid_cols = (int)(solid_frac * (double)bar_width + 1e-9);
+    int solid_cols = (int)(solid_frac * (double)bar_width + 0.5);
     if (solid_cols > bar_width) solid_cols = bar_width;
     if (solid_cols < 0) solid_cols = 0;
 
@@ -450,6 +454,30 @@ void streamer_format_vbar(char *out, size_t cap, int bar_width, double solid_fra
     bar_append_glyph(out, &bpos, (int)cap, vbars[active_lv], active_cols);
     bar_append_glyph(out, &bpos, (int)cap, " ", rem_cols);
     out[bpos] = 0;
+}
+
+void streamer_format_vbar_smooth(char *out, size_t cap, int bar_width, double frac) {
+    if (!out || cap == 0) return;
+    if (bar_width <= 0) {
+        out[0] = 0;
+        return;
+    }
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+
+    double exact_cols = frac * (double)bar_width;
+    int solid = (int)(exact_cols + 1e-9);
+    if (solid > bar_width) solid = bar_width;
+    if (solid < 0) solid = 0;
+    double rem = exact_cols - (double)solid;
+    if (rem < 0.0) rem = 0.0;
+    int lv = (int)(rem * 8.0 + 1e-9);
+    if (lv > 8) lv = 8;
+    if (solid >= bar_width) lv = 0;
+
+    double solid_frac = (double)solid / (double)bar_width;
+    double active_end_frac = (lv > 0) ? ((double)(solid + 1) / (double)bar_width) : solid_frac;
+    streamer_format_vbar(out, cap, bar_width, solid_frac, active_end_frac, lv);
 }
 
 void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx,
@@ -549,7 +577,7 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     double solid_frac = (total > 0) ? (solid_toks / (double)total) : 0.0;
     double active_end_frac = (total > 0) ? (chunk_end_toks / (double)total) : 0.0;
 
-    const char *bar_bg = st->is_light ? "\033[48;5;254m" : "\033[48;5;236m";
+    const char *bar_bg = streamer_vbar_bg(st->is_light);
 
     char bar[256];
     streamer_format_vbar(bar, sizeof bar, bar_width, solid_frac, active_end_frac, active_lv);
@@ -1819,15 +1847,10 @@ void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_po
             bar_width = (avail > 0) ? avail : 0;
         }
     }
-    int filled = (total > 0 && bar_width > 0) ? (cur * bar_width) / total : 0;
-    if (filled > bar_width) filled = bar_width;
-    if (filled < 0) filled = 0;
-    const char *bar_bg = (tr->st && tr->st->is_light) ? "\033[48;5;254m" : "\033[48;5;236m";
+    double frac = (total > 0) ? ((double)cur / (double)total) : 0.0;
+    const char *bar_bg = streamer_vbar_bg(tr->st && tr->st->is_light);
     char bar[128];
-    int bpos = 0;
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", filled); /* █ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, " ", bar_width - filled);
-    bar[bpos] = 0;
+    streamer_format_vbar_smooth(bar, sizeof bar, bar_width, frac);
     snprintf(tr->progress_line, sizeof(tr->progress_line),
              "\033[2m[pp %s%s\033[49m%s\033[0m", bar_bg, bar, suffix);
     tool_renderer_render(tr);

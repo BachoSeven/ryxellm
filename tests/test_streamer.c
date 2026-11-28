@@ -1616,6 +1616,39 @@ static void test_streamer_format_vbar(void) {
 
     streamer_format_vbar(bar, sizeof bar, 0, 0.5, 0.8, 4);
     CHECK(bar[0] == '\0');
+
+    /* 4. Monotonic chunk-end transition: lv=8 at chunk end == lv=0 at next chunk start */
+    char bar_end[256], bar_next[256];
+    streamer_format_vbar(bar_end, sizeof bar_end, 20, 0.0, 512.0 / 1500.0, 8);
+    streamer_format_vbar(bar_next, sizeof bar_next, 20, 512.0 / 1500.0, 512.0 / 1500.0, 0);
+    CHECK(count_substr(bar_end, "\xe2\x96\x88") == 7);
+    CHECK(count_substr(bar_next, "\xe2\x96\x88") == 7);
+    CHECK(strcmp(bar_end, bar_next) == 0);
+
+    /* 5. streamer_format_vbar_smooth() monotonicity across 0.00..1.00 */
+    int prev_score = -1;
+    for (int i = 0; i <= 200; i++) {
+        double frac = (double)i / 200.0;
+        streamer_format_vbar_smooth(bar, sizeof bar, 20, frac);
+        CHECK(utf8_visible_cols(bar, (int)strlen(bar)) == 20);
+        int n_solid = count_substr(bar, "\xe2\x96\x88");
+        int active_lv = 0;
+        for (int lv = 1; lv <= 7; lv++) {
+            if (count_substr(bar, vbars[lv]) > 0) {
+                CHECK(count_substr(bar, vbars[lv]) == 1);
+                active_lv = lv;
+            }
+        }
+        int score = n_solid * 8 + active_lv;
+        CHECK(score >= prev_score);
+        prev_score = score;
+        if (i == 0) CHECK(score == 0);
+        if (i == 200) CHECK(score == 20 * 8);
+    }
+
+    /* 6. streamer_vbar_bg() returns dark/light ANSI background codes */
+    CHECK(strcmp(streamer_vbar_bg(0), "\033[48;5;236m") == 0);
+    CHECK(strcmp(streamer_vbar_bg(1), "\033[48;5;254m") == 0);
 }
 
 static void test_live_edit_and_write_diff_preview(void) {

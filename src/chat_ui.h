@@ -8,6 +8,7 @@ typedef struct {
     double t0;
     double t_last;
     int last_pct;
+    double last_frac;
     char model_name[128];
     char last_label[64];
 } chat_load_bar;

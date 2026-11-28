@@ -2709,7 +2709,12 @@ void chat_load_bar_update_ex(chat_load_bar *lb, double base_pct, double span_pct
         if (step_frac < 0.0) step_frac = 0.0;
         if (step_frac > 1.0) step_frac = 1.0;
     }
-    int pct = (int)(base_pct + span_pct * step_frac + 0.5);
+    double cur_frac = (base_pct + span_pct * step_frac) / 100.0;
+    if (cur_frac < 0.0) cur_frac = 0.0;
+    if (cur_frac > 1.0) cur_frac = 1.0;
+    if (cur_frac < lb->last_frac) cur_frac = lb->last_frac;
+
+    int pct = (int)(cur_frac * 100.0 + 0.5);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     if (pct < lb->last_pct) pct = lb->last_pct;
@@ -2738,31 +2743,21 @@ void chat_load_bar_update_ex(chat_load_bar *lb, double base_pct, double span_pct
     if (bar_width <= 0) {
         bar[0] = 0;
     } else if (span_pct > 0.0 && total_steps > 0) {
-        double eff_base = base_pct;
-        if (lb->last_pct >= 0 && eff_base < (double)lb->last_pct && pct == lb->last_pct) {
-            eff_base = (double)lb->last_pct;
-        }
-        double active_end = eff_base + span_pct;
+        double active_end = base_pct + span_pct;
         if (active_end > 100.0) active_end = 100.0;
         int lv = (cur_step * 8) / total_steps;
-        streamer_format_vbar(bar, sizeof bar, bar_width, eff_base / 100.0, active_end / 100.0, lv);
+        streamer_format_vbar(bar, sizeof bar, bar_width, base_pct / 100.0, active_end / 100.0, lv);
     } else {
-        double eff_base = base_pct;
-        if (lb->last_pct >= 0 && eff_base < (double)lb->last_pct) eff_base = (double)lb->last_pct;
-        double exact_cols = (eff_base / 100.0) * (double)bar_width;
-        double solid = floor(exact_cols);
-        int lv = (int)((exact_cols - solid) * 8.0);
-        double solid_frac = solid / (double)bar_width;
-        double active_end_frac = (lv > 0) ? (solid + 1.0) / (double)bar_width : solid_frac;
-        streamer_format_vbar(bar, sizeof bar, bar_width, solid_frac, active_end_frac, lv);
+        streamer_format_vbar_smooth(bar, sizeof bar, bar_width, cur_frac);
     }
-    const char *bar_bg = streamer_detect_light_theme() ? "\033[48;5;254m" : "\033[48;5;236m";
+    const char *bar_bg = streamer_vbar_bg(streamer_detect_light_theme());
 
     fprintf(stdout, "\r\033[2K\033[2m%s%s%s\033[49m%s\033[0m"
                     "\033]0;lfmolith chat [loading %d%%]\007",
             prefix, bar_bg, bar, suffix, pct);
     fflush(stdout);
     lb->last_pct = pct;
+    lb->last_frac = cur_frac;
     lb->t_last = tn;
     snprintf(lb->last_label, sizeof lb->last_label, "%s", lbl);
 }
