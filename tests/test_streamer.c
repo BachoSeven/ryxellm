@@ -1477,7 +1477,7 @@ static void test_pp_progress_two_tone_and_layers(void) {
         const char *bs = strstr(buf, "[pp ");
         CHECK(bs != NULL);
         bs += 4;
-        const char *be = strchr(bs, ' ');
+        const char *be = strstr(bs, " 0.8s");
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];
@@ -1486,13 +1486,14 @@ static void test_pp_progress_two_tone_and_layers(void) {
         bar_only[bl] = 0;
         int n_solid = count_substr(bar_only, "\xe2\x96\x88");
         int n_active = count_substr(bar_only, "\xe2\x96\x84");
-        int n_rem = count_substr(bar_only, "\xe2\x96\x81");
+        int n_rem = count_substr(bar_only, " ");
         CHECK(n_solid == 5);
-        CHECK(n_active >= 2 && n_active <= 3);
+        CHECK(n_active == 5);
+        CHECK(n_rem == 10);
         CHECK(n_solid + n_active + n_rem == 20);
     }
 
-    /* 2. Fast batch (< 500ms): compact cur/total format, still renders two-tone bar */
+    /* 2. Fast batch (< 500ms): compact cur/total format, still renders vertical-fill active chunk */
     rewind(mem);
     buf[0] = 0;
     streamer_draw_pp_progress_ex(&st, 768, 2048, now - 0.1, 1024, 4096,
@@ -1500,9 +1501,9 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "768/2048") != NULL);
     CHECK(strstr(buf, "\xc3\x97") == NULL);
-    CHECK(count_substr(buf, "\xe2\x96\x84") >= 2);
+    CHECK(count_substr(buf, "\xe2\x96\x84") == 5);
 
-    /* 3. Chunk completion (cur_layer == 0): no active shaded segment, solid fill only */
+    /* 3. Chunk completion (cur_layer == 0): no active vertical segment, solid fill + spaces */
     rewind(mem);
     buf[0] = 0;
     streamer_draw_pp_progress_ex(&st, 1024, 2048, now - 0.8, 1024, 4096,
@@ -1513,7 +1514,7 @@ static void test_pp_progress_two_tone_and_layers(void) {
         const char *bs = strstr(buf, "[pp ");
         CHECK(bs != NULL);
         bs += 4;
-        const char *be = strchr(bs, ' ');
+        const char *be = strstr(bs, " 0.8s");
         CHECK(be != NULL);
         size_t bl = (size_t)(be - bs);
         char bar_only[256];
@@ -1522,7 +1523,8 @@ static void test_pp_progress_two_tone_and_layers(void) {
         bar_only[bl] = 0;
         CHECK(count_substr(bar_only, "\xe2\x96\x88") == 10);
         CHECK(count_substr(bar_only, "\xe2\x96\x84") == 0);
-        CHECK(count_substr(bar_only, "\xe2\x96\x81") == 10);
+        CHECK(count_substr(bar_only, "\xe2\x96\x81") == 0);
+        CHECK(count_substr(bar_only, " ") == 10);
     }
 
     /* 4. Terminal width clamping prevents wrapping on narrow terminals */

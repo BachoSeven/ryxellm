@@ -472,36 +472,57 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     }
 
     double solid_toks = 0.0;
-    double active_toks = 0.0;
-    if (cur_layer > 0 && n_layers > 0 && chunk_n > 0) {
+    double chunk_end_toks = 0.0;
+    int active_lv = 0;
+    int has_active_chunk = (cur_layer > 0 && n_layers > 0 && chunk_n > 0);
+    if (has_active_chunk) {
         solid_toks = (double)chunk_off;
-        active_toks = ((double)chunk_n * (double)cur_layer) / (double)n_layers;
+        chunk_end_toks = (double)chunk_off + (double)chunk_n;
+        active_lv = (cur_layer * 8) / n_layers;
+        if (active_lv < 0) active_lv = 0;
+        if (active_lv > 8) active_lv = 8;
     } else {
         solid_toks = (double)bar_cur;
+        chunk_end_toks = solid_toks;
     }
     if (solid_toks < 0.0) solid_toks = 0.0;
     if (solid_toks > (double)total) solid_toks = (double)total;
-    if (active_toks < 0.0) active_toks = 0.0;
-    if (solid_toks + active_toks > (double)total) active_toks = (double)total - solid_toks;
+    if (chunk_end_toks < solid_toks) chunk_end_toks = solid_toks;
+    if (chunk_end_toks > (double)total) chunk_end_toks = (double)total;
 
     int solid_cols = (total > 0 && bar_width > 0) ? (int)((solid_toks * bar_width) / (double)total) : 0;
     if (solid_cols > bar_width) solid_cols = bar_width;
     if (solid_cols < 0) solid_cols = 0;
 
-    int total_cols = (total > 0 && bar_width > 0) ? (int)(((solid_toks + active_toks) * bar_width + 0.5) / (double)total) : 0;
-    if (active_toks > 0.0 && total_cols <= solid_cols && solid_cols < bar_width) {
-        total_cols = solid_cols + 1;
+    int total_cols = solid_cols;
+    if (has_active_chunk && total > 0 && bar_width > 0) {
+        total_cols = (int)((chunk_end_toks * bar_width + 0.5) / (double)total);
+        if (total_cols <= solid_cols && solid_cols < bar_width) {
+            total_cols = solid_cols + 1;
+        }
+        if (total_cols > bar_width) total_cols = bar_width;
+        if (total_cols < solid_cols) total_cols = solid_cols;
     }
-    if (total_cols > bar_width) total_cols = bar_width;
-    if (total_cols < solid_cols) total_cols = solid_cols;
     int active_cols = total_cols - solid_cols;
     int rem_cols = bar_width - total_cols;
+
+    static const char *const vbars[9] = {
+        " ",
+        "\xe2\x96\x81", /* ▁ */
+        "\xe2\x96\x82", /* ▂ */
+        "\xe2\x96\x83", /* ▃ */
+        "\xe2\x96\x84", /* ▄ */
+        "\xe2\x96\x85", /* ▅ */
+        "\xe2\x96\x86", /* ▆ */
+        "\xe2\x96\x87", /* ▇ */
+        "\xe2\x96\x88", /* █ */
+    };
 
     char bar[256];
     int bpos = 0;
     bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x88", solid_cols); /* █ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x84", active_cols); /* ▄ */
-    bar_append_glyph(bar, &bpos, (int)sizeof bar, "\xe2\x96\x81", rem_cols); /* ▁ */
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, vbars[active_lv], active_cols);
+    bar_append_glyph(bar, &bpos, (int)sizeof bar, " ", rem_cols);
     bar[bpos] = 0;
 
     streamer_sync_begin(st);
