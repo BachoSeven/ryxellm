@@ -35,6 +35,9 @@ Measured with `--reps 3 --depth 0` (median of 3). Each `--pp` size is measured i
 | CPU repacked Q8 (`--no-gpu -t 10`) | 43.93 | 43.34 | 41.35 | **12.54** |
 | Forced GPU XMX FP16 (`--gpu --act-f16 -t 10`) | 41.14 | 108.36 | 124.98 | 12.42 |
 | Default auto (`-t 10`, `gpu_min_n = 20`) | **43.96** | **114.99** | **125.81** | 12.28 |
+| Bet 3 (`perf/bonsai-bet3-xmx`, `-t 10`, `--gpu --act-f16`) | — | 114.35 | 126.48 | — |
+| Bet 3 (`perf/bonsai-bet3-xmx`, `-t 10`, `--gpu --act-q8`) | — | 123.42 | **140.19** | — |
+| Bet 3 (`perf/bonsai-bet3-xmx`, `-t 10`, `auto`) | **54.18** | **125.25** | 140.04 | **13.00** |
 
 Small-`pp` CPU vs GPU crossover (`-t 10 --reps 3 --depth 0`, median of 3):
 

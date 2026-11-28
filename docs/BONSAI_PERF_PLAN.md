@@ -114,9 +114,9 @@ Baseline commit: `3d8811d` (`main`, `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `-
 - [ ] **Bet 2 — Break the Memory Wall (`repack_ptq1_0_v5` 5-trit/byte + `block_q8_128` + BF16 GDN State, TG-1 + TG-4)** | *Medium complexity, Universal Gain*
   - Cuts active DRAM traffic per pass from `7.20 GB -> 5.80 GB` (`-19.4%`) across CPU and GPU USM
   - *Target*: **`tg32 -> ~15.5–16.5 tok/s`, MTP `-> ~31–35 tok/s`**, `-1.22 GiB` memory
-- [ ] **Bet 3 — Unlock INT8 XMX + Zero-SLM Hadamard Fusion for Prefill (PP-2 + PP-3 + PP-4)** | *Medium complexity, 2x `pp`*
-  - `gemm_ptq1_0_q8_xmx_slm64` (`k=128` chained `mad_k32` + 2D L2 swizzle) + Subgroup-16 Hadamard epilogue fusion (`256 -> 0` launches) + fused Gate+Up+SiLU+Had128 (`-11.4 GB` DRAM)
-  - *Target*: **`pp128` `115 -> ~200–225 tok/s`, `pp512` `125.8 -> ~230–270 tok/s`**
+- [x] **Bet 3 — Unlock INT8 XMX + Zero-SLM Hadamard Fusion for Prefill (PP-2 + PP-3 + PP-4)** | *Medium complexity, 2x `pp`*
+  - `gemm_ptq1_0_q8_xmx_slm64` (`k=128` chained `mad_k32` + 2D L2 swizzle) + Subgroup-16 Hadamard epilogue fusion (`rmsnorm_f16_had128_q8`, `fused_add_rmsnorm_f16_had128_q8`, `gdn_norm_gate_had128_q8`) + fused `gemm_ptq1_0_q8_gate_up_silu_had128` (`-11.4 GB` DRAM, `-304` launches/chunk)
+  - *Measured (`-t 10`, `performance` profile, AC)*: `pp128`: `--gpu --act-f16` `114.35` -> `--gpu --act-q8` `123.42` / `auto` **`125.25 tok/s`**; `pp512`: `--gpu --act-f16` `126.48` -> `--gpu --act-q8` **`140.19`** / `auto` **`140.04 tok/s`** (`pp16` `54.18`, `tg32` `13.00 tok/s`) with exact greedy parity across `--no-gpu`, `--gpu --act-f16`, `--gpu --act-q8`, and `auto`
 - [ ] **Bet 4 — Small-`M` GPU XMX Kernels (`slm8`/`slm16` in `mod_fast` + `--gpu-head`, PP-1)** | *Low-Medium complexity*
   - Eliminates the `n=4..16` GPU cliff (`gpu_min_n` `20 -> 4`) and unlocks GPU MTP verification (`n=4..8`)
   - *Target*: **`pp4` `12.4 -> ~58 tok/s`, `pp8` `24.6 -> ~115 tok/s`, `pp16` `41.1 -> ~175 tok/s`**

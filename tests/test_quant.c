@@ -934,6 +934,181 @@ static void test_gpu_hadamard_parity(lfm_gpu *g) {
            max_hf32, max_hf16, max_hq8);
 }
 
+static void test_gpu_had128_fusion_parity(lfm_gpu *g) {
+    /* 1. Fused gemm_ptq1_0_q8_gate_up_silu_had128 vs unfused mm_q8 + act_mul_f16 + hadamard_f16_q8 */
+    enum { K = 256, FF = 256, N_TOK = 70, NB_IN = K / QK, NB128_IN = K / QK_PTQ1_0, NB128_OUT = FF / QK_PTQ1_0 };
+    int ig_qa = 0, ig_qfus = 0, ig_qunf = 0, ig_b0 = 0, ig_b1 = 0, ig_hb = 0, ig_sg = 0;
+    block_q8_128 *qa = lfm_gpu_alloc_host((size_t)N_TOK * NB128_IN * sizeof(block_q8_128), 64, &ig_qa);
+    block_q8_128 *q_fus = lfm_gpu_alloc_host((size_t)N_TOK * NB128_OUT * sizeof(block_q8_128), 64, &ig_qfus);
+    block_q8_128 *q_unf = lfm_gpu_alloc_host((size_t)N_TOK * NB128_OUT * sizeof(block_q8_128), 64, &ig_qunf);
+    float *b0 = lfm_gpu_alloc_host((size_t)N_TOK * FF * sizeof(float), 64, &ig_b0);
+    float *b1 = lfm_gpu_alloc_host((size_t)N_TOK * FF * sizeof(float), 64, &ig_b1);
+    uint16_t *hb = lfm_gpu_alloc_host((size_t)N_TOK * FF * sizeof(uint16_t), 64, &ig_hb);
+    int8_t *sign = lfm_gpu_alloc_host(FF, 64, &ig_sg);
+    for (int i = 0; i < FF; i++) sign[i] = (frand() >= 0.0f) ? 1 : -1;
+
+    for (int t = 0; t < N_TOK; t++) {
+        for (int b = 0; b < NB128_IN; b++) {
+            float blk[QK_PTQ1_0];
+            float amax = 0.0f;
+            for (int i = 0; i < QK_PTQ1_0; i++) {
+                blk[i] = frand() * 0.5f;
+                float av = fabsf(blk[i]);
+                if (av > amax) amax = av;
+            }
+            float d = amax / 127.0f;
+            float id = d != 0.0f ? 1.0f / d : 0.0f;
+            block_q8_128 *qb = &qa[(size_t)t * NB128_IN + b];
+            qb->d = d;
+            for (int i = 0; i < QK_PTQ1_0; i++) qb->qs[i] = (int8_t)lroundf(blk[i] * id);
+        }
+    }
+
+    int groups = (FF + 7) / 8;
+    int ig_wgq = 0, ig_wgd = 0, ig_wuq = 0, ig_wud = 0;
+    uint8_t *wg_qs = lfm_gpu_alloc_host((size_t)groups * NB_IN * 64, 64, &ig_wgq);
+    uint16_t *wg_d = lfm_gpu_alloc_host((size_t)groups * NB128_IN * 8 * sizeof(uint16_t), 64, &ig_wgd);
+    uint8_t *wu_qs = lfm_gpu_alloc_host((size_t)groups * NB_IN * 64, 64, &ig_wuq);
+    uint16_t *wu_d = lfm_gpu_alloc_host((size_t)groups * NB128_IN * 8 * sizeof(uint16_t), 64, &ig_wud);
+    block_ptq1_0 *raw_g = malloc((size_t)FF * NB128_IN * sizeof(block_ptq1_0));
+    block_ptq1_0 *raw_u = malloc((size_t)FF * NB128_IN * sizeof(block_ptq1_0));
+    fill_ptq1_0_blocks(raw_g, FF, NB128_IN);
+    fill_ptq1_0_blocks(raw_u, FF, NB128_IN);
+    repack_ptq1_0(raw_g, NB_IN, FF, wg_qs, wg_d);
+    repack_ptq1_0(raw_u, NB_IN, FF, wu_qs, wu_d);
+    qmat gate = { .type = GT_PTQ1_0, .in = K, .out = FF, .w = raw_g, .qs = wg_qs, .d = wg_d };
+    qmat up   = { .type = GT_PTQ1_0, .in = K, .out = FF, .w = raw_u, .qs = wu_qs, .d = wu_d };
+
+    double max_gu = 0.0;
+    for (int act_type = 0; act_type <= 1; act_type++) {
+        CHECK(lfm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(
+                  g, &gate, &up, (const block_q8 *)qa, NB128_IN,
+                  (block_q8 *)q_fus, NB128_OUT, sign, N_TOK, act_type) == 0);
+        mm_task t3[] = { { &gate, b0, FF }, { &up, b1, FF } };
+        CHECK(lfm_gpu_mm_async(g, t3, 2, (const block_q8 *)qa, NB128_IN, N_TOK) == 0);
+        CHECK(lfm_gpu_act_mul_f16(g, b0, FF, b1, FF, hb, FF, N_TOK, FF, act_type) == 0);
+        CHECK(lfm_gpu_hadamard_f16_q8(g, hb, FF, (block_q8 *)q_unf, NB128_OUT,
+                                      sign, FF, 128, 0, 0, 0, N_TOK) == 0);
+        CHECK(lfm_gpu_sync(g) == 0);
+        for (int t = 0; t < N_TOK; t++) {
+            for (int i = 0; i < FF; i++) {
+                const block_q8_128 *bf = &q_fus[(size_t)t * NB128_OUT + (i / 128)];
+                const block_q8_128 *bu = &q_unf[(size_t)t * NB128_OUT + (i / 128)];
+                float vf = bf->d * (float)bf->qs[i % 128];
+                float vu = bu->d * (float)bu->qs[i % 128];
+                double diff = fabs((double)vf - (double)vu);
+                if (diff > max_gu) max_gu = diff;
+                CHECK_MSG(fabsf(vf - vu) <= 3e-2f * (fabsf(vu) + 1.0f),
+                          "ptq_gu_had128 act=%d t=%d i=%d fus=%g unf=%g", act_type, t, i, vf, vu);
+            }
+        }
+    }
+
+    /* 2. Fused rmsnorm_f16_had128_q8 & fused_add_rmsnorm_scale_f16_had128_q8 */
+    enum { RN_TOK = 5, E = 256, NB128_E = E / QK_PTQ1_0 };
+    int ig_rx = 0, ig_rx2 = 0, ig_rr = 0, ig_rw = 0, ig_rpw = 0, ig_rha = 0, ig_rqf = 0, ig_rqu = 0, ig_rsg = 0;
+    float *rx  = lfm_gpu_alloc_host((size_t)RN_TOK * E * sizeof(float), 64, &ig_rx);
+    float *rx2 = lfm_gpu_alloc_host((size_t)RN_TOK * E * sizeof(float), 64, &ig_rx2);
+    float *rr  = lfm_gpu_alloc_host((size_t)RN_TOK * E * sizeof(float), 64, &ig_rr);
+    float *rw  = lfm_gpu_alloc_host(E * sizeof(float), 64, &ig_rw);
+    float *rpw = lfm_gpu_alloc_host(E * sizeof(float), 64, &ig_rpw);
+    uint16_t *rha = lfm_gpu_alloc_host((size_t)RN_TOK * E * sizeof(uint16_t), 64, &ig_rha);
+    block_q8_128 *rq_fus = lfm_gpu_alloc_host((size_t)RN_TOK * NB128_E * sizeof(block_q8_128), 64, &ig_rqf);
+    block_q8_128 *rq_unf = lfm_gpu_alloc_host((size_t)RN_TOK * NB128_E * sizeof(block_q8_128), 64, &ig_rqu);
+    int8_t *rsign = lfm_gpu_alloc_host(E, 64, &ig_rsg);
+    for (int i = 0; i < E; i++) {
+        rw[i] = 0.5f + frand();
+        rpw[i] = 0.5f + frand();
+        rsign[i] = (frand() >= 0.0f) ? 1 : -1;
+    }
+    for (int i = 0; i < RN_TOK * E; i++) {
+        rx[i] = frand();
+        rx2[i] = rx[i];
+        rr[i] = frand();
+    }
+    double max_rn = 0.0;
+    CHECK(lfm_gpu_rmsnorm_f16_had128_q8(g, rx, E, rw, NULL, E,
+                                        (block_q8 *)rq_fus, NB128_E, rsign, RN_TOK, E, 1e-5f) == 0);
+    CHECK(lfm_gpu_rmsnorm_f16(g, rx, E, rw, rha, E, RN_TOK, E, 1e-5f) == 0);
+    CHECK(lfm_gpu_hadamard_f16_q8(g, rha, E, (block_q8 *)rq_unf, NB128_E, rsign, E, 128, 0, 0, 0, RN_TOK) == 0);
+    CHECK(lfm_gpu_sync(g) == 0);
+    for (int t = 0; t < RN_TOK; t++) {
+        for (int i = 0; i < E; i++) {
+            float vf = rq_fus[t * NB128_E + i / 128].d * (float)rq_fus[t * NB128_E + i / 128].qs[i % 128];
+            float vu = rq_unf[t * NB128_E + i / 128].d * (float)rq_unf[t * NB128_E + i / 128].qs[i % 128];
+            double diff = fabs((double)vf - (double)vu);
+            if (diff > max_rn) max_rn = diff;
+            CHECK_MSG(fabsf(vf - vu) <= 3e-2f * (fabsf(vu) + 1.0f),
+                      "rmsnorm_had128 t=%d i=%d fus=%g unf=%g", t, i, vf, vu);
+        }
+    }
+    CHECK(lfm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(
+              g, rx, E, rr, E, rpw, rw, NULL, E,
+              (block_q8 *)rq_fus, NB128_E, rsign, RN_TOK, E, 1e-5f, 0.85f) == 0);
+    CHECK(lfm_gpu_fused_add_rmsnorm_scale_f16(
+              g, rx2, E, rr, E, rpw, rw, rha, E, RN_TOK, E, 1e-5f, 0.85f) == 0);
+    CHECK(lfm_gpu_hadamard_f16_q8(g, rha, E, (block_q8 *)rq_unf, NB128_E, rsign, E, 128, 0, 0, 0, RN_TOK) == 0);
+    CHECK(lfm_gpu_sync(g) == 0);
+    for (int t = 0; t < RN_TOK; t++) {
+        for (int i = 0; i < E; i++) {
+            float vf = rq_fus[t * NB128_E + i / 128].d * (float)rq_fus[t * NB128_E + i / 128].qs[i % 128];
+            float vu = rq_unf[t * NB128_E + i / 128].d * (float)rq_unf[t * NB128_E + i / 128].qs[i % 128];
+            double diff = fabs((double)vf - (double)vu);
+            if (diff > max_rn) max_rn = diff;
+            CHECK_MSG(fabsf(vf - vu) <= 3e-2f * (fabsf(vu) + 1.0f),
+                      "fused_add_rmsnorm_had128 t=%d i=%d fus=%g unf=%g", t, i, vf, vu);
+        }
+    }
+
+    /* 3. Fused gdn_norm_gate_had128_q8 (with gdn_v_grouped rep=4, nk=2) */
+    enum { HV = 8, NK = 2, REP = 4, S = 128, DI = HV * S, NB128_DI = DI / QK_PTQ1_0 };
+    int ig_go = 0, ig_gz = 0, ig_gnw = 0, ig_gha = 0, ig_gqf = 0, ig_gqu = 0, ig_gsg = 0;
+    float *go  = lfm_gpu_alloc_host((size_t)RN_TOK * DI * sizeof(float), 64, &ig_go);
+    float *gz  = lfm_gpu_alloc_host((size_t)RN_TOK * DI * sizeof(float), 64, &ig_gz);
+    float *gnw = lfm_gpu_alloc_host(S * sizeof(float), 64, &ig_gnw);
+    uint16_t *gha = lfm_gpu_alloc_host((size_t)RN_TOK * DI * sizeof(uint16_t), 64, &ig_gha);
+    block_q8_128 *gq_fus = lfm_gpu_alloc_host((size_t)RN_TOK * NB128_DI * sizeof(block_q8_128), 64, &ig_gqf);
+    block_q8_128 *gq_unf = lfm_gpu_alloc_host((size_t)RN_TOK * NB128_DI * sizeof(block_q8_128), 64, &ig_gqu);
+    int8_t *gsign = lfm_gpu_alloc_host(DI, 64, &ig_gsg);
+    for (int i = 0; i < S; i++) gnw[i] = 0.5f + frand();
+    for (int i = 0; i < DI; i++) gsign[i] = (frand() >= 0.0f) ? 1 : -1;
+    for (int i = 0; i < RN_TOK * DI; i++) { go[i] = frand(); gz[i] = frand(); }
+    double max_gdn = 0.0;
+    CHECK(lfm_gpu_gdn_norm_gate_had128_q8(g, go, DI, gz, DI, gnw,
+                                          (block_q8 *)gq_fus, NB128_DI, gsign,
+                                          RN_TOK, HV, NK, REP, 1e-5f) == 0);
+    CHECK(lfm_gpu_gdn_norm_gate(g, go, DI, gz, DI, gnw, gha, DI, NULL, 0, NULL, 0,
+                                RN_TOK, HV, S, 1e-5f) == 0);
+    CHECK(lfm_gpu_hadamard_f16_q8(g, gha, DI, (block_q8 *)gq_unf, NB128_DI, gsign,
+                                  DI, 128, NK, REP, S, RN_TOK) == 0);
+    CHECK(lfm_gpu_sync(g) == 0);
+    for (int t = 0; t < RN_TOK; t++) {
+        for (int i = 0; i < DI; i++) {
+            float vf = gq_fus[t * NB128_DI + i / 128].d * (float)gq_fus[t * NB128_DI + i / 128].qs[i % 128];
+            float vu = gq_unf[t * NB128_DI + i / 128].d * (float)gq_unf[t * NB128_DI + i / 128].qs[i % 128];
+            double diff = fabs((double)vf - (double)vu);
+            if (diff > max_gdn) max_gdn = diff;
+            CHECK_MSG(fabsf(vf - vu) <= 3e-2f * (fabsf(vu) + 1.0f),
+                      "gdn_norm_gate_had128 t=%d i=%d fus=%g unf=%g", t, i, vf, vu);
+        }
+    }
+    printf("  gpu_had128_fusion (ptq_gu, rmsnorm, gdn_norm_gate): max_gu=%.3e max_rn=%.3e max_gdn=%.3e\n",
+           max_gu, max_rn, max_gdn);
+
+    free(raw_g); free(raw_u);
+    lfm_gpu_free_host(wg_qs, ig_wgq); lfm_gpu_free_host(wg_d, ig_wgd);
+    lfm_gpu_free_host(wu_qs, ig_wuq); lfm_gpu_free_host(wu_d, ig_wud);
+    lfm_gpu_free_host(qa, ig_qa); lfm_gpu_free_host(q_fus, ig_qfus); lfm_gpu_free_host(q_unf, ig_qunf);
+    lfm_gpu_free_host(b0, ig_b0); lfm_gpu_free_host(b1, ig_b1); lfm_gpu_free_host(hb, ig_hb);
+    lfm_gpu_free_host(sign, ig_sg);
+    lfm_gpu_free_host(rx, ig_rx); lfm_gpu_free_host(rx2, ig_rx2); lfm_gpu_free_host(rr, ig_rr);
+    lfm_gpu_free_host(rw, ig_rw); lfm_gpu_free_host(rpw, ig_rpw); lfm_gpu_free_host(rha, ig_rha);
+    lfm_gpu_free_host(rq_fus, ig_rqf); lfm_gpu_free_host(rq_unf, ig_rqu); lfm_gpu_free_host(rsign, ig_rsg);
+    lfm_gpu_free_host(go, ig_go); lfm_gpu_free_host(gz, ig_gz); lfm_gpu_free_host(gnw, ig_gnw);
+    lfm_gpu_free_host(gha, ig_gha); lfm_gpu_free_host(gq_fus, ig_gqf); lfm_gpu_free_host(gq_unf, ig_gqu);
+    lfm_gpu_free_host(gsign, ig_gsg);
+}
+
 static void test_gpu_quant_parity(void) {
     if (!lfm_gpu_available()) return;
     lfm_gpu *g = lfm_gpu_new();
@@ -1353,6 +1528,7 @@ static void test_gpu_quant_parity(void) {
 
     test_gpu_ptq1_0_parity(g);
     test_gpu_hadamard_parity(g);
+    test_gpu_had128_fusion_parity(g);
 
     lfm_gpu_free(g);
 }

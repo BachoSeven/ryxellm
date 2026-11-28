@@ -126,6 +126,20 @@ int lfm_gpu_fused_add_rmsnorm_f16(lfm_gpu *g, float *x, int ldx,
                                   const float *res, int ld_res,
                                   const float *post_w, const float *next_w,
                                   void *dst, int ld_dst, int n_tok, int E, float eps);
+int lfm_gpu_rmsnorm_f16_had128_q8(lfm_gpu *g, const float *x, int ldx,
+                                  const float *w, void *ha, int ld_ha,
+                                  block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                  int n_tok, int E, float eps);
+int lfm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(lfm_gpu *g, float *x, int ldx,
+                                                  const float *res, int ld_res,
+                                                  const float *post_w, const float *next_w,
+                                                  void *ha, int ld_ha,
+                                                  block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                                  int n_tok, int E, float eps, float out_scale);
+int lfm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(lfm_gpu *g, const qmat *gate, const qmat *up,
+                                                   const block_q8 *qa, int qstride_in,
+                                                   block_q8 *dst_qa, int qstride_out,
+                                                   const int8_t *sign, int n_tok, int act_type);
 int lfm_gpu_silu_mul_f16(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
                          void *dst, int ld_dst, int n_tok, int FF);
 int lfm_gpu_act_mul_f16(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
@@ -198,6 +212,10 @@ int lfm_gpu_gdn_norm_gate(lfm_gpu *g, const float *o, int ld_o,
                           void *ha, int ld_ha, float *out_f32, int ld_f32,
                           block_q8 *qa_out, int qstride,
                           int n_tok, int H_v, int S, float eps);
+int lfm_gpu_gdn_norm_gate_had128_q8(lfm_gpu *g, const float *o, int ld_o,
+                                    const float *z, int ld_z, const float *nw,
+                                    block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                    int n_tok, int H_v, int nk, int rep, float eps);
 
 /* Inkling2 / Inkling2-Loop GPU kernels (async in command list + barrier): */
 int lfm_gpu_copy_f32(lfm_gpu *g, float *dst, const float *src, size_t count);
