@@ -175,6 +175,7 @@ void ops_conv(fw_t *f, const float *in, float *out);                            
 void ops_split_q_gate(fw_t *f, const float *src, float *dst, int ld_dst);
 void ops_gdn_project(const float *xn, const float *aw, const float *bw, int E, int n,
                      float dt, float a, float *dec, float *bet, int stride, int batched);
+void ops_gdn_prep_from_norm(fw_t *f, const float *xn, int xn_stride, float *dec, float *bet);
 void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet);
 void ops_gdn_conv_silu_qk(fw_t *f, float *qkv, float *conv_state);
 void ops_gdn_step(fw_t *f, const float *qkv, const float *dec, const float *bet, float *state, float *out);

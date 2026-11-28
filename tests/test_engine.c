@@ -702,6 +702,31 @@ static void test_model_open_progress(void) {
     lfm_model_close(&pm);
 }
 
+static void test_gdn_norm_reuse(void) {
+    lfm_engine *e = lfm_engine_new(&M, 2, 8, 0);
+    CHECK(e != NULL); if (!e) return;
+    lfm_engine_set_fp16(e, 1);
+    lfm_config c = M.cfg; c.ssm_dt_rank = 3;
+    const int E = c.n_embd;
+    float *aw = malloc(3 * E * sizeof(float)), *bw = malloc(3 * E * sizeof(float));
+    CHECK(aw && bw); if (!aw || !bw) { free(aw); free(bw); lfm_engine_free(e); return; }
+    for (int i = 0; i < 3 * E; i++) { aw[i] = sinf(i * 0.13f) * 0.001f; bw[i] = cosf(i * 0.1f) * 0.01f; }
+    float dt[] = {-21, 0, 21}, a[] = {-0.1f, -0.5f, -1};
+    lfm_layer layer = { .attn_norm = M.layer[0].attn_norm, .ssm_alpha = aw, .ssm_beta = bw, .ssm_dt = dt, .ssm_a = a };
+    fw_t f = { .e = e, .m = &M, .c = &c, .L = &layer };
+    for (int n = 1; n <= 8; n++) {
+        f.n = n;
+        for (int i = 0; i < n * E; i++) e->x[i] = sinf(i * 0.017f);
+        ops_norm_quant(&f, e->x, E, layer.attn_norm);
+        float d[24], b[24], rd[24], rb[24];
+        ops_gdn_prep_alpha_beta(&f, rd, rb);
+        ops_gdn_prep_from_norm(&f, e->fa, e->maxk, d, b);
+        CHECK(memcmp(d, rd, n * 3 * sizeof(float)) == 0);
+        CHECK(memcmp(b, rb, n * 3 * sizeof(float)) == 0);
+    }
+    free(aw); free(bw); lfm_engine_free(e);
+}
+
 static void test_gdn_project_exact(void) {
     const int widths[] = {16, 31, 128, 5120};
     const float offsets[] = {-24.0f, 0.0f, 20.0f, 24.0f};
@@ -730,6 +755,7 @@ int main(void) {
     make_tokens();
     test_bonsai_runtime();
     test_gdn_project_exact();
+    test_gdn_norm_reuse();
     test_gpu_min_n();
     /* make the SWA layers really mask: window of 8 while the prompt is 90 long */
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;

@@ -1870,7 +1870,11 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                 PT(conv);
             } else {
                 if (gpu_pipe) lfm_gpu_sync(e->gpu);
-                ops_gdn_prep_alpha_beta(f, dec, bet);
+                /* Bonsai CPU norm writes fa; ops_mm rotates a separate scratch copy. */
+                if (fw_had_block(f) && !gpu_pipe)
+                    ops_gdn_prep_from_norm(f, e->fa, e->maxk, dec, bet);
+                else
+                    ops_gdn_prep_alpha_beta(f, dec, bet);
                 ops_gdn_conv_silu_qk(f, b0, g_conv);
                 if (trace_on) trace_emit_f32(f, 0, l, "gdn_qk_v", b0 + (size_t)tt * CC, CC);
                 ops_gdn_step(f, b0, dec, bet, g_st, b2); PT(conv);

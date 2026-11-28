@@ -32,3 +32,31 @@ packing and the fixture was interrupted by a usage limit; incomplete
 changes were excluded from this milestone.
 
 Current delivery branch: `perf/bonsai-mtp-projection`. Regression suite: `make check`.
+
+## Normalized-input reuse
+
+The Bonsai CPU forward path already retains unrotated RMS-normalized inputs
+in `fa`; its matrix preparation transforms a separate copy. Pass those inputs
+and their explicit row stride to the alpha/beta helper, retaining the original
+normalization fallback for other paths. No buffer-validity inference or global
+state flag is used. Synthetic integration tests compare both paths bitwise
+for n=1..8 with padded strides and two worker threads.
+
+`./bench/bench_bonsai_mtp --norm-reuse` measures complete alpha/beta preparation,
+including worker-pool overhead, at E=5120/Hv=48. The already required initial
+normalization is outside both timed paths. Weights (~2 MB) are cache resident.
+AC/performance profile unchanged; two sequential control/candidate/control
+sequences, six samples per arm, 128 calls/sample. All outputs checked before
+timing; no concurrent benchmarks and no full-model runs.
+
+| Threads | n | Control / candidate / control median ns, sequence 1 | Sequence 2 |
+|---:|---:|---|---|
+| 10 | 1 | 7970 / 4524 / 7885 | 7836 / 4742 / 8010 |
+| 10 | 2 | 13211 / 6447 / 13264 | 13036 / 6275 / 12936 |
+| 10 | 3 | 17734 / 8318 / 17796 | 17984 / 8439 / 17774 |
+| 10 | 4 | 17035 / 10339 / 17230 | 17237 / 10460 / 17256 |
+
+Ten-thread preparation improves ~39–53%; one-thread gains are only ~2–3%,
+inside the plan's 5% promotion threshold. CPU Bonsai reuse removes deterministic
+redundant work without changing arithmetic, but no significant single-thread
+speedup or end-to-end gain is claimed. Raw samples: `norm_reuse.csv`.
