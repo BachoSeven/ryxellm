@@ -3030,19 +3030,14 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 if (tty) chat_emit_notice(&cs, "[no pending writes]", 1, 1);
             } else {
                 char abuf[8192];
-                int rc = tools_vfs_apply(abuf, sizeof abuf);
+                int rc = tools_vfs_apply_pretty(tty, abuf, sizeof abuf);
                 if (tty) {
-                    if (rc < 0) {
-                        chat_emit_notice(&cs, abuf, 0, 1);
-                    } else {
-                        char hdr[8300];
-                        snprintf(hdr, sizeof hdr, "[applied %d file%s]\n%s", rc, rc == 1 ? "" : "s", abuf);
-                        size_t hlen = strlen(hdr);
-                        if (hlen > 0 && hdr[hlen - 1] == '\n') hdr[hlen - 1] = '\0';
-                        chat_emit_notice(&cs, hdr, 0, 1);
-                    }
+                    size_t alen = strlen(abuf);
+                    if (alen > 0 && abuf[alen - 1] == '\n') abuf[alen - 1] = '\0';
+                    chat_emit_notice(&cs, abuf, 0, 1);
                     cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
                 }
+                (void)rc;
             }
             continue;
         }
@@ -3054,7 +3049,8 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             } else {
                 char *dbuf = malloc(65536);
                 if (dbuf) {
-                    tools_vfs_diff(dbuf, 65536);
+                    tools_vfs_diff_pretty(streamer_detect_light_theme(),
+                                          isatty(STDOUT_FILENO) || tty, dbuf, 65536);
                     if (tty) {
                         size_t dlen = strlen(dbuf);
                         if (dlen > 0 && dbuf[dlen - 1] == '\n') dbuf[dlen - 1] = '\0';
@@ -3075,8 +3071,8 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 tools_vfs_discard();
                 if (tty) {
                     char dbuf[96];
-                    snprintf(dbuf, sizeof dbuf, "[discarded %d pending write%s]", cnt, cnt == 1 ? "" : "s");
-                    chat_emit_notice(&cs, dbuf, 0, 1);
+                    snprintf(dbuf, sizeof dbuf, "\xe2\x9c\x95 discarded %d pending write%s", cnt, cnt == 1 ? "" : "s");
+                    chat_emit_notice(&cs, dbuf, 1, 1);
                     cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);
                 }
             }

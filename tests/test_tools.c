@@ -117,41 +117,41 @@ static void test_exec_read_file(void) {
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    60 | #endif") != NULL);
+    CHECK(strstr(out, "    69 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative start_line and end_line: last 5 lines (-5..-1) of 60-line src/tools.h -> lines 56..60 */
+    /* Negative start_line and end_line: last 5 lines (-5..-1) of 69-line src/tools.h -> lines 65..69 */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    55 |") == NULL);
-    CHECK(strstr(out, "    56 |") != NULL);
-    CHECK(strstr(out, "    60 | #endif") != NULL);
+    CHECK(strstr(out, "    64 |") == NULL);
+    CHECK(strstr(out, "    65 |") != NULL);
+    CHECK(strstr(out, "    69 | #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative slice excluding last line (-5..-2) -> lines 56..59 with has_more notice */
+    /* Negative slice excluding last line (-5..-2) -> lines 65..68 with has_more notice */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    56 |") != NULL);
-    CHECK(strstr(out, "    59 |") != NULL);
-    CHECK(strstr(out, "    60 |") == NULL);
-    CHECK(strstr(out, "lines 56-59 of 60 total lines") != NULL);
+    CHECK(strstr(out, "    65 |") != NULL);
+    CHECK(strstr(out, "    68 |") != NULL);
+    CHECK(strstr(out, "    69 |") == NULL);
+    CHECK(strstr(out, "lines 65-68 of 69 total lines") != NULL);
 
-    /* Negative start_line with omitted end_line (-4 -> 57..60) */
+    /* Negative start_line with omitted end_line (-4 -> 66..69) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    56 |") == NULL);
-    CHECK(strstr(out, "    57 |") != NULL);
-    CHECK(strstr(out, "    60 | #endif") != NULL);
+    CHECK(strstr(out, "    65 |") == NULL);
+    CHECK(strstr(out, "    66 |") != NULL);
+    CHECK(strstr(out, "    69 | #endif") != NULL);
 
-    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..60) */
+    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..69) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    60 | #endif") != NULL);
+    CHECK(strstr(out, "    69 | #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-2", "end_line", "-5");
@@ -819,6 +819,61 @@ static void test_mock_workflow_edit_and_discard(void) {
     tools_set_flags(LFM_TOOLS_READ);
 }
 
+static void test_pretty_diff_formatter(void) {
+    const char *old_txt =
+        "line 1\nline 2\nline 3\nint x = foo_old(1);\nline 5\nline 6\n"
+        "line 7\nline 8\nline 9\nline 10\nint y = bar_old(2);\nline 12\nline 13\n";
+    const char *new_txt =
+        "line 1\nline 2\nline 3\nint x = foo_new(1);\nline 5\nline 6\n"
+        "line 7\nline 8\nline 9\nline 10\nint y = bar_new(2);\nline 12\nline 13\n";
+
+    char out[8192];
+    int n = tools_format_diff_pretty("src/demo.c", old_txt, new_txt, 0, 1, 2,
+                                     0 /* dark */, 1 /* color */, 0 /* max_lines */,
+                                     out, sizeof out);
+    CHECK(n > 0);
+    /* Header has bold path and +2 -2, NO @@ hunk header */
+    CHECK(strstr(out, "\033[1msrc/demo.c\033[0m") != NULL);
+    CHECK(strstr(out, "\033[32m+2\033[0m") != NULL);
+    CHECK(strstr(out, "\033[31m-2\033[0m") != NULL);
+    CHECK(strstr(out, "@@") == NULL);
+    /* 2-line context around line 4 (lines 2,3 and 5,6), line 1 omitted, separator before line 9 */
+    CHECK(strstr(out, "line 1\n") == NULL);
+    CHECK(strstr(out, "line 2\n") != NULL);
+    CHECK(strstr(out, "line 6\n") != NULL);
+    CHECK(strstr(out, "line 7\n") == NULL);
+    CHECK(strstr(out, "\xc2\xb7\xc2\xb7\xc2\xb7") != NULL);
+    /* Word-level highlight ANSI codes (dark theme) and line resets */
+    CHECK(strstr(out, "\033[48;2;72;28;28m") != NULL);
+    CHECK(strstr(out, "\033[48;2;145;45;45m\033[1mfoo_old") != NULL);
+    CHECK(strstr(out, "\033[48;2;24;68;32m") != NULL);
+    CHECK(strstr(out, "\033[48;2;42;130;58m\033[1mfoo_new") != NULL);
+    CHECK(strstr(out, "\033[0m\n") != NULL);
+
+    /* Light theme colors */
+    n = tools_format_diff_pretty(NULL, "hello world\n", "hello there\n", 0, 10, 2,
+                                 1 /* light */, 1 /* color */, 0, out, sizeof out);
+    CHECK(n > 0);
+    CHECK(strstr(out, " 10 ") != NULL);
+    CHECK(strstr(out, "\033[48;2;255;220;220m") != NULL);
+    CHECK(strstr(out, "\033[48;2;255;140;140m\033[1mworld") != NULL);
+    CHECK(strstr(out, "\033[48;2;218;245;218m") != NULL);
+    CHECK(strstr(out, "\033[48;2;130;220;130m\033[1mthere") != NULL);
+
+    /* max_lines truncation */
+    n = tools_format_diff_pretty("new.txt", "", "a\nb\nc\nd\ne\n", 1, 1, 2,
+                                 0, 1, 3, out, sizeof out);
+    CHECK(n > 0);
+    CHECK(strstr(out, "(new)") != NULL);
+    CHECK(strstr(out, "+2 more lines") != NULL);
+
+    /* edit_file schema puts old_text before new_text */
+    const char *sch = tools_schema_for(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    const char *p_old = strstr(sch, "\"old_text\"");
+    const char *p_new = strstr(sch, "\"new_text\"");
+    CHECK(p_old != NULL && p_new != NULL && p_old < p_new);
+}
+
 int main(void) {
     test_schema();
     test_parse();
@@ -834,5 +889,6 @@ int main(void) {
     test_schema_flags_and_gating();
     test_mock_workflow_write_and_approve();
     test_mock_workflow_edit_and_discard();
+    test_pretty_diff_formatter();
     DONE("test_tools");
 }

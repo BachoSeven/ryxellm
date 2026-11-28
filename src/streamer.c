@@ -1307,6 +1307,8 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
         tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
         const char *raw_start = tool_get_param(tc, "start_line", NULL);
         const char *raw_end = tool_get_param(tc, "end_line", NULL);
+        const char *old_t = tool_get_param(tc, "old_text", NULL);
+        const char *new_t = tool_get_param(tc, "new_text", NULL);
         tool_sanitize_inline(raw_start ? raw_start : "", s_buf, sizeof s_buf, 0);
         tool_sanitize_inline(raw_end ? raw_end : "", e_buf, sizeof e_buf, 0);
         if (path_buf[0]) {
@@ -1316,6 +1318,18 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
             fprintf(out, "\033[34m:%s-%s\033[0m", s_buf, e_buf);
         } else if (s_buf[0]) {
             fprintf(out, "\033[34m:%s+\033[0m", s_buf);
+        }
+        if (old_t || new_t) {
+            int n_rem = 0, n_add = 0;
+            if (old_t && *old_t) {
+                for (const char *cp = old_t; *cp; cp++) if (*cp == '\n') n_rem++;
+                if (old_t[strlen(old_t) - 1] != '\n') n_rem++;
+            }
+            if (new_t && *new_t) {
+                for (const char *cp = new_t; *cp; cp++) if (*cp == '\n') n_add++;
+                if (new_t[strlen(new_t) - 1] != '\n') n_add++;
+            }
+            fprintf(out, " \033[32m+%d\033[0m \033[31m-%d\033[0m", n_add, n_rem);
         }
         if (res && !strncmp(res, "error:", 6)) {
             fprintf(out, " \033[31m(error)\033[0m\n");
@@ -1445,7 +1459,7 @@ void format_response_preview(const char *res, int max_w, char *out, size_t out_s
 }
 
 static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_flight,
-                                 const char *fallback_fn, const tool_call *tc,
+                                 int is_light, const char *fallback_fn, const tool_call *tc,
                                  const char *full_resp, const char *preview_str,
                                  const char *progress_line, term_line_tracker *lt) {
     int max_w = cols - 4;
@@ -1456,6 +1470,15 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
     tool_sanitize_inline((tc->func_name && tc->func_name[0]) ? tc->func_name : fallback_fn,
                          fn_buf, sizeof fn_buf, 64);
     const char *fn = fn_buf[0] ? fn_buf : fallback_fn;
+
+    int is_edit = !strcmp(fn, "edit_file");
+    int is_write = !strcmp(fn, "write_file");
+    const char *edit_old = is_edit ? tool_get_param(tc, "old_text", NULL) : NULL;
+    const char *edit_new = is_edit ? tool_get_param(tc, "new_text", NULL) : NULL;
+    const char *write_content = is_write ? tool_get_param(tc, "content", NULL) : NULL;
+    int has_live_diff = (is_edit && (edit_old != NULL || edit_new != NULL)) ||
+                        (is_write && write_content != NULL);
+
     int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn));
     if (in_flight) fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
     else           fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
@@ -1477,6 +1500,12 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
 
     for (int i = 0; i < tc->n_params; i++) {
         if (tool_param_is_short(fn, tc->params[i].name)) continue;
+        if (has_live_diff &&
+            (!strcmp(tc->params[i].name, "old_text") ||
+             !strcmp(tc->params[i].name, "new_text") ||
+             !strcmp(tc->params[i].name, "content"))) {
+            continue;
+        }
         char pname_buf[96], val_buf[256];
         tool_sanitize_inline(tc->params[i].name, pname_buf, sizeof pname_buf, 64);
         int avail = max_w - (int)strlen(pname_buf) - 1;
@@ -1487,6 +1516,50 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                   + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
         if (lt) line_tracker_push(lt, pcols);
         lines += tool_phys_rows(pcols, cols);
+    }
+
+    if (has_live_diff) {
+        int max_diff_lines = (mode == DISPLAY_MODE_FULL) ? 0 : 14;
+        char *diff_buf = malloc(16384);
+        if (diff_buf) {
+            diff_buf[0] = '\0';
+            if (is_edit) {
+                const char *s_line_str = tool_get_param(tc, "start_line", "1");
+                int start_line = atoi(s_line_str);
+                if (start_line <= 0) start_line = 1;
+                tools_format_diff_pretty(NULL,
+                                         edit_old ? edit_old : "",
+                                         edit_new ? edit_new : "",
+                                         0, start_line, 2, is_light, 1,
+                                         max_diff_lines, diff_buf, 16384);
+            } else {
+                const char *path = tool_get_param(tc, "path", NULL);
+                char *orig_data = NULL;
+                size_t orig_len = 0;
+                int is_new = 1;
+                if (path && *path && tools_vfs_read_orig(path, &orig_data, &orig_len) == 0) {
+                    is_new = 0;
+                }
+                tools_format_diff_pretty(NULL,
+                                         orig_data ? orig_data : "",
+                                         write_content ? write_content : "",
+                                         is_new, 1, 2, is_light, 1,
+                                         max_diff_lines, diff_buf, 16384);
+                free(orig_data);
+            }
+            const char *dp = diff_buf;
+            while (*dp) {
+                const char *nl = strchr(dp, '\n');
+                int len = nl ? (int)(nl - dp) : (int)strlen(dp);
+                fprintf(out, "%.*s\n", len, dp);
+                int rcols = utf8_visible_cols(dp, len);
+                if (lt) line_tracker_push(lt, rcols);
+                lines += lt ? 1 : tool_phys_rows(rcols, cols);
+                if (!nl) break;
+                dp = nl + 1;
+            }
+            free(diff_buf);
+        }
     }
 
     const char *src = NULL;
@@ -1568,7 +1641,8 @@ int tool_renderer_render(tool_renderer *tr) {
         return lines;
     }
 
-    int lines = render_tool_card_body(out, cols, mode, tr->in_flight, "...",
+    int is_light = tr->st ? tr->st->is_light : streamer_detect_light_theme();
+    int lines = render_tool_card_body(out, cols, mode, tr->in_flight, is_light, "...",
                                       &tr->tc, tr->full_resp, tr->resp_preview,
                                       tr->progress_line, NULL);
 
@@ -1603,7 +1677,8 @@ int streamer_render_tool_call_ex(FILE *out, int cols, display_mode mode, const t
     if (!(mode == DISPLAY_MODE_FULL && res && res[0])) {
         format_response_preview(res, max_w, preview, sizeof(preview));
     }
-    return render_tool_card_body(out, cols, mode, 0, "tool", tc, res, preview, NULL, lt);
+    return render_tool_card_body(out, cols, mode, 0, streamer_detect_light_theme(),
+                                 "tool", tc, res, preview, NULL, lt);
 }
 
 int streamer_render_tool_call(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res) {

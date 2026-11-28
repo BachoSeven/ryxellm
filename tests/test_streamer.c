@@ -1566,6 +1566,77 @@ static void test_pp_progress_two_tone_and_layers(void) {
     free(buf);
 }
 
+static void test_live_edit_and_write_diff_preview(void) {
+    /* 1. Streaming edit_file: old_text arrives first (red -), then new_text (green + word diff) */
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+    st.cols = 80;
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+
+    tool_renderer_update_stream(&tr,
+        "<tool_call>\n<function=edit_file>\n"
+        "<parameter=path>src/app.c</parameter>\n"
+        "<parameter=start_line>42</parameter>\n"
+        "<parameter=old_text>int val = old_fn(x);");
+    fflush(mem);
+    CHECK(strstr(buf, "edit_file") != NULL);
+    CHECK(strstr(buf, "src/app.c") != NULL);
+    CHECK(strstr(buf, " 42 ") != NULL);
+    CHECK(strstr(buf, "\033[31m-\033[0m") != NULL);
+    CHECK(strstr(buf, "old_fn") != NULL);
+    CHECK(strstr(buf, "\033[0m\n") != NULL);
+
+    /* Now new_text streams in */
+    tool_renderer_update_stream(&tr,
+        "<tool_call>\n<function=edit_file>\n"
+        "<parameter=path>src/app.c</parameter>\n"
+        "<parameter=start_line>42</parameter>\n"
+        "<parameter=old_text>int val = old_fn(x);</parameter>\n"
+        "<parameter=new_text>int val = new_fn(x);</parameter>\n"
+        "</function>\n</tool_call>");
+    tool_renderer_finish(&tr);
+    fflush(mem);
+    CHECK(strstr(buf, "\033[32m+\033[0m") != NULL);
+    CHECK(strstr(buf, "\033[1mnew_fn") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 2. write_file in STANDARD mode caps at 14 lines; FULL mode shows all lines */
+    tool_call tc;
+    memset(&tc, 0, sizeof tc);
+    tool_call_set_func(&tc, "write_file", 10);
+    tool_call_add_param(&tc, "path", 4, "/tmp/nonexistent_pretty_diff_test.txt", 36);
+    const char *twenty_lines =
+        "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n";
+    tool_call_add_param(&tc, "content", 7, twenty_lines, strlen(twenty_lines));
+
+    buf = NULL; sz = 0;
+    mem = open_memstream(&buf, &sz);
+    int lines_std = streamer_render_tool_call(mem, 80, DISPLAY_MODE_STANDARD, &tc, "ok: buffered");
+    fflush(mem);
+    CHECK(lines_std > 10);
+    CHECK(strstr(buf, "+6 more lines") != NULL);
+    CHECK(strstr(buf, "\033[32m+\033[0m") != NULL);
+    fclose(mem);
+    free(buf);
+
+    buf = NULL; sz = 0;
+    mem = open_memstream(&buf, &sz);
+    int lines_full = streamer_render_tool_call(mem, 80, DISPLAY_MODE_FULL, &tc, "ok: buffered");
+    fflush(mem);
+    CHECK(lines_full >= 21);
+    CHECK(strstr(buf, "more lines") == NULL);
+    CHECK(strstr(buf, " 20 ") != NULL);
+    fclose(mem);
+    free(buf);
+    tool_call_free(&tc);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -1593,5 +1664,6 @@ int main(void) {
     test_utf8_full_think_wrapping();
     test_think_trim_and_post_think_ws();
     test_pp_progress_two_tone_and_layers();
+    test_live_edit_and_write_diff_preview();
     DONE("test_streamer");
 }

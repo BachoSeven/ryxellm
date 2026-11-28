@@ -54,7 +54,16 @@ int tools_execute(const tool_call *call, char *out, size_t cap);
 int  tools_vfs_count(void);
 int  tools_vfs_summary(char *out, size_t cap);
 int  tools_vfs_diff(char *out, size_t cap);
+int  tools_vfs_diff_pretty(int is_light, int use_color, char *out, size_t cap);
 int  tools_vfs_apply(char *out, size_t cap);
+int  tools_vfs_apply_pretty(int use_color, char *out, size_t cap);
 void tools_vfs_discard(void);
+int  tools_vfs_read_orig(const char *path, char **out_data, size_t *out_len);
+
+/* Word-level colored diff formatter. Returns bytes written (excluding NUL). */
+int  tools_format_diff_pretty(const char *path, const char *old_text, const char *new_text,
+                              int is_new, int start_line_offset, int context_lines,
+                              int is_light, int use_color, int max_lines,
+                              char *out, size_t cap);
 
 #endif
