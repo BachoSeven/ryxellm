@@ -2173,6 +2173,92 @@ static void test_display_spec_highlighting(void) {
         fclose(mem);
         free(buf);
     }
+
+    /* 6. Live tail redraw outside <think>: single-line Markdown prose */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 80;
+        st.is_light = 0;
+        st.display_spec = 1;
+
+        streamer_write_ex(&st, "mtp ", 4, SPEC_SRC_MTP);
+        streamer_write_ex(&st, "**trig**", 8, SPEC_SRC_NONE);
+        fflush(mem);
+        size_t before_mark = sz;
+
+        streamer_mark_recent_src(&st, 10, SPEC_SRC_NGRAM_MATCH);
+        fflush(mem);
+        const char *redraw = buf + before_mark;
+        CHECK(strstr(redraw, "\r\033[J") != NULL);
+        CHECK(strstr(redraw, "\033[48;2;64;52;20mtrig\033[49m") != NULL);
+        CHECK(st.md_tail[1].src[0] == SPEC_SRC_MTP);
+        CHECK(st.md_tail[1].src[6] == SPEC_SRC_NGRAM_MATCH);
+
+        streamer_finish(&st);
+        fclose(mem);
+        free(buf);
+    }
+
+    /* 7. Live tail redraw outside <think>: cross-line trigger (md_tail[0] -> md_tail[1]) */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 80;
+        st.is_light = 0;
+        st.display_spec = 1;
+
+        streamer_write_ex(&st, "first line_a\nline_b", 19, SPEC_SRC_NONE);
+        fflush(mem);
+        size_t before_mark = sz;
+
+        /* Last 13 bytes = "line_a\nline_b" */
+        streamer_mark_recent_src(&st, 13, SPEC_SRC_NGRAM_MATCH);
+        fflush(mem);
+        const char *redraw = buf + before_mark;
+        CHECK(strstr(redraw, "\033[1A\r\033[J") != NULL);
+        const char *la = strstr(redraw, "\033[48;2;64;52;20mline_a\033[49m");
+        CHECK(la != NULL);
+        const char *lb = la ? strstr(la, "\033[48;2;64;52;20mline_b\033[49m") : NULL;
+        CHECK(lb != NULL);
+
+        streamer_finish(&st);
+        fclose(mem);
+        free(buf);
+    }
+
+    /* 8. Live tail redraw outside <think>: inside fenced code block */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 80;
+        st.is_light = 0;
+        st.display_spec = 1;
+
+        streamer_write_ex(&st, "```python\n", 10, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "def foo():", 10, SPEC_SRC_NONE);
+        fflush(mem);
+        size_t before_mark = sz;
+
+        streamer_mark_recent_src(&st, 6, SPEC_SRC_NGRAM_MATCH);
+        fflush(mem);
+        const char *redraw = buf + before_mark;
+        CHECK(strstr(redraw, "\r\033[J") != NULL);
+        CHECK(strstr(redraw, CODE_STYLE_DARK "def \033[48;2;51;47;39mfoo():") != NULL);
+
+        streamer_finish(&st);
+        fclose(mem);
+        free(buf);
+    }
 }
 
 static void test_fenced_code_block_header_and_padding(void) {

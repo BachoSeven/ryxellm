@@ -540,7 +540,6 @@ typedef struct {
     int tok_lens[16];
     int tok_lens_head;
     int tok_lens_count;
-    int had_ngram_match;
 } chat_ui_turn_state;
 
 static int ui_get_pos(const void *p) { return p ? *(const int *)p : 0; }
@@ -2646,7 +2645,8 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
                 streamer_mark_recent_src(&r->st, match_bytes, SPEC_SRC_NGRAM_MATCH);
             } else {
                 log_mark_recent_src(log, match_bytes, SPEC_SRC_NGRAM_MATCH);
-                ui->had_ngram_match = 1;
+                streamer_mark_recent_src(&r->st, match_bytes, SPEC_SRC_NGRAM_MATCH);
+                if (ui->tty) live_footer_render(&ui->lf, &r->st);
             }
         }
         break;
@@ -4183,9 +4183,6 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         int term_rows = streamer_get_terminal_rows();
         if (term_rows > 1 && cs.r.conv_lines >= term_rows - 1) {
             cs.r.scrolled_viewport = 1;
-        }
-        if (tty && !raw && cs.r.display_spec && ui.had_ngram_match) {
-            chat_renderer_redraw(&cs, NULL);
         }
         if (g_stop && !tty) break;
     }

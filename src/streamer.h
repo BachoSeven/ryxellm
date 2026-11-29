@@ -79,6 +79,26 @@ const char *streamer_spec_bg_ex(spec_src_t src, int is_light, int is_dim, int is
 const char *streamer_spec_bg(spec_src_t src, int is_light, int is_dim);
 
 typedef struct {
+    int in_bold;
+    int in_italic;
+    int in_inline_code;
+    int in_code_block;
+    int code_line_start;
+    int in_heading;
+    int at_line_start;
+    int col;
+} md_line_state;
+
+typedef struct {
+    char *buf;
+    uint8_t *src;
+    int len;
+    int cap;
+    int vis_rows;
+    md_line_state state;
+} md_tail_line;
+
+typedef struct {
     FILE *out;
     int tty;
     int raw;
@@ -139,6 +159,9 @@ typedef struct {
     int stopping;            /* 1 when polite stop is queued after first Ctrl+C */
     int display_spec;        /* 1 to highlight accepted speculative tokens */
     spec_src_t cur_spec_src; /* origin of current token being streamed */
+    md_tail_line md_tail[2]; /* 2-logical-line rolling tail for live n-gram repaint */
+    int md_cur_rows;         /* visual rows emitted on active md_tail[1] so far */
+    int md_replay;           /* 1 during temporary tail replay */
 } chat_streamer;
 
 const char *streamer_think_open(const chat_streamer *st);
