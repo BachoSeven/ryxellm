@@ -1985,19 +1985,32 @@ static void test_inkling2_tool_card_no_leaked_name(void) {
 }
 
 static void test_display_spec_highlighting(void) {
-    /* 1. Palette matrix: light/dark x normal/dim x none/ngram/mtp */
+    /* 1. Palette matrix: light/dark x normal/dim x none/ngram/mtp/ngram_match */
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NONE, 0, 0), "") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NONE, 1, 1), "") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 0), "\033[48;2;255;236;214m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 1), "\033[48;2;252;243;232m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 0), "\033[48;2;255;224;224m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 1), "\033[48;2;252;236;236m") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 1, 0), "\033[48;2;222;246;224m") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 1, 1), "\033[48;2;237;248;238m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 0), "\033[48;2;68;46;24m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 1), "\033[48;2;50;36;22m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 1, 0), "\033[48;2;255;242;204m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 1, 1), "\033[48;2;253;246;224m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 0), "\033[48;2;76;34;36m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 1), "\033[48;2;56;28;30m") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 0, 0), "\033[48;2;26;58;32m") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 0, 1), "\033[48;2;22;44;26m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 0, 0), "\033[48;2;72;54;24m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 0, 1), "\033[48;2;52;40;20m") == 0);
+    for (int l = 0; l <= 1; l++) {
+        for (int d = 0; d <= 1; d++) {
+            const char *ng = streamer_spec_bg(SPEC_SRC_NGRAM, l, d);
+            const char *mt = streamer_spec_bg(SPEC_SRC_MTP, l, d);
+            const char *nm = streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, l, d);
+            CHECK(ng[0] && mt[0] && nm[0]);
+            CHECK(strcmp(ng, mt) != 0 && strcmp(ng, nm) != 0 && strcmp(mt, nm) != 0);
+        }
+    }
 
-    /* 2. Formatted mode: <think> + normal text + newline + bold + inline code */
+    /* 2. Formatted mode: <think> + normal text + newline + bold + inline code + fenced code block */
     {
         char *buf = NULL;
         size_t sz = 0;
@@ -2019,19 +2032,41 @@ static void test_display_spec_highlighting(void) {
         streamer_write_ex(&st, "\n", 1, SPEC_SRC_NGRAM);
         streamer_write_ex(&st, "**", 2, SPEC_SRC_NONE);
         streamer_write_ex(&st, "bold_mtp", 8, SPEC_SRC_MTP);
-        streamer_write_ex(&st, "** `code`\n", 10, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "** `", 4, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "ic_ng", 5, SPEC_SRC_NGRAM);
+        streamer_write_ex(&st, "_base`\n", 7, SPEC_SRC_NONE);
+
+        /* Fenced code block with mixed NONE, MTP, NGRAM, and trailing NONE */
+        streamer_write_ex(&st, "```c\n", 5, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "int ", 4, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "x", 1, SPEC_SRC_MTP);
+        streamer_write_ex(&st, " = ", 3, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "42", 2, SPEC_SRC_NGRAM);
+        streamer_write_ex(&st, ";\n", 2, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "```\n", 4, SPEC_SRC_NONE);
         streamer_finish(&st);
         fflush(mem);
 
         /* Dim spec bg inside thinking block */
-        CHECK(strstr(buf, "\033[48;2;50;36;22mng_think \033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;56;28;30mng_think \033[49m") != NULL);
         CHECK(strstr(buf, "\033[48;2;22;44;26mmtp_think\033[49m") != NULL);
         /* Normal spec bg outside thinking, closed before \n */
-        CHECK(strstr(buf, "\033[48;2;68;46;24mngram\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;76;34;36mngram\033[49m") != NULL);
         /* Bold preserves spec bg */
         CHECK(strstr(buf, "\033[48;2;26;58;32mbold_mtp\033[49m") != NULL);
+        /* Inline code applies spec bg on top of code_style and restores code_style (not \033[49m) */
+        CHECK(strstr(buf, "\033[48;2;76;34;36mic_ng" CODE_STYLE_DARK "_base" CODE_RESET) != NULL);
+        /* Fenced code block applies spec bg on top of code_style and restores code_style */
+        const char *cb_mtp = strstr(buf, "\033[48;2;26;58;32mx" CODE_STYLE_DARK);
+        CHECK(cb_mtp != NULL);
+        const char *cb_ng = strstr(cb_mtp, "\033[48;2;76;34;36m42" CODE_STYLE_DARK);
+        CHECK(cb_ng != NULL);
+        /* Code block resets cleanly before \n (code_reset appears before \r\n) */
+        const char *cb_reset = strstr(cb_ng, CODE_RESET);
+        const char *cb_nl = strstr(cb_ng, "\n");
+        CHECK(cb_reset != NULL && cb_nl != NULL && cb_reset < cb_nl);
         /* No bg bleed across \n: \033[49m must appear before \r\n */
-        const char *ng = strstr(buf, "\033[48;2;68;46;24mngram\033[49m");
+        const char *ng = strstr(buf, "\033[48;2;76;34;36mngram\033[49m");
         CHECK(ng != NULL);
         const char *nl_after = strstr(ng, "\n");
         CHECK(nl_after != NULL && nl_after > ng + 5);
@@ -2058,11 +2093,63 @@ static void test_display_spec_highlighting(void) {
         streamer_finish(&st);
         fflush(mem);
 
-        CHECK(strstr(buf, "\033[48;2;252;243;232m<think>\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;252;236;236m<think>\033[49m") != NULL);
         CHECK(strstr(buf, "\033[48;2;237;248;238mraw_mtp\033[49m") != NULL);
-        CHECK(strstr(buf, "\033[48;2;252;243;232m</think>\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;252;236;236m</think>\033[49m") != NULL);
         CHECK(strstr(buf, "\033[48;2;222;246;224mout\033[49m") != NULL);
 
+        fclose(mem);
+        free(buf);
+    }
+
+    /* 4. streamer_mark_recent_src: upgrades SPEC_SRC_NONE without overwriting earlier accepted tokens */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 80;
+        st.is_light = 0;
+        st.display_spec = 1;
+        st.disp_mode = DISPLAY_MODE_FULL;
+
+        streamer_write_ex(&st, "<think>", 7, SPEC_SRC_NONE);
+        streamer_write_ex(&st, "mtp", 3, SPEC_SRC_MTP);
+        streamer_write_ex(&st, "trig", 4, SPEC_SRC_NONE);
+        /* Mark last 6 bytes (covers "trig" and tail of "mtp"): only "trig" should become NGRAM_MATCH */
+        streamer_mark_recent_src(&st, 6, SPEC_SRC_NGRAM_MATCH);
+        CHECK(st.think_src != NULL && st.think_len == 7);
+        CHECK(st.think_src[0] == SPEC_SRC_MTP);
+        CHECK(st.think_src[1] == SPEC_SRC_MTP);
+        CHECK(st.think_src[2] == SPEC_SRC_MTP);
+        CHECK(st.think_src[3] == SPEC_SRC_NGRAM_MATCH);
+        CHECK(st.think_src[4] == SPEC_SRC_NGRAM_MATCH);
+        CHECK(st.think_src[5] == SPEC_SRC_NGRAM_MATCH);
+        CHECK(st.think_src[6] == SPEC_SRC_NGRAM_MATCH);
+        streamer_write_ex(&st, "draft", 5, SPEC_SRC_NGRAM);
+        streamer_write_ex(&st, "</think>\n", 9, SPEC_SRC_NONE);
+        streamer_finish(&st);
+        fflush(mem);
+
+        CHECK(strstr(buf, "\033[48;2;52;40;20mtrig\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;56;28;30mdraft\033[49m") != NULL);
+
+        fclose(mem);
+        free(buf);
+    }
+
+    /* 5. streamer_render_markdown_slice_src inside inline code */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        markdown_palette pal = streamer_get_palette(0, 0);
+        const char *line = "`a_b`";
+        const uint8_t src[5] = { SPEC_SRC_NONE, SPEC_SRC_NGRAM_MATCH, SPEC_SRC_NONE, SPEC_SRC_MTP, SPEC_SRC_NONE };
+        streamer_render_markdown_slice_src(mem, line, src, 5, &pal, 1, 0);
+        fflush(mem);
+        CHECK(strstr(buf, CODE_STYLE_DARK "\033[48;2;72;54;24ma" CODE_STYLE_DARK "_" "\033[48;2;26;58;32mb" CODE_RESET) != NULL);
         fclose(mem);
         free(buf);
     }

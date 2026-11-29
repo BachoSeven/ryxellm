@@ -71,7 +71,8 @@ markdown_palette streamer_get_palette(int is_light, int is_dim);
 typedef enum {
     SPEC_SRC_NONE = 0,
     SPEC_SRC_NGRAM = 1,
-    SPEC_SRC_MTP = 2
+    SPEC_SRC_MTP = 2,
+    SPEC_SRC_NGRAM_MATCH = 3
 } spec_src_t;
 
 const char *streamer_spec_bg(spec_src_t src, int is_light, int is_dim);
@@ -293,6 +294,8 @@ void streamer_on_tool_call_end(chat_streamer *st, int think, int pp_res_toks, do
 void streamer_finish(chat_streamer *st);
 
 void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec_src_t src);
+
+void streamer_mark_recent_src(chat_streamer *st, int n_bytes, spec_src_t src);
 
 void streamer_write(chat_streamer *st, const char *raw_buf, int raw_len);
 

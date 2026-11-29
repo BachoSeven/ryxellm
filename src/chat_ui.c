@@ -258,6 +258,42 @@ static void log_add_text(chat_log *log, const char *text, int len) {
     log_add_text_src_arr(log, text, NULL, SPEC_SRC_NONE, len);
 }
 
+static void log_mark_recent_buf(uint8_t **src_p, int len, int cap, int n_bytes, spec_src_t src) {
+    if (len <= 0 || n_bytes <= 0) return;
+    if (!*src_p) {
+        if (cap <= 0) return;
+        *src_p = malloc((size_t)cap);
+        if (!*src_p) return;
+        memset(*src_p, SPEC_SRC_NONE, (size_t)len);
+    }
+    int start = len - n_bytes;
+    if (start < 0) start = 0;
+    for (int i = start; i < len; i++) {
+        if ((*src_p)[i] == SPEC_SRC_NONE) {
+            (*src_p)[i] = (uint8_t)src;
+        }
+    }
+}
+
+static void log_mark_recent_src(chat_log *log, int n_bytes, spec_src_t src) {
+    if (!log || log->n_blocks <= 0 || n_bytes <= 0) return;
+    int rem = n_bytes;
+    for (int idx = log->n_blocks - 1; idx >= 0 && rem > 0; idx--) {
+        chat_block *b = &log->blocks[idx];
+        if (b->type == BLK_TEXT) {
+            int take = rem < b->u.text.len ? rem : b->u.text.len;
+            log_mark_recent_buf(&b->u.text.src, b->u.text.len, b->u.text.cap, take, src);
+            rem -= take;
+        } else if (b->type == BLK_THINK) {
+            int take = rem < b->u.think.len ? rem : b->u.think.len;
+            log_mark_recent_buf(&b->u.think.src, b->u.think.len, b->u.think.len + 1, take, src);
+            rem -= take;
+        } else {
+            break;
+        }
+    }
+}
+
 static void log_add_notice(chat_log *log, const char *text, int dim) {
     if (!log || !text) return;
     chat_block *b = chat_log_alloc_block(log, BLK_NOTICE);
@@ -501,6 +537,9 @@ typedef struct {
     double tool_pause_t0;
     int ui_ctx_pos;
     int worker_done;
+    int tok_lens[16];
+    int tok_lens_head;
+    int tok_lens_count;
 } chat_ui_turn_state;
 
 static int ui_get_pos(const void *p) { return p ? *(const int *)p : 0; }
@@ -1111,6 +1150,7 @@ typedef enum {
     CEV_GEN_BEGIN,
     CEV_THINK_FORCE_CLOSE,
     CEV_TOKEN_TEXT,
+    CEV_NGRAM_MATCH,
     CEV_STATS_TICK,
     CEV_TOOL_START,
     CEV_TOOL_STREAM,
@@ -1311,6 +1351,13 @@ static void push_ev_tool_stream(chat_ev_q *q, const char *tc_buf, int tc_len,
     n->text2 = dup_slice(delta, delta_len);
     n->text2_len = n->text2 ? delta_len : 0;
     n->spec_src = spec_src;
+    chat_ev_q_push(q, n);
+}
+
+static void push_ev_ngram_match(chat_ev_q *q, int n_toks) {
+    chat_ev_node *n = ev_alloc(CEV_NGRAM_MATCH);
+    if (!n) return;
+    n->a = n_toks;
     chat_ev_q_push(q, n);
 }
 
@@ -2344,6 +2391,9 @@ static void *chat_worker_fn(void *arg) {
                         break;
                     }
                 } else {
+                    if (accepted == 1 && !used_mtp) {
+                        push_ev_ngram_match(w->q, w->ngram);
+                    }
                     worker_emit_text_tok(w, dbuf, dbl, gen, in_tool_call, n_pending,
                                          pos_before + accepted + 1,
                                          &w_in_think, think_tail, &think_tail_len,
@@ -2534,6 +2584,8 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         }
         ui->in_gen_phase = 1;
         ui->n_pending_tools = 0;
+        ui->tok_lens_head = 0;
+        ui->tok_lens_count = 0;
         ui->lf.type = FOOTER_GEN;
         memset(&ui->lf.u.gen, 0, sizeof ui->lf.u.gen);
         ui->lf.u.gen.pp_toks = ui->pp_toks;
@@ -2566,6 +2618,11 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         chat_emit_token_text(&r->st, log, ev->text, ev->text_len, ev->b, ev->c, ev->spec_src);
         if (!ev->b && !(ui->n_pending_tools > 0 && is_all_whitespace(ev->text, ev->text_len))) {
             ui->lf.u.gen.on_cur_line = 0;
+            if (ev->text_len > 0) {
+                ui->tok_lens[ui->tok_lens_head] = ev->text_len;
+                ui->tok_lens_head = (ui->tok_lens_head + 1) & 15;
+                if (ui->tok_lens_count < 16) ui->tok_lens_count++;
+            }
         }
         if (ui->tty) {
             double tn = now();
@@ -2575,6 +2632,23 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
             streamer_sync_end(&r->st);
         }
         break;
+    case CEV_NGRAM_MATCH: {
+        if (!ui->in_gen_phase) break;
+        int n = ev->a < ui->tok_lens_count ? ev->a : ui->tok_lens_count;
+        if (n > 16) n = 16;
+        int match_bytes = 0;
+        for (int k = 0; k < n; k++) {
+            match_bytes += ui->tok_lens[(ui->tok_lens_head - 1 - k + 16) & 15];
+        }
+        if (match_bytes > 0) {
+            if (r->st.in_think) {
+                streamer_mark_recent_src(&r->st, match_bytes, SPEC_SRC_NGRAM_MATCH);
+            } else {
+                log_mark_recent_src(log, match_bytes, SPEC_SRC_NGRAM_MATCH);
+            }
+        }
+        break;
+    }
     case CEV_STATS_TICK:
         if (!ui->in_gen_phase) break;
         ui->ui_ctx_pos = ev->ctx_pos;
