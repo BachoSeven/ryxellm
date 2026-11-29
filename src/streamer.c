@@ -1091,43 +1091,6 @@ void streamer_render_think(chat_streamer *st) {
     const uint8_t *tsrc = (st->display_spec && st->think_src && tp) ? (st->think_src + (tp - st->think_buf)) : NULL;
 
     if (st->disp_mode == DISPLAY_MODE_FULL) {
-        int fd = fileno(st->out);
-        struct winsize ws;
-        int term_rows = (fd >= 0 && ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) ? (int)ws.ws_row : 0;
-        if (term_rows >= 4) {
-            int max_live = term_rows - 2;
-            think_text_row stack_rows[64];
-            think_text_row *rows = stack_rows;
-            think_text_row *heap_rows = NULL;
-            if (max_live > (int)(sizeof(stack_rows) / sizeof(stack_rows[0]))) {
-                heap_rows = (think_text_row *)malloc(sizeof(think_text_row) * (size_t)max_live);
-                if (heap_rows) rows = heap_rows;
-                else max_live = (int)(sizeof(stack_rows) / sizeof(stack_rows[0]));
-            }
-            int total_rows = 0;
-            int n = streamer_wrap_rows(tp, tlen, max_w, rows, max_live, &total_rows);
-            streamer_sync_begin(st);
-            streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
-            int rendered = 0;
-            if (total_rows > max_live && n >= 2) {
-                int hidden = total_rows - (n - 1);
-                fprintf(st->out, "\033[30m%s\033[0m\033[2m ... (+%d lines)\033[0m\n", hg, hidden);
-                rendered = 1;
-                for (int i = 1; i < n; i++) {
-                    const uint8_t *rsrc = tsrc ? (tsrc + (rows[i].p - tp)) : NULL;
-                    fputs("\033[2m  ", st->out);
-                    streamer_render_markdown_slice_src(st->out, rows[i].p, rsrc, rows[i].len, &pal, 1, st->is_light);
-                    fputs("\033[0m\n", st->out);
-                    rendered++;
-                }
-            } else {
-                rendered = streamer_render_full_think_ex_src(st->out, tp, tsrc, tlen, max_w, &pal, hg, NULL, st->is_light);
-            }
-            render_think_live_footer(st, tn);
-            st->think_rendered_lines = rendered;
-            free(heap_rows);
-            return;
-        }
         streamer_sync_begin(st);
         streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
         int n = streamer_render_full_think_ex_src(st->out, tp, tsrc, tlen, max_w, &pal, hg, NULL, st->is_light);
