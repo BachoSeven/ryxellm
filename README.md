@@ -1,5 +1,12 @@
 # lfmolith
 
+> [!NOTE]
+> This project was entirely vibe-coded over several months. While it now includes extensive oracle-based verification tests to check numerical accuracy, bugs may still exist.
+>
+> It started as a from-scratch port of Xenolith (which targets Gemma 4 26B A4B) to LiquidAI's LFM3 — a small model that is fast and surprisingly capable for simple agentic and vision tasks. I run it on a laptop with an Intel Core Ultra 7 255H and an Intel Arc 140T iGPU: SYCL works well enough, but I wanted to see how far a custom Level Zero XMX + AVX-VNNI engine could be pushed, and how well modern LLMs (even Sonnet 5.5 and Gemini Flash 3.x) can write an iGPU inference engine from scratch.
+>
+> Early on, the codebase diverged substantially from Xenolith, leaving little in common beyond the overall structure and a few kernels. Once LFM3 support matured, I expanded it to several other small/medium models (originally `lfmolith`, transitioning toward `xellm`). Results below show what Intel iGPUs can achieve.
+
 A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN), **Gemma-4**, **Ternary Bonsai 2.5 27B** (`PTQ1_0`), and **Inkling-2** (`inkling2`, `inkling2_loop`) GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
 
 * **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
@@ -192,7 +199,13 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,208,348 `test_gguf`: 89, `test_tok`: 62, `test_engine`: 1,813 `test_reference`: 6, `test_tools`: 380 `test_streamer`: 1,021 `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
+| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,208,348 `test_gguf`: 89, `test_tok`: 62, `test_engine`: 1,813 `test_reference`: 6, `test_tools`: 380 `test_streamer`: 1,124 `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
+
+## Contributing
+
+Pull requests are currently disabled, as I don't have enough time for reviews and prefer managing new features directly. For small fixes (~20 LoC), feel free to paste the suggested change in an Issue or Discussion — if I apply it, I'll reference the thread in the commit. Please use Issues or Discussions for bug reports, ideas, and feature proposals.
+
+Feel free to fork and experiment with the project! Just don't expect any long-term stability: this is all very experimental, and I have some strange ideas I want to try out here.
 
 ## Notes & License
 
