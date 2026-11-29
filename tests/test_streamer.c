@@ -1988,18 +1988,18 @@ static void test_display_spec_highlighting(void) {
     /* 1. Palette matrix: light/dark x normal/dim x none/ngram/mtp/ngram_match */
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NONE, 0, 0), "") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NONE, 1, 1), "") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 0), "\033[48;2;255;214;168m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 1), "\033[48;2;252;230;204m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 0), "\033[48;2;255;205;145m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 1, 1), "\033[48;2;252;222;185m") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 1, 0), "\033[48;2;222;246;224m") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 1, 1), "\033[48;2;237;248;238m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 1, 0), "\033[48;2;255;247;226m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 1, 1), "\033[48;2;254;250;238m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 0), "\033[48;2;88;56;20m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 1), "\033[48;2;64;42;18m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 1, 0), "\033[48;2;255;240;185m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 1, 1), "\033[48;2;255;245;210m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 0), "\033[48;2;96;58;18m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM, 0, 1), "\033[48;2;72;44;16m") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 0, 0), "\033[48;2;26;58;32m") == 0);
     CHECK(strcmp(streamer_spec_bg(SPEC_SRC_MTP, 0, 1), "\033[48;2;22;44;26m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 0, 0), "\033[48;2;54;42;22m") == 0);
-    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 0, 1), "\033[48;2;40;32;18m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 0, 0), "\033[48;2;64;52;20m") == 0);
+    CHECK(strcmp(streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, 0, 1), "\033[48;2;48;40;18m") == 0);
     for (int l = 0; l <= 1; l++) {
         for (int d = 0; d <= 1; d++) {
             const char *ng = streamer_spec_bg(SPEC_SRC_NGRAM, l, d);
@@ -2068,10 +2068,10 @@ static void test_display_spec_highlighting(void) {
         fflush(mem);
 
         /* Dim spec bg inside thinking block */
-        CHECK(strstr(buf, "\033[48;2;64;42;18mng_think \033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;72;44;16mng_think \033[49m") != NULL);
         CHECK(strstr(buf, "\033[48;2;22;44;26mmtp_think\033[49m") != NULL);
         /* Normal spec bg outside thinking, closed before \n */
-        CHECK(strstr(buf, "\033[48;2;88;56;20mngram\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;96;58;18mngram\033[49m") != NULL);
         /* Bold preserves spec bg */
         CHECK(strstr(buf, "\033[48;2;26;58;32mbold_mtp\033[49m") != NULL);
         /* Inline code applies blended spec bg on top of code_style and restores code_style (not \033[49m) */
@@ -2086,7 +2086,7 @@ static void test_display_spec_highlighting(void) {
         const char *cb_nl = strstr(cb_ng, "\n");
         CHECK(cb_reset != NULL && cb_nl != NULL && cb_reset < cb_nl);
         /* No bg bleed across \n: \033[49m must appear before \r\n */
-        const char *ng = strstr(buf, "\033[48;2;88;56;20mngram\033[49m");
+        const char *ng = strstr(buf, "\033[48;2;96;58;18mngram\033[49m");
         CHECK(ng != NULL);
         const char *nl_after = strstr(ng, "\n");
         CHECK(nl_after != NULL && nl_after > ng + 5);
@@ -2113,9 +2113,9 @@ static void test_display_spec_highlighting(void) {
         streamer_finish(&st);
         fflush(mem);
 
-        CHECK(strstr(buf, "\033[48;2;252;230;204m<think>\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;252;222;185m<think>\033[49m") != NULL);
         CHECK(strstr(buf, "\033[48;2;237;248;238mraw_mtp\033[49m") != NULL);
-        CHECK(strstr(buf, "\033[48;2;252;230;204m</think>\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;252;222;185m</think>\033[49m") != NULL);
         CHECK(strstr(buf, "\033[48;2;222;246;224mout\033[49m") != NULL);
 
         fclose(mem);
@@ -2152,8 +2152,8 @@ static void test_display_spec_highlighting(void) {
         streamer_finish(&st);
         fflush(mem);
 
-        CHECK(strstr(buf, "\033[48;2;40;32;18mtrig\033[49m") != NULL);
-        CHECK(strstr(buf, "\033[48;2;64;42;18mdraft\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;48;40;18mtrig\033[49m") != NULL);
+        CHECK(strstr(buf, "\033[48;2;72;44;16mdraft\033[49m") != NULL);
 
         fclose(mem);
         free(buf);
