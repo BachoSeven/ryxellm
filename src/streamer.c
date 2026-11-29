@@ -81,7 +81,22 @@ markdown_palette streamer_get_palette(int is_light, int is_dim) {
     return pal;
 }
 
-const char *streamer_spec_bg(spec_src_t src, int is_light, int is_dim) {
+const char *streamer_spec_bg_ex(spec_src_t src, int is_light, int is_dim, int is_code) {
+    if (is_code) {
+        if (src == SPEC_SRC_NGRAM) {
+            if (is_light) return is_dim ? "\033[48;2;242;230;216m" : "\033[48;2;246;223;198m";
+            return is_dim ? "\033[48;2;53;43;33m" : "\033[48;2;70;54;38m";
+        }
+        if (src == SPEC_SRC_MTP) {
+            if (is_light) return is_dim ? "\033[48;2;234;240;234m" : "\033[48;2;228;241;229m";
+            return is_dim ? "\033[48;2;30;44;38m" : "\033[48;2;36;55;45m";
+        }
+        if (src == SPEC_SRC_NGRAM_MATCH) {
+            if (is_light) return is_dim ? "\033[48;2;243;241;234m" : "\033[48;2;246;241;230m";
+            return is_dim ? "\033[48;2;40;37;33m" : "\033[48;2;51;47;39m";
+        }
+        return "";
+    }
     if (src == SPEC_SRC_NGRAM) {
         if (is_light) return is_dim ? "\033[48;2;252;230;204m" : "\033[48;2;255;214;168m";
         return is_dim ? "\033[48;2;64;42;18m" : "\033[48;2;88;56;20m";
@@ -95,6 +110,10 @@ const char *streamer_spec_bg(spec_src_t src, int is_light, int is_dim) {
         return is_dim ? "\033[48;2;40;32;18m" : "\033[48;2;54;42;22m";
     }
     return "";
+}
+
+const char *streamer_spec_bg(spec_src_t src, int is_light, int is_dim) {
+    return streamer_spec_bg_ex(src, is_light, is_dim, 0);
 }
 
 void streamer_mark_recent_src(chat_streamer *st, int n_bytes, spec_src_t src) {
@@ -112,7 +131,7 @@ static void streamer_update_code_spec_bg(FILE *out, spec_src_t cs, spec_src_t *a
                                          int is_light, int is_dim, const char *code_style) {
     if (cs == *active_bg) return;
     if (cs != SPEC_SRC_NONE) {
-        fputs(streamer_spec_bg(cs, is_light, is_dim), out);
+        fputs(streamer_spec_bg_ex(cs, is_light, is_dim, 1), out);
     } else {
         fputs(code_style, out);
     }
@@ -2151,20 +2170,9 @@ void streamer_finish(chat_streamer *st) {
             st->is_heading = 0;
         }
         if (st->in_code_block) {
-            if (st->col > 0 || (st->is_first_code_line && st->code_lang[0])) {
+            if (st->col > 0) {
                 if (st->code_line_start) {
                     fputs(streamer_code_style(st), st->out);
-                }
-                if (st->is_first_code_line && st->code_lang[0]) {
-                    int tag_len = (int)strlen(st->code_lang) + 2;
-                    if (st->col + tag_len <= st->cols) {
-                        while (st->col < st->cols - tag_len) {
-                            fputc(' ', st->out);
-                            st->col++;
-                        }
-                        fprintf(st->out, " %s ", st->code_lang);
-                        st->col += tag_len;
-                    }
                 }
                 while (st->col < st->cols) { fputc(' ', st->out); st->col++; }
                 fputs(CODE_RESET, st->out);
@@ -2516,7 +2524,16 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
 
             st->in_code_block = 1;
             st->code_line_start = 1;
-            st->is_first_code_line = 1;
+            st->is_first_code_line = 0;
+            if (st->code_lang[0]) {
+                fputs(pal.code_style, st->out);
+                fprintf(st->out, "\033[2m %s \033[22m", st->code_lang);
+                st->col = (int)strlen(st->code_lang) + 2;
+                fputs("\033[K", st->out);
+                fputs(pal.code_reset, st->out);
+                streamer_newline(st);
+                st->code_line_start = 1;
+            }
             emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
             continue;
         }
@@ -2528,21 +2545,10 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
             if (p < end && *p == '\n') p++;
 
             /* If there was a partially written line without newline */
-            if (st->col > 0 || (st->is_first_code_line && st->code_lang[0])) {
+            if (st->col > 0) {
                 if (st->code_line_start || active_bg != SPEC_SRC_NONE) {
                     fputs(pal.code_style, st->out);
                     active_bg = SPEC_SRC_NONE;
-                }
-                if (st->is_first_code_line && st->code_lang[0]) {
-                    int tag_len = (int)strlen(st->code_lang) + 2;
-                    if (st->col + tag_len <= st->cols - 2) {
-                        while (st->col < st->cols - tag_len - 2) {
-                            fputc(' ', st->out);
-                            st->col++;
-                        }
-                        fprintf(st->out, " %s ", st->code_lang);
-                        st->col += tag_len;
-                    }
                 }
                 fputs("\033[K", st->out);
                 fputs(pal.code_reset, st->out);
@@ -2593,25 +2599,13 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                     fputs(pal.code_style, st->out);
                     active_bg = SPEC_SRC_NONE;
                 }
-                if (st->is_first_code_line && st->code_lang[0]) {
-                    int tag_len = (int)strlen(st->code_lang) + 2;
-                    if (st->col + tag_len <= st->cols - 2) {
-                        while (st->col < st->cols - tag_len - 2) {
-                            fputc(' ', st->out);
-                            st->col++;
-                        }
-                        fprintf(st->out, " %s ", st->code_lang);
-                        st->col += tag_len;
-                    }
-                    st->is_first_code_line = 0;
-                }
                 fputs("\033[K", st->out);
                 fputs(pal.code_reset, st->out);
                 streamer_newline(st);
                 st->code_line_start = 1;
                 st->at_line_start = 1;
             } else {
-                if (st->col >= st->cols - 2) {
+                if (st->col >= st->cols - 1) {
                     if (active_bg != SPEC_SRC_NONE) {
                         fputs(pal.code_style, st->out);
                         active_bg = SPEC_SRC_NONE;

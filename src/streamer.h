@@ -75,6 +75,7 @@ typedef enum {
     SPEC_SRC_NGRAM_MATCH = 3
 } spec_src_t;
 
+const char *streamer_spec_bg_ex(spec_src_t src, int is_light, int is_dim, int is_code);
 const char *streamer_spec_bg(spec_src_t src, int is_light, int is_dim);
 
 typedef struct {

@@ -2007,8 +2007,28 @@ static void test_display_spec_highlighting(void) {
             const char *nm = streamer_spec_bg(SPEC_SRC_NGRAM_MATCH, l, d);
             CHECK(ng[0] && mt[0] && nm[0]);
             CHECK(strcmp(ng, mt) != 0 && strcmp(ng, nm) != 0 && strcmp(mt, nm) != 0);
+
+            CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NONE, l, d, 1), "") == 0);
+            const char *cng = streamer_spec_bg_ex(SPEC_SRC_NGRAM, l, d, 1);
+            const char *cmt = streamer_spec_bg_ex(SPEC_SRC_MTP, l, d, 1);
+            const char *cnm = streamer_spec_bg_ex(SPEC_SRC_NGRAM_MATCH, l, d, 1);
+            CHECK(cng[0] && cmt[0] && cnm[0]);
+            CHECK(strcmp(cng, cmt) != 0 && strcmp(cng, cnm) != 0 && strcmp(cmt, cnm) != 0);
+            CHECK(strcmp(cng, ng) != 0 && strcmp(cmt, mt) != 0 && strcmp(cnm, nm) != 0);
         }
     }
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NGRAM, 1, 0, 1), "\033[48;2;246;223;198m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NGRAM, 1, 1, 1), "\033[48;2;242;230;216m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_MTP, 1, 0, 1), "\033[48;2;228;241;229m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_MTP, 1, 1, 1), "\033[48;2;234;240;234m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NGRAM_MATCH, 1, 0, 1), "\033[48;2;246;241;230m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NGRAM_MATCH, 1, 1, 1), "\033[48;2;243;241;234m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NGRAM, 0, 0, 1), "\033[48;2;70;54;38m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NGRAM, 0, 1, 1), "\033[48;2;53;43;33m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_MTP, 0, 0, 1), "\033[48;2;36;55;45m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_MTP, 0, 1, 1), "\033[48;2;30;44;38m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NGRAM_MATCH, 0, 0, 1), "\033[48;2;51;47;39m") == 0);
+    CHECK(strcmp(streamer_spec_bg_ex(SPEC_SRC_NGRAM_MATCH, 0, 1, 1), "\033[48;2;40;37;33m") == 0);
 
     /* 2. Formatted mode: <think> + normal text + newline + bold + inline code + fenced code block */
     {
@@ -2054,12 +2074,12 @@ static void test_display_spec_highlighting(void) {
         CHECK(strstr(buf, "\033[48;2;88;56;20mngram\033[49m") != NULL);
         /* Bold preserves spec bg */
         CHECK(strstr(buf, "\033[48;2;26;58;32mbold_mtp\033[49m") != NULL);
-        /* Inline code applies spec bg on top of code_style and restores code_style (not \033[49m) */
-        CHECK(strstr(buf, "\033[48;2;88;56;20mic_ng" CODE_STYLE_DARK "_base" CODE_RESET) != NULL);
-        /* Fenced code block applies spec bg on top of code_style and restores code_style */
-        const char *cb_mtp = strstr(buf, "\033[48;2;26;58;32mx" CODE_STYLE_DARK);
+        /* Inline code applies blended spec bg on top of code_style and restores code_style (not \033[49m) */
+        CHECK(strstr(buf, "\033[48;2;70;54;38mic_ng" CODE_STYLE_DARK "_base" CODE_RESET) != NULL);
+        /* Fenced code block applies blended spec bg on top of code_style and restores code_style */
+        const char *cb_mtp = strstr(buf, "\033[48;2;36;55;45mx" CODE_STYLE_DARK);
         CHECK(cb_mtp != NULL);
-        const char *cb_ng = strstr(cb_mtp, "\033[48;2;88;56;20m42" CODE_STYLE_DARK);
+        const char *cb_ng = cb_mtp ? strstr(cb_mtp, "\033[48;2;70;54;38m42" CODE_STYLE_DARK) : NULL;
         CHECK(cb_ng != NULL);
         /* Code block resets cleanly before \n (code_reset appears before \r\n) */
         const char *cb_reset = strstr(cb_ng, CODE_RESET);
@@ -2149,7 +2169,102 @@ static void test_display_spec_highlighting(void) {
         const uint8_t src[5] = { SPEC_SRC_NONE, SPEC_SRC_NGRAM_MATCH, SPEC_SRC_NONE, SPEC_SRC_MTP, SPEC_SRC_NONE };
         streamer_render_markdown_slice_src(mem, line, src, 5, &pal, 1, 0);
         fflush(mem);
-        CHECK(strstr(buf, CODE_STYLE_DARK "\033[48;2;54;42;22ma" CODE_STYLE_DARK "_" "\033[48;2;26;58;32mb" CODE_RESET) != NULL);
+        CHECK(strstr(buf, CODE_STYLE_DARK "\033[48;2;51;47;39ma" CODE_STYLE_DARK "_" "\033[48;2;36;55;45mb" CODE_RESET) != NULL);
+        fclose(mem);
+        free(buf);
+    }
+}
+
+static void test_fenced_code_block_header_and_padding(void) {
+    /* 1. Fenced code block with language tag emits own top header line (+1 line) */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        term_line_tracker lt = {0};
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 20;
+        st.lt = &lt;
+
+        const char *md = "```python\nprint(1)\n```\n";
+        streamer_write(&st, md, (int)strlen(md));
+        streamer_finish(&st);
+        fflush(mem);
+
+        const char *hdr = strstr(buf, "\033[2m python \033[22m");
+        const char *body = strstr(buf, "print(1)");
+        CHECK(hdr != NULL);
+        CHECK(body != NULL);
+        CHECK(hdr < body);
+        /* Header line must end with a newline before the first code line */
+        const char *nl_after_hdr = strchr(hdr, '\n');
+        CHECK(nl_after_hdr != NULL && nl_after_hdr < body);
+
+        /* 1 header line + 1 code line = 2 lines */
+        CHECK(streamer_total_lines(&st) == 2);
+        CHECK(streamer_conv_lines(&st) == 2);
+        CHECK(lt.count == 2);
+        CHECK(lt.widths[0] == 8); /* " python " */
+        CHECK(lt.widths[1] == 8); /* "print(1)" */
+
+        line_tracker_free(&lt);
+        fclose(mem);
+        free(buf);
+    }
+
+    /* 2. Bare fenced code block without language tag emits no extra header line */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        term_line_tracker lt = {0};
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 20;
+        st.lt = &lt;
+
+        const char *md = "```\nprint(1)\n```\n";
+        streamer_write(&st, md, (int)strlen(md));
+        streamer_finish(&st);
+        fflush(mem);
+
+        CHECK(strstr(buf, "\033[22m") == NULL);
+        CHECK(strstr(buf, "print(1)") != NULL);
+        CHECK(streamer_total_lines(&st) == 1);
+        CHECK(streamer_conv_lines(&st) == 1);
+        CHECK(lt.count == 1);
+        CHECK(lt.widths[0] == 8);
+
+        line_tracker_free(&lt);
+        fclose(mem);
+        free(buf);
+    }
+
+    /* 3. Code block wraps at cols - 1 (1-space right padding) */
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        term_line_tracker lt = {0};
+        chat_streamer st;
+        streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+        st.cols = 10;
+        st.lt = &lt;
+
+        /* 10 chars 'abcdefghij': with cols=10 and 1-space right padding (wrap at col >= 9),
+         * 'abcdefghi' (9 chars) fits on line 1, 'j' wraps to line 2. */
+        const char *md = "```\nabcdefghij\n```\n";
+        streamer_write(&st, md, (int)strlen(md));
+        streamer_finish(&st);
+        fflush(mem);
+
+        CHECK(streamer_total_lines(&st) == 2);
+        CHECK(lt.count == 2);
+        CHECK(lt.widths[0] == 9);
+        CHECK(lt.widths[1] == 1);
+
+        line_tracker_free(&lt);
         fclose(mem);
         free(buf);
     }
@@ -2188,5 +2303,6 @@ int main(void) {
     test_inkling2_post_tool_think_no_leak();
     test_inkling2_tool_card_no_leaked_name();
     test_display_spec_highlighting();
+    test_fenced_code_block_header_and_padding();
     DONE("test_streamer");
 }
