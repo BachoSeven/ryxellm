@@ -83,16 +83,16 @@ markdown_palette streamer_get_palette(int is_light, int is_dim) {
 
 const char *streamer_spec_bg(spec_src_t src, int is_light, int is_dim) {
     if (src == SPEC_SRC_NGRAM) {
-        if (is_light) return is_dim ? "\033[48;2;252;236;236m" : "\033[48;2;255;224;224m";
-        return is_dim ? "\033[48;2;56;28;30m" : "\033[48;2;76;34;36m";
+        if (is_light) return is_dim ? "\033[48;2;252;230;204m" : "\033[48;2;255;214;168m";
+        return is_dim ? "\033[48;2;64;42;18m" : "\033[48;2;88;56;20m";
     }
     if (src == SPEC_SRC_MTP) {
         if (is_light) return is_dim ? "\033[48;2;237;248;238m" : "\033[48;2;222;246;224m";
         return is_dim ? "\033[48;2;22;44;26m" : "\033[48;2;26;58;32m";
     }
     if (src == SPEC_SRC_NGRAM_MATCH) {
-        if (is_light) return is_dim ? "\033[48;2;253;246;224m" : "\033[48;2;255;242;204m";
-        return is_dim ? "\033[48;2;52;40;20m" : "\033[48;2;72;54;24m";
+        if (is_light) return is_dim ? "\033[48;2;254;250;238m" : "\033[48;2;255;247;226m";
+        return is_dim ? "\033[48;2;40;32;18m" : "\033[48;2;54;42;22m";
     }
     return "";
 }
