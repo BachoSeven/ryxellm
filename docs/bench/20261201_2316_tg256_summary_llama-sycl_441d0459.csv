@@ -1,0 +1,2 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+llama-sycl,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,117,256,14.55,4.02,71.71,256,1024,0

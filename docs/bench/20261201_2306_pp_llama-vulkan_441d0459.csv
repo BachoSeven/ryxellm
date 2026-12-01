@@ -1,0 +1,11 @@
+backend,commit,model,model_file,pp_size,depth,reps,tps_median,tps_std
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,2,0,3,8.643,1.419
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,4,0,3,11.724,0.607
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,8,0,3,14.038,0.473
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,16,0,3,8.101,0.54
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,32,0,3,12.912,0.488
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,64,0,3,24.722,1.261
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,128,0,3,38.175,0.67
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,256,0,3,51.075,1.192
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,512,0,3,64.675,0.552
+llama-vulkan,441d0459,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,1024,0,3,64.646,0.651
