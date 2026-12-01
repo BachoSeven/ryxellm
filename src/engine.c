@@ -183,7 +183,7 @@ static int default_gpu_min_n(const lfm_model *m) {
         int v = atoi(s);
         if (v >= 1) return v;
     }
-    if (m && (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP)) return 96;
+    if (m && (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP)) return 48;
     if (m && m->had_block) return 20;
     return lfm_gpu_min_n();
 }
