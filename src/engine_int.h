@@ -55,7 +55,7 @@ struct lfm_engine {
     float *ink_buf;            /* Inkling2 / Inkling2-Loop per-chunk scratch */
     size_t ink_buf_bytes;
     int ink_is_gpu;
-    void *moe_stage;           /* <= 128 MiB USM host staging buffer for hybrid MoE */
+    void *moe_stage;           /* <= 256 MiB USM host staging buffer for hybrid MoE */
     size_t moe_stage_bytes;
     int moe_stage_is_gpu;
     float *gdn_verify;
@@ -75,6 +75,10 @@ struct lfm_engine {
         double embed, norm_q, mm_conv, conv, mm_attn, qk_prep, attn_swa, attn_glob, mm_ffn, silu_q, postnorm, head;
         int calls, toks;
     } prof[2];                 /* [0] = tg (n == 1), [1] = pp (n > 1) */
+    struct {
+        double repack, act_pack, gpu_moe;
+        int calls, n_batches, n_exps;
+    } ink_moe_prof;
 };
 
 #define LFM_KV_CHUNK 256

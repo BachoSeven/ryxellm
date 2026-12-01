@@ -30,6 +30,8 @@ int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_laye
 
 /* Insert an execution & cache barrier into the GPU command list. */
 int lfm_gpu_barrier(lfm_gpu *g);
+void lfm_gpu_moe_signal(lfm_gpu *g, int slot);
+int  lfm_gpu_moe_wait(lfm_gpu *g, int slot);
 
 /* Lightweight per-layer completion events (zero GPU/CPU stall). */
 void lfm_gpu_events_reset(lfm_gpu *g, int n);

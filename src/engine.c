@@ -337,7 +337,7 @@ void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
     else { e->kv_f16 = kv_f16 != 0; e->kv_f16_set = 1; }
 }
 void lfm_engine_set_profile(lfm_engine *e, int enable) { if (e) e->prof_on = enable != 0; }
-void lfm_engine_reset_profile(lfm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); memset(e->ffn_prof, 0, sizeof e->ffn_prof); } }
+void lfm_engine_reset_profile(lfm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); memset(e->ffn_prof, 0, sizeof e->ffn_prof); memset(&e->ink_moe_prof, 0, sizeof e->ink_moe_prof); } }
 void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
     if (!e || !out) return;
     fprintf(out, "  mtp phases ms: draft=%.3f verify=%.3f rollback=%.3f accept=%.3f fallback=%.3f\n",
@@ -394,6 +394,16 @@ void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
                 e->prof[m].attn_swa * inv, 100.0 * e->prof[m].attn_swa * inv / tot,
                 e->prof[m].conv * inv, e->prof[m].qk_prep * inv,
                 e->prof[m].silu_q * inv, e->prof[m].postnorm * inv);
+    }
+    if (e->ink_moe_prof.n_exps > 0) {
+        const double calls = e->ink_moe_prof.calls > 0 ? (double)e->ink_moe_prof.calls : 1.0;
+        fprintf(out, "  ink_moe_gpu: calls=%d n_batches=%d (%.1f/call) n_exps=%d (%.1f/call)  repack_ms=%.2f  act_pack_ms=%.2f  gpu_moe_ms=%.2f\n",
+                e->ink_moe_prof.calls,
+                e->ink_moe_prof.n_batches, e->ink_moe_prof.n_batches / calls,
+                e->ink_moe_prof.n_exps, e->ink_moe_prof.n_exps / calls,
+                e->ink_moe_prof.repack * 1000.0,
+                e->ink_moe_prof.act_pack * 1000.0,
+                e->ink_moe_prof.gpu_moe * 1000.0);
     }
 }
 
@@ -974,7 +984,7 @@ static void run_ink_layer(fw_t *f, int il, int ip, float *cur, float **blocks, i
     for (int i = 0; i < n * E; i++) cur[i] = ws->cur_save[i] + ws->moe_out[i];
 }
 
-#define INK_MOE_STAGE_BYTES (128u << 20)
+#define INK_MOE_STAGE_BYTES (256u << 20)
 
 typedef struct {
     const qexps *gu, *dn;
@@ -1023,6 +1033,47 @@ static void ink_moe_stage_job(void *c, int tid, int nth) {
     }
 }
 
+static void ink_moe_prepare_batch(lfm_engine *e, const qexps *gu, const qexps *dn,
+                                  const int32_t *active_exps, const int32_t *exp_cnt,
+                                  const int32_t *exp_off, const int *pair_list,
+                                  const uint16_t *x_norm_f16, int n, int K, int E, int FF,
+                                  int ai, int n_batch,
+                                  size_t gu_qs_b, size_t gu_d_b, size_t dn_qs_b, size_t dn_d_b, size_t exp_stride,
+                                  uint8_t *w_base, qmat *qm_gu, qmat *qm_dn,
+                                  int32_t *tok_batch_slot, float *pair_scales, uint16_t *moe_in_f16) {
+    const int pr = e->prof_on;
+    double t0 = pr ? prof_now() : 0.0;
+    ink_moe_stage_j_t sj = {
+        gu, dn, active_exps, exp_cnt, ai, n_batch, E, FF,
+        w_base, gu_qs_b, gu_d_b, dn_qs_b, dn_d_b, exp_stride,
+        qm_gu, qm_dn, e->pool
+    };
+    pool_run(e->pool, ink_moe_stage_job, &sj);
+    double t1 = pr ? prof_now() : 0.0;
+
+    for (int pk = 0; pk < n * K; pk++) tok_batch_slot[pk] = -1;
+    int pair_off = 0;
+    for (int bi = 0; bi < n_batch; bi++) {
+        int exp_id = active_exps[ai + bi];
+        int eoff = exp_off[exp_id], cnt = exp_cnt[exp_id];
+        float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
+        for (int u = 0; u < cnt; u++) {
+            int pk = pair_list[eoff + u];
+            int t = pk / K;
+            tok_batch_slot[pk] = pair_off + u;
+            pair_scales[pair_off + u] = g_scale;
+            memcpy(moe_in_f16 + (size_t)(pair_off + u) * E,
+                   x_norm_f16 + (size_t)t * E, (size_t)E * sizeof(uint16_t));
+        }
+        pair_off += cnt;
+    }
+    double t2 = pr ? prof_now() : 0.0;
+    if (pr) {
+        e->ink_moe_prof.repack   += t1 - t0;
+        e->ink_moe_prof.act_pack += t2 - t1;
+    }
+}
+
 static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
@@ -1065,25 +1116,36 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     if (max_batch_pairs < n) max_batch_pairs = n;
 
     size_t in_bytes     = ((size_t)max_batch_pairs * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t xnf16_bytes  = ((size_t)n * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
     size_t gu_bytes     = ((size_t)max_batch_pairs * 2 * FF * sizeof(float) + 63u) & ~(size_t)63u;
     size_t h_bytes      = ((size_t)max_batch_pairs * FF * sizeof(uint16_t) + 63u) & ~(size_t)63u;
     size_t dn_bytes     = ((size_t)max_batch_pairs * E * sizeof(float) + 63u) & ~(size_t)63u;
     size_t pscale_bytes = ((size_t)max_batch_pairs * sizeof(float) + 63u) & ~(size_t)63u;
     size_t sw_bytes     = ((size_t)n * K * sizeof(float) + 63u) & ~(size_t)63u;
     size_t slot_bytes   = ((size_t)n * K * sizeof(int32_t) + 4095u) & ~(size_t)4095u;
-    size_t scratch_bytes = in_bytes + gu_bytes + h_bytes + dn_bytes + pscale_bytes + sw_bytes + slot_bytes;
+    size_t scratch_bytes = 2 * in_bytes + xnf16_bytes + gu_bytes + h_bytes + dn_bytes +
+                           2 * pscale_bytes + sw_bytes + 2 * slot_bytes;
     if (scratch_bytes >= e->moe_stage_bytes) { free(pair_list); return -1; }
 
     uint8_t *base = (uint8_t *)e->moe_stage;
-    uint16_t *moe_in_f16    = (uint16_t *)base;
-    float    *moe_gu_out    = (float *)(base + in_bytes);
-    uint16_t *moe_h_f16     = (uint16_t *)(base + in_bytes + gu_bytes);
-    float    *moe_dn_out    = (float *)(base + in_bytes + gu_bytes + h_bytes);
-    float    *pair_scales   = (float *)(base + in_bytes + gu_bytes + h_bytes + dn_bytes);
-    float    *scaled_weights = (float *)(base + in_bytes + gu_bytes + h_bytes + dn_bytes + pscale_bytes);
-    int32_t  *tok_batch_slot = (int32_t *)(base + in_bytes + gu_bytes + h_bytes + dn_bytes + pscale_bytes + sw_bytes);
-    uint8_t  *w_base        = base + scratch_bytes;
-    size_t    w_cap         = e->moe_stage_bytes - scratch_bytes;
+    uint8_t *p = base;
+    uint16_t *moe_in_f16[2];
+    moe_in_f16[0]           = (uint16_t *)p; p += in_bytes;
+    moe_in_f16[1]           = (uint16_t *)p; p += in_bytes;
+    uint16_t *x_norm_f16    = (uint16_t *)p; p += xnf16_bytes;
+    float    *moe_gu_out    = (float *)p;    p += gu_bytes;
+    uint16_t *moe_h_f16     = (uint16_t *)p; p += h_bytes;
+    float    *moe_dn_out    = (float *)p;    p += dn_bytes;
+    float    *pair_scales[2];
+    pair_scales[0]          = (float *)p;    p += pscale_bytes;
+    pair_scales[1]          = (float *)p;    p += pscale_bytes;
+    float    *scaled_weights = (float *)p;   p += sw_bytes;
+    int32_t  *tok_batch_slot[2];
+    tok_batch_slot[0]       = (int32_t *)p;  p += slot_bytes;
+    tok_batch_slot[1]       = (int32_t *)p;  p += slot_bytes;
+
+    size_t w_cap_half       = ((e->moe_stage_bytes - scratch_bytes) / 2u) & ~(size_t)63u;
+    uint8_t *w_base[2]      = { p, p + w_cap_half };
 
     for (int pk = 0; pk < n * K; pk++) {
         float ds = dn->scale ? dn->scale[ws->moe_ids[pk]] : 1.0f;
@@ -1097,10 +1159,10 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     size_t dn_qs_b = ng_dn * nb_ff * (dn->type == GT_Q8_0 ? 256u : 128u);
     size_t dn_d_b  = ng_dn * nb_ff * 8u * sizeof(uint16_t);
     size_t exp_stride = (gu_qs_b + gu_d_b + dn_qs_b + dn_d_b + 63u) & ~(size_t)63u;
-    int max_exps_batch = (int)(w_cap / exp_stride);
+    int max_exps_batch = (int)(w_cap_half / exp_stride);
     if (max_exps_batch < 1) { free(pair_list); return -1; }
 
-    qmat qm_gu[256], qm_dn[256];
+    int b_ai[256], b_end[256], b_pairs[256], n_batches = 0;
     for (int ai = 0; ai < n_active; ) {
         int ai_end = ai, batch_pairs = 0;
         while (ai_end < n_active && (ai_end - ai) < max_exps_batch) {
@@ -1109,61 +1171,82 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
             batch_pairs += cnt;
             ai_end++;
         }
-        int n_batch = ai_end - ai;
+        b_ai[n_batches] = ai;
+        b_end[n_batches] = ai_end;
+        b_pairs[n_batches] = batch_pairs;
+        n_batches++;
+        ai = ai_end;
+    }
 
-        ink_moe_stage_j_t sj = {
-            gu, dn, active_exps, exp_cnt, ai, n_batch, E, FF,
-            w_base, gu_qs_b, gu_d_b, dn_qs_b, dn_d_b, exp_stride,
-            qm_gu, qm_dn, e->pool
-        };
-        pool_run(e->pool, ink_moe_stage_job, &sj);
+    const int pr = e->prof_on;
+    if (pr) {
+        e->ink_moe_prof.calls++;
+        e->ink_moe_prof.n_exps += n_active;
+        e->ink_moe_prof.n_batches += n_batches;
+    }
 
-        for (int pk = 0; pk < n * K; pk++) tok_batch_slot[pk] = -1;
+    double t_xnf16_0 = pr ? prof_now() : 0.0;
+    for (int i = 0; i < n * E; i++) x_norm_f16[i] = lf_f32_to_f16(x_norm[i]);
+    if (pr) e->ink_moe_prof.act_pack += prof_now() - t_xnf16_0;
+
+    qmat qm_gu[2][256], qm_dn[2][256];
+
+    ink_moe_prepare_batch(e, gu, dn, active_exps, exp_cnt, exp_off, pair_list, x_norm_f16,
+                          n, K, E, FF, b_ai[0], b_end[0] - b_ai[0],
+                          gu_qs_b, gu_d_b, dn_qs_b, dn_d_b, exp_stride,
+                          w_base[0], qm_gu[0], qm_dn[0],
+                          tok_batch_slot[0], pair_scales[0], moe_in_f16[0]);
+
+    for (int b = 0; b < n_batches; b++) {
+        int slot = b & 1;
+        int ai = b_ai[b], n_batch = b_end[b] - ai, batch_pairs = b_pairs[b];
+        double tg0 = pr ? prof_now() : 0.0;
+
         int pair_off = 0;
         for (int bi = 0; bi < n_batch; bi++) {
-            int exp_id = active_exps[ai + bi];
-            int eoff = exp_off[exp_id], cnt = exp_cnt[exp_id];
-            float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
-            for (int u = 0; u < cnt; u++) {
-                int pk = pair_list[eoff + u];
-                int t = pk / K;
-                tok_batch_slot[pk] = pair_off + u;
-                pair_scales[pair_off + u] = g_scale;
-                const float *xn = x_norm + (size_t)t * E;
-                uint16_t *dst = moe_in_f16 + (size_t)(pair_off + u) * E;
-                for (int i = 0; i < E; i++) dst[i] = lf_f32_to_f16(xn[i]);
-            }
-            pair_off += cnt;
-        }
-
-        pair_off = 0;
-        for (int bi = 0; bi < n_batch; bi++) {
             int cnt = exp_cnt[active_exps[ai + bi]];
-            mm_task t_gu = { &qm_gu[bi], moe_gu_out + (size_t)pair_off * 2 * FF, 2 * FF };
-            if (lfm_gpu_mm_q_f16_async(e->gpu, &t_gu, 1, moe_in_f16 + (size_t)pair_off * E, E, cnt) != 0) {
+            mm_task t_gu = { &qm_gu[slot][bi], moe_gu_out + (size_t)pair_off * 2 * FF, 2 * FF };
+            if (lfm_gpu_mm_q_f16_async(e->gpu, &t_gu, 1, moe_in_f16[slot] + (size_t)pair_off * E, E, cnt) != 0) {
                 free(pair_list); return -1;
             }
             pair_off += cnt;
         }
-        if (lfm_gpu_ink_situ_f16(e->gpu, moe_gu_out, moe_h_f16, pair_scales, batch_pairs, FF,
+        if (lfm_gpu_ink_situ_f16(e->gpu, moe_gu_out, moe_h_f16, pair_scales[slot], batch_pairs, FF,
                                  c->situ_beta, c->situ_linear_beta) != 0) {
             free(pair_list); return -1;
         }
         pair_off = 0;
         for (int bi = 0; bi < n_batch; bi++) {
             int cnt = exp_cnt[active_exps[ai + bi]];
-            mm_task t_dn = { &qm_dn[bi], moe_dn_out + (size_t)pair_off * E, E };
+            mm_task t_dn = { &qm_dn[slot][bi], moe_dn_out + (size_t)pair_off * E, E };
             if (lfm_gpu_mm_q_f16_async(e->gpu, &t_dn, 1, moe_h_f16 + (size_t)pair_off * FF, FF, cnt) != 0) {
                 free(pair_list); return -1;
             }
             pair_off += cnt;
         }
-        if (lfm_gpu_ink_moe_scatter_add(e->gpu, out, moe_dn_out, tok_batch_slot,
-                                        scaled_weights, n, K, E, ai == 0 ? 1 : 0) != 0) {
+        if (lfm_gpu_ink_moe_scatter_add(e->gpu, out, moe_dn_out, tok_batch_slot[slot],
+                                        scaled_weights, n, K, E, b == 0 ? 1 : 0) != 0) {
             free(pair_list); return -1;
         }
-        if (lfm_gpu_sync(e->gpu) != 0) { free(pair_list); return -1; }
-        ai = ai_end;
+        if (b + 1 < n_batches) {
+            lfm_gpu_moe_signal(e->gpu, slot);
+            int next_slot = (b + 1) & 1;
+            if (b >= 1 && lfm_gpu_moe_wait(e->gpu, next_slot) != 0) {
+                free(pair_list); return -1;
+            }
+            double tg1 = pr ? prof_now() : 0.0;
+            if (pr) e->ink_moe_prof.gpu_moe += tg1 - tg0;
+
+            ink_moe_prepare_batch(e, gu, dn, active_exps, exp_cnt, exp_off, pair_list, x_norm_f16,
+                                  n, K, E, FF, b_ai[b + 1], b_end[b + 1] - b_ai[b + 1],
+                                  gu_qs_b, gu_d_b, dn_qs_b, dn_d_b, exp_stride,
+                                  w_base[next_slot], qm_gu[next_slot], qm_dn[next_slot],
+                                  tok_batch_slot[next_slot], pair_scales[next_slot], moe_in_f16[next_slot]);
+        } else {
+            if (lfm_gpu_sync(e->gpu) != 0) { free(pair_list); return -1; }
+            double tg1 = pr ? prof_now() : 0.0;
+            if (pr) e->ink_moe_prof.gpu_moe += tg1 - tg0;
+        }
     }
 
     free(pair_list);

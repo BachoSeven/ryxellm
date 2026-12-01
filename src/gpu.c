@@ -138,6 +138,7 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_ink_rel_table, krn_ink_attn, krn_ink_situ, krn_ink_scatter;
     ze_event_pool_handle_t ev_pool;
     ze_event_handle_t ev[LFM_MAX_LAYERS];
+    ze_event_handle_t moe_ev[2];
     int ev_count;
 };
 
@@ -489,7 +490,7 @@ lfm_gpu *lfm_gpu_new(void) {
         ze_event_pool_desc_t epd = {
             .stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
             .flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE,
-            .count = LFM_MAX_LAYERS
+            .count = LFM_MAX_LAYERS + 2
         };
         if (g_ze.EventPoolCreate(g_ze.ctx, &epd, 1, &g_ze.dev, &g->ev_pool) == ZE_RESULT_SUCCESS) {
             for (int i = 0; i < LFM_MAX_LAYERS; i++) {
@@ -501,6 +502,17 @@ lfm_gpu *lfm_gpu_new(void) {
                 };
                 if (g_ze.EventCreate(g->ev_pool, &ed, &g->ev[i]) != ZE_RESULT_SUCCESS) {
                     g->ev[i] = NULL;
+                }
+            }
+            for (int i = 0; i < 2; i++) {
+                ze_event_desc_t ed = {
+                    .stype = ZE_STRUCTURE_TYPE_EVENT_DESC,
+                    .index = (uint32_t)(LFM_MAX_LAYERS + i),
+                    .signal = ZE_EVENT_SCOPE_FLAG_HOST,
+                    .wait = ZE_EVENT_SCOPE_FLAG_HOST
+                };
+                if (g_ze.EventCreate(g->ev_pool, &ed, &g->moe_ev[i]) != ZE_RESULT_SUCCESS) {
+                    g->moe_ev[i] = NULL;
                 }
             }
         }
@@ -598,6 +610,9 @@ void lfm_gpu_free(lfm_gpu *g) {
     for (int i = 0; i < LFM_MAX_LAYERS; i++) {
         if (g->ev[i] && g_ze.EventDestroy) g_ze.EventDestroy(g->ev[i]);
     }
+    for (int i = 0; i < 2; i++) {
+        if (g->moe_ev[i] && g_ze.EventDestroy) g_ze.EventDestroy(g->moe_ev[i]);
+    }
     if (g->ev_pool && g_ze.EventPoolDestroy) g_ze.EventPoolDestroy(g->ev_pool);
     if (g->cl)    g_ze.CommandListDestroy(g->cl);
     free(g);
@@ -660,6 +675,20 @@ int lfm_gpu_barrier(lfm_gpu *g) {
     /* Immediate command list is created with ZE_COMMAND_QUEUE_FLAG_IN_ORDER. */
     (void)g;
     return 0;
+}
+
+void lfm_gpu_moe_signal(lfm_gpu *g, int slot) {
+    if (!g || (unsigned)slot >= 2 || !g->moe_ev[slot] || !g_ze.CommandListAppendSignalEvent) return;
+    if (g_ze.EventHostReset) (void)g_ze.EventHostReset(g->moe_ev[slot]);
+    (void)g_ze.CommandListAppendSignalEvent(g->cl, g->moe_ev[slot]);
+}
+
+int lfm_gpu_moe_wait(lfm_gpu *g, int slot) {
+    if (!g) return -1;
+    if ((unsigned)slot < 2 && g->moe_ev[slot] && g_ze.EventHostSynchronize) {
+        return g_ze.EventHostSynchronize(g->moe_ev[slot], UINT64_MAX) == ZE_RESULT_SUCCESS ? 0 : -1;
+    }
+    return lfm_gpu_sync(g);
 }
 
 static int gpu_mm_same_type(lfm_gpu *g, const mm_task *tasks, int n_tasks,
@@ -2263,6 +2292,8 @@ int lfm_gpu_sync_cb(lfm_gpu *g, void (*cb)(void *user, int cur_layer, int n_laye
     return -1;
 }
 int lfm_gpu_barrier(lfm_gpu *g) { (void)g; return -1; }
+void lfm_gpu_moe_signal(lfm_gpu *g, int slot) { (void)g; (void)slot; }
+int lfm_gpu_moe_wait(lfm_gpu *g, int slot) { (void)g; (void)slot; return -1; }
 int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                      const block_q8 *qa, int qstride, int n_tok) {
     (void)g; (void)tasks; (void)n_tasks; (void)qa; (void)qstride; (void)n_tok;
