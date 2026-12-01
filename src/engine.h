@@ -78,6 +78,11 @@ int               lfm_dspark_default_draft(const lfm_session *s);
 int               lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *draft_out);
 void              lfm_dspark_on_accept(lfm_session *s, int n_accept);
 
+/* Speculative drafter auto-discovery and n-gram window resolution. */
+int  lfm_find_spec_gguf(const char *model_path, const char *prefix, char *out, size_t cap);
+void lfm_resolve_spec_windows(int spec_k, int opt_ngram_n, int opt_ngram_draft,
+                              int *ngram_n_out, int *ngram_draft_out);
+
 /* Exact rewind support. Conv layers are recurrent, so truncating KV alone is not enough: a
  * checkpoint holds their state (13 layers x 6 x 2048 floats ~ 640 KiB) plus a hash of the token
  * prefix. Restore fails (-1) if the session's current prefix no longer matches. */

@@ -122,16 +122,16 @@ static void usage_run(FILE *f) {
         "      --act-q8, --no-act-q8 Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
         "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n\n"
         "Speculative Decoding Options:\n"
-        "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
+        "      --spec, --no-spec     Enable all speculative decoding (dspark -> mtp -> ngram) (default: --no-spec)\n"
         "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
-        "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 2*mtp-draft, or 5)\n"
-        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: floor(1.5*mtp-draft), or 6)\n"
+        "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 2*spec-draft, or 5)\n"
+        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: floor(1.5*spec-draft), or 6)\n"
         "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
-        "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
+        "      --mtp-path, --mtp-file FILE Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
         "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
-        "      --dspark FILE         Enable DSpark speculative decoding with a DFlash GGUF drafter\n"
-        "      --no-dspark           Disable DSpark speculative decoding (default)\n"
+        "      --dspark, --no-dspark Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
+        "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
         "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n");
 }
 
@@ -173,25 +173,26 @@ static void usage_chat(FILE *f) {
         "      --act-q8, --no-act-q8 Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
         "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n\n"
         "Speculative Decoding Options:\n"
-        "      --spec, --no-spec     Enable all speculative decoding (--ngram and --mtp) (default: --no-spec)\n"
+        "      --spec, --no-spec     Enable all speculative decoding (dspark -> mtp -> ngram) (default: --no-spec)\n"
         "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
-        "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 2*mtp-draft, or 5)\n"
-        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: floor(1.5*mtp-draft), or 6)\n"
+        "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 2*spec-draft, or 5)\n"
+        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: floor(1.5*spec-draft), or 6)\n"
         "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
-        "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
+        "      --mtp-path, --mtp-file FILE Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
         "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
-        "      --dspark FILE         Enable DSpark speculative decoding with a DFlash GGUF drafter\n"
-        "      --no-dspark           Disable DSpark speculative decoding (default)\n"
+        "      --dspark, --no-dspark Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
+        "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
         "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n\n"
         "REPL Slash Commands:\n"
         "  /reset, /clear       Clear conversation history back to system prompt\n"
         "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
         "  /display [mode]      Set/cycle display mode (compact, standard, full) [Ctrl-O]\n"
         "  /think [level|N]     Show or set reasoning effort / max token budget\n"
-        "  /spec [on|off]       Toggle all speculative decoding (/ngram and /mtp)\n"
+        "  /spec [on|off]       Toggle all speculative decoding (/dspark or /mtp, and /ngram)\n"
         "  /ngram [on|off]      Toggle prompt-lookup n-gram speculative decoding\n"
         "  /mtp [on|off]        Toggle Multi-Token Prediction speculative decoding\n"
+        "  /dspark [on|off]     Toggle DSpark speculative decoding\n"
         "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
         "  /image <path|clipboard|list|clear> Stage image(s) for next message [Ctrl-V]\n"
         "  /help                Show REPL commands\n"
@@ -220,12 +221,13 @@ static void usage_serve(FILE *f) {
         "      --raw, --no-raw         Keep raw <think> tags inside content instead of reasoning_content (default: --no-raw)\n"
         "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n"
         "  -v, --verbose, --no-verbose Detailed conversation sizes, speeds, and live progress (default: --no-verbose)\n"
+        "      --spec, --no-spec       Enable speculative decoding (dspark -> mtp) (default: --no-spec)\n"
         "      --mtp, --no-mtp         Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
-        "      --mtp-file FILE         Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
+        "      --mtp-path, --mtp-file FILE Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT         Max MTP draft tokens; 0 = model default (default: 0)\n"
         "      --mtp-p-min FLOAT       Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
-        "      --dspark FILE           Enable DSpark speculative decoding with a DFlash GGUF drafter\n"
-        "      --no-dspark             Disable DSpark speculative decoding (default)\n"
+        "      --dspark, --no-dspark   Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
+        "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
         "      --profile, --no-profile Print decode-only phase timings per request (default: off)\n\n"
         "Default Sampling Options:\n"
         "      --temp inherit|off|FLOAT            Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
@@ -564,13 +566,14 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-header")) { o->header = 0; continue; }
         if (!strcmp(a, "--no-min-think")) { o->min_think = 0; continue; }
         if (!strcmp(a, "--no-max-pos")) { o->max_pos = 0; continue; }
-        if (!strcmp(a, "--spec")) { o->ngram = 1; o->mtp = 1; continue; }
-        if (!strcmp(a, "--no-spec")) { o->ngram = 0; o->mtp = 0; o->mtp_explicit = 0; continue; }
+        if (!strcmp(a, "--spec")) { o->dspark = 1; o->mtp = 1; o->ngram = 1; continue; }
+        if (!strcmp(a, "--no-spec")) { o->dspark = 0; o->dspark_explicit = 0; o->mtp = 0; o->mtp_explicit = 0; o->ngram = 0; continue; }
         if (!strcmp(a, "--ngram")) { o->ngram = 1; continue; }
         if (!strcmp(a, "--no-ngram")) { o->ngram = 0; continue; }
         if (!strcmp(a, "--mtp")) { o->mtp = 1; o->mtp_explicit = 1; continue; }
         if (!strcmp(a, "--no-mtp")) { o->mtp = 0; o->mtp_explicit = 0; continue; }
-        if (!strcmp(a, "--no-dspark")) { o->dspark_file = NULL; o->dspark_explicit = 0; continue; }
+        if (!strcmp(a, "--dspark")) { o->dspark = 1; o->dspark_explicit = 1; continue; }
+        if (!strcmp(a, "--no-dspark")) { o->dspark = 0; o->dspark_explicit = 0; o->dspark_file = NULL; continue; }
         if (!strcmp(a, "--display-spec")) { o->display_spec = 1; continue; }
         if (!strcmp(a, "--no-display-spec")) { o->display_spec = 0; continue; }
         if (!strcmp(a, "--dump-tokens")) { o->dump_tokens = 1; continue; }
@@ -654,8 +657,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--no-min-think")) { if (parse_bool(v)) o->min_think = 0; }
         else if (!strcmp(opt, "--max-pos")) o->max_pos = atoi(v);
         else if (!strcmp(opt, "--no-max-pos")) { if (parse_bool(v)) o->max_pos = 0; }
-        else if (!strcmp(opt, "--spec")) { int b = parse_bool(v); o->ngram = b; o->mtp = b; if (!b) o->mtp_explicit = 0; }
-        else if (!strcmp(opt, "--no-spec")) { int b = !parse_bool(v); o->ngram = b; o->mtp = b; if (!b) o->mtp_explicit = 0; }
+        else if (!strcmp(opt, "--spec")) { int b = parse_bool(v); o->ngram = b; o->mtp = b; o->dspark = b; if (!b) { o->mtp_explicit = 0; o->dspark_explicit = 0; } }
+        else if (!strcmp(opt, "--no-spec")) { int b = !parse_bool(v); o->ngram = b; o->mtp = b; o->dspark = b; if (!b) { o->mtp_explicit = 0; o->dspark_explicit = 0; } }
         else if (!strcmp(opt, "--ngram")) o->ngram = parse_bool(v);
         else if (!strcmp(opt, "--no-ngram")) o->ngram = !parse_bool(v);
         else if (!strcmp(opt, "--display-spec")) o->display_spec = parse_bool(v);
@@ -664,11 +667,12 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--ngram-draft")) o->ngram_draft = atoi(v);
         else if (!strcmp(opt, "--mtp")) { int b = parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
         else if (!strcmp(opt, "--no-mtp")) { int b = !parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
-        else if (!strcmp(opt, "--mtp-file")) { o->mtp_file = v; o->mtp = 1; o->mtp_explicit = 1; }
+        else if (!strcmp(opt, "--mtp-file") || !strcmp(opt, "--mtp-path")) { o->mtp_file = v; o->mtp = 1; o->mtp_explicit = 1; }
         else if (!strcmp(opt, "--mtp-draft")) o->mtp_draft = atoi(v);
         else if (!strcmp(opt, "--mtp-p-min")) o->mtp_p_min = (float)atof(v);
-        else if (!strcmp(opt, "--dspark")) { o->dspark_file = v; o->dspark_explicit = 1; }
-        else if (!strcmp(opt, "--no-dspark")) { if (parse_bool(v)) { o->dspark_file = NULL; o->dspark_explicit = 0; } }
+        else if (!strcmp(opt, "--dspark")) { int b = parse_bool(v); o->dspark = b; o->dspark_explicit = b; }
+        else if (!strcmp(opt, "--no-dspark")) { int b = !parse_bool(v); o->dspark = b; o->dspark_explicit = b; if (!b) o->dspark_file = NULL; }
+        else if (!strcmp(opt, "--dspark-path") || !strcmp(opt, "--dspark-file")) { o->dspark_file = v; o->dspark = 1; o->dspark_explicit = 1; }
         else if (!strcmp(opt, "--tools")) {
             int flags = 0;
             const char *p = v;
@@ -789,29 +793,72 @@ const char *resolve_mmproj(const opts *o, char *buf, size_t cap) {
     return NULL;
 }
 
-static const char *resolve_mtp_file(const lfm_model *m, const opts *o, char *buf, size_t cap) {
-    if (o->mtp_file && *o->mtp_file) return o->mtp_file;
-    if (m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0) return NULL;
-    if (!o->model_path || !*o->model_path || m->cfg.arch != ARCH_GEMMA4) return NULL;
-    const char *slash = strrchr(o->model_path, '/');
-    size_t dlen = slash ? (size_t)(slash - o->model_path) : 0;
-    char dir[1024];
-    if (dlen >= sizeof dir) return NULL;
-    if (dlen > 0) { memcpy(dir, o->model_path, dlen); dir[dlen] = 0; }
-    else strcpy(dir, ".");
-    DIR *dp = opendir(dir);
-    if (!dp) return NULL;
-    struct dirent *de;
-    const char *res = NULL;
-    while ((de = readdir(dp)) != NULL) {
-        size_t nlen = strlen(de->d_name);
-        if (nlen > 9 && !strncmp(de->d_name, "mtp-", 4) && !strcasecmp(de->d_name + nlen - 5, ".gguf")) {
-            snprintf(buf, cap, "%s/%s", dir, de->d_name);
-            if (access(buf, R_OK) == 0) { res = buf; break; }
-        }
+static const char *resolve_dspark_file(const opts *o, char *buf, size_t cap) {
+    if (o && o->dspark_file && *o->dspark_file) return o->dspark_file;
+    if (o && o->model_path && *o->model_path &&
+        lfm_find_spec_gguf(o->model_path, "dspark-", buf, cap) == 0) {
+        return buf;
     }
-    closedir(dp);
-    return res;
+    return NULL;
+}
+
+static const char *resolve_mtp_file(const lfm_model *m, const opts *o, char *buf, size_t cap) {
+    if (o && o->mtp_file && *o->mtp_file) return o->mtp_file;
+    if (!m || (m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) return NULL;
+    if (!o || !o->model_path || !*o->model_path || m->cfg.arch != ARCH_GEMMA4) return NULL;
+    if (lfm_find_spec_gguf(o->model_path, "mtp-", buf, cap) == 0) return buf;
+    return NULL;
+}
+
+int model_has_dspark_available(const lfm_model *m, const opts *o) {
+    (void)m;
+    if (!o) return 0;
+    char buf[1024];
+    return resolve_dspark_file(o, buf, sizeof buf) != NULL;
+}
+
+int init_dspark_for_session(lfm_model *m, lfm_session *s, const opts *o,
+                            lfm_dspark_model **dm_out, int *dspark_enabled, int warn_if_missing) {
+    (void)m;
+    if (!dspark_enabled || !*dspark_enabled) return 0;
+    if (lfm_session_has_dspark(s)) return 1;
+    if (dm_out && *dm_out) {
+        if (lfm_session_attach_dspark(s, *dm_out) != 0) {
+            if (o && o->dspark_file && *o->dspark_file) {
+                fprintf(stderr, "error: failed to attach DSpark '%s'\n", o->dspark_file);
+                return -1;
+            }
+            if (warn_if_missing)
+                fprintf(stderr, "warning: DSpark attach failed; disabling DSpark\n");
+            *dspark_enabled = 0;
+            return 0;
+        }
+        return 1;
+    }
+    char ds_buf[1024] = { 0 }, derr[256] = { 0 };
+    const char *dpath = resolve_dspark_file(o, ds_buf, sizeof ds_buf);
+    if (!dpath) {
+        if (warn_if_missing)
+            fprintf(stderr, "warning: --dspark requested but no companion dspark-*.gguf found; disabling DSpark\n");
+        *dspark_enabled = 0;
+        return 0;
+    }
+    lfm_dspark_model *dm = lfm_dspark_load(dpath, derr, sizeof derr);
+    if (!dm || lfm_session_attach_dspark(s, dm) != 0) {
+        lfm_dspark_free(dm);
+        if (o && o->dspark_file && *o->dspark_file) {
+            fprintf(stderr, "error: failed to load/attach DSpark '%s'%s%s\n",
+                    o->dspark_file, derr[0] ? ": " : "", derr);
+            return -1;
+        }
+        if (warn_if_missing)
+            fprintf(stderr, "warning: DSpark load/attach failed (%s); disabling DSpark\n",
+                    derr[0] ? derr : "incompatible model");
+        *dspark_enabled = 0;
+        return 0;
+    }
+    if (dm_out) *dm_out = dm;
+    return 1;
 }
 
 int model_has_mtp_available(const lfm_model *m, const opts *o) {
@@ -918,9 +965,18 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         mname = default_name;
     }
 
+    char dspark_buf[1024] = { 0 };
+    const char *dspark_file = o->dspark ? resolve_dspark_file(o, dspark_buf, sizeof dspark_buf) : o->dspark_file;
+    int dspark_on = o->dspark;
+    if (dspark_on && !dspark_file) {
+        if (o->dspark_explicit)
+            fprintf(stderr, "warning: --dspark requested but no companion dspark-*.gguf found; disabling DSpark\n");
+        dspark_on = 0;
+    }
+
     char mtp_buf[1024] = { 0 };
     const char *mtp_file = o->mtp ? resolve_mtp_file(m, o, mtp_buf, sizeof mtp_buf) : o->mtp_file;
-    int mtp_on = o->mtp;
+    int mtp_on = (!dspark_on || o->mtp_explicit) ? o->mtp : 0;
     if (mtp_on && m->mtp.kind == LFM_MTP_NONE) {
         if (!mtp_file && !(m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) {
             if (o->mtp_file && *o->mtp_file) {
@@ -965,9 +1021,11 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         .mtp_explicit = o->mtp_explicit,
         .mtp_draft = o->mtp_draft,
         .mtp_p_min = o->mtp_p_min,
+        .dspark = dspark_on,
+        .dspark_explicit = o->dspark_explicit,
         .profile = o->profile,
         .mtp_file = mtp_file,
-        .dspark_file = o->dspark_file
+        .dspark_file = dspark_file
     };
 
     int rc = lfm_serve_run(e, m, tk, ctx, &cfg);
@@ -1062,24 +1120,17 @@ static int cmd_run(lfm_model *m, const opts *o) {
         fprintf(moe_fp, "# pos\tphys_layer\teff_step\tn_expert\tk_used\texperts\tweights\n");
         lfm_session_set_moe_trace(s, run_moe_trace_cb, moe_fp);
     }
-    int mtp_on = o->mtp;
-    if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
+    lfm_dspark_model *dspark_m = NULL;
+    int dspark_on = o->dspark;
+    if (init_dspark_for_session(m, s, o, &dspark_m, &dspark_on, o->dspark_explicit) < 0) {
         free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
         return 1;
     }
-    lfm_dspark_model *dspark_m = NULL;
-    int dspark_on = 0;
-    if (o->dspark_file && *o->dspark_file) {
-        char derr[256] = { 0 };
-        dspark_m = lfm_dspark_load(o->dspark_file, derr, sizeof derr);
-        if (!dspark_m || lfm_session_attach_dspark(s, dspark_m) != 0) {
-            fprintf(stderr, "error: failed to load/attach DSpark '%s'%s%s\n",
-                    o->dspark_file, derr[0] ? ": " : "", derr);
-            lfm_dspark_free(dspark_m);
-            free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
-            return 1;
-        }
-        dspark_on = 1;
+    int mtp_on = (!dspark_on || o->mtp_explicit) ? o->mtp : 0;
+    if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
+        lfm_dspark_free(dspark_m);
+        free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+        return 1;
     }
     lfm_sampler sp; lfm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, o->seed);
     if (n > 0) lfm_sampler_accept_many(&sp, ids, n);
@@ -1137,18 +1188,16 @@ static int cmd_run(lfm_model *m, const opts *o) {
     float *conv_snaps = NULL;
     size_t conv_bytes = 0;
     int spec_alloc_slots = 0;
-    int max_mtp = mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0;
-    if (dspark_on) {
-        int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s);
+    int max_mtp = dspark_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s))
+                          : (mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0);
+    if (dspark_on && mtp_on) {
+        int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
         if (md > max_mtp) max_mtp = md;
     }
     if (max_mtp > 15) max_mtp = 15;
-    int max_draft = o->ngram_draft > 0 ? o->ngram_draft : (max_mtp > 0 ? (max_mtp * 3) / 2 : 6);
-    if (max_draft < 1) max_draft = 1;
-    if (max_draft > 15) max_draft = 15;
+    int ngram = 0, max_draft = 0;
+    lfm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
-    int ngram = o->ngram_n > 0 ? o->ngram_n : (max_mtp > 0 ? 2 * max_mtp : 5);
-    if (ngram < 2) ngram = 2;
 
     if (o->ngram) {
         int cap_hist = n + o->n + 32;
@@ -1500,11 +1549,12 @@ static int cmd_logits(lfm_model *m, const opts *o) {
 
 int g_chat_has_vision = 0;
 int g_chat_has_mtp = 0;
+int g_chat_has_dspark = 0;
 int g_chat_has_effort = 0;
 
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
-        "/reset", "/undo", "/think", "/raw", "/display", "/theme", "/lines", "/spec", "/ngram", "/mtp", "/image", "/quit", "/exit", "/help", "/clear", NULL
+        "/reset", "/undo", "/think", "/raw", "/display", "/theme", "/lines", "/spec", "/ngram", "/mtp", "/dspark", "/image", "/quit", "/exit", "/help", "/clear", NULL
     };
     static int idx, len;
     if (!state) {
@@ -1514,7 +1564,9 @@ static char *chat_cmd_generator(const char *text, int state) {
     while (cmds[idx]) {
         const char *name = cmds[idx++];
         if (!g_chat_has_vision && !strcmp(name, "/image")) continue;
-        if (!g_chat_has_mtp && (!strcmp(name, "/mtp") || !strcmp(name, "/spec"))) continue;
+        if (!g_chat_has_mtp && !strcmp(name, "/mtp")) continue;
+        if (!g_chat_has_dspark && !strcmp(name, "/dspark")) continue;
+        if (!g_chat_has_mtp && !g_chat_has_dspark && !strcmp(name, "/spec")) continue;
         if (strncmp(name, text, (size_t)len) == 0) {
             return strdup(name);
         }

@@ -28,6 +28,8 @@ typedef struct {
     int         mtp_explicit;
     int         mtp_draft;
     float       mtp_p_min;
+    int         dspark;
+    int         dspark_explicit;
     int         profile;
     const char *mtp_file;
     const char *dspark_file;

@@ -1,10 +1,14 @@
 /* DSpark (DFlash + Markov context head) speculative drafter. */
 #include "dspark.h"
 #include "engine_int.h"
+#include <ctype.h>
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <unistd.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -1043,4 +1047,91 @@ int lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *d
     }
 
     return n_draft;
+}
+
+static int has_ci_q8(const char *s, size_t len) {
+    for (size_t i = 0; i + 1 < len; i++) {
+        if ((s[i] == 'q' || s[i] == 'Q') && s[i + 1] == '8') return 1;
+    }
+    return 0;
+}
+
+int lfm_find_spec_gguf(const char *model_path, const char *prefix, char *out, size_t cap) {
+    if (!model_path || !*model_path || !prefix || !*prefix || !out || cap == 0) return -1;
+    const char *sl = strrchr(model_path, '/');
+    char dir[1024];
+    if (sl) {
+        size_t dlen = (size_t)(sl - model_path);
+        if (dlen == 0) {
+            strcpy(dir, "/");
+        } else {
+            if (dlen >= sizeof dir) return -1;
+            memcpy(dir, model_path, dlen);
+            dir[dlen] = '\0';
+        }
+    } else {
+        strcpy(dir, ".");
+    }
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+
+    const char *mbase = sl ? sl + 1 : model_path;
+    size_t mlen = strlen(mbase);
+    size_t mstem_len = mlen;
+    if (mlen > 5 && strcasecmp(mbase + mlen - 5, ".gguf") == 0) {
+        mstem_len = mlen - 5;
+    }
+    size_t plen = strlen(prefix);
+
+    struct dirent *de;
+    char best[512] = { 0 };
+    int best_score = -1;
+    while ((de = readdir(d)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl <= plen + 5) continue;
+        if (strncasecmp(de->d_name, prefix, plen) != 0) continue;
+        if (strcasecmp(de->d_name + nl - 5, ".gguf") != 0) continue;
+
+        char cand[1536];
+        int cn = (strcmp(dir, "/") == 0)
+            ? snprintf(cand, sizeof cand, "/%s", de->d_name)
+            : snprintf(cand, sizeof cand, "%s/%s", dir, de->d_name);
+        if (cn < 0 || (size_t)cn >= sizeof cand) continue;
+        if (access(cand, R_OK) != 0) continue;
+
+        const char *cstem = de->d_name + plen;
+        size_t clen = nl - plen - 5;
+        size_t common = 0;
+        while (common < clen && common < mstem_len &&
+               tolower((unsigned char)cstem[common]) == tolower((unsigned char)mbase[common])) {
+            common++;
+        }
+        if (common < 3) common = 0;
+
+        int score = (int)common * 10 + (has_ci_q8(cstem, clen) ? 4 : 0);
+        if (score > best_score || (score == best_score && strcmp(de->d_name, best) < 0)) {
+            best_score = score;
+            snprintf(best, sizeof best, "%s", de->d_name);
+        }
+    }
+    closedir(d);
+    if (best_score < 0) return -1;
+    int wn = (strcmp(dir, "/") == 0)
+        ? snprintf(out, cap, "/%s", best)
+        : snprintf(out, cap, "%s/%s", dir, best);
+    if (wn < 0 || (size_t)wn >= cap) return -1;
+    return 0;
+}
+
+void lfm_resolve_spec_windows(int spec_k, int opt_ngram_n, int opt_ngram_draft,
+                              int *ngram_n_out, int *ngram_draft_out) {
+    if (spec_k < 0) spec_k = 0;
+    if (spec_k > 15) spec_k = 15;
+    int ngram_n = opt_ngram_n > 0 ? opt_ngram_n : (spec_k > 0 ? 2 * spec_k : 5);
+    if (ngram_n < 2) ngram_n = 2;
+    int ngram_draft = opt_ngram_draft > 0 ? opt_ngram_draft : (spec_k > 0 ? (spec_k * 3) / 2 : 6);
+    if (ngram_draft < 1) ngram_draft = 1;
+    if (ngram_draft > 15) ngram_draft = 15;
+    if (ngram_n_out) *ngram_n_out = ngram_n;
+    if (ngram_draft_out) *ngram_draft_out = ngram_draft;
 }

@@ -222,7 +222,36 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
     tools_get_chat_fmt(srv_chat_style(srv), &fmt);
     srv->n_think_end = lfm_tok_encode(tk, fmt.think_close, (int)strlen(fmt.think_close), 1, srv->think_end_ids, 8);
 
-    if (cfg->mtp) {
+    if ((cfg->dspark || (cfg->dspark_file && *cfg->dspark_file)) &&
+        cfg->dspark_file && *cfg->dspark_file) {
+        char derr[256] = { 0 };
+        srv->dspark_m = lfm_dspark_load(cfg->dspark_file, derr, sizeof derr);
+        if (!srv->dspark_m || lfm_session_attach_dspark(srv->s, srv->dspark_m) != 0) {
+            if (cfg->dspark_explicit) {
+                fprintf(stderr, "warning: DSpark load/attach failed (%s); disabling DSpark\n",
+                        derr[0] ? derr : "incompatible model");
+            }
+            lfm_dspark_free(srv->dspark_m);
+            srv->dspark_m = NULL;
+        } else {
+            int max_ds = cfg->mtp_draft > 0 ? cfg->mtp_draft : lfm_dspark_default_draft(srv->s);
+            if (max_ds > 15) max_ds = 15;
+            if (max_ds > 0) {
+                size_t cb = lfm_session_conv_bytes(srv->s);
+                srv->spec_lg = malloc(sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_ds + 1));
+                srv->conv_snaps = malloc(cb > 0 ? cb * (size_t)(max_ds + 1) : 64);
+                srv->conv_bytes = cb;
+                if (srv->spec_lg && srv->conv_snaps) {
+                    srv->dspark_on = 1;
+                    srv->max_mtp = max_ds;
+                } else {
+                    free(srv->spec_lg); srv->spec_lg = NULL;
+                    free(srv->conv_snaps); srv->conv_snaps = NULL;
+                }
+            }
+        }
+    }
+    if ((!srv->dspark_on || cfg->mtp_explicit) && cfg->mtp) {
         if (m->mtp.kind == LFM_MTP_NONE) {
             if ((cfg->mtp_file && *cfg->mtp_file) ||
                 (m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) {
@@ -241,46 +270,20 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
                 int max_mtp = cfg->mtp_draft > 0 ? cfg->mtp_draft : lfm_mtp_default_draft(m);
                 if (max_mtp > 15) max_mtp = 15;
                 if (max_mtp > 0) {
-                    size_t cb = lfm_session_conv_bytes(srv->s);
-                    srv->spec_lg = malloc(sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_mtp + 1));
-                    srv->conv_snaps = malloc(cb > 0 ? cb * (size_t)(max_mtp + 1) : 64);
-                    srv->conv_bytes = cb;
-                    if (srv->spec_lg && srv->conv_snaps) {
-                        srv->mtp_on = 1;
-                        srv->max_mtp = max_mtp;
+                    if (!srv->spec_lg || !srv->conv_snaps || max_mtp > srv->max_mtp) {
+                        size_t cb = lfm_session_conv_bytes(srv->s);
+                        float *nlg = realloc(srv->spec_lg, sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_mtp + 1));
+                        float *ncs = realloc(srv->conv_snaps, cb > 0 ? cb * (size_t)(max_mtp + 1) : 64);
+                        if (nlg && ncs) {
+                            srv->spec_lg = nlg;
+                            srv->conv_snaps = ncs;
+                            srv->conv_bytes = cb;
+                            srv->mtp_on = 1;
+                            if (max_mtp > srv->max_mtp) srv->max_mtp = max_mtp;
+                        }
                     } else {
-                        free(srv->spec_lg); srv->spec_lg = NULL;
-                        free(srv->conv_snaps); srv->conv_snaps = NULL;
+                        srv->mtp_on = 1;
                     }
-                }
-            }
-        }
-    }
-    if (cfg->dspark_file && *cfg->dspark_file) {
-        char derr[256] = { 0 };
-        srv->dspark_m = lfm_dspark_load(cfg->dspark_file, derr, sizeof derr);
-        if (!srv->dspark_m || lfm_session_attach_dspark(srv->s, srv->dspark_m) != 0) {
-            fprintf(stderr, "warning: DSpark load/attach failed (%s); disabling DSpark\n",
-                    derr[0] ? derr : "incompatible model");
-            lfm_dspark_free(srv->dspark_m);
-            srv->dspark_m = NULL;
-        } else {
-            int max_ds = cfg->mtp_draft > 0 ? cfg->mtp_draft : lfm_dspark_default_draft(srv->s);
-            if (max_ds > 15) max_ds = 15;
-            if (max_ds > 0) {
-                if (!srv->spec_lg || !srv->conv_snaps || max_ds > srv->max_mtp) {
-                    size_t cb = lfm_session_conv_bytes(srv->s);
-                    float *nlg = realloc(srv->spec_lg, sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_ds + 1));
-                    float *ncs = realloc(srv->conv_snaps, cb > 0 ? cb * (size_t)(max_ds + 1) : 64);
-                    if (nlg && ncs) {
-                        srv->spec_lg = nlg;
-                        srv->conv_snaps = ncs;
-                        srv->conv_bytes = cb;
-                        srv->dspark_on = 1;
-                        if (max_ds > srv->max_mtp) srv->max_mtp = max_ds;
-                    }
-                } else {
-                    srv->dspark_on = 1;
                 }
             }
         }

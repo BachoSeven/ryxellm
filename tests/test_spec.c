@@ -9,8 +9,10 @@
 #include "../src/synth.h"
 #include "check.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static lfm_model M;
 static const char *PATH = "build/test-spec.gguf";
@@ -515,6 +517,86 @@ static void test_dspark_inkling2_loop_tapping(void) {
     remove(ipath);
 }
 
+static void touch_file(const char *path) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    fclose(f);
+}
+
+static void test_find_spec_gguf(void) {
+    const char *dir = "build/test_spec_autodisc";
+    mkdir(dir, 0777);
+
+    const char *files[] = {
+        "build/test_spec_autodisc/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "build/test_spec_autodisc/dspark-OtherModel-Q8_0.gguf",
+        "build/test_spec_autodisc/dspark-Inkling-2-Mini-BF16.gguf",
+        "build/test_spec_autodisc/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "build/test_spec_autodisc/mtp-Other-Q8_0.gguf",
+        "build/test_spec_autodisc/mtp-Gemma4-E2B-Q8_0.gguf",
+        "build/test_spec_autodisc/Gemma4-E2B-Q4.gguf",
+        "build/test_spec_autodisc/DSPARK-CaseTest-Q8_0.GGUF",
+        "build/test_spec_autodisc/CaseTest-Q4.gguf",
+        "build/test_spec_autodisc/LexTie-Q4.gguf",
+        "build/test_spec_autodisc/dspark-LexTie-B.gguf",
+        "build/test_spec_autodisc/dspark-LexTie-A.gguf",
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) touch_file(files[i]);
+
+    char out[512] = { 0 };
+    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+                             "dspark-", out, sizeof out) == 0);
+    CHECK(strcmp(out, "build/test_spec_autodisc/dspark-Inkling-2-Mini-Q8_0.gguf") == 0);
+
+    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/Gemma4-E2B-Q4.gguf",
+                             "mtp-", out, sizeof out) == 0);
+    CHECK(strcmp(out, "build/test_spec_autodisc/mtp-Gemma4-E2B-Q8_0.gguf") == 0);
+
+    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/CaseTest-Q4.gguf",
+                             "dspark-", out, sizeof out) == 0);
+    CHECK(strcmp(out, "build/test_spec_autodisc/DSPARK-CaseTest-Q8_0.GGUF") == 0);
+
+    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/LexTie-Q4.gguf",
+                             "dspark-", out, sizeof out) == 0);
+    CHECK(strcmp(out, "build/test_spec_autodisc/dspark-LexTie-A.gguf") == 0);
+
+    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/LexTie-Q4.gguf",
+                             "nonexistent-", out, sizeof out) == -1);
+    CHECK(lfm_find_spec_gguf("build/no_such_dir_xyz/Model.gguf",
+                             "dspark-", out, sizeof out) == -1);
+
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) remove(files[i]);
+    rmdir(dir);
+
+    const char *real_model = "models/unsloth-inkling-2-mini-gguf/Inkling-2-Mini-UD-Q4_K_XL.gguf";
+    if (access(real_model, R_OK) == 0) {
+        CHECK(lfm_find_spec_gguf(real_model, "dspark-", out, sizeof out) == 0);
+        CHECK(strcmp(out, "models/unsloth-inkling-2-mini-gguf/dspark-Inkling-2-Mini-Q8_0.gguf") == 0);
+    }
+}
+
+static void test_resolve_spec_windows(void) {
+    int n = 0, d = 0;
+
+    lfm_resolve_spec_windows(7, 0, 0, &n, &d);
+    CHECK(n == 14 && d == 10);
+
+    lfm_resolve_spec_windows(3, 0, 0, &n, &d);
+    CHECK(n == 6 && d == 4);
+
+    lfm_resolve_spec_windows(0, 0, 0, &n, &d);
+    CHECK(n == 5 && d == 6);
+
+    lfm_resolve_spec_windows(7, 3, 8, &n, &d);
+    CHECK(n == 3 && d == 8);
+
+    lfm_resolve_spec_windows(12, 0, 0, &n, &d);
+    CHECK(n == 24 && d == 15);
+
+    lfm_resolve_spec_windows(0, 1, 20, &n, &d);
+    CHECK(n == 2 && d == 15);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -530,6 +612,8 @@ int main(void) {
     test_dspark_real_gguf_load();
     test_dspark_synthetic_draft_and_rollback();
     test_dspark_inkling2_loop_tapping();
+    test_find_spec_gguf();
+    test_resolve_spec_windows();
     lfm_model_close(&M);
     remove(PATH);
     DONE("test_spec");

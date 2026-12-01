@@ -469,6 +469,7 @@ typedef struct {
     int think;
     int has_tools;
     int has_mtp_avail;
+    int has_dspark_avail;
     int has_vision;
     int conv_lines;
     int scrolled_viewport;
@@ -477,7 +478,7 @@ typedef struct {
     int show_theme_msg;
     term_line_tracker lines;
     lfm_think_cfg think_cfg;
-    int ngram, mtp;
+    int ngram, mtp, dspark;
     int ngram_n, ngram_draft;
     int mtp_draft;
     float mtp_p_min;
@@ -488,7 +489,7 @@ typedef struct {
 typedef struct {
     chat_log log;
     chat_renderer r;
-    int ngram, mtp;
+    int ngram, mtp, dspark;
     int ngram_n, ngram_draft;
     int mtp_draft;
     float mtp_p_min;
@@ -686,7 +687,9 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
              r->has_vision ? " · vis" : "");
 
     char mtp_buf[64], ngram_buf[64];
-    if (r->mtp) {
+    if (r->dspark) {
+        snprintf(mtp_buf, sizeof mtp_buf, "on (k=%d)", r->mtp_draft);
+    } else if (r->mtp) {
         snprintf(mtp_buf, sizeof mtp_buf, "on (k=%d, p_min=%g)", r->mtp_draft, r->mtp_p_min);
     } else {
         snprintf(mtp_buf, sizeof mtp_buf, "off");
@@ -704,7 +707,8 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
     card_print_row(inner_w, "Engine", eng_buf, "Context", ctx_buf);
     card_print_row(inner_w, "Sampling", samp_buf, "Penalty", pen_buf);
     card_print_row(inner_w, "Session", sess_buf, "Display", disp_buf);
-    card_print_row(inner_w, "MTP", mtp_buf, "N-gram", ngram_buf);
+    const char *spec_lbl = (r->dspark || (r->has_dspark_avail && !r->has_mtp_avail)) ? "DSpark" : "MTP";
+    card_print_row(inner_w, spec_lbl, mtp_buf, "N-gram", ngram_buf);
 
     fputs("\033[2m╰", stdout);
     for (int i = 0; i < inner_w; i++) fputs("─", stdout);
@@ -716,9 +720,14 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
         cmd_print_row("/think [val]", "Show/set max think tokens (off|on|N)", NULL);
     }
     cmd_print_row("/display [mode]", "Cycle or set view (compact|standard|full)", "[Ctrl-O]");
+    if (r->has_dspark_avail) {
+        cmd_print_row("/dspark [on|off]", "Toggle DSpark speculative decoding", NULL);
+    }
     if (r->has_mtp_avail) {
         cmd_print_row("/mtp [on|off]", "Toggle Multi-Token Prediction speculation", NULL);
-        cmd_print_row("/spec [on|off]", "Toggle all speculative decoding (/ngram and /mtp)", NULL);
+    }
+    if (r->has_dspark_avail || r->has_mtp_avail) {
+        cmd_print_row("/spec [on|off]", "Toggle all speculative decoding", NULL);
     }
     cmd_print_row("/ngram [on|off]", "Toggle prompt-lookup n-gram speculation", NULL);
     if (r->has_vision) {
@@ -1828,7 +1837,7 @@ typedef struct {
     int tty;
     int has_tools;
     int32_t tc_start_tok, tc_end_tok, tc_yield_tok;
-    int ngram_on, mtp_on;
+    int ngram_on, mtp_on, dspark_on;
     int ngram, max_draft, max_mtp;
     float mtp_p_min;
 
@@ -2286,7 +2295,7 @@ static void *chat_worker_fn(void *arg) {
                                  &force_close_now, &ink, SPEC_SRC_NONE);
         }
 
-        if (force_close_now || (!w->ngram_on && !w->mtp_on && !lfm_session_has_dspark(w->s)) || (!in_tool_call && n_pending > 0) || !w->spec_lg || !w->conv_snaps) {
+        if (force_close_now || (!w->ngram_on && !w->mtp_on && !(w->dspark_on && lfm_session_has_dspark(w->s))) || (!in_tool_call && n_pending > 0) || !w->spec_lg || !w->conv_snaps) {
             if (lfm_forward(w->s, &tok, 1, w->lg)) {
                 if (in_tool_call && *w->abort_flag) aborted_mid_tool = 1;
                 break;
@@ -2319,7 +2328,7 @@ static void *chat_worker_fn(void *arg) {
         if (w->ngram_on) {
             K = lfm_prompt_lookup_draft(w->cs->tok_hist, w->cs->tok_hist_len, w->ngram, w->max_draft, drafts);
         }
-        if (K <= 0 && lfm_session_has_dspark(w->s)) {
+        if (K <= 0 && w->dspark_on && lfm_session_has_dspark(w->s)) {
             int lim = w->max_mtp < max_rem ? w->max_mtp : max_rem;
             K = lfm_dspark_draft(w->s, tok, lim, drafts);
             if (K > 0) used_mtp = 1;
@@ -2389,7 +2398,6 @@ static void *chat_worker_fn(void *arg) {
                             lfm_session_rollback(w->s, pos_before + last_idx + 1,
                                                  w->conv_snaps + (size_t)last_idx * (w->conv_bytes / sizeof(float)));
                             lfm_mtp_on_accept(w->s, batch, last_idx + 1);
-                lfm_dspark_on_accept(w->s, last_idx + 1);
                             lfm_dspark_on_accept(w->s, last_idx + 1);
                             rolled_back = 1;
                             next_tok = lfm_sample(w->sp, w->spec_lg + (size_t)last_idx * V, V);
@@ -3013,6 +3021,30 @@ static void chat_load_sys_cb(void *user, int cur_layer, int n_layers) {
     chat_load_bar_update_ex(st->lb, base, span, cur_layer, n_layers, lbl);
 }
 
+static void chat_sync_spec_windows(const lfm_model *m, const lfm_session *s, const opts *o,
+                                   chat_state *cs, int *max_mtp_out, int *ngram_out,
+                                   int *max_draft_out, int *max_verify_out) {
+    int max_mtp = cs->dspark ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s))
+                             : (cs->mtp ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0);
+    if (cs->dspark && cs->mtp) {
+        int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
+        if (md > max_mtp) max_mtp = md;
+    }
+    if (max_mtp > 15) max_mtp = 15;
+    int ngram = 0, max_draft = 0;
+    lfm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
+    int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
+    float pmin = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
+    cs->r.ngram_n = ngram;
+    cs->r.ngram_draft = max_draft;
+    cs->r.mtp_draft = max_mtp;
+    cs->r.mtp_p_min = pmin;
+    *max_mtp_out = max_mtp;
+    *ngram_out = ngram;
+    *max_draft_out = max_draft;
+    *max_verify_out = max_verify;
+}
+
 int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     chat_load_bar_update(lb, 66, "tokenizer");
     lfm_tok *tk = lfm_tok_new(&m->gguf);
@@ -3045,28 +3077,21 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         fprintf(stderr, "out of memory\n");
         return 1;
     }
-    int mtp_on = o->mtp;
-    if (mtp_on) chat_load_bar_update(lb, 77, "mtp head");
-    if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
+    lfm_dspark_model *dspark_m = NULL;
+    int dspark_on = o->dspark;
+    if (dspark_on) chat_load_bar_update(lb, 77, "dspark drafter");
+    if (init_dspark_for_session(m, s, o, &dspark_m, &dspark_on, o->dspark_explicit) < 0) {
         chat_load_bar_clear(lb);
         free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
         return 1;
     }
-    lfm_dspark_model *dspark_m = NULL;
-    int dspark_on = 0;
-    if (o->dspark_file && *o->dspark_file) {
-        chat_load_bar_update(lb, 78, "dspark drafter");
-        char derr[256] = { 0 };
-        dspark_m = lfm_dspark_load(o->dspark_file, derr, sizeof derr);
-        if (!dspark_m || lfm_session_attach_dspark(s, dspark_m) != 0) {
-            chat_load_bar_clear(lb);
-            fprintf(stderr, "error: failed to load/attach DSpark '%s'%s%s\n",
-                    o->dspark_file, derr[0] ? ": " : "", derr);
-            lfm_dspark_free(dspark_m);
-            free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
-            return 1;
-        }
-        dspark_on = 1;
+    int mtp_on = (!dspark_on || o->mtp_explicit) ? o->mtp : 0;
+    if (mtp_on) chat_load_bar_update(lb, 78, "mtp head");
+    if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
+        chat_load_bar_clear(lb);
+        lfm_dspark_free(dspark_m);
+        free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+        return 1;
     }
     char mm_buf[1024] = { 0 };
     const char *mm_path = resolve_mmproj(o, mm_buf, sizeof mm_buf);
@@ -3107,9 +3132,11 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     cs.r.display_spec = o->display_spec;
     cs.r.think = think;
     cs.ngram = o->ngram;
-    cs.mtp = mtp_on || dspark_on;
+    cs.mtp = mtp_on;
+    cs.dspark = dspark_on;
     cs.r.ngram = cs.ngram;
     cs.r.mtp = cs.mtp;
+    cs.r.dspark = cs.dspark;
     cs.r.is_light = streamer_detect_light_theme();
     cs.r.theme_override = -1;
     cs.r.sync_output = tty ? streamer_detect_sync_output() : 0;
@@ -3120,17 +3147,15 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     chat_ckpt_entry *history = NULL;
     int n_hist = 0, cap_hist = 0;
 
-    int max_mtp = mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0;
-    if (dspark_on) {
-        int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s);
+    int max_mtp = dspark_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s))
+                          : (mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0);
+    if (dspark_on && mtp_on) {
+        int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
         if (md > max_mtp) max_mtp = md;
     }
     if (max_mtp > 15) max_mtp = 15;
-    int ngram = o->ngram_n > 0 ? o->ngram_n : (max_mtp > 0 ? 2 * max_mtp : 5);
-    if (ngram < 2) ngram = 2;
-    int max_draft = o->ngram_draft > 0 ? o->ngram_draft : (max_mtp > 0 ? (max_mtp * 3) / 2 : 6);
-    if (max_draft < 1) max_draft = 1;
-    if (max_draft > 15) max_draft = 15;
+    int ngram = 0, max_draft = 0;
+    lfm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
     float mtp_p_min_val = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
     cs.r.ngram_n = ngram;
@@ -3141,7 +3166,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     float *spec_lg = NULL;
     float *conv_snaps = NULL;
     int spec_alloc_slots = 0;
-    if (cs.ngram || cs.mtp) {
+    if (cs.ngram || cs.mtp || cs.dspark) {
         ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
     }
 
@@ -3150,13 +3175,16 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     cs.r.fmt = &fmt;
 
     int has_mtp_avail = model_has_mtp_available(m, o);
+    int has_dspark_avail = model_has_dspark_available(m, o);
     int tools_flags = o->tools_flags;
     int has_tools = (tools_flags != 0);
     if (has_tools) tools_set_flags(tools_flags);
     cs.r.has_tools = tools_flags;
     cs.r.has_mtp_avail = has_mtp_avail;
+    cs.r.has_dspark_avail = has_dspark_avail;
     cs.r.has_vision = (vis != NULL);
     g_chat_has_mtp = has_mtp_avail;
+    g_chat_has_dspark = has_dspark_avail;
     g_chat_has_effort = (fmt.style == LFM_CHAT_INKLING2);
 
     lfm_think_cfg think_cfg;
@@ -3630,32 +3658,41 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         }
         if (!strcmp(line, "/spec") || !strncmp(line, "/spec ", 6)) {
             join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
-            int val = !strcmp(line, "/spec") ? !(cs.ngram || cs.mtp) : parse_bool(line + 6);
+            int val = !strcmp(line, "/spec") ? !(cs.ngram || cs.mtp || cs.dspark) : parse_bool(line + 6);
             free(line);
             cs.ngram = val;
             cs.r.ngram = val;
             if (val) {
-                if (has_mtp_avail) {
+                if (has_dspark_avail) {
+                    int req = 1;
+                    if (init_dspark_for_session(m, s, o, &dspark_m, &req, 0) >= 0) {
+                        cs.dspark = req;
+                        cs.r.dspark = req;
+                    }
+                }
+                if (!cs.dspark && has_mtp_avail) {
                     int req = 1;
                     if (init_mtp_for_session(m, s, o, &req, 0) >= 0) {
                         cs.mtp = req;
                         cs.r.mtp = req;
-                        if (cs.mtp) {
-                            max_mtp = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
-                            if (max_mtp > 15) max_mtp = 15;
-                            if (max_mtp > max_verify) max_verify = max_mtp;
-                        }
                     }
                 }
+                chat_sync_spec_windows(m, s, o, &cs, &max_mtp, &ngram, &max_draft, &max_verify);
                 ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
             } else {
+                cs.dspark = 0;
+                cs.r.dspark = 0;
                 if (cs.mtp) lfm_session_set_mtp(s, 0);
                 cs.mtp = 0;
                 cs.r.mtp = 0;
+                chat_sync_spec_windows(m, s, o, &cs, &max_mtp, &ngram, &max_draft, &max_verify);
             }
             if (tty) {
-                char sbuf[96];
-                if (has_mtp_avail) {
+                char sbuf[128];
+                if (has_dspark_avail && (cs.dspark || !has_mtp_avail)) {
+                    snprintf(sbuf, sizeof sbuf, "[speculative decoding: ngram %s, dspark %s]",
+                             cs.ngram ? "on" : "off", cs.dspark ? "on" : "off");
+                } else if (has_mtp_avail) {
                     snprintf(sbuf, sizeof sbuf, "[speculative decoding: ngram %s, mtp %s]",
                              cs.ngram ? "on" : "off", cs.mtp ? "on" : "off");
                 } else {
@@ -3697,20 +3734,53 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 init_mtp_for_session(m, s, o, &req, 1);
                 cs.mtp = req;
                 cs.r.mtp = req;
+                chat_sync_spec_windows(m, s, o, &cs, &max_mtp, &ngram, &max_draft, &max_verify);
                 if (cs.mtp) {
-                    max_mtp = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
-                    if (max_mtp > 15) max_mtp = 15;
-                    if (max_mtp > max_verify) max_verify = max_mtp;
                     ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
                 }
             } else {
                 lfm_session_set_mtp(s, 0);
                 cs.mtp = 0;
                 cs.r.mtp = 0;
+                chat_sync_spec_windows(m, s, o, &cs, &max_mtp, &ngram, &max_draft, &max_verify);
             }
             if (tty) {
                 char sbuf[96];
                 snprintf(sbuf, sizeof sbuf, "[MTP speculative decoding %s]", cs.mtp ? "on" : "off");
+                chat_emit_notice(&cs, sbuf, 0, 1);
+            }
+            continue;
+        }
+        if (!strcmp(line, "/dspark") || !strncmp(line, "/dspark ", 8)) {
+            join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
+            int val = !strcmp(line, "/dspark") ? !cs.dspark : parse_bool(line + 8);
+            free(line);
+            if (!has_dspark_avail) {
+                if (tty) {
+                    chat_emit_notice(&cs,
+                        "[DSpark is not available for this model (no companion dspark-*.gguf)]",
+                        0, 1);
+                }
+                continue;
+            }
+            if (val) {
+                int req = 1;
+                if (init_dspark_for_session(m, s, o, &dspark_m, &req, 1) >= 0) {
+                    cs.dspark = req;
+                    cs.r.dspark = req;
+                    chat_sync_spec_windows(m, s, o, &cs, &max_mtp, &ngram, &max_draft, &max_verify);
+                    if (cs.dspark) {
+                        ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
+                    }
+                }
+            } else {
+                cs.dspark = 0;
+                cs.r.dspark = 0;
+                chat_sync_spec_windows(m, s, o, &cs, &max_mtp, &ngram, &max_draft, &max_verify);
+            }
+            if (tty) {
+                char sbuf[96];
+                snprintf(sbuf, sizeof sbuf, "[DSpark speculative decoding %s]", cs.dspark ? "on" : "off");
                 chat_emit_notice(&cs, sbuf, 0, 1);
             }
             continue;
@@ -3768,10 +3838,17 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                     "  /theme [mode]      Set or toggle theme (light, dark, auto)\n"
                     "  /lines             Show line count of rendered conversation\n"
                     "%s", think_help);
+                if (has_dspark_avail) {
+                    hpos += snprintf(hmsg + hpos, sizeof hmsg - (size_t)hpos,
+                        "  /dspark [on|off]   Toggle DSpark speculative decoding\n");
+                }
                 if (has_mtp_avail) {
                     hpos += snprintf(hmsg + hpos, sizeof hmsg - (size_t)hpos,
-                        "  /mtp [on|off]      Toggle Multi-Token Prediction speculative decoding\n"
-                        "  /spec [on|off]     Toggle all speculative decoding (/ngram and /mtp)\n");
+                        "  /mtp [on|off]      Toggle Multi-Token Prediction speculative decoding\n");
+                }
+                if (has_dspark_avail || has_mtp_avail) {
+                    hpos += snprintf(hmsg + hpos, sizeof hmsg - (size_t)hpos,
+                        "  /spec [on|off]     Toggle all speculative decoding (/dspark or /mtp, and /ngram)\n");
                 }
                 hpos += snprintf(hmsg + hpos, sizeof hmsg - (size_t)hpos,
                     "  /ngram [on|off]    Toggle prompt-lookup n-gram speculative decoding\n"
@@ -3880,6 +3957,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         turn->wargs.tc_yield_tok = tc_yield_tok;
         turn->wargs.ngram_on = cs.ngram;
         turn->wargs.mtp_on = cs.mtp;
+        turn->wargs.dspark_on = cs.dspark;
         turn->wargs.ngram = ngram;
         turn->wargs.max_draft = max_draft;
         turn->wargs.max_mtp = max_mtp;
