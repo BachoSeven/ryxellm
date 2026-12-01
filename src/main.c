@@ -130,6 +130,8 @@ static void usage_run(FILE *f) {
         "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
         "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
+        "      --dspark FILE         Enable DSpark speculative decoding with a DFlash GGUF drafter\n"
+        "      --no-dspark           Disable DSpark speculative decoding (default)\n"
         "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n");
 }
 
@@ -179,6 +181,8 @@ static void usage_chat(FILE *f) {
         "      --mtp-file FILE       Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
         "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
+        "      --dspark FILE         Enable DSpark speculative decoding with a DFlash GGUF drafter\n"
+        "      --no-dspark           Disable DSpark speculative decoding (default)\n"
         "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n\n"
         "REPL Slash Commands:\n"
         "  /reset, /clear       Clear conversation history back to system prompt\n"
@@ -220,6 +224,8 @@ static void usage_serve(FILE *f) {
         "      --mtp-file FILE         Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
         "      --mtp-draft INT         Max MTP draft tokens; 0 = model default (default: 0)\n"
         "      --mtp-p-min FLOAT       Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
+        "      --dspark FILE           Enable DSpark speculative decoding with a DFlash GGUF drafter\n"
+        "      --no-dspark             Disable DSpark speculative decoding (default)\n"
         "      --profile, --no-profile Print decode-only phase timings per request (default: off)\n\n"
         "Default Sampling Options:\n"
         "      --temp inherit|off|FLOAT            Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
@@ -564,6 +570,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-ngram")) { o->ngram = 0; continue; }
         if (!strcmp(a, "--mtp")) { o->mtp = 1; o->mtp_explicit = 1; continue; }
         if (!strcmp(a, "--no-mtp")) { o->mtp = 0; o->mtp_explicit = 0; continue; }
+        if (!strcmp(a, "--no-dspark")) { o->dspark_file = NULL; o->dspark_explicit = 0; continue; }
         if (!strcmp(a, "--display-spec")) { o->display_spec = 1; continue; }
         if (!strcmp(a, "--no-display-spec")) { o->display_spec = 0; continue; }
         if (!strcmp(a, "--dump-tokens")) { o->dump_tokens = 1; continue; }
@@ -660,6 +667,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--mtp-file")) { o->mtp_file = v; o->mtp = 1; o->mtp_explicit = 1; }
         else if (!strcmp(opt, "--mtp-draft")) o->mtp_draft = atoi(v);
         else if (!strcmp(opt, "--mtp-p-min")) o->mtp_p_min = (float)atof(v);
+        else if (!strcmp(opt, "--dspark")) { o->dspark_file = v; o->dspark_explicit = 1; }
+        else if (!strcmp(opt, "--no-dspark")) { if (parse_bool(v)) { o->dspark_file = NULL; o->dspark_explicit = 0; } }
         else if (!strcmp(opt, "--tools")) {
             int flags = 0;
             const char *p = v;
@@ -957,7 +966,8 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         .mtp_draft = o->mtp_draft,
         .mtp_p_min = o->mtp_p_min,
         .profile = o->profile,
-        .mtp_file = mtp_file
+        .mtp_file = mtp_file,
+        .dspark_file = o->dspark_file
     };
 
     int rc = lfm_serve_run(e, m, tk, ctx, &cfg);
@@ -1057,6 +1067,20 @@ static int cmd_run(lfm_model *m, const opts *o) {
         free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
         return 1;
     }
+    lfm_dspark_model *dspark_m = NULL;
+    int dspark_on = 0;
+    if (o->dspark_file && *o->dspark_file) {
+        char derr[256] = { 0 };
+        dspark_m = lfm_dspark_load(o->dspark_file, derr, sizeof derr);
+        if (!dspark_m || lfm_session_attach_dspark(s, dspark_m) != 0) {
+            fprintf(stderr, "error: failed to load/attach DSpark '%s'%s%s\n",
+                    o->dspark_file, derr[0] ? ": " : "", derr);
+            lfm_dspark_free(dspark_m);
+            free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+            return 1;
+        }
+        dspark_on = 1;
+    }
     lfm_sampler sp; lfm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, o->seed);
     if (n > 0) lfm_sampler_accept_many(&sp, ids, n);
     double t0 = now();
@@ -1114,6 +1138,10 @@ static int cmd_run(lfm_model *m, const opts *o) {
     size_t conv_bytes = 0;
     int spec_alloc_slots = 0;
     int max_mtp = mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0;
+    if (dspark_on) {
+        int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s);
+        if (md > max_mtp) max_mtp = md;
+    }
     if (max_mtp > 15) max_mtp = 15;
     int max_draft = o->ngram_draft > 0 ? o->ngram_draft : (max_mtp > 0 ? (max_mtp * 3) / 2 : 6);
     if (max_draft < 1) max_draft = 1;
@@ -1130,7 +1158,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
             hist_len = n;
         }
     }
-    if (o->ngram || mtp_on) {
+    if (o->ngram || mtp_on || dspark_on) {
         ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
     }
 
@@ -1153,7 +1181,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
         gen++;
         if (gen >= o->n) break;
 
-        if ((!o->ngram && !mtp_on) || !spec_lg || !conv_snaps) {
+        if ((!o->ngram && !mtp_on && !dspark_on) || !spec_lg || !conv_snaps) {
             if (lfm_forward(s, &tok, 1, lg)) break;
             continue;
         }
@@ -1163,6 +1191,12 @@ static int cmd_run(lfm_model *m, const opts *o) {
         int K = 0, used_mtp = 0;
         if (o->ngram && hist) {
             K = lfm_prompt_lookup_draft(hist, hist_len, ngram, max_draft, drafts);
+        }
+        if (K <= 0 && dspark_on) {
+            int rem = o->n - gen;
+            int lim = max_mtp < rem ? max_mtp : rem;
+            K = lfm_dspark_draft(s, tok, lim, drafts);
+            if (K > 0) used_mtp = 1;
         }
         if (K <= 0 && mtp_on) {
             int rem = o->n - gen;
@@ -1203,6 +1237,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
                     lfm_session_rollback(s, pos_before + last_idx,
                                          conv_snaps + (size_t)(last_idx - 1) * (conv_bytes / sizeof(float)));
                     lfm_mtp_on_accept(s, batch, last_idx);
+                    lfm_dspark_on_accept(s, last_idx);
                     hit_eos_spec = 1;
                     break;
                 }
@@ -1224,6 +1259,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
                     lfm_session_rollback(s, pos_before + accepted + 1,
                                          conv_snaps + (size_t)accepted * (conv_bytes / sizeof(float)));
                     lfm_mtp_on_accept(s, batch, accepted + 1);
+                    lfm_dspark_on_accept(s, accepted + 1);
                     hit_eos_spec = 1;
                     break;
                 }
@@ -1232,6 +1268,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
                 lfm_session_rollback(s, pos_before + last_idx + 1,
                                      conv_snaps + (size_t)last_idx * (conv_bytes / sizeof(float)));
                 lfm_mtp_on_accept(s, batch, last_idx + 1);
+                lfm_dspark_on_accept(s, last_idx + 1);
                 next_tok = pred;
                 have_next_tok = 1;
                 break;
@@ -1242,6 +1279,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
         }
         if (accepted == K && !hit_eos_spec) {
             lfm_mtp_on_accept(s, batch, K + 1);
+            lfm_dspark_on_accept(s, K + 1);
             next_tok = lfm_sample(&sp, spec_lg + (size_t)K * V, V);
             have_next_tok = 1;
         }
@@ -1256,12 +1294,13 @@ static int cmd_run(lfm_model *m, const opts *o) {
         else
             slen += snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", ngram");
     }
-    if (mtp_on) {
+    if (mtp_on || dspark_on) {
+        const char *lbl = dspark_on ? "dspark" : "mtp";
         if (mtp_draft > 0)
-            snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", mtp %d/%d (%.1f%%)",
-                     mtp_accept, mtp_draft, (100.0 * mtp_accept) / mtp_draft);
+            snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", %s %d/%d (%.1f%%)",
+                     lbl, mtp_accept, mtp_draft, (100.0 * mtp_accept) / mtp_draft);
         else
-            snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", mtp");
+            snprintf(spec_str + slen, sizeof spec_str - (size_t)slen, ", %s", lbl);
     }
     fprintf(tk ? stderr : stdout, "\nprefill %d tok in %.3fs (%.1f tok/s)  decode %d tok in %.3fs (%.2f tok/s)  [%s, %d threads%s]\n",
             n, t1 - t0, n / (t1 - t0), gen, t2 - t1, gen > 1 ? (gen - 1) / (t2 - t1) : 0.0,
@@ -1269,7 +1308,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     if (o->profile) lfm_engine_print_profile(e, stderr);
     if (moe_fp && moe_fp != stderr) fclose(moe_fp);
     free(hist); free(spec_lg); free(conv_snaps);
-    free(lg); free(ids); lfm_tok_free(tk); lfm_session_free(s); lfm_engine_free(e);
+    free(lg); free(ids); lfm_tok_free(tk); lfm_session_free(s); lfm_dspark_free(dspark_m); lfm_engine_free(e);
     return 0;
 }
 

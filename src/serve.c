@@ -141,6 +141,8 @@ struct lfm_server {
     int              n_think_end;
     cached_prefix    cache[MAX_CACHED_CKPTS];
     int              mtp_on;
+    int              dspark_on;
+    lfm_dspark_model *dspark_m;
     int              max_mtp;
     float           *spec_lg;
     float           *conv_snaps;
@@ -254,6 +256,35 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
             }
         }
     }
+    if (cfg->dspark_file && *cfg->dspark_file) {
+        char derr[256] = { 0 };
+        srv->dspark_m = lfm_dspark_load(cfg->dspark_file, derr, sizeof derr);
+        if (!srv->dspark_m || lfm_session_attach_dspark(srv->s, srv->dspark_m) != 0) {
+            fprintf(stderr, "warning: DSpark load/attach failed (%s); disabling DSpark\n",
+                    derr[0] ? derr : "incompatible model");
+            lfm_dspark_free(srv->dspark_m);
+            srv->dspark_m = NULL;
+        } else {
+            int max_ds = cfg->mtp_draft > 0 ? cfg->mtp_draft : lfm_dspark_default_draft(srv->s);
+            if (max_ds > 15) max_ds = 15;
+            if (max_ds > 0) {
+                if (!srv->spec_lg || !srv->conv_snaps || max_ds > srv->max_mtp) {
+                    size_t cb = lfm_session_conv_bytes(srv->s);
+                    float *nlg = realloc(srv->spec_lg, sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_ds + 1));
+                    float *ncs = realloc(srv->conv_snaps, cb > 0 ? cb * (size_t)(max_ds + 1) : 64);
+                    if (nlg && ncs) {
+                        srv->spec_lg = nlg;
+                        srv->conv_snaps = ncs;
+                        srv->conv_bytes = cb;
+                        srv->dspark_on = 1;
+                        if (max_ds > srv->max_mtp) srv->max_mtp = max_ds;
+                    }
+                } else {
+                    srv->dspark_on = 1;
+                }
+            }
+        }
+    }
     return srv;
 }
 
@@ -267,6 +298,7 @@ void lfm_server_free(lfm_server *srv) {
     free(srv->lg);
     lfm_vision_close(srv->vis);
     lfm_session_free(srv->s);
+    lfm_dspark_free(srv->dspark_m);
     free(srv);
 }
 
@@ -1573,8 +1605,10 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     sbuf_puts(&gs.content_buf, "");
     sbuf_puts(&gs.pending, "");
 
-    const int use_mtp = (srv->mtp_on && lfm_session_has_mtp(srv->s) &&
-                         srv->spec_lg && srv->conv_snaps && srv->max_mtp > 0);
+    const int use_dspark = (srv->dspark_on && lfm_session_has_dspark(srv->s) &&
+                            srv->spec_lg && srv->conv_snaps && srv->max_mtp > 0);
+    const int use_mtp = use_dspark || (srv->mtp_on && lfm_session_has_mtp(srv->s) &&
+                                       srv->spec_lg && srv->conv_snaps && srv->max_mtp > 0);
     const float mtp_p_min = srv->cfg.mtp_p_min >= 0.0f
         ? srv->cfg.mtp_p_min : (srv->max_mtp > 1 ? 0.5f : 0.0f);
     int mtp_drafted = 0, mtp_accepted = 0;
@@ -1604,7 +1638,9 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         int lim = srv->max_mtp < rem ? srv->max_mtp : rem;
         cycles++;
         int32_t drafts[16];
-        int K = lfm_mtp_draft(srv->s, tok, lim, mtp_p_min, drafts);
+        int K = use_dspark
+            ? lfm_dspark_draft(srv->s, tok, lim, drafts)
+            : lfm_mtp_draft(srv->s, tok, lim, mtp_p_min, drafts);
         if (K <= 0) {
             if (lfm_forward(srv->s, &tok, 1, srv->lg) != 0) break;
             fallback_cycles++;
@@ -1639,12 +1675,15 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                         lfm_session_rollback(srv->s, pos_before + accepted,
                                              srv->conv_snaps + (size_t)(accepted - 1) * (srv->conv_bytes / sizeof(float)));
                         lfm_mtp_on_accept(srv->s, batch, accepted);
+                        lfm_dspark_on_accept(srv->s, accepted);
                     } else if (accepted < K) {
                         lfm_session_rollback(srv->s, pos_before + accepted + 1,
                                              srv->conv_snaps + (size_t)accepted * (srv->conv_bytes / sizeof(float)));
                         lfm_mtp_on_accept(srv->s, batch, accepted + 1);
+                        lfm_dspark_on_accept(srv->s, accepted + 1);
                     } else {
                         lfm_mtp_on_accept(srv->s, batch, K + 1);
+                        lfm_dspark_on_accept(srv->s, K + 1);
                     }
                     stopped = 1;
                     break;
@@ -1654,6 +1693,7 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
                 lfm_session_rollback(srv->s, pos_before + last_idx + 1,
                                      srv->conv_snaps + (size_t)last_idx * (srv->conv_bytes / sizeof(float)));
                 lfm_mtp_on_accept(srv->s, batch, last_idx + 1);
+                lfm_dspark_on_accept(srv->s, last_idx + 1);
                 next_tok = pred;
                 have_next_tok = 1;
                 break;
@@ -1673,6 +1713,7 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
         }
         if (accepted == K) {
             lfm_mtp_on_accept(srv->s, batch, K + 1);
+            lfm_dspark_on_accept(srv->s, K + 1);
             sample_start = srv->cfg.profile ? serve_now() : 0;
             next_tok = lfm_sample(&sp, srv->spec_lg + (size_t)K * V, V);
             if (srv->cfg.profile) sampling_ms += (serve_now()-sample_start)*1000;

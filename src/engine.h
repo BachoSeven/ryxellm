@@ -68,6 +68,16 @@ int    lfm_mtp_default_draft(const lfm_model *m);
 int    lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out);
 void   lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept);
 
+/* DSpark (DFlash + Markov context head) speculative decoding. */
+typedef struct lfm_dspark_model lfm_dspark_model;
+lfm_dspark_model *lfm_dspark_load(const char *path, char *err, size_t errcap);
+void              lfm_dspark_free(lfm_dspark_model *dm);
+int               lfm_session_attach_dspark(lfm_session *s, const lfm_dspark_model *dm);
+int               lfm_session_has_dspark(const lfm_session *s);
+int               lfm_dspark_default_draft(const lfm_session *s);
+int               lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *draft_out);
+void              lfm_dspark_on_accept(lfm_session *s, int n_accept);
+
 /* Exact rewind support. Conv layers are recurrent, so truncating KV alone is not enough: a
  * checkpoint holds their state (13 layers x 6 x 2048 floats ~ 640 KiB) plus a hash of the token
  * prefix. Restore fails (-1) if the session's current prefix no longer matches. */

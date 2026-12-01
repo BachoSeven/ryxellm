@@ -11,7 +11,7 @@ else ifeq ($(GPU),auto)
 else
   USE_GPU := 0
 endif
-SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/tok.c src/synth.c src/tools.c src/serve.c src/serve_openai.c src/vision.c src/gen_stream.c src/streamer.c
+SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/model.c src/ops.c src/engine.c src/dspark.c src/tok.c src/synth.c src/tools.c src/serve.c src/serve_openai.c src/vision.c src/gen_stream.c src/streamer.c
 CLI_SRC = src/chat_ui.c src/cmd_bench.c
 OBJ     = $(SRC:src/%.c=build/%.o)
 CLI_OBJ = $(CLI_SRC:src/%.c=build/%.o)

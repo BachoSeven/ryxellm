@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "engine_int.h"
+#include "dspark.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -646,6 +647,7 @@ void lfm_session_free(lfm_session *s) {
     free(s->mtp_pend_toks);
     free(s->mtp_pend_h);
     free(s->mtp_logits);
+    lfm_dspark_state_free(s->dspark);
     free(s->conv_idx); free(s->gdn_idx); free(s->attn_idx); free(s->attn_part); free(s->ph);
     free(s);
 }
@@ -656,6 +658,9 @@ void lfm_session_reset(lfm_session *s) {
     if (s->e && s->e->gdn_verify_owner == s) s->e->gdn_verify_owner = NULL;
     s->mtp_pos = 0; s->mtp_has_pending = 0; s->mtp_h_n = 0; s->mtp_pend_n = 0;
     s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1;
+    lfm_dspark_state_reset(s->dspark);
+    s->dspark_tap_pos0 = 0;
+    s->dspark_tap_n = 0;
     if (s->conv && cbytes > 0) memset(s->conv, 0, cbytes);
     if (s->gdn_conv && gc > 0) memset(s->gdn_conv, 0, gc);
     if (s->gdn && gm > 0)      memset(s->gdn, 0, gm);
@@ -1269,6 +1274,22 @@ static int run_ink_layer_gpu(fw_t *f, int il, int ip, float *cur, float **blocks
 }
 
 
+static void dspark_tap_step(fw_t *f, int eff_step, const float *cur, int gpu_ink) {
+    if (!f->dspark_tap) return;
+    const int n_taps = f->dspark_n_taps;
+    const int E = f->c->n_embd, n = f->n;
+    int synced = 0;
+    for (int k = 0; k < n_taps; k++) {
+        if (f->dspark_target_layers[k] == eff_step) {
+            if (gpu_ink && !synced) { lfm_gpu_sync(f->e->gpu); synced = 1; }
+            for (int t = 0; t < n; t++) {
+                memcpy(f->dspark_tap + ((size_t)t * n_taps + k) * E,
+                       cur + (size_t)t * E, (size_t)E * sizeof(float));
+            }
+        }
+    }
+}
+
 static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
@@ -1329,6 +1350,7 @@ static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, fl
             return -3;
         }
         ws.eff_step = il;
+        dspark_tap_step(f, ws.eff_step, cur, gpu_ink);
         if (gpu_ink) run_ink_layer_gpu(f, il, il, cur, blocks, &n_blocks, NULL, &ws);
         else         run_ink_layer(f, il, il, cur, blocks, &n_blocks, NULL, &ws);
         if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb)
@@ -1391,6 +1413,7 @@ static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, fl
                     msgs = ws.messages;
                 }
                 ws.eff_step = start + pass * (end - start) + (ip - start);
+                dspark_tap_step(f, ws.eff_step, cur, gpu_ink);
                 if (gpu_ink) run_ink_layer_gpu(f, il, ip, cur, blocks, &n_blocks, msgs, &ws);
                 else         run_ink_layer(f, il, ip, cur, blocks, &n_blocks, msgs, &ws);
                 if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
@@ -1410,6 +1433,7 @@ static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, fl
         /* Wait: in inkling2-loop.cpp, postlude uses il = ip (18..23), NOT n_phys + ...! */
         (void)il;
         ws.eff_step = is_loop ? start + n_passes * (end - start) + (ip - end) : ip;
+        dspark_tap_step(f, ws.eff_step, cur, gpu_ink);
         if (gpu_ink) run_ink_layer_gpu(f, ip, ip, cur, blocks, &n_blocks, NULL, &ws);
         else         run_ink_layer(f, ip, ip, cur, blocks, &n_blocks, NULL, &ws);
         if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
@@ -1425,6 +1449,16 @@ static int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, fl
     } else {
         ops_ink_mix(f, (const float *const *)blocks, n_blocks, cur, f->m->output_res_query, 1, e->b[0]);
         memcpy(e->x, e->b[0], (size_t)n * E * sizeof(float));
+    }
+    if (f->dspark_tap) {
+        for (int k = 0; k < f->dspark_n_taps; k++) {
+            if (f->dspark_target_layers[k] == c->n_layer) {
+                for (int t = 0; t < n; t++) {
+                    ops_rmsnorm(e->x + (size_t)t * E, f->m->out_norm,
+                                f->dspark_tap + ((size_t)t * f->dspark_n_taps + k) * E, E, c->eps);
+                }
+            }
+        }
     }
     if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
     if (logits) ops_head(f, logits);
@@ -2288,12 +2322,21 @@ static int lfm_forward_impl(lfm_session *s, const int32_t *tokens, int n, float 
     engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     if (s->mtp_on && m->mtp.kind == LFM_MTP_QWEN35_NEXTN && mtp_ensure_h_buf(s, e->B + 2)) return -2;
+    if (s->dspark && lfm_dspark_ensure_tap(s->dspark, e->B)) return -2;
     for (int off = 0; off < n; off += e->B) {
         if (s->abort_flag && *s->abort_flag) return -3;
         int cn = n - off < e->B ? n - off : e->B;
         fw_t f = { 0 };
         f.e = e; f.s = s; f.m = m; f.c = c; f.n = cn; f.pos0 = s->pos;
+        if (s->dspark) {
+            f.dspark_tap = s->dspark->tap_buf;
+            f.dspark_target_layers = s->dspark->dm->target_layers;
+            f.dspark_n_taps = s->dspark->dm->n_target_layers;
+        }
         if (run_chunk(&f, tokens + off, NULL, (off + cn == n) ? logits : NULL) != 0) return -3;
+        if (s->dspark) {
+            lfm_dspark_ingest_hidden(s, s->dspark->tap_buf, cn, s->pos);
+        }
         if (s->mtp_on) {
             const int E = c->n_embd;
             if (m->mtp.kind == LFM_MTP_GEMMA4_AST) {
@@ -2384,12 +2427,15 @@ static int lfm_forward_spec_impl(lfm_session *s, const int32_t *tokens, int n, f
     engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     if (s->mtp_on && mtp_ensure_h_buf(s, n)) return -2;
+    if (s->dspark && lfm_dspark_ensure_tap(s->dspark, n)) return -2;
     const int cov_gdn = (conv_snaps != NULL && s->n_gdn > 0);
     if (cov_gdn && gdn_verify_ensure(s, n) != 0) return -2;
     const int pos_before = s->pos;
     double mtp_t = e->prof_on && s->mtp_on ? prof_now() : 0;
     double mtp_head = e->prof_on && s->mtp_on ? e->prof[0].head + e->prof[1].head : 0;
     s->mtp_h_n = 0;
+    s->dspark_tap_pos0 = pos_before;
+    s->dspark_tap_n = s->dspark ? n : 0;
     const size_t snap_bytes = lfm_session_conv_bytes(s);
     const size_t conv_floats = snap_bytes / sizeof(float);
     for (int off = 0; off < n; off += e->B) {
@@ -2400,6 +2446,12 @@ static int lfm_forward_spec_impl(lfm_session *s, const int32_t *tokens, int n, f
         f.all_logits = (logits != NULL);
         f.conv_snaps = conv_snaps ? conv_snaps + (size_t)off * conv_floats : NULL;
         f.conv_bytes = snap_bytes;
+        if (s->dspark) {
+            const int n_taps = s->dspark->dm->n_target_layers;
+            f.dspark_tap = s->dspark->tap_buf + (size_t)off * n_taps * c->n_embd;
+            f.dspark_target_layers = s->dspark->dm->target_layers;
+            f.dspark_n_taps = n_taps;
+        }
         if (cov_gdn) {
             f.gdn_in_state = (off == 0) ? s->gdn : e->gdn_verify;
             f.gdn_verify = e->gdn_verify;
@@ -2491,6 +2543,7 @@ static void lfm_session_rollback_impl(lfm_session *s, int target_pos, const floa
     int max_mtp = target_pos > 0 ? target_pos - 1 : 0;
     if (s->mtp_pos > max_mtp) s->mtp_pos = max_mtp;
     if (s->mtp_draft0_pos + 1 != s->mtp_pos) { s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1; }
+    lfm_dspark_state_rollback(s->dspark, target_pos);
     s->pos = target_pos;
 }
 
@@ -3036,6 +3089,37 @@ void lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept) {
     if (e && e->prof_on) e->mtp_prof.accept_wall += prof_now() - start;
 }
 
+int lfm_session_attach_dspark(lfm_session *s, const lfm_dspark_model *dm) {
+    if (!s || !s->e || !s->e->m) return -1;
+    lfm_dspark_state_free(s->dspark);
+    s->dspark = NULL;
+    s->dspark_tap_pos0 = 0;
+    s->dspark_tap_n = 0;
+    if (!dm) return 0;
+    const lfm_config *c = &s->e->m->cfg;
+    if (dm->n_embd != c->n_embd) return -1;
+    for (int k = 0; k < dm->n_target_layers; k++) {
+        if (dm->target_layers[k] < 0 || dm->target_layers[k] > c->n_layer) return -1;
+    }
+    s->dspark = lfm_dspark_state_new(dm, s->ctx);
+    return s->dspark ? 0 : -1;
+}
+
+int lfm_session_has_dspark(const lfm_session *s) {
+    return (s && s->dspark) ? 1 : 0;
+}
+
+int lfm_dspark_default_draft(const lfm_session *s) {
+    return (s && s->dspark && s->dspark->dm) ? (s->dspark->dm->block_size - 1) : 0;
+}
+
+void lfm_dspark_on_accept(lfm_session *s, int n_accept) {
+    if (!s || !s->dspark || s->dspark_tap_n <= 0 || n_accept <= 0) return;
+    int keep = n_accept < s->dspark_tap_n ? n_accept : s->dspark_tap_n;
+    lfm_dspark_ingest_hidden(s, s->dspark->tap_buf, keep, s->dspark_tap_pos0);
+    s->dspark_tap_n = 0;
+}
+
 /* ---------- checkpoints ---------- */
 lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
     const size_t conv_bytes = conv_state_bytes(s);
@@ -3111,6 +3195,8 @@ int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
     }
     s->mtp_draft0_tok = -1;
     s->mtp_draft0_pos = -1;
+    lfm_dspark_state_rollback(s->dspark, k->pos);
+    s->dspark_tap_n = 0;
     s->pos = k->pos;
     return 0;
 }

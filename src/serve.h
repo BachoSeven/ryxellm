@@ -30,6 +30,7 @@ typedef struct {
     float       mtp_p_min;
     int         profile;
     const char *mtp_file;
+    const char *dspark_file;
 } lfm_serve_cfg;
 
 typedef struct lfm_server lfm_server;

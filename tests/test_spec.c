@@ -4,6 +4,8 @@
  * 3. Exact session rollback bit-exactness vs clean forward
  * 4. Full greedy speculative decode bit-exactness vs sequential generation */
 #include "../src/engine.h"
+#include "../src/engine_int.h"
+#include "../src/dspark.h"
 #include "../src/synth.h"
 #include "check.h"
 #include <math.h>
@@ -237,6 +239,282 @@ static void test_spec_greedy_generation(void) {
     lfm_engine_free(e);
 }
 
+/* ---------- DSpark synthetic GGUF writer + tests ---------- */
+
+static void wr_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void wr_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void wr_f32(FILE *f, float v) { fwrite(&v, 4, 1, f); }
+static void wr_str(FILE *f, const char *s) {
+    uint64_t n = strlen(s);
+    wr_u64(f, n);
+    fwrite(s, 1, (size_t)n, f);
+}
+static void wr_kv_str(FILE *f, const char *k, const char *v) {
+    wr_str(f, k); wr_u32(f, 8); wr_str(f, v);
+}
+static void wr_kv_u32(FILE *f, const char *k, uint32_t v) {
+    wr_str(f, k); wr_u32(f, 4); wr_u32(f, v);
+}
+static void wr_kv_f32(FILE *f, const char *k, float v) {
+    wr_str(f, k); wr_u32(f, 6); wr_f32(f, v);
+}
+static void wr_kv_bool(FILE *f, const char *k, uint8_t v) {
+    wr_str(f, k); wr_u32(f, 7); fwrite(&v, 1, 1, f);
+}
+static void wr_kv_i32_arr(FILE *f, const char *k, const int32_t *a, uint64_t n) {
+    wr_str(f, k); wr_u32(f, 9); wr_u32(f, 5); wr_u64(f, n);
+    for (uint64_t i = 0; i < n; i++) fwrite(&a[i], 4, 1, f);
+}
+static void wr_kv_bool_arr(FILE *f, const char *k, const uint8_t *a, uint64_t n) {
+    wr_str(f, k); wr_u32(f, 9); wr_u32(f, 7); wr_u64(f, n);
+    fwrite(a, 1, (size_t)n, f);
+}
+
+typedef struct {
+    char name[96];
+    int nd;
+    int64_t ne[2];
+    size_t nfloats;
+    uint64_t off;
+} dspark_tinfo;
+
+static int write_synth_dspark_gguf_tl(const char *path, int E, int FF, int H, int KV, int D,
+                                      int n_layer, int blk_sz, int n_vocab, int rank,
+                                      int tl0, int tl1) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+
+    dspark_tinfo ts[64];
+    int nt = 0;
+    uint64_t off = 0;
+    #define ADD_T(nm, ndims, d0, d1) do { \
+        snprintf(ts[nt].name, sizeof(ts[nt].name), "%s", (nm)); \
+        ts[nt].nd = (ndims); ts[nt].ne[0] = (d0); ts[nt].ne[1] = (d1); \
+        ts[nt].nfloats = (size_t)(d0) * (size_t)((ndims) == 2 ? (d1) : 1); \
+        ts[nt].off = off; \
+        off += ((ts[nt].nfloats * 4 + 31) / 32) * 32; \
+        nt++; \
+    } while (0)
+
+    ADD_T("token_embd_norm.weight", 1, E, 1);
+    ADD_T("mask_embd.weight", 2, E, blk_sz - 1);
+    ADD_T("output_norm.weight", 1, E, 1);
+    ADD_T("markov_ctx_mix.weight", 1, 2, 1);
+    ADD_T("markov_ctx_norm.weight", 1, E, 1);
+    ADD_T("joint_proj.weight", 2, 2 * E + 2 * rank, 3 * rank);
+    ADD_T("joint_proj.bias", 1, 3 * rank, 1);
+    ADD_T("markov_w1.weight", 2, rank, n_vocab);
+    ADD_T("markov_w2.weight", 2, rank, n_vocab);
+    ADD_T("markov_w2.bias", 1, n_vocab, 1);
+
+    for (int l = 0; l < n_layer; l++) {
+        char nm[96];
+        snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", l); ADD_T(nm, 1, E, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_q_norm.weight", l); ADD_T(nm, 1, D, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k_norm.weight", l); ADD_T(nm, 1, D, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", l); ADD_T(nm, 1, E, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.ctx_mix.weight", l); ADD_T(nm, 1, 2, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.ctx_norm.weight", l); ADD_T(nm, 1, E, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k_ctx_norm.weight", l); ADD_T(nm, 1, D, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", l); ADD_T(nm, 2, E, H * D);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", l); ADD_T(nm, 2, E, KV * D);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight", l); ADD_T(nm, 2, E, KV * D);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", l); ADD_T(nm, 2, H * D, E);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k_ctx.weight", l); ADD_T(nm, 2, E, KV * D);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_v_ctx.weight", l); ADD_T(nm, 2, E, KV * D);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", l); ADD_T(nm, 2, E, FF);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", l); ADD_T(nm, 2, E, FF);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", l); ADD_T(nm, 2, FF, E);
+    }
+    #undef ADD_T
+
+    fwrite("GGUF", 1, 4, f);
+    wr_u32(f, 3);
+    wr_u64(f, (uint64_t)nt);
+    wr_u64(f, 18);
+
+    wr_kv_str(f, "general.architecture", "dflash");
+    wr_kv_u32(f, "dflash.block_count", (uint32_t)n_layer);
+    wr_kv_u32(f, "dflash.embedding_length", (uint32_t)E);
+    wr_kv_u32(f, "dflash.feed_forward_length", (uint32_t)FF);
+    wr_kv_u32(f, "dflash.attention.head_count", (uint32_t)H);
+    wr_kv_u32(f, "dflash.attention.head_count_kv", (uint32_t)KV);
+    wr_kv_u32(f, "dflash.attention.key_length", (uint32_t)D);
+    wr_kv_u32(f, "dflash.attention.value_length", (uint32_t)D);
+    wr_kv_u32(f, "dflash.rope.dimension_count", (uint32_t)D);
+    wr_kv_f32(f, "dflash.rope.freq_base", 1000000.0f);
+    wr_kv_f32(f, "dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+    wr_kv_u32(f, "dflash.attention.sliding_window", 16);
+    uint8_t swa_pat[2] = { 1, 0 };
+    wr_kv_bool_arr(f, "dflash.attention.sliding_window_pattern", swa_pat, 2);
+    wr_kv_f32(f, "dflash.final_logit_softcapping", 30.0f);
+    wr_kv_u32(f, "dflash.block_size", (uint32_t)blk_sz);
+    int32_t tl[2] = { tl0, tl1 };
+    wr_kv_i32_arr(f, "dflash.target_layers", tl, 2);
+    wr_kv_bool(f, "dflash.sample_from_anchor", 0);
+    wr_kv_bool(f, "dflash.has_markov_context", 1);
+
+    for (int i = 0; i < nt; i++) {
+        wr_str(f, ts[i].name);
+        wr_u32(f, (uint32_t)ts[i].nd);
+        wr_u64(f, (uint64_t)ts[i].ne[0]);
+        if (ts[i].nd == 2) wr_u64(f, (uint64_t)ts[i].ne[1]);
+        wr_u32(f, 0); /* GT_F32 */
+        wr_u64(f, ts[i].off);
+    }
+
+    long pos = ftell(f);
+    long pad = ((pos + 31) / 32) * 32 - pos;
+    for (long p = 0; p < pad; p++) fputc(0, f);
+
+    uint32_t rng = 0x12345678u;
+    for (int i = 0; i < nt; i++) {
+        int is_norm = strstr(ts[i].name, "norm") != NULL || strstr(ts[i].name, "mix") != NULL;
+        for (size_t k = 0; k < ts[i].nfloats; k++) {
+            rng = rng * 1664525u + 1013904223u;
+            float val = is_norm ? 1.0f : (((float)(rng >> 8) / 16777216.0f) - 0.5f) * 0.05f;
+            wr_f32(f, val);
+        }
+        size_t rem = ((ts[i].nfloats * 4 + 31) / 32) * 32 - ts[i].nfloats * 4;
+        for (size_t p = 0; p < rem; p++) fputc(0, f);
+    }
+    fclose(f);
+    return 0;
+}
+
+static void test_dspark_real_gguf_load(void) {
+    char err[256] = { 0 };
+    CHECK(lfm_dspark_load("build/nonexistent-dspark.gguf", err, sizeof err) == NULL);
+    CHECK(err[0] != '\0');
+
+    const char *real_path = "/home/aziis98/.cache/huggingface/hub/models--unsloth--Inkling-2-Mini-GGUF/snapshots/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0.gguf";
+    struct stat st;
+    if (stat(real_path, &st) != 0) return;
+
+    lfm_dspark_model *dm = lfm_dspark_load(real_path, err, sizeof err);
+    CHECK_MSG(dm != NULL, "failed to load real DSpark GGUF: %s", err);
+    if (!dm) return;
+    CHECK(dm->n_layer == 3);
+    CHECK(dm->n_embd == 2304);
+    CHECK(dm->n_ff == 9216);
+    CHECK(dm->n_head == 24);
+    CHECK(dm->n_kv_head == 8);
+    CHECK(dm->head_dim == 128);
+    CHECK(dm->block_size == 8);
+    CHECK(dm->n_target_layers == 4);
+    CHECK(dm->target_layers[0] == 5 && dm->target_layers[1] == 23 &&
+          dm->target_layers[2] == 41 && dm->target_layers[3] == 48);
+    CHECK(dm->has_markov_context == 1);
+    CHECK(dm->n_vocab == 200058);
+    CHECK(dm->markov_rank == 256);
+
+    lfm_dspark_state *ds = lfm_dspark_state_new(dm, 128);
+    CHECK(ds != NULL);
+    lfm_dspark_state_free(ds);
+    lfm_dspark_free(dm);
+}
+
+static void test_dspark_synthetic_draft_and_rollback(void) {
+    const char *dpath = "build/test-dspark.gguf";
+    const int E = M.cfg.n_embd;
+    CHECK(write_synth_dspark_gguf_tl(dpath, E, E * 2, 4, 2, E / 4, 2, 4, V, 16, 0, 1) == 0);
+
+    char err[256] = { 0 };
+    lfm_dspark_model *dm = lfm_dspark_load(dpath, err, sizeof err);
+    CHECK_MSG(dm != NULL, "synth dspark load failed: %s", err);
+    if (!dm) { remove(dpath); return; }
+
+    lfm_engine *e = lfm_engine_new(&M, 2, 64, 0);
+    lfm_session *s = lfm_session_new(e, 128);
+    CHECK(lfm_session_attach_dspark(s, dm) == 0);
+    CHECK(lfm_session_has_dspark(s) == 1);
+    CHECK(lfm_dspark_default_draft(s) == 3);
+
+    int32_t prefix[] = { 10, 20, 30 };
+    float lg[V];
+    CHECK(lfm_forward(s, prefix, 3, lg) == 0);
+
+    /* Inject synthetic target hidden states for 3 committed tokens */
+    float *feats = malloc((size_t)3 * 2 * (size_t)E * sizeof(float));
+    for (int i = 0; i < 3 * 2 * E; i++) feats[i] = 0.01f * (float)((i % 17) - 8);
+    CHECK(lfm_dspark_ingest_hidden(s, feats, 3, 0) == 0);
+
+    int32_t drafts1[4] = { -1, -1, -1, -1 };
+    int32_t drafts2[4] = { -1, -1, -1, -1 };
+    int K1 = lfm_dspark_draft(s, 30, 3, drafts1);
+    CHECK(K1 == 3);
+    for (int i = 0; i < K1; i++) CHECK(drafts1[i] >= 0 && drafts1[i] < V);
+
+    /* Determinism check */
+    int K2 = lfm_dspark_draft(s, 30, 3, drafts2);
+    CHECK(K2 == 3);
+    CHECK(memcmp(drafts1, drafts2, sizeof(int32_t) * 3) == 0);
+
+    /* Advance + rollback must restore identical draft tokens */
+    int32_t extra[] = { 40, 50 };
+    CHECK(lfm_forward(s, extra, 2, lg) == 0);
+    CHECK(lfm_dspark_ingest_hidden(s, feats, 2, 3) == 0);
+    lfm_session_rollback(s, 3, NULL);
+
+    memset(drafts2, -1, sizeof(drafts2));
+    K2 = lfm_dspark_draft(s, 30, 3, drafts2);
+    CHECK(K2 == 3);
+    CHECK(memcmp(drafts1, drafts2, sizeof(int32_t) * 3) == 0);
+
+    free(feats);
+    lfm_session_free(s);
+    lfm_engine_free(e);
+    lfm_dspark_free(dm);
+    remove(dpath);
+}
+
+static void test_dspark_inkling2_loop_tapping(void) {
+    const char *ipath = "build/test-ink-loop.gguf";
+    const char *dpath = "build/test-dspark-ink.gguf";
+    char err[256] = { 0 };
+    CHECK(synth_write_inkling2(ipath, 42, 1, err, sizeof err) == 0);
+    lfm_model mi;
+    CHECK_MSG(lfm_model_open(&mi, ipath, err, sizeof err) == 0, "open inkling2_loop: %s", err);
+    CHECK(mi.cfg.arch == ARCH_INKLING2_LOOP);
+
+    const int E = mi.cfg.n_embd, V_ink = mi.cfg.n_vocab, NL = mi.cfg.n_layer;
+    CHECK(write_synth_dspark_gguf_tl(dpath, E, E * 2, 4, 2, E / 4, 2, 4, V_ink, 16, 1, NL) == 0);
+    lfm_dspark_model *dm = lfm_dspark_load(dpath, err, sizeof err);
+    CHECK_MSG(dm != NULL, "dspark ink load: %s", err);
+
+    lfm_engine *e = lfm_engine_new(&mi, 2, 64, 0);
+    lfm_session *s = lfm_session_new(e, 128);
+    CHECK(lfm_session_attach_dspark(s, dm) == 0);
+
+    int32_t prefix[] = { 3, 7, 11 };
+    float *lg = malloc((size_t)V_ink * sizeof(float));
+    float *spec_lg = malloc((size_t)4 * V_ink * sizeof(float));
+    CHECK(lfm_forward(s, prefix, 3, lg) == 0);
+    CHECK(s->dspark->pos == 3);
+
+    int32_t drafts[4] = { 0 };
+    int K = lfm_dspark_draft(s, 11, 3, drafts);
+    CHECK(K == 3);
+
+    int32_t batch[4] = { 11, drafts[0], drafts[1], drafts[2] };
+    CHECK(lfm_forward_spec(s, batch, 4, spec_lg, NULL) == 0);
+    lfm_session_rollback(s, 5, NULL);
+    lfm_dspark_on_accept(s, 2);
+    CHECK(s->dspark->pos == 5);
+
+    int32_t drafts2[4] = { 0 };
+    CHECK(lfm_dspark_draft(s, drafts[0], 3, drafts2) == 3);
+
+    free(lg);
+    free(spec_lg);
+    lfm_session_free(s);
+    lfm_engine_free(e);
+    lfm_dspark_free(dm);
+    lfm_model_close(&mi);
+    remove(dpath);
+    remove(ipath);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -249,6 +527,9 @@ int main(void) {
     test_forward_spec_logits();
     test_rollback_conv_exactness();
     test_spec_greedy_generation();
+    test_dspark_real_gguf_load();
+    test_dspark_synthetic_draft_and_rollback();
+    test_dspark_inkling2_loop_tapping();
     lfm_model_close(&M);
     remove(PATH);
     DONE("test_spec");

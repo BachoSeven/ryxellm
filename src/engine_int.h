@@ -124,6 +124,10 @@ struct lfm_session {
     float *mtp_pend_h;         /* [mtp_pend_cap * E_trunk] buffered hidden states */
     int mtp_pend_n, mtp_pend_cap;
     float *mtp_logits;         /* [n_vocab] reusable draft logits buffer */
+    /* Speculative DSpark runtime state */
+    struct lfm_dspark_state *dspark;
+    int dspark_tap_pos0;       /* pos0 of the most recent tapped chunk/verify */
+    int dspark_tap_n;          /* number of tapped tokens in dspark->tap_buf */
 };
 
 struct lfm_ckpt {
@@ -161,7 +165,13 @@ typedef struct {
     int head_type;
     const float *head_norm;
     int no_had;                /* 1 when active layer weights (e.g. NextN) have had_block == 0 */
+    /* DSpark hidden-state tapping (NULL when inactive) */
+    float *dspark_tap;
+    const int *dspark_target_layers;
+    int dspark_n_taps;
 } fw_t;
+
+int lfm_dspark_ingest_hidden(lfm_session *s, const float *feats, int n_tok, int pos0);
 
 static inline int fw_had_block(const fw_t *f) {
     return (f->m && !f->no_had) ? f->m->had_block : 0;
