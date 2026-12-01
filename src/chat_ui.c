@@ -3024,7 +3024,7 @@ static void chat_load_sys_cb(void *user, int cur_layer, int n_layers) {
 static void chat_sync_spec_windows(const lfm_model *m, const lfm_session *s, const opts *o,
                                    chat_state *cs, int *max_mtp_out, int *ngram_out,
                                    int *max_draft_out, int *max_verify_out) {
-    int max_mtp = cs->dspark ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s))
+    int max_mtp = cs->dspark ? (o->dspark_draft > 0 ? o->dspark_draft : lfm_dspark_default_draft(s))
                              : (cs->mtp ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0);
     if (cs->dspark && cs->mtp) {
         int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
@@ -3147,7 +3147,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     chat_ckpt_entry *history = NULL;
     int n_hist = 0, cap_hist = 0;
 
-    int max_mtp = dspark_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s))
+    int max_mtp = dspark_on ? (o->dspark_draft > 0 ? o->dspark_draft : lfm_dspark_default_draft(s))
                           : (mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0);
     if (dspark_on && mtp_on) {
         int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);

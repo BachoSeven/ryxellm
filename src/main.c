@@ -132,6 +132,7 @@ static void usage_run(FILE *f) {
         "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
         "      --dspark, --no-dspark Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
         "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
+        "      --dspark-draft INT    Max DSpark draft tokens; 0 = model default (default: 0)\n"
         "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n");
 }
 
@@ -183,6 +184,7 @@ static void usage_chat(FILE *f) {
         "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
         "      --dspark, --no-dspark Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
         "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
+        "      --dspark-draft INT    Max DSpark draft tokens; 0 = model default (default: 0)\n"
         "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n\n"
         "REPL Slash Commands:\n"
         "  /reset, /clear       Clear conversation history back to system prompt\n"
@@ -228,6 +230,7 @@ static void usage_serve(FILE *f) {
         "      --mtp-p-min FLOAT       Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
         "      --dspark, --no-dspark   Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
         "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
+        "      --dspark-draft INT      Max DSpark draft tokens; 0 = model default (default: 0)\n"
         "      --profile, --no-profile Print decode-only phase timings per request (default: off)\n\n"
         "Default Sampling Options:\n"
         "      --temp inherit|off|FLOAT            Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
@@ -513,6 +516,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .mtp = 0,
         .mtp_explicit = 0,
         .mtp_draft = 0,
+        .dspark_draft = 0,
         .mtp_p_min = -1.0f,
         .mtp_file = NULL
     };
@@ -673,6 +677,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--dspark")) { int b = parse_bool(v); o->dspark = b; o->dspark_explicit = b; }
         else if (!strcmp(opt, "--no-dspark")) { int b = !parse_bool(v); o->dspark = b; o->dspark_explicit = b; if (!b) o->dspark_file = NULL; }
         else if (!strcmp(opt, "--dspark-path") || !strcmp(opt, "--dspark-file")) { o->dspark_file = v; o->dspark = 1; o->dspark_explicit = 1; }
+        else if (!strcmp(opt, "--dspark-draft")) o->dspark_draft = atoi(v);
         else if (!strcmp(opt, "--tools")) {
             int flags = 0;
             const char *p = v;
@@ -1023,6 +1028,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         .mtp_p_min = o->mtp_p_min,
         .dspark = dspark_on,
         .dspark_explicit = o->dspark_explicit,
+        .dspark_draft = o->dspark_draft,
         .profile = o->profile,
         .mtp_file = mtp_file,
         .dspark_file = dspark_file
@@ -1188,7 +1194,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     float *conv_snaps = NULL;
     size_t conv_bytes = 0;
     int spec_alloc_slots = 0;
-    int max_mtp = dspark_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_dspark_default_draft(s))
+    int max_mtp = dspark_on ? (o->dspark_draft > 0 ? o->dspark_draft : lfm_dspark_default_draft(s))
                           : (mtp_on ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0);
     if (dspark_on && mtp_on) {
         int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);

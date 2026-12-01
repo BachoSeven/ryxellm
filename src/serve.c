@@ -234,7 +234,7 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
             lfm_dspark_free(srv->dspark_m);
             srv->dspark_m = NULL;
         } else {
-            int max_ds = cfg->mtp_draft > 0 ? cfg->mtp_draft : lfm_dspark_default_draft(srv->s);
+            int max_ds = cfg->dspark_draft > 0 ? cfg->dspark_draft : lfm_dspark_default_draft(srv->s);
             if (max_ds > 15) max_ds = 15;
             if (max_ds > 0) {
                 size_t cb = lfm_session_conv_bytes(srv->s);
