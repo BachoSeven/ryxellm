@@ -1980,15 +1980,17 @@ int lfm_gpu_ink_attn_flash(lfm_gpu *g, const float *q, int ld_q, const void *kc,
 }
 
 int lfm_gpu_ink_situ_f16(lfm_gpu *g, const float *gu, void *dst_f16,
-                         int n_pairs, int FF, float beta, float linear_beta) {
+                         const float *pair_scales, int n_pairs, int FF,
+                         float beta, float linear_beta) {
     if (!g || !g->krn_ink_situ || n_pairs < 1) return -1;
     int32_t np = n_pairs, ff = FF;
     g_ze.KernelSetArgumentValue(g->krn_ink_situ, 0, sizeof(void *), &gu);
     g_ze.KernelSetArgumentValue(g->krn_ink_situ, 1, sizeof(void *), &dst_f16);
-    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 2, sizeof(np), &np);
-    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 3, sizeof(ff), &ff);
-    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 4, sizeof(beta), &beta);
-    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 5, sizeof(linear_beta), &linear_beta);
+    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 2, sizeof(void *), &pair_scales);
+    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 3, sizeof(np), &np);
+    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 4, sizeof(ff), &ff);
+    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 5, sizeof(beta), &beta);
+    g_ze.KernelSetArgumentValue(g->krn_ink_situ, 6, sizeof(linear_beta), &linear_beta);
     ze_group_count_t gc = { (uint32_t)((FF + 63) / 64), (uint32_t)n_pairs, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_ink_situ, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
@@ -2612,8 +2614,9 @@ int lfm_gpu_ink_attn_flash(lfm_gpu *g, const float *q, int ld_q, const void *kc,
     return -1;
 }
 int lfm_gpu_ink_situ_f16(lfm_gpu *g, const float *gu, void *dst_f16,
-                         int n_pairs, int FF, float beta, float linear_beta) {
-    (void)g; (void)gu; (void)dst_f16; (void)n_pairs; (void)FF; (void)beta; (void)linear_beta;
+                         const float *pair_scales, int n_pairs, int FF,
+                         float beta, float linear_beta) {
+    (void)g; (void)gu; (void)dst_f16; (void)pair_scales; (void)n_pairs; (void)FF; (void)beta; (void)linear_beta;
     return -1;
 }
 int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,

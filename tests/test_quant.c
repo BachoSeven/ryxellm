@@ -2247,12 +2247,36 @@ static void test_nvfp4_kernels(void) {
     }
 }
 
+static void test_bf16_q8_0(void) {
+    enum { N = 128 };
+    uint16_t bf16[N];
+    float f_ref[N], f_deq[N], f_q8[N];
+    for (int i = 0; i < N; i++) {
+        float v = ((i % 17) - 8) * 0.125f;
+        uint32_t u;
+        memcpy(&u, &v, 4);
+        bf16[i] = (uint16_t)(u >> 16);
+        u = (uint32_t)bf16[i] << 16;
+        memcpy(&f_ref[i], &u, 4);
+    }
+    quant_dequant_row(GT_BF16, bf16, f_deq, N);
+    for (int i = 0; i < N; i++) CHECK(f_deq[i] == f_ref[i]);
+
+    block_q8_0 q8[N / QK];
+    quantize_row_q8_0(f_deq, q8, N);
+    dequant_row_q8_0(q8, f_q8, N);
+    for (int i = 0; i < N; i++) {
+        CHECK_MSG(fabsf(f_q8[i] - f_ref[i]) < 0.02f, "bf16->q8_0 roundtrip i=%d got=%g ref=%g", i, f_q8[i], f_ref[i]);
+    }
+}
+
 int main(void) {
     test_ffn_fused(); test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
     test_small_batch_q4();
     test_q8_0_kernels(); test_q4_1_kernels(); test_q5_K_kernels(); test_gpu_quant_parity();
     test_iq4_nl_kernels(); test_dot2xN_q8_0_q8();
     test_nvfp4_kernels();
+    test_bf16_q8_0();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     test_ptq1_0(); test_ptq1_0_repack();
     DONE("test_quant");

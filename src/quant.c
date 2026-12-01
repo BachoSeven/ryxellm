@@ -333,6 +333,7 @@ void quant_dequant_row(int type, const void *x, float *y, int n) {
     switch (type) {
     case GT_F32:    memcpy(y, x, (size_t)n * sizeof(float)); break;
     case GT_F16:    for (int i = 0; i < n; i++) y[i] = lf_f16_to_f32(((const uint16_t *)x)[i]); break;
+    case GT_BF16:   for (int i = 0; i < n; i++) { uint32_t u = (uint32_t)((const uint16_t *)x)[i] << 16; float v; memcpy(&v, &u, 4); y[i] = v; } break;
     case GT_Q4_0:   dequant_row_q4_0((const block_q4_0 *)x, y, n); break;
     case GT_Q4_1:   dequant_row_q4_1((const block_q4_1 *)x, y, n); break;
     case GT_Q8_0:   dequant_row_q8_0((const block_q8_0 *)x, y, n); break;
@@ -1851,6 +1852,27 @@ void dot4_q8_0_q8(int nb, const block_q8_0 *w, int stride, const block_q8 *a, fl
     for (int r = 0; r < 4; r++) out[r] = dot_q8_0_q8_ref(nb, w + (size_t)r * stride, a);
 }
 #endif
+
+void quantize_row_q8_0(const float *x, block_q8_0 *y, int n) {
+    int nb = n / QK;
+    for (int b = 0; b < nb; b++) {
+        const float *p = x + (size_t)b * QK;
+        float amax = 0.0f;
+        for (int j = 0; j < QK; j++) {
+            float a = fabsf(p[j]);
+            if (a > amax) amax = a;
+        }
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        y[b].d = lf_f32_to_f16(d);
+        for (int j = 0; j < QK; j++) {
+            int v = (int)lrintf(p[j] * id);
+            if (v > 127) v = 127;
+            else if (v < -128) v = -128;
+            y[b].qs[j] = (int8_t)v;
+        }
+    }
+}
 
 void dequant_row_q8_0(const block_q8_0 *x, float *y, int n) {
     int nb = n / QK;

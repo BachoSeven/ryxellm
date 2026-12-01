@@ -173,6 +173,7 @@ float dot_q4_0_f32(int nb, const block_q4_0 *w, const float *a);
 void  dot4_q4_0_f32(int nb, const block_q4_0 *w, int stride, const float *a, float out[4]);
 
 /* Q8_0 weights x Q8 / f32 activations (vision encoder + Q8_0 LLM weights) */
+void  quantize_row_q8_0(const float *x, block_q8_0 *y, int n);
 void  dequant_row_q8_0(const block_q8_0 *x, float *y, int n);
 float dot_q8_0_q8(int nb, const block_q8_0 *w, const block_q8 *a);
 void  dot4_q8_0_q8(int nb, const block_q8_0 *w, int stride, const block_q8 *a, float out[4]);

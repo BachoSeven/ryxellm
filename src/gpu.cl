@@ -6168,13 +6168,15 @@ __kernel void attn_flash_rel_xmx_d128(
 __kernel void inkling_situ_f16(
     __global const float * restrict gu,
     __global half * restrict dst_f16,
+    __global const float * restrict pair_scales,
     int n_pairs, int FF, float beta, float linear_beta)
 {
     const int i = (int)get_group_id(0) * 64 + (int)get_local_id(0);
     const int p = (int)get_group_id(1);
     if (i >= FF || p >= n_pairs) return;
-    float g = gu[(size_t)p * 2 * FF + i];
-    float u = gu[(size_t)p * 2 * FF + FF + i];
+    float sc = pair_scales ? pair_scales[p] : 1.0f;
+    float g = gu[(size_t)p * 2 * FF + i] * sc;
+    float u = gu[(size_t)p * 2 * FF + FF + i] * sc;
     float act = beta * tanh(g / beta) * (1.0f / (1.0f + exp(-g)));
     if (linear_beta > 0.0f) u = linear_beta * tanh(u / linear_beta);
     dst_f16[(size_t)p * FF + i] = (half)(act * u);

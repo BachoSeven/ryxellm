@@ -240,7 +240,8 @@ int lfm_gpu_ink_attn_flash(lfm_gpu *g, const float *q, int ld_q, const void *kc,
                            int pos0, int win, int cap_a, float scale,
                            int n_tok, int H, int KV, int D);
 int lfm_gpu_ink_situ_f16(lfm_gpu *g, const float *gu, void *dst_f16,
-                         int n_pairs, int FF, float beta, float linear_beta);
+                         const float *pair_scales, int n_pairs, int FF,
+                         float beta, float linear_beta);
 int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
                                 const int32_t *tok_batch_slot, const float *weights,
                                 int n_tok, int K, int E, int zero_init);

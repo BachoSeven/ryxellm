@@ -2771,6 +2771,7 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
         for (int idx = lo; idx < hi; idx++) {
             int k = idx / nb_ff, blk = idx % nb_ff;
             int exp_id = j->ids_tmp[k];
+            const float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
             const uint8_t *ew = (const uint8_t *)gu->w + (size_t)exp_id * gu->expert_bytes;
             int r0 = blk * QK;
             float act[QK];
@@ -2779,8 +2780,8 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
                 for (int r = 0; r < QK; r++) {
                     quant_dequant_row(gu->type, ew + (size_t)(r0 + r) * rb, tmp_g, E);
                     quant_dequant_row(gu->type, ew + (size_t)(FF + r0 + r) * rb, tmp_u, E);
-                    float g = dot_f32(tmp_g, j->x_norm, E);
-                    float u = dot_f32(tmp_u, j->x_norm, E);
+                    float g = dot_f32(tmp_g, j->x_norm, E) * g_scale;
+                    float u = dot_f32(tmp_u, j->x_norm, E) * g_scale;
                     act[r] = situ_act(g, u, beta, lb);
                 }
                 memcpy(j->h_tmp + (size_t)k * FF + r0, act, QK * sizeof(float));
@@ -2790,7 +2791,7 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
                     moe_dot4_q8(gu->type, nb_e, ew + (size_t)(r0 + r) * rb, aq, g);
                     moe_dot4_q8(gu->type, nb_e, ew + (size_t)(FF + r0 + r) * rb, aq, u);
                     for (int i = 0; i < 4; i++)
-                        act[r + i] = situ_act(g[i], u[i], beta, lb);
+                        act[r + i] = situ_act(g[i] * g_scale, u[i] * g_scale, beta, lb);
                 }
                 quantize_q8(act, j->hq_tmp + (size_t)k * nb_ff + blk, QK);
             }
@@ -2812,7 +2813,7 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
             float acc[4] = { 0 };
             for (int k = 0; k < K; k++) {
                 int exp_id = j->ids_tmp[k];
-                float w = j->weights_tmp[k];
+                float w = j->weights_tmp[k] * (dn->scale ? dn->scale[exp_id] : 1.0f);
                 const uint8_t *ew = (const uint8_t *)dn->w + (size_t)exp_id * dn->expert_bytes + (size_t)r * rb;
                 float o[4];
                 if (f->e->fp16) {
@@ -2832,7 +2833,7 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
             float acc = 0.0f;
             for (int k = 0; k < K; k++) {
                 int exp_id = j->ids_tmp[k];
-                float w = j->weights_tmp[k];
+                float w = j->weights_tmp[k] * (dn->scale ? dn->scale[exp_id] : 1.0f);
                 const uint8_t *ew = (const uint8_t *)dn->w + (size_t)exp_id * dn->expert_bytes + (size_t)r * rb;
                 float o = 0.0f;
                 if (f->e->fp16) {
@@ -2862,6 +2863,7 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
     while (pool_next(f->e->pool, j->n_active, 1, &lo, &hi)) {
         for (int ai = lo; ai < hi; ai++) {
             int exp_id = j->active_exps[ai];
+            const float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
             int off = j->exp_off[exp_id], cnt = j->exp_cnt[exp_id];
             const uint8_t *ew = (const uint8_t *)gu->w + (size_t)exp_id * gu->expert_bytes;
             for (int p = 0; p < cnt; p += 6) {
@@ -2909,7 +2911,8 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
                         int pk = j->pair_list[off + p + u];
                         float act[4096];
                         for (int r = 0; r < FF; r++)
-                            act[r] = situ_act(g_buf[(size_t)u * FF + r], u_buf[(size_t)u * FF + r], beta, lb);
+                            act[r] = situ_act(g_buf[(size_t)u * FF + r] * g_scale,
+                                              u_buf[(size_t)u * FF + r] * g_scale, beta, lb);
                         quantize_q8(act, j->hq_tmp + (size_t)pk * nb_ff, FF);
                     }
                 } else {
@@ -2922,7 +2925,8 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
                         for (int r = 0; r < FF; r++) {
                             quant_dequant_row(gu->type, ew + (size_t)r * rb, tmp_g, E);
                             quant_dequant_row(gu->type, ew + (size_t)(FF + r) * rb, tmp_u, E);
-                            hd[r] = situ_act(dot_f32(tmp_g, xn, E), dot_f32(tmp_u, xn, E), beta, lb);
+                            hd[r] = situ_act(dot_f32(tmp_g, xn, E) * g_scale,
+                                             dot_f32(tmp_u, xn, E) * g_scale, beta, lb);
                         }
                     }
                 }
@@ -2951,7 +2955,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
                 for (int k = 0; k < K; k++) {
                     int pk = t * K + k;
                     int exp_id = j->ids_tmp[pk];
-                    float w = j->weights_tmp[pk];
+                    float w = j->weights_tmp[pk] * (dn->scale ? dn->scale[exp_id] : 1.0f);
                     const uint8_t *ew = (const uint8_t *)dn->w + (size_t)exp_id * dn->expert_bytes + (size_t)r * rb;
                     float o[4];
                     if (f->e->fp16) {
@@ -2973,7 +2977,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
                 for (int k = 0; k < K; k++) {
                     int pk = t * K + k;
                     int exp_id = j->ids_tmp[pk];
-                    float w = j->weights_tmp[pk];
+                    float w = j->weights_tmp[pk] * (dn->scale ? dn->scale[exp_id] : 1.0f);
                     const uint8_t *ew = (const uint8_t *)dn->w + (size_t)exp_id * dn->expert_bytes + (size_t)r * rb;
                     float o = 0.0f;
                     if (f->e->fp16) {

@@ -50,7 +50,7 @@ static const gguf_tensor *want(const gguf_tensor *t, int n, int l, const char *s
 }
 
 static int is_supported_linear_type(int type) {
-    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q5_K || type == GT_Q8_0 || type == GT_NVFP4;
+    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q5_K || type == GT_Q8_0 || type == GT_NVFP4 || type == GT_BF16;
 }
 
 static const gguf_tensor *want3d(const gguf_tensor *t, int n, int l, const char *suffix, int type,
@@ -231,6 +231,11 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
             const gguf_tensor *dn = find(t, n, nm);
             int dn_ty = (dn && (dn->type == GT_IQ4_NL || is_supported_linear_type(dn->type))) ? dn->type : GT_IQ4_NL;
             if (!want3d(t, n, l, "ffn_down_exps.weight", dn_ty, c->n_ff_exp, E, c->n_expert, err, cap)) return 1;
+
+            snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.scale", l);
+            if (find(t, n, nm) && !want(t, n, l, "ffn_gate_up_exps.scale", GT_F32, c->n_expert, 0, err, cap)) return 1;
+            snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.scale", l);
+            if (find(t, n, nm) && !want(t, n, l, "ffn_down_exps.scale", GT_F32, c->n_expert, 0, err, cap)) return 1;
 
             if (c->arch == ARCH_INKLING2_LOOP && l >= c->loop_start && l < c->loop_end) {
                 const int rank = c->loop_gate_rank;
@@ -636,7 +641,8 @@ static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, s
     size_t nb = (size_t)(qm->in / QK);
     if (f16_per_fg) *f16_per_fg = nb * 128;
     switch (qm->type) {
-    case GT_Q8_0:   *qs_per_g = nb * 256; *d_per_g = nb * 8;        break;
+    case GT_Q8_0:
+    case GT_BF16:   *qs_per_g = nb * 256; *d_per_g = nb * 8;        break;
     case GT_Q4_1:   *qs_per_g = nb * 128; *d_per_g = nb * 16;       break;
     case GT_Q5_K:   *qs_per_g = nb * 160; *d_per_g = nb * 10;       break;
     case GT_PTQ1_0: *qs_per_g = nb * 64;  *d_per_g = (nb / 4) * 8;  break;
@@ -662,6 +668,26 @@ static void repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, u
         const block_q8_0 *src = (const block_q8_0 *)qm->w + (size_t)row0 * nb;
         repack_q8_0(src, nb, rows, qs, d);
         if (fp16_b) repack_q8_0_f16(src, nb, rows, row0, fp16_b);
+        break;
+    }
+    case GT_BF16: {
+        const uint16_t *src = (const uint16_t *)qm->w + (size_t)row0 * qm->in;
+        block_q8_0 *tmp = malloc((size_t)rows * nb * sizeof(block_q8_0));
+        float *fbuf = malloc((size_t)qm->in * sizeof(float));
+        if (tmp && fbuf) {
+            for (int r = 0; r < rows; r++) {
+                const uint16_t *row_bf16 = src + (size_t)r * qm->in;
+                for (int j = 0; j < qm->in; j++) {
+                    uint32_t u = (uint32_t)row_bf16[j] << 16;
+                    memcpy(&fbuf[j], &u, 4);
+                }
+                quantize_row_q8_0(fbuf, tmp + (size_t)r * nb, qm->in);
+            }
+            repack_q8_0(tmp, nb, rows, qs, d);
+            if (fp16_b) repack_q8_0_f16(tmp, nb, rows, row0, fp16_b);
+        }
+        free(fbuf);
+        free(tmp);
         break;
     }
     case GT_Q4_1: {
@@ -774,6 +800,13 @@ static qexps mk_exps(const gguf_file *g, int l, const char *suffix) {
         e.n_exp = (int)t->ne[2];
         e.type = t->type;
         e.expert_bytes = (size_t)e.out * gguf_row_bytes(e.type, e.in);
+        size_t slen = strlen(suffix);
+        if (slen > 7 && !strcmp(suffix + slen - 7, ".weight")) {
+            char snm[96];
+            snprintf(snm, sizeof snm, "blk.%d.%.*s.scale", l, (int)(slen - 7), suffix);
+            const gguf_tensor *ts = gguf_find_tensor(g, snm);
+            if (ts && ts->type == GT_F32) e.scale = (const float *)ts->data;
+        }
     }
     return e;
 }
@@ -1279,7 +1312,10 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
         }
     }
     LOAD_PROG("repack", tot_grp > 0 ? tot_grp : 1, tot_grp > 0 ? tot_grp : 1);
-    for (int i = 0; i < n_ent; i++) evict_repacked_qmat(g, ent[i].qm, m->embd);
+    for (int i = 0; i < n_ent; i++) {
+        evict_repacked_qmat(g, ent[i].qm, m->embd);
+        if (ent[i].qm->type == GT_BF16) ent[i].qm->type = GT_Q8_0;
+    }
     free(ent);
 
     LOAD_PROG("vectors", 0, 1);
@@ -1300,6 +1336,8 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
                 n_floats += 2 * (size_t)K * KV * D + 2 * (size_t)K * E; /* convs */
                 if (l > 0) n_floats += (size_t)(m->cfg.window[l] > 0 ? 1 : 3) * E; /* attn_res_query */
                 n_floats += 2 * (size_t)E + (size_t)E * NE + (size_t)NE; /* ffn_res_query, ffn_norm, gate_inp, exp_probs_b */
+                if (m->layer[l].ffn_gate_up_exps.scale) n_floats += (size_t)NE;
+                if (m->layer[l].ffn_down_exps.scale) n_floats += (size_t)NE;
                 if (m->cfg.arch == ARCH_INKLING2_LOOP && l >= m->cfg.loop_start && l < m->cfg.loop_end) {
                     n_floats += 4 * (size_t)E + 4 * (4 * (size_t)E * rank);
                 }
@@ -1349,6 +1387,8 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
                     COPY_VEC(y->ffn_norm, E);
                     COPY_VEC(y->ffn_gate_inp, E * NE);
                     COPY_VEC(y->exp_probs_b, NE);
+                    COPY_VEC(y->ffn_gate_up_exps.scale, NE);
+                    COPY_VEC(y->ffn_down_exps.scale, NE);
                     if (m->cfg.arch == ARCH_INKLING2_LOOP && l >= m->cfg.loop_start && l < m->cfg.loop_end) {
                         COPY_VEC(y->loop_msg_query, 4 * E);
                         for (int k = 0; k < 4; k++) {
@@ -1443,7 +1483,10 @@ static int mtp_repack_mats(lfm_mtp *mtp, const gguf_file *g, const void *keep_em
         for (int i = 0; i < n_ent; i++)
             repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
     }
-    for (int i = 0; i < n_ent; i++) evict_repacked_qmat(g, ent[i].qm, keep_emb);
+    for (int i = 0; i < n_ent; i++) {
+        evict_repacked_qmat(g, ent[i].qm, keep_emb);
+        if (ent[i].qm->type == GT_BF16) ent[i].qm->type = GT_Q8_0;
+    }
     free(ent);
     return 0;
 }

@@ -1049,12 +1049,14 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     int max_batch_pairs = n * K < 1024 ? n * K : 1024;
     if (max_batch_pairs < n) max_batch_pairs = n;
 
-    size_t in_bytes   = ((size_t)max_batch_pairs * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
-    size_t gu_bytes   = ((size_t)max_batch_pairs * 2 * FF * sizeof(float) + 63u) & ~(size_t)63u;
-    size_t h_bytes    = ((size_t)max_batch_pairs * FF * sizeof(uint16_t) + 63u) & ~(size_t)63u;
-    size_t dn_bytes   = ((size_t)max_batch_pairs * E * sizeof(float) + 63u) & ~(size_t)63u;
-    size_t slot_bytes = ((size_t)n * K * sizeof(int32_t) + 4095u) & ~(size_t)4095u;
-    size_t scratch_bytes = in_bytes + gu_bytes + h_bytes + dn_bytes + slot_bytes;
+    size_t in_bytes     = ((size_t)max_batch_pairs * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t gu_bytes     = ((size_t)max_batch_pairs * 2 * FF * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t h_bytes      = ((size_t)max_batch_pairs * FF * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t dn_bytes     = ((size_t)max_batch_pairs * E * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t pscale_bytes = ((size_t)max_batch_pairs * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t sw_bytes     = ((size_t)n * K * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t slot_bytes   = ((size_t)n * K * sizeof(int32_t) + 4095u) & ~(size_t)4095u;
+    size_t scratch_bytes = in_bytes + gu_bytes + h_bytes + dn_bytes + pscale_bytes + sw_bytes + slot_bytes;
     if (scratch_bytes >= e->moe_stage_bytes) { free(pair_list); return -1; }
 
     uint8_t *base = (uint8_t *)e->moe_stage;
@@ -1062,9 +1064,16 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     float    *moe_gu_out    = (float *)(base + in_bytes);
     uint16_t *moe_h_f16     = (uint16_t *)(base + in_bytes + gu_bytes);
     float    *moe_dn_out    = (float *)(base + in_bytes + gu_bytes + h_bytes);
-    int32_t  *tok_batch_slot = (int32_t *)(base + in_bytes + gu_bytes + h_bytes + dn_bytes);
+    float    *pair_scales   = (float *)(base + in_bytes + gu_bytes + h_bytes + dn_bytes);
+    float    *scaled_weights = (float *)(base + in_bytes + gu_bytes + h_bytes + dn_bytes + pscale_bytes);
+    int32_t  *tok_batch_slot = (int32_t *)(base + in_bytes + gu_bytes + h_bytes + dn_bytes + pscale_bytes + sw_bytes);
     uint8_t  *w_base        = base + scratch_bytes;
     size_t    w_cap         = e->moe_stage_bytes - scratch_bytes;
+
+    for (int pk = 0; pk < n * K; pk++) {
+        float ds = dn->scale ? dn->scale[ws->moe_ids[pk]] : 1.0f;
+        scaled_weights[pk] = ws->moe_weights[pk] * ds;
+    }
 
     size_t ng_gu = (size_t)((2 * FF + 7) / 8), nb_e = (size_t)(E / QK);
     size_t ng_dn = (size_t)((E + 7) / 8), nb_ff = (size_t)(FF / QK);
@@ -1099,10 +1108,12 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
         for (int bi = 0; bi < n_batch; bi++) {
             int exp_id = active_exps[ai + bi];
             int eoff = exp_off[exp_id], cnt = exp_cnt[exp_id];
+            float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
             for (int u = 0; u < cnt; u++) {
                 int pk = pair_list[eoff + u];
                 int t = pk / K;
                 tok_batch_slot[pk] = pair_off + u;
+                pair_scales[pair_off + u] = g_scale;
                 const float *xn = x_norm + (size_t)t * E;
                 uint16_t *dst = moe_in_f16 + (size_t)(pair_off + u) * E;
                 for (int i = 0; i < E; i++) dst[i] = lf_f32_to_f16(xn[i]);
@@ -1119,7 +1130,7 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
             }
             pair_off += cnt;
         }
-        if (lfm_gpu_ink_situ_f16(e->gpu, moe_gu_out, moe_h_f16, batch_pairs, FF,
+        if (lfm_gpu_ink_situ_f16(e->gpu, moe_gu_out, moe_h_f16, pair_scales, batch_pairs, FF,
                                  c->situ_beta, c->situ_linear_beta) != 0) {
             free(pair_list); return -1;
         }
@@ -1133,7 +1144,7 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
             pair_off += cnt;
         }
         if (lfm_gpu_ink_moe_scatter_add(e->gpu, out, moe_dn_out, tok_batch_slot,
-                                        ws->moe_weights, n, K, E, ai == 0 ? 1 : 0) != 0) {
+                                        scaled_weights, n, K, E, ai == 0 ? 1 : 0) != 0) {
             free(pair_list); return -1;
         }
         if (lfm_gpu_sync(e->gpu) != 0) { free(pair_list); return -1; }

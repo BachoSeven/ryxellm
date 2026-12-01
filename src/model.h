@@ -65,7 +65,7 @@ static inline int lfm_layer_phys(const lfm_config *c, int il) {
 }
 
 typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; const int8_t *had_sign; int had_block; } qmat;
-typedef struct { const void *w; int in, out, n_exp, type; size_t expert_bytes; } qexps;
+typedef struct { const void *w; const float *scale; int in, out, n_exp, type; size_t expert_bytes; } qexps;
 
 typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
