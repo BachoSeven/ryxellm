@@ -2024,11 +2024,235 @@ static void test_ptq1_0_repack(void) {
     }
 }
 
+static float ref_ue4m3(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    int exp = (x >> 3) & 0xF;
+    int man = x & 0x7;
+    float raw = (exp == 0) ? ldexpf((float)man, -9) : ldexpf(1.0f + (float)man / 8.0f, exp - 7);
+    return raw * 0.5f;
+}
+
+static void test_nvfp4_kernels(void) {
+    static const int8_t kval[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    CHECK(gguf_type_block(GT_NVFP4) == 64);
+    CHECK(gguf_row_bytes(GT_NVFP4, 64) == 36);
+    CHECK(gguf_row_bytes(GT_NVFP4, 128) == 72);
+    CHECK(gguf_row_bytes(GT_NVFP4, 32) == 0);
+    CHECK(strcmp(gguf_type_name(GT_NVFP4), "NVFP4") == 0);
+
+    /* ue4m3_to_f32 across all 256 byte values */
+    for (int i = 0; i < 256; i++) {
+        float got = ue4m3_to_f32((uint8_t)i);
+        float exp = ref_ue4m3((uint8_t)i);
+        CHECK_MSG(memcmp(&got, &exp, 4) == 0, "ue4m3(%d): got=%g exp=%g", i, got, exp);
+    }
+
+    /* dequant_row_nvfp4 & quant_dequant_row */
+    {
+        block_nvfp4 b[2]; float y[128], y2[128];
+        for (int k = 0; k < 2; k++) {
+            for (int s = 0; s < 4; s++) b[k].d[s] = (uint8_t)(0x20 + k * 7 + s * 5);
+            for (int j = 0; j < 32; j++) b[k].qs[j] = (uint8_t)(((j + k) & 15) | (((15 - j + k) & 15) << 4));
+        }
+        dequant_row_nvfp4(b, y, 128);
+        quant_dequant_row(GT_NVFP4, b, y2, 128);
+        CHECK(memcmp(y, y2, sizeof y) == 0);
+        for (int k = 0; k < 2; k++) {
+            for (int s = 0; s < 4; s++) {
+                float d = ue4m3_to_f32(b[k].d[s]);
+                for (int j = 0; j < 8; j++) {
+                    uint8_t q = b[k].qs[s * 8 + j];
+                    CHECK(y[k * 64 + s * 16 + j]     == (float)kval[q & 15] * d);
+                    CHECK(y[k * 64 + s * 16 + j + 8] == (float)kval[q >> 4] * d);
+                }
+            }
+        }
+    }
+
+    /* dot_nvfp4_f32, dot4_nvfp4_f32, dot_nvfp4_q8, dot4_nvfp4_q8, dot2xN_nvfp4_q8 */
+    const int nb64s[] = { 1, 2, 5, 18 };
+    for (unsigned ni = 0; ni < sizeof nb64s / sizeof *nb64s; ni++) {
+        int nb64 = nb64s[ni], nb32 = nb64 * 2;
+        for (int trial = 0; trial < 8; trial++) {
+            block_nvfp4 w[4 * 18]; float xf[18 * 64]; block_q8 a[8 * 36];
+            for (int r = 0; r < 4; r++) {
+                for (int b = 0; b < nb64; b++) {
+                    for (int s = 0; s < 4; s++)
+                        w[r * nb64 + b].d[s] = (uint8_t)(0x18 + ((r * 13 + b * 7 + s * 5 + trial) % 0x48));
+                    for (int j = 0; j < 32; j++)
+                        w[r * nb64 + b].qs[j] = trial == 0 ? 0x00 : trial == 1 ? 0x77 : (uint8_t)rnd64();
+                }
+            }
+            for (int i = 0; i < nb64 * 64; i++) xf[i] = frand() * 1.5f;
+            for (int t = 0; t < 8; t++) {
+                for (int b = 0; b < nb32; b++) {
+                    a[t * nb32 + b].d = frand() * 0.1f;
+                    int sig = 0;
+                    for (int j = 0; j < QK; j++) {
+                        int8_t v = (int8_t)(trial == 0 ? -128 : trial == 1 ? 127 : (int)(rnd64() % 255) - 127);
+                        a[t * nb32 + b].qs[j] = v;
+                        sig += v;
+                    }
+                    a[t * nb32 + b].sigma = (int16_t)sig;
+                }
+            }
+            float wdq[4 * 18 * 64];
+            for (int r = 0; r < 4; r++) dequant_row_nvfp4(w + r * nb64, wdq + r * nb64 * 64, nb64 * 64);
+
+            float out4_f32[4];
+            dot4_nvfp4_f32(nb64, w, nb64, xf, out4_f32);
+            for (int r = 0; r < 4; r++) {
+                double ref = 0;
+                for (int i = 0; i < nb64 * 64; i++) ref += (double)wdq[r * nb64 * 64 + i] * (double)xf[i];
+                float d1 = dot_nvfp4_f32(nb64, w + r * nb64, xf);
+                CHECK_MSG(fabsf(d1 - (float)ref) <= 1e-4f * (fabsf((float)ref) + 1.0f),
+                          "dot_nvfp4_f32 nb64=%d r=%d got=%g ref=%g", nb64, r, d1, (float)ref);
+                CHECK_MSG(fabsf(out4_f32[r] - (float)ref) <= 1e-4f * (fabsf((float)ref) + 1.0f),
+                          "dot4_nvfp4_f32 nb64=%d r=%d got=%g ref=%g", nb64, r, out4_f32[r], (float)ref);
+            }
+
+            float out4_q8[4];
+            dot4_nvfp4_q8(nb64, w, nb64, a, out4_q8);
+            for (int r = 0; r < 4; r++) {
+                double ref = 0;
+                for (int b = 0; b < nb32; b++) {
+                    for (int j = 0; j < QK; j++)
+                        ref += (double)wdq[r * nb64 * 64 + b * QK + j] * (double)(a[b].d * (float)a[b].qs[j]);
+                }
+                float d1 = dot_nvfp4_q8(nb64, w + r * nb64, a);
+                CHECK_MSG(fabsf(d1 - (float)ref) <= 1e-4f * (fabsf((float)ref) + 1.0f),
+                          "dot_nvfp4_q8 nb64=%d r=%d got=%g ref=%g", nb64, r, d1, (float)ref);
+                CHECK_MSG(fabsf(out4_q8[r] - (float)ref) <= 1e-4f * (fabsf((float)ref) + 1.0f),
+                          "dot4_nvfp4_q8 nb64=%d r=%d got=%g ref=%g", nb64, r, out4_q8[r], (float)ref);
+            }
+
+            for (int ntok = 1; ntok <= 6; ntok++) {
+                float out2n[6][2];
+                dot2xN_nvfp4_q8(nb64, w, nb64, a, nb32, ntok, out2n);
+                for (int t = 0; t < ntok; t++) {
+                    for (int r = 0; r < 2; r++) {
+                        float r1 = dot_nvfp4_q8(nb64, w + r * nb64, a + t * nb32);
+                        CHECK_MSG(fabsf(out2n[t][r] - r1) <= 1e-4f * (fabsf(r1) + 1.0f),
+                                  "dot2xN_nvfp4_q8 nb64=%d ntok=%d t=%d r=%d", nb64, ntok, t, r);
+                    }
+                }
+            }
+        }
+    }
+
+    /* repack_nvfp4, dot8_nvfp4, dot16_nvfp4, gemm8_nvfp4, gemm16_nvfp4 (tail rows + n=1,2,3,4,8,17) */
+    {
+        const int nb64 = 4, nb32 = 8, out = 17, max_tok = 17, astride = nb32;
+        const int ntoks[] = { 1, 2, 3, 4, 8, 17 };
+        block_nvfp4 *w = malloc((size_t)out * nb64 * sizeof *w);
+        block_q8 *qa = malloc((size_t)max_tok * astride * sizeof *qa);
+        int groups = (out + 7) / 8;
+        uint8_t *wqs = malloc((size_t)groups * nb32 * 128);
+        uint16_t *wd = malloc((size_t)groups * nb32 * 8 * sizeof(uint16_t));
+        CHECK(w && qa && wqs && wd);
+        for (int r = 0; r < out; r++) {
+            for (int b = 0; b < nb64; b++) {
+                for (int s = 0; s < 4; s++) w[r * nb64 + b].d[s] = (uint8_t)(0x20 + ((r * 5 + b * 3 + s) & 0x3F));
+                for (int j = 0; j < 32; j++) w[r * nb64 + b].qs[j] = (uint8_t)rnd64();
+            }
+        }
+        for (int t = 0; t < max_tok; t++) {
+            for (int b = 0; b < nb32; b++) {
+                qa[t * astride + b].d = frand() * 0.1f;
+                int sig = 0;
+                for (int j = 0; j < QK; j++) {
+                    int8_t v = (int8_t)((int)(rnd64() % 255) - 127);
+                    qa[t * astride + b].qs[j] = v;
+                    sig += v;
+                }
+                qa[t * astride + b].sigma = (int16_t)sig;
+            }
+        }
+        repack_nvfp4(w, nb64, out, wqs, wd);
+
+        const int ldy = 20;
+        float *yg = malloc((size_t)max_tok * ldy * sizeof *yg);
+        CHECK(yg);
+        for (unsigned ti = 0; ti < sizeof ntoks / sizeof *ntoks; ti++) {
+            int ntok = ntoks[ti];
+            for (int g = 0; g < groups; g++) {
+                int take = out - g * 8;
+                if (take > 8) take = 8;
+                gemm8_nvfp4(nb32, wqs + (size_t)g * nb32 * 128, wd + (size_t)g * nb32 * 8,
+                            qa, astride, ntok, yg + g * 8, ldy, 0, take);
+            }
+            for (int t = 0; t < ntok; t++) {
+                for (int r = 0; r < out; r++) {
+                    float ref = dot_nvfp4_q8(nb64, w + (size_t)r * nb64, qa + (size_t)t * astride);
+                    float got = yg[(size_t)t * ldy + r];
+                    CHECK_MSG(fabsf(got - ref) <= 1e-4f * (fabsf(ref) + 1.0f),
+                              "gemm8_nvfp4 ntok=%d t=%d r=%d got=%g ref=%g", ntok, t, r, got, ref);
+                }
+            }
+            gemm16_nvfp4(nb32, wqs, wd, wqs + (size_t)nb32 * 128, wd + (size_t)nb32 * 8,
+                         qa, astride, ntok, yg, ldy);
+            for (int t = 0; t < ntok; t++) {
+                for (int r = 0; r < 16; r++) {
+                    float ref = dot_nvfp4_q8(nb64, w + (size_t)r * nb64, qa + (size_t)t * astride);
+                    float got = yg[(size_t)t * ldy + r];
+                    CHECK_MSG(fabsf(got - ref) <= 1e-4f * (fabsf(ref) + 1.0f),
+                              "gemm16_nvfp4 ntok=%d t=%d r=%d got=%g ref=%g", ntok, t, r, got, ref);
+                }
+            }
+        }
+        free(yg); free(w); free(qa); free(wqs); free(wd);
+    }
+
+    /* GPU XMX gpu_mm_q_f16 NVFP4 parity test (when GPU is available) */
+    lfm_gpu *g = lfm_gpu_available() ? lfm_gpu_new() : NULL;
+    if (g) {
+        enum { K = 256, R = 264, NB64 = K / 64, NB32 = K / 32 };
+        int ig_w = 0, ig_d = 0, ig_a = 0, ig_y = 0;
+        uint8_t  *rqs = lfm_gpu_alloc_host((size_t)((R + 7) / 8) * NB32 * 128, 64, &ig_w);
+        uint16_t *rd  = lfm_gpu_alloc_host((size_t)((R + 7) / 8) * NB32 * 8 * sizeof(uint16_t), 64, &ig_d);
+        uint16_t *ha  = lfm_gpu_alloc_host((size_t)33 * K * sizeof(uint16_t), 64, &ig_a);
+        float    *y_gpu = lfm_gpu_alloc_host((size_t)33 * R * sizeof(float), 64, &ig_y);
+        block_nvfp4 *w_raw = malloc((size_t)R * NB64 * sizeof *w_raw);
+        float *w_ref = malloc((size_t)R * K * sizeof(float));
+        CHECK(rqs && rd && ha && y_gpu && w_raw && w_ref);
+        for (int r = 0; r < R; r++) {
+            for (int b = 0; b < NB64; b++) {
+                for (int s = 0; s < 4; s++) w_raw[r * NB64 + b].d[s] = (uint8_t)(0x24 + ((r * 3 + b * 5 + s) & 0x1F));
+                for (int j = 0; j < 32; j++) w_raw[r * NB64 + b].qs[j] = (uint8_t)rnd64();
+            }
+            dequant_row_nvfp4(w_raw + (size_t)r * NB64, w_ref + (size_t)r * K, K);
+        }
+        for (int t = 0; t < 33; t++)
+            for (int i = 0; i < K; i++) ha[t * K + i] = lf_f32_to_f16(frand() * 0.5f);
+        repack_nvfp4(w_raw, NB64, R, rqs, rd);
+        qmat qm = { .w = w_raw, .qs = rqs, .d = rd, .in = K, .out = R, .type = GT_NVFP4 };
+        mm_task task = { .m = &qm, .y = y_gpu, .ld = R };
+        const int nts[] = { 1, 8, 17, 33 };
+        for (int ni = 0; ni < 4; ni++) {
+            int nt = nts[ni];
+            CHECK_MSG(lfm_gpu_mm_q_f16(g, &task, 1, ha, K, nt) == 0, "gpu_mm_q_f16 NVFP4 nt=%d", nt);
+            for (int t = 0; t < nt; t++) {
+                for (int r = 0; r < R; r++) {
+                    double ref = 0;
+                    for (int i = 0; i < K; i++) ref += (double)w_ref[r * K + i] * lf_f16_to_f32(ha[t * K + i]);
+                    CHECK_MSG(fabsf(y_gpu[t * R + r] - (float)ref) <= 2e-2f * (fabsf((float)ref) + 1.0f),
+                              "gpu_mm_q_f16 NVFP4 nt=%d t=%d r=%d gpu=%g ref=%g", nt, t, r, y_gpu[t * R + r], (float)ref);
+                }
+            }
+        }
+        lfm_gpu_free_host(rqs, ig_w); lfm_gpu_free_host(rd, ig_d);
+        lfm_gpu_free_host(ha, ig_a);   lfm_gpu_free_host(y_gpu, ig_y);
+        free(w_raw); free(w_ref);
+        lfm_gpu_free(g);
+    }
+}
+
 int main(void) {
     test_ffn_fused(); test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
     test_small_batch_q4();
     test_q8_0_kernels(); test_q4_1_kernels(); test_q5_K_kernels(); test_gpu_quant_parity();
     test_iq4_nl_kernels(); test_dot2xN_q8_0_q8();
+    test_nvfp4_kernels();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     test_ptq1_0(); test_ptq1_0_repack();
     DONE("test_quant");

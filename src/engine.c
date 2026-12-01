@@ -984,12 +984,16 @@ static void ink_moe_stage_job(void *c, int tid, int nth) {
             const uint8_t *gu_src = (const uint8_t *)j->gu->w + (size_t)exp_id * j->gu->expert_bytes;
             if (j->gu->type == GT_Q8_0)
                 repack_q8_0((const block_q8_0 *)gu_src, nb_e, 2 * j->FF, gu_qs, gu_d);
+            else if (j->gu->type == GT_NVFP4)
+                repack_nvfp4((const block_nvfp4 *)gu_src, nb_e / 2, 2 * j->FF, gu_qs, gu_d);
             else
                 repack_q4_0((const block_q4_0 *)gu_src, nb_e, 2 * j->FF, gu_qs, gu_d);
 
             const uint8_t *dn_src = (const uint8_t *)j->dn->w + (size_t)exp_id * j->dn->expert_bytes;
             if (j->dn->type == GT_Q8_0)
                 repack_q8_0((const block_q8_0 *)dn_src, nb_ff, j->E, dn_qs, dn_d);
+            else if (j->dn->type == GT_NVFP4)
+                repack_nvfp4((const block_nvfp4 *)dn_src, nb_ff / 2, j->E, dn_qs, dn_d);
             else
                 repack_q4_0((const block_q4_0 *)dn_src, nb_ff, j->E, dn_qs, dn_d);
 
@@ -1006,8 +1010,8 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     const qexps *dn = &f->L->ffn_down_exps;
     const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, n_exp = c->n_expert, K = c->n_expert_used;
 
-    if ((gu->type != GT_IQ4_NL && gu->type != GT_Q8_0 && gu->type != GT_Q4_0) ||
-        (dn->type != GT_IQ4_NL && dn->type != GT_Q8_0 && dn->type != GT_Q4_0))
+    if ((gu->type != GT_IQ4_NL && gu->type != GT_Q8_0 && gu->type != GT_Q4_0 && gu->type != GT_NVFP4) ||
+        (dn->type != GT_IQ4_NL && dn->type != GT_Q8_0 && dn->type != GT_Q4_0 && dn->type != GT_NVFP4))
         return -1;
 
     if (!e->moe_stage) {

@@ -126,6 +126,7 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_silu_mul_f32;
     ze_kernel_handle_t krn_gdn_prep_f32;
     ze_kernel_handle_t krn_iq4_nl_f16_64;
+    ze_kernel_handle_t krn_nvfp4_f16_64;
     ze_kernel_handle_t krn_ptq1_0_f16_64, krn_ptq1_0_f32_64, krn_ptq1_0_64;
     ze_kernel_handle_t krn_ptq1_0_gate_up_had128;
     ze_kernel_handle_t krn_hadamard_f16, krn_hadamard_f16_q8, krn_hadamard128_f16_q8, krn_hadamard_f32;
@@ -341,6 +342,7 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_silu_mul_f32,        "silu_mul_to_f32" },
         { &g->krn_gdn_prep_f32,        "gdn_prep_alpha_beta_f32" },
         { &g->krn_iq4_nl_f16_64,       "gemm_iq4_nl_f16_xmx_slm64" },
+        { &g->krn_nvfp4_f16_64,        "gemm_nvfp4_f16_xmx_slm64" },
         { &g->krn_ptq1_0_f16_64,       "gemm_ptq1_0_f16_xmx_slm64" },
         { &g->krn_ptq1_0_f32_64,       "gemm_ptq1_0_f32_xmx_slm64" },
         { &g->krn_ptq1_0_64,           "gemm_ptq1_0_q8_xmx_slm64" },
@@ -449,6 +451,7 @@ lfm_gpu *lfm_gpu_new(void) {
                        extra_krns[i].dst == &g->krn_q8_f32_64 ||
                        extra_krns[i].dst == &g->krn_q4_f32_gate_up_act_64 ||
                        extra_krns[i].dst == &g->krn_iq4_nl_f16_64 ||
+                       extra_krns[i].dst == &g->krn_nvfp4_f16_64 ||
                        extra_krns[i].dst == &g->krn_ptq1_0_f16_64 ||
                        extra_krns[i].dst == &g->krn_ptq1_0_f32_64 ||
                        extra_krns[i].dst == &g->krn_ptq1_0_64 ||
@@ -563,6 +566,7 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_silu_mul_f32)   g_ze.KernelDestroy(g->krn_silu_mul_f32);
     if (g->krn_gdn_prep_f32)   g_ze.KernelDestroy(g->krn_gdn_prep_f32);
     if (g->krn_iq4_nl_f16_64)  g_ze.KernelDestroy(g->krn_iq4_nl_f16_64);
+    if (g->krn_nvfp4_f16_64)   g_ze.KernelDestroy(g->krn_nvfp4_f16_64);
     if (g->krn_ptq1_0_f16_64)  g_ze.KernelDestroy(g->krn_ptq1_0_f16_64);
     if (g->krn_ptq1_0_f32_64)  g_ze.KernelDestroy(g->krn_ptq1_0_f32_64);
     if (g->krn_ptq1_0_64)      g_ze.KernelDestroy(g->krn_ptq1_0_64);
@@ -1193,6 +1197,7 @@ static int gpu_mm_q_f16_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     else if (type == GT_Q5_K) krn = g->krn_q5_k_f16_64;
     else if (type == GT_Q8_0) krn = g->krn_q8_f16_64;
     else if (type == GT_IQ4_NL) krn = g->krn_iq4_nl_f16_64;
+    else if (type == GT_NVFP4)  krn = g->krn_nvfp4_f16_64;
     else if (type == GT_PTQ1_0) krn = g->krn_ptq1_0_f16_64;
     if (!krn) return -1;
 

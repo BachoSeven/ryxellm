@@ -50,7 +50,7 @@ static const gguf_tensor *want(const gguf_tensor *t, int n, int l, const char *s
 }
 
 static int is_supported_linear_type(int type) {
-    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q5_K || type == GT_Q8_0;
+    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q5_K || type == GT_Q8_0 || type == GT_NVFP4;
 }
 
 static const gguf_tensor *want3d(const gguf_tensor *t, int n, int l, const char *suffix, int type,
@@ -640,6 +640,7 @@ static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, s
     case GT_Q4_1:   *qs_per_g = nb * 128; *d_per_g = nb * 16;       break;
     case GT_Q5_K:   *qs_per_g = nb * 160; *d_per_g = nb * 10;       break;
     case GT_PTQ1_0: *qs_per_g = nb * 64;  *d_per_g = (nb / 4) * 8;  break;
+    case GT_NVFP4:  *qs_per_g = nb * 128; *d_per_g = nb * 8;        break;
     default:        *qs_per_g = nb * 128; *d_per_g = nb * 8;        break; /* GT_Q4_0 */
     }
 }
@@ -678,6 +679,11 @@ static void repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, u
     case GT_PTQ1_0: {
         const block_ptq1_0 *src = (const block_ptq1_0 *)qm->w + (size_t)row0 * (nb / 4);
         repack_ptq1_0(src, nb, rows, qs, d);
+        break;
+    }
+    case GT_NVFP4: {
+        const block_nvfp4 *src = (const block_nvfp4 *)qm->w + (size_t)row0 * (nb / 2);
+        repack_nvfp4(src, nb / 2, rows, qs, d);
         break;
     }
     default: {
