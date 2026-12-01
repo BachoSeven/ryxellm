@@ -880,7 +880,7 @@ int lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *d
     if (n_draft <= 0) return 0;
 
     /* 1. Build block input [anchor, mask_1 .. mask_{B-1}] */
-    ops_embed_to(m, &last_tok, 1, m->cfg.embd_scale != 0.0f ? m->cfg.embd_scale : 1.0f, ds->x, E);
+    ops_embed_raw_to(m, &last_tok, 1, m->cfg.embd_scale != 0.0f ? m->cfg.embd_scale : 1.0f, ds->x, E);
     if (dm->token_embd_norm)
         dspark_rmsnorm(ds->x, dm->token_embd_norm, ds->x, E, dm->eps);
     for (int i = 1; i < B; i++)

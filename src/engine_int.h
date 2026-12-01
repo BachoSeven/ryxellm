@@ -178,6 +178,7 @@ static inline int fw_had_block(const fw_t *f) {
 }
 
 void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
+void ops_embed_raw_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
 void ops_rmsnorm(const float *x, const float *w, float *y, int n, float eps);
 void ops_embed(fw_t *f, const int32_t *tok);
 void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */

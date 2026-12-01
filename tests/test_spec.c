@@ -517,6 +517,56 @@ static void test_dspark_inkling2_loop_tapping(void) {
     remove(ipath);
 }
 
+static void test_dspark_anchor_no_double_norm(void) {
+    const char *ipath = "build/test-ink-loop-dn.gguf";
+    const char *dpath = "build/test-dspark-ink-dn.gguf";
+    char err[256] = { 0 };
+    CHECK(synth_write_inkling2(ipath, 42, 1, err, sizeof err) == 0);
+    lfm_model mi;
+    CHECK_MSG(lfm_model_open(&mi, ipath, err, sizeof err) == 0, "open inkling2_loop: %s", err);
+    const int E = mi.cfg.n_embd, V_ink = mi.cfg.n_vocab, NL = mi.cfg.n_layer;
+    CHECK(write_synth_dspark_gguf_tl(dpath, E, E * 2, 4, 2, E / 4, 2, 4, V_ink, 16, 1, NL) == 0);
+    lfm_dspark_model *dm = lfm_dspark_load(dpath, err, sizeof err);
+    CHECK_MSG(dm != NULL, "dspark ink load: %s", err);
+
+    lfm_engine *e = lfm_engine_new(&mi, 2, 64, 0);
+    lfm_session *s = lfm_session_new(e, 128);
+    CHECK(lfm_session_attach_dspark(s, dm) == 0);
+
+    int32_t prefix[] = { 3, 7, 11 };
+    float *lg = malloc((size_t)V_ink * sizeof(float));
+    CHECK(lfm_forward(s, prefix, 3, lg) == 0);
+
+    float *non_unit_norm = malloc((size_t)E * sizeof(float));
+    for (int i = 0; i < E; i++) non_unit_norm[i] = (i % 2 == 0) ? 3.5f : 0.25f;
+    const float *orig_norm = mi.tok_embd_norm;
+
+    mi.tok_embd_norm = non_unit_norm;
+    int32_t drafts_with_tgt_norm[4] = { 0 };
+    CHECK(lfm_dspark_draft(s, 11, 3, drafts_with_tgt_norm) == 3);
+    float *logits_with_tgt_norm = malloc((size_t)3 * V_ink * sizeof(float));
+    memcpy(logits_with_tgt_norm, s->dspark->base_logits, (size_t)3 * V_ink * sizeof(float));
+
+    mi.tok_embd_norm = NULL;
+    int32_t drafts_no_tgt_norm[4] = { 0 };
+    CHECK(lfm_dspark_draft(s, 11, 3, drafts_no_tgt_norm) == 3);
+    for (int i = 0; i < 3; i++)
+        CHECK(drafts_with_tgt_norm[i] == drafts_no_tgt_norm[i]);
+    for (int i = 0; i < 3 * V_ink; i++)
+        CHECK(fabsf(logits_with_tgt_norm[i] - s->dspark->base_logits[i]) < 1e-6f);
+
+    mi.tok_embd_norm = orig_norm;
+    free(logits_with_tgt_norm);
+    free(non_unit_norm);
+    free(lg);
+    lfm_session_free(s);
+    lfm_engine_free(e);
+    lfm_dspark_free(dm);
+    lfm_model_close(&mi);
+    remove(dpath);
+    remove(ipath);
+}
+
 static void touch_file(const char *path) {
     FILE *f = fopen(path, "wb");
     CHECK(f != NULL);
@@ -612,6 +662,7 @@ int main(void) {
     test_dspark_real_gguf_load();
     test_dspark_synthetic_draft_and_rollback();
     test_dspark_inkling2_loop_tapping();
+    test_dspark_anchor_no_double_norm();
     test_find_spec_gguf();
     test_resolve_spec_windows();
     lfm_model_close(&M);

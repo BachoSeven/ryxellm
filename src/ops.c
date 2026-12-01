@@ -173,7 +173,7 @@ void ops_rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
     rmsnorm(x, w, y, n, eps);
 }
 
-void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst_base, int ld) {
+void ops_embed_raw_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst_base, int ld) {
     const int E = m->cfg.n_embd;
     const size_t row_b = gguf_row_bytes(m->embd_type, E);
     for (int t = 0; t < n; t++) {
@@ -191,8 +191,17 @@ void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, fl
 #endif
             for (; i < E; i++) dst[i] *= scale;
         }
-        if (m->tok_embd_norm)
+    }
+}
+
+void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst_base, int ld) {
+    ops_embed_raw_to(m, tok, n, scale, dst_base, ld);
+    if (m->tok_embd_norm) {
+        const int E = m->cfg.n_embd;
+        for (int t = 0; t < n; t++) {
+            float *dst = dst_base + (size_t)t * ld;
             rmsnorm(dst, m->tok_embd_norm, dst, E, m->cfg.eps);
+        }
     }
 }
 
