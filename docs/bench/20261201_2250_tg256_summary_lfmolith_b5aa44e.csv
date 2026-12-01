@@ -1,2 +1,2 @@
 backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
-lfmolith,b5aa44e,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,135,256,17.3,8.3,30.83,256,1024,0
+lfmolith,e6b296c,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,135,256,49.09,12.85,19.92,256,1024,0
