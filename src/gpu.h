@@ -227,7 +227,8 @@ int lfm_gpu_ink_control(lfm_gpu *g, const float *cur, const float *msg,
                         float *out, float *gate_tmp, float *gf_tmp,
                         int n_tok, int E, int rank);
 int lfm_gpu_ink_convolve(lfm_gpu *g, float *cur, int C, const float *weight, const float *dynamic,
-                         int n_heads, float *state, int sconv_stride, int ch_off, int n_tok, int K);
+                         int n_heads, float *state, int sconv_stride, int ch_off, int n_tok, int K,
+                         float *snaps, size_t snap_stride, size_t snap_layer_off);
 int lfm_gpu_ink_clip_tau(lfm_gpu *g, float *cur, int dim, int n_heads, const float *scale,
                          float threshold, int apply_tau, int pos0, float alpha, float inv_floor, int n_tok);
 int lfm_gpu_ink_kv_store_f16(lfm_gpu *g, const float *k, float *v, void *kc, void *vc,

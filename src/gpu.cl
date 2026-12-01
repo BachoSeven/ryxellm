@@ -5819,7 +5819,8 @@ __kernel void inkling_conv1d_f32(
     __global const float * restrict dynamic,
     int n_heads,
     __global float * restrict state, int sconv_stride, int ch_off,
-    int n_tok, int K)
+    int n_tok, int K,
+    __global float * restrict snaps, ulong snap_stride, ulong snap_layer_off)
 {
     const int ch = (int)get_global_id(0);
     if (ch >= C) return;
@@ -5848,6 +5849,11 @@ __kernel void inkling_conv1d_f32(
         cur[(size_t)t * C + ch] = acc * scale;
         for (int k = 0; k < K - 2; k++) hist[k] = hist[k + 1];
         hist[K - 2] = x_cur;
+        if (snaps) {
+            __global float *st_t = snaps + (ulong)t * snap_stride + snap_layer_off;
+            for (int k = 0; k < K - 1; k++)
+                st_t[(size_t)k * sconv_stride + ch] = hist[k];
+        }
     }
     for (int k = 0; k < K - 1; k++)
         st_ch[(size_t)k * sconv_stride + ch] = hist[k];

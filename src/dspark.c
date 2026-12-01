@@ -1,4 +1,5 @@
 /* DSpark (DFlash + Markov context head) speculative drafter. */
+#define _GNU_SOURCE
 #include "dspark.h"
 #include "engine_int.h"
 #include <ctype.h>
@@ -8,10 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
+
+static inline double dsp_now(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9;
+}
 
 static inline int imin_d(int a, int b) { return a < b ? a : b; }
 static inline int imax_d(int a, int b) { return a > b ? a : b; }
@@ -578,6 +584,7 @@ static void dspark_mix_feats(const float *feats, const float *mix, const float *
 
 int lfm_dspark_ingest_hidden(lfm_session *s, const float *feats, int n_tok, int pos0) {
     if (!s || !s->dspark || !feats || n_tok <= 0) return -1;
+    double t0 = s->e->prof_on ? dsp_now() : 0.0;
     lfm_dspark_state *ds = s->dspark;
     const lfm_dspark_model *dm = ds->dm;
     pool *p = s->e->pool;
@@ -633,6 +640,7 @@ int lfm_dspark_ingest_hidden(lfm_session *s, const float *feats, int n_tok, int 
     }
 
     ds->pos = pos0 + n_tok;
+    if (s->e->prof_on) s->e->mtp_prof.dspark_ingest += dsp_now() - t0;
     return 0;
 }
 
@@ -734,20 +742,30 @@ static void dsp_head_job(void *arg, int tid, int nth) {
     const void *w_raw = m->output_w ? m->output_w : m->embd;
     const int nb = E / QK, nbk = E / 256;
 
-    if (qm->qs && !qm->had_block && etype == GT_Q4_0 && e->gemm16 && e->gemm8 && !e->fp16) {
+    if (qm->qs && !qm->had_block && !e->fp16 &&
+        ((etype == GT_Q4_0 && e->gemm16 && e->gemm8) || etype == GT_Q8_0)) {
         int ng = (V + 7) / 8;
         int lo_g = (ng * tid) / nth, hi_g = (ng * (tid + 1)) / nth;
-        size_t g_qs_b = (size_t)nb * 128, g_d_b = (size_t)nb * 8;
+        size_t g_qs_b = (size_t)nb * (etype == GT_Q8_0 ? 256u : 128u), g_d_b = (size_t)nb * 8u;
         int g = lo_g;
         for (; g + 2 <= hi_g && (g + 2) * 8 <= V; g += 2) {
-            e->gemm16(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
-                      qm->qs + (size_t)(g + 1) * g_qs_b, qm->d + (size_t)(g + 1) * g_d_b,
-                      j->xq, nb, n, j->y + g * 8, j->stride_y);
+            if (etype == GT_Q8_0)
+                gemm16_q8_0(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
+                            qm->qs + (size_t)(g + 1) * g_qs_b, qm->d + (size_t)(g + 1) * g_d_b,
+                            j->xq, nb, n, j->y + g * 8, j->stride_y);
+            else
+                e->gemm16(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
+                          qm->qs + (size_t)(g + 1) * g_qs_b, qm->d + (size_t)(g + 1) * g_d_b,
+                          j->xq, nb, n, j->y + g * 8, j->stride_y);
         }
         for (; g < hi_g; g++) {
             int nout = imin_d(8, V - g * 8);
-            e->gemm8(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
-                     j->xq, nb, n, j->y + g * 8, j->stride_y, 0, nout);
+            if (etype == GT_Q8_0)
+                gemm8_q8_0(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
+                           j->xq, nb, n, j->y + g * 8, j->stride_y, 0, nout);
+            else
+                e->gemm8(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
+                         j->xq, nb, n, j->y + g * 8, j->stride_y, 0, nout);
         }
         return;
     }
@@ -800,6 +818,43 @@ static void dspark_target_head(lfm_session *s, const float *hidden, int n_tok, i
     const lfm_model *m = e->m;
     const int E = m->cfg.n_embd, nb = E / QK, nbk = E / 256;
     const int etype = m->output_w ? m->output_type : m->embd_type;
+    const qmat *qm = &m->output_qm;
+
+    if (lfm_engine_gpu_active(e) && e->act_f16 && !e->fp16 && !qm->had_block &&
+        e->ha_is_gpu && m->repack_is_gpu && qm->qs && qm->d &&
+        qm->in == E && qm->out >= V_out &&
+        n_tok <= e->B && E <= e->maxk &&
+        (etype == GT_Q4_0 || etype == GT_Q4_1 || etype == GT_Q5_K ||
+         etype == GT_Q8_0 || etype == GT_IQ4_NL || etype == GT_NVFP4 || etype == GT_PTQ1_0)) {
+        const size_t count = (size_t)n_tok * qm->out;
+        if (count <= SIZE_MAX / sizeof(float) && count > e->head_logits_cap) {
+            int is_gpu = 0;
+            float *buf = lfm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
+            if (buf && is_gpu) {
+                lfm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
+                e->head_logits = buf; e->head_logits_is_gpu = is_gpu;
+                e->head_logits_cap = count;
+            } else {
+                lfm_gpu_free_host(buf, is_gpu);
+            }
+        }
+        if (count <= e->head_logits_cap) {
+            uint16_t *ha = (uint16_t *)e->ha;
+            const size_t n_elem = (size_t)n_tok * E;
+            for (size_t i = 0; i < n_elem; i++) ha[i] = lf_f32_to_f16(hidden[i]);
+            mm_task task = { qm, e->head_logits, qm->out };
+            if (lfm_gpu_mm_q_f16_async(e->gpu, &task, 1, e->ha, E, n_tok) == 0 &&
+                lfm_gpu_sync(e->gpu) == 0) {
+                if (V_out == qm->out) {
+                    memcpy(y, e->head_logits, (size_t)n_tok * V_out * sizeof(float));
+                } else {
+                    for (int t = 0; t < n_tok; t++)
+                        memcpy(y + (size_t)t * V_out, e->head_logits + (size_t)t * qm->out, (size_t)V_out * sizeof(float));
+                }
+                return;
+            }
+        }
+    }
 
     block_q8 *xq = NULL;
     block_q8K *xk = NULL;
@@ -864,7 +919,7 @@ int lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *d
     if (ds->pos != s->pos || s->pos <= 0) return 0;
     if (last_tok < 0 || last_tok >= m->cfg.n_vocab) return 0;
 
-    const int E = dm->n_embd, FF = dm->n_ff, B = dm->block_size;
+    const int E = dm->n_embd, FF = dm->n_ff;
     const int H = dm->n_head, KV = dm->n_kv_head, D = dm->head_dim;
     const int HD = H * D, KVD = KV * D;
     const int pos0 = s->pos;
@@ -876,8 +931,12 @@ int lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *d
         f_rnn = ds->ctx_embd + (size_t)slot * E;
     }
 
-    int n_draft = imin_d(max_draft, B - 1);
+    int n_draft = imin_d(max_draft, dm->block_size - 1);
     if (n_draft <= 0) return 0;
+    const int B = n_draft + 1;
+
+    const int pr = s->e->prof_on;
+    double t0 = pr ? dsp_now() : 0.0;
 
     /* 1. Build block input [anchor, mask_1 .. mask_{B-1}] */
     ops_embed_raw_to(m, &last_tok, 1, m->cfg.embd_scale != 0.0f ? m->cfg.embd_scale : 1.0f, ds->x, E);
@@ -945,6 +1004,9 @@ int lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *d
     for (int t = 1; t <= n_draft; t++)
         dspark_rmsnorm(ds->x + (size_t)t * E, dm->output_norm, ds->x + (size_t)t * E, E, dm->eps);
 
+    double t1 = pr ? dsp_now() : 0.0;
+    if (pr) s->e->mtp_prof.dspark_backbone += t1 - t0;
+
     /* 3. Batched target LM head on positions 1..n_draft */
     int V_eff = imin_d(dm->n_vocab, m->cfg.n_vocab);
     size_t need_logits = (size_t)n_draft * V_eff;
@@ -955,6 +1017,9 @@ int lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *d
         ds->base_logits_floats = need_logits;
     }
     dspark_target_head(s, ds->x + E, n_draft, V_eff, ds->base_logits);
+
+    double t2 = pr ? dsp_now() : 0.0;
+    if (pr) s->e->mtp_prof.dspark_head += t2 - t1;
 
     /* 4. Sequential Markov context RNN head over i = 1..n_draft */
     const int R = dm->markov_rank;
@@ -1018,6 +1083,10 @@ int lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *d
         draft_out[i - 1] = prev;
     }
 
+    if (pr) {
+        s->e->mtp_prof.dspark_markov += dsp_now() - t2;
+        s->e->mtp_prof.dspark_rounds++;
+    }
     return n_draft;
 }
 

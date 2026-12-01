@@ -70,7 +70,7 @@ struct lfm_engine {
         int calls, matrices, in, out;
     } ffn_prof[2][17]; /* target Bonsai gate/up or down; exact batch sizes 1..16 */
     int prof_on;
-    struct { double assistant, assistant_head, verify, verify_head; double draft_wall, verify_wall, rollback_wall, accept_wall, forward_wall, qwen_total, qwen_head, selection, replay, commit; int replay_calls, replay_tokens; int qwen_batch[17]; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
+    struct { double assistant, assistant_head, verify, verify_head; double draft_wall, verify_wall, rollback_wall, accept_wall, forward_wall, qwen_total, qwen_head, selection, replay, commit; double dspark_ingest, dspark_backbone, dspark_head, dspark_markov; int dspark_rounds; int replay_calls, replay_tokens; int qwen_batch[17]; int drafts, draft_tokens, accepts, accepted_tokens; int verify_batch[17]; } mtp_prof;
     struct {
         double embed, norm_q, mm_conv, conv, mm_attn, qk_prep, attn_swa, attn_glob, mm_ffn, silu_q, postnorm, head;
         int calls, toks;
@@ -87,6 +87,9 @@ struct lfm_session {
     int n_conv, n_gdn, n_attn, conv_is_gpu, gdn_is_gpu;
     int gdn_verify_pending, gdn_verify_pos0, gdn_verify_n;
     float *conv;               /* [n_conv][(K-1)*E] */
+    float *conv_snaps_gpu;     /* lazy USM staging for GPU speculative conv snapshots */
+    size_t conv_snaps_gpu_bytes;
+    int conv_snaps_gpu_is_gpu;
     float *gdn;                /* [n_gdn][Hv * S * S] */
     float *gdn_conv;           /* [n_gdn][(K-1) * C] */
     void **kc, **vc;           /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */

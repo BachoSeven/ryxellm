@@ -1898,9 +1898,11 @@ int lfm_gpu_ink_control(lfm_gpu *g, const float *cur, const float *msg,
 }
 
 int lfm_gpu_ink_convolve(lfm_gpu *g, float *cur, int C, const float *weight, const float *dynamic,
-                         int n_heads, float *state, int sconv_stride, int ch_off, int n_tok, int K) {
+                         int n_heads, float *state, int sconv_stride, int ch_off, int n_tok, int K,
+                         float *snaps, size_t snap_stride, size_t snap_layer_off) {
     if (!g || !g->krn_ink_conv1d || n_tok < 1 || K < 2 || K > 16) return -1;
     int32_t c_dim = C, nh = n_heads, ss = sconv_stride, co = ch_off, nt = n_tok, k_dim = K;
+    uint64_t ss_stride = (uint64_t)snap_stride, ss_off = (uint64_t)snap_layer_off;
     g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 0, sizeof(void *), &cur);
     g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 1, sizeof(c_dim), &c_dim);
     g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 2, sizeof(void *), &weight);
@@ -1911,6 +1913,9 @@ int lfm_gpu_ink_convolve(lfm_gpu *g, float *cur, int C, const float *weight, con
     g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 7, sizeof(co), &co);
     g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 8, sizeof(nt), &nt);
     g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 9, sizeof(k_dim), &k_dim);
+    g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 10, sizeof(void *), &snaps);
+    g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 11, sizeof(ss_stride), &ss_stride);
+    g_ze.KernelSetArgumentValue(g->krn_ink_conv1d, 12, sizeof(ss_off), &ss_off);
     ze_group_count_t gc = { (uint32_t)((C + 63) / 64), 1, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_ink_conv1d, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
@@ -2614,9 +2619,11 @@ int lfm_gpu_ink_control(lfm_gpu *g, const float *cur, const float *msg,
     return -1;
 }
 int lfm_gpu_ink_convolve(lfm_gpu *g, float *cur, int C, const float *weight, const float *dynamic,
-                         int n_heads, float *state, int sconv_stride, int ch_off, int n_tok, int K) {
+                         int n_heads, float *state, int sconv_stride, int ch_off, int n_tok, int K,
+                         float *snaps, size_t snap_stride, size_t snap_layer_off) {
     (void)g; (void)cur; (void)C; (void)weight; (void)dynamic; (void)n_heads;
     (void)state; (void)sconv_stride; (void)ch_off; (void)n_tok; (void)K;
+    (void)snaps; (void)snap_stride; (void)snap_layer_off;
     return -1;
 }
 int lfm_gpu_ink_clip_tau(lfm_gpu *g, float *cur, int dim, int n_heads, const float *scale,
