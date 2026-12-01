@@ -2247,26 +2247,74 @@ static void test_nvfp4_kernels(void) {
     }
 }
 
-static void test_bf16_q8_0(void) {
-    enum { N = 128 };
-    uint16_t bf16[N];
-    float f_ref[N], f_deq[N], f_q8[N];
-    for (int i = 0; i < N; i++) {
-        float v = ((i % 17) - 8) * 0.125f;
-        uint32_t u;
-        memcpy(&u, &v, 4);
-        bf16[i] = (uint16_t)(u >> 16);
-        u = (uint32_t)bf16[i] << 16;
-        memcpy(&f_ref[i], &u, 4);
-    }
-    quant_dequant_row(GT_BF16, bf16, f_deq, N);
-    for (int i = 0; i < N; i++) CHECK(f_deq[i] == f_ref[i]);
+static void test_bf16_kernels(void) {
+    enum { K = 128, NB = K / QK, R = 16, NT = 3 };
+    uint16_t w[R * K];
+    float w_f32[R * K], x_f32[NT * K];
+    block_q8 x_q8[NT * NB];
 
-    block_q8_0 q8[N / QK];
-    quantize_row_q8_0(f_deq, q8, N);
-    dequant_row_q8_0(q8, f_q8, N);
-    for (int i = 0; i < N; i++) {
-        CHECK_MSG(fabsf(f_q8[i] - f_ref[i]) < 0.02f, "bf16->q8_0 roundtrip i=%d got=%g ref=%g", i, f_q8[i], f_ref[i]);
+    for (int r = 0; r < R; r++) {
+        for (int i = 0; i < K; i++) {
+            float v = ((i % 17) - 8) * 0.125f + (r - 7) * 0.0625f;
+            if (i == 0) v = 1024.0f * ((r & 1) ? -1.0f : 1.0f); /* outlier that Q8_0 would crush */
+            if (i == 1) v = 0.0009765625f; /* small value in same 32-element block */
+            uint32_t u;
+            memcpy(&u, &v, 4);
+            w[r * K + i] = (uint16_t)(u >> 16);
+            u = (uint32_t)w[r * K + i] << 16;
+            memcpy(&w_f32[r * K + i], &u, 4);
+        }
+        float deq[K];
+        quant_dequant_row(GT_BF16, w + r * K, deq, K);
+        for (int i = 0; i < K; i++) CHECK(deq[i] == w_f32[r * K + i]);
+    }
+
+    for (int t = 0; t < NT; t++) {
+        for (int i = 0; i < K; i++) x_f32[t * K + i] = ((i + t * 5) % 13 - 6) * 0.25f;
+        quantize_q8(x_f32 + t * K, x_q8 + t * NB, K);
+    }
+
+    /* dot_bf16_f32 and dot4_bf16_f32 */
+    float o4[4];
+    dot4_bf16_f32(K, w, K, x_f32, o4);
+    for (int r = 0; r < 4; r++) {
+        float ref = 0.0f;
+        for (int i = 0; i < K; i++) ref += w_f32[r * K + i] * x_f32[i];
+        float d1 = dot_bf16_f32(K, w + r * K, x_f32);
+        CHECK_MSG(fabsf(d1 - ref) < 1e-3f, "dot_bf16_f32 r=%d got=%g ref=%g", r, d1, ref);
+        CHECK_MSG(fabsf(o4[r] - ref) < 1e-3f, "dot4_bf16_f32 r=%d got=%g ref=%g", r, o4[r], ref);
+    }
+
+    /* dot8_bf16 and dot16_bf16 */
+    float o8[8], o16[16];
+    dot8_bf16(NB, (const uint8_t *)w, NULL, x_q8, o8);
+    dot16_bf16(NB, (const uint8_t *)w, NULL, (const uint8_t *)(w + 8 * K), NULL, x_q8, o16);
+    for (int r = 0; r < R; r++) {
+        float ref = 0.0f;
+        for (int b = 0; b < NB; b++) {
+            float bd = 0.0f;
+            for (int j = 0; j < QK; j++) bd += w_f32[r * K + b * QK + j] * (float)x_q8[b].qs[j];
+            ref += bd * x_q8[b].d;
+        }
+        if (r < 8) CHECK_MSG(fabsf(o8[r] - ref) < 1e-2f, "dot8_bf16 r=%d got=%g ref=%g", r, o8[r], ref);
+        CHECK_MSG(fabsf(o16[r] - ref) < 1e-2f, "dot16_bf16 r=%d got=%g ref=%g", r, o16[r], ref);
+    }
+
+    /* gemm8_bf16 and gemm16_bf16 */
+    float y8[NT * 8], y16[NT * 16];
+    gemm8_bf16(NB, (const uint8_t *)w, NULL, x_q8, NB, NT, y8, 8, 0, 8);
+    gemm16_bf16(NB, (const uint8_t *)w, NULL, (const uint8_t *)(w + 8 * K), NULL, x_q8, NB, NT, y16, 16);
+    for (int t = 0; t < NT; t++) {
+        for (int r = 0; r < R; r++) {
+            float ref = 0.0f;
+            for (int b = 0; b < NB; b++) {
+                float bd = 0.0f;
+                for (int j = 0; j < QK; j++) bd += w_f32[r * K + b * QK + j] * (float)x_q8[t * NB + b].qs[j];
+                ref += bd * x_q8[t * NB + b].d;
+            }
+            if (r < 8) CHECK_MSG(fabsf(y8[t * 8 + r] - ref) < 1e-2f, "gemm8_bf16 t=%d r=%d", t, r);
+            CHECK_MSG(fabsf(y16[t * 16 + r] - ref) < 1e-2f, "gemm16_bf16 t=%d r=%d", t, r);
+        }
     }
 }
 
@@ -2276,7 +2324,7 @@ int main(void) {
     test_q8_0_kernels(); test_q4_1_kernels(); test_q5_K_kernels(); test_gpu_quant_parity();
     test_iq4_nl_kernels(); test_dot2xN_q8_0_q8();
     test_nvfp4_kernels();
-    test_bf16_q8_0();
+    test_bf16_kernels();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     test_ptq1_0(); test_ptq1_0_repack();
     DONE("test_quant");

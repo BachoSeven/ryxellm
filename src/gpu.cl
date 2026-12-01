@@ -7253,3 +7253,28 @@ __kernel void hadamard_f16_q8(
         bp[4 + lid] = as_uchar(convert_char_rte(smem[b * 128 + lid] * id));
     }
 }
+
+/* Lossless BF16 x FP16 GEMM/GEMV: local_size = 128 (8 subgroups of 16), 8 rows x 1 token per WG. */
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void gemm_bf16_f16(
+    __global const ushort * restrict w_bf16,
+    __global const half * restrict A,
+    __global float * restrict Y,
+    int out_rows, int K, int ld_a, int ldy, int n_tok)
+{
+    const int r    = (int)get_group_id(0) * 8 + get_sub_group_id();
+    const int t    = (int)get_group_id(1);
+    const int lane = get_sub_group_local_id();
+    if (r >= out_rows || t >= n_tok) return;
+
+    __global const ushort *wr = w_bf16 + (size_t)r * K;
+    __global const half *at   = A + (size_t)t * ld_a;
+    float acc = 0.0f;
+    for (int k = lane; k < K; k += 16) {
+        float w = as_float((uint)wr[k] << 16);
+        float a = convert_float(at[k]);
+        acc = fma(w, a, acc);
+    }
+    float sum = sub_group_reduce_add(acc);
+    if (lane == 0) Y[(size_t)t * ldy + r] = sum;
+}

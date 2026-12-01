@@ -1853,25 +1853,130 @@ void dot4_q8_0_q8(int nb, const block_q8_0 *w, int stride, const block_q8 *a, fl
 }
 #endif
 
-void quantize_row_q8_0(const float *x, block_q8_0 *y, int n) {
-    int nb = n / QK;
+static inline float bf16_to_f32(uint16_t x) {
+    uint32_t u = (uint32_t)x << 16;
+    float v;
+    memcpy(&v, &u, 4);
+    return v;
+}
+
+#if defined(__AVX2__)
+static inline __m256 bf16x8_to_f32(const uint16_t *p) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p)), 16));
+}
+#endif
+
+float dot_bf16_f32(int n, const uint16_t *w, const float *x) {
+#if defined(__AVX2__)
+    __m256 s0 = _mm256_setzero_ps(), s1 = s0;
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_fmadd_ps(bf16x8_to_f32(w + i), _mm256_loadu_ps(x + i), s0);
+        s1 = _mm256_fmadd_ps(bf16x8_to_f32(w + i + 8), _mm256_loadu_ps(x + i + 8), s1);
+    }
+    float r = hsum256(_mm256_add_ps(s0, s1));
+    for (; i < n; i++) r = fmaf(bf16_to_f32(w[i]), x[i], r);
+    return r;
+#else
+    float r = 0.0f;
+    for (int i = 0; i < n; i++) r = fmaf(bf16_to_f32(w[i]), x[i], r);
+    return r;
+#endif
+}
+
+void dot4_bf16_f32(int n, const uint16_t *w, int stride, const float *x, float out[4]) {
+    const uint16_t *w0 = w, *w1 = w + stride, *w2 = w + 2 * stride, *w3 = w + 3 * stride;
+#if defined(__AVX2__)
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 xv = _mm256_loadu_ps(x + i);
+        a0 = _mm256_fmadd_ps(bf16x8_to_f32(w0 + i), xv, a0);
+        a1 = _mm256_fmadd_ps(bf16x8_to_f32(w1 + i), xv, a1);
+        a2 = _mm256_fmadd_ps(bf16x8_to_f32(w2 + i), xv, a2);
+        a3 = _mm256_fmadd_ps(bf16x8_to_f32(w3 + i), xv, a3);
+    }
+    out[0] = hsum256(a0); out[1] = hsum256(a1); out[2] = hsum256(a2); out[3] = hsum256(a3);
+    for (; i < n; i++) {
+        float xv = x[i];
+        out[0] = fmaf(bf16_to_f32(w0[i]), xv, out[0]);
+        out[1] = fmaf(bf16_to_f32(w1[i]), xv, out[1]);
+        out[2] = fmaf(bf16_to_f32(w2[i]), xv, out[2]);
+        out[3] = fmaf(bf16_to_f32(w3[i]), xv, out[3]);
+    }
+#else
+    out[0] = dot_bf16_f32(n, w0, x);
+    out[1] = dot_bf16_f32(n, w1, x);
+    out[2] = dot_bf16_f32(n, w2, x);
+    out[3] = dot_bf16_f32(n, w3, x);
+#endif
+}
+
+void dot8_bf16(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {
+    (void)wd;
+    const uint16_t *w = (const uint16_t *)wqs;
+    const size_t K = (size_t)nb * QK;
+#if defined(__AVX2__)
+    __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+    __m256 s4 = s0, s5 = s0, s6 = s0, s7 = s0;
     for (int b = 0; b < nb; b++) {
-        const float *p = x + (size_t)b * QK;
-        float amax = 0.0f;
-        for (int j = 0; j < QK; j++) {
-            float a = fabsf(p[j]);
-            if (a > amax) amax = a;
-        }
-        float d = amax / 127.0f;
-        float id = d != 0.0f ? 1.0f / d : 0.0f;
-        y[b].d = lf_f32_to_f16(d);
-        for (int j = 0; j < QK; j++) {
-            int v = (int)lrintf(p[j] * id);
-            if (v > 127) v = 127;
-            else if (v < -128) v = -128;
-            y[b].qs[j] = (int8_t)v;
+        __m256 da = _mm256_set1_ps(a[b].d);
+        __m128i qlo = _mm_loadu_si128((const __m128i *)a[b].qs);
+        __m128i qhi = _mm_loadu_si128((const __m128i *)(a[b].qs + 16));
+        __m256 a0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qlo)), da);
+        __m256 a1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(qlo, 8))), da);
+        __m256 a2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qhi)), da);
+        __m256 a3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(qhi, 8))), da);
+        const size_t off = (size_t)b * QK;
+        #define BF16_ROW_ACC(r, sr) do { \
+            const uint16_t *wr = w + (size_t)(r) * K + off; \
+            sr = _mm256_fmadd_ps(bf16x8_to_f32(wr + 0),  a0, sr); \
+            sr = _mm256_fmadd_ps(bf16x8_to_f32(wr + 8),  a1, sr); \
+            sr = _mm256_fmadd_ps(bf16x8_to_f32(wr + 16), a2, sr); \
+            sr = _mm256_fmadd_ps(bf16x8_to_f32(wr + 24), a3, sr); \
+        } while (0)
+        BF16_ROW_ACC(0, s0); BF16_ROW_ACC(1, s1); BF16_ROW_ACC(2, s2); BF16_ROW_ACC(3, s3);
+        BF16_ROW_ACC(4, s4); BF16_ROW_ACC(5, s5); BF16_ROW_ACC(6, s6); BF16_ROW_ACC(7, s7);
+        #undef BF16_ROW_ACC
+    }
+    out[0] = hsum256(s0); out[1] = hsum256(s1); out[2] = hsum256(s2); out[3] = hsum256(s3);
+    out[4] = hsum256(s4); out[5] = hsum256(s5); out[6] = hsum256(s6); out[7] = hsum256(s7);
+#else
+    float s[8] = { 0 };
+    for (int b = 0; b < nb; b++) {
+        float da = a[b].d;
+        const size_t off = (size_t)b * QK;
+        for (int r = 0; r < 8; r++) {
+            const uint16_t *wr = w + (size_t)r * K + off;
+            float bd = 0.0f;
+            for (int j = 0; j < QK; j++) bd = fmaf(bf16_to_f32(wr[j]), (float)a[b].qs[j], bd);
+            s[r] = fmaf(da, bd, s[r]);
         }
     }
+    for (int r = 0; r < 8; r++) out[r] = s[r];
+#endif
+}
+
+void dot16_bf16(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]) {
+    dot8_bf16(nb, wqs0, wd0, a, out);
+    dot8_bf16(nb, wqs1, wd1, a, out + 8);
+}
+
+void gemm8_bf16(int nb, const uint8_t *wqs, const uint16_t *wd,
+                const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout) {
+    for (int t = 0; t < ntok; t++) {
+        float o[8];
+        dot8_bf16(nb, wqs, wd, a + (size_t)t * astride, o);
+        memcpy(y + (size_t)t * ldy, o + r_off, (size_t)nout * sizeof(float));
+    }
+}
+
+void gemm16_bf16(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                 const uint8_t *wqs1, const uint16_t *wd1,
+                 const block_q8 *a, int astride, int ntok, float *y, int ldy) {
+    gemm8_bf16(nb, wqs0, wd0, a, astride, ntok, y, ldy, 0, 8);
+    gemm8_bf16(nb, wqs1, wd1, a, astride, ntok, y + 8, ldy, 0, 8);
 }
 
 void dequant_row_q8_0(const block_q8_0 *x, float *y, int n) {

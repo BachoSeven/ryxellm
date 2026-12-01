@@ -823,34 +823,6 @@ static void dspark_target_head(lfm_session *s, const float *hidden, int n_tok, i
 
 /* ---------- BF16/F32 Markov head kernels ---------- */
 
-static float dot_bf16_f32(const uint16_t *w, const float *x, int n) {
-    int i = 0;
-#if defined(__AVX2__)
-    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-    for (; i + 16 <= n; i += 16) {
-        __m128i w0 = _mm_loadu_si128((const __m128i *)(w + i));
-        __m128i w1 = _mm_loadu_si128((const __m128i *)(w + i + 8));
-        __m256 fw0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w0), 16));
-        __m256 fw1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w1), 16));
-        a0 = _mm256_fmadd_ps(fw0, _mm256_loadu_ps(x + i), a0);
-        a1 = _mm256_fmadd_ps(fw1, _mm256_loadu_ps(x + i + 8), a1);
-    }
-    a0 = _mm256_add_ps(a0, a1);
-    for (; i + 8 <= n; i += 8) {
-        __m128i w0 = _mm_loadu_si128((const __m128i *)(w + i));
-        __m256 fw0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w0), 16));
-        a0 = _mm256_fmadd_ps(fw0, _mm256_loadu_ps(x + i), a0);
-    }
-    float s = hsum256_d(a0);
-    for (; i < n; i++) s = fmaf(bf16_to_f32(w[i]), x[i], s);
-    return s;
-#else
-    float s = 0.0f;
-    for (; i < n; i++) s = fmaf(bf16_to_f32(w[i]), x[i], s);
-    return s;
-#endif
-}
-
 typedef struct {
     const void *w;
     int type;
@@ -871,7 +843,7 @@ static void dsp_bf16_job(void *arg, int tid, int nth) {
 
     for (int r = lo; r < hi; r++) {
         float val = (j->type == GT_BF16)
-            ? dot_bf16_f32((const uint16_t *)j->w + (size_t)r * K, j->in, K)
+            ? dot_bf16_f32(K, (const uint16_t *)j->w + (size_t)r * K, j->in)
             : dot_f32((const float *)j->w + (size_t)r * K, j->in, K);
         if (j->bias) val += j->bias[r];
         if (j->base) val += j->base[r];

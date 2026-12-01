@@ -383,6 +383,7 @@ typedef struct { fw_t *f; const mm_task *t; int nt, total; const float *input; }
 static inline void mm_repack_steps(int type, int nb, size_t *qs_step, size_t *d_step) {
     switch (type) {
     case GT_Q8_0:   *qs_step = (size_t)nb * 256; *d_step = (size_t)nb * 8;       break;
+    case GT_BF16:   *qs_step = (size_t)nb * QK * 8 * sizeof(uint16_t); *d_step = 0; break;
     case GT_Q4_1:   *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 16;      break;
     case GT_Q5_K:   *qs_step = (size_t)nb * 160; *d_step = (size_t)nb * 10;      break;
     case GT_PTQ1_0: *qs_step = (size_t)nb * 64;  *d_step = (size_t)(nb / 4) * 8; break;
@@ -394,6 +395,7 @@ static inline void mm_repack_steps(int type, int nb, size_t *qs_step, size_t *d_
 static inline void mm_dot_f32_4(const qmat *m, int row, int nb, const float *a, float o[4]) {
     switch (m->type) {
     case GT_Q8_0: dot4_q8_0_f32(nb, (const block_q8_0 *)m->w + (size_t)row * nb, nb, a, o); break;
+    case GT_BF16: dot4_bf16_f32(nb * QK, (const uint16_t *)m->w + (size_t)row * (nb * QK), nb * QK, a, o); break;
     case GT_Q4_1: dot4_q4_1_f32(nb, (const block_q4_1 *)m->w + (size_t)row * nb, nb, a, o); break;
     case GT_Q5_K: dot4_q5_K_f32(nb, (const block_q5_K *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
     case GT_NVFP4: dot4_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), nb / 2, a, o); break;
@@ -404,6 +406,7 @@ static inline void mm_dot_f32_4(const qmat *m, int row, int nb, const float *a, 
 static inline float mm_dot_f32_1(const qmat *m, int row, int nb, const float *a) {
     switch (m->type) {
     case GT_Q8_0: return dot_q8_0_f32(nb, (const block_q8_0 *)m->w + (size_t)row * nb, a);
+    case GT_BF16: return dot_bf16_f32(nb * QK, (const uint16_t *)m->w + (size_t)row * (nb * QK), a);
     case GT_Q4_1: return dot_q4_1_f32(nb, (const block_q4_1 *)m->w + (size_t)row * nb, a);
     case GT_Q5_K: return dot_q5_K_f32(nb, (const block_q5_K *)m->w + (size_t)row * (nb / 8), a);
     case GT_NVFP4: return dot_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), a);
@@ -415,6 +418,7 @@ static inline void mm_dot8(const lfm_engine *e, int type, int nb, const uint8_t 
                            const block_q8 *qa, float out[8]) {
     switch (type) {
     case GT_Q8_0:   dot8_q8_0(nb, wqs, wd, qa, out);   break;
+    case GT_BF16:   dot8_bf16(nb, wqs, wd, qa, out);   break;
     case GT_Q4_1:   dot8_q4_1(nb, wqs, wd, qa, out);   break;
     case GT_Q5_K:   dot8_q5_K(nb, wqs, wd, qa, out);   break;
     case GT_PTQ1_0: dot8_ptq1_0(nb, wqs, wd, qa, out); break;
@@ -427,6 +431,7 @@ static inline void mm_dot16(const lfm_engine *e, int type, int nb, const uint8_t
                             const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *qa, float out[16]) {
     switch (type) {
     case GT_Q8_0:   dot16_q8_0(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
+    case GT_BF16:   dot16_bf16(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
     case GT_Q4_1:   dot16_q4_1(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
     case GT_Q5_K:   dot16_q5_K(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
     case GT_PTQ1_0: dot16_ptq1_0(nb, wqs0, wd0, wqs1, wd1, qa, out); break;
@@ -439,6 +444,7 @@ static inline void mm_gemm8(const lfm_engine *e, int type, int nb, const uint8_t
                             const block_q8 *qa, int qstride, int nbt, float *yt, int ld, int r_off, int take) {
     switch (type) {
     case GT_Q8_0:   gemm8_q8_0(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
+    case GT_BF16:   gemm8_bf16(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
     case GT_Q4_1:   gemm8_q4_1(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
     case GT_Q5_K:   gemm8_q5_K(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
     case GT_PTQ1_0: gemm8_ptq1_0(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take); break;
@@ -452,6 +458,7 @@ static inline void mm_gemm16(const lfm_engine *e, int type, int nb, const uint8_
                              const block_q8 *qa, int qstride, int nbt, float *yt, int ld) {
     switch (type) {
     case GT_Q8_0:   gemm16_q8_0(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
+    case GT_BF16:   gemm16_bf16(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
     case GT_Q4_1:   gemm16_q4_1(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
     case GT_Q5_K:   gemm16_q5_K(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
     case GT_PTQ1_0: gemm16_ptq1_0(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld); break;

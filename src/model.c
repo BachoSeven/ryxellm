@@ -641,8 +641,8 @@ static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, s
     size_t nb = (size_t)(qm->in / QK);
     if (f16_per_fg) *f16_per_fg = nb * 128;
     switch (qm->type) {
-    case GT_Q8_0:
-    case GT_BF16:   *qs_per_g = nb * 256; *d_per_g = nb * 8;        break;
+    case GT_Q8_0:   *qs_per_g = nb * 256; *d_per_g = nb * 8;        break;
+    case GT_BF16:   *qs_per_g = nb * QK * 8 * sizeof(uint16_t); *d_per_g = 0; break;
     case GT_Q4_1:   *qs_per_g = nb * 128; *d_per_g = nb * 16;       break;
     case GT_Q5_K:   *qs_per_g = nb * 160; *d_per_g = nb * 10;       break;
     case GT_PTQ1_0: *qs_per_g = nb * 64;  *d_per_g = (nb / 4) * 8;  break;
@@ -672,22 +672,12 @@ static void repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, u
     }
     case GT_BF16: {
         const uint16_t *src = (const uint16_t *)qm->w + (size_t)row0 * qm->in;
-        block_q8_0 *tmp = malloc((size_t)rows * nb * sizeof(block_q8_0));
-        float *fbuf = malloc((size_t)qm->in * sizeof(float));
-        if (tmp && fbuf) {
-            for (int r = 0; r < rows; r++) {
-                const uint16_t *row_bf16 = src + (size_t)r * qm->in;
-                for (int j = 0; j < qm->in; j++) {
-                    uint32_t u = (uint32_t)row_bf16[j] << 16;
-                    memcpy(&fbuf[j], &u, 4);
-                }
-                quantize_row_q8_0(fbuf, tmp + (size_t)r * nb, qm->in);
-            }
-            repack_q8_0(tmp, nb, rows, qs, d);
-            if (fp16_b) repack_q8_0_f16(tmp, nb, rows, row0, fp16_b);
+        memcpy(qs, src, (size_t)rows * qm->in * sizeof(uint16_t));
+        int pad_rows = ((rows + 7) & ~7) - rows;
+        if (pad_rows > 0) {
+            memset(qs + (size_t)rows * qm->in * sizeof(uint16_t), 0,
+                   (size_t)pad_rows * qm->in * sizeof(uint16_t));
         }
-        free(fbuf);
-        free(tmp);
         break;
     }
     case GT_Q4_1: {
@@ -1312,10 +1302,7 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
         }
     }
     LOAD_PROG("repack", tot_grp > 0 ? tot_grp : 1, tot_grp > 0 ? tot_grp : 1);
-    for (int i = 0; i < n_ent; i++) {
-        evict_repacked_qmat(g, ent[i].qm, m->embd);
-        if (ent[i].qm->type == GT_BF16) ent[i].qm->type = GT_Q8_0;
-    }
+    for (int i = 0; i < n_ent; i++) evict_repacked_qmat(g, ent[i].qm, m->embd);
     free(ent);
 
     LOAD_PROG("vectors", 0, 1);
@@ -1483,10 +1470,7 @@ static int mtp_repack_mats(lfm_mtp *mtp, const gguf_file *g, const void *keep_em
         for (int i = 0; i < n_ent; i++)
             repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
     }
-    for (int i = 0; i < n_ent; i++) {
-        evict_repacked_qmat(g, ent[i].qm, keep_emb);
-        if (ent[i].qm->type == GT_BF16) ent[i].qm->type = GT_Q8_0;
-    }
+    for (int i = 0; i < n_ent; i++) evict_repacked_qmat(g, ent[i].qm, keep_emb);
     free(ent);
     return 0;
 }
