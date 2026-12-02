@@ -2782,16 +2782,19 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
     const size_t rb = gguf_row_bytes(gu->type, E);
     const float beta = f->c->situ_beta, lb = f->c->situ_linear_beta;
     const block_q8 *aq = f->e->qa;
+    const int use_rp = !f->e->fp16 && gu->rp_qs && gu->rp_d && gu->type != GT_IQ4_NL;
+    size_t qs_step = 0, d_step = 0;
+    if (use_rp) mm_repack_steps(gu->type, nb_e, &qs_step, &d_step);
     int lo, hi;
     while (pool_next(f->e->pool, K * nb_ff, 1, &lo, &hi)) {
         for (int idx = lo; idx < hi; idx++) {
             int k = idx / nb_ff, blk = idx % nb_ff;
             int exp_id = j->ids_tmp[k];
             const float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
-            const uint8_t *ew = (const uint8_t *)gu->w + (size_t)exp_id * gu->expert_bytes;
             int r0 = blk * QK;
             float act[QK];
             if (f->e->fp16) {
+                const uint8_t *ew = (const uint8_t *)gu->w + (size_t)exp_id * gu->expert_bytes;
                 float tmp_g[4096], tmp_u[4096];
                 for (int r = 0; r < QK; r++) {
                     quant_dequant_row(gu->type, ew + (size_t)(r0 + r) * rb, tmp_g, E);
@@ -2801,7 +2804,26 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
                     act[r] = situ_act(g, u, beta, lb);
                 }
                 memcpy(j->h_tmp + (size_t)k * FF + r0, act, QK * sizeof(float));
+            } else if (use_rp) {
+                const uint8_t *ew_qs = gu->rp_qs + (size_t)exp_id * gu->rp_qs_stride;
+                const uint16_t *ew_d = gu->rp_d  + (size_t)exp_id * gu->rp_d_stride;
+                for (int r = 0; r < QK; r += 16) {
+                    int gg = (r0 + r) >> 3, ug = (FF + r0 + r) >> 3;
+                    float g[16], u[16];
+                    mm_dot16(f->e, gu->type, nb_e,
+                             ew_qs + (size_t)gg * qs_step, ew_d + (size_t)gg * d_step,
+                             ew_qs + (size_t)(gg + 1) * qs_step, ew_d + (size_t)(gg + 1) * d_step,
+                             aq, g);
+                    mm_dot16(f->e, gu->type, nb_e,
+                             ew_qs + (size_t)ug * qs_step, ew_d + (size_t)ug * d_step,
+                             ew_qs + (size_t)(ug + 1) * qs_step, ew_d + (size_t)(ug + 1) * d_step,
+                             aq, u);
+                    for (int i = 0; i < 16; i++)
+                        act[r + i] = situ_act(g[i] * g_scale, u[i] * g_scale, beta, lb);
+                }
+                quantize_q8(act, j->hq_tmp + (size_t)k * nb_ff + blk, QK);
             } else {
+                const uint8_t *ew = (const uint8_t *)gu->w + (size_t)exp_id * gu->expert_bytes;
                 for (int r = 0; r < QK; r += 4) {
                     float g[4], u[4];
                     moe_dot4_q8(gu->type, nb_e, ew + (size_t)(r0 + r) * rb, aq, g);
@@ -2823,8 +2845,47 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
     const int nb_ff = FF / QK;
     const qexps *dn = &f->L->ffn_down_exps;
     const size_t rb = gguf_row_bytes(dn->type, FF);
+    const int use_rp = !f->e->fp16 && dn->rp_qs && dn->rp_d && dn->type != GT_IQ4_NL;
+    size_t qs_step = 0, d_step = 0;
+    if (use_rp) mm_repack_steps(dn->type, nb_ff, &qs_step, &d_step);
     int lo, hi;
     while (pool_next(f->e->pool, E, 16, &lo, &hi)) {
+        if (use_rp) {
+            for (int r = lo; r < hi;) {
+                int avail = hi - r;
+                if ((r & 7) == 0 && avail >= 16) {
+                    float acc[16] = { 0 };
+                    int g = r >> 3;
+                    for (int k = 0; k < K; k++) {
+                        int exp_id = j->ids_tmp[k];
+                        float w = j->weights_tmp[k] * (dn->scale ? dn->scale[exp_id] : 1.0f);
+                        const uint8_t *wqs = dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride + (size_t)g * qs_step;
+                        const uint16_t *wd = dn->rp_d  + (size_t)exp_id * dn->rp_d_stride  + (size_t)g * d_step;
+                        float o[16];
+                        mm_dot16(f->e, dn->type, nb_ff, wqs, wd, wqs + qs_step, wd + d_step, j->hq_tmp + (size_t)k * nb_ff, o);
+                        for (int i = 0; i < 16; i++) acc[i] = fmaf(w, o[i], acc[i]);
+                    }
+                    for (int i = 0; i < 16; i++) j->out[r + i] = acc[i];
+                    r += 16;
+                } else {
+                    int take = (r & 7) == 0 && avail >= 8 ? 8 : (avail < 8 - (r & 7) ? avail : 8 - (r & 7));
+                    float acc[8] = { 0 };
+                    int g = r >> 3, off = r & 7;
+                    for (int k = 0; k < K; k++) {
+                        int exp_id = j->ids_tmp[k];
+                        float w = j->weights_tmp[k] * (dn->scale ? dn->scale[exp_id] : 1.0f);
+                        const uint8_t *wqs = dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride + (size_t)g * qs_step;
+                        const uint16_t *wd = dn->rp_d  + (size_t)exp_id * dn->rp_d_stride  + (size_t)g * d_step;
+                        float o[8];
+                        mm_dot8(f->e, dn->type, nb_ff, wqs, wd, j->hq_tmp + (size_t)k * nb_ff, o);
+                        for (int i = 0; i < take; i++) acc[i] = fmaf(w, o[off + i], acc[i]);
+                    }
+                    for (int i = 0; i < take; i++) j->out[r + i] = acc[i];
+                    r += take;
+                }
+            }
+            continue;
+        }
         for (int r = lo; r + 4 <= hi; r += 4) {
             float acc[4] = { 0 };
             for (int k = 0; k < K; k++) {
@@ -2875,6 +2936,9 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
     const qexps *gu = &f->L->ffn_gate_up_exps;
     const size_t rb = gguf_row_bytes(gu->type, E);
     const float beta = f->c->situ_beta, lb = f->c->situ_linear_beta;
+    const int use_rp = !f->e->fp16 && gu->rp_qs && gu->rp_d && gu->type != GT_IQ4_NL;
+    size_t qs_step = 0, d_step = 0;
+    if (use_rp) mm_repack_steps(gu->type, nb_e, &qs_step, &d_step);
     int lo, hi;
     while (pool_next(f->e->pool, j->n_active, 1, &lo, &hi)) {
         for (int ai = lo; ai < hi; ai++) {
@@ -2882,6 +2946,8 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
             const float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
             int off = j->exp_off[exp_id], cnt = j->exp_cnt[exp_id];
             const uint8_t *ew = (const uint8_t *)gu->w + (size_t)exp_id * gu->expert_bytes;
+            const uint8_t *ew_qs = use_rp ? gu->rp_qs + (size_t)exp_id * gu->rp_qs_stride : NULL;
+            const uint16_t *ew_d = use_rp ? gu->rp_d  + (size_t)exp_id * gu->rp_d_stride  : NULL;
             for (int p = 0; p < cnt; p += 6) {
                 int ntok = cnt - p < 6 ? cnt - p : 6;
                 block_q8 aq_pack[6 * (32768 / QK)];
@@ -2891,7 +2957,30 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
                         int t = j->pair_list[off + p + u] / K;
                         memcpy(aq_pack + (size_t)u * nb_e, f->e->qa + (size_t)t * f->qstride, (size_t)nb_e * sizeof(block_q8));
                     }
-                    if (ntok >= 2 && (gu->type == GT_IQ4_NL || gu->type == GT_Q8_0 || gu->type == GT_Q4_0 || gu->type == GT_NVFP4)) {
+                    if (use_rp) {
+                        for (int r = 0; r < FF; r += 16) {
+                            int gg = r >> 3, ug = (FF + r) >> 3;
+                            if (ntok >= 2) {
+                                mm_gemm16(f->e, gu->type, nb_e,
+                                          ew_qs + (size_t)gg * qs_step, ew_d + (size_t)gg * d_step,
+                                          ew_qs + (size_t)(gg + 1) * qs_step, ew_d + (size_t)(gg + 1) * d_step,
+                                          aq_pack, nb_e, ntok, g_buf + r, FF);
+                                mm_gemm16(f->e, gu->type, nb_e,
+                                          ew_qs + (size_t)ug * qs_step, ew_d + (size_t)ug * d_step,
+                                          ew_qs + (size_t)(ug + 1) * qs_step, ew_d + (size_t)(ug + 1) * d_step,
+                                          aq_pack, nb_e, ntok, u_buf + r, FF);
+                            } else {
+                                mm_dot16(f->e, gu->type, nb_e,
+                                         ew_qs + (size_t)gg * qs_step, ew_d + (size_t)gg * d_step,
+                                         ew_qs + (size_t)(gg + 1) * qs_step, ew_d + (size_t)(gg + 1) * d_step,
+                                         aq_pack, g_buf + r);
+                                mm_dot16(f->e, gu->type, nb_e,
+                                         ew_qs + (size_t)ug * qs_step, ew_d + (size_t)ug * d_step,
+                                         ew_qs + (size_t)(ug + 1) * qs_step, ew_d + (size_t)(ug + 1) * d_step,
+                                         aq_pack, u_buf + r);
+                            }
+                        }
+                    } else if (ntok >= 2 && (gu->type == GT_IQ4_NL || gu->type == GT_Q8_0 || gu->type == GT_Q4_0 || gu->type == GT_NVFP4)) {
                         for (int r = 0; r + 2 <= FF; r += 2) {
                             float og[6][2], ou[6][2];
                             if (gu->type == GT_IQ4_NL) {
@@ -2960,12 +3049,53 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
     const qexps *dn = &f->L->ffn_down_exps;
     const size_t rb = gguf_row_bytes(dn->type, FF);
     const int row_blocks = (E + 63) / 64;
+    const int use_rp = !f->e->fp16 && dn->rp_qs && dn->rp_d && dn->type != GT_IQ4_NL;
+    size_t qs_step = 0, d_step = 0;
+    if (use_rp) mm_repack_steps(dn->type, nb_ff, &qs_step, &d_step);
     int lo, hi;
     while (pool_next(f->e->pool, n * row_blocks, 1, &lo, &hi)) {
         for (int idx = lo; idx < hi; idx++) {
             int t = idx / row_blocks, rb_i = idx % row_blocks;
             int r0 = rb_i * 64, r1 = r0 + 64 < E ? r0 + 64 : E;
             float *ot = j->out + (size_t)t * E;
+            if (use_rp) {
+                for (int r = r0; r < r1;) {
+                    int avail = r1 - r;
+                    if ((r & 7) == 0 && avail >= 16) {
+                        float acc[16] = { 0 };
+                        int g = r >> 3;
+                        for (int k = 0; k < K; k++) {
+                            int pk = t * K + k;
+                            int exp_id = j->ids_tmp[pk];
+                            float w = j->weights_tmp[pk] * (dn->scale ? dn->scale[exp_id] : 1.0f);
+                            const uint8_t *wqs = dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride + (size_t)g * qs_step;
+                            const uint16_t *wd = dn->rp_d  + (size_t)exp_id * dn->rp_d_stride  + (size_t)g * d_step;
+                            float o[16];
+                            mm_dot16(f->e, dn->type, nb_ff, wqs, wd, wqs + qs_step, wd + d_step, j->hq_tmp + (size_t)pk * nb_ff, o);
+                            for (int i = 0; i < 16; i++) acc[i] = fmaf(w, o[i], acc[i]);
+                        }
+                        for (int i = 0; i < 16; i++) ot[r + i] = acc[i];
+                        r += 16;
+                    } else {
+                        int take = (r & 7) == 0 && avail >= 8 ? 8 : (avail < 8 - (r & 7) ? avail : 8 - (r & 7));
+                        float acc[8] = { 0 };
+                        int g = r >> 3, off = r & 7;
+                        for (int k = 0; k < K; k++) {
+                            int pk = t * K + k;
+                            int exp_id = j->ids_tmp[pk];
+                            float w = j->weights_tmp[pk] * (dn->scale ? dn->scale[exp_id] : 1.0f);
+                            const uint8_t *wqs = dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride + (size_t)g * qs_step;
+                            const uint16_t *wd = dn->rp_d  + (size_t)exp_id * dn->rp_d_stride  + (size_t)g * d_step;
+                            float o[8];
+                            mm_dot8(f->e, dn->type, nb_ff, wqs, wd, j->hq_tmp + (size_t)pk * nb_ff, o);
+                            for (int i = 0; i < take; i++) acc[i] = fmaf(w, o[off + i], acc[i]);
+                        }
+                        for (int i = 0; i < take; i++) ot[r + i] = acc[i];
+                        r += take;
+                    }
+                }
+                continue;
+            }
             for (int r = r0; r + 4 <= r1; r += 4) {
                 float acc[4] = { 0 };
                 for (int k = 0; k < K; k++) {

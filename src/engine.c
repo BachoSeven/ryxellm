@@ -1037,18 +1037,30 @@ static void ink_moe_prepare_batch(lfm_engine *e, const qexps *gu, const qexps *d
                                   const int32_t *active_exps, const int32_t *exp_cnt,
                                   const int32_t *exp_off, const int *pair_list,
                                   const uint16_t *x_norm_f16, int n, int K, int E, int FF,
-                                  int ai, int n_batch,
+                                  int ai, int n_batch, int use_pre_rp,
                                   size_t gu_qs_b, size_t gu_d_b, size_t dn_qs_b, size_t dn_d_b, size_t exp_stride,
                                   uint8_t *w_base, qmat *qm_gu, qmat *qm_dn,
                                   int32_t *tok_batch_slot, float *pair_scales, uint16_t *moe_in_f16) {
     const int pr = e->prof_on;
     double t0 = pr ? prof_now() : 0.0;
-    ink_moe_stage_j_t sj = {
-        gu, dn, active_exps, exp_cnt, ai, n_batch, E, FF,
-        w_base, gu_qs_b, gu_d_b, dn_qs_b, dn_d_b, exp_stride,
-        qm_gu, qm_dn, e->pool
-    };
-    pool_run(e->pool, ink_moe_stage_job, &sj);
+    if (use_pre_rp) {
+        for (int bi = 0; bi < n_batch; bi++) {
+            int exp_id = active_exps[ai + bi];
+            qm_gu[bi] = (qmat){ NULL, gu->rp_qs + (size_t)exp_id * gu->rp_qs_stride,
+                                      gu->rp_d  + (size_t)exp_id * gu->rp_d_stride,
+                                      NULL, E, 2 * FF, gu->type, NULL, 0 };
+            qm_dn[bi] = (qmat){ NULL, dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride,
+                                      dn->rp_d  + (size_t)exp_id * dn->rp_d_stride,
+                                      NULL, FF, E, dn->type, NULL, 0 };
+        }
+    } else {
+        ink_moe_stage_j_t sj = {
+            gu, dn, active_exps, exp_cnt, ai, n_batch, E, FF,
+            w_base, gu_qs_b, gu_d_b, dn_qs_b, dn_d_b, exp_stride,
+            qm_gu, qm_dn, e->pool
+        };
+        pool_run(e->pool, ink_moe_stage_job, &sj);
+    }
     double t1 = pr ? prof_now() : 0.0;
 
     for (int pk = 0; pk < n * K; pk++) tok_batch_slot[pk] = -1;
@@ -1158,8 +1170,9 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     size_t gu_d_b  = ng_gu * nb_e * 8u * sizeof(uint16_t);
     size_t dn_qs_b = ng_dn * nb_ff * (dn->type == GT_Q8_0 ? 256u : 128u);
     size_t dn_d_b  = ng_dn * nb_ff * 8u * sizeof(uint16_t);
+    const int use_pre_rp = (gu->rp_qs && gu->rp_d && dn->rp_qs && dn->rp_d && e->m->exp_rp_is_gpu);
     size_t exp_stride = (gu_qs_b + gu_d_b + dn_qs_b + dn_d_b + 63u) & ~(size_t)63u;
-    int max_exps_batch = (int)(w_cap_half / exp_stride);
+    int max_exps_batch = use_pre_rp ? n_active : (int)(w_cap_half / exp_stride);
     if (max_exps_batch < 1) { free(pair_list); return -1; }
 
     int b_ai[256], b_end[256], b_pairs[256], n_batches = 0;
@@ -1192,7 +1205,7 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     qmat qm_gu[2][256], qm_dn[2][256];
 
     ink_moe_prepare_batch(e, gu, dn, active_exps, exp_cnt, exp_off, pair_list, x_norm_f16,
-                          n, K, E, FF, b_ai[0], b_end[0] - b_ai[0],
+                          n, K, E, FF, b_ai[0], b_end[0] - b_ai[0], use_pre_rp,
                           gu_qs_b, gu_d_b, dn_qs_b, dn_d_b, exp_stride,
                           w_base[0], qm_gu[0], qm_dn[0],
                           tok_batch_slot[0], pair_scales[0], moe_in_f16[0]);
@@ -1238,7 +1251,7 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
             if (pr) e->ink_moe_prof.gpu_moe += tg1 - tg0;
 
             ink_moe_prepare_batch(e, gu, dn, active_exps, exp_cnt, exp_off, pair_list, x_norm_f16,
-                                  n, K, E, FF, b_ai[b + 1], b_end[b + 1] - b_ai[b + 1],
+                                  n, K, E, FF, b_ai[b + 1], b_end[b + 1] - b_ai[b + 1], use_pre_rp,
                                   gu_qs_b, gu_d_b, dn_qs_b, dn_d_b, exp_stride,
                                   w_base[next_slot], qm_gu[next_slot], qm_dn[next_slot],
                                   tok_batch_slot[next_slot], pair_scales[next_slot], moe_in_f16[next_slot]);

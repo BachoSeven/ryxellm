@@ -3,6 +3,7 @@
 #include "gpu.h"
 #include "pool.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -19,6 +20,21 @@ static void evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *
     size_t nbytes = (size_t)qm->out * gguf_row_bytes(qm->type, qm->in);
     if (nbytes < 65536) return;
     const uint8_t *p = (const uint8_t *)qm->w;
+    const uint8_t *map_lo = g->map, *map_hi = g->map + g->size;
+    if (p < map_lo || p > map_hi || nbytes > (size_t)(map_hi - p)) return;
+    uintptr_t a = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
+    uintptr_t b = ((uintptr_t)(p + nbytes)) & ~(uintptr_t)4095u;
+    if (b > a) madvise((void *)a, (size_t)(b - a), MADV_DONTNEED);
+}
+
+static void evict_repacked_qexps(const gguf_file *g, const qexps *qe) {
+    const char *env = getenv("LFMX_EVICT_GGUF");
+    if (env && *env == '0') return;
+    if (!g || !g->map || !g->size || !qe || !qe->w || !qe->rp_qs || !qe->rp_d) return;
+    if (qe->type == GT_IQ4_NL) return;
+    size_t nbytes = (size_t)qe->n_exp * qe->expert_bytes;
+    if (nbytes < 65536) return;
+    const uint8_t *p = (const uint8_t *)qe->w;
     const uint8_t *map_lo = g->map, *map_hi = g->map + g->size;
     if (p < map_lo || p > map_hi || nbytes > (size_t)(map_hi - p)) return;
     uintptr_t a = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
@@ -767,6 +783,76 @@ static void qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t 
     if (qm->type != GT_PTQ1_0 && f16_p && *f16_p) *f16_p += (size_t)f16_groups * nb * 128;
 }
 
+static int qexps_rp_supported(int type) {
+    return type == GT_NVFP4 || type == GT_Q8_0 || type == GT_Q4_0 || type == GT_IQ4_NL;
+}
+
+static void qexps_rp_strides(const qexps *qe, size_t *qs_stride_out, size_t *d_stride_out) {
+    size_t nb = (size_t)(qe->in / QK);
+    size_t groups = (size_t)((qe->out + 7) / 8);
+    size_t qs_g = nb * (qe->type == GT_Q8_0 ? 256u : 128u);
+    size_t d_g  = nb * 8u;
+    *qs_stride_out = groups * qs_g;
+    *d_stride_out  = groups * d_g;
+}
+
+typedef struct {
+    qexps *qe;
+} rp_exp_entry;
+
+typedef struct {
+    const rp_exp_entry *ent;
+    int n_ent;
+    int total_exps;
+    pool *p;
+    _Atomic int next_task;
+    _Atomic size_t done_exps;
+    lfm_load_progress_fn cb;
+    void *cb_user;
+} rp_exp_ctx;
+
+static void repack_exp_one(const qexps *qe, int e_id) {
+    const uint8_t *src = (const uint8_t *)qe->w + (size_t)e_id * qe->expert_bytes;
+    uint8_t *qs_dst = qe->rp_qs + (size_t)e_id * qe->rp_qs_stride;
+    uint16_t *d_dst = qe->rp_d  + (size_t)e_id * qe->rp_d_stride;
+    int nb = qe->in / QK;
+    if (qe->type == GT_Q8_0)
+        repack_q8_0((const block_q8_0 *)src, nb, qe->out, qs_dst, d_dst);
+    else if (qe->type == GT_NVFP4)
+        repack_nvfp4((const block_nvfp4 *)src, nb / 2, qe->out, qs_dst, d_dst);
+    else
+        repack_q4_0((const block_q4_0 *)src, nb, qe->out, qs_dst, d_dst);
+}
+
+static void repack_exp_job(void *c, int tid, int nt) {
+    (void)tid; (void)nt;
+    rp_exp_ctx *rc = c;
+    const int chunk = 8;
+    for (;;) {
+        int t0 = atomic_fetch_add_explicit(&rc->next_task, chunk, memory_order_relaxed);
+        if (t0 >= rc->total_exps) break;
+        int t1 = t0 + chunk;
+        if (t1 > rc->total_exps) t1 = rc->total_exps;
+        int ei = 0, off = 0;
+        while (ei < rc->n_ent && off + rc->ent[ei].qe->n_exp <= t0) {
+            off += rc->ent[ei].qe->n_exp;
+            ei++;
+        }
+        for (int t = t0; t < t1; t++) {
+            while (ei < rc->n_ent && t >= off + rc->ent[ei].qe->n_exp) {
+                off += rc->ent[ei].qe->n_exp;
+                ei++;
+            }
+            if (ei >= rc->n_ent) break;
+            repack_exp_one(rc->ent[ei].qe, t - off);
+        }
+        if (rc->cb) {
+            size_t done = atomic_fetch_add_explicit(&rc->done_exps, (size_t)(t1 - t0), memory_order_relaxed) + (size_t)(t1 - t0);
+            if (tid == 0) rc->cb(rc->cb_user, "repack_exps", done, (size_t)rc->total_exps);
+        }
+    }
+}
+
 size_t lfm_mem_available_bytes(void) {
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) return 0;
@@ -979,11 +1065,17 @@ static int bonsai_bind(lfm_model *m, char *err, size_t cap) {
 }
 
 int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
-    return lfm_model_open_ex(m, path, err, cap, NULL, NULL);
+    return lfm_model_open_ex2(m, path, err, cap, NULL, NULL, LFM_REPACK_EXPS_AUTO);
 }
 
 int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
                       lfm_load_progress_fn progress_cb, void *progress_user) {
+    return lfm_model_open_ex2(m, path, err, cap, progress_cb, progress_user, LFM_REPACK_EXPS_AUTO);
+}
+
+int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
+                       lfm_load_progress_fn progress_cb, void *progress_user,
+                       int repack_exps) {
     #define LOAD_PROG(st, c, t) do { if (progress_cb) progress_cb(progress_user, (st), (size_t)(c), (size_t)(t)); } while (0)
     memset(m, 0, sizeof *m);
     LOAD_PROG("gguf", 0, 1);
@@ -1304,6 +1396,133 @@ int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
     LOAD_PROG("repack", tot_grp > 0 ? tot_grp : 1, tot_grp > 0 ? tot_grp : 1);
     for (int i = 0; i < n_ent; i++) evict_repacked_qmat(g, ent[i].qm, m->embd);
     free(ent);
+
+    if (is_ink) {
+        size_t core_bytes = 0, all_bytes = 0;
+        for (int l = 0; l < n_phys; l++) {
+            int in_core = (m->cfg.arch == ARCH_INKLING2_LOOP && l >= m->cfg.loop_start && l < m->cfg.loop_end);
+            qexps *qes[2] = { &m->layer[l].ffn_gate_up_exps, &m->layer[l].ffn_down_exps };
+            for (int q = 0; q < 2; q++) {
+                if (!qes[q]->w || !qexps_rp_supported(qes[q]->type)) continue;
+                size_t qs_s, d_s;
+                qexps_rp_strides(qes[q], &qs_s, &d_s);
+                size_t lb = (size_t)qes[q]->n_exp * (qs_s + d_s * sizeof(uint16_t));
+                all_bytes += lb;
+                if (in_core) core_bytes += lb;
+            }
+        }
+        int resolved = repack_exps;
+        if (resolved == LFM_REPACK_EXPS_AUTO) {
+            size_t cur_avail = lfm_mem_available_bytes();
+            const size_t headroom = (size_t)4ULL << 30;
+            if (m->cfg.arch == ARCH_INKLING2_LOOP) {
+                resolved = (core_bytes > 0 && cur_avail >= core_bytes + headroom)
+                    ? LFM_REPACK_EXPS_CORE : LFM_REPACK_EXPS_OFF;
+            } else {
+                resolved = (all_bytes > 0 && cur_avail >= all_bytes + headroom)
+                    ? LFM_REPACK_EXPS_ALL : LFM_REPACK_EXPS_OFF;
+            }
+        }
+        m->repack_exps_mode = resolved;
+        if (resolved == LFM_REPACK_EXPS_CORE || resolved == LFM_REPACK_EXPS_ALL) {
+            int exp_slab_end[32], n_eslabs = 0;
+            size_t exp_slab_qs[32];
+            for (int l0 = 0; l0 < n_phys;) {
+                size_t s_qs = 0, s_d = 0;
+                int l1 = l0;
+                while (l1 < n_phys) {
+                    int want_l = (resolved == LFM_REPACK_EXPS_ALL) ||
+                                 (m->cfg.arch == ARCH_INKLING2_LOOP && l1 >= m->cfg.loop_start && l1 < m->cfg.loop_end);
+                    size_t l_qs = 0, l_d = 0;
+                    if (want_l) {
+                        qexps *qes[2] = { &m->layer[l1].ffn_gate_up_exps, &m->layer[l1].ffn_down_exps };
+                        for (int q = 0; q < 2; q++) {
+                            if (!qes[q]->w || !qexps_rp_supported(qes[q]->type)) continue;
+                            size_t qs_s, d_s;
+                            qexps_rp_strides(qes[q], &qs_s, &d_s);
+                            l_qs += (size_t)qes[q]->n_exp * qs_s;
+                            l_d  += (size_t)qes[q]->n_exp * d_s;
+                        }
+                    }
+                    size_t comb = s_qs + l_qs + (s_d + l_d) * sizeof(uint16_t);
+                    if (l1 > l0 && comb > max_slab_bytes && n_eslabs < 31) break;
+                    s_qs += l_qs; s_d += l_d; l1++;
+                }
+                exp_slab_end[n_eslabs] = l1;
+                exp_slab_qs[n_eslabs] = s_qs;
+                if (s_qs > 0 || s_d > 0) {
+                    size_t qs_b = ((s_qs ? s_qs : 64) + 4095) & ~(size_t)4095;
+                    size_t d_b  = ((s_d ? s_d * sizeof(uint16_t) : 64) + 4095) & ~(size_t)4095;
+                    size_t raw_b = qs_b + d_b;
+                    size_t align = raw_b >= (1u << 21) ? (1u << 21) : 64;
+                    size_t alloc_b = align == (1u << 21) ? ((raw_b + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_b;
+                    int is_gpu = 0;
+                    void *slab = lfm_gpu_alloc_host(alloc_b, align, &is_gpu);
+                    if (!slab) { lfm_model_close(m); ERR("out of memory repacking expert weights"); }
+                    m->exp_rp_slabs[n_eslabs] = slab;
+                    m->exp_rp_slab_gpu[n_eslabs] = is_gpu;
+                    m->n_exp_rp_slabs = n_eslabs + 1;
+                    m->exp_rp_bytes += alloc_b;
+                }
+                n_eslabs++;
+                l0 = l1;
+            }
+            if (m->n_exp_rp_slabs > 0) {
+                m->exp_rp_is_gpu = 1;
+                for (int s = 0; s < n_eslabs; s++) {
+                    if (m->exp_rp_slabs[s] && !m->exp_rp_slab_gpu[s]) { m->exp_rp_is_gpu = 0; break; }
+                }
+            }
+            rp_exp_entry *eent = malloc(sizeof(rp_exp_entry) * (size_t)(n_phys * 2 + 1));
+            if (!eent) { lfm_model_close(m); ERR("out of memory"); }
+            int n_eent = 0, tot_exps = 0;
+            int el_start = 0;
+            for (int s = 0; s < n_eslabs; s++) {
+                if (m->exp_rp_slabs[s]) {
+                    size_t qs_b = ((exp_slab_qs[s] ? exp_slab_qs[s] : 64) + 4095) & ~(size_t)4095;
+                    uint8_t *qs_cur = (uint8_t *)m->exp_rp_slabs[s];
+                    uint16_t *d_cur = (uint16_t *)((uint8_t *)m->exp_rp_slabs[s] + qs_b);
+                    for (int l = el_start; l < exp_slab_end[s]; l++) {
+                        int want_l = (resolved == LFM_REPACK_EXPS_ALL) ||
+                                     (m->cfg.arch == ARCH_INKLING2_LOOP && l >= m->cfg.loop_start && l < m->cfg.loop_end);
+                        if (!want_l) continue;
+                        qexps *qes[2] = { &m->layer[l].ffn_gate_up_exps, &m->layer[l].ffn_down_exps };
+                        for (int q = 0; q < 2; q++) {
+                            if (!qes[q]->w || !qexps_rp_supported(qes[q]->type)) continue;
+                            size_t qs_s, d_s;
+                            qexps_rp_strides(qes[q], &qs_s, &d_s);
+                            qes[q]->rp_qs = qs_cur;
+                            qes[q]->rp_d  = d_cur;
+                            qes[q]->rp_qs_stride = qs_s;
+                            qes[q]->rp_d_stride  = d_s;
+                            qs_cur += (size_t)qes[q]->n_exp * qs_s;
+                            d_cur  += (size_t)qes[q]->n_exp * d_s;
+                            eent[n_eent++] = (rp_exp_entry){ qes[q] };
+                            tot_exps += qes[q]->n_exp;
+                        }
+                    }
+                }
+                el_start = exp_slab_end[s];
+            }
+            if (tot_exps > 0) {
+                LOAD_PROG("repack_exps", 0, tot_exps);
+                pool *erp = pool_create(pool_default_threads(), 0);
+                if (erp) {
+                    rp_exp_ctx erc = { eent, n_eent, tot_exps, erp, 0, 0, progress_cb, progress_user };
+                    pool_run(erp, repack_exp_job, &erc);
+                    pool_destroy(erp);
+                } else {
+                    for (int i = 0; i < n_eent; i++) {
+                        for (int e_id = 0; e_id < eent[i].qe->n_exp; e_id++)
+                            repack_exp_one(eent[i].qe, e_id);
+                    }
+                }
+                LOAD_PROG("repack_exps", tot_exps, tot_exps);
+                for (int i = 0; i < n_eent; i++) evict_repacked_qexps(g, eent[i].qe);
+            }
+            free(eent);
+        }
+    }
 
     LOAD_PROG("vectors", 0, 1);
 
@@ -1657,6 +1876,8 @@ void lfm_model_close(lfm_model *m) {
     lfm_gpu_free_host(m->had_sign_data, m->had_sign_is_gpu);
     for (int s = 0; s < m->n_repack_slabs; s++)
         lfm_gpu_free_host(m->repack_slabs[s], m->repack_slab_gpu[s]);
+    for (int s = 0; s < m->n_exp_rp_slabs; s++)
+        lfm_gpu_free_host(m->exp_rp_slabs[s], m->exp_rp_slab_gpu[s]);
     if (m->fp16_b_buf) lfm_gpu_free_host(m->fp16_b_buf, m->fp16_b_is_gpu);
     if (m->vec_buf) lfm_gpu_free_host(m->vec_buf, m->vec_is_gpu);
     if (m->conv_buf) lfm_gpu_free_host(m->conv_buf, m->conv_is_gpu);
@@ -1695,8 +1916,14 @@ void lfm_model_describe(const lfm_model *m, FILE *out) {
                     c->n_phys_layer, c->loop_start, c->loop_end, c->loop_count, c->loop_gate_rank, c->loop_varying);
         }
     }
-    fprintf(out, "weights: %.1f MiB (repacked: %.1f MiB)\n",
+    fprintf(out, "weights: %.1f MiB (repacked: %.1f MiB",
             (double)lfm_model_weight_bytes(m) / 1048576.0, (double)m->repack_bytes / 1048576.0);
+    if (m->exp_rp_bytes > 0) {
+        const char *rm = m->repack_exps_mode == LFM_REPACK_EXPS_CORE ? "core" :
+                         m->repack_exps_mode == LFM_REPACK_EXPS_ALL  ? "all"  : "on";
+        fprintf(out, ", exps %s: %.1f MiB", rm, (double)m->exp_rp_bytes / 1048576.0);
+    }
+    fprintf(out, ")\n");
     fprintf(out, "eps=%g (%s)  rope_base=%g (%s)  rope_base_swa=%g (%s)\n",
             c->eps, c->eps_from_meta ? "metadata" : "ASSUMED",
             c->rope_base, c->base_from_meta ? "metadata" : "ASSUMED",

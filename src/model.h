@@ -11,6 +11,12 @@
 typedef enum { L_CONV = 0, L_ATTN = 1, L_GDN = 2 } lfm_kind;
 typedef enum { LFM_ACT_SILU = 0, LFM_ACT_GELU_TANH = 1, LFM_ACT_SITU = 2 } lfm_act;
 typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2, ARCH_INKLING2 = 3, ARCH_INKLING2_LOOP = 4 } lfm_arch;
+typedef enum {
+    LFM_REPACK_EXPS_AUTO = 0,
+    LFM_REPACK_EXPS_OFF  = 1,
+    LFM_REPACK_EXPS_CORE = 2,
+    LFM_REPACK_EXPS_ALL  = 3
+} lfm_repack_exps_mode;
 
 typedef struct {
     lfm_arch arch;
@@ -65,7 +71,13 @@ static inline int lfm_layer_phys(const lfm_config *c, int il) {
 }
 
 typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; const int8_t *had_sign; int had_block; } qmat;
-typedef struct { const void *w; const float *scale; int in, out, n_exp, type; size_t expert_bytes; } qexps;
+typedef struct {
+    const void *w; const float *scale;
+    uint8_t *rp_qs; uint16_t *rp_d;
+    size_t rp_qs_stride, rp_d_stride;
+    int in, out, n_exp, type;
+    size_t expert_bytes;
+} qexps;
 
 typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
@@ -147,6 +159,12 @@ typedef struct {
     int n_repack_slabs;
     size_t repack_bytes;
     int repack_is_gpu;
+    void *exp_rp_slabs[32];
+    int exp_rp_slab_gpu[32];
+    int n_exp_rp_slabs;
+    size_t exp_rp_bytes;
+    int exp_rp_is_gpu;
+    int repack_exps_mode;
     uint32_t *fp16_b_buf;
     size_t fp16_b_bytes;
     int fp16_b_is_gpu;
@@ -175,6 +193,9 @@ void lfm_hadamard(float *x, int n, int block, const int8_t *sign, int inverse);
 int  lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap);
 int  lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
                        lfm_load_progress_fn progress_cb, void *progress_user);
+int  lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
+                        lfm_load_progress_fn progress_cb, void *progress_user,
+                        int repack_exps);
 int  lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap);
 void lfm_model_close(lfm_model *m);
 void lfm_model_describe(const lfm_model *m, FILE *out);

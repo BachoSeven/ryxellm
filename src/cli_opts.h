@@ -22,7 +22,7 @@
 typedef struct opts {
     int threads, ctx, n, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, think_budget, raw, verbose, fp16, act_f16, act_f32, kv_f16, profile, has_temp, penalty_last_n, n_prompts, port;
     int ngram, ngram_n, ngram_draft, mtp, mtp_explicit, mtp_draft, dspark, dspark_explicit, dspark_draft, display_spec, n_images, image_max_size;
-    int dump_tokens, all_pos, gen, gpu_min_n, gpu_head, tools_flags;
+    int dump_tokens, all_pos, gen, gpu_min_n, gpu_head, repack_exps, tools_flags;
     float temp, topp, minp, repeat_penalty, mtp_p_min; uint64_t seed;
     const char *ids, *ids_file, *prompt, *prompt_file, *out_path, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *dspark_file, *think_effort, *moe_trace, *images[16];
 } opts;

@@ -116,6 +116,7 @@ static void usage_run(FILE *f) {
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
+        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
@@ -168,6 +169,7 @@ static void usage_chat(FILE *f) {
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
+        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
@@ -248,6 +250,7 @@ static void usage_serve(FILE *f) {
         "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N           Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
+        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
         "      --kv-f16, --no-kv-f16   Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16       Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
@@ -272,6 +275,7 @@ static void usage_bench(FILE *f) {
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
+        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
@@ -334,6 +338,7 @@ static void usage_debug_tps(FILE *f) {
         "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N        Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
+        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
         "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
         "      --fp16, --no-fp16    Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
         "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
@@ -370,6 +375,7 @@ static int usage_cmd(const char *cmd, FILE *f) {
             "      --gpu | --no-gpu      Enable or disable Intel Level Zero XMX GPU\n"
             "      --gpu-min-n N         Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
             "      --gpu-head, --no-gpu-head Use GPU speculative verification head (default: --no-gpu-head)\n"
+        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
             "      --fp16 | --no-fp16    Force FP16 reference path\n"
             "      --act-f16 | --no-act-f16 GPU XMX FP16 activations (default: on)\n"
             "      --act-q8 | --no-act-q8   Use quantized INT8 Q8_0 GPU XMX DPAS activations (default: off)\n"
@@ -411,6 +417,19 @@ static int parse_gpu_mode(const char *v) {
     if (!strcasecmp(v, "pipeline") || !strcmp(v, "3")) return 3;
     if (!strcasecmp(v, "force") || !strcasecmp(v, "always") || !strcmp(v, "2")) return 2;
     return parse_bool(v);
+}
+
+static int is_repack_exps_val(const char *s) {
+    if (!s || !*s) return 0;
+    return !strcasecmp(s, "auto") || !strcasecmp(s, "off") || !strcasecmp(s, "core") || !strcasecmp(s, "all");
+}
+
+static int parse_repack_exps_mode(const char *v) {
+    if (!v || !*v || !strcasecmp(v, "auto")) return LFM_REPACK_EXPS_AUTO;
+    if (!strcasecmp(v, "off"))  return LFM_REPACK_EXPS_OFF;
+    if (!strcasecmp(v, "core")) return LFM_REPACK_EXPS_CORE;
+    if (!strcasecmp(v, "all"))  return LFM_REPACK_EXPS_ALL;
+    return -1;
 }
 
 static int is_think_cli_val(const char *s) {
@@ -476,6 +495,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .gpu = -1,
         .gpu_min_n = 0,
         .gpu_head = 0,
+        .repack_exps = LFM_REPACK_EXPS_AUTO,
         .think = 1,
         .think_budget = -1,
         .think_effort = NULL,
@@ -540,6 +560,15 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-gpu")) { o->gpu = 0; continue; }
         if (!strcmp(a, "--gpu-head")) { o->gpu_head = 1; continue; }
         if (!strcmp(a, "--no-gpu-head")) { o->gpu_head = 0; continue; }
+        if (!strcmp(a, "--repack-exps")) {
+            if (i + 1 < argc && is_repack_exps_val(argv[i + 1])) {
+                o->repack_exps = parse_repack_exps_mode(argv[++i]);
+            } else {
+                o->repack_exps = LFM_REPACK_EXPS_AUTO;
+            }
+            continue;
+        }
+        if (!strcmp(a, "--no-repack-exps")) { o->repack_exps = LFM_REPACK_EXPS_OFF; continue; }
         if (!strcmp(a, "--think")) {
             if (i + 1 < argc && is_think_cli_val(argv[i + 1])) {
                 apply_think_cli_val(o, argv[++i]);
@@ -609,6 +638,15 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         else if (!strcmp(opt, "--gpu")) o->gpu = parse_gpu_mode(v);
         else if (!strcmp(opt, "--gpu-head")) o->gpu_head = parse_bool(v);
         else if (!strcmp(opt, "--no-gpu-head")) o->gpu_head = !parse_bool(v);
+        else if (!strcmp(opt, "--repack-exps")) {
+            int mode = parse_repack_exps_mode(v);
+            if (mode < 0) {
+                fprintf(stderr, "error: --repack-exps must be auto, off, core, or all (got '%s')\n", v);
+                return -1;
+            }
+            o->repack_exps = mode;
+        }
+        else if (!strcmp(opt, "--no-repack-exps")) o->repack_exps = parse_bool(v) ? LFM_REPACK_EXPS_OFF : LFM_REPACK_EXPS_AUTO;
         else if (!strcmp(opt, "--gpu-min-n")) {
             char *end;
             errno = 0;
@@ -1683,7 +1721,7 @@ int main(int argc, char **argv) {
             }
             if (o.gpu == 0) setenv("LFMX_GPU", "0", 0);
             lfm_model m; char err[512];
-            if (lfm_model_open(&m, o.model_path, err, sizeof err)) {
+            if (lfm_model_open_ex2(&m, o.model_path, err, sizeof err, NULL, NULL, o.repack_exps)) {
                 fprintf(stderr, "error: %s\n", err);
                 return 1;
             }
@@ -1803,7 +1841,7 @@ int main(int argc, char **argv) {
     chat_load_bar lb;
     chat_load_bar_init(&lb, o.model_path, is_chat && !o.raw && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO));
     lfm_model m; char err[512];
-    if (lfm_model_open_ex(&m, o.model_path, err, sizeof err, lb.enabled ? chat_load_model_cb : NULL, &lb)) {
+    if (lfm_model_open_ex2(&m, o.model_path, err, sizeof err, lb.enabled ? chat_load_model_cb : NULL, &lb, o.repack_exps)) {
         chat_load_bar_clear(&lb);
         fprintf(stderr, "error: %s\n", err);
         return 1;
