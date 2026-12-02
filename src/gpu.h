@@ -248,6 +248,20 @@ int lfm_gpu_ink_situ_f16(lfm_gpu *g, const float *gu, void *dst_f16,
 int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
                                 const int32_t *tok_batch_slot, const float *weights,
                                 int n_tok, int K, int E, int zero_init);
+int lfm_gpu_ink_moe_route_top8(lfm_gpu *g, const float *x_norm, const float *gate_w,
+                               const float *exp_b, const float *dn_scale,
+                               int32_t *moe_ids, float *scaled_weights,
+                               int n_tok, int E, int n_exp, int K, float w_scale);
+int lfm_gpu_ink_moe_bucket_plan(lfm_gpu *g, const int32_t *moe_ids, const float *gu_scale,
+                                int32_t *tok_batch_slot, int32_t *pair_src_tok,
+                                float *pair_scales, int32_t *tiles, int32_t *n_tiles_out,
+                                int n_pairs, int K, int n_exp, int tile_m);
+int lfm_gpu_ink_moe_scatter_in_f16(lfm_gpu *g, const float *x_norm, const int32_t *pair_src_tok,
+                                   void *moe_in_f16, int E, int n_pairs);
+int lfm_gpu_mm_q_f16_grouped(lfm_gpu *g, int qtype, const void *wqs_base, const void *wd_base,
+                             uint64_t wqs_stride, uint64_t wd_stride, float *y, const void *A,
+                             const int32_t *tiles, const int32_t *n_tiles_ptr, int max_tiles,
+                             int out_rows, int ldy, int in_dim, int tile_m);
 int lfm_gpu_hadamard_f16(lfm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
                          const int8_t *sign, int width, int block_size,
                          int nk, int rep, int hd, int n_tok);

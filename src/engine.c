@@ -183,7 +183,8 @@ static int default_gpu_min_n(const lfm_model *m) {
         int v = atoi(s);
         if (v >= 1) return v;
     }
-    if (m && (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP)) return 48;
+    if (m && (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP))
+        return (m->exp_rp_is_gpu && m->repack_exps_mode != LFM_REPACK_EXPS_OFF) ? 32 : 48;
     if (m && m->had_block) return 20;
     return lfm_gpu_min_n();
 }
@@ -1086,6 +1087,92 @@ static void ink_moe_prepare_batch(lfm_engine *e, const qexps *gu, const qexps *d
     }
 }
 
+static int ink_moe_gpu_grouped(fw_t *f, const float *x_norm, float *out) {
+    lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const qexps *gu = &L->ffn_gate_up_exps;
+    const qexps *dn = &L->ffn_down_exps;
+    const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, n_exp = c->n_expert, K = c->n_expert_used;
+
+    if (!gu->rp_qs || !gu->rp_d || !dn->rp_qs || !dn->rp_d || !e->m->exp_rp_is_gpu)
+        return -1;
+    if ((gu->type != GT_NVFP4 && gu->type != GT_Q8_0) ||
+        (dn->type != GT_NVFP4 && dn->type != GT_Q8_0) ||
+        n_exp > 256 || !L->ffn_gate_inp)
+        return -1;
+
+    if (!e->moe_stage) {
+        e->moe_stage = lfm_gpu_alloc_host(INK_MOE_STAGE_BYTES, 4096, &e->moe_stage_is_gpu);
+        if (e->moe_stage) e->moe_stage_bytes = INK_MOE_STAGE_BYTES;
+    }
+    if (!e->moe_stage || !e->moe_stage_is_gpu) return -1;
+
+    const int total_pairs = n * K;
+    const int tile_m = (total_pairs >= 1024) ? 16 : 8;
+    const int a_max = n_exp < total_pairs ? n_exp : total_pairs;
+    const int max_tiles = (total_pairs - a_max) / tile_m + a_max;
+
+    size_t in_bytes      = ((size_t)total_pairs * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t gu_bytes      = ((size_t)total_pairs * 2 * FF * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t h_bytes       = ((size_t)total_pairs * FF * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t dn_bytes      = ((size_t)total_pairs * E * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t pscale_bytes  = ((size_t)total_pairs * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t sw_bytes      = ((size_t)total_pairs * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t ids_bytes     = ((size_t)total_pairs * sizeof(int32_t) + 63u) & ~(size_t)63u;
+    size_t slot_bytes    = ((size_t)total_pairs * sizeof(int32_t) + 63u) & ~(size_t)63u;
+    size_t src_tok_bytes = ((size_t)total_pairs * sizeof(int32_t) + 63u) & ~(size_t)63u;
+    size_t tiles_bytes   = ((size_t)max_tiles * 4 * sizeof(int32_t) + 63u) & ~(size_t)63u;
+    size_t ntiles_bytes  = 64u;
+    size_t total_bytes   = in_bytes + gu_bytes + h_bytes + dn_bytes + pscale_bytes + sw_bytes +
+                           ids_bytes + slot_bytes + src_tok_bytes + tiles_bytes + ntiles_bytes;
+    if (total_bytes > e->moe_stage_bytes) return -1;
+
+    uint8_t *p = (uint8_t *)e->moe_stage;
+    uint16_t *moe_in_f16    = (uint16_t *)p; p += in_bytes;
+    float    *moe_gu_out    = (float *)p;    p += gu_bytes;
+    uint16_t *moe_h_f16     = (uint16_t *)p; p += h_bytes;
+    float    *moe_dn_out    = (float *)p;    p += dn_bytes;
+    float    *pair_scales   = (float *)p;    p += pscale_bytes;
+    float    *scaled_weights= (float *)p;    p += sw_bytes;
+    int32_t  *moe_ids       = (int32_t *)p;  p += ids_bytes;
+    int32_t  *tok_batch_slot= (int32_t *)p;  p += slot_bytes;
+    int32_t  *pair_src_tok  = (int32_t *)p;  p += src_tok_bytes;
+    int32_t  *tiles         = (int32_t *)p;  p += tiles_bytes;
+    int32_t  *n_tiles_ptr   = (int32_t *)p;
+
+    if (lfm_gpu_ink_moe_route_top8(e->gpu, x_norm, L->ffn_gate_inp, L->exp_probs_b, dn->scale,
+                                   moe_ids, scaled_weights, n, E, n_exp, K, c->expert_weights_scale) != 0)
+        return -1;
+    if (lfm_gpu_ink_moe_bucket_plan(e->gpu, moe_ids, gu->scale, tok_batch_slot, pair_src_tok,
+                                    pair_scales, tiles, n_tiles_ptr, total_pairs, K, n_exp, tile_m) != 0)
+        return -1;
+    if (lfm_gpu_ink_moe_scatter_in_f16(e->gpu, x_norm, pair_src_tok, moe_in_f16, E, total_pairs) != 0)
+        return -1;
+    if (lfm_gpu_mm_q_f16_grouped(e->gpu, gu->type, gu->rp_qs, gu->rp_d,
+                                 (uint64_t)gu->rp_qs_stride, (uint64_t)gu->rp_d_stride,
+                                 moe_gu_out, moe_in_f16, tiles, n_tiles_ptr, max_tiles,
+                                 2 * FF, 2 * FF, E, tile_m) != 0)
+        return -1;
+    if (lfm_gpu_ink_situ_f16(e->gpu, moe_gu_out, moe_h_f16, pair_scales, total_pairs, FF,
+                             c->situ_beta, c->situ_linear_beta) != 0)
+        return -1;
+    if (lfm_gpu_mm_q_f16_grouped(e->gpu, dn->type, dn->rp_qs, dn->rp_d,
+                                 (uint64_t)dn->rp_qs_stride, (uint64_t)dn->rp_d_stride,
+                                 moe_dn_out, moe_h_f16, tiles, n_tiles_ptr, max_tiles,
+                                 E, E, FF, tile_m) != 0)
+        return -1;
+    if (lfm_gpu_ink_moe_scatter_add(e->gpu, out, moe_dn_out, tok_batch_slot, scaled_weights,
+                                    n, K, E, 1) != 0)
+        return -1;
+
+    if (e->prof_on) {
+        e->ink_moe_prof.calls++;
+        e->ink_moe_prof.n_batches++;
+    }
+    return 0;
+}
+
 static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
@@ -1388,10 +1475,12 @@ static int run_ink_layer_gpu(fw_t *f, int il, int ip, float *cur, float **blocks
     if (messages)
         lfm_gpu_ink_control(e->gpu, b0, messages + (size_t)3 * n * E, L->loop_ctrl_down[3], L->loop_ctrl_gain[3], L->loop_ctrl_forget[3], b0, ws->ctrl_gate, ws->ctrl_gf, n, E, c->loop_gate_rank);
     lfm_gpu_rmsnorm_f32(e->gpu, b0, E, L->ffn_norm, b1, E, n, E, c->eps);
-    lfm_gpu_sync(e->gpu);
 
-    if (ink_moe_gpu(f, b1, ws->moe_out, ws) != 0) {
-        ops_ink_moe(f, b1, ws->moe_out, ws->moe_logits, ws->moe_ids, ws->moe_weights, ws->moe_h, ws->moe_hq);
+    if (ink_moe_gpu_grouped(f, b1, ws->moe_out) != 0) {
+        lfm_gpu_sync(e->gpu);
+        if (ink_moe_gpu(f, b1, ws->moe_out, ws) != 0) {
+            ops_ink_moe(f, b1, ws->moe_out, ws->moe_logits, ws->moe_ids, ws->moe_weights, ws->moe_h, ws->moe_hq);
+        }
     }
     ink_emit_moe_trace(f, ip, ws);
     lfm_gpu_ink_convolve(e->gpu, ws->moe_out, E, L->ffn_post_conv, NULL, 0, sconv_st, ws->sconv_stride, 2 * KVD + E, n, c->conv_k,

@@ -3480,12 +3480,14 @@ static const uint8_t fp4_u8_lut[16] = {
 static inline __m128i nvfp4_lut128(void) {
     return _mm_loadu_si128((const __m128i *)fp4_u8_lut);
 }
-static inline __m256i nvfp4_unpack_half(const uint8_t *qs16, __m128i lut) {
-    __m128i raw = _mm_loadu_si128((const __m128i *)qs16);
+static inline __m256i nvfp4_unpack_half_vec(__m128i raw, __m128i lut) {
     __m128i m = _mm_set1_epi8(15);
     __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m));
     __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m));
     return _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
+}
+static inline __m256i nvfp4_unpack_half(const uint8_t *qs16, __m128i lut) {
+    return nvfp4_unpack_half_vec(_mm_loadu_si128((const __m128i *)qs16), lut);
 }
 static inline __m256i nvfp4_a_bias(const block_q8 *a) {
     __m256i qa = _mm256_loadu_si256((const __m256i *)a->qs);
@@ -3505,12 +3507,14 @@ static inline void nvfp4_half_sums(__m256i wu, const block_q8 *a, __m256i abias,
 static inline __m128i nvfp4_lut128(void) {
     return _mm_loadu_si128((const __m128i *)kvalues_fp4);
 }
-static inline __m256i nvfp4_unpack_half(const uint8_t *qs16, __m128i lut) {
-    __m128i raw = _mm_loadu_si128((const __m128i *)qs16);
+static inline __m256i nvfp4_unpack_half_vec(__m128i raw, __m128i lut) {
     __m128i m = _mm_set1_epi8(15);
     __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m));
     __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m));
     return _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
+}
+static inline __m256i nvfp4_unpack_half(const uint8_t *qs16, __m128i lut) {
+    return nvfp4_unpack_half_vec(_mm_loadu_si128((const __m128i *)qs16), lut);
 }
 static inline __m256i nvfp4_a_bias(const block_q8 *a) {
     (void)a;
@@ -3655,21 +3659,47 @@ void dot2xN_nvfp4_q8(int nb64, const block_nvfp4 *w, int wstride, const block_q8
 #endif
 }
 
+#if defined(__AVX2__)
+static inline void nvfp4_transpose_8rows(const uint8_t *qp, __m128i rows[8]) {
+    __m256i c0 = _mm256_loadu_si256((const __m256i *)(qp + 0));
+    __m256i c1 = _mm256_loadu_si256((const __m256i *)(qp + 32));
+    __m256i c2 = _mm256_loadu_si256((const __m256i *)(qp + 64));
+    __m256i c3 = _mm256_loadu_si256((const __m256i *)(qp + 96));
+    __m256i t0 = _mm256_unpacklo_epi32(c0, c1);
+    __m256i t1 = _mm256_unpackhi_epi32(c0, c1);
+    __m256i t2 = _mm256_unpacklo_epi32(c2, c3);
+    __m256i t3 = _mm256_unpackhi_epi32(c2, c3);
+    __m256i r04 = _mm256_unpacklo_epi64(t0, t2);
+    __m256i r15 = _mm256_unpackhi_epi64(t0, t2);
+    __m256i r26 = _mm256_unpacklo_epi64(t1, t3);
+    __m256i r37 = _mm256_unpackhi_epi64(t1, t3);
+    rows[0] = _mm256_castsi256_si128(r04);
+    rows[1] = _mm256_castsi256_si128(r15);
+    rows[2] = _mm256_castsi256_si128(r26);
+    rows[3] = _mm256_castsi256_si128(r37);
+    rows[4] = _mm256_extracti128_si256(r04, 1);
+    rows[5] = _mm256_extracti128_si256(r15, 1);
+    rows[6] = _mm256_extracti128_si256(r26, 1);
+    rows[7] = _mm256_extracti128_si256(r37, 1);
+}
+#endif
+
 void dot8_nvfp4(int nb32, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]) {
     float acc[8] = {0};
 #if defined(__AVX2__)
     const __m128i lut = nvfp4_lut128();
     for (int b = 0; b < nb32; b++) {
         const uint8_t *qp = wqs + (size_t)b * 128;
+        _mm_prefetch((const char *)(qp + 512), _MM_HINT_T0);
         const uint16_t *dp = wd + (size_t)b * 8;
         const block_q8 *ab = &a[b];
         __m256i abias = nvfp4_a_bias(ab);
         float da = ab->d;
+        __m128i rows[8];
+        nvfp4_transpose_8rows(qp, rows);
         for (int r = 0; r < 8; r++) {
-            uint8_t rq[16];
-            for (int c = 0; c < 4; c++) memcpy(rq + c * 4, qp + (size_t)c * 32 + r * 4, 4);
             int32_t s0, s1;
-            nvfp4_half_sums(nvfp4_unpack_half(rq, lut), ab, abias, &s0, &s1);
+            nvfp4_half_sums(nvfp4_unpack_half_vec(rows[r], lut), ab, abias, &s0, &s1);
             acc[r] = fmaf(da, fmaf(ue4m3_fast((uint8_t)(dp[r] & 0xFF)), (float)s0,
                                    ue4m3_fast((uint8_t)(dp[r] >> 8)) * (float)s1), acc[r]);
         }
@@ -3698,8 +3728,37 @@ void dot8_nvfp4(int nb32, const uint8_t *wqs, const uint16_t *wd, const block_q8
 
 void dot16_nvfp4(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
                  const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]) {
+#if defined(__AVX2__)
+    float acc[16] = {0};
+    const __m128i lut = nvfp4_lut128();
+    for (int b = 0; b < nb32; b++) {
+        const uint8_t *qp0 = wqs0 + (size_t)b * 128;
+        const uint8_t *qp1 = wqs1 + (size_t)b * 128;
+        _mm_prefetch((const char *)(qp0 + 512), _MM_HINT_T0);
+        _mm_prefetch((const char *)(qp1 + 512), _MM_HINT_T0);
+        const uint16_t *dp0 = wd0 + (size_t)b * 8;
+        const uint16_t *dp1 = wd1 + (size_t)b * 8;
+        const block_q8 *ab = &a[b];
+        __m256i abias = nvfp4_a_bias(ab);
+        float da = ab->d;
+        __m128i rows0[8], rows1[8];
+        nvfp4_transpose_8rows(qp0, rows0);
+        nvfp4_transpose_8rows(qp1, rows1);
+        for (int r = 0; r < 8; r++) {
+            int32_t s0, s1;
+            nvfp4_half_sums(nvfp4_unpack_half_vec(rows0[r], lut), ab, abias, &s0, &s1);
+            acc[r] = fmaf(da, fmaf(ue4m3_fast((uint8_t)(dp0[r] & 0xFF)), (float)s0,
+                                   ue4m3_fast((uint8_t)(dp0[r] >> 8)) * (float)s1), acc[r]);
+            nvfp4_half_sums(nvfp4_unpack_half_vec(rows1[r], lut), ab, abias, &s0, &s1);
+            acc[8 + r] = fmaf(da, fmaf(ue4m3_fast((uint8_t)(dp1[r] & 0xFF)), (float)s0,
+                                       ue4m3_fast((uint8_t)(dp1[r] >> 8)) * (float)s1), acc[8 + r]);
+        }
+    }
+    memcpy(out, acc, sizeof acc);
+#else
     dot8_nvfp4(nb32, wqs0, wd0, a, out);
     dot8_nvfp4(nb32, wqs1, wd1, a, out + 8);
+#endif
 }
 
 void gemm8_nvfp4(int nb32, const uint8_t *wqs, const uint16_t *wd,
