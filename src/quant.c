@@ -1489,6 +1489,52 @@ float dot_f32(const float *a, const float *b, int n) {
 #endif
 }
 
+void dot4_f32(int n, const float *w, int stride, const float *x, float out[4]) {
+    const float *w0 = w, *w1 = w + stride, *w2 = w + 2 * stride, *w3 = w + 3 * stride;
+#if defined(__AVX2__)
+    __m256 a00 = _mm256_setzero_ps(), a01 = a00;
+    __m256 a10 = a00, a11 = a00;
+    __m256 a20 = a00, a21 = a00;
+    __m256 a30 = a00, a31 = a00;
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 xv0 = _mm256_loadu_ps(x + i);
+        __m256 xv1 = _mm256_loadu_ps(x + i + 8);
+        a00 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + i),     xv0, a00);
+        a10 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + i),     xv0, a10);
+        a20 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + i),     xv0, a20);
+        a30 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + i),     xv0, a30);
+        a01 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + i + 8), xv1, a01);
+        a11 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + i + 8), xv1, a11);
+        a21 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + i + 8), xv1, a21);
+        a31 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + i + 8), xv1, a31);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 xv = _mm256_loadu_ps(x + i);
+        a00 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + i), xv, a00);
+        a10 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + i), xv, a10);
+        a20 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + i), xv, a20);
+        a30 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + i), xv, a30);
+    }
+    out[0] = hsum256(_mm256_add_ps(a00, a01));
+    out[1] = hsum256(_mm256_add_ps(a10, a11));
+    out[2] = hsum256(_mm256_add_ps(a20, a21));
+    out[3] = hsum256(_mm256_add_ps(a30, a31));
+    for (; i < n; i++) {
+        float xv = x[i];
+        out[0] = fmaf(w0[i], xv, out[0]);
+        out[1] = fmaf(w1[i], xv, out[1]);
+        out[2] = fmaf(w2[i], xv, out[2]);
+        out[3] = fmaf(w3[i], xv, out[3]);
+    }
+#else
+    out[0] = dot_f32(w0, x, n);
+    out[1] = dot_f32(w1, x, n);
+    out[2] = dot_f32(w2, x, n);
+    out[3] = dot_f32(w3, x, n);
+#endif
+}
+
 float dot_f16_f32(int n, const uint16_t *w, const float *x) {
 #if defined(__AVX2__) && defined(__F16C__)
     __m256 s0 = _mm256_setzero_ps(), s1 = s0;

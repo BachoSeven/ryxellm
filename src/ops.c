@@ -3011,39 +3011,94 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_ink_moe_route(fw_t *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp) {
-    const int E = f->c->n_embd, n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
+typedef struct {
+    fw_t *f;
+    const float *x_norm;
+    float *logits_tmp;
+    int32_t *ids_tmp;
+    float *weights_tmp;
+    int e_blocks;
+} ink_moe_route_j_t;
+
+static void ink_moe_route_proj_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
+    ink_moe_route_j_t *j = c;
+    fw_t *f = j->f;
+    const int E = f->c->n_embd, n_exp = f->c->n_expert, n = f->n, e_blocks = j->e_blocks;
     const float *gate_w = f->L->ffn_gate_inp;
-    const float *exp_b  = f->L->exp_probs_b;
+    const int total = n * e_blocks;
+    const int grain = total >= 64 ? 2 : 1;
+    int lo, hi;
+    while (pool_next(f->e->pool, total, grain, &lo, &hi)) {
+        for (int idx = lo; idx < hi; idx++) {
+            int t = idx / e_blocks;
+            int e0 = (idx % e_blocks) * 4;
+            const float *xn = j->x_norm + (size_t)t * E;
+            float *probs = j->logits_tmp + (size_t)t * n_exp;
+            if (e0 + 4 <= n_exp) {
+                float lg[4];
+                dot4_f32(E, gate_w + (size_t)e0 * E, E, xn, lg);
+                for (int r = 0; r < 4; r++)
+                    probs[e0 + r] = 1.0f / (1.0f + expf(-lg[r]));
+            } else {
+                for (int e_id = e0; e_id < n_exp; e_id++) {
+                    float lg = dot_f32(xn, gate_w + (size_t)e_id * E, E);
+                    probs[e_id] = 1.0f / (1.0f + expf(-lg));
+                }
+            }
+        }
+    }
+}
+
+static inline void ink_moe_route_topk_tok(int n_exp, int K, const float *probs, const float *exp_b,
+                                          float w_scale, int32_t *t_ids, float *t_w) {
+    uint8_t used[256] = { 0 };
+    float w_sum = 0.0f;
+    for (int k = 0; k < K; k++) {
+        int best = -1;
+        float best_sc = -INFINITY;
+        for (int e_id = 0; e_id < n_exp; e_id++) {
+            if (used[e_id]) continue;
+            float sc = probs[e_id] + (exp_b ? exp_b[e_id] : 0.0f);
+            if (sc > best_sc) { best_sc = sc; best = e_id; }
+        }
+        used[best] = 1;
+        t_ids[k] = best;
+        t_w[k] = probs[best];
+        w_sum += probs[best];
+    }
+    const float inv = w_scale / (w_sum + 1e-20f);
+    for (int k = 0; k < K; k++) t_w[k] *= inv;
+}
+
+static void ink_moe_route_topk_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
+    ink_moe_route_j_t *j = c;
+    fw_t *f = j->f;
+    const int n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
+    const float *exp_b = f->L->exp_probs_b;
+    const float w_scale = f->c->expert_weights_scale;
+    int lo, hi;
+    while (pool_next(f->e->pool, n, 1, &lo, &hi)) {
+        for (int t = lo; t < hi; t++) {
+            ink_moe_route_topk_tok(n_exp, K, j->logits_tmp + (size_t)t * n_exp, exp_b, w_scale,
+                                   j->ids_tmp + (size_t)t * K, j->weights_tmp + (size_t)t * K);
+        }
+    }
+}
+
+void ops_ink_moe_route(fw_t *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp) {
+    const int n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
+    const float *exp_b = f->L->exp_probs_b;
     const float w_scale = f->c->expert_weights_scale;
 
     /* 1. Router: F32 logits -> sigmoid -> + exp_probs_b -> top-K -> normalize * w_scale */
-    for (int t = 0; t < n; t++) {
-        const float *xn = x_norm + (size_t)t * E;
-        float *probs = logits_tmp + (size_t)t * n_exp;
-        for (int e_id = 0; e_id < n_exp; e_id++) {
-            float lg = dot_f32(xn, gate_w + (size_t)e_id * E, E);
-            probs[e_id] = 1.0f / (1.0f + expf(-lg));
-        }
-        int32_t *t_ids = ids_tmp + (size_t)t * K;
-        float   *t_w   = weights_tmp + (size_t)t * K;
-        uint8_t used[256] = { 0 };
-        float w_sum = 0.0f;
-        for (int k = 0; k < K; k++) {
-            int best = -1;
-            float best_sc = -INFINITY;
-            for (int e_id = 0; e_id < n_exp; e_id++) {
-                if (used[e_id]) continue;
-                float sc = probs[e_id] + (exp_b ? exp_b[e_id] : 0.0f);
-                if (sc > best_sc) { best_sc = sc; best = e_id; }
-            }
-            used[best] = 1;
-            t_ids[k] = best;
-            t_w[k] = probs[best];
-            w_sum += probs[best];
-        }
-        const float inv = w_scale / (w_sum + 1e-20f);
-        for (int k = 0; k < K; k++) t_w[k] *= inv;
+    ink_moe_route_j_t j = { f, x_norm, logits_tmp, ids_tmp, weights_tmp, (n_exp + 3) / 4 };
+    pool_run(f->e->pool, ink_moe_route_proj_job, &j);
+    if (n == 1) {
+        ink_moe_route_topk_tok(n_exp, K, logits_tmp, exp_b, w_scale, ids_tmp, weights_tmp);
+    } else {
+        pool_run(f->e->pool, ink_moe_route_topk_job, &j);
     }
 }
 

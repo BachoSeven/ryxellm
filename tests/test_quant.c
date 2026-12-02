@@ -318,6 +318,15 @@ static void test_dot_f32(void) {
         float a[300], b[300]; double ex = 0;
         for (int i = 0; i < n; i++) { a[i] = frand(); b[i] = frand(); ex += (double)a[i] * b[i]; }
         CHECK(fabs(dot_f32(a, b, n) - ex) <= 1e-5 * (fabs(ex) + 1.0));
+        float w4[4 * 300], o4[4];
+        for (int r = 0; r < 4; r++)
+            for (int i = 0; i < n; i++) w4[r * n + i] = frand();
+        dot4_f32(n, w4, n, a, o4);
+        for (int r = 0; r < 4; r++) {
+            double ex4 = 0;
+            for (int i = 0; i < n; i++) ex4 += (double)w4[r * n + i] * a[i];
+            CHECK_MSG(fabs(o4[r] - ex4) <= 1e-5 * (fabs(ex4) + 1.0), "dot4_f32 n=%d r=%d", n, r);
+        }
     }
 }
 
