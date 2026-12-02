@@ -1,11 +1,11 @@
 backend,commit,model,model_file,pp_size,depth,reps,tps_median,tps_std
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,2,0,3,14.32,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,4,0,3,16.37,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,8,0,3,20.76,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,16,0,3,23.14,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,32,0,3,39.23,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,64,0,3,53.18,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,128,0,3,79.51,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,256,0,3,99.78,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,512,0,3,114.53,0.0
-lfmolith,7749f94,Inkling-2-Mini UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,1024,0,3,112.41,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,2,0,3,14.32,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,4,0,3,16.37,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,8,0,3,20.76,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,16,0,3,23.14,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,32,0,3,39.23,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,64,0,3,53.18,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,128,0,3,79.51,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,256,0,3,99.78,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,512,0,3,114.53,0.0
+lfmolith,7749f94,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,1024,0,3,112.41,0.0
