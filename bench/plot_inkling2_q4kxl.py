@@ -27,26 +27,26 @@ MODEL_LABEL = "Inkling-2-Mini-UD-Q4_K_XL"
 TG_TOKENS = 256
 
 PP_CSVS = [
-    BENCH_DIR / "20261201_2250_pp_lfmolith_b5aa44e.csv",
+    BENCH_DIR / "20261202_0241_pp_lfmolith_7749f94.csv",
     BENCH_DIR / "20261201_2306_pp_llama-vulkan_441d0459.csv",
     BENCH_DIR / "20261201_2311_pp_llama-sycl_441d0459.csv",
 ]
 
 TG_TRACE_CSVS = [
-    BENCH_DIR / "20261201_2250_tg256_lfmolith_b5aa44e.csv",
+    BENCH_DIR / "20261202_0241_tg256_lfmolith_7749f94.csv",
     BENCH_DIR / "20261201_2315_tg256_llama-vulkan_441d0459.csv",
     BENCH_DIR / "20261201_2316_tg256_llama-sycl_441d0459.csv",
 ]
 
 TG_SUMMARY_CSVS = [
-    BENCH_DIR / "20261201_2250_tg256_summary_lfmolith_b5aa44e.csv",
+    BENCH_DIR / "20261202_0241_tg256_summary_lfmolith_7749f94.csv",
     BENCH_DIR / "20261201_2315_tg256_summary_llama-vulkan_441d0459.csv",
     BENCH_DIR / "20261201_2316_tg256_summary_llama-sycl_441d0459.csv",
 ]
 
 TG_DSPARK_TRACE_CSVS = [
-    BENCH_DIR / "20261202_0024_tg256_lfmolith-dspark_3923bc7.csv",
-    BENCH_DIR / "20261201_2250_tg256_lfmolith_b5aa44e.csv",
+    BENCH_DIR / "20261202_0241_tg256_lfmolith-dspark_7749f94.csv",
+    BENCH_DIR / "20261202_0241_tg256_lfmolith_7749f94.csv",
     BENCH_DIR / "20261202_0058_tg256_llama-vulkan-dspark_441d0459.csv",
     BENCH_DIR / "20261201_2315_tg256_llama-vulkan_441d0459.csv",
     BENCH_DIR / "20261202_0101_tg256_llama-sycl-dspark_441d0459.csv",
@@ -54,8 +54,8 @@ TG_DSPARK_TRACE_CSVS = [
 ]
 
 TG_DSPARK_SUMMARY_CSVS = [
-    BENCH_DIR / "20261202_0024_tg256_summary_lfmolith-dspark_3923bc7.csv",
-    BENCH_DIR / "20261201_2250_tg256_summary_lfmolith_b5aa44e.csv",
+    BENCH_DIR / "20261202_0241_tg256_summary_lfmolith-dspark_7749f94.csv",
+    BENCH_DIR / "20261202_0241_tg256_summary_lfmolith_7749f94.csv",
     BENCH_DIR / "20261202_0058_tg256_summary_llama-vulkan-dspark_441d0459.csv",
     BENCH_DIR / "20261201_2315_tg256_summary_llama-vulkan_441d0459.csv",
     BENCH_DIR / "20261202_0101_tg256_summary_llama-sycl-dspark_441d0459.csv",
