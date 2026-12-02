@@ -44,14 +44,35 @@ TG_SUMMARY_CSVS = [
     BENCH_DIR / "20261201_2316_tg256_summary_llama-sycl_441d0459.csv",
 ]
 
+TG_DSPARK_TRACE_CSVS = [
+    BENCH_DIR / "20261202_0024_tg256_lfmolith-dspark_3923bc7.csv",
+    BENCH_DIR / "20261201_2250_tg256_lfmolith_b5aa44e.csv",
+    BENCH_DIR / "20261202_0058_tg256_llama-vulkan-dspark_441d0459.csv",
+    BENCH_DIR / "20261201_2315_tg256_llama-vulkan_441d0459.csv",
+    BENCH_DIR / "20261202_0101_tg256_llama-sycl-dspark_441d0459.csv",
+    BENCH_DIR / "20261201_2316_tg256_llama-sycl_441d0459.csv",
+]
+
+TG_DSPARK_SUMMARY_CSVS = [
+    BENCH_DIR / "20261202_0024_tg256_summary_lfmolith-dspark_3923bc7.csv",
+    BENCH_DIR / "20261201_2250_tg256_summary_lfmolith_b5aa44e.csv",
+    BENCH_DIR / "20261202_0058_tg256_summary_llama-vulkan-dspark_441d0459.csv",
+    BENCH_DIR / "20261201_2315_tg256_summary_llama-vulkan_441d0459.csv",
+    BENCH_DIR / "20261202_0101_tg256_summary_llama-sycl-dspark_441d0459.csv",
+    BENCH_DIR / "20261201_2316_tg256_summary_llama-sycl_441d0459.csv",
+]
+
 
 def main() -> int:
     pp_rows = bc.read_pp_csvs(PP_CSVS)
     tg_rows = bc.read_tg_trace_csvs(TG_TRACE_CSVS)
     tg_summaries = bc.read_tg_summary_csvs(TG_SUMMARY_CSVS)
+    tg_dspark_rows = bc.read_tg_trace_csvs(TG_DSPARK_TRACE_CSVS)
+    tg_dspark_summaries = bc.read_tg_summary_csvs(TG_DSPARK_SUMMARY_CSVS)
 
     pp_out = BENCH_DIR / "inkling2_mini_q4kxl_compare_pp.png"
     tg_out = BENCH_DIR / "inkling2_mini_q4kxl_compare_tg.png"
+    tg_dspark_out = BENCH_DIR / "inkling2_mini_q4kxl_compare_tg_dspark.png"
 
     pp_chart = bc.build_pp_chart(pp_rows)
     bc.render_chart(pp_chart, pp_out)
@@ -64,8 +85,16 @@ def main() -> int:
     )
     bc.render_chart(tg_chart, tg_out)
 
+    tg_dspark_chart = bc.build_tg_per_model_chart(
+        MODEL_LABEL,
+        tg_dspark_rows,
+        TG_TOKENS,
+        tg_summaries=tg_dspark_summaries,
+    )
+    bc.render_chart(tg_dspark_chart, tg_dspark_out)
+
     if BRAIN_DIR.is_dir():
-        for src in (pp_out, tg_out):
+        for src in (pp_out, tg_out, tg_dspark_out):
             dst = BRAIN_DIR / src.name
             shutil.copy2(src, dst)
             print(f"Copied {src} -> {dst}")

@@ -1,0 +1,2 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+lfmolith-dspark,3923bc7,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,135,256,27.03,10.81,23.68,256,1024,0

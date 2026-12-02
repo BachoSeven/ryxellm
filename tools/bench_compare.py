@@ -65,26 +65,35 @@ FONT_SANS = "Inter, -apple-system, BlinkMacSystemFont, sans-serif"
 FONT_MONO = "Iosevka, ui-monospace, SFMono-Regular, Menlo, monospace"
 
 BACKEND_ORDER = (
+    "lfmolith-dspark",
     "lfmolith-mtp",
     "lfmolith",
+    "llama-vulkan-dspark",
     "llama-vulkan-mtp",
     "llama-vulkan",
+    "llama-sycl-dspark",
     "llama-sycl-mtp",
     "llama-sycl",
 )
 BACKEND_LABELS = {
+    "lfmolith-dspark": "lfmolith (DSpark)",
     "lfmolith-mtp": "lfmolith (MTP)",
     "lfmolith": "lfmolith",
+    "llama-vulkan-dspark": "llama.cpp (Vulkan, DSpark)",
     "llama-vulkan-mtp": "llama.cpp (Vulkan, MTP)",
     "llama-vulkan": "llama.cpp (Vulkan)",
+    "llama-sycl-dspark": "llama.cpp (SYCL, DSpark)",
     "llama-sycl-mtp": "llama.cpp (SYCL, MTP)",
     "llama-sycl": "llama.cpp (SYCL)",
 }
 BACKEND_COLORS = {
+    "lfmolith-dspark": "#7c3aed",
     "lfmolith-mtp": "#7c3aed",
     "lfmolith": "#2563eb",
+    "llama-vulkan-dspark": "#dc2626",
     "llama-vulkan-mtp": "#dc2626",
     "llama-vulkan": "#ea580c",
+    "llama-sycl-dspark": "#059669",
     "llama-sycl-mtp": "#059669",
     "llama-sycl": "#0d9488",
 }
@@ -358,6 +367,18 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
         if not (lfm_bin.is_file() and os.access(lfm_bin, os.X_OK)):
             raise SystemExit(f"error: lfmolith binary not executable: {lfm_bin}")
         commit = find_git_commit(lfm_bin) or find_git_commit(REPO_ROOT) or "unknown"
+        if getattr(args, "lfmolith_dspark", False):
+            backends.append(
+                BackendSpec(
+                    key="lfmolith-dspark",
+                    display_name=BACKEND_LABELS["lfmolith-dspark"],
+                    bench_bin=lfm_bin,
+                    server_bin=lfm_bin,
+                    commit=commit,
+                    env=dict(base_env),
+                    extra_args=tuple(args.lfmolith_arg),
+                )
+            )
         if args.lfmolith_mtp:
             backends.append(
                 BackendSpec(
@@ -402,6 +423,19 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
             llama_env = load_oneapi_env(args.oneapi_setvars, base_env)
         env = build_backend_env(llama_env, bench_bin.parent)
         commit = find_git_commit(bench_bin) or find_git_commit(p) or probe_llama_version_commit(bench_bin, env)
+        if getattr(args, "llama_dspark", False):
+            dspark_key = f"{key}-dspark"
+            backends.append(
+                BackendSpec(
+                    key=dspark_key,
+                    display_name=BACKEND_LABELS[dspark_key],
+                    bench_bin=bench_bin,
+                    server_bin=server_bin,
+                    commit=commit,
+                    env=dict(env),
+                    extra_args=tuple(extra),
+                )
+            )
         if args.llama_mtp:
             mtp_key = f"{key}-mtp"
             backends.append(
@@ -415,17 +449,18 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
                     extra_args=tuple(extra),
                 )
             )
-        backends.append(
-            BackendSpec(
-                key=key,
-                display_name=BACKEND_LABELS[key],
-                bench_bin=bench_bin,
-                server_bin=server_bin,
-                commit=commit,
-                env=env,
-                extra_args=tuple(extra),
+        if getattr(args, "enable_llama_base", True):
+            backends.append(
+                BackendSpec(
+                    key=key,
+                    display_name=BACKEND_LABELS[key],
+                    bench_bin=bench_bin,
+                    server_bin=server_bin,
+                    commit=commit,
+                    env=env,
+                    extra_args=tuple(extra),
+                )
             )
-        )
 
     if not backends:
         raise SystemExit("error: enable at least one backend (--lfmolith, --vulkan, or --sycl)")
@@ -730,7 +765,7 @@ def spawn_server(
     log_path: Path,
 ) -> tuple[subprocess.Popen[str], object]:
     assert backend.server_bin is not None
-    if backend.key in ("lfmolith", "lfmolith-mtp"):
+    if backend.key in ("lfmolith", "lfmolith-mtp", "lfmolith-dspark"):
         cmd = [
             str(backend.server_bin),
             "serve",
@@ -745,6 +780,8 @@ def spawn_server(
         ]
         if backend.key == "lfmolith-mtp":
             cmd.append("--mtp")
+        elif backend.key == "lfmolith-dspark":
+            cmd.append("--dspark")
         if threads > 0:
             cmd.extend(["-t", str(threads)])
     else:
@@ -770,6 +807,11 @@ def spawn_server(
             mtp_files = sorted(model.path.parent.glob("mtp-*.gguf"))
             if mtp_files:
                 cmd.extend(["-md", str(mtp_files[0]), "-ngld", "99"])
+        elif backend.key in ("llama-vulkan-dspark", "llama-sycl-dspark"):
+            cmd.extend(["--spec-type", "draft-dspark"])
+            dspark_files = sorted(model.path.parent.glob("dspark-*.gguf"))
+            if dspark_files:
+                cmd.extend(["-md", str(dspark_files[0]), "-ngld", "99"])
 
     cmd.extend(backend.extra_args)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1386,7 +1428,7 @@ def _resolve_plot_snap_tag(
     logs_dir = out_dir / "logs"
     if not commit_by_backend and logs_dir.is_dir():
         for log_file in sorted(logs_dir.glob("*.log")):
-            m = re.match(r"^(?:pp|server)_(lfmolith-mtp|lfmolith|llama-vulkan|llama-sycl)_([^_]+)_", log_file.name)
+            m = re.match(r"^(?:pp|server)_(lfmolith-dspark|lfmolith-mtp|lfmolith|llama-vulkan-dspark|llama-vulkan-mtp|llama-vulkan|llama-sycl-dspark|llama-sycl-mtp|llama-sycl)_([^_]+)_", log_file.name)
             if m and m.group(2) != "unknown" and m.group(1) not in commit_by_backend:
                 commit_by_backend[m.group(1)] = m.group(2)
 
@@ -2052,11 +2094,12 @@ def build_tg_per_model_chart(
     layers, n_series = _build_tg_panel_layers(raw_per_series, "gen_tok", "Generated Tokens", color_scale, summary_means)
     chart_height = 320 if n_series >= 5 else 260
     all_mtp = bool(backends_present) and all(b.endswith("-mtp") for b in backends_present)
-    mtp_tag = ", MTP only" if all_mtp else ""
+    all_dspark = bool(backends_present) and all(b.endswith("-dspark") for b in backends_present)
+    spec_tag = ", MTP only" if all_mtp else (", DSpark only" if all_dspark else "")
     chart = alt.layer(*layers).properties(
         width=680,
         height=chart_height,
-        title=f"Token Generation Speed ({model_name}, ~{tg_tokens} tok, temp=0{mtp_tag})",
+        title=f"Token Generation Speed ({model_name}, ~{tg_tokens} tok, temp=0{spec_tag})",
     )
     return _minimal_config(chart)
 
@@ -2148,6 +2191,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Also benchmark lfmolith serve --mtp as 'lfmolith (MTP)' (default: --no-lfmolith-mtp)",
     )
     p.add_argument(
+        "--lfmolith-dspark",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Also benchmark lfmolith serve --dspark as 'lfmolith (DSpark)' (default: --no-lfmolith-dspark)",
+    )
+    p.add_argument(
         "--vulkan",
         default=None,
         help="Path to llama.cpp build-vulkan directory (or bin/ / llama-bench executable)",
@@ -2162,6 +2211,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Also benchmark llama.cpp server with --spec-type draft-mtp for --vulkan / --sycl (default: --no-llama-mtp)",
+    )
+    p.add_argument(
+        "--llama-dspark",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Also benchmark llama.cpp server with --spec-type draft-dspark for --vulkan / --sycl (default: --no-llama-dspark)",
+    )
+    p.add_argument(
+        "--llama-base",
+        dest="enable_llama_base",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Benchmark baseline llama.cpp --vulkan / --sycl (default: --llama-base)",
     )
     p.add_argument(
         "--oneapi-setvars",
@@ -2350,7 +2412,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     setup_logging(args.verbose)
 
-    if not args.enable_lfmolith and not args.lfmolith_mtp:
+    if not args.enable_lfmolith and not args.lfmolith_mtp and not args.lfmolith_dspark:
         args.lfmolith = None
 
     out_dir: Path = args.out_dir.expanduser().resolve()
@@ -2427,7 +2489,7 @@ def main(argv: list[str] | None = None) -> int:
         pp_cells_per_pair = (len(pp_sizes) * len(pp_depths)) if args.pp else 0
         tg_steps_per_pair = 1 if args.tg_tokens > 0 else 0
         total_overall_steps = sum(
-            len(models) * ((pp_cells_per_pair if not b.key.endswith("-mtp") else 0) + tg_steps_per_pair)
+            len(models) * ((pp_cells_per_pair if not b.key.endswith(("-mtp", "-dspark")) else 0) + tg_steps_per_pair)
             for b in backends
         )
 
@@ -2442,7 +2504,7 @@ def main(argv: list[str] | None = None) -> int:
             sum_path = _resolve_backend_csv_path(out_dir, tg_sum_prefix, b.key, b.commit, args.timestamp)
             csv_paths_by_backend[b.key] = (pp_path, tg_path, sum_path)
 
-            raw_pp = read_pp_csvs([pp_path]) if (args.pp and not b.key.endswith("-mtp") and pp_path.is_file()) else []
+            raw_pp = read_pp_csvs([pp_path]) if (args.pp and not b.key.endswith(("-mtp", "-dspark")) and pp_path.is_file()) else []
             raw_tg = read_tg_trace_csvs([tg_path]) if tg_path.is_file() else []
             raw_sum = read_tg_summary_csvs([sum_path]) if sum_path.is_file() else []
 
@@ -2481,7 +2543,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 for m in models:
                     LOG.info("=== Benchmarking %s (%s) on %s ===", b.display_name, b.commit, m.label)
-                    if args.pp and not b.key.endswith("-mtp"):
+                    if args.pp and not b.key.endswith(("-mtp", "-dspark")):
                         progress.reset(stage_task, total=pp_cells_per_pair, description=f"[cyan]{b.key}[/cyan] PP sweep: {m.label}")
 
                         existing_pp_keys = {
