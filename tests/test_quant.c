@@ -2325,6 +2325,60 @@ static void test_bf16_kernels(void) {
             CHECK_MSG(fabsf(y16[t * 16 + r] - ref) < 1e-2f, "gemm16_bf16 t=%d r=%d", t, r);
         }
     }
+
+    /* GPU XMX gpu_mm_q_f16 GT_BF16 parity test at M=1,8,16,64 and N=24,128,512 */
+    lfm_gpu *g = lfm_gpu_available() ? lfm_gpu_new() : NULL;
+    if (g) {
+        const int K_gpu = 256;
+        const int Ns[] = { 24, 128, 512 };
+        const int Ms[] = { 1, 8, 16, 64 };
+        for (int ni = 0; ni < 3; ni++) {
+            const int N_gpu = Ns[ni];
+            const int N_pad = (N_gpu + 7) & ~7;
+            int ig_w = 0, ig_a = 0, ig_y = 0;
+            uint16_t *w_qs  = lfm_gpu_alloc_host((size_t)N_pad * K_gpu * sizeof(uint16_t), 64, &ig_w);
+            uint16_t *ha    = lfm_gpu_alloc_host((size_t)64 * K_gpu * sizeof(uint16_t), 64, &ig_a);
+            float    *y_gpu = lfm_gpu_alloc_host((size_t)64 * N_gpu * sizeof(float), 64, &ig_y);
+            float    *w_ref = malloc((size_t)N_gpu * K_gpu * sizeof(float));
+            CHECK(w_qs && ha && y_gpu && w_ref);
+            memset(w_qs, 0, (size_t)N_pad * K_gpu * sizeof(uint16_t));
+            for (int r = 0; r < N_gpu; r++) {
+                for (int i = 0; i < K_gpu; i++) {
+                    float v = (((r * 13 + i * 7) % 31) - 15) * 0.0625f;
+                    uint32_t u;
+                    memcpy(&u, &v, 4);
+                    w_qs[(size_t)r * K_gpu + i] = (uint16_t)(u >> 16);
+                    u = (uint32_t)w_qs[(size_t)r * K_gpu + i] << 16;
+                    memcpy(&w_ref[(size_t)r * K_gpu + i], &u, 4);
+                }
+            }
+            for (int t = 0; t < 64; t++)
+                for (int i = 0; i < K_gpu; i++)
+                    ha[(size_t)t * K_gpu + i] = lf_f32_to_f16((((t * 11 + i * 3) % 23) - 11) * 0.125f);
+            qmat qm = { .w = w_qs, .qs = (uint8_t *)w_qs, .d = NULL, .in = K_gpu, .out = N_gpu, .type = GT_BF16 };
+            mm_task task = { .m = &qm, .y = y_gpu, .ld = N_gpu };
+            for (int mi = 0; mi < 4; mi++) {
+                int mt = Ms[mi];
+                CHECK_MSG(lfm_gpu_mm_q_f16(g, &task, 1, ha, K_gpu, mt) == 0,
+                          "gpu_mm_q_f16 BF16 N=%d M=%d", N_gpu, mt);
+                for (int t = 0; t < mt; t++) {
+                    for (int r = 0; r < N_gpu; r++) {
+                        double ref = 0.0;
+                        for (int i = 0; i < K_gpu; i++)
+                            ref += (double)w_ref[(size_t)r * K_gpu + i] * lf_f16_to_f32(ha[(size_t)t * K_gpu + i]);
+                        CHECK_MSG(fabsf(y_gpu[(size_t)t * N_gpu + r] - (float)ref) <= 2e-2f * (fabsf((float)ref) + 1.0f),
+                                  "gpu_mm_q_f16 BF16 N=%d M=%d t=%d r=%d gpu=%g ref=%g",
+                                  N_gpu, mt, t, r, y_gpu[(size_t)t * N_gpu + r], (float)ref);
+                    }
+                }
+            }
+            lfm_gpu_free_host(w_qs, ig_w);
+            lfm_gpu_free_host(ha, ig_a);
+            lfm_gpu_free_host(y_gpu, ig_y);
+            free(w_ref);
+        }
+        lfm_gpu_free(g);
+    }
 }
 
 static void test_iq4_xs_kernels(void) {

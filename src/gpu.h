@@ -298,5 +298,9 @@ int lfm_gpu_q4_hc_combine(lfm_gpu *g, float *res_hc, const float *block_out,
 int lfm_gpu_q4_shexp_gate_add(lfm_gpu *g, float *out, const float *cur,
                               const float *gate_inp, const float *sh_out,
                               int n_tok, int E);
+int lfm_gpu_q4_qsa_update_kpool(lfm_gpu *g, const float *idx_k,
+                                float *k_raw, float *k_pool,
+                                const float *w_norm, const float *inv_freq,
+                                int pos0, int n_tok, int KP, int ID, int r_dim, float eps);
 
 #endif

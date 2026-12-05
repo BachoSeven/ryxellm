@@ -585,6 +585,7 @@ static int session_reserve(lfm_session *s, int need) {
         if (acap != s->cap_a[a] || eb != s->kv_eb || !s->kc[a] || !s->vc[a]) {
             const size_t row_bytes = kvd * (size_t)eb;
             size_t new_sz = (size_t)acap * row_bytes;
+            const int old_cap_a = s->cap_a[a];
             if (s->e->gpu) {
                 int nk_gpu = 0, nv_gpu = 0;
                 void *nk = lfm_gpu_alloc_host(new_sz, 4096, &nk_gpu);
@@ -623,13 +624,43 @@ static int session_reserve(lfm_session *s, int need) {
                 s->cap_a[a] = acap;
             }
             if (c->arch == ARCH_QWEN4EXP && c->indexer_kpool > 0) {
-                float *nkr = realloc(s->idx_k_raw[a], (size_t)acap * (size_t)c->indexer_head_dim * sizeof(float));
-                if (!nkr) return -1;
-                s->idx_k_raw[a] = nkr;
-                size_t n_pools = (size_t)(acap / c->indexer_kpool + 1);
-                float *nkp = realloc(s->idx_k_pool[a], n_pools * (size_t)c->indexer_head_dim * sizeof(float));
-                if (!nkp) return -1;
-                s->idx_k_pool[a] = nkp;
+                const size_t kr_sz = (size_t)acap * (size_t)c->indexer_head_dim * sizeof(float);
+                const size_t n_pools = (size_t)(acap / c->indexer_kpool + 1);
+                const size_t kp_sz = n_pools * (size_t)c->indexer_head_dim * sizeof(float);
+                if (s->e->gpu) {
+                    int nkr_gpu = 0, nkp_gpu = 0;
+                    float *nkr = lfm_gpu_alloc_host(kr_sz, 64, &nkr_gpu);
+                    float *nkp = lfm_gpu_alloc_host(kp_sz, 64, &nkp_gpu);
+                    if (!nkr || !nkp) {
+                        lfm_gpu_free_host(nkr, nkr_gpu);
+                        lfm_gpu_free_host(nkp, nkp_gpu);
+                        return -1;
+                    }
+                    if (s->idx_k_raw[a] && old_cap_a > 0) {
+                        size_t copy_kr = (size_t)old_cap_a * (size_t)c->indexer_head_dim * sizeof(float);
+                        if (copy_kr > kr_sz) copy_kr = kr_sz;
+                        memcpy(nkr, s->idx_k_raw[a], copy_kr);
+                    }
+                    if (s->idx_k_pool[a] && old_cap_a > 0) {
+                        size_t old_pools = (size_t)(old_cap_a / c->indexer_kpool + 1);
+                        size_t copy_kp = old_pools * (size_t)c->indexer_head_dim * sizeof(float);
+                        if (copy_kp > kp_sz) copy_kp = kp_sz;
+                        memcpy(nkp, s->idx_k_pool[a], copy_kp);
+                    }
+                    lfm_gpu_free_host(s->idx_k_raw[a], s->idx_k_raw_is_gpu ? s->idx_k_raw_is_gpu[a] : 0);
+                    lfm_gpu_free_host(s->idx_k_pool[a], s->idx_k_pool_is_gpu ? s->idx_k_pool_is_gpu[a] : 0);
+                    s->idx_k_raw[a] = nkr;
+                    s->idx_k_pool[a] = nkp;
+                    if (s->idx_k_raw_is_gpu)  s->idx_k_raw_is_gpu[a]  = nkr_gpu;
+                    if (s->idx_k_pool_is_gpu) s->idx_k_pool_is_gpu[a] = nkp_gpu;
+                } else {
+                    float *nkr = realloc(s->idx_k_raw[a], kr_sz);
+                    if (!nkr) return -1;
+                    s->idx_k_raw[a] = nkr;
+                    float *nkp = realloc(s->idx_k_pool[a], kp_sz);
+                    if (!nkp) return -1;
+                    s->idx_k_pool[a] = nkp;
+                }
             }
         }
     }
@@ -704,8 +735,10 @@ lfm_session *lfm_session_new(lfm_engine *e, int ctx) {
     s->win_a = calloc((size_t)s->n_attn, sizeof(int));
     s->kvd_a = calloc((size_t)s->n_attn, sizeof(size_t));
     if (c->arch == ARCH_QWEN4EXP && c->indexer_kpool > 0) {
-        s->idx_k_raw  = calloc((size_t)s->n_attn, sizeof(float *));
-        s->idx_k_pool = calloc((size_t)s->n_attn, sizeof(float *));
+        s->idx_k_raw         = calloc((size_t)s->n_attn, sizeof(float *));
+        s->idx_k_pool        = calloc((size_t)s->n_attn, sizeof(float *));
+        s->idx_k_raw_is_gpu  = calloc((size_t)s->n_attn, sizeof(int));
+        s->idx_k_pool_is_gpu = calloc((size_t)s->n_attn, sizeof(int));
     }
     size_t pc_bytes = ple_conv_bytes(s);
     if (pc_bytes > 0) s->ple_conv = calloc(1, pc_bytes);
@@ -733,10 +766,11 @@ void lfm_session_free(lfm_session *s) {
     for (int a = 0; s->kc && s->vc && a < s->n_attn; a++) {
         lfm_gpu_free_host(s->kc[a], s->kc_is_gpu ? s->kc_is_gpu[a] : 0);
         lfm_gpu_free_host(s->vc[a], s->vc_is_gpu ? s->vc_is_gpu[a] : 0);
-        if (s->idx_k_raw) free(s->idx_k_raw[a]);
-        if (s->idx_k_pool) free(s->idx_k_pool[a]);
+        if (s->idx_k_raw)  lfm_gpu_free_host(s->idx_k_raw[a], s->idx_k_raw_is_gpu ? s->idx_k_raw_is_gpu[a] : 0);
+        if (s->idx_k_pool) lfm_gpu_free_host(s->idx_k_pool[a], s->idx_k_pool_is_gpu ? s->idx_k_pool_is_gpu[a] : 0);
     }
     free(s->idx_k_raw); free(s->idx_k_pool);
+    free(s->idx_k_raw_is_gpu); free(s->idx_k_pool_is_gpu);
     free(s->ple_conv); free(s->tok_hist);
     free(s->kc); free(s->vc); free(s->kc_is_gpu); free(s->vc_is_gpu);
     free(s->cap_a); free(s->win_a); free(s->kvd_a);
@@ -2385,9 +2419,22 @@ static int run_q4_attn_dense_gpu_ex(fw_t *f, const float *cur, float *block_out,
         return -1;
     mm_task t2[] = { { &L->o, block_out, E } };
     if (lfm_gpu_mm_q_f16_async(e->gpu, t2, 1, e->ha, hd_l, n) != 0) return -1;
-    if (sync || has_idx_k) {
+    int idx_k_cpu_fallback = 0;
+    if (has_idx_k) {
+        const int idx_gpu_ok = f->s->idx_k_raw_is_gpu && f->s->idx_k_pool_is_gpu &&
+                               f->s->idx_k_raw_is_gpu[a] && f->s->idx_k_pool_is_gpu[a] &&
+                               L->index_k_norm && e->inv_freq_f32;
+        if (!idx_gpu_ok ||
+            lfm_gpu_q4_qsa_update_kpool(e->gpu, ws, f->s->idx_k_raw[a], f->s->idx_k_pool[a],
+                                        L->index_k_norm, e->inv_freq_f32,
+                                        f->pos0, n, c->indexer_kpool, c->indexer_head_dim,
+                                        r_dim, c->eps) != 0) {
+            idx_k_cpu_fallback = 1;
+        }
+    }
+    if (sync || idx_k_cpu_fallback) {
         if (lfm_gpu_sync(e->gpu) != 0) return -1;
-        if (has_idx_k) ops_q4_qsa_update_kpool(f, a, ws);
+        if (idx_k_cpu_fallback) ops_q4_qsa_update_kpool(f, a, ws);
         if (pending_out) *pending_out = 0;
     } else if (pending_out) {
         *pending_out = 1;

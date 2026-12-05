@@ -148,6 +148,8 @@ struct lfm_session {
     float *ple_conv;           /* [(ple_conv_k-1)*ple_ngram_size * hc*E] */
     float **idx_k_raw;         /* [n_attn][cap_a[a] * indexer_head_dim] */
     float **idx_k_pool;        /* [n_attn][(cap_a[a]/kpool + 1) * indexer_head_dim] */
+    int *idx_k_raw_is_gpu;     /* [n_attn] */
+    int *idx_k_pool_is_gpu;    /* [n_attn] */
 };
 
 struct lfm_ckpt {
