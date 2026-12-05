@@ -139,12 +139,13 @@ int main(void) {
     lfm_layer *L = &m->layer[0];
     lfm_layer *Lg = &m->layer[1];
 
-    float *hc_norm = aligned_alloc(64, (size_t)hc_dim * sizeof(float));
+    int hc_w_gpu = 0;
+    float *hc_norm = lfm_gpu_alloc_host((size_t)hc_dim * sizeof(float), 4096, &hc_w_gpu);
     float *ple_norm = aligned_alloc(64, (size_t)hc_dim * sizeof(float));
     float *ple_conv = aligned_alloc(64, (size_t)hc_dim * ple_ck * sizeof(float));
     float *idx_norm = aligned_alloc(64, (size_t)idx_d * sizeof(float));
     float *gate_inp = aligned_alloc(64, (size_t)n_exp * E * sizeof(float));
-    float *shexp_inp = aligned_alloc(64, (size_t)E * sizeof(float));
+    float *shexp_inp = lfm_gpu_alloc_host((size_t)E * sizeof(float), 4096, &hc_w_gpu);
     fill_f32(hc_norm, hc_dim, 1);
     fill_f32(ple_norm, hc_dim, 2);
     fill_f32(ple_conv, (size_t)hc_dim * ple_ck, 3);
@@ -275,24 +276,50 @@ int main(void) {
     fw_t f = { 0 };
     f.e = e; f.s = s; f.m = m; f.c = c; f.L = L; f.layer = 0;
 
-    /* 1. HC mix + combine (B=1, B=64 CPU) */
+    /* 1. HC mix + combine (B=1, B=64, B=512 CPU vs GPU) */
     lfm_engine_set_gpu(e, 0);
-    for (int bi = 0; bi < 2; bi++) {
-        int B = (bi == 0) ? 1 : 64;
-        f.n = B;
-        double ts[N_RUNS];
-        ops_q4_hc_mix(&f, res_hc, L->hc_attn_norm, &L->hc_attn_down_inject, NULL, NULL, &L->hc_attn_up, cur, inject, ws);
-        ops_q4_hc_combine(&f, res_hc, block_out, inject);
-        for (int r = 0; r < N_RUNS; r++) {
-            double t0 = now_sec();
+    {
+        int bs[3] = { 1, 64, 512 };
+        for (int bi = 0; bi < 3; bi++) {
+            int B = bs[bi];
+            f.n = B;
+            double ts[N_RUNS];
             ops_q4_hc_mix(&f, res_hc, L->hc_attn_norm, &L->hc_attn_down_inject, NULL, NULL, &L->hc_attn_up, cur, inject, ws);
             ops_q4_hc_combine(&f, res_hc, block_out, inject);
-            ts[r] = now_sec() - t0;
+            for (int r = 0; r < N_RUNS; r++) {
+                double t0 = now_sec();
+                ops_q4_hc_mix(&f, res_hc, L->hc_attn_norm, &L->hc_attn_down_inject, NULL, NULL, &L->hc_attn_up, cur, inject, ws);
+                ops_q4_hc_combine(&f, res_hc, block_out, inject);
+                ts[r] = now_sec() - t0;
+            }
+            double med = median_of(ts, N_RUNS);
+            double w_bytes = (double)(hc_dim * (hc_lr + hc) + hc_lr * hc_dim); /* ~4.3 MB */
+            printf("  HC mix+combine    B=%-3d CPU : %7.3f ms  (%6.2f GB/s, %5.1f%% CPU BW)\n",
+                   B, med * 1e3, (w_bytes / med) / 1e9, ((w_bytes / med) / 1e9) / CPU_BW_CEIL_GBS * 100.0);
         }
-        double med = median_of(ts, N_RUNS);
-        double w_bytes = (double)(hc_dim * (hc_lr + hc) + hc_lr * hc_dim); /* ~4.3 MB */
-        printf("  HC mix+combine    B=%-3d CPU : %7.3f ms  (%6.2f GB/s, %5.1f%% CPU BW)\n",
-               B, med * 1e3, (w_bytes / med) / 1e9, ((w_bytes / med) / 1e9) / CPU_BW_CEIL_GBS * 100.0);
+    }
+    if (is_gpu) {
+        lfm_engine_set_gpu(e, 2);
+        lfm_engine_set_gpu_min_n(e, 1);
+        lfm_engine_set_act_f16(e, 1);
+        int bs[2] = { 64, 512 };
+        for (int bi = 0; bi < 2; bi++) {
+            int B = bs[bi];
+            f.n = B;
+            double ts[N_RUNS];
+            for (int r = 0; r < N_RUNS + 1; r++) {
+                double t0 = now_sec();
+                int rc = run_q4_hc_mix_gpu(&f, res_hc, L->hc_attn_norm, &L->hc_attn_down_inject, NULL, NULL, &L->hc_attn_up, cur, e->ha, inject, ws);
+                if (rc == 0) rc = lfm_gpu_q4_hc_combine(e->gpu, res_hc, block_out, inject, B, E, hc);
+                if (rc == 0) rc = lfm_gpu_sync(e->gpu);
+                if (rc != 0 && r == 0) fprintf(stderr, "hc_mix_gpu rc=%d\n", rc);
+                double dt = now_sec() - t0;
+                if (r > 0) ts[r - 1] = dt;
+            }
+            double med = median_of(ts, N_RUNS);
+            printf("  HC mix+combine    B=%-3d GPU : %7.3f ms\n", B, med * 1e3);
+        }
+        lfm_engine_set_gpu(e, 0);
     }
 
     /* 2. PLE hash + gather + dilated-conv (B=1, B=64 CPU) */
@@ -453,6 +480,50 @@ int main(void) {
         }
     }
 
+    /* 7. Shared expert FFN (shexp, B=64/512 CPU vs GPU) */
+    {
+        int bs[2] = { 64, 512 };
+        for (int mode = 0; mode < (is_gpu ? 2 : 1); mode++) {
+            lfm_engine_set_gpu(e, mode ? 2 : 0);
+            if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
+            for (int bi = 0; bi < 2; bi++) {
+                int B = bs[bi];
+                f.n = B; f.pos0 = 0; f.layer = 0; f.L = L;
+                float *sh_g   = ws;
+                float *sh_u   = sh_g + (size_t)B * FF_sh;
+                float *sh_out = sh_u + (size_t)B * FF_sh;
+                double ts[N_RUNS];
+                for (int r = 0; r < N_RUNS + 1; r++) {
+                    double t0 = now_sec();
+                    if (mode) {
+                        int rc = run_q4_shexp_gpu(&f, cur, block_out, sh_g, sh_u, sh_out, 0, 1);
+                        if (rc != 0 && r == 0) fprintf(stderr, "run_q4_shexp_gpu rc=%d\n", rc);
+                    } else {
+                        ops_quant(&f, cur, E, E);
+                        mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
+                        ops_mm(&f, ts1, 2);
+                        ops_act_mul_quant(&f, sh_g, sh_u, FF_sh, LFM_ACT_SILU);
+                        mm_task ts2[] = { { &L->ffn_down_shexp, sh_out, E } };
+                        ops_mm(&f, ts2, 1);
+                        for (int t = 0; t < B; t++) {
+                            const float *xp = cur + (size_t)t * E;
+                            const float *sp = sh_out + (size_t)t * E;
+                            float *op = block_out + (size_t)t * E;
+                            float sum = 0.0f;
+                            for (int i = 0; i < E; i++) sum += L->ffn_gate_inp_shexp[i] * xp[i];
+                            float sg = 1.0f / (1.0f + expf(-sum));
+                            for (int i = 0; i < E; i++) op[i] += sg * sp[i];
+                        }
+                    }
+                    double dt = now_sec() - t0;
+                    if (r > 0) ts[r - 1] = dt;
+                }
+                double med = median_of(ts, N_RUNS);
+                printf("  shexp (1L)        B=%-3d %s : %7.3f ms\n", B, mode ? "GPU" : "CPU", med * 1e3);
+            }
+        }
+    }
+
     free(q_buf); free(g_buf); free(o_buf); free(toks);
     lfm_gpu_free_host(s->kc[0], kc_gpu);
     lfm_gpu_free_host(s->vc[0], vc_gpu);
@@ -481,7 +552,9 @@ int main(void) {
     lfm_gpu_free_host(gdn_dt, gdn_w_gpu);
     lfm_gpu_free_host(gdn_a, gdn_w_gpu);
     lfm_gpu_free_host(gdn_norm, gdn_w_gpu);
-    free(hc_norm); free(ple_norm); free(ple_conv); free(idx_norm); free(gate_inp); free(shexp_inp);
+    lfm_gpu_free_host(hc_norm, hc_w_gpu);
+    free(ple_norm); free(ple_conv); free(idx_norm); free(gate_inp);
+    lfm_gpu_free_host(shexp_inp, hc_w_gpu);
     free(ple_tok); free(ge_w); free(ue_w); free(de_w);
     free(m);
     return 0;

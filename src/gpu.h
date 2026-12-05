@@ -284,4 +284,19 @@ int lfm_gpu_hadamard_f32(lfm_gpu *g, const float *src, int ld_src, float *dst, i
                          const int8_t *sign, int width, int block_size,
                          int nk, int rep, int hd, int n_tok);
 
+/* Qwen4exp Hyper-Connections & Shared Expert async kernels: */
+int lfm_gpu_q4_hc_norm_f16(lfm_gpu *g, const float *res_hc, const float *w_norm,
+                           float *xn, void *ha, int n_tok, int E, int hc, float eps);
+int lfm_gpu_q4_hc_silu_split_f16(lfm_gpu *g, const float *lo_ij, int ld_lo,
+                                 void *ha, float *inject_out,
+                                 int n_tok, int lr, int hc, float inv_hc);
+int lfm_gpu_q4_hc_mix_out(lfm_gpu *g, const float *xn, const float *gate,
+                          float *mixed_out, void *ha_out,
+                          int n_tok, int E, int hc, float inv_hc);
+int lfm_gpu_q4_hc_combine(lfm_gpu *g, float *res_hc, const float *block_out,
+                          const float *inject, int n_tok, int E, int hc);
+int lfm_gpu_q4_shexp_gate_add(lfm_gpu *g, float *out, const float *cur,
+                              const float *gate_inp, const float *sh_out,
+                              int n_tok, int E);
+
 #endif

@@ -17,7 +17,7 @@ Verified `Inkling-2-Mini-UD-Q4_K_XL` benchmarks (`docs/bench/inkling2_mini_q4kxl
 
 - [x] Parallelize `ops_q4_ple` (`src/ops.c`, `619 ms` warm / `3.26s` cold: `16 × n` `IQ4_NL` gathers, 3× grouped RMSNorm, `ple_conv`).
 - [x] Offload `qwen4exp` GDN (30L, `602 ms`, `sigmoid(z)` gate) & QSA dense attention (10L, `434 ms`, `n_kv <= 2048`) to GPU (`lfm_gpu_gdn_*`, `lfm_gpu_attn_flash`) + parallelize CPU sparse QSA (`n_kv > 2048`).
-- [ ] Pipeline `hc` / `shexp` asynchronously on GPU (`401 ms`) to eliminate per-`ops_mm` `lfm_gpu_sync()` stalls.
+- [x] Pipeline `hc` / `shexp` asynchronously on GPU (`401 ms`) to eliminate per-`ops_mm` `lfm_gpu_sync()` stalls.
 
 ## Deferred
 - [ ] Headless TUI PTY/`pyte` test harness & MP4 renderer (`docs/TUI_TEST_AND_MP4_PLAN.md`).

@@ -4454,7 +4454,23 @@ static void q4_moe_down_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
+int run_q4_shexp_gpu(fw_t *f, const float *cur, float *out,
+                     float *sh_g, float *sh_u, float *sh_out,
+                     int ha_ready, int sync) {
+    lfm_engine *e = f->e; const lfm_config *c = f->c; const lfm_layer *L = f->L;
+    const int n = f->n, E = c->n_embd, FF_sh = c->n_ff_shared;
+    if (!e->gpu || !e->ha_is_gpu || !e->q4_buf_is_gpu) return -1;
+    if (!ha_ready && lfm_gpu_quant_f16(e->gpu, cur, E, e->ha, E, n, E) != 0) return -1;
+    mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
+    if (lfm_gpu_mm_q_f16_async(e->gpu, ts1, 2, e->ha, E, n) != 0) return -1;
+    if (lfm_gpu_silu_mul_f16(e->gpu, sh_g, FF_sh, sh_u, FF_sh, e->ha, FF_sh, n, FF_sh) != 0) return -1;
+    mm_task ts2[] = { { &L->ffn_down_shexp, sh_out, E } };
+    if (lfm_gpu_mm_q_f16_async(e->gpu, ts2, 1, e->ha, FF_sh, n) != 0) return -1;
+    if (lfm_gpu_q4_shexp_gate_add(e->gpu, out, cur, L->ffn_gate_inp_shexp, sh_out, n, E) != 0) return -1;
+    return sync ? lfm_gpu_sync(e->gpu) : 0;
+}
+
+int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready, int sync_out) {
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
     const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, FF_sh = c->n_ff_shared;
@@ -4487,14 +4503,16 @@ void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
     if (pr) { double now = ops_profile_now(); f->e->q4_prof[pm].moe_route += now - pt; pt = now; }
 
     const int use_gpu_moe = q4_gpu_f16_active(f) && f->e->q4_buf_is_gpu;
+    int cpu_quant_done = 0;
     if (use_gpu_moe && qwen4_moe_gpu(f, cur, out, ids, weights) == 0) {
         if (pr) { double now = ops_profile_now(); f->e->q4_prof[pm].moe_exps += now - pt; pt = now; }
-        ops_quant(f, cur, E, E);
         goto shared_expert;
     }
 
     /* 2. Routed experts from mmap */
     ops_quant(f, cur, E, E);
+    cpu_quant_done = 1;
+    ha_ready = 0;
     if (f->ha_ready || f->e->fp16) {
         for (int t = 0; t < n; t++)
             quantize_q8(cur + (size_t)t * E, f->e->qa + (size_t)t * (E / QK), E);
@@ -4506,6 +4524,13 @@ void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
 
     /* 3. Shared expert */
 shared_expert:;
+    if (use_gpu_moe && f->e->ha_is_gpu &&
+        run_q4_shexp_gpu(f, cur, out, sh_g, sh_u, sh_out, ha_ready, sync_out) == 0) {
+        if (pr) f->e->q4_prof[pm].shexp += ops_profile_now() - pt;
+        return !sync_out;
+    }
+    if (use_gpu_moe) lfm_gpu_sync(f->e->gpu);
+    if (!cpu_quant_done) ops_quant(f, cur, E, E);
     mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
     ops_mm(f, ts1, 2);
     ops_act_mul_quant(f, sh_g, sh_u, FF_sh, LFM_ACT_SILU);
@@ -4527,5 +4552,10 @@ shared_expert:;
         for (; i < E; i++) op[i] += sg * sp[i];
     }
     if (pr) f->e->q4_prof[pm].shexp += ops_profile_now() - pt;
+    return 0;
+}
+
+void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
+    ops_q4_moe_ex(f, cur, out, ws, 0, 1);
 }
 

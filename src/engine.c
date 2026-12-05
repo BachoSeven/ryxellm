@@ -2260,13 +2260,45 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
     return 0;
 }
 
-int run_q4_gdn_gpu(fw_t *f, const float *cur, float *block_out) {
+int run_q4_hc_mix_gpu(fw_t *f, const float *res_hc, const float *w_norm,
+                             const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
+                             float *mixed_out, void *ha_out, float *inject_out, float *ws) {
+    lfm_engine *e = f->e; const lfm_config *c = f->c;
+    const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E, lr = c->hc_low_rank;
+    const float inv_hc = 1.0f / (float)hc;
+    float *xn    = ws;
+    float *lo_ij = xn + (size_t)n * hc_dim;
+    float *gate  = lo_ij + (size_t)n * (lr + hc);
+
+    if (lfm_gpu_q4_hc_norm_f16(e->gpu, res_hc, w_norm, xn, e->ha, n, E, hc, c->eps) != 0)
+        return -1;
+    if (w_di && w_di->w) {
+        mm_task t1[] = { { w_di, lo_ij, lr + hc } };
+        if (lfm_gpu_mm_q_f16_async(e->gpu, t1, 1, e->ha, hc_dim, n) != 0) return -1;
+        if (lfm_gpu_q4_hc_silu_split_f16(e->gpu, lo_ij, lr + hc, e->ha, inject_out, n, lr, hc, inv_hc) != 0)
+            return -1;
+    } else {
+        mm_task t1[2];
+        int nt1 = 0;
+        t1[nt1++] = (mm_task){ w_dn, lo_ij, lr };
+        if (w_ij && w_ij->w && inject_out) t1[nt1++] = (mm_task){ w_ij, inject_out, hc };
+        if (lfm_gpu_mm_q_f16_async(e->gpu, t1, nt1, e->ha, hc_dim, n) != 0) return -1;
+        if (lfm_gpu_q4_hc_silu_split_f16(e->gpu, lo_ij, lr, e->ha,
+                                         (w_ij && w_ij->w) ? inject_out : NULL, n, lr, hc, inv_hc) != 0)
+            return -1;
+    }
+    mm_task t2[] = { { w_up, gate, hc_dim } };
+    if (lfm_gpu_mm_q_f16_async(e->gpu, t2, 1, e->ha, lr, n) != 0) return -1;
+    return lfm_gpu_q4_hc_mix_out(e->gpu, xn, gate, mixed_out, ha_out, n, E, hc, inv_hc);
+}
+
+static int run_q4_gdn_gpu_ex(fw_t *f, const float *cur, float *block_out, int ha_ready, int sync) {
     lfm_engine *e = f->e; const lfm_config *c = f->c; const lfm_layer *L = f->L;
     const int n = f->n, E = c->n_embd, l = f->layer;
     const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
     const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
     float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
-    if (lfm_gpu_quant_f16(e->gpu, cur, E, e->ha, E, n, E) != 0) return -1;
+    if (!ha_ready && lfm_gpu_quant_f16(e->gpu, cur, E, e->ha, E, n, E) != 0) return -1;
 
     float *dec = b3, *bet = b3 + (size_t)n * Hv, *ba = bet + (size_t)n * Hv;
     int ld_qkv = CC, ld_z = DI;
@@ -2305,10 +2337,15 @@ int run_q4_gdn_gpu(fw_t *f, const float *cur, float *block_out) {
         return -1;
     mm_task t2[] = { { &L->out_proj, block_out, E } };
     if (lfm_gpu_mm_q_f16_async(e->gpu, t2, 1, e->ha, DI, n) != 0) return -1;
-    return lfm_gpu_sync(e->gpu);
+    return sync ? lfm_gpu_sync(e->gpu) : 0;
 }
 
-int run_q4_attn_dense_gpu(fw_t *f, const float *cur, float *block_out, float *ws) {
+int run_q4_gdn_gpu(fw_t *f, const float *cur, float *block_out) {
+    return run_q4_gdn_gpu_ex(f, cur, block_out, 0, 1);
+}
+
+static int run_q4_attn_dense_gpu_ex(fw_t *f, const float *cur, float *block_out, float *ws,
+                                    int ha_ready, int sync, int *pending_out) {
     lfm_engine *e = f->e; const lfm_config *c = f->c; const lfm_layer *L = f->L;
     const int n = f->n, E = c->n_embd, l = f->layer;
     const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
@@ -2318,7 +2355,7 @@ int run_q4_attn_dense_gpu(fw_t *f, const float *cur, float *block_out, float *ws
     const int has_idx_k = (c->indexer_kpool > 0 && L->index_k_proj.w && f->s->idx_k_raw && f->s->idx_k_pool);
     float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
 
-    if (lfm_gpu_quant_f16(e->gpu, cur, E, e->ha, E, n, E) != 0) return -1;
+    if (!ha_ready && lfm_gpu_quant_f16(e->gpu, cur, E, e->ha, E, n, E) != 0) return -1;
     mm_task t1[4] = {
         { &L->q, b0, q_mult * hd_l },
         { &L->k, b1, kvd_l },
@@ -2348,9 +2385,18 @@ int run_q4_attn_dense_gpu(fw_t *f, const float *cur, float *block_out, float *ws
         return -1;
     mm_task t2[] = { { &L->o, block_out, E } };
     if (lfm_gpu_mm_q_f16_async(e->gpu, t2, 1, e->ha, hd_l, n) != 0) return -1;
-    if (lfm_gpu_sync(e->gpu) != 0) return -1;
-    if (has_idx_k) ops_q4_qsa_update_kpool(f, a, ws);
+    if (sync || has_idx_k) {
+        if (lfm_gpu_sync(e->gpu) != 0) return -1;
+        if (has_idx_k) ops_q4_qsa_update_kpool(f, a, ws);
+        if (pending_out) *pending_out = 0;
+    } else if (pending_out) {
+        *pending_out = 1;
+    }
     return 0;
+}
+
+int run_q4_attn_dense_gpu(fw_t *f, const float *cur, float *block_out, float *ws) {
+    return run_q4_attn_dense_gpu_ex(f, cur, block_out, ws, 0, 1, NULL);
 }
 
 static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
@@ -2413,33 +2459,49 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
     const int gpu_q4 = lfm_engine_gpu_active(e) && e->act_f16 && !e->fp16 &&
                        e->ha_is_gpu && e->q4_buf_is_gpu && !fw_had_block(f) &&
                        (e->gpu_mode == 2 || n >= e->gpu_min_n);
+    int gpu_pending = 0;
     double pt = pr ? prof_now() : 0.0;
 #define Q4PT(fld) do { if (pr) { double _n = prof_now(); e->q4_prof[pm].fld += _n - pt; pt = _n; } } while (0)
 
     for (int l = 0; l < c->n_layer; l++) {
         if (f->s && f->s->abort_flag &&
-            (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag)))
+            (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
+            if (gpu_pending) lfm_gpu_sync(e->gpu);
             return -3;
+        }
         const lfm_layer *L = &m->layer[l];
         f->L = L; f->layer = l;
 
         if (l == c->ple_layer) {
+            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
             if (pr) pt = prof_now();
             ops_q4_ple(f, tok, res_hc, ws);
             Q4PT(ple);
         }
 
         if (pr) pt = prof_now();
-        ops_q4_hc_mix(f, res_hc, L->hc_attn_norm,
-                      &L->hc_attn_down_inject, &L->hc_attn_down, &L->hc_attn_inject, &L->hc_attn_up,
-                      cur, inject, ws);
+        int hc_attn_gpu_ok = 0;
+        if (gpu_q4 &&
+            run_q4_hc_mix_gpu(f, res_hc, L->hc_attn_norm,
+                              &L->hc_attn_down_inject, &L->hc_attn_down, &L->hc_attn_inject, &L->hc_attn_up,
+                              cur, e->ha, inject, ws) == 0) {
+            gpu_pending = 1;
+            hc_attn_gpu_ok = 1;
+        } else {
+            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            ops_q4_hc_mix(f, res_hc, L->hc_attn_norm,
+                          &L->hc_attn_down_inject, &L->hc_attn_down, &L->hc_attn_inject, &L->hc_attn_up,
+                          cur, inject, ws);
+        }
         Q4PT(hc);
 
         if (c->kind[l] == L_GDN) {
             if (gpu_q4 && !f->conv_snaps && f->s->gdn_is_gpu &&
-                run_q4_gdn_gpu(f, cur, block_out) == 0) {
+                run_q4_gdn_gpu_ex(f, cur, block_out, hc_attn_gpu_ok, 0) == 0) {
+                gpu_pending = 1;
                 Q4PT(gdn);
             } else {
+                if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
                 const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
                 const int Hv = c->ssm_dt_rank, S = c->ssm_d_state;
                 ops_quant(f, cur, E, E);
@@ -2481,9 +2543,11 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
                                     f->s->kc_is_gpu[a] && f->s->vc_is_gpu[a] &&
                                     !f->kv_readonly && f->s->kv_eb == 2 &&
                                     (c->indexer_kpool == 0 || f->pos0 + n <= c->indexer_top_k);
-            if (attn_gpu_ok && run_q4_attn_dense_gpu(f, cur, block_out, ws) == 0) {
+            if (attn_gpu_ok &&
+                run_q4_attn_dense_gpu_ex(f, cur, block_out, ws, hc_attn_gpu_ok, 0, &gpu_pending) == 0) {
                 Q4PT(qsa);
             } else {
+                if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
                 const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
                 const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
                 const int q_mult = c->q_gate[l] ? 2 : 1;
@@ -2514,14 +2578,35 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
             }
         }
 
-        ops_q4_hc_combine(f, res_hc, block_out, inject);
-        ops_q4_hc_mix(f, res_hc, L->hc_ffn_norm,
-                      &L->hc_ffn_down_inject, &L->hc_ffn_down, &L->hc_ffn_inject, &L->hc_ffn_up,
-                      cur, inject, ws);
+        if (gpu_q4 && lfm_gpu_q4_hc_combine(e->gpu, res_hc, block_out, inject, n, E, hc) == 0) {
+            gpu_pending = 1;
+        } else {
+            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            ops_q4_hc_combine(f, res_hc, block_out, inject);
+        }
+        int hc_ffn_gpu_ok = 0;
+        if (gpu_q4 &&
+            run_q4_hc_mix_gpu(f, res_hc, L->hc_ffn_norm,
+                              &L->hc_ffn_down_inject, &L->hc_ffn_down, &L->hc_ffn_inject, &L->hc_ffn_up,
+                              cur, e->ha, inject, ws) == 0) {
+            gpu_pending = 1;
+            hc_ffn_gpu_ok = 1;
+        } else {
+            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            ops_q4_hc_mix(f, res_hc, L->hc_ffn_norm,
+                          &L->hc_ffn_down_inject, &L->hc_ffn_down, &L->hc_ffn_inject, &L->hc_ffn_up,
+                          cur, inject, ws);
+        }
         Q4PT(hc);
-        ops_q4_moe(f, cur, block_out, ws);
+        if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+        gpu_pending = ops_q4_moe_ex(f, cur, block_out, ws, hc_ffn_gpu_ok, !gpu_q4);
         if (pr) pt = prof_now();
-        ops_q4_hc_combine(f, res_hc, block_out, inject);
+        if (gpu_q4 && lfm_gpu_q4_hc_combine(e->gpu, res_hc, block_out, inject, n, E, hc) == 0) {
+            gpu_pending = 1;
+        } else {
+            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            ops_q4_hc_combine(f, res_hc, block_out, inject);
+        }
         Q4PT(hc);
 
         if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb)
@@ -2534,10 +2619,20 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
         if (pc_b > 0) memcpy((char *)f->conv_snaps + off_b, f->s->ple_conv, pc_b);
     }
 
-    if (f->mtp_h_out)
+    if (f->mtp_h_out) {
+        if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
         memcpy(f->mtp_h_out, res_hc, (size_t)n * hc_dim * sizeof(float));
+    }
     if (pr) pt = prof_now();
-    ops_q4_hc_mix(f, res_hc, m->hc_head_norm, NULL, &m->hc_head_down, NULL, &m->hc_head_up, e->x, NULL, ws);
+    if (gpu_q4 &&
+        run_q4_hc_mix_gpu(f, res_hc, m->hc_head_norm, NULL, &m->hc_head_down, NULL, &m->hc_head_up,
+                          e->x, NULL, NULL, ws) == 0) {
+        lfm_gpu_sync(e->gpu);
+        gpu_pending = 0;
+    } else {
+        if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+        ops_q4_hc_mix(f, res_hc, m->hc_head_norm, NULL, &m->hc_head_down, NULL, &m->hc_head_up, e->x, NULL, ws);
+    }
     Q4PT(hc);
     if (logits) ops_head(f, logits);
     Q4PT(head);

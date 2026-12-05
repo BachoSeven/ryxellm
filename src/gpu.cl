@@ -9408,3 +9408,158 @@ __kernel void gemm_bf16_f16(
     float sum = sub_group_reduce_add(acc);
     if (lane == 0) Y[(size_t)t * ldy + r] = sum;
 }
+
+/* Qwen4exp Hyper-Connections & Shared Expert async kernels (zero host syncs). */
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void q4_hc_norm_f16(
+    __global const float * restrict res_hc,
+    __global const float * restrict w_norm,
+    __global float * restrict xn,
+    __global half * restrict ha,
+    int n_tok, int E, int hc, float eps)
+{
+    const int gid = (int)get_group_id(0);
+    const int t = gid / hc;
+    const int s = gid - t * hc;
+    if (t >= n_tok) return;
+
+    __local float slm_sum[8];
+    const int sg_id = get_sub_group_id();
+    const int lane  = get_sub_group_local_id();
+    const int lid   = sg_id * 8 + lane;
+
+    const size_t base = (size_t)gid * E;
+    __global const float *rp = res_hc + base;
+    __global const float *wp = w_norm + (size_t)s * E;
+    __global float *xp = xn + base;
+    __global half  *hp = ha + base;
+
+    float sum = 0.0f;
+    for (int i = lid; i < E; i += 64) {
+        float v = rp[i];
+        sum = fma(v, v, sum);
+    }
+    float sg_sum = sub_group_reduce_add(sum);
+    if (lane == 0) slm_sum[sg_id] = sg_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg_id == 0) {
+        float tot = sub_group_reduce_add(slm_sum[lane]);
+        if (lane == 0) slm_sum[0] = rsqrt(tot / (float)E + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float inv_rms = slm_sum[0];
+    for (int i = lid; i < E; i += 64) {
+        float val = rp[i] * inv_rms * wp[i];
+        xp[i] = val;
+        hp[i] = convert_half(val);
+    }
+}
+
+__kernel void q4_hc_silu_split_f16(
+    __global const float * restrict lo_ij, int ld_lo,
+    __global half * restrict ha,
+    __global float * restrict inject_out,
+    int n_tok, int lr, int hc, float inv_hc)
+{
+    const int t   = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    if (t >= n_tok) return;
+
+    __global const float *row = lo_ij + (size_t)t * ld_lo;
+    __global half *hp = ha + (size_t)t * lr;
+    for (int i = lid; i < lr; i += 64) {
+        float x = row[i] * inv_hc;
+        hp[i] = convert_half(x / (1.0f + exp(-x)));
+    }
+    if (inject_out && lid < hc) {
+        if (ld_lo >= lr + hc)
+            inject_out[(size_t)t * hc + lid] = row[lr + lid] * inv_hc;
+        else
+            inject_out[(size_t)t * hc + lid] *= inv_hc;
+    }
+}
+
+__kernel void q4_hc_mix_out(
+    __global const float * restrict xn,
+    __global const float * restrict gate,
+    __global float * restrict mixed_out,
+    __global half * restrict ha_out,
+    int n_tok, int E, int hc, float inv_hc)
+{
+    const int gid = (int)get_global_id(0);
+    if (gid >= n_tok * E) return;
+    const int t = gid / E;
+    const int e = gid - t * E;
+    const int hc_dim = hc * E;
+    __global const float *xp = xn   + (size_t)t * hc_dim + e;
+    __global const float *gp = gate + (size_t)t * hc_dim + e;
+
+    float acc = 0.0f;
+    for (int s = 0; s < hc; s++) {
+        float g = gp[(size_t)s * E];
+        float sig = 1.0f / (1.0f + exp(-g));
+        acc = fma(xp[(size_t)s * E], sig, acc);
+    }
+    acc *= inv_hc;
+    mixed_out[gid] = acc;
+    if (ha_out) ha_out[gid] = convert_half(acc);
+}
+
+__kernel void q4_hc_combine(
+    __global float * restrict res_hc,
+    __global const float * restrict block_out,
+    __global const float * restrict inject,
+    int n_tok, int E, int hc)
+{
+    const int gid = (int)get_global_id(0);
+    if (gid >= n_tok * E) return;
+    const int t = gid / E;
+    const int e = gid - t * E;
+    const float bo = block_out[gid];
+    __global float *rp = res_hc + (size_t)t * hc * E + e;
+    __global const float *ij = inject + (size_t)t * hc;
+    for (int s = 0; s < hc; s++) {
+        float sc = 2.0f / (1.0f + exp(-ij[s]));
+        rp[(size_t)s * E] = fma(bo, sc, rp[(size_t)s * E]);
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void q4_shexp_gate_add(
+    __global float * restrict out,
+    __global const float * restrict cur,
+    __global const float * restrict gate_inp,
+    __global const float * restrict sh_out,
+    int n_tok, int E)
+{
+    const int t = (int)get_group_id(0);
+    if (t >= n_tok) return;
+
+    __local float slm_sum[8];
+    const int sg_id = get_sub_group_id();
+    const int lane  = get_sub_group_local_id();
+    const int lid   = sg_id * 8 + lane;
+
+    const size_t off = (size_t)t * E;
+    __global const float *xp = cur + off;
+    float sum = 0.0f;
+    for (int i = lid; i < E; i += 64)
+        sum = fma(gate_inp[i], xp[i], sum);
+    float sg_sum = sub_group_reduce_add(sum);
+    if (lane == 0) slm_sum[sg_id] = sg_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg_id == 0) {
+        float tot = sub_group_reduce_add(slm_sum[lane]);
+        if (lane == 0) slm_sum[0] = 1.0f / (1.0f + exp(-tot));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float sg = slm_sum[0];
+    __global float *op = out + off;
+    __global const float *sp = sh_out + off;
+    for (int i = lid; i < E; i += 64)
+        op[i] = fma(sg, sp[i], op[i]);
+}
