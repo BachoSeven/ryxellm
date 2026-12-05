@@ -1,0 +1,11 @@
+backend,commit,model,model_file,pp_size,depth,reps,tps_median,tps_std
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,2,0,2,33.28,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,4,0,2,13.12,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,8,0,2,19.27,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,16,0,2,27.63,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,32,0,2,40.73,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,64,0,2,60.81,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,128,0,2,92.85,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,256,0,2,129.78,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,512,0,2,147.96,0.0
+lfmolith,bd7f307,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,1024,0,2,157.39,0.0

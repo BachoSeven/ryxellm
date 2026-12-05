@@ -236,6 +236,17 @@ void  gemm16_q5_K(int nb, const uint8_t *wqs0, const uint16_t *wd0,
                   const uint8_t *wqs1, const uint16_t *wd1,
                   const block_q8 *a, int astride, int ntok, float *y, int ldy);
 
+/* Q6_K weights (w = d*sc*q6): 8-row repack (256B int8 wqs per 32-blk + 72 u16 wd per 256-blk) */
+void  repack_q6_K(const block_q6_K *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst);
+void  dot8_q6_K(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
+void  dot16_q6_K(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                 const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]);
+void  gemm8_q6_K(int nb, const uint8_t *wqs, const uint16_t *wd,
+                 const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout);
+void  gemm16_q6_K(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                  const uint8_t *wqs1, const uint16_t *wd1,
+                  const block_q8 *a, int astride, int ntok, float *y, int ldy);
+
 /* IQ4_NL direct-mmap & 8-row repacked weights x f32 / Q8 activations */
 float dot_iq4_nl_f32(int nb, const block_iq4_nl *w, const float *a);
 void  dot4_iq4_nl_f32(int nb, const block_iq4_nl *w, int stride, const float *a, float out[4]);

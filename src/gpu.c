@@ -116,6 +116,7 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_q4_1_f16_16;
     ze_kernel_handle_t krn_q4_1_f16_64;
     ze_kernel_handle_t krn_q5_k_f16_64;
+    ze_kernel_handle_t krn_q6_k_f16_64;
     ze_kernel_handle_t krn_q8_f16_8;
     ze_kernel_handle_t krn_q8_f16_16;
     ze_kernel_handle_t krn_q8_f16_64;
@@ -345,6 +346,7 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_q4_1_f16_16,         "gemm_q4_1_f16_xmx_slm16" },
         { &g->krn_q4_1_f16_64,         "gemm_q4_1_f16_xmx_slm64" },
         { &g->krn_q5_k_f16_64,         "gemm_q5_k_f16_xmx_slm64" },
+        { &g->krn_q6_k_f16_64,         "gemm_q6_k_f16_xmx_slm64" },
         { &g->krn_q8_f16_8,            "gemm_q8_f16_xmx_slm8" },
         { &g->krn_q8_f16_16,           "gemm_q8_f16_xmx_slm16" },
         { &g->krn_q8_f16_64,           "gemm_q8_f16_xmx_slm64" },
@@ -472,6 +474,7 @@ lfm_gpu *lfm_gpu_new(void) {
                        extra_krns[i].dst == &g->krn_q4_f16_64 ||
                        extra_krns[i].dst == &g->krn_q4_1_f16_64 ||
                        extra_krns[i].dst == &g->krn_q5_k_f16_64 ||
+                       extra_krns[i].dst == &g->krn_q6_k_f16_64 ||
                        extra_krns[i].dst == &g->krn_q8_f16_64 ||
                        extra_krns[i].dst == &g->krn_q4_f16_gate_up_act_64 ||
                        extra_krns[i].dst == &g->krn_q4_f32_64 ||
@@ -605,6 +608,7 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_q4_1_f16_16)    g_ze.KernelDestroy(g->krn_q4_1_f16_16);
     if (g->krn_q4_1_f16_64)    g_ze.KernelDestroy(g->krn_q4_1_f16_64);
     if (g->krn_q5_k_f16_64)    g_ze.KernelDestroy(g->krn_q5_k_f16_64);
+    if (g->krn_q6_k_f16_64)    g_ze.KernelDestroy(g->krn_q6_k_f16_64);
     if (g->krn_q8_f16_8)       g_ze.KernelDestroy(g->krn_q8_f16_8);
     if (g->krn_q8_f16_16)      g_ze.KernelDestroy(g->krn_q8_f16_16);
     if (g->krn_q8_f16_64)      g_ze.KernelDestroy(g->krn_q8_f16_64);
@@ -1270,7 +1274,7 @@ int lfm_gpu_mm_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
 }
 
 static int gpu_mm_q_f16_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
-                              const void *ha, int ld_ha, int n_tok) {
+                              const void *ha, int ld_ha, int n_tok, int do_barrier) {
     if (!g || n_tasks < 1 || n_tasks > 4 || n_tok < 1) return -1;
     int type = tasks[0].m->type;
     if (type == GT_BF16) {
@@ -1301,7 +1305,7 @@ static int gpu_mm_q_f16_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
             if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
                 return -1;
         }
-        return lfm_gpu_barrier(g);
+        return do_barrier ? lfm_gpu_barrier(g) : 0;
     }
     ze_kernel_handle_t krn = NULL;
     int rtile = 256, ttile = 64;
@@ -1312,6 +1316,7 @@ static int gpu_mm_q_f16_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
         else                  { krn = g->krn_q4_1_f16_64; }
     }
     else if (type == GT_Q5_K) krn = g->krn_q5_k_f16_64;
+    else if (type == GT_Q6_K) krn = g->krn_q6_k_f16_64;
     else if (type == GT_Q8_0) {
         if (n_tok <= 8)       { krn = g->krn_q8_f16_8;  rtile = 64;  ttile = 8; }
         else if (n_tok <= 16) { krn = g->krn_q8_f16_16; rtile = 128; ttile = 16; }
@@ -1368,21 +1373,31 @@ static int gpu_mm_q_f16_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
         : (ze_group_count_t){ .groupCountX = (uint32_t)cum_wg, .groupCountY = (uint32_t)((n_tok + ttile - 1) / ttile), .groupCountZ = 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
-    return lfm_gpu_barrier(g);
+    return do_barrier ? lfm_gpu_barrier(g) : 0;
 }
 
-int lfm_gpu_mm_q_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
-                           const void *ha, int ld_ha, int n_tok) {
+static int gpu_mm_q_f16_async_ex(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                                 const void *ha, int ld_ha, int n_tok, int do_barrier) {
     if (!g || n_tasks < 1 || n_tasks > 4 || n_tok < 1) return -1;
     int all_same = 1;
     for (int i = 1; i < n_tasks; i++) {
         if (tasks[i].m->type != tasks[0].m->type) { all_same = 0; break; }
     }
-    if (all_same) return gpu_mm_q_f16_batch(g, tasks, n_tasks, ha, ld_ha, n_tok);
+    if (all_same) return gpu_mm_q_f16_batch(g, tasks, n_tasks, ha, ld_ha, n_tok, do_barrier);
     for (int i = 0; i < n_tasks; i++) {
-        if (gpu_mm_q_f16_batch(g, &tasks[i], 1, ha, ld_ha, n_tok) != 0) return -1;
+        if (gpu_mm_q_f16_batch(g, &tasks[i], 1, ha, ld_ha, n_tok, do_barrier) != 0) return -1;
     }
     return 0;
+}
+
+int lfm_gpu_mm_q_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                           const void *ha, int ld_ha, int n_tok) {
+    return gpu_mm_q_f16_async_ex(g, tasks, n_tasks, ha, ld_ha, n_tok, 1);
+}
+
+int lfm_gpu_mm_q_f16_nobarrier_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                                     const void *ha, int ld_ha, int n_tok) {
+    return gpu_mm_q_f16_async_ex(g, tasks, n_tasks, ha, ld_ha, n_tok, 0);
 }
 
 int lfm_gpu_mm_q_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
@@ -2587,6 +2602,11 @@ int lfm_gpu_mm_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
 }
 int lfm_gpu_mm_q_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                            const void *ha, int ld_ha, int n_tok) {
+    (void)g; (void)tasks; (void)n_tasks; (void)ha; (void)ld_ha; (void)n_tok;
+    return -1;
+}
+int lfm_gpu_mm_q_f16_nobarrier_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                                     const void *ha, int ld_ha, int n_tok) {
     (void)g; (void)tasks; (void)n_tasks; (void)ha; (void)ld_ha; (void)n_tok;
     return -1;
 }

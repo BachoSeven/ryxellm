@@ -998,6 +998,7 @@ static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, s
     case GT_Q4_1:   *qs_per_g = nb * 128; *d_per_g = nb * 16;       break;
     case GT_Q4_K:   *qs_per_g = nb * 128; *d_per_g = nb * 16;       break;
     case GT_Q5_K:   *qs_per_g = nb * 160; *d_per_g = nb * 10;       break;
+    case GT_Q6_K:   *qs_per_g = nb * 256; *d_per_g = (nb / 8) * 72; break;
     case GT_PTQ1_0: *qs_per_g = nb * 64;  *d_per_g = (nb / 4) * 8;  break;
     case GT_NVFP4:  *qs_per_g = nb * 128; *d_per_g = nb * 8;        break;
     case GT_IQ4_XS: *qs_per_g = nb * 128; *d_per_g = nb * 8;        break;
@@ -1006,7 +1007,7 @@ static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, s
 }
 
 static void qmat_accum_bytes(const qmat *qm, size_t *qs_bytes, size_t *d_u16, size_t *f16_gb) {
-    if (!qm->w || qm->type == GT_Q6_K) return;
+    if (!qm->w) return;
     size_t qs_g, d_g, f16_g;
     qmat_rp_strides(qm, &qs_g, &d_g, &f16_g);
     size_t groups = (size_t)((qm->out + 7) / 8);
@@ -1054,6 +1055,11 @@ static void repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, u
         const block_q5_K *src = (const block_q5_K *)qm->w + (size_t)row0 * (nb / 8);
         repack_q5_K(src, nb, rows, qs, d);
         if (fp16_b) repack_q5_K_f16(src, nb, rows, row0, fp16_b);
+        break;
+    }
+    case GT_Q6_K: {
+        const block_q6_K *src = (const block_q6_K *)qm->w + (size_t)row0 * (nb / 8);
+        repack_q6_K(src, nb, rows, qs, d);
         break;
     }
     case GT_PTQ1_0: {
@@ -1116,7 +1122,7 @@ static void repack_job(void *c, int tid, int nt) {
 }
 
 static void qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f16_p, rp_entry *ent, int *n_ent, int *tot_grp) {
-    if (!qm->w || qm->type == GT_Q6_K) return;
+    if (!qm->w) return;
     int nb = qm->in / QK, groups = (qm->out + 7) / 8;
     int f16_groups = ((qm->out + 127) / 128) * 16;
     size_t qs_g, d_g;

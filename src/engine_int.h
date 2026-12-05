@@ -252,6 +252,6 @@ void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws);
 void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float *gate,
                           float *out, float *ws);
 void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws);
-int  qwen4_moe_gpu(fw_t *f, const float *cur, float *out, float *ws);
+int  qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, const float *weights);
 
 #endif

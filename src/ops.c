@@ -265,12 +265,24 @@ static inline int q4_gpu_f16_active(const fw_t *f) {
            (f->e->gpu_mode == 2 || f->n >= f->e->gpu_min_n);
 }
 
-static void q4_pack_ha_f16(const float *src, int ld, int n, int k, uint16_t *dst) {
-    for (int t = 0; t < n; t++) {
-        const float *sp = src + (size_t)t * ld;
-        uint16_t *dp = dst + (size_t)t * k;
-        for (int i = 0; i < k; i++) dp[i] = lf_f32_to_f16(sp[i]);
+static inline void q4_pack_ha_f16_row(const float *sp, uint16_t *dp, int k) {
+    int i = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+    for (; i + 8 <= k; i += 8) {
+        _mm_storeu_si128((__m128i *)(dp + i),
+                         _mm256_cvtps_ph(_mm256_loadu_ps(sp + i), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
     }
+#endif
+    for (; i < k; i++) dp[i] = lf_f32_to_f16(sp[i]);
+}
+
+static void job_q4_pack_ha_f16(fw_t *f, int t) {
+    q4_pack_ha_f16_row(f->src + (size_t)t * f->ld_src, (uint16_t *)f->e->ha + (size_t)t * f->k, f->k);
+}
+
+static void q4_pack_ha_f16(const float *src, int ld, int n, int k, uint16_t *dst) {
+    for (int t = 0; t < n; t++)
+        q4_pack_ha_f16_row(src + (size_t)t * ld, dst + (size_t)t * k, k);
 }
 
 static void q4_ha_to_qa(lfm_engine *e, int n, int k, int *qstride_out) {
@@ -290,7 +302,12 @@ static void q4_ha_to_qa(lfm_engine *e, int n, int k, int *qstride_out) {
 void ops_quant(fw_t *f, const float *src, int ld, int k) {
     lfm_engine *e = f->e;
     if (q4_gpu_f16_active(f) && e->ha_is_gpu) {
-        q4_pack_ha_f16(src, ld, f->n, k, (uint16_t *)e->ha);
+        if (f->n >= 8 && k >= 1024) {
+            f->src = src; f->ld_src = ld; f->k = k;
+            run_tokens(f, job_q4_pack_ha_f16);
+        } else {
+            q4_pack_ha_f16(src, ld, f->n, k, (uint16_t *)e->ha);
+        }
         f->ha_ready = 1;
         f->ha_ld = k;
         f->qstride = k / QK;
@@ -456,6 +473,7 @@ static inline void mm_repack_steps(int type, int nb, size_t *qs_step, size_t *d_
     case GT_Q4_1:   *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 16;      break;
     case GT_Q4_K:   *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 16;      break;
     case GT_Q5_K:   *qs_step = (size_t)nb * 160; *d_step = (size_t)nb * 10;      break;
+    case GT_Q6_K:   *qs_step = (size_t)nb * 256; *d_step = (size_t)(nb / 8) * 72; break;
     case GT_PTQ1_0: *qs_step = (size_t)nb * 64;  *d_step = (size_t)(nb / 4) * 8; break;
     case GT_NVFP4:  *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 8;       break;
     case GT_IQ4_NL:
@@ -530,6 +548,7 @@ static inline void mm_dot8(const lfm_engine *e, int type, int nb, const uint8_t 
     case GT_Q4_1:
     case GT_Q4_K:   dot8_q4_1(nb, wqs, wd, qa, out);   break;
     case GT_Q5_K:   dot8_q5_K(nb, wqs, wd, qa, out);   break;
+    case GT_Q6_K:   dot8_q6_K(nb, wqs, wd, qa, out);   break;
     case GT_PTQ1_0: dot8_ptq1_0(nb, wqs, wd, qa, out); break;
     case GT_NVFP4:  dot8_nvfp4(nb, wqs, wd, qa, out);  break;
     case GT_IQ4_NL:
@@ -546,6 +565,7 @@ static inline void mm_dot16(const lfm_engine *e, int type, int nb, const uint8_t
     case GT_Q4_1:
     case GT_Q4_K:   dot16_q4_1(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
     case GT_Q5_K:   dot16_q5_K(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
+    case GT_Q6_K:   dot16_q6_K(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
     case GT_PTQ1_0: dot16_ptq1_0(nb, wqs0, wd0, wqs1, wd1, qa, out); break;
     case GT_NVFP4:  dot16_nvfp4(nb, wqs0, wd0, wqs1, wd1, qa, out);  break;
     case GT_IQ4_NL:
@@ -562,6 +582,7 @@ static inline void mm_gemm8(const lfm_engine *e, int type, int nb, const uint8_t
     case GT_Q4_1:
     case GT_Q4_K:   gemm8_q4_1(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
     case GT_Q5_K:   gemm8_q5_K(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
+    case GT_Q6_K:   gemm8_q6_K(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
     case GT_PTQ1_0: gemm8_ptq1_0(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take); break;
     case GT_NVFP4:  gemm8_nvfp4(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);  break;
     case GT_IQ4_NL:
@@ -579,6 +600,7 @@ static inline void mm_gemm16(const lfm_engine *e, int type, int nb, const uint8_
     case GT_Q4_1:
     case GT_Q4_K:   gemm16_q4_1(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
     case GT_Q5_K:   gemm16_q5_K(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
+    case GT_Q6_K:   gemm16_q6_K(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
     case GT_PTQ1_0: gemm16_ptq1_0(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld); break;
     case GT_NVFP4:  gemm16_nvfp4(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);  break;
     case GT_IQ4_NL:
@@ -3526,6 +3548,146 @@ static void q4_rope_vec(float *x, int dim, int r_dim, int pos, const double *ifr
     (void)dim;
 }
 
+typedef struct {
+    const lfm_config *c;
+    const float *res_hc, *w_norm, *xn, *gate, *block_out, *inject;
+    float *xn_out, *mixed_out, *res_hc_out;
+    int n;
+    pool *p;
+} q4_hc_j_t;
+
+static void q4_hc_norm_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    q4_hc_j_t *j = ctx;
+    const int E = j->c->n_embd, hc = j->c->hc_count, hc_dim = hc * E;
+    const float eps = j->c->eps;
+    int lo, hi;
+    while (pool_next(j->p, j->n, 4, &lo, &hi)) {
+        for (int t = lo; t < hi; t++) {
+            for (int s = 0; s < hc; s++) {
+                rmsnorm(j->res_hc + ((size_t)t * hc + s) * E, j->w_norm + (size_t)s * E,
+                        j->xn_out + ((size_t)t * hc + s) * E, E, eps);
+            }
+        }
+    }
+    (void)hc_dim;
+}
+
+static void q4_hc_mix_tok(int t, int E, int hc, int hc_dim, float inv_hc,
+                          const float *xn, const float *gate, float *mixed_out) {
+    float *dst = mixed_out + (size_t)t * E;
+    const float *x_base = xn   + (size_t)t * hc_dim;
+    const float *g_base = gate + (size_t)t * hc_dim;
+    if (hc == 4) {
+        const float *x0 = x_base, *x1 = x_base + E, *x2 = x_base + 2 * E, *x3 = x_base + 3 * E;
+        const float *g0 = g_base, *g1 = g_base + E, *g2 = g_base + 2 * E, *g3 = g_base + 3 * E;
+        int i = 0;
+#if defined(__AVX2__)
+        __m256 vinv = _mm256_set1_ps(inv_hc);
+        for (; i + 8 <= E; i += 8) {
+            __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(x0 + i), sigmoid256_ps(_mm256_loadu_ps(g0 + i)));
+            __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(x1 + i), sigmoid256_ps(_mm256_loadu_ps(g1 + i)));
+            __m256 a2 = _mm256_mul_ps(_mm256_loadu_ps(x2 + i), sigmoid256_ps(_mm256_loadu_ps(g2 + i)));
+            __m256 a3 = _mm256_mul_ps(_mm256_loadu_ps(x3 + i), sigmoid256_ps(_mm256_loadu_ps(g3 + i)));
+            __m256 sum = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+            _mm256_storeu_ps(dst + i, _mm256_mul_ps(sum, vinv));
+        }
+#endif
+        for (; i < E; i++) {
+            dst[i] = (x0[i] * q4_sigmoid(g0[i]) + x1[i] * q4_sigmoid(g1[i]) +
+                      x2[i] * q4_sigmoid(g2[i]) + x3[i] * q4_sigmoid(g3[i])) * inv_hc;
+        }
+    } else {
+        memset(dst, 0, (size_t)E * sizeof(float));
+        for (int s = 0; s < hc; s++) {
+            const float *xp = x_base + (size_t)s * E;
+            const float *gp = g_base + (size_t)s * E;
+            int i = 0;
+#if defined(__AVX2__)
+            for (; i + 8 <= E; i += 8) {
+                __m256 acc = _mm256_fmadd_ps(_mm256_loadu_ps(xp + i),
+                                             sigmoid256_ps(_mm256_loadu_ps(gp + i)),
+                                             _mm256_loadu_ps(dst + i));
+                _mm256_storeu_ps(dst + i, acc);
+            }
+#endif
+            for (; i < E; i++) dst[i] += xp[i] * q4_sigmoid(gp[i]);
+        }
+        int i = 0;
+#if defined(__AVX2__)
+        __m256 vinv = _mm256_set1_ps(inv_hc);
+        for (; i + 8 <= E; i += 8)
+            _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(dst + i), vinv));
+#endif
+        for (; i < E; i++) dst[i] *= inv_hc;
+    }
+}
+
+static void q4_hc_mix_out_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    q4_hc_j_t *j = ctx;
+    const int E = j->c->n_embd, hc = j->c->hc_count, hc_dim = hc * E;
+    const float inv_hc = 1.0f / (float)hc;
+    int lo, hi;
+    while (pool_next(j->p, j->n, 4, &lo, &hi)) {
+        for (int t = lo; t < hi; t++)
+            q4_hc_mix_tok(t, E, hc, hc_dim, inv_hc, j->xn, j->gate, j->mixed_out);
+    }
+}
+
+static void q4_hc_combine_tok(int t, int E, int hc, float *res_hc, const float *block_out, const float *inject) {
+    const float *bo = block_out + (size_t)t * E;
+    if (hc == 4) {
+        const float sc0 = 2.0f * q4_sigmoid(inject[(size_t)t * 4 + 0]);
+        const float sc1 = 2.0f * q4_sigmoid(inject[(size_t)t * 4 + 1]);
+        const float sc2 = 2.0f * q4_sigmoid(inject[(size_t)t * 4 + 2]);
+        const float sc3 = 2.0f * q4_sigmoid(inject[(size_t)t * 4 + 3]);
+        float *r0 = res_hc + ((size_t)t * 4 + 0) * E;
+        float *r1 = res_hc + ((size_t)t * 4 + 1) * E;
+        float *r2 = res_hc + ((size_t)t * 4 + 2) * E;
+        float *r3 = res_hc + ((size_t)t * 4 + 3) * E;
+        int i = 0;
+#if defined(__AVX2__)
+        __m256 vs0 = _mm256_set1_ps(sc0), vs1 = _mm256_set1_ps(sc1);
+        __m256 vs2 = _mm256_set1_ps(sc2), vs3 = _mm256_set1_ps(sc3);
+        for (; i + 8 <= E; i += 8) {
+            __m256 bv = _mm256_loadu_ps(bo + i);
+            _mm256_storeu_ps(r0 + i, _mm256_fmadd_ps(bv, vs0, _mm256_loadu_ps(r0 + i)));
+            _mm256_storeu_ps(r1 + i, _mm256_fmadd_ps(bv, vs1, _mm256_loadu_ps(r1 + i)));
+            _mm256_storeu_ps(r2 + i, _mm256_fmadd_ps(bv, vs2, _mm256_loadu_ps(r2 + i)));
+            _mm256_storeu_ps(r3 + i, _mm256_fmadd_ps(bv, vs3, _mm256_loadu_ps(r3 + i)));
+        }
+#endif
+        for (; i < E; i++) {
+            float b = bo[i];
+            r0[i] += b * sc0; r1[i] += b * sc1; r2[i] += b * sc2; r3[i] += b * sc3;
+        }
+    } else {
+        for (int s = 0; s < hc; s++) {
+            const float sc = 2.0f * q4_sigmoid(inject[(size_t)t * hc + s]);
+            float *rp = res_hc + ((size_t)t * hc + s) * E;
+            int i = 0;
+#if defined(__AVX2__)
+            __m256 vs = _mm256_set1_ps(sc);
+            for (; i + 8 <= E; i += 8)
+                _mm256_storeu_ps(rp + i, _mm256_fmadd_ps(_mm256_loadu_ps(bo + i), vs, _mm256_loadu_ps(rp + i)));
+#endif
+            for (; i < E; i++) rp[i] += bo[i] * sc;
+        }
+    }
+}
+
+static void q4_hc_combine_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    q4_hc_j_t *j = ctx;
+    const int E = j->c->n_embd, hc = j->c->hc_count;
+    int lo, hi;
+    while (pool_next(j->p, j->n, 4, &lo, &hi)) {
+        for (int t = lo; t < hi; t++)
+            q4_hc_combine_tok(t, E, hc, j->res_hc_out, j->block_out, j->inject);
+    }
+}
+
 void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
                    const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
                    float *mixed_out, float *inject_out, float *ws) {
@@ -3536,10 +3698,15 @@ void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
     float *lo_ij = xn + (size_t)n * hc_dim;
     float *gate  = lo_ij + (size_t)n * (lr + hc);
 
-    for (int t = 0; t < n; t++) {
-        for (int s = 0; s < hc; s++) {
-            rmsnorm(res_hc + ((size_t)t * hc + s) * E, w_norm + (size_t)s * E,
-                    xn + ((size_t)t * hc + s) * E, E, c->eps);
+    if (n >= 8 && pool_size(f->e->pool) > 1) {
+        q4_hc_j_t hj = { c, res_hc, w_norm, xn, gate, NULL, NULL, xn, mixed_out, NULL, n, f->e->pool };
+        pool_run(f->e->pool, q4_hc_norm_job, &hj);
+    } else {
+        for (int t = 0; t < n; t++) {
+            for (int s = 0; s < hc; s++) {
+                rmsnorm(res_hc + ((size_t)t * hc + s) * E, w_norm + (size_t)s * E,
+                        xn + ((size_t)t * hc + s) * E, E, c->eps);
+            }
         }
     }
 
@@ -3574,98 +3741,23 @@ void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
     mm_task t2[] = { { w_up, gate, hc_dim } };
     ops_mm(f, t2, 1);
 
-    for (int t = 0; t < n; t++) {
-        float *dst = mixed_out + (size_t)t * E;
-        const float *x_base = xn   + (size_t)t * hc_dim;
-        const float *g_base = gate + (size_t)t * hc_dim;
-        if (hc == 4) {
-            const float *x0 = x_base, *x1 = x_base + E, *x2 = x_base + 2 * E, *x3 = x_base + 3 * E;
-            const float *g0 = g_base, *g1 = g_base + E, *g2 = g_base + 2 * E, *g3 = g_base + 3 * E;
-            int i = 0;
-#if defined(__AVX2__)
-            __m256 vinv = _mm256_set1_ps(inv_hc);
-            for (; i + 8 <= E; i += 8) {
-                __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(x0 + i), sigmoid256_ps(_mm256_loadu_ps(g0 + i)));
-                __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(x1 + i), sigmoid256_ps(_mm256_loadu_ps(g1 + i)));
-                __m256 a2 = _mm256_mul_ps(_mm256_loadu_ps(x2 + i), sigmoid256_ps(_mm256_loadu_ps(g2 + i)));
-                __m256 a3 = _mm256_mul_ps(_mm256_loadu_ps(x3 + i), sigmoid256_ps(_mm256_loadu_ps(g3 + i)));
-                __m256 sum = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
-                _mm256_storeu_ps(dst + i, _mm256_mul_ps(sum, vinv));
-            }
-#endif
-            for (; i < E; i++) {
-                dst[i] = (x0[i] * q4_sigmoid(g0[i]) + x1[i] * q4_sigmoid(g1[i]) +
-                          x2[i] * q4_sigmoid(g2[i]) + x3[i] * q4_sigmoid(g3[i])) * inv_hc;
-            }
-        } else {
-            memset(dst, 0, (size_t)E * sizeof(float));
-            for (int s = 0; s < hc; s++) {
-                const float *xp = x_base + (size_t)s * E;
-                const float *gp = g_base + (size_t)s * E;
-                int i = 0;
-#if defined(__AVX2__)
-                for (; i + 8 <= E; i += 8) {
-                    __m256 acc = _mm256_fmadd_ps(_mm256_loadu_ps(xp + i),
-                                                 sigmoid256_ps(_mm256_loadu_ps(gp + i)),
-                                                 _mm256_loadu_ps(dst + i));
-                    _mm256_storeu_ps(dst + i, acc);
-                }
-#endif
-                for (; i < E; i++) dst[i] += xp[i] * q4_sigmoid(gp[i]);
-            }
-            int i = 0;
-#if defined(__AVX2__)
-            __m256 vinv = _mm256_set1_ps(inv_hc);
-            for (; i + 8 <= E; i += 8)
-                _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(dst + i), vinv));
-#endif
-            for (; i < E; i++) dst[i] *= inv_hc;
-        }
+    if (n >= 8 && pool_size(f->e->pool) > 1) {
+        q4_hc_j_t hj = { c, res_hc, w_norm, xn, gate, NULL, NULL, xn, mixed_out, NULL, n, f->e->pool };
+        pool_run(f->e->pool, q4_hc_mix_out_job, &hj);
+    } else {
+        for (int t = 0; t < n; t++)
+            q4_hc_mix_tok(t, E, hc, hc_dim, inv_hc, xn, gate, mixed_out);
     }
 }
 
 void ops_q4_hc_combine(fw_t *f, float *res_hc, const float *block_out, const float *inject) {
     const int n = f->n, E = f->c->n_embd, hc = f->c->hc_count;
-    for (int t = 0; t < n; t++) {
-        const float *bo = block_out + (size_t)t * E;
-        if (hc == 4) {
-            const float sc0 = 2.0f * q4_sigmoid(inject[(size_t)t * 4 + 0]);
-            const float sc1 = 2.0f * q4_sigmoid(inject[(size_t)t * 4 + 1]);
-            const float sc2 = 2.0f * q4_sigmoid(inject[(size_t)t * 4 + 2]);
-            const float sc3 = 2.0f * q4_sigmoid(inject[(size_t)t * 4 + 3]);
-            float *r0 = res_hc + ((size_t)t * 4 + 0) * E;
-            float *r1 = res_hc + ((size_t)t * 4 + 1) * E;
-            float *r2 = res_hc + ((size_t)t * 4 + 2) * E;
-            float *r3 = res_hc + ((size_t)t * 4 + 3) * E;
-            int i = 0;
-#if defined(__AVX2__)
-            __m256 vs0 = _mm256_set1_ps(sc0), vs1 = _mm256_set1_ps(sc1);
-            __m256 vs2 = _mm256_set1_ps(sc2), vs3 = _mm256_set1_ps(sc3);
-            for (; i + 8 <= E; i += 8) {
-                __m256 bv = _mm256_loadu_ps(bo + i);
-                _mm256_storeu_ps(r0 + i, _mm256_fmadd_ps(bv, vs0, _mm256_loadu_ps(r0 + i)));
-                _mm256_storeu_ps(r1 + i, _mm256_fmadd_ps(bv, vs1, _mm256_loadu_ps(r1 + i)));
-                _mm256_storeu_ps(r2 + i, _mm256_fmadd_ps(bv, vs2, _mm256_loadu_ps(r2 + i)));
-                _mm256_storeu_ps(r3 + i, _mm256_fmadd_ps(bv, vs3, _mm256_loadu_ps(r3 + i)));
-            }
-#endif
-            for (; i < E; i++) {
-                float b = bo[i];
-                r0[i] += b * sc0; r1[i] += b * sc1; r2[i] += b * sc2; r3[i] += b * sc3;
-            }
-        } else {
-            for (int s = 0; s < hc; s++) {
-                const float sc = 2.0f * q4_sigmoid(inject[(size_t)t * hc + s]);
-                float *rp = res_hc + ((size_t)t * hc + s) * E;
-                int i = 0;
-#if defined(__AVX2__)
-                __m256 vs = _mm256_set1_ps(sc);
-                for (; i + 8 <= E; i += 8)
-                    _mm256_storeu_ps(rp + i, _mm256_fmadd_ps(_mm256_loadu_ps(bo + i), vs, _mm256_loadu_ps(rp + i)));
-#endif
-                for (; i < E; i++) rp[i] += bo[i] * sc;
-            }
-        }
+    if (n >= 8 && pool_size(f->e->pool) > 1) {
+        q4_hc_j_t hj = { f->c, NULL, NULL, NULL, NULL, block_out, inject, NULL, NULL, res_hc, n, f->e->pool };
+        pool_run(f->e->pool, q4_hc_combine_job, &hj);
+    } else {
+        for (int t = 0; t < n; t++)
+            q4_hc_combine_tok(t, E, hc, res_hc, block_out, inject);
     }
 }
 
@@ -4086,13 +4178,6 @@ void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
     const int pr = f->e->prof_on, pm = n > 1 ? 1 : 0;
     double pt = pr ? ops_profile_now() : 0.0;
 
-    const int use_gpu_moe = q4_gpu_f16_active(f) && f->e->q4_buf_is_gpu;
-    if (use_gpu_moe && qwen4_moe_gpu(f, cur, out, ws) == 0) {
-        if (pr) { double now = ops_profile_now(); f->e->q4_prof[pm].moe_exps += now - pt; pt = now; }
-        ops_quant(f, cur, E, E);
-        goto shared_expert;
-    }
-
     q4_moe_j_t j = {
         f, cur, out, logits, weights, ids, hq,
         (n_exp + 3) / 4, n_ff_blk, (E + 15) / 16
@@ -4106,6 +4191,13 @@ void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
         pool_run(f->e->pool, q4_moe_route_topk_job, &j);
     }
     if (pr) { double now = ops_profile_now(); f->e->q4_prof[pm].moe_route += now - pt; pt = now; }
+
+    const int use_gpu_moe = q4_gpu_f16_active(f) && f->e->q4_buf_is_gpu;
+    if (use_gpu_moe && qwen4_moe_gpu(f, cur, out, ids, weights) == 0) {
+        if (pr) { double now = ops_profile_now(); f->e->q4_prof[pm].moe_exps += now - pt; pt = now; }
+        ops_quant(f, cur, E, E);
+        goto shared_expert;
+    }
 
     /* 2. Routed experts from mmap */
     ops_quant(f, cur, E, E);

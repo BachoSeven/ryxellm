@@ -90,6 +90,8 @@ int lfm_gpu_mm_q_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                      const void *ha, int ld_ha, int n_tok);
 int lfm_gpu_mm_q_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                            const void *ha, int ld_ha, int n_tok);
+int lfm_gpu_mm_q_f16_nobarrier_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
+                                     const void *ha, int ld_ha, int n_tok);
 int lfm_gpu_mm_q4_f16_gate_up_act_async(lfm_gpu *g, const qmat *gate, const qmat *up,
                                         const void *ha, int ld_ha,
                                         void *dst_f16, int ld_dst, int n_tok, int act_type);
