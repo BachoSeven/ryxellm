@@ -7,10 +7,12 @@
 
 #define LFM_MAX_LAYERS 64
 #define LFM_MAX_HEAD_DIM 512
+#define LFM_MAX_PLE_NGRAM 8
+#define LFM_MAX_PLE_HEADS 32
 
 typedef enum { L_CONV = 0, L_ATTN = 1, L_GDN = 2 } lfm_kind;
 typedef enum { LFM_ACT_SILU = 0, LFM_ACT_GELU_TANH = 1, LFM_ACT_SITU = 2 } lfm_act;
-typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2, ARCH_INKLING2 = 3, ARCH_INKLING2_LOOP = 4 } lfm_arch;
+typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2, ARCH_INKLING2 = 3, ARCH_INKLING2_LOOP = 4, ARCH_QWEN4EXP = 5 } lfm_arch;
 typedef enum {
     LFM_REPACK_EXPS_AUTO = 0,
     LFM_REPACK_EXPS_OFF  = 1,
@@ -32,8 +34,17 @@ typedef struct {
     float final_logit_softcap;        /* 0 -> disabled, >0 -> cap*tanh(x/cap) */
     int v_norm;                       /* 1 -> per-head RMSNorm without weights on V */
     int ssm_d_state, ssm_n_group, ssm_dt_rank, ssm_d_inner, ssm_conv_channels;
-    int gdn_v_grouped;
+    int gdn_v_grouped, gdn_sigmoid_gate;
     int nextn_layer;                  /* -1 if none, else GGUF block index of NextN MTP layer */
+    /* Qwen4exp HC / QSA / PLE / MoE parameters */
+    int hc_count, hc_low_rank;
+    int n_ff_shared;
+    int indexer_n_head, indexer_head_dim, indexer_top_k, indexer_kpool;
+    int ple_layer, ple_ngram_size, ple_heads_per_ngram, ple_n_heads, ple_conv_k, ple_dim;
+    int32_t ple_eos_id, ple_image_id;
+    uint64_t ple_multipliers[LFM_MAX_PLE_NGRAM];
+    uint32_t ple_head_offsets[LFM_MAX_PLE_HEADS];
+    uint32_t ple_head_vocab_sizes[LFM_MAX_PLE_HEADS];
     /* Inkling2 / Inkling2-Loop parameters */
     int n_expert, n_expert_used, n_ff_exp;
     float expert_weights_scale;
@@ -98,6 +109,19 @@ typedef struct {
     qexps ffn_gate_up_exps, ffn_down_exps;
     const float *loop_msg_query;
     const float *loop_ctrl_down[4], *loop_ctrl_gain[4], *loop_ctrl_forget[4];
+    /* qwen4exp */
+    const float *hc_attn_norm, *hc_ffn_norm;
+    qmat hc_attn_down_inject, hc_attn_down, hc_attn_inject, hc_attn_up;
+    qmat hc_ffn_down_inject, hc_ffn_down, hc_ffn_inject, hc_ffn_up;
+    qmat attn_qkv_gate, ssm_beta_alpha;
+    qmat index_q_proj, index_k_proj;
+    const float *index_q_norm, *index_k_norm;
+    qmat ple_key, ple_val;
+    const float *ple_norm_key, *ple_norm_query, *ple_norm_conv;
+    float *ple_conv;
+    qexps ffn_gate_exps, ffn_up_exps;
+    const float *ffn_gate_inp_shexp;
+    qmat ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
 } lfm_layer;
 
 typedef enum {
@@ -152,6 +176,12 @@ typedef struct {
     qmat output_qm;
     const float *out_norm, *rope_freqs;
     const float *tok_embd_norm, *output_res_query;
+    const float *hc_head_norm;
+    qmat hc_head_down, hc_head_up;
+    const void *ple_tok_embd;
+    int ple_tok_embd_type;
+    int64_t ple_tok_embd_rows;
+    float *ple_conv_buf;
     gguf_file gguf;
     int owns_gguf;
     void *repack_slabs[18];

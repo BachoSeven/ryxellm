@@ -64,6 +64,8 @@ struct lfm_engine {
     lfm_session *gdn_verify_owner;
     float *gdn_log;
     int gdn_log_cap;
+    float *q4_buf;             /* Qwen4exp scratch */
+    size_t q4_buf_bytes;
     struct {
         double prep, gemm;
         unsigned long long weight_bytes;
@@ -135,6 +137,11 @@ struct lfm_session {
     struct lfm_dspark_state *dspark;
     int dspark_tap_pos0;       /* pos0 of the most recent tapped chunk/verify */
     int dspark_tap_n;          /* number of tapped tokens in dspark->tap_buf */
+    /* Qwen4exp runtime state */
+    int32_t *tok_hist;         /* [cap] token history for PLE n-gram hashing */
+    float *ple_conv;           /* [(ple_conv_k-1)*ple_ngram_size * hc*E] */
+    float **idx_k_raw;         /* [n_attn][cap_a[a] * indexer_head_dim] */
+    float **idx_k_pool;        /* [n_attn][(cap_a[a]/kpool + 1) * indexer_head_dim] */
 };
 
 struct lfm_ckpt {
@@ -225,5 +232,16 @@ void ops_ink_attn(fw_t *f, const float *q, const float *r, const float *sinks, c
 void ops_ink_moe_route(fw_t *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp);
 void ops_ink_moe(fw_t *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
                  float *weights_tmp, float *h_tmp, block_q8 *hq_tmp);
+
+/* Qwen4exp operators */
+void ops_gdn_prep_beta_alpha_proj(fw_t *f, const float *ba, float *dec, float *bet);
+void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
+                   const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
+                   float *mixed_out, float *inject_out, float *ws);
+void ops_q4_hc_combine(fw_t *f, float *res_hc, const float *block_out, const float *inject);
+void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws);
+void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float *gate,
+                          float *out, float *ws);
+void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws);
 
 #endif

@@ -423,6 +423,29 @@ int gguf_get_i32_arr(const gguf_file *g, const char *key, int32_t *out, int max_
     }
     return n;
 }
+int gguf_get_u64_arr(const gguf_file *g, const char *key, uint64_t *out, int max_n) {
+    const gguf_kv *kv = gguf_find_kv(g, key);
+    if (!kv || kv->type != GV_ARR) return -1;
+    int esz = scalar_size(kv->arr_type);
+    if (!esz) return -1;
+    int n = (int)kv->arr_n;
+    int take = out && max_n > 0 ? (n < max_n ? n : max_n) : 0;
+    const uint8_t *p = kv->val;
+    for (int i = 0; i < take; i++) {
+        switch (kv->arr_type) {
+        case GV_U64: { uint64_t v; memcpy(&v, p + (size_t)i * 8, 8); out[i] = v; break; }
+        case GV_I64: { int64_t v; memcpy(&v, p + (size_t)i * 8, 8); out[i] = (uint64_t)v; break; }
+        case GV_U32: { uint32_t v; memcpy(&v, p + (size_t)i * 4, 4); out[i] = (uint64_t)v; break; }
+        case GV_I32: { int32_t v; memcpy(&v, p + (size_t)i * 4, 4); out[i] = (uint64_t)v; break; }
+        case GV_U16: { uint16_t v; memcpy(&v, p + (size_t)i * 2, 2); out[i] = (uint64_t)v; break; }
+        case GV_I16: { int16_t v; memcpy(&v, p + (size_t)i * 2, 2); out[i] = (uint64_t)v; break; }
+        case GV_BOOL: case GV_U8: out[i] = (uint64_t)p[i]; break;
+        case GV_I8: out[i] = (uint64_t)(int64_t)(int8_t)p[i]; break;
+        default: return -1;
+        }
+    }
+    return n;
+}
 const gguf_tensor *gguf_find_tensor(const gguf_file *g, const char *name) {
     for (uint64_t i = 0; i < g->n_tensors; i++)
         if (!strcmp(g->tensors[i].name, name)) return &g->tensors[i];

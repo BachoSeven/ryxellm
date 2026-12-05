@@ -18,4 +18,5 @@ synth_spec synth_spec_tiny(void);        /* 6 layers, 256/512, vocab 512: fast t
 int synth_is_attn(int layer);
 int synth_write(const char *path, const synth_spec *sp, char *err, size_t cap);
 int synth_write_inkling2(const char *path, uint32_t seed, int looped, char *err, size_t cap);
+int synth_write_qwen4exp(const char *path, uint32_t seed, int indexer_top_k, char *err, size_t cap);
 #endif

@@ -60,6 +60,7 @@ int  gguf_get_f32(const gguf_file *g, const char *key, float *out);
 int  gguf_get_str(const gguf_file *g, const char *key, char *out, size_t cap);
 /* Copies up to max_n integers from an integer/bool array KV; returns total element count or -1. */
 int  gguf_get_i32_arr(const gguf_file *g, const char *key, int32_t *out, int max_n);
+int  gguf_get_u64_arr(const gguf_file *g, const char *key, uint64_t *out, int max_n);
 const gguf_tensor *gguf_find_tensor(const gguf_file *g, const char *name);
 
 /* bytes for n elements (n must be a multiple of the block size) */

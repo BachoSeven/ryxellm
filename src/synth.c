@@ -38,13 +38,46 @@ static void write_data(FILE *f, const td_t *t, uint64_t *rng, float emb_std) {
     if (t->type == GT_F32) {
         int is_norm = strstr(t->name, "norm") != NULL || strstr(t->name, "clip") != NULL;
         int is_rope = strstr(t->name, "rope_freqs") != NULL;
+        int is_ssma = strcmp(t->name + strlen(t->name) - (strlen(t->name) >= 5 ? 5 : 0), "ssm_a") == 0;
         float *v = malloc(sizeof(float) * (size_t)in);
         for (int64_t r = 0; r < rows; r++) {
             for (int64_t i = 0; i < in; i++)
-                v[i] = is_rope ? 1.0f : is_norm ? 1.0f + 0.04f * rng_unit(rng) : rng_unit(rng) * 0.7f;
+                v[i] = is_rope ? 1.0f : is_norm ? 1.0f + 0.04f * rng_unit(rng) :
+                       is_ssma ? (-0.2f - 0.5f * (rng_unit(rng) + 0.5f)) : rng_unit(rng) * 0.7f;
             fwrite(v, sizeof(float), (size_t)in, f);
         }
         free(v);
+    } else if (t->type == GT_F16 || t->type == GT_BF16) {
+        uint16_t *v = malloc(sizeof(uint16_t) * (size_t)in);
+        const float scale = t->type == GT_F16 ? 0.3f : 1.0f / sqrtf((float)in);
+        for (int64_t r = 0; r < rows; r++) {
+            for (int64_t i = 0; i < in; i++) {
+                float val = rng_unit(rng) * scale;
+                if (t->type == GT_F16) {
+                    v[i] = lf_f32_to_f16(val);
+                } else {
+                    uint32_t u; memcpy(&u, &val, 4);
+                    v[i] = (uint16_t)(u >> 16);
+                }
+            }
+            fwrite(v, sizeof(uint16_t), (size_t)in, f);
+        }
+        free(v);
+    } else if (t->type == GT_Q4_K || t->type == GT_Q5_K || t->type == GT_IQ4_XS) {
+        const size_t rb = gguf_row_bytes(t->type, in);
+        uint8_t *row = malloc(rb);
+        const uint16_t d16 = lf_f32_to_f16(1.0f / (32.0f * sqrtf((float)in)));
+        for (int64_t r = 0; r < rows; r++) {
+            for (size_t b = 0; b + 8 <= rb; b += 8) { uint64_t x = rng_next(rng); memcpy(row + b, &x, 8); }
+            for (size_t b = (rb & ~7u); b < rb; b++) row[b] = (uint8_t)rng_next(rng);
+            const size_t bsz = t->type == GT_Q4_K ? sizeof(block_q4_K) : t->type == GT_Q5_K ? sizeof(block_q5_K) : sizeof(block_iq4_xs);
+            for (size_t off = 0; off + bsz <= rb; off += bsz) {
+                memcpy(row + off, &d16, 2);
+                if (t->type != GT_IQ4_XS) { uint16_t dmin = 0; memcpy(row + off + 2, &dmin, 2); }
+            }
+            fwrite(row, 1, rb, f);
+        }
+        free(row);
     } else if (t->type == GT_Q4_0 || t->type == GT_IQ4_NL) {
         const int nb = (int)(in / QK);
         block_q4_0 *b = malloc(sizeof(block_q4_0) * (size_t)nb);
@@ -300,6 +333,156 @@ int synth_write_inkling2(const char *path, uint32_t seed, int looped, char *err,
     }
     pad_to(f, 32);
     uint64_t rng = 0x1234567ull * (seed | 1) + 88172645463325252ull;
+    for (int i = 0; i < n; i++) {
+        write_data(f, &T[i], &rng, 0.05f);
+        pad_to(f, 32);
+    }
+    int bad = ferror(f); if (fclose(f)) bad = 1;
+    free(T);
+    if (bad) { snprintf(err, cap, "write error"); return 1; }
+    return 0;
+}
+
+int synth_write_qwen4exp(const char *path, uint32_t seed, int indexer_top_k, char *err, size_t cap) {
+    const int E = 256, V = 512, n_layer = 4, H = 4, KV = 2, D = 64, K = 4;
+    const int hc = 4, hc_dim = hc * E, hc_lr = 64;
+    const int n_exp = 16, n_exp_used = 4, n_ff_exp = 256, n_ff_sh = 256;
+    const int ssm_s = 64, ssm_ng = 2, ssm_dt = 4, ssm_di = 256, ssm_cc = 2 * ssm_ng * ssm_s + ssm_di;
+    const int idx_h = 2, idx_d = 64, kpool = 4, top_k = indexer_top_k > 0 ? indexer_top_k : 2048;
+    const int ple_layer = 1, ple_ng = 3, ple_hpg = 4, ple_nh = 8, ple_ck = 4, ple_dim = 64, ple_in = ple_nh * ple_dim;
+    const int ple_rows = ple_nh * 16;
+
+    const int maxt = 32 * n_layer + 16;
+    td_t *T = calloc((size_t)maxt, sizeof *T);
+    int n = 0;
+#define QADD(nm, ty, a, b, c) do { snprintf(T[n].name, sizeof T[n].name, "%s", nm); T[n].type = (ty); T[n].ne0 = (a); T[n].ne1 = (b); T[n].ne2 = (c); n++; } while (0)
+    QADD("token_embd.weight", GT_Q5_K, E, V, 0);
+    QADD("output.weight", GT_Q6_K, E, V, 0);
+    QADD("output_hc_norm.weight", GT_F32, hc_dim, 0, 0);
+    QADD("output_hc_down.weight", GT_Q8_0, hc_dim, hc_lr, 0);
+    QADD("output_hc_up.weight", GT_Q8_0, hc_lr, hc_dim, 0);
+    QADD("per_layer_token_embd.weight", GT_IQ4_NL, ple_dim, ple_rows, 0);
+
+    for (int l = 0; l < n_layer; l++) {
+        char nm[96];
+#define QLT(suffix, ty, a, b, c) do { snprintf(nm, sizeof nm, "blk.%d." suffix, l); QADD(nm, ty, a, b, c); } while (0)
+        QLT("hc_attn_norm.weight", GT_F32, hc_dim, 0, 0);
+        QLT("hc_attn_down_inject.weight", GT_Q8_0, hc_dim, hc_lr + hc, 0);
+        QLT("hc_attn_up.weight", GT_Q8_0, hc_lr, hc_dim, 0);
+        QLT("hc_ffn_norm.weight", GT_F32, hc_dim, 0, 0);
+        QLT("hc_ffn_down_inject.weight", GT_Q8_0, hc_dim, hc_lr + hc, 0);
+        QLT("hc_ffn_up.weight", GT_Q8_0, hc_lr, hc_dim, 0);
+        if (l < 3) {
+            QLT("attn_qkv_gate.weight", GT_Q5_K, E, ssm_cc + ssm_di, 0);
+            QLT("ssm_beta_alpha.weight", GT_Q8_0, E, 2 * ssm_dt, 0);
+            QLT("ssm_conv1d.weight", GT_F32, K, ssm_cc, 0);
+            QLT("ssm_dt.bias", GT_F32, ssm_dt, 0, 0);
+            QLT("ssm_a", GT_F32, ssm_dt, 0, 0);
+            QLT("ssm_norm.weight", GT_F32, ssm_s, 0, 0);
+            QLT("ssm_out.weight", GT_Q8_0, ssm_di, E, 0);
+        } else {
+            QLT("attn_q.weight", GT_Q8_0, E, 2 * H * D, 0);
+            QLT("attn_k.weight", GT_Q8_0, E, KV * D, 0);
+            QLT("attn_v.weight", GT_Q8_0, E, KV * D, 0);
+            QLT("attn_output.weight", GT_Q8_0, H * D, E, 0);
+            QLT("attn_q_norm.weight", GT_F32, D, 0, 0);
+            QLT("attn_k_norm.weight", GT_F32, D, 0, 0);
+            QLT("indexer.q_proj.weight", GT_BF16, E, idx_h * idx_d, 0);
+            QLT("indexer.k_proj.weight", GT_BF16, E, idx_d, 0);
+            QLT("indexer.q_norm.weight", GT_F32, idx_d, 0, 0);
+            QLT("indexer.k_norm.weight", GT_F32, idx_d, 0, 0);
+        }
+        if (l == ple_layer) {
+            QLT("ple_key.weight", GT_BF16, ple_in, hc_dim, 0);
+            QLT("ple_value.weight", GT_Q8_0, ple_in, E, 0);
+            QLT("ple_norm_key.weight", GT_F32, hc_dim, 0, 0);
+            QLT("ple_norm_query.weight", GT_F32, hc_dim, 0, 0);
+            QLT("ple_norm_conv.weight", GT_F32, hc_dim, 0, 0);
+            QLT("ple_conv1d.weight", GT_F16, ple_ck, hc_dim, 0);
+        }
+        QLT("ffn_gate_inp.weight", GT_F32, E, n_exp, 0);
+        QLT("ffn_gate_exps.weight", GT_IQ4_XS, E, n_ff_exp, n_exp);
+        QLT("ffn_up_exps.weight", GT_IQ4_XS, E, n_ff_exp, n_exp);
+        QLT("ffn_down_exps.weight", GT_Q4_K, n_ff_exp, E, n_exp);
+        QLT("ffn_gate_inp_shexp.weight", GT_F32, E, 0, 0);
+        QLT("ffn_gate_shexp.weight", GT_Q8_0, E, n_ff_sh, 0);
+        QLT("ffn_up_shexp.weight", GT_Q8_0, E, n_ff_sh, 0);
+        QLT("ffn_down_shexp.weight", GT_Q8_0, n_ff_sh, E, 0);
+#undef QLT
+    }
+#undef QADD
+
+    uint64_t off = 0;
+    for (int i = 0; i < n; i++) {
+        T[i].bytes = gguf_row_bytes(T[i].type, T[i].ne0) *
+                     (size_t)(T[i].ne1 ? T[i].ne1 : 1) *
+                     (size_t)(T[i].ne2 ? T[i].ne2 : 1);
+        T[i].off = off; off += (T[i].bytes + 31) / 32 * 32;
+    }
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { snprintf(err, cap, "cannot create %s", path); free(T); return 1; }
+    fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, (uint64_t)n);
+    w64(f, 31);
+
+    const char *arch = "qwen4exp";
+    char key[160];
+#define KV_U32(k, val) do { snprintf(key, sizeof key, "%s.%s", arch, k); wstr(f, key); w32(f, GV_U32); w32(f, (uint32_t)(val)); } while (0)
+#define KV_F32(k, val) do { snprintf(key, sizeof key, "%s.%s", arch, k); wstr(f, key); w32(f, GV_F32); { float _v = (val); fwrite(&_v, 4, 1, f); } } while (0)
+    wstr(f, "general.architecture"); w32(f, GV_STR); wstr(f, arch);
+    wstr(f, "tokenizer.ggml.tokens"); w32(f, GV_ARR); w32(f, GV_STR); w64(f, V);
+    for (int i = 0; i < V; i++) { char t[16]; snprintf(t, sizeof t, "t%d", i); wstr(f, t); }
+    KV_U32("context_length", 128);
+    KV_F32("attention.layer_norm_rms_epsilon", 1e-6f);
+    KV_F32("rope.freq_base", 10000000.0f);
+    KV_U32("rope.dimension_count", 64);
+    KV_U32("expert_count", n_exp);
+    KV_U32("expert_used_count", n_exp_used);
+    KV_U32("expert_feed_forward_length", n_ff_exp);
+    KV_U32("expert_shared_feed_forward_length", n_ff_sh);
+    KV_U32("hyper_connection.count", hc);
+    KV_U32("hyper_connection.low_rank", hc_lr);
+    KV_U32("attention.indexer.head_count", idx_h);
+    KV_U32("attention.indexer.key_length", idx_d);
+    KV_U32("attention.indexer.top_k", top_k);
+    snprintf(key, sizeof key, "%s.attention.compress_ratios", arch);
+    wstr(f, key); w32(f, GV_ARR); w32(f, GV_I32); w64(f, n_layer);
+    for (int l = 0; l < n_layer; l++) { int32_t cr = (l == 3) ? kpool : 0; fwrite(&cr, 4, 1, f); }
+    snprintf(key, sizeof key, "%s.ple.layers", arch);
+    wstr(f, key); w32(f, GV_ARR); w32(f, GV_U32); w64(f, 1); w32(f, (uint32_t)ple_layer);
+    KV_U32("ple.ngram_size", ple_ng);
+    KV_U32("ple.heads_per_ngram", ple_hpg);
+    KV_U32("ple.conv_kernel", ple_ck);
+    KV_U32("ple.eos_token_id", 510);
+    KV_U32("ple.image_token_id", 511);
+    KV_U32("embedding_length_per_layer_input", ple_dim);
+    snprintf(key, sizeof key, "%s.ple.layer_multipliers", arch);
+    wstr(f, key); w32(f, GV_ARR); w32(f, GV_U64); w64(f, ple_ng);
+    w64(f, 23703573157769ull); w64(f, 20109073645365ull); w64(f, 8052911324071ull);
+    snprintf(key, sizeof key, "%s.ple.head_offsets", arch);
+    wstr(f, key); w32(f, GV_ARR); w32(f, GV_U64); w64(f, ple_nh);
+    for (int h = 0; h < ple_nh; h++) w64(f, (uint64_t)h * 16);
+    snprintf(key, sizeof key, "%s.ple.head_vocab_sizes", arch);
+    wstr(f, key); w32(f, GV_ARR); w32(f, GV_U64); w64(f, ple_nh);
+    for (int h = 0; h < ple_nh; h++) w64(f, 16);
+    KV_U32("ssm.conv_kernel", K);
+    KV_U32("ssm.state_size", ssm_s);
+    KV_U32("ssm.group_count", ssm_ng);
+    KV_U32("ssm.time_step_rank", ssm_dt);
+    KV_U32("ssm.inner_size", ssm_di);
+#undef KV_U32
+#undef KV_F32
+
+    for (int i = 0; i < n; i++) {
+        wstr(f, T[i].name);
+        int nd = T[i].ne2 ? 3 : (T[i].ne1 ? 2 : 1);
+        w32(f, (uint32_t)nd); w64(f, (uint64_t)T[i].ne0);
+        if (nd >= 2) w64(f, (uint64_t)T[i].ne1);
+        if (nd >= 3) w64(f, (uint64_t)T[i].ne2);
+        w32(f, (uint32_t)T[i].type); w64(f, T[i].off);
+    }
+    pad_to(f, 32);
+    uint64_t rng = 0x987654321ull * (seed | 1) + 88172645463325252ull;
     for (int i = 0; i < n; i++) {
         write_data(f, &T[i], &rng, 0.05f);
         pad_to(f, 32);

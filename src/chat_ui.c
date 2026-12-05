@@ -649,6 +649,7 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
 
     const char *aname = m->cfg.arch == ARCH_GEMMA4 ? "gemma4" :
                         m->cfg.arch == ARCH_QWEN35 ? "qwen35" :
+                        m->cfg.arch == ARCH_QWEN4EXP ? "qwen4exp" :
                         m->cfg.arch == ARCH_INKLING2 ? "inkling2" :
                         m->cfg.arch == ARCH_INKLING2_LOOP ? "inkling2_loop" : "lfm2";
     double gib = (double)lfm_model_weight_bytes(m) / (1024.0 * 1024.0 * 1024.0);
@@ -1707,7 +1708,7 @@ static int stage_image_clipboard(const lfm_vision *vis, staged_img_t *staged, in
 lfm_chat_style model_chat_style(const lfm_model *m) {
     if (!m) return LFM_CHAT_CHATML;
     if (m->cfg.arch == ARCH_GEMMA4) return LFM_CHAT_GEMMA4;
-    if (m->cfg.arch == ARCH_QWEN35) return LFM_CHAT_QWEN35;
+    if (m->cfg.arch == ARCH_QWEN35 || m->cfg.arch == ARCH_QWEN4EXP) return LFM_CHAT_QWEN35;
     if (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP) return LFM_CHAT_INKLING2;
     return LFM_CHAT_CHATML;
 }

@@ -404,6 +404,19 @@ static inline void mm_repack_steps(int type, int nb, size_t *qs_step, size_t *d_
     }
 }
 
+static inline float mm_dot_unrepacked_q8(const qmat *m, int row, int nb, const block_q8 *aq) {
+    float tmp[4096];
+    const size_t rb = gguf_row_bytes(m->type, nb * QK);
+    quant_dequant_row(m->type, (const uint8_t *)m->w + (size_t)row * rb, tmp, nb * QK);
+    float s = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        float bd = 0.0f;
+        for (int i = 0; i < QK; i++) bd += tmp[b * QK + i] * aq[b].qs[i];
+        s += bd * aq[b].d;
+    }
+    return s;
+}
+
 static inline void mm_dot_f32_4(const qmat *m, int row, int nb, const float *a, float o[4]) {
     switch (m->type) {
     case GT_Q8_0:   dot4_q8_0_f32(nb, (const block_q8_0 *)m->w + (size_t)row * nb, nb, a, o); break;
@@ -411,6 +424,17 @@ static inline void mm_dot_f32_4(const qmat *m, int row, int nb, const float *a, 
     case GT_Q4_1:   dot4_q4_1_f32(nb, (const block_q4_1 *)m->w + (size_t)row * nb, nb, a, o); break;
     case GT_Q4_K:   dot4_q4_K_f32(nb, (const block_q4_K *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
     case GT_Q5_K:   dot4_q5_K_f32(nb, (const block_q5_K *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
+    case GT_Q6_K: {
+        float tmp[4096];
+        const size_t rb = gguf_row_bytes(GT_Q6_K, nb * QK);
+        for (int k = 0; k < 4; k++) {
+            dequant_row_q6_K((const block_q6_K *)((const uint8_t *)m->w + (size_t)(row + k) * rb), tmp, nb * QK);
+            float s = 0.0f;
+            for (int i = 0; i < nb * QK; i++) s += tmp[i] * a[i];
+            o[k] = s;
+        }
+        break;
+    }
     case GT_IQ4_XS: dot4_iq4_xs_f32(nb, (const block_iq4_xs *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
     case GT_NVFP4:  dot4_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), nb / 2, a, o); break;
     default:        dot4_q4_0_f32(nb, (const block_q4_0 *)m->w + (size_t)row * nb, nb, a, o); break;
@@ -424,6 +448,14 @@ static inline float mm_dot_f32_1(const qmat *m, int row, int nb, const float *a)
     case GT_Q4_1:   return dot_q4_1_f32(nb, (const block_q4_1 *)m->w + (size_t)row * nb, a);
     case GT_Q4_K:   return dot_q4_K_f32(nb, (const block_q4_K *)m->w + (size_t)row * (nb / 8), a);
     case GT_Q5_K:   return dot_q5_K_f32(nb, (const block_q5_K *)m->w + (size_t)row * (nb / 8), a);
+    case GT_Q6_K: {
+        float tmp[4096];
+        const size_t rb = gguf_row_bytes(GT_Q6_K, nb * QK);
+        dequant_row_q6_K((const block_q6_K *)((const uint8_t *)m->w + (size_t)row * rb), tmp, nb * QK);
+        float s = 0.0f;
+        for (int i = 0; i < nb * QK; i++) s += tmp[i] * a[i];
+        return s;
+    }
     case GT_IQ4_XS: return dot_iq4_xs_f32(nb, (const block_iq4_xs *)m->w + (size_t)row * (nb / 8), a);
     case GT_NVFP4:  return dot_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), a);
     default:        return dot_q4_0_f32(nb, (const block_q4_0 *)m->w + (size_t)row * nb, a);
@@ -501,8 +533,6 @@ static void mm_job(void *c, int tid, int nth) {
     const int is_tg = (f->n == 1);
     const int max_g = 64, min_g = 16;
     int use_f32 = e->fp16;
-    for (int i = 0; i < j->nt; i++)
-        if (!j->t[i].m->qs || !j->t[i].m->d) use_f32 = 1;
     int lo, hi;
     while (pool_next_guided(e->pool, j->total, max_g, min_g, &lo, &hi)) {
         if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) break;
@@ -544,6 +574,11 @@ static void mm_job(void *c, int tid, int nth) {
                 while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
                 const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
                 int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
+                if (!tk->m->qs || !tk->m->d) {
+                    tk->y[row] = mm_dot_unrepacked_q8(tk->m, row, nb, e->qa);
+                    r += 1;
+                    continue;
+                }
                 const int g = row >> 3;
                 size_t qs_step, d_step;
                 mm_repack_steps(tk->m->type, nb, &qs_step, &d_step);
@@ -572,6 +607,12 @@ static void mm_job(void *c, int tid, int nth) {
                     while (r >= base + j->t[ti].m->out) { base += j->t[ti].m->out; ti++; }
                     const mm_task *tk = &j->t[ti]; int row = r - base, nb = tk->m->in / QK;
                     int avail = tk->m->out - row; if (hi - r < avail) avail = hi - r;
+                    if (!tk->m->qs || !tk->m->d) {
+                        for (int t = 0; t < nbt; t++)
+                            tk->y[(size_t)(tb + t) * tk->ld + row] = mm_dot_unrepacked_q8(tk->m, row, nb, aq + (size_t)t * f->qstride);
+                        r += 1;
+                        continue;
+                    }
                     const int g = row >> 3;
                     size_t qs_step, d_step;
                     mm_repack_steps(tk->m->type, nb, &qs_step, &d_step);
@@ -1057,7 +1098,10 @@ void ops_head(fw_t *f, float *logits) {
     for (int t = 0; t < n_toks; t++) {
         int src_tok = f->all_logits ? t : (f->n - 1);
         float *hl = f->e->hlast + (size_t)t * E;
-        rmsnorm(f->e->x + (size_t)src_tok * E, norm_w, hl, E, f->c->eps);
+        if (f->c->arch == ARCH_QWEN4EXP && !norm_w)
+            memcpy(hl, f->e->x + (size_t)src_tok * E, (size_t)E * sizeof(float));
+        else
+            rmsnorm(f->e->x + (size_t)src_tok * E, norm_w, hl, E, f->c->eps);
         if (!f->e->fp16 && !had_head)
             head_quantize_row(etype, hl, f->e->hq, t, nb, nbk, E);
     }
@@ -1517,6 +1561,10 @@ static void job_gdn_norm_gate(fw_t *f, int t) {
         const float *o = op + (size_t)hv * S, *z = zp + (size_t)hv * S;
         float *d = dp + (size_t)hv * S;
         float inv = 1.0f / sqrtf(sumsq(o, S) / (float)S + c->eps);
+        if (c->gdn_sigmoid_gate) {
+            for (int i = 0; i < S; i++) d[i] = (o[i] * inv) * nw[i] * (1.0f / (1.0f + expf(-z[i])));
+            continue;
+        }
         int i = 0;
 #if defined(__AVX2__)
         __m256 vinv = _mm256_set1_ps(inv);
@@ -3299,3 +3347,451 @@ void ops_ink_moe(fw_t *f, const float *x_norm, float *out, float *logits_tmp, in
     pool_run(f->e->pool, ink_moe_pp_down_job, &j);
     free(pair_list);
 }
+
+/* ---------- Qwen4exp operators ---------- */
+void ops_gdn_prep_beta_alpha_proj(fw_t *f, const float *ba, float *dec, float *bet) {
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int n = f->n, Hv = c->ssm_dt_rank;
+    for (int t = 0; t < n; t++) {
+        const float *row = ba + (size_t)t * (2 * Hv);
+        float *dp = dec + (size_t)t * Hv;
+        float *bp = bet + (size_t)t * Hv;
+        for (int hv = 0; hv < Hv; hv++) {
+            bp[hv] = 1.0f / (1.0f + expf(-row[hv]));
+            float ab = row[Hv + hv] + L->ssm_dt[hv];
+            float sp = ab > 20.0f ? ab : log1pf(expf(ab));
+            dp[hv] = expf(sp * L->ssm_a[hv]);
+        }
+    }
+}
+
+static inline float q4_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+static void q4_rope_vec(float *x, int dim, int r_dim, int pos, const double *ifreq) {
+    const int r2 = r_dim / 2;
+    for (int j = 0; j < r2; j++) {
+        double ang = (double)pos * ifreq[j];
+        float cs = (float)cos(ang), sn = (float)sin(ang);
+        float x0 = x[j], x1 = x[j + r2];
+        x[j]      = x0 * cs - x1 * sn;
+        x[j + r2] = x0 * sn + x1 * cs;
+    }
+    (void)dim;
+}
+
+void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
+                   const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
+                   float *mixed_out, float *inject_out, float *ws) {
+    const lfm_config *c = f->c;
+    const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E, lr = c->hc_low_rank;
+    const float inv_hc = 1.0f / (float)hc;
+    float *xn    = ws;
+    float *lo_ij = xn + (size_t)n * hc_dim;
+    float *gate  = lo_ij + (size_t)n * (lr + hc);
+
+    for (int t = 0; t < n; t++) {
+        for (int s = 0; s < hc; s++) {
+            rmsnorm(res_hc + ((size_t)t * hc + s) * E, w_norm + (size_t)s * E,
+                    xn + ((size_t)t * hc + s) * E, E, c->eps);
+        }
+    }
+
+    ops_quant(f, xn, hc_dim, hc_dim);
+    if (w_di && w_di->w) {
+        mm_task t1[] = { { w_di, lo_ij, lr + hc } };
+        ops_mm(f, t1, 1);
+        for (int t = 0; t < n; t++) {
+            float *row = lo_ij + (size_t)t * (lr + hc);
+            for (int i = 0; i < lr; i++) row[i] = silu(row[i] * inv_hc);
+            if (inject_out) {
+                for (int s = 0; s < hc; s++) inject_out[(size_t)t * hc + s] = row[lr + s] * inv_hc;
+            }
+        }
+        ops_quant(f, lo_ij, lr + hc, lr);
+    } else {
+        mm_task t1[2];
+        int nt1 = 0;
+        t1[nt1++] = (mm_task){ w_dn, lo_ij, lr };
+        if (w_ij && w_ij->w && inject_out) t1[nt1++] = (mm_task){ w_ij, inject_out, hc };
+        ops_mm(f, t1, nt1);
+        for (int t = 0; t < n; t++) {
+            float *row = lo_ij + (size_t)t * lr;
+            for (int i = 0; i < lr; i++) row[i] = silu(row[i] * inv_hc);
+            if (w_ij && w_ij->w && inject_out) {
+                for (int s = 0; s < hc; s++) inject_out[(size_t)t * hc + s] *= inv_hc;
+            }
+        }
+        ops_quant(f, lo_ij, lr, lr);
+    }
+
+    mm_task t2[] = { { w_up, gate, hc_dim } };
+    ops_mm(f, t2, 1);
+
+    for (int t = 0; t < n; t++) {
+        float *dst = mixed_out + (size_t)t * E;
+        memset(dst, 0, (size_t)E * sizeof(float));
+        for (int s = 0; s < hc; s++) {
+            const float *xp = xn   + ((size_t)t * hc + s) * E;
+            const float *gp = gate + ((size_t)t * hc + s) * E;
+            for (int i = 0; i < E; i++) dst[i] += xp[i] * q4_sigmoid(gp[i]);
+        }
+        for (int i = 0; i < E; i++) dst[i] *= inv_hc;
+    }
+}
+
+void ops_q4_hc_combine(fw_t *f, float *res_hc, const float *block_out, const float *inject) {
+    const int n = f->n, E = f->c->n_embd, hc = f->c->hc_count;
+    for (int t = 0; t < n; t++) {
+        const float *bo = block_out + (size_t)t * E;
+        for (int s = 0; s < hc; s++) {
+            const float sc = 2.0f * q4_sigmoid(inject[(size_t)t * hc + s]);
+            float *rp = res_hc + ((size_t)t * hc + s) * E;
+            for (int i = 0; i < E; i++) rp[i] += bo[i] * sc;
+        }
+    }
+}
+
+void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws) {
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const lfm_model *m = f->m;
+    const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E;
+    const int n_gram = c->ple_ngram_size, per_gram = c->ple_heads_per_ngram;
+    const int n_heads = c->ple_n_heads, pdim = c->ple_dim, ple_in = n_heads * pdim;
+    const int K = c->ple_conv_k, dil = n_gram, hist = (K - 1) * dil;
+
+    float *emb     = ws;
+    float *key     = emb + (size_t)n * ple_in;
+    float *val     = key + (size_t)n * hc_dim;
+    float *gated   = val + (size_t)n * E;
+    float *conv_in = gated + (size_t)n * hc_dim;
+    float *query   = conv_in + (size_t)n * hc_dim;
+
+    for (int t = 0; t < n; t++) {
+        const int p = f->pos0 + t;
+        int64_t ctx[LFM_MAX_PLE_NGRAM];
+        ctx[0] = (tok && tok[t] >= 0) ? (int64_t)tok[t] : (int64_t)c->ple_image_id;
+        int cut = 0;
+        for (int s = 1; s < n_gram; s++) {
+            int32_t prev_t = (p - s >= 0 && f->s->tok_hist) ? f->s->tok_hist[p - s] : -1;
+            if (prev_t < 0 || prev_t == c->ple_eos_id) cut = 1;
+            ctx[s] = cut ? (int64_t)c->ple_eos_id : (int64_t)prev_t;
+        }
+        float *ep = emb + (size_t)t * ple_in;
+        for (int ng = 2; ng <= n_gram; ng++) {
+            uint64_t mixed = (uint64_t)ctx[0] * c->ple_multipliers[0];
+            for (int j = 1; j < ng; j++) mixed ^= (uint64_t)ctx[j] * c->ple_multipliers[j];
+            const int base = (ng - 2) * per_gram;
+            for (int g = 0; g < per_gram; g++) {
+                const int h_i = base + g;
+                const uint32_t vsz = c->ple_head_vocab_sizes[h_i] ? c->ple_head_vocab_sizes[h_i] : 1;
+                const int64_t row = (int64_t)(mixed % vsz) + (int64_t)c->ple_head_offsets[h_i];
+                const uint8_t *src = (const uint8_t *)m->ple_tok_embd + (size_t)row * gguf_row_bytes(m->ple_tok_embd_type, pdim);
+                dequant_row_iq4_nl((const block_iq4_nl *)src, ep + (size_t)h_i * pdim, pdim);
+            }
+        }
+    }
+
+    ops_quant(f, emb, ple_in, ple_in);
+    mm_task t1[] = { { &L->ple_key, key, hc_dim }, { &L->ple_val, val, E } };
+    ops_mm(f, t1, 2);
+
+    const float inv_sqE = 1.0f / sqrtf((float)E);
+    for (int t = 0; t < n; t++) {
+        const float *vp = val + (size_t)t * E;
+        for (int s = 0; s < hc; s++) {
+            float *kp = key   + ((size_t)t * hc + s) * E;
+            float *qp = query + ((size_t)t * hc + s) * E;
+            rmsnorm(kp, L->ple_norm_key + (size_t)s * E, kp, E, c->eps);
+            rmsnorm(res_hc + ((size_t)t * hc + s) * E, L->ple_norm_query + (size_t)s * E, qp, E, c->eps);
+            float dot = 0.0f;
+            for (int i = 0; i < E; i++) dot += kp[i] * qp[i];
+            dot *= inv_sqE;
+            float sgn = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);
+            float gate = q4_sigmoid(sgn * sqrtf(fmaxf(fabsf(dot), 1e-6f)));
+            float *gp = gated + ((size_t)t * hc + s) * E;
+            for (int i = 0; i < E; i++) gp[i] = vp[i] * gate;
+            rmsnorm(gp, L->ple_norm_conv + (size_t)s * E, conv_in + ((size_t)t * hc + s) * E, E, c->eps);
+        }
+    }
+
+    float *st = f->s->ple_conv; /* [hist][hc_dim] */
+    for (int t = 0; t < n; t++) {
+        const float *gp = gated + (size_t)t * hc_dim;
+        float *rp = res_hc + (size_t)t * hc_dim;
+        for (int ch = 0; ch < hc_dim; ch++) {
+            float sum = 0.0f;
+            const float *w = L->ple_conv + (size_t)ch * K;
+            for (int k = 0; k < K; k++) {
+                int src_t = t - (K - 1 - k) * dil;
+                float xv = (src_t >= 0) ? conv_in[(size_t)src_t * hc_dim + ch]
+                                        : st[(size_t)(hist + src_t) * hc_dim + ch];
+                sum += w[k] * xv;
+            }
+            rp[ch] += gp[ch] + silu(sum);
+        }
+    }
+
+    if (hist > 0) {
+        if (n >= hist) {
+            memcpy(st, conv_in + (size_t)(n - hist) * hc_dim, (size_t)hist * hc_dim * sizeof(float));
+        } else {
+            memmove(st, st + (size_t)n * hc_dim, (size_t)(hist - n) * hc_dim * sizeof(float));
+            memcpy(st + (size_t)(hist - n) * hc_dim, conv_in, (size_t)n * hc_dim * sizeof(float));
+        }
+    }
+}
+
+void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float *gate,
+                          float *out, float *ws) {
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int n = f->n, E = c->n_embd, H = c->n_head, KV = lfm_layer_kv_head(c, f->layer);
+    const int D = lfm_layer_head_dim(c, f->layer);
+    const int a = f->s->attn_idx[f->layer];
+    const int KP = c->indexer_kpool, ID = c->indexer_head_dim, IH = c->indexer_n_head;
+    const int r_dim = c->rope_dim > 0 ? c->rope_dim : D;
+    const double *ifreq = f->e->inv_freq;
+
+    if (KP > 0 && L->index_q_proj.w && L->index_k_proj.w) {
+        float *idx_q = ws;
+        float *idx_k = idx_q + (size_t)n * IH * ID;
+        ops_quant(f, cur, E, E);
+        mm_task t1[] = { { &L->index_q_proj, idx_q, IH * ID }, { &L->index_k_proj, idx_k, ID } };
+        ops_mm(f, t1, 2);
+
+        float *k_raw_cache  = f->s->idx_k_raw[a];
+        float *k_pool_cache = f->s->idx_k_pool[a];
+        for (int t = 0; t < n; t++) {
+            const int p = f->pos0 + t;
+            memcpy(k_raw_cache + (size_t)p * ID, idx_k + (size_t)t * ID, (size_t)ID * sizeof(float));
+            if ((p + 1) % KP == 0) {
+                const int b = p / KP;
+                float *dst = k_pool_cache + (size_t)b * ID;
+                memset(dst, 0, (size_t)ID * sizeof(float));
+                for (int m = 0; m < KP; m++) {
+                    const float *kr = k_raw_cache + (size_t)(b * KP + m) * ID;
+                    for (int i = 0; i < ID; i++) dst[i] += kr[i];
+                }
+                const float inv_kp = 1.0f / (float)KP;
+                for (int i = 0; i < ID; i++) dst[i] *= inv_kp;
+                rmsnorm(dst, L->index_k_norm, dst, ID, c->eps);
+                q4_rope_vec(dst, ID, r_dim, b * KP, ifreq);
+            }
+        }
+
+        int need_sparse = (f->pos0 + n) > c->indexer_top_k;
+        if (!need_sparse) {
+            ops_attention_ex(f, q, gate, 2 * H * D, out);
+            return;
+        }
+
+        const float scale = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)D);
+        const float idx_scale = 1.0f / sqrtf((float)ID);
+        const int n_top_pool = c->indexer_top_k / KP;
+        const int gqa = H / KV;
+        const size_t kvd = (size_t)KV * D;
+        const void *kc = f->s->kc[a], *vc = f->s->vc[a];
+        const int eb = f->s->kv_eb;
+
+        for (int t = 0; t < n; t++) {
+            const int p = f->pos0 + t;
+            const int n_full_p = (p + 1) / KP;
+            const int tail_start = n_full_p * KP;
+            const int tail_n = (p + 1) - tail_start;
+
+            /* Build selected KV position list for token t */
+            int max_sel = (n_full_p * KP <= c->indexer_top_k ? n_full_p * KP : c->indexer_top_k) + tail_n;
+            int *sel_pos = (int *)(idx_k + (size_t)n * ID);
+            int n_sel = 0;
+            if (p + 1 <= c->indexer_top_k) {
+                for (int kp = 0; kp <= p; kp++) sel_pos[n_sel++] = kp;
+            } else {
+                float *iq_t = idx_q + (size_t)t * IH * ID;
+                for (int h = 0; h < IH; h++) {
+                    rmsnorm(iq_t + (size_t)h * ID, L->index_q_norm, iq_t + (size_t)h * ID, ID, c->eps);
+                    q4_rope_vec(iq_t + (size_t)h * ID, ID, r_dim, p, ifreq);
+                }
+                float *scores = (float *)(sel_pos + max_sel);
+                int *pool_ids = (int *)(scores + n_full_p);
+                for (int b = 0; b < n_full_p; b++) {
+                    const float *kp_v = k_pool_cache + (size_t)b * ID;
+                    float sc = 0.0f;
+                    for (int h = 0; h < IH; h++) {
+                        const float *qh = iq_t + (size_t)h * ID;
+                        float d = 0.0f;
+                        for (int i = 0; i < ID; i++) d += qh[i] * kp_v[i];
+                        if (d > 0.0f) sc += d;
+                    }
+                    scores[b] = sc * idx_scale;
+                    pool_ids[b] = b;
+                }
+                int take_p = n_top_pool < n_full_p ? n_top_pool : n_full_p;
+                for (int k = 0; k < take_p; k++) {
+                    int best = k;
+                    for (int b = k + 1; b < n_full_p; b++) {
+                        if (scores[pool_ids[b]] > scores[pool_ids[best]]) best = b;
+                    }
+                    int tmp = pool_ids[k]; pool_ids[k] = pool_ids[best]; pool_ids[best] = tmp;
+                    int b_id = pool_ids[k];
+                    for (int m = 0; m < KP; m++) sel_pos[n_sel++] = b_id * KP + m;
+                }
+                for (int kp = tail_start; kp <= p; kp++) sel_pos[n_sel++] = kp;
+            }
+
+            /* Online-softmax MHA over sel_pos[0..n_sel-1] */
+            for (int h = 0; h < H; h++) {
+                const int kvh = h / gqa;
+                const float *qp = q + ((size_t)t * H + h) * D;
+                const float *gp = gate + (size_t)t * (2 * H * D) + (size_t)(2 * h + 1) * D;
+                float *op = out + ((size_t)t * H + h) * D;
+                memset(op, 0, (size_t)D * sizeof(float));
+                float m_val = -INFINITY, l_val = 0.0f;
+                for (int si = 0; si < n_sel; si++) {
+                    const int kp = sel_pos[si];
+                    float sc = 0.0f;
+                    if (eb == 2) {
+                        const uint16_t *k_ptr = (const uint16_t *)kc + (size_t)kp * kvd + (size_t)kvh * D;
+                        for (int d = 0; d < D; d++) sc += qp[d] * lf_f16_to_f32(k_ptr[d]);
+                    } else {
+                        const float *k_ptr = (const float *)kc + (size_t)kp * kvd + (size_t)kvh * D;
+                        for (int d = 0; d < D; d++) sc += qp[d] * k_ptr[d];
+                    }
+                    sc *= scale;
+                    float m_new = sc > m_val ? sc : m_val;
+                    float alpha = m_val == -INFINITY ? 0.0f : expf(m_val - m_new);
+                    float w = expf(sc - m_new);
+                    l_val = l_val * alpha + w;
+                    if (eb == 2) {
+                        const uint16_t *v_ptr = (const uint16_t *)vc + (size_t)kp * kvd + (size_t)kvh * D;
+                        for (int d = 0; d < D; d++) op[d] = op[d] * alpha + w * lf_f16_to_f32(v_ptr[d]);
+                    } else {
+                        const float *v_ptr = (const float *)vc + (size_t)kp * kvd + (size_t)kvh * D;
+                        for (int d = 0; d < D; d++) op[d] = op[d] * alpha + w * v_ptr[d];
+                    }
+                    m_val = m_new;
+                }
+                const float inv_l = l_val > 0.0f ? 1.0f / l_val : 0.0f;
+                for (int d = 0; d < D; d++) op[d] = (op[d] * inv_l) * q4_sigmoid(gp[d]);
+            }
+        }
+        return;
+    }
+    ops_attention_ex(f, q, gate, 2 * H * D, out);
+}
+
+void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, FF_sh = c->n_ff_shared;
+    const int n_exp = c->n_expert, K = c->n_expert_used;
+    const int nb_e = E / QK, nb_ff = FF / QK;
+
+    float *logits  = ws;
+    float *weights = logits + (size_t)n * n_exp;
+    float *h_tmp   = weights + (size_t)n * K;
+    float *sh_g    = h_tmp + (size_t)FF;
+    float *sh_u    = sh_g + (size_t)n * FF_sh;
+    float *sh_out  = sh_u + (size_t)n * FF_sh;
+    int32_t *ids   = (int32_t *)(sh_out + (size_t)n * E);
+    block_q8 *hq   = (block_q8 *)(ids + (size_t)n * K);
+
+    /* 1. Softmax router + top-K + normalize */
+    for (int t = 0; t < n; t++) {
+        const float *xp = cur + (size_t)t * E;
+        float *lp = logits + (size_t)t * n_exp;
+        float mx = -INFINITY;
+        for (int e_id = 0; e_id < n_exp; e_id++) {
+            const float *rw = L->ffn_gate_inp + (size_t)e_id * E;
+            float s = 0.0f;
+            for (int i = 0; i < E; i++) s += rw[i] * xp[i];
+            lp[e_id] = s;
+            if (s > mx) mx = s;
+        }
+        float sum = 0.0f;
+        for (int e_id = 0; e_id < n_exp; e_id++) {
+            lp[e_id] = expf(lp[e_id] - mx);
+            sum += lp[e_id];
+        }
+        const float inv_s = 1.0f / (sum + 1e-20f);
+        for (int e_id = 0; e_id < n_exp; e_id++) lp[e_id] *= inv_s;
+
+        uint8_t used[512] = { 0 };
+        int32_t *t_ids = ids + (size_t)t * K;
+        float *t_w = weights + (size_t)t * K;
+        float w_sum = 0.0f;
+        for (int k = 0; k < K; k++) {
+            int best = 0; float best_p = -1.0f;
+            for (int e_id = 0; e_id < n_exp; e_id++) {
+                if (!used[e_id] && lp[e_id] > best_p) { best_p = lp[e_id]; best = e_id; }
+            }
+            used[best] = 1;
+            t_ids[k] = best;
+            t_w[k] = best_p;
+            w_sum += best_p;
+        }
+        const float inv_w = 1.0f / (w_sum + 1e-20f);
+        for (int k = 0; k < K; k++) t_w[k] *= inv_w;
+    }
+
+    /* 2. Routed experts from mmap */
+    ops_quant(f, cur, E, E);
+    const qexps *ge = &L->ffn_gate_exps;
+    const qexps *ue = &L->ffn_up_exps;
+    const qexps *de = &L->ffn_down_exps;
+    const size_t rb_ge = gguf_row_bytes(ge->type, E);
+    const size_t rb_ue = gguf_row_bytes(ue->type, E);
+    const size_t rb_de = gguf_row_bytes(de->type, FF);
+
+    for (int t = 0; t < n; t++) {
+        float *op = out + (size_t)t * E;
+        memset(op, 0, (size_t)E * sizeof(float));
+        const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
+        for (int k = 0; k < K; k++) {
+            const int exp_id = ids[(size_t)t * K + k];
+            const float w_k = weights[(size_t)t * K + k];
+            const uint8_t *gw = (const uint8_t *)ge->w + (size_t)exp_id * ge->expert_bytes;
+            const uint8_t *uw = (const uint8_t *)ue->w + (size_t)exp_id * ue->expert_bytes;
+            const uint8_t *dw = (const uint8_t *)de->w + (size_t)exp_id * de->expert_bytes;
+            for (int r = 0; r + 4 <= FF; r += 4) {
+                float go[4], uo[4];
+                moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go);
+                moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo);
+                for (int j = 0; j < 4; j++) h_tmp[r + j] = silu(go[j]) * uo[j];
+            }
+            for (int r = (FF & ~3); r < FF; r++) {
+                float go = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
+                float uo = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
+                h_tmp[r] = silu(go) * uo;
+            }
+            quantize_q8(h_tmp, hq, FF);
+            for (int r = 0; r + 4 <= E; r += 4) {
+                float do4[4];
+                moe_dot4_q8(de->type, nb_ff, dw + (size_t)r * rb_de, hq, do4);
+                for (int j = 0; j < 4; j++) op[r + j] += w_k * do4[j];
+            }
+            for (int r = (E & ~3); r < E; r++) {
+                op[r] += w_k * moe_dot1_q8(de->type, nb_ff, dw + (size_t)r * rb_de, hq);
+            }
+        }
+    }
+
+    /* 3. Shared expert */
+    mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
+    ops_mm(f, ts1, 2);
+    ops_act_mul_quant(f, sh_g, sh_u, FF_sh, LFM_ACT_SILU);
+    mm_task ts2[] = { { &L->ffn_down_shexp, sh_out, E } };
+    ops_mm(f, ts2, 1);
+
+    for (int t = 0; t < n; t++) {
+        const float *xp = cur + (size_t)t * E;
+        const float *sp = sh_out + (size_t)t * E;
+        float *op = out + (size_t)t * E;
+        float s = 0.0f;
+        for (int i = 0; i < E; i++) s += L->ffn_gate_inp_shexp[i] * xp[i];
+        float sg = q4_sigmoid(s);
+        for (int i = 0; i < E; i++) op[i] += sg * sp[i];
+    }
+}
+

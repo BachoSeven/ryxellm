@@ -192,7 +192,7 @@ static void derive_model_id(const char *cfg_name, const char *path, char *out, s
 static lfm_chat_style srv_chat_style(const lfm_server *srv) {
     if (!srv || !srv->m) return LFM_CHAT_CHATML;
     if (srv->m->cfg.arch == ARCH_GEMMA4) return LFM_CHAT_GEMMA4;
-    if (srv->m->cfg.arch == ARCH_QWEN35) return LFM_CHAT_QWEN35;
+    if (srv->m->cfg.arch == ARCH_QWEN35 || srv->m->cfg.arch == ARCH_QWEN4EXP) return LFM_CHAT_QWEN35;
     return LFM_CHAT_CHATML;
 }
 
