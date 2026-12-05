@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 enum { GT_F32 = 0, GT_F16 = 1, GT_Q4_0 = 2, GT_Q4_1 = 3, GT_Q8_0 = 8,
-       GT_Q4_K = 12, GT_Q5_K = 13, GT_Q6_K = 14, GT_IQ4_NL = 20, GT_BF16 = 30,
-       GT_NVFP4 = 40, GT_PTQ1_0 = 143 };
+       GT_Q4_K = 12, GT_Q5_K = 13, GT_Q6_K = 14, GT_IQ4_NL = 20, GT_IQ4_XS = 23,
+       GT_BF16 = 30, GT_NVFP4 = 40, GT_PTQ1_0 = 143 };
 enum { GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL,
        GV_STR, GV_ARR, GV_U64, GV_I64, GV_F64 };
 
@@ -20,7 +20,15 @@ typedef struct {
     uint64_t offset;               /* relative to data section */
     const void *data;              /* absolute pointer into the mapping */
     size_t   nbytes;
+    uint16_t shard;                /* shard index in gguf_file.shards */
 } gguf_tensor;
+
+typedef struct {
+    const uint8_t *map;
+    size_t         size;
+    int            fd;
+    size_t         data_off;
+} gguf_shard;
 
 typedef struct {
     const char *key; uint32_t key_len;
@@ -37,6 +45,8 @@ typedef struct {
     gguf_tensor *tensors;
     size_t data_off;
     uint32_t alignment;
+    gguf_shard *shards;
+    int n_shards;
 } gguf_file;
 
 /* Returns 0 on success; on failure fills err and returns nonzero. */

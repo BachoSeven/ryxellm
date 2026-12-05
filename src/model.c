@@ -13,13 +13,25 @@
 
 #define ERR(...) do { snprintf(err, cap, __VA_ARGS__); return 1; } while (0)
 
-static void evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *keep1) {
+static void evict_gguf_range(const gguf_file *g, const void *ptr, size_t nbytes) {
     const char *env = getenv("LFMX_EVICT_GGUF");
     if (env && *env == '0') return;
-    if (!g || !g->map || !g->size || !qm || !qm->w || !qm->qs || !qm->d || qm->w == keep1) return;
-    size_t nbytes = (size_t)qm->out * gguf_row_bytes(qm->type, qm->in);
-    if (nbytes < 65536) return;
-    const uint8_t *p = (const uint8_t *)qm->w;
+    if (!g || !ptr || nbytes < 65536) return;
+    const uint8_t *p = (const uint8_t *)ptr;
+    if (g->shards && g->n_shards > 0) {
+        for (int s = 0; s < g->n_shards; s++) {
+            const uint8_t *lo = g->shards[s].map;
+            const uint8_t *hi = lo + g->shards[s].size;
+            if (p >= lo && p <= hi && nbytes <= (size_t)(hi - p)) {
+                uintptr_t a = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
+                uintptr_t b = ((uintptr_t)(p + nbytes)) & ~(uintptr_t)4095u;
+                if (b > a) madvise((void *)a, (size_t)(b - a), MADV_DONTNEED);
+                return;
+            }
+        }
+        return;
+    }
+    if (!g->map || !g->size) return;
     const uint8_t *map_lo = g->map, *map_hi = g->map + g->size;
     if (p < map_lo || p > map_hi || nbytes > (size_t)(map_hi - p)) return;
     uintptr_t a = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
@@ -27,19 +39,17 @@ static void evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *
     if (b > a) madvise((void *)a, (size_t)(b - a), MADV_DONTNEED);
 }
 
+static void evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *keep1) {
+    if (!qm || !qm->w || !qm->qs || !qm->d || qm->w == keep1) return;
+    size_t nbytes = (size_t)qm->out * gguf_row_bytes(qm->type, qm->in);
+    evict_gguf_range(g, qm->w, nbytes);
+}
+
 static void evict_repacked_qexps(const gguf_file *g, const qexps *qe) {
-    const char *env = getenv("LFMX_EVICT_GGUF");
-    if (env && *env == '0') return;
-    if (!g || !g->map || !g->size || !qe || !qe->w || !qe->rp_qs || !qe->rp_d) return;
+    if (!qe || !qe->w || !qe->rp_qs || !qe->rp_d) return;
     if (qe->type == GT_IQ4_NL) return;
     size_t nbytes = (size_t)qe->n_exp * qe->expert_bytes;
-    if (nbytes < 65536) return;
-    const uint8_t *p = (const uint8_t *)qe->w;
-    const uint8_t *map_lo = g->map, *map_hi = g->map + g->size;
-    if (p < map_lo || p > map_hi || nbytes > (size_t)(map_hi - p)) return;
-    uintptr_t a = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
-    uintptr_t b = ((uintptr_t)(p + nbytes)) & ~(uintptr_t)4095u;
-    if (b > a) madvise((void *)a, (size_t)(b - a), MADV_DONTNEED);
+    evict_gguf_range(g, qe->w, nbytes);
 }
 
 static const gguf_tensor *find(const gguf_tensor *t, int n, const char *name) {

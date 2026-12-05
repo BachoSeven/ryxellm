@@ -219,6 +219,71 @@ static void test_grouped_gdn_out_proj_div(const char *path) {
     CHECK_MSG(strstr(err, "invalid grouped GDN geometry") != NULL, "unexpected error: %s", err);
 }
 
+static void write_split_shard(const char *path, uint32_t split_no, uint32_t split_cnt,
+                              const char *tname, const float *vals, int n_vals) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    const char *k_cnt = "split.count", *k_no = "split.no";
+    uint32_t ver = 3;
+    uint64_t nt = 1, nkv = 2;
+    fwrite("GGUF", 1, 4, f);
+    fwrite(&ver, 4, 1, f);
+    fwrite(&nt, 8, 1, f);
+    fwrite(&nkv, 8, 1, f);
+
+    uint64_t kl = strlen(k_cnt); uint32_t vt = GV_U32;
+    fwrite(&kl, 8, 1, f); fwrite(k_cnt, 1, kl, f); fwrite(&vt, 4, 1, f); fwrite(&split_cnt, 4, 1, f);
+    kl = strlen(k_no);
+    fwrite(&kl, 8, 1, f); fwrite(k_no, 1, kl, f); fwrite(&vt, 4, 1, f); fwrite(&split_no, 4, 1, f);
+
+    uint64_t nl = strlen(tname); uint32_t nd = 1; uint64_t ne0 = (uint64_t)n_vals;
+    uint32_t tt = GT_F32; uint64_t off = 0;
+    fwrite(&nl, 8, 1, f); fwrite(tname, 1, nl, f);
+    fwrite(&nd, 4, 1, f); fwrite(&ne0, 8, 1, f);
+    fwrite(&tt, 4, 1, f); fwrite(&off, 8, 1, f);
+
+    long pos = ftell(f);
+    long pad = (32 - (pos % 32)) % 32;
+    for (long i = 0; i < pad; i++) fputc(0, f);
+    fwrite(vals, sizeof(float), (size_t)n_vals, f);
+    fclose(f);
+}
+
+static void test_split_gguf(void) {
+    const char *p1 = "build/tmp-00001-of-00002.gguf";
+    const char *p2 = "build/tmp-00002-of-00002.gguf";
+    float va[8], vb[8];
+    for (int i = 0; i < 8; i++) { va[i] = (float)(i + 1); vb[i] = (float)(i + 101); }
+    write_split_shard(p1, 0, 2, "a.weight", va, 8);
+    write_split_shard(p2, 1, 2, "b.weight", vb, 8);
+
+    struct stat st1, st2;
+    CHECK(stat(p1, &st1) == 0 && stat(p2, &st2) == 0);
+
+    char err[256] = "";
+    gguf_file g;
+    CHECK_MSG(gguf_open(&g, p1, err, sizeof err) == 0, "split open failed: %s", err);
+    CHECK(g.n_shards == 2 && g.n_tensors == 2);
+    CHECK(g.size == (size_t)st1.st_size + (size_t)st2.st_size);
+    const gguf_tensor *ta = gguf_find_tensor(&g, "a.weight");
+    const gguf_tensor *tb = gguf_find_tensor(&g, "b.weight");
+    CHECK(ta && tb && ta->shard == 0 && tb->shard == 1);
+    CHECK(ta->nbytes == 8 * sizeof(float) && tb->nbytes == 8 * sizeof(float));
+    CHECK(memcmp(ta->data, va, sizeof va) == 0);
+    CHECK(memcmp(tb->data, vb, sizeof vb) == 0);
+    gguf_close(&g);
+
+    /* Opening via shard 2 path should also resolve shard 1 and load both shards */
+    CHECK_MSG(gguf_open(&g, p2, err, sizeof err) == 0, "split open via shard 2 failed: %s", err);
+    CHECK(g.n_shards == 2 && g.n_tensors == 2);
+    ta = gguf_find_tensor(&g, "a.weight");
+    tb = gguf_find_tensor(&g, "b.weight");
+    CHECK(ta && tb && memcmp(ta->data, va, sizeof va) == 0 && memcmp(tb->data, vb, sizeof vb) == 0);
+    gguf_close(&g);
+
+    remove(p1); remove(p2);
+}
+
 int main(void) {
     mkdir("build", 0777);
     const char *good = "build/test-gguf-good.gguf", *bad = "build/test-gguf-bad.gguf";
@@ -289,6 +354,7 @@ int main(void) {
     free(m2); free(buf);
     test_gguf_kv_extras(bad);
     test_grouped_gdn_out_proj_div(bad);
+    test_split_gguf();
     remove(good); remove(bad);
     DONE("test_gguf");
 }
