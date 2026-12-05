@@ -1710,7 +1710,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                 lf_v = lf_map.get(pp_num)
                 b_v = b_map.get(pp_num)
                 if lf_v is not None and b_v is not None and lf_v > 0.0 and b_v > 0.0:
-                    ratio_v = lf_v / b_v
+                    ratio_v = b_v / lf_v
                     ratio_data.append(
                         {
                             "series": s_lbl,
@@ -1722,7 +1722,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                     if pp_num == anchor_pp:
                         end_targets_log2[s_lbl] = math.log2(ratio_v)
                         end_meta[s_lbl] = (
-                            f"{ratio_v:.2f}× vs {_short_engine_label(b_key)}",
+                            f"{_short_engine_label(b_key)} · {ratio_v:.2f}×",
                             s_lbl,
                         )
         if not ratio_data:
@@ -1739,16 +1739,16 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         ratio_scale = alt.Scale(type="log", base=2, domain=ratio_domain)
 
         y_axis = (
-            alt.Axis(values=ratio_ticks, labelExpr="datum.value + '×'")
+            alt.Axis(values=ratio_ticks, labelExpr="datum.value == 1 ? '1.0×' : datum.value + '×'")
             if show_y_axis
             else alt.Axis(values=ratio_ticks, labels=False, ticks=False, domain=False)
         )
-        y_title = "Speedup (×)" if show_y_title else None
+        y_title = "Ratio (vs lfmolith)" if show_y_title else None
         x_axis = alt.Axis(labelAngle=0, title="Prompt Size (tokens)" if show_x_title else None)
 
         ref_rule = (
             alt.Chart(alt.InlineData(values=[{"ref": 1.0}]))
-            .mark_rule(strokeDash=[4, 4], strokeWidth=1.1, color="#6b7280", opacity=0.85)
+            .mark_rule(strokeDash=[4, 4], strokeWidth=1.2, color="#6b7280", opacity=0.9)
             .encode(y=alt.Y("ref:Q", scale=ratio_scale))
         )
         r_src = alt.InlineData(values=ratio_data)
@@ -1763,14 +1763,17 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             y=alt.Y("ratio:Q", scale=ratio_scale),
             color=alt.Color("series:N", scale=color_scale, legend=None),
             tooltip=[
-                alt.Tooltip("series:N", title="Baseline"),
+                alt.Tooltip("series:N", title="Engine"),
                 alt.Tooltip("pp_num:Q", title="PP Size"),
-                alt.Tooltip("ratio:Q", title="lfmolith / baseline", format=".2f"),
+                alt.Tooltip("ratio:Q", title="engine / lfmolith", format=".2f"),
             ],
         )
         r_layers: list[alt.Chart | alt.LayerChart] = [ref_rule, r_lines, r_pts]
 
         if end_targets_log2:
+            lf_lbl = _backend_legend_label("lfmolith")
+            end_targets_log2[lf_lbl] = 0.0
+            end_meta[lf_lbl] = ("lfmolith · 1.0×", lf_lbl)
             log_lo = math.log2(ratio_domain[0])
             log_hi = math.log2(ratio_domain[1])
             min_sep_log = max(0.35, (log_hi - log_lo) * 0.16)
