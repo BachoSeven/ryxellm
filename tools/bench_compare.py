@@ -1442,6 +1442,68 @@ def _resolve_plot_snap_tag(
     return find_git_commit_timestamp(ts_commit), "_".join(f"{b}-{commit_by_backend[b]}" for b in ordered)
 
 
+def _short_engine_label(backend: str) -> str:
+    short_map = {
+        "lfmolith": "lfmolith",
+        "lfmolith-dspark": "lfmolith (DSpark)",
+        "lfmolith-mtp": "lfmolith (MTP)",
+        "llama-vulkan": "Vulkan",
+        "llama-sycl": "SYCL",
+        "llama-vulkan-dspark": "Vulkan (DSpark)",
+        "llama-sycl-dspark": "SYCL (DSpark)",
+        "llama-vulkan-mtp": "Vulkan (MTP)",
+        "llama-sycl-mtp": "SYCL (MTP)",
+    }
+    return short_map.get(backend, _backend_legend_label(backend))
+
+
+def _deoverlap_label_ys(
+    targets: dict[str, float],
+    y_lo: float,
+    y_hi: float,
+    min_sep: float,
+) -> dict[str, float]:
+    """De-overlap 1D label Y positions while staying as close as possible to each target Y."""
+    if not targets:
+        return {}
+    if len(targets) == 1:
+        k, v = next(iter(targets.items()))
+        return {k: max(y_lo, min(y_hi, v))}
+
+    ordered = sorted(targets.items(), key=lambda kv: (kv[1], kv[0]))
+    n = len(ordered)
+    ys = [v for _, v in ordered]
+
+    # Symmetric pairwise repulsion so non-colliding labels stay at their exact target Y.
+    for _ in range(16):
+        moved = False
+        for i in range(n - 1):
+            gap = ys[i + 1] - ys[i]
+            if gap < min_sep:
+                push = 0.5 * (min_sep - gap)
+                ys[i] -= push
+                ys[i + 1] += push
+                moved = True
+        if ys[0] < y_lo:
+            ys[0] = y_lo
+        if ys[-1] > y_hi:
+            ys[-1] = y_hi
+        if not moved:
+            break
+
+    # Final strict forward + backward pass to guarantee min_sep.
+    for i in range(1, n):
+        if ys[i] - ys[i - 1] < min_sep:
+            ys[i] = ys[i - 1] + min_sep
+    if ys[-1] > y_hi:
+        ys[-1] = y_hi
+        for i in range(n - 2, -1, -1):
+            if ys[i + 1] - ys[i] < min_sep:
+                ys[i] = ys[i + 1] - min_sep
+
+    return {ordered[i][0]: ys[i] for i in range(n)}
+
+
 def _spread_label_ys(
     items: list[tuple[str, float, float, float]],
     y_lo: float,
@@ -1489,8 +1551,11 @@ def _text_layer_with_halo(
     align: str = "right",
     dx: int = -4,
     font_size: float = 10.5,
+    y_scale: alt.Scale | None = None,
+    clip: bool = False,
 ) -> alt.LayerChart:
     halo_width = 4 if font_size >= 10.0 else 3
+    y_enc = alt.Y("label_y:Q", scale=y_scale) if y_scale is not None else alt.Y("label_y:Q")
     halo = (
         alt.Chart(data)
         .mark_text(
@@ -1504,8 +1569,9 @@ def _text_layer_with_halo(
             stroke="#ffffff",
             strokeWidth=halo_width,
             strokeJoin="round",
+            clip=clip,
         )
-        .encode(x=x_enc, y=alt.Y("label_y:Q"), text="label:N")
+        .encode(x=x_enc, y=y_enc, text="label:N")
     )
     fg = (
         alt.Chart(data)
@@ -1516,15 +1582,21 @@ def _text_layer_with_halo(
             font=FONT_SANS,
             fontSize=font_size,
             fontWeight=600,
+            clip=clip,
         )
         .encode(
             x=x_enc,
-            y=alt.Y("label_y:Q"),
+            y=y_enc,
             text="label:N",
             color=alt.Color("series:N", scale=color_scale, legend=None),
         )
     )
     return alt.layer(halo, fg)
+
+
+def _format_pp_end_label(series_label: str, val: float) -> str:
+    val_str = f"{val:.0f}" if val >= 10.0 else f"{val:.1f}"
+    return f"{series_label} · {val_str}"
 
 
 def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
@@ -1540,8 +1612,11 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         pp_order: list[str],
         y_domain: list[float],
         depth_v: int,
-        spread: dict[str, float],
-        anchor_pp: int,
+        end_labels: list[dict[str, str | float]],
+        label_align: str,
+        label_dx: int,
+        label_font_size: float,
+        show_x_axis: bool,
         show_x_title: bool,
         show_y_axis: bool,
         show_y_title: bool,
@@ -1559,23 +1634,24 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             if r.depth == depth_v
         ]
         src = alt.InlineData(values=d_data)
+        x_axis = (
+            alt.Axis(labelAngle=0, title="Prompt Size (tokens)" if show_x_title else None)
+            if show_x_axis
+            else alt.Axis(labels=False, ticks=False, title=None)
+        )
         y_axis = alt.Axis() if show_y_axis else alt.Axis(labels=False, ticks=False, domain=False)
         y_title = "Prefill (pp tok/s)" if show_y_title else None
+        y_scale = alt.Scale(domain=y_domain)
 
         base = alt.Chart(src)
         lines = base.mark_line(strokeWidth=2.0).encode(
-            x=alt.X(
-                "pp_size:O",
-                sort=pp_order,
-                title="Prompt Size (tokens)" if show_x_title else None,
-                axis=alt.Axis(labelAngle=0),
-            ),
-            y=alt.Y("tps_median:Q", title=y_title, axis=y_axis, scale=alt.Scale(domain=y_domain)),
+            x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
+            y=alt.Y("tps_median:Q", title=y_title, axis=y_axis, scale=y_scale),
             color=alt.Color("series:N", scale=color_scale, legend=None),
         )
         pts = base.mark_circle(size=42, opacity=0.95).encode(
-            x=alt.X("pp_size:O", sort=pp_order, axis=alt.Axis(labelAngle=0)),
-            y=alt.Y("tps_median:Q", scale=alt.Scale(domain=y_domain)),
+            x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
+            y=alt.Y("tps_median:Q", scale=y_scale),
             color=alt.Color("series:N", scale=color_scale, legend=None),
             tooltip=[
                 alt.Tooltip("series:N", title="Backend"),
@@ -1585,29 +1661,143 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             ],
         )
         layers: list[alt.Chart | alt.LayerChart] = [lines, pts]
-        if spread:
-            label_data = [
-                {
-                    "pp_size": str(anchor_pp),
-                    "label_y": spread[lbl],
-                    "label": lbl,
-                    "series": lbl,
-                }
-                for lbl in spread
-            ]
-            lbl_src = alt.InlineData(values=label_data)
+        if end_labels:
+            lbl_src = alt.InlineData(values=end_labels)
             layers.append(
                 _text_layer_with_halo(
                     lbl_src,
                     alt.X("pp_size:O", sort=pp_order),
                     color_scale,
-                    align="right",
-                    dx=-4,
-                    font_size=8.0,
+                    align=label_align,
+                    dx=label_dx,
+                    font_size=label_font_size,
+                    y_scale=y_scale,
+                    clip=False,
                 )
             )
-        panel_w = max(220, 34 * len(pp_order)) if single_depth else 220
-        return alt.layer(*layers).properties(width=panel_w, height=168, title=panel_title)
+        panel_w = max(320, 44 * len(pp_order)) if single_depth else 220
+        return alt.layer(*layers).properties(width=panel_w, height=175, title=panel_title)
+
+    def _build_ratio_strip(
+        m_rows: list[PpRow],
+        pp_order: list[str],
+        depth_v: int,
+        anchor_pp: int,
+        label_align: str,
+        label_dx: int,
+        label_font_size: float,
+        show_x_title: bool,
+        show_y_axis: bool,
+        show_y_title: bool,
+    ) -> alt.TopLevelMixin | None:
+        by_backend: dict[str, dict[int, float]] = {}
+        for r in m_rows:
+            if r.depth == depth_v:
+                by_backend.setdefault(r.backend, {})[r.pp_size] = r.tps_median
+        lf_map = by_backend.get("lfmolith")
+        if not lf_map:
+            return None
+
+        ratio_data: list[dict[str, str | int | float]] = []
+        end_targets_log2: dict[str, float] = {}
+        end_meta: dict[str, tuple[str, str]] = {}
+        for b_key, b_map in by_backend.items():
+            if b_key == "lfmolith":
+                continue
+            s_lbl = _backend_legend_label(b_key)
+            for pp_str in pp_order:
+                pp_num = int(pp_str)
+                lf_v = lf_map.get(pp_num)
+                b_v = b_map.get(pp_num)
+                if lf_v is not None and b_v is not None and lf_v > 0.0 and b_v > 0.0:
+                    ratio_v = lf_v / b_v
+                    ratio_data.append(
+                        {
+                            "series": s_lbl,
+                            "pp_size": pp_str,
+                            "pp_num": pp_num,
+                            "ratio": ratio_v,
+                        }
+                    )
+                    if pp_num == anchor_pp:
+                        end_targets_log2[s_lbl] = math.log2(ratio_v)
+                        end_meta[s_lbl] = (
+                            f"{ratio_v:.2f}× vs {_short_engine_label(b_key)}",
+                            s_lbl,
+                        )
+        if not ratio_data:
+            return None
+
+        all_ratios = [float(d["ratio"]) for d in ratio_data]
+        min_r = min(all_ratios)
+        max_r = max(all_ratios)
+        all_pow2 = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
+        tick_lo = max([t for t in all_pow2 if t <= min(min_r, 0.5)], default=0.125)
+        tick_hi = min([t for t in all_pow2 if t >= max(max_r, 2.0)], default=16.0)
+        ratio_ticks = [t for t in all_pow2 if tick_lo <= t <= tick_hi]
+        ratio_domain = [tick_lo * 0.92, tick_hi * 1.08]
+        ratio_scale = alt.Scale(type="log", base=2, domain=ratio_domain)
+
+        y_axis = (
+            alt.Axis(values=ratio_ticks, labelExpr="datum.value + '×'")
+            if show_y_axis
+            else alt.Axis(values=ratio_ticks, labels=False, ticks=False, domain=False)
+        )
+        y_title = "Speedup (×)" if show_y_title else None
+        x_axis = alt.Axis(labelAngle=0, title="Prompt Size (tokens)" if show_x_title else None)
+
+        ref_rule = (
+            alt.Chart(alt.InlineData(values=[{"ref": 1.0}]))
+            .mark_rule(strokeDash=[4, 4], strokeWidth=1.1, color="#6b7280", opacity=0.85)
+            .encode(y=alt.Y("ref:Q", scale=ratio_scale))
+        )
+        r_src = alt.InlineData(values=ratio_data)
+        r_base = alt.Chart(r_src)
+        r_lines = r_base.mark_line(strokeWidth=1.8).encode(
+            x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
+            y=alt.Y("ratio:Q", title=y_title, axis=y_axis, scale=ratio_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+        )
+        r_pts = r_base.mark_circle(size=32, opacity=0.95).encode(
+            x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
+            y=alt.Y("ratio:Q", scale=ratio_scale),
+            color=alt.Color("series:N", scale=color_scale, legend=None),
+            tooltip=[
+                alt.Tooltip("series:N", title="Baseline"),
+                alt.Tooltip("pp_num:Q", title="PP Size"),
+                alt.Tooltip("ratio:Q", title="lfmolith / baseline", format=".2f"),
+            ],
+        )
+        r_layers: list[alt.Chart | alt.LayerChart] = [ref_rule, r_lines, r_pts]
+
+        if end_targets_log2:
+            log_lo = math.log2(ratio_domain[0])
+            log_hi = math.log2(ratio_domain[1])
+            min_sep_log = max(0.35, (log_hi - log_lo) * 0.16)
+            spread_log = _deoverlap_label_ys(end_targets_log2, log_lo + 0.08, log_hi - 0.08, min_sep=min_sep_log)
+            lbl_rows = [
+                {
+                    "pp_size": str(anchor_pp),
+                    "label_y": 2.0 ** spread_log[s_lbl],
+                    "label": end_meta[s_lbl][0],
+                    "series": end_meta[s_lbl][1],
+                }
+                for s_lbl in spread_log
+            ]
+            r_layers.append(
+                _text_layer_with_halo(
+                    alt.InlineData(values=lbl_rows),
+                    alt.X("pp_size:O", sort=pp_order),
+                    color_scale,
+                    align=label_align,
+                    dx=label_dx,
+                    font_size=label_font_size,
+                    y_scale=ratio_scale,
+                    clip=False,
+                )
+            )
+        panel_w = max(320, 44 * len(pp_order)) if single_depth else 220
+        return alt.layer(*r_layers).properties(width=panel_w, height=96)
 
     # Facet manually so each model keeps an independent Y scale.
     model_rows: list[alt.TopLevelMixin] = []
@@ -1615,12 +1805,10 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         m_rows = [r for r in pp_rows if r.model == model_name]
         pp_order = [str(p) for p in sorted({r.pp_size for r in m_rows})]
         max_y = max((r.tps_median for r in m_rows), default=1.0)
-        y_domain = [0.0, max_y * 1.14]
+        y_domain = [0.0, max_y * 1.12]
 
-        # Compute direct in-plot labels per depth column clearing each panel's right-half curve band.
         anchor_pp = int(pp_order[-1])
-        tail_pps = [int(p) for p in pp_order[-2:]] if len(pp_order) >= 2 else [int(p) for p in pp_order]
-        spread_by_depth: dict[int, dict[str, float]] = {}
+        end_labels_by_depth: dict[int, list[dict[str, str | float]]] = {}
         all_lbl_ys: list[float] = []
         for depth_v in depths_present:
             by_series: dict[str, dict[int, float]] = {}
@@ -1628,53 +1816,109 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                 if r.depth == depth_v:
                     lbl = _backend_legend_label(r.backend)
                     by_series.setdefault(lbl, {})[r.pp_size] = r.tps_median
-            items: list[tuple[str, float, float, float]] = []
-            for lbl, pts_map in by_series.items():
-                tail_ys = [pts_map[p] for p in tail_pps if p in pts_map]
-                if anchor_pp in pts_map and tail_ys:
-                    items.append((lbl, pts_map[anchor_pp], min(tail_ys), max(tail_ys)))
-            spread = _spread_label_ys(items, 0.0, max_y, min_frac=0.12)
-            spread_by_depth[depth_v] = spread
+            targets = {
+                lbl: pts_map[anchor_pp]
+                for lbl, pts_map in by_series.items()
+                if anchor_pp in pts_map
+            }
+            spread = _deoverlap_label_ys(targets, 0.0, max_y * 1.08, min_sep=max_y * 0.095)
+            end_labels_by_depth[depth_v] = [
+                {
+                    "pp_size": str(anchor_pp),
+                    "label_y": spread[lbl],
+                    "label": _format_pp_end_label(lbl, targets[lbl]),
+                    "series": lbl,
+                }
+                for lbl in spread
+            ]
             all_lbl_ys.extend(spread.values())
 
         if all_lbl_ys:
-            y_domain[0] = min(0.0, min(all_lbl_ys) - max_y * 0.06)
-            y_domain[1] = max(y_domain[1], max(all_lbl_ys) + max_y * 0.07)
+            y_domain[0] = min(0.0, min(all_lbl_ys) - max_y * 0.05)
+            y_domain[1] = max(y_domain[1], max(all_lbl_ys) + max_y * 0.06)
 
         if single_depth:
             depth_v = depths_present[0]
+            ratio_strip = _build_ratio_strip(
+                m_rows=m_rows,
+                pp_order=pp_order,
+                depth_v=depth_v,
+                anchor_pp=anchor_pp,
+                label_align="left",
+                label_dx=8,
+                label_font_size=9.5,
+                show_x_title=True,
+                show_y_axis=True,
+                show_y_title=(m_idx == 0),
+            )
             panel = _build_panel(
                 m_rows=m_rows,
                 pp_order=pp_order,
                 y_domain=y_domain,
                 depth_v=depth_v,
-                spread=spread_by_depth.get(depth_v, {}),
-                anchor_pp=anchor_pp,
-                show_x_title=True,
+                end_labels=end_labels_by_depth.get(depth_v, []),
+                label_align="left",
+                label_dx=8,
+                label_font_size=9.5,
+                show_x_axis=(ratio_strip is None),
+                show_x_title=(ratio_strip is None),
                 show_y_axis=True,
                 show_y_title=(m_idx == 0),
                 panel_title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6),
             )
-            model_rows.append(panel)
+            if ratio_strip is not None:
+                model_rows.append(
+                    alt.vconcat(panel, ratio_strip, spacing=6, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared")))
+                )
+            else:
+                model_rows.append(panel)
         else:
             show_x_title = m_idx == len(models_present) - 1
             col_charts: list[alt.TopLevelMixin] = []
             for d_idx, depth_v in enumerate(depths_present):
+                is_last_col = d_idx == len(depths_present) - 1
+                lbl_align = "left" if is_last_col else "right"
+                lbl_dx = 8 if is_last_col else -4
+                lbl_fs = 9.0 if is_last_col else 8.0
                 col_title = f"depth = {depth_v}" if m_idx == 0 else ""
-                col_charts.append(
-                    _build_panel(
-                        m_rows=m_rows,
-                        pp_order=pp_order,
-                        y_domain=y_domain,
-                        depth_v=depth_v,
-                        spread=spread_by_depth.get(depth_v, {}),
-                        anchor_pp=anchor_pp,
-                        show_x_title=show_x_title,
-                        show_y_axis=(d_idx == 0),
-                        show_y_title=(d_idx == 0),
-                        panel_title=col_title,
-                    )
+                ratio_strip = _build_ratio_strip(
+                    m_rows=m_rows,
+                    pp_order=pp_order,
+                    depth_v=depth_v,
+                    anchor_pp=anchor_pp,
+                    label_align=lbl_align,
+                    label_dx=lbl_dx,
+                    label_font_size=lbl_fs,
+                    show_x_title=show_x_title,
+                    show_y_axis=(d_idx == 0),
+                    show_y_title=(d_idx == 0),
                 )
+                pp_panel = _build_panel(
+                    m_rows=m_rows,
+                    pp_order=pp_order,
+                    y_domain=y_domain,
+                    depth_v=depth_v,
+                    end_labels=end_labels_by_depth.get(depth_v, []),
+                    label_align=lbl_align,
+                    label_dx=lbl_dx,
+                    label_font_size=lbl_fs,
+                    show_x_axis=(ratio_strip is None),
+                    show_x_title=(ratio_strip is None and show_x_title),
+                    show_y_axis=(d_idx == 0),
+                    show_y_title=(d_idx == 0),
+                    panel_title=col_title,
+                )
+                if ratio_strip is not None:
+                    col_charts.append(
+                        alt.vconcat(
+                            pp_panel,
+                            ratio_strip,
+                            spacing=6,
+                            resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared")),
+                        )
+                    )
+                else:
+                    col_charts.append(pp_panel)
             row_chart = alt.hconcat(*col_charts, spacing=16).properties(
                 title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6)
             )
@@ -1686,7 +1930,8 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             if depths_present[0] != 0
             else "Prefill Throughput Comparison — lfmolith vs llama.cpp"
         )
-        combined = alt.hconcat(*model_rows, spacing=18).properties(title=title)
+        h_spacing = 120 if len(model_rows) > 1 else 18
+        combined = alt.hconcat(*model_rows, spacing=h_spacing).properties(title=title)
     else:
         combined = alt.vconcat(*model_rows, spacing=18).properties(
             title="Prefill Throughput Comparison — lfmolith vs llama.cpp"
@@ -1973,9 +2218,45 @@ def _build_tg_panel_layers(
         cum_per_series[b_key] = _cumulative_tg_series(s_rows)
         mean_by_backend[b_key] = summary_means.get(b_key, calc_mean)
 
-    _, b_lo, b_hi = _pick_tg_anchor_labels(b16_per_series, x_field=x_field, mean_by_backend=mean_by_backend)
-    label_data, c_lo, c_hi = _pick_tg_anchor_labels(cum_per_series, x_field=x_field, mean_by_backend=mean_by_backend)
-    y_scale = alt.Scale(domain=[min(b_lo, c_lo), max(b_hi, c_hi)], zero=False)
+    steady_y = [r.rolling_tps for s in b16_per_series.values() for r in s if r.gen_tok >= 16]
+    steady_y += [r.rolling_tps for s in cum_per_series.values() for r in s if r.gen_tok >= 16]
+    all_y = steady_y if steady_y else [r.rolling_tps for s in cum_per_series.values() for r in s]
+    all_y += list(mean_by_backend.values())
+    y_min = min(all_y)
+    y_max = max(all_y)
+    span = max(y_max - y_min, 1e-6)
+    y_lo = max(0.0, y_min - span * 0.12)
+    y_hi = y_max + span * 0.12
+
+    end_targets: dict[str, float] = {}
+    end_x_by_series: dict[str, int] = {}
+    end_text_by_series: dict[str, str] = {}
+    for b_key, s_rows in cum_per_series.items():
+        if not s_rows:
+            continue
+        s_lbl = _backend_legend_label(b_key)
+        last_row = s_rows[-1]
+        mean_v = mean_by_backend.get(b_key, last_row.rolling_tps)
+        end_targets[s_lbl] = last_row.rolling_tps
+        end_x_by_series[s_lbl] = int(getattr(last_row, x_field))
+        end_text_by_series[s_lbl] = f"{_short_engine_label(b_key)} · {mean_v:.1f}"
+
+    min_sep = span * (0.11 if len(end_targets) >= 5 else 0.095)
+    spread_ys = _deoverlap_label_ys(end_targets, y_lo + span * 0.04, y_hi - span * 0.04, min_sep=min_sep)
+    label_data = [
+        {
+            x_field: end_x_by_series[s_lbl],
+            "label_y": spread_ys[s_lbl],
+            "label": end_text_by_series[s_lbl],
+            "series": s_lbl,
+        }
+        for s_lbl in spread_ys
+    ]
+    if label_data:
+        y_lo = max(0.0, min(y_lo, min(d["label_y"] for d in label_data) - span * 0.06))
+        y_hi = max(y_hi, max(d["label_y"] for d in label_data) + span * 0.06)
+
+    y_scale = alt.Scale(domain=[y_lo, y_hi], zero=False)
 
     b16_values = _tg_rows_to_dicts(b16_per_series, x_field)
     cum_values = _tg_rows_to_dicts(cum_per_series, x_field)
@@ -2022,8 +2303,11 @@ def _build_tg_panel_layers(
                 alt.InlineData(values=label_data),
                 alt.X(f"{x_field}:Q"),
                 color_scale,
-                align="right",
-                dx=-4,
+                align="left",
+                dx=8,
+                font_size=9.5,
+                y_scale=y_scale,
+                clip=False,
             )
         )
     return layers, len(cum_per_series)
