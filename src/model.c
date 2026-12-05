@@ -2363,6 +2363,98 @@ int lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap
         return 0;
     }
 
+    if (m->cfg.arch == ARCH_QWEN4EXP && (!mtp_path || !*mtp_path)) {
+        if (m->cfg.nextn_layer < 0) ERR("qwen4exp model has no embedded NextN MTP block");
+        const int nl = m->cfg.nextn_layer;
+        const gguf_file *g = &m->gguf;
+        lfm_mtp *mtp = &m->mtp;
+        mtp->kind = LFM_MTP_QWEN4EXP_NEXTN;
+        mtp->n_layers = 1;
+        uint32_t u = 1;
+        gguf_get_u32(g, "qwen4exp.nextn_predict_layers", &u);
+        mtp->predict_layers = u > 0 ? (int)u : 1;
+        mtp->n_embd = m->cfg.n_embd;
+        mtp->n_embd_out = m->cfg.hc_count * m->cfg.n_embd;
+        mtp->n_ff = m->cfg.n_ff_exp;
+        mtp->n_head = m->cfg.n_head;
+        int full_l = -1;
+        for (int l = m->cfg.n_layer - 1; l >= 0; l--) {
+            if (m->cfg.kind[l] == L_ATTN && m->cfg.window[l] == 0) { full_l = l; break; }
+        }
+        mtp->kv_head[0] = full_l >= 0 ? lfm_layer_kv_head(&m->cfg, full_l) : m->cfg.n_kv_head;
+        mtp->head_dim[0] = full_l >= 0 ? lfm_layer_head_dim(&m->cfg, full_l) : m->cfg.head_dim;
+        mtp->window[0] = 0;
+        mtp->rope_dim[0] = m->cfg.rope_dim > 0 ? m->cfg.rope_dim : mtp->head_dim[0];
+        mtp->rope_base[0] = m->cfg.rope_base;
+        mtp->eps = m->cfg.eps;
+        mtp->embd_scale = 1.0f;
+        mtp->attn_scale[0] = m->cfg.attn_scale > 0.0f ? m->cfg.attn_scale : (1.0f / sqrtf((float)mtp->head_dim[0]));
+        mtp->q_gate[0] = full_l >= 0 ? m->cfg.q_gate[full_l] : 1;
+        mtp->ffn_act = LFM_ACT_SILU;
+
+        mtp->enorm = vec(g, nl, "nextn.enorm.weight");
+        mtp->hnorm = vec(g, nl, "nextn.hnorm.weight");
+        mtp->eh_proj = mk(g, nl, "nextn.eh_proj.weight");
+        mtp->hc_head_norm = vec(g, nl, "nextn.hc_head_norm.weight");
+        mtp->hc_head_down = mk(g, nl, "nextn.hc_head_down.weight");
+        mtp->hc_head_up   = mk(g, nl, "nextn.hc_head_up.weight");
+
+        lfm_layer *y = &mtp->layer[0];
+        y->hc_attn_norm        = vec(g, nl, "hc_attn_norm.weight");
+        y->hc_attn_down_inject = mk(g, nl, "hc_attn_down_inject.weight");
+        y->hc_attn_down        = mk(g, nl, "hc_attn_down.weight");
+        y->hc_attn_inject      = mk(g, nl, "hc_attn_inject.weight");
+        y->hc_attn_up          = mk(g, nl, "hc_attn_up.weight");
+        y->q_norm = vec(g, nl, "attn_q_norm.weight");
+        y->k_norm = vec(g, nl, "attn_k_norm.weight");
+        y->q = mk(g, nl, "attn_q.weight");
+        y->k = mk(g, nl, "attn_k.weight");
+        y->v = mk(g, nl, "attn_v.weight");
+        y->o = mk(g, nl, "attn_output.weight");
+        y->index_q_norm = vec(g, nl, "indexer.q_norm.weight");
+        y->index_k_norm = vec(g, nl, "indexer.k_norm.weight");
+        y->index_q_proj = mk(g, nl, "indexer.q_proj.weight");
+        y->index_k_proj = mk(g, nl, "indexer.k_proj.weight");
+        y->hc_ffn_norm        = vec(g, nl, "hc_ffn_norm.weight");
+        y->hc_ffn_down_inject = mk(g, nl, "hc_ffn_down_inject.weight");
+        y->hc_ffn_down        = mk(g, nl, "hc_ffn_down.weight");
+        y->hc_ffn_inject      = mk(g, nl, "hc_ffn_inject.weight");
+        y->hc_ffn_up          = mk(g, nl, "hc_ffn_up.weight");
+        y->ffn_gate_inp = vec(g, nl, "ffn_gate_inp.weight");
+        y->ffn_gate_exps = mk_exps(g, nl, "ffn_gate_exps.weight");
+        y->ffn_up_exps   = mk_exps(g, nl, "ffn_up_exps.weight");
+        y->ffn_down_exps = mk_exps(g, nl, "ffn_down_exps.weight");
+        y->ffn_gate_inp_shexp = vec(g, nl, "ffn_gate_inp_shexp.weight");
+        y->ffn_gate_shexp = mk(g, nl, "ffn_gate_shexp.weight");
+        y->ffn_up_shexp   = mk(g, nl, "ffn_up_shexp.weight");
+        y->ffn_down_shexp = mk(g, nl, "ffn_down_shexp.weight");
+
+        const int has_hc_attn = y->hc_attn_up.w && (y->hc_attn_down_inject.w || (y->hc_attn_down.w && y->hc_attn_inject.w));
+        const int has_hc_ffn  = y->hc_ffn_up.w && (y->hc_ffn_down_inject.w || (y->hc_ffn_down.w && y->hc_ffn_inject.w));
+        if (!mtp->enorm || !mtp->hnorm || !mtp->eh_proj.w ||
+            !mtp->hc_head_norm || !mtp->hc_head_down.w || !mtp->hc_head_up.w ||
+            !y->hc_attn_norm || !has_hc_attn || !y->q.w || !y->k.w || !y->v.w || !y->o.w ||
+            !y->hc_ffn_norm || !has_hc_ffn || !y->ffn_gate_inp ||
+            !y->ffn_gate_exps.w || !y->ffn_up_exps.w || !y->ffn_down_exps.w ||
+            !y->ffn_gate_inp_shexp || !y->ffn_gate_shexp.w || !y->ffn_up_shexp.w || !y->ffn_down_shexp.w) {
+            mtp_close(mtp);
+            ERR("qwen4exp NextN block missing required tensors");
+        }
+        qmat *mats[] = {
+            &mtp->eh_proj, &mtp->hc_head_down, &mtp->hc_head_up,
+            &y->hc_attn_down_inject, &y->hc_attn_down, &y->hc_attn_inject, &y->hc_attn_up,
+            &y->q, &y->k, &y->v, &y->o, &y->index_q_proj, &y->index_k_proj,
+            &y->hc_ffn_down_inject, &y->hc_ffn_down, &y->hc_ffn_inject, &y->hc_ffn_up,
+            &y->ffn_gate_shexp, &y->ffn_up_shexp, &y->ffn_down_shexp
+        };
+        if (mtp_repack_mats(mtp, &m->gguf, m->embd, mats, (int)(sizeof(mats) / sizeof(mats[0]))) != 0) {
+            mtp_close(mtp);
+            ERR("out of memory repacking Qwen4exp NextN weights");
+        }
+        mtp->output_qm = m->output_qm;
+        return 0;
+    }
+
     if (!mtp_path || !*mtp_path) ERR("no companion MTP file specified");
     lfm_mtp *mtp = &m->mtp;
     if (gguf_open(&mtp->gguf, mtp_path, err, cap)) { mtp_close(mtp); return 1; }

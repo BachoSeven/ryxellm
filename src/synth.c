@@ -352,7 +352,7 @@ int synth_write_qwen4exp(const char *path, uint32_t seed, int indexer_top_k, cha
     const int ple_layer = 1, ple_ng = 3, ple_hpg = 4, ple_nh = 8, ple_ck = 4, ple_dim = 64, ple_in = ple_nh * ple_dim;
     const int ple_rows = ple_nh * 16;
 
-    const int maxt = 32 * n_layer + 16;
+    const int maxt = 32 * (n_layer + 1) + 24;
     td_t *T = calloc((size_t)maxt, sizeof *T);
     int n = 0;
 #define QADD(nm, ty, a, b, c) do { snprintf(T[n].name, sizeof T[n].name, "%s", nm); T[n].type = (ty); T[n].ne0 = (a); T[n].ne1 = (b); T[n].ne2 = (c); n++; } while (0)
@@ -363,7 +363,7 @@ int synth_write_qwen4exp(const char *path, uint32_t seed, int indexer_top_k, cha
     QADD("output_hc_up.weight", GT_Q8_0, hc_lr, hc_dim, 0);
     QADD("per_layer_token_embd.weight", GT_IQ4_NL, ple_dim, ple_rows, 0);
 
-    for (int l = 0; l < n_layer; l++) {
+    for (int l = 0; l <= n_layer; l++) {
         char nm[96];
 #define QLT(suffix, ty, a, b, c) do { snprintf(nm, sizeof nm, "blk.%d." suffix, l); QADD(nm, ty, a, b, c); } while (0)
         QLT("hc_attn_norm.weight", GT_F32, hc_dim, 0, 0);
@@ -408,6 +408,14 @@ int synth_write_qwen4exp(const char *path, uint32_t seed, int indexer_top_k, cha
         QLT("ffn_gate_shexp.weight", GT_Q8_0, E, n_ff_sh, 0);
         QLT("ffn_up_shexp.weight", GT_Q8_0, E, n_ff_sh, 0);
         QLT("ffn_down_shexp.weight", GT_Q8_0, n_ff_sh, E, 0);
+        if (l == n_layer) {
+            QLT("nextn.enorm.weight", GT_F32, E, 0, 0);
+            QLT("nextn.hnorm.weight", GT_F32, hc_dim, 0, 0);
+            QLT("nextn.eh_proj.weight", GT_Q8_0, 2 * E, E, 0);
+            QLT("nextn.hc_head_norm.weight", GT_F32, hc_dim, 0, 0);
+            QLT("nextn.hc_head_down.weight", GT_Q8_0, hc_dim, hc_lr, 0);
+            QLT("nextn.hc_head_up.weight", GT_Q8_0, hc_lr, hc_dim, 0);
+        }
 #undef QLT
     }
 #undef QADD
@@ -423,7 +431,7 @@ int synth_write_qwen4exp(const char *path, uint32_t seed, int indexer_top_k, cha
     FILE *f = fopen(path, "wb");
     if (!f) { snprintf(err, cap, "cannot create %s", path); free(T); return 1; }
     fwrite("GGUF", 1, 4, f); w32(f, 3); w64(f, (uint64_t)n);
-    w64(f, 31);
+    w64(f, 32);
 
     const char *arch = "qwen4exp";
     char key[160];
@@ -470,6 +478,7 @@ int synth_write_qwen4exp(const char *path, uint32_t seed, int indexer_top_k, cha
     KV_U32("ssm.group_count", ssm_ng);
     KV_U32("ssm.time_step_rank", ssm_dt);
     KV_U32("ssm.inner_size", ssm_di);
+    KV_U32("nextn_predict_layers", 1);
 #undef KV_U32
 #undef KV_F32
 

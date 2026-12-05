@@ -254,8 +254,44 @@ static void job_quant(fw_t *f, int t) {
         quantize_q8(f->src + (size_t)t * f->ld_src, f->e->qa + (size_t)t * f->qstride, f->k);
     }
 }
+static inline int q4_gpu_f16_active(const fw_t *f) {
+    return f->c->arch == ARCH_QWEN4EXP && !fw_had_block(f) &&
+           lfm_engine_gpu_active(f->e) && f->e->act_f16 && !f->e->fp16 &&
+           (f->e->gpu_mode == 2 || f->n >= f->e->gpu_min_n);
+}
+
+static void q4_pack_ha_f16(const float *src, int ld, int n, int k, uint16_t *dst) {
+    for (int t = 0; t < n; t++) {
+        const float *sp = src + (size_t)t * ld;
+        uint16_t *dp = dst + (size_t)t * k;
+        for (int i = 0; i < k; i++) dp[i] = lf_f32_to_f16(sp[i]);
+    }
+}
+
+static void q4_ha_to_qa(lfm_engine *e, int n, int k, int *qstride_out) {
+    const int qs = k / QK;
+    float tmp[4096];
+    for (int t = 0; t < n; t++) {
+        const uint16_t *hp = (const uint16_t *)e->ha + (size_t)t * k;
+        for (int i = 0; i < k; i += 4096) {
+            int chunk = k - i < 4096 ? k - i : 4096;
+            for (int j = 0; j < chunk; j++) tmp[j] = lf_f16_to_f32(hp[i + j]);
+            quantize_q8(tmp, e->qa + (size_t)t * qs + (size_t)(i / QK), chunk);
+        }
+    }
+    *qstride_out = qs;
+}
+
 void ops_quant(fw_t *f, const float *src, int ld, int k) {
     lfm_engine *e = f->e;
+    if (q4_gpu_f16_active(f) && e->ha_is_gpu) {
+        q4_pack_ha_f16(src, ld, f->n, k, (uint16_t *)e->ha);
+        f->ha_ready = 1;
+        f->ha_ld = k;
+        f->qstride = k / QK;
+        return;
+    }
+    f->ha_ready = 0;
     if (gpu_pipeline_active(f)) {
         if (lfm_gpu_quant(e->gpu, src, ld, e->qa, k / QK, f->n, k) == 0) {
             f->qstride = k / QK;
@@ -372,6 +408,25 @@ static void job_act_mul_quant(fw_t *f, int t) {
 }
 void ops_act_mul_quant(fw_t *f, const float *g, const float *u, int ld, lfm_act act) {
     lfm_engine *e = f->e;
+    if (q4_gpu_f16_active(f) && e->ha_is_gpu) {
+        const int FF = f->c->n_ff;
+        const int is_gelu = (act == LFM_ACT_GELU_TANH);
+        uint16_t *dst = (uint16_t *)e->ha;
+        for (int t = 0; t < f->n; t++) {
+            const float *gp = g + (size_t)t * ld;
+            const float *up = u + (size_t)t * ld;
+            uint16_t *dp = dst + (size_t)t * FF;
+            for (int i = 0; i < FF; i++) {
+                float v = (is_gelu ? gelu_tanh(gp[i]) : silu(gp[i])) * up[i];
+                dp[i] = lf_f32_to_f16(v);
+            }
+        }
+        f->ha_ready = 1;
+        f->ha_ld = FF;
+        f->qstride = FF / QK;
+        return;
+    }
+    f->ha_ready = 0;
     if (gpu_pipeline_active(f)) {
         if (lfm_gpu_act_mul_quant(e->gpu, g, ld, u, ld, e->qa, f->c->n_ff / QK, f->n, f->c->n_ff, (int)act) == 0) {
             f->qstride = f->c->n_ff / QK;
@@ -749,6 +804,12 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
         }
         return;
     }
+    if (q4_gpu_f16_active(f) && f->ha_ready) {
+        if (lfm_gpu_mm_q_f16(e->gpu, t, nt, e->ha, f->ha_ld, f->n) == 0)
+            return;
+        lfm_gpu_sync(e->gpu);
+        q4_ha_to_qa(e, f->n, f->ha_ld, &f->qstride);
+    }
     if (lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n)) {
         if (gpu_pipeline_active(f)) {
             if (lfm_gpu_mm_async(e->gpu, t, nt, e->qa, f->qstride, f->n) == 0)
@@ -1060,6 +1121,36 @@ void ops_head(fw_t *f, float *logits) {
     int n_toks = f->all_logits ? f->n : 1;
     lfm_engine *e = f->e;
     const qmat *qm = &f->m->output_qm;
+    if (f->c->arch == ARCH_QWEN4EXP && !norm_w && !qm->had_block && !f->head_w && !e->fp16 &&
+        e->act_f16 && lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || n_toks >= e->gpu_min_n) &&
+        e->x_is_gpu && e->ha_is_gpu && f->m->repack_is_gpu && qm->qs && qm->d &&
+        qm->in == E && qm->out == f->c->n_vocab) {
+        const size_t count = (size_t)n_toks * f->c->n_vocab;
+        if (count <= SIZE_MAX / sizeof(float) && count > e->head_logits_cap) {
+            int is_gpu = 0;
+            float *buf = lfm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
+            if (buf && is_gpu) {
+                lfm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
+                e->head_logits = buf; e->head_logits_is_gpu = is_gpu;
+                e->head_logits_cap = count;
+            } else {
+                lfm_gpu_free_host(buf, is_gpu);
+            }
+        }
+        if (count <= e->head_logits_cap) {
+            const float *x_src = f->all_logits ? e->x : (e->x + (size_t)(f->n - 1) * E);
+            q4_pack_ha_f16(x_src, E, n_toks, E, (uint16_t *)e->ha);
+            mm_task task = { qm, e->head_logits, f->c->n_vocab };
+            if (lfm_gpu_mm_q_f16(e->gpu, &task, 1, e->ha, E, n_toks) == 0) {
+                if (f->c->final_logit_softcap > 0.0f) {
+                    lfm_gpu_softcap(e->gpu, e->head_logits, n_toks, f->c->n_vocab, f->c->final_logit_softcap);
+                    lfm_gpu_sync(e->gpu);
+                }
+                memcpy(logits, e->head_logits, count * sizeof(float));
+                return;
+            }
+        }
+    }
     if (e->gpu_head && !qm->had_block && f->all_logits && f->n > 1 && !f->head_w && !e->fp16 &&
         lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n) &&
         e->x_is_gpu && e->hlast_is_gpu && e->hq_is_gpu && f->m->vec_is_gpu &&
@@ -3549,20 +3640,19 @@ void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float
     const lfm_layer *L = f->L;
     const int n = f->n, E = c->n_embd, H = c->n_head, KV = lfm_layer_kv_head(c, f->layer);
     const int D = lfm_layer_head_dim(c, f->layer);
-    const int a = f->s->attn_idx[f->layer];
+    const int a = f->kc_override ? -1 : f->s->attn_idx[f->layer];
     const int KP = c->indexer_kpool, ID = c->indexer_head_dim, IH = c->indexer_n_head;
     const int r_dim = c->rope_dim > 0 ? c->rope_dim : D;
-    const double *ifreq = f->e->inv_freq;
+    const double *ifreq = f->ifreq_override ? f->ifreq_override : f->e->inv_freq;
 
-    if (KP > 0 && L->index_q_proj.w && L->index_k_proj.w) {
+    float *k_raw_cache  = f->idx_k_raw_override  ? f->idx_k_raw_override  : (a >= 0 && f->s->idx_k_raw  ? f->s->idx_k_raw[a]  : NULL);
+    float *k_pool_cache = f->idx_k_pool_override ? f->idx_k_pool_override : (a >= 0 && f->s->idx_k_pool ? f->s->idx_k_pool[a] : NULL);
+    if (KP > 0 && L->index_q_proj.w && L->index_k_proj.w && k_raw_cache && k_pool_cache) {
         float *idx_q = ws;
         float *idx_k = idx_q + (size_t)n * IH * ID;
         ops_quant(f, cur, E, E);
         mm_task t1[] = { { &L->index_q_proj, idx_q, IH * ID }, { &L->index_k_proj, idx_k, ID } };
         ops_mm(f, t1, 2);
-
-        float *k_raw_cache  = f->s->idx_k_raw[a];
-        float *k_pool_cache = f->s->idx_k_pool[a];
         for (int t = 0; t < n; t++) {
             const int p = f->pos0 + t;
             memcpy(k_raw_cache + (size_t)p * ID, idx_k + (size_t)t * ID, (size_t)ID * sizeof(float));
@@ -3592,7 +3682,8 @@ void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float
         const int n_top_pool = c->indexer_top_k / KP;
         const int gqa = H / KV;
         const size_t kvd = (size_t)KV * D;
-        const void *kc = f->s->kc[a], *vc = f->s->vc[a];
+        const void *kc = f->kc_override ? f->kc_override : f->s->kc[a];
+        const void *vc = f->vc_override ? f->vc_override : f->s->vc[a];
         const int eb = f->s->kv_eb;
 
         for (int t = 0; t < n; t++) {
@@ -3697,6 +3788,12 @@ void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
     int32_t *ids   = (int32_t *)(sh_out + (size_t)n * E);
     block_q8 *hq   = (block_q8 *)(ids + (size_t)n * K);
 
+    const int use_gpu_moe = q4_gpu_f16_active(f) && f->e->q4_buf_is_gpu;
+    if (use_gpu_moe && qwen4_moe_gpu(f, cur, out, ws) == 0) {
+        ops_quant(f, cur, E, E);
+        goto shared_expert;
+    }
+
     /* 1. Softmax router + top-K + normalize */
     for (int t = 0; t < n; t++) {
         const float *xp = cur + (size_t)t * E;
@@ -3737,6 +3834,11 @@ void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
 
     /* 2. Routed experts from mmap */
     ops_quant(f, cur, E, E);
+    if (f->ha_ready || f->e->fp16) {
+        for (int t = 0; t < n; t++)
+            quantize_q8(cur + (size_t)t * E, f->e->qa + (size_t)t * (E / QK), E);
+        f->qstride = E / QK;
+    }
     const qexps *ge = &L->ffn_gate_exps;
     const qexps *ue = &L->ffn_up_exps;
     const qexps *de = &L->ffn_down_exps;
@@ -3778,6 +3880,7 @@ void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
     }
 
     /* 3. Shared expert */
+shared_expert:;
     mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
     ops_mm(f, ts1, 2);
     ops_act_mul_quant(f, sh_g, sh_u, FF_sh, LFM_ACT_SILU);

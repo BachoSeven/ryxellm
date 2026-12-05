@@ -845,9 +845,13 @@ static const char *resolve_dspark_file(const opts *o, char *buf, size_t cap) {
     return NULL;
 }
 
+static inline int model_has_embedded_nextn(const lfm_model *m) {
+    return m && (m->cfg.arch == ARCH_QWEN35 || m->cfg.arch == ARCH_QWEN4EXP) && m->cfg.nextn_layer >= 0;
+}
+
 static const char *resolve_mtp_file(const lfm_model *m, const opts *o, char *buf, size_t cap) {
     if (o && o->mtp_file && *o->mtp_file) return o->mtp_file;
-    if (!m || (m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) return NULL;
+    if (!m || model_has_embedded_nextn(m)) return NULL;
     if (!o || !o->model_path || !*o->model_path || m->cfg.arch != ARCH_GEMMA4) return NULL;
     if (lfm_find_spec_gguf(o->model_path, "mtp-", buf, cap) == 0) return buf;
     return NULL;
@@ -907,7 +911,7 @@ int init_dspark_for_session(lfm_model *m, lfm_session *s, const opts *o,
 int model_has_mtp_available(const lfm_model *m, const opts *o) {
     if (!m) return 0;
     if (m->mtp.kind != LFM_MTP_NONE) return 1;
-    if (m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0) return 1;
+    if (model_has_embedded_nextn(m)) return 1;
     char buf[1024];
     if (o && resolve_mtp_file(m, o, buf, sizeof buf) != NULL) return 1;
     return 0;
@@ -918,7 +922,7 @@ int init_mtp_for_session(lfm_model *m, lfm_session *s, const opts *o, int *mtp_e
     if (m->mtp.kind == LFM_MTP_NONE) {
         char mtp_buf[1024] = { 0 }, err[256] = { 0 };
         const char *mpath = resolve_mtp_file(m, o, mtp_buf, sizeof mtp_buf);
-        if (!mpath && !(m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) {
+        if (!mpath && !model_has_embedded_nextn(m)) {
             if (o->mtp_file && *o->mtp_file) {
                 fprintf(stderr, "error: MTP file '%s' not found\n", o->mtp_file);
                 return -1;
@@ -1021,7 +1025,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
     const char *mtp_file = o->mtp ? resolve_mtp_file(m, o, mtp_buf, sizeof mtp_buf) : o->mtp_file;
     int mtp_on = (!dspark_on || o->mtp_explicit) ? o->mtp : 0;
     if (mtp_on && m->mtp.kind == LFM_MTP_NONE) {
-        if (!mtp_file && !(m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) {
+        if (!mtp_file && !model_has_embedded_nextn(m)) {
             if (o->mtp_file && *o->mtp_file) {
                 fprintf(stderr, "error: MTP file '%s' not found\n", o->mtp_file);
                 lfm_engine_free(e);

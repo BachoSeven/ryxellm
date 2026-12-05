@@ -66,6 +66,7 @@ struct lfm_engine {
     int gdn_log_cap;
     float *q4_buf;             /* Qwen4exp scratch */
     size_t q4_buf_bytes;
+    int q4_buf_is_gpu;
     struct {
         double prep, gemm;
         unsigned long long weight_bytes;
@@ -125,6 +126,7 @@ struct lfm_session {
     int mtp_draft0_pos;
     void *mtp_kc, *mtp_vc;
     int mtp_kc_is_gpu, mtp_vc_is_gpu;
+    float *mtp_idx_k_raw, *mtp_idx_k_pool;
     float *mtp_pending_h;      /* [E_trunk] hidden state awaiting next token */
     float *mtp_h_buf;          /* [mtp_h_cap][E_trunk] trunk hidden states for PP/spec capture */
     int mtp_h_cap;             /* allocated token capacity of mtp_h_buf */
@@ -179,6 +181,9 @@ typedef struct {
     int head_type;
     const float *head_norm;
     int no_had;                /* 1 when active layer weights (e.g. NextN) have had_block == 0 */
+    int ha_ready, ha_ld;       /* 1 when e->ha holds FP16 activations of width ha_ld */
+    float *mtp_h_out;          /* optional [n][hc*E] output of res_hc for Qwen4exp NextN */
+    float *idx_k_raw_override, *idx_k_pool_override;
     /* DSpark hidden-state tapping (NULL when inactive) */
     float *dspark_tap;
     const int *dspark_target_layers;
@@ -243,5 +248,6 @@ void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws);
 void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float *gate,
                           float *out, float *ws);
 void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws);
+int  qwen4_moe_gpu(fw_t *f, const float *cur, float *out, float *ws);
 
 #endif

@@ -254,7 +254,7 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
     if ((!srv->dspark_on || cfg->mtp_explicit) && cfg->mtp) {
         if (m->mtp.kind == LFM_MTP_NONE) {
             if ((cfg->mtp_file && *cfg->mtp_file) ||
-                (m->cfg.arch == ARCH_QWEN35 && m->cfg.nextn_layer >= 0)) {
+                ((m->cfg.arch == ARCH_QWEN35 || m->cfg.arch == ARCH_QWEN4EXP) && m->cfg.nextn_layer >= 0)) {
                 char err[256] = { 0 };
                 if (lfm_model_load_mtp((lfm_model *)m, cfg->mtp_file, err, sizeof err) != 0) {
                     if (cfg->mtp_explicit)

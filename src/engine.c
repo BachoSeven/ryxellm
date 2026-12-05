@@ -292,7 +292,7 @@ void lfm_engine_free(lfm_engine *e) {
     lfm_gpu_free_host(e->inv_freq_f32, e->inv_freq_is_gpu);
     lfm_gpu_free_host(e->inv_freq_swa_f32, e->inv_freq_is_gpu);
     lfm_gpu_free_host(e->ink_buf, e->ink_is_gpu);
-    free(e->q4_buf);
+    lfm_gpu_free_host(e->q4_buf, e->q4_buf_is_gpu);
     lfm_gpu_free_host(e->moe_stage, e->moe_stage_is_gpu);
     lfm_gpu_free_host(e->gdn_verify, e->gdn_verify_is_gpu);
     free(e->gdn_log);
@@ -455,12 +455,24 @@ static int engine_want_kv_eb(const lfm_engine *e) {
     return f16 ? 2 : 4;
 }
 
+static inline int mtp_is_nextn(const lfm_model *m) {
+    return m && (m->mtp.kind == LFM_MTP_QWEN35_NEXTN || m->mtp.kind == LFM_MTP_QWEN4EXP_NEXTN);
+}
+
+static inline int mtp_h_dim(const lfm_model *m) {
+    if (!m) return 0;
+    return m->mtp.kind == LFM_MTP_QWEN4EXP_NEXTN ? (m->cfg.hc_count * m->cfg.n_embd) : m->cfg.n_embd;
+}
+
 static int mtp_reserve_kv(lfm_session *s, int need) {
     const lfm_model *m = s->e->m;
     const lfm_mtp *mtp = &m->mtp;
-    if (mtp->kind != LFM_MTP_QWEN35_NEXTN) return 0;
+    if (!mtp_is_nextn(m)) return 0;
     const int eb = s->kv_eb ? s->kv_eb : engine_want_kv_eb(s->e);
-    if (need <= s->mtp_cap && s->mtp_kc && s->mtp_vc && eb == s->kv_eb) return 0;
+    const int need_idx = (mtp->kind == LFM_MTP_QWEN4EXP_NEXTN && m->cfg.indexer_kpool > 0);
+    if (need <= s->mtp_cap && s->mtp_kc && s->mtp_vc && eb == s->kv_eb &&
+        (!need_idx || (s->mtp_idx_k_raw && s->mtp_idx_k_pool)))
+        return 0;
     int ncap = s->mtp_cap ? s->mtp_cap : 256;
     while (ncap < need) ncap = ncap < s->ctx / 2 ? ncap * 2 : s->ctx;
     if (ncap > s->ctx) ncap = s->ctx;
@@ -492,6 +504,16 @@ static int mtp_reserve_kv(lfm_session *s, int need) {
         void *nv = realloc(s->mtp_vc, new_sz);
         if (!nv) return -1;
         s->mtp_vc = nv;
+    }
+    if (need_idx) {
+        const size_t id = (size_t)m->cfg.indexer_head_dim;
+        const size_t kp = (size_t)m->cfg.indexer_kpool;
+        float *nr = realloc(s->mtp_idx_k_raw, (size_t)ncap * id * sizeof(float));
+        if (!nr) return -1;
+        s->mtp_idx_k_raw = nr;
+        float *np = realloc(s->mtp_idx_k_pool, ((size_t)ncap / kp + 2) * id * sizeof(float));
+        if (!np) return -1;
+        s->mtp_idx_k_pool = np;
     }
     s->mtp_cap = ncap;
     return 0;
@@ -705,6 +727,8 @@ void lfm_session_free(lfm_session *s) {
     lfm_gpu_free_host(s->gdn, s->gdn_is_gpu);
     lfm_gpu_free_host(s->mtp_kc, s->mtp_kc_is_gpu);
     lfm_gpu_free_host(s->mtp_vc, s->mtp_vc_is_gpu);
+    free(s->mtp_idx_k_raw);
+    free(s->mtp_idx_k_pool);
     free(s->mtp_pending_h);
     free(s->mtp_h_buf);
     free(s->mtp_pend_toks);
@@ -739,7 +763,7 @@ int lfm_session_batch(const lfm_session *s) {
 size_t lfm_session_state_bytes(const lfm_session *s) {
     size_t kv_bytes = 0;
     for (int a = 0; a < s->n_attn; a++) kv_bytes += 2 * (size_t)s->cap_a[a] * s->kvd_a[a] * (size_t)s->kv_eb;
-    if (s->mtp_kc && s->mtp_cap > 0 && s->e && s->e->m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
+    if (s->mtp_kc && s->mtp_cap > 0 && s->e && mtp_is_nextn(s->e->m)) {
         size_t mkvd = (size_t)s->e->m->mtp.kv_head[0] * (size_t)s->e->m->mtp.head_dim[0];
         kv_bytes += 2 * (size_t)s->mtp_cap * mkvd * (size_t)s->kv_eb;
     }
@@ -1846,6 +1870,320 @@ static int gpu_tasks_match_had128(const fw_t *f, const mm_task *tasks, int nt, c
 }
 
 
+static int ensure_q4_buf(lfm_engine *e, size_t need_bytes) {
+    if (need_bytes <= e->q4_buf_bytes && e->q4_buf) return 0;
+    size_t alloc_b = (need_bytes + 4095u) & ~(size_t)4095u;
+    if (e->gpu) {
+        int is_gpu = 0;
+        float *nb = lfm_gpu_alloc_host(alloc_b, 4096, &is_gpu);
+        if (!nb) return -1;
+        lfm_gpu_free_host(e->q4_buf, e->q4_buf_is_gpu);
+        e->q4_buf = nb;
+        e->q4_buf_bytes = alloc_b;
+        e->q4_buf_is_gpu = is_gpu;
+        return 0;
+    }
+    float *nb = realloc(e->q4_buf, alloc_b);
+    if (!nb) return -1;
+    e->q4_buf = nb;
+    e->q4_buf_bytes = alloc_b;
+    e->q4_buf_is_gpu = 0;
+    return 0;
+}
+
+static int q4_moe_type_ok(int type) {
+    return type == GT_IQ4_XS || type == GT_Q4_K || type == GT_Q5_K ||
+           type == GT_IQ4_NL || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q8_0;
+}
+
+static void q4_exp_rp_sizes(int type, int in_dim, int out_dim, size_t *qs_b, size_t *d_b) {
+    const size_t ng = (size_t)((out_dim + 7) / 8);
+    const size_t nb = (size_t)(in_dim / QK);
+    switch (type) {
+    case GT_Q8_0:   *qs_b = ng * nb * 256u; *d_b = ng * nb * 8u * sizeof(uint16_t);  break;
+    case GT_Q4_1:
+    case GT_Q4_K:   *qs_b = ng * nb * 128u; *d_b = ng * nb * 16u * sizeof(uint16_t); break;
+    case GT_Q5_K:   *qs_b = ng * nb * 160u; *d_b = ng * nb * 10u * sizeof(uint16_t); break;
+    default:        *qs_b = ng * nb * 128u; *d_b = ng * nb * 8u * sizeof(uint16_t);  break;
+    }
+}
+
+static void q4_repack_expert(int type, const uint8_t *src, int in_dim, int out_dim, uint8_t *qs, uint16_t *d) {
+    const int nb = in_dim / QK;
+    switch (type) {
+    case GT_Q8_0:   repack_q8_0((const block_q8_0 *)src, nb, out_dim, qs, d);     break;
+    case GT_Q4_1:   repack_q4_1((const block_q4_1 *)src, nb, out_dim, qs, d);     break;
+    case GT_Q4_K:   repack_q4_K((const block_q4_K *)src, nb, out_dim, qs, d);     break;
+    case GT_Q5_K:   repack_q5_K((const block_q5_K *)src, nb, out_dim, qs, d);     break;
+    case GT_IQ4_XS: repack_iq4_xs((const block_iq4_xs *)src, nb, out_dim, qs, d); break;
+    case GT_IQ4_NL:
+    default:        repack_q4_0((const block_q4_0 *)src, nb, out_dim, qs, d);     break;
+    }
+}
+
+typedef struct {
+    const qexps *ge, *ue, *de;
+    const int32_t *active_exps;
+    int ai_start, n_batch, E, FF;
+    uint8_t *w_base;
+    size_t g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride;
+    qmat *qm_g, *qm_u, *qm_d;
+    pool *p;
+} q4_moe_stage_j_t;
+
+static void q4_moe_stage_job(void *c, int tid, int nth) {
+    (void)tid; (void)nth;
+    q4_moe_stage_j_t *j = c;
+    int lo, hi;
+    while (pool_next(j->p, j->n_batch, 1, &lo, &hi)) {
+        for (int bi = lo; bi < hi; bi++) {
+            int exp_id = j->active_exps[j->ai_start + bi];
+            uint8_t *eb = j->w_base + (size_t)bi * j->exp_stride;
+            uint8_t  *g_qs = eb;
+            uint16_t *g_d  = (uint16_t *)(g_qs + j->g_qs_b);
+            uint8_t  *u_qs = (uint8_t *)g_d + j->g_d_b;
+            uint16_t *u_d  = (uint16_t *)(u_qs + j->u_qs_b);
+            uint8_t  *d_qs = (uint8_t *)u_d + j->u_d_b;
+            uint16_t *d_d  = (uint16_t *)(d_qs + j->d_qs_b);
+
+            const uint8_t *g_src = (const uint8_t *)j->ge->w + (size_t)exp_id * j->ge->expert_bytes;
+            const uint8_t *u_src = (const uint8_t *)j->ue->w + (size_t)exp_id * j->ue->expert_bytes;
+            const uint8_t *d_src = (const uint8_t *)j->de->w + (size_t)exp_id * j->de->expert_bytes;
+            q4_repack_expert(j->ge->type, g_src, j->E,  j->FF, g_qs, g_d);
+            q4_repack_expert(j->ue->type, u_src, j->E,  j->FF, u_qs, u_d);
+            q4_repack_expert(j->de->type, d_src, j->FF, j->E,  d_qs, d_d);
+
+            j->qm_g[bi] = (qmat){ NULL, g_qs, g_d, NULL, j->E,  j->FF, j->ge->type, NULL, 0 };
+            j->qm_u[bi] = (qmat){ NULL, u_qs, u_d, NULL, j->E,  j->FF, j->ue->type, NULL, 0 };
+            j->qm_d[bi] = (qmat){ NULL, d_qs, d_d, NULL, j->FF, j->E,  j->de->type, NULL, 0 };
+        }
+    }
+}
+
+static void q4_moe_prepare_batch(lfm_engine *e, const qexps *ge, const qexps *ue, const qexps *de,
+                                 const int32_t *active_exps, const int32_t *exp_cnt,
+                                 const int32_t *exp_off, const int *pair_list,
+                                 const uint16_t *cur_f16, int K, int E, int FF,
+                                 int ai, int n_batch,
+                                 size_t g_qs_b, size_t g_d_b, size_t u_qs_b, size_t u_d_b,
+                                 size_t d_qs_b, size_t d_d_b, size_t exp_stride,
+                                 uint8_t *w_base, qmat *qm_g, qmat *qm_u, qmat *qm_d,
+                                 int32_t *tok_batch_slot, uint16_t *moe_in_f16) {
+    q4_moe_stage_j_t sj = {
+        ge, ue, de, active_exps, ai, n_batch, E, FF,
+        w_base, g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride,
+        qm_g, qm_u, qm_d, e->pool
+    };
+    pool_run(e->pool, q4_moe_stage_job, &sj);
+    int pair_off = 0;
+    for (int bi = 0; bi < n_batch; bi++) {
+        int exp_id = active_exps[ai + bi];
+        int base = exp_off[exp_id], cnt = exp_cnt[exp_id];
+        for (int j = 0; j < cnt; j++) {
+            int pk = pair_list[base + j];
+            int tok = pk / K;
+            int slot_idx = pair_off + j;
+            tok_batch_slot[pk] = slot_idx;
+            memcpy(moe_in_f16 + (size_t)slot_idx * E, cur_f16 + (size_t)tok * E, (size_t)E * sizeof(uint16_t));
+        }
+        pair_off += cnt;
+    }
+}
+
+int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, float *ws) {
+    lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const qexps *ge = &L->ffn_gate_exps;
+    const qexps *ue = &L->ffn_up_exps;
+    const qexps *de = &L->ffn_down_exps;
+    const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, n_exp = c->n_expert, K = c->n_expert_used;
+    if (n_exp > 512 || !q4_moe_type_ok(ge->type) || !q4_moe_type_ok(ue->type) || !q4_moe_type_ok(de->type))
+        return -1;
+
+    if (!e->moe_stage) {
+        e->moe_stage = lfm_gpu_alloc_host(INK_MOE_STAGE_BYTES, 4096, &e->moe_stage_is_gpu);
+        if (e->moe_stage) e->moe_stage_bytes = INK_MOE_STAGE_BYTES;
+    }
+    if (!e->moe_stage || !e->moe_stage_is_gpu) return -1;
+
+    /* 1. Softmax router + top-K + normalize (same as ops_q4_moe) */
+    float *logits  = ws;
+    float *weights = logits + (size_t)n * n_exp;
+    int32_t *ids   = (int32_t *)(weights + (size_t)n * K);
+    for (int t = 0; t < n; t++) {
+        const float *xp = cur + (size_t)t * E;
+        float *lp = logits + (size_t)t * n_exp;
+        float mx = -INFINITY;
+        for (int e_id = 0; e_id < n_exp; e_id++) {
+            const float *rw = L->ffn_gate_inp + (size_t)e_id * E;
+            float s = 0.0f;
+            for (int i = 0; i < E; i++) s += rw[i] * xp[i];
+            lp[e_id] = s;
+            if (s > mx) mx = s;
+        }
+        float sum = 0.0f;
+        for (int e_id = 0; e_id < n_exp; e_id++) {
+            lp[e_id] = expf(lp[e_id] - mx);
+            sum += lp[e_id];
+        }
+        const float inv_s = 1.0f / (sum + 1e-20f);
+        for (int e_id = 0; e_id < n_exp; e_id++) lp[e_id] *= inv_s;
+
+        uint8_t used[512] = { 0 };
+        int32_t *t_ids = ids + (size_t)t * K;
+        float *t_w = weights + (size_t)t * K;
+        float w_sum = 0.0f;
+        for (int k = 0; k < K; k++) {
+            int best = 0; float best_p = -1.0f;
+            for (int e_id = 0; e_id < n_exp; e_id++) {
+                if (!used[e_id] && lp[e_id] > best_p) { best_p = lp[e_id]; best = e_id; }
+            }
+            used[best] = 1;
+            t_ids[k] = best;
+            t_w[k] = best_p;
+            w_sum += best_p;
+        }
+        const float inv_w = 1.0f / (w_sum + 1e-20f);
+        for (int k = 0; k < K; k++) t_w[k] *= inv_w;
+    }
+
+    int32_t exp_cnt[512] = { 0 }, exp_off[512] = { 0 }, exp_cur[512] = { 0 }, active_exps[512];
+    int n_active = 0;
+    for (int pk = 0; pk < n * K; pk++) exp_cnt[ids[pk]]++;
+    int off = 0;
+    for (int e_id = 0; e_id < n_exp; e_id++) {
+        exp_off[e_id] = off;
+        exp_cur[e_id] = off;
+        off += exp_cnt[e_id];
+        if (exp_cnt[e_id] > 0) active_exps[n_active++] = e_id;
+    }
+    if (n_active == 0) { memset(out, 0, (size_t)n * E * sizeof(float)); return 0; }
+
+    int *pair_list = malloc((size_t)n * K * sizeof(int));
+    if (!pair_list) return -1;
+    for (int pk = 0; pk < n * K; pk++) {
+        int e_id = ids[pk];
+        pair_list[exp_cur[e_id]++] = pk;
+    }
+
+    int max_batch_pairs = n * K < 1024 ? n * K : 1024;
+    if (max_batch_pairs < n) max_batch_pairs = n;
+
+    size_t in_bytes    = ((size_t)max_batch_pairs * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t curf16_bytes = ((size_t)n * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t g_out_bytes = ((size_t)max_batch_pairs * FF * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t h_bytes     = ((size_t)max_batch_pairs * FF * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t dn_bytes    = ((size_t)max_batch_pairs * E * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t w_bytes     = ((size_t)n * K * sizeof(float) + 63u) & ~(size_t)63u;
+    size_t slot_bytes  = ((size_t)n * K * sizeof(int32_t) + 4095u) & ~(size_t)4095u;
+    size_t scratch_bytes = 2 * in_bytes + curf16_bytes + 2 * g_out_bytes + h_bytes + dn_bytes +
+                           w_bytes + 2 * slot_bytes;
+    if (scratch_bytes >= e->moe_stage_bytes) { free(pair_list); return -1; }
+
+    uint8_t *p = (uint8_t *)e->moe_stage;
+    uint16_t *moe_in_f16[2];
+    moe_in_f16[0]    = (uint16_t *)p; p += in_bytes;
+    moe_in_f16[1]    = (uint16_t *)p; p += in_bytes;
+    uint16_t *cur_f16 = (uint16_t *)p; p += curf16_bytes;
+    float *moe_g_out = (float *)p;    p += g_out_bytes;
+    float *moe_u_out = (float *)p;    p += g_out_bytes;
+    uint16_t *moe_h_f16 = (uint16_t *)p; p += h_bytes;
+    float *moe_dn_out = (float *)p;   p += dn_bytes;
+    float *weights_usm = (float *)p;  p += w_bytes;
+    int32_t *tok_batch_slot[2];
+    tok_batch_slot[0] = (int32_t *)p; p += slot_bytes;
+    tok_batch_slot[1] = (int32_t *)p; p += slot_bytes;
+
+    size_t w_cap_half = ((e->moe_stage_bytes - scratch_bytes) / 2u) & ~(size_t)63u;
+    uint8_t *w_base[2] = { p, p + w_cap_half };
+
+    memcpy(weights_usm, weights, (size_t)n * K * sizeof(float));
+    for (int i = 0; i < n * E; i++) cur_f16[i] = lf_f32_to_f16(cur[i]);
+
+    size_t g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b;
+    q4_exp_rp_sizes(ge->type, E,  FF, &g_qs_b, &g_d_b);
+    q4_exp_rp_sizes(ue->type, E,  FF, &u_qs_b, &u_d_b);
+    q4_exp_rp_sizes(de->type, FF, E,  &d_qs_b, &d_d_b);
+    size_t exp_stride = (g_qs_b + g_d_b + u_qs_b + u_d_b + d_qs_b + d_d_b + 63u) & ~(size_t)63u;
+    int max_exps_batch = (int)(w_cap_half / exp_stride);
+    if (max_exps_batch > 256) max_exps_batch = 256;
+    if (max_exps_batch < 1) { free(pair_list); return -1; }
+
+    int b_ai[512], b_end[512], b_pairs[512], n_batches = 0;
+    for (int ai = 0; ai < n_active; ) {
+        int ai_end = ai, batch_pairs = 0;
+        while (ai_end < n_active && (ai_end - ai) < max_exps_batch) {
+            int cnt = exp_cnt[active_exps[ai_end]];
+            if (ai_end > ai && batch_pairs + cnt > max_batch_pairs) break;
+            batch_pairs += cnt;
+            ai_end++;
+        }
+        b_ai[n_batches] = ai;
+        b_end[n_batches] = ai_end;
+        b_pairs[n_batches] = batch_pairs;
+        n_batches++;
+        ai = ai_end;
+    }
+
+    qmat qm_g[2][256], qm_u[2][256], qm_d[2][256];
+    q4_moe_prepare_batch(e, ge, ue, de, active_exps, exp_cnt, exp_off, pair_list, cur_f16,
+                         K, E, FF, b_ai[0], b_end[0] - b_ai[0],
+                         g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride,
+                         w_base[0], qm_g[0], qm_u[0], qm_d[0],
+                         tok_batch_slot[0], moe_in_f16[0]);
+
+    for (int b = 0; b < n_batches; b++) {
+        int slot = b & 1;
+        int ai = b_ai[b], n_batch = b_end[b] - ai, batch_pairs = b_pairs[b];
+        int pair_off = 0;
+        for (int bi = 0; bi < n_batch; bi++) {
+            int cnt = exp_cnt[active_exps[ai + bi]];
+            mm_task t_gu[2] = {
+                { &qm_g[slot][bi], moe_g_out + (size_t)pair_off * FF, FF },
+                { &qm_u[slot][bi], moe_u_out + (size_t)pair_off * FF, FF }
+            };
+            if (lfm_gpu_mm_q_f16_async(e->gpu, t_gu, 2, moe_in_f16[slot] + (size_t)pair_off * E, E, cnt) != 0) {
+                free(pair_list); return -1;
+            }
+            pair_off += cnt;
+        }
+        if (lfm_gpu_silu_mul_f16(e->gpu, moe_g_out, FF, moe_u_out, FF, moe_h_f16, FF, batch_pairs, FF) != 0) {
+            free(pair_list); return -1;
+        }
+        pair_off = 0;
+        for (int bi = 0; bi < n_batch; bi++) {
+            int cnt = exp_cnt[active_exps[ai + bi]];
+            mm_task t_dn = { &qm_d[slot][bi], moe_dn_out + (size_t)pair_off * E, E };
+            if (lfm_gpu_mm_q_f16_async(e->gpu, &t_dn, 1, moe_h_f16 + (size_t)pair_off * FF, FF, cnt) != 0) {
+                free(pair_list); return -1;
+            }
+            pair_off += cnt;
+        }
+        if (lfm_gpu_ink_moe_scatter_add(e->gpu, out, moe_dn_out, tok_batch_slot[slot],
+                                        weights_usm, n, K, E, b == 0 ? 1 : 0) != 0) {
+            free(pair_list); return -1;
+        }
+        if (b + 1 < n_batches) {
+            lfm_gpu_moe_signal(e->gpu, slot);
+            int next_slot = (b + 1) & 1;
+            if (b >= 1 && lfm_gpu_moe_wait(e->gpu, next_slot) != 0) {
+                free(pair_list); return -1;
+            }
+            q4_moe_prepare_batch(e, ge, ue, de, active_exps, exp_cnt, exp_off, pair_list, cur_f16,
+                                 K, E, FF, b_ai[b + 1], b_end[b + 1] - b_ai[b + 1],
+                                 g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride,
+                                 w_base[next_slot], qm_g[next_slot], qm_u[next_slot], qm_d[next_slot],
+                                 tok_batch_slot[next_slot], moe_in_f16[next_slot]);
+        } else {
+            if (lfm_gpu_sync(e->gpu) != 0) { free(pair_list); return -1; }
+        }
+    }
+
+    free(pair_list);
+    return 0;
+}
+
 static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e; const lfm_model *m = f->m; const lfm_config *c = f->c;
     const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E;
@@ -1858,6 +2196,7 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
             sub.all_logits = (logits != NULL);
             sub.conv_snaps = f->conv_snaps + (size_t)t * snap_floats;
             sub.gdn_log_t0 = f->gdn_log_t0 + t;
+            sub.mtp_h_out = f->mtp_h_out ? f->mtp_h_out + (size_t)t * hc_dim : NULL;
             if (t > 0 && f->gdn_verify) sub.gdn_in_state = f->gdn_verify;
             int rc = run_chunk_qwen4exp(&sub, tok ? tok + t : NULL,
                                         embd ? embd + (size_t)t * E : NULL,
@@ -1881,12 +2220,7 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
     if (ws_moe > ws_max) ws_max = ws_moe;
     const size_t need_floats = (size_t)n * (hc_dim + E + E + hc) + ws_max;
     const size_t need_bytes = need_floats * sizeof(float);
-    if (need_bytes > e->q4_buf_bytes) {
-        float *nb = realloc(e->q4_buf, need_bytes);
-        if (!nb) return -1;
-        e->q4_buf = nb;
-        e->q4_buf_bytes = need_bytes;
-    }
+    if (ensure_q4_buf(e, need_bytes) != 0) return -1;
     float *res_hc    = e->q4_buf;
     float *cur       = res_hc + (size_t)n * hc_dim;
     float *block_out = cur + (size_t)n * E;
@@ -2001,6 +2335,8 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
         if (pc_b > 0) memcpy((char *)f->conv_snaps + off_b, f->s->ple_conv, pc_b);
     }
 
+    if (f->mtp_h_out)
+        memcpy(f->mtp_h_out, res_hc, (size_t)n * hc_dim * sizeof(float));
     ops_q4_hc_mix(f, res_hc, m->hc_head_norm, NULL, &m->hc_head_down, NULL, &m->hc_head_up, e->x, NULL, ws);
     if (logits) ops_head(f, logits);
     if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
@@ -2683,8 +3019,8 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
 
 
 static int mtp_ensure_h_buf(lfm_session *s, int need);
-static int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int n,
-                          int pos0, float *logits, float *h_next_out);
+static int mtp_run_nextn(lfm_session *s, const int32_t *tok, const float *h_prev, int n,
+                         int pos0, float *logits, float *h_next_out);
 
 static void gdn_verify_commit(lfm_session *s) {
     if (!s || !s->gdn_verify_pending) return;
@@ -2730,11 +3066,11 @@ static int gdn_verify_ensure(lfm_session *s, int n) {
 static int mtp_ensure_pend_buf(lfm_session *s, int need) {
     if (need <= s->mtp_pend_cap) return 0;
     int ncap = need < 16 ? 16 : need;
-    const int E = s->e->m->cfg.n_embd;
+    const int H = mtp_h_dim(s->e->m);
     int32_t *nt = realloc(s->mtp_pend_toks, (size_t)ncap * sizeof(int32_t));
     if (!nt) return -1;
     s->mtp_pend_toks = nt;
-    float *nh = realloc(s->mtp_pend_h, (size_t)ncap * (size_t)E * sizeof(float));
+    float *nh = realloc(s->mtp_pend_h, (size_t)ncap * (size_t)H * sizeof(float));
     if (!nh) return -1;
     s->mtp_pend_h = nh;
     s->mtp_pend_cap = ncap;
@@ -2744,8 +3080,8 @@ static int mtp_ensure_pend_buf(lfm_session *s, int need) {
 
 static void mtp_flush_pending(lfm_session *s) {
     if (!s || s->mtp_pend_n <= 0) return;
-    if (s->mtp_on && s->e && s->e->m && s->e->m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
-        mtp_run_qwen35(s, s->mtp_pend_toks, s->mtp_pend_h, s->mtp_pend_n, s->mtp_pos, NULL, NULL);
+    if (s->mtp_on && s->e && mtp_is_nextn(s->e->m)) {
+        mtp_run_nextn(s, s->mtp_pend_toks, s->mtp_pend_h, s->mtp_pend_n, s->mtp_pos, NULL, NULL);
         s->mtp_pos += s->mtp_pend_n;
     }
     s->mtp_pend_n = 0;
@@ -2760,7 +3096,7 @@ static int lfm_forward_impl(lfm_session *s, const int32_t *tokens, int n, float 
     if (s->mtp_pend_n > 0) mtp_flush_pending(s);
     engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
-    if (s->mtp_on && m->mtp.kind == LFM_MTP_QWEN35_NEXTN && mtp_ensure_h_buf(s, e->B + 2)) return -2;
+    if (s->mtp_on && mtp_is_nextn(m) && mtp_ensure_h_buf(s, e->B + 2)) return -2;
     if (s->dspark && lfm_dspark_ensure_tap(s->dspark, e->B)) return -2;
     for (int off = 0; off < n; off += e->B) {
         if (s->abort_flag && *s->abort_flag) return -3;
@@ -2771,6 +3107,9 @@ static int lfm_forward_impl(lfm_session *s, const int32_t *tokens, int n, float 
             f.dspark_tap = s->dspark->tap_buf;
             f.dspark_target_layers = s->dspark->dm->target_layers;
             f.dspark_n_taps = s->dspark->dm->n_target_layers;
+        }
+        if (s->mtp_on && m->mtp.kind == LFM_MTP_QWEN4EXP_NEXTN) {
+            f.mtp_h_out = s->mtp_h_buf + (size_t)mtp_h_dim(m);
         }
         if (run_chunk(&f, tokens + off, NULL, (off + cn == n) ? logits : NULL) != 0) return -3;
         if (s->dspark) {
@@ -2786,11 +3125,14 @@ static int lfm_forward_impl(lfm_session *s, const int32_t *tokens, int n, float 
                         ops_rmsnorm(e->x + (size_t)(cn - 1) * E, m->out_norm, s->mtp_pending_h, E, c->eps);
                     s->mtp_has_pending = 1;
                 }
-            } else if (m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
-                for (int t = 0; t < cn; t++)
-                    ops_rmsnorm(e->x + (size_t)t * E, m->out_norm, s->mtp_h_buf + (size_t)(t + 1) * E, E, c->eps);
+            } else if (mtp_is_nextn(m)) {
+                const int H = mtp_h_dim(m);
+                if (m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
+                    for (int t = 0; t < cn; t++)
+                        ops_rmsnorm(e->x + (size_t)t * E, m->out_norm, s->mtp_h_buf + (size_t)(t + 1) * H, E, c->eps);
+                }
                 if (s->mtp_has_pending) {
-                    memcpy(s->mtp_h_buf, s->mtp_pending_h, sizeof(float) * (size_t)E);
+                    memcpy(s->mtp_h_buf, s->mtp_pending_h, sizeof(float) * (size_t)H);
                     int base_mtp = s->pos > 0 ? s->pos - 1 : 0;
                     int skip0 = 0;
                     if (off == 0 && s->mtp_draft0_tok == tokens[0] && s->mtp_draft0_pos == base_mtp &&
@@ -2801,15 +3143,15 @@ static int lfm_forward_impl(lfm_session *s, const int32_t *tokens, int n, float 
                         s->mtp_pos = base_mtp;
                     }
                     if (cn - skip0 > 0) {
-                        mtp_run_qwen35(s, tokens + off + skip0, s->mtp_h_buf + (size_t)skip0 * E,
-                                       cn - skip0, s->mtp_pos, NULL, NULL);
+                        mtp_run_nextn(s, tokens + off + skip0, s->mtp_h_buf + (size_t)skip0 * H,
+                                      cn - skip0, s->mtp_pos, NULL, NULL);
                         s->mtp_pos += (cn - skip0);
                     }
                 } else if (cn > 1) {
-                    mtp_run_qwen35(s, tokens + off + 1, s->mtp_h_buf + E, cn - 1, s->mtp_pos, NULL, NULL);
+                    mtp_run_nextn(s, tokens + off + 1, s->mtp_h_buf + H, cn - 1, s->mtp_pos, NULL, NULL);
                     s->mtp_pos += (cn - 1);
                 }
-                memcpy(s->mtp_pending_h, s->mtp_h_buf + (size_t)cn * E, sizeof(float) * (size_t)E);
+                memcpy(s->mtp_pending_h, s->mtp_h_buf + (size_t)cn * H, sizeof(float) * (size_t)H);
                 s->mtp_has_pending = 1;
                 s->mtp_draft0_tok = -1;
                 s->mtp_draft0_pos = -1;
@@ -2898,10 +3240,15 @@ static int lfm_forward_spec_impl(lfm_session *s, const int32_t *tokens, int n, f
             f.gdn_log_t0 = off;
             f.gdn_log_cap = e->gdn_log_cap;
         }
+        if (s->mtp_on && m->mtp.kind == LFM_MTP_QWEN4EXP_NEXTN) {
+            f.mtp_h_out = s->mtp_h_buf + (size_t)s->mtp_h_n * mtp_h_dim(m);
+        }
         if (run_chunk(&f, tokens + off, NULL, logits ? logits + (size_t)off * c->n_vocab : NULL) != 0) return -3;
         if (s->mtp_on) {
             const int E = c->n_embd;
-            if (logits != NULL) {
+            if (m->mtp.kind == LFM_MTP_QWEN4EXP_NEXTN) {
+                /* f.mtp_h_out already captured res_hc into s->mtp_h_buf */
+            } else if (logits != NULL) {
                 memcpy(s->mtp_h_buf + (size_t)s->mtp_h_n * E, e->hlast, sizeof(float) * (size_t)cn * E);
             } else {
                 for (int t = 0; t < cn; t++)
@@ -3031,10 +3378,10 @@ int lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_dra
 /* ---------- MTP forward & speculative helpers ---------- */
 static int mtp_ensure_h_buf(lfm_session *s, int need) {
     if (need <= s->mtp_h_cap && s->mtp_h_buf) return 0;
-    const int E = s->e->m->cfg.n_embd;
+    const int H = mtp_h_dim(s->e->m);
     int ncap = s->mtp_h_cap ? s->mtp_h_cap : (s->e->B + 32);
     while (ncap < need) ncap *= 2;
-    float *nb = realloc(s->mtp_h_buf, (size_t)ncap * (size_t)E * sizeof(float));
+    float *nb = realloc(s->mtp_h_buf, (size_t)ncap * (size_t)H * sizeof(float));
     if (!nb) return -1;
     s->mtp_h_buf = nb;
     s->mtp_h_cap = ncap;
@@ -3180,6 +3527,141 @@ static int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_pre
     return 0;
 }
 
+static int mtp_run_qwen4exp(lfm_session *s, const int32_t *tok, const float *h_prev, int n,
+                            int pos0, float *logits, float *h_next_out) {
+    if (n < 1) return 0;
+    if (mtp_reserve_kv(s, pos0 + n)) return -1;
+    lfm_engine *e = s->e;
+    double prof_start = e->prof_on ? prof_now() : 0;
+    const lfm_model *m = e->m;
+    const lfm_mtp *mtp = &m->mtp;
+    const lfm_config *c = &m->cfg;
+    const int E = mtp->n_embd, hc = c->hc_count, hc_dim = hc * E;
+    lfm_config mc = *c;
+    mc.n_layer = 1;
+    mc.kind[0] = L_ATTN;
+    mc.window[0] = 0;
+    mc.kv_head[0] = mtp->kv_head[0];
+    mc.head_dim_l[0] = mtp->head_dim[0];
+    mc.n_kv_head = mtp->kv_head[0];
+    mc.head_dim = mtp->head_dim[0];
+    mc.rope_dim = mtp->rope_dim[0];
+    mc.rope_base = mtp->rope_base[0];
+    mc.q_gate[0] = mtp->q_gate[0];
+    mc.ffn_act = mtp->ffn_act;
+    mc.attn_scale = mtp->attn_scale[0];
+    mc.final_logit_softcap = 0.0f;
+
+    const lfm_layer *L = &mtp->layer[0];
+    const int kv_l = mtp->kv_head[0], d_l = mtp->head_dim[0];
+    const int hd_l = mtp->n_head * d_l, kvd_l = kv_l * d_l;
+    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
+    pool_set_spin(e->pool, 1);
+
+    for (int off = 0; off < n; off += e->B) {
+        int cn = n - off < e->B ? n - off : e->B;
+        const size_t ws_hc  = (size_t)cn * (2 * hc_dim + mc.hc_low_rank + hc);
+        const size_t ws_qsa = (size_t)cn * (mc.indexer_n_head * mc.indexer_head_dim + mc.indexer_head_dim)
+                            + (size_t)(pos0 + off + cn + 64) * 3 * sizeof(float);
+        const size_t ws_moe = (size_t)cn * (mc.n_expert + mc.n_expert_used * 2 + 2 * mc.n_ff_shared + E)
+                            + (size_t)mc.n_ff_exp
+                            + (size_t)(mc.n_ff_exp / QK + 1) * ((sizeof(block_q8) + 3) / 4);
+        size_t ws_max = ws_hc > ws_qsa ? ws_hc : ws_qsa;
+        if (ws_moe > ws_max) ws_max = ws_moe;
+        const size_t need_floats = (size_t)cn * (hc_dim + E + E + hc) + ws_max;
+        const size_t need_bytes = need_floats * sizeof(float);
+        if (ensure_q4_buf(e, need_bytes) != 0) return -1;
+        float *res_hc    = e->q4_buf;
+        float *cur       = res_hc + (size_t)cn * hc_dim;
+        float *block_out = cur + (size_t)cn * E;
+        float *inject    = block_out + (size_t)cn * E;
+        float *ws        = inject + (size_t)cn * hc;
+
+        fw_t mf = { 0 };
+        mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = cn; mf.pos0 = pos0 + off;
+        mf.L = L; mf.layer = 0;
+        mf.kc_override = s->mtp_kc; mf.vc_override = s->mtp_vc; mf.kv_cap_override = s->mtp_cap;
+        mf.ifreq_override = s->mtp_inv_freq;
+        mf.idx_k_raw_override = s->mtp_idx_k_raw;
+        mf.idx_k_pool_override = s->mtp_idx_k_pool;
+        mf.no_had = 1;
+
+        ops_embed_to(m, tok + off, cn, 1.0f, b0, E);
+        for (int t = 0; t < cn; t++)
+            ops_rmsnorm(b0 + (size_t)t * E, mtp->enorm, cur + (size_t)t * E, E, mc.eps);
+        for (int s_i = 0; s_i < hc; s_i++) {
+            for (int t = 0; t < cn; t++) {
+                float *row = b3 + (size_t)t * (2 * E);
+                memcpy(row, cur + (size_t)t * E, (size_t)E * sizeof(float));
+                ops_rmsnorm(h_prev + ((size_t)(off + t) * hc + s_i) * E,
+                            mtp->hnorm + (size_t)s_i * E, row + E, E, mc.eps);
+            }
+            ops_quant(&mf, b3, 2 * E, 2 * E);
+            mm_task tp[] = { { &mtp->eh_proj, b1, E } };
+            ops_mm(&mf, tp, 1);
+            for (int t = 0; t < cn; t++)
+                memcpy(res_hc + ((size_t)t * hc + s_i) * E, b1 + (size_t)t * E, (size_t)E * sizeof(float));
+        }
+
+        ops_q4_hc_mix(&mf, res_hc, L->hc_attn_norm,
+                      &L->hc_attn_down_inject, &L->hc_attn_down, &L->hc_attn_inject, &L->hc_attn_up,
+                      cur, inject, ws);
+        ops_quant(&mf, cur, E, E);
+        const int q_mult = mc.q_gate[0] ? 2 : 1;
+        mm_task t1[3] = { { &L->q, b0, q_mult * hd_l }, { &L->k, b1, kvd_l }, { &L->v, b2, kvd_l } };
+        ops_mm(&mf, t1, 3);
+        float *q_ptr = b0;
+        const float *g_in = NULL;
+        if (mc.q_gate[0]) {
+            ops_split_q_gate(&mf, b0, b3, hd_l);
+            q_ptr = b3; g_in = b0;
+        }
+        ops_qk_prep(&mf, q_ptr, b1, b2);
+        if (mc.indexer_kpool > 0)
+            ops_q4_qsa_attention(&mf, cur, q_ptr, g_in, b2, ws);
+        else
+            ops_attention_ex(&mf, q_ptr, g_in, mc.q_gate[0] ? 2 * hd_l : mc.n_head, b2);
+        ops_quant(&mf, b2, hd_l, hd_l);
+        mm_task t2[] = { { &L->o, block_out, E } };
+        ops_mm(&mf, t2, 1);
+        ops_q4_hc_combine(&mf, res_hc, block_out, inject);
+
+        ops_q4_hc_mix(&mf, res_hc, L->hc_ffn_norm,
+                      &L->hc_ffn_down_inject, &L->hc_ffn_down, &L->hc_ffn_inject, &L->hc_ffn_up,
+                      cur, inject, ws);
+        ops_q4_moe(&mf, cur, block_out, ws);
+        ops_q4_hc_combine(&mf, res_hc, block_out, inject);
+
+        if (off + cn == n) {
+            const float *last_res = res_hc + (size_t)(cn - 1) * hc_dim;
+            if (h_next_out)
+                memcpy(h_next_out, last_res, (size_t)hc_dim * sizeof(float));
+            if (logits) {
+                fw_t hf = mf;
+                hf.n = 1;
+                ops_q4_hc_mix(&hf, last_res, mtp->hc_head_norm, NULL, &mtp->hc_head_down, NULL, &mtp->hc_head_up,
+                              e->x, NULL, ws);
+                hf.head_w = m->output_w;
+                hf.head_qm = &m->output_qm;
+                hf.head_type = m->output_type;
+                hf.head_norm = NULL;
+                double head_start = e->prof_on ? prof_now() : 0;
+                ops_head(&hf, logits);
+                if (e->prof_on) e->mtp_prof.qwen_head += prof_now() - head_start;
+            }
+        }
+    }
+    if (e->prof_on) { e->mtp_prof.qwen_total += prof_now() - prof_start; if (n <= 16) e->mtp_prof.qwen_batch[n]++; }
+    return 0;
+}
+
+static int mtp_run_nextn(lfm_session *s, const int32_t *tok, const float *h_prev, int n,
+                         int pos0, float *logits, float *h_next_out) {
+    if (s->e->m->mtp.kind == LFM_MTP_QWEN4EXP_NEXTN)
+        return mtp_run_qwen4exp(s, tok, h_prev, n, pos0, logits, h_next_out);
+    return mtp_run_qwen35(s, tok, h_prev, n, pos0, logits, h_next_out);
+}
+
 
 static void mtp_post_proj_gemma4(lfm_session *s, float *h_next_out) {
     lfm_engine *e = s->e;
@@ -3283,13 +3765,13 @@ void lfm_session_set_mtp(lfm_session *s, int enable) {
     const lfm_model *m = s->e->m;
     const lfm_mtp *mtp = &m->mtp;
     if (!enable || mtp->kind == LFM_MTP_NONE) { s->mtp_on = 0; return; }
-    const int E = m->cfg.n_embd;
-    if (!s->mtp_pending_h) s->mtp_pending_h = calloc((size_t)E, sizeof(float));
+    const int H = mtp_h_dim(m);
+    if (!s->mtp_pending_h) s->mtp_pending_h = calloc((size_t)H, sizeof(float));
     if (!s->mtp_pending_h || mtp_ensure_h_buf(s, s->e->B + 32)) return;
 
     s->mtp_trunk_swa_l = -1;
     s->mtp_trunk_glob_l = -1;
-    if (mtp->kind == LFM_MTP_QWEN35_NEXTN) {
+    if (mtp_is_nextn(m)) {
         mtp_init_inv_freq(s->mtp_inv_freq, mtp->head_dim[0], mtp->rope_dim[0], mtp->rope_base[0], NULL);
         if (mtp_reserve_kv(s, s->cap > 0 ? s->cap : 256)) return;
     } else if (mtp->kind == LFM_MTP_GEMMA4_AST) {
@@ -3338,7 +3820,7 @@ int lfm_mtp_default_draft(const lfm_model *m) {
 static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
     if (!lfm_session_has_mtp(s) || !s->mtp_has_pending || s->pos <= 0 || !draft_out || max_draft <= 0) return 0;
     const lfm_model *m = s->e->m;
-    const int V = m->cfg.n_vocab, E = m->cfg.n_embd;
+    const int V = m->cfg.n_vocab, H = mtp_h_dim(m);
     if (last_tok < 0 || last_tok >= V) return 0;
     if (!s->mtp_logits) {
         s->mtp_logits = malloc(sizeof(float) * (size_t)V);
@@ -3346,7 +3828,7 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
     }
     if (mtp_ensure_h_buf(s, 2)) return 0;
     float *h_step_a = s->mtp_h_buf;
-    float *h_step_b = s->mtp_h_buf + E;
+    float *h_step_b = s->mtp_h_buf + H;
     const int base_pos = s->pos;
 
     int cnt = 0;
@@ -3356,7 +3838,7 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
     for (int k = 0; k < max_draft; k++) {
         float *next_h = (k + 1 < max_draft) ? ((k & 1) ? h_step_a : h_step_b) : NULL;
         int rc = 0;
-        if (m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
+        if (mtp_is_nextn(m)) {
             if (k == 0 && s->mtp_pend_n > 0) {
                 int batch_n = s->mtp_pend_n + 1;
                 if (s->mtp_pos + batch_n > s->ctx) {
@@ -3365,9 +3847,9 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
                 }
                 if (mtp_ensure_pend_buf(s, batch_n) != 0) break;
                 s->mtp_pend_toks[s->mtp_pend_n] = cur_tok;
-                memcpy(s->mtp_pend_h + (size_t)s->mtp_pend_n * E, cur_h, sizeof(float) * (size_t)E);
+                memcpy(s->mtp_pend_h + (size_t)s->mtp_pend_n * H, cur_h, sizeof(float) * (size_t)H);
                 int step_pos = s->mtp_pos;
-                rc = mtp_run_qwen35(s, s->mtp_pend_toks, s->mtp_pend_h, batch_n, step_pos, s->mtp_logits, next_h);
+                rc = mtp_run_nextn(s, s->mtp_pend_toks, s->mtp_pend_h, batch_n, step_pos, s->mtp_logits, next_h);
                 s->mtp_pend_n = 0;
                 if (rc != 0) break;
                 s->mtp_draft0_tok = cur_tok;
@@ -3376,7 +3858,7 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
             } else {
                 if (s->mtp_pos >= s->ctx) break;
                 int step_pos = s->mtp_pos;
-                rc = mtp_run_qwen35(s, &cur_tok, cur_h, 1, step_pos, s->mtp_logits, next_h);
+                rc = mtp_run_nextn(s, &cur_tok, cur_h, 1, step_pos, s->mtp_logits, next_h);
                 if (rc != 0) break;
                 if (k == 0) { s->mtp_draft0_tok = cur_tok; s->mtp_draft0_pos = step_pos; }
                 s->mtp_pos = step_pos + 1;
@@ -3482,9 +3964,9 @@ static void lfm_mtp_on_accept_impl(lfm_session *s, const int32_t *tokens, int n_
     lfm_engine *e = s->e;
     if (e->prof_on) { e->mtp_prof.accepts++; e->mtp_prof.accepted_tokens += n_accept - 1; }
     const lfm_model *m = e->m;
-    const int E = m->cfg.n_embd;
+    const int H = mtp_h_dim(m);
 
-    if (m->mtp.kind == LFM_MTP_QWEN35_NEXTN) {
+    if (mtp_is_nextn(m)) {
         s->mtp_pend_n = 0;
         const int start_trunk_pos = s->pos - n_accept;
         const int base_mtp_pos = start_trunk_pos > 0 ? start_trunk_pos - 1 : 0;
@@ -3502,20 +3984,20 @@ static void lfm_mtp_on_accept_impl(lfm_session *s, const int32_t *tokens, int n_
             if (mtp_ensure_pend_buf(s, rem + 1)) return;
             memcpy(s->mtp_pend_toks, tokens + start_i, (size_t)rem * sizeof(int32_t));
             if (start_i == 0) {
-                memcpy(s->mtp_pend_h, s->mtp_pending_h, sizeof(float) * (size_t)E);
+                memcpy(s->mtp_pend_h, s->mtp_pending_h, sizeof(float) * (size_t)H);
                 if (rem > 1)
-                    memcpy(s->mtp_pend_h + E, s->mtp_h_buf, sizeof(float) * (size_t)(rem - 1) * E);
+                    memcpy(s->mtp_pend_h + H, s->mtp_h_buf, sizeof(float) * (size_t)(rem - 1) * H);
             } else {
-                memcpy(s->mtp_pend_h, s->mtp_h_buf + (size_t)(start_i - 1) * E, sizeof(float) * (size_t)rem * E);
+                memcpy(s->mtp_pend_h, s->mtp_h_buf + (size_t)(start_i - 1) * H, sizeof(float) * (size_t)rem * H);
             }
             s->mtp_pend_n = rem;
-            memcpy(s->mtp_pending_h, s->mtp_h_buf + (size_t)(n_accept - 1) * E, sizeof(float) * (size_t)E);
+            memcpy(s->mtp_pending_h, s->mtp_h_buf + (size_t)(n_accept - 1) * H, sizeof(float) * (size_t)H);
             s->mtp_has_pending = 1;
             s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1; s->mtp_h_n = 0;
             return;
         }
     }
-    memcpy(s->mtp_pending_h, s->mtp_h_buf + (size_t)(n_accept - 1) * E, sizeof(float) * (size_t)E);
+    memcpy(s->mtp_pending_h, s->mtp_h_buf + (size_t)(n_accept - 1) * H, sizeof(float) * (size_t)H);
     s->mtp_has_pending = 1;
     s->mtp_draft0_tok = -1;
     s->mtp_draft0_pos = -1;
@@ -3574,7 +4056,7 @@ lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
         }
     }
     const size_t mtp_h_bytes = (s->mtp_on && s->mtp_has_pending && s->mtp_pending_h)
-                                   ? (size_t)s->e->m->cfg.n_embd * sizeof(float) : 0;
+                                   ? (size_t)mtp_h_dim(s->e->m) * sizeof(float) : 0;
     lfm_ckpt *k = malloc(sizeof *k + conv_bytes + gdn_bytes + swa_bytes + mtp_h_bytes);
     if (!k) return NULL;
     k->pos = s->pos; k->kv_eb = s->kv_eb; k->hash = s->ph[s->pos];
@@ -3627,7 +4109,7 @@ int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
             }
         }
     }
-    if (k->mtp_h_bytes > 0 && s->mtp_pending_h && k->mtp_h_bytes == (size_t)s->e->m->cfg.n_embd * sizeof(float)) {
+    if (k->mtp_h_bytes > 0 && s->mtp_pending_h && k->mtp_h_bytes == (size_t)mtp_h_dim(s->e->m) * sizeof(float)) {
         memcpy(s->mtp_pending_h, src, k->mtp_h_bytes);
         s->mtp_has_pending = k->mtp_has_pending;
         s->mtp_pos = k->mtp_pos;

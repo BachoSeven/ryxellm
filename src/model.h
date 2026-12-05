@@ -127,7 +127,8 @@ typedef struct {
 typedef enum {
     LFM_MTP_NONE = 0,
     LFM_MTP_QWEN35_NEXTN = 1,
-    LFM_MTP_GEMMA4_AST   = 2
+    LFM_MTP_GEMMA4_AST   = 2,
+    LFM_MTP_QWEN4EXP_NEXTN = 3
 } lfm_mtp_kind;
 
 #define LFM_MTP_MAX_LAYERS 8
@@ -147,9 +148,11 @@ typedef struct {
     int    q_gate[LFM_MTP_MAX_LAYERS];
     lfm_act ffn_act;
 
-    /* Qwen3.5 NextN */
+    /* Qwen3.5 & Qwen4exp NextN */
     const float *enorm, *hnorm, *shared_head_norm;
     qmat   eh_proj;
+    const float *hc_head_norm;
+    qmat   hc_head_down, hc_head_up;
 
     /* Gemma-4 Assistant */
     qmat   pre_proj, post_proj;

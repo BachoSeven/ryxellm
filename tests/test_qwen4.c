@@ -144,9 +144,172 @@ static void test_qsa_sparse(void) {
     remove(path);
 }
 
+static void test_nextn_mtp(void) {
+    const char *path = "/tmp/test_qwen4_mtp.gguf";
+    char err[256] = "";
+    CHECK_MSG(synth_write_qwen4exp(path, 123, 2048, err, sizeof err) == 0, "%s", err);
+
+    lfm_model m;
+    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    CHECK(m.cfg.nextn_layer == 4);
+    CHECK_MSG(lfm_model_load_mtp(&m, NULL, err, sizeof err) == 0, "%s", err);
+    CHECK(m.mtp.kind == LFM_MTP_QWEN4EXP_NEXTN);
+    CHECK(lfm_mtp_default_draft(&m) == 1);
+
+    lfm_engine *e = lfm_engine_new(&m, 2, 16, 0);
+    CHECK(e != NULL);
+    lfm_engine_set_gpu(e, 0);
+    lfm_engine_set_fp16(e, 0);
+
+    const int V = m.cfg.n_vocab;
+    lfm_session *s = lfm_session_new(e, 64);
+    lfm_session *s_ref = lfm_session_new(e, 64);
+    CHECK(s && s_ref);
+    lfm_session_set_mtp(s, 1);
+    lfm_session_set_mtp(s_ref, 1);
+    CHECK(lfm_session_has_mtp(s) == 1);
+
+    const int32_t prompt[4] = { 10, 25, 42, 7 };
+    float *logits = malloc(sizeof(float) * (size_t)V);
+    float *ref_logits = malloc(sizeof(float) * (size_t)V);
+    CHECK(lfm_forward(s, prompt, 4, logits) == 0);
+    CHECK(all_finite(logits, V));
+
+    /* Draft 2 tokens with NextN */
+    int32_t draft1[2] = { -1, -1 };
+    int nd1 = lfm_mtp_draft(s, prompt[3], 2, -1.0f, draft1);
+    CHECK(nd1 == 2);
+    CHECK(draft1[0] >= 0 && draft1[0] < V);
+    CHECK(draft1[1] >= 0 && draft1[1] < V);
+
+    /* Save checkpoint before speculative verify */
+    lfm_ckpt *ck = lfm_ckpt_save(s);
+    CHECK(ck != NULL);
+
+    /* Speculative verify: [last_tok=99, draft1[0], draft1[1]] */
+    int32_t cand[3] = { 99, draft1[0], draft1[1] };
+    size_t cbytes = lfm_session_conv_bytes(s);
+    float *snaps = malloc(cbytes * 3);
+    float *spec_logits = malloc(sizeof(float) * 3 * (size_t)V);
+    CHECK(lfm_forward_spec(s, cand, 3, spec_logits, snaps) == 0);
+    CHECK(all_finite(spec_logits, 3 * V));
+
+    /* Accept 2 tokens (99, draft1[0]), rollback token 2 (draft1[1]) */
+    lfm_session_rollback(s, 6, snaps + (cbytes / sizeof(float)));
+    lfm_mtp_on_accept(s, cand, 2);
+    CHECK(lfm_session_pos(s) == 6);
+
+    /* Draft again after accept + rollback */
+    int32_t draft2[2] = { -1, -1 };
+    int nd2 = lfm_mtp_draft(s, cand[1], 2, -1.0f, draft2);
+    CHECK(nd2 == 2);
+    CHECK(draft2[0] >= 0 && draft2[0] < V);
+
+    /* Compare against clean forward of [prompt[0..3], 99, draft1[0]] */
+    const int32_t full_seq[6] = { 10, 25, 42, 7, 99, draft1[0] };
+    CHECK(lfm_forward(s_ref, full_seq, 6, ref_logits) == 0);
+    int32_t draft_ref[2] = { -1, -1 };
+    CHECK(lfm_mtp_draft(s_ref, full_seq[5], 2, -1.0f, draft_ref) == 2);
+    CHECK_MSG(draft2[0] == draft_ref[0] && draft2[1] == draft_ref[1],
+              "MTP draft mismatch after accept+rollback: (%d,%d) vs (%d,%d)",
+              draft2[0], draft2[1], draft_ref[0], draft_ref[1]);
+
+    /* Verify checkpoint restore parity */
+    CHECK(lfm_ckpt_restore(s, ck) == 0);
+    CHECK(lfm_session_pos(s) == 4);
+    int32_t draft_ck[2] = { -1, -1 };
+    CHECK(lfm_mtp_draft(s, prompt[3], 2, -1.0f, draft_ck) == 2);
+    CHECK_MSG(draft_ck[0] == draft1[0] && draft_ck[1] == draft1[1],
+              "MTP draft mismatch after ckpt restore: (%d,%d) vs (%d,%d)",
+              draft_ck[0], draft_ck[1], draft1[0], draft1[1]);
+
+    lfm_ckpt_free(ck);
+    free(logits); free(ref_logits); free(snaps); free(spec_logits);
+    lfm_session_free(s); lfm_session_free(s_ref);
+    lfm_engine_free(e);
+    lfm_model_close(&m);
+    remove(path);
+}
+
+static void test_gpu_parity(void) {
+    if (!lfm_gpu_available()) {
+        printf("  [skip] test_gpu_parity (no Level Zero GPU)\n");
+        return;
+    }
+    const char *path = "/tmp/test_qwen4_gpu.gguf";
+    char err[256] = "";
+    CHECK_MSG(synth_write_qwen4exp(path, 99, 2048, err, sizeof err) == 0, "%s", err);
+
+    lfm_model m;
+    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+
+    lfm_engine *e_cpu = lfm_engine_new(&m, 2, 16, 0);
+    lfm_engine *e_gpu = lfm_engine_new(&m, 2, 16, 0);
+    CHECK(e_cpu && e_gpu);
+    lfm_engine_set_gpu(e_cpu, 0);
+    lfm_engine_set_fp16(e_cpu, 0);
+    lfm_engine_set_gpu(e_gpu, 2);
+    lfm_engine_set_gpu_min_n(e_gpu, 1);
+    lfm_engine_set_fp16(e_gpu, 0);
+
+    const int V = m.cfg.n_vocab;
+    const int32_t toks[8] = { 10, 25, 510, 42, 7, 99, 123, 5 };
+
+    /* 1. n=8 prefill parity */
+    lfm_session *sc_pp = lfm_session_new(e_cpu, 64);
+    lfm_session *sg_pp = lfm_session_new(e_gpu, 64);
+    float *lc_pp = malloc(sizeof(float) * 8 * (size_t)V);
+    float *lg_pp = malloc(sizeof(float) * 8 * (size_t)V);
+    CHECK(lfm_forward_spec(sc_pp, toks, 8, lc_pp, NULL) == 0);
+    CHECK(lfm_forward_spec(sg_pp, toks, 8, lg_pp, NULL) == 0);
+    CHECK(all_finite(lc_pp, 8 * V));
+    CHECK(all_finite(lg_pp, 8 * V));
+    float diff_pp = max_abs_diff(lc_pp, lg_pp, 8 * V);
+    double num_pp = 0.0, den_pp = 0.0;
+    for (int i = 0; i < 8 * V; i++) {
+        double d = (double)lc_pp[i] - (double)lg_pp[i];
+        num_pp += d * d;
+        den_pp += (double)lc_pp[i] * (double)lc_pp[i];
+    }
+    double rel_pp = sqrt(num_pp / (den_pp + 1e-12));
+    printf("  GPU vs CPU n=8 pp: max_diff=%g rel_rms=%.6f\n", diff_pp, rel_pp);
+    CHECK_MSG(rel_pp < 5e-2 && diff_pp < 0.25f, "GPU vs CPU n=8 pp max_diff=%g rel_rms=%g", diff_pp, rel_pp);
+
+    /* 2. n=1 decode parity */
+    lfm_session *sc_tg = lfm_session_new(e_cpu, 64);
+    lfm_session *sg_tg = lfm_session_new(e_gpu, 64);
+    float *lc_tg = malloc(sizeof(float) * 4 * (size_t)V);
+    float *lg_tg = malloc(sizeof(float) * 4 * (size_t)V);
+    for (int i = 0; i < 4; i++) {
+        CHECK(lfm_forward(sc_tg, &toks[i], 1, lc_tg + (size_t)i * V) == 0);
+        CHECK(lfm_forward(sg_tg, &toks[i], 1, lg_tg + (size_t)i * V) == 0);
+    }
+    CHECK(all_finite(lc_tg, 4 * V));
+    CHECK(all_finite(lg_tg, 4 * V));
+    float diff_tg = max_abs_diff(lc_tg, lg_tg, 4 * V);
+    double num_tg = 0.0, den_tg = 0.0;
+    for (int i = 0; i < 4 * V; i++) {
+        double d = (double)lc_tg[i] - (double)lg_tg[i];
+        num_tg += d * d;
+        den_tg += (double)lc_tg[i] * (double)lc_tg[i];
+    }
+    double rel_tg = sqrt(num_tg / (den_tg + 1e-12));
+    printf("  GPU vs CPU n=1 tg: max_diff=%g rel_rms=%.6f\n", diff_tg, rel_tg);
+    CHECK_MSG(rel_tg < 5e-2 && diff_tg < 0.25f, "GPU vs CPU n=1 tg max_diff=%g rel_rms=%g", diff_tg, rel_tg);
+
+    free(lc_pp); free(lg_pp); free(lc_tg); free(lg_tg);
+    lfm_session_free(sc_pp); lfm_session_free(sg_pp);
+    lfm_session_free(sc_tg); lfm_session_free(sg_tg);
+    lfm_engine_free(e_cpu); lfm_engine_free(e_gpu);
+    lfm_model_close(&m);
+    remove(path);
+}
+
 int main(void) {
     test_load_and_parity(1);
     test_load_and_parity(0);
     test_qsa_sparse();
+    test_nextn_mtp();
+    test_gpu_parity();
     DONE("test_qwen4");
 }
