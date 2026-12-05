@@ -1348,6 +1348,85 @@ __kernel void attn_qk_prep(
     const int r2    = rd >> 1;
     const float inv_d = 1.0f / (float)D;
 
+    if (D == 64) {
+        for (int h = sg_id; h < H; h += 8) {
+            __global float *qh = q + (size_t)tok * ld_q + (size_t)h * D;
+            int i0 = lane * 4, i1 = i0 + 32;
+            float4 x0 = vload4(0, qh + i0);
+            float4 x1 = vload4(0, qh + i1);
+            if (q_norm) {
+                float4 s2 = fma(x0, x0, x1 * x1);
+                float sum = s2.s0 + s2.s1 + s2.s2 + s2.s3;
+                float inv_rms = 1.0f / sqrt(sub_group_reduce_add(sum) * inv_d + eps);
+                x0 = (x0 * inv_rms) * vload4(0, q_norm + i0);
+                x1 = (x1 * inv_rms) * vload4(0, q_norm + i1);
+            }
+            if (rd == D) {
+                float4 a  = (float)p * vload4(0, ifreq + i0);
+                float4 cs = cos(a);
+                float4 sn = sin(a);
+                vstore4(fma(x0, cs, -x1 * sn), 0, qh + i0);
+                vstore4(fma(x0, sn,  x1 * cs), 0, qh + i1);
+            } else {
+                vstore4(x0, 0, qh + i0);
+                vstore4(x1, 0, qh + i1);
+                sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
+                for (int j = lane; j < r2; j += 8) {
+                    float a = (float)p * ifreq[j];
+                    float cs = cos(a), sn = sin(a);
+                    float y0 = qh[j], y1 = qh[j + r2];
+                    qh[j]      = fma(y0, cs, -y1 * sn);
+                    qh[j + r2] = fma(y0, sn,  y1 * cs);
+                }
+            }
+        }
+        const int slot64 = win > 0 ? (p % cap_a) : p;
+        for (int kvh = sg_id; kvh < KV; kvh += 8) {
+            __global const float *kh = k + (size_t)tok * ld_k + (size_t)kvh * D;
+            __global const float *vh = v + (size_t)tok * ld_v + (size_t)kvh * D;
+            int i0 = lane * 4, i1 = i0 + 32;
+            float4 k0 = vload4(0, kh + i0);
+            float4 k1 = vload4(0, kh + i1);
+            if (k_norm) {
+                float4 s2 = fma(k0, k0, k1 * k1);
+                float sum = s2.s0 + s2.s1 + s2.s2 + s2.s3;
+                float inv_rms = 1.0f / sqrt(sub_group_reduce_add(sum) * inv_d + eps);
+                k0 = (k0 * inv_rms) * vload4(0, k_norm + i0);
+                k1 = (k1 * inv_rms) * vload4(0, k_norm + i1);
+            }
+            float inv_v_rms = 1.0f;
+            float4 v0 = vload4(0, vh + i0);
+            float4 v1 = vload4(0, vh + i1);
+            if (v_norm) {
+                float4 s2 = fma(v0, v0, v1 * v1);
+                float vsum = s2.s0 + s2.s1 + s2.s2 + s2.s3;
+                inv_v_rms = 1.0f / sqrt(sub_group_reduce_add(vsum) * inv_d + eps);
+            }
+            const size_t off = ((size_t)slot64 * KV + kvh) * D;
+            vstore4(convert_half4(v0 * inv_v_rms), 0, vc + off + i0);
+            vstore4(convert_half4(v1 * inv_v_rms), 0, vc + off + i1);
+            if (rd == D) {
+                float4 a  = (float)p * vload4(0, ifreq + i0);
+                float4 cs = cos(a);
+                float4 sn = sin(a);
+                vstore4(convert_half4(fma(k0, cs, -k1 * sn)), 0, kc + off + i0);
+                vstore4(convert_half4(fma(k0, sn,  k1 * cs)), 0, kc + off + i1);
+            } else {
+                vstore4(convert_half4(k0), 0, kc + off + i0);
+                vstore4(convert_half4(k1), 0, kc + off + i1);
+                sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
+                for (int j = lane; j < r2; j += 8) {
+                    float a = (float)p * ifreq[j];
+                    float cs = cos(a), sn = sin(a);
+                    float y0 = (float)kc[off + j], y1 = (float)kc[off + j + r2];
+                    kc[off + j]      = (half)fma(y0, cs, -y1 * sn);
+                    kc[off + j + r2] = (half)fma(y0, sn,  y1 * cs);
+                }
+            }
+        }
+        return;
+    }
+
     // Normalize and rotate all H query heads (8 heads per iteration across 8 subgroups)
     for (int h = sg_id; h < H; h += 8) {
         __global float *qh = q + (size_t)tok * ld_q + (size_t)h * D;
@@ -2654,6 +2733,25 @@ __kernel void gdn_prep_alpha_beta(
     }
 }
 
+__kernel void gdn_prep_beta_alpha_proj(
+    __global const float * restrict ba,
+    __global const float * restrict ssm_dt,
+    __global const float * restrict ssm_a,
+    __global float * restrict decay_out,
+    __global float * restrict beta_out,
+    int n_tok, int H_v)
+{
+    const int idx = (int)get_global_id(0);
+    if (idx >= n_tok * H_v) return;
+    const int t  = idx / H_v;
+    const int hv = idx - t * H_v;
+    __global const float *row = ba + (size_t)t * (2 * H_v);
+    beta_out[(size_t)t * H_v + hv] = native_recip(1.0f + native_exp(-row[hv]));
+    float ab = row[H_v + hv] + ssm_dt[hv];
+    float sp = ab > 20.0f ? ab : log1p(native_exp(ab));
+    decay_out[(size_t)t * H_v + hv] = native_exp(sp * ssm_a[hv]);
+}
+
 /* Compute GDN decay and beta directly from Q8-quantized RMSNorm output qa_bytes.
  * Tile: 8 tokens x 16 heads per WG (2 heads per subgroup) with double-buffered SLM float cache
  * and in-register subgroup reductions (zero final barriers).
@@ -2957,7 +3055,7 @@ __kernel void gdn_norm_gate(
     __global half * restrict ha, int ld_ha,
     __global float * restrict out_f32, int ld_f32,
     __global uchar * restrict qa_bytes, int qstride_bytes,
-    int n_tok, int H_v, int S, float eps)
+    int n_tok, int H_v, int S, float eps, int use_sigmoid)
 {
     const int idx = (int)get_group_id(0) * 8 + get_sub_group_id();
     if (idx >= n_tok * H_v) return;
@@ -2980,7 +3078,9 @@ __kernel void gdn_norm_gate(
 #define GDN_NG_EMIT4(b_idx, ov) do { \
     const int off = ((b_idx) << 5) + lane * 4; \
     float4 zv = vload4(0, zp + off); \
-    float4 res = ((ov) * inv) * vload4(0, nw + off) * (zv * native_recip(1.0f + native_exp(-zv))); \
+    float4 g = native_recip(1.0f + native_exp(-zv)); \
+    if (!use_sigmoid) g *= zv; \
+    float4 res = ((ov) * inv) * vload4(0, nw + off) * g; \
     if (qp) store_q8_block4(res, lane, qp + (size_t)(b_idx) * 40); \
     if (hp) vstore4(convert_half4(res), 0, hp + off); \
     if (fp) vstore4(res, 0, fp + off); \
@@ -3007,7 +3107,9 @@ __kernel void gdn_norm_gate(
             const int off = (b << 5) + lane * 4;
             float4 ov = (vload4(0, op + off) * inv) * vload4(0, nw + off);
             float4 zv = vload4(0, zp + off);
-            float4 res = ov * (zv * native_recip(1.0f + native_exp(-zv)));
+            float4 g = native_recip(1.0f + native_exp(-zv));
+            if (!use_sigmoid) g *= zv;
+            float4 res = ov * g;
             store_q8_block4(res, lane, qp + (size_t)b * 40);
             if (hp) vstore4(convert_half4(res), 0, hp + off);
             if (fp) vstore4(res, 0, fp + off);
@@ -3016,7 +3118,9 @@ __kernel void gdn_norm_gate(
         for (int i = lane * 8; i < S; i += 64) {
             float8 ov = (vload8(0, op + i) * inv) * vload8(0, nw + i);
             float8 zv = vload8(0, zp + i);
-            float8 res = ov * (zv * native_recip(1.0f + native_exp(-zv)));
+            float8 g = native_recip(1.0f + native_exp(-zv));
+            if (!use_sigmoid) g *= zv;
+            float8 res = ov * g;
             if (hp) vstore8(convert_half8(res), 0, hp + i);
             if (fp) vstore8(res, 0, fp + i);
         }

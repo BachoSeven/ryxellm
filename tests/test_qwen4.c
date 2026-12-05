@@ -297,9 +297,89 @@ static void test_gpu_parity(void) {
     printf("  GPU vs CPU n=1 tg: max_diff=%g rel_rms=%.6f\n", diff_tg, rel_tg);
     CHECK_MSG(rel_tg < 5e-2 && diff_tg < 0.25f, "GPU vs CPU n=1 tg max_diff=%g rel_rms=%g", diff_tg, rel_tg);
 
+    /* 3. n=16 prefill parity */
+    lfm_session_reset(sc_pp);
+    lfm_session_reset(sg_pp);
+    const int32_t toks16[16] = { 10, 25, 510, 42, 7, 99, 123, 5, 11, 26, 43, 8, 100, 124, 6, 33 };
+    float *lc_16 = malloc(sizeof(float) * 16 * (size_t)V);
+    float *lg_16 = malloc(sizeof(float) * 16 * (size_t)V);
+    CHECK(lfm_forward_spec(sc_pp, toks16, 16, lc_16, NULL) == 0);
+    CHECK(lfm_forward_spec(sg_pp, toks16, 16, lg_16, NULL) == 0);
+    CHECK(all_finite(lc_16, 16 * V));
+    CHECK(all_finite(lg_16, 16 * V));
+    float diff_16 = max_abs_diff(lc_16, lg_16, 16 * V);
+    double num_16 = 0.0, den_16 = 0.0;
+    for (int i = 0; i < 16 * V; i++) {
+        double d = (double)lc_16[i] - (double)lg_16[i];
+        num_16 += d * d;
+        den_16 += (double)lc_16[i] * (double)lc_16[i];
+    }
+    double rel_16 = sqrt(num_16 / (den_16 + 1e-12));
+    printf("  GPU vs CPU n=16 pp: max_diff=%g rel_rms=%.6f\n", diff_16, rel_16);
+    CHECK_MSG(rel_16 < 5e-2 && diff_16 < 0.25f, "GPU vs CPU n=16 pp max_diff=%g rel_rms=%g", diff_16, rel_16);
+
+    free(lc_16); free(lg_16);
     free(lc_pp); free(lg_pp); free(lc_tg); free(lg_tg);
     lfm_session_free(sc_pp); lfm_session_free(sg_pp);
     lfm_session_free(sc_tg); lfm_session_free(sg_tg);
+    lfm_engine_free(e_cpu); lfm_engine_free(e_gpu);
+    lfm_model_close(&m);
+    remove(path);
+}
+
+static void test_gpu_dense_to_sparse_qsa(void) {
+    if (!lfm_gpu_available()) {
+        printf("  [skip] test_gpu_dense_to_sparse_qsa (no Level Zero GPU)\n");
+        return;
+    }
+    const char *path = "/tmp/test_qwen4_gpu_qsa.gguf";
+    char err[256] = "";
+    CHECK_MSG(synth_write_qwen4exp(path, 101, 8, err, sizeof err) == 0, "%s", err);
+
+    lfm_model m;
+    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    CHECK(m.cfg.indexer_top_k == 8);
+
+    lfm_engine *e_cpu = lfm_engine_new(&m, 2, 16, 0);
+    lfm_engine *e_gpu = lfm_engine_new(&m, 2, 16, 0);
+    CHECK(e_cpu && e_gpu);
+    lfm_engine_set_gpu(e_cpu, 0);
+    lfm_engine_set_fp16(e_cpu, 0);
+    lfm_engine_set_gpu(e_gpu, 2);
+    lfm_engine_set_gpu_min_n(e_gpu, 1);
+    lfm_engine_set_fp16(e_gpu, 0);
+
+    const int V = m.cfg.n_vocab;
+    int32_t toks[16];
+    for (int i = 0; i < 16; i++) toks[i] = (i * 19 + 5) % (V - 2);
+
+    lfm_session *sc = lfm_session_new(e_cpu, 64);
+    lfm_session *sg = lfm_session_new(e_gpu, 64);
+    float *lc = malloc(sizeof(float) * 16 * (size_t)V);
+    float *lg = malloc(sizeof(float) * 16 * (size_t)V);
+
+    /* Dense phase: pos0=0, n=8 <= indexer_top_k(8) -> runs GPU dense QSA + populates k_pool */
+    CHECK(lfm_forward_spec(sc, toks, 8, lc, NULL) == 0);
+    CHECK(lfm_forward_spec(sg, toks, 8, lg, NULL) == 0);
+    /* Sparse phase: pos0=8, n=8 -> crosses indexer_top_k(8) -> CPU sparse QSA using k_pool */
+    CHECK(lfm_forward_spec(sc, toks + 8, 8, lc + 8 * (size_t)V, NULL) == 0);
+    CHECK(lfm_forward_spec(sg, toks + 8, 8, lg + 8 * (size_t)V, NULL) == 0);
+    CHECK(all_finite(lc, 16 * V));
+    CHECK(all_finite(lg, 16 * V));
+
+    float diff = max_abs_diff(lc, lg, 16 * V);
+    double num = 0.0, den = 0.0;
+    for (int i = 0; i < 16 * V; i++) {
+        double d = (double)lc[i] - (double)lg[i];
+        num += d * d;
+        den += (double)lc[i] * (double)lc[i];
+    }
+    double rel = sqrt(num / (den + 1e-12));
+    printf("  GPU->CPU QSA dense->sparse: max_diff=%g rel_rms=%.6f\n", diff, rel);
+    CHECK_MSG(rel < 5e-2 && diff < 0.25f, "QSA dense->sparse max_diff=%g rel_rms=%g", diff, rel);
+
+    free(lc); free(lg);
+    lfm_session_free(sc); lfm_session_free(sg);
     lfm_engine_free(e_cpu); lfm_engine_free(e_gpu);
     lfm_model_close(&m);
     remove(path);
@@ -311,5 +391,6 @@ int main(void) {
     test_qsa_sparse();
     test_nextn_mtp();
     test_gpu_parity();
+    test_gpu_dense_to_sparse_qsa();
     DONE("test_qwen4");
 }

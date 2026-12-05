@@ -74,6 +74,7 @@ static void free_repacked(qmat *qm, int is_gpu) {
 int main(void) {
     const int E = 2048, hc = 4, hc_dim = hc * E, hc_lr = 256;
     const int H = 16, KV = 2, D = 256, kvd = KV * D;
+    const int ssm_s = 128, ssm_ng = 16, ssm_dt = 32, ssm_di = 4096, ssm_cc = 2 * ssm_ng * ssm_s + ssm_di, ssm_ck = 4;
     const int n_exp = 256, K = 8, FF = 512, FF_sh = 512;
     const int idx_h = 4, idx_d = 128, kpool = 4, top_k = 2048;
     const int ple_ng = 3, ple_hpg = 8, ple_nh = 16, ple_dim = 128, ple_ck = 4;
@@ -84,7 +85,7 @@ int main(void) {
     lfm_model *m = calloc(1, sizeof *m);
     lfm_config *c = &m->cfg;
     c->arch = ARCH_QWEN4EXP;
-    c->n_layer = 1;
+    c->n_layer = 2;
     c->n_embd = E;
     c->n_ff = FF_sh;
     c->n_vocab = 256;
@@ -96,9 +97,17 @@ int main(void) {
     c->rope_base = 10000000.0f;
     c->eps = 1e-6f;
     c->kind[0] = L_ATTN;
+    c->kind[1] = L_GDN;
     c->q_gate[0] = 1;
     c->kv_head[0] = KV;
     c->head_dim_l[0] = D;
+    c->ssm_d_state = ssm_s;
+    c->ssm_n_group = ssm_ng;
+    c->ssm_dt_rank = ssm_dt;
+    c->ssm_d_inner = ssm_di;
+    c->ssm_conv_channels = ssm_cc;
+    c->conv_k = ssm_ck;
+    c->gdn_sigmoid_gate = 1;
     c->hc_count = hc;
     c->hc_low_rank = hc_lr;
     c->n_expert = n_exp;
@@ -126,7 +135,9 @@ int main(void) {
     }
 
     int is_gpu = lfm_gpu_available();
+    m->repack_is_gpu = is_gpu;
     lfm_layer *L = &m->layer[0];
+    lfm_layer *Lg = &m->layer[1];
 
     float *hc_norm = aligned_alloc(64, (size_t)hc_dim * sizeof(float));
     float *ple_norm = aligned_alloc(64, (size_t)hc_dim * sizeof(float));
@@ -164,6 +175,35 @@ int main(void) {
     make_repacked_q8(&L->ffn_gate_shexp, E, FF_sh, 16);
     make_repacked_q8(&L->ffn_up_shexp, E, FF_sh, 17);
     make_repacked_q8(&L->ffn_down_shexp, FF_sh, E, 18);
+
+    /* QSA dense projections (layer 0) */
+    make_repacked_q8(&L->q, E, 2 * H * D, 19);
+    make_repacked_q8(&L->k, E, kvd, 20);
+    make_repacked_q8(&L->v, E, kvd, 21);
+    make_repacked_q8(&L->o, H * D, E, 22);
+    int qn_gpu = 0;
+    float *qk_norm = lfm_gpu_alloc_host((size_t)D * sizeof(float), 4096, &qn_gpu);
+    for (int i = 0; i < D; i++) qk_norm[i] = 1.0f;
+    L->q_norm = qk_norm;
+    L->k_norm = qk_norm;
+
+    /* GDN projections & state params (layer 1) */
+    make_repacked_q8(&Lg->attn_qkv_gate, E, ssm_cc + ssm_di, 23);
+    make_repacked_q8(&Lg->ssm_beta_alpha, E, 2 * ssm_dt, 24);
+    make_repacked_q8(&Lg->out_proj, ssm_di, E, 25);
+    int gdn_w_gpu = 0;
+    float *gdn_conv_t = lfm_gpu_alloc_host((size_t)ssm_ck * ssm_cc * sizeof(float), 4096, &gdn_w_gpu);
+    float *gdn_dt     = lfm_gpu_alloc_host((size_t)ssm_dt * sizeof(float), 4096, &gdn_w_gpu);
+    float *gdn_a      = lfm_gpu_alloc_host((size_t)ssm_dt * sizeof(float), 4096, &gdn_w_gpu);
+    float *gdn_norm   = lfm_gpu_alloc_host((size_t)ssm_s * sizeof(float), 4096, &gdn_w_gpu);
+    fill_f32(gdn_conv_t, (size_t)ssm_ck * ssm_cc, 26);
+    fill_f32(gdn_dt, ssm_dt, 27);
+    for (int i = 0; i < ssm_dt; i++) gdn_a[i] = -0.5f;
+    for (int i = 0; i < ssm_s; i++) gdn_norm[i] = 1.0f;
+    Lg->conv_t = gdn_conv_t;
+    Lg->ssm_dt = gdn_dt;
+    Lg->ssm_a = gdn_a;
+    Lg->ssm_norm = gdn_norm;
 
     size_t ple_eb = (size_t)ple_rows * gguf_row_bytes(GT_IQ4_NL, ple_dim);
     void *ple_tok = aligned_alloc(64, ple_eb);
@@ -212,8 +252,11 @@ int main(void) {
     s->kv_eb = 2;
     s->cap_a[0] = ctx_len + 64;
     s->kvd_a[0] = kvd;
-    s->kc[0] = aligned_alloc(64, (size_t)s->cap_a[0] * kvd * 2);
-    s->vc[0] = aligned_alloc(64, (size_t)s->cap_a[0] * kvd * 2);
+    int kc_gpu = 0, vc_gpu = 0;
+    s->kc[0] = lfm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &kc_gpu);
+    s->vc[0] = lfm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &vc_gpu);
+    if (s->kc_is_gpu) s->kc_is_gpu[0] = kc_gpu;
+    if (s->vc_is_gpu) s->vc_is_gpu[0] = vc_gpu;
     memset(s->kc[0], 0x3C, (size_t)s->cap_a[0] * kvd * 2);
     memset(s->vc[0], 0x3C, (size_t)s->cap_a[0] * kvd * 2);
     s->idx_k_raw[0] = aligned_alloc(64, (size_t)s->cap_a[0] * idx_d * sizeof(float));
@@ -312,6 +355,7 @@ int main(void) {
     if (is_gpu) {
         lfm_engine_set_gpu(e, 2);
         lfm_engine_set_gpu_min_n(e, 1);
+        lfm_engine_set_act_f16(e, 1);
         int bs[2] = { 64, 512 };
         for (int bi = 0; bi < 2; bi++) {
             int B = bs[bi];
@@ -331,8 +375,88 @@ int main(void) {
         }
     }
 
+    /* 5. GDN layer (B=64/512 CPU vs GPU) */
+    {
+        int bs[2] = { 64, 512 };
+        for (int mode = 0; mode < (is_gpu ? 2 : 1); mode++) {
+            lfm_engine_set_gpu(e, mode ? 2 : 0);
+            if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
+            for (int bi = 0; bi < 2; bi++) {
+                int B = bs[bi];
+                f.n = B; f.pos0 = 0; f.layer = 1; f.L = Lg;
+                double ts[N_RUNS];
+                for (int r = 0; r < N_RUNS + 1; r++) {
+                    double t0 = now_sec();
+                    if (mode && s->gdn_is_gpu) {
+                        int rc = run_q4_gdn_gpu(&f, cur, block_out);
+                        if (rc != 0 && r == 0) fprintf(stderr, "run_q4_gdn_gpu rc=%d\n", rc);
+                    } else {
+                        ops_quant(&f, cur, E, E);
+                        mm_task t1[] = { { &Lg->attn_qkv_gate, e->b[0], ssm_cc + ssm_di } };
+                        ops_mm(&f, t1, 1);
+                        for (int t = 0; t < B; t++) {
+                            memcpy(e->b[1] + (size_t)t * ssm_di, e->b[0] + (size_t)t * (ssm_cc + ssm_di) + ssm_cc, (size_t)ssm_di * sizeof(float));
+                            if (t > 0) memmove(e->b[0] + (size_t)t * ssm_cc, e->b[0] + (size_t)t * (ssm_cc + ssm_di), (size_t)ssm_cc * sizeof(float));
+                        }
+                        float *dec = e->b[3], *bet = dec + (size_t)B * ssm_dt, *ba = bet + (size_t)B * ssm_dt;
+                        mm_task tba[] = { { &Lg->ssm_beta_alpha, ba, 2 * ssm_dt } };
+                        ops_mm(&f, tba, 1);
+                        ops_gdn_prep_beta_alpha_proj(&f, ba, dec, bet);
+                        ops_gdn_conv_silu_qk(&f, e->b[0], s->gdn_conv);
+                        ops_gdn_step(&f, e->b[0], dec, bet, s->gdn, e->b[2]);
+                        ops_gdn_norm_gate(&f, e->b[2], e->b[1], e->b[0]);
+                        ops_quant(&f, e->b[0], ssm_di, ssm_di);
+                        mm_task t2[] = { { &Lg->out_proj, block_out, E } };
+                        ops_mm(&f, t2, 1);
+                    }
+                    double dt = now_sec() - t0;
+                    if (r > 0) ts[r - 1] = dt;
+                }
+                double med = median_of(ts, N_RUNS);
+                printf("  GDN (1 layer)     B=%-3d %s : %7.3f ms\n", B, mode ? "GPU" : "CPU", med * 1e3);
+            }
+        }
+    }
+
+    /* 6. QSA dense layer (pos0=0, B=64/512 CPU vs GPU) */
+    {
+        int bs[2] = { 64, 512 };
+        for (int mode = 0; mode < (is_gpu ? 2 : 1); mode++) {
+            lfm_engine_set_gpu(e, mode ? 2 : 0);
+            if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
+            for (int bi = 0; bi < 2; bi++) {
+                int B = bs[bi];
+                f.n = B; f.pos0 = 0; f.layer = 0; f.L = L;
+                double ts[N_RUNS];
+                for (int r = 0; r < N_RUNS + 1; r++) {
+                    double t0 = now_sec();
+                    if (mode && s->kc_is_gpu && s->kc_is_gpu[0]) {
+                        int rc = run_q4_attn_dense_gpu(&f, cur, block_out, ws);
+                        if (rc != 0 && r == 0) fprintf(stderr, "run_q4_attn_dense_gpu rc=%d\n", rc);
+                    } else {
+                        ops_quant(&f, cur, E, E);
+                        mm_task t1[3] = { { &L->q, e->b[0], 2 * H * D }, { &L->k, e->b[1], kvd }, { &L->v, e->b[2], kvd } };
+                        ops_mm(&f, t1, 3);
+                        ops_split_q_gate(&f, e->b[0], e->b[3], H * D);
+                        ops_qk_prep(&f, e->b[3], e->b[1], e->b[2]);
+                        ops_q4_qsa_attention(&f, cur, e->b[3], e->b[0], e->b[2], ws);
+                        ops_quant(&f, e->b[2], H * D, H * D);
+                        mm_task t2[] = { { &L->o, block_out, E } };
+                        ops_mm(&f, t2, 1);
+                    }
+                    double dt = now_sec() - t0;
+                    if (r > 0) ts[r - 1] = dt;
+                }
+                double med = median_of(ts, N_RUNS);
+                printf("  QSA dense (1L)    B=%-3d %s : %7.3f ms\n", B, mode ? "GPU" : "CPU", med * 1e3);
+            }
+        }
+    }
+
     free(q_buf); free(g_buf); free(o_buf); free(toks);
-    free(s->kc[0]); free(s->vc[0]); free(s->idx_k_raw[0]); free(s->idx_k_pool[0]);
+    lfm_gpu_free_host(s->kc[0], kc_gpu);
+    lfm_gpu_free_host(s->vc[0], vc_gpu);
+    free(s->idx_k_raw[0]); free(s->idx_k_pool[0]);
     s->kc[0] = NULL; s->vc[0] = NULL; s->idx_k_raw[0] = NULL; s->idx_k_pool[0] = NULL;
     lfm_session_free(s);
     lfm_engine_free(e);
@@ -345,6 +469,18 @@ int main(void) {
     free_repacked(&L->ffn_gate_shexp, is_gpu);
     free_repacked(&L->ffn_up_shexp, is_gpu);
     free_repacked(&L->ffn_down_shexp, is_gpu);
+    free_repacked(&L->q, is_gpu);
+    free_repacked(&L->k, is_gpu);
+    free_repacked(&L->v, is_gpu);
+    free_repacked(&L->o, is_gpu);
+    free_repacked(&Lg->attn_qkv_gate, is_gpu);
+    free_repacked(&Lg->ssm_beta_alpha, is_gpu);
+    free_repacked(&Lg->out_proj, is_gpu);
+    lfm_gpu_free_host(qk_norm, qn_gpu);
+    lfm_gpu_free_host(gdn_conv_t, gdn_w_gpu);
+    lfm_gpu_free_host(gdn_dt, gdn_w_gpu);
+    lfm_gpu_free_host(gdn_a, gdn_w_gpu);
+    lfm_gpu_free_host(gdn_norm, gdn_w_gpu);
     free(hc_norm); free(ple_norm); free(ple_conv); free(idx_norm); free(gate_inp); free(shexp_inp);
     free(ple_tok); free(ge_w); free(ue_w); free(de_w);
     free(m);

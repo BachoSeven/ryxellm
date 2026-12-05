@@ -200,6 +200,10 @@ int lfm_gpu_gdn_prep_alpha_beta_q8(lfm_gpu *g, const block_q8 *qa, int qstride,
                                    const float *ssm_dt, const float *ssm_a,
                                    float *decay_out, float *beta_out,
                                    int n_tok, int E, int H_v);
+int lfm_gpu_gdn_prep_beta_alpha_proj(lfm_gpu *g, const float *ba,
+                                     const float *ssm_dt, const float *ssm_a,
+                                     float *decay_out, float *beta_out,
+                                     int n_tok, int H_v);
 int lfm_gpu_gdn_conv_silu(lfm_gpu *g, float *qkv, int ld_qkv,
                           float *conv_state, const float *conv_wt,
                           int n_tok, int C, int K);
@@ -216,6 +220,11 @@ int lfm_gpu_gdn_norm_gate(lfm_gpu *g, const float *o, int ld_o,
                           void *ha, int ld_ha, float *out_f32, int ld_f32,
                           block_q8 *qa_out, int qstride,
                           int n_tok, int H_v, int S, float eps);
+int lfm_gpu_gdn_norm_gate_ex(lfm_gpu *g, const float *o, int ld_o,
+                             const float *z, int ld_z, const float *nw,
+                             void *ha, int ld_ha, float *out_f32, int ld_f32,
+                             block_q8 *qa_out, int qstride,
+                             int n_tok, int H_v, int S, float eps, int use_sigmoid);
 int lfm_gpu_gdn_norm_gate_had128_q8(lfm_gpu *g, const float *o, int ld_o,
                                     const float *z, int ld_z, const float *nw,
                                     block_q8 *dst_qa, int qstride, const int8_t *sign,

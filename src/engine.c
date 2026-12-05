@@ -2260,6 +2260,99 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
     return 0;
 }
 
+int run_q4_gdn_gpu(fw_t *f, const float *cur, float *block_out) {
+    lfm_engine *e = f->e; const lfm_config *c = f->c; const lfm_layer *L = f->L;
+    const int n = f->n, E = c->n_embd, l = f->layer;
+    const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
+    const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
+    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
+    if (lfm_gpu_quant_f16(e->gpu, cur, E, e->ha, E, n, E) != 0) return -1;
+
+    float *dec = b3, *bet = b3 + (size_t)n * Hv, *ba = bet + (size_t)n * Hv;
+    int ld_qkv = CC, ld_z = DI;
+    const float *z_ptr = b1;
+    if (L->attn_qkv_gate.w) {
+        mm_task t1[2]; int nt1 = 0;
+        t1[nt1++] = (mm_task){ &L->attn_qkv_gate, b0, CC + DI };
+        if (L->ssm_beta_alpha.w) t1[nt1++] = (mm_task){ &L->ssm_beta_alpha, ba, 2 * Hv };
+        if (lfm_gpu_mm_q_f16_async(e->gpu, t1, nt1, e->ha, E, n) != 0) return -1;
+        ld_qkv = CC + DI;
+        z_ptr = b0 + CC;
+        ld_z = CC + DI;
+    } else {
+        mm_task t1[3] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
+        int nt1 = 2;
+        if (L->ssm_beta_alpha.w) t1[nt1++] = (mm_task){ &L->ssm_beta_alpha, ba, 2 * Hv };
+        if (lfm_gpu_mm_q_f16_async(e->gpu, t1, nt1, e->ha, E, n) != 0) return -1;
+    }
+    if (L->ssm_beta_alpha.w) {
+        if (lfm_gpu_gdn_prep_beta_alpha_proj(e->gpu, ba, L->ssm_dt, L->ssm_a, dec, bet, n, Hv) != 0)
+            return -1;
+    } else {
+        if (lfm_gpu_gdn_prep_alpha_beta(e->gpu, e->ha, E, L->ssm_alpha, L->ssm_beta,
+                                        L->ssm_dt, L->ssm_a, dec, bet, n, E, Hv) != 0)
+            return -1;
+    }
+    const int gi = f->s->gdn_idx[l];
+    float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
+    float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
+    if (lfm_gpu_gdn_conv_silu(e->gpu, b0, ld_qkv, g_conv, L->conv_t, n, CC, c->conv_k) != 0) return -1;
+    if (lfm_gpu_gdn_l2_norm_qk(e->gpu, b0, ld_qkv, n, Hk, S, c->eps, 1.0f / sqrtf((float)S)) != 0) return -1;
+    if (lfm_gpu_gdn_recurrence(e->gpu, b0, ld_qkv, b0 + Hk * S, ld_qkv, b0 + 2 * Hk * S, ld_qkv,
+                               dec, bet, g_st, b2, DI, n, Hk, Hv, S) != 0) return -1;
+    if (lfm_gpu_gdn_norm_gate_ex(e->gpu, b2, DI, z_ptr, ld_z, L->ssm_norm,
+                                 e->ha, DI, NULL, 0, NULL, 0, n, Hv, S, c->eps, c->gdn_sigmoid_gate) != 0)
+        return -1;
+    mm_task t2[] = { { &L->out_proj, block_out, E } };
+    if (lfm_gpu_mm_q_f16_async(e->gpu, t2, 1, e->ha, DI, n) != 0) return -1;
+    return lfm_gpu_sync(e->gpu);
+}
+
+int run_q4_attn_dense_gpu(fw_t *f, const float *cur, float *block_out, float *ws) {
+    lfm_engine *e = f->e; const lfm_config *c = f->c; const lfm_layer *L = f->L;
+    const int n = f->n, E = c->n_embd, l = f->layer;
+    const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
+    const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
+    const int q_mult = c->q_gate[l] ? 2 : 1;
+    const int a = f->s->attn_idx[l];
+    const int has_idx_k = (c->indexer_kpool > 0 && L->index_k_proj.w && f->s->idx_k_raw && f->s->idx_k_pool);
+    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
+
+    if (lfm_gpu_quant_f16(e->gpu, cur, E, e->ha, E, n, E) != 0) return -1;
+    mm_task t1[4] = {
+        { &L->q, b0, q_mult * hd_l },
+        { &L->k, b1, kvd_l },
+        { &L->v, b2, kvd_l }
+    };
+    int nt1 = 3;
+    if (has_idx_k) t1[nt1++] = (mm_task){ &L->index_k_proj, ws, c->indexer_head_dim };
+    if (lfm_gpu_mm_q_f16_async(e->gpu, t1, nt1, e->ha, E, n) != 0) return -1;
+
+    float *q_ptr = b0;
+    const float *g_in = NULL;
+    int ld_gate = c->n_head;
+    if (c->q_gate[l]) {
+        if (lfm_gpu_split_q_gate(e->gpu, b0, 2 * hd_l, b3, hd_l, n, c->n_head, d_l) != 0) return -1;
+        q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
+    }
+    const int r_dim = c->rope_dim > 0 ? c->rope_dim : d_l;
+    if (lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, b2, kvd_l, L->q_norm, L->k_norm,
+                                  e->inv_freq_f32, f->s->kc[a], f->s->vc[a],
+                                  f->pos0, c->window[l], f->s->cap_a[a],
+                                  n, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim) != 0)
+        return -1;
+    float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
+    if (lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
+                           NULL, hd_l, e->ha, f->pos0, c->window[l], f->s->cap_a[a], sc,
+                           n, c->n_head, kv_l, d_l) != 0)
+        return -1;
+    mm_task t2[] = { { &L->o, block_out, E } };
+    if (lfm_gpu_mm_q_f16_async(e->gpu, t2, 1, e->ha, hd_l, n) != 0) return -1;
+    if (lfm_gpu_sync(e->gpu) != 0) return -1;
+    if (has_idx_k) ops_q4_qsa_update_kpool(f, a, ws);
+    return 0;
+}
+
 static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e; const lfm_model *m = f->m; const lfm_config *c = f->c;
     const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E;
@@ -2317,6 +2410,9 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
     }
 
     const int pr = e->prof_on, pm = n > 1 ? 1 : 0;
+    const int gpu_q4 = lfm_engine_gpu_active(e) && e->act_f16 && !e->fp16 &&
+                       e->ha_is_gpu && e->q4_buf_is_gpu && !fw_had_block(f) &&
+                       (e->gpu_mode == 2 || n >= e->gpu_min_n);
     double pt = pr ? prof_now() : 0.0;
 #define Q4PT(fld) do { if (pr) { double _n = prof_now(); e->q4_prof[pm].fld += _n - pt; pt = _n; } } while (0)
 
@@ -2340,67 +2436,82 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
         Q4PT(hc);
 
         if (c->kind[l] == L_GDN) {
-            const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
-            const int Hv = c->ssm_dt_rank, S = c->ssm_d_state;
-            ops_quant(f, cur, E, E);
-            if (L->attn_qkv_gate.w) {
-                mm_task t1[] = { { &L->attn_qkv_gate, b0, CC + DI } };
-                ops_mm(f, t1, 1);
-                for (int t = 0; t < n; t++) {
-                    memcpy(b1 + (size_t)t * DI, b0 + (size_t)t * (CC + DI) + CC, (size_t)DI * sizeof(float));
-                    if (t > 0) memmove(b0 + (size_t)t * CC, b0 + (size_t)t * (CC + DI), (size_t)CC * sizeof(float));
+            if (gpu_q4 && !f->conv_snaps && f->s->gdn_is_gpu &&
+                run_q4_gdn_gpu(f, cur, block_out) == 0) {
+                Q4PT(gdn);
+            } else {
+                const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
+                const int Hv = c->ssm_dt_rank, S = c->ssm_d_state;
+                ops_quant(f, cur, E, E);
+                if (L->attn_qkv_gate.w) {
+                    mm_task t1[] = { { &L->attn_qkv_gate, b0, CC + DI } };
+                    ops_mm(f, t1, 1);
+                    for (int t = 0; t < n; t++) {
+                        memcpy(b1 + (size_t)t * DI, b0 + (size_t)t * (CC + DI) + CC, (size_t)DI * sizeof(float));
+                        if (t > 0) memmove(b0 + (size_t)t * CC, b0 + (size_t)t * (CC + DI), (size_t)CC * sizeof(float));
+                    }
+                } else {
+                    mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
+                    ops_mm(f, t1, 2);
                 }
-            } else {
-                mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
-                ops_mm(f, t1, 2);
+                float *dec = b3, *bet = b3 + (size_t)n * Hv;
+                if (L->ssm_beta_alpha.w) {
+                    float *ba = bet + (size_t)n * Hv;
+                    mm_task tba[] = { { &L->ssm_beta_alpha, ba, 2 * Hv } };
+                    ops_mm(f, tba, 1);
+                    ops_gdn_prep_beta_alpha_proj(f, ba, dec, bet);
+                } else {
+                    ops_gdn_prep_from_norm(f, cur, E, dec, bet);
+                }
+                const int gi = f->s->gdn_idx[l];
+                float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
+                float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
+                ops_gdn_conv_silu_qk(f, b0, g_conv);
+                ops_gdn_step(f, b0, dec, bet, g_st, b2);
+                ops_gdn_norm_gate(f, b2, b1, b0);
+                ops_quant(f, b0, DI, DI);
+                mm_task t2[] = { { &L->out_proj, block_out, E } };
+                ops_mm(f, t2, 1);
+                Q4PT(gdn);
             }
-            float *dec = b3, *bet = b3 + (size_t)n * Hv;
-            if (L->ssm_beta_alpha.w) {
-                float *ba = bet + (size_t)n * Hv;
-                mm_task tba[] = { { &L->ssm_beta_alpha, ba, 2 * Hv } };
-                ops_mm(f, tba, 1);
-                ops_gdn_prep_beta_alpha_proj(f, ba, dec, bet);
-            } else {
-                ops_gdn_prep_from_norm(f, cur, E, dec, bet);
-            }
-            const int gi = f->s->gdn_idx[l];
-            float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
-            float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
-            ops_gdn_conv_silu_qk(f, b0, g_conv);
-            ops_gdn_step(f, b0, dec, bet, g_st, b2);
-            ops_gdn_norm_gate(f, b2, b1, b0);
-            ops_quant(f, b0, DI, DI);
-            mm_task t2[] = { { &L->out_proj, block_out, E } };
-            ops_mm(f, t2, 1);
-            Q4PT(gdn);
         } else {
-            const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
-            const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
-            const int q_mult = c->q_gate[l] ? 2 : 1;
-            ops_quant(f, cur, E, E);
-            mm_task t1[3] = {
-                { &L->q, b0, q_mult * hd_l },
-                { &L->k, b1, kvd_l },
-                { &L->v, b2, kvd_l }
-            };
-            ops_mm(f, t1, 3);
-            float *q_ptr = b0;
-            const float *g_in = NULL;
-            int ld_gate = c->n_head;
-            if (c->q_gate[l]) {
-                ops_split_q_gate(f, b0, b3, hd_l);
-                q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
-            }
-            ops_qk_prep(f, q_ptr, b1, b2);
-            if (c->indexer_kpool > 0) {
-                ops_q4_qsa_attention(f, cur, q_ptr, g_in, b2, ws);
+            const int a = f->kc_override ? -1 : f->s->attn_idx[l];
+            const int attn_gpu_ok = gpu_q4 && !f->conv_snaps && a >= 0 &&
+                                    f->s->kc_is_gpu && f->s->vc_is_gpu &&
+                                    f->s->kc_is_gpu[a] && f->s->vc_is_gpu[a] &&
+                                    !f->kv_readonly && f->s->kv_eb == 2 &&
+                                    (c->indexer_kpool == 0 || f->pos0 + n <= c->indexer_top_k);
+            if (attn_gpu_ok && run_q4_attn_dense_gpu(f, cur, block_out, ws) == 0) {
+                Q4PT(qsa);
             } else {
-                ops_attention_ex(f, q_ptr, g_in, ld_gate, b2);
+                const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
+                const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
+                const int q_mult = c->q_gate[l] ? 2 : 1;
+                ops_quant(f, cur, E, E);
+                mm_task t1[3] = {
+                    { &L->q, b0, q_mult * hd_l },
+                    { &L->k, b1, kvd_l },
+                    { &L->v, b2, kvd_l }
+                };
+                ops_mm(f, t1, 3);
+                float *q_ptr = b0;
+                const float *g_in = NULL;
+                int ld_gate = c->n_head;
+                if (c->q_gate[l]) {
+                    ops_split_q_gate(f, b0, b3, hd_l);
+                    q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
+                }
+                ops_qk_prep(f, q_ptr, b1, b2);
+                if (c->indexer_kpool > 0) {
+                    ops_q4_qsa_attention(f, cur, q_ptr, g_in, b2, ws);
+                } else {
+                    ops_attention_ex(f, q_ptr, g_in, ld_gate, b2);
+                }
+                ops_quant(f, b2, hd_l, hd_l);
+                mm_task t2[] = { { &L->o, block_out, E } };
+                ops_mm(f, t2, 1);
+                Q4PT(qsa);
             }
-            ops_quant(f, b2, hd_l, hd_l);
-            mm_task t2[] = { { &L->o, block_out, E } };
-            ops_mm(f, t2, 1);
-            Q4PT(qsa);
         }
 
         ops_q4_hc_combine(f, res_hc, block_out, inject);

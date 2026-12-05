@@ -249,6 +249,9 @@ void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
                    float *mixed_out, float *inject_out, float *ws);
 void ops_q4_hc_combine(fw_t *f, float *res_hc, const float *block_out, const float *inject);
 void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws);
+int run_q4_gdn_gpu(fw_t *f, const float *cur, float *block_out);
+int run_q4_attn_dense_gpu(fw_t *f, const float *cur, float *block_out, float *ws);
+void ops_q4_qsa_update_kpool(fw_t *f, int a, const float *idx_k);
 void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float *gate,
                           float *out, float *ws);
 void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws);

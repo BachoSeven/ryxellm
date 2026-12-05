@@ -3980,11 +3980,225 @@ void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws) {
     }
 }
 
+void ops_q4_qsa_update_kpool(fw_t *f, int a, const float *idx_k) {
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int n = f->n, KP = c->indexer_kpool, ID = c->indexer_head_dim;
+    const int D = lfm_layer_head_dim(c, f->layer);
+    const int r_dim = c->rope_dim > 0 ? c->rope_dim : D;
+    const double *ifreq = f->ifreq_override ? f->ifreq_override : f->e->inv_freq;
+    float *k_raw_cache  = f->idx_k_raw_override  ? f->idx_k_raw_override  : (a >= 0 && f->s->idx_k_raw  ? f->s->idx_k_raw[a]  : NULL);
+    float *k_pool_cache = f->idx_k_pool_override ? f->idx_k_pool_override : (a >= 0 && f->s->idx_k_pool ? f->s->idx_k_pool[a] : NULL);
+    if (!k_raw_cache || !k_pool_cache || KP <= 0) return;
+
+    const float inv_kp = 1.0f / (float)KP;
+    for (int t = 0; t < n; t++) {
+        const int p = f->pos0 + t;
+        memcpy(k_raw_cache + (size_t)p * ID, idx_k + (size_t)t * ID, (size_t)ID * sizeof(float));
+        if ((p + 1) % KP == 0) {
+            const int b = p / KP;
+            float *dst = k_pool_cache + (size_t)b * ID;
+            memset(dst, 0, (size_t)ID * sizeof(float));
+            for (int m = 0; m < KP; m++) {
+                const float *kr = k_raw_cache + (size_t)(b * KP + m) * ID;
+                for (int i = 0; i < ID; i++) dst[i] += kr[i];
+            }
+            for (int i = 0; i < ID; i++) dst[i] *= inv_kp;
+            rmsnorm(dst, L->index_k_norm, dst, ID, c->eps);
+            q4_rope_vec(dst, ID, r_dim, b * KP, ifreq);
+        }
+    }
+}
+
+typedef struct {
+    const fw_t *f;
+    const float *q;
+    const float *gate;
+    float *out;
+    float *idx_q;
+    const float *k_pool_cache;
+    const void *kc;
+    const void *vc;
+    const double *ifreq;
+    int *sel_all;
+    int *n_sel_arr;
+    float *scores_all;
+    int *pids_all;
+    size_t max_sel_per_tok;
+    int max_full_p;
+    int n_top_pool;
+    int r_dim;
+    int eb;
+    float scale;
+    float idx_scale;
+} qsa_sparse_j_t;
+
+static void qsa_select_tok(const qsa_sparse_j_t *j, int t, int *sel_pos, int *n_sel_out,
+                           float *scores, int *pool_ids) {
+    const fw_t *f = j->f;
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int KP = c->indexer_kpool, ID = c->indexer_head_dim, IH = c->indexer_n_head;
+    const int p = f->pos0 + t;
+    const int n_full_p = (p + 1) / KP;
+    const int tail_start = n_full_p * KP;
+    int n_sel = 0;
+
+    if (p + 1 <= c->indexer_top_k) {
+        for (int kp = 0; kp <= p; kp++) sel_pos[n_sel++] = kp;
+        *n_sel_out = n_sel;
+        return;
+    }
+
+    float *iq_t = j->idx_q + (size_t)t * IH * ID;
+    for (int h = 0; h < IH; h++) {
+        rmsnorm(iq_t + (size_t)h * ID, L->index_q_norm, iq_t + (size_t)h * ID, ID, c->eps);
+        q4_rope_vec(iq_t + (size_t)h * ID, ID, j->r_dim, p, j->ifreq);
+    }
+    for (int b = 0; b < n_full_p; b++) {
+        const float *kp_v = j->k_pool_cache + (size_t)b * ID;
+        float sc = 0.0f;
+        for (int h = 0; h < IH; h++) {
+            const float *qh = iq_t + (size_t)h * ID;
+            float d = 0.0f;
+            int i = 0;
+#if defined(__AVX2__)
+            __m256 vd = _mm256_setzero_ps();
+            for (; i + 8 <= ID; i += 8)
+                vd = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i), _mm256_loadu_ps(kp_v + i), vd);
+            d = hsum256_ps(vd);
+#endif
+            for (; i < ID; i++) d += qh[i] * kp_v[i];
+            if (d > 0.0f) sc += d;
+        }
+        scores[b] = sc * j->idx_scale;
+        pool_ids[b] = b;
+    }
+    int take_p = j->n_top_pool < n_full_p ? j->n_top_pool : n_full_p;
+    for (int k = 0; k < take_p; k++) {
+        int best = k;
+        for (int b = k + 1; b < n_full_p; b++) {
+            if (scores[pool_ids[b]] > scores[pool_ids[best]]) best = b;
+        }
+        int tmp = pool_ids[k]; pool_ids[k] = pool_ids[best]; pool_ids[best] = tmp;
+        int b_id = pool_ids[k];
+        for (int m = 0; m < KP; m++) sel_pos[n_sel++] = b_id * KP + m;
+    }
+    for (int kp = tail_start; kp <= p; kp++) sel_pos[n_sel++] = kp;
+    *n_sel_out = n_sel;
+}
+
+static void qsa_mha_one(const qsa_sparse_j_t *j, int t, int h, const int *sel_pos, int n_sel) {
+    const lfm_config *c = j->f->c;
+    const int H = c->n_head, KV = lfm_layer_kv_head(c, j->f->layer);
+    const int D = lfm_layer_head_dim(c, j->f->layer);
+    const int gqa = H / KV, kvh = h / gqa;
+    const size_t kvd = (size_t)KV * D;
+    const float *qp = j->q + ((size_t)t * H + h) * D;
+    const float *gp = j->gate + (size_t)t * (2 * H * D) + (size_t)(2 * h + 1) * D;
+    float *op = j->out + ((size_t)t * H + h) * D;
+    memset(op, 0, (size_t)D * sizeof(float));
+    float m_val = -INFINITY, l_val = 0.0f;
+
+    for (int si = 0; si < n_sel; si++) {
+        const int kp = sel_pos[si];
+        float sc = 0.0f;
+        if (j->eb == 2) {
+            const uint16_t *k_ptr = (const uint16_t *)j->kc + (size_t)kp * kvd + (size_t)kvh * D;
+            int d = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+            __m256 vsum = _mm256_setzero_ps();
+            for (; d + 8 <= D; d += 8) {
+                __m256 vk = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k_ptr + d)));
+                vsum = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d), vk, vsum);
+            }
+            sc = hsum256_ps(vsum);
+#endif
+            for (; d < D; d++) sc += qp[d] * lf_f16_to_f32(k_ptr[d]);
+        } else {
+            const float *k_ptr = (const float *)j->kc + (size_t)kp * kvd + (size_t)kvh * D;
+            int d = 0;
+#if defined(__AVX2__)
+            __m256 vsum = _mm256_setzero_ps();
+            for (; d + 8 <= D; d += 8)
+                vsum = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d), _mm256_loadu_ps(k_ptr + d), vsum);
+            sc = hsum256_ps(vsum);
+#endif
+            for (; d < D; d++) sc += qp[d] * k_ptr[d];
+        }
+        sc *= j->scale;
+        float m_new = sc > m_val ? sc : m_val;
+        float alpha = m_val == -INFINITY ? 0.0f : expf(m_val - m_new);
+        float w = expf(sc - m_new);
+        l_val = l_val * alpha + w;
+        if (j->eb == 2) {
+            const uint16_t *v_ptr = (const uint16_t *)j->vc + (size_t)kp * kvd + (size_t)kvh * D;
+            int d = 0;
+#if defined(__F16C__) && defined(__AVX2__)
+            __m256 valpha = _mm256_set1_ps(alpha), vw = _mm256_set1_ps(w);
+            for (; d + 8 <= D; d += 8) {
+                __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v_ptr + d)));
+                __m256 vo = _mm256_mul_ps(_mm256_loadu_ps(op + d), valpha);
+                _mm256_storeu_ps(op + d, _mm256_fmadd_ps(vw, vv, vo));
+            }
+#endif
+            for (; d < D; d++) op[d] = op[d] * alpha + w * lf_f16_to_f32(v_ptr[d]);
+        } else {
+            const float *v_ptr = (const float *)j->vc + (size_t)kp * kvd + (size_t)kvh * D;
+            int d = 0;
+#if defined(__AVX2__)
+            __m256 valpha = _mm256_set1_ps(alpha), vw = _mm256_set1_ps(w);
+            for (; d + 8 <= D; d += 8) {
+                __m256 vo = _mm256_mul_ps(_mm256_loadu_ps(op + d), valpha);
+                _mm256_storeu_ps(op + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(v_ptr + d), vo));
+            }
+#endif
+            for (; d < D; d++) op[d] = op[d] * alpha + w * v_ptr[d];
+        }
+        m_val = m_new;
+    }
+    const float inv_l = l_val > 0.0f ? 1.0f / l_val : 0.0f;
+    for (int d = 0; d < D; d++) op[d] = (op[d] * inv_l) * q4_sigmoid(gp[d]);
+}
+
+static void qsa_select_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    const qsa_sparse_j_t *j = ctx;
+    const int n = j->f->n;
+    int lo, hi;
+    while (pool_next(j->f->e->pool, n, 1, &lo, &hi)) {
+        for (int t = lo; t < hi; t++) {
+            qsa_select_tok(j, t,
+                           j->sel_all + (size_t)t * j->max_sel_per_tok,
+                           &j->n_sel_arr[t],
+                           j->scores_all + (size_t)t * j->max_full_p,
+                           j->pids_all + (size_t)t * j->max_full_p);
+        }
+    }
+}
+
+static void qsa_mha_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    const qsa_sparse_j_t *j = ctx;
+    const int n = j->f->n, H = j->f->c->n_head;
+    const int total = n * H;
+    int lo, hi;
+    while (pool_next(j->f->e->pool, total, 1, &lo, &hi)) {
+        for (int idx = lo; idx < hi; idx++) {
+            int t = idx / H;
+            int h = idx - t * H;
+            qsa_mha_one(j, t, h,
+                        j->sel_all + (size_t)t * j->max_sel_per_tok,
+                        j->n_sel_arr[t]);
+        }
+    }
+}
+
 void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float *gate,
                           float *out, float *ws) {
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
-    const int n = f->n, E = c->n_embd, H = c->n_head, KV = lfm_layer_kv_head(c, f->layer);
+    const int n = f->n, E = c->n_embd, H = c->n_head;
     const int D = lfm_layer_head_dim(c, f->layer);
     const int a = f->kc_override ? -1 : f->s->attn_idx[f->layer];
     const int KP = c->indexer_kpool, ID = c->indexer_head_dim, IH = c->indexer_n_head;
@@ -3999,23 +4213,7 @@ void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float
         ops_quant(f, cur, E, E);
         mm_task t1[] = { { &L->index_q_proj, idx_q, IH * ID }, { &L->index_k_proj, idx_k, ID } };
         ops_mm(f, t1, 2);
-        for (int t = 0; t < n; t++) {
-            const int p = f->pos0 + t;
-            memcpy(k_raw_cache + (size_t)p * ID, idx_k + (size_t)t * ID, (size_t)ID * sizeof(float));
-            if ((p + 1) % KP == 0) {
-                const int b = p / KP;
-                float *dst = k_pool_cache + (size_t)b * ID;
-                memset(dst, 0, (size_t)ID * sizeof(float));
-                for (int m = 0; m < KP; m++) {
-                    const float *kr = k_raw_cache + (size_t)(b * KP + m) * ID;
-                    for (int i = 0; i < ID; i++) dst[i] += kr[i];
-                }
-                const float inv_kp = 1.0f / (float)KP;
-                for (int i = 0; i < ID; i++) dst[i] *= inv_kp;
-                rmsnorm(dst, L->index_k_norm, dst, ID, c->eps);
-                q4_rope_vec(dst, ID, r_dim, b * KP, ifreq);
-            }
-        }
+        ops_q4_qsa_update_kpool(f, a, idx_k);
 
         int need_sparse = (f->pos0 + n) > c->indexer_top_k;
         if (!need_sparse) {
@@ -4026,93 +4224,61 @@ void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float
         const float scale = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)D);
         const float idx_scale = 1.0f / sqrtf((float)ID);
         const int n_top_pool = c->indexer_top_k / KP;
-        const int gqa = H / KV;
-        const size_t kvd = (size_t)KV * D;
         const void *kc = f->kc_override ? f->kc_override : f->s->kc[a];
         const void *vc = f->vc_override ? f->vc_override : f->s->vc[a];
         const int eb = f->s->kv_eb;
 
-        for (int t = 0; t < n; t++) {
-            const int p = f->pos0 + t;
-            const int n_full_p = (p + 1) / KP;
-            const int tail_start = n_full_p * KP;
-            const int tail_n = (p + 1) - tail_start;
-
-            /* Build selected KV position list for token t */
-            int max_sel = (n_full_p * KP <= c->indexer_top_k ? n_full_p * KP : c->indexer_top_k) + tail_n;
+        if (n == 1) {
             int *sel_pos = (int *)(idx_k + (size_t)n * ID);
+            int max_sel = c->indexer_top_k + KP;
+            float *scores = (float *)(sel_pos + max_sel);
+            int max_full_p = (f->pos0 + 1) / KP;
+            int *pool_ids = (int *)(scores + max_full_p);
             int n_sel = 0;
-            if (p + 1 <= c->indexer_top_k) {
-                for (int kp = 0; kp <= p; kp++) sel_pos[n_sel++] = kp;
+            qsa_sparse_j_t j = {
+                f, q, gate, out, idx_q, k_pool_cache, kc, vc, ifreq,
+                sel_pos, &n_sel, scores, pool_ids, (size_t)max_sel, max_full_p,
+                n_top_pool, r_dim, eb, scale, idx_scale
+            };
+            qsa_select_tok(&j, 0, sel_pos, &n_sel, scores, pool_ids);
+            if (pool_size(f->e->pool) > 1 && H >= 4) {
+                pool_run(f->e->pool, qsa_mha_job, &j);
             } else {
-                float *iq_t = idx_q + (size_t)t * IH * ID;
-                for (int h = 0; h < IH; h++) {
-                    rmsnorm(iq_t + (size_t)h * ID, L->index_q_norm, iq_t + (size_t)h * ID, ID, c->eps);
-                    q4_rope_vec(iq_t + (size_t)h * ID, ID, r_dim, p, ifreq);
-                }
-                float *scores = (float *)(sel_pos + max_sel);
-                int *pool_ids = (int *)(scores + n_full_p);
-                for (int b = 0; b < n_full_p; b++) {
-                    const float *kp_v = k_pool_cache + (size_t)b * ID;
-                    float sc = 0.0f;
-                    for (int h = 0; h < IH; h++) {
-                        const float *qh = iq_t + (size_t)h * ID;
-                        float d = 0.0f;
-                        for (int i = 0; i < ID; i++) d += qh[i] * kp_v[i];
-                        if (d > 0.0f) sc += d;
-                    }
-                    scores[b] = sc * idx_scale;
-                    pool_ids[b] = b;
-                }
-                int take_p = n_top_pool < n_full_p ? n_top_pool : n_full_p;
-                for (int k = 0; k < take_p; k++) {
-                    int best = k;
-                    for (int b = k + 1; b < n_full_p; b++) {
-                        if (scores[pool_ids[b]] > scores[pool_ids[best]]) best = b;
-                    }
-                    int tmp = pool_ids[k]; pool_ids[k] = pool_ids[best]; pool_ids[best] = tmp;
-                    int b_id = pool_ids[k];
-                    for (int m = 0; m < KP; m++) sel_pos[n_sel++] = b_id * KP + m;
-                }
-                for (int kp = tail_start; kp <= p; kp++) sel_pos[n_sel++] = kp;
+                for (int h = 0; h < H; h++) qsa_mha_one(&j, 0, h, sel_pos, n_sel);
             }
+            return;
+        }
 
-            /* Online-softmax MHA over sel_pos[0..n_sel-1] */
-            for (int h = 0; h < H; h++) {
-                const int kvh = h / gqa;
-                const float *qp = q + ((size_t)t * H + h) * D;
-                const float *gp = gate + (size_t)t * (2 * H * D) + (size_t)(2 * h + 1) * D;
-                float *op = out + ((size_t)t * H + h) * D;
-                memset(op, 0, (size_t)D * sizeof(float));
-                float m_val = -INFINITY, l_val = 0.0f;
-                for (int si = 0; si < n_sel; si++) {
-                    const int kp = sel_pos[si];
-                    float sc = 0.0f;
-                    if (eb == 2) {
-                        const uint16_t *k_ptr = (const uint16_t *)kc + (size_t)kp * kvd + (size_t)kvh * D;
-                        for (int d = 0; d < D; d++) sc += qp[d] * lf_f16_to_f32(k_ptr[d]);
-                    } else {
-                        const float *k_ptr = (const float *)kc + (size_t)kp * kvd + (size_t)kvh * D;
-                        for (int d = 0; d < D; d++) sc += qp[d] * k_ptr[d];
-                    }
-                    sc *= scale;
-                    float m_new = sc > m_val ? sc : m_val;
-                    float alpha = m_val == -INFINITY ? 0.0f : expf(m_val - m_new);
-                    float w = expf(sc - m_new);
-                    l_val = l_val * alpha + w;
-                    if (eb == 2) {
-                        const uint16_t *v_ptr = (const uint16_t *)vc + (size_t)kp * kvd + (size_t)kvh * D;
-                        for (int d = 0; d < D; d++) op[d] = op[d] * alpha + w * lf_f16_to_f32(v_ptr[d]);
-                    } else {
-                        const float *v_ptr = (const float *)vc + (size_t)kp * kvd + (size_t)kvh * D;
-                        for (int d = 0; d < D; d++) op[d] = op[d] * alpha + w * v_ptr[d];
-                    }
-                    m_val = m_new;
-                }
-                const float inv_l = l_val > 0.0f ? 1.0f / l_val : 0.0f;
-                for (int d = 0; d < D; d++) op[d] = (op[d] * inv_l) * q4_sigmoid(gp[d]);
+        const size_t max_sel_per_tok = (size_t)(c->indexer_top_k + KP);
+        const int max_full_p = (f->pos0 + n) / KP + 1;
+        size_t sel_bytes    = (size_t)n * max_sel_per_tok * sizeof(int);
+        size_t nsel_bytes   = (size_t)n * sizeof(int);
+        size_t scores_bytes = (size_t)n * (size_t)max_full_p * sizeof(float);
+        size_t pids_bytes   = (size_t)n * (size_t)max_full_p * sizeof(int);
+        uint8_t *scratch = malloc(sel_bytes + nsel_bytes + scores_bytes + pids_bytes);
+        if (!scratch) return;
+        int   *sel_all    = (int *)scratch;
+        int   *n_sel_arr  = (int *)(scratch + sel_bytes);
+        float *scores_all = (float *)(scratch + sel_bytes + nsel_bytes);
+        int   *pids_all   = (int *)(scratch + sel_bytes + nsel_bytes + scores_bytes);
+
+        qsa_sparse_j_t j = {
+            f, q, gate, out, idx_q, k_pool_cache, kc, vc, ifreq,
+            sel_all, n_sel_arr, scores_all, pids_all, max_sel_per_tok, max_full_p,
+            n_top_pool, r_dim, eb, scale, idx_scale
+        };
+        if (pool_size(f->e->pool) > 1) {
+            pool_run(f->e->pool, qsa_select_job, &j);
+            pool_run(f->e->pool, qsa_mha_job, &j);
+        } else {
+            for (int t = 0; t < n; t++) {
+                qsa_select_tok(&j, t, sel_all + (size_t)t * max_sel_per_tok, &n_sel_arr[t],
+                               scores_all + (size_t)t * max_full_p, pids_all + (size_t)t * max_full_p);
+                for (int h = 0; h < H; h++)
+                    qsa_mha_one(&j, t, h, sel_all + (size_t)t * max_sel_per_tok, n_sel_arr[t]);
             }
         }
+        free(scratch);
         return;
     }
     ops_attention_ex(f, q, gate, 2 * H * D, out);
