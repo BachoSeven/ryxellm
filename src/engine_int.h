@@ -79,6 +79,10 @@ struct lfm_engine {
         int calls, toks;
     } prof[2];                 /* [0] = tg (n == 1), [1] = pp (n > 1) */
     struct {
+        double hc, ple, gdn, qsa, moe_route, moe_exps, shexp, head;
+        int calls, toks;
+    } q4_prof[2];              /* Qwen4exp: [0] = tg (n == 1), [1] = pp (n > 1) */
+    struct {
         double repack, act_pack, gpu_moe;
         int calls, n_batches, n_exps;
     } ink_moe_prof;

@@ -347,7 +347,7 @@ void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
     else { e->kv_f16 = kv_f16 != 0; e->kv_f16_set = 1; }
 }
 void lfm_engine_set_profile(lfm_engine *e, int enable) { if (e) e->prof_on = enable != 0; }
-void lfm_engine_reset_profile(lfm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); memset(e->ffn_prof, 0, sizeof e->ffn_prof); memset(&e->ink_moe_prof, 0, sizeof e->ink_moe_prof); } }
+void lfm_engine_reset_profile(lfm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(e->q4_prof, 0, sizeof e->q4_prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); memset(e->ffn_prof, 0, sizeof e->ffn_prof); memset(&e->ink_moe_prof, 0, sizeof e->ink_moe_prof); } }
 void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
     if (!e || !out) return;
     fprintf(out, "  mtp phases ms: draft=%.3f verify=%.3f rollback=%.3f accept=%.3f fallback=%.3f\n",
@@ -404,6 +404,25 @@ void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
                 e->prof[m].attn_swa * inv, 100.0 * e->prof[m].attn_swa * inv / tot,
                 e->prof[m].conv * inv, e->prof[m].qk_prep * inv,
                 e->prof[m].silu_q * inv, e->prof[m].postnorm * inv);
+    }
+    for (int m = 1; m >= 0; m--) {
+        if (!e->q4_prof[m].calls) continue;
+        const double inv = 1000.0 / e->q4_prof[m].calls;
+        const double tot = (e->q4_prof[m].hc + e->q4_prof[m].ple + e->q4_prof[m].gdn +
+                            e->q4_prof[m].qsa + e->q4_prof[m].moe_route + e->q4_prof[m].moe_exps +
+                            e->q4_prof[m].shexp + e->q4_prof[m].head) * inv;
+        fprintf(out, "  profile q4 %s (%d calls, %d toks, %.2f ms/call):\n",
+                m ? "pp" : "tg", e->q4_prof[m].calls, e->q4_prof[m].toks, tot);
+        fprintf(out, "    hc=%6.2f ms (%4.1f%%)  ple=%5.2f ms (%4.1f%%)  gdn=%5.2f ms (%4.1f%%)  qsa=%5.2f ms (%4.1f%%)\n",
+                e->q4_prof[m].hc * inv, 100.0 * e->q4_prof[m].hc * inv / tot,
+                e->q4_prof[m].ple * inv, 100.0 * e->q4_prof[m].ple * inv / tot,
+                e->q4_prof[m].gdn * inv, 100.0 * e->q4_prof[m].gdn * inv / tot,
+                e->q4_prof[m].qsa * inv, 100.0 * e->q4_prof[m].qsa * inv / tot);
+        fprintf(out, "    moe_route=%5.2f ms (%4.1f%%)  moe_exps=%6.2f ms (%4.1f%%)  shexp=%5.2f ms (%4.1f%%)  head=%5.2f ms (%4.1f%%)\n",
+                e->q4_prof[m].moe_route * inv, 100.0 * e->q4_prof[m].moe_route * inv / tot,
+                e->q4_prof[m].moe_exps * inv, 100.0 * e->q4_prof[m].moe_exps * inv / tot,
+                e->q4_prof[m].shexp * inv, 100.0 * e->q4_prof[m].shexp * inv / tot,
+                e->q4_prof[m].head * inv, 100.0 * e->q4_prof[m].head * inv / tot);
     }
     if (e->ink_moe_prof.n_exps > 0) {
         const double calls = e->ink_moe_prof.calls > 0 ? (double)e->ink_moe_prof.calls : 1.0;
@@ -2212,8 +2231,8 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
     const size_t ws_qsa = (size_t)n * (c->indexer_n_head * c->indexer_head_dim + c->indexer_head_dim)
                         + (size_t)(f->pos0 + n + 64) * 3 * sizeof(float);
     const size_t ws_moe = (size_t)n * (c->n_expert + c->n_expert_used * 2 + 2 * c->n_ff_shared + E)
-                        + (size_t)c->n_ff_exp
-                        + (size_t)(c->n_ff_exp / QK + 1) * ((sizeof(block_q8) + 3) / 4);
+                        + (size_t)n * c->n_expert_used * (size_t)(c->n_ff_exp / QK + 1) * ((sizeof(block_q8) + 3) / 4)
+                        + (e->fp16 ? (size_t)n * c->n_expert_used * c->n_ff_exp : (size_t)c->n_ff_exp);
     size_t ws_max = ws_hc;
     if (ws_ple > ws_max) ws_max = ws_ple;
     if (ws_qsa > ws_max) ws_max = ws_qsa;
@@ -2240,6 +2259,10 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
             memcpy(res_hc + ((size_t)t * hc + s) * E, xp, (size_t)E * sizeof(float));
     }
 
+    const int pr = e->prof_on, pm = n > 1 ? 1 : 0;
+    double pt = pr ? prof_now() : 0.0;
+#define Q4PT(fld) do { if (pr) { double _n = prof_now(); e->q4_prof[pm].fld += _n - pt; pt = _n; } } while (0)
+
     for (int l = 0; l < c->n_layer; l++) {
         if (f->s && f->s->abort_flag &&
             (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag)))
@@ -2248,12 +2271,16 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
         f->L = L; f->layer = l;
 
         if (l == c->ple_layer) {
+            if (pr) pt = prof_now();
             ops_q4_ple(f, tok, res_hc, ws);
+            Q4PT(ple);
         }
 
+        if (pr) pt = prof_now();
         ops_q4_hc_mix(f, res_hc, L->hc_attn_norm,
                       &L->hc_attn_down_inject, &L->hc_attn_down, &L->hc_attn_inject, &L->hc_attn_up,
                       cur, inject, ws);
+        Q4PT(hc);
 
         if (c->kind[l] == L_GDN) {
             const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
@@ -2288,6 +2315,7 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
             ops_quant(f, b0, DI, DI);
             mm_task t2[] = { { &L->out_proj, block_out, E } };
             ops_mm(f, t2, 1);
+            Q4PT(gdn);
         } else {
             const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
             const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
@@ -2315,15 +2343,18 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
             ops_quant(f, b2, hd_l, hd_l);
             mm_task t2[] = { { &L->o, block_out, E } };
             ops_mm(f, t2, 1);
+            Q4PT(qsa);
         }
 
         ops_q4_hc_combine(f, res_hc, block_out, inject);
-
         ops_q4_hc_mix(f, res_hc, L->hc_ffn_norm,
                       &L->hc_ffn_down_inject, &L->hc_ffn_down, &L->hc_ffn_inject, &L->hc_ffn_up,
                       cur, inject, ws);
+        Q4PT(hc);
         ops_q4_moe(f, cur, block_out, ws);
+        if (pr) pt = prof_now();
         ops_q4_hc_combine(f, res_hc, block_out, inject);
+        Q4PT(hc);
 
         if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb)
             f->s->layer_cb(f->s->layer_cb_user, l + 1, c->n_layer);
@@ -2337,8 +2368,13 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
 
     if (f->mtp_h_out)
         memcpy(f->mtp_h_out, res_hc, (size_t)n * hc_dim * sizeof(float));
+    if (pr) pt = prof_now();
     ops_q4_hc_mix(f, res_hc, m->hc_head_norm, NULL, &m->hc_head_down, NULL, &m->hc_head_up, e->x, NULL, ws);
+    Q4PT(hc);
     if (logits) ops_head(f, logits);
+    Q4PT(head);
+    if (pr) { e->q4_prof[pm].calls++; e->q4_prof[pm].toks += n; }
+#undef Q4PT
     if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
     return 0;
 }
@@ -3564,8 +3600,8 @@ static int mtp_run_qwen4exp(lfm_session *s, const int32_t *tok, const float *h_p
         const size_t ws_qsa = (size_t)cn * (mc.indexer_n_head * mc.indexer_head_dim + mc.indexer_head_dim)
                             + (size_t)(pos0 + off + cn + 64) * 3 * sizeof(float);
         const size_t ws_moe = (size_t)cn * (mc.n_expert + mc.n_expert_used * 2 + 2 * mc.n_ff_shared + E)
-                            + (size_t)mc.n_ff_exp
-                            + (size_t)(mc.n_ff_exp / QK + 1) * ((sizeof(block_q8) + 3) / 4);
+                            + (size_t)cn * mc.n_expert_used * (size_t)(mc.n_ff_exp / QK + 1) * ((sizeof(block_q8) + 3) / 4)
+                            + (e->fp16 ? (size_t)cn * mc.n_expert_used * mc.n_ff_exp : (size_t)mc.n_ff_exp);
         size_t ws_max = ws_hc > ws_qsa ? ws_hc : ws_qsa;
         if (ws_moe > ws_max) ws_max = ws_moe;
         const size_t need_floats = (size_t)cn * (hc_dim + E + E + hc) + ws_max;
