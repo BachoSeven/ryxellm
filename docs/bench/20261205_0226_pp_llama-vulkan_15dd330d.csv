@@ -1,0 +1,11 @@
+backend,commit,model,model_file,pp_size,depth,reps,tps_median,tps_std
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,2,0,2,18.051,0.832
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,4,0,2,27.119,0.155
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,8,0,2,28.599,1.364
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,16,0,2,17.448,0.05
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,32,0,2,27.579,0.028
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,64,0,2,51.374,0.678
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,128,0,2,75.267,2.651
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,256,0,2,84.232,0.679
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,512,0,2,82.241,1.537
+llama-vulkan,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,1024,0,2,68.28,0.113

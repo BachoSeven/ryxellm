@@ -939,7 +939,7 @@ def run_tg_server_stream(
     trace_rows: list[TgTraceRow] = []
 
     try:
-        wait_for_server_health(host, port, proc, log_path, timeout_s=240.0)
+        wait_for_server_health(host, port, proc, log_path, timeout_s=600.0)
         LOG.info("%s server ready on port %d", backend.key, port)
 
         if backend.key == "lfmolith-mtp":
