@@ -15,7 +15,7 @@ Verified `Inkling-2-Mini-UD-Q4_K_XL` benchmarks (`docs/bench/inkling2_mini_q4kxl
 
 ## Qwen4-35B-A3B PP Follow-ups — `feat/qwen4exp` (2026-12-05)
 
-- [ ] Parallelize `ops_q4_ple` (`src/ops.c`, `619 ms` warm / `3.26s` cold: `16 × n` `IQ4_NL` gathers, 3× grouped RMSNorm, `ple_conv`).
+- [x] Parallelize `ops_q4_ple` (`src/ops.c`, `619 ms` warm / `3.26s` cold: `16 × n` `IQ4_NL` gathers, 3× grouped RMSNorm, `ple_conv`).
 - [ ] Offload `qwen4exp` GDN (30L, `602 ms`, `sigmoid(z)` gate) & QSA dense attention (10L, `434 ms`, `n_kv <= 2048`) to GPU (`lfm_gpu_gdn_*`, `lfm_gpu_attn_flash`) + parallelize CPU sparse QSA (`n_kv > 2048`).
 - [ ] Pipeline `hc` / `shexp` asynchronously on GPU (`401 ms`) to eliminate per-`ops_mm` `lfm_gpu_sync()` stalls.
 

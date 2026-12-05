@@ -3761,80 +3761,149 @@ void ops_q4_hc_combine(fw_t *f, float *res_hc, const float *block_out, const flo
     }
 }
 
-void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws) {
+typedef struct {
+    fw_t *f;
+    const int32_t *tok;
+    float *emb, *key, *val, *gated, *conv_in, *query, *res_hc;
+    size_t row_bytes;
+} q4_ple_j_t;
+
+static void q4_ple_embed_tok(const q4_ple_j_t *j, int t) {
+    const fw_t *f = j->f;
     const lfm_config *c = f->c;
-    const lfm_layer *L = f->L;
     const lfm_model *m = f->m;
-    const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E;
     const int n_gram = c->ple_ngram_size, per_gram = c->ple_heads_per_ngram;
     const int n_heads = c->ple_n_heads, pdim = c->ple_dim, ple_in = n_heads * pdim;
-    const int K = c->ple_conv_k, dil = n_gram, hist = (K - 1) * dil;
-
-    float *emb     = ws;
-    float *key     = emb + (size_t)n * ple_in;
-    float *val     = key + (size_t)n * hc_dim;
-    float *gated   = val + (size_t)n * E;
-    float *conv_in = gated + (size_t)n * hc_dim;
-    float *query   = conv_in + (size_t)n * hc_dim;
-
-    for (int t = 0; t < n; t++) {
-        const int p = f->pos0 + t;
-        int64_t ctx[LFM_MAX_PLE_NGRAM];
-        ctx[0] = (tok && tok[t] >= 0) ? (int64_t)tok[t] : (int64_t)c->ple_image_id;
-        int cut = 0;
-        for (int s = 1; s < n_gram; s++) {
-            int32_t prev_t = (p - s >= 0 && f->s->tok_hist) ? f->s->tok_hist[p - s] : -1;
-            if (prev_t < 0 || prev_t == c->ple_eos_id) cut = 1;
-            ctx[s] = cut ? (int64_t)c->ple_eos_id : (int64_t)prev_t;
-        }
-        float *ep = emb + (size_t)t * ple_in;
-        for (int ng = 2; ng <= n_gram; ng++) {
-            uint64_t mixed = (uint64_t)ctx[0] * c->ple_multipliers[0];
-            for (int j = 1; j < ng; j++) mixed ^= (uint64_t)ctx[j] * c->ple_multipliers[j];
-            const int base = (ng - 2) * per_gram;
-            for (int g = 0; g < per_gram; g++) {
-                const int h_i = base + g;
-                const uint32_t vsz = c->ple_head_vocab_sizes[h_i] ? c->ple_head_vocab_sizes[h_i] : 1;
-                const int64_t row = (int64_t)(mixed % vsz) + (int64_t)c->ple_head_offsets[h_i];
-                const uint8_t *src = (const uint8_t *)m->ple_tok_embd + (size_t)row * gguf_row_bytes(m->ple_tok_embd_type, pdim);
+    const int p = f->pos0 + t;
+    int64_t ctx[LFM_MAX_PLE_NGRAM];
+    ctx[0] = (j->tok && j->tok[t] >= 0) ? (int64_t)j->tok[t] : (int64_t)c->ple_image_id;
+    int cut = 0;
+    for (int s = 1; s < n_gram; s++) {
+        int32_t prev_t = (p - s >= 0 && f->s->tok_hist) ? f->s->tok_hist[p - s] : -1;
+        if (prev_t < 0 || prev_t == c->ple_eos_id) cut = 1;
+        ctx[s] = cut ? (int64_t)c->ple_eos_id : (int64_t)prev_t;
+    }
+    const uint8_t *srcs[LFM_MAX_PLE_NGRAM * 16];
+    const int can_prefetch = n_heads <= (int)(sizeof(srcs) / sizeof(srcs[0]));
+    float *ep = j->emb + (size_t)t * ple_in;
+    for (int ng = 2; ng <= n_gram; ng++) {
+        uint64_t mixed = (uint64_t)ctx[0] * c->ple_multipliers[0];
+        for (int k = 1; k < ng; k++) mixed ^= (uint64_t)ctx[k] * c->ple_multipliers[k];
+        const int base = (ng - 2) * per_gram;
+        for (int g = 0; g < per_gram; g++) {
+            const int h_i = base + g;
+            const uint32_t vsz = c->ple_head_vocab_sizes[h_i] ? c->ple_head_vocab_sizes[h_i] : 1;
+            const int64_t row = (int64_t)(mixed % vsz) + (int64_t)c->ple_head_offsets[h_i];
+            const uint8_t *src = (const uint8_t *)m->ple_tok_embd + (size_t)row * j->row_bytes;
+            if (can_prefetch) {
+                srcs[h_i] = src;
+#if defined(__AVX2__)
+                _mm_prefetch((const char *)src, _MM_HINT_T0);
+#endif
+            } else {
                 dequant_row_iq4_nl((const block_iq4_nl *)src, ep + (size_t)h_i * pdim, pdim);
             }
         }
     }
-
-    ops_quant(f, emb, ple_in, ple_in);
-    mm_task t1[] = { { &L->ple_key, key, hc_dim }, { &L->ple_val, val, E } };
-    ops_mm(f, t1, 2);
-
-    const float inv_sqE = 1.0f / sqrtf((float)E);
-    for (int t = 0; t < n; t++) {
-        const float *vp = val + (size_t)t * E;
-        for (int s = 0; s < hc; s++) {
-            float *kp = key   + ((size_t)t * hc + s) * E;
-            float *qp = query + ((size_t)t * hc + s) * E;
-            rmsnorm(kp, L->ple_norm_key + (size_t)s * E, kp, E, c->eps);
-            rmsnorm(res_hc + ((size_t)t * hc + s) * E, L->ple_norm_query + (size_t)s * E, qp, E, c->eps);
-            float dot = 0.0f;
-            for (int i = 0; i < E; i++) dot += kp[i] * qp[i];
-            dot *= inv_sqE;
-            float sgn = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);
-            float gate = q4_sigmoid(sgn * sqrtf(fmaxf(fabsf(dot), 1e-6f)));
-            float *gp = gated + ((size_t)t * hc + s) * E;
-            for (int i = 0; i < E; i++) gp[i] = vp[i] * gate;
-            rmsnorm(gp, L->ple_norm_conv + (size_t)s * E, conv_in + ((size_t)t * hc + s) * E, E, c->eps);
-        }
+    if (can_prefetch) {
+        for (int h_i = 0; h_i < n_heads; h_i++)
+            dequant_row_iq4_nl((const block_iq4_nl *)srcs[h_i], ep + (size_t)h_i * pdim, pdim);
     }
+}
 
+static void q4_ple_embed_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    const q4_ple_j_t *j = ctx;
+    int lo, hi;
+    while (pool_next(j->f->e->pool, j->f->n, 2, &lo, &hi)) {
+        for (int t = lo; t < hi; t++) q4_ple_embed_tok(j, t);
+    }
+}
+
+static void q4_ple_gate_tok(const q4_ple_j_t *j, int t, float inv_sqE) {
+    const lfm_config *c = j->f->c;
+    const lfm_layer *L = j->f->L;
+    const int E = c->n_embd, hc = c->hc_count;
+    const float *vp = j->val + (size_t)t * E;
+    for (int s = 0; s < hc; s++) {
+        float *kp = j->key   + ((size_t)t * hc + s) * E;
+        float *qp = j->query + ((size_t)t * hc + s) * E;
+        rmsnorm(kp, L->ple_norm_key + (size_t)s * E, kp, E, c->eps);
+        rmsnorm(j->res_hc + ((size_t)t * hc + s) * E, L->ple_norm_query + (size_t)s * E, qp, E, c->eps);
+        float dot = 0.0f;
+        int i = 0;
+#if defined(__AVX2__)
+        __m256 acc = _mm256_setzero_ps();
+        for (; i + 8 <= E; i += 8)
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(kp + i), _mm256_loadu_ps(qp + i), acc);
+        dot = hsum256_ps(acc);
+#endif
+        for (; i < E; i++) dot += kp[i] * qp[i];
+        dot *= inv_sqE;
+        float sgn = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);
+        float gate = q4_sigmoid(sgn * sqrtf(fmaxf(fabsf(dot), 1e-6f)));
+        float *gp = j->gated + ((size_t)t * hc + s) * E;
+        i = 0;
+#if defined(__AVX2__)
+        __m256 vg = _mm256_set1_ps(gate);
+        for (; i + 8 <= E; i += 8)
+            _mm256_storeu_ps(gp + i, _mm256_mul_ps(_mm256_loadu_ps(vp + i), vg));
+#endif
+        for (; i < E; i++) gp[i] = vp[i] * gate;
+        rmsnorm(gp, L->ple_norm_conv + (size_t)s * E, j->conv_in + ((size_t)t * hc + s) * E, E, c->eps);
+    }
+}
+
+static void q4_ple_gate_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    const q4_ple_j_t *j = ctx;
+    const float inv_sqE = 1.0f / sqrtf((float)j->f->c->n_embd);
+    int lo, hi;
+    while (pool_next(j->f->e->pool, j->f->n, 4, &lo, &hi)) {
+        for (int t = lo; t < hi; t++) q4_ple_gate_tok(j, t, inv_sqE);
+    }
+}
+
+static void q4_ple_conv_range(const q4_ple_j_t *j, int ch_lo, int ch_hi) {
+    const fw_t *f = j->f;
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int n = f->n, hc_dim = c->hc_count * c->n_embd;
+    const int K = c->ple_conv_k, dil = c->ple_ngram_size, hist = (K - 1) * dil;
     float *st = f->s->ple_conv; /* [hist][hc_dim] */
+
     for (int t = 0; t < n; t++) {
-        const float *gp = gated + (size_t)t * hc_dim;
-        float *rp = res_hc + (size_t)t * hc_dim;
-        for (int ch = 0; ch < hc_dim; ch++) {
+        const float *gp = j->gated + (size_t)t * hc_dim;
+        float *rp = j->res_hc + (size_t)t * hc_dim;
+        int ch = ch_lo;
+#if defined(__AVX2__)
+        if (K == 4) {
+            const int st0 = t - 3 * dil, st1 = t - 2 * dil, st2 = t - dil, st3 = t;
+            const float *s0 = (st0 >= 0) ? j->conv_in + (size_t)st0 * hc_dim : st + (size_t)(hist + st0) * hc_dim;
+            const float *s1 = (st1 >= 0) ? j->conv_in + (size_t)st1 * hc_dim : st + (size_t)(hist + st1) * hc_dim;
+            const float *s2 = (st2 >= 0) ? j->conv_in + (size_t)st2 * hc_dim : st + (size_t)(hist + st2) * hc_dim;
+            const float *s3 = j->conv_in + (size_t)st3 * hc_dim;
+            for (; ch + 8 <= ch_hi; ch += 8) {
+                const float *w = L->ple_conv + (size_t)ch * 4;
+                __m256 vw0 = _mm256_set_ps(w[28], w[24], w[20], w[16], w[12], w[8], w[4], w[0]);
+                __m256 vw1 = _mm256_set_ps(w[29], w[25], w[21], w[17], w[13], w[9], w[5], w[1]);
+                __m256 vw2 = _mm256_set_ps(w[30], w[26], w[22], w[18], w[14], w[10], w[6], w[2]);
+                __m256 vw3 = _mm256_set_ps(w[31], w[27], w[23], w[19], w[15], w[11], w[7], w[3]);
+                __m256 vsum = _mm256_mul_ps(vw0, _mm256_loadu_ps(s0 + ch));
+                vsum = _mm256_fmadd_ps(vw1, _mm256_loadu_ps(s1 + ch), vsum);
+                vsum = _mm256_fmadd_ps(vw2, _mm256_loadu_ps(s2 + ch), vsum);
+                vsum = _mm256_fmadd_ps(vw3, _mm256_loadu_ps(s3 + ch), vsum);
+                __m256 vres = _mm256_add_ps(_mm256_loadu_ps(gp + ch), silu256_ps(vsum));
+                _mm256_storeu_ps(rp + ch, _mm256_add_ps(_mm256_loadu_ps(rp + ch), vres));
+            }
+        }
+#endif
+        for (; ch < ch_hi; ch++) {
             float sum = 0.0f;
             const float *w = L->ple_conv + (size_t)ch * K;
             for (int k = 0; k < K; k++) {
                 int src_t = t - (K - 1 - k) * dil;
-                float xv = (src_t >= 0) ? conv_in[(size_t)src_t * hc_dim + ch]
+                float xv = (src_t >= 0) ? j->conv_in[(size_t)src_t * hc_dim + ch]
                                         : st[(size_t)(hist + src_t) * hc_dim + ch];
                 sum += w[k] * xv;
             }
@@ -3843,12 +3912,71 @@ void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws) {
     }
 
     if (hist > 0) {
+        const size_t span = (size_t)(ch_hi - ch_lo) * sizeof(float);
         if (n >= hist) {
-            memcpy(st, conv_in + (size_t)(n - hist) * hc_dim, (size_t)hist * hc_dim * sizeof(float));
+            for (int h = 0; h < hist; h++) {
+                memcpy(st + (size_t)h * hc_dim + ch_lo,
+                       j->conv_in + (size_t)(n - hist + h) * hc_dim + ch_lo, span);
+            }
         } else {
-            memmove(st, st + (size_t)n * hc_dim, (size_t)(hist - n) * hc_dim * sizeof(float));
-            memcpy(st + (size_t)(hist - n) * hc_dim, conv_in, (size_t)n * hc_dim * sizeof(float));
+            for (int h = 0; h < hist - n; h++) {
+                memcpy(st + (size_t)h * hc_dim + ch_lo,
+                       st + (size_t)(h + n) * hc_dim + ch_lo, span);
+            }
+            for (int h = 0; h < n; h++) {
+                memcpy(st + (size_t)(hist - n + h) * hc_dim + ch_lo,
+                       j->conv_in + (size_t)h * hc_dim + ch_lo, span);
+            }
         }
+    }
+}
+
+static void q4_ple_conv_job(void *ctx, int tid, int nth) {
+    (void)tid; (void)nth;
+    const q4_ple_j_t *j = ctx;
+    const int hc_dim = j->f->c->hc_count * j->f->c->n_embd;
+    int ch_lo, ch_hi;
+    while (pool_next(j->f->e->pool, hc_dim, 256, &ch_lo, &ch_hi))
+        q4_ple_conv_range(j, ch_lo, ch_hi);
+}
+
+void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws) {
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const lfm_model *m = f->m;
+    const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E;
+    const int ple_in = c->ple_n_heads * c->ple_dim;
+    const int par = (n > 1 && pool_size(f->e->pool) > 1);
+
+    float *emb     = ws;
+    float *key     = emb + (size_t)n * ple_in;
+    float *val     = key + (size_t)n * hc_dim;
+    float *gated   = val + (size_t)n * E;
+    float *conv_in = gated + (size_t)n * hc_dim;
+    float *query   = conv_in + (size_t)n * hc_dim;
+
+    q4_ple_j_t j = {
+        f, tok, emb, key, val, gated, conv_in, query, res_hc,
+        gguf_row_bytes(m->ple_tok_embd_type, c->ple_dim)
+    };
+
+    if (par) {
+        pool_run(f->e->pool, q4_ple_embed_job, &j);
+    } else {
+        for (int t = 0; t < n; t++) q4_ple_embed_tok(&j, t);
+    }
+
+    ops_quant(f, emb, ple_in, ple_in);
+    mm_task t1[] = { { &L->ple_key, key, hc_dim }, { &L->ple_val, val, E } };
+    ops_mm(f, t1, 2);
+
+    if (par) {
+        pool_run(f->e->pool, q4_ple_gate_job, &j);
+        pool_run(f->e->pool, q4_ple_conv_job, &j);
+    } else {
+        const float inv_sqE = 1.0f / sqrtf((float)E);
+        for (int t = 0; t < n; t++) q4_ple_gate_tok(&j, t, inv_sqE);
+        q4_ple_conv_range(&j, 0, hc_dim);
     }
 }
 
