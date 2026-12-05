@@ -112,6 +112,8 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_gdn_rec;
     ze_kernel_handle_t krn_gdn_norm;
     ze_kernel_handle_t krn_q4_f16_64;
+    ze_kernel_handle_t krn_q4_1_f16_8;
+    ze_kernel_handle_t krn_q4_1_f16_16;
     ze_kernel_handle_t krn_q4_1_f16_64;
     ze_kernel_handle_t krn_q5_k_f16_64;
     ze_kernel_handle_t krn_q8_f16_8;
@@ -127,6 +129,8 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_fused_add_rmsnorm_f32;
     ze_kernel_handle_t krn_silu_mul_f32;
     ze_kernel_handle_t krn_gdn_prep_f32;
+    ze_kernel_handle_t krn_iq4_nl_f16_8;
+    ze_kernel_handle_t krn_iq4_nl_f16_16;
     ze_kernel_handle_t krn_iq4_nl_f16_64;
     ze_kernel_handle_t krn_nvfp4_f16_8;
     ze_kernel_handle_t krn_nvfp4_f16_16;
@@ -337,6 +341,8 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_q4_gate_up_act_8,    "gemm_q4_gate_up_act_slm8" },
         { &g->krn_q4_gate_up_act_64,   "gemm_q4_gate_up_act_slm64" },
         { &g->krn_q4_f16_64,           "gemm_q4_f16_xmx_slm64" },
+        { &g->krn_q4_1_f16_8,          "gemm_q4_1_f16_xmx_slm8" },
+        { &g->krn_q4_1_f16_16,         "gemm_q4_1_f16_xmx_slm16" },
         { &g->krn_q4_1_f16_64,         "gemm_q4_1_f16_xmx_slm64" },
         { &g->krn_q5_k_f16_64,         "gemm_q5_k_f16_xmx_slm64" },
         { &g->krn_q8_f16_8,            "gemm_q8_f16_xmx_slm8" },
@@ -352,6 +358,8 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_fused_add_rmsnorm_f32, "fused_add_rmsnorm_f32" },
         { &g->krn_silu_mul_f32,        "silu_mul_to_f32" },
         { &g->krn_gdn_prep_f32,        "gdn_prep_alpha_beta_f32" },
+        { &g->krn_iq4_nl_f16_8,        "gemm_iq4_nl_f16_xmx_slm8" },
+        { &g->krn_iq4_nl_f16_16,       "gemm_iq4_nl_f16_xmx_slm16" },
         { &g->krn_iq4_nl_f16_64,       "gemm_iq4_nl_f16_xmx_slm64" },
         { &g->krn_nvfp4_f16_8,         "gemm_nvfp4_f16_xmx_slm8" },
         { &g->krn_nvfp4_f16_16,        "gemm_nvfp4_f16_xmx_slm16" },
@@ -492,7 +500,9 @@ lfm_gpu *lfm_gpu_new(void) {
                        extra_krns[i].dst == &g->krn_ink_moe_plan) ? 256 :
                       (extra_krns[i].dst == &g->krn_ink_clip_tau ||
                        extra_krns[i].dst == &g->krn_ink_kv_store ||
+                       extra_krns[i].dst == &g->krn_q4_1_f16_8 ||
                        extra_krns[i].dst == &g->krn_q8_f16_8 ||
+                       extra_krns[i].dst == &g->krn_iq4_nl_f16_8 ||
                        extra_krns[i].dst == &g->krn_nvfp4_f16_8 ||
                        extra_krns[i].dst == &g->krn_nvfp4_f16_grouped_8 ||
                        extra_krns[i].dst == &g->krn_q8_f16_grouped_8) ? 32 : 64;
@@ -591,6 +601,8 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_gdn_rec)        g_ze.KernelDestroy(g->krn_gdn_rec);
     if (g->krn_gdn_norm)       g_ze.KernelDestroy(g->krn_gdn_norm);
     if (g->krn_q4_f16_64)      g_ze.KernelDestroy(g->krn_q4_f16_64);
+    if (g->krn_q4_1_f16_8)     g_ze.KernelDestroy(g->krn_q4_1_f16_8);
+    if (g->krn_q4_1_f16_16)    g_ze.KernelDestroy(g->krn_q4_1_f16_16);
     if (g->krn_q4_1_f16_64)    g_ze.KernelDestroy(g->krn_q4_1_f16_64);
     if (g->krn_q5_k_f16_64)    g_ze.KernelDestroy(g->krn_q5_k_f16_64);
     if (g->krn_q8_f16_8)       g_ze.KernelDestroy(g->krn_q8_f16_8);
@@ -606,6 +618,8 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_fused_add_rmsnorm_f32) g_ze.KernelDestroy(g->krn_fused_add_rmsnorm_f32);
     if (g->krn_silu_mul_f32)   g_ze.KernelDestroy(g->krn_silu_mul_f32);
     if (g->krn_gdn_prep_f32)   g_ze.KernelDestroy(g->krn_gdn_prep_f32);
+    if (g->krn_iq4_nl_f16_8)   g_ze.KernelDestroy(g->krn_iq4_nl_f16_8);
+    if (g->krn_iq4_nl_f16_16)  g_ze.KernelDestroy(g->krn_iq4_nl_f16_16);
     if (g->krn_iq4_nl_f16_64)  g_ze.KernelDestroy(g->krn_iq4_nl_f16_64);
     if (g->krn_nvfp4_f16_8)    g_ze.KernelDestroy(g->krn_nvfp4_f16_8);
     if (g->krn_nvfp4_f16_16)   g_ze.KernelDestroy(g->krn_nvfp4_f16_16);
@@ -736,7 +750,7 @@ static int gpu_mm_same_type(lfm_gpu *g, const mm_task *tasks, int n_tasks,
         else if (n_tok <= 16) { krn = g->krn_q8_16; rtile = 128; ttile = 16; }
         else if (n_tok <= 32) { krn = g->krn_q8_32; rtile = 128; ttile = 32; }
         else                  { krn = g->krn_q8_64; rtile = 256; ttile = 64; }
-    } else if (mtype == GT_Q4_1) {
+    } else if (mtype == GT_Q4_1 || mtype == GT_Q4_K) {
         if (n_tok <= 8)       { krn = g->krn_q4_1_8;  rtile = 64;  ttile = 8; }
         else if (n_tok <= 16) { krn = g->krn_q4_1_16; rtile = 128; ttile = 16; }
         else if (n_tok <= 32) { krn = g->krn_q4_1_32; rtile = 128; ttile = 32; }
@@ -1292,14 +1306,22 @@ static int gpu_mm_q_f16_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     ze_kernel_handle_t krn = NULL;
     int rtile = 256, ttile = 64;
     if (type == GT_Q4_0)      krn = g->krn_q4_f16_64;
-    else if (type == GT_Q4_1) krn = g->krn_q4_1_f16_64;
+    else if (type == GT_Q4_1 || type == GT_Q4_K) {
+        if (n_tok <= 8)       { krn = g->krn_q4_1_f16_8;  rtile = 64;  ttile = 8; }
+        else if (n_tok <= 16) { krn = g->krn_q4_1_f16_16; rtile = 128; ttile = 16; }
+        else                  { krn = g->krn_q4_1_f16_64; }
+    }
     else if (type == GT_Q5_K) krn = g->krn_q5_k_f16_64;
     else if (type == GT_Q8_0) {
         if (n_tok <= 8)       { krn = g->krn_q8_f16_8;  rtile = 64;  ttile = 8; }
         else if (n_tok <= 16) { krn = g->krn_q8_f16_16; rtile = 128; ttile = 16; }
         else                  { krn = g->krn_q8_f16_64; }
     }
-    else if (type == GT_IQ4_NL) krn = g->krn_iq4_nl_f16_64;
+    else if (type == GT_IQ4_NL || type == GT_IQ4_XS) {
+        if (n_tok <= 8)       { krn = g->krn_iq4_nl_f16_8;  rtile = 64;  ttile = 8; }
+        else if (n_tok <= 16) { krn = g->krn_iq4_nl_f16_16; rtile = 128; ttile = 16; }
+        else                  { krn = g->krn_iq4_nl_f16_64; }
+    }
     else if (type == GT_NVFP4) {
         if (n_tok <= 8)       { krn = g->krn_nvfp4_f16_8;  rtile = 64;  ttile = 8; }
         else if (n_tok <= 16) { krn = g->krn_nvfp4_f16_16; rtile = 128; ttile = 16; }
@@ -1405,7 +1427,7 @@ static int gpu_mm_q_f32_batch(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     int type = tasks[0].m->type;
     ze_kernel_handle_t krn = NULL;
     if (type == GT_Q4_0)      krn = g->krn_q4_f32_64;
-    else if (type == GT_Q4_1) krn = g->krn_q4_1_f32_64;
+    else if (type == GT_Q4_1 || type == GT_Q4_K) krn = g->krn_q4_1_f32_64;
     else if (type == GT_Q5_K) krn = g->krn_q5_k_f32_64;
     else if (type == GT_Q8_0) krn = g->krn_q8_f32_64;
     else if (type == GT_PTQ1_0) krn = g->krn_ptq1_0_f32_64;

@@ -394,32 +394,39 @@ static inline void mm_repack_steps(int type, int nb, size_t *qs_step, size_t *d_
     case GT_Q8_0:   *qs_step = (size_t)nb * 256; *d_step = (size_t)nb * 8;       break;
     case GT_BF16:   *qs_step = (size_t)nb * QK * 8 * sizeof(uint16_t); *d_step = 0; break;
     case GT_Q4_1:   *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 16;      break;
+    case GT_Q4_K:   *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 16;      break;
     case GT_Q5_K:   *qs_step = (size_t)nb * 160; *d_step = (size_t)nb * 10;      break;
     case GT_PTQ1_0: *qs_step = (size_t)nb * 64;  *d_step = (size_t)(nb / 4) * 8; break;
     case GT_NVFP4:  *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 8;       break;
+    case GT_IQ4_NL:
+    case GT_IQ4_XS: *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 8;       break;
     default:        *qs_step = (size_t)nb * 128; *d_step = (size_t)nb * 8;       break; /* GT_Q4_0 */
     }
 }
 
 static inline void mm_dot_f32_4(const qmat *m, int row, int nb, const float *a, float o[4]) {
     switch (m->type) {
-    case GT_Q8_0: dot4_q8_0_f32(nb, (const block_q8_0 *)m->w + (size_t)row * nb, nb, a, o); break;
-    case GT_BF16: dot4_bf16_f32(nb * QK, (const uint16_t *)m->w + (size_t)row * (nb * QK), nb * QK, a, o); break;
-    case GT_Q4_1: dot4_q4_1_f32(nb, (const block_q4_1 *)m->w + (size_t)row * nb, nb, a, o); break;
-    case GT_Q5_K: dot4_q5_K_f32(nb, (const block_q5_K *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
-    case GT_NVFP4: dot4_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), nb / 2, a, o); break;
-    default:      dot4_q4_0_f32(nb, (const block_q4_0 *)m->w + (size_t)row * nb, nb, a, o); break;
+    case GT_Q8_0:   dot4_q8_0_f32(nb, (const block_q8_0 *)m->w + (size_t)row * nb, nb, a, o); break;
+    case GT_BF16:   dot4_bf16_f32(nb * QK, (const uint16_t *)m->w + (size_t)row * (nb * QK), nb * QK, a, o); break;
+    case GT_Q4_1:   dot4_q4_1_f32(nb, (const block_q4_1 *)m->w + (size_t)row * nb, nb, a, o); break;
+    case GT_Q4_K:   dot4_q4_K_f32(nb, (const block_q4_K *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
+    case GT_Q5_K:   dot4_q5_K_f32(nb, (const block_q5_K *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
+    case GT_IQ4_XS: dot4_iq4_xs_f32(nb, (const block_iq4_xs *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
+    case GT_NVFP4:  dot4_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), nb / 2, a, o); break;
+    default:        dot4_q4_0_f32(nb, (const block_q4_0 *)m->w + (size_t)row * nb, nb, a, o); break;
     }
 }
 
 static inline float mm_dot_f32_1(const qmat *m, int row, int nb, const float *a) {
     switch (m->type) {
-    case GT_Q8_0: return dot_q8_0_f32(nb, (const block_q8_0 *)m->w + (size_t)row * nb, a);
-    case GT_BF16: return dot_bf16_f32(nb * QK, (const uint16_t *)m->w + (size_t)row * (nb * QK), a);
-    case GT_Q4_1: return dot_q4_1_f32(nb, (const block_q4_1 *)m->w + (size_t)row * nb, a);
-    case GT_Q5_K: return dot_q5_K_f32(nb, (const block_q5_K *)m->w + (size_t)row * (nb / 8), a);
-    case GT_NVFP4: return dot_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), a);
-    default:      return dot_q4_0_f32(nb, (const block_q4_0 *)m->w + (size_t)row * nb, a);
+    case GT_Q8_0:   return dot_q8_0_f32(nb, (const block_q8_0 *)m->w + (size_t)row * nb, a);
+    case GT_BF16:   return dot_bf16_f32(nb * QK, (const uint16_t *)m->w + (size_t)row * (nb * QK), a);
+    case GT_Q4_1:   return dot_q4_1_f32(nb, (const block_q4_1 *)m->w + (size_t)row * nb, a);
+    case GT_Q4_K:   return dot_q4_K_f32(nb, (const block_q4_K *)m->w + (size_t)row * (nb / 8), a);
+    case GT_Q5_K:   return dot_q5_K_f32(nb, (const block_q5_K *)m->w + (size_t)row * (nb / 8), a);
+    case GT_IQ4_XS: return dot_iq4_xs_f32(nb, (const block_iq4_xs *)m->w + (size_t)row * (nb / 8), a);
+    case GT_NVFP4:  return dot_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), a);
+    default:        return dot_q4_0_f32(nb, (const block_q4_0 *)m->w + (size_t)row * nb, a);
     }
 }
 
@@ -428,10 +435,13 @@ static inline void mm_dot8(const lfm_engine *e, int type, int nb, const uint8_t 
     switch (type) {
     case GT_Q8_0:   dot8_q8_0(nb, wqs, wd, qa, out);   break;
     case GT_BF16:   dot8_bf16(nb, wqs, wd, qa, out);   break;
-    case GT_Q4_1:   dot8_q4_1(nb, wqs, wd, qa, out);   break;
+    case GT_Q4_1:
+    case GT_Q4_K:   dot8_q4_1(nb, wqs, wd, qa, out);   break;
     case GT_Q5_K:   dot8_q5_K(nb, wqs, wd, qa, out);   break;
     case GT_PTQ1_0: dot8_ptq1_0(nb, wqs, wd, qa, out); break;
     case GT_NVFP4:  dot8_nvfp4(nb, wqs, wd, qa, out);  break;
+    case GT_IQ4_NL:
+    case GT_IQ4_XS: dot8_iq4_nl(nb, wqs, wd, qa, out); break;
     default:        e->dot8(nb, wqs, wd, qa, out);     break;
     }
 }
@@ -441,10 +451,13 @@ static inline void mm_dot16(const lfm_engine *e, int type, int nb, const uint8_t
     switch (type) {
     case GT_Q8_0:   dot16_q8_0(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
     case GT_BF16:   dot16_bf16(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
-    case GT_Q4_1:   dot16_q4_1(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
+    case GT_Q4_1:
+    case GT_Q4_K:   dot16_q4_1(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
     case GT_Q5_K:   dot16_q5_K(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
     case GT_PTQ1_0: dot16_ptq1_0(nb, wqs0, wd0, wqs1, wd1, qa, out); break;
     case GT_NVFP4:  dot16_nvfp4(nb, wqs0, wd0, wqs1, wd1, qa, out);  break;
+    case GT_IQ4_NL:
+    case GT_IQ4_XS: dot16_iq4_nl(nb, wqs0, wd0, wqs1, wd1, qa, out); break;
     default:        e->dot16(nb, wqs0, wd0, wqs1, wd1, qa, out);     break;
     }
 }
@@ -454,10 +467,13 @@ static inline void mm_gemm8(const lfm_engine *e, int type, int nb, const uint8_t
     switch (type) {
     case GT_Q8_0:   gemm8_q8_0(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
     case GT_BF16:   gemm8_bf16(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
-    case GT_Q4_1:   gemm8_q4_1(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
+    case GT_Q4_1:
+    case GT_Q4_K:   gemm8_q4_1(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
     case GT_Q5_K:   gemm8_q5_K(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
     case GT_PTQ1_0: gemm8_ptq1_0(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take); break;
     case GT_NVFP4:  gemm8_nvfp4(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);  break;
+    case GT_IQ4_NL:
+    case GT_IQ4_XS: gemm8_iq4_nl(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take); break;
     default:        e->gemm8(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);     break;
     }
 }
@@ -468,10 +484,13 @@ static inline void mm_gemm16(const lfm_engine *e, int type, int nb, const uint8_
     switch (type) {
     case GT_Q8_0:   gemm16_q8_0(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
     case GT_BF16:   gemm16_bf16(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
-    case GT_Q4_1:   gemm16_q4_1(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
+    case GT_Q4_1:
+    case GT_Q4_K:   gemm16_q4_1(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
     case GT_Q5_K:   gemm16_q5_K(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);   break;
     case GT_PTQ1_0: gemm16_ptq1_0(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld); break;
     case GT_NVFP4:  gemm16_nvfp4(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);  break;
+    case GT_IQ4_NL:
+    case GT_IQ4_XS: gemm16_iq4_nl(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld); break;
     default:        e->gemm16(nb, wqs0, wd0, wqs1, wd1, qa, qstride, nbt, yt, ld);     break;
     }
 }
@@ -2721,6 +2740,10 @@ static inline float situ_act(float g, float u, float beta, float lb) {
 static inline void moe_dot4_q8(int type, int nb, const void *w_row, const block_q8 *aq, float out[4]) {
     if (type == GT_IQ4_NL) {
         dot4_iq4_nl_q8(nb, (const block_iq4_nl *)w_row, nb, aq, out);
+    } else if (type == GT_IQ4_XS) {
+        dot4_iq4_xs_q8(nb, (const block_iq4_xs *)w_row, nb, aq, out);
+    } else if (type == GT_Q4_K) {
+        dot4_q4_K_q8(nb, (const block_q4_K *)w_row, nb, aq, out);
     } else if (type == GT_NVFP4) {
         dot4_nvfp4_q8(nb / 2, (const block_nvfp4 *)w_row, nb / 2, aq, out);
     } else if (type == GT_Q8_0) {
@@ -2745,6 +2768,8 @@ static inline void moe_dot4_q8(int type, int nb, const void *w_row, const block_
 
 static inline float moe_dot1_q8(int type, int nb, const void *w_row, const block_q8 *aq) {
     if (type == GT_IQ4_NL) return dot_iq4_nl_q8(nb, (const block_iq4_nl *)w_row, aq);
+    if (type == GT_IQ4_XS) return dot_iq4_xs_q8(nb, (const block_iq4_xs *)w_row, aq);
+    if (type == GT_Q4_K)   return dot_q4_K_q8(nb, (const block_q4_K *)w_row, aq);
     if (type == GT_NVFP4)  return dot_nvfp4_q8(nb / 2, (const block_nvfp4 *)w_row, aq);
     if (type == GT_Q8_0)   return dot_q8_0_q8(nb, (const block_q8_0 *)w_row, aq);
     if (type == GT_Q4_0)   return dot_q4_0_ref(nb, (const block_q4_0 *)w_row, aq);
@@ -2980,12 +3005,18 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
                                          aq_pack, u_buf + r);
                             }
                         }
-                    } else if (ntok >= 2 && (gu->type == GT_IQ4_NL || gu->type == GT_Q8_0 || gu->type == GT_Q4_0 || gu->type == GT_NVFP4)) {
+                    } else if (ntok >= 2 && (gu->type == GT_IQ4_NL || gu->type == GT_IQ4_XS || gu->type == GT_Q4_K || gu->type == GT_Q8_0 || gu->type == GT_Q4_0 || gu->type == GT_NVFP4)) {
                         for (int r = 0; r + 2 <= FF; r += 2) {
                             float og[6][2], ou[6][2];
                             if (gu->type == GT_IQ4_NL) {
                                 dot2xN_iq4_nl_q8(nb_e, (const block_iq4_nl *)(ew + (size_t)r * rb), nb_e, aq_pack, nb_e, ntok, og);
                                 dot2xN_iq4_nl_q8(nb_e, (const block_iq4_nl *)(ew + (size_t)(FF + r) * rb), nb_e, aq_pack, nb_e, ntok, ou);
+                            } else if (gu->type == GT_IQ4_XS) {
+                                dot2xN_iq4_xs_q8(nb_e, (const block_iq4_xs *)(ew + (size_t)r * rb), nb_e, aq_pack, nb_e, ntok, og);
+                                dot2xN_iq4_xs_q8(nb_e, (const block_iq4_xs *)(ew + (size_t)(FF + r) * rb), nb_e, aq_pack, nb_e, ntok, ou);
+                            } else if (gu->type == GT_Q4_K) {
+                                dot2xN_q4_K_q8(nb_e, (const block_q4_K *)(ew + (size_t)r * rb), nb_e, aq_pack, nb_e, ntok, og);
+                                dot2xN_q4_K_q8(nb_e, (const block_q4_K *)(ew + (size_t)(FF + r) * rb), nb_e, aq_pack, nb_e, ntok, ou);
                             } else if (gu->type == GT_NVFP4) {
                                 dot2xN_nvfp4_q8(nb_e / 2, (const block_nvfp4 *)(ew + (size_t)r * rb), nb_e / 2, aq_pack, nb_e, ntok, og);
                                 dot2xN_nvfp4_q8(nb_e / 2, (const block_nvfp4 *)(ew + (size_t)(FF + r) * rb), nb_e / 2, aq_pack, nb_e, ntok, ou);

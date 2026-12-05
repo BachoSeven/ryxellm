@@ -2327,6 +2327,342 @@ static void test_bf16_kernels(void) {
     }
 }
 
+static void test_iq4_xs_kernels(void) {
+    CHECK(gguf_type_block(GT_IQ4_XS) == 256);
+    CHECK(gguf_row_bytes(GT_IQ4_XS, 256) == 136);
+    CHECK(gguf_row_bytes(GT_IQ4_XS, 512) == 272);
+    CHECK(strcmp(gguf_type_name(GT_IQ4_XS), "IQ4_XS") == 0);
+
+    enum { K = 512, NB = K / QK, NB_K = K / 256, R = 19, NT = 8 };
+    block_iq4_xs w[R * NB_K];
+    float w_ref[R * K], xf[K];
+    block_q8 qa[NT * NB];
+    for (int r = 0; r < R; r++) {
+        for (int kb = 0; kb < NB_K; kb++) {
+            w[r * NB_K + kb].d = lf_f32_to_f16(0.01f * (1.0f + (float)((r + kb) % 5)));
+            w[r * NB_K + kb].scales_h = (uint16_t)rnd64();
+            for (int i = 0; i < 4; i++) w[r * NB_K + kb].scales_l[i] = (uint8_t)rnd64();
+            for (int j = 0; j < 128; j++) w[r * NB_K + kb].qs[j] = (uint8_t)rnd64();
+        }
+        dequant_row_iq4_xs(w + r * NB_K, w_ref + r * K, K);
+        float dq2[K];
+        quant_dequant_row(GT_IQ4_XS, w + r * NB_K, dq2, K);
+        CHECK(memcmp(w_ref + r * K, dq2, sizeof dq2) == 0);
+    }
+    for (int i = 0; i < K; i++) xf[i] = frand();
+    for (int t = 0; t < NT; t++) {
+        float tmp[K];
+        for (int i = 0; i < K; i++) tmp[i] = frand();
+        quantize_q8(tmp, qa + t * NB, K);
+    }
+
+    /* f32 dots */
+    float o4f[4];
+    dot4_iq4_xs_f32(NB, w, NB, xf, o4f);
+    for (int r = 0; r < 4; r++) {
+        float d1 = dot_iq4_xs_f32(NB, w + r * NB_K, xf);
+        double ex = 0, mag = 0;
+        for (int i = 0; i < K; i++) {
+            double term = (double)w_ref[r * K + i] * (double)xf[i];
+            ex += term; mag += fabs(term);
+        }
+        CHECK_MSG(fabs((double)d1 - ex) <= 2e-6 * mag + 1e-8, "dot_iq4_xs_f32 r=%d", r);
+        CHECK_MSG(fabs((double)o4f[r] - ex) <= 2e-6 * mag + 1e-8, "dot4_iq4_xs_f32 r=%d", r);
+    }
+
+    /* q8 dots: 1-row, 4-row, 2xN */
+    float o4q[4];
+    dot4_iq4_xs_q8(NB, w, NB, qa, o4q);
+    for (int r = 0; r < 4; r++) {
+        float d1 = dot_iq4_xs_q8(NB, w + r * NB_K, qa);
+        double ex = 0, mag = 0;
+        for (int b = 0; b < NB; b++) {
+            double bd = 0;
+            for (int j = 0; j < QK; j++) bd += (double)w_ref[r * K + b * QK + j] * (double)qa[b].qs[j];
+            double term = bd * (double)qa[b].d;
+            ex += term; mag += fabs(term);
+        }
+        CHECK_MSG(fabs((double)d1 - ex) <= 3e-6 * mag + 1e-8, "dot_iq4_xs_q8 r=%d", r);
+        CHECK_MSG(fabs((double)o4q[r] - ex) <= 3e-6 * mag + 1e-8, "dot4_iq4_xs_q8 r=%d", r);
+    }
+    for (int ntok = 1; ntok <= 8; ntok++) {
+        float out2[8][2];
+        dot2xN_iq4_xs_q8(NB, w, NB, qa, NB, ntok, out2);
+        for (int t = 0; t < ntok; t++) {
+            for (int r = 0; r < 2; r++) {
+                float r1 = dot_iq4_xs_q8(NB, w + r * NB_K, qa + t * NB);
+                CHECK_MSG(fabsf(out2[t][r] - r1) <= 1e-5f * (fabsf(r1) + 1.0f),
+                          "dot2xN_iq4_xs_q8 ntok=%d t=%d r=%d", ntok, t, r);
+            }
+        }
+    }
+
+    /* repack_iq4_xs + dot8/dot16/gemm8/gemm16 */
+    int groups = (R + 7) / 8;
+    uint8_t  *wqs = calloc((size_t)groups * NB * 128, 1);
+    uint16_t *wd  = calloc((size_t)groups * NB * 8, sizeof(uint16_t));
+    CHECK(wqs && wd);
+    repack_iq4_xs(w, NB, R, wqs, wd);
+
+    float o8[8], o16[16];
+    dot8_iq4_nl(NB, wqs, wd, qa, o8);
+    dot16_iq4_nl(NB, wqs, wd, wqs + (size_t)NB * 128, wd + (size_t)NB * 8, qa, o16);
+    for (int r = 0; r < 16; r++) {
+        float ref = dot_iq4_xs_q8(NB, w + r * NB_K, qa);
+        if (r < 8) CHECK_MSG(fabsf(o8[r] - ref) <= 2e-3f * (fabsf(ref) + 1.0f), "dot8_iq4_nl r=%d", r);
+        CHECK_MSG(fabsf(o16[r] - ref) <= 2e-3f * (fabsf(ref) + 1.0f), "dot16_iq4_nl r=%d", r);
+    }
+
+    const int nts[] = { 1, 2, 3, 6, 8 };
+    float yg[8 * 24];
+    for (unsigned ti = 0; ti < sizeof nts / sizeof *nts; ti++) {
+        int ntok = nts[ti];
+        for (int g = 0; g < groups; g++) {
+            int take = R - g * 8;
+            if (take > 8) take = 8;
+            gemm8_iq4_nl(NB, wqs + (size_t)g * NB * 128, wd + (size_t)g * NB * 8,
+                         qa, NB, ntok, yg + g * 8, 24, 0, take);
+        }
+        for (int t = 0; t < ntok; t++) {
+            for (int g = 0; g < groups; g++) {
+                float d8[8];
+                dot8_iq4_nl(NB, wqs + (size_t)g * NB * 128, wd + (size_t)g * NB * 8, qa + t * NB, d8);
+                int take = R - g * 8; if (take > 8) take = 8;
+                for (int r = 0; r < take; r++)
+                    CHECK_MSG(fabsf(yg[t * 24 + g * 8 + r] - d8[r]) <= 1e-5f * (fabsf(d8[r]) + 1.0f),
+                              "gemm8_iq4_nl vs dot8 ntok=%d t=%d r=%d", ntok, t, g * 8 + r);
+            }
+        }
+        gemm16_iq4_nl(NB, wqs, wd, wqs + (size_t)NB * 128, wd + (size_t)NB * 8, qa, NB, ntok, yg, 24);
+        for (int t = 0; t < ntok; t++) {
+            float d16[16];
+            dot16_iq4_nl(NB, wqs, wd, wqs + (size_t)NB * 128, wd + (size_t)NB * 8, qa + t * NB, d16);
+            for (int r = 0; r < 16; r++)
+                CHECK_MSG(fabsf(yg[t * 24 + r] - d16[r]) <= 1e-5f * (fabsf(d16[r]) + 1.0f),
+                          "gemm16_iq4_nl vs dot16 ntok=%d t=%d r=%d", ntok, t, r);
+        }
+    }
+    free(wqs); free(wd);
+
+    /* GPU XMX parity for GT_IQ4_XS (slm8, slm16, slm64) */
+    lfm_gpu *g = lfm_gpu_available() ? lfm_gpu_new() : NULL;
+    if (g) {
+        enum { GR = 264, GNB = K / QK, GNB_K = K / 256 };
+        int ig_w = 0, ig_d = 0, ig_a = 0, ig_y = 0;
+        uint8_t  *rqs = lfm_gpu_alloc_host((size_t)((GR + 7) / 8) * GNB * 128, 64, &ig_w);
+        uint16_t *rd  = lfm_gpu_alloc_host((size_t)((GR + 7) / 8) * GNB * 8 * sizeof(uint16_t), 64, &ig_d);
+        uint16_t *ha  = lfm_gpu_alloc_host((size_t)33 * K * sizeof(uint16_t), 64, &ig_a);
+        float    *y_gpu = lfm_gpu_alloc_host((size_t)33 * GR * sizeof(float), 64, &ig_y);
+        block_iq4_xs *gw = malloc((size_t)GR * GNB_K * sizeof *gw);
+        float *gref = malloc((size_t)GR * K * sizeof(float));
+        CHECK(rqs && rd && ha && y_gpu && gw && gref);
+        for (int r = 0; r < GR; r++) {
+            for (int kb = 0; kb < GNB_K; kb++) {
+                gw[r * GNB_K + kb].d = lf_f32_to_f16(0.01f * (1.0f + (float)((r + kb) % 4)));
+                gw[r * GNB_K + kb].scales_h = (uint16_t)rnd64();
+                for (int i = 0; i < 4; i++) gw[r * GNB_K + kb].scales_l[i] = (uint8_t)rnd64();
+                for (int j = 0; j < 128; j++) gw[r * GNB_K + kb].qs[j] = (uint8_t)rnd64();
+            }
+            dequant_row_iq4_xs(gw + (size_t)r * GNB_K, gref + (size_t)r * K, K);
+        }
+        for (int t = 0; t < 33; t++)
+            for (int i = 0; i < K; i++) ha[t * K + i] = lf_f32_to_f16(frand() * 0.5f);
+        repack_iq4_xs(gw, GNB, GR, rqs, rd);
+        qmat qm = { .w = gw, .qs = rqs, .d = rd, .in = K, .out = GR, .type = GT_IQ4_XS };
+        mm_task task = { .m = &qm, .y = y_gpu, .ld = GR };
+        const int gnts[] = { 1, 8, 16, 33 };
+        for (int ni = 0; ni < 4; ni++) {
+            int nt = gnts[ni];
+            CHECK_MSG(lfm_gpu_mm_q_f16(g, &task, 1, ha, K, nt) == 0, "gpu_mm_q_f16 IQ4_XS nt=%d", nt);
+            for (int t = 0; t < nt; t++) {
+                for (int r = 0; r < GR; r++) {
+                    double ref = 0, mag = 0;
+                    for (int i = 0; i < K; i++) {
+                        double term = (double)gref[r * K + i] * lf_f16_to_f32(ha[t * K + i]);
+                        ref += term; mag += fabs(term);
+                    }
+                    CHECK_MSG(fabsf(y_gpu[t * GR + r] - (float)ref) <= 2e-3f * ((float)mag + 1.0f),
+                              "gpu_mm_q_f16 IQ4_XS nt=%d t=%d r=%d gpu=%g ref=%g", nt, t, r, y_gpu[t * GR + r], (float)ref);
+                }
+            }
+        }
+        lfm_gpu_free_host(rqs, ig_w); lfm_gpu_free_host(rd, ig_d);
+        lfm_gpu_free_host(ha, ig_a);   lfm_gpu_free_host(y_gpu, ig_y);
+        free(gw); free(gref);
+        lfm_gpu_free(g);
+    }
+}
+
+static void test_q4_K_kernels(void) {
+    CHECK(gguf_type_block(GT_Q4_K) == 256);
+    CHECK(gguf_row_bytes(GT_Q4_K, 256) == 144);
+    CHECK(gguf_row_bytes(GT_Q4_K, 512) == 288);
+    CHECK(strcmp(gguf_type_name(GT_Q4_K), "Q4_K") == 0);
+
+    enum { K = 512, NB = K / QK, NB_K = K / 256, R = 19, NT = 8 };
+    block_q4_K w[R * NB_K];
+    float w_ref[R * K], xf[K];
+    block_q8 qa[NT * NB];
+    for (int r = 0; r < R; r++) {
+        for (int kb = 0; kb < NB_K; kb++) {
+            w[r * NB_K + kb].d = lf_f32_to_f16(0.01f * (1.0f + (float)((r + kb) % 5)));
+            w[r * NB_K + kb].dmin = lf_f32_to_f16(0.008f * (1.0f + (float)((r * 2 + kb) % 4)));
+            for (int i = 0; i < 12; i++) w[r * NB_K + kb].scales[i] = (uint8_t)rnd64();
+            for (int j = 0; j < 128; j++) w[r * NB_K + kb].qs[j] = (uint8_t)rnd64();
+        }
+        dequant_row_q4_K(w + r * NB_K, w_ref + r * K, K);
+        float dq2[K];
+        quant_dequant_row(GT_Q4_K, w + r * NB_K, dq2, K);
+        CHECK(memcmp(w_ref + r * K, dq2, sizeof dq2) == 0);
+    }
+    for (int i = 0; i < K; i++) xf[i] = frand();
+    for (int t = 0; t < NT; t++) {
+        float tmp[K];
+        for (int i = 0; i < K; i++) tmp[i] = frand();
+        quantize_q8(tmp, qa + t * NB, K);
+    }
+
+    /* f32 dots */
+    float o4f[4];
+    dot4_q4_K_f32(NB, w, NB, xf, o4f);
+    for (int r = 0; r < 4; r++) {
+        float d1 = dot_q4_K_f32(NB, w + r * NB_K, xf);
+        double ex = 0, mag = 0;
+        for (int i = 0; i < K; i++) {
+            double term = (double)w_ref[r * K + i] * (double)xf[i];
+            ex += term; mag += fabs(term);
+        }
+        CHECK_MSG(fabs((double)d1 - ex) <= 2e-6 * mag + 1e-8, "dot_q4_K_f32 r=%d", r);
+        CHECK_MSG(fabs((double)o4f[r] - ex) <= 2e-6 * mag + 1e-8, "dot4_q4_K_f32 r=%d", r);
+    }
+
+    /* q8 dots: 1-row, 4-row, 2xN */
+    float o4q[4];
+    dot4_q4_K_q8(NB, w, NB, qa, o4q);
+    for (int r = 0; r < 4; r++) {
+        float d1 = dot_q4_K_q8(NB, w + r * NB_K, qa);
+        double ex = 0, mag = 0;
+        for (int b = 0; b < NB; b++) {
+            double bd = 0;
+            for (int j = 0; j < QK; j++) bd += (double)w_ref[r * K + b * QK + j] * (double)qa[b].qs[j];
+            double term = bd * (double)qa[b].d;
+            ex += term; mag += fabs(term);
+        }
+        CHECK_MSG(fabs((double)d1 - ex) <= 3e-6 * mag + 1e-8, "dot_q4_K_q8 r=%d", r);
+        CHECK_MSG(fabs((double)o4q[r] - ex) <= 3e-6 * mag + 1e-8, "dot4_q4_K_q8 r=%d", r);
+    }
+    for (int ntok = 1; ntok <= 8; ntok++) {
+        float out2[8][2];
+        dot2xN_q4_K_q8(NB, w, NB, qa, NB, ntok, out2);
+        for (int t = 0; t < ntok; t++) {
+            for (int r = 0; r < 2; r++) {
+                float r1 = dot_q4_K_q8(NB, w + r * NB_K, qa + t * NB);
+                CHECK_MSG(fabsf(out2[t][r] - r1) <= 1e-5f * (fabsf(r1) + 1.0f),
+                          "dot2xN_q4_K_q8 ntok=%d t=%d r=%d", ntok, t, r);
+            }
+        }
+    }
+
+    /* repack_q4_K (into Q4_1 layout) + dot8_q4_1/dot16_q4_1/gemm8_q4_1/gemm16_q4_1 */
+    int groups = (R + 7) / 8;
+    uint8_t  *wqs = calloc((size_t)groups * NB * 128, 1);
+    uint16_t *wd  = calloc((size_t)groups * NB * 16, sizeof(uint16_t));
+    CHECK(wqs && wd);
+    repack_q4_K(w, NB, R, wqs, wd);
+
+    float o8[8], o16[16];
+    dot8_q4_1(NB, wqs, wd, qa, o8);
+    dot16_q4_1(NB, wqs, wd, wqs + (size_t)NB * 128, wd + (size_t)NB * 16, qa, o16);
+    for (int r = 0; r < 16; r++) {
+        float ref = dot_q4_K_q8(NB, w + r * NB_K, qa);
+        double mag = 0;
+        for (int b = 0; b < NB; b++)
+            for (int j = 0; j < QK; j++)
+                mag += fabs((double)w_ref[r * K + b * QK + j] * (double)qa[b].qs[j] * (double)qa[b].d);
+        if (r < 8) CHECK_MSG(fabsf(o8[r] - ref) <= 2e-3f * ((float)mag + 1.0f), "dot8_q4_1(q4_K) r=%d", r);
+        CHECK_MSG(fabsf(o16[r] - ref) <= 2e-3f * ((float)mag + 1.0f), "dot16_q4_1(q4_K) r=%d", r);
+    }
+
+    const int nts[] = { 1, 2, 3, 6, 8 };
+    float yg[8 * 24];
+    for (unsigned ti = 0; ti < sizeof nts / sizeof *nts; ti++) {
+        int ntok = nts[ti];
+        for (int g = 0; g < groups; g++) {
+            int take = R - g * 8;
+            if (take > 8) take = 8;
+            gemm8_q4_1(NB, wqs + (size_t)g * NB * 128, wd + (size_t)g * NB * 16,
+                       qa, NB, ntok, yg + g * 8, 24, 0, take);
+        }
+        for (int t = 0; t < ntok; t++) {
+            for (int g = 0; g < groups; g++) {
+                float d8[8];
+                dot8_q4_1(NB, wqs + (size_t)g * NB * 128, wd + (size_t)g * NB * 16, qa + t * NB, d8);
+                int take = R - g * 8; if (take > 8) take = 8;
+                for (int r = 0; r < take; r++)
+                    CHECK_MSG(fabsf(yg[t * 24 + g * 8 + r] - d8[r]) <= 1e-5f * (fabsf(d8[r]) + 1.0f),
+                              "gemm8_q4_1(q4_K) vs dot8 ntok=%d t=%d r=%d", ntok, t, g * 8 + r);
+            }
+        }
+        gemm16_q4_1(NB, wqs, wd, wqs + (size_t)NB * 128, wd + (size_t)NB * 16, qa, NB, ntok, yg, 24);
+        for (int t = 0; t < ntok; t++) {
+            float d16[16];
+            dot16_q4_1(NB, wqs, wd, wqs + (size_t)NB * 128, wd + (size_t)NB * 16, qa + t * NB, d16);
+            for (int r = 0; r < 16; r++)
+                CHECK_MSG(fabsf(yg[t * 24 + r] - d16[r]) <= 1e-5f * (fabsf(d16[r]) + 1.0f),
+                          "gemm16_q4_1(q4_K) vs dot16 ntok=%d t=%d r=%d", ntok, t, r);
+        }
+    }
+    free(wqs); free(wd);
+
+    /* GPU XMX parity for GT_Q4_K (slm8, slm16, slm64) */
+    lfm_gpu *g = lfm_gpu_available() ? lfm_gpu_new() : NULL;
+    if (g) {
+        enum { GR = 264, GNB = K / QK, GNB_K = K / 256 };
+        int ig_w = 0, ig_d = 0, ig_a = 0, ig_y = 0;
+        uint8_t  *rqs = lfm_gpu_alloc_host((size_t)((GR + 7) / 8) * GNB * 128, 64, &ig_w);
+        uint16_t *rd  = lfm_gpu_alloc_host((size_t)((GR + 7) / 8) * GNB * 16 * sizeof(uint16_t), 64, &ig_d);
+        uint16_t *ha  = lfm_gpu_alloc_host((size_t)33 * K * sizeof(uint16_t), 64, &ig_a);
+        float    *y_gpu = lfm_gpu_alloc_host((size_t)33 * GR * sizeof(float), 64, &ig_y);
+        block_q4_K *gw = malloc((size_t)GR * GNB_K * sizeof *gw);
+        float *gref = malloc((size_t)GR * K * sizeof(float));
+        CHECK(rqs && rd && ha && y_gpu && gw && gref);
+        for (int r = 0; r < GR; r++) {
+            for (int kb = 0; kb < GNB_K; kb++) {
+                gw[r * GNB_K + kb].d = lf_f32_to_f16(0.01f * (1.0f + (float)((r + kb) % 4)));
+                gw[r * GNB_K + kb].dmin = lf_f32_to_f16(0.008f * (1.0f + (float)((r * 2 + kb) % 3)));
+                for (int i = 0; i < 12; i++) gw[r * GNB_K + kb].scales[i] = (uint8_t)rnd64();
+                for (int j = 0; j < 128; j++) gw[r * GNB_K + kb].qs[j] = (uint8_t)rnd64();
+            }
+            dequant_row_q4_K(gw + (size_t)r * GNB_K, gref + (size_t)r * K, K);
+        }
+        for (int t = 0; t < 33; t++)
+            for (int i = 0; i < K; i++) ha[t * K + i] = lf_f32_to_f16(frand() * 0.5f);
+        repack_q4_K(gw, GNB, GR, rqs, rd);
+        qmat qm = { .w = gw, .qs = rqs, .d = rd, .in = K, .out = GR, .type = GT_Q4_K };
+        mm_task task = { .m = &qm, .y = y_gpu, .ld = GR };
+        const int gnts[] = { 1, 8, 16, 33 };
+        for (int ni = 0; ni < 4; ni++) {
+            int nt = gnts[ni];
+            CHECK_MSG(lfm_gpu_mm_q_f16(g, &task, 1, ha, K, nt) == 0, "gpu_mm_q_f16 Q4_K nt=%d", nt);
+            for (int t = 0; t < nt; t++) {
+                for (int r = 0; r < GR; r++) {
+                    double ref = 0, mag = 0;
+                    for (int i = 0; i < K; i++) {
+                        double term = (double)gref[r * K + i] * lf_f16_to_f32(ha[t * K + i]);
+                        ref += term; mag += fabs(term);
+                    }
+                    CHECK_MSG(fabsf(y_gpu[t * GR + r] - (float)ref) <= 2e-3f * ((float)mag + 1.0f),
+                              "gpu_mm_q_f16 Q4_K nt=%d t=%d r=%d gpu=%g ref=%g", nt, t, r, y_gpu[t * GR + r], (float)ref);
+                }
+            }
+        }
+        lfm_gpu_free_host(rqs, ig_w); lfm_gpu_free_host(rd, ig_d);
+        lfm_gpu_free_host(ha, ig_a);   lfm_gpu_free_host(y_gpu, ig_y);
+        free(gw); free(gref);
+        lfm_gpu_free(g);
+    }
+}
+
 int main(void) {
     test_ffn_fused(); test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
     test_small_batch_q4();
@@ -2334,6 +2670,7 @@ int main(void) {
     test_iq4_nl_kernels(); test_dot2xN_q8_0_q8();
     test_nvfp4_kernels();
     test_bf16_kernels();
+    test_iq4_xs_kernels(); test_q4_K_kernels();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     test_ptq1_0(); test_ptq1_0_repack();
     DONE("test_quant");

@@ -76,7 +76,7 @@ static const gguf_tensor *want(const gguf_tensor *t, int n, int l, const char *s
 }
 
 static int is_supported_linear_type(int type) {
-    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q5_K || type == GT_Q8_0 || type == GT_NVFP4 || type == GT_BF16;
+    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q4_K || type == GT_Q5_K || type == GT_Q8_0 || type == GT_IQ4_XS || type == GT_NVFP4 || type == GT_BF16;
 }
 
 static const gguf_tensor *want3d(const gguf_tensor *t, int n, int l, const char *suffix, int type,
@@ -99,16 +99,16 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     memset(c, 0, sizeof *c);
     const gguf_tensor *emb = find(t, n, "token_embd.weight");
     if (!emb) ERR("missing tensor token_embd.weight");
-    if (emb->type != GT_PTQ1_0 && emb->type != GT_Q4_0 && emb->type != GT_Q6_K && emb->type != GT_Q8_0)
-        ERR("token_embd.weight must be PTQ1_0, Q4_0, Q6_K or Q8_0 (got %s)", gguf_type_name(emb->type));
+    if (emb->type != GT_PTQ1_0 && emb->type != GT_Q4_0 && emb->type != GT_Q5_K && emb->type != GT_Q6_K && emb->type != GT_Q8_0)
+        ERR("token_embd.weight must be PTQ1_0, Q4_0, Q5_K, Q6_K or Q8_0 (got %s)", gguf_type_name(emb->type));
     if (emb->n_dims != 2) ERR("token_embd.weight must be 2-D");
     c->n_embd = (int)emb->ne[0]; c->n_vocab = (int)emb->ne[1]; c->n_vocab_padded = c->n_vocab;
     if (c->n_embd % QK || c->n_embd <= 0 || c->n_vocab <= 0) ERR("bad embedding shape");
 
     const gguf_tensor *out_t = find(t, n, "output.weight");
     if (out_t) {
-        if (out_t->type != GT_PTQ1_0 && out_t->type != GT_Q4_0 && out_t->type != GT_Q6_K && out_t->type != GT_Q8_0)
-            ERR("output.weight must be PTQ1_0, Q4_0, Q6_K or Q8_0 (got %s)", gguf_type_name(out_t->type));
+        if (out_t->type != GT_PTQ1_0 && out_t->type != GT_Q4_0 && out_t->type != GT_Q5_K && out_t->type != GT_Q6_K && out_t->type != GT_Q8_0)
+            ERR("output.weight must be PTQ1_0, Q4_0, Q5_K, Q6_K or Q8_0 (got %s)", gguf_type_name(out_t->type));
         if (out_t->n_dims != 2 || out_t->ne[0] != c->n_embd || out_t->ne[1] != c->n_vocab)
             ERR("bad output.weight shape");
     }
@@ -670,9 +670,11 @@ static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, s
     case GT_Q8_0:   *qs_per_g = nb * 256; *d_per_g = nb * 8;        break;
     case GT_BF16:   *qs_per_g = nb * QK * 8 * sizeof(uint16_t); *d_per_g = 0; break;
     case GT_Q4_1:   *qs_per_g = nb * 128; *d_per_g = nb * 16;       break;
+    case GT_Q4_K:   *qs_per_g = nb * 128; *d_per_g = nb * 16;       break;
     case GT_Q5_K:   *qs_per_g = nb * 160; *d_per_g = nb * 10;       break;
     case GT_PTQ1_0: *qs_per_g = nb * 64;  *d_per_g = (nb / 4) * 8;  break;
     case GT_NVFP4:  *qs_per_g = nb * 128; *d_per_g = nb * 8;        break;
+    case GT_IQ4_XS: *qs_per_g = nb * 128; *d_per_g = nb * 8;        break;
     default:        *qs_per_g = nb * 128; *d_per_g = nb * 8;        break; /* GT_Q4_0 */
     }
 }
@@ -710,6 +712,16 @@ static void repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, u
         const block_q4_1 *src = (const block_q4_1 *)qm->w + (size_t)row0 * nb;
         repack_q4_1(src, nb, rows, qs, d);
         if (fp16_b) repack_q4_1_f16(src, nb, rows, row0, fp16_b);
+        break;
+    }
+    case GT_Q4_K: {
+        const block_q4_K *src = (const block_q4_K *)qm->w + (size_t)row0 * (nb / 8);
+        repack_q4_K(src, nb, rows, qs, d);
+        break;
+    }
+    case GT_IQ4_XS: {
+        const block_iq4_xs *src = (const block_iq4_xs *)qm->w + (size_t)row0 * (nb / 8);
+        repack_iq4_xs(src, nb, rows, qs, d);
         break;
     }
     case GT_Q5_K: {

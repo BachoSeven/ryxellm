@@ -24,16 +24,20 @@ typedef struct { uint16_t d, m; uint8_t qs[16]; } block_q4_1;                   
 typedef struct { uint16_t d; int8_t qs[QK]; } block_q8_0;                           /* 34 bytes, weights */
 typedef struct { float d; int16_t sigma; int8_t qs[QK]; } block_q8;                 /* 40 bytes, activations */
 typedef struct { float d; int8_t qs[QK_PTQ1_0]; } block_q8_128;                      /* 132 bytes, PTQ1_0 activations */
+typedef struct { uint16_t d, dmin; uint8_t scales[12], qs[128]; } block_q4_K; /* 144 bytes */
 typedef struct { uint16_t d, dmin; uint8_t scales[12], qh[32], qs[128]; } block_q5_K; /* 176 bytes */
 typedef struct { uint8_t ql[128], qh[64]; int8_t sc[16]; uint16_t d; } block_q6_K;  /* 210 bytes */
+typedef struct { uint16_t d, scales_h; uint8_t scales_l[4], qs[128]; } block_iq4_xs; /* 136 bytes */
 
 _Static_assert(sizeof(block_q4_0) == 18, "q4_0 size");
 _Static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl size");
 _Static_assert(sizeof(block_nvfp4) == 36, "nvfp4 size");
 _Static_assert(sizeof(block_q4_1) == 20, "q4_1 size");
 _Static_assert(sizeof(block_q8_0) == 34, "q8_0 size");
+_Static_assert(sizeof(block_q4_K) == 144, "q4_K size");
 _Static_assert(sizeof(block_q5_K) == 176, "q5_K size");
 _Static_assert(sizeof(block_q6_K) == 210, "q6_K size");
+_Static_assert(sizeof(block_iq4_xs) == 136, "iq4_xs size");
 
 /* 8-row repacked 2-bit ternary weights x Q8 activations (nb32 = in / QK). */
 void  repack_ptq1_0(const block_ptq1_0 *w, int nb32, int out, uint8_t *qs_dst, uint16_t *d_dst);
@@ -57,9 +61,11 @@ void quantize_row_q4_0(const float *x, block_q4_0 *y, int n);
 void dequant_row_q4_0(const block_q4_0 *x, float *y, int n);
 void quantize_row_q4_1(const float *x, block_q4_1 *y, int n);
 void dequant_row_q4_1(const block_q4_1 *x, float *y, int n);
+void dequant_row_q4_K(const block_q4_K *x, float *y, int n);
 void dequant_row_q5_K(const block_q5_K *x, float *y, int n);
 void dequant_row_q6_K(const block_q6_K *x, float *y, int n);
 void dequant_row_iq4_nl(const block_iq4_nl *x, float *y, int n);
+void dequant_row_iq4_xs(const block_iq4_xs *x, float *y, int n);
 float ue4m3_to_f32(uint8_t x);
 void dequant_row_nvfp4(const block_nvfp4 *x, float *y, int n);
 void quant_dequant_row(int type, const void *x, float *y, int n);
@@ -230,12 +236,36 @@ void  gemm16_q5_K(int nb, const uint8_t *wqs0, const uint16_t *wd0,
                   const uint8_t *wqs1, const uint16_t *wd1,
                   const block_q8 *a, int astride, int ntok, float *y, int ldy);
 
-/* IQ4_NL direct-mmap weights x f32 / Q8 activations */
+/* IQ4_NL direct-mmap & 8-row repacked weights x f32 / Q8 activations */
 float dot_iq4_nl_f32(int nb, const block_iq4_nl *w, const float *a);
 void  dot4_iq4_nl_f32(int nb, const block_iq4_nl *w, int stride, const float *a, float out[4]);
 float dot_iq4_nl_q8(int nb, const block_iq4_nl *w, const block_q8 *a);
 void  dot4_iq4_nl_q8(int nb, const block_iq4_nl *w, int stride, const block_q8 *a, float out[4]);
 void  dot2xN_iq4_nl_q8(int nb, const block_iq4_nl *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]);
+void  dot8_iq4_nl(int nb, const uint8_t *wqs, const uint16_t *wd, const block_q8 *a, float out[8]);
+void  dot16_iq4_nl(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                   const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *a, float out[16]);
+void  gemm8_iq4_nl(int nb, const uint8_t *wqs, const uint16_t *wd,
+                   const block_q8 *a, int astride, int ntok, float *y, int ldy, int r_off, int nout);
+void  gemm16_iq4_nl(int nb, const uint8_t *wqs0, const uint16_t *wd0,
+                    const uint8_t *wqs1, const uint16_t *wd1,
+                    const block_q8 *a, int astride, int ntok, float *y, int ldy);
+
+/* IQ4_XS (256-elem superblocks, nb = in / 32) direct-mmap & 8-row repacked (into IQ4_NL layout) */
+void  repack_iq4_xs(const block_iq4_xs *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst);
+float dot_iq4_xs_f32(int nb, const block_iq4_xs *w, const float *a);
+void  dot4_iq4_xs_f32(int nb, const block_iq4_xs *w, int stride, const float *a, float out[4]);
+float dot_iq4_xs_q8(int nb, const block_iq4_xs *w, const block_q8 *a);
+void  dot4_iq4_xs_q8(int nb, const block_iq4_xs *w, int stride, const block_q8 *a, float out[4]);
+void  dot2xN_iq4_xs_q8(int nb, const block_iq4_xs *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]);
+
+/* Q4_K (256-elem superblocks, nb = in / 32) direct-mmap & 8-row repacked (into Q4_1 layout with -m) */
+void  repack_q4_K(const block_q4_K *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst);
+float dot_q4_K_f32(int nb, const block_q4_K *w, const float *a);
+void  dot4_q4_K_f32(int nb, const block_q4_K *w, int stride, const float *a, float out[4]);
+float dot_q4_K_q8(int nb, const block_q4_K *w, const block_q8 *a);
+void  dot4_q4_K_q8(int nb, const block_q4_K *w, int stride, const block_q8 *a, float out[4]);
+void  dot2xN_q4_K_q8(int nb, const block_q4_K *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]);
 
 /* Raw mmap Q8_0 weights x ntok Q8 activations */
 void  dot2xN_q8_0_q8(int nb, const block_q8_0 *w, int wstride, const block_q8 *a, int astride, int ntok, float out[][2]);
