@@ -4195,30 +4195,30 @@ void gemm16_iq4_nl(int nb, const uint8_t *wqs0, const uint16_t *wd0,
 void repack_iq4_xs(const block_iq4_xs *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst) {
     int groups = (out + 7) / 8, nb_k = nb / 8;
     for (int g = 0; g < groups; g++) {
-        for (int kb = 0; kb < nb_k; kb++) {
-            for (int r = 0; r < 8; r++) {
-                int row = g * 8 + r;
-                if (row < out) {
-                    const block_iq4_xs *blk = &w[(size_t)row * nb_k + kb];
+        uint8_t  *g_qs = qs_dst + (size_t)g * nb * 128;
+        uint16_t *g_d  = d_dst  + (size_t)g * nb * 8;
+        for (int r = 0; r < 8; r++) {
+            int row = g * 8 + r;
+            if (row < out) {
+                const block_iq4_xs *row_w = w + (size_t)row * nb_k;
+                for (int kb = 0; kb < nb_k; kb++) {
+                    const block_iq4_xs *blk = &row_w[kb];
                     float d = lf_f16_to_f32(blk->d);
                     for (int ib = 0; ib < 8; ib++) {
                         int b = kb * 8 + ib;
-                        uint8_t *qs = qs_dst + ((size_t)g * nb + b) * 128;
-                        uint16_t *dp = d_dst + ((size_t)g * nb + b) * 8;
-                        dp[r] = lf_f32_to_f16(d * (float)(iq4_xs_scale(blk, ib) - 32));
+                        uint8_t *qs = g_qs + (size_t)b * 128;
+                        g_d[(size_t)b * 8 + r] = lf_f32_to_f16(d * (float)(iq4_xs_scale(blk, ib) - 32));
                         const uint8_t *bqs = blk->qs + ib * 16;
                         for (int c = 0; c < 4; c++)
                             memcpy(qs + c * 32 + r * 4, bqs + c * 4, 4);
                     }
-                } else {
-                    for (int ib = 0; ib < 8; ib++) {
-                        int b = kb * 8 + ib;
-                        uint8_t *qs = qs_dst + ((size_t)g * nb + b) * 128;
-                        uint16_t *dp = d_dst + ((size_t)g * nb + b) * 8;
-                        dp[r] = 0;
-                        for (int c = 0; c < 4; c++)
-                            memset(qs + c * 32 + r * 4, 0, 4);
-                    }
+                }
+            } else {
+                for (int b = 0; b < nb; b++) {
+                    uint8_t *qs = g_qs + (size_t)b * 128;
+                    g_d[(size_t)b * 8 + r] = 0;
+                    for (int c = 0; c < 4; c++)
+                        memset(qs + c * 32 + r * 4, 0, 4);
                 }
             }
         }
@@ -4394,40 +4394,41 @@ void dot2xN_iq4_xs_q8(int nb, const block_iq4_xs *w, int wstride, const block_q8
 void repack_q4_K(const block_q4_K *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst) {
     int groups = (out + 7) / 8, nb_k = nb / 8;
     for (int g = 0; g < groups; g++) {
-        for (int kb = 0; kb < nb_k; kb++) {
-            for (int r = 0; r < 8; r++) {
-                int row = g * 8 + r;
-                if (row < out) {
-                    const block_q4_K *blk = &w[(size_t)row * nb_k + kb];
+        uint8_t  *g_qs = qs_dst + (size_t)g * nb * 128;
+        uint16_t *g_d  = d_dst  + (size_t)g * nb * 16;
+        for (int r = 0; r < 8; r++) {
+            int row = g * 8 + r;
+            if (row < out) {
+                const block_q4_K *row_w = w + (size_t)row * nb_k;
+                for (int kb = 0; kb < nb_k; kb++) {
+                    const block_q4_K *blk = &row_w[kb];
                     float d_val = lf_f16_to_f32(blk->d), dmin_val = lf_f16_to_f32(blk->dmin);
                     for (int sb = 0; sb < 8; sb++) {
                         uint8_t sc, m_val;
                         unpack_scale_min_k4(sb, blk->scales, &sc, &m_val);
                         int b = kb * 8 + sb;
-                        uint8_t *qs = qs_dst + ((size_t)g * nb + b) * 128;
-                        uint16_t *dp = d_dst + ((size_t)g * nb + b) * 16;
+                        uint8_t *qs = g_qs + (size_t)b * 128;
+                        uint16_t *dp = g_d + (size_t)b * 16;
                         dp[r]     = lf_f32_to_f16(d_val * (float)sc);
                         dp[8 + r] = lf_f32_to_f16(-dmin_val * (float)m_val);
                         int p = sb >> 1, sh = (sb & 1) * 4;
                         const uint8_t *bqs = blk->qs + p * 32;
                         for (int c = 0; c < 4; c++) {
-                            uint8_t pk4[4];
-                            for (int k = 0; k < 4; k++) {
-                                uint8_t lo = (bqs[c * 4 + k] >> sh) & 0xF;
-                                uint8_t hi = (bqs[16 + c * 4 + k] >> sh) & 0xF;
-                                pk4[k] = (uint8_t)(lo | (hi << 4));
-                            }
-                            memcpy(qs + c * 32 + r * 4, pk4, 4);
+                            uint32_t lo_w, hi_w;
+                            memcpy(&lo_w, bqs + c * 4, 4);
+                            memcpy(&hi_w, bqs + 16 + c * 4, 4);
+                            if (sh) { lo_w >>= 4; hi_w >>= 4; }
+                            uint32_t pk = (lo_w & 0x0f0f0f0fu) | ((hi_w & 0x0f0f0f0fu) << 4);
+                            memcpy(qs + c * 32 + r * 4, &pk, 4);
                         }
                     }
-                } else {
-                    for (int sb = 0; sb < 8; sb++) {
-                        int b = kb * 8 + sb;
-                        uint8_t *qs = qs_dst + ((size_t)g * nb + b) * 128;
-                        uint16_t *dp = d_dst + ((size_t)g * nb + b) * 16;
-                        dp[r] = 0; dp[8 + r] = 0;
-                        for (int c = 0; c < 4; c++) memset(qs + c * 32 + r * 4, 0, 4);
-                    }
+                }
+            } else {
+                for (int b = 0; b < nb; b++) {
+                    uint8_t *qs = g_qs + (size_t)b * 128;
+                    uint16_t *dp = g_d + (size_t)b * 16;
+                    dp[r] = 0; dp[8 + r] = 0;
+                    for (int c = 0; c < 4; c++) memset(qs + c * 32 + r * 4, 0, 4);
                 }
             }
         }

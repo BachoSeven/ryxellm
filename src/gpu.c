@@ -148,6 +148,8 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_ink_moe_route, krn_ink_moe_plan, krn_ink_moe_scatter_in;
     ze_kernel_handle_t krn_nvfp4_f16_grouped_8, krn_nvfp4_f16_grouped_16;
     ze_kernel_handle_t krn_q8_f16_grouped_8, krn_q8_f16_grouped_16;
+    ze_kernel_handle_t krn_iq4_nl_f16_grouped_8, krn_iq4_nl_f16_grouped_16;
+    ze_kernel_handle_t krn_q4_1_f16_grouped_8, krn_q4_1_f16_grouped_16;
     ze_event_pool_handle_t ev_pool;
     ze_event_handle_t ev[LFM_MAX_LAYERS];
     ze_event_handle_t moe_ev[2];
@@ -398,6 +400,10 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_nvfp4_f16_grouped_16,"gemm_nvfp4_f16_xmx_grouped_slm16" },
         { &g->krn_q8_f16_grouped_8,    "gemm_q8_f16_xmx_grouped_slm8" },
         { &g->krn_q8_f16_grouped_16,   "gemm_q8_f16_xmx_grouped_slm16" },
+        { &g->krn_iq4_nl_f16_grouped_8, "gemm_iq4_nl_f16_xmx_grouped_slm8" },
+        { &g->krn_iq4_nl_f16_grouped_16,"gemm_iq4_nl_f16_xmx_grouped_slm16" },
+        { &g->krn_q4_1_f16_grouped_8,   "gemm_q4_1_f16_xmx_grouped_slm8" },
+        { &g->krn_q4_1_f16_grouped_16,  "gemm_q4_1_f16_xmx_grouped_slm16" },
     };
 
     if (g_ze.KernelCreate(g_ze.mod_fast, &kd8,   &g->krn8)  != ZE_RESULT_SUCCESS ||
@@ -508,7 +514,9 @@ lfm_gpu *lfm_gpu_new(void) {
                        extra_krns[i].dst == &g->krn_iq4_nl_f16_8 ||
                        extra_krns[i].dst == &g->krn_nvfp4_f16_8 ||
                        extra_krns[i].dst == &g->krn_nvfp4_f16_grouped_8 ||
-                       extra_krns[i].dst == &g->krn_q8_f16_grouped_8) ? 32 : 64;
+                       extra_krns[i].dst == &g->krn_q8_f16_grouped_8 ||
+                       extra_krns[i].dst == &g->krn_iq4_nl_f16_grouped_8 ||
+                       extra_krns[i].dst == &g->krn_q4_1_f16_grouped_8) ? 32 : 64;
         ze_module_handle_t mod = (extra_krns[i].dst == &g->krn_q4_gate_up_act_8 ||
                                   extra_krns[i].dst == &g->krn_fused_add_rmsnorm_q8 ||
                                   extra_krns[i].dst == &g->krn_hadamard128_f16_q8 ||
@@ -660,6 +668,10 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_nvfp4_f16_grouped_16) g_ze.KernelDestroy(g->krn_nvfp4_f16_grouped_16);
     if (g->krn_q8_f16_grouped_8)     g_ze.KernelDestroy(g->krn_q8_f16_grouped_8);
     if (g->krn_q8_f16_grouped_16)    g_ze.KernelDestroy(g->krn_q8_f16_grouped_16);
+    if (g->krn_iq4_nl_f16_grouped_8)  g_ze.KernelDestroy(g->krn_iq4_nl_f16_grouped_8);
+    if (g->krn_iq4_nl_f16_grouped_16) g_ze.KernelDestroy(g->krn_iq4_nl_f16_grouped_16);
+    if (g->krn_q4_1_f16_grouped_8)    g_ze.KernelDestroy(g->krn_q4_1_f16_grouped_8);
+    if (g->krn_q4_1_f16_grouped_16)   g_ze.KernelDestroy(g->krn_q4_1_f16_grouped_16);
     for (int i = 0; i < LFM_MAX_LAYERS; i++) {
         if (g->ev[i] && g_ze.EventDestroy) g_ze.EventDestroy(g->ev[i]);
     }
@@ -2235,10 +2247,14 @@ int lfm_gpu_mm_q_f16_grouped(lfm_gpu *g, int qtype, const void *wqs_base, const 
         wg_rows = 128;
         if (qtype == GT_NVFP4) krn = g->krn_nvfp4_f16_grouped_16;
         else if (qtype == GT_Q8_0) krn = g->krn_q8_f16_grouped_16;
+        else if (qtype == GT_IQ4_NL || qtype == GT_IQ4_XS) krn = g->krn_iq4_nl_f16_grouped_16;
+        else if (qtype == GT_Q4_1 || qtype == GT_Q4_K) krn = g->krn_q4_1_f16_grouped_16;
     } else if (tile_m == 8) {
         wg_rows = 64;
         if (qtype == GT_NVFP4) krn = g->krn_nvfp4_f16_grouped_8;
         else if (qtype == GT_Q8_0) krn = g->krn_q8_f16_grouped_8;
+        else if (qtype == GT_IQ4_NL || qtype == GT_IQ4_XS) krn = g->krn_iq4_nl_f16_grouped_8;
+        else if (qtype == GT_Q4_1 || qtype == GT_Q4_K) krn = g->krn_q4_1_f16_grouped_8;
     }
     if (!krn) return -1;
     int32_t orow = out_rows, ldyv = ldy, nb = in_dim / QK, ldav = in_dim;
