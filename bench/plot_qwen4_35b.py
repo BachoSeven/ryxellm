@@ -27,19 +27,19 @@ MODEL_LABEL = "Qwen4-35B-A3B-UD-IQ4_XS"
 TG_TOKENS = 256
 
 PP_CSVS = [
-    BENCH_DIR / "20261205_1305_pp_lfmolith_grouped.csv",
+    BENCH_DIR / "20261206_0022_pp_lfmolith_9ead3ae.csv",
     BENCH_DIR / "20261205_0226_pp_llama-vulkan_15dd330d.csv",
     BENCH_DIR / "20261205_0226_pp_llama-sycl_15dd330d.csv",
 ]
 
 TG_TRACE_CSVS = [
-    BENCH_DIR / "20261205_0254_tg256_lfmolith_bd7f307.csv",
+    BENCH_DIR / "20261206_0022_tg256_lfmolith_9ead3ae.csv",
     BENCH_DIR / "20261205_0237_tg256_llama-vulkan_15dd330d.csv",
     BENCH_DIR / "20261205_0245_tg256_llama-sycl_15dd330d.csv",
 ]
 
 TG_SUMMARY_CSVS = [
-    BENCH_DIR / "20261205_0254_tg256_summary_lfmolith_bd7f307.csv",
+    BENCH_DIR / "20261206_0022_tg256_summary_lfmolith_9ead3ae.csv",
     BENCH_DIR / "20261205_0237_tg256_summary_llama-vulkan_15dd330d.csv",
     BENCH_DIR / "20261205_0245_tg256_summary_llama-sycl_15dd330d.csv",
 ]
