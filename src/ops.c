@@ -4307,7 +4307,7 @@ static void q4_moe_route_proj_job(void *c, int tid, int nth) {
     if (n >= 4 && (E & 7) == 0) {
         const int n4 = n / 4, e2 = (n_exp + 1) / 2;
         const int total = n4 * e2;
-        const int grain = total >= 64 ? 2 : 1;
+        const int grain = total >= 256 ? 16 : (total >= 64 ? 4 : 1);
         int lo, hi;
         while (pool_next(f->e->pool, total, grain, &lo, &hi)) {
             for (int idx = lo; idx < hi; idx++) {
@@ -4381,29 +4381,21 @@ static void q4_moe_route_proj_job(void *c, int tid, int nth) {
 }
 
 static inline void q4_moe_route_topk_tok(int n_exp, int K, float *lp, int32_t *t_ids, float *t_w) {
-    float mx = -INFINITY;
-    for (int e_id = 0; e_id < n_exp; e_id++) {
-        if (lp[e_id] > mx) mx = lp[e_id];
-    }
-    float sum = 0.0f;
-    for (int e_id = 0; e_id < n_exp; e_id++) {
-        lp[e_id] = expf(lp[e_id] - mx);
-        sum += lp[e_id];
-    }
-    const float inv_s = 1.0f / (sum + 1e-20f);
-    for (int e_id = 0; e_id < n_exp; e_id++) lp[e_id] *= inv_s;
-
     uint8_t used[512] = { 0 };
-    float w_sum = 0.0f;
     for (int k = 0; k < K; k++) {
-        int best = 0; float best_p = -1.0f;
+        int best = 0; float best_l = -INFINITY;
         for (int e_id = 0; e_id < n_exp; e_id++) {
-            if (!used[e_id] && lp[e_id] > best_p) { best_p = lp[e_id]; best = e_id; }
+            if (!used[e_id] && lp[e_id] > best_l) { best_l = lp[e_id]; best = e_id; }
         }
         used[best] = 1;
         t_ids[k] = best;
-        t_w[k] = best_p;
-        w_sum += best_p;
+    }
+    const float mx = lp[t_ids[0]];
+    float w_sum = 0.0f;
+    for (int k = 0; k < K; k++) {
+        float w = expf(lp[t_ids[k]] - mx);
+        t_w[k] = w;
+        w_sum += w;
     }
     const float inv_w = 1.0f / (w_sum + 1e-20f);
     for (int k = 0; k < K; k++) t_w[k] *= inv_w;
@@ -4414,8 +4406,9 @@ static void q4_moe_route_topk_job(void *c, int tid, int nth) {
     q4_moe_j_t *j = c;
     fw_t *f = j->f;
     const int n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
+    const int grain = n >= 128 ? 8 : 1;
     int lo, hi;
-    while (pool_next(f->e->pool, n, 1, &lo, &hi)) {
+    while (pool_next(f->e->pool, n, grain, &lo, &hi)) {
         for (int t = lo; t < hi; t++)
             q4_moe_route_topk_tok(n_exp, K, j->logits + (size_t)t * n_exp,
                                   j->ids + (size_t)t * K, j->weights + (size_t)t * K);

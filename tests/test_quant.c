@@ -2505,8 +2505,8 @@ static void test_iq4_xs_kernels(void) {
         int ig_w = 0, ig_d = 0, ig_a = 0, ig_y = 0;
         uint8_t  *rqs = lfm_gpu_alloc_host((size_t)((GR + 7) / 8) * GNB * 128, 64, &ig_w);
         uint16_t *rd  = lfm_gpu_alloc_host((size_t)((GR + 7) / 8) * GNB * 8 * sizeof(uint16_t), 64, &ig_d);
-        uint16_t *ha  = lfm_gpu_alloc_host((size_t)33 * K * sizeof(uint16_t), 64, &ig_a);
-        float    *y_gpu = lfm_gpu_alloc_host((size_t)33 * GR * sizeof(float), 64, &ig_y);
+        uint16_t *ha  = lfm_gpu_alloc_host((size_t)53 * K * sizeof(uint16_t), 64, &ig_a);
+        float    *y_gpu = lfm_gpu_alloc_host((size_t)53 * GR * sizeof(float), 64, &ig_y);
         block_iq4_xs *gw = malloc((size_t)GR * GNB_K * sizeof *gw);
         float *gref = malloc((size_t)GR * K * sizeof(float));
         CHECK(rqs && rd && ha && y_gpu && gw && gref);
@@ -2519,7 +2519,7 @@ static void test_iq4_xs_kernels(void) {
             }
             dequant_row_iq4_xs(gw + (size_t)r * GNB_K, gref + (size_t)r * K, K);
         }
-        for (int t = 0; t < 33; t++)
+        for (int t = 0; t < 53; t++)
             for (int i = 0; i < K; i++) ha[t * K + i] = lf_f32_to_f16(frand() * 0.5f);
         repack_iq4_xs(gw, GNB, GR, rqs, rd);
         qmat qm = { .w = gw, .qs = rqs, .d = rd, .in = K, .out = GR, .type = GT_IQ4_XS };
@@ -2570,6 +2570,45 @@ static void test_iq4_xs_kernels(void) {
                 }
             }
             lfm_gpu_free_host(tiles, ig_t); lfm_gpu_free_host(ntiles, ig_nt);
+        }
+        {
+            int ig_t = 0, ig_nt = 0, ig_h = 0, ig_hs = 0;
+            int32_t *tiles = lfm_gpu_alloc_host(4 * 4 * sizeof(int32_t), 64, &ig_t);
+            int32_t *ntiles = lfm_gpu_alloc_host(64, 64, &ig_nt);
+            uint16_t *h_gpu = lfm_gpu_alloc_host((size_t)53 * GR * sizeof(uint16_t), 64, &ig_h);
+            uint16_t *ha_s  = lfm_gpu_alloc_host((size_t)53 * K * sizeof(uint16_t), 64, &ig_hs);
+            CHECK(tiles && ntiles && h_gpu && ha_s);
+            for (int t = 0; t < 53; t++)
+                for (int i = 0; i < K; i++) ha_s[t * K + i] = lf_f32_to_f16(lf_f16_to_f32(ha[t * K + i]) * 0.05f);
+            const int g_tms[4] = { 8, 16, 32, 64 };
+            const int g_nts[4] = { 5, 13, 27, 53 };
+            for (int mi = 0; mi < 4; mi++) {
+                int tm = g_tms[mi], nt = g_nts[mi];
+                tiles[0] = 0; tiles[1] = 0; tiles[2] = nt; tiles[3] = 0;
+                ntiles[0] = 1;
+                memset(h_gpu, 0, (size_t)nt * GR * sizeof(uint16_t));
+                CHECK_MSG(lfm_gpu_mm_iq4_nl_f16_grouped_gu_silu(g, rqs, rd, rqs, rd, 0, 0,
+                                                                h_gpu, ha_s, tiles, ntiles, 1, GR, GR, K, tm) == 0,
+                          "gpu_mm_iq4_nl_f16_grouped_gu_silu tm=%d", tm);
+                lfm_gpu_sync(g);
+                for (int t = 0; t < nt; t++) {
+                    for (int r = 0; r < GR; r++) {
+                        double ref = 0, mag = 0;
+                        for (int i = 0; i < K; i++) {
+                            double term = (double)gref[r * K + i] * lf_f16_to_f32(ha_s[t * K + i]);
+                            ref += term; mag += fabs(term);
+                        }
+                        float rv = (float)ref;
+                        float expected = (rv / (1.0f + expf(-rv))) * rv;
+                        float got = lf_f16_to_f32(h_gpu[t * GR + r]);
+                        CHECK_MSG(fabsf(got - expected) <= 5e-3f * (fabsf(expected) + (float)mag * 0.2f + 1.0f),
+                                  "gpu_mm_iq4_nl_f16_grouped_gu_silu tm=%d t=%d r=%d gpu=%g ref=%g",
+                                  tm, t, r, got, expected);
+                    }
+                }
+            }
+            lfm_gpu_free_host(tiles, ig_t); lfm_gpu_free_host(ntiles, ig_nt);
+            lfm_gpu_free_host(h_gpu, ig_h);  lfm_gpu_free_host(ha_s, ig_hs);
         }
         lfm_gpu_free_host(rqs, ig_w); lfm_gpu_free_host(rd, ig_d);
         lfm_gpu_free_host(ha, ig_a);   lfm_gpu_free_host(y_gpu, ig_y);
@@ -2706,8 +2745,8 @@ static void test_q4_K_kernels(void) {
         int ig_w = 0, ig_d = 0, ig_a = 0, ig_y = 0;
         uint8_t  *rqs = lfm_gpu_alloc_host((size_t)((GR + 7) / 8) * GNB * 128, 64, &ig_w);
         uint16_t *rd  = lfm_gpu_alloc_host((size_t)((GR + 7) / 8) * GNB * 16 * sizeof(uint16_t), 64, &ig_d);
-        uint16_t *ha  = lfm_gpu_alloc_host((size_t)33 * K * sizeof(uint16_t), 64, &ig_a);
-        float    *y_gpu = lfm_gpu_alloc_host((size_t)33 * GR * sizeof(float), 64, &ig_y);
+        uint16_t *ha  = lfm_gpu_alloc_host((size_t)53 * K * sizeof(uint16_t), 64, &ig_a);
+        float    *y_gpu = lfm_gpu_alloc_host((size_t)53 * GR * sizeof(float), 64, &ig_y);
         block_q4_K *gw = malloc((size_t)GR * GNB_K * sizeof *gw);
         float *gref = malloc((size_t)GR * K * sizeof(float));
         CHECK(rqs && rd && ha && y_gpu && gw && gref);
@@ -2720,7 +2759,7 @@ static void test_q4_K_kernels(void) {
             }
             dequant_row_q4_K(gw + (size_t)r * GNB_K, gref + (size_t)r * K, K);
         }
-        for (int t = 0; t < 33; t++)
+        for (int t = 0; t < 53; t++)
             for (int i = 0; i < K; i++) ha[t * K + i] = lf_f32_to_f16(frand() * 0.5f);
         repack_q4_K(gw, GNB, GR, rqs, rd);
         qmat qm = { .w = gw, .qs = rqs, .d = rd, .in = K, .out = GR, .type = GT_Q4_K };
@@ -2746,9 +2785,9 @@ static void test_q4_K_kernels(void) {
             int32_t *tiles = lfm_gpu_alloc_host(4 * 4 * sizeof(int32_t), 64, &ig_t);
             int32_t *ntiles = lfm_gpu_alloc_host(64, 64, &ig_nt);
             CHECK(tiles && ntiles);
-            const int g_tms[2] = { 8, 16 };
-            const int g_nts[2] = { 5, 13 };
-            for (int mi = 0; mi < 2; mi++) {
+            const int g_tms[4] = { 8, 16, 32, 64 };
+            const int g_nts[4] = { 5, 13, 27, 53 };
+            for (int mi = 0; mi < 4; mi++) {
                 int tm = g_tms[mi], nt = g_nts[mi];
                 tiles[0] = 0; tiles[1] = 0; tiles[2] = nt; tiles[3] = 0;
                 ntiles[0] = 1;
