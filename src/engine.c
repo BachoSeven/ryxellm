@@ -185,6 +185,8 @@ static int default_gpu_min_n(const lfm_model *m) {
     }
     if (m && (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP))
         return (m->exp_rp_is_gpu && m->repack_exps_mode != LFM_REPACK_EXPS_OFF) ? 32 : 48;
+    if (m && m->cfg.arch == ARCH_QWEN4EXP)
+        return 48;
     if (m && m->had_block) return 20;
     return lfm_gpu_min_n();
 }
