@@ -4303,6 +4303,62 @@ static void q4_moe_route_proj_job(void *c, int tid, int nth) {
     fw_t *f = j->f;
     const int E = f->c->n_embd, n_exp = f->c->n_expert, n = f->n, e_blocks = j->e_blocks;
     const float *gate_w = f->L->ffn_gate_inp;
+#if defined(__AVX2__) && defined(__FMA__)
+    if (n >= 4 && (E & 7) == 0) {
+        const int n4 = n / 4, e2 = (n_exp + 1) / 2;
+        const int total = n4 * e2;
+        const int grain = total >= 64 ? 2 : 1;
+        int lo, hi;
+        while (pool_next(f->e->pool, total, grain, &lo, &hi)) {
+            for (int idx = lo; idx < hi; idx++) {
+                int t0 = (idx / e2) * 4;
+                int e0 = (idx % e2) * 2;
+                const float *x0 = j->cur + (size_t)(t0 + 0) * E;
+                const float *x1 = j->cur + (size_t)(t0 + 1) * E;
+                const float *x2 = j->cur + (size_t)(t0 + 2) * E;
+                const float *x3 = j->cur + (size_t)(t0 + 3) * E;
+                const float *w0 = gate_w + (size_t)e0 * E;
+                if (e0 + 1 < n_exp) {
+                    const float *w1 = w0 + E;
+                    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+                    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+                    for (int k = 0; k < E; k += 8) {
+                        __m256 xv0 = _mm256_loadu_ps(x0 + k), xv1 = _mm256_loadu_ps(x1 + k);
+                        __m256 xv2 = _mm256_loadu_ps(x2 + k), xv3 = _mm256_loadu_ps(x3 + k);
+                        __m256 wv0 = _mm256_loadu_ps(w0 + k), wv1 = _mm256_loadu_ps(w1 + k);
+                        a00 = _mm256_fmadd_ps(xv0, wv0, a00); a01 = _mm256_fmadd_ps(xv1, wv0, a01);
+                        a02 = _mm256_fmadd_ps(xv2, wv0, a02); a03 = _mm256_fmadd_ps(xv3, wv0, a03);
+                        a10 = _mm256_fmadd_ps(xv0, wv1, a10); a11 = _mm256_fmadd_ps(xv1, wv1, a11);
+                        a12 = _mm256_fmadd_ps(xv2, wv1, a12); a13 = _mm256_fmadd_ps(xv3, wv1, a13);
+                    }
+                    __m256 s0 = _mm256_hadd_ps(_mm256_hadd_ps(a00, a01), _mm256_hadd_ps(a02, a03));
+                    __m256 s1 = _mm256_hadd_ps(_mm256_hadd_ps(a10, a11), _mm256_hadd_ps(a12, a13));
+                    __m128 r0 = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
+                    __m128 r1 = _mm_add_ps(_mm256_castps256_ps128(s1), _mm256_extractf128_ps(s1, 1));
+                    float f0[4], f1[4];
+                    _mm_storeu_ps(f0, r0); _mm_storeu_ps(f1, r1);
+                    for (int t = 0; t < 4; t++) {
+                        j->logits[(size_t)(t0 + t) * n_exp + e0]     = f0[t];
+                        j->logits[(size_t)(t0 + t) * n_exp + e0 + 1] = f1[t];
+                    }
+                } else {
+                    for (int t = 0; t < 4; t++)
+                        j->logits[(size_t)(t0 + t) * n_exp + e0] = dot_f32(j->cur + (size_t)(t0 + t) * E, w0, E);
+                }
+            }
+        }
+        const int rem_t0 = n4 * 4;
+        if (rem_t0 < n) {
+            for (int t = rem_t0; t < n; t++) {
+                const float *xp = j->cur + (size_t)t * E;
+                float *lp = j->logits + (size_t)t * n_exp;
+                for (int e_id = 0; e_id < n_exp; e_id++)
+                    lp[e_id] = dot_f32(xp, gate_w + (size_t)e_id * E, E);
+            }
+        }
+        return;
+    }
+#endif
     const int total = n * e_blocks;
     const int grain = total >= 64 ? 2 : 1;
     int lo, hi;
@@ -4504,7 +4560,7 @@ int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready
 
     const int use_gpu_moe = q4_gpu_f16_active(f) && f->e->q4_buf_is_gpu;
     int cpu_quant_done = 0;
-    if (use_gpu_moe && qwen4_moe_gpu(f, cur, out, ids, weights) == 0) {
+    if (use_gpu_moe && qwen4_moe_gpu(f, cur, out, ids, weights, ha_ready) == 0) {
         if (pr) { double now = ops_profile_now(); f->e->q4_prof[pm].moe_exps += now - pt; pt = now; }
         goto shared_expert;
     }

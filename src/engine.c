@@ -2021,12 +2021,12 @@ static void q4_moe_stage_job(void *c, int tid, int nth) {
 static int q4_moe_prepare_batch(lfm_engine *e, const qexps *ge, const qexps *ue, const qexps *de,
                                 const int32_t *active_exps, const int32_t *exp_cnt,
                                 const int32_t *exp_off, const int *pair_list,
-                                const uint16_t *cur_f16, int n, int K, int E, int FF,
+                                int n, int K, int E, int FF,
                                 int ai, int n_batch, int tile_m,
                                 size_t g_qs_b, size_t g_d_b, size_t u_qs_b, size_t u_d_b,
                                 size_t d_qs_b, size_t d_d_b, size_t exp_stride,
                                 uint8_t *w_base, qmat *qm_g, qmat *qm_u, qmat *qm_d,
-                                int32_t *tok_batch_slot, uint16_t *moe_in_f16,
+                                int32_t *tok_batch_slot, int32_t *pair_src_tok,
                                 int32_t *tiles_out, int32_t *n_tiles_out) {
     const int pr = e->prof_on;
     double t0 = pr ? prof_now() : 0.0;
@@ -2044,10 +2044,9 @@ static int q4_moe_prepare_batch(lfm_engine *e, const qexps *ge, const qexps *ue,
         int base = exp_off[exp_id], cnt = exp_cnt[exp_id];
         for (int j = 0; j < cnt; j++) {
             int pk = pair_list[base + j];
-            int tok = pk / K;
             int slot_idx = pair_off + j;
             tok_batch_slot[pk] = slot_idx;
-            memcpy(moe_in_f16 + (size_t)slot_idx * E, cur_f16 + (size_t)tok * E, (size_t)E * sizeof(uint16_t));
+            pair_src_tok[slot_idx] = pk / K;
         }
         if (tiles_out) {
             int tc = (cnt + tile_m - 1) / tile_m;
@@ -2071,7 +2070,15 @@ static int q4_moe_prepare_batch(lfm_engine *e, const qexps *ge, const qexps *ue,
     return n_tiles;
 }
 
-int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, const float *weights) {
+static inline int q4_moe_tile_m(int batch_pairs, int n_batch, int t0, int t1, int t2) {
+    int iq4_all = (t0 == GT_IQ4_XS || t0 == GT_IQ4_NL) &&
+                  (t1 == GT_IQ4_XS || t1 == GT_IQ4_NL) &&
+                  (t2 == GT_IQ4_XS || t2 == GT_IQ4_NL);
+    if (iq4_all && batch_pairs >= n_batch * 20) return 32;
+    return (batch_pairs >= n_batch * 8) ? 16 : 8;
+}
+
+int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
@@ -2110,24 +2117,28 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
     const int use_grouped = q4_moe_grouped_type_ok(ge->type) &&
                             q4_moe_grouped_type_ok(ue->type) &&
                             q4_moe_grouped_type_ok(de->type);
+    const int use_grouped_gu_silu = use_grouped &&
+                                    (ge->type == GT_IQ4_XS || ge->type == GT_IQ4_NL) &&
+                                    (ue->type == GT_IQ4_XS || ue->type == GT_IQ4_NL);
 
-    int max_batch_pairs = n * K < 2048 ? n * K : 2048;
+    int max_batch_pairs = n * K < 4096 ? n * K : 4096;
     if (max_batch_pairs < n) max_batch_pairs = n;
 
-    size_t in_bytes, curf16_bytes, g_out_bytes, h_bytes, dn_bytes, w_bytes, slot_bytes, tiles_bytes, ntiles_bytes, scratch_bytes;
+    size_t in_bytes, curf16_bytes, g_out_bytes, h_bytes, dn_bytes, w_bytes, slot_bytes, psrc_bytes, tiles_bytes, ntiles_bytes, scratch_bytes;
     for (;;) {
         int max_tiles_batch = max_batch_pairs / 8 + 256;
         in_bytes     = ((size_t)max_batch_pairs * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
-        curf16_bytes = ((size_t)n * E * sizeof(uint16_t) + 63u) & ~(size_t)63u;
-        g_out_bytes  = ((size_t)max_batch_pairs * FF * sizeof(float) + 63u) & ~(size_t)63u;
+        curf16_bytes = (ha_ready && e->ha_is_gpu) ? 0u : (((size_t)n * E * sizeof(uint16_t) + 63u) & ~(size_t)63u);
+        g_out_bytes  = use_grouped_gu_silu ? 0u : (((size_t)max_batch_pairs * FF * sizeof(float) + 63u) & ~(size_t)63u);
         h_bytes      = ((size_t)max_batch_pairs * FF * sizeof(uint16_t) + 63u) & ~(size_t)63u;
         dn_bytes     = ((size_t)max_batch_pairs * E * sizeof(float) + 63u) & ~(size_t)63u;
         w_bytes      = ((size_t)n * K * sizeof(float) + 63u) & ~(size_t)63u;
         slot_bytes   = ((size_t)n * K * sizeof(int32_t) + 4095u) & ~(size_t)4095u;
+        psrc_bytes   = ((size_t)max_batch_pairs * sizeof(int32_t) + 63u) & ~(size_t)63u;
         tiles_bytes  = ((size_t)max_tiles_batch * 4 * sizeof(int32_t) + 63u) & ~(size_t)63u;
         ntiles_bytes = 64u;
         scratch_bytes = 2 * in_bytes + curf16_bytes + 2 * g_out_bytes + h_bytes + dn_bytes +
-                        w_bytes + 2 * slot_bytes + 2 * tiles_bytes + 2 * ntiles_bytes;
+                        w_bytes + 2 * slot_bytes + 2 * psrc_bytes + 2 * tiles_bytes + 2 * ntiles_bytes;
         if (scratch_bytes <= e->moe_stage_bytes / 2 || max_batch_pairs <= 1024 || max_batch_pairs <= n) break;
         max_batch_pairs = n > 1024 ? n : 1024;
     }
@@ -2137,7 +2148,7 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
     uint16_t *moe_in_f16[2];
     moe_in_f16[0]    = (uint16_t *)p; p += in_bytes;
     moe_in_f16[1]    = (uint16_t *)p; p += in_bytes;
-    uint16_t *cur_f16 = (uint16_t *)p; p += curf16_bytes;
+    uint16_t *cur_f16 = curf16_bytes ? (uint16_t *)p : (uint16_t *)e->ha; p += curf16_bytes;
     float *moe_g_out = (float *)p;    p += g_out_bytes;
     float *moe_u_out = (float *)p;    p += g_out_bytes;
     uint16_t *moe_h_f16 = (uint16_t *)p; p += h_bytes;
@@ -2146,6 +2157,9 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
     int32_t *tok_batch_slot[2];
     tok_batch_slot[0] = (int32_t *)p; p += slot_bytes;
     tok_batch_slot[1] = (int32_t *)p; p += slot_bytes;
+    int32_t *pair_src_tok[2];
+    pair_src_tok[0]   = (int32_t *)p; p += psrc_bytes;
+    pair_src_tok[1]   = (int32_t *)p; p += psrc_bytes;
     int32_t *tiles[2] = { (int32_t *)p, (int32_t *)(p + tiles_bytes) };
     p += 2 * tiles_bytes;
     int32_t *n_tiles_ptr[2] = { (int32_t *)p, (int32_t *)(p + ntiles_bytes) };
@@ -2155,7 +2169,9 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
     uint8_t *w_base[2] = { p, p + w_cap_half };
 
     memcpy(weights_usm, weights, (size_t)n * K * sizeof(float));
-    for (int i = 0; i < n * E; i++) cur_f16[i] = lf_f32_to_f16(cur[i]);
+    if (!(ha_ready && e->ha_is_gpu)) {
+        for (int i = 0; i < n * E; i++) cur_f16[i] = lf_f32_to_f16(cur[i]);
+    }
 
     size_t g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b;
     q4_exp_rp_sizes(ge->type, E,  FF, &g_qs_b, &g_d_b);
@@ -2169,7 +2185,8 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
     int b_ai[512], b_end[512], b_pairs[512], n_batches = 0;
     for (int ai = 0; ai < n_active; ) {
         int ai_end = ai, batch_pairs = 0;
-        while (ai_end < n_active && (ai_end - ai) < max_exps_batch) {
+        int cap_exps = (n_batches == 0 && n_active > 32 && max_exps_batch > 16) ? 16 : max_exps_batch;
+        while (ai_end < n_active && (ai_end - ai) < cap_exps) {
             int cnt = exp_cnt[active_exps[ai_end]];
             if (ai_end > ai && batch_pairs + cnt > max_batch_pairs) break;
             batch_pairs += cnt;
@@ -2191,20 +2208,24 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
 
     qmat qm_g[2][256], qm_u[2][256], qm_d[2][256];
     int n_tiles_slot[2] = { 0, 0 };
-    int tile_m_0 = (b_pairs[0] >= (b_end[0] - b_ai[0]) * 8) ? 16 : 8;
-    n_tiles_slot[0] = q4_moe_prepare_batch(e, ge, ue, de, active_exps, exp_cnt, exp_off, pair_list, cur_f16,
+    int tile_m_0 = q4_moe_tile_m(b_pairs[0], b_end[0] - b_ai[0], ge->type, ue->type, de->type);
+    n_tiles_slot[0] = q4_moe_prepare_batch(e, ge, ue, de, active_exps, exp_cnt, exp_off, pair_list,
                                            n, K, E, FF, b_ai[0], b_end[0] - b_ai[0], tile_m_0,
                                            g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride,
                                            w_base[0], qm_g[0], qm_u[0], qm_d[0],
-                                           tok_batch_slot[0], moe_in_f16[0],
+                                           tok_batch_slot[0], pair_src_tok[0],
                                            use_grouped ? tiles[0] : NULL,
                                            use_grouped ? n_tiles_ptr[0] : NULL);
 
     for (int b = 0; b < n_batches; b++) {
         int slot = b & 1;
         int ai = b_ai[b], n_batch = b_end[b] - ai, batch_pairs = b_pairs[b];
-        int tile_m = (batch_pairs >= n_batch * 8) ? 16 : 8;
+        int tile_m = q4_moe_tile_m(batch_pairs, n_batch, ge->type, ue->type, de->type);
         double tg0 = pr ? prof_now() : 0.0;
+        if (lfm_gpu_ink_moe_scatter_in_f16_h(e->gpu, cur_f16, pair_src_tok[slot],
+                                             moe_in_f16[slot], E, batch_pairs) != 0) {
+            free(pair_list); return -1;
+        }
         if (use_grouped) {
             const int nt = n_tiles_slot[slot];
             const uint8_t *wb = w_base[slot];
@@ -2214,20 +2235,29 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
             const uint16_t *u_d = (const uint16_t *)(u_qs + u_qs_b);
             const uint8_t *d_qs = (const uint8_t *)u_d + u_d_b;
             const uint16_t *d_d = (const uint16_t *)(d_qs + d_qs_b);
-            if (lfm_gpu_mm_q_f16_grouped(e->gpu, ge->type, g_qs, g_d,
-                                         (uint64_t)exp_stride, (uint64_t)(exp_stride / sizeof(uint16_t)),
-                                         moe_g_out, moe_in_f16[slot], tiles[slot], n_tiles_ptr[slot], nt,
-                                         FF, FF, E, tile_m) != 0) {
-                free(pair_list); return -1;
-            }
-            if (lfm_gpu_mm_q_f16_grouped(e->gpu, ue->type, u_qs, u_d,
-                                         (uint64_t)exp_stride, (uint64_t)(exp_stride / sizeof(uint16_t)),
-                                         moe_u_out, moe_in_f16[slot], tiles[slot], n_tiles_ptr[slot], nt,
-                                         FF, FF, E, tile_m) != 0) {
-                free(pair_list); return -1;
-            }
-            if (lfm_gpu_silu_mul_f16(e->gpu, moe_g_out, FF, moe_u_out, FF, moe_h_f16, FF, batch_pairs, FF) != 0) {
-                free(pair_list); return -1;
+            if (use_grouped_gu_silu) {
+                if (lfm_gpu_mm_iq4_nl_f16_grouped_gu_silu(e->gpu, g_qs, g_d, u_qs, u_d,
+                                                          (uint64_t)exp_stride, (uint64_t)(exp_stride / sizeof(uint16_t)),
+                                                          moe_h_f16, moe_in_f16[slot], tiles[slot], n_tiles_ptr[slot], nt,
+                                                          FF, FF, E, tile_m) != 0) {
+                    free(pair_list); return -1;
+                }
+            } else {
+                if (lfm_gpu_mm_q_f16_grouped(e->gpu, ge->type, g_qs, g_d,
+                                             (uint64_t)exp_stride, (uint64_t)(exp_stride / sizeof(uint16_t)),
+                                             moe_g_out, moe_in_f16[slot], tiles[slot], n_tiles_ptr[slot], nt,
+                                             FF, FF, E, tile_m) != 0) {
+                    free(pair_list); return -1;
+                }
+                if (lfm_gpu_mm_q_f16_grouped(e->gpu, ue->type, u_qs, u_d,
+                                             (uint64_t)exp_stride, (uint64_t)(exp_stride / sizeof(uint16_t)),
+                                             moe_u_out, moe_in_f16[slot], tiles[slot], n_tiles_ptr[slot], nt,
+                                             FF, FF, E, tile_m) != 0) {
+                    free(pair_list); return -1;
+                }
+                if (lfm_gpu_silu_mul_f16(e->gpu, moe_g_out, FF, moe_u_out, FF, moe_h_f16, FF, batch_pairs, FF) != 0) {
+                    free(pair_list); return -1;
+                }
             }
             if (lfm_gpu_mm_q_f16_grouped(e->gpu, de->type, d_qs, d_d,
                                          (uint64_t)exp_stride, (uint64_t)(exp_stride / sizeof(uint16_t)),
@@ -2275,13 +2305,13 @@ int qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, con
             }
             if (pr) e->ink_moe_prof.gpu_moe += prof_now() - tg0;
             int nb_next = b_end[b + 1] - b_ai[b + 1];
-            int tm_next = (b_pairs[b + 1] >= nb_next * 8) ? 16 : 8;
+            int tm_next = q4_moe_tile_m(b_pairs[b + 1], nb_next, ge->type, ue->type, de->type);
             n_tiles_slot[next_slot] = q4_moe_prepare_batch(
-                e, ge, ue, de, active_exps, exp_cnt, exp_off, pair_list, cur_f16,
+                e, ge, ue, de, active_exps, exp_cnt, exp_off, pair_list,
                 n, K, E, FF, b_ai[b + 1], nb_next, tm_next,
                 g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride,
                 w_base[next_slot], qm_g[next_slot], qm_u[next_slot], qm_d[next_slot],
-                tok_batch_slot[next_slot], moe_in_f16[next_slot],
+                tok_batch_slot[next_slot], pair_src_tok[next_slot],
                 use_grouped ? tiles[next_slot] : NULL,
                 use_grouped ? n_tiles_ptr[next_slot] : NULL);
         } else {

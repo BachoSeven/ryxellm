@@ -264,6 +264,6 @@ int  ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_read
 int  run_q4_shexp_gpu(fw_t *f, const float *cur, float *out,
                       float *sh_g, float *sh_u, float *sh_out,
                       int ha_ready, int sync);
-int  qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, const float *weights);
+int  qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
 
 #endif

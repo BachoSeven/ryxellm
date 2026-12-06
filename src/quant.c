@@ -4192,11 +4192,81 @@ void gemm16_iq4_nl(int nb, const uint8_t *wqs0, const uint16_t *wd0,
 }
 
 /* ---------- IQ4_XS direct-mmap & 8-row repacked (into IQ4_NL layout) ---------- */
+#if defined(__AVX2__) && defined(__F16C__)
+static inline void transpose8x8_u16(const __m128i in[8], __m128i out[8]) {
+    __m128i t0 = _mm_unpacklo_epi16(in[0], in[1]), t1 = _mm_unpackhi_epi16(in[0], in[1]);
+    __m128i t2 = _mm_unpacklo_epi16(in[2], in[3]), t3 = _mm_unpackhi_epi16(in[2], in[3]);
+    __m128i t4 = _mm_unpacklo_epi16(in[4], in[5]), t5 = _mm_unpackhi_epi16(in[4], in[5]);
+    __m128i t6 = _mm_unpacklo_epi16(in[6], in[7]), t7 = _mm_unpackhi_epi16(in[6], in[7]);
+    __m128i u0 = _mm_unpacklo_epi32(t0, t2), u1 = _mm_unpackhi_epi32(t0, t2);
+    __m128i u2 = _mm_unpacklo_epi32(t1, t3), u3 = _mm_unpackhi_epi32(t1, t3);
+    __m128i u4 = _mm_unpacklo_epi32(t4, t6), u5 = _mm_unpackhi_epi32(t4, t6);
+    __m128i u6 = _mm_unpacklo_epi32(t5, t7), u7 = _mm_unpackhi_epi32(t5, t7);
+    out[0] = _mm_unpacklo_epi64(u0, u4); out[1] = _mm_unpackhi_epi64(u0, u4);
+    out[2] = _mm_unpacklo_epi64(u1, u5); out[3] = _mm_unpackhi_epi64(u1, u5);
+    out[4] = _mm_unpacklo_epi64(u2, u6); out[5] = _mm_unpackhi_epi64(u2, u6);
+    out[6] = _mm_unpacklo_epi64(u3, u7); out[7] = _mm_unpackhi_epi64(u3, u7);
+}
+
+static inline void transpose8x4_u32_store(const __m128i q[8], uint8_t *dst) {
+    __m128i t0 = _mm_unpacklo_epi32(q[0], q[1]), t1 = _mm_unpackhi_epi32(q[0], q[1]);
+    __m128i t2 = _mm_unpacklo_epi32(q[2], q[3]), t3 = _mm_unpackhi_epi32(q[2], q[3]);
+    __m128i t4 = _mm_unpacklo_epi32(q[4], q[5]), t5 = _mm_unpackhi_epi32(q[4], q[5]);
+    __m128i t6 = _mm_unpacklo_epi32(q[6], q[7]), t7 = _mm_unpackhi_epi32(q[6], q[7]);
+    __m256i c0 = _mm256_set_m128i(_mm_unpacklo_epi64(t4, t6), _mm_unpacklo_epi64(t0, t2));
+    __m256i c1 = _mm256_set_m128i(_mm_unpackhi_epi64(t4, t6), _mm_unpackhi_epi64(t0, t2));
+    __m256i c2 = _mm256_set_m128i(_mm_unpacklo_epi64(t5, t7), _mm_unpacklo_epi64(t1, t3));
+    __m256i c3 = _mm256_set_m128i(_mm_unpackhi_epi64(t5, t7), _mm_unpackhi_epi64(t1, t3));
+    _mm256_storeu_si256((__m256i *)(dst +  0), c0);
+    _mm256_storeu_si256((__m256i *)(dst + 32), c1);
+    _mm256_storeu_si256((__m256i *)(dst + 64), c2);
+    _mm256_storeu_si256((__m256i *)(dst + 96), c3);
+}
+#endif
+
 void repack_iq4_xs(const block_iq4_xs *w, int nb, int out, uint8_t *qs_dst, uint16_t *d_dst) {
     int groups = (out + 7) / 8, nb_k = nb / 8;
     for (int g = 0; g < groups; g++) {
         uint8_t  *g_qs = qs_dst + (size_t)g * nb * 128;
         uint16_t *g_d  = d_dst  + (size_t)g * nb * 8;
+#if defined(__AVX2__) && defined(__F16C__)
+        if (g * 8 + 7 < out) {
+            const block_iq4_xs *rows[8];
+            for (int r = 0; r < 8; r++) rows[r] = w + (size_t)(g * 8 + r) * nb_k;
+            const __m256i sh_l = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+            const __m256i sh_h = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+            const __m256i m0f  = _mm256_set1_epi32(0xF);
+            const __m256i m3   = _mm256_set1_epi32(3);
+            const __m256i c32  = _mm256_set1_epi32(32);
+            for (int kb = 0; kb < nb_k; kb++) {
+                if (kb + 2 < nb_k) {
+                    for (int r = 0; r < 8; r++) _mm_prefetch((const char *)(rows[r] + kb + 2), _MM_HINT_T0);
+                }
+                __m128i d_rows[8];
+                for (int r = 0; r < 8; r++) {
+                    const block_iq4_xs *blk = &rows[r][kb];
+                    __m256 vd = _mm256_cvtph_ps(_mm_set1_epi16((short)blk->d));
+                    uint32_t sl32;
+                    memcpy(&sl32, blk->scales_l, 4);
+                    __m256i vsl = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)sl32), sh_l), m0f);
+                    __m256i vsh = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)blk->scales_h), sh_h), m3), 4);
+                    __m256i sc = _mm256_sub_epi32(_mm256_or_si256(vsl, vsh), c32);
+                    __m256 fsc = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(sc));
+                    d_rows[r] = _mm256_cvtps_ph(fsc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                }
+                __m128i d_cols[8];
+                transpose8x8_u16(d_rows, d_cols);
+                uint16_t *gd = g_d + (size_t)kb * 64;
+                for (int ib = 0; ib < 8; ib++) _mm_storeu_si128((__m128i *)(gd + ib * 8), d_cols[ib]);
+                for (int ib = 0; ib < 8; ib++) {
+                    __m128i q[8];
+                    for (int r = 0; r < 8; r++) q[r] = _mm_loadu_si128((const __m128i *)(rows[r][kb].qs + ib * 16));
+                    transpose8x4_u32_store(q, g_qs + (size_t)(kb * 8 + ib) * 128);
+                }
+            }
+            continue;
+        }
+#endif
         for (int r = 0; r < 8; r++) {
             int row = g * 8 + r;
             if (row < out) {
@@ -4396,6 +4466,58 @@ void repack_q4_K(const block_q4_K *w, int nb, int out, uint8_t *qs_dst, uint16_t
     for (int g = 0; g < groups; g++) {
         uint8_t  *g_qs = qs_dst + (size_t)g * nb * 128;
         uint16_t *g_d  = d_dst  + (size_t)g * nb * 16;
+#if defined(__AVX2__) && defined(__F16C__)
+        if (g * 8 + 7 < out) {
+            const block_q4_K *rows[8];
+            for (int r = 0; r < 8; r++) rows[r] = w + (size_t)(g * 8 + r) * nb_k;
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+            const __m128i mf0 = _mm_set1_epi8((char)0xF0);
+            for (int kb = 0; kb < nb_k; kb++) {
+                if (kb + 2 < nb_k) {
+                    for (int r = 0; r < 8; r++) _mm_prefetch((const char *)(rows[r] + kb + 2), _MM_HINT_T0);
+                }
+                __m128i d_rows[8], m_rows[8];
+                for (int r = 0; r < 8; r++) {
+                    const block_q4_K *blk = &rows[r][kb];
+                    __m256 vd    = _mm256_cvtph_ps(_mm_set1_epi16((short)blk->d));
+                    __m256 vdmin = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_cvtph_ps(_mm_set1_epi16((short)blk->dmin)));
+                    uint32_t s0, s1, s2;
+                    memcpy(&s0, blk->scales + 0, 4);
+                    memcpy(&s1, blk->scales + 4, 4);
+                    memcpy(&s2, blk->scales + 8, 4);
+                    uint64_t sc_u64 = (uint64_t)(s0 & 0x3f3f3f3fu) |
+                                      ((uint64_t)((s2 & 0x0f0f0f0fu) | ((s0 >> 2) & 0x30303030u)) << 32);
+                    uint64_t m_u64  = (uint64_t)(s1 & 0x3f3f3f3fu) |
+                                      ((uint64_t)(((s2 >> 4) & 0x0f0f0f0fu) | ((s1 >> 2) & 0x30303030u)) << 32);
+                    __m256 fsc = _mm256_mul_ps(vd,    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)sc_u64))));
+                    __m256 fm  = _mm256_mul_ps(vdmin, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)m_u64))));
+                    d_rows[r] = _mm256_cvtps_ph(fsc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                    m_rows[r] = _mm256_cvtps_ph(fm,  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                }
+                __m128i d_cols[8], m_cols[8];
+                transpose8x8_u16(d_rows, d_cols);
+                transpose8x8_u16(m_rows, m_cols);
+                for (int sb = 0; sb < 8; sb++) {
+                    uint16_t *dp = g_d + (size_t)(kb * 8 + sb) * 16;
+                    _mm_storeu_si128((__m128i *)(dp + 0), d_cols[sb]);
+                    _mm_storeu_si128((__m128i *)(dp + 8), m_cols[sb]);
+                }
+                for (int p = 0; p < 4; p++) {
+                    __m128i q_even[8], q_odd[8];
+                    for (int r = 0; r < 8; r++) {
+                        const uint8_t *bqs = rows[r][kb].qs + p * 32;
+                        __m128i lo = _mm_loadu_si128((const __m128i *)bqs);
+                        __m128i hi = _mm_loadu_si128((const __m128i *)(bqs + 16));
+                        q_even[r] = _mm_or_si128(_mm_and_si128(lo, m0f), _mm_slli_epi16(_mm_and_si128(hi, m0f), 4));
+                        q_odd[r]  = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(lo, 4), m0f), _mm_and_si128(hi, mf0));
+                    }
+                    transpose8x4_u32_store(q_even, g_qs + (size_t)(kb * 8 + 2 * p)     * 128);
+                    transpose8x4_u32_store(q_odd,  g_qs + (size_t)(kb * 8 + 2 * p + 1) * 128);
+                }
+            }
+            continue;
+        }
+#endif
         for (int r = 0; r < 8; r++) {
             int row = g * 8 + r;
             if (row < out) {

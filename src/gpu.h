@@ -269,10 +269,19 @@ int lfm_gpu_ink_moe_bucket_plan(lfm_gpu *g, const int32_t *moe_ids, const float 
                                 int n_pairs, int K, int n_exp, int tile_m);
 int lfm_gpu_ink_moe_scatter_in_f16(lfm_gpu *g, const float *x_norm, const int32_t *pair_src_tok,
                                    void *moe_in_f16, int E, int n_pairs);
+int lfm_gpu_ink_moe_scatter_in_f16_h(lfm_gpu *g, const void *x_f16, const int32_t *pair_src_tok,
+                                     void *moe_in_f16, int E, int n_pairs);
 int lfm_gpu_mm_q_f16_grouped(lfm_gpu *g, int qtype, const void *wqs_base, const void *wd_base,
                              uint64_t wqs_stride, uint64_t wd_stride, float *y, const void *A,
                              const int32_t *tiles, const int32_t *n_tiles_ptr, int max_tiles,
                              int out_rows, int ldy, int in_dim, int tile_m);
+int lfm_gpu_mm_iq4_nl_f16_grouped_gu_silu(lfm_gpu *g,
+                                          const void *g_wqs, const void *g_wd,
+                                          const void *u_wqs, const void *u_wd,
+                                          uint64_t wqs_stride, uint64_t wd_stride,
+                                          void *h_out, const void *A,
+                                          const int32_t *tiles, const int32_t *n_tiles_ptr, int max_tiles,
+                                          int out_rows, int ldy, int in_dim, int tile_m);
 int lfm_gpu_hadamard_f16(lfm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
                          const int8_t *sign, int width, int block_size,
                          int nk, int rep, int hd, int n_tok);
