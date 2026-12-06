@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "engine_int.h"
+#include "arch_profile.h"
 #include "dspark.h"
 #include <math.h>
 #include <stdlib.h>
@@ -65,11 +66,31 @@ static size_t ink_buf_per_tok(const lfm_config *c) {
     return floats * sizeof(float);
 }
 
+static size_t q4_buf_per_tok(const lfm_engine *e) {
+    const lfm_config *c = &e->m->cfg;
+    if (c->arch != ARCH_QWEN4EXP) return 0;
+    const int E = c->n_embd;
+    const int hc = c->hc_count > 0 ? c->hc_count : 1;
+    const int hc_dim = hc * E;
+    const size_t ws_hc  = (size_t)2 * hc_dim + (size_t)c->hc_low_rank + (size_t)hc;
+    const size_t ws_ple = (size_t)c->ple_n_heads * c->ple_dim + (size_t)4 * hc_dim + (size_t)E;
+    const size_t ws_qsa = (size_t)c->indexer_n_head * c->indexer_head_dim + (size_t)c->indexer_head_dim;
+    const size_t ws_moe = (size_t)c->n_expert + (size_t)c->n_expert_used * 2 + (size_t)2 * c->n_ff_shared + (size_t)E
+                        + (size_t)c->n_expert_used * (size_t)(c->n_ff_exp / QK + 1) * ((sizeof(block_q8) + 3) / 4)
+                        + (e->fp16 ? (size_t)c->n_expert_used * c->n_ff_exp : 0);
+    size_t ws_max = ws_hc;
+    if (ws_ple > ws_max) ws_max = ws_ple;
+    if (ws_qsa > ws_max) ws_max = ws_qsa;
+    if (ws_moe > ws_max) ws_max = ws_moe;
+    return ((size_t)hc_dim + (size_t)2 * E + (size_t)hc + ws_max) * sizeof(float);
+}
+
 static size_t engine_scratch_per_tok(const lfm_engine *e) {
     const int E = e->m->cfg.n_embd;
     size_t s = sizeof(float) * (size_t)E + sizeof(block_q8) * (size_t)e->qstride +
                4 * sizeof(float) * (size_t)e->maxout + sizeof(float) * (size_t)e->maxk +
-               sizeof(float) * (size_t)E + e->hq_row + ink_buf_per_tok(&e->m->cfg);
+               sizeof(float) * (size_t)E + e->hq_row + ink_buf_per_tok(&e->m->cfg) +
+               q4_buf_per_tok(e);
     if (e->gpu) s += 2 * sizeof(uint16_t) * (size_t)e->maxk;
     if (e->m->had_block) s += sizeof(float) * (size_t)e->maxk;
     return s ? s : 1;
@@ -85,9 +106,11 @@ static int engine_max_pow2_batch(const lfm_engine *e) {
     if (max_tok < 1) return 1;
     int p = 1;
     while ((size_t)p <= max_tok / 2 && p <= (1 << 14)) p <<= 1;
-    if (e->gpu && e->gpu_mode > 0 && e->m &&
-        (e->m->had_block > 0 || e->m->cfg.n_layer >= 48) && p > 512) {
-        p = 512;
+    if (e->gpu && e->gpu_mode > 0 && e->m) {
+        const lfm_arch_profile *prof = lfm_arch_profile_for(e->m);
+        if (prof->gpu_batch_cap > 0 && p > prof->gpu_batch_cap) {
+            p = prof->gpu_batch_cap;
+        }
     }
     return p;
 }
@@ -173,8 +196,7 @@ static int default_act_f16_for_model(const lfm_model *m) {
     if (q8_env && *q8_env) return *q8_env == '0' ? 1 : 0;
     const char *env = getenv("LFMX_ACT_F16");
     if (env && *env) return *env != '0' ? 1 : 0;
-    if (m && m->had_block) return 0;
-    return 1;
+    return lfm_arch_profile_for(m)->default_act_f16;
 }
 
 static int default_gpu_min_n(const lfm_model *m) {
@@ -183,12 +205,12 @@ static int default_gpu_min_n(const lfm_model *m) {
         int v = atoi(s);
         if (v >= 1) return v;
     }
-    if (m && (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP))
-        return (m->exp_rp_is_gpu && m->repack_exps_mode != LFM_REPACK_EXPS_OFF) ? 32 : 48;
-    if (m && m->cfg.arch == ARCH_QWEN4EXP)
-        return 48;
-    if (m && m->had_block) return 20;
-    return lfm_gpu_min_n();
+    const lfm_arch_profile *prof = lfm_arch_profile_for(m);
+    if (m && prof->gpu_min_n_repacked > 0 &&
+        m->exp_rp_is_gpu && m->repack_exps_mode != LFM_REPACK_EXPS_OFF) {
+        return prof->gpu_min_n_repacked;
+    }
+    return prof->gpu_min_n > 0 ? prof->gpu_min_n : lfm_gpu_min_n();
 }
 
 lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin) {
@@ -2549,6 +2571,15 @@ int run_q4_attn_dense_gpu(fw_t *f, const float *cur, float *block_out, float *ws
     return run_q4_attn_dense_gpu_ex(f, cur, block_out, ws, 0, 1, NULL);
 }
 
+static int q4_gpu_sync_abort(lfm_gpu *g, const fw_t *f) {
+    const volatile sig_atomic_t *af =
+        (f->s && f->s->abort_flag &&
+         ((f->n > 1 && !f->conv_snaps) ? *f->s->abort_flag != 0 : *f->s->abort_flag >= 2))
+            ? f->s->abort_flag : NULL;
+    int rc = lfm_gpu_sync_cb(g, NULL, NULL, af);
+    return rc == -2 ? -3 : rc;
+}
+
 static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e; const lfm_model *m = f->m; const lfm_config *c = f->c;
     const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E;
@@ -2575,7 +2606,7 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
     const size_t ws_hc  = (size_t)n * (2 * hc_dim + c->hc_low_rank + hc);
     const size_t ws_ple = (size_t)n * (ple_in + 4 * hc_dim + E);
     const size_t ws_qsa = (size_t)n * (c->indexer_n_head * c->indexer_head_dim + c->indexer_head_dim)
-                        + (size_t)(f->pos0 + n + 64) * 3 * sizeof(float);
+                        + (size_t)(f->pos0 + n + 64) * 3;
     const size_t ws_moe = (size_t)n * (c->n_expert + c->n_expert_used * 2 + 2 * c->n_ff_shared + E)
                         + (size_t)n * c->n_expert_used * (size_t)(c->n_ff_exp / QK + 1) * ((sizeof(block_q8) + 3) / 4)
                         + (e->fp16 ? (size_t)n * c->n_expert_used * c->n_ff_exp : (size_t)c->n_ff_exp);
@@ -2616,14 +2647,14 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
     for (int l = 0; l < c->n_layer; l++) {
         if (f->s && f->s->abort_flag &&
             (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
-            if (gpu_pending) lfm_gpu_sync(e->gpu);
+            if (gpu_pending) (void)q4_gpu_sync_abort(e->gpu, f);
             return -3;
         }
         const lfm_layer *L = &m->layer[l];
         f->L = L; f->layer = l;
 
         if (l == c->ple_layer) {
-            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
             if (pr) pt = prof_now();
             ops_q4_ple(f, tok, res_hc, ws);
             Q4PT(ple);
@@ -2638,7 +2669,7 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
             gpu_pending = 1;
             hc_attn_gpu_ok = 1;
         } else {
-            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
             ops_q4_hc_mix(f, res_hc, L->hc_attn_norm,
                           &L->hc_attn_down_inject, &L->hc_attn_down, &L->hc_attn_inject, &L->hc_attn_up,
                           cur, inject, ws);
@@ -2651,7 +2682,7 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
                 gpu_pending = 1;
                 Q4PT(gdn);
             } else {
-                if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+                if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
                 const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
                 const int Hv = c->ssm_dt_rank, S = c->ssm_d_state;
                 ops_quant(f, cur, E, E);
@@ -2697,7 +2728,7 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
                 run_q4_attn_dense_gpu_ex(f, cur, block_out, ws, hc_attn_gpu_ok, 0, &gpu_pending) == 0) {
                 Q4PT(qsa);
             } else {
-                if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+                if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
                 const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
                 const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
                 const int q_mult = c->q_gate[l] ? 2 : 1;
@@ -2731,7 +2762,7 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
         if (gpu_q4 && lfm_gpu_q4_hc_combine(e->gpu, res_hc, block_out, inject, n, E, hc) == 0) {
             gpu_pending = 1;
         } else {
-            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
             ops_q4_hc_combine(f, res_hc, block_out, inject);
         }
         int hc_ffn_gpu_ok = 0;
@@ -2742,19 +2773,19 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
             gpu_pending = 1;
             hc_ffn_gpu_ok = 1;
         } else {
-            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
             ops_q4_hc_mix(f, res_hc, L->hc_ffn_norm,
                           &L->hc_ffn_down_inject, &L->hc_ffn_down, &L->hc_ffn_inject, &L->hc_ffn_up,
                           cur, inject, ws);
         }
         Q4PT(hc);
-        if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+        if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
         gpu_pending = ops_q4_moe_ex(f, cur, block_out, ws, hc_ffn_gpu_ok, !gpu_q4);
         if (pr) pt = prof_now();
         if (gpu_q4 && lfm_gpu_q4_hc_combine(e->gpu, res_hc, block_out, inject, n, E, hc) == 0) {
             gpu_pending = 1;
         } else {
-            if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+            if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
             ops_q4_hc_combine(f, res_hc, block_out, inject);
         }
         Q4PT(hc);
@@ -2770,17 +2801,17 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
     }
 
     if (f->mtp_h_out) {
-        if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+        if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
         memcpy(f->mtp_h_out, res_hc, (size_t)n * hc_dim * sizeof(float));
     }
     if (pr) pt = prof_now();
     if (gpu_q4 &&
         run_q4_hc_mix_gpu(f, res_hc, m->hc_head_norm, NULL, &m->hc_head_down, NULL, &m->hc_head_up,
                           e->x, NULL, NULL, ws) == 0) {
-        lfm_gpu_sync(e->gpu);
+        if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3;
         gpu_pending = 0;
     } else {
-        if (gpu_pending) { lfm_gpu_sync(e->gpu); gpu_pending = 0; }
+        if (gpu_pending) { if (q4_gpu_sync_abort(e->gpu, f) != 0) return -3; gpu_pending = 0; }
         ops_q4_hc_mix(f, res_hc, m->hc_head_norm, NULL, &m->hc_head_down, NULL, &m->hc_head_up, e->x, NULL, ws);
     }
     Q4PT(hc);
@@ -4011,7 +4042,7 @@ static int mtp_run_qwen4exp(lfm_session *s, const int32_t *tok, const float *h_p
         int cn = n - off < e->B ? n - off : e->B;
         const size_t ws_hc  = (size_t)cn * (2 * hc_dim + mc.hc_low_rank + hc);
         const size_t ws_qsa = (size_t)cn * (mc.indexer_n_head * mc.indexer_head_dim + mc.indexer_head_dim)
-                            + (size_t)(pos0 + off + cn + 64) * 3 * sizeof(float);
+                            + (size_t)(pos0 + off + cn + 64) * 3;
         const size_t ws_moe = (size_t)cn * (mc.n_expert + mc.n_expert_used * 2 + 2 * mc.n_ff_shared + E)
                             + (size_t)cn * mc.n_expert_used * (size_t)(mc.n_ff_exp / QK + 1) * ((sizeof(block_q8) + 3) / 4)
                             + (e->fp16 ? (size_t)cn * mc.n_expert_used * mc.n_ff_exp : (size_t)mc.n_ff_exp);
@@ -4261,9 +4292,10 @@ int lfm_session_has_mtp(const lfm_session *s) {
 
 int lfm_mtp_default_draft(const lfm_model *m) {
     if (!m || m->mtp.kind == LFM_MTP_NONE) return 0;
-    if (m->had_block > 0 && m->mtp.kind == LFM_MTP_QWEN35_NEXTN) return 3;
-    return m->mtp.predict_layers > 0 ? m->mtp.predict_layers :
-           (m->mtp.kind == LFM_MTP_GEMMA4_AST ? 4 : 1);
+    const lfm_arch_profile *prof = lfm_arch_profile_for(m);
+    if (m->had_block > 0 && m->mtp.kind == LFM_MTP_QWEN35_NEXTN) return prof->mtp_default_draft;
+    if (m->mtp.predict_layers > 0) return m->mtp.predict_layers;
+    return prof->mtp_default_draft > 0 ? prof->mtp_default_draft : 1;
 }
 
 static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
@@ -4497,6 +4529,7 @@ void lfm_dspark_on_accept(lfm_session *s, int n_accept) {
 lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
     const size_t conv_bytes = conv_state_bytes(s);
     const size_t gc_bytes = gdn_conv_bytes(s), gm_bytes = gdn_mat_bytes(s), gdn_bytes = gc_bytes + gm_bytes;
+    const size_t pc_bytes = ple_conv_bytes(s);
     size_t swa_bytes = 0;
     for (int a = 0; a < s->n_attn; a++) {
         if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
@@ -4506,16 +4539,18 @@ lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
     }
     const size_t mtp_h_bytes = (s->mtp_on && s->mtp_has_pending && s->mtp_pending_h)
                                    ? (size_t)mtp_h_dim(s->e->m) * sizeof(float) : 0;
-    lfm_ckpt *k = malloc(sizeof *k + conv_bytes + gdn_bytes + swa_bytes + mtp_h_bytes);
+    lfm_ckpt *k = malloc(sizeof *k + conv_bytes + gdn_bytes + pc_bytes + swa_bytes + mtp_h_bytes);
     if (!k) return NULL;
     k->pos = s->pos; k->kv_eb = s->kv_eb; k->hash = s->ph[s->pos];
     k->conv_bytes = conv_bytes; k->gdn_bytes = gdn_bytes; k->swa_bytes = swa_bytes;
+    k->ple_conv_bytes = pc_bytes;
     k->mtp_pos = s->mtp_pos; k->mtp_has_pending = s->mtp_has_pending; k->mtp_h_bytes = mtp_h_bytes;
     if (conv_bytes > 0 && s->conv) memcpy(k->data, s->conv, conv_bytes);
     uint8_t *dst = k->data + conv_bytes;
     if (gc_bytes > 0 && s->gdn_conv) { memcpy(dst, s->gdn_conv, gc_bytes); dst += gc_bytes; }
     const float *gdn_src = (s->gdn_verify_pending && s->e && s->e->gdn_verify) ? s->e->gdn_verify : s->gdn;
     if (gm_bytes > 0 && gdn_src)      { memcpy(dst, gdn_src,      gm_bytes); dst += gm_bytes; }
+    if (pc_bytes > 0 && s->ple_conv) { memcpy(dst, s->ple_conv, pc_bytes); dst += pc_bytes; }
     for (int a = 0; a < s->n_attn; a++) {
         if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
             const size_t row_bytes = s->kvd_a[a] * (size_t)s->kv_eb;
@@ -4535,7 +4570,9 @@ lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
 int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
     const size_t conv_bytes = conv_state_bytes(s);
     const size_t gc_bytes = gdn_conv_bytes(s), gm_bytes = gdn_mat_bytes(s), gdn_bytes = gc_bytes + gm_bytes;
-    if (!k || k->conv_bytes != conv_bytes || k->gdn_bytes != gdn_bytes || k->kv_eb != s->kv_eb ||
+    const size_t pc_bytes = ple_conv_bytes(s);
+    if (!k || k->conv_bytes != conv_bytes || k->gdn_bytes != gdn_bytes ||
+        k->ple_conv_bytes != pc_bytes || k->kv_eb != s->kv_eb ||
         k->pos > s->pos || s->ph[k->pos] != k->hash)
         return -1;
     s->gdn_verify_pending = 0;
@@ -4545,6 +4582,7 @@ int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
     const uint8_t *src = k->data + conv_bytes;
     if (gc_bytes > 0 && s->gdn_conv) { memcpy(s->gdn_conv, src, gc_bytes); src += gc_bytes; }
     if (gm_bytes > 0 && s->gdn)      { memcpy(s->gdn,      src, gm_bytes); src += gm_bytes; }
+    if (pc_bytes > 0 && s->ple_conv) { memcpy(s->ple_conv, src, pc_bytes); src += pc_bytes; }
     for (int a = 0; a < s->n_attn; a++) {
         if (s->win_a[a] > 0 && s->cap_a[a] < s->ctx) {
             const size_t row_bytes = s->kvd_a[a] * (size_t)s->kv_eb;
@@ -4575,7 +4613,7 @@ int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
 }
 
 int lfm_ckpt_pos(const lfm_ckpt *k) { return k->pos; }
-size_t lfm_ckpt_bytes(const lfm_ckpt *k) { return sizeof *k + k->conv_bytes + k->gdn_bytes + k->swa_bytes + k->mtp_h_bytes; }
+size_t lfm_ckpt_bytes(const lfm_ckpt *k) { return sizeof *k + k->conv_bytes + k->gdn_bytes + k->ple_conv_bytes + k->swa_bytes + k->mtp_h_bytes; }
 void lfm_ckpt_free(lfm_ckpt *k) { free(k); }
 
 /* ---------- benchmark helper ---------- */

@@ -1,4 +1,5 @@
 #include "check.h"
+#include "../src/arch_profile.h"
 #include "../src/synth.h"
 #include "../src/model.h"
 #include "../src/engine.h"
@@ -385,7 +386,136 @@ static void test_gpu_dense_to_sparse_qsa(void) {
     remove(path);
 }
 
+static void test_arch_profiles(void) {
+    lfm_model m;
+    memset(&m, 0, sizeof m);
+
+    m.cfg.arch = ARCH_LFM2;
+    const lfm_arch_profile *p = lfm_arch_profile_for(&m);
+    CHECK(strcmp(p->name, "lfm2") == 0);
+    CHECK(p->chat_style == LFM_CHAT_CHATML);
+    CHECK(p->gpu_batch_cap == 1024);
+    CHECK(p->gpu_min_n == 0);
+    CHECK(p->default_act_f16 == 1);
+    CHECK(p->repack_exps_auto == LFM_REPACK_EXPS_OFF);
+    CHECK(p->has_embedded_nextn == 0);
+    CHECK(p->mtp_default_draft == 0);
+
+    m.cfg.arch = ARCH_QWEN35;
+    p = lfm_arch_profile_for(&m);
+    CHECK(strcmp(p->name, "qwen35") == 0);
+    CHECK(p->chat_style == LFM_CHAT_QWEN35);
+    CHECK(p->gpu_batch_cap == 1024);
+    CHECK(p->has_embedded_nextn == 1);
+    CHECK(p->mtp_default_draft == 1);
+
+    m.had_block = 128;
+    p = lfm_arch_profile_for(&m);
+    CHECK(p->gpu_batch_cap == 512);
+    CHECK(p->gpu_min_n == 20);
+    CHECK(p->default_act_f16 == 0);
+    CHECK(p->mtp_default_draft == 3);
+    m.had_block = 0;
+
+    m.cfg.arch = ARCH_GEMMA4;
+    p = lfm_arch_profile_for(&m);
+    CHECK(strcmp(p->name, "gemma4") == 0);
+    CHECK(p->chat_style == LFM_CHAT_GEMMA4);
+    CHECK(p->mtp_default_draft == 4);
+
+    m.cfg.arch = ARCH_INKLING2;
+    p = lfm_arch_profile_for(&m);
+    CHECK(strcmp(p->name, "inkling2") == 0);
+    CHECK(p->chat_style == LFM_CHAT_INKLING2);
+    CHECK(p->gpu_batch_cap == 512);
+    CHECK(p->gpu_min_n == 48);
+    CHECK(p->gpu_min_n_repacked == 32);
+    CHECK(p->repack_exps_auto == LFM_REPACK_EXPS_ALL);
+
+    m.cfg.arch = ARCH_INKLING2_LOOP;
+    p = lfm_arch_profile_for(&m);
+    CHECK(strcmp(p->name, "inkling2_loop") == 0);
+    CHECK(p->repack_exps_auto == LFM_REPACK_EXPS_CORE);
+
+    m.cfg.arch = ARCH_QWEN4EXP;
+    p = lfm_arch_profile_for(&m);
+    CHECK(strcmp(p->name, "qwen4exp") == 0);
+    CHECK(p->chat_style == LFM_CHAT_QWEN35);
+    CHECK(p->gpu_batch_cap == 1024);
+    CHECK(p->gpu_min_n == 48);
+    CHECK(p->default_act_f16 == 1);
+    CHECK(p->repack_exps_auto == LFM_REPACK_EXPS_OFF);
+    CHECK(p->has_embedded_nextn == 1);
+    CHECK(p->mtp_default_draft == 1);
+
+    CHECK(lfm_mtp_auto_p_min(0) == 0.0f);
+    CHECK(lfm_mtp_auto_p_min(1) == 0.0f);
+    CHECK(lfm_mtp_auto_p_min(3) == 0.5f);
+}
+
+static void test_qwen4_ckpt_ple_conv(void) {
+    const char *path = "/tmp/test_qwen4_ckpt.gguf";
+    char err[256] = "";
+    CHECK_MSG(synth_write_qwen4exp(path, 42, 2048, err, sizeof err) == 0, "%s", err);
+
+    lfm_model m;
+    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    lfm_engine *e = lfm_engine_new(&m, 2, 16, 0);
+    CHECK(e != NULL);
+    lfm_engine_set_gpu(e, 0);
+    lfm_engine_set_fp16(e, 1);
+
+    const int V = m.cfg.n_vocab;
+    const int32_t prefix[6] = { 10, 25, 510, 42, 7, 99 };
+    const int32_t diverge[6] = { 123, 5, 88, 17, 200, 33 };
+    const int32_t tail[4] = { 11, 22, 33, 44 };
+
+    lfm_session *s_ref = lfm_session_new(e, 64);
+    lfm_session *s_ck  = lfm_session_new(e, 64);
+    CHECK(s_ref && s_ck);
+
+    float *l_ref = malloc(sizeof(float) * 4 * (size_t)V);
+    float *l_ck  = malloc(sizeof(float) * 4 * (size_t)V);
+    CHECK(l_ref && l_ck);
+
+    for (int i = 0; i < 6; i++) {
+        CHECK(lfm_forward(s_ref, &prefix[i], 1, l_ref) == 0);
+        CHECK(lfm_forward(s_ck,  &prefix[i], 1, l_ck) == 0);
+    }
+    CHECK(lfm_session_pos(s_ck) == 6);
+
+    lfm_ckpt *ck = lfm_ckpt_save(s_ck);
+    CHECK(ck != NULL);
+
+    /* Advance s_ck further to pos=12, mutating s_ck->ple_conv and other state */
+    for (int i = 0; i < 6; i++) {
+        CHECK(lfm_forward(s_ck, &diverge[i], 1, l_ck) == 0);
+    }
+    CHECK(lfm_session_pos(s_ck) == 12);
+
+    /* Restore checkpoint at pos=6 */
+    CHECK(lfm_ckpt_restore(s_ck, ck) == 0);
+    CHECK(lfm_session_pos(s_ck) == 6);
+
+    /* Subsequent tokens must match untouched s_ref bit-for-bit */
+    for (int i = 0; i < 4; i++) {
+        CHECK(lfm_forward(s_ref, &tail[i], 1, l_ref + (size_t)i * V) == 0);
+        CHECK(lfm_forward(s_ck,  &tail[i], 1, l_ck  + (size_t)i * V) == 0);
+    }
+    CHECK_MSG(memcmp(l_ref, l_ck, sizeof(float) * 4 * (size_t)V) == 0,
+              "ckpt restore mismatch (max_diff=%g)", max_abs_diff(l_ref, l_ck, 4 * V));
+
+    lfm_ckpt_free(ck);
+    free(l_ref); free(l_ck);
+    lfm_session_free(s_ref); lfm_session_free(s_ck);
+    lfm_engine_free(e);
+    lfm_model_close(&m);
+    remove(path);
+}
+
 int main(void) {
+    test_arch_profiles();
+    test_qwen4_ckpt_ple_conv();
     test_load_and_parity(1);
     test_load_and_parity(0);
     test_qsa_sparse();

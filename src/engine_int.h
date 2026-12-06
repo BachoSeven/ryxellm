@@ -155,7 +155,7 @@ struct lfm_session {
 struct lfm_ckpt {
     int pos, kv_eb;
     uint64_t hash;
-    size_t conv_bytes, gdn_bytes, swa_bytes;
+    size_t conv_bytes, gdn_bytes, swa_bytes, ple_conv_bytes;
     int mtp_pos, mtp_has_pending;
     size_t mtp_h_bytes;
     uint8_t data[];

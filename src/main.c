@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "engine.h"
+#include "arch_profile.h"
 #include "tok.h"
 #include "chat_fmt.h"
 #include "streamer.h"
@@ -846,7 +847,7 @@ static const char *resolve_dspark_file(const opts *o, char *buf, size_t cap) {
 }
 
 static inline int model_has_embedded_nextn(const lfm_model *m) {
-    return m && (m->cfg.arch == ARCH_QWEN35 || m->cfg.arch == ARCH_QWEN4EXP) && m->cfg.nextn_layer >= 0;
+    return m && lfm_arch_profile_for(m)->has_embedded_nextn && m->cfg.nextn_layer >= 0;
 }
 
 static const char *resolve_mtp_file(const lfm_model *m, const opts *o, char *buf, size_t cap) {
@@ -1298,7 +1299,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
         if (K <= 0 && mtp_on) {
             int rem = o->n - gen;
             int lim = max_mtp < rem ? max_mtp : rem;
-            float p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
+            float p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : lfm_mtp_auto_p_min(max_mtp);
             K = lfm_mtp_draft(s, tok, lim, p_min, drafts);
             used_mtp = 1;
         }

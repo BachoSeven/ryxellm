@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "model.h"
+#include "arch_profile.h"
 #include "gpu.h"
 #include "pool.h"
 #include <math.h>
@@ -1953,12 +1954,13 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         }
         int resolved = repack_exps;
         if (resolved == LFM_REPACK_EXPS_AUTO) {
+            const lfm_arch_profile *prof = lfm_arch_profile_for(m);
             size_t cur_avail = lfm_mem_available_bytes();
             const size_t headroom = (size_t)4ULL << 30;
             (void)headroom;
             (void)cur_avail;
             (void)all_bytes;
-            resolved = LFM_REPACK_EXPS_OFF;
+            resolved = prof->repack_exps_auto;
         } else {
             resolved = LFM_REPACK_EXPS_OFF;
         }
@@ -1981,15 +1983,12 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         }
         int resolved = repack_exps;
         if (resolved == LFM_REPACK_EXPS_AUTO) {
+            const lfm_arch_profile *prof = lfm_arch_profile_for(m);
             size_t cur_avail = lfm_mem_available_bytes();
             const size_t headroom = (size_t)4ULL << 30;
-            if (m->cfg.arch == ARCH_INKLING2_LOOP) {
-                resolved = (core_bytes > 0 && cur_avail >= core_bytes + headroom)
-                    ? LFM_REPACK_EXPS_CORE : LFM_REPACK_EXPS_OFF;
-            } else {
-                resolved = (all_bytes > 0 && cur_avail >= all_bytes + headroom)
-                    ? LFM_REPACK_EXPS_ALL : LFM_REPACK_EXPS_OFF;
-            }
+            size_t need = (prof->repack_exps_auto == LFM_REPACK_EXPS_CORE) ? core_bytes : all_bytes;
+            resolved = (need > 0 && cur_avail >= need + headroom)
+                ? prof->repack_exps_auto : LFM_REPACK_EXPS_OFF;
         }
         m->repack_exps_mode = resolved;
         if (resolved == LFM_REPACK_EXPS_CORE || resolved == LFM_REPACK_EXPS_ALL) {
@@ -2602,11 +2601,7 @@ size_t lfm_model_weight_bytes(const lfm_model *m) {
 
 void lfm_model_describe(const lfm_model *m, FILE *out) {
     const lfm_config *c = &m->cfg;
-    const char *aname = c->arch == ARCH_GEMMA4 ? "gemma4" :
-                        c->arch == ARCH_QWEN35 ? "qwen35" :
-                        c->arch == ARCH_QWEN4EXP ? "qwen4exp" :
-                        c->arch == ARCH_INKLING2 ? "inkling2" :
-                        c->arch == ARCH_INKLING2_LOOP ? "inkling2_loop" : "lfm2";
+    const char *aname = lfm_arch_profile_for(m)->name;
     int nc = 0, ngd = 0, ns = 0, ng = 0;
     for (int l = 0; l < c->n_layer; l++) {
         if (c->kind[l] == L_CONV) nc++; else if (c->kind[l] == L_GDN) ngd++; else if (c->window[l]) ns++; else ng++;
@@ -2616,6 +2611,7 @@ void lfm_model_describe(const lfm_model *m, FILE *out) {
     if (c->head_dim_swa > 0 && c->head_dim_swa != c->head_dim) fprintf(out, "/%d", c->head_dim_swa);
     if (c->conv_k > 0) fprintf(out, " conv_k=%d", c->conv_k);
     if (c->n_vocab_padded > 0 && c->n_vocab_padded != c->n_vocab) fprintf(out, " vocab_padded=%d", c->n_vocab_padded);
+    if (m->gguf.n_shards > 1) fprintf(out, " shards=%d", m->gguf.n_shards);
     fputc('\n', out);
     if (c->arch == ARCH_QWEN4EXP) {
         fprintf(out, "hc: streams=%d low_rank=%d  moe: experts=%d active=%d ff_exp=%d ff_shared=%d  nextn_layer=%d\n",

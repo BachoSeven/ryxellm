@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "serve.h"
+#include "arch_profile.h"
 #include "chat_fmt.h"
 #include "sbuf.h"
 #include "vendor/json.h"
@@ -190,10 +191,7 @@ static void derive_model_id(const char *cfg_name, const char *path, char *out, s
 }
 
 static lfm_chat_style srv_chat_style(const lfm_server *srv) {
-    if (!srv || !srv->m) return LFM_CHAT_CHATML;
-    if (srv->m->cfg.arch == ARCH_GEMMA4) return LFM_CHAT_GEMMA4;
-    if (srv->m->cfg.arch == ARCH_QWEN35 || srv->m->cfg.arch == ARCH_QWEN4EXP) return LFM_CHAT_QWEN35;
-    return LFM_CHAT_CHATML;
+    return lfm_arch_profile_for(srv ? srv->m : NULL)->chat_style;
 }
 
 lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const lfm_serve_cfg *cfg) {
@@ -254,7 +252,7 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
     if ((!srv->dspark_on || cfg->mtp_explicit) && cfg->mtp) {
         if (m->mtp.kind == LFM_MTP_NONE) {
             if ((cfg->mtp_file && *cfg->mtp_file) ||
-                ((m->cfg.arch == ARCH_QWEN35 || m->cfg.arch == ARCH_QWEN4EXP) && m->cfg.nextn_layer >= 0)) {
+                (lfm_arch_profile_for(m)->has_embedded_nextn && m->cfg.nextn_layer >= 0)) {
                 char err[256] = { 0 };
                 if (lfm_model_load_mtp((lfm_model *)m, cfg->mtp_file, err, sizeof err) != 0) {
                     if (cfg->mtp_explicit)
@@ -1613,7 +1611,7 @@ static int handle_completions_common(lfm_server *srv, int fd, const jval *root, 
     const int use_mtp = use_dspark || (srv->mtp_on && lfm_session_has_mtp(srv->s) &&
                                        srv->spec_lg && srv->conv_snaps && srv->max_mtp > 0);
     const float mtp_p_min = srv->cfg.mtp_p_min >= 0.0f
-        ? srv->cfg.mtp_p_min : (srv->max_mtp > 1 ? 0.5f : 0.0f);
+        ? srv->cfg.mtp_p_min : lfm_mtp_auto_p_min(srv->max_mtp);
     int mtp_drafted = 0, mtp_accepted = 0;
 
     int cycles = 0, full_cycles = 0, reject_cycles = 0, fallback_cycles = 0;

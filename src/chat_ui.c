@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "cli_opts.h"
+#include "arch_profile.h"
 #include "chat_fmt.h"
 #include "engine.h"
 #include "gen_stream.h"
@@ -647,11 +648,7 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
     size_t slen = strlen(stem);
     if (slen > 5 && !strcasecmp(stem + slen - 5, ".gguf")) stem[slen - 5] = 0;
 
-    const char *aname = m->cfg.arch == ARCH_GEMMA4 ? "gemma4" :
-                        m->cfg.arch == ARCH_QWEN35 ? "qwen35" :
-                        m->cfg.arch == ARCH_QWEN4EXP ? "qwen4exp" :
-                        m->cfg.arch == ARCH_INKLING2 ? "inkling2" :
-                        m->cfg.arch == ARCH_INKLING2_LOOP ? "inkling2_loop" : "lfm2";
+    const char *aname = lfm_arch_profile_for(m)->name;
     double gib = (double)lfm_model_weight_bytes(m) / (1024.0 * 1024.0 * 1024.0);
     char meta[48];
     snprintf(meta, sizeof meta, "(%s, %.1f GiB)", aname, gib);
@@ -1706,11 +1703,7 @@ static int stage_image_clipboard(const lfm_vision *vis, staged_img_t *staged, in
 }
 
 lfm_chat_style model_chat_style(const lfm_model *m) {
-    if (!m) return LFM_CHAT_CHATML;
-    if (m->cfg.arch == ARCH_GEMMA4) return LFM_CHAT_GEMMA4;
-    if (m->cfg.arch == ARCH_QWEN35 || m->cfg.arch == ARCH_QWEN4EXP) return LFM_CHAT_QWEN35;
-    if (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP) return LFM_CHAT_INKLING2;
-    return LFM_CHAT_CHATML;
+    return lfm_arch_profile_for(m)->chat_style;
 }
 
 const char *chat_user_open(const lfm_chat_fmt *fmt) {
@@ -3035,7 +3028,7 @@ static void chat_sync_spec_windows(const lfm_model *m, const lfm_session *s, con
     int ngram = 0, max_draft = 0;
     lfm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
-    float pmin = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
+    float pmin = o->mtp_p_min >= 0.0f ? o->mtp_p_min : lfm_mtp_auto_p_min(max_mtp);
     cs->r.ngram_n = ngram;
     cs->r.ngram_draft = max_draft;
     cs->r.mtp_draft = max_mtp;
@@ -3158,7 +3151,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     int ngram = 0, max_draft = 0;
     lfm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
-    float mtp_p_min_val = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
+    float mtp_p_min_val = o->mtp_p_min >= 0.0f ? o->mtp_p_min : lfm_mtp_auto_p_min(max_mtp);
     cs.r.ngram_n = ngram;
     cs.r.ngram_draft = max_draft;
     cs.r.mtp_draft = max_mtp;
@@ -3962,7 +3955,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         turn->wargs.ngram = ngram;
         turn->wargs.max_draft = max_draft;
         turn->wargs.max_mtp = max_mtp;
-        turn->wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : (max_mtp > 1 ? 0.5f : 0.0f);
+        turn->wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : lfm_mtp_auto_p_min(max_mtp);
         turn->wargs.line = line;
         turn->wargs.staged_imgs = staged_imgs;
         turn->wargs.n_staged = &turn->n_staged_copy;
