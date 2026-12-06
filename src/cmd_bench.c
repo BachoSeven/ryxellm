@@ -763,17 +763,26 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         free(ids);
     } else {
         int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
-        if ((fmt.think_sys_marker && think) || has_tools || (o->system && *o->system)) {
+        if ((fmt.think_sys_marker && (think || fmt.style == LFM_CHAT_QWEN4)) || has_tools || (o->system && *o->system)) {
             char sys_open[32];
             snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
-            const char *sys_texts[7];
+            const char *sys_texts[9];
             int ns = 0;
             sys_texts[ns++] = sys_open;
-            if (fmt.think_sys_marker && think) sys_texts[ns++] = fmt.think_sys_marker;
+            if (fmt.style == LFM_CHAT_QWEN4) {
+                sys_texts[ns++] = think ? "Reasoning effort is set to high." : "Reasoning effort is set to off.";
+                if (has_tools || (o->system && *o->system)) sys_texts[ns++] = "\n\n";
+            } else if (fmt.think_sys_marker && think) {
+                sys_texts[ns++] = fmt.think_sys_marker;
+            }
             if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
             if (has_tools) {
                 sys_texts[ns++] = tools_schema_for_style(fmt.style, o->tools_flags);
-                if (fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = "\n";
+                if (fmt.style == LFM_CHAT_QWEN4) {
+                    if (o->system && *o->system) sys_texts[ns++] = "\n\n";
+                } else if (fmt.style != LFM_CHAT_GEMMA4) {
+                    sys_texts[ns++] = "\n";
+                }
             }
             if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
             sys_texts[ns++] = fmt.turn_close;

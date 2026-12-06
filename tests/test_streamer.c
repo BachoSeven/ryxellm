@@ -1,4 +1,5 @@
 #include "../src/streamer.h"
+#include "../src/chat_fmt.h"
 #include "check.h"
 #include <string.h>
 
@@ -2471,6 +2472,53 @@ static void test_tool_renderer_orig_cache(void) {
     free(buf);
 }
 
+static void test_qwen4_tool_response_and_think_transition(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_set_think_tags(&st, fmt.think_open, fmt.think_close);
+    CHECK(st.in_think == 1);
+
+    /* Initial thinking before read_file */
+    const char *th1 = "Let's read README.md to understand the project.\n</think>\n";
+    streamer_write(&st, th1, (int)strlen(th1));
+    CHECK(st.in_think == 0);
+
+    /* Tool call starts and ends with Qwen4 <think> continuation */
+    streamer_on_tool_call_start(&st);
+    CHECK(st.in_think == 0);
+    streamer_on_tool_call_end(&st, 1, 45, 500.0);
+    CHECK(st.in_think == 1);
+
+    /* Post-tool thinking closes cleanly with </think> split across tokens */
+    streamer_write(&st, "Got README contents.</", 22);
+    CHECK(st.in_think == 1);
+    streamer_write(&st, "think>\n", 7);
+    CHECK(st.in_think == 0);
+
+    /* Final answer prose must render outside thinking mode (not dimmed) */
+    const char *ans = "The README notes that this is a standalone C inference engine.\n\nWhat would you like to do next?\n";
+    streamer_write(&st, ans, (int)strlen(ans));
+    CHECK(st.in_think == 0);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    CHECK(strstr(buf, "</think>") == NULL);
+    CHECK(strstr(buf, "The README notes") != NULL);
+    CHECK(strstr(buf, "What would you like to do next?") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -2506,5 +2554,6 @@ int main(void) {
     test_display_spec_highlighting();
     test_fenced_code_block_header_and_padding();
     test_tool_renderer_orig_cache();
+    test_qwen4_tool_response_and_think_transition();
     DONE("test_streamer");
 }

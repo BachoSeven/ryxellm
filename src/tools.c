@@ -67,6 +67,24 @@ static const char *READ_TOOLS_SCHEMA_QWEN35 =
 "- You MUST NOT include any other text in the response if you call a function\n"
 "</IMPORTANT>";
 
+static const char *READ_TOOLS_SCHEMA_QWEN4 =
+"# Tools\n\n"
+"You may call one or more functions to assist with the user query.\n\n"
+"You are provided with function signatures within <tools></tools> XML tags:\n"
+"<tools>\n"
+"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
+"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"</tools>\n\n"
+"If you choose to call a function, use exactly this format:\n"
+"<tool_call>\n"
+"<function={function-name}>\n"
+"<parameter={parameter-name}>\n"
+"{parameter-value}\n"
+"</parameter>\n"
+"</function>\n"
+"</tool_call>";
+
 static const char *READ_TOOLS_SCHEMA_INKLING2 =
 "["
 "{\"description\":\"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\",\"type\":\"integer\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"},\"start_line\":{\"description\":\"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},"
@@ -108,6 +126,7 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
     if (flags == LFM_TOOLS_READ) {
         if (style == LFM_CHAT_GEMMA4) return READ_TOOLS_SCHEMA_GEMMA4;
         if (style == LFM_CHAT_QWEN35) return READ_TOOLS_SCHEMA_QWEN35;
+        if (style == LFM_CHAT_QWEN4) return READ_TOOLS_SCHEMA_QWEN4;
         if (style == LFM_CHAT_INKLING2) return READ_TOOLS_SCHEMA_INKLING2;
         return READ_TOOLS_SCHEMA;
     }
@@ -144,9 +163,12 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
         return g_schema_buf;
     }
 
-    if (style == LFM_CHAT_QWEN35) {
-        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-            "# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+    if (style == LFM_CHAT_QWEN35 || style == LFM_CHAT_QWEN4) {
+        const char *hdr = (style == LFM_CHAT_QWEN4)
+            ? "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+            : "# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
+        const char *schema_src = (style == LFM_CHAT_QWEN4) ? READ_TOOLS_SCHEMA_QWEN4 : READ_TOOLS_SCHEMA_QWEN35;
+        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", hdr);
         if (has_r) {
             /* Extract inner lines of READ_TOOLS_SCHEMA between "<tools>\n" and "</tools>" */
             const char *inner = READ_TOOLS_SCHEMA + 8; /* skip "<tools>\n" */
@@ -160,7 +182,7 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
             pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
                                      "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
         }
-        const char *qwen_tail = strstr(READ_TOOLS_SCHEMA_QWEN35, "</tools>");
+        const char *qwen_tail = strstr(schema_src, "</tools>\n\n");
         if (qwen_tail) {
             snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", qwen_tail);
         }
@@ -223,6 +245,17 @@ void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
         fmt->turn_close = "<|im_end|>\n";
         fmt->asst_role = "assistant";
         fmt->think_sys_marker = NULL;
+        fmt->think_open = "<think>";
+        fmt->think_close = "</think>";
+        fmt->tool_open = "<tool_call>";
+        fmt->tool_close = "</tool_call>";
+        fmt->tool_resp_yield = NULL;
+    } else if (style == LFM_CHAT_QWEN4) {
+        fmt->style = LFM_CHAT_QWEN4;
+        fmt->turn_open_fmt = "<|im_start|>%s\n";
+        fmt->turn_close = "<|im_end|>\n";
+        fmt->asst_role = "assistant";
+        fmt->think_sys_marker = "Reasoning effort is set to high.";
         fmt->think_open = "<think>";
         fmt->think_close = "</think>";
         fmt->tool_open = "<tool_call>";

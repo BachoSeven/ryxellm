@@ -1,4 +1,5 @@
 #include "../src/chat_fmt.h"
+#include "../src/gen_stream.h"
 #include "check.h"
 #include <string.h>
 #include <unistd.h>
@@ -375,6 +376,42 @@ static void test_qwen35_tools_and_fmt(void) {
     tool_call_free(&tc);
 }
 
+static void test_qwen4_tools_and_fmt(void) {
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+    CHECK(fmt.style == LFM_CHAT_QWEN4);
+    CHECK(!strcmp(fmt.asst_role, "assistant"));
+    CHECK(!strcmp(fmt.think_sys_marker, "Reasoning effort is set to high."));
+    CHECK(!strcmp(fmt.think_open, "<think>"));
+    CHECK(!strcmp(fmt.think_close, "</think>"));
+    CHECK(!strcmp(fmt.tool_open, "<tool_call>"));
+    CHECK(!strcmp(fmt.tool_close, "</tool_call>"));
+    CHECK(fmt.tool_resp_yield == NULL);
+
+    const char *schema = tools_read_schema_for_style(LFM_CHAT_QWEN4);
+    CHECK(strstr(schema, "# Tools") != NULL);
+    CHECK(strstr(schema, "within <tools></tools> XML tags") != NULL);
+    CHECK(strstr(schema, "<function={function-name}>") != NULL);
+    CHECK(strstr(schema, "<IMPORTANT>") == NULL);
+
+    lfm_sbuf out;
+    lfm_sbuf_init(&out);
+    lfm_format_tool_response(&out, &fmt, "read_file", "1: # lfmolith\n", 0, 1);
+    CHECK(out.data != NULL);
+    CHECK(!strcmp(out.data, "<|im_end|>\n<|im_start|>tool\n1: # lfmolith\n<|im_end|>\n"));
+    CHECK(strstr(out.data, "<tool_response>") == NULL);
+    CHECK(strstr(out.data, "<|im_start|>user") == NULL);
+    lfm_sbuf_free(&out);
+
+    lfm_sbuf_init(&out);
+    lfm_format_tool_response(&out, &fmt, "read_file", "hello", 0, 2);
+    lfm_format_tool_response(&out, &fmt, "glob_files", "a.c", 1, 2);
+    CHECK(!strcmp(out.data,
+                  "<|im_end|>\n<|im_start|>tool\nhello\n<|im_end|>\n"
+                  "<|im_start|>tool\na.c\n<|im_end|>\n"));
+    lfm_sbuf_free(&out);
+}
+
 static void test_streaming_partial_tags_and_abort(void) {
     tool_call tc = {0};
 
@@ -562,11 +599,11 @@ static int exec_mock_xml_rc(const char *xml, char *out, size_t cap) {
 }
 
 static void test_schema_flags_and_gating(void) {
-    /* Verify read-only vs read+write across all 4 styles */
+    /* Verify read-only vs read+write across all 5 styles */
     lfm_chat_style styles[] = {
-        LFM_CHAT_CHATML, LFM_CHAT_GEMMA4, LFM_CHAT_QWEN35, LFM_CHAT_INKLING2
+        LFM_CHAT_CHATML, LFM_CHAT_GEMMA4, LFM_CHAT_QWEN35, LFM_CHAT_INKLING2, LFM_CHAT_QWEN4
     };
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         const char *sr = tools_schema_for_style(styles[i], LFM_TOOLS_READ);
         CHECK(sr != NULL && strstr(sr, "read_file") != NULL);
         CHECK(strstr(sr, "write_file") == NULL);
@@ -883,6 +920,7 @@ int main(void) {
     test_exec_grep();
     test_gemma4_tools_and_fmt();
     test_qwen35_tools_and_fmt();
+    test_qwen4_tools_and_fmt();
     test_streaming_partial_tags_and_abort();
     test_dynamic_tool_params();
     test_think_cfg_and_utf8();

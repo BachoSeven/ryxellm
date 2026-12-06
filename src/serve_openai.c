@@ -206,6 +206,8 @@ static int append_tools_schema(sbuf *out, const jval *tools, lfm_chat_style styl
     }
     if (style == LFM_CHAT_QWEN35) {
         if (sbuf_puts(out, "# Tools\n\nYou have access to the following functions:\n\n") != 0) return -1;
+    } else if (style == LFM_CHAT_QWEN4) {
+        if (sbuf_puts(out, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n") != 0) return -1;
     }
     if (sbuf_puts(out, "<tools>\n") != 0) return -1;
     for (const struct json_array_element_s *e = ta->start; e; e = e->next) {
@@ -228,6 +230,13 @@ static int append_tools_schema(sbuf *out, const jval *tools, lfm_chat_style styl
             "- You may provide optional extra parameters\n"
             "- You MUST NOT include any other text in the response if you call a function\n"
             "</IMPORTANT>\n");
+    }
+    if (style == LFM_CHAT_QWEN4) {
+        return sbuf_puts(out,
+            "</tools>\n\n"
+            "If you choose to call a function, use exactly this format:\n"
+            "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+            "</parameter>\n</function>\n</tool_call>");
     }
     return sbuf_puts(out, "</tools>\n");
 }
@@ -634,7 +643,20 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
         if (!strcmp(r0, "system") || !strcmp(r0, "developer")) first_is_sys = 1;
     }
 
-    if (!first_is_sys && ((sys_prompt && *sys_prompt) || has_req_tools)) {
+    if (style == LFM_CHAT_QWEN4) {
+        sbuf_puts(prompt_out, "<|im_start|>system\n");
+        sbuf_puts(prompt_out, think ? "Reasoning effort is set to high." : "Reasoning effort is set to off.");
+        if (has_req_tools) {
+            sbuf_puts(prompt_out, "\n\n");
+            append_tools_schema(prompt_out, tools, style);
+        }
+        if (!first_is_sys && sys_prompt && *sys_prompt) {
+            sbuf_puts(prompt_out, "\n\n");
+            sbuf_puts(prompt_out, sys_prompt);
+        }
+        sbuf_puts(prompt_out, "<|im_end|>\n");
+        if (prefix_chars_out) *prefix_chars_out = prompt_out->len;
+    } else if (!first_is_sys && ((sys_prompt && *sys_prompt) || has_req_tools)) {
         sbuf_puts(prompt_out, "<|im_start|>system\n");
         if (has_req_tools) {
             append_tools_schema(prompt_out, tools, style);
@@ -689,7 +711,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
         }
 
         sbuf_printf(prompt_out, "<|im_start|>%s\n", role);
-        if (i == 0 && first_is_sys && has_req_tools) {
+        if (i == 0 && first_is_sys && has_req_tools && style != LFM_CHAT_QWEN4) {
             sbuf sys_c;
             sbuf_init(&sys_c);
             sbuf_puts(&sys_c, "");
@@ -723,13 +745,22 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
             sbuf_init(&tc_c);
             sbuf_puts(&tc_c, "");
             append_message_content(&tc_c, j_get(msg, "content"));
-            int already_wrapped = (tc_c.len >= 15 && tc_c.data && !strncmp(tc_c.data, "<tool_response>", 15));
-            if (!already_wrapped) sbuf_puts(prompt_out, "<tool_response>\n");
-            if (tc_c.len > 0) {
-                sbuf_append(prompt_out, tc_c.data, tc_c.len);
-                if (!already_wrapped && tc_c.data[tc_c.len - 1] != '\n') sbuf_puts(prompt_out, "\n");
+            if (style == LFM_CHAT_QWEN4) {
+                if (tc_c.len > 0) {
+                    sbuf_append(prompt_out, tc_c.data, tc_c.len);
+                    if (tc_c.data[tc_c.len - 1] != '\n') sbuf_puts(prompt_out, "\n");
+                } else {
+                    sbuf_puts(prompt_out, "\n");
+                }
+            } else {
+                int already_wrapped = (tc_c.len >= 15 && tc_c.data && !strncmp(tc_c.data, "<tool_response>", 15));
+                if (!already_wrapped) sbuf_puts(prompt_out, "<tool_response>\n");
+                if (tc_c.len > 0) {
+                    sbuf_append(prompt_out, tc_c.data, tc_c.len);
+                    if (!already_wrapped && tc_c.data[tc_c.len - 1] != '\n') sbuf_puts(prompt_out, "\n");
+                }
+                if (!already_wrapped) sbuf_puts(prompt_out, "</tool_response>");
             }
-            if (!already_wrapped) sbuf_puts(prompt_out, "</tool_response>");
             sbuf_free(&tc_c);
         } else {
             if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;

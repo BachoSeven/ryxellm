@@ -2571,6 +2571,18 @@ static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_nod
         fputs("<|im_end|>\n", stdout);
         if (ui->think) fputs("<|im_start|>assistant\n\033[2m<think>\n", stdout);
         else fputs("<|im_start|>assistant\n<think>\n\n</think>\n\n", stdout);
+    } else if (fmt->style == LFM_CHAT_QWEN4) {
+        for (int pi = 0; pi < ev->n_tools; pi++) {
+            fputs(pi == 0 ? "<|im_end|>\n<|im_start|>tool\n" : "<|im_start|>tool\n", stdout);
+            if (ev->tools[pi].resp) {
+                fputs(ev->tools[pi].resp, stdout);
+                size_t rlen = strlen(ev->tools[pi].resp);
+                if (rlen == 0 || ev->tools[pi].resp[rlen - 1] != '\n') fputc('\n', stdout);
+            }
+            fputs("<|im_end|>\n", stdout);
+        }
+        if (ui->think) fputs("<|im_start|>assistant\n\033[2m<think>", stdout);
+        else fputs("<|im_start|>assistant\n<think></think>", stdout);
     } else {
         for (int pi = 0; pi < ev->n_tools; pi++) {
             fputs(pi == 0 ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n"
@@ -3317,7 +3329,12 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             char sys_open[32];
             snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
             append_encoded_text(tk, sys_open, &sys_ids, &n_sys, &cap_sys);
-            if (fmt.think_sys_marker) {
+            if (fmt.style == LFM_CHAT_QWEN4) {
+                append_encoded_text(tk, o->think ? "Reasoning effort is set to high." : "Reasoning effort is set to off.", &sys_ids, &n_sys, &cap_sys);
+                if (has_tools || (o->system && *o->system)) {
+                    append_encoded_text(tk, "\n\n", &sys_ids, &n_sys, &cap_sys);
+                }
+            } else if (fmt.think_sys_marker) {
                 append_encoded_text(tk, fmt.think_sys_marker, &sys_ids, &n_sys, &cap_sys);
             }
             if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) {
@@ -3325,7 +3342,11 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             }
             if (has_tools) {
                 append_encoded_text(tk, tools_schema_for_style(fmt.style, tools_flags), &sys_ids, &n_sys, &cap_sys);
-                if (fmt.style != LFM_CHAT_GEMMA4) append_encoded_text(tk, "\n", &sys_ids, &n_sys, &cap_sys);
+                if (fmt.style == LFM_CHAT_QWEN4) {
+                    if (o->system && *o->system) append_encoded_text(tk, "\n\n", &sys_ids, &n_sys, &cap_sys);
+                } else if (fmt.style != LFM_CHAT_GEMMA4) {
+                    append_encoded_text(tk, "\n", &sys_ids, &n_sys, &cap_sys);
+                }
             }
             if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) {
                 append_encoded_text(tk, o->system, &sys_ids, &n_sys, &cap_sys);

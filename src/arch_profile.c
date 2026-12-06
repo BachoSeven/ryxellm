@@ -74,7 +74,7 @@ static const lfm_arch_profile PROF_INKLING2_LOOP = {
 
 static const lfm_arch_profile PROF_QWEN4EXP = {
     .name               = "qwen4exp",
-    .chat_style         = LFM_CHAT_QWEN35,
+    .chat_style         = LFM_CHAT_QWEN4,
     .gpu_batch_cap      = 1024,
     .gpu_min_n          = 48,
     .gpu_min_n_repacked = 0,

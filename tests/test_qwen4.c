@@ -440,7 +440,7 @@ static void test_arch_profiles(void) {
     m.cfg.arch = ARCH_QWEN4EXP;
     p = lfm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "qwen4exp") == 0);
-    CHECK(p->chat_style == LFM_CHAT_QWEN35);
+    CHECK(p->chat_style == LFM_CHAT_QWEN4);
     CHECK(p->gpu_batch_cap == 1024);
     CHECK(p->gpu_min_n == 48);
     CHECK(p->default_act_f16 == 1);

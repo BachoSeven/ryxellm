@@ -44,6 +44,12 @@ void lfm_format_tool_response(lfm_sbuf *out, const lfm_chat_fmt *fmt,
         lfm_sbuf_puts(out, (idx == 0) ? "<|im_end|>\n<|im_start|>user\n<tool_response>\n" : "\n<tool_response>\n");
         lfm_sbuf_puts(out, res);
         lfm_sbuf_puts(out, (idx + 1 == n_total) ? "\n</tool_response><|im_end|>\n" : "\n</tool_response>");
+    } else if (fmt->style == LFM_CHAT_QWEN4) {
+        lfm_sbuf_puts(out, (idx == 0) ? "<|im_end|>\n<|im_start|>tool\n" : "<|im_start|>tool\n");
+        lfm_sbuf_puts(out, res);
+        size_t rlen = strlen(res);
+        if (rlen == 0 || res[rlen - 1] != '\n') lfm_sbuf_puts(out, "\n");
+        lfm_sbuf_puts(out, "<|im_end|>\n");
     } else {
         lfm_sbuf_puts(out, (idx == 0) ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n"
                                       : "<|im_start|>tool\n<tool_response>\n");
