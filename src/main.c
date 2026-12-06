@@ -469,10 +469,9 @@ static void apply_think_cli_val(opts *o, const char *v) {
         return;
     }
     o->think = 1;
-    char *end = NULL;
-    long n = strtol(v, &end, 10);
-    if (end && end != v && *end == 0 && n > 0 && n <= INT_MAX) {
-        o->think_budget = (int)n;
+    int tok_budget = 0;
+    if (lfm_parse_tok_budget(v, &tok_budget) == 0 && tok_budget > 0) {
+        o->think_budget = tok_budget;
         o->think_effort = v;
         return;
     }
@@ -667,10 +666,13 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         }
         else if (!strcmp(opt, "--reasoning-effort")) apply_think_cli_val(o, v);
         else if (!strcmp(opt, "--reasoning-budget")) {
-            char *end = NULL;
-            errno = 0;
-            long nb = strtol(v, &end, 10);
-            if (!*v || (end && *end) || errno == ERANGE || nb < -1 || nb > INT_MAX) {
+            long nb = -2;
+            int tok_budget = 0;
+            if (!strcmp(v, "-1")) {
+                nb = -1;
+            } else if (lfm_parse_tok_budget(v, &tok_budget) == 0) {
+                nb = tok_budget;
+            } else {
                 fprintf(stderr, "error: --reasoning-budget requires >= -1\n");
                 return -1;
             }

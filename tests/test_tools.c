@@ -601,6 +601,31 @@ static void test_think_cfg_and_utf8(void) {
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "unlimited", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == -1);
 
+    /* Token budget k/K suffix helper */
+    int tok_out = -1;
+    CHECK(lfm_parse_tok_budget("1k", &tok_out) == 0 && tok_out == 1024);
+    CHECK(lfm_parse_tok_budget("2K", &tok_out) == 0 && tok_out == 2048);
+    CHECK(lfm_parse_tok_budget("1.5k", &tok_out) == 0 && tok_out == 1536);
+    CHECK(lfm_parse_tok_budget("0.5k", &tok_out) == 0 && tok_out == 512);
+    CHECK(lfm_parse_tok_budget("512", &tok_out) == 0 && tok_out == 512);
+    CHECK(lfm_parse_tok_budget("0", &tok_out) == 0 && tok_out == 0);
+    CHECK(lfm_parse_tok_budget("-1k", &tok_out) != 0);
+    CHECK(lfm_parse_tok_budget("1km", &tok_out) != 0);
+    CHECK(lfm_parse_tok_budget("abc", &tok_out) != 0);
+    CHECK(lfm_parse_tok_budget("", &tok_out) != 0);
+
+    /* k/K suffix across all model styles + Inkling2 0.5 vs 0.5k disambiguation */
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "1.5k", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == 1536);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "2K", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == 2048);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.5", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.5"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.5k", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == 512);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "1k", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == 1024);
+
     /* UTF-8 completeness check */
     CHECK(lfm_utf8_complete("hello", 5) == 1);
     CHECK(lfm_utf8_complete("café", (int)strlen("café")) == 1);

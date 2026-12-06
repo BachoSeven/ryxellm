@@ -34,6 +34,7 @@ typedef struct {
 
 void lfm_think_init(lfm_think_cfg *cfg, lfm_chat_style style, int enabled,
                     const char *effort_arg, int budget_arg);
+int  lfm_parse_tok_budget(const char *s, int *out);
 int  lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *arg,
                          char *msg, size_t msg_cap);
 void lfm_think_format_short(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap);
