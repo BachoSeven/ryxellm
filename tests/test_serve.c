@@ -1,6 +1,7 @@
 /* Unit and integration tests for the OpenAI-compatible HTTP server (src/serve.c). */
 #define _GNU_SOURCE
 #include "../src/serve.h"
+#include "../src/serve_openai.h"
 #include "../src/synth.h"
 #include "check.h"
 #include <stdio.h>
@@ -548,6 +549,44 @@ int main(void) {
         free(r_smtp);
 
         lfm_server_free(srv_mtp);
+    }
+
+    /* 12. Qwen4 reasoning_effort prompt formatting (off | low | high | xhigh) */
+    {
+        static const struct {
+            const char *effort;
+            const char *sys_marker;
+            const char *suffix;
+            int         expect_in_think;
+        } q4_cases[] = {
+            { "off",   "Reasoning effort is set to off.",   "<|im_start|>assistant\n<think></think>", 0 },
+            { "low",   "Reasoning effort is set to low.",   "<|im_start|>assistant\n<think>",         1 },
+            { "high",  "Reasoning effort is set to high.",  "<|im_start|>assistant\n<think>",         1 },
+            { "xhigh", "Reasoning effort is set to xhigh.", "<|im_start|>assistant\n<think>",         1 },
+        };
+        for (size_t i = 0; i < sizeof(q4_cases) / sizeof(q4_cases[0]); i++) {
+            char jstr[256];
+            snprintf(jstr, sizeof jstr,
+                     "{\"reasoning_effort\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+                     q4_cases[i].effort);
+            jval *root = json_parse(jstr, strlen(jstr));
+            CHECK(root != NULL && root->type == json_type_object);
+            const jval *msgs = NULL;
+            for (struct json_object_element_s *el = ((struct json_object_s *)root->payload)->start; el; el = el->next) {
+                if (el->name && !strcmp(el->name->string, "messages")) { msgs = el->value; break; }
+            }
+            CHECK(msgs != NULL);
+            sbuf p;
+            sbuf_init(&p);
+            int gen_in_think = -1;
+            CHECK(build_chatml_prompt_ex(NULL, LFM_CHAT_QWEN4, root, msgs, 1, &p, NULL, NULL, &gen_in_think) == 0);
+            CHECK(gen_in_think == q4_cases[i].expect_in_think);
+            CHECK(strstr(p.data, q4_cases[i].sys_marker) != NULL);
+            size_t sfx_len = strlen(q4_cases[i].suffix);
+            CHECK(p.len >= sfx_len && strcmp(p.data + p.len - sfx_len, q4_cases[i].suffix) == 0);
+            sbuf_free(&p);
+            free(root);
+        }
     }
 
     lfm_server_free(srv);

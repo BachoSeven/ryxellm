@@ -644,8 +644,13 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
     }
 
     if (style == LFM_CHAT_QWEN4) {
+        const char *req_eff = root ? j_str(j_get(root, "reasoning_effort"), NULL) : NULL;
+        lfm_think_cfg q4_tcfg;
+        lfm_think_init(&q4_tcfg, LFM_CHAT_QWEN4, think, req_eff, -1);
+        think = q4_tcfg.enabled;
+        if (gen_in_think_out) *gen_in_think_out = think ? 1 : 0;
         sbuf_puts(prompt_out, "<|im_start|>system\n");
-        sbuf_puts(prompt_out, think ? "Reasoning effort is set to high." : "Reasoning effort is set to off.");
+        sbuf_puts(prompt_out, lfm_qwen4_effort_marker(q4_tcfg.effort_val));
         if (has_req_tools) {
             sbuf_puts(prompt_out, "\n\n");
             append_tools_schema(prompt_out, tools, style);

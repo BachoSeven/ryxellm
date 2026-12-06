@@ -554,6 +554,34 @@ static void test_think_cfg_and_utf8(void) {
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "1.2", msg, sizeof msg) != 0);
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "-0.1", msg, sizeof msg) != 0);
 
+    /* Qwen4 effort levels: off | low | high (default) | xhigh + optional token budget */
+    lfm_think_init(&cfg, LFM_CHAT_QWEN4, 1, NULL, -1);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1);
+    CHECK(!strcmp(cfg.effort_name, "high") && !strcmp(cfg.effort_val, "high"));
+    CHECK(!strcmp(lfm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to high."));
+    lfm_think_format_short(&cfg, LFM_CHAT_QWEN4, sbuf, sizeof sbuf);
+    CHECK(!strcmp(sbuf, "high"));
+    lfm_think_format_status(&cfg, LFM_CHAT_QWEN4, msg, sizeof msg);
+    CHECK(strstr(msg, "off|low|high|xhigh") != NULL);
+
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "off", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 0 && !strcmp(cfg.effort_val, "off"));
+    CHECK(!strcmp(lfm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to off."));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "low", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "low"));
+    CHECK(!strcmp(lfm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to low."));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "xhigh", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "xhigh"));
+    CHECK(!strcmp(lfm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to xhigh."));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "on", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "high"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "256", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == 256 && !strcmp(cfg.effort_val, "high"));
+    lfm_think_format_short(&cfg, LFM_CHAT_QWEN4, sbuf, sizeof sbuf);
+    CHECK(!strcmp(sbuf, "high (max 256 tok)"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "medium", msg, sizeof msg) != 0);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "minimal", msg, sizeof msg) != 0);
+
     /* Binary models: token budget + helpful rejection on effort names */
     lfm_think_init(&cfg, LFM_CHAT_CHATML, 1, NULL, -1);
     CHECK(cfg.enabled == 1 && cfg.budget == -1);

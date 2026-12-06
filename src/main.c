@@ -1624,14 +1624,18 @@ static char *chat_cmd_generator(const char *text, int state) {
 }
 
 static char *think_arg_generator(const char *text, int state) {
-    static const char * const effort_opts[] = {
+    static const char * const ink_effort_opts[] = {
         "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", NULL
+    };
+    static const char * const q4_effort_opts[] = {
+        "off", "low", "high", "xhigh", "on", "256", "512", "1024", NULL
     };
     static const char * const budget_opts[] = {
         "off", "on", "unlimited", "128", "256", "512", "1024", NULL
     };
     static int idx, len;
-    const char * const *list = g_chat_has_effort ? effort_opts : budget_opts;
+    const char * const *list = g_chat_has_effort == 1 ? ink_effort_opts :
+                               g_chat_has_effort == 2 ? q4_effort_opts : budget_opts;
     if (!state) {
         idx = 0;
         len = (int)strlen(text);

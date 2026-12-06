@@ -275,6 +275,16 @@ void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
     }
 }
 
+const char *lfm_qwen4_effort_marker(const char *effort) {
+    if (!effort || !*effort) return "Reasoning effort is set to high.";
+    if (!strcasecmp(effort, "off") || !strcasecmp(effort, "none") || !strcmp(effort, "0")) {
+        return "Reasoning effort is set to off.";
+    }
+    if (!strcasecmp(effort, "low")) return "Reasoning effort is set to low.";
+    if (!strcasecmp(effort, "xhigh") || !strcasecmp(effort, "max")) return "Reasoning effort is set to xhigh.";
+    return "Reasoning effort is set to high.";
+}
+
 void lfm_think_init(lfm_think_cfg *cfg, lfm_chat_style style, int enabled,
                     const char *effort_arg, int budget_arg) {
     if (!cfg) return;
@@ -283,14 +293,16 @@ void lfm_think_init(lfm_think_cfg *cfg, lfm_chat_style style, int enabled,
         cfg->enabled = 1;
         cfg->budget = -1;
         snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s",
-                 style == LFM_CHAT_INKLING2 ? "high" : "on");
+                 (style == LFM_CHAT_INKLING2 || style == LFM_CHAT_QWEN4) ? "high" : "on");
         snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s",
-                 style == LFM_CHAT_INKLING2 ? "0.9" : "1");
+                 style == LFM_CHAT_INKLING2 ? "0.9" :
+                 style == LFM_CHAT_QWEN4    ? "high" : "1");
     } else {
         cfg->enabled = 0;
         cfg->budget = 0;
         snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
-        snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+        snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s",
+                 style == LFM_CHAT_QWEN4 ? "off" : "0");
     }
     if (effort_arg && *effort_arg) {
         lfm_think_cfg tmp = *cfg;
@@ -301,7 +313,8 @@ void lfm_think_init(lfm_think_cfg *cfg, lfm_chat_style style, int enabled,
             cfg->enabled = 0;
             cfg->budget = 0;
             snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
-            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s",
+                     style == LFM_CHAT_QWEN4 ? "off" : "0");
         }
     }
     if (budget_arg >= 0) {
@@ -309,7 +322,8 @@ void lfm_think_init(lfm_think_cfg *cfg, lfm_chat_style style, int enabled,
             cfg->enabled = 0;
             cfg->budget = 0;
             snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
-            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0");
+            snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s",
+                     style == LFM_CHAT_QWEN4 ? "off" : "0");
         } else {
             cfg->enabled = 1;
             cfg->budget = budget_arg;
@@ -404,6 +418,72 @@ int lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *ar
         return -1;
     }
 
+    if (style == LFM_CHAT_QWEN4) {
+        static const struct {
+            const char *alias;
+            const char *val;
+            int enabled;
+        } q4_map[] = {
+            { "off",       "off",   0 },
+            { "none",      "off",   0 },
+            { "low",       "low",   1 },
+            { "high",      "high",  1 },
+            { "on",        "high",  1 },
+            { "default",   "high",  1 },
+            { "unlimited", "high",  1 },
+            { "xhigh",     "xhigh", 1 },
+            { "max",       "xhigh", 1 },
+        };
+        for (size_t i = 0; i < sizeof(q4_map) / sizeof(q4_map[0]); i++) {
+            if (!strcasecmp(a, q4_map[i].alias)) {
+                cfg->enabled = q4_map[i].enabled;
+                cfg->budget = q4_map[i].enabled ? -1 : 0;
+                snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", q4_map[i].val);
+                snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", q4_map[i].val);
+                if (msg && msg_cap > 0) {
+                    snprintf(msg, msg_cap, "[thinking effort: %s]", cfg->effort_val);
+                }
+                return 0;
+            }
+        }
+        char *end = NULL;
+        long n = strtol(a, &end, 10);
+        if (end && end != a && *end == 0) {
+            if (n == 0) {
+                cfg->enabled = 0;
+                cfg->budget = 0;
+                snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
+                snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "off");
+                if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: off]");
+                return 0;
+            }
+            if (n == -1) {
+                cfg->enabled = 1;
+                cfg->budget = -1;
+                snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "high");
+                snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "high");
+                if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: high]");
+                return 0;
+            }
+            if (n > 0 && n <= INT_MAX) {
+                cfg->enabled = 1;
+                cfg->budget = (int)n;
+                if (!cfg->effort_val[0] || !strcmp(cfg->effort_val, "off") || !strcmp(cfg->effort_val, "0")) {
+                    snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "high");
+                    snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "high");
+                }
+                if (msg && msg_cap > 0) {
+                    snprintf(msg, msg_cap, "[thinking effort: %s (max %d tok)]", cfg->effort_val, cfg->budget);
+                }
+                return 0;
+            }
+        }
+        if (msg && msg_cap > 0) {
+            snprintf(msg, msg_cap, "[unknown effort '%s'; use off|low|high|xhigh or a token budget N]", a);
+        }
+        return -1;
+    }
+
     /* Binary-thinking models (LFM3, Qwen3.5, Gemma 4): /think <off|on|unlimited|N> */
     if (!strcasecmp(a, "off") || !strcasecmp(a, "none")) {
         cfg->enabled = 0;
@@ -482,6 +562,11 @@ void lfm_think_format_short(const lfm_think_cfg *cfg, lfm_chat_style style, char
         }
         return;
     }
+    if (style == LFM_CHAT_QWEN4) {
+        if (cfg->budget > 0) snprintf(buf, cap, "%s (max %d tok)", cfg->effort_val, cfg->budget);
+        else                 snprintf(buf, cap, "%s", cfg->effort_val);
+        return;
+    }
     if (cfg->budget > 0) snprintf(buf, cap, "max %d tok", cfg->budget);
     else                 snprintf(buf, cap, "on");
 }
@@ -498,6 +583,13 @@ void lfm_think_format_status(const lfm_think_cfg *cfg, lfm_chat_style style, cha
             snprintf(buf, cap,
                      "[thinking effort: %s — usage: /think <off|minimal|low|medium|high|xhigh|max|0.0..0.99>]", sh);
         }
+        return;
+    }
+    if (style == LFM_CHAT_QWEN4) {
+        char sh[48];
+        lfm_think_format_short(cfg, style, sh, sizeof sh);
+        snprintf(buf, cap,
+                 "[thinking effort: %s — usage: /think <off|low|high|xhigh|N>]", sh);
         return;
     }
     if (!cfg || !cfg->enabled) {

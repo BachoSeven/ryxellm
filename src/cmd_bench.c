@@ -708,7 +708,6 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     float temp, topp, minp, repeat_penalty;
     opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
     int max_tokens = o->has_n ? o->n : (o->ids ? 32 : 0);
-    int think = o->think;
     int has_tools = (tk && o->tools_flags != 0);
     if (has_tools) tools_set_flags(o->tools_flags);
     const int V = m->cfg.n_vocab;
@@ -750,6 +749,9 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
 
     lfm_chat_fmt fmt;
     tools_get_chat_fmt(model_chat_style(m), &fmt);
+    lfm_think_cfg think_cfg;
+    lfm_think_init(&think_cfg, fmt.style, o->think, o->think_effort, o->think_budget);
+    int think = think_cfg.enabled;
 
     if (o->ids) {
         int32_t *ids = NULL;
@@ -770,7 +772,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             int ns = 0;
             sys_texts[ns++] = sys_open;
             if (fmt.style == LFM_CHAT_QWEN4) {
-                sys_texts[ns++] = think ? "Reasoning effort is set to high." : "Reasoning effort is set to off.";
+                sys_texts[ns++] = lfm_qwen4_effort_marker(think_cfg.effort_val);
                 if (has_tools || (o->system && *o->system)) sys_texts[ns++] = "\n\n";
             } else if (fmt.think_sys_marker && think) {
                 sys_texts[ns++] = fmt.think_sys_marker;

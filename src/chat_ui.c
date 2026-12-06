@@ -1153,6 +1153,100 @@ static int append_encoded_text(const lfm_tok *tk, const char *str, int32_t **ids
     return n;
 }
 
+static void build_chatml_sys_ids(const lfm_tok *tk, const lfm_chat_fmt *fmt, const char *effort_val,
+                                 int32_t bos, int has_tools, int tools_flags, const char *sys_prompt,
+                                 int32_t **out_ids, int *out_n) {
+    int32_t *sys_ids = NULL;
+    int n_sys = 0, cap_sys = 0;
+    if (bos >= 0) {
+        cap_sys = 512;
+        sys_ids = malloc(sizeof(int32_t) * (size_t)cap_sys);
+        if (sys_ids) sys_ids[n_sys++] = bos;
+    }
+    if (fmt->think_sys_marker || has_tools || (sys_prompt && *sys_prompt)) {
+        char sys_open[32];
+        snprintf(sys_open, sizeof sys_open, fmt->turn_open_fmt, "system");
+        append_encoded_text(tk, sys_open, &sys_ids, &n_sys, &cap_sys);
+        if (fmt->style == LFM_CHAT_QWEN4) {
+            append_encoded_text(tk, lfm_qwen4_effort_marker(effort_val), &sys_ids, &n_sys, &cap_sys);
+            if (has_tools || (sys_prompt && *sys_prompt)) {
+                append_encoded_text(tk, "\n\n", &sys_ids, &n_sys, &cap_sys);
+            }
+        } else if (fmt->think_sys_marker) {
+            append_encoded_text(tk, fmt->think_sys_marker, &sys_ids, &n_sys, &cap_sys);
+        }
+        if (sys_prompt && *sys_prompt && fmt->style == LFM_CHAT_GEMMA4) {
+            append_encoded_text(tk, sys_prompt, &sys_ids, &n_sys, &cap_sys);
+        }
+        if (has_tools) {
+            append_encoded_text(tk, tools_schema_for_style(fmt->style, tools_flags), &sys_ids, &n_sys, &cap_sys);
+            if (fmt->style == LFM_CHAT_QWEN4) {
+                if (sys_prompt && *sys_prompt) append_encoded_text(tk, "\n\n", &sys_ids, &n_sys, &cap_sys);
+            } else if (fmt->style != LFM_CHAT_GEMMA4) {
+                append_encoded_text(tk, "\n", &sys_ids, &n_sys, &cap_sys);
+            }
+        }
+        if (sys_prompt && *sys_prompt && fmt->style != LFM_CHAT_GEMMA4) {
+            append_encoded_text(tk, sys_prompt, &sys_ids, &n_sys, &cap_sys);
+        }
+        append_encoded_text(tk, fmt->turn_close, &sys_ids, &n_sys, &cap_sys);
+    }
+    *out_ids = sys_ids;
+    *out_n = n_sys;
+}
+
+static void forward_ids_chunked(lfm_session *s, const int32_t *ids, int n) {
+    if (!ids || n <= 0) return;
+    int sb = lfm_session_batch(s);
+    if (sb < 1) sb = 1;
+    for (int off = 0; off < n; off += sb) {
+        int cn = (n - off < sb) ? (n - off) : sb;
+        lfm_forward(s, ids + off, cn, NULL);
+    }
+}
+
+static void qwen4_rebuild_effort_kv(lfm_session *s, const lfm_tok *tk, const lfm_chat_fmt *fmt,
+                                    chat_state *cs, lfm_sampler *sp, lfm_ckpt **base_ckpt,
+                                    lfm_sampler *base_sp, int *base_hist_len,
+                                    const char *new_effort_val, int32_t bos,
+                                    int has_tools, int tools_flags, const char *sys_prompt) {
+    int tail_len = cs->tok_hist_len - *base_hist_len;
+    int32_t *tail_toks = NULL;
+    if (tail_len > 0 && cs->tok_hist) {
+        tail_toks = malloc(sizeof(int32_t) * (size_t)tail_len);
+        if (tail_toks) memcpy(tail_toks, cs->tok_hist + *base_hist_len, sizeof(int32_t) * (size_t)tail_len);
+        else tail_len = 0;
+    } else {
+        tail_len = 0;
+    }
+
+    lfm_session_reset(s);
+    lfm_sampler_reset(sp);
+    cs->tok_hist_len = 0;
+
+    int32_t *sys_ids = NULL;
+    int n_sys = 0;
+    build_chatml_sys_ids(tk, fmt, new_effort_val, bos, has_tools, tools_flags, sys_prompt, &sys_ids, &n_sys);
+    if (n_sys > 0 && sys_ids) {
+        lfm_sampler_accept_many(sp, sys_ids, n_sys);
+        chat_push_tokens(cs, sys_ids, n_sys);
+        forward_ids_chunked(s, sys_ids, n_sys);
+    }
+    free(sys_ids);
+
+    lfm_ckpt_free(*base_ckpt);
+    *base_ckpt = lfm_ckpt_save(s);
+    *base_sp = *sp;
+    *base_hist_len = cs->tok_hist_len;
+
+    if (tail_len > 0 && tail_toks) {
+        lfm_sampler_accept_many(sp, tail_toks, tail_len);
+        chat_push_tokens(cs, tail_toks, tail_len);
+        forward_ids_chunked(s, tail_toks, tail_len);
+    }
+    free(tail_toks);
+}
+
 typedef enum {
     CEV_PP_PROGRESS = 0,
     CEV_GEN_BEGIN,
@@ -3244,14 +3338,14 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     cs.r.has_vision = (vis != NULL);
     g_chat_has_mtp = has_mtp_avail;
     g_chat_has_dspark = has_dspark_avail;
-    g_chat_has_effort = (fmt.style == LFM_CHAT_INKLING2);
+    g_chat_has_effort = (fmt.style == LFM_CHAT_INKLING2) ? 1 : (fmt.style == LFM_CHAT_QWEN4) ? 2 : 0;
 
     lfm_think_cfg think_cfg;
     lfm_think_init(&think_cfg, fmt.style, o->think, o->think_effort, o->think_budget);
     think = think_cfg.enabled;
     cs.r.think = think;
     cs.r.think_cfg = think_cfg;
-    if (tty && o->think_effort && *o->think_effort && fmt.style != LFM_CHAT_INKLING2) {
+    if (tty && o->think_effort && *o->think_effort) {
         lfm_think_cfg check_tmp = think_cfg;
         char wmsg[192] = { 0 };
         if (lfm_think_parse_arg(&check_tmp, fmt.style, o->think_effort, wmsg, sizeof wmsg) != 0 && *wmsg) {
@@ -3265,6 +3359,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     lfm_sampler pre_effort_sp = sp;
     int pre_effort_hist_len = 0;
     char base_effort_val[16] = { 0 };
+    char active_qwen4_effort[16] = { 0 };
 
     if (fmt.style == LFM_CHAT_INKLING2) {
         int32_t *pre_ids = NULL;
@@ -3319,40 +3414,8 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         snprintf(cs.active_ink_effort_val, sizeof cs.active_ink_effort_val, "%s", think_cfg.effort_val);
     } else {
         int32_t *sys_ids = NULL;
-        int n_sys = 0, cap_sys = 0;
-        if (bos >= 0) {
-            cap_sys = 512;
-            sys_ids = malloc(sizeof(int32_t) * (size_t)cap_sys);
-            if (sys_ids) sys_ids[n_sys++] = bos;
-        }
-        if (fmt.think_sys_marker || has_tools || (o->system && *o->system)) {
-            char sys_open[32];
-            snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
-            append_encoded_text(tk, sys_open, &sys_ids, &n_sys, &cap_sys);
-            if (fmt.style == LFM_CHAT_QWEN4) {
-                append_encoded_text(tk, o->think ? "Reasoning effort is set to high." : "Reasoning effort is set to off.", &sys_ids, &n_sys, &cap_sys);
-                if (has_tools || (o->system && *o->system)) {
-                    append_encoded_text(tk, "\n\n", &sys_ids, &n_sys, &cap_sys);
-                }
-            } else if (fmt.think_sys_marker) {
-                append_encoded_text(tk, fmt.think_sys_marker, &sys_ids, &n_sys, &cap_sys);
-            }
-            if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) {
-                append_encoded_text(tk, o->system, &sys_ids, &n_sys, &cap_sys);
-            }
-            if (has_tools) {
-                append_encoded_text(tk, tools_schema_for_style(fmt.style, tools_flags), &sys_ids, &n_sys, &cap_sys);
-                if (fmt.style == LFM_CHAT_QWEN4) {
-                    if (o->system && *o->system) append_encoded_text(tk, "\n\n", &sys_ids, &n_sys, &cap_sys);
-                } else if (fmt.style != LFM_CHAT_GEMMA4) {
-                    append_encoded_text(tk, "\n", &sys_ids, &n_sys, &cap_sys);
-                }
-            }
-            if (o->system && *o->system && fmt.style != LFM_CHAT_GEMMA4) {
-                append_encoded_text(tk, o->system, &sys_ids, &n_sys, &cap_sys);
-            }
-            append_encoded_text(tk, fmt.turn_close, &sys_ids, &n_sys, &cap_sys);
-        }
+        int n_sys = 0;
+        build_chatml_sys_ids(tk, &fmt, think_cfg.effort_val, bos, has_tools, tools_flags, o->system, &sys_ids, &n_sys);
         if (n_sys > 0 && sys_ids) {
             lfm_sampler_accept_many(&sp, sys_ids, n_sys);
             chat_push_tokens(&cs, sys_ids, n_sys);
@@ -3365,6 +3428,9 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             lfm_session_set_layer_cb(s, NULL, NULL);
         }
         free(sys_ids);
+        if (fmt.style == LFM_CHAT_QWEN4) {
+            snprintf(active_qwen4_effort, sizeof active_qwen4_effort, "%s", think_cfg.effort_val);
+        }
     }
     lfm_ckpt *base_ckpt = lfm_ckpt_save(s);
     lfm_sampler base_sp = sp;
@@ -3693,6 +3759,13 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                     think = think_cfg.enabled;
                     cs.r.think = think;
                     cs.r.think_cfg = think_cfg;
+                    if (fmt.style == LFM_CHAT_QWEN4 &&
+                        strcmp(think_cfg.effort_val, active_qwen4_effort) != 0) {
+                        join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
+                        qwen4_rebuild_effort_kv(s, tk, &fmt, &cs, &sp, &base_ckpt, &base_sp, &base_hist_len,
+                                                think_cfg.effort_val, bos, has_tools, tools_flags, o->system);
+                        snprintf(active_qwen4_effort, sizeof active_qwen4_effort, "%s", think_cfg.effort_val);
+                    }
                 }
             }
             free(line);
@@ -3895,9 +3968,12 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             if (tty) {
                 char hmsg[1536];
                 int hpos = 0;
-                const char *think_help = (fmt.style == LFM_CHAT_INKLING2)
-                    ? "  /think [level]     Show/set effort (off|minimal|low|medium|high|xhigh|max|0..0.99)\n"
-                    : "  /think [off|on|N]  Show/set max thinking token budget\n";
+                const char *think_help =
+                    (fmt.style == LFM_CHAT_INKLING2)
+                        ? "  /think [level]     Show/set effort (off|minimal|low|medium|high|xhigh|max|0..0.99)\n"
+                    : (fmt.style == LFM_CHAT_QWEN4)
+                        ? "  /think [level]     Show/set effort (off|low|high|xhigh|N)\n"
+                        : "  /think [off|on|N]  Show/set max thinking token budget\n";
                 hpos += snprintf(hmsg + hpos, sizeof hmsg - (size_t)hpos,
                     "REPL Commands:\n"
                     "  /reset, /clear     Clear conversation history back to system prompt\n"

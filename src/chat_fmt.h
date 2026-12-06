@@ -38,6 +38,7 @@ int  lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *a
                          char *msg, size_t msg_cap);
 void lfm_think_format_short(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap);
 void lfm_think_format_status(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap);
+const char *lfm_qwen4_effort_marker(const char *effort);
 int  lfm_utf8_complete(const char *s, int len);
 
 void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt);
