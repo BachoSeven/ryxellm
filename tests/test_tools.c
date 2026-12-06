@@ -549,8 +549,19 @@ static void test_think_cfg_and_utf8(void) {
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.99"));
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "max", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.99"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.50", msg, sizeof msg) == 0);
-    CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.5"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0%", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 0 && cfg.budget == 0 && !strcmp(cfg.effort_val, "0"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "25%", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.25"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "50%", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.5"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "90%", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.9"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "100%", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.99"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "105%", msg, sizeof msg) != 0);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "-5%", msg, sizeof msg) != 0);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.50", msg, sizeof msg) != 0);
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "1.2", msg, sizeof msg) != 0);
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "-0.1", msg, sizeof msg) != 0);
 
@@ -614,13 +625,15 @@ static void test_think_cfg_and_utf8(void) {
     CHECK(lfm_parse_tok_budget("abc", &tok_out) != 0);
     CHECK(lfm_parse_tok_budget("", &tok_out) != 0);
 
-    /* k/K suffix across all model styles + Inkling2 0.5 vs 0.5k disambiguation */
+    /* k/K suffix across all model styles + Inkling2 50% vs 512 / 1k disambiguation */
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "1.5k", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 1536);
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "2K", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 2048);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.5", msg, sizeof msg) == 0);
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "50%", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.5"));
+    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "512", msg, sizeof msg) == 0);
+    CHECK(cfg.enabled == 1 && cfg.budget == 512);
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.5k", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 512);
     CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "1k", msg, sizeof msg) == 0);

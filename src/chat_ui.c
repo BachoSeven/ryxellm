@@ -3970,7 +3970,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 int hpos = 0;
                 const char *think_help =
                     (fmt.style == LFM_CHAT_INKLING2)
-                        ? "  /think [level]     Show/set effort (off|minimal|low|medium|high|xhigh|max|0..0.99)\n"
+                        ? "  /think [level]     Show/set effort (off|minimal|low|medium|high|xhigh|max|0%..100%)\n"
                     : (fmt.style == LFM_CHAT_QWEN4)
                         ? "  /think [level]     Show/set effort (off|low|high|xhigh|N)\n"
                         : "  /think [off|on|N]  Show/set max thinking token budget\n";

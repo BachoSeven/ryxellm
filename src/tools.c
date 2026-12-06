@@ -404,11 +404,17 @@ int lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *ar
                 return 0;
             }
         }
-        char *end = NULL;
-        double v = strtod(a, &end);
-        if (end && end != a && *end == 0 && isfinite(v)) {
-            if (v >= 0.0 && v <= 0.99 + 1e-9) {
-                if (v <= 1e-6) {
+        size_t alen = strlen(a);
+        if (alen > 0 && a[alen - 1] == '%') {
+            char pbuf[64];
+            memcpy(pbuf, a, alen - 1);
+            pbuf[alen - 1] = 0;
+            char *end = NULL;
+            errno = 0;
+            double pct = strtod(pbuf, &end);
+            if (end && end != pbuf && *end == 0 && errno != ERANGE &&
+                isfinite(pct) && pct >= 0.0 && pct <= 100.0) {
+                if (pct <= 1e-6) {
                     cfg->enabled = 0;
                     cfg->budget = 0;
                     snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "off");
@@ -416,6 +422,8 @@ int lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *ar
                     if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: off (0)]");
                     return 0;
                 }
+                double v = pct / 100.0;
+                if (v < 0.01) v = 0.01;
                 if (v > 0.99) v = 0.99;
                 char fbuf[16];
                 snprintf(fbuf, sizeof fbuf, "%.4f", v);
@@ -424,29 +432,17 @@ int lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *ar
                 if (fl > 0 && fbuf[fl - 1] == '.') fbuf[--fl] = 0;
                 cfg->enabled = 1;
                 cfg->budget = -1;
-                snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", fbuf);
+                snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", a);
                 snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", fbuf);
-                if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: %s]", fbuf);
-                return 0;
-            }
-            if (v > 0.99) {
-                int tok_budget = 0;
-                if (lfm_parse_tok_budget(a, &tok_budget) == 0 && tok_budget > 0) {
-                    cfg->enabled = 1;
-                    cfg->budget = tok_budget;
-                    if (!cfg->effort_val[0] || !strcmp(cfg->effort_val, "0")) {
-                        snprintf(cfg->effort_name, sizeof cfg->effort_name, "%s", "high");
-                        snprintf(cfg->effort_val, sizeof cfg->effort_val, "%s", "0.9");
-                    }
-                    if (msg && msg_cap > 0) {
-                        snprintf(msg, msg_cap, "[thinking effort: %s (max %d tok)]", cfg->effort_name, cfg->budget);
-                    }
-                    return 0;
+                if (msg && msg_cap > 0) {
+                    snprintf(msg, msg_cap, "[thinking effort: %s (%s)]",
+                             cfg->effort_name, cfg->effort_val);
                 }
+                return 0;
             }
             if (msg && msg_cap > 0) {
                 snprintf(msg, msg_cap,
-                         "[invalid effort '%s'; use off|minimal|low|medium|high|xhigh|max or 0.0..0.99]", a);
+                         "[invalid effort '%s'; use off|minimal|low|medium|high|xhigh|max or 0%%..100%%]", a);
             }
             return -1;
         }
@@ -473,7 +469,7 @@ int lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *ar
         }
         if (msg && msg_cap > 0) {
             snprintf(msg, msg_cap,
-                     "[unknown effort '%s'; use off|minimal|low|medium|high|xhigh|max or 0.0..0.99]", a);
+                     "[unknown effort '%s'; use off|minimal|low|medium|high|xhigh|max or 0%%..100%%]", a);
         }
         return -1;
     }
@@ -628,10 +624,10 @@ void lfm_think_format_status(const lfm_think_cfg *cfg, lfm_chat_style style, cha
         lfm_think_format_short(cfg, style, sh, sizeof sh);
         if (!cfg || !cfg->enabled) {
             snprintf(buf, cap,
-                     "[thinking effort: off (0) — usage: /think <off|minimal|low|medium|high|xhigh|max|0.0..0.99>]");
+                     "[thinking effort: off (0) — usage: /think <off|minimal|low|medium|high|xhigh|max|0%%..100%%>]");
         } else {
             snprintf(buf, cap,
-                     "[thinking effort: %s — usage: /think <off|minimal|low|medium|high|xhigh|max|0.0..0.99>]", sh);
+                     "[thinking effort: %s — usage: /think <off|minimal|low|medium|high|xhigh|max|0%%..100%%>]", sh);
         }
         return;
     }

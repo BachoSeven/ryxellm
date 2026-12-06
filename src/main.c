@@ -151,7 +151,7 @@ static void usage_chat(FILE *f) {
         "      --no-tools       Disable tool calling\n"
         "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
         "      --think [VAL], --no-think Reasoning trace: off, on/unlimited, effort (minimal..max), or token budget N\n"
-        "      --reasoning-effort LEVEL  Reasoning effort level (off|minimal|low|medium|high|xhigh|max|0.0..0.99)\n"
+        "      --reasoning-effort LEVEL  Reasoning effort level (off|minimal|low|medium|high|xhigh|max|0%%..100%%)\n"
         "      --reasoning-budget N      Max thinking tokens per reasoning block (-1 = unlimited, 0 = off)\n"
         "      --raw, --no-raw  Output raw tool calls and responses without minimal UI (default: --no-raw)\n\n"
         "Sampling Options:\n"
@@ -455,7 +455,7 @@ static int is_think_cli_val(const char *s) {
 
 static void apply_think_cli_val(opts *o, const char *v) {
     if (!v || !*v) return;
-    if (!strcasecmp(v, "off") || !strcasecmp(v, "none") || !strcasecmp(v, "false") || !strcmp(v, "0")) {
+    if (!strcasecmp(v, "off") || !strcasecmp(v, "none") || !strcasecmp(v, "false") || !strcmp(v, "0") || !strcmp(v, "0%")) {
         o->think = 0;
         o->think_effort = "off";
         o->think_budget = 0;
