@@ -1702,10 +1702,37 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
     }
 }
 
+static void tool_renderer_clear_orig(tool_renderer *tr) {
+    if (!tr) return;
+    free(tr->orig_path);
+    free(tr->orig_buf);
+    tr->orig_path = NULL;
+    tr->orig_buf = NULL;
+    tr->orig_loaded = 0;
+}
+
 void tool_renderer_init(tool_renderer *tr, chat_streamer *st) {
     memset(tr, 0, sizeof *tr);
     tr->st = st;
     tr->in_flight = 1;
+}
+
+void tool_renderer_reset(tool_renderer *tr) {
+    if (!tr) return;
+    tool_call_free(&tr->tc);
+    tool_renderer_clear_orig(tr);
+    tr->resp_preview[0] = 0;
+    tr->full_resp = NULL;
+    tr->progress_line[0] = 0;
+    tr->rendered_lines = 0;
+    tr->in_flight = 1;
+}
+
+void tool_renderer_free(tool_renderer *tr) {
+    if (!tr) return;
+    tool_call_free(&tr->tc);
+    tool_renderer_clear_orig(tr);
+    memset(tr, 0, sizeof *tr);
 }
 
 int tool_param_is_short(const char *fn, const char *param_name) {
@@ -1812,10 +1839,39 @@ void format_response_preview(const char *res, int max_w, char *out, size_t out_s
     }
 }
 
+static const char *tool_renderer_get_orig(tool_renderer *tr, const char *path, char **owned_out) {
+    *owned_out = NULL;
+    if (!path || !*path) return NULL;
+    if (tr) {
+        if (!tr->orig_loaded || !tr->orig_path || strcmp(tr->orig_path, path) != 0) {
+            free(tr->orig_path);
+            tr->orig_path = strdup(path);
+            free(tr->orig_buf);
+            tr->orig_buf = NULL;
+            size_t orig_len = 0;
+            if (tools_vfs_read_orig(path, &tr->orig_buf, &orig_len) != 0) {
+                free(tr->orig_buf);
+                tr->orig_buf = NULL;
+            }
+            tr->orig_loaded = 1;
+        }
+        return tr->orig_buf;
+    }
+    char *tmp = NULL;
+    size_t orig_len = 0;
+    if (tools_vfs_read_orig(path, &tmp, &orig_len) != 0) {
+        free(tmp);
+        return NULL;
+    }
+    *owned_out = tmp;
+    return tmp;
+}
+
 static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_flight,
                                  int is_light, const char *fallback_fn, const tool_call *tc,
                                  const char *full_resp, const char *preview_str,
-                                 const char *progress_line, term_line_tracker *lt) {
+                                 const char *progress_line, term_line_tracker *lt,
+                                 tool_renderer *tr) {
     int max_w = cols - 4;
     if (max_w < 10) max_w = 10;
     int lines = 0;
@@ -1891,11 +1947,11 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                                              0, start_line, 0, is_light, 1,
                                              max_diff_lines, diff_buf, 16384);
                 } else {
-                    char *orig_data = NULL;
-                    size_t orig_len = 0;
+                    char *owned_orig = NULL;
+                    const char *orig_data = NULL;
                     int used_ctx = 0;
                     if (path && *path && *old_s &&
-                        tools_vfs_read_orig(path, &orig_data, &orig_len) == 0 && orig_data) {
+                        (orig_data = tool_renderer_get_orig(tr, path, &owned_orig)) != NULL) {
                         const char *match = strstr(orig_data, old_s);
                         if (match) {
                             size_t old_slen = strlen(old_s);
@@ -1948,7 +2004,7 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                             free(new_ctx);
                         }
                     }
-                    free(orig_data);
+                    free(owned_orig);
                     if (!used_ctx) {
                         tools_format_diff_pretty(NULL, old_s, new_s,
                                                  0, start_line, ctx_lines, is_light, 1,
@@ -1957,18 +2013,15 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                 }
             } else {
                 const char *path = tool_get_param(tc, "path", NULL);
-                char *orig_data = NULL;
-                size_t orig_len = 0;
-                int is_new = 1;
-                if (path && *path && tools_vfs_read_orig(path, &orig_data, &orig_len) == 0) {
-                    is_new = 0;
-                }
+                char *owned_orig = NULL;
+                const char *orig_data = tool_renderer_get_orig(tr, path, &owned_orig);
+                int is_new = (orig_data == NULL) ? 1 : 0;
                 tools_format_diff_pretty(NULL,
                                          orig_data ? orig_data : "",
                                          write_content ? write_content : "",
                                          is_new, 1, ctx_lines, is_light, 1,
                                          max_diff_lines, diff_buf, 16384);
-                free(orig_data);
+                free(owned_orig);
             }
             const char *dp = diff_buf;
             while (*dp) {
@@ -2067,7 +2120,7 @@ int tool_renderer_render(tool_renderer *tr) {
     int is_light = tr->st ? tr->st->is_light : streamer_detect_light_theme();
     int lines = render_tool_card_body(out, cols, mode, tr->in_flight, is_light, "...",
                                       &tr->tc, tr->full_resp, tr->resp_preview,
-                                      tr->progress_line, NULL);
+                                      tr->progress_line, NULL, tr);
 
     streamer_sync_end(tr->st);
     tr->rendered_lines = lines;
@@ -2101,7 +2154,7 @@ int streamer_render_tool_call_themed(FILE *out, int cols, int is_light, display_
         format_response_preview(res, max_w, preview, sizeof(preview));
     }
     return render_tool_card_body(out, cols, mode, 0, is_light,
-                                 "tool", tc, res, preview, NULL, lt);
+                                 "tool", tc, res, preview, NULL, lt, NULL);
 }
 
 int streamer_render_tool_call_ex(FILE *out, int cols, display_mode mode, const tool_call *tc, const char *res, term_line_tracker *lt) {
@@ -2117,6 +2170,7 @@ void tool_renderer_finish(tool_renderer *tr) {
     tr->progress_line[0] = 0; /* Live pp progress is ephemeral: drop it once done */
     int lines = tool_renderer_render(tr);
     tr->rendered_lines = 0; /* Finalize: do not erase in future renders */
+    tool_renderer_clear_orig(tr);
     if (tr->st) {
         tr->st->total_lines += lines;
         tr->st->conv_lines += lines;

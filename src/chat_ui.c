@@ -112,7 +112,7 @@ static void chat_block_free(chat_block *b) {
         break;
     case BLK_TOOL:
         tool_call_free(&b->u.tool.tc);
-        tool_call_free(&b->u.tool.tr.tc);
+        tool_renderer_free(&b->u.tool.tr);
         free(b->u.tool.resp);
         break;
     case BLK_TEXT:
@@ -537,6 +537,7 @@ typedef struct {
     int pp_chunk_off, pp_chunk_n;
     double t0, t1;
     double tool_pause_t0;
+    double t_last_tool_render;
     int ui_ctx_pos;
     int worker_done;
     int tok_lens[16];
@@ -1350,9 +1351,11 @@ static void push_ev_tool_start(chat_ev_q *q, const char *pre, int pre_len,
 }
 
 static void push_ev_tool_stream(chat_ev_q *q, const char *tc_buf, int tc_len,
-                                  const char *delta, int delta_len, spec_src_t spec_src) {
+                                  const char *delta, int delta_len, int gen,
+                                  spec_src_t spec_src) {
     chat_ev_node *n = ev_alloc(CEV_TOOL_STREAM);
     if (!n) return;
+    n->a = gen;
     n->text = dup_slice(tc_buf, tc_len);
     n->text_len = n->text ? tc_len : 0;
     n->text2 = dup_slice(delta, delta_len);
@@ -2027,6 +2030,15 @@ static int worker_run_initial_prefill(chat_turn_worker_args *w) {
     return rc;
 }
 
+static int tc_buf_has_close(const lfm_sbuf *tc_buf, const char *tool_close, size_t tok_len) {
+    if (!tc_buf || !tc_buf->data || !tool_close || !tool_close[0]) return 0;
+    size_t close_len = strlen(tool_close);
+    if (tc_buf->len < close_len) return 0;
+    size_t tail = tok_len + close_len;
+    size_t start = (tc_buf->len > tail) ? (tc_buf->len - tail) : 0;
+    return strstr(tc_buf->data + start, tool_close) != NULL;
+}
+
 static void *chat_worker_fn(void *arg) {
     chat_turn_worker_args *w = (chat_turn_worker_args *)arg;
 
@@ -2090,6 +2102,8 @@ static void *chat_worker_fn(void *arg) {
 
     int have_next_tok = 0;
     int32_t next_tok = 0;
+    double t_last_tc_stream = 0.0;
+    size_t tc_raw_sent_len = 0;
     for (; !(*w->abort_flag); gen++) {
         int32_t tok = have_next_tok ? next_tok : lfm_sample(w->sp, w->lg, V);
         have_next_tok = 0;
@@ -2258,6 +2272,8 @@ static void *chat_worker_fn(void *arg) {
                 think_tail_len = 0;
                 think_tail[0] = 0;
                 push_ev_tool_start(w->q, pre_ptr, pre_len, tc_buf.data, (int)tc_buf.len, tc_buf.data, (int)tc_buf.len, gen);
+                t_last_tc_stream = now();
+                tc_raw_sent_len = tc_buf.len;
             }
         }
 
@@ -2265,13 +2281,25 @@ static void *chat_worker_fn(void *arg) {
         if (in_tool_call) {
             if (!just_started_tool && !is_eos) {
                 lfm_sbuf_append(&tc_buf, buf, (size_t)bl);
-                push_ev_tool_stream(w->q, tc_buf.data, (int)tc_buf.len, buf, bl, SPEC_SRC_NONE);
             }
             chat_push_token(w->cs, tok);
 
             int tool_ended = (is_eos || (w->tc_end_tok >= 0 && tok == w->tc_end_tok) ||
-                              (tc_buf.data && w->fmt->tool_close && w->fmt->tool_close[0] &&
-                               strstr(tc_buf.data, w->fmt->tool_close) != NULL));
+                              tc_buf_has_close(&tc_buf, w->fmt->tool_close, (size_t)bl));
+            if (tool_ended || (!just_started_tool && !is_eos)) {
+                double tn = now();
+                if ((tool_ended && tc_buf.len > tc_raw_sent_len) ||
+                    (!just_started_tool && !is_eos && (tool_ended || tn - t_last_tc_stream >= 0.05))) {
+                    const char *delta_ptr = (tc_buf.data && tc_buf.len > tc_raw_sent_len)
+                                            ? (tc_buf.data + tc_raw_sent_len) : NULL;
+                    int delta_len = (tc_buf.len > tc_raw_sent_len)
+                                    ? (int)(tc_buf.len - tc_raw_sent_len) : 0;
+                    push_ev_tool_stream(w->q, tc_buf.data, (int)tc_buf.len,
+                                        delta_ptr, delta_len, gen + 1, SPEC_SRC_NONE);
+                    t_last_tc_stream = tn;
+                    tc_raw_sent_len = tc_buf.len;
+                }
+            }
             if (tool_ended) {
                 if (lfm_forward(w->s, &tok, 1, w->lg)) {
                     if (*w->abort_flag) aborted_mid_tool = 1;
@@ -2383,9 +2411,19 @@ static void *chat_worker_fn(void *arg) {
                 spec_src_t tok_src = used_mtp ? SPEC_SRC_MTP : SPEC_SRC_NGRAM;
                 if (in_tool_call) {
                     lfm_sbuf_append(&tc_buf, dbuf, (size_t)dbl);
-                    push_ev_tool_stream(w->q, tc_buf.data, (int)tc_buf.len, dbuf, dbl, tok_src);
-                    if (tc_buf.data && w->fmt->tool_close && w->fmt->tool_close[0] &&
-                        strstr(tc_buf.data, w->fmt->tool_close) != NULL) {
+                    int tool_ended_spec = tc_buf_has_close(&tc_buf, w->fmt->tool_close, (size_t)dbl);
+                    double tn = now();
+                    if (tool_ended_spec || tn - t_last_tc_stream >= 0.05) {
+                        const char *delta_ptr = (tc_buf.data && tc_buf.len > tc_raw_sent_len)
+                                                ? (tc_buf.data + tc_raw_sent_len) : NULL;
+                        int delta_len = (tc_buf.len > tc_raw_sent_len)
+                                        ? (int)(tc_buf.len - tc_raw_sent_len) : 0;
+                        push_ev_tool_stream(w->q, tc_buf.data, (int)tc_buf.len,
+                                            delta_ptr, delta_len, gen + 1, tok_src);
+                        t_last_tc_stream = tn;
+                        tc_raw_sent_len = tc_buf.len;
+                    }
+                    if (tool_ended_spec) {
                         worker_finalize_tool_call(w->q, &tc_buf, &pending, &n_pending, &in_tool_call);
                         if (accepted < K) {
                             int last_idx = accepted;
@@ -2688,7 +2726,10 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     case CEV_TOOL_START: {
         if (!ui->in_gen_phase) break;
         ui->in_tool_call = 1;
-        r->st.gen = ev->a;
+        r->st.gen = ev->a + 1;
+        if (ui->lf.type == FOOTER_GEN) {
+            ui->lf.u.gen.gen = ev->a + 1;
+        }
         if (ev->b == 1 && ev->text2 && ev->text2_len > 0 && !r->st.in_think) {
             if (!(r->st.just_finished_think && is_all_whitespace(ev->text2, ev->text2_len))) {
                 if (!r->st.on_text_cb && !r->st.on_text_src_cb) log_add_text(log, ev->text2, ev->text2_len);
@@ -2716,6 +2757,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
                 if (ui->lf.type == FOOTER_GEN) {
                     live_footer_render(&ui->lf, &r->st);
                 }
+                ui->t_last_tool_render = now();
                 streamer_sync_end(&r->st);
             }
         } else {
@@ -2725,15 +2767,25 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     }
     case CEV_TOOL_STREAM: {
         if (!ui->in_gen_phase) break;
+        if (ev->a > 0) {
+            r->st.gen = ev->a;
+            if (ui->lf.type == FOOTER_GEN) {
+                ui->lf.u.gen.gen = ev->a;
+            }
+        }
         chat_block *tb = chat_log_active_tool(log);
         if (!r->st.raw && ui->tty) {
             if (tb && ev->text) {
-                streamer_sync_begin(&r->st);
-                tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
-                if (ui->lf.type == FOOTER_GEN) {
-                    live_footer_render(&ui->lf, &r->st);
+                double tn = now();
+                if (tn - ui->t_last_tool_render >= 0.08) {
+                    streamer_sync_begin(&r->st);
+                    tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
+                    if (ui->lf.type == FOOTER_GEN) {
+                        live_footer_render(&ui->lf, &r->st);
+                    }
+                    streamer_sync_end(&r->st);
+                    ui->t_last_tool_render = tn;
                 }
-                streamer_sync_end(&r->st);
             }
         } else {
             ui_emit_raw_tool_chunk(ui, ev->text2, ev->text2_len, ev->spec_src);
@@ -2743,6 +2795,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     case CEV_TOOL_DONE: {
         if (!ui->in_gen_phase) break;
         ui->in_tool_call = 0;
+        ui->t_last_tool_render = 0.0;
         chat_block *tb = chat_log_active_tool(log);
         if (ev->a && tb) {
             tool_call_copy(&tb->u.tool.tc, &ev->tc);
@@ -4113,6 +4166,13 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 chat_ev_node *batch = chat_ev_q_pop_all(&turn->evq);
                 while (batch) {
                     chat_ev_node *nxt = batch->next;
+                    if (!raw && tty && batch->type == CEV_TOOL_STREAM) {
+                        while (nxt && nxt->type == CEV_TOOL_STREAM) {
+                            chat_ev_node_free(batch);
+                            batch = nxt;
+                            nxt = batch->next;
+                        }
+                    }
                     ui_handle_event(&ui, batch);
                     chat_ev_node_free(batch);
                     batch = nxt;

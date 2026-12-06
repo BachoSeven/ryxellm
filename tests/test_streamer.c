@@ -2356,6 +2356,121 @@ static void test_fenced_code_block_header_and_padding(void) {
     }
 }
 
+static void test_tool_renderer_orig_cache(void) {
+    char p1[] = "/tmp/lfmolith_tr_cache_1_XXXXXX";
+    char p2[] = "/tmp/lfmolith_tr_cache_2_XXXXXX";
+    int fd1 = mkstemp(p1);
+    int fd2 = mkstemp(p2);
+    CHECK(fd1 >= 0 && fd2 >= 0);
+
+    FILE *f1 = fdopen(fd1, "w");
+    FILE *f2 = fdopen(fd2, "w");
+    CHECK(f1 != NULL && f2 != NULL);
+    fputs("line1\nold_a\nline3\n", f1);
+    fputs("alpha\nold_b\ngamma\n", f2);
+    fclose(f1);
+    fclose(f2);
+
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+    st.cols = 80;
+
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+    CHECK(tr.orig_loaded == 0);
+    CHECK(tr.orig_path == NULL);
+    CHECK(tr.orig_buf == NULL);
+
+    char xml[1024];
+    snprintf(xml, sizeof xml,
+             "<tool_call>\n<function=edit_file>\n"
+             "<parameter=path>%s</parameter>\n"
+             "<parameter=old_text>old_a</parameter>\n"
+             "<parameter=new_text>new_a", p1);
+    tool_renderer_update_stream(&tr, xml);
+    CHECK(tr.orig_loaded == 1);
+    CHECK(tr.orig_path != NULL && strcmp(tr.orig_path, p1) == 0);
+    CHECK(tr.orig_buf != NULL && strstr(tr.orig_buf, "old_a") != NULL);
+    const char *cached_ptr = tr.orig_buf;
+
+    /* Overwrite p1 on disk; repeated streaming updates on the same path must use cached orig_buf */
+    f1 = fopen(p1, "w");
+    CHECK(f1 != NULL);
+    fputs("MODIFIED_ON_DISK\n", f1);
+    fclose(f1);
+
+    snprintf(xml, sizeof xml,
+             "<tool_call>\n<function=edit_file>\n"
+             "<parameter=path>%s</parameter>\n"
+             "<parameter=old_text>old_a</parameter>\n"
+             "<parameter=new_text>new_a2</parameter>\n"
+             "</function>\n</tool_call>", p1);
+    tool_renderer_update_stream(&tr, xml);
+    CHECK(tr.orig_buf == cached_ptr);
+    CHECK(strstr(tr.orig_buf, "old_a") != NULL);
+    CHECK(strstr(tr.orig_buf, "MODIFIED_ON_DISK") == NULL);
+
+    /* Changing path must invalidate and reload orig_buf */
+    snprintf(xml, sizeof xml,
+             "<tool_call>\n<function=edit_file>\n"
+             "<parameter=path>%s</parameter>\n"
+             "<parameter=old_text>old_b</parameter>\n"
+             "<parameter=new_text>new_b", p2);
+    tool_renderer_update_stream(&tr, xml);
+    CHECK(tr.orig_loaded == 1);
+    CHECK(tr.orig_path != NULL && strcmp(tr.orig_path, p2) == 0);
+    CHECK(tr.orig_buf != NULL && strstr(tr.orig_buf, "old_b") != NULL);
+
+    /* tool_renderer_finish must free and clear the cache */
+    tool_renderer_finish(&tr);
+    CHECK(tr.orig_loaded == 0);
+    CHECK(tr.orig_path == NULL);
+    CHECK(tr.orig_buf == NULL);
+
+    /* write_file caching + tool_renderer_reset + tool_renderer_free */
+    tool_renderer_reset(&tr);
+    snprintf(xml, sizeof xml,
+             "<tool_call>\n<function=write_file>\n"
+             "<parameter=path>%s</parameter>\n"
+             "<parameter=content>hello", p1);
+    tool_renderer_update_stream(&tr, xml);
+    CHECK(tr.orig_loaded == 1);
+    CHECK(tr.orig_path != NULL && strcmp(tr.orig_path, p1) == 0);
+    CHECK(tr.orig_buf != NULL && strstr(tr.orig_buf, "MODIFIED_ON_DISK") != NULL);
+
+    unlink(p1);
+    snprintf(xml, sizeof xml,
+             "<tool_call>\n<function=write_file>\n"
+             "<parameter=path>%s</parameter>\n"
+             "<parameter=content>hello world", p1);
+    tool_renderer_update_stream(&tr, xml);
+    CHECK(tr.orig_buf != NULL && strstr(tr.orig_buf, "MODIFIED_ON_DISK") != NULL);
+
+    tool_renderer_reset(&tr);
+    CHECK(tr.orig_loaded == 0);
+    CHECK(tr.orig_path == NULL);
+    CHECK(tr.orig_buf == NULL);
+
+    /* Nonexistent file after reset caches orig_loaded = 1 with orig_buf = NULL */
+    tool_renderer_update_stream(&tr, xml);
+    CHECK(tr.orig_loaded == 1);
+    CHECK(tr.orig_path != NULL && strcmp(tr.orig_path, p1) == 0);
+    CHECK(tr.orig_buf == NULL);
+
+    tool_renderer_free(&tr);
+    CHECK(tr.orig_loaded == 0);
+    CHECK(tr.orig_path == NULL);
+    CHECK(tr.orig_buf == NULL);
+
+    unlink(p2);
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -2390,5 +2505,6 @@ int main(void) {
     test_inkling2_tool_card_no_leaked_name();
     test_display_spec_highlighting();
     test_fenced_code_block_header_and_padding();
+    test_tool_renderer_orig_cache();
     DONE("test_streamer");
 }

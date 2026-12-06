@@ -272,6 +272,9 @@ typedef struct {
     char progress_line[256];
     int rendered_lines;
     int in_flight;
+    char *orig_path;
+    char *orig_buf;
+    int orig_loaded;
 } tool_renderer;
 
 int tool_phys_rows(int vis_cols, int cols);
@@ -283,6 +286,10 @@ void tool_sanitize_inline(const char *src, char *dst, size_t cap, int max_chars)
 void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res);
 
 void tool_renderer_init(tool_renderer *tr, chat_streamer *st);
+
+void tool_renderer_reset(tool_renderer *tr);
+
+void tool_renderer_free(tool_renderer *tr);
 
 int tool_param_is_short(const char *fn, const char *param_name);
 
