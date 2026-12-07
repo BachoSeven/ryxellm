@@ -2515,7 +2515,7 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                     st->n_post_think_ws = 0;
                     st->t_think_start = streamer_now();
                     if (st->raw || !st->tty) {
-                        fputs("\033[2m", st->out);
+                        if (st->tty) fputs("\033[2m", st->out);
                         if (st->display_spec && st->tty) {
                             const char *nl = strchr(topen, '\n');
                             if (nl) {
@@ -2568,7 +2568,7 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                         } else {
                             fputs(tclose, st->out);
                         }
-                        fputs("\033[0m", st->out);
+                        if (st->tty) fputs("\033[0m", st->out);
                         streamer_newline(st);
                     } else {
                         streamer_finish_think(st);

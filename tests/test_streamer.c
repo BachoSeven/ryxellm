@@ -2519,6 +2519,86 @@ static void test_qwen4_tool_response_and_think_transition(void) {
     free(buf);
 }
 
+static void test_think_close_no_newline_before_heading(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_set_think_tags(&st, fmt.think_open, fmt.think_close);
+    CHECK(st.in_think == 1);
+
+    const char *s = "the project.</think># Project Overview: lfmolith\n";
+    streamer_write(&st, s, (int)strlen(s));
+    CHECK(st.in_think == 0);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    CHECK(strstr(buf, "</think>") == NULL);
+    const char *hd = strstr(buf, HEADING_STYLE " # Project Overview: lfmolith " HEADING_RESET);
+    CHECK(hd != NULL);
+    /* Dimmed styling must not leak into or after the heading */
+    CHECK(strstr(hd, "\033[2m") == NULL);
+
+    fclose(mem);
+    free(buf);
+
+    /* Also verify raw TTY mode clears dim (\033[0m) and inserts a newline before heading */
+    buf = NULL;
+    sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    streamer_init(&st, mem, 1, 1, 1, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_set_think_tags(&st, fmt.think_open, fmt.think_close);
+    streamer_write(&st, s, (int)strlen(s));
+    CHECK(st.in_think == 0);
+    streamer_finish(&st);
+    fflush(mem);
+    const char *tc = strstr(buf, "</think>\033[0m");
+    const char *hd_raw = strstr(buf, "# Project Overview: lfmolith");
+    CHECK(tc != NULL && hd_raw != NULL && hd_raw > tc);
+    const char *nl = strchr(tc, '\n');
+    CHECK(nl != NULL && nl < hd_raw);
+    fclose(mem);
+    free(buf);
+}
+
+static void test_nontty_think_no_ansi_escapes(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    lfm_chat_fmt fmt;
+    tools_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 0, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_set_think_tags(&st, fmt.think_open, fmt.think_close);
+
+    const char *s = "<think>step 1\nstep 2</think>Final answer.\n";
+    streamer_write(&st, s, (int)strlen(s));
+    CHECK(st.in_think == 0);
+
+    streamer_finish(&st);
+    fflush(mem);
+
+    CHECK(strstr(buf, "\033[") == NULL);
+    CHECK(strstr(buf, "<think>") != NULL);
+    CHECK(strstr(buf, "</think>") != NULL);
+    CHECK(strstr(buf, "step 1") != NULL);
+    CHECK(strstr(buf, "Final answer.") != NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -2555,5 +2635,7 @@ int main(void) {
     test_fenced_code_block_header_and_padding();
     test_tool_renderer_orig_cache();
     test_qwen4_tool_response_and_think_transition();
+    test_think_close_no_newline_before_heading();
+    test_nontty_think_no_ansi_escapes();
     DONE("test_streamer");
 }

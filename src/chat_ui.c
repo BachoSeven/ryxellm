@@ -1614,6 +1614,27 @@ static void on_vis_progress_w(void *user, int step, int total) {
     }
 }
 
+static int chat_decode_tok(const lfm_tok *tk, const lfm_chat_fmt *fmt, int32_t tok, char *buf, size_t cap) {
+    if (fmt && fmt->style == LFM_CHAT_INKLING2) {
+        return lfm_tok_decode(tk, tok, 0, buf, (int)cap);
+    }
+    int bl = lfm_tok_decode(tk, tok, 1, buf, (int)cap);
+    if (bl == 0 && fmt) {
+        int rbl = lfm_tok_decode(tk, tok, 0, buf, (int)cap);
+        if (rbl > 0) {
+            if ((fmt->think_open && fmt->think_open[0] && strcmp(buf, fmt->think_open) == 0) ||
+                (fmt->think_close && fmt->think_close[0] && strcmp(buf, fmt->think_close) == 0) ||
+                (fmt->tool_open && fmt->tool_open[0] && strcmp(buf, fmt->tool_open) == 0) ||
+                (fmt->tool_close && fmt->tool_close[0] && strcmp(buf, fmt->tool_close) == 0)) {
+                return rbl;
+            }
+            if (cap > 0) buf[0] = '\0';
+            return 0;
+        }
+    }
+    return bl;
+}
+
 static int draft_hits_stop_or_tool(const lfm_tok *tk, int32_t tok, int has_tools,
                                    int in_tool_call, int32_t tc_start_tok,
                                    int32_t tc_end_tok, int32_t tc_yield_tok,
@@ -1624,7 +1645,7 @@ static int draft_hits_stop_or_tool(const lfm_tok *tk, int32_t tok, int has_tools
         if (tc_end_tok >= 0 && tok == tc_end_tok) return 1;
         if (tc_end_tok < 0 && fmt && fmt->tool_close && fmt->tool_close[0]) {
             char tbuf[128];
-            int bl = lfm_tok_decode(tk, tok, 1, tbuf, sizeof tbuf);
+            int bl = chat_decode_tok(tk, fmt, tok, tbuf, sizeof tbuf);
             if (bl > 0) {
                 tbuf[bl] = 0;
                 if (strstr(tbuf, fmt->tool_close)) return 1;
@@ -1636,7 +1657,7 @@ static int draft_hits_stop_or_tool(const lfm_tok *tk, int32_t tok, int has_tools
         (tc_yield_tok >= 0 && tok == tc_yield_tok)) return 1;
     if (tc_start_tok < 0 && fmt && fmt->tool_open && fmt->tool_open[0]) {
         char tbuf[128];
-        int bl = lfm_tok_decode(tk, tok, 1, tbuf, sizeof tbuf);
+        int bl = chat_decode_tok(tk, fmt, tok, tbuf, sizeof tbuf);
         if (bl > 0) {
             tbuf[bl] = 0;
             if (strstr(tbuf, fmt->tool_open) ||
@@ -2302,10 +2323,11 @@ static void *chat_worker_fn(void *arg) {
                     break;
                 }
 
-                int resume_think = (w->think && w->fmt->style != LFM_CHAT_INKLING2) ? 1 : 0;
+                int resume_think = (w->think && w->think_budget != 0 &&
+                                    w->fmt->style != LFM_CHAT_INKLING2 &&
+                                    w->fmt->style != LFM_CHAT_GEMMA4) ? 1 : 0;
                 push_ev_tool_prefill_end(w->q, resume_think, total_pp_toks, pp_speed, lfm_session_pos(w->s));
-                w_in_think = (w->tty && w->think && w->think_budget != 0 &&
-                              w->fmt->style != LFM_CHAT_INKLING2) ? 1 : 0;
+                w_in_think = resume_think;
                 think_tail_len = 0;
                 think_tail[0] = 0;
                 think_toks = 0;
@@ -2331,7 +2353,7 @@ static void *chat_worker_fn(void *arg) {
         }
 
         char buf[256];
-        int bl = lfm_tok_decode(w->tk, tok, w->fmt->style == LFM_CHAT_INKLING2 ? 0 : 1, buf, sizeof buf);
+        int bl = chat_decode_tok(w->tk, w->fmt, tok, buf, sizeof buf);
         if (bl < 0) bl = 0;
         buf[bl] = 0;
 
@@ -2499,13 +2521,14 @@ static void *chat_worker_fn(void *arg) {
                 gen++;
                 chat_push_token(w->cs, pred);
                 char dbuf[256];
-                int dbl = lfm_tok_decode(w->tk, pred, w->fmt->style == LFM_CHAT_INKLING2 ? 0 : 1, dbuf, sizeof dbuf);
+                int dbl = chat_decode_tok(w->tk, w->fmt, pred, dbuf, sizeof dbuf);
                 if (dbl < 0) dbl = 0;
                 dbuf[dbl] = 0;
                 spec_src_t tok_src = used_mtp ? SPEC_SRC_MTP : SPEC_SRC_NGRAM;
                 if (in_tool_call) {
                     lfm_sbuf_append(&tc_buf, dbuf, (size_t)dbl);
-                    int tool_ended_spec = tc_buf_has_close(&tc_buf, w->fmt->tool_close, (size_t)dbl);
+                    int tool_ended_spec = (w->tc_end_tok >= 0 && pred == w->tc_end_tok) ||
+                                          tc_buf_has_close(&tc_buf, w->fmt->tool_close, (size_t)dbl);
                     double tn = now();
                     if (tool_ended_spec || tn - t_last_tc_stream >= 0.05) {
                         const char *delta_ptr = (tc_buf.data && tc_buf.len > tc_raw_sent_len)
