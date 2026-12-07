@@ -4431,6 +4431,8 @@ void dot2xN_iq4_xs_q8(int nb, const block_iq4_xs *w, int wstride, const block_q8
         if (n > 8) n = 8;
         float acc0[8] = {0}, acc1[8] = {0};
         for (int kb = 0; kb < nb_k; kb++) {
+            _mm_prefetch((const char *)(w0 + kb + 2), _MM_HINT_T0);
+            _mm_prefetch((const char *)(w1 + kb + 2), _MM_HINT_T0);
             float d0 = lf_f16_to_f32(w0[kb].d), d1 = lf_f16_to_f32(w1[kb].d);
             for (int ib = 0; ib < 8; ib++) {
                 float dl0 = d0 * (float)(iq4_xs_scale(&w0[kb], ib) - 32);
@@ -4699,6 +4701,8 @@ void dot2xN_q4_K_q8(int nb, const block_q4_K *w, int wstride, const block_q8 *a,
         if (n > 8) n = 8;
         float acc0[8] = {0}, acc1[8] = {0};
         for (int kb = 0; kb < nb_k; kb++) {
+            _mm_prefetch((const char *)(w0 + kb + 2), _MM_HINT_T0);
+            _mm_prefetch((const char *)(w1 + kb + 2), _MM_HINT_T0);
             float d0 = lf_f16_to_f32(w0[kb].d), dm0 = lf_f16_to_f32(w0[kb].dmin);
             float d1 = lf_f16_to_f32(w1[kb].d), dm1 = lf_f16_to_f32(w1[kb].dmin);
             for (int p = 0; p < 4; p++) {

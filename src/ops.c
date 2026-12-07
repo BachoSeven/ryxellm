@@ -2955,6 +2955,28 @@ static inline float situ_act(float g, float u, float beta, float lb) {
     return act * u;
 }
 
+static inline int moe_dot2xN_supported(int type) {
+    return type == GT_IQ4_NL || type == GT_IQ4_XS || type == GT_Q4_K ||
+           type == GT_NVFP4  || type == GT_Q8_0   || type == GT_Q4_0;
+}
+
+static inline void moe_dot2xN_q8(const lfm_engine *e, int type, int nb, const void *w_row,
+                                 const block_q8 *aq, int astride, int ntok, float out[][2]) {
+    if (type == GT_IQ4_NL) {
+        dot2xN_iq4_nl_q8(nb, (const block_iq4_nl *)w_row, nb, aq, astride, ntok, out);
+    } else if (type == GT_IQ4_XS) {
+        dot2xN_iq4_xs_q8(nb, (const block_iq4_xs *)w_row, nb, aq, astride, ntok, out);
+    } else if (type == GT_Q4_K) {
+        dot2xN_q4_K_q8(nb, (const block_q4_K *)w_row, nb, aq, astride, ntok, out);
+    } else if (type == GT_NVFP4) {
+        dot2xN_nvfp4_q8(nb / 2, (const block_nvfp4 *)w_row, nb / 2, aq, astride, ntok, out);
+    } else if (type == GT_Q8_0) {
+        dot2xN_q8_0_q8(nb, (const block_q8_0 *)w_row, nb, aq, astride, ntok, out);
+    } else {
+        e->dot2xN(nb, (const block_q4_0 *)w_row, nb, aq, astride, ntok, out);
+    }
+}
+
 static inline void moe_dot4_q8(int type, int nb, const void *w_row, const block_q8 *aq, float out[4]) {
     if (type == GT_IQ4_NL) {
         dot4_iq4_nl_q8(nb, (const block_iq4_nl *)w_row, nb, aq, out);
@@ -3223,28 +3245,11 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
                                          aq_pack, u_buf + r);
                             }
                         }
-                    } else if (ntok >= 2 && (gu->type == GT_IQ4_NL || gu->type == GT_IQ4_XS || gu->type == GT_Q4_K || gu->type == GT_Q8_0 || gu->type == GT_Q4_0 || gu->type == GT_NVFP4)) {
+                    } else if (ntok >= 2 && moe_dot2xN_supported(gu->type)) {
                         for (int r = 0; r + 2 <= FF; r += 2) {
                             float og[6][2], ou[6][2];
-                            if (gu->type == GT_IQ4_NL) {
-                                dot2xN_iq4_nl_q8(nb_e, (const block_iq4_nl *)(ew + (size_t)r * rb), nb_e, aq_pack, nb_e, ntok, og);
-                                dot2xN_iq4_nl_q8(nb_e, (const block_iq4_nl *)(ew + (size_t)(FF + r) * rb), nb_e, aq_pack, nb_e, ntok, ou);
-                            } else if (gu->type == GT_IQ4_XS) {
-                                dot2xN_iq4_xs_q8(nb_e, (const block_iq4_xs *)(ew + (size_t)r * rb), nb_e, aq_pack, nb_e, ntok, og);
-                                dot2xN_iq4_xs_q8(nb_e, (const block_iq4_xs *)(ew + (size_t)(FF + r) * rb), nb_e, aq_pack, nb_e, ntok, ou);
-                            } else if (gu->type == GT_Q4_K) {
-                                dot2xN_q4_K_q8(nb_e, (const block_q4_K *)(ew + (size_t)r * rb), nb_e, aq_pack, nb_e, ntok, og);
-                                dot2xN_q4_K_q8(nb_e, (const block_q4_K *)(ew + (size_t)(FF + r) * rb), nb_e, aq_pack, nb_e, ntok, ou);
-                            } else if (gu->type == GT_NVFP4) {
-                                dot2xN_nvfp4_q8(nb_e / 2, (const block_nvfp4 *)(ew + (size_t)r * rb), nb_e / 2, aq_pack, nb_e, ntok, og);
-                                dot2xN_nvfp4_q8(nb_e / 2, (const block_nvfp4 *)(ew + (size_t)(FF + r) * rb), nb_e / 2, aq_pack, nb_e, ntok, ou);
-                            } else if (gu->type == GT_Q8_0) {
-                                dot2xN_q8_0_q8(nb_e, (const block_q8_0 *)(ew + (size_t)r * rb), nb_e, aq_pack, nb_e, ntok, og);
-                                dot2xN_q8_0_q8(nb_e, (const block_q8_0 *)(ew + (size_t)(FF + r) * rb), nb_e, aq_pack, nb_e, ntok, ou);
-                            } else {
-                                f->e->dot2xN(nb_e, (const block_q4_0 *)(ew + (size_t)r * rb), nb_e, aq_pack, nb_e, ntok, og);
-                                f->e->dot2xN(nb_e, (const block_q4_0 *)(ew + (size_t)(FF + r) * rb), nb_e, aq_pack, nb_e, ntok, ou);
-                            }
+                            moe_dot2xN_q8(f->e, gu->type, nb_e, ew + (size_t)r * rb, aq_pack, nb_e, ntok, og);
+                            moe_dot2xN_q8(f->e, gu->type, nb_e, ew + (size_t)(FF + r) * rb, aq_pack, nb_e, ntok, ou);
                             for (int u = 0; u < ntok; u++) {
                                 g_buf[(size_t)u * FF + r]     = og[u][0];
                                 g_buf[(size_t)u * FF + r + 1] = og[u][1];
@@ -4314,6 +4319,11 @@ typedef struct {
     int e_blocks;
     int n_ff_blk;
     int e_out_blk;
+    int n_uniq;
+    const int16_t *u_exp;
+    const int16_t *u_off;
+    const int16_t *u_tok;
+    const int16_t *u_k;
 } q4_moe_j_t;
 
 static void q4_moe_route_proj_job(void *c, int tid, int nth) {
@@ -4435,7 +4445,6 @@ static void q4_moe_route_topk_job(void *c, int tid, int nth) {
 }
 
 static void q4_moe_gu_job(void *c, int tid, int nth) {
-    (void)tid; (void)nth;
     q4_moe_j_t *j = c;
     fw_t *f = j->f;
     const lfm_layer *L = f->L;
@@ -4445,6 +4454,175 @@ static void q4_moe_gu_job(void *c, int tid, int nth) {
     const qexps *ue = &L->ffn_up_exps;
     const size_t rb_ge = gguf_row_bytes(ge->type, E);
     const size_t rb_ue = gguf_row_bytes(ue->type, E);
+    if (n == 1) {
+        const int total = K * n_ff_blk;
+        const int lo = (total * tid) / nth;
+        const int hi = (total * (tid + 1)) / nth;
+        const block_q8 *aq = f->e->qa;
+        for (int idx = lo; idx < hi; idx++) {
+            int k = idx / n_ff_blk, blk = idx % n_ff_blk;
+            int exp_id = j->ids[k];
+            int r0 = blk * QK;
+            int r_end = r0 + QK <= FF ? r0 + QK : FF;
+            const uint8_t *gw = (const uint8_t *)ge->w + (size_t)exp_id * ge->expert_bytes;
+            const uint8_t *uw = (const uint8_t *)ue->w + (size_t)exp_id * ue->expert_bytes;
+            float go[QK], uo[QK], act[QK];
+            int r = r0;
+            for (; r + 4 <= r_end; r += 4)
+                moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
+            for (; r < r_end; r++)
+                go[r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
+            r = r0;
+            for (; r + 4 <= r_end; r += 4)
+                moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
+            for (; r < r_end; r++)
+                uo[r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
+            const int cnt_r = r_end - r0;
+            for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
+            quantize_q8(act, j->hq + (size_t)k * n_ff_blk + blk, cnt_r);
+        }
+        return;
+    }
+    if (j->n_uniq > 0) {
+        const int total = j->n_uniq * n_ff_blk;
+        const int lo = (total * tid) / nth;
+        const int hi = (total * (tid + 1)) / nth;
+        for (int idx = lo; idx < hi; idx++) {
+                int u = idx / n_ff_blk, blk = idx % n_ff_blk;
+                int exp_id = j->u_exp[u], off = j->u_off[u], cnt = j->u_off[u + 1] - off;
+                int r0 = blk * QK, r_end = r0 + QK <= FF ? r0 + QK : FF;
+                const uint8_t *gw = (const uint8_t *)ge->w + (size_t)exp_id * ge->expert_bytes;
+                const uint8_t *uw = (const uint8_t *)ue->w + (size_t)exp_id * ue->expert_bytes;
+                const int cnt_r = r_end - r0;
+                if (cnt == 1) {
+                    int t = j->u_tok[off], k = j->u_k[off];
+                    const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
+                    float go[QK], uo[QK], act[QK];
+                    int r = r0;
+                    for (; r + 4 <= r_end; r += 4)
+                        moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
+                    for (; r < r_end; r++)
+                        go[r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
+                    r = r0;
+                    for (; r + 4 <= r_end; r += 4)
+                        moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
+                    for (; r < r_end; r++)
+                        uo[r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
+                    for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
+                    quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                    continue;
+                }
+                if (moe_dot2xN_supported(ge->type) && moe_dot2xN_supported(ue->type)) {
+                    for (int c0 = 0; c0 < cnt; c0 += 4) {
+                        int n_c = cnt - c0 < 4 ? cnt - c0 : 4;
+                        if (n_c == 1) {
+                            int t = j->u_tok[off + c0], k = j->u_k[off + c0];
+                            const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
+                            float go[QK], uo[QK], act[QK];
+                            int r = r0;
+                            for (; r + 4 <= r_end; r += 4)
+                                moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
+                            for (; r < r_end; r++)
+                                go[r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
+                            r = r0;
+                            for (; r + 4 <= r_end; r += 4)
+                                moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
+                            for (; r < r_end; r++)
+                                uo[r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
+                            for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
+                            quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                            continue;
+                        }
+                        int contig = 1;
+                        int t0 = j->u_tok[off + c0];
+                        for (int c = 1; c < n_c; c++) {
+                            if (j->u_tok[off + c0 + c] != t0 + c) { contig = 0; break; }
+                        }
+                        block_q8 aq_buf[4 * 128];
+                        const block_q8 *aq_ptr = NULL;
+                        int astride = f->qstride;
+                        if (contig) {
+                            aq_ptr = f->e->qa + (size_t)t0 * f->qstride;
+                        } else if (nb_e <= 128) {
+                            for (int c = 0; c < n_c; c++) {
+                                int t = j->u_tok[off + c0 + c];
+                                memcpy(aq_buf + (size_t)c * nb_e,
+                                       f->e->qa + (size_t)t * f->qstride,
+                                       (size_t)nb_e * sizeof(block_q8));
+                            }
+                            aq_ptr = aq_buf;
+                            astride = nb_e;
+                        }
+                        if (aq_ptr) {
+                            float go[4][QK], uo[4][QK];
+                            int r = r0;
+                            for (; r + 2 <= r_end; r += 2) {
+                                float og[4][2], ou[4][2];
+                                moe_dot2xN_q8(f->e, ge->type, nb_e, gw + (size_t)r * rb_ge, aq_ptr, astride, n_c, og);
+                                moe_dot2xN_q8(f->e, ue->type, nb_e, uw + (size_t)r * rb_ue, aq_ptr, astride, n_c, ou);
+                                for (int c = 0; c < n_c; c++) {
+                                    go[c][r - r0 + 0] = og[c][0];
+                                    go[c][r - r0 + 1] = og[c][1];
+                                    uo[c][r - r0 + 0] = ou[c][0];
+                                    uo[c][r - r0 + 1] = ou[c][1];
+                                }
+                            }
+                            for (; r < r_end; r++) {
+                                for (int c = 0; c < n_c; c++) {
+                                    const block_q8 *aq_c = aq_ptr + (size_t)c * astride;
+                                    go[c][r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq_c);
+                                    uo[c][r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq_c);
+                                }
+                            }
+                            for (int c = 0; c < n_c; c++) {
+                                float act[QK];
+                                for (int i = 0; i < cnt_r; i++) act[i] = silu(go[c][i]) * uo[c][i];
+                                int t = j->u_tok[off + c0 + c], k = j->u_k[off + c0 + c];
+                                quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                            }
+                            continue;
+                        }
+                        for (int c = 0; c < n_c; c++) {
+                            int t = j->u_tok[off + c0 + c], k = j->u_k[off + c0 + c];
+                            const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
+                            float go[QK], uo[QK], act[QK];
+                            int r = r0;
+                            for (; r + 4 <= r_end; r += 4)
+                                moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
+                            for (; r < r_end; r++)
+                                go[r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
+                            r = r0;
+                            for (; r + 4 <= r_end; r += 4)
+                                moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
+                            for (; r < r_end; r++)
+                                uo[r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
+                            for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
+                            quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                        }
+                    }
+                    continue;
+                }
+                for (int c = 0; c < cnt; c++) {
+                    int t = j->u_tok[off + c], k = j->u_k[off + c];
+                    const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
+                    float act[QK] = { 0 };
+                    int r = r0;
+                    for (; r + 4 <= r_end; r += 4) {
+                        float go[4], uo[4];
+                        moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go);
+                        moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo);
+                        for (int i = 0; i < 4; i++) act[r - r0 + i] = silu(go[i]) * uo[i];
+                    }
+                    for (; r < r_end; r++) {
+                        float go = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
+                        float uo = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
+                        act[r - r0] = silu(go) * uo;
+                    }
+                    quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                }
+        }
+        return;
+    }
     const int total = n * K * n_ff_blk;
     int lo, hi;
     while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
@@ -4476,7 +4654,6 @@ static void q4_moe_gu_job(void *c, int tid, int nth) {
 }
 
 static void q4_moe_down_job(void *c, int tid, int nth) {
-    (void)tid; (void)nth;
     q4_moe_j_t *j = c;
     fw_t *f = j->f;
     const lfm_layer *L = f->L;
@@ -4484,6 +4661,171 @@ static void q4_moe_down_job(void *c, int tid, int nth) {
     const int nb_ff = FF / QK, n_ff_blk = j->n_ff_blk, e_out_blk = j->e_out_blk;
     const qexps *de = &L->ffn_down_exps;
     const size_t rb_de = gguf_row_bytes(de->type, FF);
+    if (n == 1) {
+        const int n4 = (E + 3) / 4;
+        const int r0 = ((n4 * tid) / nth) * 4;
+        int r1 = ((n4 * (tid + 1)) / nth) * 4;
+        if (r1 > E) r1 = E;
+        if (r0 >= r1) return;
+        float *op = j->out;
+        for (int k = 0; k < K; k++) {
+            const int exp_id = j->ids[k];
+            const float w_k = j->weights[k];
+            const uint8_t *dw_base = (const uint8_t *)de->w + (size_t)exp_id * de->expert_bytes;
+            const block_q8 *hq_k = j->hq + (size_t)k * n_ff_blk;
+            int r = r0;
+            if (k == 0) {
+                for (; r + 4 <= r1; r += 4) {
+                    float do4[4];
+                    moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
+                    for (int i = 0; i < 4; i++) op[r + i] = w_k * do4[i];
+                }
+                for (; r < r1; r++)
+                    op[r] = w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
+            } else {
+                for (; r + 4 <= r1; r += 4) {
+                    float do4[4];
+                    moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
+                    for (int i = 0; i < 4; i++) op[r + i] += w_k * do4[i];
+                }
+                for (; r < r1; r++)
+                    op[r] += w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
+            }
+        }
+        return;
+    }
+    if (j->n_uniq > 0) {
+        const int n4 = (E + 3) / 4;
+        const int r0 = ((n4 * tid) / nth) * 4;
+        int r1 = ((n4 * (tid + 1)) / nth) * 4;
+        if (r1 > E) r1 = E;
+        if (r0 >= r1) return;
+        if (n <= 4 && K <= 8) {
+            /* Preserve exact k=0..K-1 float summation order for lossless MTP/greedy parity. */
+            float tmp[4][8][256];
+            for (int rb = r0; rb < r1; rb += 256) {
+                int re = rb + 256 <= r1 ? rb + 256 : r1;
+                int nr = re - rb;
+                for (int u = 0; u < j->n_uniq; u++) {
+                    const int exp_id = j->u_exp[u];
+                    const int off = j->u_off[u], cnt = j->u_off[u + 1] - off;
+                    const uint8_t *dw_base = (const uint8_t *)de->w + (size_t)exp_id * de->expert_bytes;
+                    if (cnt >= 2 && moe_dot2xN_supported(de->type) && n_ff_blk <= 32) {
+                        block_q8 hq_buf[4 * 32];
+                        for (int c = 0; c < cnt; c++) {
+                            int t = j->u_tok[off + c], k = j->u_k[off + c];
+                            memcpy(hq_buf + (size_t)c * n_ff_blk,
+                                   j->hq + ((size_t)t * K + k) * n_ff_blk,
+                                   (size_t)n_ff_blk * sizeof(block_q8));
+                        }
+                        int r = rb;
+                        for (; r + 2 <= re; r += 2) {
+                            float do2[4][2];
+                            moe_dot2xN_q8(f->e, de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_buf, n_ff_blk, cnt, do2);
+                            for (int c = 0; c < cnt; c++) {
+                                int t = j->u_tok[off + c], k = j->u_k[off + c];
+                                tmp[t][k][r - rb + 0] = do2[c][0];
+                                tmp[t][k][r - rb + 1] = do2[c][1];
+                            }
+                        }
+                        for (; r < re; r++) {
+                            for (int c = 0; c < cnt; c++) {
+                                int t = j->u_tok[off + c], k = j->u_k[off + c];
+                                tmp[t][k][r - rb] = moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_buf + (size_t)c * n_ff_blk);
+                            }
+                        }
+                    } else {
+                        for (int c = 0; c < cnt; c++) {
+                            int t = j->u_tok[off + c], k = j->u_k[off + c];
+                            const block_q8 *hq_k = j->hq + ((size_t)t * K + k) * n_ff_blk;
+                            int r = rb;
+                            for (; r + 4 <= re; r += 4)
+                                moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, &tmp[t][k][r - rb]);
+                            for (; r < re; r++)
+                                tmp[t][k][r - rb] = moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
+                        }
+                    }
+                }
+                for (int t = 0; t < n; t++) {
+                    float *op = j->out + (size_t)t * E + rb;
+                    const float *t_w = j->weights + (size_t)t * K;
+                    for (int i = 0; i < nr; i++) {
+                        float acc = 0.0f;
+                        for (int k = 0; k < K; k++) acc += t_w[k] * tmp[t][k][i];
+                        op[i] = acc;
+                    }
+                }
+            }
+            return;
+        }
+        for (int u = 0; u < j->n_uniq; u++) {
+            const int exp_id = j->u_exp[u];
+            const int off = j->u_off[u], cnt = j->u_off[u + 1] - off;
+            const uint8_t *dw_base = (const uint8_t *)de->w + (size_t)exp_id * de->expert_bytes;
+            if (cnt >= 2 && moe_dot2xN_supported(de->type) && n_ff_blk <= 32) {
+                for (int c0 = 0; c0 < cnt; c0 += 8) {
+                    int n_c = cnt - c0 < 8 ? cnt - c0 : 8;
+                    if (n_c == 1) {
+                        int t = j->u_tok[off + c0], k = j->u_k[off + c0];
+                        float w_k = j->weights[(size_t)t * K + k];
+                        float *op = j->out + (size_t)t * E;
+                        const block_q8 *hq_k = j->hq + ((size_t)t * K + k) * n_ff_blk;
+                        int r = r0;
+                        for (; r + 4 <= r1; r += 4) {
+                            float do4[4];
+                            moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
+                            for (int i = 0; i < 4; i++) op[r + i] += w_k * do4[i];
+                        }
+                        for (; r < r1; r++)
+                            op[r] += w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
+                        continue;
+                    }
+                    block_q8 hq_buf[8 * 32];
+                    for (int c = 0; c < n_c; c++) {
+                        int t = j->u_tok[off + c0 + c], k = j->u_k[off + c0 + c];
+                        memcpy(hq_buf + (size_t)c * n_ff_blk,
+                               j->hq + ((size_t)t * K + k) * n_ff_blk,
+                               (size_t)n_ff_blk * sizeof(block_q8));
+                    }
+                    int r = r0;
+                    for (; r + 2 <= r1; r += 2) {
+                        float do2[8][2];
+                        moe_dot2xN_q8(f->e, de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_buf, n_ff_blk, n_c, do2);
+                        for (int c = 0; c < n_c; c++) {
+                            int t = j->u_tok[off + c0 + c], k = j->u_k[off + c0 + c];
+                            float w_k = j->weights[(size_t)t * K + k];
+                            float *op = j->out + (size_t)t * E;
+                            op[r + 0] += w_k * do2[c][0];
+                            op[r + 1] += w_k * do2[c][1];
+                        }
+                    }
+                    for (; r < r1; r++) {
+                        for (int c = 0; c < n_c; c++) {
+                            int t = j->u_tok[off + c0 + c], k = j->u_k[off + c0 + c];
+                            float w_k = j->weights[(size_t)t * K + k];
+                            j->out[(size_t)t * E + r] += w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_buf + (size_t)c * n_ff_blk);
+                        }
+                    }
+                }
+                continue;
+            }
+            for (int c = 0; c < cnt; c++) {
+                int t = j->u_tok[off + c], k = j->u_k[off + c];
+                float w_k = j->weights[(size_t)t * K + k];
+                float *op = j->out + (size_t)t * E;
+                const block_q8 *hq_k = j->hq + ((size_t)t * K + k) * n_ff_blk;
+                int r = r0;
+                for (; r + 4 <= r1; r += 4) {
+                    float do4[4];
+                    moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
+                    for (int i = 0; i < 4; i++) op[r + i] += w_k * do4[i];
+                }
+                for (; r < r1; r++)
+                    op[r] += w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
+            }
+        }
+        return;
+    }
     const int total = n * e_out_blk;
     int lo, hi;
     while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
@@ -4558,7 +4900,8 @@ int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready
 
     q4_moe_j_t j = {
         f, cur, out, logits, weights, ids, hq,
-        (n_exp + 3) / 4, n_ff_blk, (E + 15) / 16
+        (n_exp + 3) / 4, n_ff_blk, (E + 15) / 16,
+        0, NULL, NULL, NULL, NULL
     };
 
     /* 1. Softmax router + top-K + normalize */
@@ -4586,8 +4929,50 @@ int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready
             quantize_q8(cur + (size_t)t * E, f->e->qa + (size_t)t * (E / QK), E);
         f->qstride = E / QK;
     }
+    int16_t u_exp_s[512], u_off_s[513], u_tok_s[512], u_k_s[512];
+    int16_t *u_tok_heap = NULL, *u_k_heap = NULL;
+    if (n >= 2 && n_exp <= 512) {
+        int16_t cnt[512], pos[512];
+        memset(cnt, 0, (size_t)n_exp * sizeof(int16_t));
+        int n_uniq = 0;
+        const int nk = n * K;
+        for (int i = 0; i < nk; i++) {
+            int e = ids[i];
+            if (cnt[e] == 0) u_exp_s[n_uniq++] = (int16_t)e;
+            cnt[e]++;
+        }
+        u_off_s[0] = 0;
+        for (int u = 0; u < n_uniq; u++) {
+            int e = u_exp_s[u];
+            pos[e] = u_off_s[u];
+            u_off_s[u + 1] = u_off_s[u] + cnt[e];
+        }
+        int16_t *ut = u_tok_s, *uk = u_k_s;
+        if (nk > 512) {
+            u_tok_heap = malloc((size_t)nk * sizeof(int16_t));
+            u_k_heap   = malloc((size_t)nk * sizeof(int16_t));
+            if (u_tok_heap && u_k_heap) { ut = u_tok_heap; uk = u_k_heap; }
+            else { free(u_tok_heap); free(u_k_heap); u_tok_heap = u_k_heap = NULL; n_uniq = 0; }
+        }
+        if (n_uniq > 0) {
+            for (int i = 0; i < nk; i++) {
+                int e = ids[i];
+                int p = pos[e]++;
+                ut[p] = (int16_t)(i / K);
+                uk[p] = (int16_t)(i % K);
+            }
+            j.n_uniq = n_uniq;
+            j.u_exp = u_exp_s;
+            j.u_off = u_off_s;
+            j.u_tok = ut;
+            j.u_k   = uk;
+            memset(out, 0, (size_t)n * E * sizeof(float));
+        }
+    }
     pool_run(f->e->pool, q4_moe_gu_job, &j);
     pool_run(f->e->pool, q4_moe_down_job, &j);
+    free(u_tok_heap);
+    free(u_k_heap);
     if (pr) { double now = ops_profile_now(); f->e->q4_prof[pm].moe_exps += now - pt; pt = now; }
 
     /* 3. Shared expert */
