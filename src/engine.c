@@ -2583,24 +2583,6 @@ static int q4_gpu_sync_abort(lfm_gpu *g, const fw_t *f) {
 static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e; const lfm_model *m = f->m; const lfm_config *c = f->c;
     const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E;
-    if (f->conv_snaps && n > 1) {
-        const size_t snap_floats = f->conv_bytes / sizeof(float);
-        for (int t = 0; t < n; t++) {
-            fw_t sub = *f;
-            sub.n = 1;
-            sub.pos0 = f->pos0 + t;
-            sub.all_logits = (logits != NULL);
-            sub.conv_snaps = f->conv_snaps + (size_t)t * snap_floats;
-            sub.gdn_log_t0 = f->gdn_log_t0 + t;
-            sub.mtp_h_out = f->mtp_h_out ? f->mtp_h_out + (size_t)t * hc_dim : NULL;
-            if (t > 0 && f->gdn_verify) sub.gdn_in_state = f->gdn_verify;
-            int rc = run_chunk_qwen4exp(&sub, tok ? tok + t : NULL,
-                                        embd ? embd + (size_t)t * E : NULL,
-                                        logits ? logits + (size_t)t * c->n_vocab : NULL);
-            if (rc != 0) return rc;
-        }
-        return 0;
-    }
 
     const int ple_in = c->ple_n_heads * c->ple_dim;
     const size_t ws_hc  = (size_t)n * (2 * hc_dim + c->hc_low_rank + hc);
@@ -2792,12 +2774,6 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
 
         if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb)
             f->s->layer_cb(f->s->layer_cb_user, l + 1, c->n_layer);
-    }
-
-    if (f->conv_snaps && f->s->ple_conv) {
-        size_t off_b = conv_state_bytes(f->s) + gdn_conv_bytes(f->s);
-        size_t pc_b = ple_conv_bytes(f->s);
-        if (pc_b > 0) memcpy((char *)f->conv_snaps + off_b, f->s->ple_conv, pc_b);
     }
 
     if (f->mtp_h_out) {

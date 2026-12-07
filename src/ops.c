@@ -3911,6 +3911,23 @@ static void q4_ple_conv_range(const q4_ple_j_t *j, int ch_lo, int ch_hi) {
         }
     }
 
+    if (f->conv_snaps && hist > 0) {
+        const size_t conv_floats = f->conv_bytes / sizeof(float);
+        const size_t ck = c->conv_k > 1 ? (size_t)(c->conv_k - 1) : 0;
+        const size_t ple_off = (size_t)f->s->n_conv * ck * c->n_embd +
+                               (size_t)f->s->n_gdn * ck * c->ssm_conv_channels;
+        const size_t span = (size_t)(ch_hi - ch_lo) * sizeof(float);
+        for (int t = 0; t < n; t++) {
+            float *dst_t = f->conv_snaps + (size_t)t * conv_floats + ple_off;
+            for (int h = 0; h < hist; h++) {
+                int src_t = t - (hist - 1 - h);
+                const float *src = (src_t >= 0) ? (j->conv_in + (size_t)src_t * hc_dim + ch_lo)
+                                                : (st + (size_t)(hist + src_t) * hc_dim + ch_lo);
+                memcpy(dst_t + (size_t)h * hc_dim + ch_lo, src, span);
+            }
+        }
+    }
+
     if (hist > 0) {
         const size_t span = (size_t)(ch_hi - ch_lo) * sizeof(float);
         if (n >= hist) {
