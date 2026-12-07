@@ -1,0 +1,2 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+lfmolith,14a9e93,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,118,256,105.74,21.67,11.82,256,1024,0

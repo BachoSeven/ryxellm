@@ -33,13 +33,13 @@ PP_CSVS = [
 ]
 
 TG_TRACE_CSVS = [
-    BENCH_DIR / "20261206_0103_tg256_lfmolith_3586bba.csv",
+    BENCH_DIR / "20261208_0017_tg256_lfmolith_14a9e93.csv",
     BENCH_DIR / "20261205_0237_tg256_llama-vulkan_15dd330d.csv",
     BENCH_DIR / "20261205_0245_tg256_llama-sycl_15dd330d.csv",
 ]
 
 TG_SUMMARY_CSVS = [
-    BENCH_DIR / "20261206_0103_tg256_summary_lfmolith_3586bba.csv",
+    BENCH_DIR / "20261208_0017_tg256_summary_lfmolith_14a9e93.csv",
     BENCH_DIR / "20261205_0237_tg256_summary_llama-vulkan_15dd330d.csv",
     BENCH_DIR / "20261205_0245_tg256_summary_llama-sycl_15dd330d.csv",
 ]

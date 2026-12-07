@@ -1141,9 +1141,10 @@ static void head_job(void *c, int tid, int nth) {
         }
     }
 }
-static inline void head_quantize_row(int etype, const float *src, void *hq, int t, int nb, int nbk, int E) {
+static inline void head_quantize_row(int etype, int use_qm, const float *src, void *hq, int t, int nb, int nbk, int E) {
     if (etype == GT_PTQ1_0 || etype == GT_Q8_0 || etype == GT_Q4_0 ||
-        etype == GT_Q4_1 || etype == GT_Q5_K || etype == GT_IQ4_NL || etype == GT_NVFP4) {
+        etype == GT_Q4_1 || etype == GT_Q5_K || etype == GT_IQ4_NL || etype == GT_NVFP4 ||
+        (etype == GT_Q6_K && use_qm)) {
         quantize_q8(src, (block_q8 *)hq + (size_t)t * nb, E);
     } else if (etype == GT_Q6_K) {
         quantize_q8K(src, (block_q8K *)hq + (size_t)t * nbk, E);
@@ -1222,6 +1223,7 @@ void ops_head(fw_t *f, float *logits) {
         (e->gpu_mode == 2 || f->n >= e->gpu_min_n)) lfm_gpu_sync(e->gpu);
     const qmat *hqm = f->head_qm ? f->head_qm : (f->head_w ? NULL : &f->m->output_qm);
     const int had_head = (hqm && hqm->had_block);
+    const int use_qm = (!e->fp16 && hqm && hqm->qs && hqm->d && hqm->in == E && hqm->out >= f->c->n_vocab);
     for (int t = 0; t < n_toks; t++) {
         int src_tok = f->all_logits ? t : (f->n - 1);
         float *hl = f->e->hlast + (size_t)t * E;
@@ -1230,7 +1232,7 @@ void ops_head(fw_t *f, float *logits) {
         else
             rmsnorm(f->e->x + (size_t)src_tok * E, norm_w, hl, E, f->c->eps);
         if (!f->e->fp16 && !had_head)
-            head_quantize_row(etype, hl, f->e->hq, t, nb, nbk, E);
+            head_quantize_row(etype, use_qm, hl, f->e->hq, t, nb, nbk, E);
     }
     const float *head_input = e->hlast;
     int head_stride = E;
@@ -1240,7 +1242,7 @@ void ops_head(fw_t *f, float *logits) {
             memcpy(dst, e->hlast + (size_t)t * E, (size_t)E * sizeof(float));
             lfm_hadamard(dst, E, hqm->had_block, hqm->had_sign, 0);
             if (!e->fp16)
-                head_quantize_row(etype, dst, e->hq, t, nb, nbk, E);
+                head_quantize_row(etype, use_qm, dst, e->hq, t, nb, nbk, E);
         }
         head_input = e->had; head_stride = e->maxk;
     }

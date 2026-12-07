@@ -1796,6 +1796,12 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
             m->ple_tok_embd = ple_t->data;
             m->ple_tok_embd_type = ple_t->type;
             m->ple_tok_embd_rows = ple_t->ne[1];
+            /* Random 72 B row faults in ~11.5 GB PLE table: disable 128 KB kernel readahead */
+            if (ple_t->data && ple_t->nbytes >= 4096) {
+                uintptr_t a = ((uintptr_t)ple_t->data + 4095u) & ~(uintptr_t)4095u;
+                uintptr_t b = ((uintptr_t)ple_t->data + ple_t->nbytes) & ~(uintptr_t)4095u;
+                if (b > a) madvise((void *)a, (size_t)(b - a), MADV_RANDOM);
+            }
         }
         if (m->cfg.ple_layer >= 0) {
             char nm[96];
@@ -1819,8 +1825,8 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     int n_layer_slabs = n_slabs;
     size_t o_qs = 0, o_d = 0, o_f16 = 0;
     if (m->output_type == GT_Q4_0 || m->output_type == GT_Q4_1 ||
-        m->output_type == GT_Q5_K || m->output_type == GT_Q8_0 ||
-        m->output_type == GT_PTQ1_0) {
+        m->output_type == GT_Q5_K || m->output_type == GT_Q6_K ||
+        m->output_type == GT_Q8_0 || m->output_type == GT_PTQ1_0) {
         m->output_qm = (qmat){ m->output_w, NULL, NULL, NULL, m->cfg.n_embd, m->cfg.n_vocab, m->output_type, NULL, 0 };
         qmat_accum_bytes(&m->output_qm, &o_qs, &o_d, &o_f16);
     }
