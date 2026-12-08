@@ -617,6 +617,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-dump-tokens")) { o->dump_tokens = 0; continue; }
         if (!strcmp(a, "--all-pos")) { o->all_pos = 1; continue; }
         if (!strcmp(a, "--no-all-pos")) { o->all_pos = 0; continue; }
+        if (!strcmp(a, "--no-tools")) { o->tools = NULL; o->tools_flags = 0; continue; }
 
         const char *eq = strchr(a, '=');
         char opt_buf[64];

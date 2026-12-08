@@ -579,6 +579,10 @@ int memtree_format_marker(const lfm_memtree *mt, int node_idx,
         return snprintf(out, cap, "[memtree] node=%s (branch #%d of '%s')",
                         n->path_id, n->branch_num, parent_ckpt);
     }
+    if (parent && parent->user_text && parent->user_text[0]) {
+        return snprintf(out, cap, "[memtree] node=%s (user_node=%s)",
+                        n->path_id, parent->path_id);
+    }
     return snprintf(out, cap, "[memtree] node=%s", n->path_id);
 }
 
