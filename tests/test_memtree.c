@@ -39,7 +39,7 @@ static void test_path_ids_and_branching(void) {
 
     char marker[256];
     memtree_format_marker(mt, b1_1, NULL, NULL, marker, sizeof(marker));
-    CHECK(strcmp(marker, "[memtree node=10-1.1 ckpt=solve/tries]") == 0);
+    CHECK(strcmp(marker, "[memtree] node=10-1.1 (branch #1 of 'solve/tries')") == 0);
 
     int b1_2 = memtree_push_child(mt);
     CHECK(strcmp(memtree_get_node(mt, b1_2)->path_id, "10-1.2") == 0);
@@ -168,7 +168,7 @@ static void test_real_ckpt_branching_and_eviction(void) {
     char r_from[64], r_note[168], marker[256];
     memtree_consume_rewind_info(mt, r_from, sizeof(r_from), r_note, sizeof(r_note));
     memtree_format_marker(mt, n_10_2_1, r_from, r_note, marker, sizeof(marker));
-    CHECK(strcmp(marker, "[memtree node=10-2.1 | branch #2 | rewound from 10-1.2 | note: approach A failed]") == 0);
+    CHECK(strcmp(marker, "[memtree] REWOUND to 'solve/tries' (node 10). Now on node=10-2.1 (branch #2, after 10-1.2). Do NOT repeat prior branches. Note: approach A failed") == 0);
 
     memtree_attach_ckpt(mt, n_10_2_1, lfm_ckpt_save(s), &samp, 21, lfm_session_pos(s), 0);
 

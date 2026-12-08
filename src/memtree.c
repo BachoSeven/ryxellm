@@ -525,30 +525,41 @@ int memtree_format_marker(const lfm_memtree *mt, int node_idx,
                           char *out, size_t cap) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes || !out || cap == 0) return -1;
     const lfm_memtree_node *n = &mt->nodes[node_idx];
-    const char *parent_ckpt = NULL;
-    if (n->parent_idx >= 0 && n->is_branch_root && n->branch_num == 1) {
-        parent_ckpt = mt->nodes[n->parent_idx].ckpt_name;
-    }
+    const lfm_memtree_node *parent = (n->parent_idx >= 0) ? &mt->nodes[n->parent_idx] : NULL;
+    const char *parent_ckpt = (parent && parent->ckpt_name[0]) ? parent->ckpt_name : NULL;
 
     if (rewound_from && *rewound_from) {
+        int pos = 0;
+        if (parent_ckpt) {
+            pos = snprintf(out, cap, "[memtree] REWOUND to '%s' (node %s). Now on node=%s (",
+                           parent_ckpt, parent->path_id, n->path_id);
+        } else {
+            pos = snprintf(out, cap, "[memtree] REWOUND to node %s. Now on node=%s (",
+                           parent ? parent->path_id : "?", n->path_id);
+        }
+        if (pos < 0 || (size_t)pos >= cap) return pos;
+        int w = 0;
         if (n->branch_num > 0) {
-            if (rewind_note && *rewind_note) {
-                return snprintf(out, cap, "[memtree node=%s | branch #%d | rewound from %s | note: %s]",
-                                n->path_id, n->branch_num, rewound_from, rewind_note);
-            }
-            return snprintf(out, cap, "[memtree node=%s | branch #%d | rewound from %s]",
-                            n->path_id, n->branch_num, rewound_from);
+            w = snprintf(out + pos, cap - (size_t)pos, "branch #%d, after %s). Do NOT repeat prior branches.",
+                         n->branch_num, rewound_from);
+        } else {
+            w = snprintf(out + pos, cap - (size_t)pos, "after %s). Do NOT repeat prior branches.",
+                         rewound_from);
         }
-        if (rewind_note && *rewind_note) {
-            return snprintf(out, cap, "[memtree node=%s | rewound from %s | note: %s]",
-                            n->path_id, rewound_from, rewind_note);
+        if (w < 0) return -1;
+        pos += w;
+        if ((size_t)pos < cap && rewind_note && *rewind_note) {
+            w = snprintf(out + pos, cap - (size_t)pos, " Note: %s", rewind_note);
+            if (w < 0) return -1;
+            pos += w;
         }
-        return snprintf(out, cap, "[memtree node=%s | rewound from %s]", n->path_id, rewound_from);
+        return pos;
     }
-    if (parent_ckpt && *parent_ckpt) {
-        return snprintf(out, cap, "[memtree node=%s ckpt=%s]", n->path_id, parent_ckpt);
+    if (parent_ckpt && n->branch_num > 0) {
+        return snprintf(out, cap, "[memtree] node=%s (branch #%d of '%s')",
+                        n->path_id, n->branch_num, parent_ckpt);
     }
-    return snprintf(out, cap, "[memtree node=%s]", n->path_id);
+    return snprintf(out, cap, "[memtree] node=%s", n->path_id);
 }
 
 void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_cap,
