@@ -526,7 +526,7 @@ int memtree_format_marker(const lfm_memtree *mt, int node_idx,
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes || !out || cap == 0) return -1;
     const lfm_memtree_node *n = &mt->nodes[node_idx];
     const lfm_memtree_node *parent = (n->parent_idx >= 0) ? &mt->nodes[n->parent_idx] : NULL;
-    const char *parent_ckpt = (parent && parent->ckpt_name[0]) ? parent->ckpt_name : NULL;
+    const char *parent_ckpt = (parent && parent->ckpt_name && parent->ckpt_name[0]) ? parent->ckpt_name : NULL;
 
     if (rewound_from && *rewound_from) {
         int pos = 0;

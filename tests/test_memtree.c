@@ -44,6 +44,8 @@ static void test_path_ids_and_branching(void) {
     int b1_2 = memtree_push_child(mt);
     CHECK(strcmp(memtree_get_node(mt, b1_2)->path_id, "10-1.2") == 0);
     CHECK(memtree_get_node(mt, b1_2)->is_branch_root == 0);
+    memtree_format_marker(mt, b1_2, NULL, NULL, marker, sizeof(marker));
+    CHECK(strcmp(marker, "[memtree] node=10-1.2") == 0);
 
     /* Simulate rewinding to 10 (without real ckpt here, just test path IDs via dummy or apply) */
     /* We'll test full ckpt rewind separately; here attach NULL? No, validate requires ck != NULL.
