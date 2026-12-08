@@ -331,14 +331,30 @@ void memtree_attach_ckpt(lfm_memtree *mt, int node_idx, lfm_ckpt *ck,
         uint64_t oldest_seq = UINT64_MAX;
         int tip = mt->cur_node;
         int parent_of_tip = (tip >= 0 && tip < mt->n_nodes) ? mt->nodes[tip].parent_idx : -1;
-        for (int i = 0; i < mt->n_nodes; i++) {
-            lfm_memtree_node *cand = &mt->nodes[i];
-            if (!cand->ck) continue;
-            if (cand->pinned) continue;
-            if (i == tip || i == parent_of_tip || i == node_idx) continue;
-            if (cand->ckpt_seq < oldest_seq) {
-                oldest_seq = cand->ckpt_seq;
-                victim = i;
+        /* Protect the most recent user-turn ancestor on the active path so per-turn
+         * compaction (rewind to current user_node) is never evicted by intermediate tool steps. */
+        int active_user_node = -1;
+        for (int p = tip; p >= 0 && p < mt->n_nodes; p = mt->nodes[p].parent_idx) {
+            if (mt->nodes[p].user_text && mt->nodes[p].user_text[0]) {
+                active_user_node = p;
+                break;
+            }
+        }
+        /* Pass 0: evict oldest unnamed non-user intermediate step first.
+         * Pass 1: only if still over budget, evict oldest prior user-turn node (never active_user_node). */
+        for (int pass = 0; pass < 2 && victim < 0; pass++) {
+            for (int i = 0; i < mt->n_nodes; i++) {
+                lfm_memtree_node *cand = &mt->nodes[i];
+                if (!cand->ck) continue;
+                if (cand->pinned) continue;
+                if (i == tip || i == parent_of_tip || i == node_idx || i == active_user_node) continue;
+                int is_user = (cand->user_text && cand->user_text[0]) ? 1 : 0;
+                if (pass == 0 && is_user) continue;
+                if (pass == 1 && !is_user) continue;
+                if (cand->ckpt_seq < oldest_seq) {
+                    oldest_seq = cand->ckpt_seq;
+                    victim = i;
+                }
             }
         }
         if (victim < 0) break;

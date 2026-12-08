@@ -213,9 +213,27 @@ static void test_real_ckpt_branching_and_eviction(void) {
     memtree_attach_ckpt(mt, n_7_2_1, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
     /* Root (0) is pinned so it MUST still have ck */
     CHECK(memtree_get_node(mt, 0)->ck != NULL);
-    /* Node 1 (oldest unpinned) should have been evicted, while its text remains */
+    /* Node 1 (oldest prior user turn) should have been evicted, while its text remains */
     CHECK(memtree_get_node(mt, 1)->ck == NULL);
     CHECK(strcmp(memtree_get_node(mt, 1)->user_text, "trunk turn 1") == 0);
+
+    /* Active turn's user_node MUST survive eviction while intermediate non-user steps are evicted first */
+    memtree_set_ckpt_budget(mt, one_ck * 4);
+    int u_cur = memtree_push_child(mt);
+    memtree_set_user(mt, u_cur, "compact me");
+    memtree_attach_ckpt(mt, u_cur, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    int t1 = memtree_push_child(mt);
+    memtree_attach_ckpt(mt, t1, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    int t2 = memtree_push_child(mt);
+    memtree_attach_ckpt(mt, t2, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    int t3 = memtree_push_child(mt);
+    memtree_attach_ckpt(mt, t3, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    int t4 = memtree_push_child(mt);
+    memtree_attach_ckpt(mt, t4, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    CHECK(memtree_get_node(mt, u_cur)->ck != NULL);
+    CHECK(memtree_get_node(mt, t1)->ck == NULL);
+    CHECK(memtree_validate_rewind(mt, memtree_get_node(mt, u_cur)->path_id, &tidx, err, sizeof(err)) == 0);
+    CHECK(tidx == u_cur);
 
     /* Test max_rewinds_per_turn enforcement */
     memtree_set_max_rewinds(mt, 3);
