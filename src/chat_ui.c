@@ -2027,8 +2027,12 @@ static void format_memtree_turn_prefix(const lfm_chat_fmt *fmt, int think, const
         lfm_sbuf_printf(out, "<|message_system|><|content_text|>%s<|end_message|><|message_model|>", mk);
     } else if (fmt->style == LFM_CHAT_GEMMA4) {
         if (after_tool_resp) lfm_sbuf_puts(out, "<turn|>\n");
-        lfm_sbuf_printf(out, "<|turn>system\n%s<turn|>\n<|turn>model\n", mk);
+        lfm_sbuf_printf(out, "<|turn>user\n%s<turn|>\n<|turn>model\n", mk);
         if (!think) lfm_sbuf_puts(out, "<|channel>thought\n<channel|>");
+    } else if (fmt->style == LFM_CHAT_QWEN4 || fmt->style == LFM_CHAT_QWEN35) {
+        lfm_sbuf_printf(out, "<|im_start|>user\n%s\n<|im_end|>\n", mk);
+        const char *asst = chat_asst_continue(fmt, think);
+        if (asst) lfm_sbuf_puts(out, asst);
     } else {
         lfm_sbuf_printf(out, "<|im_start|>system\n%s\n<|im_end|>\n", mk);
         const char *asst = chat_asst_continue(fmt, think);

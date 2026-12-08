@@ -531,16 +531,24 @@ int memtree_format_marker(const lfm_memtree *mt, int node_idx,
     }
 
     if (rewound_from && *rewound_from) {
+        if (n->branch_num > 0) {
+            if (rewind_note && *rewind_note) {
+                return snprintf(out, cap, "[memtree node=%s | branch #%d | rewound from %s | note: %s]",
+                                n->path_id, n->branch_num, rewound_from, rewind_note);
+            }
+            return snprintf(out, cap, "[memtree node=%s | branch #%d | rewound from %s]",
+                            n->path_id, n->branch_num, rewound_from);
+        }
         if (rewind_note && *rewind_note) {
-            return snprintf(out, cap, "[node %s | rewound from %s: %s]",
+            return snprintf(out, cap, "[memtree node=%s | rewound from %s | note: %s]",
                             n->path_id, rewound_from, rewind_note);
         }
-        return snprintf(out, cap, "[node %s | rewound from %s]", n->path_id, rewound_from);
+        return snprintf(out, cap, "[memtree node=%s | rewound from %s]", n->path_id, rewound_from);
     }
     if (parent_ckpt && *parent_ckpt) {
-        return snprintf(out, cap, "[node %s | ckpt=%s]", n->path_id, parent_ckpt);
+        return snprintf(out, cap, "[memtree node=%s ckpt=%s]", n->path_id, parent_ckpt);
     }
-    return snprintf(out, cap, "[node %s]", n->path_id);
+    return snprintf(out, cap, "[memtree node=%s]", n->path_id);
 }
 
 void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_cap,
@@ -593,15 +601,14 @@ int memtree_exec_checkpoint(lfm_memtree *mt, const char *name, const char *note,
     cur->pinned = 1;
     cur->opens_branch = 1;
 
-    int next_k = cur->next_branch_idx + 1;
-    if (reassigned[0]) {
+    if (note && *note) {
         snprintf(out, cap,
-                 "ok: checkpoint '%s' set at node %s (reassigned from %s; next child will start %s-%d.1)",
-                 name, cur->path_id, reassigned, cur->path_id, next_k);
+                 "ok: checkpoint '%s' saved at node %s. note='%s'",
+                 name, cur->path_id, note);
     } else {
         snprintf(out, cap,
-                 "ok: checkpoint '%s' set at node %s (next child will start %s-%d.1)",
-                 name, cur->path_id, cur->path_id, next_k);
+                 "ok: checkpoint '%s' saved at node %s.",
+                 name, cur->path_id);
     }
     return 0;
 }
