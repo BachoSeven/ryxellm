@@ -1690,6 +1690,20 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
         } else {
             fprintf(out, " \033[2m(buffered)\033[0m\n");
         }
+    } else if (!strcmp(fn, "rewind")) {
+        char tgt_buf[128], note_buf[256];
+        tool_sanitize_inline(tool_get_param(tc, "target", ""), tgt_buf, sizeof tgt_buf, 64);
+        tool_sanitize_inline(tool_get_param(tc, "note", ""), note_buf, sizeof note_buf, 120);
+        if (tgt_buf[0]) {
+            fprintf(out, " \033[36m%s\033[0m", tgt_buf);
+        }
+        if (res && !strncmp(res, "error:", 6)) {
+            fprintf(out, " \033[31m(error)\033[0m\n");
+        } else if (note_buf[0]) {
+            fprintf(out, " \033[35m%s\033[0m\n", note_buf);
+        } else {
+            fprintf(out, " \033[2m(rewound)\033[0m\n");
+        }
     } else {
         for (int i = 0; i < tc->n_params && i < 2; i++) {
             char nb[64], vb[256];
@@ -1742,6 +1756,9 @@ int tool_param_is_short(const char *fn, const char *param_name) {
     }
     if (fn && !strcmp(fn, "edit_file") &&
         (!strcmp(param_name, "content") || !strcmp(param_name, "old_text") || !strcmp(param_name, "new_text"))) {
+        return 0;
+    }
+    if (fn && !strcmp(fn, "rewind") && !strcmp(param_name, "note")) {
         return 0;
     }
     return 1;
@@ -1883,9 +1900,11 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
 
     int is_edit = !strcmp(fn, "edit_file");
     int is_write = !strcmp(fn, "write_file");
+    int is_rewind = !strcmp(fn, "rewind");
     const char *edit_old = is_edit ? tool_get_param(tc, "old_text", NULL) : NULL;
     const char *edit_new = is_edit ? tool_get_param(tc, "new_text", NULL) : NULL;
     const char *write_content = is_write ? tool_get_param(tc, "content", NULL) : NULL;
+    const char *rewind_note = is_rewind ? tool_get_param(tc, "note", NULL) : NULL;
     int has_live_diff = (is_edit && (edit_old != NULL || edit_new != NULL)) ||
                         (is_write && write_content != NULL);
 
@@ -1914,6 +1933,9 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
             (!strcmp(tc->params[i].name, "old_text") ||
              !strcmp(tc->params[i].name, "new_text") ||
              !strcmp(tc->params[i].name, "content"))) {
+            continue;
+        }
+        if (is_rewind && !strcmp(tc->params[i].name, "note")) {
             continue;
         }
         char pname_buf[96], val_buf[256];
@@ -2038,15 +2060,34 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
         }
     }
 
+    if (is_rewind && rewind_note && rewind_note[0]) {
+        const char *np = rewind_note;
+        while (*np) {
+            const char *nl = strchr(np, '\n');
+            int len = nl ? (int)(nl - np) : (int)strlen(np);
+            fprintf(out, "  \033[35m%.*s\033[0m\n", len, np);
+            int rcols = 2 + utf8_visible_cols(np, len);
+            if (lt) line_tracker_push(lt, rcols);
+            lines += lt ? 1 : tool_phys_rows(rcols, cols);
+            if (!nl) break;
+            np = nl + 1;
+        }
+    }
+
+    int suppress_resp = is_rewind &&
+                        ((full_resp && !strcmp(full_resp, "[rewound]")) ||
+                         (preview_str && strstr(preview_str, "[rewound]")));
     const char *src = NULL;
     const char *prefix = "";
     int pfx_cols = 0;
-    if (mode == DISPLAY_MODE_FULL && full_resp && full_resp[0]) {
-        src = full_resp;
-        prefix = "  ";
-        pfx_cols = 2;
-    } else if (preview_str && preview_str[0]) {
-        src = preview_str;
+    if (!suppress_resp) {
+        if (mode == DISPLAY_MODE_FULL && full_resp && full_resp[0]) {
+            src = full_resp;
+            prefix = "  ";
+            pfx_cols = 2;
+        } else if (preview_str && preview_str[0]) {
+            src = preview_str;
+        }
     }
     if (src) {
         const char *p = src;
@@ -2092,6 +2133,7 @@ int tool_renderer_render(tool_renderer *tr) {
             fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
             const char *path = tool_get_param(&tr->tc, "path", NULL);
             const char *pat = tool_get_param(&tr->tc, "pattern", NULL);
+            const char *tgt = !strcmp(fn, "rewind") ? tool_get_param(&tr->tc, "target", NULL) : NULL;
             char val_buf[256];
             if (path && *path) {
                 tool_sanitize_inline(path, val_buf, sizeof val_buf, max_w > 10 ? max_w - 8 : 10);
@@ -2101,6 +2143,10 @@ int tool_renderer_render(tool_renderer *tr) {
                 tool_sanitize_inline(pat, val_buf, sizeof val_buf, max_w > 12 ? max_w - 10 : 10);
                 fprintf(out, " \033[32m\"%s\"\033[0m", val_buf);
                 l1_cols += 3 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
+            } else if (tgt && *tgt) {
+                tool_sanitize_inline(tgt, val_buf, sizeof val_buf, max_w > 10 ? max_w - 8 : 10);
+                fprintf(out, " \033[36m%s\033[0m", val_buf);
+                l1_cols += 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
             }
             fputs(" ...\n", out);
             lines = tool_phys_rows(l1_cols, cols);

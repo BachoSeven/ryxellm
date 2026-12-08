@@ -487,11 +487,11 @@ int memtree_apply_rewind(lfm_memtree *mt, int target_idx, const char *note,
         snprintf(out_from_path, out_from_cap, "%s", old_path);
     }
     mt_sanitize_note(note, mt->last_rewind_note, sizeof(mt->last_rewind_note));
-    if (strlen(mt->last_rewind_note) > 500) {
-        mt->last_rewind_note[497] = '.';
-        mt->last_rewind_note[498] = '.';
-        mt->last_rewind_note[499] = '.';
-        mt->last_rewind_note[500] = '\0';
+    if (strlen(mt->last_rewind_note) > 2000) {
+        mt->last_rewind_note[1997] = '.';
+        mt->last_rewind_note[1998] = '.';
+        mt->last_rewind_note[1999] = '.';
+        mt->last_rewind_note[2000] = '\0';
     }
 
     /* Walk abandoned subtree from old_cur up to (not including) target_idx */

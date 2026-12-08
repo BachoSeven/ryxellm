@@ -493,13 +493,49 @@ static void test_modes_and_long_rewind_note(void) {
 
     int n_branch = memtree_push_child(mt);
     CHECK(n_branch > 0);
-    char rw_from[64] = {0}, rw_note_buf[512] = {0}, marker[768] = {0};
+    char rw_from[64] = {0}, rw_note_buf[2048] = {0}, marker[2560] = {0};
     memtree_consume_rewind_info(mt, rw_from, sizeof(rw_from), rw_note_buf, sizeof(rw_note_buf));
     CHECK(strlen(rw_note_buf) == long_len);
     CHECK(strcmp(rw_note_buf, long_note) == 0);
 
     memtree_format_marker(mt, n_branch, rw_from, rw_note_buf, marker, sizeof(marker));
     CHECK(strstr(marker, long_note) != NULL);
+    CHECK(strstr(marker, "Note: ") != NULL);
+
+    /* 4. >600-char (~800-char) note survives memtree_apply_rewind -> memtree_format_marker intact */
+    int n3 = memtree_push_child(mt);
+    CHECK(n3 > 0);
+    CHECK(lfm_forward(s, &tok, 1, NULL) == 0);
+    memtree_attach_ckpt(mt, n3, lfm_ckpt_save(s), &samp, 3, lfm_session_pos(s), 0);
+
+    const char *very_long_note =
+        "Detailed findings across multiple files before rewinding: "
+        "1) src/memtree.h defines lfm_memtree with last_rewind_note[2048] so compaction notes "
+        "are no longer truncated mid-sentence at 500 bytes; "
+        "2) src/memtree.c sanitizes and caps at 2000 characters in memtree_apply_rewind; "
+        "3) src/chat_ui.c and src/cmd_bench.c allocate rw_note_buf[2048] and marker[2560] so "
+        "memtree_consume_rewind_info and memtree_format_marker preserve the full context; "
+        "4) src/streamer.c renders the rewind note in purple below the tool header line both "
+        "during streaming and after completion, suppressing the redundant [rewound] response; "
+        "5) src/chat_ui.c emits a non-indented purple rewind banner showing exact tokens saved "
+        "by restoring the KV checkpoint. Next step: implement the final summary cleanly.";
+    size_t very_long_len = strlen(very_long_note);
+    CHECK(very_long_len > 600 && very_long_len < 2000);
+
+    memset(from_path, 0, sizeof(from_path));
+    CHECK(memtree_apply_rewind(mt, n1, very_long_note, &ck_rest, &sp_rest, &hist_len, from_path, sizeof(from_path)) == 0);
+
+    int n_branch2 = memtree_push_child(mt);
+    CHECK(n_branch2 > 0);
+    memset(rw_from, 0, sizeof(rw_from));
+    memset(rw_note_buf, 0, sizeof(rw_note_buf));
+    memset(marker, 0, sizeof(marker));
+    memtree_consume_rewind_info(mt, rw_from, sizeof(rw_from), rw_note_buf, sizeof(rw_note_buf));
+    CHECK(strlen(rw_note_buf) == very_long_len);
+    CHECK(strcmp(rw_note_buf, very_long_note) == 0);
+
+    memtree_format_marker(mt, n_branch2, rw_from, rw_note_buf, marker, sizeof(marker));
+    CHECK(strstr(marker, very_long_note) != NULL);
     CHECK(strstr(marker, "Note: ") != NULL);
 
     memtree_free(mt);

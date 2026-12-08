@@ -1088,7 +1088,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                                     sp = rw_sp;
                                     int next_n = memtree_push_child(mt);
                                     if (next_n >= 0) {
-                                        char rw_from[64] = { 0 }, rw_note_buf[512] = { 0 }, marker[768] = { 0 };
+                                        char rw_from[64] = { 0 }, rw_note_buf[2048] = { 0 }, marker[2560] = { 0 };
                                         memtree_consume_rewind_info(mt, rw_from, sizeof rw_from,
                                                                     rw_note_buf, sizeof rw_note_buf);
                                         memtree_format_marker(mt, next_n, rw_from, rw_note_buf,

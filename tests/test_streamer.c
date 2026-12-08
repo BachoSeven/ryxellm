@@ -2599,6 +2599,93 @@ static void test_nontty_think_no_ansi_escapes(void) {
     free(buf);
 }
 
+static void test_rewind_tool_rendering(void) {
+    CHECK(tool_param_is_short("rewind", "target") == 1);
+    CHECK(tool_param_is_short("rewind", "note") == 0);
+
+    /* 1. Streaming in-flight rewind renders purple note below header */
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.cols = 80;
+    st.disp_mode = DISPLAY_MODE_STANDARD;
+
+    tool_renderer tr;
+    tool_renderer_init(&tr, &st);
+    tool_renderer_update_stream(&tr,
+        "<tool_call>\n<function=rewind>\n<parameter=target>0.1</parameter>\n"
+        "<parameter=note>First line\nSecond line</parameter>\n</function>\n</tool_call>");
+    fflush(mem);
+
+    CHECK(strstr(buf, "\033[33m○\033[0m \033[1mrewind\033[0m \033[36mtarget\033[0m \033[34m0.1\033[0m\n") != NULL);
+    CHECK(strstr(buf, "  \033[35mFirst line\033[0m\n") != NULL);
+    CHECK(strstr(buf, "  \033[35mSecond line\033[0m\n") != NULL);
+    CHECK(strstr(buf, "\033[36mnote\033[0m") == NULL);
+
+    /* 2. Completed with [rewound] suppresses redundant [rewound] response */
+    tool_renderer_set_response(&tr, "[rewound]");
+    tool_renderer_finish(&tr);
+    fflush(mem);
+
+    const char *done_hdr = strstr(buf, "\033[32m●\033[0m \033[1mrewind\033[0m \033[36mtarget\033[0m \033[34m0.1\033[0m\n");
+    CHECK(done_hdr != NULL);
+    CHECK(strstr(done_hdr, "  \033[35mFirst line\033[0m\n") != NULL);
+    CHECK(strstr(done_hdr, "[rewound]") == NULL);
+
+    tool_renderer_free(&tr);
+    streamer_finish(&st);
+    fclose(mem);
+    free(buf);
+
+    /* 3. Static render_tool_call: [rewound] suppressed in FULL/STANDARD, error preserved */
+    tool_call tc;
+    memset(&tc, 0, sizeof tc);
+    tc.func_name = strdup("rewind");
+    const char *rw_note = "Branch note line 1\nBranch note line 2";
+    tool_call_add_param(&tc, "target", 6, "0.1", 3);
+    tool_call_add_param(&tc, "note", 4, rw_note, strlen(rw_note));
+
+    buf = NULL; sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    int lines_std = streamer_render_tool_call(mem, 80, DISPLAY_MODE_STANDARD, &tc, "[rewound]");
+    fflush(mem);
+    CHECK(lines_std == 3);
+    CHECK(strstr(buf, "  \033[35mBranch note line 1\033[0m\n") != NULL);
+    CHECK(strstr(buf, "  \033[35mBranch note line 2\033[0m\n") != NULL);
+    CHECK(strstr(buf, "[rewound]") == NULL);
+    fclose(mem);
+    free(buf);
+
+    buf = NULL; sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    int lines_err = streamer_render_tool_call(mem, 80, DISPLAY_MODE_FULL, &tc, "error: unknown checkpoint");
+    fflush(mem);
+    CHECK(lines_err == 4);
+    CHECK(strstr(buf, "  \033[35mBranch note line 1\033[0m\n") != NULL);
+    CHECK(strstr(buf, "error: unknown checkpoint") != NULL);
+    fclose(mem);
+    free(buf);
+
+    /* 4. Compact mode */
+    buf = NULL; sz = 0;
+    mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    int lines_cmp = streamer_render_tool_call(mem, 80, DISPLAY_MODE_COMPACT, &tc, "[rewound]");
+    fflush(mem);
+    CHECK(lines_cmp == 1);
+    CHECK(strstr(buf, "\033[32m●\033[0m \033[1mrewind\033[0m \033[36m0.1\033[0m \033[35mBranch note line 1") != NULL);
+    fclose(mem);
+    free(buf);
+
+    tool_call_free(&tc);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -2637,5 +2724,6 @@ int main(void) {
     test_qwen4_tool_response_and_think_transition();
     test_think_close_no_newline_before_heading();
     test_nontty_think_no_ansi_escapes();
+    test_rewind_tool_rendering();
     DONE("test_streamer");
 }

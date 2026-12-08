@@ -95,7 +95,7 @@ typedef struct lfm_memtree {
     uint64_t ckpt_seq_counter;
 
     char last_rewound_from[64];
-    char last_rewind_note[512];
+    char last_rewind_note[2048];
 } lfm_memtree;
 
 /* Lifecycle */

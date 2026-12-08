@@ -915,7 +915,7 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             break;
         case BLK_NOTICE:
             if (b->u.notice.text) {
-                if (b->u.notice.dim == 2) fprintf(stdout, "\033[2;35m%s\033[0m\n", b->u.notice.text);
+                if (b->u.notice.dim == 2) fprintf(stdout, "\033[35m%s\033[0m\n", b->u.notice.text);
                 else if (b->u.notice.dim) fprintf(stdout, "\033[2m%s\033[0m\n", b->u.notice.text);
                 else fprintf(stdout, "%s\n", b->u.notice.text);
                 line_tracker_add_text(&r->lines, b->u.notice.text, 0, cols);
@@ -1526,19 +1526,19 @@ static void push_ev_tool_prefill_end(chat_ev_q *q, int think, int pp_toks, doubl
 
 static void push_ev_memtree_rewind(chat_ev_q *q, const char *from_path, const char *to_path,
                                    const char *to_ckpt_name, const char *new_path,
-                                   const char *note, int ctx_pos) {
+                                   int saved_toks, int ctx_pos) {
     chat_ev_node *n = ev_alloc(CEV_MEMTREE_REWIND);
     if (!n) return;
     lfm_sbuf sb;
     lfm_sbuf_init(&sb);
-    lfm_sbuf_printf(&sb, "  \xe2\x86\xba rewind %s \xe2\x86\x92 %s",
+    lfm_sbuf_printf(&sb, "\xe2\x86\xba rewind %s \xe2\x86\x92 %s",
                     from_path ? from_path : "", to_path ? to_path : "");
     if (to_ckpt_name && *to_ckpt_name) {
         lfm_sbuf_printf(&sb, " (%s)", to_ckpt_name);
     }
     lfm_sbuf_printf(&sb, " \xc2\xb7 branch %s", new_path ? new_path : "");
-    if (note && *note) {
-        lfm_sbuf_printf(&sb, " \xe2\x80\x94 %s", note);
+    if (saved_toks > 0) {
+        lfm_sbuf_printf(&sb, " (-%d tok saved)", saved_toks);
     }
     n->text = sb.data;
     n->text_len = (int)sb.len;
@@ -2454,6 +2454,7 @@ static void *chat_worker_fn(void *arg) {
                     int rw_hist_len = 0;
                     char from_path[64] = { 0 };
                     int total_pp_toks = 0;
+                    int pos_before_rw = lfm_session_pos(w->s);
                     double t_pp_start = now();
 
                     if (memtree_apply_rewind(w->mt, rw_target_idx, rw_note,
@@ -2462,13 +2463,15 @@ static void *chat_worker_fn(void *arg) {
                         !rw_ck || lfm_ckpt_restore(w->s, rw_ck) != 0) {
                         trc = -1;
                     } else {
+                        int saved_toks = pos_before_rw - lfm_session_pos(w->s);
+                        if (saved_toks < 0) saved_toks = 0;
                         *w->sp = rw_sp;
                         w->cs->tok_hist_len = rw_hist_len;
                         int next_node = memtree_push_child(w->mt);
                         if (next_node < 0) {
                             trc = -1;
                         } else {
-                            char rw_from[64] = { 0 }, rw_note_buf[512] = { 0 }, marker[768] = { 0 };
+                            char rw_from[64] = { 0 }, rw_note_buf[2048] = { 0 }, marker[2560] = { 0 };
                             memtree_consume_rewind_info(w->mt, rw_from, sizeof rw_from,
                                                         rw_note_buf, sizeof rw_note_buf);
                             memtree_format_marker(w->mt, next_node, rw_from, rw_note_buf,
@@ -2476,7 +2479,7 @@ static void *chat_worker_fn(void *arg) {
                             const lfm_memtree_node *nn = memtree_get_node(w->mt, next_node);
                             const char *new_path = nn ? nn->path_id : "";
                             push_ev_memtree_rewind(w->q, from_path, to_path, to_ckpt_name,
-                                                   new_path, rw_note, lfm_session_pos(w->s));
+                                                   new_path, saved_toks, lfm_session_pos(w->s));
                             lfm_sbuf pfx;
                             lfm_sbuf_init(&pfx);
                             format_memtree_turn_prefix(w->fmt, w->think, marker, 0, &pfx);
@@ -3346,7 +3349,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
             if (ui->tty && !ui->raw) {
                 chat_renderer_redraw(ui->cs, ui);
             } else {
-                if (ui->tty) fprintf(stdout, "\033[2;35m%s\033[0m\n", ev->text);
+                if (ui->tty) fprintf(stdout, "\033[35m%s\033[0m\n", ev->text);
                 else fprintf(stdout, "%s\n", ev->text);
                 fflush(stdout);
             }
