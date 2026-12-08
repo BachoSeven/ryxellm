@@ -415,6 +415,7 @@ static void test_modes_and_long_rewind_note(void) {
 
     CHECK(g_comp && strstr(g_comp, "STRICT PER-TURN COMPACTION") != NULL);
     CHECK(strstr(g_comp, "branch #1") != NULL && strstr(g_comp, "branch #2") != NULL);
+    CHECK(strstr(g_comp, "NO extra tool calls") != NULL);
     CHECK(strstr(g_comp, "rewind") != NULL);
 
     CHECK(g_expl && strstr(g_expl, "MULTI-ATTEMPT EXPLORATION") != NULL);

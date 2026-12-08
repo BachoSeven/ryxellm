@@ -157,9 +157,10 @@ const char *tools_memtree_sys_guide_for(int mode) {
     case 2: /* LFM_MEMTREE_MODE_COMPACT */
         return
             "Memory Tree & Rewind Guide (Mode: compact):\n"
-            "- Each turn carries a [memtree] node=<id> marker ('10' = trunk turn, '10-3.1' = branch 3 step 1 under node 10).\n"
-            "- STRICT PER-TURN COMPACTION RULE: After EVERY user message that involves any tool calls or multi-step reasoning, ALWAYS perform your work on branch #1 and call rewind back to the user-turn node with a compact distilled note (key facts, file paths, line numbers, decisions) BEFORE presenting your final answer on branch #2.\n"
-            "- Keep the main conversation strictly minimal: user prompts and crisp final answers only. Abandoned intermediate steps remain searchable via mem_read/mem_grep with 'parts' filtering.";
+            "- Markers: [memtree] node=<id> (user_node=<u_id>).\n"
+            "- STRICT PER-TURN COMPACTION: On EVERY user turn with tool calls or reasoning, finish all work on branch #1, then ALWAYS call rewind(target=<u_id>, note=<ultra-concise exact facts>) packing EVERY exact value, path, line, or result needed to answer into note (terse telegraph style is ideal).\n"
+            "- AFTER REWIND (branch #2 with 'REWOUND ... Note: ...'): answer IMMEDIATELY from that note alone—NO extra tool calls, NO second rewind.\n"
+            "- Main trunk stays minimal (user + crisp answer); full prior steps stay searchable via mem_read/mem_grep.";
     case 3: /* LFM_MEMTREE_MODE_EXPLORE */
         return
             "Memory Tree & Rewind Guide (Mode: explore):\n"
