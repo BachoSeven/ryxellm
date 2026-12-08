@@ -22,6 +22,7 @@ tests/test_serve
 tests/test_spec
 tests/test_vision
 tests/test_qwen4
+tests/test_memtree
 
 bench/bench_kernels
 bench/bench_attn_flash
