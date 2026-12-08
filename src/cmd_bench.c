@@ -10,6 +10,7 @@
 #include "streamer.h"
 #include "tok.h"
 #include "tools.h"
+#include "memtree.h"
 #include "vendor/stb_ds.h"
 #include "vision.h"
 #include <ctype.h>
@@ -693,6 +694,23 @@ static void mask_logit_id(float *lg, int V, int32_t id) {
     if (id >= 0 && id < V) lg[id] = -1e30f;
 }
 
+static void bench_format_memtree_turn_prefix(const lfm_chat_fmt *fmt, int think, const char *marker,
+                                             int after_tool_resp, lfm_sbuf *out) {
+    if (!fmt || !out) return;
+    const char *mk = marker ? marker : "";
+    if (fmt->style == LFM_CHAT_INKLING2) {
+        lfm_sbuf_printf(out, "<|message_system|><|content_text|>%s<|end_message|><|message_model|>", mk);
+    } else if (fmt->style == LFM_CHAT_GEMMA4) {
+        if (after_tool_resp) lfm_sbuf_puts(out, "<turn|>\n");
+        lfm_sbuf_printf(out, "<|turn>system\n%s<turn|>\n<|turn>model\n", mk);
+        if (!think) lfm_sbuf_puts(out, "<|channel>thought\n<channel|>");
+    } else {
+        lfm_sbuf_printf(out, "<|im_start|>system\n%s\n<|im_end|>\n", mk);
+        const char *asst = chat_asst_continue(fmt, think);
+        if (asst) lfm_sbuf_puts(out, asst);
+    }
+}
+
 int cmd_debug_tps(lfm_model *m, const opts *o) {
     if (!o->prompt && !o->ids) {
         fprintf(stderr, "error: debug tps requires -p PROMPT or --ids ID,...\n");
@@ -710,6 +728,8 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     int max_tokens = o->has_n ? o->n : (o->ids ? 32 : 0);
     int has_tools = (tk && o->tools_flags != 0);
     if (has_tools) tools_set_flags(o->tools_flags);
+    lfm_memtree *mt = (has_tools && (o->tools_flags & LFM_TOOLS_MEMTREE)) ? memtree_new() : NULL;
+    if (mt) tools_set_memtree(mt);
     const int V = m->cfg.n_vocab;
 
     lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
@@ -758,6 +778,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         int n_ids = parse_ids(o->ids, &ids);
         if (n_ids < 1) {
             fprintf(stderr, "error: invalid --ids '%s'\n", o->ids);
+            if (mt) { tools_set_memtree(NULL); memtree_free(mt); }
             free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
             return 2;
         }
@@ -768,7 +789,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         if ((fmt.think_sys_marker && (think || fmt.style == LFM_CHAT_QWEN4)) || has_tools || (o->system && *o->system)) {
             char sys_open[32];
             snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
-            const char *sys_texts[9];
+            const char *sys_texts[12];
             int ns = 0;
             sys_texts[ns++] = sys_open;
             if (fmt.style == LFM_CHAT_QWEN4) {
@@ -780,6 +801,10 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
             if (has_tools) {
                 sys_texts[ns++] = tools_schema_for_style(fmt.style, o->tools_flags);
+                if (o->tools_flags & LFM_TOOLS_MEMTREE) {
+                    sys_texts[ns++] = "\n";
+                    sys_texts[ns++] = tools_memtree_sys_guide();
+                }
                 if (fmt.style == LFM_CHAT_QWEN4) {
                     if (o->system && *o->system) sys_texts[ns++] = "\n\n";
                 } else if (fmt.style != LFM_CHAT_GEMMA4) {
@@ -791,18 +816,46 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             rc = feed_texts_tps(s, tk, bos, sys_texts, ns, NULL, &sp, &trk, 0, 0, "system", "init");
             bos = -1;
         }
+        if (!rc && mt) {
+            memtree_attach_ckpt(mt, 0, lfm_ckpt_save(s), &sp, 0, lfm_session_pos(s), 1);
+        }
         if (!rc) {
-            const char *p_texts[3] = {
-                chat_user_open(&fmt),
-                o->prompts[0],
-                chat_user_to_asst_suffix(&fmt, think)
-            };
-            rc = feed_texts_tps(s, tk, bos, p_texts, 3, lg, &sp, &trk, 0, 0, "user", "prompt");
+            if (mt) {
+                memtree_begin_user_turn(mt);
+                const char *p_texts[3] = {
+                    chat_user_open(&fmt),
+                    o->prompts[0],
+                    fmt.turn_close
+                };
+                rc = feed_texts_tps(s, tk, bos, p_texts, 3, NULL, &sp, &trk, 0, 0, "user", "prompt");
+                if (!rc) {
+                    int u = memtree_push_child(mt);
+                    memtree_set_user(mt, u, o->prompts[0]);
+                    memtree_attach_ckpt(mt, u, lfm_ckpt_save(s), &sp, 0, lfm_session_pos(s), 0);
+                    int a = memtree_push_child(mt);
+                    char marker[256];
+                    memtree_format_marker(mt, a, NULL, NULL, marker, sizeof marker);
+                    lfm_sbuf pfx;
+                    lfm_sbuf_init(&pfx);
+                    bench_format_memtree_turn_prefix(&fmt, think, marker, 0, &pfx);
+                    const char *seg = pfx.data ? pfx.data : "";
+                    rc = feed_texts_tps(s, tk, -1, &seg, 1, lg, &sp, &trk, 0, 0, "system", "node");
+                    lfm_sbuf_free(&pfx);
+                }
+            } else {
+                const char *p_texts[3] = {
+                    chat_user_open(&fmt),
+                    o->prompts[0],
+                    chat_user_to_asst_suffix(&fmt, think)
+                };
+                rc = feed_texts_tps(s, tk, bos, p_texts, 3, lg, &sp, &trk, 0, 0, "user", "prompt");
+            }
         }
     }
 
     if (rc) {
         fprintf(stderr, "error: prompt prefill failed (%d)\n", rc);
+        if (mt) { tools_set_memtree(NULL); memtree_free(mt); }
         free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
         return 1;
     }
@@ -835,14 +888,37 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             turn_step++;
             char uopen_next[64];
             snprintf(uopen_next, sizeof uopen_next, "%s%s", fmt.turn_close, chat_user_open(&fmt));
-            const char *p_texts[3] = {
-                uopen_next,
-                o->prompts[p_idx],
-                chat_user_to_asst_suffix(&fmt, think)
-            };
-            if (feed_texts_tps(s, tk, -1, p_texts, 3, lg, &sp, &trk,
-                               turn_step, gen, "user", "prompt") != 0) {
-                break;
+            if (mt) {
+                memtree_begin_user_turn(mt);
+                const char *p_texts[3] = { uopen_next, o->prompts[p_idx], fmt.turn_close };
+                if (feed_texts_tps(s, tk, -1, p_texts, 3, NULL, &sp, &trk,
+                                   turn_step, gen, "user", "prompt") != 0) {
+                    break;
+                }
+                int u = memtree_push_child(mt);
+                memtree_set_user(mt, u, o->prompts[p_idx]);
+                memtree_attach_ckpt(mt, u, lfm_ckpt_save(s), &sp, 0, lfm_session_pos(s), 0);
+                int a = memtree_push_child(mt);
+                char marker[256];
+                memtree_format_marker(mt, a, NULL, NULL, marker, sizeof marker);
+                lfm_sbuf pfx;
+                lfm_sbuf_init(&pfx);
+                bench_format_memtree_turn_prefix(&fmt, think, marker, 0, &pfx);
+                const char *seg = pfx.data ? pfx.data : "";
+                int prc = feed_texts_tps(s, tk, -1, &seg, 1, lg, &sp, &trk,
+                                         turn_step, gen, "system", "node");
+                lfm_sbuf_free(&pfx);
+                if (prc != 0) break;
+            } else {
+                const char *p_texts[3] = {
+                    uopen_next,
+                    o->prompts[p_idx],
+                    chat_user_to_asst_suffix(&fmt, think)
+                };
+                if (feed_texts_tps(s, tk, -1, p_texts, 3, lg, &sp, &trk,
+                                   turn_step, gen, "user", "prompt") != 0) {
+                    break;
+                }
             }
         }
 
@@ -956,6 +1032,11 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             } else if (in_think) {
                 think_toks++;
             }
+            if (mt && !in_tool_call && bl > 0) {
+                int cur_n = memtree_cur_node(mt);
+                if (in_think) memtree_append_think(mt, cur_n, buf, (size_t)bl);
+                else memtree_append_answer(mt, cur_n, buf, (size_t)bl);
+            }
 
             if (lfm_forward(s, &tok, 1, lg)) break;
             double ts1 = now();
@@ -984,6 +1065,78 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                     tc_buf.len = 0;
                     if (tc_buf.data) tc_buf.data[0] = 0;
                     if (parsed) {
+                        if (mt && !strcmp(tc.func_name, "rewind")) {
+                            const char *rw_target = tool_get_param(&tc, "target", "");
+                            const char *rw_note = tool_get_param(&tc, "note", "");
+                            int cur_n = memtree_cur_node(mt);
+                            memtree_add_tool_call(mt, cur_n, "rewind", rw_target);
+                            int target_idx = -1;
+                            char rw_err[512] = { 0 };
+                            if (memtree_validate_rewind(mt, rw_target, &target_idx, rw_err, sizeof rw_err) == 0) {
+                                lfm_ckpt *rw_ck = NULL;
+                                lfm_sampler rw_sp;
+                                int rw_hist_len = 0;
+                                char from_path[64] = { 0 };
+                                int trc = -1;
+                                if (memtree_apply_rewind(mt, target_idx, rw_note, &rw_ck, &rw_sp,
+                                                         &rw_hist_len, from_path, sizeof from_path) == 0 &&
+                                    rw_ck && lfm_ckpt_restore(s, rw_ck) == 0) {
+                                    sp = rw_sp;
+                                    int next_n = memtree_push_child(mt);
+                                    if (next_n >= 0) {
+                                        char rw_from[64] = { 0 }, rw_note_buf[168] = { 0 }, marker[256] = { 0 };
+                                        memtree_consume_rewind_info(mt, rw_from, sizeof rw_from,
+                                                                    rw_note_buf, sizeof rw_note_buf);
+                                        memtree_format_marker(mt, next_n, rw_from, rw_note_buf,
+                                                              marker, sizeof marker);
+                                        lfm_sbuf pfx;
+                                        lfm_sbuf_init(&pfx);
+                                        bench_format_memtree_turn_prefix(&fmt, think, marker, 0, &pfx);
+                                        const char *seg = pfx.data ? pfx.data : "";
+                                        turn_step++;
+                                        trc = feed_texts_tps(s, tk, -1, &seg, 1, lg, &sp, &trk,
+                                                             turn_step, gen, "tool", "rewind");
+                                        lfm_sbuf_free(&pfx);
+                                    }
+                                }
+                                tool_call_free(&tc);
+                                if (trc) break;
+                                in_think = think ? 1 : 0;
+                                tail_len = 0;
+                                think_tail[0] = 0;
+                                continue;
+                            }
+                            turn_step++;
+                            lfm_sbuf tres;
+                            lfm_sbuf_init(&tres);
+                            lfm_format_tool_response(&tres, &fmt, tc.func_name, rw_err, 0, 1);
+                            memtree_add_tool_result(mt, cur_n, tc.func_name, rw_err);
+                            const char *t_seg = tres.data ? tres.data : "";
+                            int trc = feed_texts_tps(s, tk, -1, &t_seg, 1, NULL, &sp, &trk,
+                                                     turn_step, gen, "tool", tc.func_name);
+                            lfm_sbuf_free(&tres);
+                            if (!trc) {
+                                const lfm_memtree_node *cn = memtree_get_node(mt, cur_n);
+                                memtree_attach_ckpt(mt, cur_n, lfm_ckpt_save(s), &sp, 0,
+                                                    lfm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
+                                int next_n = memtree_push_child(mt);
+                                char marker[256];
+                                memtree_format_marker(mt, next_n, NULL, NULL, marker, sizeof marker);
+                                lfm_sbuf pfx;
+                                lfm_sbuf_init(&pfx);
+                                bench_format_memtree_turn_prefix(&fmt, think, marker, 1, &pfx);
+                                const char *seg = pfx.data ? pfx.data : "";
+                                trc = feed_texts_tps(s, tk, -1, &seg, 1, lg, &sp, &trk,
+                                                     turn_step, gen, "system", "node");
+                                lfm_sbuf_free(&pfx);
+                            }
+                            tool_call_free(&tc);
+                            if (trc) break;
+                            in_think = think ? 1 : 0;
+                            tail_len = 0;
+                            think_tail[0] = 0;
+                            continue;
+                        }
                         char *res = malloc(65536);
                         if (!res) { tool_call_free(&tc); break; }
                         tools_execute(&tc, res, 65536);
@@ -991,13 +1144,38 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                         lfm_sbuf tres;
                         lfm_sbuf_init(&tres);
                         lfm_format_tool_response(&tres, &fmt, tc.func_name, res, 0, 1);
-                        const char *t_texts[2] = {
-                            tres.data ? tres.data : "",
-                            (fmt.style == LFM_CHAT_GEMMA4) ? (think ? fmt.think_open : "") : chat_asst_continue(&fmt, think)
-                        };
-                        int nt = (fmt.style == LFM_CHAT_GEMMA4 && !think) ? 1 : 2;
-                        int trc = feed_texts_tps(s, tk, -1, t_texts, nt, lg, &sp, &trk,
+                        int trc = 0;
+                        if (mt) {
+                            int cur_n = memtree_cur_node(mt);
+                            memtree_add_tool_call(mt, cur_n, tc.func_name, "");
+                            memtree_add_tool_result(mt, cur_n, tc.func_name, res);
+                            const char *t_seg = tres.data ? tres.data : "";
+                            trc = feed_texts_tps(s, tk, -1, &t_seg, 1, NULL, &sp, &trk,
                                                  turn_step, gen, "tool", tc.func_name);
+                            if (!trc) {
+                                const lfm_memtree_node *cn = memtree_get_node(mt, cur_n);
+                                memtree_attach_ckpt(mt, cur_n, lfm_ckpt_save(s), &sp, 0,
+                                                    lfm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
+                                int next_n = memtree_push_child(mt);
+                                char marker[256];
+                                memtree_format_marker(mt, next_n, NULL, NULL, marker, sizeof marker);
+                                lfm_sbuf pfx;
+                                lfm_sbuf_init(&pfx);
+                                bench_format_memtree_turn_prefix(&fmt, think, marker, 1, &pfx);
+                                const char *seg = pfx.data ? pfx.data : "";
+                                trc = feed_texts_tps(s, tk, -1, &seg, 1, lg, &sp, &trk,
+                                                     turn_step, gen, "system", "node");
+                                lfm_sbuf_free(&pfx);
+                            }
+                        } else {
+                            const char *t_texts[2] = {
+                                tres.data ? tres.data : "",
+                                (fmt.style == LFM_CHAT_GEMMA4) ? (think ? fmt.think_open : "") : chat_asst_continue(&fmt, think)
+                            };
+                            int nt = (fmt.style == LFM_CHAT_GEMMA4 && !think) ? 1 : 2;
+                            trc = feed_texts_tps(s, tk, -1, t_texts, nt, lg, &sp, &trk,
+                                                 turn_step, gen, "tool", tc.func_name);
+                        }
                         lfm_sbuf_free(&tres);
                         free(res);
                         tool_call_free(&tc);
@@ -1016,8 +1194,18 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             }
         }
         lfm_sbuf_free(&tc_buf);
+        if (mt && hit_eos) {
+            int cur_n = memtree_cur_node(mt);
+            const lfm_memtree_node *cn = memtree_get_node(mt, cur_n);
+            memtree_attach_ckpt(mt, cur_n, lfm_ckpt_save(s), &sp, 0,
+                                lfm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
+        }
     }
 
+    if (mt) {
+        tools_set_memtree(NULL);
+        memtree_free(mt);
+    }
     free(lg);
     lfm_session_free(s);
     lfm_engine_free(e);

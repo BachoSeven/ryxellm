@@ -147,7 +147,7 @@ static void usage_chat(FILE *f) {
         "      --mmproj FILE    Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
         "      --image FILE     Pre-stage an image for the first message (repeatable)\n"
         "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
-        "      --tools MODES    Enable tool calling: read, write, read,write (default: --no-tools)\n"
+        "      --tools MODES    Enable tool calling: read, write, memtree (comma-separated, default: --no-tools)\n"
         "      --no-tools       Disable tool calling\n"
         "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
         "      --think [VAL], --no-think Reasoning trace: off, on/unlimited, effort (minimal..max), or token budget N\n"
@@ -314,7 +314,7 @@ static void usage_debug_tps(FILE *f) {
         "  -p, --prompt TEXT        User prompt string (repeatable for multi-turn sessions)\n"
         "  -s, --system TEXT        Optional system prompt prepended to conversation\n"
         "      --ids 1,2,3          Raw comma-separated token IDs (bypasses ChatML/BPE)\n"
-        "      --tools MODES        Enable agentic tool loop: read, write, read,write (default: --no-tools)\n"
+        "      --tools MODES        Enable agentic tool loop: read, write, memtree (comma-separated, default: --no-tools)\n"
         "      --no-tools           Disable agentic tool calling\n"
         "      --think, --no-think  Enable <think> reasoning trace (default: --think)\n"
         "  -n, --max-tokens TOKENS  Max generated tokens; 0 = until EOS/completion (default: 0)\n"
@@ -723,7 +723,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
             int flags = 0;
             const char *p = v;
             if (!p || !*p) {
-                fprintf(stderr, "error: --tools requires a mode (supported: read, write, read,write)\n");
+                fprintf(stderr, "error: --tools requires a mode (supported: read, write, memtree)\n");
                 return -1;
             }
             while (*p) {
@@ -733,14 +733,16 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
                     flags |= LFM_TOOLS_READ;
                 } else if (len == 5 && !strncmp(p, "write", 5)) {
                     flags |= LFM_TOOLS_WRITE;
+                } else if (len == 7 && !strncmp(p, "memtree", 7)) {
+                    flags |= LFM_TOOLS_MEMTREE;
                 } else {
-                    fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, read,write)\n", v);
+                    fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, memtree)\n", v);
                     return -1;
                 }
                 if (!comma) break;
                 p = comma + 1;
                 if (!*p) {
-                    fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, read,write)\n", v);
+                    fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, memtree)\n", v);
                     return -1;
                 }
             }
