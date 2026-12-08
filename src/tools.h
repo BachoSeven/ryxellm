@@ -4,18 +4,14 @@
 #include <stddef.h>
 #include <signal.h>
 
-#define LFM_TOOLS_READ  1
-#define LFM_TOOLS_WRITE 2
-
-typedef struct {
-    char *name;
-    char *value;
-} tool_param;
-
+#define LFM_TOOLS_READ    1
+#define LFM_TOOLS_WRITE   2
+#define LFM_TOOLS_MEMTREE 4
+typedef struct lfm_memtree lfm_memtree;
+typedef struct { char *name; char *value; } tool_param;
 typedef struct {
     char *func_name;
-    int n_params;
-    int cap_params;
+    int n_params, cap_params;
     tool_param *params;
 } tool_call;
 
@@ -29,20 +25,24 @@ int tool_call_add_param(tool_call *call, const char *name, size_t name_len,
 const char *tools_read_schema(void);
 const char *tools_schema_for(int flags);
 
-/* Set/get enabled tool capability bitmask (LFM_TOOLS_READ | LFM_TOOLS_WRITE). */
+/* Enabled tool bitmask (LFM_TOOLS_READ | LFM_TOOLS_WRITE | LFM_TOOLS_MEMTREE). */
 void tools_set_flags(int flags);
 int  tools_get_flags(void);
 
-/* Parse a string containing <tool_call>...</tool_call>.
- * Returns 1 on success and fills call, 0 if not a valid tool call. */
+/* Memory tree for LFM_TOOLS_MEMTREE tools. */
+void         tools_set_memtree(lfm_memtree *mt);
+lfm_memtree *tools_get_memtree(void);
+const char  *tools_memtree_sys_guide(void);
+/* Parse <tool_call>...</tool_call>; returns 1 on success. */
 int tools_parse_call(const char *text, tool_call *call);
 
-/* Parse partial / in-flight <tool_call> stream to extract current function and params.
- * Returns 1 if at least function name is identified, 0 otherwise. */
+/* Parse partial <tool_call> stream; returns 1 if func name found. */
 int tools_parse_streaming(const char *text, tool_call *call);
 
-/* Find the parameter value by name, or default_val if missing. */
+/* Find parameter value by name, or default_val. */
 const char *tool_get_param(const tool_call *call, const char *param_name, const char *default_val);
+
+
 
 /* Set/clear an optional abort flag checked by file/dir tool scans and subprocesses. */
 void tools_set_abort(const volatile sig_atomic_t *flag);

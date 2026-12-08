@@ -1,0 +1,380 @@
+#define _GNU_SOURCE
+#include "check.h"
+#include "../src/memtree.h"
+#include "../src/tools.h"
+#include "../src/chat_fmt.h"
+#include "../src/synth.h"
+#include "../src/engine.h"
+#include "../src/model.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void test_path_ids_and_branching(void) {
+    lfm_memtree *mt = memtree_new();
+    CHECK(mt != NULL);
+    CHECK(memtree_cur_node(mt) == 0);
+    CHECK(strcmp(memtree_get_node(mt, 0)->path_id, "0") == 0);
+
+    /* Linear trunk 1..10 */
+    for (int i = 1; i <= 10; i++) {
+        int idx = memtree_push_child(mt);
+        CHECK(idx == i);
+        char expected[16];
+        snprintf(expected, sizeof(expected), "%d", i);
+        CHECK(strcmp(memtree_get_node(mt, idx)->path_id, expected) == 0);
+        CHECK(memtree_get_node(mt, idx)->is_active == 1);
+    }
+
+    /* Checkpoint at 10 -> next child is 10-1.1, then 10-1.2 */
+    char out[512];
+    CHECK(memtree_exec_checkpoint(mt, "solve/tries", "try 3 methods", out, sizeof(out)) == 0);
+    CHECK(strstr(out, "10-1.1") != NULL);
+
+    int b1_1 = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, b1_1)->path_id, "10-1.1") == 0);
+    CHECK(memtree_get_node(mt, b1_1)->is_branch_root == 1);
+
+    char marker[256];
+    memtree_format_marker(mt, b1_1, NULL, NULL, marker, sizeof(marker));
+    CHECK(strcmp(marker, "[node 10-1.1 | ckpt=solve/tries]") == 0);
+
+    int b1_2 = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, b1_2)->path_id, "10-1.2") == 0);
+    CHECK(memtree_get_node(mt, b1_2)->is_branch_root == 0);
+
+    /* Simulate rewinding to 10 (without real ckpt here, just test path IDs via dummy or apply) */
+    /* We'll test full ckpt rewind separately; here attach NULL? No, validate requires ck != NULL.
+     * So let's test un-checkpointed trunk rewind & nested branching using a tiny real ckpt or
+     * by testing memtree_find_node on the tree. */
+    CHECK(memtree_find_node(mt, "0") == 0);
+    CHECK(memtree_find_node(mt, "root") == 0);
+    CHECK(memtree_find_node(mt, "solve/tries") == 10);
+    CHECK(memtree_find_node(mt, "10-1") == b1_1);
+    CHECK(memtree_find_node(mt, "10-1.1") == b1_1);
+    CHECK(memtree_find_node(mt, "10-1.2") == b1_2);
+
+    /* Invalid checkpoint names */
+    CHECK(memtree_exec_checkpoint(mt, "", NULL, out, sizeof(out)) != 0);
+    CHECK(memtree_exec_checkpoint(mt, "bad name", NULL, out, sizeof(out)) != 0);
+    CHECK(memtree_exec_checkpoint(mt, "/leading", NULL, out, sizeof(out)) != 0);
+    CHECK(memtree_exec_checkpoint(mt, "a//b", NULL, out, sizeof(out)) != 0);
+
+    memtree_free(mt);
+}
+
+static void test_real_ckpt_branching_and_eviction(void) {
+    char tmpl[] = "/tmp/lfmolith_memtree_XXXXXX.gguf";
+    /* mkstemps for .gguf suffix */
+    int fd = mkstemps(tmpl, 5);
+    CHECK(fd >= 0);
+    close(fd);
+
+    char err[256];
+    synth_spec sp = synth_spec_tiny();
+    CHECK(synth_write(tmpl, &sp, err, sizeof(err)) == 0);
+
+    lfm_model m;
+    CHECK(lfm_model_open(&m, tmpl, err, sizeof(err)) == 0);
+    lfm_engine *e = lfm_engine_new(&m, 2, 32, 0);
+    CHECK(e != NULL);
+    lfm_session *s = lfm_session_new(e, 256);
+    CHECK(s != NULL);
+
+    lfm_memtree *mt = memtree_new();
+    CHECK(mt != NULL);
+
+    lfm_sampler samp;
+    lfm_sampler_init(&samp, 0.0f, 1, 1.0f, 0.0f, 1.0f, 64, 42);
+
+    /* Feed 10 trunk turns (2 tokens each) and attach checkpoints */
+    int32_t tok_seq[2] = {1, 2};
+    float *logits_ref = (float *)malloc((size_t)sp.n_vocab * sizeof(float));
+    float *logits_cur = (float *)malloc((size_t)sp.n_vocab * sizeof(float));
+    CHECK(logits_ref && logits_cur);
+
+    memtree_attach_ckpt(mt, 0, lfm_ckpt_save(s), &samp, 0, lfm_session_pos(s), 1);
+
+    for (int i = 1; i <= 10; i++) {
+        int nidx = memtree_push_child(mt);
+        CHECK(nidx == i);
+        tok_seq[0] = (i * 3) % sp.n_vocab;
+        tok_seq[1] = (i * 5 + 1) % sp.n_vocab;
+        CHECK(lfm_forward(s, tok_seq, 2, (i == 10) ? logits_ref : NULL) == 0);
+        lfm_sampler_accept_many(&samp, tok_seq, 2);
+        char user_buf[64];
+        snprintf(user_buf, sizeof(user_buf), "trunk turn %d", i);
+        memtree_set_user(mt, nidx, user_buf);
+        memtree_append_answer(mt, nidx, "trunk answer", 12);
+        memtree_attach_ckpt(mt, nidx, lfm_ckpt_save(s), &samp, i * 2, lfm_session_pos(s), 0);
+    }
+
+    /* Checkpoint node 10 */
+    char out[1024];
+    CHECK(memtree_exec_checkpoint(mt, "solve/tries", NULL, out, sizeof(out)) == 0);
+    int node10 = 10;
+    CHECK(memtree_get_node(mt, node10)->pinned == 1);
+
+    /* Feed one more token at 10-1.1 and 10-1.2 */
+    int n_10_1_1 = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, n_10_1_1)->path_id, "10-1.1") == 0);
+    memtree_set_user(mt, n_10_1_1, "attempt 1 step 1");
+    memtree_append_think(mt, n_10_1_1, "trying approach A with ALPHA_KEY", 32);
+    memtree_append_answer(mt, n_10_1_1, "answer A failed", 15);
+    int32_t t_a[2] = {10, 11};
+    CHECK(lfm_forward(s, t_a, 2, NULL) == 0);
+    memtree_attach_ckpt(mt, n_10_1_1, lfm_ckpt_save(s), &samp, 22, lfm_session_pos(s), 0);
+
+    int n_10_1_2 = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, n_10_1_2)->path_id, "10-1.2") == 0);
+    memtree_append_answer(mt, n_10_1_2, "answer A2", 9);
+    int32_t t_a2[2] = {12, 13};
+    CHECK(lfm_forward(s, t_a2, 2, NULL) == 0);
+    memtree_attach_ckpt(mt, n_10_1_2, lfm_ckpt_save(s), &samp, 24, lfm_session_pos(s), 0);
+
+    size_t bytes_before_rewind = mt->ckpt_bytes_total;
+    CHECK(bytes_before_rewind > 0);
+
+    /* Rewind to "solve/tries" (node 10) -> creates 10-2.1 */
+    int tidx = -1;
+    CHECK(memtree_validate_rewind(mt, "solve/tries", &tidx, err, sizeof(err)) == 0);
+    CHECK(tidx == node10);
+
+    lfm_ckpt *ck_rest = NULL;
+    lfm_sampler sp_rest;
+    int hist_len = 0;
+    char from_path[64];
+    CHECK(memtree_apply_rewind(mt, tidx, "approach A\nfailed", &ck_rest, &sp_rest, &hist_len, from_path, sizeof(from_path)) == 0);
+    CHECK(strcmp(from_path, "10-1.2") == 0);
+    CHECK(mt->ckpt_bytes_total < bytes_before_rewind);
+    CHECK(memtree_get_node(mt, n_10_1_1)->is_active == 0);
+    CHECK(memtree_get_node(mt, n_10_1_1)->ck == NULL);
+    CHECK(memtree_get_node(mt, n_10_1_2)->is_active == 0);
+    CHECK(memtree_get_node(mt, n_10_1_2)->ck == NULL);
+    /* Text of abandoned branch must remain intact */
+    CHECK(strstr(memtree_get_node(mt, n_10_1_1)->think_text, "ALPHA_KEY") != NULL);
+
+    /* Restore session and verify bit-for-bit identical logits on next token */
+    CHECK(lfm_ckpt_restore(s, ck_rest) == 0);
+    CHECK(lfm_session_pos(s) == 20);
+    int32_t probe_tok = 77;
+    /* Wait: logits_ref was after tok_seq at node 10. Let's check probe_tok from restored state vs a second restore */
+    CHECK(lfm_forward(s, &probe_tok, 1, logits_ref) == 0);
+
+    int n_10_2_1 = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, n_10_2_1)->path_id, "10-2.1") == 0);
+    char r_from[64], r_note[168], marker[256];
+    memtree_consume_rewind_info(mt, r_from, sizeof(r_from), r_note, sizeof(r_note));
+    memtree_format_marker(mt, n_10_2_1, r_from, r_note, marker, sizeof(marker));
+    CHECK(strcmp(marker, "[node 10-2.1 | rewound from 10-1.2: approach A failed]") == 0);
+
+    memtree_attach_ckpt(mt, n_10_2_1, lfm_ckpt_save(s), &samp, 21, lfm_session_pos(s), 0);
+
+    /* Rewind again to "10" -> creates 10-3.1, and verify bit-for-bit identical logits for probe_tok */
+    CHECK(memtree_validate_rewind(mt, "10", &tidx, err, sizeof(err)) == 0);
+    CHECK(memtree_apply_rewind(mt, tidx, NULL, &ck_rest, &sp_rest, &hist_len, NULL, 0) == 0);
+    CHECK(lfm_ckpt_restore(s, ck_rest) == 0);
+    CHECK(lfm_forward(s, &probe_tok, 1, logits_cur) == 0);
+    CHECK(memcmp(logits_ref, logits_cur, (size_t)sp.n_vocab * sizeof(float)) == 0);
+
+    int n_10_3_1 = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, n_10_3_1)->path_id, "10-3.1") == 0);
+    memtree_attach_ckpt(mt, n_10_3_1, lfm_ckpt_save(s), &samp, 21, lfm_session_pos(s), 0);
+
+    /* Linear continuation -> 10-3.2, then nested branch -> 10-3.2-1.1 */
+    int n_10_3_2 = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, n_10_3_2)->path_id, "10-3.2") == 0);
+    memtree_attach_ckpt(mt, n_10_3_2, lfm_ckpt_save(s), &samp, 21, lfm_session_pos(s), 0);
+    CHECK(memtree_exec_checkpoint(mt, "nested/sub", NULL, out, sizeof(out)) == 0);
+    int n_nested = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, n_nested)->path_id, "10-3.2-1.1") == 0);
+
+    /* Reject rewinding to abandoned sibling 10-1.1 */
+    CHECK(memtree_validate_rewind(mt, "10-1.1", &tidx, err, sizeof(err)) != 0);
+    CHECK(strstr(err, "not an ancestor") != NULL);
+    CHECK(strstr(err, "mem_read") != NULL);
+
+    /* Un-checkpointed trunk rewind: rewind to "7" -> creates "7-2.1" */
+    CHECK(memtree_validate_rewind(mt, "7", &tidx, err, sizeof(err)) == 0);
+    CHECK(memtree_apply_rewind(mt, tidx, NULL, &ck_rest, &sp_rest, &hist_len, NULL, 0) == 0);
+    int n_7_2_1 = memtree_push_child(mt);
+    CHECK(strcmp(memtree_get_node(mt, n_7_2_1)->path_id, "7-2.1") == 0);
+
+    /* Test RAM budget eviction: set tight budget = 2 * single ckpt size */
+    size_t one_ck = memtree_get_node(mt, 0)->ck_bytes;
+    CHECK(one_ck > 0);
+    memtree_set_ckpt_budget(mt, one_ck * 2);
+    /* Attach a new ckpt to trigger eviction of oldest non-pinned, non-tip, non-parent-of-tip */
+    CHECK(lfm_ckpt_restore(s, memtree_get_node(mt, 7)->ck) == 0);
+    memtree_attach_ckpt(mt, n_7_2_1, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    /* Root (0) is pinned so it MUST still have ck */
+    CHECK(memtree_get_node(mt, 0)->ck != NULL);
+    /* Node 1 (oldest unpinned) should have been evicted, while its text remains */
+    CHECK(memtree_get_node(mt, 1)->ck == NULL);
+    CHECK(strcmp(memtree_get_node(mt, 1)->user_text, "trunk turn 1") == 0);
+
+    /* Test max_rewinds_per_turn enforcement */
+    memtree_set_max_rewinds(mt, 3);
+    CHECK(memtree_validate_rewind(mt, "0", &tidx, err, sizeof(err)) != 0);
+    CHECK(strstr(err, "rewind limit") != NULL);
+    memtree_begin_user_turn(mt);
+    CHECK(memtree_validate_rewind(mt, "0", &tidx, err, sizeof(err)) == 0);
+
+    /* Test invalidate_all_ckpts */
+    memtree_invalidate_all_ckpts(mt);
+    CHECK(mt->ckpt_bytes_total == 0);
+    CHECK(memtree_get_node(mt, 0)->ck == NULL);
+    CHECK(memtree_validate_rewind(mt, "0", &tidx, err, sizeof(err)) != 0);
+
+    free(logits_ref);
+    free(logits_cur);
+    memtree_free(mt);
+    lfm_session_free(s);
+    lfm_engine_free(e);
+    lfm_model_close(&m);
+    unlink(tmpl);
+}
+
+static void test_read_and_grep(void) {
+    lfm_memtree *mt = memtree_new();
+    CHECK(mt != NULL);
+
+    int n1 = memtree_push_child(mt);
+    memtree_set_user(mt, n1, "How do we factor 91?");
+    memtree_append_think(mt, n1, "91 = 7 * 13", 11);
+    memtree_append_answer(mt, n1, "The factors are 7 and 13.", 25);
+
+    int n2 = memtree_push_child(mt);
+    memtree_set_user(mt, n2, "Now check 143.");
+    memtree_append_think(mt, n2, "143 = 11 * 13", 13);
+    memtree_append_answer(mt, n2, "The factors are 11 and 13.", 26);
+
+    char out[2048];
+    /* Tree outline */
+    CHECK(memtree_exec_read(mt, "tree", 1, 2, NULL, 1200, 0, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "Tree (3 nodes") != NULL);
+    CHECK(strstr(out, "- 1 [active]") != NULL);
+    CHECK(strstr(out, "- 2 [active] *cur") != NULL);
+
+    /* Negative start */
+    CHECK(memtree_exec_read(mt, "1", -1, 1, "user,answer", 1200, 0, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "=== node 2") != NULL);
+    CHECK(strstr(out, "143") != NULL);
+    CHECK(strstr(out, "=== node 1") == NULL);
+
+    /* Parts filtering */
+    CHECK(memtree_exec_read(mt, "1", 1, 1, "think", 1200, 0, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "91 = 7 * 13") != NULL);
+    CHECK(strstr(out, "How do we factor") == NULL);
+
+    /* Pagination */
+    CHECK(memtree_exec_read(mt, "1", 1, 2, "all", 100, 0, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "truncated at 100/") != NULL);
+    CHECK(strstr(out, "char_offset=100") != NULL);
+
+    /* Grep */
+    CHECK(memtree_exec_grep(mt, "11 \\* 13", "active", "think", 10, 120, 0, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "[2 | think |") != NULL);
+
+    /* Case-insensitive grep */
+    CHECK(memtree_exec_grep(mt, "FACTORS", "all", "answer", 10, 120, 1, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "[1 | answer |") != NULL);
+    CHECK(strstr(out, "[2 | answer |") != NULL);
+
+    /* Bad regex */
+    CHECK(memtree_exec_grep(mt, "[unclosed", "all", NULL, 10, 120, 0, out, sizeof(out)) != 0);
+    CHECK(strstr(out, "invalid regex") != NULL);
+
+    /* Pretty tree */
+    CHECK(memtree_render_tree_pretty(mt, 0, out, sizeof(out)) > 0);
+    CHECK(strstr(out, "2 *") != NULL);
+
+    memtree_free(mt);
+}
+
+static void test_schemas_and_tools_dispatch(void) {
+    lfm_chat_style styles[] = {
+        LFM_CHAT_CHATML, LFM_CHAT_GEMMA4, LFM_CHAT_QWEN35, LFM_CHAT_INKLING2, LFM_CHAT_QWEN4
+    };
+    const char *names[] = {"mem_checkpoint", "rewind", "mem_read", "mem_grep"};
+
+    for (int i = 0; i < 5; i++) {
+        const char *sm = tools_schema_for_style(styles[i], LFM_TOOLS_MEMTREE);
+        CHECK(sm != NULL && *sm != '\0');
+        for (int j = 0; j < 4; j++) {
+            CHECK(strstr(sm, names[j]) != NULL);
+        }
+
+        const char *sall = tools_schema_for_style(styles[i], LFM_TOOLS_READ | LFM_TOOLS_WRITE | LFM_TOOLS_MEMTREE);
+        CHECK(sall != NULL && *sall != '\0');
+        CHECK(strstr(sall, "read_file") != NULL);
+        CHECK(strstr(sall, "write_file") != NULL);
+        for (int j = 0; j < 4; j++) {
+            CHECK(strstr(sall, names[j]) != NULL);
+        }
+
+        if (styles[i] == LFM_CHAT_CHATML || styles[i] == LFM_CHAT_QWEN35 || styles[i] == LFM_CHAT_QWEN4) {
+            CHECK(strstr(sall, "<tools>") != NULL);
+            CHECK(strstr(sall, "</tools>") != NULL);
+        } else if (styles[i] == LFM_CHAT_INKLING2) {
+            size_t len = strlen(sall);
+            CHECK(sall[0] == '[' && sall[len - 1] == ']');
+        } else if (styles[i] == LFM_CHAT_GEMMA4) {
+            CHECK(strstr(sall, "<|tool>declaration:mem_grep") != NULL);
+            size_t len = strlen(sall);
+            CHECK(len >= 7 && strcmp(sall + len - 7, "<tool|>") == 0);
+        }
+    }
+
+    CHECK(tools_memtree_sys_guide() != NULL && strstr(tools_memtree_sys_guide(), "mem_checkpoint") != NULL);
+
+    /* Dispatch via tools_execute */
+    lfm_memtree *mt = memtree_new();
+    int n1 = memtree_push_child(mt);
+    memtree_set_user(mt, n1, "hello memtree");
+    tools_set_memtree(mt);
+    tools_set_flags(LFM_TOOLS_MEMTREE);
+
+    char out[2048];
+    tool_call tc = {0};
+    tool_call_set_func(&tc, "mem_checkpoint", 14);
+    tool_call_add_param(&tc, "name", 4, "plan/root", 9);
+    CHECK(tools_execute(&tc, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "plan/root") != NULL);
+    tool_call_free(&tc);
+
+    memset(&tc, 0, sizeof(tc));
+    tool_call_set_func(&tc, "mem_read", 8);
+    tool_call_add_param(&tc, "path", 4, "tree", 4);
+    CHECK(tools_execute(&tc, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "plan/root") != NULL);
+    tool_call_free(&tc);
+
+    memset(&tc, 0, sizeof(tc));
+    tool_call_set_func(&tc, "mem_grep", 8);
+    tool_call_add_param(&tc, "pattern", 7, "hello", 5);
+    CHECK(tools_execute(&tc, out, sizeof(out)) == 0);
+    CHECK(strstr(out, "hello memtree") != NULL);
+    tool_call_free(&tc);
+
+    memset(&tc, 0, sizeof(tc));
+    tool_call_set_func(&tc, "rewind", 6);
+    tool_call_add_param(&tc, "target", 6, "0", 1);
+    CHECK(tools_execute(&tc, out, sizeof(out)) != 0);
+    CHECK(strstr(out, "chat loop") != NULL);
+    tool_call_free(&tc);
+
+    tools_set_memtree(NULL);
+    tools_set_flags(LFM_TOOLS_READ);
+    memtree_free(mt);
+}
+
+int main(void) {
+    test_path_ids_and_branching();
+    test_real_ckpt_branching_and_eviction();
+    test_read_and_grep();
+    test_schemas_and_tools_dispatch();
+    DONE("test_memtree");
+}

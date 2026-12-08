@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "chat_fmt.h"
+#include "memtree.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -106,8 +107,27 @@ static const char *WRITE_TOOL_INKLING2 =
 "{\"description\":\"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"},"
 "{\"description\":\"Edit an existing file in the buffered virtual workspace (applied on /approve). Supports search-and-replace (old_text + new_text, optionally scoped by start_line/end_line) or line-range replacement (start_line + end_line + new_text without old_text). Output old_text before new_text.\",\"name\":\"edit_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"1-based ending line number (inclusive)\",\"type\":\"integer\"},\"old_text\":{\"description\":\"Exact text to search and replace (omit for line-range edit mode)\",\"type\":\"string\"},\"new_text\":{\"description\":\"Replacement text\",\"type\":\"string\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"},\"replace_all\":{\"description\":\"If true, replace all occurrences of old_text (default: false)\",\"type\":\"boolean\"},\"start_line\":{\"description\":\"1-based starting line number (inclusive)\",\"type\":\"integer\"}},\"required\":[\"path\",\"new_text\"],\"type\":\"object\"},\"type\":\"function\"}";
 
+static const char *MEMTREE_TOOLS_CHATML =
+"{\"name\": \"mem_checkpoint\", \"description\": \"Create a named, pinned KV-cache checkpoint at the current conversation node so future rewound attempts branch cleanly (e.g. 'solve/tries').\", \"parameters\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"Checkpoint name (nested paths like 'solve/alg-a' allowed; no whitespace)\"}, \"note\": {\"type\": \"string\", \"description\": \"Optional short note describing the checkpoint\"}}, \"required\": [\"name\"]}}\n"
+"{\"name\": \"rewind\", \"description\": \"Rewind the conversation KV state back to a named checkpoint or ancestor node ID to try a different approach. Only ancestors on the current active path can be rewound to; abandoned branches remain searchable via mem_read/mem_grep.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"target\": {\"type\": \"string\", \"description\": \"Ancestor node path_id (e.g. '10', '10-2.1', '0') or checkpoint name\"}, \"note\": {\"type\": \"string\", \"description\": \"Optional short 1-line note explaining why you rewound (injected into the new branch marker)\"}}, \"required\": [\"target\"]}}\n"
+"{\"name\": \"mem_read\", \"description\": \"Inspect the conversation tree outline or read turns from any active or abandoned branch in small chunks.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"'tree'/'overview' for tree outline, or node/branch/checkpoint target (e.g. '10-2', '10-2.1', 'solve/tries')\"}, \"start\": {\"type\": \"integer\", \"description\": \"1-based turn index in branch (default 1; negative counts from end)\"}, \"count\": {\"type\": \"integer\", \"description\": \"Number of turns to return (default 2, max 10)\"}, \"parts\": {\"type\": \"string\", \"description\": \"Comma-separated parts: user,think,answer,tools,tool_results,all (default 'user,answer')\"}, \"max_chars\": {\"type\": \"integer\", \"description\": \"Max output characters (default 1200, range 100..4000)\"}, \"char_offset\": {\"type\": \"integer\", \"description\": \"Character offset for paginating long outputs (default 0)\"}}, \"required\": [\"path\"]}}\n"
+"{\"name\": \"mem_grep\", \"description\": \"Regex search across conversation nodes (active and/or abandoned branches).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"POSIX extended regular expression to search for\"}, \"scope\": {\"type\": \"string\", \"description\": \"'all' (default), 'active', 'abandoned', or a node/branch/checkpoint subtree root\"}, \"parts\": {\"type\": \"string\", \"description\": \"Comma-separated parts to search (default 'user,answer,think')\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Max matches to return (default 10, max 25)\"}, \"context_chars\": {\"type\": \"integer\", \"description\": \"Snippet length around each match (default 120, range 40..400)\"}, \"ignore_case\": {\"type\": \"boolean\", \"description\": \"Case-insensitive search (default false)\"}}, \"required\": [\"pattern\"]}}";
+
+static const char *MEMTREE_TOOLS_GEMMA4 =
+"<|tool>declaration:mem_checkpoint{description:<|\"|>Create a named, pinned KV-cache checkpoint at the current conversation node so future rewound attempts branch cleanly (e.g. 'solve/tries').<|\"|>,parameters:{properties:{name:{description:<|\"|>Checkpoint name (nested paths like 'solve/alg-a' allowed; no whitespace)<|\"|>,type:<|\"|>STRING<|\"|>},note:{description:<|\"|>Optional short note describing the checkpoint<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:rewind{description:<|\"|>Rewind the conversation KV state back to a named checkpoint or ancestor node ID to try a different approach. Only ancestors on the current active path can be rewound to; abandoned branches remain searchable via mem_read/mem_grep.<|\"|>,parameters:{properties:{note:{description:<|\"|>Optional short 1-line note explaining why you rewound (injected into the new branch marker)<|\"|>,type:<|\"|>STRING<|\"|>},target:{description:<|\"|>Ancestor node path_id (e.g. '10', '10-2.1', '0') or checkpoint name<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>target<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:mem_read{description:<|\"|>Inspect the conversation tree outline or read turns from any active or abandoned branch in small chunks.<|\"|>,parameters:{properties:{char_offset:{description:<|\"|>Character offset for paginating long outputs (default 0)<|\"|>,type:<|\"|>INTEGER<|\"|>},count:{description:<|\"|>Number of turns to return (default 2, max 10)<|\"|>,type:<|\"|>INTEGER<|\"|>},max_chars:{description:<|\"|>Max output characters (default 1200, range 100..4000)<|\"|>,type:<|\"|>INTEGER<|\"|>},parts:{description:<|\"|>Comma-separated parts: user,think,answer,tools,tool_results,all (default 'user,answer')<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>'tree'/'overview' for tree outline, or node/branch/checkpoint target (e.g. '10-2', '10-2.1', 'solve/tries')<|\"|>,type:<|\"|>STRING<|\"|>},start:{description:<|\"|>1-based turn index in branch (default 1; negative counts from end)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:mem_grep{description:<|\"|>Regex search across conversation nodes (active and/or abandoned branches).<|\"|>,parameters:{properties:{context_chars:{description:<|\"|>Snippet length around each match (default 120, range 40..400)<|\"|>,type:<|\"|>INTEGER<|\"|>},ignore_case:{description:<|\"|>Case-insensitive search (default false)<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Max matches to return (default 10, max 25)<|\"|>,type:<|\"|>INTEGER<|\"|>},parts:{description:<|\"|>Comma-separated parts to search (default 'user,answer,think')<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>POSIX extended regular expression to search for<|\"|>,type:<|\"|>STRING<|\"|>},scope:{description:<|\"|>'all' (default), 'active', 'abandoned', or a node/branch/checkpoint subtree root<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+
+static const char *MEMTREE_TOOLS_INKLING2 =
+"{\"description\":\"Create a named, pinned KV-cache checkpoint at the current conversation node so future rewound attempts branch cleanly (e.g. 'solve/tries').\",\"name\":\"mem_checkpoint\",\"parameters\":{\"properties\":{\"name\":{\"description\":\"Checkpoint name (nested paths like 'solve/alg-a' allowed; no whitespace)\",\"type\":\"string\"},\"note\":{\"description\":\"Optional short note describing the checkpoint\",\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"description\":\"Rewind the conversation KV state back to a named checkpoint or ancestor node ID to try a different approach. Only ancestors on the current active path can be rewound to; abandoned branches remain searchable via mem_read/mem_grep.\",\"name\":\"rewind\",\"parameters\":{\"properties\":{\"note\":{\"description\":\"Optional short 1-line note explaining why you rewound (injected into the new branch marker)\",\"type\":\"string\"},\"target\":{\"description\":\"Ancestor node path_id (e.g. '10', '10-2.1', '0') or checkpoint name\",\"type\":\"string\"}},\"required\":[\"target\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"description\":\"Inspect the conversation tree outline or read turns from any active or abandoned branch in small chunks.\",\"name\":\"mem_read\",\"parameters\":{\"properties\":{\"char_offset\":{\"description\":\"Character offset for paginating long outputs (default 0)\",\"type\":\"integer\"},\"count\":{\"description\":\"Number of turns to return (default 2, max 10)\",\"type\":\"integer\"},\"max_chars\":{\"description\":\"Max output characters (default 1200, range 100..4000)\",\"type\":\"integer\"},\"parts\":{\"description\":\"Comma-separated parts: user,think,answer,tools,tool_results,all (default 'user,answer')\",\"type\":\"string\"},\"path\":{\"description\":\"'tree'/'overview' for tree outline, or node/branch/checkpoint target (e.g. '10-2', '10-2.1', 'solve/tries')\",\"type\":\"string\"},\"start\":{\"description\":\"1-based turn index in branch (default 1; negative counts from end)\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"description\":\"Regex search across conversation nodes (active and/or abandoned branches).\",\"name\":\"mem_grep\",\"parameters\":{\"properties\":{\"context_chars\":{\"description\":\"Snippet length around each match (default 120, range 40..400)\",\"type\":\"integer\"},\"ignore_case\":{\"description\":\"Case-insensitive search (default false)\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches to return (default 10, max 25)\",\"type\":\"integer\"},\"parts\":{\"description\":\"Comma-separated parts to search (default 'user,answer,think')\",\"type\":\"string\"},\"pattern\":{\"description\":\"POSIX extended regular expression to search for\",\"type\":\"string\"},\"scope\":{\"description\":\"'all' (default), 'active', 'abandoned', or a node/branch/checkpoint subtree root\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}";
+
 static int g_tools_flags = LFM_TOOLS_READ;
-static char g_schema_buf[16384];
+static lfm_memtree *g_memtree = NULL;
+static char g_schema_buf[32768];
 
 void tools_set_flags(int flags) {
     g_tools_flags = flags;
@@ -115,6 +135,24 @@ void tools_set_flags(int flags) {
 
 int tools_get_flags(void) {
     return g_tools_flags;
+}
+
+void tools_set_memtree(lfm_memtree *mt) {
+    g_memtree = mt;
+}
+
+lfm_memtree *tools_get_memtree(void) {
+    return g_memtree;
+}
+
+const char *tools_memtree_sys_guide(void) {
+    return
+        "Memory Tree & Rewind Guide:\n"
+        "- Each turn carries a short [node <id>] marker ('10' = trunk turn, '10-3.1' = branch 3 step 1 under node 10).\n"
+        "- Use mem_checkpoint with descriptive nested names (e.g. 'plan/root', 'solve/alg-a', 'debug/parse/v1') before risky or multi-approach work.\n"
+        "- Multi-attempt pattern: before calling mem_checkpoint('solve/tries'), state your plan, e.g. \"I will try 3 approaches on ...-1, ...-2, ...-3; when I see ...-4, I will stop trying and inspect branches 1-3 via mem_read/mem_grep to synthesize the best answer.\"\n"
+        "- rewind jumps KV state back to any ancestor on the current active path with zero recomputation; abandoned branches are NOT lost and remain searchable.\n"
+        "- Use mem_read(path='tree') for an overview, or mem_read/mem_grep with small chunks and 'parts' filtering ('user,answer', 'think', etc.) to save context tokens.";
 }
 
 const char *tools_read_schema(void) {
@@ -133,6 +171,7 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
 
     int has_r = (flags & LFM_TOOLS_READ) != 0;
     int has_w = (flags & LFM_TOOLS_WRITE) != 0;
+    int has_m = (flags & LFM_TOOLS_MEMTREE) != 0;
     size_t pos = 0;
     size_t cap = sizeof(g_schema_buf);
     g_schema_buf[0] = '\0';
@@ -140,10 +179,12 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
     if (style == LFM_CHAT_GEMMA4) {
         if (has_r) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", READ_TOOLS_SCHEMA_GEMMA4);
         if (has_w) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", WRITE_TOOL_GEMMA4);
+        if (has_m) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", MEMTREE_TOOLS_GEMMA4);
         return g_schema_buf;
     }
 
     if (style == LFM_CHAT_INKLING2) {
+        int need_comma = 0;
         pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "[");
         if (has_r) {
             size_t rlen = strlen(READ_TOOLS_SCHEMA_INKLING2);
@@ -151,13 +192,17 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
             if (rlen >= 2) {
                 pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
                                          "%.*s", (int)(rlen - 2), READ_TOOLS_SCHEMA_INKLING2 + 1);
+                need_comma = 1;
             }
         }
-        if (has_r && has_w) {
-            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, ",");
-        }
         if (has_w) {
+            if (need_comma) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, ",");
             pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", WRITE_TOOL_INKLING2);
+            need_comma = 1;
+        }
+        if (has_m) {
+            if (need_comma) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, ",");
+            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", MEMTREE_TOOLS_INKLING2);
         }
         snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "]");
         return g_schema_buf;
@@ -182,6 +227,10 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
             pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
                                      "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
         }
+        if (has_m) {
+            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
+                                     "%s\n", MEMTREE_TOOLS_CHATML);
+        }
         const char *qwen_tail = strstr(schema_src, "</tools>\n\n");
         if (qwen_tail) {
             snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", qwen_tail);
@@ -202,6 +251,10 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
     if (has_w) {
         pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
                                  "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
+    }
+    if (has_m) {
+        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
+                                 "%s\n", MEMTREE_TOOLS_CHATML);
     }
     snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "</tools>");
     return g_schema_buf;
@@ -3434,6 +3487,57 @@ int tools_execute(const tool_call *call, char *out, size_t cap) {
             return 1;
         }
         return exec_edit_file(call, out, cap);
+    } else if (!strcmp(call->func_name, "mem_checkpoint")) {
+        if (!(g_tools_flags & LFM_TOOLS_MEMTREE)) {
+            snprintf(out, cap, "error: tool 'mem_checkpoint' is disabled (enable with --tools memtree)");
+            return 1;
+        }
+        if (!g_memtree) {
+            snprintf(out, cap, "error: memory tree is not initialized");
+            return 1;
+        }
+        const char *name = tool_get_param(call, "name", "");
+        const char *note = tool_get_param(call, "note", "");
+        return memtree_exec_checkpoint(g_memtree, name, note, out, cap);
+    } else if (!strcmp(call->func_name, "mem_read")) {
+        if (!(g_tools_flags & LFM_TOOLS_MEMTREE)) {
+            snprintf(out, cap, "error: tool 'mem_read' is disabled (enable with --tools memtree)");
+            return 1;
+        }
+        if (!g_memtree) {
+            snprintf(out, cap, "error: memory tree is not initialized");
+            return 1;
+        }
+        const char *path = tool_get_param(call, "path", "tree");
+        int start = atoi(tool_get_param(call, "start", "1"));
+        int count = atoi(tool_get_param(call, "count", "2"));
+        const char *parts = tool_get_param(call, "parts", "user,answer");
+        int max_chars = atoi(tool_get_param(call, "max_chars", "1200"));
+        int char_offset = atoi(tool_get_param(call, "char_offset", "0"));
+        return memtree_exec_read(g_memtree, path, start, count, parts, max_chars, char_offset, out, cap);
+    } else if (!strcmp(call->func_name, "mem_grep")) {
+        if (!(g_tools_flags & LFM_TOOLS_MEMTREE)) {
+            snprintf(out, cap, "error: tool 'mem_grep' is disabled (enable with --tools memtree)");
+            return 1;
+        }
+        if (!g_memtree) {
+            snprintf(out, cap, "error: memory tree is not initialized");
+            return 1;
+        }
+        const char *pattern = tool_get_param(call, "pattern", "");
+        const char *scope = tool_get_param(call, "scope", "all");
+        const char *parts = tool_get_param(call, "parts", "user,answer,think");
+        int limit = atoi(tool_get_param(call, "limit", "10"));
+        int context_chars = atoi(tool_get_param(call, "context_chars", "120"));
+        int ignore_case = parse_bool_param(tool_get_param(call, "ignore_case", "false"));
+        return memtree_exec_grep(g_memtree, pattern, scope, parts, limit, context_chars, ignore_case, out, cap);
+    } else if (!strcmp(call->func_name, "rewind")) {
+        if (!(g_tools_flags & LFM_TOOLS_MEMTREE)) {
+            snprintf(out, cap, "error: tool 'rewind' is disabled (enable with --tools memtree)");
+            return 1;
+        }
+        snprintf(out, cap, "error: rewind must be handled by the chat loop");
+        return 1;
     } else {
         snprintf(out, cap, "error: unknown function '%s'", call->func_name);
         return 1;

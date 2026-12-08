@@ -1,0 +1,148 @@
+/* Conversation memory tree with ancestor-only KV checkpointing and rewind. */
+#ifndef LFMX_MEMTREE_H
+#define LFMX_MEMTREE_H
+
+#include "engine.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LFM_MEMTREE_DEFAULT_CKPT_BUDGET (512ULL * 1024ULL * 1024ULL)
+#define LFM_MEMTREE_DEFAULT_MAX_REWINDS 16
+
+typedef struct {
+    char *func_name;
+    char *summary;
+} lfm_memtree_tool_call;
+
+typedef struct {
+    char *func_name;
+    char *text;
+} lfm_memtree_tool_result;
+
+typedef struct {
+    int id;
+    int parent_idx;
+    int *children;
+    int n_children;
+    int cap_children;
+
+    char path_id[64];
+    char *ckpt_name;
+    char *ckpt_note;
+
+    int is_branch_root;
+    int branch_num;
+    int step_num;
+    int is_active;
+    int opens_branch;
+    int next_branch_idx;
+
+    char *user_text;
+    size_t user_len;
+    size_t user_cap;
+
+    char *think_text;
+    size_t think_len;
+    size_t think_cap;
+
+    char *answer_text;
+    size_t answer_len;
+    size_t answer_cap;
+
+    lfm_memtree_tool_call *tool_calls;
+    int n_tool_calls;
+    int cap_tool_calls;
+
+    lfm_memtree_tool_result *tool_results;
+    int n_tool_results;
+    int cap_tool_results;
+
+    lfm_ckpt *ck;
+    size_t ck_bytes;
+    lfm_sampler sp;
+    int has_sp;
+    int tok_hist_len;
+    int ctx_pos;
+    int pinned;
+    uint64_t ckpt_seq;
+} lfm_memtree_node;
+
+typedef struct lfm_memtree {
+    lfm_memtree_node *nodes;
+    int n_nodes;
+    int cap_nodes;
+    int cur_node;
+
+    int rewinds_this_turn;
+    int max_rewinds_per_turn;
+
+    size_t ckpt_bytes_total;
+    size_t ckpt_budget_bytes;
+    uint64_t ckpt_seq_counter;
+
+    char last_rewound_from[64];
+    char last_rewind_note[168];
+} lfm_memtree;
+
+/* Lifecycle */
+lfm_memtree *memtree_new(void);
+void memtree_free(lfm_memtree *mt);
+void memtree_reset(lfm_memtree *mt);
+void memtree_set_ckpt_budget(lfm_memtree *mt, size_t bytes);
+void memtree_set_max_rewinds(lfm_memtree *mt, int max_rewinds);
+void memtree_begin_user_turn(lfm_memtree *mt);
+
+/* Node creation & lookup */
+int memtree_push_child(lfm_memtree *mt);
+int memtree_cur_node(const lfm_memtree *mt);
+const lfm_memtree_node *memtree_get_node(const lfm_memtree *mt, int idx);
+int memtree_find_node(const lfm_memtree *mt, const char *target);
+
+/* Per-node structured content */
+int memtree_set_user(lfm_memtree *mt, int node_idx, const char *text);
+int memtree_append_think(lfm_memtree *mt, int node_idx, const char *text, size_t len);
+int memtree_append_answer(lfm_memtree *mt, int node_idx, const char *text, size_t len);
+int memtree_add_tool_call(lfm_memtree *mt, int node_idx, const char *func_name, const char *summary);
+int memtree_add_tool_result(lfm_memtree *mt, int node_idx, const char *func_name, const char *text);
+
+/* Ancestor-only lfm_ckpt lifecycle & rewind */
+void memtree_attach_ckpt(lfm_memtree *mt, int node_idx, lfm_ckpt *ck,
+                         const lfm_sampler *sp, int tok_hist_len, int ctx_pos, int pinned);
+int memtree_validate_rewind(const lfm_memtree *mt, const char *target,
+                            int *out_target_idx, char *err, size_t err_cap);
+int memtree_apply_rewind(lfm_memtree *mt, int target_idx, const char *note,
+                         lfm_ckpt **out_ck, lfm_sampler *out_sp, int *out_tok_hist_len,
+                         char *out_from_path, size_t out_from_cap);
+void memtree_invalidate_all_ckpts(lfm_memtree *mt);
+int memtree_undo_to_node(lfm_memtree *mt, int node_idx);
+int memtree_truncate_after(lfm_memtree *mt, int node_idx);
+
+/* Injected system marker formatting */
+int memtree_format_marker(const lfm_memtree *mt, int node_idx,
+                          const char *rewound_from, const char *rewind_note,
+                          char *out, size_t cap);
+void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_cap,
+                                 char *note_out, size_t note_cap);
+
+/* Tool execution */
+int memtree_exec_checkpoint(lfm_memtree *mt, const char *name, const char *note,
+                            char *out, size_t cap);
+int memtree_exec_read(const lfm_memtree *mt, const char *path, int start, int count,
+                      const char *parts, int max_chars, int char_offset,
+                      char *out, size_t cap);
+int memtree_exec_grep(const lfm_memtree *mt, const char *pattern, const char *scope,
+                      const char *parts, int limit, int context_chars, int ignore_case,
+                      char *out, size_t cap);
+
+/* Human-readable tree rendering for /tree */
+int memtree_render_tree_pretty(const lfm_memtree *mt, int use_color, char *out, size_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LFMX_MEMTREE_H */
