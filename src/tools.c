@@ -156,10 +156,11 @@ const char *tools_memtree_sys_guide_for(int mode) {
             "- This keeps the main KV cache compact while abandoned work remains searchable via mem_read/mem_grep (use mem_read(path='tree') for an overview, or small chunks with 'parts' filtering like 'user,answer' or 'think').";
     case 2: /* LFM_MEMTREE_MODE_COMPACT */
         return
-            "Memory Tree & Rewind Guide (Mode: compact):\n"
+            "Memory Tree & Rewind Protocol (Mode: compact, MANDATORY):\n"
             "- Markers: [memtree] node=<id> (user_node=<u_id>).\n"
-            "- STRICT PER-TURN COMPACTION: On EVERY user turn with tool calls or reasoning, finish all work on branch #1, then ALWAYS call rewind(target=<u_id>, note=<ultra-concise exact facts>) packing EVERY exact value, path, line, or result needed to answer into note (terse telegraph style is ideal).\n"
-            "- AFTER REWIND (branch #2 with 'REWOUND ... Note: ...'): answer IMMEDIATELY from that note alone—NO extra tool calls, NO second rewind.\n"
+            "- STRICT PER-TURN COMPACTION GATE (check BEFORE answering): did this turn use ANY tool call or extended reasoning? If NO, answer directly. If YES, NEVER skip rewinding—a turn is never simple enough to skip.\n"
+            "- On branch #1: finish ALL tool calls/work first, then call rewind(target=<u_id>, note=<...>) ONCE. Pack EVERY exact value needed (paths, lines, names, counts, flags) in telegraphic no-prose style (e.g. \"tools.h:7 READ=1,WRITE=2,MEMTREE=4; memtree.h:13 budget=512MiB,max_rewinds=16\").\n"
+            "- On branch #2 (after 'REWOUND ... Note: ...'): answer IMMEDIATELY from that note alone—NO extra tool calls, NO second rewind (if a detail is missing, say so; do not re-investigate).\n"
             "- Main trunk stays minimal (user + crisp answer); full prior steps stay searchable via mem_read/mem_grep.";
     case 3: /* LFM_MEMTREE_MODE_EXPLORE */
         return
