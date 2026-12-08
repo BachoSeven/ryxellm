@@ -6,6 +6,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+int memtree_mode_parse(const char *s, lfm_memtree_mode *out) {
+    if (!s || !*s || !out) return -1;
+    if (!strcasecmp(s, "normal"))  { *out = LFM_MEMTREE_MODE_NORMAL;  return 0; }
+    if (!strcasecmp(s, "task"))    { *out = LFM_MEMTREE_MODE_TASK;    return 0; }
+    if (!strcasecmp(s, "compact")) { *out = LFM_MEMTREE_MODE_COMPACT; return 0; }
+    if (!strcasecmp(s, "explore")) { *out = LFM_MEMTREE_MODE_EXPLORE; return 0; }
+    return -1;
+}
+
+const char *memtree_mode_name(lfm_memtree_mode mode) {
+    switch (mode) {
+    case LFM_MEMTREE_MODE_TASK:    return "task";
+    case LFM_MEMTREE_MODE_COMPACT: return "compact";
+    case LFM_MEMTREE_MODE_EXPLORE: return "explore";
+    case LFM_MEMTREE_MODE_NORMAL:
+    default:                       return "normal";
+    }
+}
 
 static char *mt_strdup(const char *s) {
     if (!s) return NULL;
@@ -451,11 +471,11 @@ int memtree_apply_rewind(lfm_memtree *mt, int target_idx, const char *note,
         snprintf(out_from_path, out_from_cap, "%s", old_path);
     }
     mt_sanitize_note(note, mt->last_rewind_note, sizeof(mt->last_rewind_note));
-    if (strlen(mt->last_rewind_note) > 160) {
-        mt->last_rewind_note[157] = '.';
-        mt->last_rewind_note[158] = '.';
-        mt->last_rewind_note[159] = '.';
-        mt->last_rewind_note[160] = '\0';
+    if (strlen(mt->last_rewind_note) > 500) {
+        mt->last_rewind_note[497] = '.';
+        mt->last_rewind_note[498] = '.';
+        mt->last_rewind_note[499] = '.';
+        mt->last_rewind_note[500] = '\0';
     }
 
     /* Walk abandoned subtree from old_cur up to (not including) target_idx */

@@ -7,6 +7,7 @@
 #include "cli_opts.h"
 #include "chat_ui.h"
 #include "cmd_bench.h"
+#include "memtree.h"
 #include "gen_stream.h"
 #include "sbuf.h"
 #include "vendor/stb_ds.h"
@@ -149,6 +150,7 @@ static void usage_chat(FILE *f) {
         "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
         "      --tools MODES    Enable tool calling: read, write, memtree (comma-separated, default: --no-tools)\n"
         "      --no-tools       Disable tool calling\n"
+        "      --memtree-mode MODE  Memory tree mode: normal, task, compact, explore (default: normal)\n"
         "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
         "      --think [VAL], --no-think Reasoning trace: off, on/unlimited, effort (minimal..max), or token budget N\n"
         "      --reasoning-effort LEVEL  Reasoning effort level (off|minimal|low|medium|high|xhigh|max|0%%..100%%)\n"
@@ -316,6 +318,7 @@ static void usage_debug_tps(FILE *f) {
         "      --ids 1,2,3          Raw comma-separated token IDs (bypasses ChatML/BPE)\n"
         "      --tools MODES        Enable agentic tool loop: read, write, memtree (comma-separated, default: --no-tools)\n"
         "      --no-tools           Disable agentic tool calling\n"
+        "      --memtree-mode MODE  Memory tree mode: normal, task, compact, explore (default: normal)\n"
         "      --think, --no-think  Enable <think> reasoning trace (default: --think)\n"
         "  -n, --max-tokens TOKENS  Max generated tokens; 0 = until EOS/completion (default: 0)\n"
         "      --max-pos TOKENS     Stop once KV context position reaches TOKENS; 0 = disabled (default: 0)\n"
@@ -525,6 +528,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .depth = "0",
         .tools = NULL,
         .tools_flags = 0,
+        .memtree_mode = LFM_MEMTREE_MODE_NORMAL,
         .display = NULL,
         .model_path = NULL,
         .host = "127.0.0.1",
@@ -751,6 +755,14 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         }
         else if (!strcmp(opt, "--no-tools")) {
             if (parse_bool(v)) { o->tools = NULL; o->tools_flags = 0; }
+        }
+        else if (!strcmp(opt, "--memtree-mode")) {
+            lfm_memtree_mode mm;
+            if (memtree_mode_parse(v, &mm) != 0) {
+                fprintf(stderr, "error: unsupported --memtree-mode '%s' (supported: normal, task, compact, explore)\n", v);
+                return -1;
+            }
+            o->memtree_mode = (int)mm;
         }
         else if (!strcmp(opt, "--display")) {
             display_mode dm;

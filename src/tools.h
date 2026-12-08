@@ -1,4 +1,4 @@
-/* Tools for LFM3 chat: read_file, glob_files, grep_files, write_file, edit_file. */
+/* Tools for LFM3 chat: file, search, edit, and memtree tools. */
 #ifndef LFMX_TOOLS_H
 #define LFMX_TOOLS_H
 #include <stddef.h>
@@ -33,6 +33,7 @@ int  tools_get_flags(void);
 void         tools_set_memtree(lfm_memtree *mt);
 lfm_memtree *tools_get_memtree(void);
 const char  *tools_memtree_sys_guide(void);
+const char  *tools_memtree_sys_guide_for(int mode);
 /* Parse <tool_call>...</tool_call>; returns 1 on success. */
 int tools_parse_call(const char *text, tool_call *call);
 
@@ -43,8 +44,7 @@ int tools_parse_streaming(const char *text, tool_call *call);
 const char *tool_get_param(const tool_call *call, const char *param_name, const char *default_val);
 
 
-
-/* Set/clear an optional abort flag checked by file/dir tool scans and subprocesses. */
+/* Optional abort flag for scans/subprocesses. */
 void tools_set_abort(const volatile sig_atomic_t *flag);
 
 /* Execute a tool call. Returns 0 on success, fills out (capped to cap). */

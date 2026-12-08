@@ -145,14 +145,42 @@ lfm_memtree *tools_get_memtree(void) {
     return g_memtree;
 }
 
+const char *tools_memtree_sys_guide_for(int mode) {
+    switch (mode) {
+    case 1: /* LFM_MEMTREE_MODE_TASK */
+        return
+            "Memory Tree & Rewind Guide (Mode: task auto-compaction):\n"
+            "- Each turn carries a [memtree] node=<id> marker ('10' = trunk turn, '10-3.1' = branch 3 step 1 under node 10).\n"
+            "- TASK AUTO-COMPACTION RULE: At the start of each user task (or before multi-step/exploratory work), call mem_checkpoint (e.g. 'task/<slug>') or note the user-turn node ID.\n"
+            "- Do all exploratory reads, greps, and trial attempts on branch #1. Once you have the answer/findings, call rewind back to that checkpoint/user node with a dense, self-contained note (file paths, line numbers, key results/decisions), then emit ONLY the clean final answer on branch #2.\n"
+            "- This keeps the main KV cache compact while abandoned work remains searchable via mem_read/mem_grep (use mem_read(path='tree') for an overview, or small chunks with 'parts' filtering like 'user,answer' or 'think').";
+    case 2: /* LFM_MEMTREE_MODE_COMPACT */
+        return
+            "Memory Tree & Rewind Guide (Mode: compact):\n"
+            "- Each turn carries a [memtree] node=<id> marker ('10' = trunk turn, '10-3.1' = branch 3 step 1 under node 10).\n"
+            "- STRICT PER-TURN COMPACTION RULE: After EVERY user message that involves any tool calls or multi-step reasoning, ALWAYS perform your work on branch #1 and call rewind back to the user-turn node with a compact distilled note (key facts, file paths, line numbers, decisions) BEFORE presenting your final answer on branch #2.\n"
+            "- Keep the main conversation strictly minimal: user prompts and crisp final answers only. Abandoned intermediate steps remain searchable via mem_read/mem_grep with 'parts' filtering.";
+    case 3: /* LFM_MEMTREE_MODE_EXPLORE */
+        return
+            "Memory Tree & Rewind Guide (Mode: explore):\n"
+            "- Each turn carries a [memtree] node=<id> marker ('10' = trunk turn, '10-3.1' = branch 3 step 1 under node 10).\n"
+            "- MULTI-ATTEMPT EXPLORATION: Before hard or ambiguous problems, call mem_checkpoint with nested names (e.g. 'plan/root', 'solve/tries', 'debug/parse/v1') and state your plan.\n"
+            "- Run 2-3 distinct approaches on branches ...-1, ...-2, ...-3, calling rewind back to the checkpoint after each attempt with a short summary note.\n"
+            "- When you reach ...-4, stop trying new approaches and inspect branches 1-3 via mem_read/mem_grep (with small chunks and 'parts' filtering) to synthesize the best answer. Use mem_read(path='tree') for an overview.";
+    case 0: /* LFM_MEMTREE_MODE_NORMAL */
+    default:
+        return
+            "Memory Tree & Rewind Guide:\n"
+            "- Each turn carries a [memtree] node=<id> marker ('10' = trunk turn, '10-3.1' = branch 3 step 1 under node 10).\n"
+            "- Use mem_checkpoint with descriptive nested names (e.g. 'plan/root', 'solve/alg-a', 'debug/parse/v1') before risky or multi-approach work.\n"
+            "- Multi-attempt pattern: before calling mem_checkpoint('solve/tries'), state your plan, e.g. \"I will try 3 approaches on ...-1, ...-2, ...-3; when I see ...-4, I will stop trying and inspect branches 1-3 via mem_read/mem_grep to synthesize the best answer.\"\n"
+            "- Self-compaction: after heavy exploration or tool calls, you can also rewind back to a user turn or checkpoint with a concise summary note to drop noisy intermediate context from the main KV cache while keeping full details searchable in the abandoned branch.\n"
+            "- rewind jumps KV state back to any ancestor on the current active path with zero recomputation; abandoned branches are NOT lost and remain searchable via mem_read(path='tree') or mem_read/mem_grep with 'parts' filtering ('user,answer', 'think', etc.).";
+    }
+}
+
 const char *tools_memtree_sys_guide(void) {
-    return
-        "Memory Tree & Rewind Guide:\n"
-        "- Each turn carries a short [node <id>] marker ('10' = trunk turn, '10-3.1' = branch 3 step 1 under node 10).\n"
-        "- Use mem_checkpoint with descriptive nested names (e.g. 'plan/root', 'solve/alg-a', 'debug/parse/v1') before risky or multi-approach work.\n"
-        "- Multi-attempt pattern: before calling mem_checkpoint('solve/tries'), state your plan, e.g. \"I will try 3 approaches on ...-1, ...-2, ...-3; when I see ...-4, I will stop trying and inspect branches 1-3 via mem_read/mem_grep to synthesize the best answer.\"\n"
-        "- rewind jumps KV state back to any ancestor on the current active path with zero recomputation; abandoned branches are NOT lost and remain searchable.\n"
-        "- Use mem_read(path='tree') for an overview, or mem_read/mem_grep with small chunks and 'parts' filtering ('user,answer', 'think', etc.) to save context tokens.";
+    return tools_memtree_sys_guide_for(0);
 }
 
 const char *tools_read_schema(void) {

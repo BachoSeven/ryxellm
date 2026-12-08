@@ -470,6 +470,7 @@ typedef struct {
     int display_spec;
     int think;
     int has_tools;
+    int memtree_mode;
     int has_mtp_avail;
     int has_dspark_avail;
     int has_vision;
@@ -674,14 +675,22 @@ static void chat_print_startup_card(const lfm_model *m, const chat_renderer *r,
     snprintf(samp_buf, sizeof samp_buf, "temp %g · top-p %g", temp, topp);
     snprintf(pen_buf, sizeof pen_buf, "top-k %d · rep %g", topk, repeat_penalty);
     lfm_think_format_short(&r->think_cfg, r->fmt ? r->fmt->style : LFM_CHAT_CHATML, th_buf, sizeof th_buf);
-    char tools_buf[48] = "";
+    char tools_buf[64] = "";
     if (r->has_tools) {
         int tp = 0;
         tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, " · tools: ");
         int first = 1;
         if (r->has_tools & LFM_TOOLS_READ)    { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%sread", first ? "" : ","); first = 0; }
         if (r->has_tools & LFM_TOOLS_WRITE)   { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%swrite", first ? "" : ","); first = 0; }
-        if (r->has_tools & LFM_TOOLS_MEMTREE) { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree", first ? "" : ","); first = 0; }
+        if (r->has_tools & LFM_TOOLS_MEMTREE) {
+            if (r->memtree_mode != LFM_MEMTREE_MODE_NORMAL) {
+                tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree(%s)",
+                               first ? "" : ",", memtree_mode_name((lfm_memtree_mode)r->memtree_mode));
+            } else {
+                tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree", first ? "" : ",");
+            }
+            first = 0;
+        }
     }
     snprintf(sess_buf, sizeof sess_buf, "think %s%s", th_buf, tools_buf);
     snprintf(disp_buf, sizeof disp_buf, "%s%s", display_mode_name(r->mode),
@@ -1160,8 +1169,8 @@ static int append_encoded_text(const lfm_tok *tk, const char *str, int32_t **ids
 }
 
 static void build_chatml_sys_ids(const lfm_tok *tk, const lfm_chat_fmt *fmt, const char *effort_val,
-                                 int32_t bos, int has_tools, int tools_flags, const char *sys_prompt,
-                                 int32_t **out_ids, int *out_n) {
+                                 int32_t bos, int has_tools, int tools_flags, int memtree_mode,
+                                 const char *sys_prompt, int32_t **out_ids, int *out_n) {
     int32_t *sys_ids = NULL;
     int n_sys = 0, cap_sys = 0;
     if (bos >= 0) {
@@ -1188,7 +1197,7 @@ static void build_chatml_sys_ids(const lfm_tok *tk, const lfm_chat_fmt *fmt, con
             append_encoded_text(tk, tools_schema_for_style(fmt->style, tools_flags), &sys_ids, &n_sys, &cap_sys);
             if (tools_flags & LFM_TOOLS_MEMTREE) {
                 append_encoded_text(tk, "\n", &sys_ids, &n_sys, &cap_sys);
-                append_encoded_text(tk, tools_memtree_sys_guide(), &sys_ids, &n_sys, &cap_sys);
+                append_encoded_text(tk, tools_memtree_sys_guide_for(memtree_mode), &sys_ids, &n_sys, &cap_sys);
             }
             if (fmt->style == LFM_CHAT_QWEN4) {
                 if (sys_prompt && *sys_prompt) append_encoded_text(tk, "\n\n", &sys_ids, &n_sys, &cap_sys);
@@ -1220,7 +1229,8 @@ static void qwen4_rebuild_effort_kv(lfm_session *s, const lfm_tok *tk, const lfm
                                     lfm_sampler *base_sp, int *base_hist_len,
                                     lfm_memtree *mt,
                                     const char *new_effort_val, int32_t bos,
-                                    int has_tools, int tools_flags, const char *sys_prompt) {
+                                    int has_tools, int tools_flags, int memtree_mode,
+                                    const char *sys_prompt) {
     int tail_len = cs->tok_hist_len - *base_hist_len;
     int32_t *tail_toks = NULL;
     if (tail_len > 0 && cs->tok_hist) {
@@ -1237,7 +1247,7 @@ static void qwen4_rebuild_effort_kv(lfm_session *s, const lfm_tok *tk, const lfm
 
     int32_t *sys_ids = NULL;
     int n_sys = 0;
-    build_chatml_sys_ids(tk, fmt, new_effort_val, bos, has_tools, tools_flags, sys_prompt, &sys_ids, &n_sys);
+    build_chatml_sys_ids(tk, fmt, new_effort_val, bos, has_tools, tools_flags, memtree_mode, sys_prompt, &sys_ids, &n_sys);
     if (n_sys > 0 && sys_ids) {
         lfm_sampler_accept_many(sp, sys_ids, n_sys);
         chat_push_tokens(cs, sys_ids, n_sys);
@@ -2458,7 +2468,7 @@ static void *chat_worker_fn(void *arg) {
                         if (next_node < 0) {
                             trc = -1;
                         } else {
-                            char rw_from[64] = { 0 }, rw_note_buf[168] = { 0 }, marker[256] = { 0 };
+                            char rw_from[64] = { 0 }, rw_note_buf[512] = { 0 }, marker[768] = { 0 };
                             memtree_consume_rewind_info(w->mt, rw_from, sizeof rw_from,
                                                         rw_note_buf, sizeof rw_note_buf);
                             memtree_format_marker(w->mt, next_node, rw_from, rw_note_buf,
@@ -3716,6 +3726,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     lfm_memtree *mt = (tools_flags & LFM_TOOLS_MEMTREE) ? memtree_new() : NULL;
     if (mt) tools_set_memtree(mt);
     cs.r.has_tools = tools_flags;
+    cs.r.memtree_mode = o->memtree_mode;
     cs.r.has_mtp_avail = has_mtp_avail;
     cs.r.has_dspark_avail = has_dspark_avail;
     cs.r.has_vision = (vis != NULL);
@@ -3758,7 +3769,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             append_encoded_text(tk, "<|end_message|>", &pre_ids, &n_pre, &cap_pre);
             if (tools_flags & LFM_TOOLS_MEMTREE) {
                 append_encoded_text(tk, "<|message_system|><|content_text|>", &pre_ids, &n_pre, &cap_pre);
-                append_encoded_text(tk, tools_memtree_sys_guide(), &pre_ids, &n_pre, &cap_pre);
+                append_encoded_text(tk, tools_memtree_sys_guide_for(o->memtree_mode), &pre_ids, &n_pre, &cap_pre);
                 append_encoded_text(tk, "<|end_message|>", &pre_ids, &n_pre, &cap_pre);
             }
         }
@@ -3803,7 +3814,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     } else {
         int32_t *sys_ids = NULL;
         int n_sys = 0;
-        build_chatml_sys_ids(tk, &fmt, think_cfg.effort_val, bos, has_tools, tools_flags, o->system, &sys_ids, &n_sys);
+        build_chatml_sys_ids(tk, &fmt, think_cfg.effort_val, bos, has_tools, tools_flags, o->memtree_mode, o->system, &sys_ids, &n_sys);
         if (n_sys > 0 && sys_ids) {
             lfm_sampler_accept_many(&sp, sys_ids, n_sys);
             chat_push_tokens(&cs, sys_ids, n_sys);
@@ -4161,7 +4172,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                         strcmp(think_cfg.effort_val, active_qwen4_effort) != 0) {
                         join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 1);
                         qwen4_rebuild_effort_kv(s, tk, &fmt, &cs, &sp, &base_ckpt, &base_sp, &base_hist_len,
-                                                mt, think_cfg.effort_val, bos, has_tools, tools_flags, o->system);
+                                                mt, think_cfg.effort_val, bos, has_tools, tools_flags, o->memtree_mode, o->system);
                         snprintf(active_qwen4_effort, sizeof active_qwen4_effort, "%s", think_cfg.effort_val);
                     }
                 }

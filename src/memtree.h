@@ -13,6 +13,16 @@ extern "C" {
 #define LFM_MEMTREE_DEFAULT_CKPT_BUDGET (512ULL * 1024ULL * 1024ULL)
 #define LFM_MEMTREE_DEFAULT_MAX_REWINDS 16
 
+typedef enum {
+    LFM_MEMTREE_MODE_NORMAL  = 0,
+    LFM_MEMTREE_MODE_TASK    = 1,
+    LFM_MEMTREE_MODE_COMPACT = 2,
+    LFM_MEMTREE_MODE_EXPLORE = 3
+} lfm_memtree_mode;
+
+int memtree_mode_parse(const char *s, lfm_memtree_mode *out);
+const char *memtree_mode_name(lfm_memtree_mode mode);
+
 typedef struct {
     char *func_name;
     char *summary;
@@ -85,7 +95,7 @@ typedef struct lfm_memtree {
     uint64_t ckpt_seq_counter;
 
     char last_rewound_from[64];
-    char last_rewind_note[168];
+    char last_rewind_note[512];
 } lfm_memtree;
 
 /* Lifecycle */

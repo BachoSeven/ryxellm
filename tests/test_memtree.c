@@ -373,10 +373,128 @@ static void test_schemas_and_tools_dispatch(void) {
     memtree_free(mt);
 }
 
+static void test_modes_and_long_rewind_note(void) {
+    /* 1. memtree_mode_parse and memtree_mode_name */
+    lfm_memtree_mode mm = LFM_MEMTREE_MODE_EXPLORE;
+    CHECK(memtree_mode_parse("normal", &mm) == 0 && mm == LFM_MEMTREE_MODE_NORMAL);
+    CHECK(memtree_mode_parse("NORMAL", &mm) == 0 && mm == LFM_MEMTREE_MODE_NORMAL);
+    CHECK(memtree_mode_parse("task", &mm) == 0 && mm == LFM_MEMTREE_MODE_TASK);
+    CHECK(memtree_mode_parse("TaSk", &mm) == 0 && mm == LFM_MEMTREE_MODE_TASK);
+    CHECK(memtree_mode_parse("compact", &mm) == 0 && mm == LFM_MEMTREE_MODE_COMPACT);
+    CHECK(memtree_mode_parse("COMPACT", &mm) == 0 && mm == LFM_MEMTREE_MODE_COMPACT);
+    CHECK(memtree_mode_parse("explore", &mm) == 0 && mm == LFM_MEMTREE_MODE_EXPLORE);
+    CHECK(memtree_mode_parse("Explore", &mm) == 0 && mm == LFM_MEMTREE_MODE_EXPLORE);
+
+    CHECK(memtree_mode_parse(NULL, &mm) == -1);
+    CHECK(memtree_mode_parse("", &mm) == -1);
+    CHECK(memtree_mode_parse("bogus", &mm) == -1);
+    CHECK(memtree_mode_parse("normal", NULL) == -1);
+
+    CHECK(strcmp(memtree_mode_name(LFM_MEMTREE_MODE_NORMAL), "normal") == 0);
+    CHECK(strcmp(memtree_mode_name(LFM_MEMTREE_MODE_TASK), "task") == 0);
+    CHECK(strcmp(memtree_mode_name(LFM_MEMTREE_MODE_COMPACT), "compact") == 0);
+    CHECK(strcmp(memtree_mode_name(LFM_MEMTREE_MODE_EXPLORE), "explore") == 0);
+    CHECK(strcmp(memtree_mode_name((lfm_memtree_mode)99), "normal") == 0);
+
+    /* 2. Mode-aware system prompt guides */
+    const char *g_norm = tools_memtree_sys_guide_for(LFM_MEMTREE_MODE_NORMAL);
+    const char *g_task = tools_memtree_sys_guide_for(LFM_MEMTREE_MODE_TASK);
+    const char *g_comp = tools_memtree_sys_guide_for(LFM_MEMTREE_MODE_COMPACT);
+    const char *g_expl = tools_memtree_sys_guide_for(LFM_MEMTREE_MODE_EXPLORE);
+
+    CHECK(g_norm && strcmp(g_norm, tools_memtree_sys_guide()) == 0);
+    CHECK(strstr(g_norm, "[memtree] node=<id>") != NULL);
+    CHECK(strstr(g_norm, "Self-compaction") != NULL);
+    CHECK(strstr(g_norm, "mem_checkpoint") != NULL);
+    CHECK(strstr(g_norm, "mem_read") != NULL);
+    CHECK(strstr(g_norm, "mem_grep") != NULL);
+
+    CHECK(g_task && strstr(g_task, "TASK AUTO-COMPACTION") != NULL);
+    CHECK(strstr(g_task, "branch #1") != NULL && strstr(g_task, "branch #2") != NULL);
+    CHECK(strstr(g_task, "rewind") != NULL);
+
+    CHECK(g_comp && strstr(g_comp, "STRICT PER-TURN COMPACTION") != NULL);
+    CHECK(strstr(g_comp, "branch #1") != NULL && strstr(g_comp, "branch #2") != NULL);
+    CHECK(strstr(g_comp, "rewind") != NULL);
+
+    CHECK(g_expl && strstr(g_expl, "MULTI-ATTEMPT EXPLORATION") != NULL);
+    CHECK(strstr(g_expl, "...-1") != NULL && strstr(g_expl, "...-4") != NULL);
+    CHECK(strstr(g_expl, "mem_read") != NULL && strstr(g_expl, "mem_grep") != NULL);
+
+    CHECK(strcmp(tools_memtree_sys_guide_for(-1), g_norm) == 0);
+    CHECK(strcmp(tools_memtree_sys_guide_for(99), g_norm) == 0);
+
+    /* 3. 350+ char compaction rewind note survives memtree_apply_rewind -> memtree_format_marker */
+    char tmpl[] = "/tmp/lfmolith_memtree_note_XXXXXX.gguf";
+    int fd = mkstemps(tmpl, 5);
+    CHECK(fd >= 0);
+    close(fd);
+
+    char err[256];
+    synth_spec sp = synth_spec_tiny();
+    CHECK(synth_write(tmpl, &sp, err, sizeof(err)) == 0);
+
+    lfm_model m;
+    CHECK(lfm_model_open(&m, tmpl, err, sizeof(err)) == 0);
+    lfm_engine *e = lfm_engine_new(&m, 2, 32, 0);
+    CHECK(e != NULL);
+    lfm_session *s = lfm_session_new(e, 128);
+    CHECK(s != NULL);
+
+    lfm_memtree *mt = memtree_new();
+    CHECK(mt != NULL);
+    lfm_sampler samp;
+    lfm_sampler_init(&samp, 0.0f, 1, 1.0f, 0.0f, 1.0f, 64, 1);
+
+    int32_t tok = 1;
+    CHECK(lfm_forward(s, &tok, 1, NULL) == 0);
+    int n1 = memtree_push_child(mt);
+    CHECK(n1 == 1);
+    memtree_attach_ckpt(mt, n1, lfm_ckpt_save(s), &samp, 1, lfm_session_pos(s), 1);
+
+    int n2 = memtree_push_child(mt);
+    CHECK(n2 == 2);
+    CHECK(lfm_forward(s, &tok, 1, NULL) == 0);
+    memtree_attach_ckpt(mt, n2, lfm_ckpt_save(s), &samp, 2, lfm_session_pos(s), 0);
+
+    const char *long_note =
+        "Inspected src/memtree.h:88 (last_rewind_note=512), src/memtree.c:454 (cap=500), "
+        "src/tools.c:148 (tools_memtree_sys_guide_for), src/main.c:756 (--memtree-mode), "
+        "src/chat_ui.c:2461 (rw_note_buf=512, marker=768), and src/cmd_bench.c:1091. "
+        "Conclusion: all 4 modes (normal, task, compact, explore) are wired and verified; "
+        "next step is emitting the concise final response on branch #2.";
+    size_t long_len = strlen(long_note);
+    CHECK(long_len > 350 && long_len < 500);
+
+    lfm_ckpt *ck_rest = NULL;
+    lfm_sampler sp_rest;
+    int hist_len = 0;
+    char from_path[64] = {0};
+    CHECK(memtree_apply_rewind(mt, n1, long_note, &ck_rest, &sp_rest, &hist_len, from_path, sizeof(from_path)) == 0);
+
+    int n_branch = memtree_push_child(mt);
+    CHECK(n_branch > 0);
+    char rw_from[64] = {0}, rw_note_buf[512] = {0}, marker[768] = {0};
+    memtree_consume_rewind_info(mt, rw_from, sizeof(rw_from), rw_note_buf, sizeof(rw_note_buf));
+    CHECK(strlen(rw_note_buf) == long_len);
+    CHECK(strcmp(rw_note_buf, long_note) == 0);
+
+    memtree_format_marker(mt, n_branch, rw_from, rw_note_buf, marker, sizeof(marker));
+    CHECK(strstr(marker, long_note) != NULL);
+    CHECK(strstr(marker, "Note: ") != NULL);
+
+    memtree_free(mt);
+    lfm_session_free(s);
+    lfm_engine_free(e);
+    lfm_model_close(&m);
+    unlink(tmpl);
+}
+
 int main(void) {
     test_path_ids_and_branching();
     test_real_ckpt_branching_and_eviction();
     test_read_and_grep();
     test_schemas_and_tools_dispatch();
+    test_modes_and_long_rewind_note();
     DONE("test_memtree");
 }

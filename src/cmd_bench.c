@@ -807,7 +807,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                 sys_texts[ns++] = tools_schema_for_style(fmt.style, o->tools_flags);
                 if (o->tools_flags & LFM_TOOLS_MEMTREE) {
                     sys_texts[ns++] = "\n";
-                    sys_texts[ns++] = tools_memtree_sys_guide();
+                    sys_texts[ns++] = tools_memtree_sys_guide_for(o->memtree_mode);
                 }
                 if (fmt.style == LFM_CHAT_QWEN4) {
                     if (o->system && *o->system) sys_texts[ns++] = "\n\n";
@@ -1088,7 +1088,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                                     sp = rw_sp;
                                     int next_n = memtree_push_child(mt);
                                     if (next_n >= 0) {
-                                        char rw_from[64] = { 0 }, rw_note_buf[168] = { 0 }, marker[256] = { 0 };
+                                        char rw_from[64] = { 0 }, rw_note_buf[512] = { 0 }, marker[768] = { 0 };
                                         memtree_consume_rewind_info(mt, rw_from, sizeof rw_from,
                                                                     rw_note_buf, sizeof rw_note_buf);
                                         memtree_format_marker(mt, next_n, rw_from, rw_note_buf,
