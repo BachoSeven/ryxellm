@@ -192,6 +192,28 @@ with an 8.13 ms head, and compact Q6_K reached 20.07 tok/s with a 13.51 ms
 head. Fusion reached 23.89 tok/s. The run length is suitable for screening
 and parity checks.
 
+The follow-up sustained runs used the same 118-token prompt, 1,600 generated
+tokens, and default spin budget with eight pinned workers on AC in the
+`performance` profile. The CPU and GPU arms both loaded the GPU backend
+with `--gpu-min-n 4096` to keep the trunk on CPU. All five sequences matched
+the previous sustained runs token for token.
+
+| Variant | Prefill (tok/s) | TG (tok/s) | Head (ms/token) | Late package (°C) | Peak package (°C) |
+|---|---:|---:|---:|---:|---:|
+| CPU control before | 92.6 | 20.09 | 5.99 | 94.0 | 96 |
+| GPU packed | 89.6 | 20.62 | 8.71 | 90.0 | 94 |
+| GPU two rows per lane | 92.6 | 21.58 | 8.25 | 89.5 | 93 |
+| CPU shared-expert fusion | 90.7 | 21.78 | 5.85 | 97.0 | 98 |
+| CPU control after | 88.9 | 23.33 | 5.88 | 100.0 | 101 |
+
+Two rows per lane saved 0.46 ms/token in the GPU head and measured 4.5–10.5 °C
+cooler than the CPU controls in the final 20 seconds. It delivered 92.5%
+of the closing CPU control's throughput. Routed experts and PLE varied
+between runs, contributing to the throughput spread. Shared-expert fusion
+fell between the CPU controls for throughput and temperature. These are
+single sustained runs per candidate, with the two CPU controls framing the
+observed variability. [Full-model measurements](bench/20261209_qwen4_decode_full_model.csv)
+
 ---
 
 ## 5. Track 3 — Lossless CPU TG Speedups (`23.09 → ~25–26 tok/s`)
