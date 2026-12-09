@@ -7,24 +7,21 @@ Target model: `models/unsloth-qwen4-35b-a3b-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_
 
 ## 1. Baseline & Thermal Root Cause
 
-### Measured Ceilings & Current Baseline (`354b0c0`)
+### Measured Ceilings & Historical Server Baseline
 - Machine ceilings (`bench/bench_ceilings.c`, `flock`, median of 7):
   - CPU Read BW: **`74.79 GB/s`**
   - GPU XMX Q8×F16: **`4.89 TFLOPS`**
   - Qwen4-35B-A3B-UD-IQ4_XS active read/token (`B=1`): **`2.659 GB/tok`** → theoretical ceiling **`28.13 tok/s`** (`33.81 tok/s` for `B=2` MTP @ 70% acc).
-- Current `tg256` server baseline (`-t 8 --ctx 1024 --no-think --temp 0`):
+- Historical `tg256` server baseline (`-t 8 --ctx 1024 --no-think --temp 0`, `lfmolith` at `9ca8639`):
   - `lfmolith` (no-MTP): **`23.09 tok/s`** (`82.1%` of ceiling)
   - `lfmolith (MTP)`: **`22.71 tok/s`**
   - `llama-sycl`: **`12.53 tok/s`** (slower, but runs cool and barely spins up fans during TG)
   - `llama-vulkan`: **`10.90 tok/s`**
 
-### Why `lfmolith` Runs Much Hotter Than `llama-sycl` During TG
-1. **CPU AVX2/VNNI Turbo vs Low-Voltage iGPU Streaming**:
-   - `B=1` TG is **100% memory-bandwidth bound** (`2.659 GB/tok` on a ~75 GB/s bus), not compute-bound.
-   - Because `default_gpu_min_n` for `ARCH_QWEN4EXP` is `48` (`src/engine.c:202`, `src/arch_profile.c`), `B=1` TG runs entirely on **8 CPU cores** executing AVX2/VNNI dot products at high-voltage turbo (~35–55 W package power).
-   - `llama-sycl` offloads TG matvecs to the Arc 140T iGPU, which runs bandwidth-bound at low voltage/clock (~12–18 W) while CPU cores remain in deep C-states. (`llama-sycl` only gets `12.53 tok/s` because SYCL launch overhead and uncoalesced kernels pull ~33 GB/s instead of ~60–70 GB/s — not because the iGPU lacks DRAM bandwidth.)
-2. **Busy-Spin Pool Barriers**:
-   - `WORKER_SPIN_ITERS = 250000` (`src/pool.c:168`, ~2.5 ms busy-spin in `_mm_pause()`) keeps all 7 worker threads in C0 active state across ~250 `pool_run` barriers per token and during non-parallel gaps (`ops_q4_ple`, norms, sampling).
+### Thermal Hypotheses
+
+- The estimated `B=1` weight traffic is 2.659 GB/token. Qwen4's default GPU dispatch threshold is 48, so the CPU executes the `B=1` dot products with AVX2/VNNI. `llama-sycl` offloads its decode matvecs to the Arc 140T. The performance runs provide throughput and package temperature, with package power and DRAM traffic still to be measured.
+- Idle CPU pool workers spin between jobs. The AC sweep below measures the effect of reducing the spin budget while keeping the thread count fixed.
 
 ---
 
@@ -37,12 +34,12 @@ Target model: `models/unsloth-qwen4-35b-a3b-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_
 - **Separate feature branch**: Work on a dedicated branch (e.g. `perf/qwen4-tg-thermal`) and commit each verified milestone.
 
 ### Telemetry to Record for Every Experiment
-Record both **speed** and **thermal/efficiency** metrics over a sustained 60-second or `tg256` run (wait for idle temp to settle between runs, or alternate A/B/A/B):
+Use `tg256` to screen throughput and run at least 60 seconds of decode for a sustained thermal comparison. Cool between runs and bracket each candidate with controls.
 - **Throughput & per-bucket profile**:
   ```bash
-  LFMX_PROFILE=1 flock /tmp/lfmolith-bench.lock ./bin/lfmolith run \
+  flock /tmp/lfmolith-bench.lock ./bin/lfmolith run \
     models/unsloth-qwen4-35b-a3b-gguf/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-    -p "Explain how a CPU cache works in detail." -n 128 --temp 0 --no-spec -t 8
+    -p "Explain how a CPU cache works in detail." -n 128 --temp 0 --no-spec --profile -t 8
   ```
 - **Thermal & frequency sampling** (non-root readable; note `/sys/class/powercap/intel-rapl:0/energy_uj` is `root`-only on this host):
   - Sample every 0.5s during the run:
@@ -98,16 +95,45 @@ Even on pure CPU TG (`--no-gpu-tg` or fallback ops), Arrow Lake's LPDDR5x memory
 
 ### Concrete Experiments & Changes
 1. **Configurable Spin-Wait (`src/pool.c`)**:
-   - Currently `WORKER_SPIN_ITERS = 250000` (`src/pool.c:168`) is compile-time fixed.
-   - Add env override `LFMX_SPIN_ITERS` (and/or `--spin` / adaptive decay: e.g., spin 2000–20000 iters, then `futex_wait`).
-   - Measure `LFMX_SPIN_ITERS` ∈ `{0, 2000, 10000, 50000, 250000}` on Qwen4 TG (`tok/s` + `x86_pkg_temp`).
+   - `38d1cec` adds `LFMX_SPIN_ITERS` with the existing CPU default of 250,000 iterations. GPU phases cap the budget at 2,500 iterations. Zero parks idle workers immediately in either mode.
+   - Screen `LFMX_SPIN_ITERS` ∈ `{0, 2000, 10000, 50000, 250000}` on Qwen4 TG (`tok/s` + `x86_pkg_temp`).
    - Also check `pool_set_spin(pool, 0)` during single-threaded CPU phases (`ops_q4_ple`, sampling) or GPU waits.
 2. **Thread-Count & Core-Type Sweep (`src/pool.c`, `bench/`)**:
    - Benchmark Qwen4 `tg256` at `-t 4`, `-t 5`, `-t 6`, `-t 8` (and compare `--pin` vs `--no-pin`).
    - Inspect `pool_discover_cpus` (`src/pool.c:158`): on hybrid Arrow Lake, test whether **E-core-only** or **P+E balanced** affinity at `-t 6` saturates ~70 GB/s at much lower voltage/temp than P-core AVX2 turbo!
    - If a lower default thread count or spin count gives ≥95% of peak `tok/s` with ≥10 °C lower steady-state temp, document it and consider exposing an optional `--power-mode` / `--quiet` or tuned default.
 3. **Expected Outcome**:
-   - Immediate **8–15 °C** thermal reduction on CPU TG with <5% tok/s tradeoff (and potentially **faster** sustained TG over long agentic runs by avoiding Arrow Lake PL2 → PL1 thermal throttling!).
+   - Qualify a setting if it retains at least 95% of the neighboring controls' throughput and lowers sustained package temperature by at least 10 °C.
+
+### AC measurements on `38d1cec` (2026-12-09)
+
+Tests used the Arrow Lake laptop on AC in the `performance` profile. The CPU screening command was `lfmolith bench "$MODEL" --pp 0 --tg 256 --depth 128 --reps N --no-gpu`, with `-t` and pinning set per run. The benchmark feeds fixed token IDs and reports median throughput. The historical server figures use a generated text workload. Each candidate ran between controls, with cooldown before each process. Package temperature was sampled every 0.5 seconds. The late-window value is the median of the final 20 seconds. Fan RPM and package energy were unavailable.
+
+At eight pinned threads, the 2,000–50,000-iteration budgets ran at 23.16–23.35 tok/s with late package temperatures of 74–75 °C. Their adjacent controls ran at 23.11–23.37 tok/s and 75 °C. Zero spin ran at 21.91 tok/s and 74 °C, with neighbors at 22.40 and 23.11 tok/s and 75 °C. The screen supports keeping the default spin budget for the thread and affinity sweep.
+
+The thread screen kept the 250,000-iteration budget. The eight-thread pool pinned to six P-cores and two E-cores on this host. For the explicit six-thread masks, `taskset` restricted affinity and `--no-pin` let the scheduler place workers within that mask.
+
+| CPU placement | TG (tok/s) | Late package (°C) | Peak package (°C) |
+|---|---:|---:|---:|
+| 8 pinned, controls | 22.88–24.25 | 74–82 | 87–92 |
+| 4 pinned P-cores | 16.62 | 80 | 101 |
+| 5 pinned P-cores | 19.89 | 84 | 91 |
+| 6 pinned P-cores | 21.92 | 79 | 89 |
+| 6 unpinned | 21.94 | 79 | 91 |
+| 6 E-cores (`6,7,8,10,11,12`) | 14.62 | 76 | 83 |
+| 3 P-cores + 3 E-cores (`0,2,4,6,10,11`) | 19.10 | 84 | 100 |
+
+Every lower-thread setting fell below 95% of its neighboring eight-thread controls. The E-core-only run had the lowest peak, with a 37–38% throughput cost against its two controls.
+
+The sustained comparison encoded the technical monograph prompt from `tools/bench_compare.py` with the Qwen4 reasoning-off template. It used `lfmolith run --ids … --ctx 2048 -n 1600 --temp 0 --top-k 1 --repeat-penalty 1 --no-spec --no-gpu --profile --pin -t 8`. The 118-token prompt and all 1,600 generated token IDs matched across the three runs.
+
+| Run | Spin iterations | Prefill (tok/s) | TG (tok/s) | Decode time (s) | Late package (°C) | Peak package (°C) |
+|---|---:|---:|---:|---:|---:|---:|
+| Control before | 250,000 | 34.6 | 19.39 | 82.5 | 76 | 87 |
+| Candidate | 2,000 | 80.1 | 20.92 | 76.4 | 77 | 88 |
+| Control after | 250,000 | 90.0 | 22.99 | 69.5 | 76 | 92 |
+
+Prefill and decode throughput varied substantially between controls. The 2,000-iteration budget was 1 °C warmer in the final 20 seconds than both controls. The measurements support the existing eight-thread setting and default spin budget for this workload. In the faster sustained control, routed experts took 13.46 ms/token (31.0%), GDN took 11.07 ms/token (25.5%), and the head took 5.86 ms/token (13.5%). The shared expert accounted for 1.70 ms/token (3.9%). Use these observed shares to size the next experiments. [Per-run measurements](bench/20261209_qwen4_tg_thermal_38d1cec.csv)
 
 ---
 
@@ -123,29 +149,26 @@ Even when running on CPU, cutting wasted barriers, L3 cache pollution, and redun
      2. `pool_run(q4_moe_down_job)` (routed `K=8` experts)
      3. `mm_task ts1` (`ffn_gate_shexp` + `ffn_up_shexp`, another `pool_run`)
      4. `mm_task ts2` (`ffn_down_shexp`, another `pool_run`) + `shexp` sigmoid gate add.
-   - That is **4 separate `pool_run` barriers per layer** (`160` barriers/tok) and re-quantizes `cur` separately for `shexp`!
-   - Fix: reuse the already-quantized `x_q8` from routed MoE and execute `shexp` gate/up inside `q4_moe_gu_job` (as virtual expert slot `K`) and `shexp` down + sigmoid gate inside `q4_moe_down_job`!
-   - Eliminates **80 barriers/token** and redundant `x` quantization; 100% lossless (preserve exact FP32 accumulation order).
-2. **3B — Fuse `SiLU` + `Q8_K` Activation Quantization into `q4_moe_gu_job` (`src/ops.c:4447`)**:
-   - Currently `q4_moe_gu_job` writes FP32 `act[k][FF]` and `q4_moe_down_job` reads/quantizes it again across a barrier.
-   - Quantize each expert's 256-element `SiLU(g)*u` slice directly to `Q8_K` (or `Q8_0`) in L1 right inside `q4_moe_gu_job` so `q4_moe_down_job` reads pre-quantized `Q8` activations with zero extra pass.
+   - The CPU routed path already prepares the quantized input for the shared expert. Profile the shared expert's gate/up, activation quantization, and down jobs to measure the remaining barrier cost.
+   - Test running the shared expert in the routed gate/up and down jobs. Preserve the existing quantization formats, routed accumulation order, and final sigmoid-gated addition. Verify parity before attributing any speedup to fewer barriers.
+2. **3B — Routed activation fusion already present (`src/ops.c:4447`)**:
+   - `q4_moe_gu_job` computes `SiLU(g)*u` and quantizes each block directly into the Q8 activation buffer. `q4_moe_down_job` consumes that buffer.
 3. **3C — Non-Temporal Streaming Prefetch (`_MM_HINT_NTA`) for MoE Weights (`src/quant.c`, `src/ops.c`)**:
    - Routed MoE weights (`17.45 GB` total, ~545 MB/tok) have zero temporal reuse within a token, yet standard loads evict hot `gdn` recurrent states (`60 MB` across 30 layers) and `x_q8` activations from L2/L3.
-   - A/B test `_mm_prefetch(..., _MM_HINT_NTA)` (2–4 blocks ahead) in `dot2xN_iq4_xs_q8`, `dot2xN_q4_K_q8`, and `B=1` `q4_moe_gu_job` / `q4_moe_down_job`. Keep ONLY if `LFMX_PROFILE=1` shows a statistically significant win across median-of-5 runs.
+   - A/B test `_mm_prefetch(..., _MM_HINT_NTA)` (2–4 blocks ahead) in `dot2xN_iq4_xs_q8`, `dot2xN_q4_K_q8`, and `B=1` `q4_moe_gu_job` / `q4_moe_down_job`. Use `--profile` to identify the affected operators and require a repeatable throughput win before keeping a change.
 4. **3D — Cut Remaining Per-Layer Barriers in `hc_mix` / `gdn` / `hc_combine` (`src/engine.c`, `src/ops.c`)**:
-   - Profile with `LFMX_PROFILE=1` after 3A–3C; check `hc` and `gdn` ms/tok and merge any back-to-back lightweight elementwise `pool_run` calls that spend more time in barrier sync than compute at `B=1`.
+   - Profile with `--profile` after 3A–3C and check `hc` and `gdn` ms/tok. Merge back-to-back lightweight elementwise `pool_run` calls if profiling shows a material barrier cost at `B=1`.
 
 ---
 
 ## 6. Recommended Execution Order & Acceptance Criteria
 
-1. **Step 1 (Quick Baseline & Track 2 Sweep — ~30 min)**:
-   - Measure current baseline (`354b0c0` or current HEAD): `tg256` `tok/s`, `LFMX_PROFILE=1` breakdown, peak/steady `x86_pkg_temp`, and CPU/GPU freq.
-   - Run Track 2 sweep (`-t 4/6/8`, `LFMX_SPIN_ITERS`). Commit `LFMX_SPIN_ITERS` + any verified default win.
-2. **Step 2 (Track 3A–3C CPU Lossless Wins — ~1–2 hours)**:
-   - Implement & A/B test 3A (`shexp` fusion), 3B (inline `Q8` quant), 3C (`_MM_HINT_NTA`). Keep only verified wins; discard regressions.
+1. **Step 1 (Baseline and Track 2 sweep)**:
+   - `38d1cec` implements `LFMX_SPIN_ITERS`. See the [AC measurements](#ac-measurements-on-38d1cec-2026-12-09) for the spin, thread-count, and affinity results.
+2. **Step 2 (Track 3 CPU optimizations)**:
+   - Profile and A/B test 3A (shared-expert fusion) and 3C (`_MM_HINT_NTA`) independently. Keep verified wins.
 3. **Step 3 (Track 1 GPU `n=1` GEMV Offload — ~2–4 hours)**:
-   - Implement & verify `gemv_q6_k_f16` (LM head) first as a clean warm-up (`tests/test_quant.c` + `LFMX_PROFILE=1` `head` bucket check).
+   - Implement and verify `gemv_q6_k_f16` for the LM head first. Use `tests/test_quant.c` and the `--profile` head bucket.
    - Implement & verify `gemv_iq4_nl_f16_grouped_gu_silu` + `gemv_q4_1_f16_grouped_gu_silu` + `grouped_down_acc` for `moe_exps` + `shexp`.
    - Benchmark full `tg256` (`--gpu-tg` vs `--no-gpu-tg` vs `llama-sycl`) comparing **both `tok/s` AND steady-state `x86_pkg_temp` / fan noise**.
 4. **Final Verification Before Merge**:
