@@ -806,7 +806,7 @@ static chat_block *chat_log_active_tool(chat_log *log) {
 static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
     if (!cs || !cs->r.tty) return;
     chat_renderer *r = &cs->r;
-    if (ui && r->raw) return;
+    if (r->raw || r->st.raw) return;
 
     int prev_cols = r->cols > 0 ? r->cols : 80;
     int cols = streamer_get_terminal_cols();
@@ -993,11 +993,11 @@ static void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             }
             double pp_speed = (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0;
             chat_streamer new_st;
-            streamer_init(&new_st, stdout, 1, 0, r->raw, ui->pp_toks, pp_speed, ui->ctx,
-                          ui_get_pos, &ui->ui_ctx_pos, ui->t1);
-            streamer_set_think_tags(&new_st,
-                                    r->st.think_open ? r->st.think_open : (r->fmt ? r->fmt->think_open : NULL),
-                                    r->st.think_close ? r->st.think_close : (r->fmt ? r->fmt->think_close : NULL));
+            streamer_init_ex(&new_st, stdout, 1, 0, r->raw,
+                             r->st.think_open ? r->st.think_open : (r->fmt ? r->fmt->think_open : NULL),
+                             r->st.think_close ? r->st.think_close : (r->fmt ? r->fmt->think_close : NULL),
+                             ui->pp_toks, pp_speed, ui->ctx,
+                             ui_get_pos, &ui->ui_ctx_pos, ui->t1);
             new_st.disp_mode = r->mode;
             new_st.cols = cols;
             new_st.is_light = r->is_light;
@@ -1286,6 +1286,7 @@ typedef enum {
     CEV_TOOL_PREFILL_BEGIN,
     CEV_TOOL_PREFILL_END,
     CEV_MEMTREE_REWIND,
+    CEV_MEMTREE_MARKER,
     CEV_TURN_DONE
 } chat_ev_type;
 
@@ -1501,9 +1502,10 @@ static void push_ev_tool_done(chat_ev_q *q, int parsed, const tool_call *tc) {
 }
 
 static void push_ev_tool_prefill_begin(chat_ev_q *q, int n_tools,
-                                         const tool_call *tcs, char **resps) {
+                                         const tool_call *tcs, char **resps, int has_mt) {
     chat_ev_node *n = ev_alloc(CEV_TOOL_PREFILL_BEGIN);
     if (!n) return;
+    n->a = has_mt ? 1 : 0;
     n->n_tools = n_tools;
     if (n_tools > 0) {
         n->tools = calloc((size_t)n_tools, sizeof(chat_ev_tool_res));
@@ -1526,7 +1528,8 @@ static void push_ev_tool_prefill_end(chat_ev_q *q, int think, int pp_toks, doubl
 
 static void push_ev_memtree_rewind(chat_ev_q *q, const char *from_path, const char *to_path,
                                    const char *to_ckpt_name, const char *new_path,
-                                   int saved_toks, int ctx_pos) {
+                                   int saved_toks, int ctx_pos,
+                                   const char *raw_turn, int raw_turn_len) {
     chat_ev_node *n = ev_alloc(CEV_MEMTREE_REWIND);
     if (!n) return;
     lfm_sbuf sb;
@@ -1542,7 +1545,18 @@ static void push_ev_memtree_rewind(chat_ev_q *q, const char *from_path, const ch
     }
     n->text = sb.data;
     n->text_len = (int)sb.len;
+    n->text2 = dup_slice(raw_turn, raw_turn_len);
+    n->text2_len = n->text2 ? raw_turn_len : 0;
     n->ctx_pos = ctx_pos;
+    chat_ev_q_push(q, n);
+}
+
+static void push_ev_memtree_marker(chat_ev_q *q, const char *raw_turn, int len, int emit_asst) {
+    chat_ev_node *n = ev_alloc(CEV_MEMTREE_MARKER);
+    if (!n) return;
+    n->text = dup_slice(raw_turn, len);
+    n->text_len = n->text ? len : 0;
+    n->a = emit_asst;
     chat_ev_q_push(q, n);
 }
 
@@ -2029,26 +2043,32 @@ typedef struct {
     lfm_sbuf hdr_buf;
 } ink_hdr_state;
 
-static void format_memtree_turn_prefix(const lfm_chat_fmt *fmt, int think, const char *marker,
-                                       int after_tool_resp, lfm_sbuf *out) {
+static void format_memtree_turn_only(const lfm_chat_fmt *fmt, const char *marker,
+                                     int after_tool_resp, lfm_sbuf *out) {
     if (!fmt || !out) return;
     const char *mk = marker ? marker : "";
     if (fmt->style == LFM_CHAT_INKLING2) {
-        lfm_sbuf_printf(out, "<|message_system|><|content_text|>%s<|end_message|><|message_model|>", mk);
+        lfm_sbuf_printf(out, "<|message_system|><|content_text|>%s<|end_message|>", mk);
     } else if (fmt->style == LFM_CHAT_GEMMA4) {
         if (after_tool_resp) lfm_sbuf_puts(out, "<turn|>\n");
-        lfm_sbuf_printf(out, "<|turn>system\n%s<turn|>\n<|turn>model\n", mk);
-        if (!think) lfm_sbuf_puts(out, "<|channel>thought\n<channel|>");
+        lfm_sbuf_printf(out, "<|turn>system\n%s<turn|>\n", mk);
     } else if (fmt->style == LFM_CHAT_QWEN4) {
         lfm_sbuf_printf(out, "<|im_start|>system\n%s<|im_end|>\n", mk);
-        const char *asst = chat_asst_continue(fmt, think);
-        if (asst) lfm_sbuf_puts(out, asst);
     } else if (fmt->style == LFM_CHAT_QWEN35) {
         lfm_sbuf_printf(out, "<|im_start|>user\n%s\n<|im_end|>\n", mk);
-        const char *asst = chat_asst_continue(fmt, think);
-        if (asst) lfm_sbuf_puts(out, asst);
     } else {
         lfm_sbuf_printf(out, "<|im_start|>system\n%s\n<|im_end|>\n", mk);
+    }
+}
+
+static void format_memtree_turn_prefix(const lfm_chat_fmt *fmt, int think, const char *marker,
+                                       int after_tool_resp, lfm_sbuf *out) {
+    if (!fmt || !out) return;
+    format_memtree_turn_only(fmt, marker, after_tool_resp, out);
+    if (fmt->style == LFM_CHAT_GEMMA4) {
+        lfm_sbuf_puts(out, "<|turn>model\n");
+        if (!think) lfm_sbuf_puts(out, "<|channel>thought\n<channel|>");
+    } else {
         const char *asst = chat_asst_continue(fmt, think);
         if (asst) lfm_sbuf_puts(out, asst);
     }
@@ -2304,14 +2324,20 @@ static int worker_run_initial_prefill(chat_turn_worker_args *w) {
         if (a < 0) return -1;
         char marker[256];
         memtree_format_marker(w->mt, a, NULL, NULL, marker, sizeof marker);
-        lfm_sbuf pfx;
+        lfm_sbuf pfx, raw_mt;
         lfm_sbuf_init(&pfx);
+        lfm_sbuf_init(&raw_mt);
+        format_memtree_turn_only(w->fmt, marker, 0, &raw_mt);
         format_memtree_turn_prefix(w->fmt, w->think, marker, 0, &pfx);
+        if (raw_mt.len > 0) {
+            push_ev_memtree_marker(w->q, raw_mt.data, (int)raw_mt.len, 0);
+        }
         if (pfx.len > 0) {
             const char *seg = pfx.data;
             rc = feed_prompt_progress_w(w->s, w->tk, &seg, 1, w->lg, w->sp, w->cs,
                                         w->abort_flag, w->q, 0);
         }
+        lfm_sbuf_free(&raw_mt);
         lfm_sbuf_free(&pfx);
     }
     return rc;
@@ -2503,8 +2529,13 @@ static void *chat_worker_fn(void *arg) {
                             char *marker = memtree_format_marker_alloc(w->mt, next_node, rw_from, rw_note_alloc);
                             const lfm_memtree_node *nn = memtree_get_node(w->mt, next_node);
                             const char *new_path = nn ? nn->path_id : "";
+                            lfm_sbuf raw_mt;
+                            lfm_sbuf_init(&raw_mt);
+                            format_memtree_turn_only(w->fmt, marker ? marker : "", 0, &raw_mt);
                             push_ev_memtree_rewind(w->q, from_path, to_path, to_ckpt_name,
-                                                   new_path, saved_toks, lfm_session_pos(w->s));
+                                                   new_path, saved_toks, lfm_session_pos(w->s),
+                                                   raw_mt.data, (int)raw_mt.len);
+                            lfm_sbuf_free(&raw_mt);
                             lfm_sbuf pfx;
                             lfm_sbuf_init(&pfx);
                             format_memtree_turn_prefix(w->fmt, w->think, marker ? marker : "", 0, &pfx);
@@ -2590,7 +2621,7 @@ static void *chat_worker_fn(void *arg) {
                 }
 
                 if (trc == 0) {
-                    push_ev_tool_prefill_begin(w->q, n_pending, pending_tcs, pending_res);
+                    push_ev_tool_prefill_begin(w->q, n_pending, pending_tcs, pending_res, w->mt != NULL);
                 }
 
                 lfm_sbuf tr_buf;
@@ -2629,6 +2660,13 @@ static void *chat_worker_fn(void *arg) {
                     } else {
                         char marker[256];
                         memtree_format_marker(w->mt, next_node, NULL, NULL, marker, sizeof marker);
+                        lfm_sbuf raw_mt;
+                        lfm_sbuf_init(&raw_mt);
+                        format_memtree_turn_only(w->fmt, marker, 1, &raw_mt);
+                        if (raw_mt.len > 0) {
+                            push_ev_memtree_marker(w->q, raw_mt.data, (int)raw_mt.len, 1);
+                        }
+                        lfm_sbuf_free(&raw_mt);
                         tr_buf.len = 0;
                         if (tr_buf.data) tr_buf.data[0] = 0;
                         format_memtree_turn_prefix(w->fmt, w->think, marker, 1, &tr_buf);
@@ -2983,106 +3021,95 @@ static void *chat_worker_fn(void *arg) {
     return NULL;
 }
 
-static void ui_emit_raw_tool_chunk(chat_ui_turn_state *ui, const char *s, int len, spec_src_t src) {
+static void ui_raw_account_and_emit(chat_streamer *st, const char *s, int len,
+                                    int tty, const char *sgr_prefix, const char *sgr_suffix) {
     if (!s || len <= 0) return;
-    chat_renderer *r = &ui->cs->r;
-    if (ui->tty) {
-        for (int i = 0; i < len; i++) {
-            if (s[i] == '\n') {
-                r->st.total_lines++;
-                r->st.conv_lines++;
-                line_tracker_push(&r->lines, 40);
+    if (tty && sgr_prefix) fputs(sgr_prefix, stdout);
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n') {
+            if (tty) {
+                fputs("\033[0m\r\n\033[2K", stdout);
+                if (sgr_prefix) fputs(sgr_prefix, stdout);
+            } else {
+                fputc('\n', stdout);
             }
-        }
-        fputs("\033[36m", stdout);
-        if (r->display_spec && src != SPEC_SRC_NONE) {
-            const char *bg = streamer_spec_bg(src, r->is_light, 0);
-            int i = 0;
-            while (i < len) {
-                if (s[i] == '\n') {
-                    fputc('\n', stdout);
-                    i++;
-                    continue;
-                }
-                int j = i + 1;
-                while (j < len && s[j] != '\n') j++;
-                fputs(bg, stdout);
-                fwrite(s + i, 1, (size_t)(j - i), stdout);
-                fputs("\033[49m", stdout);
-                i = j;
+            if (st) {
+                if (st->lt) line_tracker_push(st->lt, st->col);
+                st->total_lines++;
+                st->conv_lines++;
+                st->col = 0;
+                st->at_line_start = 1;
             }
         } else {
-            fwrite(s, 1, (size_t)len, stdout);
+            fputc(s[i], stdout);
+            if (st) {
+                if ((c & 0xc0) != 0x80) st->col++;
+                st->at_line_start = 0;
+            }
         }
-        fputs("\033[0m", stdout);
-        fflush(stdout);
-    } else {
-        for (int i = 0; i < len; i++) {
-            if (s[i] == '\n') { r->st.total_lines++; r->st.conv_lines++; }
-        }
-        fwrite(s, 1, (size_t)len, stdout);
-        fflush(stdout);
     }
+    if (tty && sgr_suffix) fputs(sgr_suffix, stdout);
+}
+
+static void ui_emit_raw_asst_continue(chat_streamer *st, const lfm_chat_fmt *fmt, int think, int tty) {
+    if (!fmt) return;
+    if (fmt->style == LFM_CHAT_GEMMA4) {
+        static const char gm_turn[] = "<|turn>model\n";
+        ui_raw_account_and_emit(st, gm_turn, (int)sizeof(gm_turn) - 1, tty, NULL, NULL);
+        if (think) {
+            const char *topen = fmt->think_open ? fmt->think_open : "<|channel>thought\n";
+            ui_raw_account_and_emit(st, topen, (int)strlen(topen), tty, tty ? "\033[2m" : NULL, NULL);
+        } else {
+            static const char gm_nothink[] = "<|channel>thought\n<channel|>";
+            ui_raw_account_and_emit(st, gm_nothink, (int)sizeof(gm_nothink) - 1, tty, NULL, NULL);
+        }
+        return;
+    }
+    const char *asst = chat_asst_continue(fmt, think);
+    if (!asst) return;
+    if (think && fmt->think_open && fmt->think_open[0]) {
+        const char *tp = strstr(asst, fmt->think_open);
+        if (tp) {
+            int pfx_len = (int)(tp - asst);
+            if (pfx_len > 0) {
+                ui_raw_account_and_emit(st, asst, pfx_len, tty, NULL, NULL);
+            }
+            ui_raw_account_and_emit(st, tp, (int)strlen(tp), tty, tty ? "\033[2m" : NULL, NULL);
+            return;
+        }
+    }
+    ui_raw_account_and_emit(st, asst, (int)strlen(asst), tty, NULL, NULL);
 }
 
 static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_node *ev) {
+    chat_renderer *r = &ui->cs->r;
     const lfm_chat_fmt *fmt = ui->fmt;
-    if (fmt->style == LFM_CHAT_GEMMA4) {
+    if (ui->tty) streamer_clear_footer(&r->st);
+
+    lfm_sbuf tr_buf;
+    lfm_sbuf_init(&tr_buf);
+    if (fmt->style == LFM_CHAT_INKLING2) {
         for (int pi = 0; pi < ev->n_tools; pi++) {
-            fprintf(stdout, "<|tool_response>response:%s{value:<|\"|>%s<|\"|>}<tool_response|>",
-                    ev->tools[pi].tc.func_name ? ev->tools[pi].tc.func_name : "",
-                    ev->tools[pi].resp ? ev->tools[pi].resp : "");
+            lfm_sbuf_printf(&tr_buf, "<|message_tool|>%s<|content_text|>%s<|end_message|>",
+                            ev->tools[pi].tc.func_name ? ev->tools[pi].tc.func_name : "",
+                            ev->tools[pi].resp ? ev->tools[pi].resp : "");
         }
-        if (ui->think) {
-            fputs("\033[2m", stdout);
-            fputs(fmt->think_open, stdout);
-        }
-    } else if (fmt->style == LFM_CHAT_INKLING2) {
-        for (int pi = 0; pi < ev->n_tools; pi++) {
-            fprintf(stdout, "<|message_tool|>%s<|content_text|>%s<|end_message|>",
-                    ev->tools[pi].tc.func_name ? ev->tools[pi].tc.func_name : "",
-                    ev->tools[pi].resp ? ev->tools[pi].resp : "");
-        }
-        fputs("<|message_model|>", stdout);
-    } else if (fmt->style == LFM_CHAT_QWEN35) {
-        fputs("<|im_end|>\n<|im_start|>user\n", stdout);
-        for (int pi = 0; pi < ev->n_tools; pi++) {
-            fputs(pi == 0 ? "<tool_response>\n" : "\n<tool_response>\n", stdout);
-            if (ev->tools[pi].resp) {
-                fputs(ev->tools[pi].resp, stdout);
-                size_t rlen = strlen(ev->tools[pi].resp);
-                if (rlen == 0 || ev->tools[pi].resp[rlen - 1] != '\n') fputc('\n', stdout);
-            }
-            fputs("</tool_response>", stdout);
-        }
-        fputs("<|im_end|>\n", stdout);
-        if (ui->think) fputs("<|im_start|>assistant\n\033[2m<think>\n", stdout);
-        else fputs("<|im_start|>assistant\n<think>\n\n</think>\n\n", stdout);
-    } else if (fmt->style == LFM_CHAT_QWEN4) {
-        for (int pi = 0; pi < ev->n_tools; pi++) {
-            fputs(pi == 0 ? "<|im_end|>\n<|im_start|>tool\n" : "<|im_start|>tool\n", stdout);
-            if (ev->tools[pi].resp) {
-                fputs(ev->tools[pi].resp, stdout);
-                size_t rlen = strlen(ev->tools[pi].resp);
-                if (rlen == 0 || ev->tools[pi].resp[rlen - 1] != '\n') fputc('\n', stdout);
-            }
-            fputs("<|im_end|>\n", stdout);
-        }
-        if (ui->think) fputs("<|im_start|>assistant\n\033[2m<think>", stdout);
-        else fputs("<|im_start|>assistant\n<think></think>", stdout);
     } else {
         for (int pi = 0; pi < ev->n_tools; pi++) {
-            fputs(pi == 0 ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n"
-                          : "<|im_start|>tool\n<tool_response>\n", stdout);
-            if (ev->tools[pi].resp) {
-                fputs(ev->tools[pi].resp, stdout);
-                size_t rlen = strlen(ev->tools[pi].resp);
-                if (rlen == 0 || ev->tools[pi].resp[rlen - 1] != '\n') fputc('\n', stdout);
-            }
-            fputs("</tool_response><|im_end|>\n", stdout);
+            lfm_format_tool_response(&tr_buf, fmt,
+                                     ev->tools[pi].tc.func_name,
+                                     ev->tools[pi].resp, pi, ev->n_tools);
         }
-        if (ui->think) fputs("<|im_start|>assistant\n\033[2m<think>", stdout);
-        else fputs("<|im_start|>assistant\n<think></think>", stdout);
+    }
+    if (tr_buf.len > 0) {
+        ui_raw_account_and_emit(&r->st, tr_buf.data, (int)tr_buf.len,
+                                ui->tty, ui->tty ? "\033[2m" : NULL, ui->tty ? "\033[0m" : NULL);
+    }
+    lfm_sbuf_free(&tr_buf);
+
+    if (!ev->a) {
+        ui_emit_raw_asst_continue(&r->st, fmt, ui->think, ui->tty);
     }
     fflush(stdout);
 }
@@ -3116,10 +3143,13 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
         ui->t0 = ev->d0;
         ui->t1 = ev->d1;
         double pp_speed0 = (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0;
+        if (ui->tty && ui->lf.type == FOOTER_PP && ui->lf.u.pp.drawn) {
+            streamer_clear_footer(&r->st);
+        }
         int init_think = (ui->fmt->style == LFM_CHAT_GEMMA4 || ui->fmt->style == LFM_CHAT_INKLING2) ? 0 : ui->think;
-        streamer_init(&r->st, stdout, ui->tty, init_think, ui->raw, ui->pp_toks, pp_speed0,
-                      ui->ctx, ui_get_pos, &ui->ui_ctx_pos, ui->t1);
-        streamer_set_think_tags(&r->st, ui->fmt->think_open, ui->fmt->think_close);
+        streamer_init_ex(&r->st, stdout, ui->tty, init_think, ui->raw,
+                         ui->fmt->think_open, ui->fmt->think_close,
+                         ui->pp_toks, pp_speed0, ui->ctx, ui_get_pos, &ui->ui_ctx_pos, ui->t1);
         r->st.disp_mode = r->mode;
         r->st.display_spec = r->display_spec;
         r->st.lt = &r->lines;
@@ -3236,10 +3266,7 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
             }
         }
         if (r->st.in_think) {
-            if (r->st.raw || !ui->tty) {
-                fprintf(stdout, "%s\033[0m\n", ui->fmt->think_close);
-                fflush(stdout);
-            }
+            if (r->st.raw && ui->tty) streamer_clear_footer(&r->st);
             streamer_finish_think(&r->st);
         }
         streamer_on_tool_call_start(&r->st);
@@ -3260,7 +3287,10 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
                 streamer_sync_end(&r->st);
             }
         } else {
-            ui_emit_raw_tool_chunk(ui, ev->text, ev->text_len, SPEC_SRC_NONE);
+            streamer_write_raw_tool(&r->st, ev->text, ev->text_len, SPEC_SRC_NONE);
+            if (ui->tty && ui->lf.type == FOOTER_GEN) {
+                live_footer_render(&ui->lf, &r->st);
+            }
         }
         break;
     }
@@ -3287,7 +3317,10 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
                 }
             }
         } else {
-            ui_emit_raw_tool_chunk(ui, ev->text2, ev->text2_len, ev->spec_src);
+            streamer_write_raw_tool(&r->st, ev->text2, ev->text2_len, ev->spec_src);
+            if (ui->tty && ui->lf.type == FOOTER_GEN) {
+                live_footer_render(&ui->lf, &r->st);
+            }
         }
         break;
     }
@@ -3385,10 +3418,31 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
             if (ui->tty && !ui->raw) {
                 chat_renderer_redraw(ui->cs, ui);
             } else {
-                if (ui->tty) fprintf(stdout, "\033[35m%s\033[0m\n", ev->text);
-                else fprintf(stdout, "%s\n", ev->text);
+                if (ui->tty) streamer_clear_footer(&r->st);
+                ui_raw_account_and_emit(&r->st, ev->text, ev->text_len,
+                                        ui->tty, ui->tty ? "\033[35m" : NULL, ui->tty ? "\033[0m" : NULL);
+                ui_raw_account_and_emit(&r->st, "\n", 1, ui->tty, NULL, NULL);
+                if (ev->text2 && ev->text2_len > 0) {
+                    ui_raw_account_and_emit(&r->st, ev->text2, ev->text2_len,
+                                            ui->tty, ui->tty ? "\033[35m" : NULL, ui->tty ? "\033[0m" : NULL);
+                    ui_emit_raw_asst_continue(&r->st, ui->fmt, ui->think, ui->tty);
+                }
                 fflush(stdout);
             }
+        }
+        break;
+    }
+    case CEV_MEMTREE_MARKER: {
+        if ((ui->raw || !ui->tty) && ev->text && ev->text_len > 0) {
+            if (ui->tty && ui->lf.type == FOOTER_PP && ui->lf.u.pp.drawn) {
+                fputs("\r\033[2K", stdout);
+            }
+            ui_raw_account_and_emit(&r->st, ev->text, ev->text_len,
+                                    ui->tty, ui->tty ? "\033[35m" : NULL, ui->tty ? "\033[0m" : NULL);
+            if (ev->a) {
+                ui_emit_raw_asst_continue(&r->st, ui->fmt, ui->think, ui->tty);
+            }
+            fflush(stdout);
         }
         break;
     }
@@ -4226,6 +4280,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             free(line);
             raw = !raw;
             cs.r.raw = raw;
+            cs.r.st.raw = raw;
             if (tty) {
                 char rbuf[64];
                 snprintf(rbuf, sizeof rbuf, "[raw output %s]", raw ? "on" : "off");
@@ -4238,6 +4293,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             free(line);
             raw = val;
             cs.r.raw = raw;
+            cs.r.st.raw = raw;
             if (tty) {
                 char rbuf[64];
                 snprintf(rbuf, sizeof rbuf, "[raw output %s]", raw ? "on" : "off");
