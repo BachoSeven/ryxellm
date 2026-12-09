@@ -2310,7 +2310,7 @@ static int worker_run_initial_prefill(chat_turn_worker_args *w) {
         if (pfx.len > 0) {
             const char *seg = pfx.data;
             rc = feed_prompt_progress_w(w->s, w->tk, &seg, 1, w->lg, w->sp, w->cs,
-                                        w->abort_flag, w->q, w->tty);
+                                        w->abort_flag, w->q, 0);
         }
         lfm_sbuf_free(&pfx);
     }
@@ -2613,7 +2613,7 @@ static void *chat_worker_fn(void *arg) {
                             const char *seg = tr_buf.data;
                             int pos_pp0 = lfm_session_pos(w->s);
                             trc = feed_prompt_progress_w(w->s, w->tk, &seg, 1, w->lg, w->sp, w->cs,
-                                                         w->abort_flag, w->q, w->tty);
+                                                         w->abort_flag, w->q, 0);
                             total_pp_toks += lfm_session_pos(w->s) - pos_pp0;
                         }
                     }
