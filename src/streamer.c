@@ -595,16 +595,30 @@ void streamer_reapply_styles(chat_streamer *st) {
     if (st->in_inline_code || st->in_code_block) fputs(pal.code_style, st->out);
 }
 
+void streamer_clear_footer(chat_streamer *st) {
+    if (!st || !st->tty) return;
+    streamer_sync_begin(st);
+    fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
+    streamer_reapply_styles(st);
+    streamer_sync_end(st);
+}
+
 void streamer_newline(chat_streamer *st) {
     if (st->tty) {
         if (st->is_heading) {
             markdown_palette pal = streamer_get_palette(st->is_light, st->in_think);
-            fputc(' ', st->out);
-            st->col++;
+            if (!st->raw) {
+                fputc(' ', st->out);
+                st->col++;
+            }
             fputs(pal.heading_reset, st->out);
             st->is_heading = 0;
         }
-        fputs("\033[0m\r\n\033[2K\r\n\033[A\r", st->out);
+        if (st->raw) {
+            fputs("\033[0m\r\n\033[2K", st->out);
+        } else {
+            fputs("\033[0m\r\n\033[2K\r\n\033[A\r", st->out);
+        }
         streamer_reapply_styles(st);
     } else {
         fputc('\n', st->out);
@@ -2255,12 +2269,16 @@ void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_po
     tool_renderer_render(tr);
 }
 
-void streamer_init(chat_streamer *st, FILE *out, int tty, int think, int raw, int pp_toks, double pp_speed,
-                                 int ctx, int (*get_pos_fn)(const void *), const void *session_ptr, double t_start) {
+void streamer_init_ex(chat_streamer *st, FILE *out, int tty, int think, int raw,
+                      const char *think_open, const char *think_close,
+                      int pp_toks, double pp_speed, int ctx,
+                      int (*get_pos_fn)(const void *), const void *session_ptr, double t_start) {
     memset(st, 0, sizeof *st);
     st->out = out ? out : stdout;
     st->tty = tty;
     st->raw = raw;
+    st->think_open = think_open;
+    st->think_close = think_close;
     st->is_light = streamer_detect_light_theme();
     st->sync_output = (tty && (st->out == stdout || st->out == stderr)) ? streamer_detect_sync_output() : 0;
     st->cols = streamer_get_terminal_cols();
@@ -2277,10 +2295,21 @@ void streamer_init(chat_streamer *st, FILE *out, int tty, int think, int raw, in
             st->t_think_start = streamer_now();
             if (raw) {
                 const char *topen = streamer_think_open(st);
-                fputs("\r\n\033[A\r\033[2m", st->out);
-                fputs(topen, st->out);
-                st->col = (int)strlen(topen);
-                st->at_line_start = 0;
+                fputs("\r\033[2K\033[2m", st->out);
+                for (const char *q = topen; *q; q++) {
+                    if (*q == '\n') {
+                        if (st->lt) line_tracker_push(st->lt, st->col);
+                        st->total_lines++;
+                        st->conv_lines++;
+                        fputs("\033[0m\r\n\033[2K\033[2m", st->out);
+                        st->col = 0;
+                        st->at_line_start = 1;
+                    } else {
+                        fputc(*q, st->out);
+                        if (((unsigned char)*q & 0xc0) != 0x80) st->col++;
+                        st->at_line_start = 0;
+                    }
+                }
                 streamer_draw_footer(st, 0);
             } else {
                 st->think_len = 0;
@@ -2288,11 +2317,21 @@ void streamer_init(chat_streamer *st, FILE *out, int tty, int think, int raw, in
                 streamer_render_think(st);
             }
         } else {
-            fputs("\r\n\033[A\r", st->out);
+            if (raw) {
+                fputs("\r\033[2K", st->out);
+            } else {
+                fputs("\r\n\033[A\r", st->out);
+            }
             streamer_draw_footer(st, 0);
         }
     }
     md_tail_reset(st);
+}
+
+void streamer_init(chat_streamer *st, FILE *out, int tty, int think, int raw, int pp_toks, double pp_speed,
+                                 int ctx, int (*get_pos_fn)(const void *), const void *session_ptr, double t_start) {
+    streamer_init_ex(st, out, tty, think, raw, NULL, NULL,
+                     pp_toks, pp_speed, ctx, get_pos_fn, session_ptr, t_start);
 }
 
 void streamer_flush_post_think_ws(chat_streamer *st) {
@@ -2381,43 +2420,56 @@ static void streamer_flush_pending_text(chat_streamer *st) {
 void streamer_on_tool_call_start(chat_streamer *st) {
     st->just_finished_think = 0;
     st->n_post_think_ws = 0;
+    memset(&st->raw_tool, 0, sizeof st->raw_tool);
     if (!st->tty) {
-        if (st->in_think) streamer_finish_think(st);
+        if (st->in_think && !st->raw) streamer_finish_think(st);
         return;
     }
     streamer_sync_begin(st);
     if (st->in_think) {
-        streamer_finish_think(st);
+        if (st->raw) {
+            st->in_think = 0;
+            fputs("\033[0m", st->out);
+        } else {
+            streamer_finish_think(st);
+        }
     }
     streamer_flush_pending_text(st);
-    if (st->col > 0 || !st->at_line_start) {
+    if (!st->raw && (st->col > 0 || !st->at_line_start)) {
         streamer_newline(st);
-        if (!st->raw) streamer_newline(st);
+        streamer_newline(st);
     }
-    fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
+    streamer_clear_footer(st);
     md_tail_reset(st);
     streamer_sync_end(st);
 }
 
+/* Contract for --raw mode:
+ * chat_ui emits the raw assistant prefix + think_open once before calling
+ * streamer_on_tool_call_end; this function updates st->in_think, PP stats, and
+ * refreshes the live footer without emitting a duplicate think_open or \r\n\033[A\r. */
 void streamer_on_tool_call_end(chat_streamer *st, int think, int pp_res_toks, double pp_speed) {
     st->pp_toks = pp_res_toks;
     st->pp_speed = pp_speed;
+    if (st->raw) {
+        st->in_think = think ? 1 : 0;
+        st->think_len = 0;
+        st->think_rendered_lines = 0;
+        if (st->in_think) st->t_think_start = streamer_now();
+        if (st->tty) {
+            if (st->in_think) fputs("\033[2m", st->out);
+            streamer_draw_footer(st, st->gen);
+            fflush(st->out);
+        }
+        return;
+    }
     if (st->tty) {
         if (think) {
             st->in_think = 1;
             st->t_think_start = streamer_now();
-            if (st->raw) {
-                const char *topen = streamer_think_open(st);
-                fputs("\r\n\033[A\r\033[2m", st->out);
-                fputs(topen, st->out);
-                st->col = (int)strlen(topen);
-                st->at_line_start = 0;
-                streamer_draw_footer(st, st->gen);
-            } else {
-                st->think_len = 0;
-                st->think_rendered_lines = 0;
-                streamer_render_think(st);
-            }
+            st->think_len = 0;
+            st->think_rendered_lines = 0;
+            streamer_render_think(st);
         } else {
             fputs("\r\n\033[A\r", st->out);
             st->in_think = 0;
@@ -2443,20 +2495,28 @@ void streamer_on_tool_call_end(chat_streamer *st, int think, int pp_res_toks, do
 void streamer_finish(chat_streamer *st) {
     if (st->tty) {
         if (st->in_think) {
-            streamer_finish_think(st);
+            if (st->raw) {
+                st->in_think = 0;
+                fputs("\033[0m", st->out);
+            } else {
+                streamer_finish_think(st);
+            }
         }
         if (st->is_heading) {
-            fputs(" " HEADING_RESET, st->out);
+            if (!st->raw) fputs(" " HEADING_RESET, st->out);
+            else fputs(HEADING_RESET, st->out);
             st->is_heading = 0;
         }
         if (st->in_code_block) {
-            if (st->col > 0) {
+            if (!st->raw && st->col > 0) {
                 if (st->code_line_start) {
                     fputs(streamer_code_style(st), st->out);
                 }
                 while (st->col < st->cols) { fputc(' ', st->out); st->col++; }
                 fputs(CODE_RESET, st->out);
                 streamer_newline(st);
+            } else if (st->raw) {
+                fputs(CODE_RESET, st->out);
             }
             st->in_code_block = 0;
             st->code_line_start = 0;
@@ -2464,6 +2524,7 @@ void streamer_finish(chat_streamer *st) {
             st->code_lang[0] = 0;
         }
         streamer_flush_pending_text(st);
+        if (st->raw) streamer_clear_footer(st);
         if (st->col > 0) {
             if (st->lt) line_tracker_push(st->lt, st->col);
             st->total_lines++;
@@ -2481,7 +2542,7 @@ void streamer_finish(chat_streamer *st) {
             st->total_lines++;
             st->conv_lines++;
         }
-        fputc('\n', st->out);
+        if (!st->raw) fputc('\n', st->out);
     }
     if (st->think_buf) {
         free(st->think_buf);
@@ -2579,9 +2640,19 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                                 st->at_line_start = 0;
                             }
                         } else {
-                            fputs(topen, st->out);
-                            if (strchr(topen, '\n')) streamer_newline(st);
-                            else {
+                            const char *nl = strchr(topen, '\n');
+                            if (nl) {
+                                int pre_nl = (int)(nl - topen);
+                                fwrite(topen, 1, (size_t)pre_nl, st->out);
+                                st->col += pre_nl;
+                                streamer_newline(st);
+                                if (open_len > pre_nl + 1) {
+                                    fputs(nl + 1, st->out);
+                                    st->col += open_len - pre_nl - 1;
+                                    st->at_line_start = 0;
+                                }
+                            } else {
+                                fputs(topen, st->out);
                                 st->col += open_len;
                                 st->at_line_start = 0;
                             }
@@ -2615,7 +2686,12 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                             fputs(tclose, st->out);
                         }
                         if (st->tty) fputs("\033[0m", st->out);
-                        streamer_newline(st);
+                        if (st->raw) {
+                            st->col += close_len;
+                            st->at_line_start = 0;
+                        } else {
+                            streamer_newline(st);
+                        }
                     } else {
                         streamer_finish_think(st);
                     }
@@ -2634,8 +2710,8 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                 }
             }
 
-            /* Strip Inkling-2 framing tags outside thinking */
-            if (!st->in_think && !strcmp(topen, "<|content_thinking|>")) {
+            /* Strip Inkling-2 framing tags outside thinking (only in formatted mode) */
+            if (!st->raw && !st->in_think && !strcmp(topen, "<|content_thinking|>")) {
                 static const char *const ink_tags[4] = {
                     "<|message_model|>", "<|content_text|>", "<|end_message|>", "<|content_model_end_sampling|>"
                 };
@@ -2733,6 +2809,21 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                 }
                 if (hp < end && *hp == ' ') {
                     CLOSE_ACTIVE_BG();
+                    if (st->raw) {
+                        while (p < sp) {
+                            char ws = *p++;
+                            fputc(ws, st->out);
+                            st->col++;
+                        }
+                        st->is_heading = 1;
+                        fputs(pal.heading_style, st->out);
+                        int hlen = (int)((hp + 1) - p);
+                        fwrite(p, 1, (size_t)hlen, st->out);
+                        st->col += hlen;
+                        st->at_line_start = 0;
+                        p = hp + 1;
+                        continue;
+                    }
                     if (sp > p) {
                         md_tail_record_step(st, p, combined_src + (p - combined), (int)(sp - p));
                     }
@@ -2797,6 +2888,35 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                 break;
             }
             CLOSE_ACTIVE_BG();
+            if (st->raw) {
+                int fence_len = (int)(nl - p);
+                fputs(pal.code_style, st->out);
+                fputs("\033[2m", st->out);
+                if (st->display_spec) {
+                    for (int k = 0; k < fence_len; k++) {
+                        spec_src_t cs = (spec_src_t)combined_src[(p - combined) + k];
+                        streamer_update_code_spec_bg(st->out, cs, &active_bg,
+                                                     st->is_light, st->in_think, pal.code_style);
+                        fputc(p[k], st->out);
+                        if ((p[k] & 0xc0) != 0x80) st->col++;
+                    }
+                    active_bg = SPEC_SRC_NONE;
+                } else {
+                    fwrite(p, 1, (size_t)fence_len, st->out);
+                    for (int k = 0; k < fence_len; k++) {
+                        if ((p[k] & 0xc0) != 0x80) st->col++;
+                    }
+                }
+                fputs("\033[22m", st->out);
+                fputs(pal.code_reset, st->out);
+                streamer_newline(st);
+                p = nl + 1;
+                st->in_code_block = 1;
+                st->code_line_start = 1;
+                st->is_first_code_line = 0;
+                emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
+                continue;
+            }
             int lang_len = (int)(nl - (p + 3));
             while (lang_len > 0 && isspace((unsigned char)p[3 + lang_len - 1])) lang_len--;
             if (lang_len >= (int)sizeof(st->code_lang)) lang_len = (int)sizeof(st->code_lang) - 1;
@@ -2825,6 +2945,48 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
 
         /* Code block end: ``` */
         if (st->in_code_block && !strncmp(p, "```", 3)) {
+            if (st->raw) {
+                const char *nl = memchr(p + 3, '\n', (size_t)(end - (p + 3)));
+                int has_nl = (nl != NULL);
+                const char *fence_end = has_nl ? nl : end;
+                int fence_len = (int)(fence_end - p);
+                if (st->code_line_start) {
+                    fputs(pal.code_style, st->out);
+                    st->code_line_start = 0;
+                }
+                fputs("\033[2m", st->out);
+                if (st->display_spec) {
+                    for (int k = 0; k < fence_len; k++) {
+                        spec_src_t cs = (spec_src_t)combined_src[(p - combined) + k];
+                        streamer_update_code_spec_bg(st->out, cs, &active_bg,
+                                                     st->is_light, st->in_think, pal.code_style);
+                        fputc(p[k], st->out);
+                        if ((p[k] & 0xc0) != 0x80) st->col++;
+                    }
+                    active_bg = SPEC_SRC_NONE;
+                } else {
+                    fwrite(p, 1, (size_t)fence_len, st->out);
+                    for (int k = 0; k < fence_len; k++) {
+                        if ((p[k] & 0xc0) != 0x80) st->col++;
+                    }
+                }
+                fputs("\033[22m", st->out);
+                fputs(pal.code_reset, st->out);
+                st->in_code_block = 0;
+                st->code_line_start = 0;
+                st->is_first_code_line = 0;
+                st->code_lang[0] = 0;
+                p = fence_end;
+                if (has_nl) {
+                    p++;
+                    streamer_newline(st);
+                } else {
+                    st->at_line_start = 0;
+                    streamer_reapply_styles(st);
+                }
+                emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
+                continue;
+            }
             p += 3;
             while (p < end && *p != '\n') p++;
             if (p < end && *p == '\n') p++;
@@ -2858,8 +3020,27 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
             } else {
                 active_bg = SPEC_SRC_NONE;
             }
-            p++;
             st->in_inline_code = !st->in_inline_code;
+            if (st->raw) {
+                if (st->in_inline_code) fputs(pal.code_style, st->out);
+                if (st->display_spec) {
+                    spec_src_t cs = (spec_src_t)combined_src[p - combined];
+                    streamer_update_code_spec_bg(st->out, cs, &active_bg,
+                                                 st->is_light, st->in_think, pal.code_style);
+                }
+                fputc('`', st->out);
+                st->col++;
+                st->at_line_start = 0;
+                if (!st->in_inline_code) {
+                    active_bg = SPEC_SRC_NONE;
+                    fputs(pal.code_reset, st->out);
+                    streamer_reapply_styles(st);
+                }
+                p++;
+                emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
+                continue;
+            }
+            p++;
             if (st->in_inline_code) {
                 fputs(pal.code_style, st->out);
             } else {
@@ -2875,7 +3056,7 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
         if (st->in_code_block) {
             if (st->code_line_start) {
                 fputs(pal.code_style, st->out);
-                st->col = 0;
+                if (!st->raw) st->col = 0;
                 st->code_line_start = 0;
                 active_bg = SPEC_SRC_NONE;
             }
@@ -2886,13 +3067,13 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                     fputs(pal.code_style, st->out);
                     active_bg = SPEC_SRC_NONE;
                 }
-                fputs("\033[K", st->out);
+                if (!st->raw) fputs("\033[K", st->out);
                 fputs(pal.code_reset, st->out);
                 streamer_newline(st);
                 st->code_line_start = 1;
                 st->at_line_start = 1;
             } else {
-                if (st->col >= st->cols - 1) {
+                if (!st->raw && st->col >= st->cols - 1) {
                     if (active_bg != SPEC_SRC_NONE) {
                         fputs(pal.code_style, st->out);
                         active_bg = SPEC_SRC_NONE;
@@ -2926,7 +3107,7 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
                 fputs(pal.code_reset, st->out);
                 streamer_newline(st);
             } else {
-                if (st->col >= st->cols - 2) {
+                if (!st->raw && st->col >= st->cols - 2) {
                     active_bg = SPEC_SRC_NONE;
                     fputs(pal.code_reset, st->out);
                     streamer_newline(st);
@@ -2947,8 +3128,26 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
 
         /* Bold: ** */
         if (!strncmp(p, "**", 2)) {
-            p += 2;
             st->is_bold = !st->is_bold;
+            if (st->raw) {
+                if (st->is_bold) fputs(pal.bold_style, st->out);
+                if (st->display_spec && !st->is_heading) {
+                    streamer_emit_raw_with_spec_bg(st, "**", combined_src + (p - combined), 2, st->in_think);
+                } else {
+                    fwrite("**", 1, 2, st->out);
+                }
+                st->col += 2;
+                st->at_line_start = 0;
+                if (!st->is_bold) {
+                    CLOSE_ACTIVE_BG();
+                    fputs(pal.bold_reset, st->out);
+                    streamer_reapply_styles(st);
+                }
+                p += 2;
+                emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
+                continue;
+            }
+            p += 2;
             if (st->is_bold) fputs(pal.bold_style, st->out);
             else {
                 CLOSE_ACTIVE_BG();
@@ -2961,7 +3160,7 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
         }
 
         /* Bullet at line start: * item */
-        if (st->at_line_start && (end - p >= 2) && p[0] == '*' && p[1] == ' ') {
+        if (!st->raw && st->at_line_start && (end - p >= 2) && p[0] == '*' && p[1] == ' ') {
             if (st->display_spec && !st->is_heading) {
                 spec_src_t cs = (spec_src_t)combined_src[p - combined];
                 if (cs != active_bg) {
@@ -2981,10 +3180,26 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
             continue;
         }
 
-        /* Italic: * or _ (avoid matching inside snake_case identifiers) */
-        if (*p == '*' || (*p == '_' && !(p > combined && isalnum((unsigned char)*(p - 1)) && p + 1 < end && isalnum((unsigned char)*(p + 1))))) {
-            p++;
+        /* Italic: * or _ (avoid matching inside snake_case identifiers or raw '* item' bullets) */
+        if (!(st->raw && st->at_line_start && (end - p >= 2) && p[0] == '*' && p[1] == ' ') &&
+            (*p == '*' || (*p == '_' && !(p > combined && isalnum((unsigned char)*(p - 1)) && p + 1 < end && isalnum((unsigned char)*(p + 1)))))) {
             st->is_italic = !st->is_italic;
+            if (st->raw) {
+                char ic = *p;
+                if (st->is_italic) fputs(pal.italic_style, st->out);
+                if (st->display_spec && !st->is_heading) {
+                    streamer_emit_raw_with_spec_bg(st, &ic, combined_src + (p - combined), 1, st->in_think);
+                } else {
+                    fputc(ic, st->out);
+                }
+                st->col++;
+                st->at_line_start = 0;
+                if (!st->is_italic) fputs(pal.italic_reset, st->out);
+                p++;
+                emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
+                continue;
+            }
+            p++;
             if (st->is_italic) fputs(pal.italic_style, st->out);
             else fputs(pal.italic_reset, st->out);
             emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
@@ -2992,8 +3207,8 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
             continue;
         }
 
-        /* Word soft-wrapping on whitespace */
-        if (*p == ' ' || *p == '\t') {
+        /* Word soft-wrapping on whitespace (disabled in --raw mode for 1-to-1 verbatim fidelity) */
+        if (!st->raw && (*p == ' ' || *p == '\t')) {
             const char *w = p + 1;
             int wlen = 0;
             while (w < end && *w != ' ' && *w != '\t' && *w != '\n' && *w != '*' && *w != '`') {
@@ -3016,7 +3231,8 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
             CLOSE_ACTIVE_BG();
             p++;
             if (st->is_heading) {
-                fputs(" " HEADING_RESET, st->out);
+                if (st->raw) fputs(pal.heading_reset, st->out);
+                else fputs(" " HEADING_RESET, st->out);
                 st->is_heading = 0;
             }
             streamer_newline(st);
@@ -3039,7 +3255,7 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
             CLOSE_ACTIVE_BG();
         }
         char c = *p++;
-        if (st->col >= st->cols - 2) {
+        if (!st->raw && st->col >= st->cols - 2) {
             CLOSE_ACTIVE_BG();
             streamer_newline(st);
             st->at_line_start = 0;
@@ -3065,5 +3281,131 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
 
 void streamer_write(chat_streamer *st, const char *raw_buf, int raw_len) {
     streamer_write_ex(st, raw_buf, raw_len, SPEC_SRC_NONE);
+}
+
+static const char *raw_tool_fg_for_state(const raw_tool_state *rt) {
+    if (rt->in_tag) {
+        return rt->in_func_name ? "\033[1;36m" : "\033[36m";
+    }
+    if (rt->in_param_val) {
+        return (rt->is_rewind_func && rt->is_note_param) ? "\033[35m" : "\033[32m";
+    }
+    return "\033[39;22m";
+}
+
+void streamer_write_raw_tool(chat_streamer *st, const char *s, int len, spec_src_t src) {
+    if (!st || !s || len <= 0) return;
+    if (!st->tty) {
+        for (int i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)s[i];
+            if (c == '\n') {
+                if (st->lt) line_tracker_push(st->lt, st->col);
+                st->total_lines++;
+                st->conv_lines++;
+                st->col = 0;
+                st->at_line_start = 1;
+            } else {
+                if ((c & 0xc0) != 0x80) st->col++;
+                st->at_line_start = 0;
+            }
+        }
+        fwrite(s, 1, (size_t)len, st->out);
+        return;
+    }
+
+    streamer_update_cols(st);
+    streamer_sync_begin(st);
+    fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
+
+    raw_tool_state *rt = &st->raw_tool;
+    const char *cur_fg = NULL;
+    int bg_on = 0;
+
+    for (int i = 0; i < len; i++) {
+        char ch = s[i];
+        if (ch == '\n') {
+            fputs("\033[0m\r\n\033[2K", st->out);
+            if (st->lt) line_tracker_push(st->lt, st->col);
+            st->total_lines++;
+            st->conv_lines++;
+            st->col = 0;
+            st->at_line_start = 1;
+            cur_fg = NULL;
+            bg_on = 0;
+            continue;
+        }
+
+        const char *want_fg = NULL;
+        int close_tag_after = 0;
+        if (!rt->in_tag) {
+            if (ch == '<') {
+                rt->in_tag = 1;
+                rt->in_func_name = 0;
+                rt->in_param_name = 0;
+                rt->tag_len = 0;
+                want_fg = "\033[36m";
+            } else {
+                want_fg = raw_tool_fg_for_state(rt);
+            }
+        } else {
+            if (ch == '>') {
+                want_fg = "\033[22;36m";
+                close_tag_after = 1;
+            } else if (ch == '=' && !rt->in_func_name && !rt->in_param_name) {
+                want_fg = "\033[36m";
+                if (rt->tag_len == 8 && memcmp(rt->tag_buf, "function", 8) == 0) {
+                    rt->in_func_name = 1;
+                    rt->tag_len = 0;
+                } else if (rt->tag_len == 9 && memcmp(rt->tag_buf, "parameter", 9) == 0) {
+                    rt->in_param_name = 1;
+                    rt->tag_len = 0;
+                } else if (rt->tag_len < (int)sizeof(rt->tag_buf) - 1) {
+                    rt->tag_buf[rt->tag_len++] = ch;
+                }
+            } else {
+                if (rt->tag_len < (int)sizeof(rt->tag_buf) - 1) {
+                    rt->tag_buf[rt->tag_len++] = ch;
+                }
+                want_fg = raw_tool_fg_for_state(rt);
+            }
+        }
+
+        if (!cur_fg || strcmp(cur_fg, want_fg) != 0) {
+            fputs(want_fg, st->out);
+            cur_fg = want_fg;
+        }
+        if (st->display_spec && src != SPEC_SRC_NONE && !bg_on) {
+            fputs(streamer_spec_bg(src, st->is_light, st->in_think), st->out);
+            bg_on = 1;
+        }
+        fputc(ch, st->out);
+        if (((unsigned char)ch & 0xc0) != 0x80) st->col++;
+        st->at_line_start = 0;
+
+        if (close_tag_after) {
+            if (rt->in_func_name) {
+                rt->is_rewind_func = (rt->tag_len == 6 && memcmp(rt->tag_buf, "rewind", 6) == 0);
+            } else if (rt->in_param_name) {
+                rt->is_note_param = (rt->tag_len == 4 && memcmp(rt->tag_buf, "note", 4) == 0);
+                rt->in_param_val = 1;
+            } else if (rt->tag_len >= 10 && memcmp(rt->tag_buf, "/parameter", 10) == 0) {
+                rt->in_param_val = 0;
+                rt->is_note_param = 0;
+            } else if ((rt->tag_len >= 9 && memcmp(rt->tag_buf, "/function", 9) == 0) ||
+                       (rt->tag_len >= 10 && memcmp(rt->tag_buf, "/tool_call", 10) == 0)) {
+                rt->is_rewind_func = 0;
+                rt->is_note_param = 0;
+                rt->in_param_val = 0;
+            }
+            rt->in_tag = 0;
+            rt->in_func_name = 0;
+            rt->in_param_name = 0;
+            rt->tag_len = 0;
+        }
+    }
+
+    fputs("\033[0m", st->out);
+    streamer_reapply_styles(st);
+    streamer_sync_end(st);
 }
 

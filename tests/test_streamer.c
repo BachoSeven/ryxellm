@@ -2549,13 +2549,12 @@ static void test_think_close_no_newline_before_heading(void) {
     fclose(mem);
     free(buf);
 
-    /* Also verify raw TTY mode clears dim (\033[0m) and inserts a newline before heading */
+    /* Also verify raw TTY mode clears dim (\033[0m) without inserting a synthetic newline before heading */
     buf = NULL;
     sz = 0;
     mem = open_memstream(&buf, &sz);
     CHECK(mem != NULL);
-    streamer_init(&st, mem, 1, 1, 1, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
-    streamer_set_think_tags(&st, fmt.think_open, fmt.think_close);
+    streamer_init_ex(&st, mem, 1, 1, 1, fmt.think_open, fmt.think_close, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     streamer_write(&st, s, (int)strlen(s));
     CHECK(st.in_think == 0);
     streamer_finish(&st);
@@ -2564,7 +2563,7 @@ static void test_think_close_no_newline_before_heading(void) {
     const char *hd_raw = strstr(buf, "# Project Overview: lfmolith");
     CHECK(tc != NULL && hd_raw != NULL && hd_raw > tc);
     const char *nl = strchr(tc, '\n');
-    CHECK(nl != NULL && nl < hd_raw);
+    CHECK(nl == NULL || nl > hd_raw);
     fclose(mem);
     free(buf);
 }
@@ -2686,6 +2685,413 @@ static void test_rewind_tool_rendering(void) {
     tool_call_free(&tc);
 }
 
+/* =========================================================================
+ * Deterministic VT100/ANSI screen-grid emulator & --raw overlay test suite
+ * ========================================================================= */
+#define VT_MAX_ROWS 64
+#define VT_MAX_COLS 160
+
+enum {
+    VT_BOLD       = 1 << 0,
+    VT_DIM        = 1 << 1,
+    VT_ITALIC     = 1 << 2,
+    VT_FG_GREEN   = 1 << 3,
+    VT_FG_MAGENTA = 1 << 4,
+    VT_FG_CYAN    = 1 << 5,
+    VT_FG_RGB     = 1 << 6,
+    VT_BG         = 1 << 7,
+};
+
+typedef struct {
+    char ch;
+    uint32_t attr;
+} vt_cell;
+
+typedef struct {
+    int rows, cols;
+    int r, c;
+    int sr, sc;
+    uint32_t cur_attr;
+    vt_cell cells[VT_MAX_ROWS][VT_MAX_COLS];
+} vt_screen;
+
+static void vt_screen_init(vt_screen *vt, int rows, int cols) {
+    memset(vt, 0, sizeof *vt);
+    vt->rows = rows < VT_MAX_ROWS ? rows : VT_MAX_ROWS;
+    vt->cols = cols < VT_MAX_COLS ? cols : VT_MAX_COLS;
+    for (int r = 0; r < vt->rows; r++)
+        for (int c = 0; c < vt->cols; c++)
+            vt->cells[r][c].ch = ' ';
+}
+
+static void vt_scroll_up(vt_screen *vt) {
+    for (int r = 1; r < vt->rows; r++)
+        memcpy(vt->cells[r - 1], vt->cells[r], sizeof(vt->cells[0]));
+    for (int c = 0; c < vt->cols; c++) {
+        vt->cells[vt->rows - 1][c].ch = ' ';
+        vt->cells[vt->rows - 1][c].attr = 0;
+    }
+}
+
+static void vt_apply_sgr(vt_screen *vt, const int *p, int n) {
+    if (n == 0) { vt->cur_attr = 0; return; }
+    for (int i = 0; i < n; i++) {
+        int v = p[i];
+        if (v == 0) vt->cur_attr = 0;
+        else if (v == 1) vt->cur_attr |= VT_BOLD;
+        else if (v == 2) vt->cur_attr |= VT_DIM;
+        else if (v == 3) vt->cur_attr |= VT_ITALIC;
+        else if (v == 22) vt->cur_attr &= ~(uint32_t)(VT_BOLD | VT_DIM);
+        else if (v == 23) vt->cur_attr &= ~(uint32_t)VT_ITALIC;
+        else if (v == 32) { vt->cur_attr &= ~(uint32_t)(VT_FG_MAGENTA | VT_FG_CYAN | VT_FG_RGB); vt->cur_attr |= VT_FG_GREEN; }
+        else if (v == 35) { vt->cur_attr &= ~(uint32_t)(VT_FG_GREEN | VT_FG_CYAN | VT_FG_RGB); vt->cur_attr |= VT_FG_MAGENTA; }
+        else if (v == 36) { vt->cur_attr &= ~(uint32_t)(VT_FG_GREEN | VT_FG_MAGENTA | VT_FG_RGB); vt->cur_attr |= VT_FG_CYAN; }
+        else if (v == 39) vt->cur_attr &= ~(uint32_t)(VT_FG_GREEN | VT_FG_MAGENTA | VT_FG_CYAN | VT_FG_RGB);
+        else if (v == 49) vt->cur_attr &= ~(uint32_t)VT_BG;
+        else if (v == 38 && i + 4 < n && p[i + 1] == 2) {
+            vt->cur_attr &= ~(uint32_t)(VT_FG_GREEN | VT_FG_MAGENTA | VT_FG_CYAN);
+            vt->cur_attr |= VT_FG_RGB;
+            i += 4;
+        } else if (v == 48 && i + 4 < n && p[i + 1] == 2) {
+            vt->cur_attr |= VT_BG;
+            i += 4;
+        }
+    }
+}
+
+static void vt_screen_feed(vt_screen *vt, const char *s, size_t len) {
+    for (size_t i = 0; i < len; ) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '\033' && i + 1 < len) {
+            if (s[i + 1] == '7') { vt->sr = vt->r; vt->sc = vt->c; i += 2; continue; }
+            if (s[i + 1] == '8') { vt->r = vt->sr; vt->c = vt->sc; i += 2; continue; }
+            if (s[i + 1] == ']') {
+                i += 2;
+                while (i < len && s[i] != '\007') i++;
+                if (i < len) i++;
+                continue;
+            }
+            if (s[i + 1] == '[') {
+                i += 2;
+                int priv = (i < len && s[i] == '?') ? (i++, 1) : 0;
+                int params[16] = {0}, np = 0, cur = 0, has_d = 0;
+                while (i < len && ((s[i] >= '0' && s[i] <= '9') || s[i] == ';')) {
+                    if (s[i] == ';') {
+                        if (np < 16) params[np++] = cur;
+                        cur = 0; has_d = 0;
+                    } else {
+                        cur = cur * 10 + (s[i] - '0');
+                        has_d = 1;
+                    }
+                    i++;
+                }
+                if (has_d && np < 16) params[np++] = cur;
+                char cmd = (i < len) ? s[i++] : 0;
+                if (priv) continue;
+                if (cmd == 'm') vt_apply_sgr(vt, params, np);
+                else if (cmd == 'A') {
+                    int n = (np > 0 && params[0] > 0) ? params[0] : 1;
+                    vt->r = (vt->r - n >= 0) ? (vt->r - n) : 0;
+                } else if (cmd == 'K') {
+                    int mode = np > 0 ? params[0] : 0;
+                    int c0 = (mode == 0) ? vt->c : 0;
+                    int c1 = (mode == 1) ? (vt->c + 1) : vt->cols;
+                    for (int c = c0; c < c1 && c < vt->cols; c++) {
+                        vt->cells[vt->r][c].ch = ' ';
+                        vt->cells[vt->r][c].attr = 0;
+                    }
+                } else if (cmd == 'J') {
+                    int mode = np > 0 ? params[0] : 0;
+                    int r0 = (mode == 2) ? 0 : vt->r;
+                    for (int r = r0; r < vt->rows; r++) {
+                        int c0 = (r == vt->r && mode == 0) ? vt->c : 0;
+                        for (int c = c0; c < vt->cols; c++) {
+                            vt->cells[r][c].ch = ' ';
+                            vt->cells[r][c].attr = 0;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        i++;
+        if (ch == '\r') { vt->c = 0; continue; }
+        if (ch == '\n') {
+            if (vt->r + 1 < vt->rows) vt->r++;
+            else vt_scroll_up(vt);
+            continue;
+        }
+        if (vt->c >= vt->cols) {
+            vt->c = 0;
+            if (vt->r + 1 < vt->rows) vt->r++;
+            else vt_scroll_up(vt);
+        }
+        vt->cells[vt->r][vt->c].ch = (char)ch;
+        vt->cells[vt->r][vt->c].attr = vt->cur_attr;
+        vt->c++;
+    }
+}
+
+static void vt_row_text(const vt_screen *vt, int r, char *out, size_t cap) {
+    int end = vt->cols;
+    while (end > 0 && vt->cells[r][end - 1].ch == ' ') end--;
+    size_t n = (size_t)end < cap - 1 ? (size_t)end : cap - 1;
+    for (size_t c = 0; c < n; c++) out[c] = vt->cells[r][c].ch;
+    out[n] = 0;
+}
+
+static int vt_find_substr(const vt_screen *vt, const char *needle, int *out_r, int *out_c) {
+    char rowbuf[VT_MAX_COLS + 1];
+    for (int r = 0; r < vt->rows; r++) {
+        vt_row_text(vt, r, rowbuf, sizeof rowbuf);
+        const char *hit = strstr(rowbuf, needle);
+        if (hit) {
+            if (out_r) *out_r = r;
+            if (out_c) *out_c = (int)(hit - rowbuf);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t vt_extract_text(const vt_screen *vt, char *out, size_t cap) {
+    int last_row = -1;
+    for (int r = 0; r < vt->rows; r++) {
+        for (int c = 0; c < vt->cols; c++) {
+            if (vt->cells[r][c].ch != ' ') {
+                last_row = r;
+                break;
+            }
+        }
+    }
+    size_t j = 0;
+    for (int r = 0; r <= last_row; r++) {
+        int last_col = -1;
+        for (int c = 0; c < vt->cols; c++) {
+            if (vt->cells[r][c].ch != ' ') last_col = c;
+        }
+        for (int c = 0; c <= last_col && j + 1 < cap; c++) {
+            out[j++] = vt->cells[r][c].ch;
+        }
+        if (j + 1 < cap) out[j++] = '\n';
+    }
+    out[j] = '\0';
+    return j;
+}
+
+static void test_raw_overlay_verbatim_fidelity(void) {
+    const char *input =
+        "# H1\n"
+        "## H2\n"
+        "### Section\n"
+        "Text with **bold**, *italic*, and `inline`.\n"
+        "* bullet item\n"
+        "```c\n"
+        "int x = 1;\n"
+        "```\n";
+    size_t in_len = strlen(input);
+
+    for (int chunk = 1; chunk <= 3; chunk++) {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        CHECK(mem != NULL);
+
+        chat_streamer st;
+        streamer_init_ex(&st, mem, 1, 0, 1, NULL, NULL, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+        st.cols = 80;
+        for (size_t off = 0; off < in_len; off += (size_t)chunk) {
+            int n = (int)((off + (size_t)chunk <= in_len) ? (size_t)chunk : (in_len - off));
+            streamer_write(&st, input + off, n);
+        }
+        streamer_finish(&st);
+        fflush(mem);
+
+        vt_screen vt;
+        vt_screen_init(&vt, 24, 80);
+        vt_screen_feed(&vt, buf, sz);
+
+        char stripped[2048];
+        vt_extract_text(&vt, stripped, sizeof stripped);
+        CHECK(strcmp(stripped, input) == 0);
+
+        int r = 0, c = 0;
+        CHECK(vt_find_substr(&vt, "### Section", &r, &c));
+        CHECK((vt.cells[r][c].attr & (VT_BOLD | VT_BG)) == (VT_BOLD | VT_BG));
+
+        CHECK(vt_find_substr(&vt, "**bold**", &r, &c));
+        CHECK((vt.cells[r][c + 2].attr & VT_BOLD) != 0);
+
+        CHECK(vt_find_substr(&vt, "*italic*", &r, &c));
+        CHECK((vt.cells[r][c + 1].attr & VT_ITALIC) != 0);
+
+        CHECK(vt_find_substr(&vt, "`inline`", &r, &c));
+        CHECK((vt.cells[r][c + 1].attr & VT_BG) != 0);
+
+        CHECK(vt_find_substr(&vt, "```c", &r, &c));
+        CHECK((vt.cells[r][c].attr & (VT_DIM | VT_BG)) == (VT_DIM | VT_BG));
+
+        CHECK(vt_find_substr(&vt, "int x = 1;", &r, &c));
+        CHECK((vt.cells[r][c].attr & VT_BG) != 0);
+
+        CHECK(vt_find_substr(&vt, "* bullet item", &r, &c));
+
+        fclose(mem);
+        free(buf);
+    }
+}
+
+static void test_raw_think_tags_all_styles(void) {
+    int fmts[3] = { LFM_CHAT_QWEN4, LFM_CHAT_GEMMA4, LFM_CHAT_INKLING2 };
+    for (int fi = 0; fi < 3; fi++) {
+        lfm_chat_fmt fmt;
+        tools_get_chat_fmt(fmts[fi], &fmt);
+
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        CHECK(mem != NULL);
+        chat_streamer st;
+        streamer_init_ex(&st, mem, 1, 1, 1, fmt.think_open, fmt.think_close,
+                         10, 100.0, 500, mock_session_pos, NULL, 0.0);
+        CHECK(st.in_think == 1);
+
+        const char *body = "reasoning line\n";
+        streamer_write(&st, body, (int)strlen(body));
+        streamer_write(&st, fmt.think_close, (int)strlen(fmt.think_close));
+        CHECK(st.in_think == 0);
+        streamer_write(&st, "Answer\n", 7);
+        streamer_finish(&st);
+        fflush(mem);
+
+        vt_screen vt;
+        vt_screen_init(&vt, 24, 80);
+        vt_screen_feed(&vt, buf, sz);
+
+        char expected[512];
+        snprintf(expected, sizeof expected, "%s%s%sAnswer\n", fmt.think_open, body, fmt.think_close);
+        char stripped[512];
+        vt_extract_text(&vt, stripped, sizeof stripped);
+        CHECK(strcmp(stripped, expected) == 0);
+
+        int r = 0, c = 0;
+        CHECK(vt_find_substr(&vt, "reasoning line", &r, &c));
+        CHECK((vt.cells[r][c].attr & VT_DIM) != 0);
+        CHECK(vt_find_substr(&vt, "Answer", &r, &c));
+        CHECK((vt.cells[r][c].attr & VT_DIM) == 0);
+
+        fclose(mem);
+        free(buf);
+    }
+}
+
+static void test_raw_tool_write_streaming_and_colors(void) {
+    const char *tc =
+        "<tool_call><function=rewind><parameter=target>1</parameter>"
+        "<parameter=note>exact facts</parameter></function></tool_call>\n";
+    size_t tc_len = strlen(tc);
+
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init_ex(&st, mem, 1, 0, 1, NULL, NULL, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    streamer_on_tool_call_start(&st);
+    for (size_t i = 0; i < tc_len; i += 2) {
+        int n = (i + 2 <= tc_len) ? 2 : (int)(tc_len - i);
+        streamer_write_raw_tool(&st, tc + i, n, SPEC_SRC_NONE);
+    }
+    streamer_finish(&st);
+    fflush(mem);
+
+    vt_screen vt;
+    vt_screen_init(&vt, 24, 160);
+    vt_screen_feed(&vt, buf, sz);
+
+    char stripped[512];
+    vt_extract_text(&vt, stripped, sizeof stripped);
+    CHECK(strcmp(stripped, tc) == 0);
+
+    int r = 0, c = 0;
+    CHECK(vt_find_substr(&vt, "<tool_call>", &r, &c));
+    CHECK((vt.cells[r][c].attr & VT_FG_CYAN) != 0);
+    CHECK(vt_find_substr(&vt, "rewind", &r, &c));
+    CHECK((vt.cells[r][c].attr & (VT_BOLD | VT_FG_CYAN)) == (VT_BOLD | VT_FG_CYAN));
+    CHECK(vt_find_substr(&vt, ">1<", &r, &c));
+    CHECK((vt.cells[r][c + 1].attr & VT_FG_GREEN) != 0);
+    CHECK(vt_find_substr(&vt, "exact facts", &r, &c));
+    CHECK((vt.cells[r][c].attr & VT_FG_MAGENTA) != 0);
+    CHECK(!vt_find_substr(&vt, "[tg", NULL, NULL));
+    CHECK(!vt_find_substr(&vt, "[pp", NULL, NULL));
+
+    fclose(mem);
+    free(buf);
+}
+
+static void test_raw_zero_ghost_footers_on_vt_screen(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init_ex(&st, mem, 1, 0, 1, NULL, NULL, 32, 1000.0, 4096, mock_session_pos, NULL, streamer_now() - 0.5);
+    st.cols = 40;
+    const char *long_line = "This is a wrapped line that exceeds forty columns easily in the terminal.\n";
+    streamer_write(&st, long_line, (int)strlen(long_line));
+    streamer_draw_footer(&st, 12);
+
+    streamer_on_tool_call_start(&st);
+    const char *tc = "<tool_call><function=read_file><parameter=path>README.md</parameter></function></tool_call>\n";
+    streamer_write_raw_tool(&st, tc, (int)strlen(tc), SPEC_SRC_NONE);
+    streamer_draw_footer(&st, 24);
+    streamer_clear_footer(&st);
+
+    fputs("<tool_response>ok</tool_response>\n", mem);
+    streamer_on_tool_call_end(&st, 0, 64, 1500.0);
+    streamer_write(&st, "Done.\n", 6);
+    streamer_finish(&st);
+    fflush(mem);
+
+    vt_screen vt;
+    vt_screen_init(&vt, 24, 40);
+    vt_screen_feed(&vt, buf, sz);
+
+    CHECK(!vt_find_substr(&vt, "[tg", NULL, NULL));
+    CHECK(!vt_find_substr(&vt, "[pp", NULL, NULL));
+    CHECK(vt_find_substr(&vt, "Done.", NULL, NULL));
+
+    fclose(mem);
+    free(buf);
+}
+
+static void test_raw_nontty_zero_ansi(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init_ex(&st, mem, 0, 1, 1, "<think>", "</think>", 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    const char *p1 = "<think>thought</think>### Title\n**bold** `code`\n";
+    streamer_write_ex(&st, p1, (int)strlen(p1), SPEC_SRC_MTP);
+    streamer_on_tool_call_start(&st);
+    const char *tc = "<tool_call><function=rewind><parameter=note>n</parameter></function></tool_call>\n";
+    streamer_write_raw_tool(&st, tc, (int)strlen(tc), SPEC_SRC_NGRAM);
+    streamer_clear_footer(&st);
+    streamer_on_tool_call_end(&st, 0, 20, 200.0);
+    streamer_write(&st, "Final.\n", 7);
+    streamer_finish(&st);
+    fflush(mem);
+
+    CHECK(memchr(buf, '\033', sz) == NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -2725,5 +3131,10 @@ int main(void) {
     test_think_close_no_newline_before_heading();
     test_nontty_think_no_ansi_escapes();
     test_rewind_tool_rendering();
+    test_raw_overlay_verbatim_fidelity();
+    test_raw_think_tags_all_styles();
+    test_raw_tool_write_streaming_and_colors();
+    test_raw_zero_ghost_footers_on_vt_screen();
+    test_raw_nontty_zero_ansi();
     DONE("test_streamer");
 }

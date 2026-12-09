@@ -99,6 +99,17 @@ typedef struct {
 } md_tail_line;
 
 typedef struct {
+    int in_tag;          /* 1 if inside '<...>' tag */
+    int in_func_name;    /* 1 if inside '<function=NAME>' after '=' */
+    int in_param_name;   /* 1 if inside '<parameter=NAME>' after '=' */
+    int is_rewind_func;  /* 1 if current function is 'rewind' */
+    int is_note_param;   /* 1 if current parameter is 'note' */
+    int in_param_val;    /* 1 if between '<parameter=...>' and '</parameter>' */
+    char tag_buf[64];    /* accumulates tag name or func/param name */
+    int tag_len;
+} raw_tool_state;
+
+typedef struct {
     FILE *out;
     int tty;
     int raw;
@@ -162,6 +173,7 @@ typedef struct {
     md_tail_line md_tail[2]; /* 2-logical-line rolling tail for live n-gram repaint */
     int md_cur_rows;         /* visual rows emitted on active md_tail[1] so far */
     int md_replay;           /* 1 during temporary tail replay */
+    raw_tool_state raw_tool; /* streaming overlay state for --raw tool calls */
 } chat_streamer;
 
 const char *streamer_think_open(const chat_streamer *st);
@@ -313,8 +325,17 @@ void tool_renderer_finish(tool_renderer *tr);
 
 void tool_call_pp_callback(void *user, int cur, int total, double t0, int ctx_pos, int max_ctx);
 
+void streamer_init_ex(chat_streamer *st, FILE *out, int tty, int think, int raw,
+                      const char *think_open, const char *think_close,
+                      int pp_toks, double pp_speed, int ctx,
+                      int (*get_pos_fn)(const void *), const void *session_ptr, double t_start);
+
 void streamer_init(chat_streamer *st, FILE *out, int tty, int think, int raw, int pp_toks, double pp_speed,
                                  int ctx, int (*get_pos_fn)(const void *), const void *session_ptr, double t_start);
+
+void streamer_clear_footer(chat_streamer *st);
+
+void streamer_write_raw_tool(chat_streamer *st, const char *s, int len, spec_src_t src);
 
 void streamer_flush_post_think_ws(chat_streamer *st);
 
