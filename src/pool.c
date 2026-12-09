@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "pool.h"
+#include <errno.h>
 #include <limits.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -7,6 +8,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #if defined(__x86_64__)
@@ -23,6 +25,7 @@ struct pool {
     pool_fn fn;
     void *ctx;
     _Atomic int quit;
+    int cpu_spin_iters;
     _Atomic int spin_iters;
     _Alignas(64) _Atomic unsigned gen;
     _Atomic int sleepers;
@@ -168,6 +171,16 @@ int pool_default_threads(void) {
 #define WORKER_SPIN_ITERS     250000
 #define WORKER_GPU_SPIN_ITERS 2500
 
+static int worker_cpu_spin_iters(void) {
+    const char *env = getenv("LFMX_SPIN_ITERS");
+    if (!env || !*env || env[strspn(env, "0123456789")] != '\0')
+        return WORKER_SPIN_ITERS;
+    errno = 0;
+    long iters = strtol(env, NULL, 10);
+    if (errno == ERANGE || iters > INT_MAX) return WORKER_SPIN_ITERS;
+    return (int)iters;
+}
+
 static void wait_gen(struct pool *p, unsigned last) {
     int spins = 0;
     while (atomic_load_explicit(&p->gen, memory_order_acquire) == last) {
@@ -201,7 +214,8 @@ pool *pool_create(int nt, int pin) {
     if (posix_memalign((void **)&p, 64, sizeof *p)) return NULL;
     __builtin_memset(p, 0, sizeof *p);
     p->nt = nt;
-    atomic_store_explicit(&p->spin_iters, WORKER_SPIN_ITERS, memory_order_relaxed);
+    p->cpu_spin_iters = worker_cpu_spin_iters();
+    atomic_store_explicit(&p->spin_iters, p->cpu_spin_iters, memory_order_relaxed);
     p->th = calloc((size_t)nt, sizeof(pthread_t));
     p->args = calloc((size_t)nt, sizeof *p->args);
     if (!p->th || !p->args) { free(p->th); free(p->args); free(p); return NULL; }
@@ -235,7 +249,10 @@ void pool_destroy(pool *p) {
 
 int pool_size(const pool *p) { return p->nt; }
 void pool_set_spin(pool *p, int enable) {
-    if (p) atomic_store_explicit(&p->spin_iters, enable ? WORKER_SPIN_ITERS : WORKER_GPU_SPIN_ITERS, memory_order_relaxed);
+    if (!p) return;
+    int iters = p->cpu_spin_iters;
+    if (!enable && iters > WORKER_GPU_SPIN_ITERS) iters = WORKER_GPU_SPIN_ITERS;
+    atomic_store_explicit(&p->spin_iters, iters, memory_order_relaxed);
 }
 
 void pool_run(pool *p, pool_fn fn, void *ctx) {

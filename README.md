@@ -123,6 +123,10 @@ needed by MTP, followed by quantized GEMM and logit softcap. Unsupported output
 formats and single-token assistant drafting use the CPU path. MTP draft length
 continues to use model metadata; the automatic confidence cutoff is unchanged.
 
+`LFMX_SPIN_ITERS` sets how many times idle pool workers spin before sleeping.
+The default is 250000 iterations for CPU work, capped at 2500 during GPU phases.
+Set it to `0` to park workers immediately in both modes. Invalid values use the default.
+
 Gemma-4 12B (`gemma-4-12B QAT UD-Q4_K_XL`) with hybrid `6P+2E` L2-clustered pool, `fused_add_rmsnorm_q8`, 64-token KV sharding, and GGUF repack eviction reaches **23.84 tok/s** on TG1024 MTP (`0c54e14`, `-t 0` on battery):
 
 ![Gemma TG1024 MTP 0c54e14](docs/bench/20261123_1340_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-0c54e14_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
@@ -199,7 +203,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 11 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,208,348 `test_gguf`: 89, `test_tok`: 62, `test_engine`: 1,813 `test_reference`: 6, `test_tools`: 380 `test_streamer`: 1,124 `test_serve`: 111, `test_spec`: 114, `test_vision`: 131,102; Python: 3) |
+| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 62, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 462, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 260, Python: 3) |
 
 ## Contributing
 

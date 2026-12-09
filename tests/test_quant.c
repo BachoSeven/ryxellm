@@ -333,16 +333,38 @@ static void test_dot_f32(void) {
 /* ---- thread pool ---- */
 static _Atomic int hits[8];
 static void bump(void *ctx, int tid, int nt) { (void)nt; atomic_fetch_add(&hits[tid], *(int *)ctx); }
-static void test_pool(void) {
-    for (int nt = 1; nt <= 4; nt++) {
-        pool *p = pool_create(nt, 0);
-        CHECK(p && pool_size(p) == nt);
-        for (int i = 0; i < 8; i++) atomic_store(&hits[i], 0);
-        int one = 1;
-        for (int it = 0; it < 5000; it++) pool_run(p, bump, &one);
-        for (int i = 0; i < nt; i++) CHECK_MSG(atomic_load(&hits[i]) == 5000, "nt=%d tid=%d hits=%d", nt, i, atomic_load(&hits[i]));
-        pool_destroy(p);
+
+static void check_pool_runs(int nt) {
+    enum { RUNS = 5000 };
+    pool *p = pool_create(nt, 0);
+    CHECK(p && pool_size(p) == nt);
+    for (int i = 0; i < nt; i++) atomic_store(&hits[i], 0);
+    int one = 1;
+    for (int it = 0; it < RUNS; it++) {
+        if (it == RUNS / 3) pool_set_spin(p, 0);
+        if (it == 2 * RUNS / 3) pool_set_spin(p, 1);
+        pool_run(p, bump, &one);
     }
+    for (int i = 0; i < nt; i++)
+        CHECK_MSG(atomic_load(&hits[i]) == RUNS, "nt=%d tid=%d hits=%d", nt, i, atomic_load(&hits[i]));
+    pool_destroy(p);
+}
+
+static void test_pool(void) {
+    for (int nt = 1; nt <= 4; nt++) check_pool_runs(nt);
+
+    const char *env = getenv("LFMX_SPIN_ITERS");
+    char *saved = env ? strdup(env) : NULL;
+    CHECK(!env || saved);
+    CHECK(setenv("LFMX_SPIN_ITERS", "0", 1) == 0);
+    check_pool_runs(4);
+    if (saved) {
+        CHECK(setenv("LFMX_SPIN_ITERS", saved, 1) == 0);
+        free(saved);
+    } else {
+        CHECK(unsetenv("LFMX_SPIN_ITERS") == 0);
+    }
+
     for (int n = 0; n < 70; n++) for (int nt = 1; nt <= 5; nt++) for (int g = 1; g <= 4; g++) {
         int next = 0, ok = 1;
         for (int t = 0; t < nt; t++) { int lo, hi; pool_range(n, t, nt, g, &lo, &hi); if (lo != next && lo < hi) ok = 0; if (hi > lo) next = hi; }
