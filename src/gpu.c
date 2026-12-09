@@ -2,6 +2,8 @@
 #include "gpu.h"
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -72,6 +74,7 @@ static struct {
     pfn_zeEventHostReset EventHostReset;
     pfn_zeEventHostSynchronize EventHostSynchronize;
     pfn_zeEventQueryStatus EventQueryStatus;
+    ze_result_t (*EventQueryKernelTimestamp)(ze_event_handle_t, ze_kernel_timestamp_result_t *);
     pfn_zeCommandListAppendSignalEvent CommandListAppendSignalEvent;
 } g_ze;
 
@@ -117,7 +120,15 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_q4_1_f16_64;
     ze_kernel_handle_t krn_q5_k_f16_64;
     ze_kernel_handle_t krn_q6_k_f16_64;
-    ze_kernel_handle_t krn_q6_k_q8_gemv;
+    ze_kernel_handle_t krn_q6_k_q8_gemv, krn_q6_k_compact, krn_q6_k_two_rows;
+    const void *compact_source;
+    void *compact_weights;
+    int compact_in, compact_out;
+    int head_variant, head_timing;
+    unsigned head_calls;
+    ze_event_pool_handle_t head_event_pool;
+    ze_event_handle_t head_event;
+    ze_device_properties_t head_properties;
     ze_kernel_handle_t krn_q8_f16_8;
     ze_kernel_handle_t krn_q8_f16_16;
     ze_kernel_handle_t krn_q8_f16_64;
@@ -193,6 +204,7 @@ static void ze_global_init(void) {
     *(void **)(&g_ze.EventDestroy) = dlsym(lib, "zeEventDestroy");
     *(void **)(&g_ze.EventHostReset) = dlsym(lib, "zeEventHostReset");
     *(void **)(&g_ze.EventHostSynchronize) = dlsym(lib, "zeEventHostSynchronize");
+    *(void **)(&g_ze.EventQueryKernelTimestamp) = dlsym(lib, "zeEventQueryKernelTimestamp");
     *(void **)(&g_ze.EventQueryStatus) = dlsym(lib, "zeEventQueryStatus");
     *(void **)(&g_ze.CommandListAppendSignalEvent) = dlsym(lib, "zeCommandListAppendSignalEvent");
 
@@ -358,6 +370,8 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_q4_1_f16_64,         "gemm_q4_1_f16_xmx_slm64" },
         { &g->krn_q5_k_f16_64,         "gemm_q5_k_f16_xmx_slm64" },
         { &g->krn_q6_k_f16_64,         "gemm_q6_k_f16_xmx_slm64" },
+        { &g->krn_q6_k_compact,         "gemv_q6_k_compact" },
+        { &g->krn_q6_k_two_rows,        "gemv_q6_k_two_rows" },
         { &g->krn_q6_k_q8_gemv,        "gemv_q6_k_q8" },
         { &g->krn_q8_f16_8,            "gemm_q8_f16_xmx_slm8" },
         { &g->krn_q8_f16_16,           "gemm_q8_f16_xmx_slm16" },
@@ -651,6 +665,11 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_q4_1_f16_64)    g_ze.KernelDestroy(g->krn_q4_1_f16_64);
     if (g->krn_q5_k_f16_64)    g_ze.KernelDestroy(g->krn_q5_k_f16_64);
     if (g->krn_q6_k_f16_64)    g_ze.KernelDestroy(g->krn_q6_k_f16_64);
+    if (g->krn_q6_k_compact) g_ze.KernelDestroy(g->krn_q6_k_compact);
+    if (g->krn_q6_k_two_rows) g_ze.KernelDestroy(g->krn_q6_k_two_rows);
+    if (g->compact_weights) g_ze.MemFree(g_ze.ctx, g->compact_weights);
+    if (g->head_event) g_ze.EventDestroy(g->head_event);
+    if (g->head_event_pool) g_ze.EventPoolDestroy(g->head_event_pool);
     if (g->krn_q6_k_q8_gemv)   g_ze.KernelDestroy(g->krn_q6_k_q8_gemv);
     if (g->krn_q8_f16_8)       g_ze.KernelDestroy(g->krn_q8_f16_8);
     if (g->krn_q8_f16_16)      g_ze.KernelDestroy(g->krn_q8_f16_16);
@@ -977,21 +996,113 @@ int lfm_gpu_head_norm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
     return gpu_norm_quant(g, x, ldx, w, qa, E / QK, n_tok, E, eps, hidden);
 }
 
+static double head_clock_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1e3 + now.tv_nsec * 1e-6;
+}
+
+static int prepare_compact_head(lfm_gpu *g, const qmat *m) {
+    if (g->compact_weights)
+        return g->compact_source == m->w && g->compact_in == m->in && g->compact_out == m->out;
+    if (!m->w) return 0;
+    const int blocks = m->in / 256;
+    const size_t groups = ((size_t)m->out + 7) / 8;
+    const size_t bytes = groups * blocks * 384 * sizeof(uint32_t);
+    ze_host_mem_alloc_desc_t desc = { .stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC };
+    void *storage = NULL;
+    if (g_ze.MemAllocHost(g_ze.ctx, &desc, bytes, 4096, &storage) != ZE_RESULT_SUCCESS)
+        return 0;
+    const block_q6_K *src = m->w;
+    uint32_t *dst = storage;
+    for (size_t group = 0; group < groups; group++) {
+        for (int b = 0; b < blocks; b++) {
+            for (int lane = 0; lane < 8; lane++) {
+                const size_t row = group * 8 + lane;
+                if (row >= (size_t)m->out) continue;
+                const block_q6_K *block = src + row * blocks + b;
+                const uint8_t *bits = (const uint8_t *)block;
+                for (int word = 0; word < 48; word++)
+                    memcpy(dst + word * 8 + lane, bits + word * 4, 4);
+            }
+            dst += 384;
+        }
+    }
+    g->compact_weights = storage;
+    g->compact_source = m->w;
+    g->compact_in = m->in;
+    g->compact_out = m->out;
+    return 1;
+}
+
+static void init_head_timing(lfm_gpu *g) {
+    if (!g_ze.EventQueryKernelTimestamp || !g_ze.EventPoolCreate || !g_ze.EventPoolDestroy ||
+        !g_ze.EventCreate || !g_ze.EventDestroy || !g_ze.EventHostReset) return;
+    g->head_properties.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2;
+    if (g_ze.DeviceGetProperties(g_ze.dev, &g->head_properties) != ZE_RESULT_SUCCESS ||
+        !g->head_properties.timerResolution || !g->head_properties.kernelTimestampValidBits) return;
+    ze_event_pool_desc_t pool = { .stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
+        .flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE | ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP, .count = 1 };
+    if (g_ze.EventPoolCreate(g_ze.ctx, &pool, 1, &g_ze.dev, &g->head_event_pool) != ZE_RESULT_SUCCESS) return;
+    ze_event_desc_t event = { .stype = ZE_STRUCTURE_TYPE_EVENT_DESC, .signal = ZE_EVENT_SCOPE_FLAG_HOST };
+    g_ze.EventCreate(g->head_event_pool, &event, &g->head_event);
+}
+
 int lfm_gpu_gemv_q6_k_q8(lfm_gpu *g, const qmat *m, const block_q8 *qa, float *y) {
-    if (!g || !g->krn_q6_k_q8_gemv || !m || m->type != GT_Q6_K || !m->qs || !m->d ||
+    if (!g || !m || m->type != GT_Q6_K || !m->qs || !m->d ||
         !qa || !y || m->in <= 0 || m->in % 256 != 0 || m->out <= 0) return -1;
+    if (g->head_calls++ == 0) {
+        const char *variant = getenv("LFMX_QWEN4_HEAD_VARIANT");
+        if (variant && strcmp(variant, "compact") == 0) g->head_variant = 1;
+        if (variant && strcmp(variant, "two-rows") == 0) g->head_variant = 2;
+        const char *timing = getenv("LFMX_QWEN4_HEAD_TIMING");
+        if (timing && strcmp(timing, "1") == 0) {
+            g->head_timing = 1;
+            init_head_timing(g);
+        }
+    }
     ze_kernel_handle_t krn = g->krn_q6_k_q8_gemv;
+    const void *weights = m->qs;
+    unsigned rows_per_wg = 64;
+    if (g->head_variant == 1) {
+        if (!g->krn_q6_k_compact || !prepare_compact_head(g, m)) return -1;
+        krn = g->krn_q6_k_compact;
+        weights = g->compact_weights;
+    } else if (g->head_variant == 2) {
+        krn = g->krn_q6_k_two_rows;
+        rows_per_wg = 128;
+    }
+    if (!krn) return -1;
     const int32_t nb = m->in / QK, rows = m->out;
-    if (g_ze.KernelSetArgumentValue(krn, 0, sizeof(m->qs), &m->qs) != ZE_RESULT_SUCCESS ||
+    if (g_ze.KernelSetArgumentValue(krn, 0, sizeof(weights), &weights) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetArgumentValue(krn, 1, sizeof(m->d), &m->d) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetArgumentValue(krn, 2, sizeof(qa), &qa) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetArgumentValue(krn, 3, sizeof(y), &y) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetArgumentValue(krn, 4, sizeof(nb), &nb) != ZE_RESULT_SUCCESS ||
         g_ze.KernelSetArgumentValue(krn, 5, sizeof(rows), &rows) != ZE_RESULT_SUCCESS) return -1;
-    ze_group_count_t gc = { ((uint32_t)rows + 63) / 64, 1, 1 };
-    if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
-        return -1;
-    return lfm_gpu_sync(g);
+    ze_group_count_t gc = { ((uint32_t)rows + rows_per_wg - 1) / rows_per_wg, 1, 1 };
+    /* Sample a second dispatch while the same weights and GPU are warm. */
+    const int sample = g->head_timing && g->head_calls % 64 == 0;
+    for (int pass = 0; pass < (sample ? 2 : 1); pass++) {
+        ze_event_handle_t event = sample ? g->head_event : NULL;
+        if (event && g_ze.EventHostReset(event) != ZE_RESULT_SUCCESS) event = NULL;
+        const double start = sample ? head_clock_ms() : 0.0;
+        if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, event, 0, NULL) != ZE_RESULT_SUCCESS ||
+            lfm_gpu_sync(g) != 0) return -1;
+        if (sample) {
+            const double wall = head_clock_ms() - start;
+            ze_kernel_timestamp_result_t timestamps;
+            double kernel = -1.0;
+            if (event && g_ze.EventQueryKernelTimestamp(event, &timestamps) == ZE_RESULT_SUCCESS) {
+                const unsigned bits = g->head_properties.kernelTimestampValidBits;
+                const uint64_t mask = bits >= 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
+                const uint64_t ticks = (timestamps.global.kernelEnd - timestamps.global.kernelStart) & mask;
+                kernel = (double)ticks * 1e3 / g->head_properties.timerResolution;
+            }
+            fprintf(stderr, "head timing pass=%d kernel_ms=%.4f submit_wait_ms=%.4f\n", pass, kernel, wall);
+        }
+    }
+    return 0;
 }
 
 int lfm_gpu_softcap(lfm_gpu *g, float *logits, int n_tok, int vocab, float softcap) {

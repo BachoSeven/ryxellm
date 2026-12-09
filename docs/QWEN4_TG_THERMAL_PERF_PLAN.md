@@ -148,6 +148,50 @@ The sustained test used the same 118-token prompt as the spin comparison and mat
 
 The first CPU control had substantially slower prefill and routed-expert execution. The GPU head was slower in both comparisons, and all sustained runs reached the same late-window package temperature. The branch retains the prototype behind `--gpu-head`. [Per-run measurements](bench/20261209_qwen4_gpu_head.csv)
 
+
+### Follow-up head and shared-expert experiments (2026-12-09)
+
+The isolated head test used the model's actual 248,320 × 2,048 Q6_K output
+tensor and one fixed Q8 input. Each row reports the median of 192 calls after
+eight warmups. The 35 ms gap approximates the idle interval between head
+calls during CPU trunk execution. All variants matched the CPU output bit for
+bit on that input.
+
+| Kernel | Back-to-back (ms) | 35 ms gap (ms) |
+|---|---:|---:|
+| Packed control before | 6.672 | 17.205 |
+| Compact Q6_K | 6.600 | 18.178 |
+| Two rows per lane | 6.597 | 10.430 |
+| Packed control after | 6.672 | 16.263 |
+
+The compact kernel transposes the original GGUF bits into eight-row groups
+and reuses the existing scales. It reads from a 210-byte representation per
+256 weights, down from 274 bytes. The two-row kernel reuses each Q8 activation
+load while keeping separate accumulators for the two rows. It had the largest
+gain with an idle gap. Kernel and wall time were close for back-to-back calls.
+
+Sampled during the initial full-model run, the packed head took about
+17.6 ms on the device after the CPU trunk and 14.6 ms when immediately repeated.
+Host quantization was about 0.001 ms and the logits copy about 0.08 ms.
+The initial sweep was stopped under sustained host I/O pressure. That
+run measures the timing split under those conditions.
+
+The synthetic MoE test used one layer with model-sized dimensions, eight
+pinned CPU workers, and 128 inputs with varied routes. It alternated control
+and fusion across eight trials and matched all output bytes. The control
+trials took 329.9–332.9 µs per layer and the fused trials took 328.2–329.3 µs.
+This corresponds to roughly 0.1 ms saved across 40 layers at the median.
+Fused shared-expert compute moves into the routed-expert profile bucket.
+Package energy was unavailable through both powercap and perf.
+[Per-trial measurements](bench/20261209_qwen4_decode_experiments.csv)
+
+The 64-token greedy runs matched all token IDs. The first CPU control was
+cold and spent 96.12 ms/token in routed experts. The warmed CPU control ran
+at 22.55 tok/s with a 5.90 ms head. Two rows per lane reached 22.59 tok/s
+with an 8.13 ms head, and compact Q6_K reached 20.07 tok/s with a 13.51 ms
+head. Fusion reached 23.89 tok/s. The run length is suitable for screening
+and parity checks.
+
 ---
 
 ## 5. Track 3 — Lossless CPU TG Speedups (`23.09 → ~25–26 tok/s`)

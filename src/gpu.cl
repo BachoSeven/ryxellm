@@ -4564,6 +4564,75 @@ __kernel void gemv_q6_k_q8(__global const uint *wqs, __global const ushort *wd,
     if (row < (size_t)rows) y[row] = sum;
 }
 
+/* Compact Q6_K keeps GGUF bits, transposed in eight-row groups for block reads. */
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemv_q6_k_compact(__global const uint *wqs, __global const ushort *wd,
+                                __global const char *qa, __global float *y, int nb, int rows) {
+    const size_t group = get_group_id(0) * 8 + get_sub_group_id();
+    const size_t row = group * 8 + get_sub_group_local_id();
+    if (group * 8 >= (size_t)rows) return;
+    const int nb_k = nb / 8;
+    wqs += group * nb_k * 384;
+    wd += group * nb_k * 72;
+    float sum = 0.0f;
+    for (int kb = 0; kb < nb_k; kb++) {
+        const float d = (float)as_half(intel_sub_group_block_read_us(wd + kb * 72));
+        for (int sb = 0; sb < 8; sb++) {
+            const int half_block = sb / 4;
+            const int part = sb % 4;
+            __global const uint *bits = wqs + kb * 384;
+            const uint8 ql = intel_sub_group_block_read8(bits + (half_block * 16 + (part & 1) * 8) * 8);
+            const uint8 qh = intel_sub_group_block_read8(bits + (32 + half_block * 8) * 8);
+            const uint8 signed_q = (((ql >> (part / 2 * 4)) & 0x0f0f0f0fu) |
+                                    (((qh >> (part * 2)) & 0x03030303u) << 4)) ^ 0x20202020u;
+            const uint8 weights = signed_q | (((signed_q & 0x20202020u) << 1) | ((signed_q & 0x20202020u) << 2));
+            __global const char *ab = qa + (size_t)(kb * 8 + sb) * 40;
+            const float da = *(__global const float *)ab;
+            const uint8 a = as_uint8(vload16(0, (__global const ushort *)(ab + 6)));
+            const ushort scales = intel_sub_group_block_read_us(wd + kb * 72 + 8 + sb * 8);
+            sum = fma((float)dot_s8x16(weights.lo, a.lo), (d * (float)(char)(scales & 255u)) * da, sum);
+            sum = fma((float)dot_s8x16(weights.hi, a.hi), (d * (float)(char)(scales >> 8)) * da, sum);
+        }
+    }
+    if (row < (size_t)rows) y[row] = sum;
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemv_q6_k_two_rows(__global const uint *wqs, __global const ushort *wd,
+                                 __global const char *qa, __global float *y, int nb, int rows) {
+    const size_t group = (get_group_id(0) * 8 + get_sub_group_id()) * 2;
+    const size_t row = group * 8 + get_sub_group_local_id();
+    if (group * 8 >= (size_t)rows) return;
+    const int nb_k = nb / 8;
+    float sum[2] = { 0.0f, 0.0f };
+    for (int kb = 0; kb < nb_k; kb++) {
+        float d[2];
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const size_t g = (group + i) * 8 < (size_t)rows ? group + i : group;
+            d[i] = (float)as_half(intel_sub_group_block_read_us(wd + (g * nb_k + kb) * 72));
+        }
+        for (int sb = 0; sb < 8; sb++) {
+            const int b = kb * 8 + sb;
+            __global const char *ab = qa + (size_t)b * 40;
+            const float da = *(__global const float *)ab;
+            const uint8 a = as_uint8(vload16(0, (__global const ushort *)(ab + 6)));
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const size_t g = (group + i) * 8 < (size_t)rows ? group + i : group;
+                __global const uint *bits = wqs + (g * nb + b) * 64;
+                const uint4 lo = intel_sub_group_block_read4(bits);
+                const uint4 hi = intel_sub_group_block_read4(bits + 32);
+                const ushort scales = intel_sub_group_block_read_us(wd + (g * nb_k + kb) * 72 + 8 + sb * 8);
+                sum[i] = fma((float)dot_s8x16(lo, a.lo), (d[i] * (float)(char)(scales & 255u)) * da, sum[i]);
+                sum[i] = fma((float)dot_s8x16(hi, a.hi), (d[i] * (float)(char)(scales >> 8)) * da, sum[i]);
+            }
+        }
+    }
+    if (row < (size_t)rows) y[row] = sum[0];
+    if (row + 8 < (size_t)rows) y[row + 8] = sum[1];
+}
+
 /* Q6_K (8-row repacked int8 wqs + 72 u16 wd per 256-blk) x FP16 XMX kernel: 256 rows x 64 tokens per WG. */
 __attribute__((intel_reqd_sub_group_size(8)))
 __kernel void gemm_q6_k_f16_xmx_slm64(

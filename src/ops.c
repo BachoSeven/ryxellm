@@ -1178,10 +1178,18 @@ void ops_head(fw_t *f, float *logits) {
         !norm_w && !f->head_w && !f->head_qm && !qm->had_block && f->c->final_logit_softcap <= 0.0f &&
         lfm_engine_gpu_active(e) && e->hq_is_gpu && qm->qs && qm->d && qm->in == E && E % 256 == 0 &&
         qm->out == f->c->n_vocab && reserve_gpu_head_logits(e, (size_t)qm->out)) {
+        const char *timing = getenv("LFMX_QWEN4_HEAD_TIMING");
+        const int timed = timing && strcmp(timing, "1") == 0;
+        const double start = timed ? ops_profile_now() : 0;
         memcpy(e->hlast, e->x, (size_t)E * sizeof(float));
         quantize_q8(e->hlast, (block_q8 *)e->hq, E);
+        const double packed = timed ? ops_profile_now() : 0;
         if (lfm_gpu_gemv_q6_k_q8(e->gpu, qm, e->hq, e->head_logits) == 0) {
+            const double copy_start = timed ? ops_profile_now() : 0;
             memcpy(logits, e->head_logits, (size_t)qm->out * sizeof(float));
+            if (timed)
+                fprintf(stderr, "head host quant_ms=%.4f copy_ms=%.4f\n",
+                        (packed - start) * 1e3, (ops_profile_now() - copy_start) * 1e3);
             return;
         }
     }
@@ -4329,6 +4337,8 @@ typedef struct {
     const int16_t *u_off;
     const int16_t *u_tok;
     const int16_t *u_k;
+    block_q8 *shared_act;
+    float *shared_out;
 } q4_moe_j_t;
 
 static void q4_moe_route_proj_job(void *c, int tid, int nth) {
@@ -4449,6 +4459,33 @@ static void q4_moe_route_topk_job(void *c, int tid, int nth) {
     }
 }
 
+static void q4_shared_dot8(lfm_engine *e, const qmat *m, const block_q8 *aq, int row, float y[8]) {
+    const int nb = m->in / QK;
+    const int group = row / 8;
+    size_t qs_step, d_step;
+    mm_repack_steps(m->type, nb, &qs_step, &d_step);
+    mm_dot8(e, m->type, nb, m->qs + group * qs_step, m->d + group * d_step, aq, y);
+}
+
+static void q4_shared_gate_up(q4_moe_j_t *j, int block) {
+    const lfm_layer *L = j->f->L;
+    lfm_engine *e = j->f->e;
+    float gate[QK], up[QK];
+    for (int r = 0; r < QK; r += 8) {
+        q4_shared_dot8(e, &L->ffn_gate_shexp, e->qa, block * QK + r, gate + r);
+        q4_shared_dot8(e, &L->ffn_up_shexp, e->qa, block * QK + r, up + r);
+    }
+#if defined(__AVX2__)
+    __m256 act[4];
+    for (int i = 0; i < 4; i++)
+        act[i] = _mm256_mul_ps(silu256_ps(_mm256_loadu_ps(gate + i * 8)), _mm256_loadu_ps(up + i * 8));
+    quantize_4ymm_q8(act[0], act[1], act[2], act[3], j->shared_act + block);
+#else
+    for (int i = 0; i < QK; i++) gate[i] = silu(gate[i]) * up[i];
+    quantize_q8(gate, j->shared_act + block, QK);
+#endif
+}
+
 static void q4_moe_gu_job(void *c, int tid, int nth) {
     q4_moe_j_t *j = c;
     fw_t *f = j->f;
@@ -4460,11 +4497,16 @@ static void q4_moe_gu_job(void *c, int tid, int nth) {
     const size_t rb_ge = gguf_row_bytes(ge->type, E);
     const size_t rb_ue = gguf_row_bytes(ue->type, E);
     if (n == 1) {
-        const int total = K * n_ff_blk;
+        const int routed = K * n_ff_blk;
+        const int total = routed + (j->shared_act ? f->c->n_ff_shared / QK : 0);
         const int lo = (total * tid) / nth;
         const int hi = (total * (tid + 1)) / nth;
         const block_q8 *aq = f->e->qa;
         for (int idx = lo; idx < hi; idx++) {
+            if (idx >= routed) {
+                q4_shared_gate_up(j, idx - routed);
+                continue;
+            }
             int k = idx / n_ff_blk, blk = idx % n_ff_blk;
             int exp_id = j->ids[k];
             int r0 = blk * QK;
@@ -4697,6 +4739,11 @@ static void q4_moe_down_job(void *c, int tid, int nth) {
                     op[r] += w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
             }
         }
+        if (j->shared_act) {
+            const int groups = E / 8;
+            for (int g = groups * tid / nth; g < groups * (tid + 1) / nth; g++)
+                q4_shared_dot8(f->e, &L->ffn_down_shexp, j->shared_act, g * 8, j->shared_out + g * 8);
+        }
         return;
     }
     if (j->n_uniq > 0) {
@@ -4906,7 +4953,7 @@ int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready
     q4_moe_j_t j = {
         f, cur, out, logits, weights, ids, hq,
         (n_exp + 3) / 4, n_ff_blk, (E + 15) / 16,
-        0, NULL, NULL, NULL, NULL
+        0, NULL, NULL, NULL, NULL, NULL, NULL
     };
 
     /* 1. Softmax router + top-K + normalize */
@@ -4974,6 +5021,18 @@ int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready
             memset(out, 0, (size_t)n * E * sizeof(float));
         }
     }
+    if (n == 1 && !use_gpu_moe && !f->e->fp16 && !fw_had_block(f) &&
+        FF_sh > 0 && FF_sh % QK == 0 && E % QK == 0 && c->n_ff == FF_sh) {
+        const char *fuse = getenv("LFMX_QWEN4_SHARED_FUSION");
+        if (fuse && strcmp(fuse, "1") == 0 &&
+            L->ffn_gate_shexp.qs && L->ffn_gate_shexp.d && !L->ffn_gate_shexp.had_block &&
+            L->ffn_up_shexp.qs && L->ffn_up_shexp.d && !L->ffn_up_shexp.had_block &&
+            L->ffn_down_shexp.qs && L->ffn_down_shexp.d && !L->ffn_down_shexp.had_block) {
+            /* The fused path needs only Q8 blocks in the shared up scratch. */
+            j.shared_act = (block_q8 *)sh_u;
+            j.shared_out = sh_out;
+        }
+    }
     pool_run(f->e->pool, q4_moe_gu_job, &j);
     pool_run(f->e->pool, q4_moe_down_job, &j);
     free(u_tok_heap);
@@ -4988,12 +5047,14 @@ shared_expert:;
         return !sync_out;
     }
     if (use_gpu_moe) lfm_gpu_sync(f->e->gpu);
-    if (!cpu_quant_done) ops_quant(f, cur, E, E);
-    mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
-    ops_mm(f, ts1, 2);
-    ops_act_mul_quant(f, sh_g, sh_u, FF_sh, LFM_ACT_SILU);
-    mm_task ts2[] = { { &L->ffn_down_shexp, sh_out, E } };
-    ops_mm(f, ts2, 1);
+    if (!j.shared_act) {
+        if (!cpu_quant_done) ops_quant(f, cur, E, E);
+        mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
+        ops_mm(f, ts1, 2);
+        ops_act_mul_quant(f, sh_g, sh_u, FF_sh, LFM_ACT_SILU);
+        mm_task ts2[] = { { &L->ffn_down_shexp, sh_out, E } };
+        ops_mm(f, ts2, 1);
+    }
 
     for (int t = 0; t < n; t++) {
         const float *xp = cur + (size_t)t * E;

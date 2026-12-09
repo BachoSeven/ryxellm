@@ -83,7 +83,7 @@ hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf \
   --local-dir ./models/liquidai-lfm3-vl-2b-gguf
 
 make                       # ./bin/lfmolith, ./tools/mkgguf (compiles src/gpu.cl if ocloc + Level Zero headers exist)
-make check                 # 11 C unit/reference/spec/vision test suites + Python tests (needs no real model)
+make check                 # 13 C unit/reference/spec/vision test suites + Python tests (needs no real model)
 make check-asan            # same under ASan + UBSan
 make bench                 # kernel micro-benchmarks + synthetic full-size model benchmark
 ```
@@ -124,6 +124,14 @@ normalization or logit softcap. Batched speculative verification can use fused
 RMSNorm/Q8 preparation, quantized GEMM, and logit softcap while preserving the
 hidden states needed by MTP. Unsupported cases and single-token assistant
 drafting use the existing head dispatch.
+
+On the Qwen4 decode experiment branch, `LFMX_QWEN4_HEAD_VARIANT=compact` or
+`two-rows` selects an alternate single-token GPU head. `LFMX_QWEN4_HEAD_TIMING=1`
+logs host quantization and logits copy times and samples paired GPU kernel
+timings every 64 calls. `LFMX_QWEN4_SHARED_FUSION=1` runs the shared expert in
+the two routed-expert worker jobs for eligible single-token CPU decode.
+See the [Qwen4 thermal performance plan](docs/QWEN4_TG_THERMAL_PERF_PLAN.md)
+for the measurements.
 
 `LFMX_SPIN_ITERS` sets how many times idle pool workers spin before sleeping.
 The default is 250000 iterations for CPU work, capped at 2500 during GPU phases.
@@ -205,7 +213,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 62, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 462, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 276, Python: 3) |
+| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 62, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 462, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 341, Python: 3) |
 
 ## Contributing
 

@@ -232,6 +232,41 @@ static void test_nextn_mtp(void) {
     remove(path);
 }
 
+static void test_shared_expert_fusion(void) {
+    const char *path = "/tmp/test_qwen4_shared_fusion.gguf";
+    char err[256] = "";
+    CHECK_MSG(synth_write_qwen4exp(path, 98, 2048, err, sizeof err) == 0, "%s", err);
+    lfm_model m;
+    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    lfm_engine *e = lfm_engine_new(&m, 2, 16, 0);
+    CHECK(e);
+    lfm_engine_set_gpu(e, 0);
+    lfm_engine_set_fp16(e, 0);
+    lfm_session *base = lfm_session_new(e, 16), *fused = lfm_session_new(e, 16);
+    CHECK(base && fused);
+    const int vocab = m.cfg.n_vocab;
+    float *want = malloc((size_t)vocab * sizeof(float));
+    float *got = malloc((size_t)vocab * sizeof(float));
+    CHECK(want && got);
+    const int32_t tokens[] = { 10, 25, 510, 42 };
+    for (int i = 0; i < 4; i++) {
+        CHECK(unsetenv("LFMX_QWEN4_SHARED_FUSION") == 0);
+        CHECK(lfm_forward(base, &tokens[i], 1, want) == 0);
+        CHECK(setenv("LFMX_QWEN4_SHARED_FUSION", "1", 1) == 0);
+        CHECK(lfm_forward(fused, &tokens[i], 1, got) == 0);
+        CHECK_MSG(memcmp(want, got, (size_t)vocab * sizeof(float)) == 0,
+                  "shared expert fusion step %d max_diff=%g", i, max_abs_diff(want, got, vocab));
+    }
+    CHECK(unsetenv("LFMX_QWEN4_SHARED_FUSION") == 0);
+    free(want);
+    free(got);
+    lfm_session_free(base);
+    lfm_session_free(fused);
+    lfm_engine_free(e);
+    lfm_model_close(&m);
+    remove(path);
+}
+
 static void test_gpu_parity(void) {
     if (!lfm_gpu_available()) {
         printf("  [skip] test_gpu_parity (no Level Zero GPU)\n");
@@ -258,23 +293,35 @@ static void test_gpu_parity(void) {
 
     /* Exercise head-only dispatch below the trunk's GPU threshold. The USM
      * output must also match, so a silent CPU fallback fails this test. */
-    lfm_session *sc_head = lfm_session_new(e_cpu, 64);
-    lfm_session *sg_head = lfm_session_new(e_gpu, 64);
-    float *lc_head = malloc((size_t)V * sizeof(float));
-    float *lg_head = malloc((size_t)V * sizeof(float));
-    lfm_engine_set_gpu_head(e_gpu, 1);
-    for (int i = 0; i < 4; i++) {
-        CHECK(lfm_forward(sc_head, &toks[i], 1, lc_head) == 0);
-        CHECK(lfm_forward(sg_head, &toks[i], 1, lg_head) == 0);
-        CHECK(e_gpu->head_logits_is_gpu && e_gpu->head_logits_cap == (size_t)V &&
-              memcmp(e_gpu->head_logits, lg_head, (size_t)V * sizeof(float)) == 0);
-        CHECK_MSG(max_abs_diff(lc_head, lg_head, V) < 1e-6f,
-                  "head-only GPU step %d max_diff=%g", i, max_abs_diff(lc_head, lg_head, V));
+    const char *variants[] = { "packed", "compact", "two-rows" };
+    for (int variant = 0; variant < 3; variant++) {
+        CHECK(setenv("LFMX_QWEN4_HEAD_VARIANT", variants[variant], 1) == 0);
+        lfm_engine *head_engine = lfm_engine_new(&m, 2, 16, 0);
+        CHECK(head_engine);
+        lfm_engine_set_gpu(head_engine, 1);
+        lfm_engine_set_gpu_min_n(head_engine, 48);
+        lfm_engine_set_fp16(head_engine, 0);
+        lfm_engine_set_gpu_head(head_engine, 1);
+        lfm_session *sc_head = lfm_session_new(e_cpu, 64);
+        lfm_session *sg_head = lfm_session_new(head_engine, 64);
+        float *lc_head = malloc((size_t)V * sizeof(float));
+        float *lg_head = malloc((size_t)V * sizeof(float));
+        for (int i = 0; i < 4; i++) {
+            CHECK(lfm_forward(sc_head, &toks[i], 1, lc_head) == 0);
+            CHECK(lfm_forward(sg_head, &toks[i], 1, lg_head) == 0);
+            CHECK(head_engine->head_logits_is_gpu && head_engine->head_logits_cap == (size_t)V &&
+                  memcmp(head_engine->head_logits, lg_head, (size_t)V * sizeof(float)) == 0);
+            CHECK_MSG(max_abs_diff(lc_head, lg_head, V) < 1e-6f,
+                      "%s head step %d max_diff=%g", variants[variant], i,
+                      max_abs_diff(lc_head, lg_head, V));
+        }
+        free(lc_head);
+        free(lg_head);
+        lfm_session_free(sc_head);
+        lfm_session_free(sg_head);
+        lfm_engine_free(head_engine);
     }
-    free(lc_head);
-    free(lg_head);
-    lfm_session_free(sc_head);
-    lfm_session_free(sg_head);
+    CHECK(unsetenv("LFMX_QWEN4_HEAD_VARIANT") == 0);
     lfm_engine_set_gpu_head(e_gpu, 0);
     lfm_engine_set_gpu(e_gpu, 2);
     lfm_engine_set_gpu_min_n(e_gpu, 1);
@@ -543,6 +590,7 @@ int main(void) {
     test_load_and_parity(0);
     test_qsa_sparse();
     test_nextn_mtp();
+    test_shared_expert_fusion();
     test_gpu_parity();
     test_gpu_dense_to_sparse_qsa();
     DONE("test_qwen4");
