@@ -1114,6 +1114,7 @@ static void test_footer_spec_stats(void) {
 
     chat_streamer st;
     streamer_init(&st, mem, 1, 0, 0, 32, 1200.0, 2048, mock_session_pos, NULL, 0.0);
+    st.cols = 120;
     st.spec_draft = 16;
     st.spec_accept = 12;
     st.mtp_draft = 10;
@@ -2792,6 +2793,9 @@ static void vt_screen_feed(vt_screen *vt, const char *s, size_t len) {
                 else if (cmd == 'A') {
                     int n = (np > 0 && params[0] > 0) ? params[0] : 1;
                     vt->r = (vt->r - n >= 0) ? (vt->r - n) : 0;
+                } else if (cmd == 'C') {
+                    int n = (np > 0 && params[0] > 0) ? params[0] : 1;
+                    vt->c = (vt->c + n < vt->cols) ? (vt->c + n) : (vt->cols - 1);
                 } else if (cmd == 'K') {
                     int mode = np > 0 ? params[0] : 0;
                     int c0 = (mode == 0) ? vt->c : 0;
@@ -2998,6 +3002,7 @@ static void test_raw_tool_write_streaming_and_colors(void) {
 
     chat_streamer st;
     streamer_init_ex(&st, mem, 1, 0, 1, NULL, NULL, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
+    st.cols = 160;
     streamer_on_tool_call_start(&st);
     for (size_t i = 0; i < tc_len; i += 2) {
         int n = (i + 2 <= tc_len) ? 2 : (int)(tc_len - i);
@@ -3092,6 +3097,93 @@ static void test_raw_nontty_zero_ansi(void) {
     free(buf);
 }
 
+static void test_raw_bottom_scroll_no_staircase(void) {
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        CHECK(mem != NULL);
+
+        chat_streamer st;
+        streamer_init_ex(&st, mem, 1, 0, 1, NULL, NULL, 32, 1000.0, 4096, mock_session_pos, NULL, streamer_now() - 0.5);
+        st.cols = 80;
+
+        /* Print 8 lines so a 6-row terminal is pinned at the bottom row (row 5) */
+        for (int i = 0; i < 8; i++) {
+            char line[32];
+            int n = snprintf(line, sizeof line, "line %d\n", i);
+            streamer_write(&st, line, n);
+        }
+
+        streamer_on_tool_call_start(&st);
+        const char *chunks[] = {
+            "<tool_call>\n",
+            "<function=grep_files>\n",
+            "<parameter=pattern>\n",
+            "qwen3\\.5\n",
+            "</parameter>\n",
+            "</",
+            "function",
+            ">\n",
+            "</tool_call>\n"
+        };
+        int gen = 1;
+        for (size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); i++) {
+            streamer_write_raw_tool(&st, chunks[i], (int)strlen(chunks[i]), SPEC_SRC_NONE);
+            streamer_draw_footer(&st, gen++);
+        }
+        streamer_clear_footer(&st);
+        streamer_finish(&st);
+        fflush(mem);
+
+        vt_screen vt;
+        vt_screen_init(&vt, 6, 80);
+        vt_screen_feed(&vt, buf, sz);
+
+        CHECK(vt_find_substr(&vt, "</function>", NULL, NULL));
+        CHECK(!vt_find_substr(&vt, "[pp", NULL, NULL));
+        CHECK(!vt_find_substr(&vt, "[tg", NULL, NULL));
+
+        fclose(mem);
+        free(buf);
+    }
+
+    {
+        char *buf = NULL;
+        size_t sz = 0;
+        FILE *mem = open_memstream(&buf, &sz);
+        CHECK(mem != NULL);
+
+        chat_streamer st;
+        streamer_init_ex(&st, mem, 1, 1, 1, "<think>", "</think>", 12, 1000.0, 262144, mock_session_pos, NULL, streamer_now() - 0.5);
+        st.cols = 40;
+
+        for (int i = 0; i < 6; i++) {
+            char line[32];
+            int n = snprintf(line, sizeof line, "pre %d\n", i);
+            streamer_write(&st, line, n);
+        }
+
+        streamer_draw_pp_progress(&st, 12, 12, streamer_now() - 0.2, 1621, 262144);
+        streamer_clear_footer(&st);
+        const char *think_txt = "<think>Wrapping raw think text across forty columns without leaving any PP bar tail.</think>\n";
+        streamer_write(&st, think_txt, (int)strlen(think_txt));
+        streamer_finish(&st);
+        fflush(mem);
+
+        vt_screen vt;
+        vt_screen_init(&vt, 6, 40);
+        vt_screen_feed(&vt, buf, sz);
+
+        CHECK(!vt_find_substr(&vt, "[pp", NULL, NULL));
+        CHECK(!vt_find_substr(&vt, "262144", NULL, NULL));
+        CHECK(vt_find_substr(&vt, "</think>", NULL, NULL));
+
+        fclose(mem);
+        free(buf);
+    }
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -3136,5 +3228,6 @@ int main(void) {
     test_raw_tool_write_streaming_and_colors();
     test_raw_zero_ghost_footers_on_vt_screen();
     test_raw_nontty_zero_ansi();
+    test_raw_bottom_scroll_no_staircase();
     DONE("test_streamer");
 }

@@ -3435,7 +3435,8 @@ static void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
     case CEV_MEMTREE_MARKER: {
         if ((ui->raw || !ui->tty) && ev->text && ev->text_len > 0) {
             if (ui->tty && ui->lf.type == FOOTER_PP && ui->lf.u.pp.drawn) {
-                fputs("\r\033[2K", stdout);
+                streamer_clear_footer(&r->st);
+                ui->lf.u.pp.drawn = 0;
             }
             ui_raw_account_and_emit(&r->st, ev->text, ev->text_len,
                                     ui->tty, ui->tty ? "\033[35m" : NULL, ui->tty ? "\033[0m" : NULL);

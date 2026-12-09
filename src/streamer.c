@@ -595,10 +595,25 @@ void streamer_reapply_styles(chat_streamer *st) {
     if (st->in_inline_code || st->in_code_block) fputs(pal.code_style, st->out);
 }
 
+static int streamer_effective_col(int col, int cols) {
+    if (cols <= 0) return col > 0 ? col : 0;
+    int c = col % cols;
+    if (c == 0 && col > 0) c = cols - 1;
+    return c;
+}
+
+static void streamer_move_back_up(FILE *out, int col, int cols) {
+    int c = streamer_effective_col(col, cols);
+    fputs("\033[A\r", out);
+    if (c > 0) fprintf(out, "\033[%dC", c);
+}
+
 void streamer_clear_footer(chat_streamer *st) {
     if (!st || !st->tty) return;
     streamer_sync_begin(st);
-    fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
+    fputs("\033[0m\r\n\033[2K", st->out);
+    streamer_move_back_up(st->out, st->col, st->cols);
+    fputs("\033[0m", st->out);
     streamer_reapply_styles(st);
     streamer_sync_end(st);
 }
@@ -827,9 +842,27 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     char bar[256];
     streamer_format_vbar(bar, sizeof bar, bar_width, solid_frac, active_end_frac, active_lv);
 
+    if (st->cols > 1) {
+        int max_total = st->cols - 1;
+        int cur_total = 4 + bar_width + utf8_visible_cols(suffix, (int)strlen(suffix));
+        if (cur_total > max_total) {
+            int max_suf = max_total - 4 - bar_width;
+            if (max_suf < 0) max_suf = 0;
+            int vis = 0, byte_i = 0, slen = (int)strlen(suffix);
+            while (byte_i < slen) {
+                int clen = utf8_char_len((unsigned char)suffix[byte_i]);
+                if (byte_i + clen > slen || vis + 1 > max_suf) break;
+                vis++;
+                byte_i += clen;
+            }
+            suffix[byte_i] = '\0';
+        }
+    }
+
     streamer_sync_begin(st);
-    fprintf(st->out, "\0337\033[0m\r\n\033[2K\033[2m[pp %s%s\033[49m%s\033[0m\0338",
+    fprintf(st->out, "\033[0m\r\n\033[2K\033[2m[pp %s%s\033[49m%s\033[0m",
             bar_bg, bar, suffix);
+    streamer_move_back_up(st->out, st->col, st->cols);
     streamer_reapply_styles(st);
     fprintf(st->out, "\033]0;lfmolith chat [pp %d/%d%s | %s tok/s]\007", cur, total, time_part, spd_part);
     streamer_sync_end(st);
@@ -879,10 +912,17 @@ void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
             snprintf(fbuf + flen - 1, sizeof(fbuf) - (flen - 1), " | stopping... (Ctrl+C to abort)]");
         }
     }
+    int flen = (int)strlen(fbuf);
+    if (st->cols > 1 && flen > st->cols - 1) flen = st->cols - 1;
     streamer_sync_begin(st);
-    fprintf(st->out, on_cur_line ? "\0337\033[0m\r\033[2K\033[2m%s\033[0m\0338"
-                                 : "\0337\033[0m\r\n\033[2K\033[2m%s\033[0m\0338",
-            fbuf);
+    if (on_cur_line) {
+        fprintf(st->out, "\033[0m\r\033[2K\033[2m%.*s\033[0m\r", flen, fbuf);
+        int c = streamer_effective_col(st->col, st->cols);
+        if (c > 0) fprintf(st->out, "\033[%dC", c);
+    } else {
+        fprintf(st->out, "\033[0m\r\n\033[2K\033[2m%.*s\033[0m", flen, fbuf);
+        streamer_move_back_up(st->out, st->col, st->cols);
+    }
     streamer_reapply_styles(st);
     fprintf(st->out, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
     streamer_sync_end(st);
@@ -3255,12 +3295,18 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
             CLOSE_ACTIVE_BG();
         }
         char c = *p++;
+        int wrapped = 0;
+        if (st->raw && st->cols > 0 && st->col >= st->cols && ((unsigned char)c & 0xc0) != 0x80) {
+            st->col = 0;
+            wrapped = 1;
+        }
         if (!st->raw && st->col >= st->cols - 2) {
             CLOSE_ACTIVE_BG();
             streamer_newline(st);
             st->at_line_start = 0;
         }
         fputc(c, st->out);
+        if (wrapped && ((unsigned char)c & 0x80) == 0) fputs("\033[K", st->out);
         if ((c & 0xc0) != 0x80) st->col++;
         st->at_line_start = 0;
         emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
@@ -3315,7 +3361,9 @@ void streamer_write_raw_tool(chat_streamer *st, const char *s, int len, spec_src
 
     streamer_update_cols(st);
     streamer_sync_begin(st);
-    fputs("\0337\033[0m\r\n\033[2K\0338\033[0m", st->out);
+    fputs("\033[0m\r\n\033[2K", st->out);
+    streamer_move_back_up(st->out, st->col, st->cols);
+    fputs("\033[0m", st->out);
 
     raw_tool_state *rt = &st->raw_tool;
     const char *cur_fg = NULL;
@@ -3378,7 +3426,13 @@ void streamer_write_raw_tool(chat_streamer *st, const char *s, int len, spec_src
             fputs(streamer_spec_bg(src, st->is_light, st->in_think), st->out);
             bg_on = 1;
         }
+        int wrapped = 0;
+        if (st->cols > 0 && st->col >= st->cols && ((unsigned char)ch & 0xc0) != 0x80) {
+            st->col = 0;
+            wrapped = 1;
+        }
         fputc(ch, st->out);
+        if (wrapped && ((unsigned char)ch & 0x80) == 0) fputs("\033[K", st->out);
         if (((unsigned char)ch & 0xc0) != 0x80) st->col++;
         st->at_line_start = 0;
 
