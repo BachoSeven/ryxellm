@@ -45,6 +45,7 @@ int  lfm_utf8_complete(const char *s, int len);
 void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt);
 const char *tools_read_schema_for_style(lfm_chat_style style);
 const char *tools_schema_for_style(lfm_chat_style style, int flags);
+const char *memtree_forced_rewind_call_prefix(lfm_chat_style style);
 
 /* Convert a Gemma-4 tool-call DSL snippet ("call:fn{...}" optionally wrapped in
  * <|tool_call>...<tool_call|>) into function name and JSON object arguments string.

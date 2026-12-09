@@ -140,6 +140,8 @@ char *memtree_format_marker_alloc(const lfm_memtree *mt, int node_idx,
 void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_cap,
                                  char *note_out, size_t note_cap);
 char *memtree_consume_rewind_info_alloc(lfm_memtree *mt, char *from_out, size_t from_cap);
+int memtree_format_forced_rewind_prompt(const lfm_memtree *mt, int cur_pos, int max_ctx,
+                                      char *out, size_t cap);
 
 /* Tool execution */
 int memtree_exec_checkpoint(lfm_memtree *mt, const char *name, const char *note,

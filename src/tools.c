@@ -109,19 +109,19 @@ static const char *WRITE_TOOL_INKLING2 =
 
 static const char *MEMTREE_TOOLS_CHATML =
 "{\"name\": \"mem_checkpoint\", \"description\": \"Save a named checkpoint at the current node (e.g. 'solve/tries').\", \"parameters\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"Checkpoint name (no spaces, e.g. 'plan/v1')\"}, \"note\": {\"type\": \"string\", \"description\": \"Optional short label\"}}, \"required\": [\"name\"]}}\n"
-"{\"name\": \"rewind\", \"description\": \"Jump back to an earlier node or checkpoint on the current path. Prior turns stay searchable via mem_read/mem_grep.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"target\": {\"type\": \"string\", \"description\": \"Ancestor node ID (e.g. '1', '10-2.1') or checkpoint name\"}, \"note\": {\"type\": \"string\", \"description\": \"Concise note passed to the new branch (facts, results, or reason)\"}}, \"required\": [\"target\"]}}\n"
+"{\"name\": \"rewind\", \"description\": \"Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"target\": {\"type\": \"string\", \"description\": \"Ancestor node ID (e.g. '0' for full compaction, '1', '10-2.1') or checkpoint name\"}, \"note\": {\"type\": \"string\", \"description\": \"Concise note passed to the new branch (facts, results, or reason)\"}}, \"required\": [\"target\"]}}\n"
 "{\"name\": \"mem_read\", \"description\": \"Show the tree outline or read turns from any branch in small chunks.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')\"}, \"start\": {\"type\": \"integer\", \"description\": \"1-based turn index (default 1; negative counts from end)\"}, \"count\": {\"type\": \"integer\", \"description\": \"Turns to return (default 2, max 10)\"}, \"parts\": {\"type\": \"string\", \"description\": \"Comma list: user,think,answer,tools,tool_results,all (default 'user,answer')\"}, \"max_chars\": {\"type\": \"integer\", \"description\": \"Max chars (default 1200, range 100..4000)\"}, \"char_offset\": {\"type\": \"integer\", \"description\": \"Char offset for pagination (default 0)\"}}, \"required\": [\"path\"]}}\n"
 "{\"name\": \"mem_grep\", \"description\": \"Regex search across active and abandoned branches.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"POSIX extended regex\"}, \"scope\": {\"type\": \"string\", \"description\": \"'all' (default), 'active', 'abandoned', or node/checkpoint subtree\"}, \"parts\": {\"type\": \"string\", \"description\": \"Parts to search (default 'user,answer,think')\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Max matches (default 10, max 25)\"}, \"context_chars\": {\"type\": \"integer\", \"description\": \"Snippet length (default 120, range 40..400)\"}, \"ignore_case\": {\"type\": \"boolean\", \"description\": \"Case-insensitive (default false)\"}}, \"required\": [\"pattern\"]}}";
 
 static const char *MEMTREE_TOOLS_GEMMA4 =
 "<|tool>declaration:mem_checkpoint{description:<|\"|>Save a named checkpoint at the current node (e.g. 'solve/tries').<|\"|>,parameters:{properties:{name:{description:<|\"|>Checkpoint name (no spaces, e.g. 'plan/v1')<|\"|>,type:<|\"|>STRING<|\"|>},note:{description:<|\"|>Optional short label<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:rewind{description:<|\"|>Jump back to an earlier node or checkpoint on the current path. Prior turns stay searchable via mem_read/mem_grep.<|\"|>,parameters:{properties:{note:{description:<|\"|>Concise note passed to the new branch (facts, results, or reason)<|\"|>,type:<|\"|>STRING<|\"|>},target:{description:<|\"|>Ancestor node ID (e.g. '1', '10-2.1') or checkpoint name<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>target<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:rewind{description:<|\"|>Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.<|\"|>,parameters:{properties:{note:{description:<|\"|>Concise note passed to the new branch (facts, results, or reason)<|\"|>,type:<|\"|>STRING<|\"|>},target:{description:<|\"|>Ancestor node ID (e.g. '0' for full compaction, '1', '10-2.1') or checkpoint name<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>target<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
 "<|tool>declaration:mem_read{description:<|\"|>Show the tree outline or read turns from any branch in small chunks.<|\"|>,parameters:{properties:{char_offset:{description:<|\"|>Char offset for pagination (default 0)<|\"|>,type:<|\"|>INTEGER<|\"|>},count:{description:<|\"|>Turns to return (default 2, max 10)<|\"|>,type:<|\"|>INTEGER<|\"|>},max_chars:{description:<|\"|>Max chars (default 1200, range 100..4000)<|\"|>,type:<|\"|>INTEGER<|\"|>},parts:{description:<|\"|>Comma list: user,think,answer,tools,tool_results,all (default 'user,answer')<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')<|\"|>,type:<|\"|>STRING<|\"|>},start:{description:<|\"|>1-based turn index (default 1; negative counts from end)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
 "<|tool>declaration:mem_grep{description:<|\"|>Regex search across active and abandoned branches.<|\"|>,parameters:{properties:{context_chars:{description:<|\"|>Snippet length (default 120, range 40..400)<|\"|>,type:<|\"|>INTEGER<|\"|>},ignore_case:{description:<|\"|>Case-insensitive (default false)<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Max matches (default 10, max 25)<|\"|>,type:<|\"|>INTEGER<|\"|>},parts:{description:<|\"|>Parts to search (default 'user,answer,think')<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>POSIX extended regex<|\"|>,type:<|\"|>STRING<|\"|>},scope:{description:<|\"|>'all' (default), 'active', 'abandoned', or node/checkpoint subtree<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
 
 static const char *MEMTREE_TOOLS_INKLING2 =
 "{\"description\":\"Save a named checkpoint at the current node (e.g. 'solve/tries').\",\"name\":\"mem_checkpoint\",\"parameters\":{\"properties\":{\"name\":{\"description\":\"Checkpoint name (no spaces, e.g. 'plan/v1')\",\"type\":\"string\"},\"note\":{\"description\":\"Optional short label\",\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"description\":\"Jump back to an earlier node or checkpoint on the current path. Prior turns stay searchable via mem_read/mem_grep.\",\"name\":\"rewind\",\"parameters\":{\"properties\":{\"note\":{\"description\":\"Concise note passed to the new branch (facts, results, or reason)\",\"type\":\"string\"},\"target\":{\"description\":\"Ancestor node ID (e.g. '1', '10-2.1') or checkpoint name\",\"type\":\"string\"}},\"required\":[\"target\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"description\":\"Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.\",\"name\":\"rewind\",\"parameters\":{\"properties\":{\"note\":{\"description\":\"Concise note passed to the new branch (facts, results, or reason)\",\"type\":\"string\"},\"target\":{\"description\":\"Ancestor node ID (e.g. '0' for full compaction, '1', '10-2.1') or checkpoint name\",\"type\":\"string\"}},\"required\":[\"target\"],\"type\":\"object\"},\"type\":\"function\"},"
 "{\"description\":\"Show the tree outline or read turns from any branch in small chunks.\",\"name\":\"mem_read\",\"parameters\":{\"properties\":{\"char_offset\":{\"description\":\"Char offset for pagination (default 0)\",\"type\":\"integer\"},\"count\":{\"description\":\"Turns to return (default 2, max 10)\",\"type\":\"integer\"},\"max_chars\":{\"description\":\"Max chars (default 1200, range 100..4000)\",\"type\":\"integer\"},\"parts\":{\"description\":\"Comma list: user,think,answer,tools,tool_results,all (default 'user,answer')\",\"type\":\"string\"},\"path\":{\"description\":\"'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')\",\"type\":\"string\"},\"start\":{\"description\":\"1-based turn index (default 1; negative counts from end)\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},"
 "{\"description\":\"Regex search across active and abandoned branches.\",\"name\":\"mem_grep\",\"parameters\":{\"properties\":{\"context_chars\":{\"description\":\"Snippet length (default 120, range 40..400)\",\"type\":\"integer\"},\"ignore_case\":{\"description\":\"Case-insensitive (default false)\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 10, max 25)\",\"type\":\"integer\"},\"parts\":{\"description\":\"Parts to search (default 'user,answer,think')\",\"type\":\"string\"},\"pattern\":{\"description\":\"POSIX extended regex\",\"type\":\"string\"},\"scope\":{\"description\":\"'all' (default), 'active', 'abandoned', or node/checkpoint subtree\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}";
 
@@ -153,13 +153,13 @@ const char *tools_memtree_sys_guide_for(int mode) {
             "- Markers: [memtree] node=<id> (user_node=<u_id>).\n"
             "- TASK AUTO-COMPACTION: Before multi-step or tool work, call mem_checkpoint('task/<slug>') or note <u_id>.\n"
             "- Do all reads/greps/attempts on branch #1. Once done, call rewind back to that checkpoint/<u_id> with a dense note (exact paths, lines, values), then give only the clean answer on branch #2.\n"
-            "- Old steps stay searchable via mem_read/mem_grep.";
+            "- For full conversation compaction across turns, call rewind(target='0', note=...). Old steps stay searchable via mem_read/mem_grep.";
     case 2: /* LFM_MEMTREE_MODE_COMPACT */
         return
             "Memory Tree Protocol (Mode: compact, MANDATORY):\n"
             "- Markers: [memtree] node=<id> (user_node=<u_id>).\n"
             "- STRICT PER-TURN COMPACTION: If a turn uses ANY tool call or long reasoning, NEVER skip rewinding. If none, answer directly.\n"
-            "- On branch #1: finish ALL tool calls first, then call rewind(target=<u_id>, note=<...>) ONCE. Pack every exact value needed (paths, lines, names, counts) in terse no-prose style (e.g. \"tools.h:7 READ=1,WRITE=2,MEMTREE=4\").\n"
+            "- On branch #1: finish ALL tool calls first, then call rewind(target=<u_id>, note=<...>) ONCE (or target='0' for full conversation compaction). Pack every exact value needed (paths, lines, names, counts) in terse no-prose style (e.g. \"tools.h:7 READ=1,WRITE=2,MEMTREE=4\").\n"
             "- On branch #2 (after 'REWOUND ... Note: ...'): answer IMMEDIATELY from the note alone—NO extra tool calls, NO second rewind.";
     case 3: /* LFM_MEMTREE_MODE_EXPLORE */
         return
@@ -175,7 +175,7 @@ const char *tools_memtree_sys_guide_for(int mode) {
             "- Markers: [memtree] node=<id> ('10' = trunk, '10-3.1' = branch 3 step 1).\n"
             "- Use mem_checkpoint (e.g. 'plan/root', 'solve/tries') before multi-approach work.\n"
             "- Multi-attempt: state a plan before checkpointing (e.g. try 3 ideas on ...-1..3; on ...-4 compare them with mem_read/mem_grep and answer).\n"
-            "- Self-compaction: after heavy tool work, rewind to an earlier node/checkpoint with a short fact-dense note to keep the chat clean; old branches stay searchable via mem_read/mem_grep.";
+            "- Self-compaction: after heavy tool work, rewind to an earlier node/checkpoint (or target='0' for full conversation compaction) with a short fact-dense note to keep the chat clean; old branches stay searchable via mem_read/mem_grep.";
     }
 }
 
@@ -294,6 +294,16 @@ const char *tools_schema_for(int flags) {
 
 const char *tools_read_schema_for_style(lfm_chat_style style) {
     return tools_schema_for_style(style, LFM_TOOLS_READ);
+}
+
+const char *memtree_forced_rewind_call_prefix(lfm_chat_style style) {
+    if (style == LFM_CHAT_GEMMA4) {
+        return "<|tool_call>call:rewind{";
+    }
+    if (style == LFM_CHAT_INKLING2) {
+        return "<|content_invoke_tool_json|>{\"name\":\"rewind\",\"args\":{";
+    }
+    return "<tool_call>\n<function=rewind>\n";
 }
 
 void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {

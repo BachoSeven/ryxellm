@@ -151,6 +151,8 @@ static void usage_chat(FILE *f) {
         "      --tools MODES    Enable tool calling: read, write, memtree (comma-separated, default: --no-tools)\n"
         "      --no-tools       Disable tool calling\n"
         "      --memtree-mode MODE  Memory tree mode: normal, task, compact, explore (default: normal)\n"
+        "      --memtree-max-ctx N|Nk|off  Force rewind compaction once context reaches N tokens (default: off)\n"
+        "      --no-memtree-max-ctx          Disable automatic forced rewind compaction\n"
         "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
         "      --think [VAL], --no-think Reasoning trace: off, on/unlimited, effort (minimal..max), or token budget N\n"
         "      --reasoning-effort LEVEL  Reasoning effort level (off|minimal|low|medium|high|xhigh|max|0%%..100%%)\n"
@@ -319,6 +321,8 @@ static void usage_debug_tps(FILE *f) {
         "      --tools MODES        Enable agentic tool loop: read, write, memtree (comma-separated, default: --no-tools)\n"
         "      --no-tools           Disable agentic tool calling\n"
         "      --memtree-mode MODE  Memory tree mode: normal, task, compact, explore (default: normal)\n"
+        "      --memtree-max-ctx N|Nk|off  Force rewind compaction once context reaches N tokens (default: off)\n"
+        "      --no-memtree-max-ctx          Disable automatic forced rewind compaction\n"
         "      --think, --no-think  Enable <think> reasoning trace (default: --think)\n"
         "  -n, --max-tokens TOKENS  Max generated tokens; 0 = until EOS/completion (default: 0)\n"
         "      --max-pos TOKENS     Stop once KV context position reaches TOKENS; 0 = disabled (default: 0)\n"
@@ -529,6 +533,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         .tools = NULL,
         .tools_flags = 0,
         .memtree_mode = LFM_MEMTREE_MODE_NORMAL,
+        .memtree_max_ctx = 0,
         .display = NULL,
         .model_path = NULL,
         .host = "127.0.0.1",
@@ -598,6 +603,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-kv-f16")) { o->kv_f16 = 0; continue; }
         if (!strcmp(a, "--profile")) { o->profile = 1; continue; }
         if (!strcmp(a, "--no-profile")) { o->profile = 0; continue; }
+        if (!strcmp(a, "--no-memtree-max-ctx")) { o->memtree_max_ctx = 0; continue; }
         if (!strcmp(a, "--no-moe-trace")) { o->moe_trace = NULL; continue; }
         if (!strcmp(a, "--header")) { o->header = 1; continue; }
         if (!strcmp(a, "--no-header")) { o->header = 0; continue; }
@@ -764,6 +770,20 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
                 return -1;
             }
             o->memtree_mode = (int)mm;
+        }
+        else if (!strcmp(opt, "--memtree-max-ctx")) {
+            int tok_budget = 0;
+            if (!strcasecmp(v, "off") || !strcasecmp(v, "none") || !strcmp(v, "0")) {
+                o->memtree_max_ctx = 0;
+            } else if (lfm_parse_tok_budget(v, &tok_budget) == 0 && tok_budget >= 0) {
+                o->memtree_max_ctx = tok_budget;
+            } else {
+                fprintf(stderr, "error: invalid --memtree-max-ctx '%s' (expected N, Nk, or off)\n", v);
+                return -1;
+            }
+        }
+        else if (!strcmp(opt, "--no-memtree-max-ctx")) {
+            if (parse_bool(v)) o->memtree_max_ctx = 0;
         }
         else if (!strcmp(opt, "--display")) {
             display_mode dm;

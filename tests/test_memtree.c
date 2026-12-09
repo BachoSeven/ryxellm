@@ -581,11 +581,82 @@ static void test_modes_and_long_rewind_note(void) {
     unlink(tmpl);
 }
 
+static void test_full_compaction_and_max_ctx(void) {
+    /* 1. Root full compaction marker format */
+    lfm_memtree *mt = memtree_new();
+    CHECK(mt != NULL);
+    int n1 = memtree_push_child(mt);
+    CHECK(n1 == 1);
+
+    char buf[512];
+    int len = memtree_format_marker(mt, n1, "4-1.2", "kept key facts", buf, sizeof(buf));
+    CHECK(len > 0);
+    CHECK(strstr(buf, "[memtree] FULL COMPACTION (root 0 -> node=1, after 4-1.2). Continue cleanly from this summary.") != NULL);
+    CHECK(strstr(buf, "Summary: kept key facts") != NULL);
+
+    char *alloc_mk = memtree_format_marker_alloc(mt, n1, "4-1.2", "kept key facts");
+    CHECK(alloc_mk != NULL);
+    CHECK(strcmp(alloc_mk, buf) == 0);
+    free(alloc_mk);
+
+    char *alloc_no_note = memtree_format_marker_alloc(mt, n1, "4-1.2", NULL);
+    CHECK(alloc_no_note != NULL);
+    CHECK(strstr(alloc_no_note, "FULL COMPACTION (root 0 -> node=1, after 4-1.2)") != NULL);
+    CHECK(strstr(alloc_no_note, "Summary:") == NULL);
+    free(alloc_no_note);
+
+    /* 2. lfm_parse_tok_budget */
+    int tb = -1;
+    CHECK(lfm_parse_tok_budget("32k", &tb) == 0 && tb == 32768);
+    CHECK(lfm_parse_tok_budget("1.5k", &tb) == 0 && tb == 1536);
+    CHECK(lfm_parse_tok_budget("4096", &tb) == 0 && tb == 4096);
+    CHECK(lfm_parse_tok_budget("0", &tb) == 0 && tb == 0);
+    CHECK(lfm_parse_tok_budget("-1", &tb) == -1);
+    CHECK(lfm_parse_tok_budget("abc", &tb) == -1);
+    CHECK(lfm_parse_tok_budget("", &tb) == -1);
+    CHECK(lfm_parse_tok_budget(NULL, &tb) == -1);
+
+    /* 3. memtree_forced_rewind_call_prefix across all 5 chat styles */
+    const lfm_chat_style styles[5] = {
+        LFM_CHAT_CHATML, LFM_CHAT_QWEN35, LFM_CHAT_QWEN4, LFM_CHAT_GEMMA4, LFM_CHAT_INKLING2
+    };
+    for (int i = 0; i < 5; i++) {
+        const char *pfx = memtree_forced_rewind_call_prefix(styles[i]);
+        CHECK(pfx != NULL);
+        const char *tail = NULL;
+        if (styles[i] == LFM_CHAT_GEMMA4) {
+            tail = "target:<|\"|>0<|\"|>,note:<|\"|>summary<|\"|>}<tool_call|>";
+        } else if (styles[i] == LFM_CHAT_INKLING2) {
+            tail = "\"target\":\"0\",\"note\":\"summary\"}}<|end_message|>";
+        } else {
+            tail = "<parameter=target>\n0\n</parameter>\n<parameter=note>\nsummary\n</parameter>\n</function>\n</tool_call>";
+        }
+        char full_call[512];
+        snprintf(full_call, sizeof(full_call), "%s%s", pfx, tail);
+        tool_call tc = {0};
+        CHECK(tools_parse_call(full_call, &tc) == 1);
+        CHECK(tc.func_name != NULL && strcmp(tc.func_name, "rewind") == 0);
+        CHECK(strcmp(tool_get_param(&tc, "target", ""), "0") == 0);
+        CHECK(strcmp(tool_get_param(&tc, "note", ""), "summary") == 0);
+        tool_call_free(&tc);
+    }
+
+    /* 4. memtree_format_forced_rewind_prompt */
+    char prompt_buf[512];
+    int plen = memtree_format_forced_rewind_prompt(mt, 17000, 16384, prompt_buf, sizeof(prompt_buf));
+    CHECK(plen > 0);
+    CHECK(strstr(prompt_buf, "17000/16384") != NULL);
+    CHECK(strstr(prompt_buf, "target='0'") != NULL);
+
+    memtree_free(mt);
+}
+
 int main(void) {
     test_path_ids_and_branching();
     test_real_ckpt_branching_and_eviction();
     test_read_and_grep();
     test_schemas_and_tools_dispatch();
     test_modes_and_long_rewind_note();
+    test_full_compaction_and_max_ctx();
     DONE("test_memtree");
 }

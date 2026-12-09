@@ -578,6 +578,21 @@ static int mt_format_marker_impl(const lfm_memtree *mt, int node_idx,
     if (rewound_from && *rewound_from) {
         int pos = 0;
         int w = 0;
+        if (parent && parent->id == 0) {
+            w = snprintf(out, cap,
+                         "[memtree] FULL COMPACTION (root 0 -> node=%s, after %s). Continue cleanly from this summary.",
+                         n->path_id, rewound_from);
+            if (w < 0) return -1;
+            pos += w;
+            if (rewind_note && *rewind_note && (!out || (size_t)pos < cap)) {
+                char *dst = out ? (out + pos) : NULL;
+                size_t rem = out ? (cap - (size_t)pos) : 0;
+                w = snprintf(dst, rem, " Summary: %s", rewind_note);
+                if (w < 0) return -1;
+                pos += w;
+            }
+            return pos;
+        }
         if (parent_ckpt) {
             w = snprintf(out, cap, "[memtree] REWOUND to '%s' (node %s). Now on node=%s (",
                          parent_ckpt, parent->path_id, n->path_id);
@@ -665,6 +680,23 @@ char *memtree_consume_rewind_info_alloc(lfm_memtree *mt, char *from_out, size_t 
     }
     mt->last_rewound_from[0] = '\0';
     return note;
+}
+
+int memtree_format_forced_rewind_prompt(const lfm_memtree *mt, int cur_pos, int max_ctx,
+                                      char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    lfm_sbuf anc;
+    lfm_sbuf_init(&anc);
+    if (mt && mt->cur_node >= 0 && mt->cur_node < mt->n_nodes) {
+        mt_format_valid_ancestors(mt, &anc);
+    }
+    const char *anc_str = (anc.data && anc.data[0]) ? anc.data : "0";
+    int n = snprintf(out, cap,
+                     "[memtree] Context reached %d/%d tokens. Compact now by completing the rewind tool call "
+                     "(target='0' for full compaction, or an ancestor node like %s) with a concise, complete summary note.",
+                     cur_pos, max_ctx, anc_str);
+    lfm_sbuf_free(&anc);
+    return n;
 }
 
 static int mt_valid_ckpt_name(const char *name) {
