@@ -980,7 +980,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                 buf[bl] = 0;
             }
 
-            if (has_tools && !in_tool_call) {
+            if (has_tools && !in_tool_call && !in_think) {
                 if ((tc_start_tok >= 0 && tok == tc_start_tok) ||
                     strstr(raw_str, fmt.tool_open) != NULL || strstr(buf, fmt.tool_open) != NULL) {
                     in_tool_call = 1;
@@ -1092,14 +1092,14 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                                     sp = rw_sp;
                                     int next_n = memtree_push_child(mt);
                                     if (next_n >= 0) {
-                                        char rw_from[64] = { 0 }, rw_note_buf[2048] = { 0 }, marker[2560] = { 0 };
-                                        memtree_consume_rewind_info(mt, rw_from, sizeof rw_from,
-                                                                    rw_note_buf, sizeof rw_note_buf);
-                                        memtree_format_marker(mt, next_n, rw_from, rw_note_buf,
-                                                              marker, sizeof marker);
+                                        char rw_from[64] = { 0 };
+                                        char *rw_note_alloc = memtree_consume_rewind_info_alloc(mt, rw_from, sizeof rw_from);
+                                        char *marker = memtree_format_marker_alloc(mt, next_n, rw_from, rw_note_alloc);
                                         lfm_sbuf pfx;
                                         lfm_sbuf_init(&pfx);
-                                        bench_format_memtree_turn_prefix(&fmt, think, marker, 0, &pfx);
+                                        bench_format_memtree_turn_prefix(&fmt, think, marker ? marker : "", 0, &pfx);
+                                        free(marker);
+                                        free(rw_note_alloc);
                                         const char *seg = pfx.data ? pfx.data : "";
                                         turn_step++;
                                         trc = feed_texts_tps(s, tk, -1, &seg, 1, lg, &sp, &trk,

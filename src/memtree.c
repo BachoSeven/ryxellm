@@ -98,7 +98,7 @@ static int mt_init_root(lfm_memtree *mt) {
     mt->ckpt_bytes_total = 0;
     mt->ckpt_seq_counter = 0;
     mt->last_rewound_from[0] = '\0';
-    mt->last_rewind_note[0] = '\0';
+    mt->last_rewind_note = NULL;
     return 0;
 }
 
@@ -120,6 +120,7 @@ void memtree_free(lfm_memtree *mt) {
         mt_free_node_contents(&mt->nodes[i]);
     }
     free(mt->nodes);
+    free(mt->last_rewind_note);
     free(mt);
 }
 
@@ -128,6 +129,8 @@ void memtree_reset(lfm_memtree *mt) {
     for (int i = 0; i < mt->n_nodes; i++) {
         mt_free_node_contents(&mt->nodes[i]);
     }
+    free(mt->last_rewind_note);
+    mt->last_rewind_note = NULL;
     mt->n_nodes = 0;
     mt_init_root(mt);
 }
@@ -486,12 +489,19 @@ int memtree_apply_rewind(lfm_memtree *mt, int target_idx, const char *note,
     if (out_from_path && out_from_cap > 0) {
         snprintf(out_from_path, out_from_cap, "%s", old_path);
     }
-    mt_sanitize_note(note, mt->last_rewind_note, sizeof(mt->last_rewind_note));
-    if (strlen(mt->last_rewind_note) > 2000) {
-        mt->last_rewind_note[1997] = '.';
-        mt->last_rewind_note[1998] = '.';
-        mt->last_rewind_note[1999] = '.';
-        mt->last_rewind_note[2000] = '\0';
+    free(mt->last_rewind_note);
+    mt->last_rewind_note = NULL;
+    if (note && *note) {
+        size_t cap = strlen(note) + 1;
+        char *buf = (char *)malloc(cap);
+        if (buf) {
+            mt_sanitize_note(note, buf, cap);
+            if (buf[0]) {
+                mt->last_rewind_note = buf;
+            } else {
+                free(buf);
+            }
+        }
     }
 
     /* Walk abandoned subtree from old_cur up to (not including) target_idx */
@@ -548,7 +558,8 @@ int memtree_undo_to_node(lfm_memtree *mt, int node_idx) {
     }
     mt->cur_node = node_idx;
     mt->last_rewound_from[0] = '\0';
-    mt->last_rewind_note[0] = '\0';
+    free(mt->last_rewind_note);
+    mt->last_rewind_note = NULL;
     return 0;
 }
 
@@ -556,36 +567,43 @@ int memtree_truncate_after(lfm_memtree *mt, int node_idx) {
     return memtree_undo_to_node(mt, node_idx);
 }
 
-int memtree_format_marker(const lfm_memtree *mt, int node_idx,
-                          const char *rewound_from, const char *rewind_note,
-                          char *out, size_t cap) {
-    if (!mt || node_idx < 0 || node_idx >= mt->n_nodes || !out || cap == 0) return -1;
+static int mt_format_marker_impl(const lfm_memtree *mt, int node_idx,
+                                 const char *rewound_from, const char *rewind_note,
+                                 char *out, size_t cap) {
+    if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return -1;
     const lfm_memtree_node *n = &mt->nodes[node_idx];
     const lfm_memtree_node *parent = (n->parent_idx >= 0) ? &mt->nodes[n->parent_idx] : NULL;
     const char *parent_ckpt = (parent && parent->ckpt_name && parent->ckpt_name[0]) ? parent->ckpt_name : NULL;
 
     if (rewound_from && *rewound_from) {
         int pos = 0;
-        if (parent_ckpt) {
-            pos = snprintf(out, cap, "[memtree] REWOUND to '%s' (node %s). Now on node=%s (",
-                           parent_ckpt, parent->path_id, n->path_id);
-        } else {
-            pos = snprintf(out, cap, "[memtree] REWOUND to node %s. Now on node=%s (",
-                           parent ? parent->path_id : "?", n->path_id);
-        }
-        if (pos < 0 || (size_t)pos >= cap) return pos;
         int w = 0;
-        if (n->branch_num > 0) {
-            w = snprintf(out + pos, cap - (size_t)pos, "branch #%d, after %s). Do NOT repeat prior branches.",
-                         n->branch_num, rewound_from);
+        if (parent_ckpt) {
+            w = snprintf(out, cap, "[memtree] REWOUND to '%s' (node %s). Now on node=%s (",
+                         parent_ckpt, parent->path_id, n->path_id);
         } else {
-            w = snprintf(out + pos, cap - (size_t)pos, "after %s). Do NOT repeat prior branches.",
-                         rewound_from);
+            w = snprintf(out, cap, "[memtree] REWOUND to node %s. Now on node=%s (",
+                         parent ? parent->path_id : "?", n->path_id);
         }
         if (w < 0) return -1;
         pos += w;
-        if ((size_t)pos < cap && rewind_note && *rewind_note) {
-            w = snprintf(out + pos, cap - (size_t)pos, " Note: %s", rewind_note);
+        if (!out || (size_t)pos < cap) {
+            char *dst = out ? (out + pos) : NULL;
+            size_t rem = out ? (cap - (size_t)pos) : 0;
+            if (n->branch_num > 0) {
+                w = snprintf(dst, rem, "branch #%d, after %s). Do NOT repeat prior branches.",
+                             n->branch_num, rewound_from);
+            } else {
+                w = snprintf(dst, rem, "after %s). Do NOT repeat prior branches.",
+                             rewound_from);
+            }
+            if (w < 0) return -1;
+            pos += w;
+        }
+        if (rewind_note && *rewind_note && (!out || (size_t)pos < cap)) {
+            char *dst = out ? (out + pos) : NULL;
+            size_t rem = out ? (cap - (size_t)pos) : 0;
+            w = snprintf(dst, rem, " Note: %s", rewind_note);
             if (w < 0) return -1;
             pos += w;
         }
@@ -602,13 +620,51 @@ int memtree_format_marker(const lfm_memtree *mt, int node_idx,
     return snprintf(out, cap, "[memtree] node=%s", n->path_id);
 }
 
+int memtree_format_marker(const lfm_memtree *mt, int node_idx,
+                          const char *rewound_from, const char *rewind_note,
+                          char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    return mt_format_marker_impl(mt, node_idx, rewound_from, rewind_note, out, cap);
+}
+
+char *memtree_format_marker_alloc(const lfm_memtree *mt, int node_idx,
+                                  const char *rewound_from, const char *rewind_note) {
+    int len = mt_format_marker_impl(mt, node_idx, rewound_from, rewind_note, NULL, 0);
+    if (len < 0) return NULL;
+    char *buf = (char *)malloc((size_t)len + 1);
+    if (!buf) return NULL;
+    if (mt_format_marker_impl(mt, node_idx, rewound_from, rewind_note, buf, (size_t)len + 1) < 0) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
 void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_cap,
                                  char *note_out, size_t note_cap) {
     if (!mt) return;
     if (from_out && from_cap > 0) snprintf(from_out, from_cap, "%s", mt->last_rewound_from);
-    if (note_out && note_cap > 0) snprintf(note_out, note_cap, "%s", mt->last_rewind_note);
+    if (note_out && note_cap > 0) {
+        snprintf(note_out, note_cap, "%s", mt->last_rewind_note ? mt->last_rewind_note : "");
+    }
     mt->last_rewound_from[0] = '\0';
-    mt->last_rewind_note[0] = '\0';
+    free(mt->last_rewind_note);
+    mt->last_rewind_note = NULL;
+}
+
+char *memtree_consume_rewind_info_alloc(lfm_memtree *mt, char *from_out, size_t from_cap) {
+    if (!mt) return NULL;
+    if (from_out && from_cap > 0) snprintf(from_out, from_cap, "%s", mt->last_rewound_from);
+    char *note = NULL;
+    if (mt->last_rewind_note && mt->last_rewind_note[0]) {
+        note = mt->last_rewind_note;
+        mt->last_rewind_note = NULL;
+    } else {
+        free(mt->last_rewind_note);
+        mt->last_rewind_note = NULL;
+    }
+    mt->last_rewound_from[0] = '\0';
+    return note;
 }
 
 static int mt_valid_ckpt_name(const char *name) {

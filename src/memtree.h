@@ -95,7 +95,7 @@ typedef struct lfm_memtree {
     uint64_t ckpt_seq_counter;
 
     char last_rewound_from[64];
-    char last_rewind_note[2048];
+    char *last_rewind_note;
 } lfm_memtree;
 
 /* Lifecycle */
@@ -135,8 +135,11 @@ int memtree_truncate_after(lfm_memtree *mt, int node_idx);
 int memtree_format_marker(const lfm_memtree *mt, int node_idx,
                           const char *rewound_from, const char *rewind_note,
                           char *out, size_t cap);
+char *memtree_format_marker_alloc(const lfm_memtree *mt, int node_idx,
+                                  const char *rewound_from, const char *rewind_note);
 void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_cap,
                                  char *note_out, size_t note_cap);
+char *memtree_consume_rewind_info_alloc(lfm_memtree *mt, char *from_out, size_t from_cap);
 
 /* Tool execution */
 int memtree_exec_checkpoint(lfm_memtree *mt, const char *name, const char *note,

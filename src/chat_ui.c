@@ -2326,6 +2326,29 @@ static int tc_buf_has_close(const lfm_sbuf *tc_buf, const char *tool_close, size
     return strstr(tc_buf->data + start, tool_close) != NULL;
 }
 
+/* Append token text to tc_buf, or reset tc_buf if the model emits a fresh tool_open mid-call. */
+static void tc_buf_append_or_reset(lfm_sbuf *tc_buf, size_t *tc_raw_sent_len,
+                                   const lfm_chat_fmt *fmt, int32_t tc_start_tok,
+                                   int32_t tok, const char *buf, int bl) {
+    if (fmt->tool_open && fmt->tool_open[0] &&
+        ((tc_start_tok >= 0 && tok == tc_start_tok) || strstr(buf, fmt->tool_open) != NULL)) {
+        const char *fresh = strstr(buf, fmt->tool_open);
+        tc_buf->len = 0;
+        if (tc_buf->data) tc_buf->data[0] = 0;
+        *tc_raw_sent_len = 0;
+        if (fresh) {
+            size_t offset = (size_t)(fresh - buf);
+            if (bl > (int)offset) {
+                lfm_sbuf_append(tc_buf, fresh, (size_t)(bl - (int)offset));
+            }
+        } else {
+            lfm_sbuf_puts(tc_buf, fmt->tool_open);
+        }
+    } else {
+        lfm_sbuf_append(tc_buf, buf, (size_t)bl);
+    }
+}
+
 static void *chat_worker_fn(void *arg) {
     chat_turn_worker_args *w = (chat_turn_worker_args *)arg;
 
@@ -2475,18 +2498,18 @@ static void *chat_worker_fn(void *arg) {
                         if (next_node < 0) {
                             trc = -1;
                         } else {
-                            char rw_from[64] = { 0 }, rw_note_buf[2048] = { 0 }, marker[2560] = { 0 };
-                            memtree_consume_rewind_info(w->mt, rw_from, sizeof rw_from,
-                                                        rw_note_buf, sizeof rw_note_buf);
-                            memtree_format_marker(w->mt, next_node, rw_from, rw_note_buf,
-                                                  marker, sizeof marker);
+                            char rw_from[64] = { 0 };
+                            char *rw_note_alloc = memtree_consume_rewind_info_alloc(w->mt, rw_from, sizeof rw_from);
+                            char *marker = memtree_format_marker_alloc(w->mt, next_node, rw_from, rw_note_alloc);
                             const lfm_memtree_node *nn = memtree_get_node(w->mt, next_node);
                             const char *new_path = nn ? nn->path_id : "";
                             push_ev_memtree_rewind(w->q, from_path, to_path, to_ckpt_name,
                                                    new_path, saved_toks, lfm_session_pos(w->s));
                             lfm_sbuf pfx;
                             lfm_sbuf_init(&pfx);
-                            format_memtree_turn_prefix(w->fmt, w->think, marker, 0, &pfx);
+                            format_memtree_turn_prefix(w->fmt, w->think, marker ? marker : "", 0, &pfx);
+                            free(marker);
+                            free(rw_note_alloc);
                             if (pfx.len > 0) {
                                 const char *seg = pfx.data;
                                 int pos_pp0 = lfm_session_pos(w->s);
@@ -2690,8 +2713,17 @@ static void *chat_worker_fn(void *arg) {
 
         int just_started_tool = 0;
         if (w->has_tools && !in_tool_call) {
-            const char *tc_in_buf = strstr(buf, w->fmt->tool_open);
-            if ((w->tc_start_tok >= 0 && tok == w->tc_start_tok) || tc_in_buf != NULL) {
+            const char *tc_in_buf = (w->fmt->tool_open && w->fmt->tool_open[0])
+                                        ? strstr(buf, w->fmt->tool_open) : NULL;
+            int is_tc_tok = (w->tc_start_tok >= 0 && tok == w->tc_start_tok) || tc_in_buf != NULL;
+            if (is_tc_tok && w_in_think) {
+                const char *th_close = (w->fmt->think_close && w->fmt->think_close[0])
+                                           ? strstr(buf, w->fmt->think_close) : NULL;
+                if (!(th_close && tc_in_buf && th_close < tc_in_buf)) {
+                    is_tc_tok = 0;
+                }
+            }
+            if (is_tc_tok) {
                 in_tool_call = 1;
                 just_started_tool = 1;
                 tc_buf.len = 0;
@@ -2727,7 +2759,7 @@ static void *chat_worker_fn(void *arg) {
         int force_close_now = 0;
         if (in_tool_call) {
             if (!just_started_tool && !is_eos) {
-                lfm_sbuf_append(&tc_buf, buf, (size_t)bl);
+                tc_buf_append_or_reset(&tc_buf, &tc_raw_sent_len, w->fmt, w->tc_start_tok, tok, buf, bl);
             }
             chat_push_token(w->cs, tok);
 
@@ -2857,7 +2889,7 @@ static void *chat_worker_fn(void *arg) {
                 dbuf[dbl] = 0;
                 spec_src_t tok_src = used_mtp ? SPEC_SRC_MTP : SPEC_SRC_NGRAM;
                 if (in_tool_call) {
-                    lfm_sbuf_append(&tc_buf, dbuf, (size_t)dbl);
+                    tc_buf_append_or_reset(&tc_buf, &tc_raw_sent_len, w->fmt, w->tc_start_tok, pred, dbuf, dbl);
                     int tool_ended_spec = (w->tc_end_tok >= 0 && pred == w->tc_end_tok) ||
                                           tc_buf_has_close(&tc_buf, w->fmt->tool_close, (size_t)dbl);
                     double tn = now();

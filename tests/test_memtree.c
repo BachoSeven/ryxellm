@@ -538,6 +538,42 @@ static void test_modes_and_long_rewind_note(void) {
     CHECK(strstr(marker, very_long_note) != NULL);
     CHECK(strstr(marker, "Note: ") != NULL);
 
+    /* 5. ~5000-char rewind note survives memtree_apply_rewind -> memtree_consume_rewind_info_alloc -> memtree_format_marker_alloc with zero truncation */
+    int n4 = memtree_push_child(mt);
+    CHECK(n4 > 0);
+    CHECK(lfm_forward(s, &tok, 1, NULL) == 0);
+    memtree_attach_ckpt(mt, n4, lfm_ckpt_save(s), &samp, 4, lfm_session_pos(s), 0);
+
+    size_t huge_len = 5000;
+    char *huge_note = (char *)malloc(huge_len + 1);
+    CHECK(huge_note != NULL);
+    const char *pattern = "0123456789abcdef_findings_segment_";
+    size_t pat_len = strlen(pattern);
+    for (size_t i = 0; i < huge_len; i++) {
+        huge_note[i] = pattern[i % pat_len];
+    }
+    huge_note[huge_len] = '\0';
+
+    memset(from_path, 0, sizeof(from_path));
+    CHECK(memtree_apply_rewind(mt, n1, huge_note, &ck_rest, &sp_rest, &hist_len, from_path, sizeof(from_path)) == 0);
+
+    int n_branch3 = memtree_push_child(mt);
+    CHECK(n_branch3 > 0);
+    memset(rw_from, 0, sizeof(rw_from));
+    char *consumed_huge = memtree_consume_rewind_info_alloc(mt, rw_from, sizeof(rw_from));
+    CHECK(consumed_huge != NULL);
+    CHECK(strlen(consumed_huge) == huge_len);
+    CHECK(strcmp(consumed_huge, huge_note) == 0);
+
+    char *marker_huge = memtree_format_marker_alloc(mt, n_branch3, rw_from, consumed_huge);
+    CHECK(marker_huge != NULL);
+    CHECK(strstr(marker_huge, huge_note) != NULL);
+    CHECK(strstr(marker_huge, "Note: ") != NULL);
+
+    free(marker_huge);
+    free(consumed_huge);
+    free(huge_note);
+
     memtree_free(mt);
     lfm_session_free(s);
     lfm_engine_free(e);
