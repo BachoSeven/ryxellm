@@ -67,9 +67,8 @@ Current GPU kernels in `src/gpu.c` use XMX DPAS tiles (`slm8`/`16`/`32`/`64`), w
      - Single launch across `E` output rows: loops over the `K=8` selected experts in exact `k=0..7` order (or reduces per-expert then weighted-sums `w[k] * out[k]` in exact `k=0..7` order for deterministic greedy parity) and writes directly to `block_out` in USM.
    - Also fold `shexp` (`ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp`, `src/ops.c:4867`) onto GPU GEMV right after (or in the same command list before sync!).
 2. **LM Head (`output_qm`, `GT_Q6_K`, ~13% of TG time, `~5.8 ms/tok`)**:
-   - Kernel 2: `gemv_q6_k_f16` (`248,320 × 2048`).
-   - Subgroup-16 reduction per output row; reads repacked `q6_K` blocks coalesced from USM, writes FP32 logits directly to host-visible USM `logits` buffer.
-   - Huge win for both no-MTP (`n=1`) and MTP (`n=2` verify + `blk.40` draft head!).
+   - The single-token prototype, `gemv_q6_k_q8`, uses the existing eight-row Q6_K repack and Q8 activations. It assigns one output row per subgroup lane and writes FP32 logits to host-visible USM.
+   - See the [head-only GPU measurements](#head-only-gpu-measurements-2026-12-09) for the decode and parity results. MTP remains a separate experiment.
 3. **Dense GDN / QSA Projections (optional phase 1c once 1a+2 win)**:
    - `gemv_q4_1_f16` / `gemv_iq4_nl_f16` / `gemv_bf16_f16` for `qkv`/`z`/`o` projections when `n=1`, keeping `cur` in USM across layers to avoid host-device round-trips.
 
@@ -135,6 +134,20 @@ The sustained comparison encoded the technical monograph prompt from `tools/benc
 
 Prefill and decode throughput varied substantially between controls. The 2,000-iteration budget was 1 °C warmer in the final 20 seconds than both controls. The measurements support the existing eight-thread setting and default spin budget for this workload. In the faster sustained control, routed experts took 13.46 ms/token (31.0%), GDN took 11.07 ms/token (25.5%), and the head took 5.86 ms/token (13.5%). The shared expert accounted for 1.70 ms/token (3.9%). Use these observed shares to size the next experiments. [Per-run measurements](bench/20261209_qwen4_tg_thermal_38d1cec.csv)
 
+### Head-only GPU measurements (2026-12-09)
+
+The Arc experiment used AC power, the `performance` profile, eight pinned threads, and the default spin budget. Both arms used `--gpu --gpu-min-n 4096 --profile` to keep the trunk on the CPU and toggled `--gpu-head`. The `tg256` screen took the median of three passes per run. The GPU prototype using ordinary integer multiplication took 9.76 ms/token in the head. Packed signed INT8 dot products reduced it to 8.39 ms/token, with total decode at 22.36 tok/s versus 23.46–23.70 tok/s for its adjacent CPU controls.
+
+The sustained test used the same 118-token prompt as the spin comparison and matched all 1,600 generated token IDs across the two CPU runs and the packed-dot GPU run.
+
+| Head | TG (tok/s) | Head (ms/token) | Late package (°C) | Peak package (°C) |
+|---|---:|---:|---:|---:|
+| CPU control before | 20.47 | 5.84 | 77 | 87 |
+| GPU packed dot | 21.02 | 8.62 | 77 | 88 |
+| CPU control after | 22.24 | 5.75 | 77 | 91 |
+
+The first CPU control had substantially slower prefill and routed-expert execution. The GPU head was slower in both comparisons, and all sustained runs reached the same late-window package temperature. The branch retains the prototype behind `--gpu-head`. [Per-run measurements](bench/20261209_qwen4_gpu_head.csv)
+
 ---
 
 ## 5. Track 3 — Lossless CPU TG Speedups (`23.09 → ~25–26 tok/s`)
@@ -168,7 +181,7 @@ Even when running on CPU, cutting wasted barriers, L3 cache pollution, and redun
 2. **Step 2 (Track 3 CPU optimizations)**:
    - Profile and A/B test 3A (shared-expert fusion) and 3C (`_MM_HINT_NTA`) independently. Keep verified wins.
 3. **Step 3 (Track 1 GPU `n=1` GEMV Offload — ~2–4 hours)**:
-   - Implement and verify `gemv_q6_k_f16` for the LM head first. Use `tests/test_quant.c` and the `--profile` head bucket.
+   - The Q6_K head-only prototype passed token parity and missed the throughput and sustained temperature targets. See the measurements above before extending the path to routed experts.
    - Implement & verify `gemv_iq4_nl_f16_grouped_gu_silu` + `gemv_q4_1_f16_grouped_gu_silu` + `grouped_down_acc` for `moe_exps` + `shexp`.
    - Benchmark full `tg256` (`--gpu-tg` vs `--no-gpu-tg` vs `llama-sycl`) comparing **both `tok/s` AND steady-state `x86_pkg_temp` / fan noise**.
 4. **Final Verification Before Merge**:

@@ -117,6 +117,7 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_q4_1_f16_64;
     ze_kernel_handle_t krn_q5_k_f16_64;
     ze_kernel_handle_t krn_q6_k_f16_64;
+    ze_kernel_handle_t krn_q6_k_q8_gemv;
     ze_kernel_handle_t krn_q8_f16_8;
     ze_kernel_handle_t krn_q8_f16_16;
     ze_kernel_handle_t krn_q8_f16_64;
@@ -357,6 +358,7 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_q4_1_f16_64,         "gemm_q4_1_f16_xmx_slm64" },
         { &g->krn_q5_k_f16_64,         "gemm_q5_k_f16_xmx_slm64" },
         { &g->krn_q6_k_f16_64,         "gemm_q6_k_f16_xmx_slm64" },
+        { &g->krn_q6_k_q8_gemv,        "gemv_q6_k_q8" },
         { &g->krn_q8_f16_8,            "gemm_q8_f16_xmx_slm8" },
         { &g->krn_q8_f16_16,           "gemm_q8_f16_xmx_slm16" },
         { &g->krn_q8_f16_64,           "gemm_q8_f16_xmx_slm64" },
@@ -649,6 +651,7 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_q4_1_f16_64)    g_ze.KernelDestroy(g->krn_q4_1_f16_64);
     if (g->krn_q5_k_f16_64)    g_ze.KernelDestroy(g->krn_q5_k_f16_64);
     if (g->krn_q6_k_f16_64)    g_ze.KernelDestroy(g->krn_q6_k_f16_64);
+    if (g->krn_q6_k_q8_gemv)   g_ze.KernelDestroy(g->krn_q6_k_q8_gemv);
     if (g->krn_q8_f16_8)       g_ze.KernelDestroy(g->krn_q8_f16_8);
     if (g->krn_q8_f16_16)      g_ze.KernelDestroy(g->krn_q8_f16_16);
     if (g->krn_q8_f16_64)      g_ze.KernelDestroy(g->krn_q8_f16_64);
@@ -972,6 +975,23 @@ int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
 int lfm_gpu_head_norm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
                             block_q8 *qa, float *hidden, int n_tok, int E, float eps) {
     return gpu_norm_quant(g, x, ldx, w, qa, E / QK, n_tok, E, eps, hidden);
+}
+
+int lfm_gpu_gemv_q6_k_q8(lfm_gpu *g, const qmat *m, const block_q8 *qa, float *y) {
+    if (!g || !g->krn_q6_k_q8_gemv || !m || m->type != GT_Q6_K || !m->qs || !m->d ||
+        !qa || !y || m->in <= 0 || m->in % 256 != 0 || m->out <= 0) return -1;
+    ze_kernel_handle_t krn = g->krn_q6_k_q8_gemv;
+    const int32_t nb = m->in / QK, rows = m->out;
+    if (g_ze.KernelSetArgumentValue(krn, 0, sizeof(m->qs), &m->qs) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetArgumentValue(krn, 1, sizeof(m->d), &m->d) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetArgumentValue(krn, 2, sizeof(qa), &qa) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetArgumentValue(krn, 3, sizeof(y), &y) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetArgumentValue(krn, 4, sizeof(nb), &nb) != ZE_RESULT_SUCCESS ||
+        g_ze.KernelSetArgumentValue(krn, 5, sizeof(rows), &rows) != ZE_RESULT_SUCCESS) return -1;
+    ze_group_count_t gc = { ((uint32_t)rows + 63) / 64, 1, 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    return lfm_gpu_sync(g);
 }
 
 int lfm_gpu_softcap(lfm_gpu *g, float *logits, int n_tok, int vocab, float softcap) {
@@ -2824,6 +2844,10 @@ int lfm_gpu_head_norm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
     (void)g; (void)x; (void)ldx; (void)w; (void)qa; (void)hidden; (void)n_tok; (void)E; (void)eps;
     return -1;
 }
+int lfm_gpu_gemv_q6_k_q8(lfm_gpu *g, const qmat *m, const block_q8 *qa, float *y) {
+    (void)g; (void)m; (void)qa; (void)y;
+    return -1;
+}
 int lfm_gpu_softcap(lfm_gpu *g, float *logits, int n_tok, int vocab, float softcap) {
     (void)g; (void)logits; (void)n_tok; (void)vocab; (void)softcap;
     return -1;
@@ -3075,13 +3099,6 @@ int lfm_gpu_gdn_prep_alpha_beta_q8(lfm_gpu *g, const block_q8 *qa, int qstride,
                                    int n_tok, int E, int H_v) {
     (void)g; (void)qa; (void)qstride; (void)alpha_w; (void)beta_w; (void)ssm_dt; (void)ssm_a;
     (void)decay_out; (void)beta_out; (void)n_tok; (void)E; (void)H_v;
-    return -1;
-}
-int lfm_gpu_gdn_prep_beta_alpha_proj(lfm_gpu *g, const float *ba,
-                                     const float *ssm_dt, const float *ssm_a,
-                                     float *decay_out, float *beta_out,
-                                     int n_tok, int H_v) {
-    (void)g; (void)ba; (void)ssm_dt; (void)ssm_a; (void)decay_out; (void)beta_out; (void)n_tok; (void)H_v;
     return -1;
 }
 int lfm_gpu_gdn_prep_beta_alpha_proj(lfm_gpu *g, const float *ba,

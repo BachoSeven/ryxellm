@@ -1151,6 +1151,22 @@ static inline void head_quantize_row(int etype, int use_qm, const float *src, vo
     }
 }
 
+static int reserve_gpu_head_logits(lfm_engine *e, size_t count) {
+    if (count <= e->head_logits_cap) return 1;
+    if (count > SIZE_MAX / sizeof(float)) return 0;
+    int is_gpu = 0;
+    float *buf = lfm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
+    if (!buf || !is_gpu) {
+        lfm_gpu_free_host(buf, is_gpu);
+        return 0;
+    }
+    lfm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
+    e->head_logits = buf;
+    e->head_logits_is_gpu = is_gpu;
+    e->head_logits_cap = count;
+    return 1;
+}
+
 void ops_head(fw_t *f, float *logits) {
     const int E = f->c->n_embd, nbk = E / 256, nb = E / QK;
     const int etype = f->head_w ? f->head_type : (f->m->output_w ? f->m->output_type : f->m->embd_type);
@@ -1158,23 +1174,23 @@ void ops_head(fw_t *f, float *logits) {
     int n_toks = f->all_logits ? f->n : 1;
     lfm_engine *e = f->e;
     const qmat *qm = &f->m->output_qm;
+    if (e->gpu_head && f->c->arch == ARCH_QWEN4EXP && f->n == 1 && etype == GT_Q6_K &&
+        !norm_w && !f->head_w && !f->head_qm && !qm->had_block && f->c->final_logit_softcap <= 0.0f &&
+        lfm_engine_gpu_active(e) && e->hq_is_gpu && qm->qs && qm->d && qm->in == E && E % 256 == 0 &&
+        qm->out == f->c->n_vocab && reserve_gpu_head_logits(e, (size_t)qm->out)) {
+        memcpy(e->hlast, e->x, (size_t)E * sizeof(float));
+        quantize_q8(e->hlast, (block_q8 *)e->hq, E);
+        if (lfm_gpu_gemv_q6_k_q8(e->gpu, qm, e->hq, e->head_logits) == 0) {
+            memcpy(logits, e->head_logits, (size_t)qm->out * sizeof(float));
+            return;
+        }
+    }
     if (f->c->arch == ARCH_QWEN4EXP && !norm_w && !qm->had_block && !f->head_w && !e->fp16 &&
         e->act_f16 && lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || n_toks >= e->gpu_min_n) &&
         e->x_is_gpu && e->ha_is_gpu && f->m->repack_is_gpu && qm->qs && qm->d &&
         qm->in == E && qm->out == f->c->n_vocab) {
         const size_t count = (size_t)n_toks * f->c->n_vocab;
-        if (count <= SIZE_MAX / sizeof(float) && count > e->head_logits_cap) {
-            int is_gpu = 0;
-            float *buf = lfm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
-            if (buf && is_gpu) {
-                lfm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
-                e->head_logits = buf; e->head_logits_is_gpu = is_gpu;
-                e->head_logits_cap = count;
-            } else {
-                lfm_gpu_free_host(buf, is_gpu);
-            }
-        }
-        if (count <= e->head_logits_cap) {
+        if (reserve_gpu_head_logits(e, count)) {
             const float *x_src = f->all_logits ? e->x : (e->x + (size_t)(f->n - 1) * E);
             q4_pack_ha_f16(x_src, E, n_toks, E, (uint16_t *)e->ha);
             mm_task task = { qm, e->head_logits, f->c->n_vocab };
@@ -1194,18 +1210,7 @@ void ops_head(fw_t *f, float *logits) {
         f->m->repack_is_gpu && qm->qs && qm->d && qm->in == E && qm->out == f->c->n_vocab &&
         (etype == GT_Q4_0 || etype == GT_Q4_1 || etype == GT_Q5_K || etype == GT_Q8_0)) {
         const size_t count = (size_t)n_toks * f->c->n_vocab;
-        if (count <= SIZE_MAX / sizeof(float) && count > e->head_logits_cap) {
-            int is_gpu = 0;
-            float *buf = lfm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
-            if (buf && is_gpu) {
-                lfm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
-                e->head_logits = buf; e->head_logits_is_gpu = is_gpu;
-                e->head_logits_cap = count;
-            } else {
-                lfm_gpu_free_host(buf, is_gpu);
-            }
-        }
-        if (count <= e->head_logits_cap) {
+        if (reserve_gpu_head_logits(e, count)) {
             mm_task task = { qm, e->head_logits, f->c->n_vocab };
             if (lfm_gpu_head_norm_quant(e->gpu, e->x, E, norm_w, e->hq, e->hlast,
                                        n_toks, E, f->c->eps) == 0 &&

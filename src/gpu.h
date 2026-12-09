@@ -65,6 +65,7 @@ int lfm_gpu_rmsnorm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
 /* Head preparation also retains normalized float hidden states for MTP. */
 int lfm_gpu_head_norm_quant(lfm_gpu *g, const float *x, int ldx, const float *w,
                             block_q8 *qa, float *hidden, int n_tok, int E, float eps);
+int lfm_gpu_gemv_q6_k_q8(lfm_gpu *g, const qmat *m, const block_q8 *qa, float *y);
 int lfm_gpu_softcap(lfm_gpu *g, float *logits, int n_tok, int vocab, float softcap);
 int lfm_gpu_silu_mul_quant(lfm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
                            block_q8 *qa, int qstride, int n_tok, int FF);

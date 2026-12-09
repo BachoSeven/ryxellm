@@ -12,7 +12,7 @@ struct lfm_engine {
     size_t hq_row;
     int mtp_fused_ffn;         /* experimental CPU assistant fusion, opt-in */
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
-    int gpu_head;             /* opt-in GPU speculative verification head */
+    int gpu_head;             /* opt-in GPU output head */
     dot_q4_fn dot;
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;

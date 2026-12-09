@@ -115,13 +115,15 @@ to opt into the quantized INT8 DPAS `Q8_0` prefill path for peak `pp1024` throug
 or `--act-f32` (`LFMX_ACT_F32=1`) for split-FP16 F32 activations.
 
 `--gpu-min-n N` selects the minimum token batch for automatic GPU dispatch
-(CLI override, then `LFMX_GPU_MIN_N`, then 4). GPU-off and forced-GPU modes
-retain their existing behavior. `--gpu-head` enables the experimental batched
-speculative verification output head (default: `--no-gpu-head`). Fused
-RMSNorm/Q8 preparation retains the hidden states
-needed by MTP, followed by quantized GEMM and logit softcap. Unsupported output
-formats and single-token assistant drafting use the CPU path. MTP draft length
-continues to use model metadata; the automatic confidence cutoff is unchanged.
+(CLI override, then `LFMX_GPU_MIN_N`, then the architecture default).
+`--gpu-head` enables the experimental GPU output head (default: `--no-gpu-head`).
+With GPU acceleration enabled, Qwen4 models with a repacked Q6_K head can use a
+standalone single-token kernel below the trunk's GPU batch threshold. It uses
+the existing CPU Q8 activation quantization and requires a head without output
+normalization or logit softcap. Batched speculative verification can use fused
+RMSNorm/Q8 preparation, quantized GEMM, and logit softcap while preserving the
+hidden states needed by MTP. Unsupported cases and single-token assistant
+drafting use the existing head dispatch.
 
 `LFMX_SPIN_ITERS` sets how many times idle pool workers spin before sleeping.
 The default is 250000 iterations for CPU work, capped at 2500 during GPU phases.
@@ -203,7 +205,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 62, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 462, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 260, Python: 3) |
+| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 62, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 462, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 276, Python: 3) |
 
 ## Contributing
 

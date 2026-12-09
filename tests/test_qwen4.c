@@ -249,12 +249,35 @@ static void test_gpu_parity(void) {
     CHECK(e_cpu && e_gpu);
     lfm_engine_set_gpu(e_cpu, 0);
     lfm_engine_set_fp16(e_cpu, 0);
-    lfm_engine_set_gpu(e_gpu, 2);
-    lfm_engine_set_gpu_min_n(e_gpu, 1);
+    lfm_engine_set_gpu(e_gpu, 1);
+    lfm_engine_set_gpu_min_n(e_gpu, 48);
     lfm_engine_set_fp16(e_gpu, 0);
 
     const int V = m.cfg.n_vocab;
     const int32_t toks[8] = { 10, 25, 510, 42, 7, 99, 123, 5 };
+
+    /* Exercise head-only dispatch below the trunk's GPU threshold. The USM
+     * output must also match, so a silent CPU fallback fails this test. */
+    lfm_session *sc_head = lfm_session_new(e_cpu, 64);
+    lfm_session *sg_head = lfm_session_new(e_gpu, 64);
+    float *lc_head = malloc((size_t)V * sizeof(float));
+    float *lg_head = malloc((size_t)V * sizeof(float));
+    lfm_engine_set_gpu_head(e_gpu, 1);
+    for (int i = 0; i < 4; i++) {
+        CHECK(lfm_forward(sc_head, &toks[i], 1, lc_head) == 0);
+        CHECK(lfm_forward(sg_head, &toks[i], 1, lg_head) == 0);
+        CHECK(e_gpu->head_logits_is_gpu && e_gpu->head_logits_cap == (size_t)V &&
+              memcmp(e_gpu->head_logits, lg_head, (size_t)V * sizeof(float)) == 0);
+        CHECK_MSG(max_abs_diff(lc_head, lg_head, V) < 1e-6f,
+                  "head-only GPU step %d max_diff=%g", i, max_abs_diff(lc_head, lg_head, V));
+    }
+    free(lc_head);
+    free(lg_head);
+    lfm_session_free(sc_head);
+    lfm_session_free(sg_head);
+    lfm_engine_set_gpu_head(e_gpu, 0);
+    lfm_engine_set_gpu(e_gpu, 2);
+    lfm_engine_set_gpu_min_n(e_gpu, 1);
 
     /* 1. n=8 prefill parity */
     lfm_session *sc_pp = lfm_session_new(e_cpu, 64);

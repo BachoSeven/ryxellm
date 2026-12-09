@@ -4526,6 +4526,44 @@ __kernel void gemm_q5_k_f16_xmx_slm64(
     if (nt_tiles > 7) WRITE_TILE8(56, s07, s17);
 }
 
+static inline int dot_s8x16(uint4 w, uint4 a) {
+    return dot_4x8packed_ss_int(w.s0, a.s0) + dot_4x8packed_ss_int(w.s1, a.s1)
+         + dot_4x8packed_ss_int(w.s2, a.s2) + dot_4x8packed_ss_int(w.s3, a.s3);
+}
+
+/* Reuse the CPU's eight-row layout and Q8 activations. Each lane owns a
+ * complete output row and accumulates its low and high halves in CPU order. */
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void gemv_q6_k_q8(__global const uint *wqs, __global const ushort *wd,
+                           __global const char *qa, __global float *y, int nb, int rows) {
+    const size_t group = get_group_id(0) * 8 + get_sub_group_id();
+    const size_t row = group * 8 + get_sub_group_local_id();
+    if (group * 8 >= (size_t)rows) return;
+    const int nb_k = nb / 8;
+    wqs += group * nb * 64;
+    wd += group * nb_k * 72;
+    float sum = 0.0f;
+    for (int kb = 0; kb < nb_k; kb++) {
+        const float d = (float)as_half(intel_sub_group_block_read_us(wd + kb * 72));
+        for (int sb = 0; sb < 8; sb++) {
+            const int b = kb * 8 + sb;
+            __global const char *ab = qa + (size_t)b * 40;
+            const float da = *(__global const float *)ab;
+            const uint4 lo = intel_sub_group_block_read4(wqs + (size_t)b * 64);
+            const uint4 hi = intel_sub_group_block_read4(wqs + (size_t)b * 64 + 32);
+            const ushort scales = intel_sub_group_block_read_us(wd + kb * 72 + 8 + sb * 8);
+            const uint8 a = as_uint8(vload16(0, (__global const ushort *)(ab + 6)));
+            const int low = dot_s8x16(lo, a.lo);
+            const int high = dot_s8x16(hi, a.hi);
+            const float weight_lo = d * (float)(char)(scales & 255u);
+            const float weight_hi = d * (float)(char)(scales >> 8);
+            sum = fma((float)low, weight_lo * da, sum);
+            sum = fma((float)high, weight_hi * da, sum);
+        }
+    }
+    if (row < (size_t)rows) y[row] = sum;
+}
+
 /* Q6_K (8-row repacked int8 wqs + 72 u16 wd per 256-blk) x FP16 XMX kernel: 256 rows x 64 tokens per WG. */
 __attribute__((intel_reqd_sub_group_size(8)))
 __kernel void gemm_q6_k_f16_xmx_slm64(
