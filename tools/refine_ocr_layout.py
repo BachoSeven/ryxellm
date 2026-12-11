@@ -1,0 +1,414 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy>=1.24", "opencv-python-headless>=4.8", "scipy>=1.11"]
+# ///
+"""Inspect and refine LightOnOCR page boxes without rerunning the model."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+from dataclasses import dataclass
+import math
+import os
+from pathlib import Path
+import re
+import sys
+from typing import TypeAlias
+from urllib.parse import unquote
+
+import cv2
+from cv2.typing import MatLike
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+Image: TypeAlias = MatLike
+MARKER = re.compile(r"^!\[([a-z][a-z0-9_]*\+?)\]\(([^)\r\n]+)\)", re.MULTILINE)
+COORDS = re.compile(r"\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*")
+VISUAL = {"image", "chart", "header_image", "footer_image"}
+READ_FLAGS = cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
+
+
+@dataclass(frozen=True)
+class Box:
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    @property
+    def width(self) -> int:
+        return self.right - self.left
+
+    @property
+    def height(self) -> int:
+        return self.bottom - self.top
+
+    @property
+    def area(self) -> int:
+        return max(0, self.width) * max(0, self.height)
+
+    def intersection(self, other: Box) -> int:
+        return max(0, min(self.right, other.right) - max(self.left, other.left)) * max(
+            0, min(self.bottom, other.bottom) - max(self.top, other.top)
+        )
+
+    def iou(self, other: Box) -> float:
+        common = self.intersection(other)
+        return common / (self.area + other.area - common)
+
+    def displacement(self, other: Box) -> float:
+        return (
+            ((self.left - other.left) / self.width) ** 2
+            + ((self.right - other.right) / self.width) ** 2
+            + ((self.top - other.top) / self.height) ** 2
+            + ((self.bottom - other.bottom) / self.height) ** 2
+        ) / 4
+
+    def union(self, other: Box) -> Box:
+        return Box(min(self.left, other.left), min(self.top, other.top),
+                   max(self.right, other.right), max(self.bottom, other.bottom))
+
+    def normalized(self, width: int, height: int) -> str:
+        return ",".join(map(str, (
+            self.left * 1000 // width, self.top * 1000 // height,
+            math.ceil(self.right * 1000 / width), math.ceil(self.bottom * 1000 / height),
+        )))
+
+
+@dataclass(frozen=True)
+class Region:
+    label: str
+    destination_span: tuple[int, int]
+    box: Box
+
+
+def recover_crop(page: Image, crop: Image) -> Box | None:
+    """Locate an exported figure by its pixels, allowing small JPEG decoder differences."""
+    height, width = crop.shape[:2]
+    if height > page.shape[0] or width > page.shape[1] or float(crop.std(axis=(0, 1)).max()) < 1:
+        return None
+    scores = cv2.matchTemplate(page, crop, cv2.TM_SQDIFF)
+    _, _, (x, y), _ = cv2.minMaxLoc(scores)
+    patch = page[y:y + height, x:x + width]
+    if float(cv2.absdiff(patch, crop).mean()) > 2.0:
+        return None
+    # Refuse repeated crops when a distinct placement is nearly as plausible.
+    scores[max(0, y - 2):y + 3, max(0, x - 2):x + 3] = np.inf
+    second, _, (sx, sy), _ = cv2.minMaxLoc(scores)
+    if math.isfinite(second):
+        alternate = page[sy:sy + height, sx:sx + width]
+        error = float(cv2.absdiff(patch, crop).mean())
+        if float(cv2.absdiff(alternate, crop).mean()) <= error + 0.25:
+            return None
+    return Box(x, y, x + width, y + height)
+
+
+def read_regions(markdown: str, directory: Path, page: Image) -> list[Region]:
+    height, width = page.shape[:2]
+    regions: list[Region] = []
+    for match in MARKER.finditer(markdown):
+        label = match[1].removesuffix("+")
+        dest = match[2].strip()
+        coords = COORDS.fullmatch(dest)
+        box: Box | None = None
+        if coords:
+            a, b, c, d = map(int, coords.groups())
+            if 0 <= a < c <= 1000 and 0 <= b < d <= 1000:
+                box = Box(a * width // 1000, b * height // 1000,
+                          (c * width + 999) // 1000, (d * height + 999) // 1000)
+        elif label in VISUAL:
+            crop: Image | None = None
+            if dest.startswith("data:image/png;base64,"):
+                try:
+                    data = base64.b64decode(dest.partition(",")[2], validate=True)
+                    if data:
+                        crop = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), READ_FLAGS)
+                except (binascii.Error, cv2.error):
+                    pass
+            elif Path(dest).suffix.lower() == ".png":
+                path = directory / unquote(dest)
+                if path.is_file():
+                    crop = cv2.imread(str(path), READ_FLAGS)
+            if crop is not None:
+                box = recover_crop(page, crop)
+        else:
+            continue
+        if box is None:
+            print(f"Skipping {label} at character {match.start()} without a reliable box", file=sys.stderr)
+        else:
+            regions.append(Region(label, match.span(2), box))
+    return regions
+
+
+def remove_background(page: Image) -> tuple[Image, Image]:
+    gray = cv2.cvtColor(page, cv2.COLOR_BGR2GRAY)
+    height, width = gray.shape
+    small = cv2.resize(gray, (max(1, width // 4), max(1, height // 4)), interpolation=cv2.INTER_AREA)
+    kernel = max(3, min(51, round(min(small.shape) * 0.10) | 1))
+    background = cv2.resize(cv2.medianBlur(small, kernel), (width, height))
+    flat = cv2.divide(gray, cv2.max(background, 1), scale=255)
+    ink = cv2.bitwise_not(flat)
+    threshold, _ = cv2.threshold(ink, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    _, binary = cv2.threshold(ink, max(15, threshold * 0.7), 255, cv2.THRESH_BINARY)
+    return flat, binary
+
+
+def components(mask: Image, ink: Image, min_area: int) -> list[Box]:
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    boxes: list[Box] = []
+    for x, y, w, h, area in stats[1:].tolist():
+        if area >= min_area and w >= 2 and h >= 2:
+            a, b, width, height = cv2.boundingRect(ink[y:y + h, x:x + w])
+            if width and height:
+                boxes.append(Box(x + a, y + b, x + a + width, y + b + height))
+    return boxes
+
+
+def find_candidates(binary: Image) -> tuple[list[Box], list[Box]]:
+    height, width = binary.shape
+    noise_area = max(4, round(width * height / 140_000))
+    ink = components(binary, binary, noise_area)
+    groups: list[Box] = []
+    for gap_x, gap_y in ((width / 65, height / 500), (width / 35, height / 60)):
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (
+            max(3, round(gap_x) | 1), max(1, round(gap_y) | 1),
+        ))
+        closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+        groups.extend(components(closed, binary, noise_area * 3))
+    return ink, groups
+
+
+def group_around(box: Box, ink: list[Box]) -> Box | None:
+    selected = [part for part in ink if box.intersection(part) >= 0.65 * part.area]
+    if not selected:
+        return None
+    return Box(min(part.left for part in selected), min(part.top for part in selected),
+               max(part.right for part in selected), max(part.bottom for part in selected))
+
+
+def align(regions: list[Region], ink: list[Box], groups: list[Box], width: int, height: int) -> list[Box]:
+    # A visual block may be a single connected drawing. Line/block candidates
+    # help text, but can pull a diagram box onto neighboring prose.
+    visual_candidates = [part for part in ink if part.width >= 10 and part.height >= 12]
+    candidates = list(dict.fromkeys(visual_candidates + groups + [
+        union for region in regions if region.label not in VISUAL
+        if (union := group_around(region.box, ink)) is not None
+    ]))
+    visuals = set(visual_candidates)
+    reuse: dict[int, list[int]] = {}
+    costs = np.full((len(regions), len(candidates)), np.inf)
+    for row, region in enumerate(regions):
+        visual = region.label in VISUAL
+        for col, candidate in enumerate(candidates):
+            if visual and candidate not in visuals:
+                continue
+            if not 0.10 <= candidate.area / region.box.area <= 2.2:
+                continue
+            iou = region.box.iou(candidate)
+            if iou < (0.08 if visual else 0.24):
+                continue
+            if visual and (candidate.width < 0.2 * region.box.width
+                           or candidate.height < 0.30 * region.box.height):
+                continue
+            costs[row, col] = 1.0 - iou + 0.35 * region.box.displacement(candidate)
+            if region.box.intersection(candidate) >= 0.85 * candidate.area:
+                reuse.setdefault(col, []).append(row)
+
+    # Normal proposals have one slot. A contained proposal can serve every
+    # overlapping region that nearly contains it. A private dummy leaves a box unchanged.
+    shared = [(col, row) for col, rows in reuse.items() if len(rows) > 1 for row in rows]
+    matrix = np.full((len(regions), len(candidates) + len(shared) + len(regions)), np.inf)
+    matrix[:, :len(candidates)] = costs
+    for extra, (col, row) in enumerate(shared, start=len(candidates)):
+        matrix[row, extra] = costs[row, col]
+    for row, region in enumerate(regions):
+        matrix[row, len(candidates) + len(shared) + row] = 1.03 if region.label in VISUAL else 0.70
+    rows, cols = linear_sum_assignment(matrix)
+    result = [region.box for region in regions]
+    for row, col in zip(rows.tolist(), cols.tolist(), strict=True):
+        if col < len(candidates):
+            result[row] = candidates[col]
+        elif col < len(candidates) + len(shared):
+            result[row] = candidates[shared[col - len(candidates)][0]]
+        original, target = regions[row].box, result[row]
+        if regions[row].label not in VISUAL or original == target:
+            continue
+        coverage = original.intersection(target) / target.area
+        if coverage >= 0.98:
+            result[row] = original
+            continue
+        # Diagram labels are often detached from the largest ink component.
+        padding = max(3, round(min(target.width, target.height) * 0.10))
+        padded = Box(max(0, target.left - padding), max(0, target.top - padding),
+                     min(width, target.right + padding), min(height, target.bottom + padding))
+        result[row] = original.union(padded) if coverage >= 0.66 else padded
+    return result
+
+
+def overlay(page: Image, boxes: list[Box], labels: list[str]) -> Image:
+    result = page.copy()
+    thickness = max(1, round(max(page.shape[:2]) / 580))
+    font_scale = max(0.40, max(page.shape[:2]) / 1500)
+    palette = {
+        "title": (14, 118, 216), "header": (108, 112, 119), "footer": (108, 112, 119),
+        "formula": (135, 147, 21), "table": (135, 147, 21),
+    }
+    badges: list[Box] = []
+    for box, label in zip(boxes, labels, strict=True):
+        color = (236, 61, 123) if label in VISUAL else palette.get(label, (234, 99, 42))
+        cv2.rectangle(result, (box.left, box.top), (box.right - 1, box.bottom - 1), color, thickness)
+        if not label:
+            continue
+        (w, h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+        left = box.left
+        top = max(0, box.top - h - baseline - 4)
+        w, h = w + 6, h + baseline + 4
+        badge = Box(left, top, left + w, top + h)
+        for previous in badges:
+            if badge.intersection(previous):
+                left = previous.right + 2
+                badge = Box(left, top, left + w, top + h)
+        if badge.right <= page.shape[1] and badge.bottom <= page.shape[0]:
+            badges.append(badge)
+            cv2.rectangle(result, (left, top), (badge.right - 1, badge.bottom - 1), color, -1)
+            cv2.putText(result, label, (left + 3, badge.bottom - baseline - 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+    return result
+
+
+def png_bytes(image: Image) -> bytes:
+    ok, data = cv2.imencode(".png", image)
+    if not ok:
+        raise ValueError("could not encode stage PNG")
+    return data.tobytes()
+
+
+def show_kitty(image: Image) -> None:
+    terminal = os.get_terminal_size(sys.stderr.fileno())
+    height, width = image.shape[:2]
+    scale = min(1.0, max(1, terminal.columns - 1) * 8 / width,
+                max(1, terminal.lines - 2) * 16 / height)
+    width, height = max(1, int(width * scale)), max(1, int(height * scale))
+    small = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+    cols, rows = math.ceil(width / 8), math.ceil(height / 16)
+    payload = base64.b64encode(png_bytes(small))
+    out = sys.stderr.buffer
+    out.write(b"\n" * rows + f"\r\x1b7\x1b[{rows}A".encode())
+    for offset in range(0, len(payload), 4096):
+        prefix = f"a=T,f=100,q=2,C=1,c={cols},r={rows}," if offset == 0 else ""
+        more = int(offset + 4096 < len(payload))
+        out.write(f"\x1b_G{prefix}m={more};".encode() + payload[offset:offset + 4096] + b"\x1b\\")
+    out.write(b"\x1b8")
+    out.flush()
+
+
+def preview_enabled(mode: str) -> bool:
+    if mode == "none" or not sys.stderr.isatty():
+        return False
+    term = os.environ.get("TERM", "").lower()
+    program = os.environ.get("TERM_PROGRAM", "").lower()
+    return mode == "kitty" or (
+        not os.environ.get("TMUX")
+        and (program == "ghostty" or "ghostty" in term or "kitty" in term
+             or "GHOSTTY_RESOURCES_DIR" in os.environ or "KITTY_WINDOW_ID" in os.environ)
+    )
+
+
+def write_aligned(directory: Path, markdown_path: Path, markdown: str, page: Image,
+                  regions: list[Region], boxes: list[Box]) -> None:
+    height, width = page.shape[:2]
+    parts: list[str] = []
+    offset = 0
+    for index, (region, box) in enumerate(zip(regions, boxes, strict=True), 1):
+        start, end = region.destination_span
+        parts.append(markdown[offset:start])
+        if region.label in VISUAL:
+            name = f"aligned-figure-{index:03d}.png"
+            (directory / name).write_bytes(png_bytes(page[box.top:box.bottom, box.left:box.right]))
+            parts.append(name)
+        else:
+            parts.append(markdown[start:end] if box == region.box else box.normalized(width, height))
+        offset = end
+    parts.append(markdown[offset:])
+    aligned = "".join(parts)
+    # Unresolved original links still point back to their original PNGs.
+    def rebase(match: re.Match[str]) -> str:
+        dest = match[2].strip()
+        if Path(dest).suffix.lower() != ".png" or (directory / dest).is_file():
+            return match[0]
+        source = markdown_path.parent / unquote(dest)
+        if not source.is_file():
+            return match[0]
+        target = os.path.relpath(source.resolve(), directory.resolve())
+        return f"![{match[1]}]({target})"
+
+    (directory / "aligned.md").write_text(MARKER.sub(rebase, aligned), encoding="utf-8")
+
+
+class Arguments(argparse.Namespace):
+    image: Path
+    markdown: Path
+    output_dir: Path | None
+    preview: str
+    overlay_only: bool
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path, help="original page image")
+    parser.add_argument("markdown", type=Path, help="grounded or exported OCR Markdown")
+    parser.add_argument("--output-dir", type=Path, help="new directory for stage PNGs and aligned Markdown")
+    parser.add_argument("--preview", choices=("auto", "kitty", "none"), default="auto")
+    parser.add_argument("--overlay-only", action="store_true", help="show the original boxes without refinement")
+    args = Arguments()
+    parser.parse_args(namespace=args)
+    preview = preview_enabled(args.preview)
+    if not preview and args.output_dir is None:
+        parser.error("use a Ghostty/Kitty terminal or pass --output-dir to save the images")
+    page = cv2.imread(str(args.image), READ_FLAGS)
+    if page is None:
+        parser.error(f"cannot read image {args.image}")
+    try:
+        markdown = args.markdown.read_text(encoding="utf-8")
+        regions = read_regions(markdown, args.markdown.parent, page)
+        if not regions:
+            parser.error("no grounded or recoverable boxes in Markdown")
+        labels = [region.label for region in regions]
+        boxes = [region.box for region in regions]
+        original = overlay(page, boxes, labels)
+        stages = [("01-model-boxes", original)]
+        if not args.overlay_only:
+            flat, binary = remove_background(page)
+            ink, groups = find_candidates(binary)
+            boxes = align(regions, ink, groups, page.shape[1], page.shape[0])
+            aligned = overlay(page, boxes, labels)
+            composite = cv2.hconcat([original, aligned])
+            stages.extend([
+                ("02-background-removed", flat),
+                ("03-binary-ink", cv2.bitwise_not(binary)),
+                ("04-candidates", overlay(page, ink + groups, [""] * (len(ink) + len(groups)))),
+                ("05-model-and-aligned", composite),
+            ])
+            changed = sum(region.box != box for region, box in zip(regions, boxes, strict=True))
+            print(f"{changed}/{len(regions)} boxes adjusted. Final preview shows model (left) and aligned (right).",
+                  file=sys.stderr)
+        if args.output_dir is not None:
+            args.output_dir.mkdir(parents=True, exist_ok=False)
+            if not args.overlay_only:
+                write_aligned(args.output_dir, args.markdown, markdown, page, regions, boxes)
+        for name, image in stages:
+            if args.output_dir is not None:
+                (args.output_dir / f"{name}.png").write_bytes(png_bytes(image))
+            if preview:
+                print(name, file=sys.stderr, flush=True)
+                show_kitty(image)
+    except (OSError, ValueError, cv2.error) as err:
+        parser.exit(1, f"error: {err}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

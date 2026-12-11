@@ -98,7 +98,6 @@ static void usage_ocr(FILE *f) {
         "Options:\n"
         "      --image FILE              Page image (PNG, JPEG or PNM)\n"
         "  -d, --dir | --no-dir          Save Markdown and separate PNGs in a new image-stem directory\n"
-        "      --debug | --no-debug      Show a labeled page overlay after OCR on supported terminals\n"
         "      --mmproj FILE             Vision projector (auto-detected next to MODEL)\n"
         "      --image-max-size N|none    Long-edge cap (default: 2048)\n"
         "  -p, --prompt TEXT             Default: grounding. Pass an empty string for plain OCR.\n"
@@ -588,8 +587,6 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         }
         if (!strcmp(a, "-d") || !strcmp(a, "--dir")) { o->ocr_dir = 1; continue; }
         if (!strcmp(a, "--no-dir")) { o->ocr_dir = 0; continue; }
-        if (!strcmp(a, "--debug")) { o->ocr_debug = 1; continue; }
-        if (!strcmp(a, "--no-debug")) { o->ocr_debug = 0; continue; }
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
         if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
         if (!strcmp(a, "--gpu")) { o->gpu = 1; continue; }
@@ -1221,7 +1218,6 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
     lfm_ocr_stream live = { .image = &image };
     int streaming = 0;
     const int tty = ocr_terminal(STDOUT_FILENO, o);
-    const int debug_overlay = o->ocr_debug && tty;
     int32_t *tail = NULL;
     int result = 1;
     if (!vision || lfm_vision_proj_dim(vision) != m->cfg.n_embd) {
@@ -1334,7 +1330,7 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
         if (lfm_tok_is_eos(tok, id)) break;
         char piece[256];
         int len = lfm_tok_decode(tok, id, 0, piece, sizeof piece);
-        if (len > 0 && (stem || !tty || debug_overlay) && lfm_sbuf_append(&markdown, piece, (size_t)len)) {
+        if (len > 0 && (stem || !tty) && lfm_sbuf_append(&markdown, piece, (size_t)len)) {
             chat_load_bar_clear(progress);
             fprintf(stderr, "error: cannot buffer OCR output\n");
             goto done;
@@ -1366,11 +1362,6 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
     }
     if ((stem || !tty) && lfm_ocr_write(markdown.data ? markdown.data : "", &image, stem)) {
         fprintf(stderr, "error: cannot write OCR output\n");
-        goto done;
-    }
-    if (debug_overlay && markdown.data &&
-        lfm_ocr_debug_render(stdout, markdown.data, &image, live.figure_cols)) {
-        fprintf(stderr, "error: cannot render OCR debug overlay\n");
         goto done;
     }
     result = 0;

@@ -118,10 +118,7 @@ static void write_sixel(FILE *out, const uint8_t *rgb, int width, int height, in
     fputs("\033\\", out);
 }
 
-int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int stride,
-                       lfm_terminal_image_size limits, int *cols_out) {
-    const int magnification = limits.magnification;
-    int max_rows = limits.max_rows;
+int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int stride, int max_rows, int magnification) {
     if (!rgb || width <= 0 || height <= 0 || max_rows <= 0 || magnification <= 0 || !isatty(fileno(out))) return 0;
     const graphics_protocol protocol = terminal_graphics();
     if (protocol == GRAPHICS_NONE) return 0;
@@ -131,7 +128,7 @@ int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int
     if (ws.ws_col == 1 || (ws.ws_row && ws.ws_row < 3)) return 0;
     const double cell_w = ws.ws_xpixel && ws.ws_col ? (double)ws.ws_xpixel / ws.ws_col : 8;
     const double cell_h = ws.ws_ypixel && ws.ws_row ? (double)ws.ws_ypixel / ws.ws_row : 16;
-    int max_cols = limits.max_cols > 0 ? limits.max_cols : 48 * magnification;
+    int max_cols = 48 * magnification;
     if (ws.ws_col && ws.ws_col <= max_cols) max_cols = ws.ws_col - 1;
     max_rows *= magnification;
     if (ws.ws_row && ws.ws_row < max_rows + 2) max_rows = ws.ws_row - 2;
@@ -180,6 +177,5 @@ int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int
     }
     free(png);
     free(small);
-    if (!rc && cols_out) *cols_out = cols;
     return rc ? -1 : rows;
 }

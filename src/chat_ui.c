@@ -4552,8 +4552,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
                 chat_emit_notice(&cs, ibuf, 0, 1);
                 if (show_preview) {
                     int img_rows = lfm_terminal_image(stderr, preview.rgb, preview.width,
-                                                      preview.height, preview.width * 3,
-                                                      (lfm_terminal_image_size){ .max_rows = 10, .magnification = 1 }, NULL);
+                                                      preview.height, preview.width * 3, 10, 1);
                     for (int r = 0; r < img_rows; r++) line_tracker_push(&cs.r.lines, 1);
                 }
                 cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);

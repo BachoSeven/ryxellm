@@ -1,4 +1,5 @@
 .worktrees/
+*.local*
 build/
 build-asan/
 build-cov/
