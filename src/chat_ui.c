@@ -1211,6 +1211,11 @@ static void build_chatml_sys_ids(const lfm_tok *tk, const lfm_chat_fmt *fmt, con
         }
         if (has_tools) {
             append_encoded_text(tk, tools_schema_for_style(fmt->style, tools_flags), &sys_ids, &n_sys, &cap_sys);
+            const char *path_guide = tools_file_path_guide(tools_flags);
+            if (path_guide) {
+                append_encoded_text(tk, "\n\n", &sys_ids, &n_sys, &cap_sys);
+                append_encoded_text(tk, path_guide, &sys_ids, &n_sys, &cap_sys);
+            }
             if (tools_flags & LFM_TOOLS_MEMTREE) {
                 append_encoded_text(tk, "\n", &sys_ids, &n_sys, &cap_sys);
                 append_encoded_text(tk, tools_memtree_sys_guide_for(memtree_mode), &sys_ids, &n_sys, &cap_sys);
@@ -3995,6 +4000,12 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             append_encoded_text(tk, "<|message_system|>tool_declare<|content_xml|>", &pre_ids, &n_pre, &cap_pre);
             append_encoded_text(tk, tools_schema_for_style(fmt.style, tools_flags), &pre_ids, &n_pre, &cap_pre);
             append_encoded_text(tk, "<|end_message|>", &pre_ids, &n_pre, &cap_pre);
+            const char *path_guide = tools_file_path_guide(tools_flags);
+            if (path_guide) {
+                append_encoded_text(tk, "<|message_system|><|content_text|>", &pre_ids, &n_pre, &cap_pre);
+                append_encoded_text(tk, path_guide, &pre_ids, &n_pre, &cap_pre);
+                append_encoded_text(tk, "<|end_message|>", &pre_ids, &n_pre, &cap_pre);
+            }
             if (tools_flags & LFM_TOOLS_MEMTREE) {
                 append_encoded_text(tk, "<|message_system|><|content_text|>", &pre_ids, &n_pre, &cap_pre);
                 append_encoded_text(tk, tools_memtree_sys_guide_for(o->memtree_mode), &pre_ids, &n_pre, &cap_pre);

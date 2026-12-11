@@ -1640,15 +1640,22 @@ int g_chat_has_effort = 0;
 
 static char *chat_cmd_generator(const char *text, int state) {
     static const char *cmds[] = {
-        "/reset", "/undo", "/think", "/raw", "/display", "/theme", "/lines", "/spec", "/ngram", "/mtp", "/dspark", "/image", "/quit", "/exit", "/help", "/clear", NULL
+        "/reset", "/undo", "/think", "/raw", "/display", "/theme", "/lines",
+        "/spec", "/ngram", "/mtp", "/dspark", "/image", "/approve", "/ok", "/diff",
+        "/discard", "/tree", "/quit", "/exit", "/help", "/clear", NULL
     };
     static int idx, len;
     if (!state) {
         idx = 0;
         len = (int)strlen(text);
     }
+    const int tool_flags = tools_get_flags();
     while (cmds[idx]) {
         const char *name = cmds[idx++];
+        if (!(tool_flags & LFM_TOOLS_WRITE) &&
+            (!strcmp(name, "/approve") || !strcmp(name, "/ok") || !strcmp(name, "/diff") ||
+             !strcmp(name, "/discard"))) continue;
+        if (!(tool_flags & LFM_TOOLS_MEMTREE) && !strcmp(name, "/tree")) continue;
         if (!g_chat_has_vision && !strcmp(name, "/image")) continue;
         if (!g_chat_has_mtp && !strcmp(name, "/mtp")) continue;
         if (!g_chat_has_dspark && !strcmp(name, "/dspark")) continue;

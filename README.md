@@ -109,7 +109,8 @@ make bench                 # kernel micro-benchmarks + synthetic full-size model
 ```
 
 The built-in file tools use paths relative to the directory where you start
-`lfmolith`. Absolute paths, paths that escape that directory, and symlinks
+`lfmolith`, for example `foo/bar.txt`. Tab completes the write commands when
+write tools are enabled. Absolute paths, paths that escape that directory, and symlinks
 are rejected. `read` takes `path`, optional 1-based `offset`, and
 optional `limit`. Pages contain up to 2,000 lines or 50 KiB and show the
 next offset when more lines are available. `edit` takes `path`,

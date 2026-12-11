@@ -826,7 +826,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         if ((fmt.think_sys_marker && (think || fmt.style == LFM_CHAT_QWEN4)) || has_tools || (o->system && *o->system)) {
             char sys_open[32];
             snprintf(sys_open, sizeof sys_open, fmt.turn_open_fmt, "system");
-            const char *sys_texts[12];
+            const char *sys_texts[14];
             int ns = 0;
             sys_texts[ns++] = sys_open;
             if (fmt.style == LFM_CHAT_QWEN4) {
@@ -838,6 +838,11 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
             if (o->system && *o->system && fmt.style == LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
             if (has_tools) {
                 sys_texts[ns++] = tools_schema_for_style(fmt.style, o->tools_flags);
+                const char *path_guide = tools_file_path_guide(o->tools_flags);
+                if (path_guide) {
+                    sys_texts[ns++] = "\n\n";
+                    sys_texts[ns++] = path_guide;
+                }
                 if (o->tools_flags & LFM_TOOLS_MEMTREE) {
                     sys_texts[ns++] = "\n";
                     sys_texts[ns++] = tools_memtree_sys_guide_for(o->memtree_mode);

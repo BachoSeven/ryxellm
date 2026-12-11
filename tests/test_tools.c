@@ -922,13 +922,13 @@ static void test_mock_workflow_edit_and_discard(void) {
     CHECK(rc == 0);
     CHECK(tools_vfs_count() == 1);
 
-    /* replace_all=true on remaining 'foo' or '=' */
+    /* XML arguments may spell replaceAll as True. */
     rc = exec_mock_xml_rc(
         "<tool_call>\n<function=edit>\n"
         "<parameter=path>app.c</parameter>\n"
-        "<parameter=old_text>=</parameter>\n"
-        "<parameter=new_text>:=</parameter>\n"
-        "<parameter=replace_all>true</parameter>\n"
+        "<parameter=oldString>=</parameter>\n"
+        "<parameter=newString>:=</parameter>\n"
+        "<parameter=replaceAll>True</parameter>\n"
         "</function>\n</tool_call>",
         out, sizeof out);
     CHECK(rc == 0);

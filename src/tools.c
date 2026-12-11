@@ -187,6 +187,12 @@ const char *tools_read_schema(void) {
     return READ_TOOLS_SCHEMA;
 }
 
+const char *tools_file_path_guide(int flags) {
+    if (!(flags & (LFM_TOOLS_READ | LFM_TOOLS_WRITE))) return NULL;
+    return "Use paths relative to the current working directory, such as foo/bar.txt. "
+           "Reuse the same relative path when reading or editing a file.";
+}
+
 const char *tools_schema_for_style(lfm_chat_style style, int flags) {
     if (flags == 0) return "";
     if (flags == LFM_TOOLS_READ) {
@@ -3334,7 +3340,8 @@ static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
         snprintf(out, cap, "error: use oldString and newString without a line range; the texts must differ for replacement");
         return 1;
     }
-    int replace_all = parse_bool_param(tool_get_param(call, "replace_all", "false"));
+    const char *replace_all_value = tool_get_param(call, "replace_all", "false");
+    int replace_all = !strcasecmp(replace_all_value, "true") || parse_bool_param(replace_all_value);
 
     char norm[1024];
     strcpy(norm, path);
@@ -3417,13 +3424,13 @@ static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
 
         if (matches == 0) {
             free(cur_data);
-            snprintf(out, cap, "error: old_text not found in '%s'", norm);
+            snprintf(out, cap, "error: oldString not found in '%s'", norm);
             return 1;
         }
         if (matches > 1 && !replace_all) {
             free(cur_data);
             snprintf(out, cap,
-                     "error: old_text matched %d times in '%s'; pass replaceAll=true or provide more surrounding context",
+                     "error: oldString matched %d times in '%s'; pass replaceAll=true or provide more surrounding context",
                      matches, norm);
             return 1;
         }
