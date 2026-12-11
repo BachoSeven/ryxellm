@@ -7,10 +7,10 @@
 >
 > Early on, the codebase diverged substantially from Xenolith, leaving little in common beyond the overall structure and a few kernels. Once LFM3 support matured, I expanded it to several other small/medium models (originally `lfmolith`, transitioning toward `xellm`). Results below show what Intel iGPUs can achieve.
 
-A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN), **Gemma-4**, **Ternary Bonsai 2.5 27B** (`PTQ1_0`), and **Inkling-2** (`inkling2`, `inkling2_loop`) GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
+A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN, including **LightOnOCR-3-4B** for CLI OCR), **Gemma-4**, **Ternary Bonsai 2.5 27B** (`PTQ1_0`), and **Inkling-2** (`inkling2`, `inkling2_loop`) GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
 
 * **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
-* **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoder (`lfm3vl`; vision omitted for `inkling2`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens).
+* **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoders (`lfm3vl` and `qwen3vl_merger`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens).
 * **Inkling-2 MoE & Looped Architecture (`inkling2`, `inkling2_loop`)**: Supports `IQ4_NL` quantization, looped core layers (`loop.core` multi-pass execution with gate-projected recurrence), block attention residuals (`attn_res_block`), relative-position sink attention, and top-8 MoE routing with `SiTU` activation and hybrid USM staging.
 * **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
   * **Prefill (`pp`)**: Defaults to **GPU XMX FP16 activations with on-the-fly quantized weight dequantization** (`--act-f16`, matching `llama.cpp` numerical precision while avoiding `Q8_0` outlier drift and `fp16_b_buf` memory bloat, and running faster at small batches like `pp16` and within `0–6%` up to `pp512`), alongside GPU ShortConv & GDN recurrence/norm-gate and `D=128/256/512` XMX FlashAttention. Users can optionally enable the quantized **INT8 DPAS `Q8_0` activation path** (`--act-q8` / `--no-act-f16` / `LFMX_ACT_Q8=1`, with 128-thread SLM64 tiling, `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, and adaptive `8 MiB` L2 workgroup swizzling) for peak `pp1024` throughput (**2,325 tok/s** on `LFM3-1.7B`), or `--act-f32` for split-FP16 F32 activations.
@@ -107,6 +107,23 @@ make bench                 # kernel micro-benchmarks + synthetic full-size model
 ./bin/lfmolith bench models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf \
   --pp 512 --tg 128 --depth 0,4096,8192,12288 --profile
 ```
+
+#### LightOnOCR-3-4B
+
+Put the decoder and matching projector in the same directory. The Q8_0 pair published by
+[prithivMLmods](https://huggingface.co/prithivMLmods/LightOnOCR-3-4B-GGUF)
+uses `LightOnOCR-3-4B.Q8_0.gguf` and `LightOnOCR-3-4B.mmproj-q8_0.gguf`.
+
+```sh
+./bin/lfmolith ocr models/prithivmlmods-lightonocr-3-4b-gguf/LightOnOCR-3-4B.Q8_0.gguf \
+  --image page.png > page.md
+```
+
+`ocr` and `run --image` accept one page image and auto-detect the adjacent projector.
+Use `--mmproj FILE` to select a projector explicitly, `--image-max-size N` to change
+the 2,048-pixel long-edge cap, or `-p grounding` to request labeled layout blocks.
+Vision encoding and multimodal rotary position preparation run on the CPU. Supported
+decoder matrix operations can run on Intel Arc.
 
 The built-in file tools use paths relative to the directory where you start
 `lfmolith`, for example `foo/bar.txt`. Tab completes the write commands when
@@ -215,7 +232,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `src/gpu.c`, `src/gpu.cl`, `src/gpu.h` | Intel Level Zero runtime & OpenCL C kernels (INT8/FP16/PTQ1_0 XMX GEMM, Walsh-Hadamard + grouped GDN transform, fused Gate+Up+Act+Q8, ShortConv, GDN, RoPE, tiled FlashAttention, MoE/SiTU & rel-pos sink attention) |
 | `src/pool.c`, `src/pool.h` | Hybrid futex/spin fork-join worker thread pool |
 | `src/ops.c`, `src/engine.c` | Forward pass, hybrid CPU/GPU dispatch, sessions, exact ShortConv/GDN + KV checkpoints, sampler (`src/engine.h`, `src/engine_int.h`) |
-| `src/vision.c`, `src/vision.h` | LFM3-VL multimodal vision encoder & PNG/JPEG/PNM image loader via `stb_image.h` (`--mmproj`) |
+| `src/vision.c`, `src/vision.h` | LFM3-VL and LightOnOCR vision encoders & PNG/JPEG/PNM image loader via `stb_image.h` (`--mmproj`) |
 | `src/tok.c`, `src/tok.h` | GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens) |
 | `src/tools.c`, `src/tools.h`, `src/chat_fmt.h`, `src/gen_stream.c` | Read-only agentic tools (`read`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 / Inkling-2 templates & think/tool stream helpers |
 | `src/streamer.c`, `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
@@ -236,5 +253,5 @@ Feel free to fork and experiment with the project! Just don't expect any long-te
 
 ## Notes & License
 
-* Vision encoding is supported for LFM3-VL via `--mmproj` (no audio encoder). See [RESEARCH.md](RESEARCH.md), [docs/BENCH.md](docs/BENCH.md), and [docs/NOTES.md](docs/NOTES.md) for hardware research and architecture notes.
+* Vision encoding is supported for LFM3-VL and for LightOnOCR-3-4B through the OCR CLI. See [RESEARCH.md](RESEARCH.md), [docs/BENCH.md](docs/BENCH.md), and [docs/NOTES.md](docs/NOTES.md) for hardware research and architecture notes.
 * Xenolith is MIT licensed (c) 2026 Simone Iacomino; no Xenolith source is copied here. The LFM3, Qwen3.5, and Gemma-4 weights remain under their respective model licenses.

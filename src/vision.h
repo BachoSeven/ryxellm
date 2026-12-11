@@ -1,4 +1,4 @@
-/* Vision encoder and multimodal projector (LFM3-VL / clip.vision.projector_type = lfm3vl). */
+/* Vision encoders and multimodal projectors for LFM3-VL and Qwen3.5 OCR. */
 #ifndef LFMX_VISION_H
 #define LFMX_VISION_H
 #include <signal.h>
@@ -21,6 +21,7 @@ int  lfm_image_write_ppm(const lfm_image *img, const char *path);
 void lfm_image_free(lfm_image *img);
 
 lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads);
+lfm_vision *lfm_vision_open_qwen(const char *mmproj_path, int nthreads);
 void        lfm_vision_close(lfm_vision *v);
 
 void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
@@ -33,6 +34,7 @@ void lfm_vision_set_abort(lfm_vision *v, const volatile sig_atomic_t *abort_flag
 int  lfm_vision_encode(lfm_vision *v, const lfm_image *img,
                        float **embd_out, int *n_tokens_out,
                        int *grid_w_out, int *grid_h_out);
+
 
 int  lfm_vision_proj_dim(const lfm_vision *v);
 int  lfm_vision_find_mmproj(const char *model_path, char *out, size_t cap);

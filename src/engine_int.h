@@ -93,6 +93,7 @@ struct lfm_engine {
 
 struct lfm_session {
     lfm_engine *e;
+    int image_start, image_width, image_height;
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
     int kv_eb;                 /* bytes per KV element: 2 (FP16) or 4 (FP32) */
     int n_conv, n_gdn, n_attn, conv_is_gpu, gdn_is_gpu;
@@ -154,6 +155,7 @@ struct lfm_session {
 
 struct lfm_ckpt {
     int pos, kv_eb;
+    int image_start, image_width, image_height;
     uint64_t hash;
     size_t conv_bytes, gdn_bytes, swa_bytes, ple_conv_bytes;
     int mtp_pos, mtp_has_pending;

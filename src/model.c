@@ -695,9 +695,14 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
             }
         } else if (c->kind[l] == L_GDN) {
             const int S = c->ssm_d_state, Hv = c->ssm_dt_rank, DI = c->ssm_d_inner, CC = c->ssm_conv_channels;
+            const char *gate_names[] = { "ssm_alpha.weight", "ssm_beta.weight" };
+            for (int k = 0; k < 2; k++) {
+                snprintf(nm, sizeof nm, "blk.%d.%s", l, gate_names[k]);
+                const gguf_tensor *gate = find(t, n, nm);
+                const int type = gate && is_qwen35 && gate->type == GT_Q8_0 ? GT_Q8_0 : GT_F32;
+                if (!want(t, n, l, gate_names[k], type, E, Hv, err, cap)) return 1;
+            }
             if (!want(t, n, l, "ssm_conv1d.weight", GT_F32, K, CC, err, cap) ||
-                !want(t, n, l, "ssm_alpha.weight",  GT_F32, E, Hv, err, cap) ||
-                !want(t, n, l, "ssm_beta.weight",   GT_F32, E, Hv, err, cap) ||
                 !want(t, n, l, "ssm_dt.bias",       GT_F32, Hv, 0, err, cap) ||
                 !want(t, n, l, "ssm_a",             GT_F32, Hv, 0, err, cap) ||
                 !want(t, n, l, "ssm_norm.weight",   GT_F32, S,  0, err, cap)) return 1;
@@ -793,6 +798,10 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
     if (gguf_get_u32(g, key, &u) && u > 0 && u <= LFM_MAX_HEAD_DIM) c->head_dim_swa = (int)u;
     snprintf(key, sizeof key, "%s.rope.dimension_count", arch);
     if (gguf_get_u32(g, key, &u) && u > 0 && u <= LFM_MAX_HEAD_DIM) c->rope_dim = (int)u;
+    if (c->arch == ARCH_QWEN35) {
+        snprintf(key, sizeof key, "%s.rope.dimension_sections", arch);
+        gguf_get_i32_arr(g, key, c->mrope_sections, 4);
+    }
     snprintf(key, sizeof key, "%s.rope.dimension_count_swa", arch);
     if (gguf_get_u32(g, key, &u) && u > 0 && u <= LFM_MAX_HEAD_DIM) c->rope_dim_swa = (int)u;
     snprintf(key, sizeof key, "%s.final_logit_softcapping", arch);
@@ -1608,8 +1617,23 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
             y->gate     = mk(g, l, "attn_gate.weight");
             y->out_proj = mk(g, l, "ssm_out.weight");
             y->conv      = vec(g, l, "ssm_conv1d.weight");
-            y->ssm_alpha = vec(g, l, "ssm_alpha.weight");
-            y->ssm_beta  = vec(g, l, "ssm_beta.weight");
+            const char *gate_names[] = { "ssm_alpha.weight", "ssm_beta.weight" };
+            const float **gate_weights[] = { &y->ssm_alpha, &y->ssm_beta };
+            for (int k = 0; k < 2; k++) {
+                char name[96];
+                snprintf(name, sizeof name, "blk.%d.%s", l, gate_names[k]);
+                const gguf_tensor *gate = gguf_find_tensor(g, name);
+                if (gate->type == GT_Q8_0) {
+                    const int count = m->cfg.n_embd * m->cfg.ssm_dt_rank;
+                    float *data = malloc((size_t)count * sizeof(float));
+                    if (!data) { lfm_model_close(m); ERR("out of memory loading %s", name); }
+                    dequant_row_q8_0(gate->data, data, count);
+                    m->gdn_gate_buf[l][k] = data;
+                    *gate_weights[k] = data;
+                } else {
+                    *gate_weights[k] = gate->data;
+                }
+            }
             y->ssm_dt    = vec(g, l, "ssm_dt.bias");
             y->ssm_a     = vec(g, l, "ssm_a");
             y->ssm_norm  = vec(g, l, "ssm_norm.weight");
@@ -2595,6 +2619,8 @@ void lfm_model_close(lfm_model *m) {
     if (m->vec_buf) lfm_gpu_free_host(m->vec_buf, m->vec_is_gpu);
     if (m->conv_buf) lfm_gpu_free_host(m->conv_buf, m->conv_is_gpu);
     free(m->ple_conv_buf);
+    for (int l = 0; l < m->cfg.n_layer; l++)
+        for (int k = 0; k < 2; k++) free(m->gdn_gate_buf[l][k]);
     if (m->owns_gguf) gguf_close(&m->gguf);
     memset(m, 0, sizeof *m);
 }

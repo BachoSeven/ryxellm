@@ -818,6 +818,7 @@ void lfm_session_free(lfm_session *s) {
 void lfm_session_reset(lfm_session *s) {
     size_t cbytes = conv_state_bytes(s), gc = gdn_conv_bytes(s), gm = gdn_mat_bytes(s);
     s->pos = 0; s->ph[0] = FNV_BASIS;
+    s->image_width = s->image_height = s->image_start = 0;
     s->gdn_verify_pending = 0;
     if (s->e && s->e->gdn_verify_owner == s) s->e->gdn_verify_owner = NULL;
     s->mtp_pos = 0; s->mtp_has_pending = 0; s->mtp_h_n = 0; s->mtp_pend_n = 0;
@@ -2806,7 +2807,8 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     if (c->arch == ARCH_INKLING2 || c->arch == ARCH_INKLING2_LOOP)
         return run_chunk_inkling2(f, tok, embd, logits);
     const int gpu_chunk = lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n);
-    const int gpu_pipe = !f->m->had_block && !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
+    const int positioned_image = f->s->image_width > 0;
+    const int gpu_pipe = !positioned_image && !f->m->had_block && !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
                          (e->gpu_mode == 2 || f->n >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
                          e->gpu_mode >= 1;
     pool_set_spin(e->pool, !gpu_chunk);
@@ -2834,22 +2836,22 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     const int has_trace = (f->s && f->s->trace_cb != NULL);
     const int had_gpu_ok = !f->m->had_block || (f->m->had_block <= 4096 && f->m->had_sign_is_gpu && e->had_is_gpu);
     const int gpu_n_ok = f->m->had_block ? (e->gpu_mode == 2 || f->n >= e->gpu_min_n) : (f->n >= e->gpu_min_n);
-    const int gpu_act_f32 = !has_trace && e->act_f32 && e->fa_is_gpu && had_gpu_ok &&
+    const int gpu_act_f32 = !positioned_image && !has_trace && e->act_f32 && e->fa_is_gpu && had_gpu_ok &&
                             !f->kc_override && !f->kv_readonly &&
                             lfm_engine_gpu_active(e) && e->gpu_mode >= 1 &&
                             gpu_n_ok && !e->fp16 &&
                             c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % QK) == 0 && (FF % QK) == 0;
-    const int gpu_sys_f16 = !f->m->had_block && !has_trace && !gpu_act_f32 && !e->act_f16 &&
+    const int gpu_sys_f16 = !positioned_image && !f->m->had_block && !has_trace && !gpu_act_f32 && !e->act_f16 &&
                             lfm_engine_gpu_active(e) && e->gpu_mode >= 1 && f->m->fp16_b_buf &&
                             f16_env_ok &&
                             f->n >= e->gpu_min_n && f->n >= 32 && !e->fp16 &&
                             c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % 64) == 0 && (FF % 64) == 0;
-    const int gpu_act_f16 = !has_trace && !gpu_act_f32 && !gpu_sys_f16 && e->act_f16 && had_gpu_ok &&
+    const int gpu_act_f16 = !positioned_image && !has_trace && !gpu_act_f32 && !gpu_sys_f16 && e->act_f16 && had_gpu_ok &&
                             !f->kc_override && !f->kv_readonly &&
                             lfm_engine_gpu_active(e) && e->gpu_mode >= 1 &&
                             gpu_n_ok && !e->fp16 &&
                             c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % QK) == 0 && (FF % QK) == 0;
-    const int gpu_had_q8 = !has_trace && !gpu_act_f32 && !gpu_sys_f16 && !e->act_f16 &&
+    const int gpu_had_q8 = !positioned_image && !has_trace && !gpu_act_f32 && !gpu_sys_f16 && !e->act_f16 &&
                            f->m->had_block && had_gpu_ok && e->qa_is_gpu &&
                            !f->kc_override && !f->kv_readonly &&
                            lfm_engine_gpu_active(e) && e->gpu_mode >= 1 &&
@@ -3629,6 +3631,25 @@ int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
     return rc;
 }
 
+int lfm_forward_qwen_image(lfm_session *s, const float *embd, int width, int height) {
+    if (!s || !embd || s->image_width || width <= 0 || height <= 0 ||
+        width > (s->ctx - s->pos) / height)
+        return -1;
+    const lfm_config *c = &s->e->m->cfg;
+    const int32_t *sections = c->mrope_sections;
+    if (c->arch != ARCH_QWEN35 || c->rope_dim <= 0 || sections[0] <= 0 ||
+        sections[1] <= 0 || sections[2] <= 0 || sections[3] != 0 ||
+        (int64_t)sections[0] + sections[1] + sections[2] != c->rope_dim / 2)
+        return -1;
+    s->image_start = s->pos;
+    s->image_width = width;
+    s->image_height = height;
+    int rc = lfm_forward_embd(s, embd, width * height, NULL);
+    if (rc && s->pos == s->image_start)
+        s->image_width = s->image_height = 0;
+    return rc;
+}
+
 int lfm_forward_embd(lfm_session *s, const float *embd, int n, float *logits) {
     if (!s || !embd || n < 1) return -1;
     lfm_engine *e = s->e; const lfm_model *m = e->m; const lfm_config *c = &m->cfg;
@@ -3787,6 +3808,8 @@ static void lfm_session_rollback_impl(lfm_session *s, int target_pos, const floa
     if (s->mtp_pos > max_mtp) s->mtp_pos = max_mtp;
     if (s->mtp_draft0_pos + 1 != s->mtp_pos) { s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1; }
     lfm_dspark_state_rollback(s->dspark, target_pos);
+    if (s->image_width && target_pos <= s->image_start)
+        s->image_start = s->image_width = s->image_height = 0;
     s->pos = target_pos;
 }
 
@@ -4518,6 +4541,9 @@ lfm_ckpt *lfm_ckpt_save(const lfm_session *s) {
     lfm_ckpt *k = malloc(sizeof *k + conv_bytes + gdn_bytes + pc_bytes + swa_bytes + mtp_h_bytes);
     if (!k) return NULL;
     k->pos = s->pos; k->kv_eb = s->kv_eb; k->hash = s->ph[s->pos];
+    k->image_start = s->image_start;
+    k->image_width = s->image_width;
+    k->image_height = s->image_height;
     k->conv_bytes = conv_bytes; k->gdn_bytes = gdn_bytes; k->swa_bytes = swa_bytes;
     k->ple_conv_bytes = pc_bytes;
     k->mtp_pos = s->mtp_pos; k->mtp_has_pending = s->mtp_has_pending; k->mtp_h_bytes = mtp_h_bytes;
@@ -4584,6 +4610,9 @@ int lfm_ckpt_restore(lfm_session *s, const lfm_ckpt *k) {
     s->mtp_draft0_pos = -1;
     lfm_dspark_state_rollback(s->dspark, k->pos);
     s->dspark_tap_n = 0;
+    s->image_start = k->image_start;
+    s->image_width = k->image_width;
+    s->image_height = k->image_height;
     s->pos = k->pos;
     return 0;
 }

@@ -73,6 +73,7 @@ static void usage_main(FILE *f) {
         "Commands:\n"
         "  info    Inspect GGUF architecture, layer schedule, and tensor summary\n"
         "  run     Single-shot text or token-ID completion\n"
+        "  ocr     Transcribe an image to Markdown with LightOnOCR\n"
         "  chat    Interactive multi-turn ChatML REPL with /undo, /reset, /think\n"
         "  serve   Start an OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models)\n"
         "  bench   Measure prompt processing (pp) and token generation (tg) speed\n"
@@ -87,6 +88,23 @@ static void usage_info(FILE *f) {
     fprintf(f,
         "Usage: lfmolith info [options] MODEL.gguf\n\n"
         "Print model hyperparameters, hybrid conv/attention layer schedule, and tensor sizes.\n");
+}
+
+static void usage_ocr(FILE *f) {
+    fprintf(f,
+        "Usage: lfmolith ocr MODEL.gguf --image PAGE [options]\n\n"
+        "Transcribe one page image to Markdown with LightOnOCR-3-4B.\n\n"
+        "Options:\n"
+        "      --image FILE              Page image (PNG, JPEG or PNM)\n"
+        "      --mmproj FILE             Vision projector (auto-detected next to MODEL)\n"
+        "      --image-max-size N|none    Long-edge cap (default: 2048)\n"
+        "  -p, --prompt TEXT             Optional instruction, such as grounding\n"
+        "  -n, --max-tokens N            Maximum output tokens (default: 4096)\n"
+        "      --ctx N                   Context limit (default: 18000)\n"
+        "      --temp off|FLOAT          Sampling temperature (default: off)\n"
+        "      --gpu | --no-gpu          Enable or disable Intel GPU matrix operations\n"
+        "  -t N                          CPU worker threads (default: auto)\n"
+        "  -h, --help                    Show this help\n");
 }
 
 static void usage_run(FILE *f) {
@@ -357,6 +375,7 @@ static void usage_debug_tps(FILE *f) {
 static int usage_cmd(const char *cmd, FILE *f) {
     if (!cmd) { usage_main(f); return 0; }
     if (!strcmp(cmd, "info"))  { usage_info(f);  return 0; }
+    if (!strcmp(cmd, "ocr"))   { usage_ocr(f);   return 0; }
     if (!strcmp(cmd, "run"))   { usage_run(f);   return 0; }
     if (!strcmp(cmd, "chat"))  { usage_chat(f);  return 0; }
     if (!strcmp(cmd, "serve")) { usage_serve(f); return 0; }
@@ -837,6 +856,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
             if (o->n_images < 16) o->images[o->n_images++] = v;
         }
         else if (!strcmp(opt, "--image-max-size")) {
+            o->has_image_max_size = 1;
             if (!strcasecmp(v, "none") || !strcmp(v, "0")) {
                 o->image_max_size = -1;
             } else {
@@ -1156,6 +1176,114 @@ static void run_emit_tok(const char *buf, int bl, spec_src_t src, int display_sp
         fputs("\033[49m", stdout);
         i = j;
     }
+}
+
+static int cmd_ocr(lfm_model *m, const opts *o) {
+    if (m->cfg.arch != ARCH_QWEN35 || !m->cfg.mrope_sections[0] ||
+        o->n_images != 1 || o->ids || (o->has_n && o->n < 1)) {
+        fprintf(stderr, "error: OCR requires a Qwen3.5 vision model, one --image, and a positive output limit\n");
+        return 2;
+    }
+
+    char mm_buf[1024];
+    const char *mm = resolve_mmproj(o, mm_buf, sizeof mm_buf);
+    lfm_vision *vision = mm ? lfm_vision_open_qwen(mm, o->threads) : NULL;
+    lfm_image image = {0};
+    lfm_tok *tok = NULL;
+    lfm_engine *engine = NULL;
+    lfm_session *session = NULL;
+    float *embd = NULL, *logits = NULL;
+    char *suffix = NULL;
+    int32_t *tail = NULL;
+    int result = 1;
+    if (!vision || lfm_vision_proj_dim(vision) != m->cfg.n_embd) {
+        fprintf(stderr, "error: OCR requires a matching Qwen vision projector (--mmproj)\n");
+        goto done;
+    }
+    if (lfm_image_load_file(o->images[0], &image)) {
+        fprintf(stderr, "error: cannot load image '%s'\n", o->images[0]);
+        goto done;
+    }
+    lfm_vision_set_max_size(vision, o->has_image_max_size ? o->image_max_size : 2048);
+    lfm_vision_set_abort(vision, &g_stop);
+
+    const char *instruction = o->prompt ? o->prompt : "";
+    const char *assistant = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    size_t suffix_size = strlen(instruction) + strlen(assistant) + 1;
+    suffix = malloc(suffix_size);
+    tail = malloc(suffix_size * sizeof *tail);
+    tok = lfm_tok_new(&m->gguf);
+    if (!suffix || !tail || !tok) {
+        fprintf(stderr, "error: cannot initialize OCR prompt\n");
+        goto done;
+    }
+    snprintf(suffix, suffix_size, "%s%s", instruction, assistant);
+    int32_t prefix[32], vision_end;
+    int np = lfm_tok_encode(tok, "<|im_start|>user\n<|vision_start|>", -1, 1, prefix, 32);
+    int ns = lfm_tok_encode(tok, suffix, -1, 1, tail, (int)suffix_size);
+    if (np < 1 || ns < 1 || lfm_tok_encode(tok, "<|vision_end|>", -1, 1, &vision_end, 1) != 1) {
+        fprintf(stderr, "error: cannot tokenize OCR prompt\n");
+        goto done;
+    }
+    int ctx = o->ctx > 0 ? o->ctx : 18000;
+    int max_tokens = o->has_n ? o->n : 4096;
+    int nv = 0, width, height;
+    lfm_vision_target_size(vision, image.width, image.height, NULL, NULL, &nv);
+    if ((int64_t)np + nv + 1 + ns + max_tokens > ctx) {
+        fprintf(stderr, "error: --ctx %d is too small for the OCR prompt and output limit\n", ctx);
+        goto done;
+    }
+    if (lfm_vision_encode(vision, &image, &embd, &nv, &width, &height)) {
+        fprintf(stderr, "error: cannot encode OCR image\n");
+        goto done;
+    }
+    engine = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    if (engine) {
+        lfm_engine_set_fp16(engine, o->fp16);
+        lfm_engine_set_kv_f16(engine, o->kv_f16);
+        if (o->gpu >= 0) lfm_engine_set_gpu(engine, o->gpu);
+        lfm_engine_set_gpu_min_n(engine, o->gpu_min_n);
+        session = lfm_session_new(engine, ctx);
+    }
+    logits = malloc((size_t)m->cfg.n_vocab * sizeof(float));
+    if (!session || !logits) {
+        fprintf(stderr, "error: cannot allocate OCR session\n");
+        goto done;
+    }
+    lfm_session_set_abort(session, &g_stop);
+    if (lfm_forward(session, prefix, np, NULL) ||
+        lfm_forward_qwen_image(session, embd, width, height) ||
+        lfm_forward(session, &vision_end, 1, NULL) ||
+        lfm_forward(session, tail, ns, logits)) {
+        fprintf(stderr, "error: OCR prefill failed\n");
+        goto done;
+    }
+
+    lfm_sampler sampler;
+    lfm_sampler_init(&sampler, o->has_temp ? o->temp : 0.0f, 0, 1.0f, 0.0f, 1.0f, 0, o->seed);
+    for (int i = 0; i < max_tokens && !g_stop; i++) {
+        int32_t id = lfm_sample(&sampler, logits, m->cfg.n_vocab);
+        if (lfm_tok_is_eos(tok, id)) break;
+        char piece[256];
+        int len = lfm_tok_decode(tok, id, 0, piece, sizeof piece);
+        if (len > 0) fwrite(piece, 1, (size_t)len, stdout);
+        if (i + 1 < max_tokens && lfm_forward(session, &id, 1, logits)) {
+            fprintf(stderr, "error: OCR decode failed\n");
+            goto done;
+        }
+    }
+    result = 0;
+done:
+    free(logits);
+    lfm_session_free(session);
+    lfm_engine_free(engine);
+    free(tail);
+    free(suffix);
+    lfm_tok_free(tok);
+    free(embd);
+    lfm_image_free(&image);
+    lfm_vision_close(vision);
+    return result;
 }
 
 static int cmd_run(lfm_model *m, const opts *o) {
@@ -1901,7 +2029,11 @@ int main(int argc, char **argv) {
     }
     int rc;
     if (!strcmp(argv[1], "info")) { lfm_model_describe(&m, stdout); rc = 0; }
-    else if (!strcmp(argv[1], "run")) rc = cmd_run(&m, &o);
+    else if (!strcmp(argv[1], "ocr")) rc = cmd_ocr(&m, &o);
+    else if (!strcmp(argv[1], "run")) {
+        if (o.n_images && m.cfg.arch == ARCH_QWEN35 && m.cfg.mrope_sections[0]) rc = cmd_ocr(&m, &o);
+        else rc = cmd_run(&m, &o);
+    }
     else if (is_chat) rc = cmd_chat(&m, &o, &lb);
     else if (!strcmp(argv[1], "serve")) rc = cmd_serve(&m, &o);
     else if (!strcmp(argv[1], "bench")) rc = cmd_bench(&m, &o);

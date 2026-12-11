@@ -25,6 +25,7 @@ typedef struct {
     int n_embd, n_vocab, n_vocab_padded, n_ff, n_layer, n_phys_layer, n_ctx;
     int n_head, n_kv_head, head_dim;
     int head_dim_swa;                 /* SWA head_dim when different from global (0 -> head_dim) */
+    int32_t mrope_sections[4];
     int rope_dim, rope_dim_swa;       /* rotary dims (0 -> layer head_dim) */
     int conv_k;                       /* short-conv kernel size (7) */
     int n_rope_freqs;                 /* length of rope_freqs.weight (head_dim/2) */
@@ -204,6 +205,7 @@ typedef struct {
     float *conv_buf;
     int conv_is_gpu;
     float *vec_buf;
+    float *gdn_gate_buf[LFM_MAX_LAYERS][2];
     int vec_is_gpu;
     const int8_t *embd_had_sign;
     int had_block;

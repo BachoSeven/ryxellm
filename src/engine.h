@@ -52,6 +52,8 @@ double lfm_estimate_pp_tps(const lfm_model *m, const lfm_engine *e, int pp_toks,
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);
 
 /* Feeds n >= 1 pre-computed embeddings [n x n_embd] at the current position. */
+/* Prefill one image embedding grid in row-major order with Qwen3.5 rotary positions. */
+int lfm_forward_qwen_image(lfm_session *s, const float *embd, int width, int height);
 int lfm_forward_embd(lfm_session *s, const float *embd, int n, float *logits);
 
 /* Speculative decoding support: computes logits for all n tokens if logits != NULL, and optionally

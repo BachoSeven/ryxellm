@@ -167,6 +167,7 @@ static void run_tokens(fw_t *f, void (*fn)(fw_t *, int)) {
 
 /* ---------- token jobs ---------- */
 static inline int gpu_pipeline_active(fw_t *f) {
+    if (f->s && f->s->image_width) return 0;
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
     return !fw_had_block(f) && !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
@@ -1813,7 +1814,26 @@ static void job_qk(fw_t *f, int t) {
 
     const double *ifreq = f->ifreq_override ? f->ifreq_override : (c->window[f->layer] ? f->e->inv_freq_swa : f->e->inv_freq);
     float cs[LFM_MAX_HEAD_DIM / 2], sn[LFM_MAX_HEAD_DIM / 2];
-    for (int j = 0; j < r2; j++) { double a_ang = (double)p * ifreq[j]; cs[j] = (float)cos(a_ang); sn[j] = (float)sin(a_ang); }
+    int rope_base = p, image_row = 0, image_col = 0;
+    if (f->s && f->s->image_width && p >= f->s->image_start) {
+        const int start = f->s->image_start, width = f->s->image_width, height = f->s->image_height;
+        const int i = p - start;
+        if (i < width * height) {
+            rope_base = start;
+            image_row = i / width;
+            image_col = i % width;
+        } else {
+            rope_base -= width * height - (width > height ? width : height);
+        }
+    }
+    for (int j = 0; j < r2; j++) {
+        int position = rope_base;
+        if (image_row && j % 3 == 1 && j / 3 < c->mrope_sections[1]) position += image_row;
+        if (image_col && j % 3 == 2 && j / 3 < c->mrope_sections[2]) position += image_col;
+        double angle = (double)position * ifreq[j];
+        cs[j] = (float)cos(angle);
+        sn[j] = (float)sin(angle);
+    }
     const int n_hh = f->kv_readonly ? H : (H + KV);
     for (int hh = 0; hh < n_hh; hh++) {
         float *x = hh < H ? q + (size_t)hh * D : k + (size_t)(hh - H) * D;
