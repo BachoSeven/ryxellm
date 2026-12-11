@@ -9,7 +9,7 @@
 
 A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN, including **LightOnOCR-3-4B** for CLI OCR), **Gemma-4**, **Ternary Bonsai 2.5 27B** (`PTQ1_0`), and **Inkling-2** (`inkling2`, `inkling2_loop`) GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
 
-* **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, and `libreadline` (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
+* **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, `libreadline`, and `libpng` (CLI figure export) (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
 * **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoders (`lfm3vl` and `qwen3vl_merger`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens).
 * **Inkling-2 MoE & Looped Architecture (`inkling2`, `inkling2_loop`)**: Supports `IQ4_NL` quantization, looped core layers (`loop.core` multi-pass execution with gate-projected recurrence), block attention residuals (`attn_res_block`), relative-position sink attention, and top-8 MoE routing with `SiTU` activation and hybrid USM staging.
 * **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
@@ -77,6 +77,8 @@ With `--mtp` (`--no-gpu -t 10 --mtp --mtp-draft 3 --mtp-p-min 0.5 --temp 0`), Bo
 
 ## Build, test, run
 
+Install the libpng development headers for CLI builds (`libpng-dev` on Debian/Ubuntu).
+
 ```sh
 # Download the GGUF model (~1 GB)
 hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf \
@@ -121,7 +123,12 @@ uses `LightOnOCR-3-4B.Q8_0.gguf` and `LightOnOCR-3-4B.mmproj-q8_0.gguf`.
 
 `ocr` and `run --image` accept one page image and auto-detect the adjacent projector.
 Use `--mmproj FILE` to select a projector explicitly, `--image-max-size N` to change
-the 2,048-pixel long-edge cap, or `-p grounding` to request labeled layout blocks.
+the 2,048-pixel long-edge cap. The default `grounding` prompt returns labeled
+layout blocks with bounding boxes on a 0–1000 scale, figure descriptions, and
+chart data where recognized. Figure crops are embedded as PNG data URLs in stdout.
+Use `-d` or `--dir` to create `page/page.md` and numbered PNGs for `page.png` in
+the current directory. In directory mode, the Markdown links to the PNGs by
+relative path. Pass `-p ''` for plain transcription.
 Vision encoding and multimodal rotary position preparation run on the CPU. Supported
 decoder matrix operations can run on Intel Arc.
 

@@ -12,7 +12,8 @@ else
   USE_GPU := 0
 endif
 SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/arch_profile.c src/model.c src/ops.c src/engine.c src/dspark.c src/tok.c src/synth.c src/memtree.c src/tools.c src/serve.c src/serve_openai.c src/vision.c src/gen_stream.c src/streamer.c
-CLI_SRC = src/chat_ui.c src/cmd_bench.c
+CLI_SRC = src/chat_ui.c src/cmd_bench.c src/ocr_output.c
+CLI_LDLIBS = -lpng
 OBJ     = $(SRC:src/%.c=build/%.o)
 CLI_OBJ = $(CLI_SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
@@ -40,7 +41,7 @@ build/%.o: src/%.c $(wildcard src/*.h)
 
 bin/lfmolith: src/main.c $(OBJ) $(CLI_OBJ)
 	@mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) $(CLI_LDLIBS)
 
 tools/mkgguf: tools/mkgguf.c $(OBJ)
 	$(CC) $(CFLAGS) -Isrc -o $@ $^ $(LDLIBS)
@@ -107,7 +108,7 @@ $(COV_DIR)/%.o: src/%.c $(wildcard src/*.h)
 
 bin/lfmolith-cov: $(COV_DIR)/main.o $(COV_OBJ) $(COV_CLIOBJ)
 	@mkdir -p bin
-	$(CC) $(COV_CFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(COV_CFLAGS) -o $@ $^ $(LDLIBS) $(CLI_LDLIBS)
 
 coverage-bin: bin/lfmolith-cov
 

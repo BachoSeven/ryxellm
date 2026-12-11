@@ -13,6 +13,7 @@
 #include "vendor/stb_ds.h"
 #include "serve.h"
 #include "vision.h"
+#include "ocr_output.h"
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <dirent.h>
@@ -93,12 +94,13 @@ static void usage_info(FILE *f) {
 static void usage_ocr(FILE *f) {
     fprintf(f,
         "Usage: lfmolith ocr MODEL.gguf --image PAGE [options]\n\n"
-        "Transcribe one page image to Markdown with LightOnOCR-3-4B.\n\n"
+        "Extract Markdown, layout, and figures from one page with LightOnOCR-3-4B.\n\n"
         "Options:\n"
         "      --image FILE              Page image (PNG, JPEG or PNM)\n"
+        "  -d, --dir | --no-dir          Save Markdown and separate PNGs in a new image-stem directory\n"
         "      --mmproj FILE             Vision projector (auto-detected next to MODEL)\n"
         "      --image-max-size N|none    Long-edge cap (default: 2048)\n"
-        "  -p, --prompt TEXT             Optional instruction, such as grounding\n"
+        "  -p, --prompt TEXT             Default: grounding. Pass an empty string for plain OCR.\n"
         "  -n, --max-tokens N            Maximum output tokens (default: 4096)\n"
         "      --ctx N                   Context limit (default: 18000)\n"
         "      --temp off|FLOAT          Sampling temperature (default: off)\n"
@@ -582,6 +584,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
                 return -1;
             }
         }
+        if (!strcmp(a, "-d") || !strcmp(a, "--dir")) { o->ocr_dir = 1; continue; }
+        if (!strcmp(a, "--no-dir")) { o->ocr_dir = 0; continue; }
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
         if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
         if (!strcmp(a, "--gpu")) { o->gpu = 1; continue; }
@@ -1193,12 +1197,27 @@ static int cmd_ocr(lfm_model *m, const opts *o) {
     lfm_engine *engine = NULL;
     lfm_session *session = NULL;
     float *embd = NULL, *logits = NULL;
-    char *suffix = NULL;
+    char *suffix = NULL, *stem = NULL;
+    lfm_sbuf markdown = {0};
     int32_t *tail = NULL;
     int result = 1;
     if (!vision || lfm_vision_proj_dim(vision) != m->cfg.n_embd) {
         fprintf(stderr, "error: OCR requires a matching Qwen vision projector (--mmproj)\n");
         goto done;
+    }
+    if (o->ocr_dir) {
+        const char *base = strrchr(o->images[0], '/');
+        base = base ? base + 1 : o->images[0];
+        const char *dot = strrchr(base, '.');
+        stem = dot && dot != base ? strndup(base, (size_t)(dot - base)) : strdup(base);
+        if (!stem || !*stem || !strcmp(stem, ".") || !strcmp(stem, "..")) {
+            fprintf(stderr, "error: cannot derive an OCR directory from the image filename\n");
+            goto done;
+        }
+        if (access(stem, F_OK) == 0) {
+            fprintf(stderr, "error: OCR output directory '%s' already exists\n", stem);
+            goto done;
+        }
     }
     if (lfm_image_load_file(o->images[0], &image)) {
         fprintf(stderr, "error: cannot load image '%s'\n", o->images[0]);
@@ -1207,7 +1226,7 @@ static int cmd_ocr(lfm_model *m, const opts *o) {
     lfm_vision_set_max_size(vision, o->has_image_max_size ? o->image_max_size : 2048);
     lfm_vision_set_abort(vision, &g_stop);
 
-    const char *instruction = o->prompt ? o->prompt : "";
+    const char *instruction = o->prompt ? o->prompt : "grounding";
     const char *assistant = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
     size_t suffix_size = strlen(instruction) + strlen(assistant) + 1;
     suffix = malloc(suffix_size);
@@ -1266,14 +1285,23 @@ static int cmd_ocr(lfm_model *m, const opts *o) {
         if (lfm_tok_is_eos(tok, id)) break;
         char piece[256];
         int len = lfm_tok_decode(tok, id, 0, piece, sizeof piece);
-        if (len > 0) fwrite(piece, 1, (size_t)len, stdout);
+        if (len > 0 && lfm_sbuf_append(&markdown, piece, (size_t)len)) {
+            fprintf(stderr, "error: cannot buffer OCR output\n");
+            goto done;
+        }
         if (i + 1 < max_tokens && lfm_forward(session, &id, 1, logits)) {
             fprintf(stderr, "error: OCR decode failed\n");
             goto done;
         }
     }
+    if (lfm_ocr_write(markdown.data ? markdown.data : "", &image, stem)) {
+        fprintf(stderr, "error: cannot write OCR output\n");
+        goto done;
+    }
     result = 0;
 done:
+    lfm_sbuf_free(&markdown);
+    free(stem);
     free(logits);
     lfm_session_free(session);
     lfm_engine_free(engine);
