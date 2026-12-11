@@ -93,9 +93,9 @@ static void test_exec_read_file(void) {
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "1 |") != NULL);
-    CHECK(strstr(out, "5 |") != NULL);
-    CHECK(strstr(out, "6 |") == NULL);
+    CHECK(strncmp(out, "1: ", 3) == 0);
+    CHECK(strstr(out, "\n5: ") != NULL);
+    CHECK(strstr(out, "\n6: ") == NULL);
 
     /* Non-existent file */
     make_tc3(&tc, "read", "path", "nonexistent_file_12345.xyz", "start_line", "1", "end_line", "5");
@@ -107,15 +107,15 @@ static void test_exec_read_file(void) {
     make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "1", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "1 |") != NULL);
-    CHECK(strstr(out, "21 |") != NULL);
-    CHECK(strstr(out, "22 |") == NULL);
+    CHECK(strncmp(out, "1: ", 3) == 0);
+    CHECK(strstr(out, "\n21: ") != NULL);
+    CHECK(strstr(out, "\n22: ") == NULL);
     CHECK(strstr(out, "Use offset=22") != NULL);
     CHECK(strstr(out, "Showing lines 1-21") != NULL);
 
     make_tc3(&tc, "read", "path", "./src/tools.h", "offset", "4", "limit", "2");
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "4 |") && strstr(out, "5 |") && !strstr(out, "6 |"));
+    CHECK(!strncmp(out, "4: ", 3) && strstr(out, "\n5: ") && !strstr(out, "\n6: "));
     CHECK(strstr(out, "Use offset=6") != NULL);
     make_tc3(&tc, "read", "path", "../outside", NULL, NULL, NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
@@ -125,48 +125,48 @@ static void test_exec_read_file(void) {
     make_tc3(&tc, "read", "path", "src/tools.h", "offset", "1", "limit", "100");
     char page[185];
     CHECK(tools_execute(&tc, page, sizeof page) == 0);
-    CHECK(strstr(page, "1 | /*") && !strstr(page, "2 |") && strstr(page, "Use offset=2"));
+    CHECK(!strncmp(page, "1: /*", 5) && !strstr(page, "\n2: ") && strstr(page, "Use offset=2"));
 
     /* end_line = -1 reads whole file (both with start_line omitted and start_line = 1) */
     make_tc3(&tc, "read", "path", "src/tools.h", "end_line", "-1", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    79 | #endif") != NULL);
+    CHECK(strncmp(out, "1: ", 3) == 0);
+    CHECK(strstr(out, "\n79: #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
     /* Negative start_line and end_line: last 5 lines (-5..-1) of 79-line src/tools.h -> lines 75..79 */
     make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    74 |") == NULL);
-    CHECK(strstr(out, "    75 |") != NULL);
-    CHECK(strstr(out, "    79 | #endif") != NULL);
+    CHECK(strstr(out, "\n74:") == NULL);
+    CHECK(strncmp(out, "75: ", 4) == 0);
+    CHECK(strstr(out, "\n79: #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
     /* Negative slice excluding last line (-5..-2) -> lines 75..78 with has_more notice */
     make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    75 |") != NULL);
-    CHECK(strstr(out, "    78 |") != NULL);
-    CHECK(strstr(out, "    79 |") == NULL);
+    CHECK(strncmp(out, "75: ", 4) == 0);
+    CHECK(strstr(out, "\n78:") != NULL);
+    CHECK(strstr(out, "\n79:") == NULL);
     CHECK(strstr(out, "lines 75-78 of 79") != NULL);
 
     /* Negative start_line with omitted end_line (-4 -> 76..79) */
     make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "    75 |") == NULL);
-    CHECK(strstr(out, "    76 |") != NULL);
-    CHECK(strstr(out, "    79 | #endif") != NULL);
+    CHECK(strstr(out, "\n75:") == NULL);
+    CHECK(strncmp(out, "76: ", 4) == 0);
+    CHECK(strstr(out, "\n79: #endif") != NULL);
 
     /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..79) */
     make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "     1 |") != NULL);
-    CHECK(strstr(out, "    79 | #endif") != NULL);
+    CHECK(strncmp(out, "1: ", 3) == 0);
+    CHECK(strstr(out, "\n79: #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
     make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-2", "end_line", "-5");
@@ -178,14 +178,14 @@ static void test_exec_read_file(void) {
     const char *tmp_notrail = "build/test_lfmolith_notrail.txt";
     FILE *f_nt = fopen(tmp_notrail, "wb");
     if (f_nt) {
-        fputs("alpha\nbeta\ngamma", f_nt);
+        fputs("one\ntwo\nthree\nfour\nfive\nsix\nseven\nalpha\n\tbeta\n\n gamma", f_nt);
         fclose(f_nt);
-        make_tc3(&tc, "read", "path", tmp_notrail, "start_line", "-2", "end_line", "-1");
+        make_tc3(&tc, "read", "path", tmp_notrail, "start_line", "-3", "end_line", "-1");
         memset(out, 0, sizeof out);
         CHECK(tools_execute(&tc, out, sizeof out) == 0);
-        CHECK(strstr(out, "     1 | alpha") == NULL);
-        CHECK(strstr(out, "     2 | beta") != NULL);
-        CHECK(strstr(out, "     3 | gamma") != NULL);
+        CHECK(strncmp(out, "9: \tbeta\n", 9) == 0);
+        CHECK(strstr(out, "\n10: \n") != NULL);
+        CHECK(strstr(out, "\n11:  gamma") != NULL && !strstr(out, "Use offset="));
         unlink(tmp_notrail);
     }
 
@@ -769,9 +769,9 @@ static void test_mock_workflow_write_and_approve(void) {
         "<parameter=end_line>-1</parameter>\n"
         "</function>\n</tool_call>",
         out, sizeof out);
-    CHECK(strstr(out, "1 | line one") != NULL);
-    CHECK(strstr(out, "2 | magic_token_42") != NULL);
-    CHECK(strstr(out, "3 | line three") != NULL);
+    CHECK(strstr(out, "1: line one") != NULL);
+    CHECK(strstr(out, "\n2: magic_token_42") != NULL);
+    CHECK(strstr(out, "\n3: line three") != NULL);
 
     /* Step 4: grep_files finds magic_token_42 in the virtual file */
     exec_mock_xml(
@@ -844,7 +844,7 @@ static void test_edit_creates_nested_file(void) {
     CHECK(exec_mock_xml_rc(
         "<tool_call><function=read><parameter=path>./new/nested/file.txt</parameter>"
         "<parameter=offset>1</parameter></function></tool_call>", out, sizeof out) == 0);
-    CHECK(strstr(out, "1 | first line") != NULL);
+    CHECK(strstr(out, "1: first line") != NULL);
     CHECK(tools_vfs_apply(out, sizeof out) == 1);
     CHECK(access("new/nested/file.txt", F_OK) == 0);
     CHECK(exec_mock_xml_rc(create, out, sizeof out) != 0);
@@ -972,9 +972,9 @@ static void test_mock_workflow_edit_and_discard(void) {
         "<parameter=end_line>-1</parameter>\n"
         "</function>\n</tool_call>",
         out, sizeof out);
-    CHECK(strstr(out, "1 | ALPHA_V2") != NULL);
-    CHECK(strstr(out, "2 | scoped_foo := 1") != NULL);
-    CHECK(strstr(out, "4 | foo := 3") != NULL);
+    CHECK(strstr(out, "1: ALPHA_V2") != NULL);
+    CHECK(strstr(out, "\n2: scoped_foo := 1") != NULL);
+    CHECK(strstr(out, "\n4: foo := 3") != NULL);
 
     /* diff shows --- a/app.c and +++ b/app.c */
     CHECK(tools_vfs_diff(out, sizeof out) == 1);

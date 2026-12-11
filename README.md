@@ -112,8 +112,9 @@ The built-in file tools use paths relative to the directory where you start
 `lfmolith`, for example `foo/bar.txt`. Tab completes the write commands when
 write tools are enabled. Absolute paths, paths that escape that directory, and symlinks
 are rejected. `read` takes `path`, optional 1-based `offset`, and
-optional `limit`. Pages contain up to 2,000 lines or 50 KiB and show the
-next offset when more lines are available. `edit` takes `path`,
+optional `limit`. Lines use unpadded prefixes such as `42: `. Pages contain
+up to 2,000 lines or 50 KiB and show the next offset when more lines are
+available. `edit` takes `path`,
 `oldString`, `newString`, and optional `replaceAll`. Edits are visible
 to subsequent reads and stay staged until `/approve`. To create a file,
 pass an empty `oldString` and put the full contents in `newString`.
