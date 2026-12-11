@@ -139,6 +139,9 @@ previews work in Ghostty, Kitty, iTerm2, and Sixel terminals such as foot. Chat 
 graphics protocols to preview staged images. Set `LFMX_IMAGE_PROTOCOL=kitty`,
 `iterm`, `sixel`, or `none` to override detection, or use `auto` for the default.
 Unrecognized terminals and terminal multiplexers use text by default.
+Use `--debug` to show the page after the transcription with color-coded,
+labeled box outlines. The overlay aims for 1.5× the width of the widest figure
+preview, within the terminal's available space.
 Redirect stdout to save Markdown with embedded PNGs, or use `--raw` to write the
 same Markdown directly to a terminal.
 Vision encoding and multimodal rotary position preparation run on the CPU. Supported
