@@ -695,6 +695,108 @@ void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
 
 /* ---------- Preprocessing: Bicubic Resize & Normalize ---------- */
 
+/* Qwen's RGB processor uses the Catmull–Rom bicubic kernel and antialiases
+ * downsampling. Round and clamp to 8 bits after each separable pass. */
+static double qwen_cubic_weight(double distance) {
+    const double x = fabs(distance);
+    if (x < 1.0) return ((1.5 * x - 2.5) * x) * x + 1.0;
+    if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+    return 0.0;
+}
+
+static int resize_qwen_axis(const uint8_t *src, uint8_t *dst, int width, int height,
+                            int target, int vertical) {
+    const int length = vertical ? height : width;
+    const int lines = vertical ? width : height;
+    const size_t step = vertical ? (size_t)width * 3 : 3;
+    const size_t src_stride = vertical ? 3 : (size_t)width * 3;
+    const size_t dst_stride = vertical ? 3 : (size_t)target * 3;
+    const double scale = (double)length / target;
+    const double filter_scale = fmax(1.0, scale);
+    const double support = 2.0 * filter_scale;
+    const double inv_filter_scale = 1.0 / filter_scale;
+    /* Fixed-point coefficients match the RGB resampling reference. */
+    const int32_t unit = 1 << 22;
+    double *weights = malloc((size_t)length * sizeof(*weights));
+    int32_t *coeffs = malloc((size_t)length * sizeof(*coeffs));
+    if (!weights || !coeffs) {
+        free(weights);
+        free(coeffs);
+        return -1;
+    }
+    for (int pos = 0; pos < target; pos++) {
+        const double center = (pos + 0.5) * scale;
+        const int lo = (int)fmax(0, center - support + 0.5);
+        const int hi = (int)fmin(length, center + support + 0.5);
+        double total = 0.0;
+        for (int i = lo; i < hi; i++) {
+            weights[i] = qwen_cubic_weight((i + 0.5 - center) * inv_filter_scale);
+            total += weights[i];
+        }
+        for (int i = lo; i < hi; i++)
+            coeffs[i] = (int32_t)lround((weights[i] / total) * unit);
+        for (int line = 0; line < lines; line++) {
+            const uint8_t *pixel = src + (size_t)line * src_stride + (size_t)lo * step;
+            uint8_t *out = dst + (size_t)line * dst_stride + (size_t)pos * step;
+            int64_t sum[3] = {unit / 2, unit / 2, unit / 2};
+            for (int i = lo; i < hi; i++) {
+                const uint8_t *sample = pixel + (size_t)(i - lo) * step;
+                for (int c = 0; c < 3; c++) sum[c] += (int64_t)sample[c] * coeffs[i];
+            }
+            for (int c = 0; c < 3; c++) {
+                int value = (int)(sum[c] / unit);
+                out[c] = (uint8_t)(value < 0 ? 0 : (value > 255 ? 255 : value));
+            }
+        }
+    }
+    free(weights);
+    free(coeffs);
+    return 0;
+}
+
+int lfm_image_resize_bicubic(const lfm_image *src, int dw, int dh, lfm_image *out) {
+    if (!src || !src->rgb || src->width <= 0 || src->height <= 0 || dw <= 0 || dh <= 0 || !out)
+        return -1;
+    const int sw = src->width, sh = src->height;
+    uint8_t *rgb = malloc((size_t)dw * dh * 3);
+    if (!rgb) return -1;
+    uint8_t *tmp = NULL;
+    const uint8_t *pixels = src->rgb;
+    if (dw != sw) {
+        tmp = dh != sh ? malloc((size_t)dw * sh * 3) : rgb;
+        if (!tmp || resize_qwen_axis(pixels, tmp, sw, sh, dw, 0)) goto failed;
+        pixels = tmp;
+    }
+    if (dh != sh) {
+        if (resize_qwen_axis(pixels, rgb, dw, sh, dh, 1)) goto failed;
+    } else if (dw == sw) {
+        memcpy(rgb, src->rgb, (size_t)dw * dh * 3);
+    }
+    if (tmp != rgb) free(tmp);
+    *out = (lfm_image){ .width = dw, .height = dh, .rgb = rgb };
+    return 0;
+
+failed:
+    if (tmp != rgb) free(tmp);
+    free(rgb);
+    return -1;
+}
+
+static float *preprocess_qwen(const lfm_vision *v, const lfm_image *img, int dw, int dh) {
+    lfm_image resized = {0};
+    if (lfm_image_resize_bicubic(img, dw, dh, &resized)) return NULL;
+    const size_t n = (size_t)dw * dh * 3;
+    float *rgb = malloc(n * sizeof(*rgb));
+    if (rgb) {
+        for (size_t i = 0; i < n; i++) {
+            const int c = i % 3;
+            rgb[i] = ((float)resized.rgb[i] * (1.0f / 255.0f) - v->mean[c]) / v->std[c];
+        }
+    }
+    lfm_image_free(&resized);
+    return rgb;
+}
+
 static float bicubic_w(float x) {
     const float a = -0.75f;
     x = fabsf(x);
@@ -1124,7 +1226,7 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
     const int E = v->n_embd, FF = v->n_ff, KVD = v->n_kv_head * v->head_dim;
     const int merged_dim = E * v->merge_size * v->merge_size;
 
-    float *rgb = preprocess_bicubic(v, img, dw, dh);
+    float *rgb = v->qwen ? preprocess_qwen(v, img, dw, dh) : preprocess_bicubic(v, img, dw, dh);
     if (!rgb) return -1;
 
     int max_in = FF > merged_dim ? FF : merged_dim;

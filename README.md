@@ -123,9 +123,11 @@ uses `LightOnOCR-3-4B.Q8_0.gguf` and `LightOnOCR-3-4B.mmproj-q8_0.gguf`.
 
 `ocr` and `run --image` accept one page image and auto-detect the adjacent projector.
 Use `--mmproj FILE` to select a projector explicitly, `--image-max-size N` to change
-the 2,048-pixel long-edge cap. The default `grounding` prompt returns labeled
-layout blocks with bounding boxes on a 0–1000 scale, figure descriptions, and
-chart data where recognized. Figure crops are embedded as PNG data URLs in stdout.
+the 2,048-pixel long-edge cap. LightOnOCR uses Pillow-style antialiased bicubic
+RGB resizing with horizontal and then vertical passes. The default `grounding`
+prompt returns labeled layout blocks with bounding boxes on a 0–1000 scale,
+figure descriptions, and chart data where recognized. Figure crops are embedded
+as PNG data URLs in stdout.
 Use `-d` or `--dir` to create `page/page.md` and numbered PNGs for `page.png` in
 the current directory. In directory mode, the Markdown links to the PNGs by
 relative path. Pass `-p ''` for plain transcription.
@@ -260,7 +262,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,301, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 341, Python: 3) |
+| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,301, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,106, `test_qwen4`: 341, Python: 3) |
 
 ## Contributing
 

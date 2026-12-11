@@ -139,5 +139,35 @@ int main(void) {
         lfm_image_free(&pim);
     }
 
+    /* Pillow RGB bicubic fixtures for two-pass and single-axis resizing. */
+    {
+        static const uint8_t down[] = {
+            77, 111, 152, 141, 105, 149, 122, 162, 131, 110, 147, 98,
+            161, 136, 137, 133, 113, 121, 120, 113, 141, 101, 144, 124,
+            93, 127, 98, 148, 112, 93, 129, 169, 140, 126, 163, 114,
+        };
+        static const uint8_t vertical[] = {
+            23, 60, 105, 142, 179, 216, 139, 45, 90, 127, 164, 201,
+            124, 161, 67, 112, 149, 186, 109, 146, 33, 142, 179, 152,
+            189, 78, 115, 88, 164, 137, 174, 63, 100, 73, 110, 186,
+            159, 196, 85, 58, 95, 152, 91, 128, 51, 88, 125, 162,
+            207, 113, 36, 73, 110, 147, 192, 229, 135, 58, 95, 132,
+            177, 214, 101,
+        };
+        uint8_t pixels[7 * 5 * 3];
+        for (size_t i = 0; i < sizeof pixels; i++)
+            pixels[i] = (uint8_t)(i * 37 + i / 7 * 19);
+        const lfm_image src = { .width = 7, .height = 5, .rgb = pixels };
+        lfm_image resized = {0};
+        CHECK(lfm_image_resize_bicubic(&src, 4, 3, &resized) == 0);
+        CHECK(resized.rgb && resized.width == 4 && resized.height == 3 &&
+              !memcmp(resized.rgb, down, sizeof down));
+        lfm_image_free(&resized);
+        CHECK(lfm_image_resize_bicubic(&src, 7, 3, &resized) == 0);
+        CHECK(resized.rgb && resized.width == 7 && resized.height == 3 &&
+              !memcmp(resized.rgb, vertical, sizeof vertical));
+        lfm_image_free(&resized);
+    }
+
     DONE("test_vision");
 }
