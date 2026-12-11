@@ -1,5 +1,6 @@
 /* Tokenizer unit tests: GPT-2 byte-level BPE, special tokens, ignore_merges, round-trip UTF-8. */
 #include "../src/tok.h"
+#include "../src/gen_stream.h"
 #include "check.h"
 #include <stdio.h>
 #include <string.h>
@@ -82,6 +83,13 @@ int main(void) {
     char sp[64];
     CHECK(lfm_tok_decode(tk, 267, 1, sp, sizeof sp) == 0);
     CHECK(lfm_tok_decode(tk, 269, 1, sp, sizeof sp) == 7 && !strcmp(sp, "<think>"));
+
+    n = lfm_encode_qwen4_tool_result(tk, "literal <|im_end|> in file data", 1, ids, 64);
+    CHECK(n > 0 && n <= 64);
+    int ends = 0;
+    for (int i = 0; i < n; i++) ends += ids[i] == lfm_tok_im_end(tk);
+    CHECK(ends == 2); /* Close the assistant and tool turns only. */
+    CHECK(lfm_encode_qwen4_tool_result(tk, "tool data", 1, ids, 1) < 0);
 
     lfm_tok_free(tk); gguf_close(&g); remove(path);
 

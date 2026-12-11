@@ -32,6 +32,28 @@ void lfm_think_tail_update(lfm_think_tail_state *st, const char *buf, int bl, co
     st->tail_len = tlen;
 }
 
+static const char *qwen4_tool_prefix(int first) {
+    return first ? "<|im_end|>\n<|im_start|>tool\n" : "<|im_start|>tool\n";
+}
+
+static const char *qwen4_tool_suffix(const char *result) {
+    const size_t len = strlen(result);
+    return len && result[len - 1] == '\n' ? "<|im_end|>\n" : "\n<|im_end|>\n";
+}
+
+int lfm_encode_qwen4_tool_result(const lfm_tok *tk, const char *result, int first,
+                                 int32_t *out, int cap) {
+    if (!result) result = "";
+    const char *pieces[] = { qwen4_tool_prefix(first), result, qwen4_tool_suffix(result) };
+    int total = 0;
+    for (int i = 0; i < 3; i++) {
+        int n = lfm_tok_encode(tk, pieces[i], -1, i != 1, out + total, cap - total);
+        if (n < 0 || n > cap - total) return -1;
+        total += n;
+    }
+    return total;
+}
+
 void lfm_format_tool_response(lfm_sbuf *out, const lfm_chat_fmt *fmt,
                               const char *func_name, const char *result,
                               int idx, int n_total) {
@@ -45,11 +67,9 @@ void lfm_format_tool_response(lfm_sbuf *out, const lfm_chat_fmt *fmt,
         lfm_sbuf_puts(out, res);
         lfm_sbuf_puts(out, (idx + 1 == n_total) ? "\n</tool_response><|im_end|>\n" : "\n</tool_response>");
     } else if (fmt->style == LFM_CHAT_QWEN4) {
-        lfm_sbuf_puts(out, (idx == 0) ? "<|im_end|>\n<|im_start|>tool\n" : "<|im_start|>tool\n");
+        lfm_sbuf_puts(out, qwen4_tool_prefix(idx == 0));
         lfm_sbuf_puts(out, res);
-        size_t rlen = strlen(res);
-        if (rlen == 0 || res[rlen - 1] != '\n') lfm_sbuf_puts(out, "\n");
-        lfm_sbuf_puts(out, "<|im_end|>\n");
+        lfm_sbuf_puts(out, qwen4_tool_suffix(res));
     } else {
         lfm_sbuf_puts(out, (idx == 0) ? "<|im_end|>\n<|im_start|>tool\n<tool_response>\n"
                                       : "<|im_start|>tool\n<tool_response>\n");

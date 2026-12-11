@@ -13,6 +13,7 @@
 #include "memtree.h"
 #include "vendor/stb_ds.h"
 #include "vision.h"
+#include <limits.h>
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -690,6 +691,28 @@ static int feed_texts_tps(lfm_session *s, const lfm_tok *tk, int32_t prepend_bos
     return rc;
 }
 
+static int feed_tool_tps(lfm_session *s, const lfm_tok *tk, const lfm_chat_fmt *fmt,
+                         const char *formatted, const char *result, const char *continuation,
+                         float *lg, lfm_sampler *sp, tps_tracker *trk,
+                         int turn_step, int gen_tok, const char *name) {
+    if (fmt->style != LFM_CHAT_QWEN4) {
+        const char *texts[] = { formatted, continuation };
+        return feed_texts_tps(s, tk, -1, texts, 2, lg, sp, trk, turn_step, gen_tok, "tool", name);
+    }
+    size_t cap = strlen(result) + (continuation ? strlen(continuation) : 0) + 64;
+    if (cap > INT_MAX) return -1;
+    int32_t *ids = malloc(cap * sizeof(*ids));
+    if (!ids) return -1;
+    int n = lfm_encode_qwen4_tool_result(tk, result, 1, ids, (int)cap);
+    if (n >= 0 && continuation) {
+        int more = lfm_tok_encode(tk, continuation, -1, 1, ids + n, (int)cap - n);
+        n = (more < 0 || more > (int)cap - n) ? -1 : n + more;
+    }
+    int rc = n < 0 ? -1 : feed_ids_tps(s, ids, n, lg, sp, trk, turn_step, gen_tok, "tool", name);
+    free(ids);
+    return rc;
+}
+
 static void mask_logit_id(float *lg, int V, int32_t id) {
     if (id >= 0 && id < V) lg[id] = -1e30f;
 }
@@ -1175,9 +1198,8 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                             lfm_sbuf_init(&tres);
                             lfm_format_tool_response(&tres, &fmt, tc.func_name, rw_err, 0, 1);
                             memtree_add_tool_result(mt, cur_n, tc.func_name, rw_err);
-                            const char *t_seg = tres.data ? tres.data : "";
-                            int trc = feed_texts_tps(s, tk, -1, &t_seg, 1, NULL, &sp, &trk,
-                                                     turn_step, gen, "tool", tc.func_name);
+                            int trc = feed_tool_tps(s, tk, &fmt, tres.data, rw_err, NULL, NULL,
+                                                    &sp, &trk, turn_step, gen, tc.func_name);
                             lfm_sbuf_free(&tres);
                             if (!trc) {
                                 const lfm_memtree_node *cn = memtree_get_node(mt, cur_n);
@@ -1214,9 +1236,8 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                             int cur_n = memtree_cur_node(mt);
                             memtree_add_tool_call(mt, cur_n, tc.func_name, "");
                             memtree_add_tool_result(mt, cur_n, tc.func_name, res);
-                            const char *t_seg = tres.data ? tres.data : "";
-                            trc = feed_texts_tps(s, tk, -1, &t_seg, 1, NULL, &sp, &trk,
-                                                 turn_step, gen, "tool", tc.func_name);
+                            trc = feed_tool_tps(s, tk, &fmt, tres.data, res, NULL, NULL,
+                                                &sp, &trk, turn_step, gen, tc.func_name);
                             if (!trc) {
                                 const lfm_memtree_node *cn = memtree_get_node(mt, cur_n);
                                 memtree_attach_ckpt(mt, cur_n, lfm_ckpt_save(s), &sp, 0,
@@ -1245,13 +1266,10 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                                 lfm_sbuf_free(&pfx);
                             }
                         } else {
-                            const char *t_texts[2] = {
-                                tres.data ? tres.data : "",
-                                (fmt.style == LFM_CHAT_GEMMA4) ? (think ? fmt.think_open : "") : chat_asst_continue(&fmt, think)
-                            };
-                            int nt = (fmt.style == LFM_CHAT_GEMMA4 && !think) ? 1 : 2;
-                            trc = feed_texts_tps(s, tk, -1, t_texts, nt, lg, &sp, &trk,
-                                                 turn_step, gen, "tool", tc.func_name);
+                            const char *continuation = fmt.style == LFM_CHAT_GEMMA4
+                                ? (think ? fmt.think_open : NULL) : chat_asst_continue(&fmt, think);
+                            trc = feed_tool_tps(s, tk, &fmt, tres.data, res, continuation, lg,
+                                                &sp, &trk, turn_step, gen, tc.func_name);
                         }
                         lfm_sbuf_free(&tres);
                         free(res);

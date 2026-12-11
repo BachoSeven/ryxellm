@@ -16,6 +16,7 @@
 #include "vision.h"
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <readline/history.h>
@@ -1625,26 +1626,10 @@ static void on_layer_pp_w(void *user, int cur_layer, int n_layers) {
                        lp->off, lp->chunk_n, cur_layer, n_layers, lp->chunk_t0);
 }
 
-static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char **texts, int n_texts,
-                                  float *lg, lfm_sampler *sp, chat_state *cs,
-                                  const volatile sig_atomic_t *abort_flag,
-                                  chat_ev_q *q, int emit_pp) {
-    int total_cap = 64;
-    for (int i = 0; i < n_texts; i++) {
-        if (texts[i]) total_cap += (int)strlen(texts[i]) + 16;
-    }
-    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)total_cap);
-    if (!all_ids) return -1;
-
-    int total_toks = 0;
-    for (int i = 0; i < n_texts; i++) {
-        if (!texts[i] || !*texts[i]) continue;
-        int n = lfm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, total_cap - total_toks);
-        if (n > 0) total_toks += n;
-    }
-
+static int feed_ids_progress_w(lfm_session *s, const int32_t *all_ids, int total_toks,
+                               float *lg, lfm_sampler *sp, chat_state *cs,
+                               const volatile sig_atomic_t *abort_flag, chat_ev_q *q, int emit_pp) {
     if (total_toks <= 0) {
-        free(all_ids);
         return 0;
     }
 
@@ -1680,6 +1665,28 @@ static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char 
     if (rc == 0 && total_toks >= 4) {
         chat_update_pp_calibration(cs, total_toks, pos_start, streamer_now() - t0);
     }
+    return rc;
+}
+
+static int feed_prompt_progress_w(lfm_session *s, const lfm_tok *tk, const char **texts, int n_texts,
+                                  float *lg, lfm_sampler *sp, chat_state *cs,
+                                  const volatile sig_atomic_t *abort_flag,
+                                  chat_ev_q *q, int emit_pp) {
+    int total_cap = 64;
+    for (int i = 0; i < n_texts; i++) {
+        if (texts[i]) total_cap += (int)strlen(texts[i]) + 16;
+    }
+    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)total_cap);
+    if (!all_ids) return -1;
+
+    int total_toks = 0;
+    for (int i = 0; i < n_texts; i++) {
+        if (!texts[i] || !*texts[i]) continue;
+        int n = lfm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, total_cap - total_toks);
+        if (n > 0) total_toks += n;
+    }
+
+    int rc = feed_ids_progress_w(s, all_ids, total_toks, lg, sp, cs, abort_flag, q, emit_pp);
     free(all_ids);
     return rc;
 }
@@ -2714,28 +2721,44 @@ static void *chat_worker_fn(void *arg) {
                     push_ev_tool_prefill_begin(w->q, n_pending, pending_tcs, pending_res, w->mt != NULL);
                 }
 
-                lfm_sbuf tr_buf;
-                lfm_sbuf_init(&tr_buf);
-                for (int pi = 0; pi < n_pending; pi++) {
-                    lfm_format_tool_response(&tr_buf, w->fmt,
-                                             pending[pi].tc.func_name,
-                                             pending_res[pi], pi, n_pending);
-                }
-                if (!w->mt) {
-                    const char *asst_start = chat_asst_continue(w->fmt, w->think);
-                    if (asst_start) {
-                        lfm_sbuf_puts(&tr_buf, asst_start);
-                    }
-                }
-
                 int total_pp_toks = 0;
                 double t_pp_start = now();
-                if (trc == 0 && tr_buf.len > 0) {
-                    const char *seg = tr_buf.data;
+                if (trc == 0) {
+                    const char *asst_start = w->mt ? NULL : chat_asst_continue(w->fmt, w->think);
                     int pos_pp0 = lfm_session_pos(w->s);
-                    trc = feed_prompt_progress_w(w->s, w->tk, &seg, 1,
-                                                 w->mt ? NULL : w->lg, w->sp, w->cs,
-                                                 w->abort_flag, w->q, w->tty);
+                    if (w->fmt->style == LFM_CHAT_QWEN4) {
+                        size_t cap = asst_start ? strlen(asst_start) + 1 : 1;
+                        for (int pi = 0; pi < n_pending; pi++) cap += strlen(pending_res[pi]) + 64;
+                        int32_t *ids = cap <= INT_MAX ? malloc(cap * sizeof(*ids)) : NULL;
+                        int total = 0;
+                        if (!ids) trc = -1;
+                        for (int pi = 0; trc == 0 && pi < n_pending; pi++) {
+                            int n = lfm_encode_qwen4_tool_result(w->tk, pending_res[pi], pi == 0,
+                                                                ids + total, (int)cap - total);
+                            if (n < 0) trc = -1;
+                            else total += n;
+                        }
+                        if (trc == 0 && asst_start) {
+                            int n = lfm_tok_encode(w->tk, asst_start, -1, 1, ids + total, (int)cap - total);
+                            if (n < 0 || n > (int)cap - total) trc = -1;
+                            else total += n;
+                        }
+                        if (trc == 0)
+                            trc = feed_ids_progress_w(w->s, ids, total, w->mt ? NULL : w->lg,
+                                                      w->sp, w->cs, w->abort_flag, w->q, w->tty);
+                        free(ids);
+                    } else {
+                        lfm_sbuf tr_buf;
+                        lfm_sbuf_init(&tr_buf);
+                        for (int pi = 0; pi < n_pending; pi++)
+                            lfm_format_tool_response(&tr_buf, w->fmt, pending[pi].tc.func_name,
+                                                     pending_res[pi], pi, n_pending);
+                        if (asst_start) lfm_sbuf_puts(&tr_buf, asst_start);
+                        const char *seg = tr_buf.data;
+                        trc = feed_prompt_progress_w(w->s, w->tk, &seg, 1, w->mt ? NULL : w->lg,
+                                                     w->sp, w->cs, w->abort_flag, w->q, w->tty);
+                        lfm_sbuf_free(&tr_buf);
+                    }
                     total_pp_toks += lfm_session_pos(w->s) - pos_pp0;
                 }
                 int triggered_mid_rewind = 0;
@@ -2763,8 +2786,8 @@ static void *chat_worker_fn(void *arg) {
                             push_ev_memtree_marker(w->q, raw_mt.data, (int)raw_mt.len, 1);
                         }
                         lfm_sbuf_free(&raw_mt);
-                        tr_buf.len = 0;
-                        if (tr_buf.data) tr_buf.data[0] = 0;
+                        lfm_sbuf tr_buf;
+                        lfm_sbuf_init(&tr_buf);
                         format_memtree_turn_prefix(w->fmt, w->think, marker, 1, &tr_buf);
                         if (tr_buf.len > 0) {
                             const char *seg = tr_buf.data;
@@ -2773,9 +2796,9 @@ static void *chat_worker_fn(void *arg) {
                                                          w->abort_flag, w->q, 0);
                             total_pp_toks += lfm_session_pos(w->s) - pos_pp0;
                         }
+                        lfm_sbuf_free(&tr_buf);
                     }
                 }
-                lfm_sbuf_free(&tr_buf);
 
                 double t_pp_end = now();
                 double pp_dt = t_pp_end - t_pp_start;

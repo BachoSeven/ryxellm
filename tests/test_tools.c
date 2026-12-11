@@ -1,5 +1,6 @@
 #include "../src/chat_fmt.h"
 #include "../src/gen_stream.h"
+#include "../src/vendor/json.h"
 #include "check.h"
 #include <string.h>
 #include <unistd.h>
@@ -109,9 +110,22 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "1 |") != NULL);
     CHECK(strstr(out, "21 |") != NULL);
     CHECK(strstr(out, "22 |") == NULL);
-    CHECK(strstr(out, "end_line omitted") != NULL);
-    CHECK(strstr(out, "only 21 lines were returned") != NULL);
-    CHECK(strstr(out, "not the whole file") != NULL);
+    CHECK(strstr(out, "Use offset=22") != NULL);
+    CHECK(strstr(out, "Showing lines 1-21") != NULL);
+
+    make_tc3(&tc, "read_file", "path", "./src/tools.h", "offset", "4", "limit", "2");
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strstr(out, "4 |") && strstr(out, "5 |") && !strstr(out, "6 |"));
+    CHECK(strstr(out, "Use offset=6") != NULL);
+    make_tc3(&tc, "read_file", "path", "../outside", NULL, NULL, NULL, NULL);
+    CHECK(tools_execute(&tc, out, sizeof out) != 0);
+    make_tc3(&tc, "read_file", "path", "/etc/passwd", NULL, NULL, NULL, NULL);
+    CHECK(tools_execute(&tc, out, sizeof out) != 0);
+
+    make_tc3(&tc, "read_file", "path", "src/tools.h", "offset", "1", "limit", "100");
+    char page[185];
+    CHECK(tools_execute(&tc, page, sizeof page) == 0);
+    CHECK(strstr(page, "1 | /*") && !strstr(page, "2 |") && strstr(page, "Use offset=2"));
 
     /* end_line = -1 reads whole file (both with start_line omitted and start_line = 1) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "end_line", "-1", NULL, NULL);
@@ -137,7 +151,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "    75 |") != NULL);
     CHECK(strstr(out, "    78 |") != NULL);
     CHECK(strstr(out, "    79 |") == NULL);
-    CHECK(strstr(out, "lines 75-78 of 79 total lines") != NULL);
+    CHECK(strstr(out, "lines 75-78 of 79") != NULL);
 
     /* Negative start_line with omitted end_line (-4 -> 76..79) */
     make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
@@ -161,7 +175,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "empty range") != NULL);
 
     /* File without trailing newline with negative indices */
-    const char *tmp_notrail = "/tmp/test_lfmolith_notrail.txt";
+    const char *tmp_notrail = "build/test_lfmolith_notrail.txt";
     FILE *f_nt = fopen(tmp_notrail, "wb");
     if (f_nt) {
         fputs("alpha\nbeta\ngamma", f_nt);
@@ -185,7 +199,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "ELF") != NULL);
 
     /* Synthetic PNG file */
-    const char *tmp_png = "/tmp/test_lfmolith_sample.png";
+    const char *tmp_png = "build/test_lfmolith_sample.png";
     FILE *f_png = fopen(tmp_png, "wb");
     if (f_png) {
         const unsigned char png_hdr[] = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
@@ -504,6 +518,11 @@ static void test_inkling2_chat_fmt(void) {
     CHECK(schema && schema[0] == '[');
     CHECK(strstr(schema, "\"name\":\"read_file\"") != NULL);
 
+    schema = tools_schema_for_style(LFM_CHAT_INKLING2, LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    struct json_value_s *parsed = json_parse(schema, strlen(schema));
+    CHECK(parsed != NULL);
+    free(parsed);
+
     tool_call tc = {0};
     const char *raw = "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"src/main.c\",\"start_line\":10}}<|end_message|>";
     CHECK(tools_parse_call(raw, &tc) == 1);
@@ -762,12 +781,33 @@ static void test_mock_workflow_write_and_approve(void) {
         out, sizeof out);
     CHECK(strstr(out, "sub/hello.txt:2: magic_token_42") != NULL);
 
+    CHECK(symlink("/tmp", "escape") == 0);
+    const char *blocked[] = { "read_file", "glob_files", "grep_files", "write_file", "edit_file" };
+    for (size_t i = 0; i < sizeof blocked / sizeof blocked[0]; i++) {
+        tool_call call = {0};
+        make_tc3(&call, blocked[i], "path", "escape/file.txt", "pattern", "*", "content", "x");
+        CHECK(tools_execute(&call, out, sizeof out) != 0);
+        CHECK(strstr(out, "path must be relative") != NULL);
+        tool_call_free(&call);
+    }
+    CHECK(unlink("escape") == 0);
+    CHECK(exec_mock_xml_rc(
+        "<tool_call><function=edit_file><parameter=path>sub/../sub/hello.txt</parameter>"
+        "<parameter=oldString>line one</parameter><parameter=newString>\n  line ONE\n</parameter>"
+        "</function></tool_call>", out, sizeof out) == 0);
+    CHECK(tools_vfs_count() == 1);
+
     /* Step 5: summary & diff before approve */
     CHECK(tools_vfs_summary(out, sizeof out) == 1);
     CHECK(strstr(out, "[A] sub/hello.txt") != NULL);
     CHECK(tools_vfs_diff(out, sizeof out) == 1);
     CHECK(strstr(out, "+++ b/sub/hello.txt") != NULL);
     CHECK(strstr(out, "+magic_token_42") != NULL);
+
+    CHECK(symlink("/tmp", "sub") == 0);
+    CHECK(tools_vfs_apply(out, sizeof out) < 0);
+    CHECK(tools_vfs_count() == 1);
+    CHECK(unlink("sub") == 0);
 
     /* Step 6: /approve (tools_vfs_apply) writes to disk & clears VFS */
     CHECK(tools_vfs_apply(out, sizeof out) == 1);
@@ -781,7 +821,7 @@ static void test_mock_workflow_write_and_approve(void) {
     size_t nr = fread(disk, 1, sizeof disk - 1, f);
     fclose(f);
     CHECK(nr > 0);
-    CHECK(!strcmp(disk, "line one\nmagic_token_42\nline three"));
+    CHECK(!strcmp(disk, "  line ONE\nmagic_token_42\nline three"));
 
     unlink("sub/hello.txt");
     rmdir("sub");
@@ -970,10 +1010,10 @@ static void test_pretty_diff_formatter(void) {
     CHECK(strstr(out, "(new)") != NULL);
     CHECK(strstr(out, "+2 more lines") != NULL);
 
-    /* edit_file schema puts old_text before new_text */
+    /* edit_file schema puts oldString before newString */
     const char *sch = tools_schema_for(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
-    const char *p_old = strstr(sch, "\"old_text\"");
-    const char *p_new = strstr(sch, "\"new_text\"");
+    const char *p_old = strstr(sch, "\"oldString\"");
+    const char *p_new = strstr(sch, "\"newString\"");
     CHECK(p_old != NULL && p_new != NULL && p_old < p_new);
 }
 

@@ -34,23 +34,23 @@ static inline int tools_aborted(void) {
 
 static const char *READ_TOOLS_SCHEMA =
 "<tools>\n"
-"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
-"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\":\"read_file\",\"description\":\"Read numbered file lines. Continue with the next offset shown in the result.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)\"}},\"required\":[\"path\"]}}\n"
+"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative base directory (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative directory or file path (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
 "</tools>";
 
 static const char *READ_TOOLS_SCHEMA_GEMMA4 =
-"<|tool>declaration:read_file{description:<|\"|>Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.<|\"|>,parameters:{properties:{end_line:{description:<|\"|>1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Relative or absolute path to the file<|\"|>,type:<|\"|>STRING<|\"|>},start_line:{description:<|\"|>1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:glob_files{description:<|\"|>Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum number of files to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Base directory to search in (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Glob pattern to match file paths<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:grep_files{description:<|\"|>Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum matches to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Directory or file path to search in (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Search pattern or regular expression (e.g. '^#+' for markdown headers)<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+"<|tool>declaration:read_file{description:<|\"|>Read numbered file lines. Continue with the next offset shown in the result.<|\"|>,parameters:{properties:{path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>},offset:{description:<|\"|>First line to read, 1-based (default 1)<|\"|>,type:<|\"|>INTEGER<|\"|>},limit:{description:<|\"|>Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:glob_files{description:<|\"|>Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum number of files to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Relative base directory (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Glob pattern to match file paths<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:grep_files{description:<|\"|>Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum matches to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Relative directory or file path (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Search pattern or regular expression (e.g. '^#+' for markdown headers)<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
 
 static const char *READ_TOOLS_SCHEMA_QWEN35 =
 "# Tools\n\n"
 "You have access to the following functions:\n\n"
 "<tools>\n"
-"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
-"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\":\"read_file\",\"description\":\"Read numbered file lines. Continue with the next offset shown in the result.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)\"}},\"required\":[\"path\"]}}\n"
+"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative base directory (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative directory or file path (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
 "</tools>\n\n"
 "If you choose to call a function only reply in the following format with NO suffix:\n\n"
 "<tool_call>\n"
@@ -73,9 +73,9 @@ static const char *READ_TOOLS_SCHEMA_QWEN4 =
 "You may call one or more functions to assist with the user query.\n\n"
 "You are provided with function signatures within <tools></tools> XML tags:\n"
 "<tools>\n"
-"{\"name\": \"read_file\", \"description\": \"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\"}}, \"required\": [\"path\"]}}\n"
-"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Base directory to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Directory or file path to search in (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\":\"read_file\",\"description\":\"Read numbered file lines. Continue with the next offset shown in the result.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)\"}},\"required\":[\"path\"]}}\n"
+"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative base directory (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
+"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative directory or file path (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
 "</tools>\n\n"
 "If you choose to call a function, use exactly this format:\n"
 "<tool_call>\n"
@@ -88,24 +88,24 @@ static const char *READ_TOOLS_SCHEMA_QWEN4 =
 
 static const char *READ_TOOLS_SCHEMA_INKLING2 =
 "["
-"{\"description\":\"Read file contents with line range support. Returns numbered lines. Prefer reading in ~20 lines top chunks to stay concise, or pass end_line=-1 to read to the end of the file.\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"1-based ending line number (inclusive, default start+20; use -1 to read to end of file, or negative values to count from end; if omitted, only ~20 lines are returned, not the whole file)\",\"type\":\"integer\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"},\"start_line\":{\"description\":\"1-based starting line number (inclusive, default 1; negative values count from end of file, e.g. -20 for 20th line from end)\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"description\":\"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\",\"name\":\"glob_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum number of files to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Base directory to search in (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob pattern to match file paths\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"description\":\"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\",\"name\":\"grep_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum matches to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Directory or file path to search in (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Search pattern or regular expression (e.g. '^#+' for markdown headers)\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}"
+"{\"name\":\"read_file\",\"description\":\"Read numbered file lines. Continue with the next offset shown in the result.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)\"}},\"required\":[\"path\"]},\"type\":\"function\"}, "
+"{\"description\":\"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\",\"name\":\"glob_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum number of files to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Relative base directory (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob pattern to match file paths\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"description\":\"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\",\"name\":\"grep_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum matches to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Relative directory or file path (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Search pattern or regular expression (e.g. '^#+' for markdown headers)\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}"
 "]";
 
 static const char *WRITE_TOOL_CHATML_WRITE_FILE =
-"{\"name\": \"write_file\", \"description\": \"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"content\": {\"type\": \"string\", \"description\": \"Full file content to write\"}}, \"required\": [\"path\", \"content\"]}}";
+"{\"name\": \"write_file\", \"description\": \"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Path relative to the current working directory\"}, \"content\": {\"type\": \"string\", \"description\": \"Full file content to write\"}}, \"required\": [\"path\", \"content\"]}}";
 
 static const char *WRITE_TOOL_CHATML_EDIT_FILE =
-"{\"name\": \"edit_file\", \"description\": \"Edit an existing file in the buffered virtual workspace (applied on /approve). Supports search-and-replace (old_text + new_text, optionally scoped by start_line/end_line) or line-range replacement (start_line + end_line + new_text without old_text). Output old_text before new_text.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Relative or absolute path to the file\"}, \"old_text\": {\"type\": \"string\", \"description\": \"Exact text to search and replace (omit for line-range edit mode)\"}, \"new_text\": {\"type\": \"string\", \"description\": \"Replacement text\"}, \"replace_all\": {\"type\": \"boolean\", \"description\": \"If true, replace all occurrences of old_text (default: false)\"}, \"start_line\": {\"type\": \"integer\", \"description\": \"1-based starting line number (inclusive)\"}, \"end_line\": {\"type\": \"integer\", \"description\": \"1-based ending line number (inclusive)\"}}, \"required\": [\"path\", \"new_text\"]}}";
+"{\"name\":\"edit_file\",\"description\":\"Replace exact text in an existing file. Changes are staged until /approve. Omit line-number prefixes when copying text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace, including indentation\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text; empty deletes the match\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace every match (default false; otherwise the match must be unique)\"}},\"required\":[\"path\",\"oldString\",\"newString\"]}}\n";
 
 static const char *WRITE_TOOL_GEMMA4 =
-"<|tool>declaration:write_file{description:<|\"|>Create or overwrite a file in the buffered virtual workspace (applied on /approve).<|\"|>,parameters:{properties:{content:{description:<|\"|>Full file content to write<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>Relative or absolute path to the file<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:edit_file{description:<|\"|>Edit an existing file in the buffered virtual workspace (applied on /approve). Supports search-and-replace (old_text + new_text, optionally scoped by start_line/end_line) or line-range replacement (start_line + end_line + new_text without old_text). Output old_text before new_text.<|\"|>,parameters:{properties:{end_line:{description:<|\"|>1-based ending line number (inclusive)<|\"|>,type:<|\"|>INTEGER<|\"|>},old_text:{description:<|\"|>Exact text to search and replace (omit for line-range edit mode)<|\"|>,type:<|\"|>STRING<|\"|>},new_text:{description:<|\"|>Replacement text<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>Relative or absolute path to the file<|\"|>,type:<|\"|>STRING<|\"|>},replace_all:{description:<|\"|>If true, replace all occurrences of old_text (default: false)<|\"|>,type:<|\"|>BOOLEAN<|\"|>},start_line:{description:<|\"|>1-based starting line number (inclusive)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>new_text<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+"<|tool>declaration:write_file{description:<|\"|>Create or overwrite a file in the buffered virtual workspace (applied on /approve).<|\"|>,parameters:{properties:{content:{description:<|\"|>Full file content to write<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:edit_file{description:<|\"|>Replace exact text in an existing file. Changes are staged until /approve. Omit line-number prefixes when copying text.<|\"|>,parameters:{properties:{path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>},oldString:{description:<|\"|>Exact text to replace, including indentation<|\"|>,type:<|\"|>STRING<|\"|>},newString:{description:<|\"|>Replacement text; empty deletes the match<|\"|>,type:<|\"|>STRING<|\"|>},replaceAll:{description:<|\"|>Replace every match (default false; otherwise the match must be unique)<|\"|>,type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>oldString<|\"|>,<|\"|>newString<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
 
 static const char *WRITE_TOOL_INKLING2 =
-"{\"description\":\"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"description\":\"Edit an existing file in the buffered virtual workspace (applied on /approve). Supports search-and-replace (old_text + new_text, optionally scoped by start_line/end_line) or line-range replacement (start_line + end_line + new_text without old_text). Output old_text before new_text.\",\"name\":\"edit_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"1-based ending line number (inclusive)\",\"type\":\"integer\"},\"old_text\":{\"description\":\"Exact text to search and replace (omit for line-range edit mode)\",\"type\":\"string\"},\"new_text\":{\"description\":\"Replacement text\",\"type\":\"string\"},\"path\":{\"description\":\"Relative or absolute path to the file\",\"type\":\"string\"},\"replace_all\":{\"description\":\"If true, replace all occurrences of old_text (default: false)\",\"type\":\"boolean\"},\"start_line\":{\"description\":\"1-based starting line number (inclusive)\",\"type\":\"integer\"}},\"required\":[\"path\",\"new_text\"],\"type\":\"object\"},\"type\":\"function\"}";
+"{\"description\":\"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Path relative to the current working directory\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"name\":\"edit_file\",\"description\":\"Replace exact text in an existing file. Changes are staged until /approve. Omit line-number prefixes when copying text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace, including indentation\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text; empty deletes the match\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace every match (default false; otherwise the match must be unique)\"}},\"required\":[\"path\",\"oldString\",\"newString\"]},\"type\":\"function\"}";
 
 static const char *MEMTREE_TOOLS_CHATML =
 "{\"name\": \"mem_checkpoint\", \"description\": \"Save a named checkpoint at the current node (e.g. 'solve/tries').\", \"parameters\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"Checkpoint name (no spaces, e.g. 'plan/v1')\"}, \"note\": {\"type\": \"string\", \"description\": \"Optional short label\"}}, \"required\": [\"name\"]}}\n"
@@ -774,6 +774,20 @@ static void trim_quotes(char *s) {
     }
 }
 
+static void normalize_xml_param(tool_param *param) {
+    if (strcmp(param->name, "oldString") && strcmp(param->name, "newString")) {
+        trim_quotes(param->value);
+        return;
+    }
+    /* Qwen formats multiline parameter bodies with one framing newline. */
+    char *value = param->value;
+    if (*value == '\n') {
+        size_t len = strlen(value);
+        if (len > 1 && value[len - 1] == '\n') value[--len] = '\0';
+        memmove(value, value + 1, len);
+    }
+}
+
 /* Trim any trailing proper prefix of expected closing tags during streaming. */
 static void trim_partial_tag_suffix(char *s, const char * const *tags, int n_tags) {
     if (!s || !*s) return;
@@ -1375,7 +1389,7 @@ int tools_parse_call(const char *text, tool_call *call) {
         if (pname_len > 0) {
             size_t val_len = (size_t)(val_end - val_start);
             if (tool_call_add_param(call, param_tag, pname_len, val_start, val_len) == 0) {
-                trim_quotes(call->params[call->n_params - 1].value);
+                normalize_xml_param(&call->params[call->n_params - 1]);
             }
         }
         p = has_param_close ? val_end + 12 : val_end;
@@ -1438,7 +1452,7 @@ int tools_parse_streaming(const char *text, tool_call *call) {
             if (val_end) {
                 size_t val_len = (size_t)(val_end - val_start);
                 if (pname_len > 0 && tool_call_add_param(call, param_tag, pname_len, val_start, val_len) == 0) {
-                    trim_quotes(call->params[call->n_params - 1].value);
+                    normalize_xml_param(&call->params[call->n_params - 1]);
                 }
                 p = val_end + 12;
                 continue;
@@ -1451,7 +1465,7 @@ int tools_parse_streaming(const char *text, tool_call *call) {
                         const char * const xml_tags[] = { "</parameter>", "</function>", "</tool_call>", "<parameter" };
                         trim_partial_tag_suffix(v, xml_tags, 4);
                     }
-                    trim_quotes(v);
+                    normalize_xml_param(&call->params[call->n_params - 1]);
                 }
                 break;
             }
@@ -1465,6 +1479,15 @@ int tools_parse_streaming(const char *text, tool_call *call) {
 
 const char *tool_get_param(const tool_call *call, const char *param_name, const char *default_val) {
     if (!call || !param_name) return default_val;
+    if (call->func_name && !strcmp(call->func_name, "edit_file")) {
+        const char *canonical = !strcmp(param_name, "old_text") ? "oldString" :
+                                !strcmp(param_name, "new_text") ? "newString" :
+                                !strcmp(param_name, "replace_all") ? "replaceAll" : NULL;
+        if (canonical) {
+            const char *value = tool_get_param(call, canonical, NULL);
+            if (value) return value;
+        }
+    }
     for (int i = 0; i < call->n_params; i++) {
         if (call->params[i].name && !strcmp(call->params[i].name, param_name)) {
             return call->params[i].value ? call->params[i].value : "";
@@ -1580,66 +1603,6 @@ static void detect_builtin_magic(const unsigned char *buf, size_t len,
     snprintf(desc, desc_cap, "binary data");
 }
 
-static int run_file_cmd(const char *path, const char *flag, char *out, size_t cap) {
-    int pfd[2];
-    if (pipe(pfd) != 0) return 0;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return 0;
-    }
-    if (pid == 0) {
-        close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        close(pfd[1]);
-        if (flag) {
-            execlp("file", "file", "-b", flag, path, (char *)NULL);
-        } else {
-            execlp("file", "file", "-b", path, (char *)NULL);
-        }
-        _exit(127);
-    }
-    close(pfd[1]);
-    size_t n = 0;
-    ssize_t rd;
-    while ((rd = read(pfd[0], out + n, cap > n + 1 ? cap - 1 - n : 0)) > 0) {
-        n += (size_t)rd;
-    }
-    close(pfd[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (n > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        out[n] = '\0';
-        while (n > 0 && (out[n - 1] == '\r' || out[n - 1] == '\n')) {
-            out[--n] = '\0';
-        }
-        return 1;
-    }
-    return 0;
-}
-
-static void get_binary_info(const char *path, const unsigned char *buf, size_t len,
-                            char *mime, size_t mime_cap,
-                            char *desc, size_t desc_cap) {
-    detect_builtin_magic(buf, len, mime, mime_cap, desc, desc_cap);
-    char sys_mime[128] = {0};
-    if (run_file_cmd(path, "--mime-type", sys_mime, sizeof sys_mime) && sys_mime[0]) {
-        if (strcmp(sys_mime, "application/octet-stream") != 0 || strcmp(mime, "application/octet-stream") == 0) {
-            snprintf(mime, mime_cap, "%s", sys_mime);
-        }
-    }
-    char sys_desc[256] = {0};
-    if (run_file_cmd(path, NULL, sys_desc, sizeof sys_desc) && sys_desc[0]) {
-        snprintf(desc, desc_cap, "%s", sys_desc);
-    }
-}
-
 /* ---------- tool: read_file ---------- */
 static int count_file_lines(FILE *f) {
     if (fseek(f, 0, SEEK_SET) != 0) return 0;
@@ -1672,66 +1635,109 @@ static vfs_entry *g_vfs = NULL;
 static int g_vfs_count = 0;
 static int g_vfs_cap = 0;
 
-static void vfs_norm_path(const char *path, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    out[0] = '\0';
-    if (!path || !*path) {
-        snprintf(out, cap, ".");
-        return;
-    }
-    int is_abs = (path[0] == '/');
-    const char *segs[128];
-    size_t seg_lens[128];
-    int n_segs = 0;
-
-    const char *p = path;
-    while (*p) {
-        while (*p == '/') p++;
-        if (!*p) break;
-        const char *q = p;
-        while (*q && *q != '/') q++;
-        size_t slen = (size_t)(q - p);
-        if (slen == 1 && p[0] == '.') {
-            /* skip */
-        } else if (slen == 2 && p[0] == '.' && p[1] == '.') {
-            if (n_segs > 0 && !(seg_lens[n_segs - 1] == 2 && segs[n_segs - 1][0] == '.' && segs[n_segs - 1][1] == '.')) {
-                n_segs--;
-            } else if (!is_abs && n_segs < 128) {
-                segs[n_segs] = p;
-                seg_lens[n_segs] = slen;
-                n_segs++;
-            }
-        } else if (n_segs < 128) {
-            segs[n_segs] = p;
-            seg_lens[n_segs] = slen;
-            n_segs++;
-        }
-        p = q;
-    }
-
+/* POSIX realpath requires existing components. Normalize the relative key
+ * lexically, then walk directories with openat and O_NOFOLLOW. */
+static int vfs_norm_path(const char *path, char *out, size_t cap) {
+    if (!path || !*path || *path == '/' || cap < 2) return -1;
     size_t pos = 0;
-    if (is_abs) {
-        if (pos + 1 < cap) out[pos++] = '/';
-    }
-    for (int i = 0; i < n_segs; i++) {
-        if (i > 0 && pos + 1 < cap) out[pos++] = '/';
-        size_t copy = seg_lens[i];
-        if (pos + copy >= cap) copy = (cap > pos + 1) ? (cap - pos - 1) : 0;
-        if (copy > 0) {
-            memcpy(out + pos, segs[i], copy);
-            pos += copy;
+    for (const char *p = path; *p;) {
+        while (*p == '/') p++;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0 || (len == 1 && *start == '.')) continue;
+        if (len == 2 && !memcmp(start, "..", 2)) {
+            if (!pos) return -1;
+            while (pos && out[pos - 1] != '/') pos--;
+            if (pos) pos--;
+            continue;
         }
+        if (pos + (pos != 0) + len >= cap) return -1;
+        if (pos) out[pos++] = '/';
+        memcpy(out + pos, start, len);
+        pos += len;
     }
-    if (pos == 0) {
-        snprintf(out, cap, "%s", is_abs ? "/" : ".");
-    } else {
-        out[pos] = '\0';
+    if (!pos) out[pos++] = '.';
+    out[pos] = '\0';
+    return 0;
+}
+
+/* path is a normalized relative key. Return its parent's descriptor. */
+static int workspace_parent(char *path, char **leaf, int create) {
+    int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char *part = path;
+    for (char *slash; fd >= 0 && (slash = strchr(part, '/')); part = slash + 1) {
+        *slash = '\0';
+        if (create && mkdirat(fd, part, 0755) != 0 && errno != EEXIST) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        int next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        fd = next;
     }
+    *leaf = part;
+    return fd;
+}
+
+static int workspace_path(const char *path, char *norm, size_t cap) {
+    if (vfs_norm_path(path, norm, cap) != 0) return -1;
+    char copy[1024], *leaf;
+    strcpy(copy, norm);
+    int dir = workspace_parent(copy, &leaf, 0);
+    if (dir < 0) return errno == ENOENT ? 0 : -1;
+    struct stat st;
+    int rc = fstatat(dir, leaf, &st, AT_SYMLINK_NOFOLLOW);
+    int valid = rc == 0 ? (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) : errno == ENOENT;
+    close(dir);
+    return valid ? 0 : -1;
+}
+
+static int workspace_open(const char *path, int flags, int create_parents) {
+    char copy[1024], *leaf;
+    if (vfs_norm_path(path, copy, sizeof copy) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    int dir = workspace_parent(copy, &leaf, create_parents);
+    if (dir < 0) return -1;
+    int fd = openat(dir, leaf, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
+    int saved = errno;
+    close(dir);
+    errno = saved;
+    return fd;
+}
+
+static FILE *workspace_fopen(const char *path, int write) {
+    int flags = write ? O_WRONLY | O_CREAT : O_RDONLY;
+    int fd = workspace_open(path, flags, write);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (write && ftruncate(fd, 0) != 0)) {
+        close(fd);
+        errno = EINVAL;
+        return NULL;
+    }
+    FILE *f = fdopen(fd, write ? "wb" : "rb");
+    if (!f) close(fd);
+    return f;
+}
+
+static DIR *workspace_opendir(const char *path) {
+    int fd = workspace_open(path, O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0) return NULL;
+    DIR *dir = fdopendir(fd);
+    if (!dir) close(fd);
+    return dir;
 }
 
 static vfs_entry *vfs_find(const char *path) {
     char norm[1024];
-    vfs_norm_path(path, norm, sizeof norm);
+    if (vfs_norm_path(path, norm, sizeof norm) != 0) return NULL;
     for (int i = 0; i < g_vfs_count; i++) {
         if (!strcmp(g_vfs[i].path, norm)) return &g_vfs[i];
     }
@@ -1740,7 +1746,7 @@ static vfs_entry *vfs_find(const char *path) {
 
 static int vfs_set(const char *path, const char *data, size_t len, int existed_on_disk) {
     char norm[1024];
-    vfs_norm_path(path, norm, sizeof norm);
+    if (vfs_norm_path(path, norm, sizeof norm) != 0) return -1;
     char *copy = malloc(len + 1);
     if (!copy) return -1;
     if (len > 0 && data) memcpy(copy, data, len);
@@ -1789,7 +1795,7 @@ static int count_buf_lines(const char *data, size_t len) {
 static int read_disk_file_all(const char *path, char **out_data, size_t *out_len) {
     *out_data = NULL;
     *out_len = 0;
-    FILE *f = fopen(path, "rb");
+    FILE *f = workspace_fopen(path, 0);
     if (!f) return -1;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long sz = ftell(f);
@@ -1807,7 +1813,7 @@ static int read_disk_file_all(const char *path, char **out_data, size_t *out_len
 
 static int vfs_path_under_dir(const char *vpath, const char *base_dir) {
     char nbase[1024];
-    vfs_norm_path(base_dir, nbase, sizeof nbase);
+    if (vfs_norm_path(base_dir, nbase, sizeof nbase) != 0) return 0;
     if (!strcmp(nbase, ".")) {
         return vpath[0] != '/';
     }
@@ -1965,23 +1971,6 @@ int tools_vfs_diff(char *out, size_t cap) {
     return g_vfs_count;
 }
 
-static int mkdir_p_parent(const char *path) {
-    char tmp[1024];
-    snprintf(tmp, sizeof tmp, "%s", path);
-    char *slash = strrchr(tmp, '/');
-    if (!slash || slash == tmp) return 0;
-    *slash = '\0';
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-            *p = '/';
-        }
-    }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-    return 0;
-}
-
 int tools_vfs_apply(char *out, size_t cap) {
     if (g_vfs_count == 0) {
         if (out && cap > 0) snprintf(out, cap, "No pending writes to apply.\n");
@@ -1991,14 +1980,7 @@ int tools_vfs_apply(char *out, size_t cap) {
     int applied = 0;
     for (int i = 0; i < g_vfs_count; i++) {
         vfs_entry *ve = &g_vfs[i];
-        if (mkdir_p_parent(ve->path) != 0) {
-            if (out && cap > 0) {
-                snprintf(out, cap, "error: failed to create parent directory for '%s': %s",
-                         ve->path, strerror(errno));
-            }
-            return -1;
-        }
-        FILE *f = fopen(ve->path, "wb");
+        FILE *f = workspace_fopen(ve->path, 1);
         if (!f) {
             if (out && cap > 0) {
                 snprintf(out, cap, "error: failed to write '%s': %s", ve->path, strerror(errno));
@@ -2533,7 +2515,7 @@ int tools_format_diff_pretty(const char *path, const char *old_text, const char 
 int tools_vfs_read_orig(const char *path, char **out_data, size_t *out_len) {
     if (!path || !*path || !out_data) return -1;
     char norm[1024];
-    vfs_norm_path(path, norm, sizeof norm);
+    if (workspace_path(path, norm, sizeof norm) != 0) return -1;
     return read_disk_file_all(norm, out_data, out_len);
 }
 
@@ -2622,13 +2604,6 @@ int tools_vfs_apply_pretty(int use_color, char *out, size_t cap) {
     int applied = 0;
     for (int i = 0; i < g_vfs_count; i++) {
         vfs_entry *ve = &g_vfs[i];
-        if (mkdir_p_parent(ve->path) != 0) {
-            if (out && cap > 0) {
-                snprintf(out, cap, "error: failed to create parent directory for '%s': %s",
-                         ve->path, strerror(errno));
-            }
-            return -1;
-        }
 
         int added = 0, removed = 0;
         if (out && cap > pos + 1) {
@@ -2659,7 +2634,7 @@ int tools_vfs_apply_pretty(int use_color, char *out, size_t cap) {
             }
         }
 
-        FILE *f = fopen(ve->path, "wb");
+        FILE *f = workspace_fopen(ve->path, 1);
         if (!f) {
             if (out && cap > 0) {
                 snprintf(out, cap, "error: failed to write '%s': %s", ve->path, strerror(errno));
@@ -2691,19 +2666,43 @@ int tools_vfs_apply_pretty(int use_color, char *out, size_t cap) {
     return applied;
 }
 
+static int line_number(const char *text, int *value) {
+    char *end;
+    errno = 0;
+    long number = strtol(text, &end, 10);
+    if (errno || end == text || *end || number < INT_MIN || number > INT_MAX) return -1;
+    *value = (int)number;
+    return 0;
+}
+
 static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {
         snprintf(out, cap, "error: missing required parameter 'path'");
         return 1;
     }
-    const char *s_line = tool_get_param(call, "start_line", "1");
-    const char *e_line = tool_get_param(call, "end_line", "");
-    int start_line_omitted = (!s_line || !*s_line);
-    int end_line_omitted = (!e_line || !*e_line);
-    int raw_start = start_line_omitted ? 1 : atoi(s_line);
-    int raw_end = end_line_omitted ? 0 : atoi(e_line);
-
+    char normalized[1024];
+    if (workspace_path(path, normalized, sizeof normalized) != 0) {
+        snprintf(out, cap, "error: path must be relative to the current directory and must not escape it or use symlinks");
+        return 1;
+    }
+    path = normalized;
+    const char *offset = tool_get_param(call, "offset", NULL);
+    const char *limit = tool_get_param(call, "limit", NULL);
+    const char *legacy_start = tool_get_param(call, "start_line", NULL);
+    const char *legacy_end = tool_get_param(call, "end_line", NULL);
+    int raw_start = 1, raw_end = 0, page_limit = 2000;
+    if ((offset && (line_number(offset, &raw_start) || raw_start < 1)) ||
+        (limit && (line_number(limit, &page_limit) || page_limit < 1)) ||
+        ((offset || limit) && (legacy_start || legacy_end)) ||
+        (legacy_start && line_number(legacy_start, &raw_start)) ||
+        (legacy_end && line_number(legacy_end, &raw_end))) {
+        snprintf(out, cap, "error: use a positive offset and limit, or a legacy start_line/end_line range");
+        return 1;
+    }
+    if (page_limit > 2000) page_limit = 2000;
+    const int end_line_omitted = !legacy_end;
+    if (legacy_start && !legacy_end) page_limit = 21;
     vfs_entry *ve = vfs_find(path);
     FILE *f = NULL;
     if (ve) {
@@ -2714,7 +2713,7 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
         }
         f = fmemopen(ve->data, ve->len, "rb");
     } else {
-        f = fopen(path, "rb");
+        f = workspace_fopen(path, 0);
     }
     if (!f) {
         snprintf(out, cap, "error: cannot open file '%s'", path);
@@ -2725,7 +2724,7 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     size_t nr = fread(head, 1, sizeof head, f);
     if (is_binary_buffer(head, nr)) {
         char mime[128] = {0}, desc[256] = {0};
-        get_binary_info(path, head, nr, mime, sizeof mime, desc, sizeof desc);
+        detect_builtin_magic(head, nr, mime, sizeof mime, desc, sizeof desc);
         fclose(f);
         snprintf(out, cap, "error: '%s' appears to be a binary file (magic: %s, mime: %s)", path, desc, mime);
         return 1;
@@ -2742,7 +2741,7 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     if (start < 1) start = 1;
     int end;
     if (end_line_omitted) {
-        end = start + 20;
+        end = start > INT_MAX - (page_limit - 1) ? INT_MAX : start + page_limit - 1;
     } else if (raw_end < 0) {
         end = known_total + raw_end + 1;
     } else {
@@ -2760,6 +2759,7 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
         return 0;
     }
 
+    const size_t page_cap = cap > 50 * 1024 ? 50 * 1024 : cap;
     size_t pos = 0;
     int line_no = 0;
     char *line = NULL;
@@ -2774,42 +2774,30 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
             has_more = 1;
             break;
         }
-        size_t reserve = (cap > 512) ? 256 : 0;
-        size_t avail = (cap > pos + reserve) ? (cap - pos - reserve) : 0;
+        const size_t reserve = page_cap > 128 ? 96 : 0;
+        const size_t avail = page_cap > pos + reserve ? page_cap - pos - reserve : 0;
         if (avail <= 1) {
             has_more = 1;
             break;
         }
-        int n = snprintf(out + pos, avail, "%6d | %s", line_no, line);
-        if (n > 0) {
-            if ((size_t)n >= avail) {
-                pos += avail - 1;
-                if (pos > 0 && out[pos - 1] != '\n' && pos + 1 < cap) {
-                    out[pos++] = '\n';
-                    out[pos] = '\0';
-                }
-                lines_returned++;
-                has_more = 1;
-                break;
-            }
-            pos += (size_t)n;
-        }
-        lines_returned++;
-        if (reserve > 0 && pos >= cap - reserve) {
-            /* Check if any lines remain in file */
-            if (getline(&line, &lcap, f) >= 0) {
-                line_no++;
-                has_more = 1;
-            }
+        int prefix = snprintf(NULL, 0, "%6d | ", line_no);
+        if ((size_t)prefix + (size_t)len >= avail) {
+            has_more = 1;
             break;
         }
+        pos += (size_t)snprintf(out + pos, avail, "%6d | ", line_no);
+        memcpy(out + pos, line, (size_t)len);
+        pos += (size_t)len;
+        out[pos] = '\0';
+        lines_returned++;
+
     }
 
     int total_lines = line_no;
     if (known_total >= 0) {
         total_lines = known_total;
     } else if (has_more) {
-        while ((len = getline(&line, &lcap, f)) >= 0) {
+        while (!tools_aborted() && (len = getline(&line, &lcap, f)) >= 0) {
             total_lines++;
         }
     }
@@ -2822,19 +2810,21 @@ static int exec_read_file(const tool_call *call, char *out, size_t cap) {
     }
 
     if (pos == 0) {
-        snprintf(out, cap, "[empty file or start_line %d beyond end of file (%d lines)]\n", start, total_lines);
+        if (has_more) {
+            snprintf(out, cap, "error: line %d exceeds the output byte limit; use offset=%lld to skip it",
+                     start, (long long)start + 1);
+            return 1;
+        }
+        snprintf(out, cap, "[empty file or offset %d beyond end of file (%d lines)]\n", start, total_lines);
         return 0;
     }
-
-    if (end_line_omitted && has_more) {
-        snprintf(out + pos, cap > pos ? cap - pos : 0,
-                 "\n... [end_line omitted: only %d lines were returned (lines %d-%d), not the whole file (%d total lines). Specify start_line and end_line (or end_line=-1 for whole file) to read more]\n",
-                 lines_returned, start, start + lines_returned - 1, total_lines);
-    } else if (has_more) {
-        snprintf(out + pos, cap > pos ? cap - pos : 0,
-                 "\n... [lines %d-%d of %d total lines. Specify start_line and end_line to read more]\n",
-                 start, start + lines_returned - 1, total_lines);
+    if (has_more) {
+        long long next = (long long)start + lines_returned;
+        snprintf(out + pos, cap - pos,
+                 "\n[Showing lines %d-%lld of %d. Use offset=%lld to continue.]\n",
+                 start, next - 1, total_lines, next);
     }
+
     return 0;
 }
 
@@ -2869,9 +2859,10 @@ static int git_list_files(const char *subpath, char ***out_files, int *out_count
         }
         close(pipefd[1]);
 
-        char *argv[8];
+        char *argv[9];
         int argc = 0;
         argv[argc++] = "git";
+        argv[argc++] = "--literal-pathspecs";
         argv[argc++] = "ls-files";
         argv[argc++] = "-c";
         argv[argc++] = "-o";
@@ -2967,7 +2958,7 @@ typedef struct {
 
 static void recursive_walk(const char *dir_path, const char *pattern, glob_walk_ctx *ctx) {
     if (ctx->count >= ctx->max || tools_aborted()) return;
-    DIR *d = opendir(dir_path);
+    DIR *d = workspace_opendir(dir_path);
     if (!d) return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL && !tools_aborted()) {
@@ -3005,6 +2996,12 @@ static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
     }
     const char *base_dir = tool_get_param(call, "path", ".");
     if (!*base_dir) base_dir = ".";
+    char normalized[1024];
+    if (workspace_path(base_dir, normalized, sizeof normalized) != 0) {
+        snprintf(out, cap, "error: path must be relative to the current directory and must not escape it or use symlinks");
+        return 1;
+    }
+    base_dir = normalized;
     const char *limit_str = tool_get_param(call, "limit", "15");
     int limit = atoi(limit_str);
     if (limit < 1) limit = 15;
@@ -3026,7 +3023,9 @@ static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
             did_git = 1;
             for (int i = 0; i < num_files && ctx.count < limit; i++) {
                 if (match_glob_file(pattern, files[i])) {
-                    ctx.paths[ctx.count++] = strdup(files[i]);
+                    char normalized_file[1024];
+                    if (workspace_path(files[i], normalized_file, sizeof normalized_file) == 0)
+                        ctx.paths[ctx.count++] = strdup(normalized_file);
                 }
             }
             for (int i = 0; i < num_files; i++) free(files[i]);
@@ -3046,7 +3045,7 @@ static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
         int dup = 0;
         for (int j = 0; j < ctx.count; j++) {
             char n_existing[1024];
-            vfs_norm_path(ctx.paths[j], n_existing, sizeof n_existing);
+            if (vfs_norm_path(ctx.paths[j], n_existing, sizeof n_existing) != 0) continue;
             if (!strcmp(n_existing, ve->path)) { dup = 1; break; }
         }
         if (!dup) {
@@ -3096,7 +3095,7 @@ static void grep_file(const char *path, grep_ctx *gc) {
         if (ve->len == 0) return;
         f = fmemopen(ve->data, ve->len, "rb");
     } else {
-        f = fopen(path, "rb");
+        f = workspace_fopen(path, 0);
     }
     if (!f) return;
     char head[512];
@@ -3139,7 +3138,7 @@ static void grep_walk(const char *path, grep_ctx *gc, int include_ignored) {
     if (S_ISREG(st.st_mode)) {
         grep_file(path, gc);
     } else if (S_ISDIR(st.st_mode)) {
-        DIR *d = opendir(path);
+        DIR *d = workspace_opendir(path);
         if (!d) return;
         struct dirent *de;
         while (!tools_aborted() && (de = readdir(d)) != NULL && gc->count < gc->max) {
@@ -3163,6 +3162,12 @@ static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
     }
     const char *path = tool_get_param(call, "path", ".");
     if (!path || !*path) path = ".";
+    char normalized[1024];
+    if (workspace_path(path, normalized, sizeof normalized) != 0) {
+        snprintf(out, cap, "error: path must be relative to the current directory and must not escape it or use symlinks");
+        return 1;
+    }
+    path = normalized;
     const char *limit_str = tool_get_param(call, "limit", "15");
     int limit = atoi(limit_str);
     if (limit < 1) limit = 15;
@@ -3231,6 +3236,12 @@ static int exec_write_file(const tool_call *call, char *out, size_t cap) {
         snprintf(out, cap, "error: missing required parameter 'path'");
         return 1;
     }
+    char normalized[1024];
+    if (workspace_path(path, normalized, sizeof normalized) != 0) {
+        snprintf(out, cap, "error: path must be relative to the current directory and must not escape it or use symlinks");
+        return 1;
+    }
+    path = normalized;
     const char *content = tool_get_param(call, "content", NULL);
     if (!content) {
         snprintf(out, cap, "error: missing required parameter 'content'");
@@ -3238,7 +3249,7 @@ static int exec_write_file(const tool_call *call, char *out, size_t cap) {
     }
 
     char norm[1024];
-    vfs_norm_path(path, norm, sizeof norm);
+    strcpy(norm, path);
 
     vfs_entry *existing = vfs_find(norm);
     int existed = 0;
@@ -3297,18 +3308,29 @@ static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
         snprintf(out, cap, "error: missing required parameter 'path'");
         return 1;
     }
+    char normalized[1024];
+    if (workspace_path(path, normalized, sizeof normalized) != 0) {
+        snprintf(out, cap, "error: path must be relative to the current directory and must not escape it or use symlinks");
+        return 1;
+    }
+    path = normalized;
     const char *new_text = tool_get_param(call, "new_text", NULL);
     if (!new_text) {
-        snprintf(out, cap, "error: missing required parameter 'new_text'");
+        snprintf(out, cap, "error: missing required parameter 'newString'");
         return 1;
     }
     const char *old_text = tool_get_param(call, "old_text", NULL);
     const char *s_str = tool_get_param(call, "start_line", NULL);
     const char *e_str = tool_get_param(call, "end_line", NULL);
+    if ((tool_get_param(call, "oldString", NULL) || tool_get_param(call, "newString", NULL)) &&
+        (!old_text || !*old_text || !strcmp(old_text, new_text) || s_str || e_str)) {
+        snprintf(out, cap, "error: provide a nonempty oldString and a different newString, without a line range");
+        return 1;
+    }
     int replace_all = parse_bool_param(tool_get_param(call, "replace_all", "false"));
 
     char norm[1024];
-    vfs_norm_path(path, norm, sizeof norm);
+    strcpy(norm, path);
 
     char *cur_data = NULL;
     size_t cur_len = 0;
@@ -3373,7 +3395,7 @@ static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
         if (matches > 1 && !replace_all) {
             free(cur_data);
             snprintf(out, cap,
-                     "error: old_text matched %d times in '%s'; pass replace_all=true or provide more surrounding context",
+                     "error: old_text matched %d times in '%s'; pass replaceAll=true or provide more surrounding context",
                      matches, norm);
             return 1;
         }

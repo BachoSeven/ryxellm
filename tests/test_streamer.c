@@ -1778,7 +1778,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
     tool_call_free(&tc);
 
     /* edit_file preview on existing file includes +-1 surrounding context line */
-    const char *tmp_path = "/tmp/lfmolith_test_edit_ctx.txt";
+    const char *tmp_path = "build/lfmolith_test_edit_ctx.txt";
     FILE *tf = fopen(tmp_path, "w");
     CHECK(tf != NULL);
     fputs("ctx_far_before\nctx_before\ntarget_old\nctx_after\nctx_far_after\n", tf);
@@ -2359,8 +2359,8 @@ static void test_fenced_code_block_header_and_padding(void) {
 }
 
 static void test_tool_renderer_orig_cache(void) {
-    char p1[] = "/tmp/lfmolith_tr_cache_1_XXXXXX";
-    char p2[] = "/tmp/lfmolith_tr_cache_2_XXXXXX";
+    char p1[] = "build/lfmolith_tr_cache_1_XXXXXX";
+    char p2[] = "build/lfmolith_tr_cache_2_XXXXXX";
     int fd1 = mkstemp(p1);
     int fd2 = mkstemp(p2);
     CHECK(fd1 >= 0 && fd2 >= 0);

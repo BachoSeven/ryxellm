@@ -108,6 +108,14 @@ make bench                 # kernel micro-benchmarks + synthetic full-size model
   --pp 512 --tg 128 --depth 0,4096,8192,12288 --profile
 ```
 
+The built-in file tools use paths relative to the directory where you start
+`lfmolith`. Absolute paths, paths that escape that directory, and symlinks
+are rejected. `read_file` takes `path`, optional 1-based `offset`, and
+optional `limit`. Pages contain up to 2,000 lines or 50 KiB and show the
+next offset when more lines are available. `edit_file` takes `path`,
+`oldString`, `newString`, and optional `replaceAll`. Edits are visible
+to subsequent reads and stay staged until `/approve`.
+
 `--act-f16` (GPU XMX FP16 activations with on-the-fly weight dequantization, enabled
 by default) matches `llama.cpp` numerical precision out of the box with zero extra
 weight memory; pass `--act-q8` (or `--no-act-f16` / `LFMX_ACT_Q8=1` / `LFMX_ACT_F16=0`)
@@ -213,7 +221,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 62, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 462, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 341, Python: 3) |
+| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 488, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 341, Python: 3) |
 
 ## Contributing
 

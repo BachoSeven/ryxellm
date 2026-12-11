@@ -1636,6 +1636,15 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
         if (path_buf[0]) {
             fprintf(out, " \033[36m%s\033[0m", path_buf);
         }
+        const char *offset = tool_get_param(tc, "offset", NULL);
+        const char *limit = tool_get_param(tc, "limit", NULL);
+        if (offset || limit) {
+            tool_sanitize_inline(offset ? offset : "1", s_buf, sizeof s_buf, 0);
+            tool_sanitize_inline(limit ? limit : "", e_buf, sizeof e_buf, 0);
+            fprintf(out, " \033[34moffset=%s\033[0m", s_buf);
+            if (e_buf[0]) fprintf(out, " \033[34mlimit=%s\033[0m", e_buf);
+            s_buf[0] = e_buf[0] = 0;
+        }
         int has_s = (s_buf[0] != 0);
         int has_e = (e_buf[0] != 0);
         if (has_s || has_e) {
@@ -1809,7 +1818,7 @@ int tool_param_is_short(const char *fn, const char *param_name) {
         return 0;
     }
     if (fn && !strcmp(fn, "edit_file") &&
-        (!strcmp(param_name, "content") || !strcmp(param_name, "old_text") || !strcmp(param_name, "new_text"))) {
+        (!strcmp(param_name, "content") || (!strcmp(param_name, "old_text") || !strcmp(param_name, "oldString")) || (!strcmp(param_name, "new_text") || !strcmp(param_name, "newString")))) {
         return 0;
     }
     if (fn && !strcmp(fn, "rewind") && !strcmp(param_name, "note")) {
@@ -1984,8 +1993,8 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
     for (int i = 0; i < tc->n_params; i++) {
         if (tool_param_is_short(fn, tc->params[i].name)) continue;
         if (has_live_diff &&
-            (!strcmp(tc->params[i].name, "old_text") ||
-             !strcmp(tc->params[i].name, "new_text") ||
+            ((!strcmp(tc->params[i].name, "old_text") || !strcmp(tc->params[i].name, "oldString")) ||
+             (!strcmp(tc->params[i].name, "new_text") || !strcmp(tc->params[i].name, "newString")) ||
              !strcmp(tc->params[i].name, "content"))) {
             continue;
         }
