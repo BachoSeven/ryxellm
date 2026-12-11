@@ -132,7 +132,10 @@ relative path. Pass `-p ''` for plain transcription.
 
 OCR shows progress on terminal stderr. On terminal stdout it renders the Markdown
 after transcription and previews figures inline in compatible terminals such as
-Ghostty, Kitty, and iTerm2. Other terminals display the figure descriptions.
+Ghostty, Kitty, iTerm2, and Sixel terminals such as foot. Chat uses the same
+graphics protocols to preview staged images. Set `LFMX_IMAGE_PROTOCOL=kitty`,
+`iterm`, `sixel`, or `none` to override detection, or use `auto` for the default.
+Unrecognized terminals and terminal multiplexers use text by default.
 Redirect stdout to save Markdown with embedded PNGs, or use `--raw` to write the
 same Markdown directly to a terminal.
 Vision encoding and multimodal rotary position preparation run on the CPU. Supported

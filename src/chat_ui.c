@@ -14,6 +14,7 @@
 #include "memtree.h"
 #include "vendor/stb_ds.h"
 #include "vision.h"
+#include "terminal_image.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -1776,65 +1777,6 @@ static void clear_staged_images(staged_img_t *staged, int *n_staged) {
         if (staged[i].is_temp && staged[i].path[0]) unlink(staged[i].path);
     }
     *n_staged = 0;
-}
-
-static int term_show_image(const lfm_image *img, int term_cols) {
-    if (!img || !img->rgb || img->width <= 0 || img->height <= 0) return 0;
-    lfm_image thumb = { 0 };
-    const lfm_image *src = img;
-    const int max_w = 480, max_h = 320;
-    if (img->width > max_w || img->height > max_h) {
-        double sx = (double)max_w / (double)img->width;
-        double sy = (double)max_h / (double)img->height;
-        double sc = sx < sy ? sx : sy;
-        int tw = (int)(img->width * sc + 0.5); if (tw < 1) tw = 1;
-        int th = (int)(img->height * sc + 0.5); if (th < 1) th = 1;
-        if (lfm_image_resize(img, tw, th, &thumb) == 0) src = &thumb;
-    }
-
-    int rows = 10;
-    if (src->height < 96) rows = 6;
-    if (term_cols > 4) {
-        int est_cols = (int)((double)src->width / (double)src->height * rows * 2.0 + 0.5);
-        if (est_cols > term_cols - 2) {
-            rows = (int)((double)(term_cols - 2) * src->height / (2.0 * src->width));
-            if (rows < 2) rows = 2;
-        }
-    }
-
-    static const char b64t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    size_t raw_len = (size_t)src->width * (size_t)src->height * 3;
-    size_t b64_cap = ((raw_len + 2) / 3) * 4 + 4;
-    char *b64 = malloc(b64_cap);
-    if (!b64) { lfm_image_free(&thumb); return 0; }
-    size_t b64_len = 0;
-    for (size_t i = 0; i < raw_len; i += 3) {
-        uint32_t v = ((uint32_t)src->rgb[i]) << 16;
-        if (i + 1 < raw_len) v |= ((uint32_t)src->rgb[i + 1]) << 8;
-        if (i + 2 < raw_len) v |= (uint32_t)src->rgb[i + 2];
-        b64[b64_len++] = b64t[(v >> 18) & 63];
-        b64[b64_len++] = b64t[(v >> 12) & 63];
-        b64[b64_len++] = (i + 1 < raw_len) ? b64t[(v >> 6) & 63] : '=';
-        b64[b64_len++] = (i + 2 < raw_len) ? b64t[v & 63] : '=';
-    }
-
-    const size_t chunk = 4096;
-    for (size_t off = 0; off < b64_len; off += chunk) {
-        size_t n = b64_len - off;
-        if (n > chunk) n = chunk;
-        int more = (off + n < b64_len) ? 1 : 0;
-        if (off == 0) {
-            fprintf(stderr, "\033_Ga=T,f=24,s=%d,v=%d,r=%d,q=2,m=%d;%.*s\033\\",
-                    src->width, src->height, rows, more, (int)n, b64 + off);
-        } else {
-            fprintf(stderr, "\033_Gm=%d;%.*s\033\\", more, (int)n, b64 + off);
-        }
-    }
-    fputc('\n', stderr);
-    fflush(stderr);
-    free(b64);
-    lfm_image_free(&thumb);
-    return rows;
 }
 
 static int stage_loaded_image(const lfm_vision *vis, const char *path, const char *label,
@@ -4605,7 +4547,8 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
             if (tty && *ibuf) {
                 chat_emit_notice(&cs, ibuf, 0, 1);
                 if (show_preview) {
-                    int img_rows = term_show_image(&preview, term_cols);
+                    int img_rows = lfm_terminal_image(stderr, preview.rgb, preview.width,
+                                                      preview.height, preview.width * 3, 10);
                     for (int r = 0; r < img_rows; r++) line_tracker_push(&cs.r.lines, 1);
                 }
                 cs.r.conv_lines = line_tracker_phys_rows(&cs.r.lines, term_cols);

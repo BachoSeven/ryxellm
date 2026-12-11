@@ -2,17 +2,15 @@
 #include "ocr_output.h"
 #include "sbuf.h"
 #include "streamer.h"
+#include "terminal_image.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <math.h>
-#include <png.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 
 static int grounding_url(const char *line, size_t len, int box[4], size_t *url_start, size_t *url_end, int *visual) {
@@ -48,28 +46,8 @@ static void crop_rect(const lfm_image *image, const int box[4], int rect[4]) {
 static int write_crop(FILE *out, const lfm_image *image, const int box[4]) {
     int rect[4];
     crop_rect(image, box, rect);
-    png_image crop = { .version = PNG_IMAGE_VERSION, .width = rect[2] - rect[0], .height = rect[3] - rect[1],
-                       .format = PNG_FORMAT_RGB };
     const uint8_t *pixels = image->rgb + ((size_t)rect[1] * image->width + rect[0]) * 3;
-    int ok = png_image_write_to_stdio(&crop, out, 0, pixels, image->width * 3, NULL);
-    if (!ok) fprintf(stderr, "error: cannot encode OCR figure: %s\n", crop.message);
-    png_image_free(&crop);
-    return ok ? 0 : -1;
-}
-
-static int write_base64(FILE *out, const char *data, size_t size) {
-    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (size_t i = 0; i < size; i += 3) {
-        const size_t left = size - i;
-        const uint8_t a = (uint8_t)data[i];
-        const uint8_t b = left > 1 ? (uint8_t)data[i + 1] : 0;
-        const uint8_t c = left > 2 ? (uint8_t)data[i + 2] : 0;
-        const char encoded[4] = {alphabet[a >> 2], alphabet[((a & 3) << 4) | (b >> 4)],
-                                 left > 1 ? alphabet[((b & 15) << 2) | (c >> 6)] : '=',
-                                 left > 2 ? alphabet[c & 63] : '='};
-        if (fwrite(encoded, 1, sizeof encoded, out) != sizeof encoded) return -1;
-    }
-    return 0;
+    return lfm_png_write(out, pixels, rect[2] - rect[0], rect[3] - rect[1], image->width * 3);
 }
 
 static int crop_png(const lfm_image *image, const int box[4], char **data, size_t *size) {
@@ -84,66 +62,7 @@ static int write_inline_crop(FILE *out, const lfm_image *image, const int box[4]
     char *data = NULL;
     size_t size = 0;
     int rc = crop_png(image, box, &data, &size);
-    if (!rc && (fputs("data:image/png;base64,", out) < 0 || write_base64(out, data, size))) rc = -1;
-    free(data);
-    return rc;
-}
-
-typedef enum { GRAPHICS_NONE, GRAPHICS_KITTY, GRAPHICS_ITERM } graphics_protocol;
-
-static graphics_protocol terminal_graphics(void) {
-    const char *term = getenv("TERM");
-    const char *program = getenv("TERM_PROGRAM");
-    if (getenv("TMUX") || getenv("STY") || (term && (!strncmp(term, "screen", 6) || !strncmp(term, "tmux", 4))))
-        return GRAPHICS_NONE;
-    if (getenv("KITTY_WINDOW_ID") || getenv("GHOSTTY_RESOURCES_DIR") ||
-        (term && (strstr(term, "kitty") || strstr(term, "ghostty"))) ||
-        (program && !strcmp(program, "ghostty")))
-        return GRAPHICS_KITTY;
-    if (getenv("ITERM_SESSION_ID") || (program && (!strcmp(program, "iTerm.app") || !strcmp(program, "WezTerm"))))
-        return GRAPHICS_ITERM;
-    return GRAPHICS_NONE;
-}
-
-static int render_terminal_figure(graphics_protocol protocol, const lfm_image *image, const int box[4]) {
-    int rect[4];
-    crop_rect(image, box, rect);
-    const int width = rect[2] - rect[0], height = rect[3] - rect[1];
-    struct winsize ws = {0};
-    ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws);
-    const double cell_w = ws.ws_xpixel && ws.ws_col ? (double)ws.ws_xpixel / ws.ws_col : 8;
-    const double cell_h = ws.ws_ypixel && ws.ws_row ? (double)ws.ws_ypixel / ws.ws_row : 16;
-    int max_cols = ws.ws_col > 1 && ws.ws_col < 49 ? ws.ws_col - 1 : 48;
-    int max_rows = ws.ws_row > 2 && ws.ws_row < 18 ? ws.ws_row - 2 : 16;
-    const double scale = fmin(1.0, fmin(max_cols * cell_w / width, max_rows * cell_h / height));
-    const int cols = (int)ceil(width * scale / cell_w);
-    const int rows = (int)ceil(height * scale / cell_h);
-
-    char *data = NULL;
-    size_t size = 0;
-    if (crop_png(image, box, &data, &size)) { free(data); return -1; }
-    int rc = 0;
-    if (protocol == GRAPHICS_KITTY) {
-        /* Reserve the image rows before placing it, including at the bottom of the viewport. */
-        for (int row = 0; row < rows; row++) fputc('\n', stdout);
-        printf("\033[%dA", rows);
-        for (size_t i = 0; i < size; i += 3072) {
-            size_t count = size - i > 3072 ? 3072 : size - i;
-            int more = i + count < size;
-            if (i == 0) printf("\033_Ga=T,f=100,q=2,C=1,c=%d,r=%d,m=%d;", cols, rows, more);
-            else printf("\033_Gm=%d;", more);
-            rc = write_base64(stdout, data + i, count);
-            fputs("\033\\", stdout);
-            if (rc) break;
-        }
-        printf("\033[%dB", rows);
-    } else if (size <= 750000) {
-        printf("\033]1337;File=inline=1;width=%d;height=%d;preserveAspectRatio=1:", cols, rows);
-        rc = write_base64(stdout, data, size);
-        fputs("\007\n", stdout);
-    } else {
-        puts("[Figure preview exceeds terminal transfer limit]");
-    }
+    if (!rc && (fputs("data:image/png;base64,", out) < 0 || lfm_base64_write(out, data, size))) rc = -1;
     free(data);
     return rc;
 }
@@ -177,7 +96,6 @@ static void render_ocr_line(const lfm_sbuf *line, const markdown_palette *palett
 }
 
 int lfm_ocr_render_terminal(const char *markdown, const lfm_image *image) {
-    const graphics_protocol protocol = terminal_graphics();
     const int light = streamer_detect_light_theme();
     const markdown_palette palette = streamer_get_palette(light, 0);
     lfm_sbuf safe = {0};
@@ -191,10 +109,14 @@ int lfm_ocr_render_terminal(const char *markdown, const lfm_image *image) {
         if (grounding_url(line, len, box, &start, &end, &visual)) {
             content = line + end + 1;
             while (content < line + len && (*content == ' ' || *content == '\t')) content++;
-            if (visual && protocol != GRAPHICS_NONE) {
-                if (render_terminal_figure(protocol, image, box)) { rc = -1; break; }
-            } else if (visual) {
-                fputs("[Figure] ", stdout);
+            if (visual) {
+                int rect[4];
+                crop_rect(image, box, rect);
+                const uint8_t *pixels = image->rgb + ((size_t)rect[1] * image->width + rect[0]) * 3;
+                const int rows = lfm_terminal_image(stdout, pixels, rect[2] - rect[0], rect[3] - rect[1],
+                                                    image->width * 3, 16);
+                if (rows < 0) { rc = -1; break; }
+                if (!rows) fputs("[Figure] ", stdout);
             }
         }
         safe.len = 0;
