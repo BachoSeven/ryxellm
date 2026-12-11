@@ -839,10 +839,19 @@ static void test_edit_creates_nested_file(void) {
         "<tool_call><function=edit><parameter=path>new/nested/file.txt</parameter>"
         "<parameter=oldString></parameter><parameter=newString>first line</parameter>"
         "</function></tool_call>";
+    const char *removed_tools[] = { "read_file", "edit_file" };
+    for (size_t i = 0; i < sizeof removed_tools / sizeof removed_tools[0]; i++) {
+        char call[256];
+        snprintf(call, sizeof call,
+                 "<tool_call><function=%s><parameter=path>unused.txt</parameter>"
+                 "</function></tool_call>", removed_tools[i]);
+        CHECK(exec_mock_xml_rc(call, out, sizeof out) != 0);
+        CHECK(strstr(out, "unknown function") != NULL);
+    }
     CHECK(exec_mock_xml_rc(create, out, sizeof out) == 0);
     CHECK(access("new", F_OK) != 0);
     CHECK(exec_mock_xml_rc(
-        "<tool_call><function=read_file><parameter=path>./new/nested/file.txt</parameter>"
+        "<tool_call><function=read><parameter=path>./new/nested/file.txt</parameter>"
         "<parameter=offset>1</parameter></function></tool_call>", out, sizeof out) == 0);
     CHECK(strstr(out, "1 | first line") != NULL);
     CHECK(tools_vfs_apply(out, sizeof out) == 1);

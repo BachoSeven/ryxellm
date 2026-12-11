@@ -1021,8 +1021,6 @@ void tool_call_free(tool_call *call) {
 
 int tool_call_set_func(tool_call *call, const char *name, size_t len) {
     if (!call) return -1;
-    if (name && len == 9 && (!memcmp(name, "read_file", len) || !memcmp(name, "edit_file", len)))
-        len = 4; /* Accept tool calls from older transcripts. */
     char *dup = tools_dup_n(name ? name : "", len);
     if (!dup) return -1;
     free(call->func_name);
