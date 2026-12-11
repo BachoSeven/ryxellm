@@ -94,18 +94,18 @@ static const char *READ_TOOLS_SCHEMA_INKLING2 =
 "]";
 
 static const char *WRITE_TOOL_CHATML_WRITE_FILE =
-"{\"name\": \"write_file\", \"description\": \"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Path relative to the current working directory\"}, \"content\": {\"type\": \"string\", \"description\": \"Full file content to write\"}}, \"required\": [\"path\", \"content\"]}}";
+"{\"name\": \"write_file\", \"description\": \"Create a file or replace its entire contents. Missing parent directories are created automatically.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Path relative to the current working directory\"}, \"content\": {\"type\": \"string\", \"description\": \"Full file content to write\"}}, \"required\": [\"path\", \"content\"]}}";
 
 static const char *WRITE_TOOL_CHATML_EDIT_FILE =
-"{\"name\":\"edit\",\"description\":\"Replace exact text or create a missing file with an empty oldString. Changes are staged until /approve, which creates missing parent directories. Omit line-number prefixes when copying text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace, including indentation. Use an empty string only to create a missing file.\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text or complete contents for a new file. Empty text deletes a match.\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace every match (default false; otherwise the match must be unique)\"}},\"required\":[\"path\",\"oldString\",\"newString\"]}}\n";
+"{\"name\":\"edit\",\"description\":\"Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace, including indentation. Use an empty string only to create a missing file.\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text or complete contents for a new file. Empty text deletes a match.\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace every match (default false; otherwise the match must be unique)\"}},\"required\":[\"path\",\"oldString\",\"newString\"]}}\n";
 
 static const char *WRITE_TOOL_GEMMA4 =
-"<|tool>declaration:write_file{description:<|\"|>Create or overwrite a file in the buffered virtual workspace (applied on /approve).<|\"|>,parameters:{properties:{content:{description:<|\"|>Full file content to write<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:edit{description:<|\"|>Replace exact text or create a missing file with an empty oldString. Changes are staged until /approve, which creates missing parent directories. Omit line-number prefixes when copying text.<|\"|>,parameters:{properties:{path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>},oldString:{description:<|\"|>Exact text to replace, including indentation. Use an empty string only to create a missing file.<|\"|>,type:<|\"|>STRING<|\"|>},newString:{description:<|\"|>Replacement text or complete contents for a new file. Empty text deletes a match.<|\"|>,type:<|\"|>STRING<|\"|>},replaceAll:{description:<|\"|>Replace every match (default false; otherwise the match must be unique)<|\"|>,type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>oldString<|\"|>,<|\"|>newString<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+"<|tool>declaration:write_file{description:<|\"|>Create a file or replace its entire contents. Missing parent directories are created automatically.<|\"|>,parameters:{properties:{content:{description:<|\"|>Full file content to write<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
+"<|tool>declaration:edit{description:<|\"|>Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.<|\"|>,parameters:{properties:{path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>},oldString:{description:<|\"|>Exact text to replace, including indentation. Use an empty string only to create a missing file.<|\"|>,type:<|\"|>STRING<|\"|>},newString:{description:<|\"|>Replacement text or complete contents for a new file. Empty text deletes a match.<|\"|>,type:<|\"|>STRING<|\"|>},replaceAll:{description:<|\"|>Replace every match (default false; otherwise the match must be unique)<|\"|>,type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>oldString<|\"|>,<|\"|>newString<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
 
 static const char *WRITE_TOOL_INKLING2 =
-"{\"description\":\"Create or overwrite a file in the buffered virtual workspace (applied on /approve).\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Path relative to the current working directory\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"name\":\"edit\",\"description\":\"Replace exact text or create a missing file with an empty oldString. Changes are staged until /approve, which creates missing parent directories. Omit line-number prefixes when copying text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace, including indentation. Use an empty string only to create a missing file.\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text or complete contents for a new file. Empty text deletes a match.\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace every match (default false; otherwise the match must be unique)\"}},\"required\":[\"path\",\"oldString\",\"newString\"]},\"type\":\"function\"}";
+"{\"description\":\"Create a file or replace its entire contents. Missing parent directories are created automatically.\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Path relative to the current working directory\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"},"
+"{\"name\":\"edit\",\"description\":\"Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace, including indentation. Use an empty string only to create a missing file.\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text or complete contents for a new file. Empty text deletes a match.\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace every match (default false; otherwise the match must be unique)\"}},\"required\":[\"path\",\"oldString\",\"newString\"]},\"type\":\"function\"}";
 
 static const char *MEMTREE_TOOLS_CHATML =
 "{\"name\": \"mem_checkpoint\", \"description\": \"Save a named checkpoint at the current node (e.g. 'solve/tries').\", \"parameters\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"Checkpoint name (no spaces, e.g. 'plan/v1')\"}, \"note\": {\"type\": \"string\", \"description\": \"Optional short label\"}}, \"required\": [\"name\"]}}\n"
@@ -3278,12 +3278,12 @@ static int exec_write_file(const tool_call *call, char *out, size_t cap) {
 
     size_t clen = strlen(content);
     if (vfs_set(norm, content, clen, existed, 0) != 0) {
-        snprintf(out, cap, "error: out of memory buffering '%s'", norm);
+        snprintf(out, cap, "error: out of memory while updating '%s'", norm);
         return 1;
     }
     int lines = count_buf_lines(content, clen);
-    snprintf(out, cap, "ok: buffered %s '%s' (%d lines, %zu bytes) [pending /approve]",
-             existed ? "overwrite" : "new file", norm, lines, clen);
+    snprintf(out, cap, "ok: %s '%s' (%d lines, %zu bytes)",
+             existed ? "wrote" : "created", norm, lines, clen);
     return 0;
 }
 
@@ -3365,10 +3365,10 @@ static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
             return 1;
         }
         if (vfs_set(norm, new_text, strlen(new_text), 0, 1) != 0) {
-            snprintf(out, cap, "error: out of memory buffering '%s'", norm);
+            snprintf(out, cap, "error: out of memory while updating '%s'", norm);
             return 1;
         }
-        snprintf(out, cap, "ok: buffered new file '%s' [pending /approve]", norm);
+        snprintf(out, cap, "ok: created '%s'", norm);
         return 0;
     }
     if (existing) {
@@ -3477,13 +3477,13 @@ static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
         if (vfs_set(norm, out_buf, wpos, existed, 0) != 0) {
             free(out_buf);
             free(cur_data);
-            snprintf(out, cap, "error: out of memory buffering '%s'", norm);
+            snprintf(out, cap, "error: out of memory while updating '%s'", norm);
             return 1;
         }
         int new_lines = count_buf_lines(out_buf, wpos);
         free(out_buf);
         free(cur_data);
-        snprintf(out, cap, "ok: buffered edit to '%s' (%d replacement%s, %d lines) [pending /approve]",
+        snprintf(out, cap, "ok: edited '%s' (%d replacement%s, %d lines)",
                  norm, rep_count, rep_count == 1 ? "" : "s", new_lines);
         return 0;
     }
@@ -3536,13 +3536,13 @@ static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
     if (vfs_set(norm, out_buf, wpos, existed, 0) != 0) {
         free(out_buf);
         free(cur_data);
-        snprintf(out, cap, "error: out of memory buffering '%s'", norm);
+        snprintf(out, cap, "error: out of memory while updating '%s'", norm);
         return 1;
     }
     int new_lines = count_buf_lines(out_buf, wpos);
     free(out_buf);
     free(cur_data);
-    snprintf(out, cap, "ok: buffered line-range edit to '%s' (lines %d-%d -> %d lines) [pending /approve]",
+    snprintf(out, cap, "ok: edited '%s' (lines %d-%d -> %d lines)",
              norm, sl, el, new_lines);
     return 0;
 }

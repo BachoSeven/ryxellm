@@ -705,6 +705,7 @@ static void test_schema_flags_and_gating(void) {
         CHECK(strstr(srw, "grep_files") != NULL);
         CHECK(strstr(srw, "write_file") != NULL);
         CHECK(strstr(srw, "edit") != NULL);
+        CHECK(!strstr(srw, "/approve") && !strstr(srw, "buffered") && !strstr(srw, "staged"));
     }
 
     /* Gating: write_file / edit fail when LFM_TOOLS_WRITE is off */
@@ -749,7 +750,7 @@ static void test_mock_workflow_write_and_approve(void) {
         "</function>\n</tool_call>",
         out, sizeof out);
     CHECK(rc == 0);
-    CHECK(strstr(out, "pending /approve") != NULL);
+    CHECK(!strcmp(out, "ok: created 'sub/hello.txt' (3 lines, 34 bytes)"));
     CHECK(tools_vfs_count() == 1);
     /* Must NOT exist on disk yet */
     CHECK(access("sub/hello.txt", F_OK) != 0);
@@ -840,6 +841,7 @@ static void test_edit_creates_nested_file(void) {
         "<parameter=oldString></parameter><parameter=newString>first line</parameter>"
         "</function></tool_call>";
     CHECK(exec_mock_xml_rc(create, out, sizeof out) == 0);
+    CHECK(!strcmp(out, "ok: created 'new/nested/file.txt'"));
     CHECK(access("new", F_OK) != 0);
     CHECK(exec_mock_xml_rc(
         "<tool_call><function=read><parameter=path>./new/nested/file.txt</parameter>"
@@ -932,7 +934,7 @@ static void test_mock_workflow_edit_and_discard(void) {
         "</function>\n</tool_call>",
         out, sizeof out);
     CHECK(rc == 0);
-    CHECK(strstr(out, "3 replacements") != NULL);
+    CHECK(!strcmp(out, "ok: edited 'app.c' (3 replacements, 5 lines)"));
 
     /* grep_files sees updated VFS content, NOT stale disk content */
     exec_mock_xml(

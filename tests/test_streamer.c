@@ -1697,14 +1697,23 @@ static void test_live_edit_and_write_diff_preview(void) {
     tool_call tc;
     memset(&tc, 0, sizeof tc);
     tool_call_set_func(&tc, "write_file", 10);
-    tool_call_add_param(&tc, "path", 4, "/tmp/nonexistent_pretty_diff_test.txt", 36);
+    const char *path = "build/nonexistent_pretty_diff_test.txt";
+    tool_call_add_param(&tc, "path", 4, path, strlen(path));
     const char *twenty_lines =
         "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n";
     tool_call_add_param(&tc, "content", 7, twenty_lines, strlen(twenty_lines));
 
+    const char *result = "ok: created 'build/nonexistent_pretty_diff_test.txt' (20 lines, 51 bytes)";
     buf = NULL; sz = 0;
     mem = open_memstream(&buf, &sz);
-    int lines_std = streamer_render_tool_call(mem, 80, DISPLAY_MODE_STANDARD, &tc, "ok: buffered");
+    render_compact_tool_line(mem, &tc, result);
+    fclose(mem);
+    CHECK(strstr(buf, "(20 lines, buffered)") != NULL);
+    free(buf);
+
+    buf = NULL; sz = 0;
+    mem = open_memstream(&buf, &sz);
+    int lines_std = streamer_render_tool_call(mem, 80, DISPLAY_MODE_STANDARD, &tc, result);
     fflush(mem);
     CHECK(lines_std > 10);
     CHECK(strstr(buf, "+6 more lines") != NULL);
@@ -1714,7 +1723,7 @@ static void test_live_edit_and_write_diff_preview(void) {
 
     buf = NULL; sz = 0;
     mem = open_memstream(&buf, &sz);
-    int lines_full = streamer_render_tool_call(mem, 80, DISPLAY_MODE_FULL, &tc, "ok: buffered");
+    int lines_full = streamer_render_tool_call(mem, 80, DISPLAY_MODE_FULL, &tc, result);
     fflush(mem);
     CHECK(lines_full >= 21);
     CHECK(strstr(buf, "more lines") == NULL);
