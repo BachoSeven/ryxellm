@@ -129,6 +129,12 @@ chart data where recognized. Figure crops are embedded as PNG data URLs in stdou
 Use `-d` or `--dir` to create `page/page.md` and numbered PNGs for `page.png` in
 the current directory. In directory mode, the Markdown links to the PNGs by
 relative path. Pass `-p ''` for plain transcription.
+
+OCR shows progress on terminal stderr. On terminal stdout it renders the Markdown
+after transcription and previews figures inline in compatible terminals such as
+Ghostty, Kitty, and iTerm2. Other terminals display the figure descriptions.
+Redirect stdout to save Markdown with embedded PNGs, or use `--raw` to write the
+same Markdown directly to a terminal.
 Vision encoding and multimodal rotary position preparation run on the CPU. Supported
 decoder matrix operations can run on Intel Arc.
 
