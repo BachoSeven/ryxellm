@@ -133,6 +133,8 @@ typedef struct {
     int is_italic;
     int is_heading;
     int at_line_start;
+    int preserve_math, math_delimiter, math_escape;
+    const char *title;
     double t_last_stat;
     int pp_toks;
     double pp_speed;

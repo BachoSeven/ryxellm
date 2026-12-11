@@ -2,9 +2,19 @@
 #define LFM_OCR_OUTPUT_H
 
 #include "vision.h"
+#include "streamer.h"
 
 /* Write grounded Markdown with inline PNGs, or with relative links in a new folder. */
-int lfm_ocr_render_terminal(const char *markdown, const lfm_image *image);
+typedef struct {
+    chat_streamer renderer;
+    const lfm_image *image;
+    char marker[128];
+    size_t marker_len;
+    int decoding_line, skip_space;
+} lfm_ocr_stream;
+
+int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len);
+void lfm_ocr_stream_finish(lfm_ocr_stream *stream);
 int lfm_ocr_write(const char *markdown, const lfm_image *image, const char *directory_stem);
 
 #endif

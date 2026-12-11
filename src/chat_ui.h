@@ -2,9 +2,12 @@
 #define LFM_CHAT_UI_H
 
 #include "model.h"
+#include <stdio.h>
 
 typedef struct {
     int enabled;
+    FILE *out;
+    const char *title;
     double t0;
     double t_last;
     int last_pct;
@@ -13,7 +16,7 @@ typedef struct {
     char last_label[64];
 } chat_load_bar;
 
-void chat_load_bar_init(chat_load_bar *lb, const char *model_path, int enabled);
+void chat_load_bar_init(chat_load_bar *lb, const char *model_path, FILE *out, const char *title, int enabled);
 void chat_load_bar_update_ex(chat_load_bar *lb, double base_pct, double span_pct,
                              int cur_step, int total_steps, const char *label);
 void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label);

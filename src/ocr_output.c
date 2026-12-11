@@ -67,73 +67,86 @@ static int write_inline_crop(FILE *out, const lfm_image *image, const int box[4]
     return rc;
 }
 
-static void render_ocr_line(const lfm_sbuf *line, const markdown_palette *palette,
-                            int light, int *math_delimiter) {
-    size_t start = 0;
-    for (size_t i = 0; i < line->len; i++) {
-        if (line->data[i] != '$' || (i && line->data[i - 1] == '\\')) continue;
-        const int delimiter = i + 1 < line->len && line->data[i + 1] == '$' ? 2 : 1;
-        if (*math_delimiter && *math_delimiter != delimiter) continue;
-        if (*math_delimiter) {
-            fwrite(line->data + start, 1, i - start + (size_t)delimiter, stdout);
-            *math_delimiter = 0;
-        } else {
-            streamer_render_markdown_slice_src(stdout, line->data + start, NULL,
-                                               (int)(i - start), palette, start == 0, light);
-            fwrite(line->data + i, 1, (size_t)delimiter, stdout);
-            *math_delimiter = delimiter;
-        }
-        i += (size_t)delimiter - 1;
-        start = i + 1;
+static int emit_ocr_marker(lfm_ocr_stream *stream) {
+    const size_t len = stream->marker_len;
+    stream->marker[len] = '\0';
+    stream->marker_len = 0;
+    size_t start, end;
+    int box[4], visual;
+    chat_streamer *renderer = &stream->renderer;
+    if (!grounding_url(stream->marker, len, box, &start, &end, &visual)) {
+        streamer_write(renderer, stream->marker, (int)len);
+        return 0;
     }
-    if (*math_delimiter) {
-        fwrite(line->data + start, 1, line->len - start, stdout);
-        if (*math_delimiter == 1) *math_delimiter = 0;
-    } else {
-        streamer_render_markdown_slice_src(stdout, line->data + start, NULL,
-                                           (int)(line->len - start), palette, start == 0, light);
-    }
+
+    stream->skip_space = 1;
+    if (!visual) return 0;
+    const lfm_image *image = stream->image;
+    int rect[4];
+    crop_rect(image, box, rect);
+    const uint8_t *pixels = image->rgb + ((size_t)rect[1] * image->width + rect[0]) * 3;
+    streamer_clear_footer(renderer);
+    const int rows = lfm_terminal_image(renderer->out, pixels, rect[2] - rect[0], rect[3] - rect[1],
+                                        image->width * 3, 16);
+    if (rows < 0) return -1;
+    if (!rows) streamer_write(renderer, "[Figure] ", 9);
+    renderer->total_lines += rows;
+    renderer->conv_lines += rows;
+    return 0;
 }
 
-int lfm_ocr_render_terminal(const char *markdown, const lfm_image *image) {
-    const int light = streamer_detect_light_theme();
-    const markdown_palette palette = streamer_get_palette(light, 0);
-    lfm_sbuf safe = {0};
-    int rc = 0, math_delimiter = 0;
-    for (const char *line = markdown; *line;) {
-        const char *nl = strchr(line, '\n');
-        const size_t len = nl ? (size_t)(nl - line) + 1 : strlen(line);
-        size_t start, end;
-        int box[4], visual;
-        const char *content = line;
-        if (grounding_url(line, len, box, &start, &end, &visual)) {
-            content = line + end + 1;
-            while (content < line + len && (*content == ' ' || *content == '\t')) content++;
-            if (visual) {
-                int rect[4];
-                crop_rect(image, box, rect);
-                const uint8_t *pixels = image->rgb + ((size_t)rect[1] * image->width + rect[0]) * 3;
-                const int rows = lfm_terminal_image(stdout, pixels, rect[2] - rect[0], rect[3] - rect[1],
-                                                    image->width * 3, 16);
-                if (rows < 0) { rc = -1; break; }
-                if (!rows) fputs("[Figure] ", stdout);
+int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len) {
+    while (len > 0) {
+        const char *newline = memchr(text, '\n', (size_t)len);
+        int n = newline ? (int)(newline - text) : len;
+        if (!stream->decoding_line && n && (stream->marker_len || *text == '!')) {
+            while (n > 0 && stream->marker_len < sizeof(stream->marker) - 1) {
+                char c = *text;
+                if ((unsigned char)c < 32 || c == 127) break;
+                stream->marker[stream->marker_len++] = c;
+                text++;
+                n--;
+                len--;
+                if ((stream->marker_len == 2 && c != '[') || c == ')') break;
             }
+            if (!n && !newline && stream->marker_len < sizeof(stream->marker) - 1 &&
+                stream->marker[stream->marker_len - 1] != ')' &&
+                (stream->marker_len != 2 || stream->marker[1] == '['))
+                return fflush(stream->renderer.out);
+            if (emit_ocr_marker(stream)) return -1;
+            stream->decoding_line = 1;
+        } else if (newline && stream->marker_len) {
+            if (emit_ocr_marker(stream)) return -1;
         }
-        safe.len = 0;
-        for (const char *p = content; p < line + len; p++) {
-            const unsigned char c = (unsigned char)*p;
-            if ((c >= 32 && c != 127) || c == '\n' || c == '\t') {
-                if (lfm_sbuf_putc(&safe, (char)c)) { rc = -1; break; }
+        if (stream->skip_space) {
+            while (n > 0 && (*text == ' ' || *text == '\t')) { text++; n--; len--; }
+            if (n || newline) stream->skip_space = 0;
+        }
+        if (n) stream->decoding_line = 1;
+        for (int off = 0; off < n;) {
+            char safe[256];
+            int count = 0;
+            while (off < n && count < (int)sizeof safe) {
+                const unsigned char c = (unsigned char)text[off++];
+                if ((c >= 32 && c != 127) || c == '\t') safe[count++] = (char)c;
             }
+            streamer_write(&stream->renderer, safe, count);
         }
-        if (rc) break;
-        if (safe.len) render_ocr_line(&safe, &palette, light, &math_delimiter);
-        if (!nl) fputc('\n', stdout);
-        if (fflush(stdout)) { rc = -1; break; }
-        line += len;
+        text += n;
+        len -= n;
+        if (newline) {
+            streamer_write(&stream->renderer, "\n", 1);
+            stream->decoding_line = 0;
+            text++;
+            len--;
+        }
     }
-    lfm_sbuf_free(&safe);
-    return rc;
+    return fflush(stream->renderer.out);
+}
+
+void lfm_ocr_stream_finish(lfm_ocr_stream *stream) {
+    if (stream->marker_len) streamer_write(&stream->renderer, stream->marker, (int)stream->marker_len);
+    streamer_finish(&stream->renderer);
 }
 
 static FILE *create_file(int dir, const char *name) {

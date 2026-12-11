@@ -3610,9 +3610,11 @@ static void join_pending_turn(active_turn_t **pt, lfm_session *s, chat_state *cs
     *pt = NULL;
 }
 
-void chat_load_bar_init(chat_load_bar *lb, const char *model_path, int enabled) {
+void chat_load_bar_init(chat_load_bar *lb, const char *model_path, FILE *out, const char *title, int enabled) {
     if (!lb) return;
     memset(lb, 0, sizeof *lb);
+    lb->out = out;
+    lb->title = title;
     lb->enabled = enabled ? 1 : 0;
     lb->last_pct = -1;
     lb->t0 = now();
@@ -3654,7 +3656,9 @@ void chat_load_bar_update_ex(chat_load_bar *lb, double base_pct, double span_pct
     snprintf(prefix, sizeof prefix, "[loading %s ", lb->model_name);
     snprintf(suffix, sizeof suffix, " %3d%%  %s  %.1fs]", pct, lbl, elapsed);
     int bar_width = 20;
-    int term_cols = streamer_get_terminal_cols();
+    struct winsize ws = {0};
+    ioctl(fileno(lb->out), TIOCGWINSZ, &ws);
+    int term_cols = ws.ws_col > 0 ? ws.ws_col : 80;
     if (term_cols > 0) {
         int prefix_cols = utf8_visible_cols(prefix, (int)strlen(prefix));
         int suf_cols = utf8_visible_cols(suffix, (int)strlen(suffix));
@@ -3676,10 +3680,10 @@ void chat_load_bar_update_ex(chat_load_bar *lb, double base_pct, double span_pct
     }
     const char *bar_bg = streamer_vbar_bg(streamer_detect_light_theme());
 
-    fprintf(stdout, "\r\033[2K\033[2m%s%s%s\033[49m%s\033[0m"
-                    "\033]0;lfmolith chat [loading %d%%]\007",
-            prefix, bar_bg, bar, suffix, pct);
-    fflush(stdout);
+    fprintf(lb->out, "\r\033[2K\033[2m%s%s%s\033[49m%s\033[0m"
+                    "\033]0;%s [loading %d%%]\007",
+            prefix, bar_bg, bar, suffix, lb->title, pct);
+    fflush(lb->out);
     lb->last_pct = pct;
     lb->last_frac = cur_frac;
     lb->t_last = tn;
@@ -3692,8 +3696,8 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label) {
 
 void chat_load_bar_clear(chat_load_bar *lb) {
     if (!lb || !lb->enabled) return;
-    fputs("\r\033[2K\033]0;lfmolith chat\007", stdout);
-    fflush(stdout);
+    if (lb->last_pct >= 0) fprintf(lb->out, "\r\033[2K\033]0;%s\007", lb->title);
+    fflush(lb->out);
     lb->enabled = 0;
 }
 

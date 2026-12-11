@@ -924,7 +924,8 @@ void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
         streamer_move_back_up(st->out, st->col, st->cols);
     }
     streamer_reapply_styles(st);
-    fprintf(st->out, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
+    fprintf(st->out, "\033]0;%s [%.1f tok/s | ctx %d/%d]\007",
+            st->title ? st->title : "lfmolith chat", tps, pos, st->ctx);
     streamer_sync_end(st);
     st->t_last_stat = tn;
 }
@@ -1321,7 +1322,8 @@ static void render_think_live_footer(chat_streamer *st, double tn) {
         }
     }
     fprintf(st->out, "\033[2m%s\033[0m", fbuf);
-    fprintf(st->out, "\033]0;lfmolith chat [%.1f tok/s | ctx %d/%d]\007", tps, pos, st->ctx);
+    fprintf(st->out, "\033]0;%s [%.1f tok/s | ctx %d/%d]\007",
+            st->title ? st->title : "lfmolith chat", tps, pos, st->ctx);
     streamer_sync_end(st);
     st->t_last_stat = tn;
 }
@@ -2583,7 +2585,7 @@ void streamer_finish(chat_streamer *st) {
         } else {
             fputs("\033[0m\r\033[2K\033[J", st->out);
         }
-        fprintf(stderr, "\033]0;lfmolith chat\007");
+        fprintf(stderr, "\033]0;%s\007", st->title ? st->title : "lfmolith chat");
         fflush(st->out);
     } else {
         if (st->col > 0 || st->at_line_start == 0) {
@@ -2908,6 +2910,32 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
 
         const char *plain_start = p;
         const uint8_t *plain_src = combined_src + (p - combined);
+
+        if (st->preserve_math && !st->in_code_block && !st->in_inline_code && !st->in_think) {
+            int escaped = st->math_escape;
+            st->math_escape = (*p == '\\' && !escaped);
+            if (*p == '$' && !escaped) {
+                if (p + 1 == end && !st->n_pending) {
+                    st->pending_src[0] = combined_src[p - combined];
+                    st->pending[0] = *p;
+                    st->n_pending = 1;
+                    break;
+                }
+                int delimiter = p[1] == '$' ? 2 : 1;
+                if (!st->math_delimiter || st->math_delimiter == delimiter)
+                    st->math_delimiter = st->math_delimiter ? 0 : delimiter;
+                if (!st->raw && st->col + delimiter > st->cols - 2) streamer_newline(st);
+                fwrite(p, 1, (size_t)delimiter, st->out);
+                st->col += delimiter;
+                st->at_line_start = 0;
+                p += delimiter;
+                emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
+                md_tail_record_step(st, plain_start, plain_src, (int)(p - plain_start));
+                continue;
+            }
+            if (*p == '\n' && st->math_delimiter == 1) st->math_delimiter = 0;
+            if (st->math_delimiter && *p != '\n') goto emit_character;
+        }
 
         /* Defer incomplete tokens at very end of chunk */
         if (p == end - 1 && (*p == '*' || *p == '_' || *p == '`' || *p == '<')) {
@@ -3290,6 +3318,7 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
             continue;
         }
 
+        emit_character:
         /* Character output */
         if (st->display_spec && !st->is_heading) {
             spec_src_t cs = (spec_src_t)combined_src[p - combined];

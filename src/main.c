@@ -1183,66 +1183,28 @@ static void run_emit_tok(const char *buf, int bl, spec_src_t src, int display_sp
     }
 }
 
-typedef struct {
-    int enabled, visible;
-    const char *stage;
-    double last_update;
-} ocr_progress;
-
 static int ocr_terminal(int fd, const opts *o) {
     const char *term = getenv("TERM");
     return !o->raw && isatty(fd) && (!term || strcmp(term, "dumb"));
 }
 
-static void ocr_progress_update(ocr_progress *progress, const char *stage, size_t step, size_t total) {
-    if (!progress->enabled) return;
-    double time = now();
-    if (progress->stage && !strcmp(progress->stage, stage) && step != total &&
-        time - progress->last_update < 0.10) return;
-    progress->stage = stage;
-    progress->last_update = time;
-    progress->visible = 1;
-    struct winsize ws = {0};
-    ioctl(STDERR_FILENO, TIOCGWINSZ, &ws);
-    const int width = ws.ws_col && ws.ws_col < 55 ? 8 : 20;
-    const int filled = total ? (int)((double)step / total * width) : 0;
-    const int pulse = (int)(time * 5.0) % width;
-    fputs("\r\033[2KOCR [", stderr);
-    for (int i = 0; i < width; i++)
-        fputc(total ? (i < filled ? '=' : ' ') : (i == pulse ? '>' : ' '), stderr);
-    fprintf(stderr, "] %s", stage);
-    if (total) fprintf(stderr, " %zu/%zu", step, total);
-    else if (step) fprintf(stderr, " %zu tokens", step);
-    fputc('\r', stderr);
-    fflush(stderr);
-}
-
-static void ocr_progress_clear(ocr_progress *progress) {
-    if (!progress->visible) return;
-    fputs("\r\033[2K", stderr);
-    fflush(stderr);
-    progress->visible = 0;
-}
-
-static void ocr_model_progress(void *opaque, const char *stage, size_t step, size_t total) {
-    (void)stage;
-    ocr_progress_update(opaque, "loading model", step, total);
-}
-
 static void ocr_vision_progress(void *opaque, int step, int total) {
-    ocr_progress_update(opaque, "encoding image", (size_t)step, (size_t)total);
+    chat_load_bar_update_ex(opaque, 66, 24, step, total, "encoding image");
 }
 
-static int cmd_ocr(lfm_model *m, const opts *o, ocr_progress *progress) {
-    ocr_progress_clear(progress);
+static int ocr_session_pos(const void *session) {
+    return lfm_session_pos(session);
+}
+
+static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
     if (m->cfg.arch != ARCH_QWEN35 || !m->cfg.mrope_sections[0] ||
         o->n_images != 1 || o->ids || (o->has_n && o->n < 1)) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: OCR requires a Qwen3.5 vision model, one --image, and a positive output limit\n");
         return 2;
     }
 
-    ocr_progress_update(progress, "loading projector", 0, 0);
+    chat_load_bar_update(progress, 66, "loading projector");
     char mm_buf[1024];
     const char *mm = resolve_mmproj(o, mm_buf, sizeof mm_buf);
     lfm_vision *vision = mm ? lfm_vision_open_qwen(mm, o->threads) : NULL;
@@ -1253,10 +1215,13 @@ static int cmd_ocr(lfm_model *m, const opts *o, ocr_progress *progress) {
     float *embd = NULL, *logits = NULL;
     char *suffix = NULL, *stem = NULL;
     lfm_sbuf markdown = {0};
+    lfm_ocr_stream live = { .image = &image };
+    int streaming = 0;
+    const int tty = ocr_terminal(STDOUT_FILENO, o);
     int32_t *tail = NULL;
     int result = 1;
     if (!vision || lfm_vision_proj_dim(vision) != m->cfg.n_embd) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: OCR requires a matching Qwen vision projector (--mmproj)\n");
         goto done;
     }
@@ -1266,18 +1231,18 @@ static int cmd_ocr(lfm_model *m, const opts *o, ocr_progress *progress) {
         const char *dot = strrchr(base, '.');
         stem = dot && dot != base ? strndup(base, (size_t)(dot - base)) : strdup(base);
         if (!stem || !*stem || !strcmp(stem, ".") || !strcmp(stem, "..")) {
-            ocr_progress_clear(progress);
+            chat_load_bar_clear(progress);
             fprintf(stderr, "error: cannot derive an OCR directory from the image filename\n");
             goto done;
         }
         if (access(stem, F_OK) == 0) {
-            ocr_progress_clear(progress);
+            chat_load_bar_clear(progress);
             fprintf(stderr, "error: OCR output directory '%s' already exists\n", stem);
             goto done;
         }
     }
     if (lfm_image_load_file(o->images[0], &image)) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: cannot load image '%s'\n", o->images[0]);
         goto done;
     }
@@ -1292,7 +1257,7 @@ static int cmd_ocr(lfm_model *m, const opts *o, ocr_progress *progress) {
     tail = malloc(suffix_size * sizeof *tail);
     tok = lfm_tok_new(&m->gguf);
     if (!suffix || !tail || !tok) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: cannot initialize OCR prompt\n");
         goto done;
     }
@@ -1301,7 +1266,7 @@ static int cmd_ocr(lfm_model *m, const opts *o, ocr_progress *progress) {
     int np = lfm_tok_encode(tok, "<|im_start|>user\n<|vision_start|>", -1, 1, prefix, 32);
     int ns = lfm_tok_encode(tok, suffix, -1, 1, tail, (int)suffix_size);
     if (np < 1 || ns < 1 || lfm_tok_encode(tok, "<|vision_end|>", -1, 1, &vision_end, 1) != 1) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: cannot tokenize OCR prompt\n");
         goto done;
     }
@@ -1310,16 +1275,16 @@ static int cmd_ocr(lfm_model *m, const opts *o, ocr_progress *progress) {
     int nv = 0, width, height;
     lfm_vision_target_size(vision, image.width, image.height, NULL, NULL, &nv);
     if ((int64_t)np + nv + 1 + ns + max_tokens > ctx) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: --ctx %d is too small for the OCR prompt and output limit\n", ctx);
         goto done;
     }
     if (lfm_vision_encode(vision, &image, &embd, &nv, &width, &height)) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: cannot encode OCR image\n");
         goto done;
     }
-    ocr_progress_update(progress, "preparing decoder", 0, 0);
+    chat_load_bar_update(progress, 91, "preparing decoder");
     engine = lfm_engine_new(m, o->threads, o->batch, o->pin);
     if (engine) {
         lfm_engine_set_fp16(engine, o->fp16);
@@ -1330,52 +1295,78 @@ static int cmd_ocr(lfm_model *m, const opts *o, ocr_progress *progress) {
     }
     logits = malloc((size_t)m->cfg.n_vocab * sizeof(float));
     if (!session || !logits) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: cannot allocate OCR session\n");
         goto done;
     }
     lfm_session_set_abort(session, &g_stop);
-    ocr_progress_update(progress, "prefill", 0, 0);
+    chat_load_bar_update(progress, 94, "prefill");
+    double prefill_start = now();
     if (lfm_forward(session, prefix, np, NULL) ||
         lfm_forward_qwen_image(session, embd, width, height) ||
         lfm_forward(session, &vision_end, 1, NULL) ||
         lfm_forward(session, tail, ns, logits)) {
-        ocr_progress_clear(progress);
+        chat_load_bar_clear(progress);
         fprintf(stderr, "error: OCR prefill failed\n");
         goto done;
+    }
+
+    double gen_start = now();
+    chat_load_bar_update(progress, 100, "ready");
+    chat_load_bar_clear(progress);
+    if (tty) {
+        int prefill_tokens = lfm_session_pos(session);
+        streamer_init(&live.renderer, stdout, 1, 0, 0, prefill_tokens,
+                      prefill_tokens / (gen_start - prefill_start), ctx, ocr_session_pos, session, gen_start);
+        live.renderer.title = "lfmolith ocr";
+        live.renderer.preserve_math = 1;
+        streaming = 1;
     }
 
     lfm_sampler sampler;
     lfm_sampler_init(&sampler, o->has_temp ? o->temp : 0.0f, 0, 1.0f, 0.0f, 1.0f, 0, o->seed);
     for (int i = 0; i < max_tokens && !g_stop; i++) {
-        ocr_progress_update(progress, "transcribing", (size_t)i, 0);
         int32_t id = lfm_sample(&sampler, logits, m->cfg.n_vocab);
         if (lfm_tok_is_eos(tok, id)) break;
         char piece[256];
         int len = lfm_tok_decode(tok, id, 0, piece, sizeof piece);
-        if (len > 0 && lfm_sbuf_append(&markdown, piece, (size_t)len)) {
-            ocr_progress_clear(progress);
+        if (len > 0 && (stem || !tty) && lfm_sbuf_append(&markdown, piece, (size_t)len)) {
+            chat_load_bar_clear(progress);
             fprintf(stderr, "error: cannot buffer OCR output\n");
             goto done;
         }
+        if (streaming && len > 0) {
+            if (lfm_ocr_stream_write(&live, piece, len)) {
+                lfm_ocr_stream_finish(&live);
+                streaming = 0;
+                fprintf(stderr, "error: cannot render OCR output\n");
+                goto done;
+            }
+            if (now() - live.renderer.t_last_stat >= 0.10) {
+                streamer_draw_footer(&live.renderer, i + 1);
+                fflush(stdout);
+            }
+        }
         if (i + 1 < max_tokens && lfm_forward(session, &id, 1, logits)) {
-            ocr_progress_clear(progress);
+            if (streaming) {
+                lfm_ocr_stream_finish(&live);
+                streaming = 0;
+            }
             fprintf(stderr, "error: OCR decode failed\n");
             goto done;
         }
     }
-    const char *output = markdown.data ? markdown.data : "";
-    const int tty = ocr_terminal(STDOUT_FILENO, o);
-    ocr_progress_clear(progress);
-    if (((stem || !tty) && lfm_ocr_write(output, &image, stem)) ||
-        (tty && lfm_ocr_render_terminal(output, &image))) {
-        ocr_progress_clear(progress);
+    if (streaming) {
+        lfm_ocr_stream_finish(&live);
+        streaming = 0;
+    }
+    if ((stem || !tty) && lfm_ocr_write(markdown.data ? markdown.data : "", &image, stem)) {
         fprintf(stderr, "error: cannot write OCR output\n");
         goto done;
     }
     result = 0;
 done:
-    ocr_progress_clear(progress);
+    chat_load_bar_clear(progress);
     lfm_sbuf_free(&markdown);
     free(stem);
     free(logits);
@@ -2124,26 +2115,27 @@ int main(int argc, char **argv) {
     if (o.gpu == 0) setenv("LFMX_GPU", "0", 0);
     int is_chat = !strcmp(argv[1], "chat");
     int is_ocr = !strcmp(argv[1], "ocr");
-    ocr_progress progress = { .enabled = ocr_terminal(STDERR_FILENO, &o) };
-    if (is_ocr) ocr_progress_update(&progress, "loading model", 0, 0);
     chat_load_bar lb;
-    chat_load_bar_init(&lb, o.model_path, is_chat && !o.raw && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO));
+    const int chat_tty = is_chat && !o.raw && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    chat_load_bar_init(&lb, o.model_path, is_ocr ? stderr : stdout,
+                       is_ocr ? "lfmolith ocr" : "lfmolith chat",
+                       chat_tty || (is_ocr && ocr_terminal(STDERR_FILENO, &o)));
+    if (is_ocr) chat_load_bar_update(&lb, 0, "reading gguf");
     lfm_model m; char err[512];
-    lfm_load_progress_fn load_cb = lb.enabled ? chat_load_model_cb :
-                                   (is_ocr && progress.enabled ? ocr_model_progress : NULL);
-    if (lfm_model_open_ex2(&m, o.model_path, err, sizeof err, load_cb,
-                          is_ocr ? (void *)&progress : (void *)&lb, o.repack_exps)) {
-        ocr_progress_clear(&progress);
+    if (lfm_model_open_ex2(&m, o.model_path, err, sizeof err,
+                          lb.enabled ? chat_load_model_cb : NULL, &lb, o.repack_exps)) {
         chat_load_bar_clear(&lb);
         fprintf(stderr, "error: %s\n", err);
         return 1;
     }
     int rc;
     if (!strcmp(argv[1], "info")) { lfm_model_describe(&m, stdout); rc = 0; }
-    else if (is_ocr) rc = cmd_ocr(&m, &o, &progress);
+    else if (is_ocr) rc = cmd_ocr(&m, &o, &lb);
     else if (!strcmp(argv[1], "run")) {
-        if (o.n_images && m.cfg.arch == ARCH_QWEN35 && m.cfg.mrope_sections[0]) rc = cmd_ocr(&m, &o, &progress);
-        else rc = cmd_run(&m, &o);
+        if (o.n_images && m.cfg.arch == ARCH_QWEN35 && m.cfg.mrope_sections[0]) {
+            chat_load_bar_init(&lb, o.model_path, stderr, "lfmolith ocr", ocr_terminal(STDERR_FILENO, &o));
+            rc = cmd_ocr(&m, &o, &lb);
+        } else rc = cmd_run(&m, &o);
     }
     else if (is_chat) rc = cmd_chat(&m, &o, &lb);
     else if (!strcmp(argv[1], "serve")) rc = cmd_serve(&m, &o);

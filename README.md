@@ -130,8 +130,8 @@ Use `-d` or `--dir` to create `page/page.md` and numbered PNGs for `page.png` in
 the current directory. In directory mode, the Markdown links to the PNGs by
 relative path. Pass `-p ''` for plain transcription.
 
-OCR shows progress on terminal stderr. On terminal stdout it renders the Markdown
-after transcription and previews figures inline in compatible terminals such as
+OCR uses the chat loading bar on terminal stderr. On terminal stdout it streams
+rendered Markdown during decoding and previews figures inline in compatible terminals such as
 Ghostty, Kitty, iTerm2, and Sixel terminals such as foot. Chat uses the same
 graphics protocols to preview staged images. Set `LFMX_IMAGE_PROTOCOL=kitty`,
 `iterm`, `sixel`, or `none` to override detection, or use `auto` for the default.
