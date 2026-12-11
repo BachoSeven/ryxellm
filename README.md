@@ -131,8 +131,9 @@ the current directory. In directory mode, the Markdown links to the PNGs by
 relative path. Pass `-p ''` for plain transcription.
 
 OCR uses the chat loading bar on terminal stderr. On terminal stdout it streams
-rendered Markdown during decoding and previews figures inline in compatible terminals such as
-Ghostty, Kitty, iTerm2, and Sixel terminals such as foot. Chat uses the same
+rendered Markdown during decoding and dims grounding markers. Figure previews
+are twice as large where the terminal has room, with italic descriptions. Inline
+previews work in Ghostty, Kitty, iTerm2, and Sixel terminals such as foot. Chat uses the same
 graphics protocols to preview staged images. Set `LFMX_IMAGE_PROTOCOL=kitty`,
 `iterm`, `sixel`, or `none` to override detection, or use `auto` for the default.
 Unrecognized terminals and terminal multiplexers use text by default.

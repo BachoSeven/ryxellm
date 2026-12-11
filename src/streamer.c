@@ -591,7 +591,8 @@ void streamer_reapply_styles(chat_streamer *st) {
     if (pal.base_style[0]) fputs(pal.base_style, st->out);
     if (st->is_heading) fputs(pal.heading_style, st->out);
     if (st->is_bold) fputs(pal.bold_style, st->out);
-    if (st->is_italic) fputs(pal.italic_style, st->out);
+    if (st->is_italic || st->italic_caption) fputs(pal.italic_style, st->out);
+    if (st->dim_literal) fputs("\033[2m", st->out);
     if (st->in_inline_code || st->in_code_block) fputs(pal.code_style, st->out);
 }
 
@@ -2910,6 +2911,8 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
 
         const char *plain_start = p;
         const uint8_t *plain_src = combined_src + (p - combined);
+
+        if (st->dim_literal && *p != '\n') goto emit_character;
 
         if (st->preserve_math && !st->in_code_block && !st->in_inline_code && !st->in_think) {
             int escaped = st->math_escape;

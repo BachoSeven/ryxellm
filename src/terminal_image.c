@@ -78,7 +78,7 @@ static int write_graphics_png(FILE *out, graphics_protocol protocol, const char 
     return 0;
 }
 
-enum { PREVIEW_WIDTH = 600, PREVIEW_HEIGHT = 360, SIXEL_COLORS = 64 };
+enum { PREVIEW_WIDTH = 960, PREVIEW_HEIGHT = 720, SIXEL_COLORS = 64 };
 
 static void write_sixel(FILE *out, const uint8_t *rgb, int width, int height, int stride) {
     unsigned char bands[SIXEL_COLORS][PREVIEW_WIDTH];
@@ -118,8 +118,8 @@ static void write_sixel(FILE *out, const uint8_t *rgb, int width, int height, in
     fputs("\033\\", out);
 }
 
-int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int stride, int max_rows) {
-    if (!rgb || width <= 0 || height <= 0 || max_rows <= 0 || !isatty(fileno(out))) return 0;
+int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int stride, int max_rows, int magnification) {
+    if (!rgb || width <= 0 || height <= 0 || max_rows <= 0 || magnification <= 0 || !isatty(fileno(out))) return 0;
     const graphics_protocol protocol = terminal_graphics();
     if (protocol == GRAPHICS_NONE) return 0;
 
@@ -128,15 +128,20 @@ int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int
     if (ws.ws_col == 1 || (ws.ws_row && ws.ws_row < 3)) return 0;
     const double cell_w = ws.ws_xpixel && ws.ws_col ? (double)ws.ws_xpixel / ws.ws_col : 8;
     const double cell_h = ws.ws_ypixel && ws.ws_row ? (double)ws.ws_ypixel / ws.ws_row : 16;
-    const int max_cols = ws.ws_col && ws.ws_col < 49 ? ws.ws_col - 1 : 48;
+    int max_cols = 48 * magnification;
+    if (ws.ws_col && ws.ws_col <= max_cols) max_cols = ws.ws_col - 1;
+    max_rows *= magnification;
     if (ws.ws_row && ws.ws_row < max_rows + 2) max_rows = ws.ws_row - 2;
     const double max_w = fmin(PREVIEW_WIDTH, max_cols * cell_w);
     const double max_h = fmin(PREVIEW_HEIGHT, max_rows * cell_h);
-    const double scale = fmin(1.0, fmin(max_w / width, max_h / height));
-    const int w = (int)fmax(1.0, floor(width * scale));
-    const int h = (int)fmax(1.0, floor(height * scale));
-    const int cols = (int)ceil(w / cell_w);
-    const int rows = (int)ceil(h / cell_h);
+    const double display_scale = fmin(magnification, fmin(max_w / width, max_h / height));
+    const int cols = (int)fmax(1.0, ceil(width * display_scale / cell_w));
+    const int rows = (int)fmax(1.0, ceil(height * display_scale / cell_h));
+    /* PNG protocols scale at display time. Keep their payloads compact, including iTerm's OSC limit. */
+    const double raster_scale = protocol == GRAPHICS_SIXEL ? display_scale :
+                                fmin(display_scale, fmin(1.0, fmin(600.0 / width, 360.0 / height)));
+    const int w = (int)fmax(1.0, floor(width * raster_scale));
+    const int h = (int)fmax(1.0, floor(height * raster_scale));
 
     uint8_t *small = NULL;
     if (w != width || h != height) {

@@ -134,6 +134,7 @@ typedef struct {
     int is_heading;
     int at_line_start;
     int preserve_math, math_delimiter, math_escape;
+    int dim_literal, italic_caption;
     const char *title;
     double t_last_stat;
     int pp_toks;

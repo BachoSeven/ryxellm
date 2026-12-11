@@ -9,7 +9,7 @@ typedef struct {
     chat_streamer renderer;
     const lfm_image *image;
     char marker[128];
-    size_t marker_len;
+    size_t marker_len, marker_shown;
     int decoding_line, skip_space;
 } lfm_ocr_stream;
 

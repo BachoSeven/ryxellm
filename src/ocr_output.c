@@ -67,31 +67,47 @@ static int write_inline_crop(FILE *out, const lfm_image *image, const int box[4]
     return rc;
 }
 
+static void show_ocr_marker(lfm_ocr_stream *stream) {
+    size_t n = stream->marker_len - stream->marker_shown;
+    if (stream->marker_len < 2 || stream->marker[1] != '[' || !n) return;
+    chat_streamer *renderer = &stream->renderer;
+    renderer->dim_literal = 1;
+    streamer_reapply_styles(renderer);
+    streamer_write(renderer, stream->marker + stream->marker_shown, (int)n);
+    renderer->dim_literal = 0;
+    fputs("\033[22m", renderer->out);
+    streamer_reapply_styles(renderer);
+    stream->marker_shown = stream->marker_len;
+}
+
 static int emit_ocr_marker(lfm_ocr_stream *stream) {
-    const size_t len = stream->marker_len;
+    show_ocr_marker(stream);
+    const size_t len = stream->marker_len, shown = stream->marker_shown;
     stream->marker[len] = '\0';
-    stream->marker_len = 0;
+    stream->marker_len = stream->marker_shown = 0;
     size_t start, end;
     int box[4], visual;
     chat_streamer *renderer = &stream->renderer;
     if (!grounding_url(stream->marker, len, box, &start, &end, &visual)) {
-        streamer_write(renderer, stream->marker, (int)len);
+        streamer_write(renderer, stream->marker + shown, (int)(len - shown));
         return 0;
     }
 
-    stream->skip_space = 1;
     if (!visual) return 0;
+    stream->skip_space = 1;
+    streamer_write(renderer, "\n", 1);
     const lfm_image *image = stream->image;
     int rect[4];
     crop_rect(image, box, rect);
     const uint8_t *pixels = image->rgb + ((size_t)rect[1] * image->width + rect[0]) * 3;
     streamer_clear_footer(renderer);
     const int rows = lfm_terminal_image(renderer->out, pixels, rect[2] - rect[0], rect[3] - rect[1],
-                                        image->width * 3, 16);
+                                        image->width * 3, 16, 2);
     if (rows < 0) return -1;
-    if (!rows) streamer_write(renderer, "[Figure] ", 9);
     renderer->total_lines += rows;
     renderer->conv_lines += rows;
+    renderer->italic_caption = 1;
+    streamer_reapply_styles(renderer);
     return 0;
 }
 
@@ -111,8 +127,10 @@ int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len) {
             }
             if (!n && !newline && stream->marker_len < sizeof(stream->marker) - 1 &&
                 stream->marker[stream->marker_len - 1] != ')' &&
-                (stream->marker_len != 2 || stream->marker[1] == '['))
+                (stream->marker_len != 2 || stream->marker[1] == '[')) {
+                show_ocr_marker(stream);
                 return fflush(stream->renderer.out);
+            }
             if (emit_ocr_marker(stream)) return -1;
             stream->decoding_line = 1;
         } else if (newline && stream->marker_len) {
@@ -135,6 +153,10 @@ int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len) {
         text += n;
         len -= n;
         if (newline) {
+            if (stream->renderer.italic_caption) {
+                stream->renderer.italic_caption = 0;
+                fputs("\033[23m", stream->renderer.out);
+            }
             streamer_write(&stream->renderer, "\n", 1);
             stream->decoding_line = 0;
             text++;
@@ -145,7 +167,10 @@ int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len) {
 }
 
 void lfm_ocr_stream_finish(lfm_ocr_stream *stream) {
-    if (stream->marker_len) streamer_write(&stream->renderer, stream->marker, (int)stream->marker_len);
+    show_ocr_marker(stream);
+    if (stream->marker_len > stream->marker_shown)
+        streamer_write(&stream->renderer, stream->marker + stream->marker_shown,
+                       (int)(stream->marker_len - stream->marker_shown));
     streamer_finish(&stream->renderer);
 }
 
