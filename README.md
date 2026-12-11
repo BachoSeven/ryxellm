@@ -16,7 +16,7 @@ A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI h
   * **Prefill (`pp`)**: Defaults to **GPU XMX FP16 activations with on-the-fly quantized weight dequantization** (`--act-f16`, matching `llama.cpp` numerical precision while avoiding `Q8_0` outlier drift and `fp16_b_buf` memory bloat, and running faster at small batches like `pp16` and within `0–6%` up to `pp512`), alongside GPU ShortConv & GDN recurrence/norm-gate and `D=128/256/512` XMX FlashAttention. Users can optionally enable the quantized **INT8 DPAS `Q8_0` activation path** (`--act-q8` / `--no-act-f16` / `LFMX_ACT_Q8=1`, with 128-thread SLM64 tiling, `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, and adaptive `8 MiB` L2 workgroup swizzling) for peak `pp1024` throughput (**2,325 tok/s** on `LFM3-1.7B`), or `--act-f32` for split-FP16 F32 activations.
   * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `IQ4_NL`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec + zero-stack small-batch (`n=2..6`) verify kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context), and **21.7 tok/s** on `Qwen3.5-9B` with `--mtp` (**+25%** over `llama.cpp` MTP).
 * **Agentic Chat REPL & OpenAI HTTP Server**:
-  * Interactive multi-turn ChatML REPL (`lfmolith chat`) with streaming Markdown, collapsible `<think>` blocks, agentic tools (`--tools read`: `read_file`, `glob_files`, `grep_files`; `--tools read,write`: in-memory VFS overlay with `write_file`/`edit_file`, live word-level colored diffs, `/diff`, `/approve`/`/ok`, `/discard`), `/theme [light|dark|auto]`, `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
+  * Interactive multi-turn ChatML REPL (`lfmolith chat`) with streaming Markdown, collapsible `<think>` blocks, agentic tools (`--tools read`: `read`, `glob_files`, `grep_files`; `--tools read,write`: in-memory VFS overlay with `write_file`/`edit`, live word-level colored diffs, `/diff`, `/approve`/`/ok`, `/discard`), `/theme [light|dark|auto]`, `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
   * OpenAI-compatible HTTP server (`lfmolith serve`) supporting `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming (`stream: true`), `reasoning_content`, `--mtp` speculative decoding, and automatic prefix checkpoint caching.
 
 ## Benchmarks (`lfmolith` vs `llama.cpp`)
@@ -110,11 +110,13 @@ make bench                 # kernel micro-benchmarks + synthetic full-size model
 
 The built-in file tools use paths relative to the directory where you start
 `lfmolith`. Absolute paths, paths that escape that directory, and symlinks
-are rejected. `read_file` takes `path`, optional 1-based `offset`, and
+are rejected. `read` takes `path`, optional 1-based `offset`, and
 optional `limit`. Pages contain up to 2,000 lines or 50 KiB and show the
-next offset when more lines are available. `edit_file` takes `path`,
+next offset when more lines are available. `edit` takes `path`,
 `oldString`, `newString`, and optional `replaceAll`. Edits are visible
-to subsequent reads and stay staged until `/approve`.
+to subsequent reads and stay staged until `/approve`. To create a file,
+pass an empty `oldString` and put the full contents in `newString`.
+Approval creates missing parent directories.
 
 `--act-f16` (GPU XMX FP16 activations with on-the-fly weight dequantization, enabled
 by default) matches `llama.cpp` numerical precision out of the box with zero extra
@@ -212,7 +214,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `src/ops.c`, `src/engine.c` | Forward pass, hybrid CPU/GPU dispatch, sessions, exact ShortConv/GDN + KV checkpoints, sampler (`src/engine.h`, `src/engine_int.h`) |
 | `src/vision.c`, `src/vision.h` | LFM3-VL multimodal vision encoder & PNG/JPEG/PNM image loader via `stb_image.h` (`--mmproj`) |
 | `src/tok.c`, `src/tok.h` | GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens) |
-| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h`, `src/gen_stream.c` | Read-only agentic tools (`read_file`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 / Inkling-2 templates & think/tool stream helpers |
+| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h`, `src/gen_stream.c` | Read-only agentic tools (`read`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 / Inkling-2 templates & think/tool stream helpers |
 | `src/streamer.c`, `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
 | `src/chat_ui.c`, `src/cmd_bench.c`, `src/main.c` | CLI entrypoint, interactive ChatML REPL UI/worker, benchmarks & debug harnesses |
 | `src/serve.c`, `src/serve_openai.c`, `src/serve.h` | OpenAI-compatible HTTP server & JSON/prompt codec (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) |
@@ -221,7 +223,7 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 | `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
 | `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
 | `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 488, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 341, Python: 3) |
+| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 511, `test_memtree`: 350, `test_streamer`: 1,300, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,102, `test_qwen4`: 341, Python: 3) |
 
 ## Contributing
 

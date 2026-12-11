@@ -1626,7 +1626,7 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
     fputs(fn, out);
     fputs("\033[0m", out);
 
-    if (!strcmp(fn, "read_file")) {
+    if (!strcmp(fn, "read")) {
         char path_buf[512], s_buf[32], e_buf[32];
         tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
         const char *raw_start = tool_get_param(tc, "start_line", NULL);
@@ -1719,7 +1719,7 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
         } else {
             fprintf(out, " \033[2m(%d lines, buffered)\033[0m\n", lcnt);
         }
-    } else if (!strcmp(fn, "edit_file")) {
+    } else if (!strcmp(fn, "edit")) {
         char path_buf[512], s_buf[32], e_buf[32];
         tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
         const char *raw_start = tool_get_param(tc, "start_line", NULL);
@@ -1817,7 +1817,7 @@ int tool_param_is_short(const char *fn, const char *param_name) {
     if (fn && !strcmp(fn, "write_file") && !strcmp(param_name, "content")) {
         return 0;
     }
-    if (fn && !strcmp(fn, "edit_file") &&
+    if (fn && !strcmp(fn, "edit") &&
         (!strcmp(param_name, "content") || (!strcmp(param_name, "old_text") || !strcmp(param_name, "oldString")) || (!strcmp(param_name, "new_text") || !strcmp(param_name, "newString")))) {
         return 0;
     }
@@ -1961,7 +1961,7 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
                          fn_buf, sizeof fn_buf, 64);
     const char *fn = fn_buf[0] ? fn_buf : fallback_fn;
 
-    int is_edit = !strcmp(fn, "edit_file");
+    int is_edit = !strcmp(fn, "edit");
     int is_write = !strcmp(fn, "write_file");
     int is_rewind = !strcmp(fn, "rewind");
     const char *edit_old = is_edit ? tool_get_param(tc, "old_text", NULL) : NULL;

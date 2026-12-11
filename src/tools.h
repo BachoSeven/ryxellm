@@ -50,7 +50,7 @@ void tools_set_abort(const volatile sig_atomic_t *flag);
 /* Execute a tool call. Returns 0 on success, fills out (capped to cap). */
 int tools_execute(const tool_call *call, char *out, size_t cap);
 
-/* In-memory VFS overlay lifecycle APIs for buffered write_file / edit_file. */
+/* In-memory VFS overlay lifecycle APIs for buffered write_file / edit. */
 int  tools_vfs_count(void);
 int  tools_vfs_summary(char *out, size_t cap);
 int  tools_vfs_diff(char *out, size_t cap);

@@ -2213,7 +2213,7 @@ static void worker_emit_raw_text(chat_turn_worker_args *w, const char *buf, int 
 }
 
 /* Buffer Inkling2 post-<|message_model|> header tokens so tool recipient names
- * (e.g. read_file before <|content_invoke_tool_json|>) never leak as text. */
+ * (e.g. read before <|content_invoke_tool_json|>) never leak as text. */
 static void worker_emit_text_tok(chat_turn_worker_args *w, const char *buf, int bl,
                                  int gen, int in_tool_call, int n_pending, int ctx_pos,
                                  int *w_in_think, char *think_tail, int *think_tail_len,

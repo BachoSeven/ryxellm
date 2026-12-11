@@ -298,7 +298,7 @@ static void usage_debug(FILE *f) {
         "Subcommands:\n"
         "  markdown-renderer  Stream sample markdown through the terminal renderer\n"
         "  tool-renderer      Stream sample thinking + tool calls through the renderer\n"
-        "  edits              Showcase streaming edit_file, write_file, /diff, and /ok\n"
+        "  edits              Showcase streaming edit, write_file, /diff, and /ok\n"
         "  tps                Run inference/agentic loop printing only pp and tg CSV speed data\n\n"
         "Renderer Options:\n"
         "      --display MODE   Display mode: compact, standard, full (default: standard)\n"

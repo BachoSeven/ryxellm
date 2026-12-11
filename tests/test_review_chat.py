@@ -28,7 +28,7 @@ README.md
 </tool_response><|im_end|>
 <|im_start|>assistant
 <tool_call>
-<function=read_file>
+<function=read>
 <parameter=path>README.md</parameter>
 </function>
 </tool_call><|im_end|>
@@ -52,7 +52,7 @@ A self-contained C inference engine.
         turn = turns[0]
         self.assertEqual(turn.user_prompt, "read the readme")
 
-        # Expect items: think, tool (glob_files), tool (read_file), think, text
+        # Expect items: think, tool (glob_files), tool (read), think, text
         types = [it.item_type for it in turn.items]
         self.assertEqual(types, ["think", "tool", "tool", "think", "text"])
 
@@ -66,7 +66,7 @@ A self-contained C inference engine.
         # Tool 2 verification
         t2 = turn.items[2].tool_call
         self.assertIsNotNone(t2)
-        self.assertEqual(t2.name, "read_file")
+        self.assertEqual(t2.name, "read")
         self.assertEqual(t2.params.get("path"), "README.md")
         self.assertIn("A self-contained C inference engine", t2.response)
 
@@ -82,7 +82,7 @@ A self-contained C inference engine.
 inspect files<|im_end|>
 <|im_start|>assistant
 <tool_call>
-<function=read_file>
+<function=read>
 <parameter=path>src/main.c</parameter>
 </function>
 </tool_call><|im_end|>
@@ -110,7 +110,7 @@ The file has an empty main function.
 ⧖ The user wants me to "read the readme". This likely means they want me to read a README file.
 ● glob_files pattern README*
   README.md
-● read_file path README.md
+● read path README.md
        1 | # lfmx
        2 | A self-contained C inference engine
 The user asked "read the readme". I've read the README.md file.
@@ -134,7 +134,7 @@ A self-contained C inference engine for LFM3-1.7B.
         self.assertIn("README.md", tc1.response)
 
         tc2 = turn.items[2].tool_call
-        self.assertEqual(tc2.name, "read_file")
+        self.assertEqual(tc2.name, "read")
         self.assertEqual(tc2.params.get("path"), "README.md")
         self.assertIn("A self-contained C inference engine", tc2.response)
 

@@ -12,8 +12,8 @@ Deferred plan for end-to-end virtual-terminal testing and README `.mp4` video re
 
 ## 3. Comprehensive PTY Test Suite (`tests/tui/test_tui.py`)
 - **`markdown-renderer`** (`light` & `dark`): headings, bold/italic, inline code, fenced code blocks (with language header line), lists, no bg bleed past EOL.
-- **`tool-renderer`** (`compact`, `standard`, `full` x `light`, `dark`): hourglass `⧖`/`⧗`, `compact` `"Thought for"`, `standard` 4-line rolling window, `full` uncapped output, `glob_files`/`grep_files`/`read_file` cards, and `think -> text -> tool` blank-line spacing.
-- **`edits`** (`compact`, `standard`, `full` x `light`, `dark`): live `edit_file` red-only -> word-level diff with `±1` context (`0` in `compact`), `write_file`, `/diff` (`±2` context, no `@@`), `/ok` (`✓`), and clean line-number gutters.
+- **`tool-renderer`** (`compact`, `standard`, `full` x `light`, `dark`): hourglass `⧖`/`⧗`, `compact` `"Thought for"`, `standard` 4-line rolling window, `full` uncapped output, `glob_files`/`grep_files`/`read` cards, and `think -> text -> tool` blank-line spacing.
+- **`edits`** (`compact`, `standard`, `full` x `light`, `dark`): live `edit` red-only -> word-level diff with `±1` context (`0` in `compact`), `write_file`, `/diff` (`±2` context, no `@@`), `/ok` (`✓`), and clean line-number gutters.
 - **Tall-think scrollback & narrow-terminal regression** (`12x80` and `12x52` PTYs): asserts every thinking line `1..30` appears **exactly once** across `scrollback + viewport` (zero scrollback spam), footer never corrupts content, and progress bars never wrap or jump backwards.
 - **`--display-spec` verification**: asserts distinct 24-bit RGB backgrounds for MTP (green), n-gram trigger (light orange), and n-gram accepted (darker orange) inside `<think>`, prose, inline code, and fenced code blocks, with clean EOL resets.
 - Run via `uv run --project tests/tui pytest` (`--tps 500` during tests).

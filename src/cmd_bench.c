@@ -173,7 +173,7 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
         "We have several tools at our disposal:\n"
         "- glob_files: find matching source files across subdirectories\n"
         "- grep_files: search for identifiers and pattern occurrences\n"
-        "- read_file: inspect specific file contents within bounded line ranges\n"
+        "- read: inspect specific file contents within bounded line ranges\n"
         "Before reading function bodies, let's list the relevant header files in src/.\n"
         "Let's invoke glob_files for pattern 'src/*.h' to discover the available interfaces.\n";
     debug_stream_text(&st, think1, 5, delay_tok);
@@ -235,7 +235,7 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
         "Let's read lines 1 through 35 of src/streamer.h to examine the definitions.\n";
     debug_stream_text(&st, think2, 5, delay_tok);
 
-    /* Step 4: Second tool call (read_file) */
+    /* Step 4: Second tool call (read) */
     streamer_on_tool_call_start(&st);
     tool_renderer tr2;
     tool_renderer_init(&tr2, &st);
@@ -244,8 +244,8 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
     const char *chunks2[] = {
         "<tool_call>\n<function=read",
         "_file>\n<parameter=path>src/st",
-        "reamer.h</parameter>\n<parameter=start_line>1</parameter>\n",
-        "<parameter=end_line>35</parameter>\n</tool_call>"
+        "reamer.h</parameter>\n<parameter=offset>1</parameter>\n",
+        "<parameter=limit>35</parameter>\n</tool_call>"
     };
     char tc_buf2[512] = { 0 };
     for (size_t i = 0; i < sizeof(chunks2) / sizeof(chunks2[0]); i++) {
@@ -346,10 +346,10 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
         "and referenced in tool_renderer_render and streamer_render_tool_call.\n"
         "Let's read the implementation around line 880 to verify color codes.\n"
         "Specifically, numbers should use blue escape sequences (\\033[34m).\n"
-        "Let's call read_file on src/streamer.h with line range 878 to 898.\n";
+        "Let's call read on src/streamer.h with line range 878 to 898.\n";
     debug_stream_text(&st, think4, 5, delay_tok);
 
-    /* Step 8: Fourth tool call (read_file) */
+    /* Step 8: Fourth tool call (read) */
     streamer_on_tool_call_start(&st);
     tool_renderer tr4;
     tool_renderer_init(&tr4, &st);
@@ -358,8 +358,8 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
     const char *chunks4[] = {
         "<tool_call>\n<function=read",
         "_file>\n<parameter=path>src/streamer.h",
-        "</parameter>\n<parameter=start_line>878</parameter>\n",
-        "<parameter=end_line>898</parameter>\n</tool_call>"
+        "</parameter>\n<parameter=offset>878</parameter>\n",
+        "<parameter=limit>21</parameter>\n</tool_call>"
     };
     char tc_buf4[512] = { 0 };
     for (size_t i = 0; i < sizeof(chunks4) / sizeof(chunks4[0]); i++) {
@@ -397,9 +397,9 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
     const char *think5 =
         "All components have been thoroughly inspected and verified:\n"
         "- glob_files revealed all available header files in src/\n"
-        "- read_file confirmed display_mode enum and structure declarations\n"
+        "- read confirmed display_mode enum and structure declarations\n"
         "- grep_files tracked down all parameter styling call sites\n"
-        "- Second read_file confirmed numbers are highlighted in blue (\\033[34m)\n"
+        "- Second read confirmed numbers are highlighted in blue (\\033[34m)\n"
         "I have sufficient information to provide a comprehensive response.\n"
         "</think>\n";
     debug_stream_text(&st, think5, 5, delay_tok);
@@ -411,7 +411,7 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
         "* **Display Modes**: Supports `compact`, `standard`, and `full` rendering.\n"
         "* **Thinking Traces**: Rendered with black hourglass icons `⧖`/`⧗`, with rolling 5-line previews.\n"
         "* **Tool Calling**: `○` in flight and `●` completed, with inline short parameters and blue numbers.\n"
-        "* **Verification**: Verified across `glob_files`, `grep_files`, and `read_file`.\n\n"
+        "* **Verification**: Verified across `glob_files`, `grep_files`, and `read`.\n\n"
         "```c\n"
         "/* tool_param_val_color: returns blue for numbers, green for strings */\n"
         "if (end && *end == '\\0') return \"\\033[34m\";\n"
@@ -530,13 +530,13 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
         "I'll update `compute_budget` first.",
         4, delay_tok);
 
-    /* 1. Streaming edit_file: old_text-only (pure red '-') -> live word-diff with +-1 context */
+    /* 1. Streaming edit: oldString only (pure red '-') -> live word-diff with +-1 context */
     const char *raw_tc1 =
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>/tmp/lfmolith_debug_edits_demo.c</parameter>\n"
-        "<parameter=old_text>    int avail = cfg->max_tokens - prompt_len;\n"
+        "<parameter=oldString>    int avail = cfg->max_tokens - prompt_len;\n"
         "    if (avail < 16) avail = 16;</parameter>\n"
-        "<parameter=new_text>    int avail = cfg->max_tokens - prompt_len - 8;\n"
+        "<parameter=newString>    int avail = cfg->max_tokens - prompt_len - 8;\n"
         "    if (avail < 32) avail = 32;</parameter>\n"
         "</tool_call>";
     debug_stream_tool_call(&st, raw_tc1, delay_tok, tty, 0);
@@ -546,16 +546,16 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
         "Updated `compute_budget`. Next I'll add a `tag` parameter to `log_cfg` and create the helper header.",
         4, delay_tok);
 
-    /* 2. Streaming multi-hunk word-level edit_file on the same file */
+    /* 2. Streaming multi-hunk word-level edit on the same file */
     const char *raw_tc2 =
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>/tmp/lfmolith_debug_edits_demo.c</parameter>\n"
-        "<parameter=old_text>static void log_cfg(const engine_cfg *cfg) {\n"
+        "<parameter=oldString>static void log_cfg(const engine_cfg *cfg) {\n"
         "    if (!cfg) return;\n"
         "    printf(\"max=%d temp=%.2f cache=%d\\n\",\n"
         "           cfg->max_tokens, cfg->temp, cfg->use_cache);\n"
         "}</parameter>\n"
-        "<parameter=new_text>static void log_cfg(const engine_cfg *cfg, const char *tag) {\n"
+        "<parameter=newString>static void log_cfg(const engine_cfg *cfg, const char *tag) {\n"
         "    if (!cfg) return;\n"
         "    printf(\"[%s] max=%d temp=%.2f cache=%d\\n\",\n"
         "           tag ? tag : \"cfg\", cfg->max_tokens, cfg->temp, cfg->use_cache);\n"

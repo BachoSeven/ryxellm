@@ -264,11 +264,11 @@ static void test_streaming_reasoning(void) {
 
 static void test_streaming_tool_call(void) {
     /* Test streaming XML parsing */
-    const char *tc_xml = "<tool_call>\n<function=read_file>\n<parameter=path>src/main.c</parameter>\n<parameter=start_line>1</parameter>\n</tool_call>";
+    const char *tc_xml = "<tool_call>\n<function=read>\n<parameter=path>src/main.c</parameter>\n<parameter=start_line>1</parameter>\n</tool_call>";
     tool_call tc = { 0 };
     int ok = tools_parse_streaming(tc_xml, &tc);
     CHECK(ok == 1);
-    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tc.func_name, "read"));
     CHECK(tc.n_params == 2);
     CHECK(!strcmp(tc.params[0].name, "path"));
     CHECK(!strcmp(tc.params[0].value, "src/main.c"));
@@ -302,7 +302,7 @@ static void test_streaming_tool_call(void) {
     tool_renderer_update_stream(&tr, tc_xml);
     fflush(mem);
     CHECK(strstr(buf, "○") != NULL); /* in-flight unfilled circle */
-    CHECK(strstr(buf, "read_file") != NULL);
+    CHECK(strstr(buf, "read") != NULL);
     CHECK(strstr(buf, "\033[36mpath\033[0m") != NULL);
     CHECK(strstr(buf, "\033[32msrc/main.c\033[0m") != NULL);
     CHECK(strstr(buf, "\033[36mstart_line\033[0m") != NULL);
@@ -415,7 +415,7 @@ static void test_display_modes(void) {
     CHECK(mem != NULL);
 
     tool_call tc = { 0 };
-    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_set_func(&tc, "read", 4);
     tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
     tool_call_add_param(&tc, "start_line", 10, "10", 2);
     tool_call_add_param(&tc, "end_line", 8, "25", 2);
@@ -423,18 +423,18 @@ static void test_display_modes(void) {
     render_compact_tool_line(mem, &tc, "line 1\nline 2\nline 3\n");
     fflush(mem);
     CHECK(strstr(buf, "●") != NULL);
-    CHECK(strstr(buf, "read_file") != NULL);
+    CHECK(strstr(buf, "read") != NULL);
     CHECK(strstr(buf, "src/main.c") != NULL);
     CHECK(strstr(buf, ":10-25") != NULL);
     CHECK(strstr(buf, "(3 lines)") != NULL);
     fclose(mem);
     free(buf);
 
-    /* read_file with end_line=-1 (whole file and negative slice) */
+    /* read with end_line=-1 (whole file and negative slice) */
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     tool_call_free(&tc);
-    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_set_func(&tc, "read", 4);
     tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
     tool_call_add_param(&tc, "start_line", 10, "1", 1);
     tool_call_add_param(&tc, "end_line", 8, "-1", 2);
@@ -447,7 +447,7 @@ static void test_display_modes(void) {
     buf = NULL;
     mem = open_memstream(&buf, &sz);
     tool_call_free(&tc);
-    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_set_func(&tc, "read", 4);
     tool_call_add_param(&tc, "path", 4, "src/main.c", 10);
     tool_call_add_param(&tc, "start_line", 10, "-10", 3);
     tool_call_add_param(&tc, "end_line", 8, "-1", 2);
@@ -556,7 +556,7 @@ static void test_display_modes(void) {
     /* 4. streamer_render_tool_call across modes */
     const char *long_res = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
     tool_call_free(&tc);
-    tool_call_set_func(&tc, "read_file", 9);
+    tool_call_set_func(&tc, "read", 4);
     tool_call_add_param(&tc, "path", 4, "src/foo.c", 9);
 
     display_mode dm;
@@ -572,7 +572,7 @@ static void test_display_modes(void) {
     lines = streamer_render_tool_call(mem, 80, DISPLAY_MODE_COMPACT, &tc, long_res);
     fflush(mem);
     CHECK(lines == 1);
-    CHECK(strstr(buf, "read_file") != NULL);
+    CHECK(strstr(buf, "read") != NULL);
     CHECK(strstr(buf, "(12 lines)") != NULL);
     fclose(mem);
     free(buf);
@@ -663,7 +663,7 @@ static void test_display_modes(void) {
     st.disp_mode = DISPLAY_MODE_COMPACT;
     tool_renderer tr_c;
     tool_renderer_init(&tr_c, &st);
-    tool_renderer_update_stream(&tr_c, "<tool_call>\n<function=read_file>\n<parameter=path>foo.c</parameter>\n</tool_call>");
+    tool_renderer_update_stream(&tr_c, "<tool_call>\n<function=read>\n<parameter=path>foo.c</parameter>\n</tool_call>");
     tool_renderer_set_response(&tr_c, "int main(){}\n");
     tool_call_pp_callback(&tr_c, 50, 100, streamer_now() - 0.1, 0, 4096);
     fflush(mem);
@@ -726,7 +726,7 @@ static void test_live_display_mode_toggle(void) {
     /* Live toggle tool renderer during flight and response */
     tool_renderer tr;
     tool_renderer_init(&tr, &st);
-    tool_renderer_update_stream(&tr, "<tool_call>\n<function=read_file>\n<parameter=path>main.c</parameter>\n");
+    tool_renderer_update_stream(&tr, "<tool_call>\n<function=read>\n<parameter=path>main.c</parameter>\n");
     tool_renderer_set_response(&tr, "line 1\nline 2\nline 3\nline 4\nline 5\n");
     CHECK(tr.rendered_lines > 1);
 
@@ -782,14 +782,14 @@ static void test_multi_tool_and_intermediate_text(void) {
     /* 2. Tool 1 */
     tool_renderer tr1;
     tool_renderer_init(&tr1, &st);
-    tool_renderer_update_stream(&tr1, "<tool_call>\n<function=read_file>\n<parameter=path>src/model.c</parameter>\n</tool_call>");
+    tool_renderer_update_stream(&tr1, "<tool_call>\n<function=read>\n<parameter=path>src/model.c</parameter>\n</tool_call>");
     tool_renderer_set_response(&tr1, "1: #include \"model.h\"\n");
     tool_renderer_finish(&tr1);
 
     /* 3. Tool 2 */
     tool_renderer tr2;
     tool_renderer_init(&tr2, &st);
-    tool_renderer_update_stream(&tr2, "<tool_call>\n<function=read_file>\n<parameter=path>src/tools.h</parameter>\n</tool_call>");
+    tool_renderer_update_stream(&tr2, "<tool_call>\n<function=read>\n<parameter=path>src/tools.h</parameter>\n</tool_call>");
     tool_renderer_set_response(&tr2, "1: #include \"tools.h\"\n");
     tool_renderer_finish(&tr2);
 
@@ -1011,7 +1011,7 @@ static void test_sync_output_and_multiline_clear(void) {
     /* Tool renderer with sync_output = 1 */
     tool_renderer tr;
     tool_renderer_init(&tr, &st);
-    tool_renderer_update_stream(&tr, "<tool_call>\n<function=read_file>\n<parameter=path>src/main.c</parameter>\n</tool_call>");
+    tool_renderer_update_stream(&tr, "<tool_call>\n<function=read>\n<parameter=path>src/main.c</parameter>\n</tool_call>");
     tool_renderer_set_response(&tr, "1: int main(void) {}\n2: return 0;\n");
     tool_renderer_finish(&tr);
 
@@ -1654,7 +1654,7 @@ static void test_streamer_format_vbar(void) {
 }
 
 static void test_live_edit_and_write_diff_preview(void) {
-    /* 1. Streaming edit_file: old_text arrives first (red -), then new_text (green + word diff) */
+    /* 1. Streaming edit: old_text arrives first (red -), then new_text (green + word diff) */
     char *buf = NULL;
     size_t sz = 0;
     FILE *mem = open_memstream(&buf, &sz);
@@ -1666,12 +1666,12 @@ static void test_live_edit_and_write_diff_preview(void) {
     tool_renderer_init(&tr, &st);
 
     tool_renderer_update_stream(&tr,
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>src/app.c</parameter>\n"
         "<parameter=start_line>42</parameter>\n"
         "<parameter=old_text>int val = old_fn(x);");
     fflush(mem);
-    CHECK(strstr(buf, "edit_file") != NULL);
+    CHECK(strstr(buf, "edit") != NULL);
     CHECK(strstr(buf, "src/app.c") != NULL);
     CHECK(strstr(buf, " 42 ") != NULL);
     CHECK(strstr(buf, "\033[31m-\033[0m") != NULL);
@@ -1680,7 +1680,7 @@ static void test_live_edit_and_write_diff_preview(void) {
 
     /* Now new_text streams in */
     tool_renderer_update_stream(&tr,
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>src/app.c</parameter>\n"
         "<parameter=start_line>42</parameter>\n"
         "<parameter=old_text>int val = old_fn(x);</parameter>\n"
@@ -1748,7 +1748,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
     /* streamer_render_tool_call_themed renders distinct light/dark diff palettes */
     tool_call tc;
     memset(&tc, 0, sizeof tc);
-    tool_call_set_func(&tc, "edit_file", 9);
+    tool_call_set_func(&tc, "edit", 4);
     tool_call_add_param(&tc, "path", 4, "src/demo.c", 10);
     tool_call_add_param(&tc, "old_text", 8, "int a = 1;\n", 11);
     tool_call_add_param(&tc, "new_text", 8, "int a = 2;\n", 11);
@@ -1777,7 +1777,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
     free(buf_dark);
     tool_call_free(&tc);
 
-    /* edit_file preview on existing file includes +-1 surrounding context line */
+    /* edit preview on existing file includes +-1 surrounding context line */
     const char *tmp_path = "build/lfmolith_test_edit_ctx.txt";
     FILE *tf = fopen(tmp_path, "w");
     CHECK(tf != NULL);
@@ -1786,7 +1786,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
 
     tool_call etc;
     memset(&etc, 0, sizeof etc);
-    tool_call_set_func(&etc, "edit_file", 9);
+    tool_call_set_func(&etc, "edit", 4);
     tool_call_add_param(&etc, "path", 4, tmp_path, strlen(tmp_path));
     tool_call_add_param(&etc, "old_text", 8, "target_old\n", 11);
     tool_call_add_param(&etc, "new_text", 8, "target_new\n", 11);
@@ -1825,7 +1825,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
     fflush(em);
     fclose(em);
     CHECK(lines_cmp == 1);
-    CHECK(strstr(ebuf, "edit_file") != NULL);
+    CHECK(strstr(ebuf, "edit") != NULL);
     CHECK(strstr(ebuf, "ctx_before") == NULL);
     CHECK(strstr(ebuf, "ctx_after") == NULL);
     free(ebuf);
@@ -1839,7 +1839,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
 
     tool_call mtc;
     memset(&mtc, 0, sizeof mtc);
-    tool_call_set_func(&mtc, "edit_file", 9);
+    tool_call_set_func(&mtc, "edit", 4);
     tool_call_add_param(&mtc, "path", 4, tmp_path, strlen(tmp_path));
     tool_call_add_param(&mtc, "old_text", 8, "old_mid", 7);
     tool_call_add_param(&mtc, "new_text", 8, "new_mid", 7);
@@ -1857,7 +1857,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
     free(ebuf);
     tool_call_free(&mtc);
 
-    /* Streaming edit_file with old_text-only does not match file or glitch with context/word-diff */
+    /* Streaming edit with old_text-only does not match file or glitch with context/word-diff */
     ebuf = NULL; esz = 0;
     em = open_memstream(&ebuf, &esz);
     chat_streamer est;
@@ -1869,7 +1869,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
 
     char stream_xml[512];
     snprintf(stream_xml, sizeof stream_xml,
-             "<tool_call>\n<function=edit_file>\n"
+             "<tool_call>\n<function=edit>\n"
              "<parameter=path>%s</parameter>\n"
              "<parameter=old_text>old_mid", tmp_path);
     tool_renderer_update_stream(&etr, stream_xml);
@@ -1881,7 +1881,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
     CHECK(strstr(ebuf, "  5 ") == NULL);
 
     snprintf(stream_xml, sizeof stream_xml,
-             "<tool_call>\n<function=edit_file>\n"
+             "<tool_call>\n<function=edit>\n"
              "<parameter=path>%s</parameter>\n"
              "<parameter=old_text>old_mid</parameter>\n"
              "<parameter=new_text>new_mid</parameter>\n"
@@ -1958,7 +1958,7 @@ static void test_inkling2_tool_card_no_leaked_name(void) {
 
     tool_renderer tr;
     tool_renderer_init(&tr, &st);
-    tool_renderer_update_stream(&tr, "<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"src/main.c\"}}<|end_message|>");
+    tool_renderer_update_stream(&tr, "<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"src/main.c\"}}<|end_message|>");
     tool_renderer_finish(&tr);
 
     streamer_on_tool_call_end(&st, 0, 20, 400.0);
@@ -1974,12 +1974,12 @@ static void test_inkling2_tool_card_no_leaked_name(void) {
 
     const char *txt = strstr(buf, "Inspecting structure.");
     CHECK(txt != NULL);
-    /* No leaked "read_file" immediately attached to "Inspecting structure." */
-    CHECK(strstr(buf, "structure.read_file") == NULL);
+    /* No leaked "read" immediately attached to "Inspecting structure." */
+    CHECK(strstr(buf, "structure.read") == NULL);
     CHECK(strstr(buf, "<|content_text|>") == NULL);
     CHECK(strstr(buf, "<|message_model|>") == NULL);
     CHECK(strstr(buf, "<|end_message|>") == NULL);
-    CHECK(strstr(buf, "read_file") != NULL);
+    CHECK(strstr(buf, "read") != NULL);
     CHECK(strstr(buf, "glob_files") != NULL);
 
     fclose(mem);
@@ -2389,7 +2389,7 @@ static void test_tool_renderer_orig_cache(void) {
 
     char xml[1024];
     snprintf(xml, sizeof xml,
-             "<tool_call>\n<function=edit_file>\n"
+             "<tool_call>\n<function=edit>\n"
              "<parameter=path>%s</parameter>\n"
              "<parameter=old_text>old_a</parameter>\n"
              "<parameter=new_text>new_a", p1);
@@ -2406,7 +2406,7 @@ static void test_tool_renderer_orig_cache(void) {
     fclose(f1);
 
     snprintf(xml, sizeof xml,
-             "<tool_call>\n<function=edit_file>\n"
+             "<tool_call>\n<function=edit>\n"
              "<parameter=path>%s</parameter>\n"
              "<parameter=old_text>old_a</parameter>\n"
              "<parameter=new_text>new_a2</parameter>\n"
@@ -2418,7 +2418,7 @@ static void test_tool_renderer_orig_cache(void) {
 
     /* Changing path must invalidate and reload orig_buf */
     snprintf(xml, sizeof xml,
-             "<tool_call>\n<function=edit_file>\n"
+             "<tool_call>\n<function=edit>\n"
              "<parameter=path>%s</parameter>\n"
              "<parameter=old_text>old_b</parameter>\n"
              "<parameter=new_text>new_b", p2);
@@ -2487,7 +2487,7 @@ static void test_qwen4_tool_response_and_think_transition(void) {
     streamer_set_think_tags(&st, fmt.think_open, fmt.think_close);
     CHECK(st.in_think == 1);
 
-    /* Initial thinking before read_file */
+    /* Initial thinking before read */
     const char *th1 = "Let's read README.md to understand the project.\n</think>\n";
     streamer_write(&st, th1, (int)strlen(th1));
     CHECK(st.in_think == 0);
@@ -3049,7 +3049,7 @@ static void test_raw_zero_ghost_footers_on_vt_screen(void) {
     streamer_draw_footer(&st, 12);
 
     streamer_on_tool_call_start(&st);
-    const char *tc = "<tool_call><function=read_file><parameter=path>README.md</parameter></function></tool_call>\n";
+    const char *tc = "<tool_call><function=read><parameter=path>README.md</parameter></function></tool_call>\n";
     streamer_write_raw_tool(&st, tc, (int)strlen(tc), SPEC_SRC_NONE);
     streamer_draw_footer(&st, 24);
     streamer_clear_footer(&st);

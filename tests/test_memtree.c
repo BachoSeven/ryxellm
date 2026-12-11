@@ -329,7 +329,7 @@ static void test_schemas_and_tools_dispatch(void) {
 
         const char *sall = tools_schema_for_style(styles[i], LFM_TOOLS_READ | LFM_TOOLS_WRITE | LFM_TOOLS_MEMTREE);
         CHECK(sall != NULL && *sall != '\0');
-        CHECK(strstr(sall, "read_file") != NULL);
+        CHECK(strstr(sall, "read") != NULL);
         CHECK(strstr(sall, "write_file") != NULL);
         for (int j = 0; j < 4; j++) {
             CHECK(strstr(sall, names[j]) != NULL);

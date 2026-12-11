@@ -9,7 +9,7 @@ static void test_schema(void) {
     const char *s = tools_read_schema();
     CHECK(s != NULL);
     CHECK(strstr(s, "<tools>") != NULL);
-    CHECK(strstr(s, "read_file") != NULL);
+    CHECK(strstr(s, "read") != NULL);
     CHECK(strstr(s, "glob_files") != NULL);
     CHECK(strstr(s, "grep_files") != NULL);
     CHECK(strstr(s, "\"limit\"") != NULL);
@@ -23,7 +23,7 @@ static void test_parse(void) {
     const char *xml =
         "Some thought\n"
         "<tool_call>\n"
-        "<function=read_file>\n"
+        "<function=read>\n"
         "<parameter=path>\n"
         "src/main.c\n"
         "</parameter>\n"
@@ -38,7 +38,7 @@ static void test_parse(void) {
 
     tool_call tc = {0};
     CHECK(tools_parse_call(xml, &tc) == 1);
-    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tc.func_name, "read"));
     CHECK(tc.n_params == 3);
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/main.c"));
     CHECK(!strcmp(tool_get_param(&tc, "start_line", ""), "10"));
@@ -50,21 +50,21 @@ static void test_parse(void) {
     CHECK(tools_parse_call("<tool_call><function=foo></tool_call>", &tc) == 0);
 
     /* Tool call omitting </function> */
-    const char *xml_no_fn_close = "<tool_call>\n<function=read_file>\n<parameter=path>src/engine_int.h</parameter>\n</tool_call>";
+    const char *xml_no_fn_close = "<tool_call>\n<function=read>\n<parameter=path>src/engine_int.h</parameter>\n</tool_call>";
     CHECK(tools_parse_call(xml_no_fn_close, &tc) == 1);
-    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tc.func_name, "read"));
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/engine_int.h"));
 
     /* Tool call with name attributes */
-    const char *xml_attrs = "<tool_call>\n<function name=\"read_file\">\n<parameter name=\"path\">src/engine_int.h</parameter>\n</tool_call>";
+    const char *xml_attrs = "<tool_call>\n<function name=\"read\">\n<parameter name=\"path\">src/engine_int.h</parameter>\n</tool_call>";
     CHECK(tools_parse_call(xml_attrs, &tc) == 1);
-    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tc.func_name, "read"));
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/engine_int.h"));
 
     /* Multiple sequential tool calls */
     const char *xml_multi =
-        "<tool_call>\n<function=read_file>\n<parameter=path>src/model.c</parameter>\n</tool_call>\n"
-        "<tool_call>\n<function=read_file>\n<parameter=path>src/tools.h</parameter>\n</tool_call>";
+        "<tool_call>\n<function=read>\n<parameter=path>src/model.c</parameter>\n</tool_call>\n"
+        "<tool_call>\n<function=read>\n<parameter=path>src/tools.h</parameter>\n</tool_call>";
     tool_call tc1 = {0}, tc2 = {0};
     CHECK(tools_parse_call(xml_multi, &tc1) == 1);
     CHECK(!strcmp(tool_get_param(&tc1, "path", ""), "src/model.c"));
@@ -89,7 +89,7 @@ static void make_tc3(tool_call *tc, const char *fn,
 
 static void test_exec_read_file(void) {
     tool_call tc = {0};
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "1", "end_line", "5");
+    make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "1", "end_line", "5");
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
@@ -98,13 +98,13 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "6 |") == NULL);
 
     /* Non-existent file */
-    make_tc3(&tc, "read_file", "path", "nonexistent_file_12345.xyz", "start_line", "1", "end_line", "5");
+    make_tc3(&tc, "read", "path", "nonexistent_file_12345.xyz", "start_line", "1", "end_line", "5");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "error") != NULL);
 
     /* end_line omitted on file with >20 lines (src/tools.h has 36 lines) */
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "1", NULL, NULL);
+    make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "1", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "1 |") != NULL);
@@ -113,22 +113,22 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "Use offset=22") != NULL);
     CHECK(strstr(out, "Showing lines 1-21") != NULL);
 
-    make_tc3(&tc, "read_file", "path", "./src/tools.h", "offset", "4", "limit", "2");
+    make_tc3(&tc, "read", "path", "./src/tools.h", "offset", "4", "limit", "2");
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "4 |") && strstr(out, "5 |") && !strstr(out, "6 |"));
     CHECK(strstr(out, "Use offset=6") != NULL);
-    make_tc3(&tc, "read_file", "path", "../outside", NULL, NULL, NULL, NULL);
+    make_tc3(&tc, "read", "path", "../outside", NULL, NULL, NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
-    make_tc3(&tc, "read_file", "path", "/etc/passwd", NULL, NULL, NULL, NULL);
+    make_tc3(&tc, "read", "path", "/etc/passwd", NULL, NULL, NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
 
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "offset", "1", "limit", "100");
+    make_tc3(&tc, "read", "path", "src/tools.h", "offset", "1", "limit", "100");
     char page[185];
     CHECK(tools_execute(&tc, page, sizeof page) == 0);
     CHECK(strstr(page, "1 | /*") && !strstr(page, "2 |") && strstr(page, "Use offset=2"));
 
     /* end_line = -1 reads whole file (both with start_line omitted and start_line = 1) */
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "end_line", "-1", NULL, NULL);
+    make_tc3(&tc, "read", "path", "src/tools.h", "end_line", "-1", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
@@ -136,7 +136,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "total lines") == NULL);
 
     /* Negative start_line and end_line: last 5 lines (-5..-1) of 79-line src/tools.h -> lines 75..79 */
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-1");
+    make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "    74 |") == NULL);
@@ -145,7 +145,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "total lines") == NULL);
 
     /* Negative slice excluding last line (-5..-2) -> lines 75..78 with has_more notice */
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-5", "end_line", "-2");
+    make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "    75 |") != NULL);
@@ -154,7 +154,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "lines 75-78 of 79") != NULL);
 
     /* Negative start_line with omitted end_line (-4 -> 76..79) */
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
+    make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "    75 |") == NULL);
@@ -162,14 +162,14 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "    79 | #endif") != NULL);
 
     /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..79) */
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-100", "end_line", "-1");
+    make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "     1 |") != NULL);
     CHECK(strstr(out, "    79 | #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
-    make_tc3(&tc, "read_file", "path", "src/tools.h", "start_line", "-2", "end_line", "-5");
+    make_tc3(&tc, "read", "path", "src/tools.h", "start_line", "-2", "end_line", "-5");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "empty range") != NULL);
@@ -180,7 +180,7 @@ static void test_exec_read_file(void) {
     if (f_nt) {
         fputs("alpha\nbeta\ngamma", f_nt);
         fclose(f_nt);
-        make_tc3(&tc, "read_file", "path", tmp_notrail, "start_line", "-2", "end_line", "-1");
+        make_tc3(&tc, "read", "path", tmp_notrail, "start_line", "-2", "end_line", "-1");
         memset(out, 0, sizeof out);
         CHECK(tools_execute(&tc, out, sizeof out) == 0);
         CHECK(strstr(out, "     1 | alpha") == NULL);
@@ -190,7 +190,7 @@ static void test_exec_read_file(void) {
     }
 
     /* Binary file: ELF binary */
-    make_tc3(&tc, "read_file", "path", "bin/lfmolith", NULL, NULL, NULL, NULL);
+    make_tc3(&tc, "read", "path", "bin/lfmolith", NULL, NULL, NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "binary file") != NULL);
@@ -205,7 +205,7 @@ static void test_exec_read_file(void) {
         const unsigned char png_hdr[] = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
         fwrite(png_hdr, 1, sizeof(png_hdr) - 1, f_png);
         fclose(f_png);
-        make_tc3(&tc, "read_file", "path", tmp_png, NULL, NULL, NULL, NULL);
+        make_tc3(&tc, "read", "path", tmp_png, NULL, NULL, NULL, NULL);
         memset(out, 0, sizeof out);
         CHECK(tools_execute(&tc, out, sizeof out) != 0);
         CHECK(strstr(out, "binary file") != NULL);
@@ -311,7 +311,7 @@ static void test_gemma4_tools_and_fmt(void) {
     CHECK(!strcmp(fmt.tool_resp_yield, "<|tool_response>"));
 
     const char *schema = tools_read_schema_for_style(LFM_CHAT_GEMMA4);
-    CHECK(strstr(schema, "<|tool>declaration:read_file{") != NULL);
+    CHECK(strstr(schema, "<|tool>declaration:read{") != NULL);
     CHECK(strstr(schema, "declaration:glob_files{") != NULL);
     CHECK(strstr(schema, "declaration:grep_files{") != NULL);
     CHECK(strstr(schema, "<|\"|>") != NULL);
@@ -330,10 +330,10 @@ static void test_gemma4_tools_and_fmt(void) {
     CHECK(!strcmp(tool_get_param(&tc, "pattern", ""), "a\"b\\c"));
 
     /* Streaming partial Gemma-4 DSL */
-    const char *g4_partial = "<|tool_call>call:read_file{path:<|\"|>src/tools.h";
+    const char *g4_partial = "<|tool_call>call:read{path:<|\"|>src/tools.h";
     CHECK(tools_parse_call(g4_partial, &tc) == 0);
     CHECK(tools_parse_streaming(g4_partial, &tc) == 1);
-    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tc.func_name, "read"));
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/tools.h"));
 
     /* JSON conversion */
@@ -372,7 +372,7 @@ static void test_qwen35_tools_and_fmt(void) {
 
     const char *qwen_call =
         "<tool_call>\n"
-        "<function=read_file>\n"
+        "<function=read>\n"
         "<parameter=path>\n"
         "src/chat_fmt.h\n"
         "</parameter>\n"
@@ -383,7 +383,7 @@ static void test_qwen35_tools_and_fmt(void) {
         "</tool_call>";
     tool_call tc = {0};
     CHECK(tools_parse_call(qwen_call, &tc) == 1);
-    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tc.func_name, "read"));
     CHECK(tc.n_params == 2);
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/chat_fmt.h"));
     CHECK(!strcmp(tool_get_param(&tc, "start_line", ""), "1"));
@@ -410,7 +410,7 @@ static void test_qwen4_tools_and_fmt(void) {
 
     lfm_sbuf out;
     lfm_sbuf_init(&out);
-    lfm_format_tool_response(&out, &fmt, "read_file", "1: # lfmolith\n", 0, 1);
+    lfm_format_tool_response(&out, &fmt, "read", "1: # lfmolith\n", 0, 1);
     CHECK(out.data != NULL);
     CHECK(!strcmp(out.data, "<|im_end|>\n<|im_start|>tool\n1: # lfmolith\n<|im_end|>\n"));
     CHECK(strstr(out.data, "<tool_response>") == NULL);
@@ -418,7 +418,7 @@ static void test_qwen4_tools_and_fmt(void) {
     lfm_sbuf_free(&out);
 
     lfm_sbuf_init(&out);
-    lfm_format_tool_response(&out, &fmt, "read_file", "hello", 0, 2);
+    lfm_format_tool_response(&out, &fmt, "read", "hello", 0, 2);
     lfm_format_tool_response(&out, &fmt, "glob_files", "a.c", 1, 2);
     CHECK(!strcmp(out.data,
                   "<|im_end|>\n<|im_start|>tool\nhello\n<|im_end|>\n"
@@ -457,9 +457,9 @@ static void test_streaming_partial_tags_and_abort(void) {
     CHECK(!strcmp(tool_get_param(&tc, "limit", ""), "50"));
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src"));
 
-    const char *g4_p2 = "<|tool_call>call:read_file{path:<|\"|>Makefile<|\"|>";
+    const char *g4_p2 = "<|tool_call>call:read{path:<|\"|>Makefile<|\"|>";
     CHECK(tools_parse_streaming(g4_p2, &tc) == 1);
-    CHECK(!strcmp(tc.func_name, "read_file"));
+    CHECK(!strcmp(tc.func_name, "read"));
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "Makefile"));
 
     /* Abort flag stops read/glob/grep cleanly */
@@ -477,7 +477,7 @@ static void test_streaming_partial_tags_and_abort(void) {
 static void test_dynamic_tool_params(void) {
     char *big = malloc(12000);
     CHECK(big != NULL);
-    int pos = snprintf(big, 12000, "<tool_call>\n<function=edit_file>\n");
+    int pos = snprintf(big, 12000, "<tool_call>\n<function=edit>\n");
     for (int i = 0; i < 20; i++) {
         pos += snprintf(big + pos, (size_t)(12000 - pos), "<parameter=k%d>v%d</parameter>\n", i, i);
     }
@@ -487,7 +487,7 @@ static void test_dynamic_tool_params(void) {
 
     tool_call tc = {0};
     CHECK(tools_parse_call(big, &tc) == 1);
-    CHECK(!strcmp(tc.func_name, "edit_file"));
+    CHECK(!strcmp(tc.func_name, "edit"));
     CHECK(tc.n_params == 21);
     CHECK(!strcmp(tool_get_param(&tc, "k19", ""), "v19"));
     const char *rep = tool_get_param(&tc, "replacement", "");
@@ -516,7 +516,7 @@ static void test_inkling2_chat_fmt(void) {
 
     const char *schema = tools_read_schema_for_style(LFM_CHAT_INKLING2);
     CHECK(schema && schema[0] == '[');
-    CHECK(strstr(schema, "\"name\":\"read_file\"") != NULL);
+    CHECK(strstr(schema, "\"name\":\"read\"") != NULL);
 
     schema = tools_schema_for_style(LFM_CHAT_INKLING2, LFM_TOOLS_READ | LFM_TOOLS_WRITE);
     struct json_value_s *parsed = json_parse(schema, strlen(schema));
@@ -524,9 +524,9 @@ static void test_inkling2_chat_fmt(void) {
     free(parsed);
 
     tool_call tc = {0};
-    const char *raw = "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"src/main.c\",\"start_line\":10}}<|end_message|>";
+    const char *raw = "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"src/main.c\",\"start_line\":10}}<|end_message|>";
     CHECK(tools_parse_call(raw, &tc) == 1);
-    CHECK(tc.func_name && !strcmp(tc.func_name, "read_file"));
+    CHECK(tc.func_name && !strcmp(tc.func_name, "read"));
     CHECK(!strcmp(tool_get_param(&tc, "path", ""), "src/main.c"));
     CHECK(!strcmp(tool_get_param(&tc, "start_line", ""), "10"));
     tool_call_free(&tc);
@@ -690,24 +690,24 @@ static void test_schema_flags_and_gating(void) {
     };
     for (int i = 0; i < 5; i++) {
         const char *sr = tools_schema_for_style(styles[i], LFM_TOOLS_READ);
-        CHECK(sr != NULL && strstr(sr, "read_file") != NULL);
+        CHECK(sr != NULL && strstr(sr, "read") != NULL);
         CHECK(strstr(sr, "write_file") == NULL);
-        CHECK(strstr(sr, "edit_file") == NULL);
+        CHECK(strstr(sr, "edit") == NULL);
 
         const char *sw = tools_schema_for_style(styles[i], LFM_TOOLS_WRITE);
-        CHECK(sw != NULL && strstr(sw, "read_file") == NULL);
+        CHECK(sw != NULL && strstr(sw, "read") == NULL);
         CHECK(strstr(sw, "write_file") != NULL);
-        CHECK(strstr(sw, "edit_file") != NULL);
+        CHECK(strstr(sw, "edit") != NULL);
 
         const char *srw = tools_schema_for_style(styles[i], LFM_TOOLS_READ | LFM_TOOLS_WRITE);
-        CHECK(srw != NULL && strstr(srw, "read_file") != NULL);
+        CHECK(srw != NULL && strstr(srw, "read") != NULL);
         CHECK(strstr(srw, "glob_files") != NULL);
         CHECK(strstr(srw, "grep_files") != NULL);
         CHECK(strstr(srw, "write_file") != NULL);
-        CHECK(strstr(srw, "edit_file") != NULL);
+        CHECK(strstr(srw, "edit") != NULL);
     }
 
-    /* Gating: write_file / edit_file fail when LFM_TOOLS_WRITE is off */
+    /* Gating: write_file / edit fail when LFM_TOOLS_WRITE is off */
     char out[1024];
     tools_set_flags(LFM_TOOLS_READ);
     CHECK(tools_get_flags() == LFM_TOOLS_READ);
@@ -715,13 +715,13 @@ static void test_schema_flags_and_gating(void) {
     make_tc3(&tc, "write_file", "path", "foo.txt", "content", "hi", NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "disabled") != NULL);
-    make_tc3(&tc, "edit_file", "path", "foo.txt", "old_text", "a", "new_text", "b");
+    make_tc3(&tc, "edit", "path", "foo.txt", "old_text", "a", "new_text", "b");
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "disabled") != NULL);
 
-    /* Gating: read_file fails when LFM_TOOLS_READ is off */
+    /* Gating: read fails when LFM_TOOLS_READ is off */
     tools_set_flags(LFM_TOOLS_WRITE);
-    make_tc3(&tc, "read_file", "path", "src/tools.h", NULL, NULL, NULL, NULL);
+    make_tc3(&tc, "read", "path", "src/tools.h", NULL, NULL, NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "disabled") != NULL);
 
@@ -762,9 +762,9 @@ static void test_mock_workflow_write_and_approve(void) {
         out, sizeof out);
     CHECK(strstr(out, "sub/hello.txt") != NULL);
 
-    /* Step 3: read_file with ./ prefix normalizes path and reads VFS buffer */
+    /* Step 3: read with ./ prefix normalizes path and reads VFS buffer */
     exec_mock_xml(
-        "<tool_call>\n<function=read_file>\n"
+        "<tool_call>\n<function=read>\n"
         "<parameter=path>./sub/hello.txt</parameter>\n"
         "<parameter=end_line>-1</parameter>\n"
         "</function>\n</tool_call>",
@@ -782,7 +782,7 @@ static void test_mock_workflow_write_and_approve(void) {
     CHECK(strstr(out, "sub/hello.txt:2: magic_token_42") != NULL);
 
     CHECK(symlink("/tmp", "escape") == 0);
-    const char *blocked[] = { "read_file", "glob_files", "grep_files", "write_file", "edit_file" };
+    const char *blocked[] = { "read", "glob_files", "grep_files", "write_file", "edit" };
     for (size_t i = 0; i < sizeof blocked / sizeof blocked[0]; i++) {
         tool_call call = {0};
         make_tc3(&call, blocked[i], "path", "escape/file.txt", "pattern", "*", "content", "x");
@@ -792,7 +792,7 @@ static void test_mock_workflow_write_and_approve(void) {
     }
     CHECK(unlink("escape") == 0);
     CHECK(exec_mock_xml_rc(
-        "<tool_call><function=edit_file><parameter=path>sub/../sub/hello.txt</parameter>"
+        "<tool_call><function=edit><parameter=path>sub/../sub/hello.txt</parameter>"
         "<parameter=oldString>line one</parameter><parameter=newString>\n  line ONE\n</parameter>"
         "</function></tool_call>", out, sizeof out) == 0);
     CHECK(tools_vfs_count() == 1);
@@ -830,6 +830,43 @@ static void test_mock_workflow_write_and_approve(void) {
     tools_set_flags(LFM_TOOLS_READ);
 }
 
+static void test_edit_creates_nested_file(void) {
+    char cwd[1024], tmpl[] = "/tmp/lfmolith_edit_create_XXXXXX", out[2048];
+    CHECK(getcwd(cwd, sizeof cwd) != NULL);
+    CHECK(mkdtemp(tmpl) != NULL && chdir(tmpl) == 0);
+    tools_set_flags(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    const char *create =
+        "<tool_call><function=edit><parameter=path>new/nested/file.txt</parameter>"
+        "<parameter=oldString></parameter><parameter=newString>first line</parameter>"
+        "</function></tool_call>";
+    CHECK(exec_mock_xml_rc(create, out, sizeof out) == 0);
+    CHECK(access("new", F_OK) != 0);
+    CHECK(exec_mock_xml_rc(
+        "<tool_call><function=read_file><parameter=path>./new/nested/file.txt</parameter>"
+        "<parameter=offset>1</parameter></function></tool_call>", out, sizeof out) == 0);
+    CHECK(strstr(out, "1 | first line") != NULL);
+    CHECK(tools_vfs_apply(out, sizeof out) == 1);
+    CHECK(access("new/nested/file.txt", F_OK) == 0);
+    CHECK(exec_mock_xml_rc(create, out, sizeof out) != 0);
+    CHECK(tools_vfs_count() == 0);
+    CHECK(exec_mock_xml_rc(
+        "<tool_call><function=edit><parameter=path>new/nested/raced.txt</parameter>"
+        "<parameter=oldString></parameter><parameter=newString>staged text</parameter>"
+        "</function></tool_call>", out, sizeof out) == 0);
+    FILE *other = fopen("new/nested/raced.txt", "wb");
+    CHECK(other != NULL);
+    CHECK(fputs("external text", other) >= 0 && fclose(other) == 0);
+    CHECK(tools_vfs_apply(out, sizeof out) < 0);
+    tools_vfs_discard();
+    other = fopen("new/nested/raced.txt", "rb");
+    CHECK(other != NULL && fgets(out, sizeof out, other) && !strcmp(out, "external text"));
+    CHECK(fclose(other) == 0 && unlink("new/nested/raced.txt") == 0);
+    CHECK(unlink("new/nested/file.txt") == 0);
+    CHECK(rmdir("new/nested") == 0 && rmdir("new") == 0);
+    CHECK(chdir(cwd) == 0 && rmdir(tmpl) == 0);
+    tools_set_flags(LFM_TOOLS_READ);
+}
+
 static void test_mock_workflow_edit_and_discard(void) {
     char orig_cwd[1024];
     CHECK(getcwd(orig_cwd, sizeof orig_cwd) != NULL);
@@ -850,7 +887,7 @@ static void test_mock_workflow_edit_and_discard(void) {
 
     /* 0-match old_text -> explicit error */
     int rc = exec_mock_xml_rc(
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>app.c</parameter>\n"
         "<parameter=old_text>nonexistent_xyz</parameter>\n"
         "<parameter=new_text>zzz</parameter>\n"
@@ -862,7 +899,7 @@ static void test_mock_workflow_edit_and_discard(void) {
 
     /* Ambiguous multi-match with replace_all=false -> explicit error */
     rc = exec_mock_xml_rc(
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>app.c</parameter>\n"
         "<parameter=old_text>foo</parameter>\n"
         "<parameter=new_text>baz</parameter>\n"
@@ -874,7 +911,7 @@ static void test_mock_workflow_edit_and_discard(void) {
 
     /* Scoped search-and-replace on line 2 only -> succeeds */
     rc = exec_mock_xml_rc(
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>app.c</parameter>\n"
         "<parameter=old_text>foo</parameter>\n"
         "<parameter=new_text>scoped_foo</parameter>\n"
@@ -887,7 +924,7 @@ static void test_mock_workflow_edit_and_discard(void) {
 
     /* replace_all=true on remaining 'foo' or '=' */
     rc = exec_mock_xml_rc(
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>app.c</parameter>\n"
         "<parameter=old_text>=</parameter>\n"
         "<parameter=new_text>:=</parameter>\n"
@@ -907,7 +944,7 @@ static void test_mock_workflow_edit_and_discard(void) {
 
     /* Line-range edit out of bounds -> explicit error */
     rc = exec_mock_xml_rc(
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>app.c</parameter>\n"
         "<parameter=start_line>10</parameter>\n"
         "<parameter=end_line>12</parameter>\n"
@@ -919,7 +956,7 @@ static void test_mock_workflow_edit_and_discard(void) {
 
     /* Valid line-range edit on line 1 */
     rc = exec_mock_xml_rc(
-        "<tool_call>\n<function=edit_file>\n"
+        "<tool_call>\n<function=edit>\n"
         "<parameter=path>app.c</parameter>\n"
         "<parameter=start_line>1</parameter>\n"
         "<parameter=end_line>1</parameter>\n"
@@ -928,9 +965,9 @@ static void test_mock_workflow_edit_and_discard(void) {
         out, sizeof out);
     CHECK(rc == 0);
 
-    /* read_file shows updated numbered lines */
+    /* read shows updated numbered lines */
     exec_mock_xml(
-        "<tool_call>\n<function=read_file>\n"
+        "<tool_call>\n<function=read>\n"
         "<parameter=path>app.c</parameter>\n"
         "<parameter=end_line>-1</parameter>\n"
         "</function>\n</tool_call>",
@@ -1010,7 +1047,7 @@ static void test_pretty_diff_formatter(void) {
     CHECK(strstr(out, "(new)") != NULL);
     CHECK(strstr(out, "+2 more lines") != NULL);
 
-    /* edit_file schema puts oldString before newString */
+    /* edit schema puts oldString before newString */
     const char *sch = tools_schema_for(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
     const char *p_old = strstr(sch, "\"oldString\"");
     const char *p_new = strstr(sch, "\"newString\"");
@@ -1033,6 +1070,7 @@ int main(void) {
     test_schema_flags_and_gating();
     test_mock_workflow_write_and_approve();
     test_mock_workflow_edit_and_discard();
+    test_edit_creates_nested_file();
     test_pretty_diff_formatter();
     DONE("test_tools");
 }
