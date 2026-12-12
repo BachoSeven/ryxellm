@@ -155,6 +155,9 @@ ink components in OpenCV, and fits a robust page-wide scale and translation
 before matching individual boxes by overlap and squared edge displacement.
 Ghostty and Kitty show the final side-by-side comparison inline. Use `--steps`
 to include intermediate images or `--overlay-only` to view the original predictions.
+`--method edges` uses page-wide translation and penalizes new overlap during
+local alignment. `--method layout` also prefers to preserve the spacing between
+nearby boxes. The default method is `baseline`.
 `--output-dir` saves the selected PNGs, aligned Markdown, and updated crops.
 
 Vision encoding and multimodal rotary position preparation run on the CPU. Supported

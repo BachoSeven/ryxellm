@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import TypeAlias
+from typing import Literal, TypeAlias
 from urllib.parse import unquote
 
 import cv2
@@ -25,6 +25,7 @@ import numpy as np
 from scipy.optimize import least_squares, linear_sum_assignment
 
 Image: TypeAlias = MatLike
+Method: TypeAlias = Literal["baseline", "edges", "layout"]
 MARKER = re.compile(r"^!\[([a-z][a-z0-9_]*\+?)\]\(([^)\r\n]+)\)", re.MULTILINE)
 COORDS = re.compile(r"\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*")
 VISUAL = {"image", "chart", "header_image", "footer_image"}
@@ -74,6 +75,10 @@ class Box:
     def union(self, other: Box) -> Box:
         return Box(min(self.left, other.left), min(self.top, other.top),
                    max(self.right, other.right), max(self.bottom, other.bottom))
+
+    def expand(self, x: int, y: int, width: int, height: int) -> Box:
+        return Box(max(0, self.left - x), max(0, self.top - y),
+                   min(width, self.right + x), min(height, self.bottom + y))
 
     def normalized(self, width: int, height: int) -> str:
         return ",".join(map(str, (
@@ -211,7 +216,7 @@ class PageTransform:
 
 
 def fit_page_transform(regions: list[Region], visuals: list[Box], groups: list[Box],
-                       width: int, height: int) -> PageTransform:
+                       width: int, height: int, *, translation_only: bool = False) -> PageTransform:
     anchors: list[tuple[float, Box, Box]] = []
     for region in regions:
         source = region.box
@@ -239,10 +244,18 @@ def fit_page_transform(regions: list[Region], visuals: list[Box], groups: list[B
         # Regularize scale on sparse anchors and limit shifts caused by noisy crops.
         return np.concatenate((errors.ravel(), 0.10 * (params[:2] - 1), 0.20 * params[2:]))
 
-    fit = least_squares(
-        residual, [1.0, 1.0, 0.0, 0.0], loss="soft_l1", f_scale=0.015,
-        bounds=([0.82, 0.82, -0.12, -0.12], [1.18, 1.18, 0.12, 0.12]),
-    ).x
+    if translation_only:
+        def translation_residual(offset: np.ndarray) -> np.ndarray:
+            return np.concatenate(((weights * (before + offset - after)).ravel(), 0.20 * offset))
+
+        offset = least_squares(translation_residual, [0.0, 0.0], loss="soft_l1",
+                               f_scale=0.015, bounds=(-0.12, 0.12)).x
+        fit = np.concatenate(([1.0, 1.0], offset))
+    else:
+        fit = least_squares(
+            residual, [1.0, 1.0, 0.0, 0.0], loss="soft_l1", f_scale=0.015,
+            bounds=([0.82, 0.82, -0.12, -0.12], [1.18, 1.18, 0.12, 0.12]),
+        ).x
     remaining = np.linalg.norm(before * fit[:2] + fit[2:] - after, axis=1)
     if np.median(baseline - remaining) < 0.002:
         return PageTransform()
@@ -310,6 +323,113 @@ def align(regions: list[Region], ink: list[Box], groups: list[Box], width: int, 
                      min(width, target.right + padding), min(height, target.bottom + padding))
         result[row] = original.union(padded) if coverage >= 0.72 else padded
     return result
+
+
+@dataclass(frozen=True)
+class Proposal:
+    box: Box
+    cost: float
+
+
+def text_proposals(prior: Box, ink: list[Box], groups: list[Box],
+                   width: int, height: int) -> list[Proposal]:
+    window = prior.expand(round(min(0.05 * width, 0.23 * prior.width + 4)),
+                          round(min(0.045 * height, 0.50 * prior.height + 4)), width, height)
+    inside = group_around(prior, ink)
+    expanded = group_around(window, ink)
+    grouped = set(groups)
+    options = dict.fromkeys([*groups, inside, expanded])
+    # Preserve ink far enough inside the original box to belong to this region.
+    trusted = [box for box in ink if prior.intersection(box) >= 0.90 * box.area]
+    trusted_area = sum(box.area for box in trusted)
+    choices = [Proposal(prior, 0.54)]
+    for box in options:
+        if box is None or box == prior or window.intersection(box) < 0.75 * box.area:
+            continue
+        overlap = prior.iou(box)
+        if overlap < 0.07 or not 0.25 <= box.area / prior.area <= 2.4:
+            continue
+        kept = sum(box.intersection(part) for part in trusted) / trusted_area if trusted_area else 1.0
+        source_cost = 0.04 if box not in grouped else 0.0
+        cost = 0.52 * (1 - overlap) + 0.16 * prior.displacement(box) + 0.24 * (1 - kept) + source_cost
+        choices.append(Proposal(box, cost))
+    return [choices[0], *sorted(choices[1:], key=lambda choice: choice.cost)[:12]]
+
+
+def figure_proposals(prior: Box, visuals: list[Box], width: int, height: int) -> list[Proposal]:
+    # An already enclosed drawing can have dimension notes outside its main component.
+    choices = [Proposal(prior, 0.78)]
+    for part in visuals:
+        overlap = prior.iou(part)
+        if overlap < 0.08 or part.width < 0.20 * prior.width or part.height < 0.30 * prior.height:
+            continue
+        coverage = prior.intersection(part) / part.area
+        if coverage >= 0.98 and overlap >= 0.18:
+            choices[0] = Proposal(prior, 0.25)
+            continue
+        padding = max(3, round(min(part.width, part.height) * 0.10))
+        box = part.expand(padding, padding, width, height)
+        cost = 0.64 * (1 - overlap) + 0.12 * prior.displacement(box)
+        choices.append(Proposal(box, cost))
+        if 0.75 <= coverage < 0.98:
+            extended = prior.union(box)
+            choices.append(Proposal(extended, cost - 0.06))
+    return [choices[0], *sorted(choices[1:], key=lambda choice: choice.cost)[:12]]
+
+
+def align_flexible(regions: list[Region], ink: list[Box], groups: list[Box],
+                   width: int, height: int, *, layout_weight: float) -> list[Box]:
+    visuals = [box for box in ink if box.width >= 10 and box.height >= 12]
+    transform = fit_page_transform(regions, visuals, groups, width, height, translation_only=True)
+    priors = [transform.apply(region.box, width, height) for region in regions]
+    options = [
+        figure_proposals(prior, visuals, width, height) if region.label in VISUAL
+        else text_proposals(prior, ink, groups, width, height)
+        for region, prior in zip(regions, priors, strict=True)
+    ]
+    centers = [prior.center for prior in priors]
+    scaled = [(x / width, y / height) for x, y in centers]
+    distances = [[math.dist(a, b) for b in scaled] for a in scaled]
+    # Symmetric edges to the three nearest neighbors retain local reading layout.
+    nearest = [
+        set(sorted((j for j in range(len(priors)) if j != i), key=distances[i].__getitem__)[:3])
+        for i in range(len(priors))
+    ]
+    selected = priors.copy()
+
+    def score(i: int, proposal: Proposal) -> float:
+        candidate = proposal.box
+        prior = priors[i]
+        x, y = candidate.center
+        px, py = centers[i]
+        penalty = proposal.cost
+        for j, other in enumerate(selected):
+            if i == j:
+                continue
+            allowed = prior.intersection(priors[j])
+            extra = max(0, candidate.intersection(other) - allowed)
+            penalty += 0.62 * extra / min(prior.area, priors[j].area)
+            if layout_weight and (j in nearest[i] or i in nearest[j]):
+                ox, oy = other.center
+                qx, qy = centers[j]
+                separation = max(0.08, distances[i][j])
+                dx = ((x - px) - (ox - qx)) / (width * separation)
+                dy = ((y - py) - (oy - qy)) / (height * separation)
+                drift = dx * dx + dy * dy
+                penalty += layout_weight * drift / (1 + drift)
+        return penalty
+
+    # Each update chooses the lowest total-cost proposal with the other boxes fixed.
+    for _ in range(5):
+        changed = False
+        for indices in (range(len(priors)), reversed(range(len(priors)))):
+            for i in indices:
+                best = min(options[i], key=lambda proposal: score(i, proposal)).box
+                changed |= best != selected[i]
+                selected[i] = best
+        if not changed:
+            break
+    return selected
 
 
 def overlay(page: Image, boxes: list[Box], labels: list[str]) -> Image:
@@ -419,6 +539,7 @@ class Arguments(argparse.Namespace):
     preview: str
     overlay_only: bool
     steps: bool
+    method: Method
 
 
 def main() -> int:
@@ -429,6 +550,8 @@ def main() -> int:
     parser.add_argument("--preview", choices=("auto", "kitty", "none"), default="auto")
     parser.add_argument("--overlay-only", action="store_true", help="show the original boxes without refinement")
     parser.add_argument("--steps", action="store_true", help="include intermediate preview images")
+    parser.add_argument("--method", choices=("baseline", "edges", "layout"), default="baseline",
+                        help="alignment objective (default: baseline)")
     args = Arguments()
     parser.parse_args(namespace=args)
     preview = preview_enabled(args.preview)
@@ -449,7 +572,12 @@ def main() -> int:
         if not args.overlay_only:
             flat, binary = remove_background(page)
             ink, groups = find_candidates(binary)
-            boxes = align(regions, ink, groups, page.shape[1], page.shape[0])
+            height, width = page.shape[:2]
+            if args.method == "baseline":
+                boxes = align(regions, ink, groups, width, height)
+            else:
+                boxes = align_flexible(regions, ink, groups, width, height,
+                                       layout_weight=0.075 if args.method == "layout" else 0.0)
             aligned = overlay(page, boxes, labels)
             composite = cv2.hconcat([original, aligned])
             if args.steps:
