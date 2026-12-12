@@ -25,7 +25,7 @@ typedef struct opts {
     int ocr_output_md;
     int dump_tokens, all_pos, gen, gpu_min_n, gpu_head, repack_exps, tools_flags, memtree_mode, memtree_max_ctx;
     float temp, topp, minp, repeat_penalty, mtp_p_min; uint64_t seed;
-    const char *ids, *ids_file, *prompt, *prompt_file, *out_path, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *dspark_file, *think_effort, *moe_trace, *images[16];
+    const char *ids, *ids_file, *prompt, *prompt_file, *out_path, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *dspark_file, *think_effort, *moe_trace, *cpu_list, *images[16];
 } opts;
 
 extern volatile sig_atomic_t g_stop;

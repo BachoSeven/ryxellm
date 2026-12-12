@@ -213,7 +213,7 @@ static int default_gpu_min_n(const lfm_model *m) {
     return prof->gpu_min_n > 0 ? prof->gpu_min_n : lfm_gpu_min_n();
 }
 
-lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin) {
+lfm_engine *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, int pin, const char *cpu_list) {
     if (!m) return NULL;
     const lfm_config *c = &m->cfg;
     const int E = c->n_embd, HD = c->n_head * c->head_dim, FF = c->n_ff;
@@ -223,7 +223,13 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
     if (E > MAXK || HD > MAXK || FF > MAXK || c->n_ff_exp > MAXK || c->ssm_d_inner > MAXK || c->head_dim > LFM_MAX_HEAD_DIM || c->head_dim % QK ||
         (has_conv && (c->conv_k < 2 || c->conv_k > 64)) || HD % QK)
         return NULL;
-    if (nthreads <= 0) nthreads = pool_default_threads();
+    if (cpu_list && cpu_list[0]) {
+        int list_n = pool_parse_cpu_list(cpu_list, NULL, 0);
+        if (list_n <= 0) return NULL;
+        if (nthreads <= 0) nthreads = list_n;
+    } else if (nthreads <= 0) {
+        nthreads = pool_default_threads();
+    }
     if (nthreads < 1) nthreads = 1;
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
@@ -301,9 +307,13 @@ lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int 
         if (e->inv_freq_f32) e->inv_freq_f32[j] = (float)e->inv_freq[j];
         if (e->inv_freq_swa_f32) e->inv_freq_swa_f32[j] = (float)e->inv_freq_swa[j];
     }
-    e->pool = pool_create(nthreads, pin);
+    e->pool = pool_create_ex(nthreads, pin, cpu_list);
     if (!e->pool) { lfm_engine_free(e); return NULL; }
     return e;
+}
+
+lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin) {
+    return lfm_engine_new_ex(m, nthreads, max_batch, pin, NULL);
 }
 
 void lfm_engine_free(lfm_engine *e) {
@@ -2623,6 +2633,8 @@ static int run_chunk_qwen4exp(fw_t *f, const int32_t *tok, const float *embd, fl
     const int gpu_q4 = lfm_engine_gpu_active(e) && e->act_f16 && !e->fp16 &&
                        e->ha_is_gpu && e->q4_buf_is_gpu && !fw_had_block(f) &&
                        (e->gpu_mode == 2 || n >= e->gpu_min_n);
+    pool_set_spin(e->pool, !gpu_q4);
+    if (gpu_q4) pool_park(e->pool);
     int gpu_pending = 0;
     double pt = pr ? prof_now() : 0.0;
 #define Q4PT(fld) do { if (pr) { double _n = prof_now(); e->q4_prof[pm].fld += _n - pt; pt = _n; } } while (0)
@@ -2812,6 +2824,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                          (e->gpu_mode == 2 || f->n >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
                          e->gpu_mode >= 1;
     pool_set_spin(e->pool, !gpu_chunk);
+    if (gpu_chunk) pool_park(e->pool);
     const int E = c->n_embd, FF = c->n_ff;
     float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
     const int pr = e->prof_on, pm = f->n > 1 ? 1 : 0;
@@ -3626,7 +3639,9 @@ static int lfm_forward_impl(lfm_session *s, const int32_t *tokens, int n, float 
 int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits) {
     lfm_engine *e = s ? s->e : NULL;
     double start = e && e->prof_on ? prof_now() : 0;
+    if (e) pool_enter(e->pool);
     int rc = lfm_forward_impl(s, tokens, n, logits);
+    if (e) pool_leave(e->pool);
     if (e && e->prof_on) e->mtp_prof.forward_wall += prof_now() - start;
     return rc;
 }
@@ -3657,12 +3672,14 @@ int lfm_forward_embd(lfm_session *s, const float *embd, int n, float *logits) {
     engine_ensure_batch(e, n);
     if (session_reserve(s, s->pos + n)) return -2;
     const int E = c->n_embd;
+    pool_enter(e->pool);
+    int rc = 0;
     for (int off = 0; off < n; off += e->B) {
-        if (s->abort_flag && *s->abort_flag) return -3;
+        if (s->abort_flag && *s->abort_flag) { rc = -3; break; }
         int cn = n - off < e->B ? n - off : e->B;
         fw_t f = { 0 };
         f.e = e; f.s = s; f.m = m; f.c = c; f.n = cn; f.pos0 = s->pos;
-        if (run_chunk(&f, NULL, embd + (size_t)off * E, (off + cn == n) ? logits : NULL) != 0) return -3;
+        if (run_chunk(&f, NULL, embd + (size_t)off * E, (off + cn == n) ? logits : NULL) != 0) { rc = -3; break; }
         for (int i = 0; i < cn; i++) {
             const uint32_t *bits = (const uint32_t *)(embd + (size_t)(off + i) * E);
             uint64_t h = s->ph[s->pos + i];
@@ -3671,7 +3688,8 @@ int lfm_forward_embd(lfm_session *s, const float *embd, int n, float *logits) {
         }
         s->pos += cn;
     }
-    return 0;
+    pool_leave(e->pool);
+    return rc;
 }
 
 
@@ -3755,7 +3773,9 @@ static int lfm_forward_spec_impl(lfm_session *s, const int32_t *tokens, int n, f
 int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps) {
     lfm_engine *e = s ? s->e : NULL;
     double start = e && e->prof_on ? prof_now() : 0;
+    if (e) pool_enter(e->pool);
     int rc = lfm_forward_spec_impl(s, tokens, n, logits, conv_snaps);
+    if (e) pool_leave(e->pool);
     if (e && e->prof_on) e->mtp_prof.verify_wall += prof_now() - start;
     return rc;
 }

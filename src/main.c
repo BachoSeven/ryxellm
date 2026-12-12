@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "engine.h"
+#include "pool.h"
 #include "arch_profile.h"
 #include "tok.h"
 #include "chat_fmt.h"
@@ -136,6 +137,7 @@ static void usage_run(FILE *f) {
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
         "      --profile, --no-profile Print timing breakdown (default: --no-profile)\n"
         "      --moe-trace FILE, --no-moe-trace Log per-token MoE experts/weights as TSV ('-' = stderr)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
@@ -194,6 +196,7 @@ static void usage_chat(FILE *f) {
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
@@ -275,6 +278,7 @@ static void usage_serve(FILE *f) {
         "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS          Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin         Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
         "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N           Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
@@ -300,6 +304,7 @@ static void usage_bench(FILE *f) {
         "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
         "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
@@ -366,6 +371,7 @@ static void usage_debug_tps(FILE *f) {
         "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 0)\n"
         "      --batch TOKENS       Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
         "      --pin, --no-pin      Pin worker threads to logical CPUs (default: --pin)\n"
+        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
         "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
         "      --gpu-min-n N        Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
         "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
@@ -593,6 +599,7 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         if (!strcmp(a, "--no-output-md")) { o->ocr_output_md = 0; continue; }
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
         if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
+        if (!strcmp(a, "--no-cpu-list")) { o->cpu_list = NULL; continue; }
         if (!strcmp(a, "--gpu")) { o->gpu = 1; continue; }
         if (!strcmp(a, "--no-gpu")) { o->gpu = 0; continue; }
         if (!strcmp(a, "--gpu-head")) { o->gpu_head = 1; continue; }
@@ -674,6 +681,13 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
 
         if (!strcmp(opt, "--pin")) o->pin = parse_bool(v);
         else if (!strcmp(opt, "--no-pin")) o->pin = !parse_bool(v);
+        else if (!strcmp(opt, "--cpu-list")) {
+            if (pool_parse_cpu_list(v, NULL, 0) <= 0) {
+                fprintf(stderr, "error: invalid or disallowed --cpu-list '%s'\n", v);
+                return -1;
+            }
+            o->cpu_list = v;
+        }
         else if (!strcmp(opt, "--gpu")) o->gpu = parse_gpu_mode(v);
         else if (!strcmp(opt, "--gpu-head")) o->gpu_head = parse_bool(v);
         else if (!strcmp(opt, "--no-gpu-head")) o->gpu_head = !parse_bool(v);
@@ -1052,7 +1066,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
     float temp, topp, minp, repeat_penalty;
     opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
 
-    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
     if (!e) {
         lfm_tok_free(tk);
         fprintf(stderr, "error: engine init failed\n");
@@ -1313,7 +1327,7 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
         goto done;
     }
     chat_load_bar_update(progress, 91, "preparing decoder");
-    engine = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    engine = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
     if (engine) {
         lfm_engine_set_fp16(engine, o->fp16);
         lfm_engine_set_kv_f16(engine, o->kv_f16);
@@ -1440,7 +1454,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     float temp, topp, minp, repeat_penalty;
     opts_resolve_sampling(m, o, 0.0f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
     if (ctx < n + o->n) { fprintf(stderr, "--ctx %d too small for %d prompt + %d new tokens\n", ctx, n, o->n); free(ids); lfm_tok_free(tk); return 2; }
-    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_act_f16(e, o->act_f16);
     lfm_engine_set_act_f32(e, o->act_f32);
@@ -1826,7 +1840,7 @@ static int cmd_logits(lfm_model *m, const opts *o) {
         return 2;
     }
 
-    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
     if (e) {
         lfm_engine_set_fp16(e, o->fp16);
         lfm_engine_set_act_f16(e, o->act_f16);

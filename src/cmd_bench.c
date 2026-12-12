@@ -37,7 +37,7 @@ static double now(void) {
 #include "cmd_bench.h"
 
 int cmd_bench(lfm_model *m, const opts *o) {
-    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_act_f16(e, o->act_f16);
     lfm_engine_set_act_f32(e, o->act_f32);
@@ -769,7 +769,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     if (mt) tools_set_memtree(mt);
     const int V = m->cfg.n_vocab;
 
-    lfm_engine *e = lfm_engine_new(m, o->threads, o->batch, o->pin);
+    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
     if (!e) { lfm_tok_free(tk); fprintf(stderr, "error: engine init failed\n"); return 1; }
     lfm_engine_set_fp16(e, o->fp16);
     lfm_engine_set_act_f16(e, o->act_f16);

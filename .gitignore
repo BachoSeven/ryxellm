@@ -12,6 +12,7 @@ tools/mkgguf
 tools/sycl_diverge
 
 tests/test_layout
+tests/test_pool
 tests/test_quant
 tests/test_gguf
 tests/test_tok
