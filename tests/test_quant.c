@@ -1266,25 +1266,58 @@ static void test_gpu_quant_parity(void) {
             }
         }
         printf("  gpu_mm_q_f16 %s (R=%d, n=8/16/32/70): max_diff=%.3e\n", tnames[ti], R, max_qf16);
-        if (tp == GT_Q4_0) {
+        if (tp == GT_Q4_0 || tp == GT_Q8_0) {
+            /* Fused gate+up+act -> f16 (2D SLM kernels; Q4_0 and Q8_0), aligned + tail n and tail rows. */
+            const int gu_n[6] = { 8, 16, 32, 64, 70, 128 };
+            const int gu_rows[2] = { R, 40 };   /* 40 = partial 32-col tile */
             int ig_hb = 0;
-            uint16_t *hb = lfm_gpu_alloc_host((size_t)70 * R * sizeof(uint16_t), 64, &ig_hb);
-            for (int act_type = 0; act_type <= 1; act_type++) {
-                CHECK_MSG(lfm_gpu_mm_q4_f16_gate_up_act_async(g, &qm, &qm, ha, K, hb, R, 70, act_type) == 0 &&
-                          lfm_gpu_sync(g) == 0, "gpu_mm_q4_f16_gate_up_act act=%d", act_type);
-                for (int t = 0; t < 70; t++) for (int r = 0; r < R; r++) {
-                    double ref = 0;
-                    for (int i = 0; i < K; i++)
-                        ref += (double)w_ref[r * K + i] * lf_f16_to_f32(ha[t * K + i]);
-                    float gv = (float)ref, uv = (float)ref, av;
-                    if (act_type == 0) av = (gv / (1.0f + expf(-gv))) * uv;
-                    else av = (0.5f * gv * (1.0f + tanhf(0.7978845608f * (gv + 0.044715f * gv * gv * gv)))) * uv;
-                    float got = lf_f16_to_f32(hb[t * R + r]);
-                    CHECK_MSG(fabsf(got - av) <= 5e-2f * (fabsf(av) + 1.0f),
-                              "gpu_mm_q4_f16_gate_up_act parity act=%d t=%d r=%d gpu=%g ref=%g", act_type, t, r, got, av);
+            enum { GU_TOK = 128 };
+            int ig_gha = 0;
+            uint16_t *gha = lfm_gpu_alloc_host((size_t)GU_TOK * K * sizeof(uint16_t), 64, &ig_gha);
+            for (int t = 0; t < GU_TOK; t++)   /* reuse the existing activations (no extra RNG draws) */
+                memcpy(gha + (size_t)t * K, ha + (size_t)(t % N_TOK) * K, K * sizeof(uint16_t));
+            uint16_t *hb = lfm_gpu_alloc_host((size_t)GU_TOK * R * sizeof(uint16_t), 64, &ig_hb);
+            for (int gmode = 0; gmode <= 2; gmode++) {   /* 0 = old 1D (Q4_0 only), 1 = default, 2 = force 2D */
+            if (gmode == 0 && tp != GT_Q4_0) continue;
+            lfm_gpu_set_gu_2d(g, gmode);
+            for (int ri = 0; ri < 2; ri++) {
+                qmat qg = qm;
+                qg.out = gu_rows[ri];
+                for (int act_type = 0; act_type <= 1; act_type++) {
+                    double max_gu = 0.0;
+                    for (int ni = 0; ni < 6; ni++) {
+                        const int n = gu_n[ni];
+                        memset(hb, 0, (size_t)GU_TOK * R * sizeof(uint16_t));
+                        CHECK_MSG(lfm_gpu_mm_q4_f16_gate_up_act_async(g, &qg, &qg, gha, K, hb, R, n, act_type) == 0 &&
+                                  lfm_gpu_sync(g) == 0, "gpu_mm_gate_up_act type=%d act=%d n=%d", tp, act_type, n);
+                        for (int t = 0; t < n; t++) for (int r = 0; r < gu_rows[ri]; r++) {
+                            double ref = 0;
+                            for (int i = 0; i < K; i++)
+                                ref += (double)w_ref[r * K + i] * lf_f16_to_f32(gha[t * K + i]);
+                            float gv = (float)ref, uv = (float)ref, av;
+                            if (act_type == 0) av = (gv / (1.0f + expf(-gv))) * uv;
+                            else av = (0.5f * gv * (1.0f + tanhf(0.7978845608f * (gv + 0.044715f * gv * gv * gv)))) * uv;
+                            float got = lf_f16_to_f32(hb[t * R + r]);
+                            double d = fabs((double)got - av) / (fabs((double)av) + 1.0);
+                            if (d > max_gu) max_gu = d;
+                            CHECK_MSG(fabsf(got - av) <= 5e-2f * (fabsf(av) + 1.0f),
+                                      "gpu_mm_gate_up_act parity type=%d act=%d n=%d t=%d r=%d gpu=%g ref=%g",
+                                      tp, act_type, n, t, r, got, av);
+                        }
+                        /* columns beyond `out` and tokens beyond n must stay untouched */
+                        for (int t = 0; t < n; t++) for (int r = gu_rows[ri]; r < R; r++)
+                            CHECK_MSG(hb[t * R + r] == 0, "gate_up_act wrote past out type=%d n=%d t=%d r=%d", tp, n, t, r);
+                        for (int t = n; t < GU_TOK; t++) for (int r = 0; r < R; r++)
+                            CHECK_MSG(hb[t * R + r] == 0, "gate_up_act wrote past n type=%d n=%d t=%d r=%d", tp, n, t, r);
+                    }
+                    printf("  gpu_gate_up_act %s mode=%d act=%d rows=%d (n=8/16/32/64/70/128): max_rel_diff=%.3e\n",
+                           tnames[ti], gmode, act_type, gu_rows[ri], max_gu);
                 }
             }
+            }
+            lfm_gpu_set_gu_2d(g, 1);
             lfm_gpu_free_host(hb, ig_hb);
+            lfm_gpu_free_host(gha, ig_gha);
         }
 
         int ig_fa = 0;

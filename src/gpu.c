@@ -133,6 +133,10 @@ struct lfm_gpu {
     ze_kernel_handle_t krn_q8_f16_16;
     ze_kernel_handle_t krn_q8_f16_64;
     ze_kernel_handle_t krn_q4_f16_gate_up_act_64;
+    ze_kernel_handle_t krn_q4_f16_gu_2d;
+    ze_kernel_handle_t krn_q8_f16_gu_2d;
+    int gu_2d_min;  /* LFMX_GPU_GU_2D_MIN: min n_tok for the 2D kernels */
+    int gu_2d;   /* LFMX_GPU_GU_2D: 1 = 2D SLM fused gate+up+act kernels (default) */
     ze_kernel_handle_t krn_q4_f32_64;
     ze_kernel_handle_t krn_q4_1_f32_64;
     ze_kernel_handle_t krn_q5_k_f32_64;
@@ -311,6 +315,12 @@ lfm_gpu *lfm_gpu_new(void) {
     if (!lfm_gpu_available()) return NULL;
     lfm_gpu *g = calloc(1, sizeof *g);
     if (!g) return NULL;
+    {
+        const char *e2 = getenv("LFMX_GPU_GU_2D");
+        g->gu_2d = e2 ? atoi(e2) : 1;   /* 0 = old kernels, 1 = 2D where it wins (Q8_0), 2 = force 2D (Q4_0 too) */
+        const char *em = getenv("LFMX_GPU_GU_2D_MIN");
+        g->gu_2d_min = em ? atoi(em) : 1;
+    }
     ze_command_queue_desc_t qd = {
         .stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
         .flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER,
@@ -377,6 +387,8 @@ lfm_gpu *lfm_gpu_new(void) {
         { &g->krn_q8_f16_16,           "gemm_q8_f16_xmx_slm16" },
         { &g->krn_q8_f16_64,           "gemm_q8_f16_xmx_slm64" },
         { &g->krn_q4_f16_gate_up_act_64, "gemm_q4_f16_gate_up_act_slm64" },
+        { &g->krn_q4_f16_gu_2d,    "gemm_q4_f16_gate_up_act_2d" },
+        { &g->krn_q8_f16_gu_2d,    "gemm_q8_f16_gate_up_act_2d" },
         { &g->krn_q4_f32_64,           "gemm_q4_f32_xmx_slm64" },
         { &g->krn_q4_1_f32_64,         "gemm_q4_1_f32_xmx_slm64" },
         { &g->krn_q5_k_f32_64,         "gemm_q5_k_f32_xmx_slm64" },
@@ -526,6 +538,8 @@ lfm_gpu *lfm_gpu_new(void) {
                        extra_krns[i].dst == &g->krn_q6_k_f16_64 ||
                        extra_krns[i].dst == &g->krn_q8_f16_64 ||
                        extra_krns[i].dst == &g->krn_q4_f16_gate_up_act_64 ||
+                       extra_krns[i].dst == &g->krn_q4_f16_gu_2d ||
+                       extra_krns[i].dst == &g->krn_q8_f16_gu_2d ||
                        extra_krns[i].dst == &g->krn_q4_f32_64 ||
                        extra_krns[i].dst == &g->krn_q4_1_f32_64 ||
                        extra_krns[i].dst == &g->krn_q5_k_f32_64 ||
@@ -675,6 +689,8 @@ void lfm_gpu_free(lfm_gpu *g) {
     if (g->krn_q8_f16_16)      g_ze.KernelDestroy(g->krn_q8_f16_16);
     if (g->krn_q8_f16_64)      g_ze.KernelDestroy(g->krn_q8_f16_64);
     if (g->krn_q4_f16_gate_up_act_64) g_ze.KernelDestroy(g->krn_q4_f16_gate_up_act_64);
+    if (g->krn_q4_f16_gu_2d) g_ze.KernelDestroy(g->krn_q4_f16_gu_2d);
+    if (g->krn_q8_f16_gu_2d) g_ze.KernelDestroy(g->krn_q8_f16_gu_2d);
     if (g->krn_q4_f32_64)      g_ze.KernelDestroy(g->krn_q4_f32_64);
     if (g->krn_q4_1_f32_64)    g_ze.KernelDestroy(g->krn_q4_1_f32_64);
     if (g->krn_q5_k_f32_64)    g_ze.KernelDestroy(g->krn_q5_k_f32_64);
@@ -1612,14 +1628,39 @@ int lfm_gpu_mm_q_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     return lfm_gpu_sync(g);
 }
 
+int lfm_gpu_gu_2d_enabled(const lfm_gpu *g) { return g && g->gu_2d != 0; }
+void lfm_gpu_set_gu_2d(lfm_gpu *g, int mode) { if (g) g->gu_2d = mode; }
+
+/* 2D kernel tile: 16 subgroups = GU2D_MSG token x (16/GU2D_MSG) column subgroups of 8 cols. */
+/* Keep in sync with GU2D_MSG/GU2D_TT in gpu.cl. */
+#define GU2D_MSG 2
+#define GU2D_TT  4
+#define GU2D_COL_TILE (8 * 16 / GU2D_MSG)
+#define GU2D_TOKW (8 * GU2D_MSG * GU2D_TT)
 int lfm_gpu_mm_q4_f16_gate_up_act_async(lfm_gpu *g, const qmat *gate, const qmat *up,
                                         const void *ha, int ld_ha,
                                         void *dst_f16, int ld_dst, int n_tok, int act_type) {
-    if (!g || !g->krn_q4_f16_gate_up_act_64 || !gate || !up || !ha || !dst_f16 || n_tok < 1) return -1;
-    if (gate->type != GT_Q4_0 || up->type != GT_Q4_0 || !gate->qs || !gate->d || !up->qs || !up->d) return -1;
+    if (!g || !gate || !up || !ha || !dst_f16 || n_tok < 1) return -1;
+    if (gate->type != up->type || (gate->type != GT_Q4_0 && gate->type != GT_Q8_0)) return -1;
+    if (!gate->qs || !gate->d || !up->qs || !up->d) return -1;
     if (gate->in != up->in || gate->out != up->out) return -1;
+    const int is_q8 = gate->type == GT_Q8_0;
+    ze_kernel_handle_t krn = NULL;
+    uint32_t col_tile = 128, tok_tile = 64;
+    /* Q8_0 has no 1D fused kernel, so the 2D one is always used (vs. 2 GEMMs + silu_mul);
+     * Q4_0 keeps the faster 1D kernel unless LFMX_GPU_GU_2D=2 forces 2D (A/B experiments). */
+    if (g->gu_2d && n_tok >= g->gu_2d_min && (is_q8 || g->gu_2d >= 2)) {
+        krn = is_q8 ? g->krn_q8_f16_gu_2d : g->krn_q4_f16_gu_2d;
+        col_tile = GU2D_COL_TILE;
+        tok_tile = GU2D_TOKW;
+    }
+    if (!krn) {
+        if (is_q8) return -1;
+        krn = g->krn_q4_f16_gate_up_act_64;
+        col_tile = 128; tok_tile = 64;
+    }
+    if (!krn) return -1;
     int32_t ldd = ld_dst, lda = ld_ha, nt = n_tok, nb = gate->in / QK, ff = gate->out, at = act_type;
-    ze_kernel_handle_t krn = g->krn_q4_f16_gate_up_act_64;
     g_ze.KernelSetArgumentValue(krn, 0, sizeof(void *), &gate->qs);
     g_ze.KernelSetArgumentValue(krn, 1, sizeof(void *), &gate->d);
     g_ze.KernelSetArgumentValue(krn, 2, sizeof(void *), &up->qs);
@@ -1633,8 +1674,8 @@ int lfm_gpu_mm_q4_f16_gate_up_act_async(lfm_gpu *g, const qmat *gate, const qmat
     g_ze.KernelSetArgumentValue(krn, 10, sizeof(ff), &ff);
     g_ze.KernelSetArgumentValue(krn, 11, sizeof(at), &at);
     ze_group_count_t gc = {
-        .groupCountX = (uint32_t)((n_tok + 63) / 64),
-        .groupCountY = (uint32_t)((ff + 127) / 128),
+        .groupCountX = (uint32_t)((n_tok + tok_tile - 1) / tok_tile),
+        .groupCountY = (uint32_t)((ff + col_tile - 1) / col_tile),
         .groupCountZ = 1
     };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, krn, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
@@ -3084,6 +3125,8 @@ int lfm_gpu_mm_q_f16(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     (void)g; (void)tasks; (void)n_tasks; (void)ha; (void)ld_ha; (void)n_tok;
     return -1;
 }
+int lfm_gpu_gu_2d_enabled(const lfm_gpu *g) { (void)g; return 0; }
+void lfm_gpu_set_gu_2d(lfm_gpu *g, int mode) { (void)g; (void)mode; }
 int lfm_gpu_mm_q4_f16_gate_up_act_async(lfm_gpu *g, const qmat *gate, const qmat *up,
                                         const void *ha, int ld_ha,
                                         void *dst_f16, int ld_dst, int n_tok, int act_type) {

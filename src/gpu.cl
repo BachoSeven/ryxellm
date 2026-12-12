@@ -5502,6 +5502,136 @@ __kernel void gemm_q4_f16_gate_up_act_slm64(
 }
 
 /* =========================================================================
+ * 2D SLM-staged fused gate+up+act -> FP16 (Q4_0 / Q8_0 weights).
+ *
+ * WG = 16 subgroups (SIMD8) arranged as 4 (token) x 4 (column). Tile = 32 cols
+ * x 64 tokens. Subgroup (mi, ni) owns column tile ni (8 cols) and token tiles
+ * 2*mi, 2*mi+1 -> only 4 float8 accumulators (gate/up x 2 token tiles).
+ * Per K-iteration of 4 blocks, A (activations) and the unpacked F16 B
+ * fragments for gate+up are staged in SLM; subgroup (mi, ni) unpacks block
+ * `mi` of column tile `ni`, so each weight block is unpacked exactly once per
+ * WG and shared by the 4 token subgroups.
+ * ========================================================================= */
+inline void gu2d_ld_q4(__global const uint *wp, int b, int8 *lo, int8 *hi) {
+    uint4 pk = intel_sub_group_block_read4(wp + (size_t)b * 32);
+    *lo = unpack_s8x16_to_f16_b((((pk) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u);
+    *hi = unpack_s8x16_to_f16_b(((((pk) >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u);
+}
+inline void gu2d_ld_q8(__global const uint *wp, int b, int8 *lo, int8 *hi) {
+    *lo = unpack_s8x16_to_f16_b(intel_sub_group_block_read4(wp + (size_t)b * 64));
+    *hi = unpack_s8x16_to_f16_b(intel_sub_group_block_read4(wp + (size_t)b * 64 + 32));
+}
+
+/* Tile shape (keep in sync with GU2D_* in gpu.c): MSG token subgroups x NSG column subgroups
+ * (8 cols each), TT 8-token tiles per subgroup -> WG tile = 8*NSG cols x 8*MSG*TT tokens. */
+#ifndef GU2D_MSG
+#define GU2D_MSG 2
+#endif
+#ifndef GU2D_TT
+#define GU2D_TT  4
+#endif
+#define GU2D_NSG (16 / GU2D_MSG)
+#define GU2D_TOKW (8 * GU2D_MSG * GU2D_TT)
+
+#define GU2D_KERNEL(NAME, LDB, WGRP_UINTS) \
+__attribute__((intel_reqd_sub_group_size(8))) \
+__kernel void NAME( \
+    __global const uchar *wqs_gate, __global const half *wd_gate, \
+    __global const uchar *wqs_up,   __global const half *wd_up, \
+    __global const half * restrict A, \
+    __global half * restrict dst_f16, \
+    int ld_dst, int ld_a, int n_tok, int nb, int FF, int act_type) \
+{ \
+    __local uint slm_a[2][4][GU2D_MSG * GU2D_TT * 64]; \
+    __local uint slm_b[4][GU2D_NSG][4][64]; \
+    __local float slm_ws[4][GU2D_NSG][2][8]; \
+    const int tb = (int)get_group_id(0) * GU2D_TOKW; \
+    const int cb = (int)get_group_id(1) * GU2D_NSG; /* first column tile (8 cols) */ \
+    const int sg_id = get_sub_group_id(); \
+    const int lane  = get_sub_group_local_id(); \
+    const int lid   = sg_id * 8 + lane; \
+    const int mi = sg_id / GU2D_NSG, ni = sg_id % GU2D_NSG; \
+    const int g0 = cb + ni; \
+    const int valid_g = (g0 * 8 < FF); \
+    const int nbt = n_tok - tb < GU2D_TOKW ? n_tok - tb : GU2D_TOKW; \
+    const int my_t0 = mi * GU2D_TT; \
+    const int n_my = ((nbt + 7) >> 3) - my_t0 < GU2D_TT ? ((nbt + 7) >> 3) - my_t0 : GU2D_TT; \
+    __global const uint *wpg = (__global const uint *)(wqs_gate + (size_t)g0 * nb * (WGRP_UINTS) * 4); \
+    __global const half *dpg = wd_gate + (size_t)g0 * nb * 8; \
+    __global const uint *wpu = (__global const uint *)(wqs_up   + (size_t)g0 * nb * (WGRP_UINTS) * 4); \
+    __global const half *dpu = wd_up   + (size_t)g0 * nb * 8; \
+    float8 ag[GU2D_TT], au[GU2D_TT]; \
+    _Pragma("unroll") for (int t = 0; t < GU2D_TT; t++) { ag[t] = 0.0f; au[t] = 0.0f; } \
+    for (int b0 = 0; b0 < nb; b0 += 4) { \
+        const int bk = nb - b0 < 4 ? nb - b0 : 4; \
+        for (int idx = lid; idx < GU2D_TOKW * 4; idx += 128) { \
+            int bi = idx & 3, ti = idx >> 2; \
+            int qoff = ((ti >> 3) << 6) | ((ti & 7) << 3); \
+            if (bi < bk) { \
+                uint8 lo = (uint8)0, hi = (uint8)0; \
+                if (ti < nbt) { \
+                    __global const uint *ap = (__global const uint *)(A + (size_t)(tb + ti) * ld_a + (size_t)(b0 + bi) * 32); \
+                    lo = vload8(0, ap); hi = vload8(0, ap + 8); \
+                } \
+                vstore8(lo, 0, &slm_a[0][bi][qoff]); \
+                vstore8(hi, 0, &slm_a[1][bi][qoff]); \
+            } \
+        } \
+        if (valid_g) { \
+            for (int bi = mi; bi < bk; bi += GU2D_MSG) { \
+                const int b = b0 + bi; \
+                int8 gl, gh, ul, uh; \
+                LDB(wpg, b, &gl, &gh); \
+                LDB(wpu, b, &ul, &uh); \
+                intel_sub_group_block_write8(&slm_b[bi][ni][0][0], as_uint8(gl)); \
+                intel_sub_group_block_write8(&slm_b[bi][ni][1][0], as_uint8(gh)); \
+                intel_sub_group_block_write8(&slm_b[bi][ni][2][0], as_uint8(ul)); \
+                intel_sub_group_block_write8(&slm_b[bi][ni][3][0], as_uint8(uh)); \
+                slm_ws[bi][ni][0][lane] = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dpg + (size_t)b * 8))); \
+                slm_ws[bi][ni][1][lane] = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dpu + (size_t)b * 8))); \
+            } \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (valid_g && n_my > 0) { \
+            for (int bi = 0; bi < bk; bi++) { \
+                int8 gl = as_int8(intel_sub_group_block_read8(&slm_b[bi][ni][0][0])); \
+                int8 gh = as_int8(intel_sub_group_block_read8(&slm_b[bi][ni][1][0])); \
+                int8 ul = as_int8(intel_sub_group_block_read8(&slm_b[bi][ni][2][0])); \
+                int8 uh = as_int8(intel_sub_group_block_read8(&slm_b[bi][ni][3][0])); \
+                float wsg = slm_ws[bi][ni][0][lane], wsu = slm_ws[bi][ni][1][lane]; \
+                _Pragma("unroll") for (int t = 0; t < GU2D_TT; t++) { \
+                    if (t < n_my) { \
+                        int8 al = as_int8(intel_sub_group_block_read8(&slm_a[0][bi][(my_t0 + t) << 6])); \
+                        int8 ah = as_int8(intel_sub_group_block_read8(&slm_a[1][bi][(my_t0 + t) << 6])); \
+                        float8 dg = intel_sub_group_f16_f16_matrix_mad_k16(al, gl, (float8)0.0f); \
+                        float8 du = intel_sub_group_f16_f16_matrix_mad_k16(al, ul, (float8)0.0f); \
+                        dg = intel_sub_group_f16_f16_matrix_mad_k16(ah, gh, dg); \
+                        du = intel_sub_group_f16_f16_matrix_mad_k16(ah, uh, du); \
+                        ag[t] = fma(dg, wsg, ag[t]); au[t] = fma(du, wsu, au[t]); \
+                    } \
+                } \
+            } \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    } \
+    const int col = g0 * 8 + lane; \
+    if (col >= FF) return; \
+    _Pragma("unroll") for (int t = 0; t < GU2D_TT; t++) { \
+        if (t < n_my) { \
+            float8 act = act_mul8(ag[t], au[t], act_type); \
+            float av[8] = { act.s0, act.s1, act.s2, act.s3, act.s4, act.s5, act.s6, act.s7 }; \
+            const int t0 = (my_t0 + t) * 8; \
+            for (int m = 0; m < 8 && t0 + m < nbt; m++) \
+                dst_f16[(size_t)(tb + t0 + m) * ld_dst + col] = (half)av[m]; \
+        } \
+    } \
+}
+
+GU2D_KERNEL(gemm_q4_f16_gate_up_act_2d, gu2d_ld_q4, 32)
+GU2D_KERNEL(gemm_q8_f16_gate_up_act_2d, gu2d_ld_q8, 64)
+#undef GU2D_KERNEL
+
+/* =========================================================================
  * Full-F32 Activation Path (--act-f32):
  *   - Inter-op activations stay in F32 (float) with exact IEEE 1/sqrt norms.
  *   - Quantized-Weight x F32-Activation GEMMs use split-FP16 (a_hi + a_lo,

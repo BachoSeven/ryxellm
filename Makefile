@@ -17,7 +17,7 @@ CLI_LDLIBS = -lpng
 OBJ     = $(SRC:src/%.c=build/%.o)
 CLI_OBJ = $(CLI_SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_pool tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
-BENCHES = bench/bench_bonsai_mtp bench/bench_ptq bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx bench/bench_qwen4_quants bench/bench_qwen4_layers
+BENCHES = bench/bench_bonsai_mtp bench/bench_ptq bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx bench/bench_qwen4_quants bench/bench_qwen4_layers bench/bench_gate_up
 
 all: bin/lfmolith tools/mkgguf
 

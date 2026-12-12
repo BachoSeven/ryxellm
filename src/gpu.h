@@ -93,6 +93,10 @@ int lfm_gpu_mm_q_f16_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                            const void *ha, int ld_ha, int n_tok);
 int lfm_gpu_mm_q_f16_nobarrier_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,
                                      const void *ha, int ld_ha, int n_tok);
+/* 1 when the 2D SLM fused gate+up+act kernels are enabled (LFMX_GPU_GU_2D, default 1). */
+int lfm_gpu_gu_2d_enabled(const lfm_gpu *g);
+/* Override LFMX_GPU_GU_2D at runtime: 0 = old kernels, 1 = 2D for Q8_0 only, 2 = 2D for Q4_0 too. */
+void lfm_gpu_set_gu_2d(lfm_gpu *g, int mode);
 int lfm_gpu_mm_q4_f16_gate_up_act_async(lfm_gpu *g, const qmat *gate, const qmat *up,
                                         const void *ha, int ld_ha,
                                         void *dst_f16, int ld_dst, int n_tok, int act_type);

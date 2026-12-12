@@ -4943,11 +4943,19 @@ int run_q4_shexp_gpu(fw_t *f, const float *cur, float *out,
     const int n = f->n, E = c->n_embd, FF_sh = c->n_ff_shared;
     if (!e->gpu || !e->ha_is_gpu || !e->q4_buf_is_gpu) return -1;
     if (!ha_ready && lfm_gpu_quant_f16(e->gpu, cur, E, e->ha, E, n, E) != 0) return -1;
-    mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
-    if (lfm_gpu_mm_q_f16_async(e->gpu, ts1, 2, e->ha, E, n) != 0) return -1;
-    if (lfm_gpu_silu_mul_f16(e->gpu, sh_g, FF_sh, sh_u, FF_sh, e->ha, FF_sh, n, FF_sh) != 0) return -1;
+    /* Fused 2D SLM gate+up+silu -> f16 into e->hb (LFMX_GPU_GU_2D=0: 2 GEMMs + silu_mul into e->ha). */
+    const void *act_buf = e->ha;
+    if (lfm_gpu_gu_2d_enabled(e->gpu) && e->hb &&
+        lfm_gpu_mm_q4_f16_gate_up_act_async(e->gpu, &L->ffn_gate_shexp, &L->ffn_up_shexp,
+                                            e->ha, E, e->hb, FF_sh, n, 0) == 0) {
+        act_buf = e->hb;
+    } else {
+        mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
+        if (lfm_gpu_mm_q_f16_async(e->gpu, ts1, 2, e->ha, E, n) != 0) return -1;
+        if (lfm_gpu_silu_mul_f16(e->gpu, sh_g, FF_sh, sh_u, FF_sh, e->ha, FF_sh, n, FF_sh) != 0) return -1;
+    }
     mm_task ts2[] = { { &L->ffn_down_shexp, sh_out, E } };
-    if (lfm_gpu_mm_q_f16_async(e->gpu, ts2, 1, e->ha, FF_sh, n) != 0) return -1;
+    if (lfm_gpu_mm_q_f16_async(e->gpu, ts2, 1, act_buf, FF_sh, n) != 0) return -1;
     if (lfm_gpu_q4_shexp_gate_add(e->gpu, out, cur, L->ffn_gate_inp_shexp, sh_out, n, E) != 0) return -1;
     return sync ? lfm_gpu_sync(e->gpu) : 0;
 }
