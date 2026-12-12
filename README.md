@@ -151,13 +151,15 @@ uv run --script tools/refine_ocr_layout.py page.png page/page.md --output-dir pa
 
 The script accepts normalized grounding markers, relative figure PNGs, or inline
 PNG data URLs. It estimates the page background with a median filter, detects
-ink components in OpenCV, and fits a robust page-wide scale and translation
-before matching individual boxes by overlap and squared edge displacement.
+raw ink components and one level of grouping in OpenCV, and fits a robust
+page-wide scale and translation before matching individual boxes by overlap
+and squared edge displacement.
 Ghostty and Kitty show the final side-by-side comparison inline. Use `--steps`
 to include intermediate images or `--overlay-only` to view the original predictions.
 `--method edges` uses page-wide translation and penalizes new overlap during
-local alignment. `--method layout` also prefers to preserve the spacing between
-nearby boxes. The default method is `baseline`.
+local alignment. `--method layout` also compares facing gaps and side
+alignment between directional neighbors and looks for formula rows beside
+corrected figures. The default method is `baseline`.
 `--output-dir` saves the selected PNGs, aligned Markdown, and updated crops.
 
 Vision encoding and multimodal rotary position preparation run on the CPU. Supported

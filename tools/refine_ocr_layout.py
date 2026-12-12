@@ -180,14 +180,11 @@ def find_candidates(binary: Image) -> tuple[list[Box], list[Box]]:
     height, width = binary.shape
     noise_area = max(4, round(width * height / 140_000))
     ink = components(binary, binary, noise_area)
-    groups: list[Box] = []
-    for gap_x, gap_y in ((width / 65, height / 500), (width / 35, height / 60)):
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (
-            max(3, round(gap_x) | 1), max(1, round(gap_y) | 1),
-        ))
-        closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-        groups.extend(components(closed, binary, noise_area * 3))
-    return ink, groups
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (
+        max(3, round(width / 65) | 1), max(1, round(height / 500) | 1),
+    ))
+    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    return ink, components(closed, binary, noise_area * 3)
 
 
 def group_around(box: Box, ink: list[Box]) -> Box | None:
@@ -377,6 +374,78 @@ def figure_proposals(prior: Box, visuals: list[Box], width: int, height: int) ->
     return [choices[0], *sorted(choices[1:], key=lambda choice: choice.cost)[:12]]
 
 
+def nearby_formula_rows(prior: Box, ink: list[Box], figures: list[tuple[Box, Box]],
+                        width: int, height: int) -> list[Proposal]:
+    # Look for separate ink rows next to a figure. A corrected figure edge
+    # can also reveal equations the original crop had swallowed.
+    left = prior.left
+    adjacent = False
+    for original, aligned in figures:
+        y_overlap = min(prior.bottom, original.bottom) - max(prior.top, original.top)
+        if y_overlap > 0 and 0 <= prior.left - original.right <= 0.09 * width:
+            adjacent = True
+            left = min(left, max(aligned.right + round(0.012 * width),
+                                 prior.left - round(0.30 * width)))
+    if not adjacent:
+        return []
+
+    reach = round(0.085 * height)
+    margin = round(0.022 * height)
+    window = Box(left, max(0, prior.top - reach - margin), prior.right,
+                 min(height, prior.bottom + reach + margin))
+    parts = sorted((part for part in ink if window.intersection(part) >= 0.85 * part.area),
+                   key=lambda part: part.top)
+    rows: list[Box] = []
+    gap = max(2, round(0.006 * height))
+    for part in parts:
+        if rows and part.top <= rows[-1].bottom + gap:
+            rows[-1] = rows[-1].union(part)
+        else:
+            rows.append(part)
+    return [
+        Proposal(row, 0.12 + 0.15 * ((row.top - prior.top) / max(1, prior.height)) ** 2
+                 + 0.12 * prior.displacement(row))
+        for row in rows
+        if row.width >= 0.30 * prior.width and row.height <= max(1.4 * prior.height, 0.045 * height)
+        and abs(row.top - prior.top) <= reach
+        and row.top > window.top + 1 and row.bottom < window.bottom - 1
+    ]
+
+
+def neighbor_edges(boxes: list[Box], width: int, height: int) -> set[tuple[int, int, int]]:
+    """Select the nearest box in each direction, given perpendicular overlap."""
+    edges: set[tuple[int, int, int]] = set()
+    for i, box in enumerate(boxes):
+        cx, cy = box.center
+        nearest: dict[int, tuple[float, int, int, int]] = {}
+        for j, other in enumerate(boxes):
+            if i == j:
+                continue
+            ox, oy = other.center
+            x_overlap = min(box.right, other.right) - max(box.left, other.left)
+            y_overlap = min(box.bottom, other.bottom) - max(box.top, other.top)
+            for axis, delta, overlap, span, dim, across, across_dim in (
+                (0, ox - cx, y_overlap, min(box.height, other.height), width, oy - cy, height),
+                (1, oy - cy, x_overlap, min(box.width, other.width), height, ox - cx, width),
+            ):
+                if abs(delta) < 0.01 * dim or overlap < 0.30 * span:
+                    continue
+                a, b = (i, j) if delta > 0 else (j, i)
+                side = axis * 2 + int(delta > 0)
+                cost = abs(delta) / dim + 0.20 * abs(across) / across_dim
+                match = (cost, a, b, axis)
+                if side not in nearest or match < nearest[side]:
+                    nearest[side] = match
+        edges.update((a, b, axis) for _, a, b, axis in nearest.values())
+    return edges
+
+
+def edge_relation(a: Box, b: Box, axis: int) -> tuple[int, int, int]:
+    if axis == 0:
+        return b.left - a.right, b.top - a.top, b.bottom - a.bottom
+    return b.top - a.bottom, b.left - a.left, b.right - a.right
+
+
 def align_flexible(regions: list[Region], ink: list[Box], groups: list[Box],
                    width: int, height: int, *, layout_weight: float) -> list[Box]:
     visuals = [box for box in ink if box.width >= 10 and box.height >= 12]
@@ -387,21 +456,26 @@ def align_flexible(regions: list[Region], ink: list[Box], groups: list[Box],
         else text_proposals(prior, ink, groups, width, height)
         for region, prior in zip(regions, priors, strict=True)
     ]
-    centers = [prior.center for prior in priors]
-    scaled = [(x / width, y / height) for x, y in centers]
-    distances = [[math.dist(a, b) for b in scaled] for a in scaled]
-    # Symmetric edges to the three nearest neighbors retain local reading layout.
-    nearest = [
-        set(sorted((j for j in range(len(priors)) if j != i), key=distances[i].__getitem__)[:3])
-        for i in range(len(priors))
-    ]
+    links: list[list[tuple[int, int, int, tuple[int, int, int]]]] = [[] for _ in regions]
     selected = priors.copy()
-
+    if layout_weight:
+        figures = [(prior, min(choices, key=lambda proposal: proposal.cost).box)
+                   for region, prior, choices in zip(regions, priors, options, strict=True)
+                   if region.label in VISUAL]
+        for i, (region, prior, choices) in enumerate(zip(regions, priors, options, strict=True)):
+            if region.label == "formula":
+                rows = nearby_formula_rows(prior, ink, figures, width, height)
+                choices.extend(rows)
+                # Seed neighboring rows together so old boxes do not occupy
+                # the correction space for each other in the first sweep.
+                selected[i] = min(choices, key=lambda proposal: proposal.cost).box if rows else prior
+        for a, b, axis in sorted(neighbor_edges(priors, width, height)):
+            link = (a, b, axis, edge_relation(priors[a], priors[b], axis))
+            links[a].append(link)
+            links[b].append(link)
     def score(i: int, proposal: Proposal) -> float:
         candidate = proposal.box
         prior = priors[i]
-        x, y = candidate.center
-        px, py = centers[i]
         penalty = proposal.cost
         for j, other in enumerate(selected):
             if i == j:
@@ -409,14 +483,14 @@ def align_flexible(regions: list[Region], ink: list[Box], groups: list[Box],
             allowed = prior.intersection(priors[j])
             extra = max(0, candidate.intersection(other) - allowed)
             penalty += 0.62 * extra / min(prior.area, priors[j].area)
-            if layout_weight and (j in nearest[i] or i in nearest[j]):
-                ox, oy = other.center
-                qx, qy = centers[j]
-                separation = max(0.08, distances[i][j])
-                dx = ((x - px) - (ox - qx)) / (width * separation)
-                dy = ((y - py) - (oy - qy)) / (height * separation)
-                drift = dx * dx + dy * dy
-                penalty += layout_weight * drift / (1 + drift)
+        for a, b, axis, predicted in links[i]:
+            relation = edge_relation(candidate if i == a else selected[a],
+                                     candidate if i == b else selected[b], axis)
+            normal, tangent = (width, height) if axis == 0 else (height, width)
+            errors = [((new - old) / (0.07 * dimension)) ** 2
+                      for new, old, dimension in zip(relation, predicted,
+                                                     (normal, tangent, tangent), strict=True)]
+            penalty += layout_weight / 3 * sum(error / (1 + error) for error in errors)
         return penalty
 
     # Each update chooses the lowest total-cost proposal with the other boxes fixed.
