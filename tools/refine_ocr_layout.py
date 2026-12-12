@@ -651,7 +651,7 @@ def main() -> int:
                 boxes = align(regions, ink, groups, width, height)
             else:
                 boxes = align_flexible(regions, ink, groups, width, height,
-                                       layout_weight=0.075 if args.method == "layout" else 0.0)
+                                       layout_weight=0.05 if args.method == "layout" else 0.0)
             aligned = overlay(page, boxes, labels)
             composite = cv2.hconcat([original, aligned])
             if args.steps:
