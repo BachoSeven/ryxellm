@@ -410,6 +410,11 @@ static void wait_gen(struct pool *p, unsigned last) {
         if (!park && budget > 0) {
 #if defined(__x86_64__)
             if (wmode != WAIT_PAUSE) {
+                if (spins < 64 && spins < budget) {
+                    CPU_RELAX();
+                    spins++;
+                    continue;
+                }
                 if (!have_t0) { t0 = __rdtsc(); have_t0 = 1; }
                 uint64_t budget_tsc = (uint64_t)budget * 30ULL;
                 if ((__rdtsc() - t0) < budget_tsc) {
@@ -585,7 +590,7 @@ void pool_wait(pool *p) {
         unsigned cur;
         while ((cur = atomic_load_explicit(lane, memory_order_acquire)) != want) {
 #if defined(__x86_64__)
-            if (wmode != WAIT_PAUSE && spins < 512) {
+            if (wmode != WAIT_PAUSE && spins >= 64 && spins < 576) {
                 waitpkg_wait_u32(lane, cur, umwait_ctrl, 32768ULL);
                 spins++;
                 continue;
