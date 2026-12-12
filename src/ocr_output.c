@@ -216,6 +216,23 @@ static int write_markdown(FILE *out, int dir, unsigned *figures, const char *mar
     return 0;
 }
 
+int lfm_ocr_write_file(const char *markdown, const lfm_image *image, const char *path) {
+    FILE *out = create_file(AT_FDCWD, path);
+    if (!out) return -1;
+    errno = 0;
+    int rc = write_markdown(out, -1, NULL, markdown, image);
+    int error = errno;
+    if (fclose(out) && !rc) {
+        rc = -1;
+        error = errno;
+    }
+    if (rc) {
+        unlink(path);
+        errno = error ? error : EIO;
+    }
+    return rc;
+}
+
 int lfm_ocr_write(const char *markdown, const lfm_image *image, const char *stem) {
     unsigned figures = 0;
     if (!stem)

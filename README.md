@@ -127,7 +127,8 @@ the 2,048-pixel long-edge cap. LightOnOCR uses Pillow-style antialiased bicubic
 RGB resizing with horizontal and then vertical passes. The default `grounding`
 prompt returns labeled layout blocks with bounding boxes on a 0–1000 scale,
 figure descriptions, and chart data where recognized. Figure crops are embedded
-as PNG data URLs in stdout.
+as PNG data URLs in stdout. Use `-O` or `--output-md` to also save a standalone
+`page.md` beside `page.png`. Existing Markdown files are preserved.
 Use `-d` or `--dir` to create `page/page.md` and numbered PNGs for `page.png` in
 the current directory. In directory mode, the Markdown links to the PNGs by
 relative path. Pass `-p ''` for plain transcription.
@@ -150,10 +151,11 @@ uv run --script tools/refine_ocr_layout.py page.png page/page.md --output-dir pa
 
 The script accepts normalized grounding markers, relative figure PNGs, or inline
 PNG data URLs. It estimates the page background with a median filter, detects
-ink components in OpenCV, and aligns boxes using overlap and squared edge
-displacement. Ghostty and Kitty show the stages inline, ending with a
-side-by-side comparison. Use `--overlay-only` to view the original predictions.
-`--output-dir` saves the stage PNGs, aligned Markdown, and updated crops.
+ink components in OpenCV, and fits a robust page-wide scale and translation
+before matching individual boxes by overlap and squared edge displacement.
+Ghostty and Kitty show the final side-by-side comparison inline. Use `--steps`
+to include intermediate images or `--overlay-only` to view the original predictions.
+`--output-dir` saves the selected PNGs, aligned Markdown, and updated crops.
 
 Vision encoding and multimodal rotary position preparation run on the CPU. Supported
 decoder matrix operations can run on Intel Arc.

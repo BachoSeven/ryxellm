@@ -16,5 +16,6 @@ typedef struct {
 int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len);
 void lfm_ocr_stream_finish(lfm_ocr_stream *stream);
 int lfm_ocr_write(const char *markdown, const lfm_image *image, const char *directory_stem);
+int lfm_ocr_write_file(const char *markdown, const lfm_image *image, const char *path);
 
 #endif

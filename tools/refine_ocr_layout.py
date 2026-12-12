@@ -22,7 +22,7 @@ from urllib.parse import unquote
 import cv2
 from cv2.typing import MatLike
 import numpy as np
-from scipy.optimize import linear_sum_assignment
+from scipy.optimize import least_squares, linear_sum_assignment
 
 Image: TypeAlias = MatLike
 MARKER = re.compile(r"^!\[([a-z][a-z0-9_]*\+?)\]\(([^)\r\n]+)\)", re.MULTILINE)
@@ -49,6 +49,10 @@ class Box:
     @property
     def area(self) -> int:
         return max(0, self.width) * max(0, self.height)
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return (self.left + self.right) / 2, (self.top + self.bottom) / 2
 
     def intersection(self, other: Box) -> int:
         return max(0, min(self.right, other.right) - max(self.left, other.left)) * max(
@@ -189,51 +193,111 @@ def group_around(box: Box, ink: list[Box]) -> Box | None:
                max(part.right for part in selected), max(part.bottom for part in selected))
 
 
+@dataclass(frozen=True)
+class PageTransform:
+    sx: float = 1.0
+    sy: float = 1.0
+    dx: float = 0.0
+    dy: float = 0.0
+
+    def apply(self, box: Box, width: int, height: int) -> Box:
+        x = self.dx * width + (1 - self.sx) * width / 2
+        y = self.dy * height + (1 - self.sy) * height / 2
+        left = max(0, round(self.sx * box.left + x))
+        top = max(0, round(self.sy * box.top + y))
+        right = min(width, round(self.sx * box.right + x))
+        bottom = min(height, round(self.sy * box.bottom + y))
+        return Box(left, top, right, bottom) if left < right and top < bottom else box
+
+
+def fit_page_transform(regions: list[Region], visuals: list[Box], groups: list[Box],
+                       width: int, height: int) -> PageTransform:
+    anchors: list[tuple[float, Box, Box]] = []
+    for region in regions:
+        source = region.box
+        detected = visuals if region.label in VISUAL else groups
+        plausible = (box for box in detected if
+                     0.50 <= box.width / source.width <= 1.6 and
+                     0.50 <= box.height / source.height <= 1.6)
+        target = max(plausible, key=source.iou, default=None)
+        if target is not None and (iou := source.iou(target)) >= 0.40:
+            anchors.append((iou, source, target))
+    unique: dict[Box, tuple[float, Box]] = {}
+    for iou, source, target in sorted(anchors, key=lambda match: match[0], reverse=True):
+        unique.setdefault(target, (iou, source))
+    if len(unique) < 3:
+        return PageTransform()
+
+    dimensions = np.array([width, height], dtype=float)
+    before = np.array([source.center for _, source in unique.values()]) / dimensions - 0.5
+    after = np.array([target.center for target in unique]) / dimensions - 0.5
+    weights = np.array([iou for iou, _ in unique.values()])[:, None]
+    baseline = np.linalg.norm(before - after, axis=1)
+
+    def residual(params: np.ndarray) -> np.ndarray:
+        errors = weights * (before * params[:2] + params[2:] - after)
+        # Regularize scale on sparse anchors and limit shifts caused by noisy crops.
+        return np.concatenate((errors.ravel(), 0.10 * (params[:2] - 1), 0.20 * params[2:]))
+
+    fit = least_squares(
+        residual, [1.0, 1.0, 0.0, 0.0], loss="soft_l1", f_scale=0.015,
+        bounds=([0.82, 0.82, -0.12, -0.12], [1.18, 1.18, 0.12, 0.12]),
+    ).x
+    remaining = np.linalg.norm(before * fit[:2] + fit[2:] - after, axis=1)
+    if np.median(baseline - remaining) < 0.002:
+        return PageTransform()
+    return PageTransform(*fit.tolist())
+
+
 def align(regions: list[Region], ink: list[Box], groups: list[Box], width: int, height: int) -> list[Box]:
     # A visual block may be a single connected drawing. Line/block candidates
     # help text, but can pull a diagram box onto neighboring prose.
     visual_candidates = [part for part in ink if part.width >= 10 and part.height >= 12]
+    transform = fit_page_transform(regions, visual_candidates, groups, width, height)
+    priors = [transform.apply(region.box, width, height) for region in regions]
+    detected = set(visual_candidates + groups)
     candidates = list(dict.fromkeys(visual_candidates + groups + [
-        union for region in regions if region.label not in VISUAL
-        if (union := group_around(region.box, ink)) is not None
+        union for region, prior in zip(regions, priors, strict=True) if region.label not in VISUAL
+        if (union := group_around(prior, ink)) is not None
     ]))
     visuals = set(visual_candidates)
     reuse: dict[int, list[int]] = {}
     costs = np.full((len(regions), len(candidates)), np.inf)
-    for row, region in enumerate(regions):
+    for row, (region, prior) in enumerate(zip(regions, priors, strict=True)):
         visual = region.label in VISUAL
         for col, candidate in enumerate(candidates):
             if visual and candidate not in visuals:
                 continue
-            if not 0.10 <= candidate.area / region.box.area <= 2.2:
+            if not 0.10 <= candidate.area / prior.area <= 2.2:
                 continue
-            iou = region.box.iou(candidate)
+            iou = prior.iou(candidate)
             if iou < (0.08 if visual else 0.24):
                 continue
-            if visual and (candidate.width < 0.2 * region.box.width
-                           or candidate.height < 0.30 * region.box.height):
+            if visual and (candidate.width < 0.2 * prior.width
+                           or candidate.height < 0.30 * prior.height):
                 continue
-            costs[row, col] = 1.0 - iou + 0.35 * region.box.displacement(candidate)
-            if region.box.intersection(candidate) >= 0.85 * candidate.area:
+            grouping_penalty = 0.08 if candidate not in detected else 0.0
+            costs[row, col] = 1.0 - iou + 0.18 * prior.displacement(candidate) + grouping_penalty
+            if prior.intersection(candidate) >= 0.85 * candidate.area:
                 reuse.setdefault(col, []).append(row)
 
     # Normal proposals have one slot. A contained proposal can serve every
-    # overlapping region that nearly contains it. A private dummy leaves a box unchanged.
+    # overlapping region that nearly contains it. A private dummy keeps the page prediction.
     shared = [(col, row) for col, rows in reuse.items() if len(rows) > 1 for row in rows]
     matrix = np.full((len(regions), len(candidates) + len(shared) + len(regions)), np.inf)
     matrix[:, :len(candidates)] = costs
     for extra, (col, row) in enumerate(shared, start=len(candidates)):
         matrix[row, extra] = costs[row, col]
     for row, region in enumerate(regions):
-        matrix[row, len(candidates) + len(shared) + row] = 1.03 if region.label in VISUAL else 0.70
+        matrix[row, len(candidates) + len(shared) + row] = 1.03 if region.label in VISUAL else 0.77
     rows, cols = linear_sum_assignment(matrix)
-    result = [region.box for region in regions]
+    result = priors.copy()
     for row, col in zip(rows.tolist(), cols.tolist(), strict=True):
         if col < len(candidates):
             result[row] = candidates[col]
         elif col < len(candidates) + len(shared):
             result[row] = candidates[shared[col - len(candidates)][0]]
-        original, target = regions[row].box, result[row]
+        original, target = priors[row], result[row]
         if regions[row].label not in VISUAL or original == target:
             continue
         coverage = original.intersection(target) / target.area
@@ -244,7 +308,7 @@ def align(regions: list[Region], ink: list[Box], groups: list[Box], width: int, 
         padding = max(3, round(min(target.width, target.height) * 0.10))
         padded = Box(max(0, target.left - padding), max(0, target.top - padding),
                      min(width, target.right + padding), min(height, target.bottom + padding))
-        result[row] = original.union(padded) if coverage >= 0.66 else padded
+        result[row] = original.union(padded) if coverage >= 0.72 else padded
     return result
 
 
@@ -354,15 +418,17 @@ class Arguments(argparse.Namespace):
     output_dir: Path | None
     preview: str
     overlay_only: bool
+    steps: bool
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path, help="original page image")
     parser.add_argument("markdown", type=Path, help="grounded or exported OCR Markdown")
-    parser.add_argument("--output-dir", type=Path, help="new directory for stage PNGs and aligned Markdown")
+    parser.add_argument("--output-dir", type=Path, help="new directory for the preview PNG and aligned Markdown")
     parser.add_argument("--preview", choices=("auto", "kitty", "none"), default="auto")
     parser.add_argument("--overlay-only", action="store_true", help="show the original boxes without refinement")
+    parser.add_argument("--steps", action="store_true", help="include intermediate preview images")
     args = Arguments()
     parser.parse_args(namespace=args)
     preview = preview_enabled(args.preview)
@@ -379,19 +445,20 @@ def main() -> int:
         labels = [region.label for region in regions]
         boxes = [region.box for region in regions]
         original = overlay(page, boxes, labels)
-        stages = [("01-model-boxes", original)]
+        stages = [("01-model-boxes", original)] if args.overlay_only or args.steps else []
         if not args.overlay_only:
             flat, binary = remove_background(page)
             ink, groups = find_candidates(binary)
             boxes = align(regions, ink, groups, page.shape[1], page.shape[0])
             aligned = overlay(page, boxes, labels)
             composite = cv2.hconcat([original, aligned])
-            stages.extend([
-                ("02-background-removed", flat),
-                ("03-binary-ink", cv2.bitwise_not(binary)),
-                ("04-candidates", overlay(page, ink + groups, [""] * (len(ink) + len(groups)))),
-                ("05-model-and-aligned", composite),
-            ])
+            if args.steps:
+                stages.extend([
+                    ("02-background-removed", flat),
+                    ("03-binary-ink", cv2.bitwise_not(binary)),
+                    ("04-candidates", overlay(page, ink + groups, [""] * (len(ink) + len(groups)))),
+                ])
+            stages.append(("05-model-and-aligned", composite))
             changed = sum(region.box != box for region, box in zip(regions, boxes, strict=True))
             print(f"{changed}/{len(regions)} boxes adjusted. Final preview shows model (left) and aligned (right).",
                   file=sys.stderr)

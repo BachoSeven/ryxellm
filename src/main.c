@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -98,6 +99,7 @@ static void usage_ocr(FILE *f) {
         "Options:\n"
         "      --image FILE              Page image (PNG, JPEG or PNM)\n"
         "  -d, --dir | --no-dir          Save Markdown and separate PNGs in a new image-stem directory\n"
+        "  -O, --output-md | --no-output-md  Also save Markdown with embedded PNGs beside the image\n"
         "      --mmproj FILE             Vision projector (auto-detected next to MODEL)\n"
         "      --image-max-size N|none    Long-edge cap (default: 2048)\n"
         "  -p, --prompt TEXT             Default: grounding. Pass an empty string for plain OCR.\n"
@@ -587,6 +589,8 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
         }
         if (!strcmp(a, "-d") || !strcmp(a, "--dir")) { o->ocr_dir = 1; continue; }
         if (!strcmp(a, "--no-dir")) { o->ocr_dir = 0; continue; }
+        if (!strcmp(a, "-O") || !strcmp(a, "--output-md")) { o->ocr_output_md = 1; continue; }
+        if (!strcmp(a, "--no-output-md")) { o->ocr_output_md = 0; continue; }
         if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
         if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
         if (!strcmp(a, "--gpu")) { o->gpu = 1; continue; }
@@ -1213,7 +1217,7 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
     lfm_engine *engine = NULL;
     lfm_session *session = NULL;
     float *embd = NULL, *logits = NULL;
-    char *suffix = NULL, *stem = NULL;
+    char *suffix = NULL, *stem = NULL, *output_md = NULL;
     lfm_sbuf markdown = {0};
     lfm_ocr_stream live = { .image = &image };
     int streaming = 0;
@@ -1225,20 +1229,44 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
         fprintf(stderr, "error: OCR requires a matching Qwen vision projector (--mmproj)\n");
         goto done;
     }
-    if (o->ocr_dir) {
-        const char *base = strrchr(o->images[0], '/');
-        base = base ? base + 1 : o->images[0];
+    if (o->ocr_dir || o->ocr_output_md) {
+        const char *input = o->images[0];
+        const char *base = strrchr(input, '/');
+        base = base ? base + 1 : input;
         const char *dot = strrchr(base, '.');
-        stem = dot && dot != base ? strndup(base, (size_t)(dot - base)) : strdup(base);
-        if (!stem || !*stem || !strcmp(stem, ".") || !strcmp(stem, "..")) {
+        const char *end = dot && dot != base ? dot : base + strlen(base);
+        if (end == base || !strcmp(base, ".") || !strcmp(base, "..")) {
             chat_load_bar_clear(progress);
-            fprintf(stderr, "error: cannot derive an OCR directory from the image filename\n");
+            fprintf(stderr, "error: cannot derive an OCR output path from the image filename\n");
             goto done;
         }
-        if (access(stem, F_OK) == 0) {
-            chat_load_bar_clear(progress);
-            fprintf(stderr, "error: OCR output directory '%s' already exists\n", stem);
-            goto done;
+        if (o->ocr_dir) {
+            stem = strndup(base, (size_t)(end - base));
+            if (!stem) {
+                fprintf(stderr, "error: cannot allocate OCR output path\n");
+                goto done;
+            }
+            if (access(stem, F_OK) == 0) {
+                chat_load_bar_clear(progress);
+                fprintf(stderr, "error: OCR output directory '%s' already exists\n", stem);
+                goto done;
+            }
+        }
+        if (o->ocr_output_md) {
+            const size_t len = (size_t)(end - input);
+            output_md = malloc(len + sizeof ".md");
+            if (!output_md) {
+                fprintf(stderr, "error: cannot allocate OCR output path\n");
+                goto done;
+            }
+            memcpy(output_md, input, len);
+            memcpy(output_md + len, ".md", sizeof ".md");
+            struct stat st;
+            if (lstat(output_md, &st) == 0) {
+                chat_load_bar_clear(progress);
+                fprintf(stderr, "error: OCR output file '%s' already exists\n", output_md);
+                goto done;
+            }
         }
     }
     if (lfm_image_load_file(o->images[0], &image)) {
@@ -1330,7 +1358,7 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
         if (lfm_tok_is_eos(tok, id)) break;
         char piece[256];
         int len = lfm_tok_decode(tok, id, 0, piece, sizeof piece);
-        if (len > 0 && (stem || !tty) && lfm_sbuf_append(&markdown, piece, (size_t)len)) {
+        if (len > 0 && (stem || output_md || !tty) && lfm_sbuf_append(&markdown, piece, (size_t)len)) {
             chat_load_bar_clear(progress);
             fprintf(stderr, "error: cannot buffer OCR output\n");
             goto done;
@@ -1360,15 +1388,22 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
         lfm_ocr_stream_finish(&live);
         streaming = 0;
     }
-    if ((stem || !tty) && lfm_ocr_write(markdown.data ? markdown.data : "", &image, stem)) {
+    const char *text = markdown.data ? markdown.data : "";
+    if ((stem || !tty) && lfm_ocr_write(text, &image, stem)) {
         fprintf(stderr, "error: cannot write OCR output\n");
         goto done;
     }
+    if (output_md && lfm_ocr_write_file(text, &image, output_md)) {
+        fprintf(stderr, "error: cannot write OCR output '%s': %s\n", output_md, strerror(errno));
+        goto done;
+    }
+    if (output_md) fprintf(stderr, "OCR output: %s\n", output_md);
     result = 0;
 done:
     chat_load_bar_clear(progress);
     lfm_sbuf_free(&markdown);
     free(stem);
+    free(output_md);
     free(logits);
     lfm_session_free(session);
     lfm_engine_free(engine);
