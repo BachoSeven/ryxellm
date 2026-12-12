@@ -328,27 +328,84 @@ class Proposal:
     cost: float
 
 
+def extend_text_lines(box: Box, window: Box, ink: list[Box], gap: int) -> tuple[Box, int]:
+    pieces = [
+        part for part in ink
+        if window.intersection(part) >= 0.90 * part.area
+        and part.width <= 0.30 * box.width and part.height <= box.height
+        and min(box.bottom, part.bottom) - max(box.top, part.top) >= 0.60 * part.height
+    ]
+    covered = [part for part in pieces if box.intersection(part) >= 0.90 * part.area]
+    result, count = box, 0
+    for side in (-1, 1):
+        near = covered.copy()
+        added: list[Box] = []
+        candidates = (part for part in pieces if
+                      (part.left < box.left if side < 0 else part.right > box.right)
+                      and box.intersection(part) < 0.90 * part.area)
+        for part in sorted(candidates, key=lambda item: -item.right if side < 0 else item.left):
+            for other in near:
+                separation = other.left - part.right if side < 0 else part.left - other.right
+                y_overlap = min(part.bottom, other.bottom) - max(part.top, other.top)
+                if (-min(part.width, other.width) < separation <= gap
+                        and y_overlap >= 0.40 * min(part.height, other.height)):
+                    added.append(part)
+                    near.append(part)
+                    break
+        if len(added) >= 2:
+            for part in added:
+                result = result.union(part)
+            count += len(added)
+    return result, count
+
+
+def complete_text_edges(box: Box, ink: list[Box], gap: int) -> Box:
+    left, right = box.left, box.right
+    for part in ink:
+        if not 0.15 * part.area <= box.intersection(part) < 0.90 * part.area:
+            continue
+        y_overlap = min(box.bottom, part.bottom) - max(box.top, part.top)
+        if (y_overlap < 0.80 * part.height or part.height > box.height
+                or part.width > 0.30 * box.width):
+            continue
+        if 0 < box.left - part.left <= gap:
+            left = min(left, part.left)
+        if 0 < part.right - box.right <= gap:
+            right = max(right, part.right)
+    return Box(left, box.top, right, box.bottom)
+
+
 def text_proposals(prior: Box, ink: list[Box], groups: list[Box],
-                   width: int, height: int) -> list[Proposal]:
+                   width: int, height: int, *, extend_lines: bool) -> list[Proposal]:
     window = prior.expand(round(min(0.05 * width, 0.23 * prior.width + 4)),
                           round(min(0.045 * height, 0.50 * prior.height + 4)), width, height)
     inside = group_around(prior, ink)
     expanded = group_around(window, ink)
     grouped = set(groups)
     options = dict.fromkeys([*groups, inside, expanded])
+    gap = max(6, round(0.012 * width))
+    line_bonus: dict[Box, float] = {}
+    if extend_lines and inside is not None:
+        line_box, support = extend_text_lines(inside, window, ink, gap)
+        if support:
+            options[line_box] = None
+            line_bonus[line_box] = min(0.12, 0.022 * support)
     # Preserve ink far enough inside the original box to belong to this region.
     trusted = [box for box in ink if prior.intersection(box) >= 0.90 * box.area]
     trusted_area = sum(box.area for box in trusted)
+    nearby = [part for part in ink if window.intersection(part) >= 0.90 * part.area] if extend_lines else []
     choices = [Proposal(prior, 0.54)]
-    for box in options:
-        if box is None or box == prior or window.intersection(box) < 0.75 * box.area:
+    for candidate in options:
+        if candidate is None or candidate == prior or window.intersection(candidate) < 0.75 * candidate.area:
             continue
+        box = complete_text_edges(candidate, nearby, gap) if nearby else candidate
         overlap = prior.iou(box)
         if overlap < 0.07 or not 0.25 <= box.area / prior.area <= 2.4:
             continue
         kept = sum(box.intersection(part) for part in trusted) / trusted_area if trusted_area else 1.0
-        source_cost = 0.04 if box not in grouped else 0.0
-        cost = 0.52 * (1 - overlap) + 0.16 * prior.displacement(box) + 0.24 * (1 - kept) + source_cost
+        source_cost = 0.04 if candidate not in grouped else 0.0
+        cost = (0.52 * (1 - overlap) + 0.16 * prior.displacement(box)
+                + 0.24 * (1 - kept) + source_cost - line_bonus.get(candidate, 0.0))
         choices.append(Proposal(box, cost))
     return [choices[0], *sorted(choices[1:], key=lambda choice: choice.cost)[:12]]
 
@@ -453,7 +510,8 @@ def align_flexible(regions: list[Region], ink: list[Box], groups: list[Box],
     priors = [transform.apply(region.box, width, height) for region in regions]
     options = [
         figure_proposals(prior, visuals, width, height) if region.label in VISUAL
-        else text_proposals(prior, ink, groups, width, height)
+        else text_proposals(prior, ink, groups, width, height,
+                            extend_lines=region.label in {"text", "title", "header", "footer"})
         for region, prior in zip(regions, priors, strict=True)
     ]
     links: list[list[tuple[int, int, int, tuple[int, int, int]]]] = [[] for _ in regions]
@@ -651,7 +709,7 @@ def main() -> int:
                 boxes = align(regions, ink, groups, width, height)
             else:
                 boxes = align_flexible(regions, ink, groups, width, height,
-                                       layout_weight=0.05 if args.method == "layout" else 0.0)
+                                       layout_weight=0.018 if args.method == "layout" else 0.0)
             aligned = overlay(page, boxes, labels)
             composite = cv2.hconcat([original, aligned])
             if args.steps:

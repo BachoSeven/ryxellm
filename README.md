@@ -156,9 +156,9 @@ page-wide scale and translation before matching individual boxes by overlap
 and squared edge displacement.
 Ghostty and Kitty show the final side-by-side comparison inline. Use `--steps`
 to include intermediate images or `--overlay-only` to view the original predictions.
-`--method edges` uses page-wide translation and penalizes new overlap during
-local alignment. `--method layout` also compares facing gaps and side
-alignment between directional neighbors and looks for formula rows beside
+`--method edges` uses page-wide translation, penalizes new overlap, and can
+extend text boxes along matching ink on the same line. `--method layout` also
+compares facing gaps and side alignment between directional neighbors and looks for formula rows beside
 corrected figures. The default method is `baseline`.
 `--output-dir` saves the selected PNGs, aligned Markdown, and updated crops.
 
