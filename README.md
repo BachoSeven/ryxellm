@@ -85,7 +85,7 @@ hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf \
   --local-dir ./models/liquidai-lfm3-vl-2b-gguf
 
 make                       # ./bin/lfmolith, ./tools/mkgguf (compiles src/gpu/cl/ SPIR-V if ocloc + Level Zero headers exist)
-make check                 # 14 C unit/reference/spec/vision/pool test suites + Python tests (needs no real model)
+make check                 # 15 C unit/reference/spec/vision/pool/kv-cache test suites + Python tests (needs no real model)
 make check-asan            # same under ASan + UBSan
 make bench                 # kernel micro-benchmarks + synthetic full-size model benchmark
 ```
@@ -267,17 +267,17 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full execution pipeline and archi
 
 | Path | Role |
 |---|---|
-| `src/core/` | GGUF v3 reader (`gguf.c`), model loader/plan/repacker (`model*.c`), AVX2/VNNI quant kernels (`quant*.c`, `quant_*.tmpl.inc`), `WAITPKG` thread pool (`pool.c`), engine/session/ops (`engine.c`, `session.c`, `ops_{mm,attn}.c`), DSpark, BPE tokenizer (`tok.c`), composable `gen_stream.c`, `arena.h`, `synth.c` |
+| `src/core/` | GGUF v3 reader (`gguf.c`), model loader/plan/repacker (`model*.c`), AVX2/VNNI quant kernels (`quant*.c`, `quant_*.tmpl.inc`), `WAITPKG` thread pool (`pool.c`), engine/session/ops (`engine.c`, `session.c`, `ops_{mm,attn}.c`), TurboQuant `--kv-tq4` (`kv_tq4.c`), global prefix-trie LRU disk cache `--kv-cache` (`kv_cache.c`), DSpark, BPE tokenizer (`tok.c`), composable `gen_stream.c`, `arena.h`, `synth.c` |
 | `src/models/` | Declarative `registry.{h,c}`, shared `common/{chat_base,gdn,moe_gpu,mtp_nextn}.c`, and per-model directories (`lfm/`, `gemma4/`, `qwen35/`, `inkling2/`, `qwen4/`) |
 | `src/gpu/` | Level Zero runtime (`gpu_core.c`, `gpu_dispatch*.c`) & OpenCL C kernels/templates (`src/gpu/cl/*.{cl,tmpl.cl}`, generated via `tools/gen_cl.py` into `build/gen/`) |
 | `src/vision/` | LFM3-VL and LightOnOCR vision encoders (`vision.c`, `vision_gpu.c`) & image loading via `stb_image.h` (`--mmproj`) |
 | `src/agent/` | Branching conversation `memtree.c` (`rewind`/`mem_read`/`mem_grep`) & modular workspace tools (`src/agent/tools/{tools,vfs,diff,parse,gemma4_dsl,read,write,edit,glob,grep,mem_tools}.c`) |
 | `src/ui/` | Isolated terminal UI components (`term.c`, `md.c`, `tool_card.c`, `streamer.c`, `slash.c`, `live_tui.c`, `chat.c`, `chat_worker.c`, `debug_ui.c`, `terminal_image.c`, `ocr_output.c`) |
 | `src/serve/` | OpenAI-compatible HTTP/SSE server (`serve.c`, `serve_http.c`, `serve_openai.c`) |
-| `src/cli/` | CLI entrypoint (`main.c`), declarative option/help table (`cli_opts.c`), benchmarks & debug harnesses (`cmd_bench.c`) |
+| `src/cli/` | CLI entrypoint (`main.c`), declarative option/help table (`cli_opts.c`), KV cache inspector (`cmd_cache.c`), benchmarks & debug harnesses (`cmd_bench.c`) |
 | `src/vendor/` | Vendored single-header libraries (`stb_ds.h`, `stb_image.h`, `json.h`) |
 | `tools/` | Kernel/stub codegen (`gen_cl.py`, `gen_gpu_stubs.py`), benchmark/plot scripts (`bench_compare.py`, `plot_tps.py`), and `llama.cpp` SYCL oracle verifier (`verify_sycl_oracle.py`) |
-| `tests/` | 14 C suites + Python tests (`test_layout`: 38, `test_pool`: 2,720, `test_quant`: 2,351,712, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,301, `test_serve`: 135, `test_spec`: 380, `test_vision`: 139,313, `test_qwen4`: 341, Python: 3) |
+| `tests/` | 15 C suites + Python tests (`test_layout`: 38, `test_pool`: 2,720, `test_quant`: 2,353,684, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,824, `test_kv_cache`: 632, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,301, `test_serve`: 135, `test_spec`: 380, `test_vision`: 139,313, `test_qwen4`: 355, Python: 3) |
 
 ## Contributing
 
