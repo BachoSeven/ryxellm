@@ -173,12 +173,13 @@ static void print_trie_children(cache_tree_printer *tp, uint64_t model_fp, uint3
         fmt_bytes(e->file_bytes, sz, sizeof(sz));
         fmt_age(tp->now_ns, e->last_used_ns, age, sizeof(age));
         uint32_t ntok = e->pos_end > e->pos_start ? (e->pos_end - e->pos_start) : 0;
-        int mlen = snprintf(meta, sizeof(meta), "[%u..%u] (%u tok) · %s · %s",
-                            e->pos_start, e->pos_end, ntok, sz, age);
+        uint32_t disp_end = e->pos_end > e->pos_start ? (e->pos_end - 1u) : e->pos_start;
+        int mlen = snprintf(meta, sizeof(meta), "[%u..%u] %ut · %s · %s",
+                            e->pos_start, disp_end, ntok, sz, age);
 
-        printf("  %s%s%s%s%s%s[%u..%u]%s %s(%u tok) · %s · %s%s",
+        printf("  %s%s%s%s%s[%u..%u]%s %s%ut · %s · %s%s",
                tp->pal.tree, prefix, branch, tp->pal.reset,
-               tp->pal.bold, "", e->pos_start, e->pos_end, tp->pal.reset,
+               tp->pal.bold, e->pos_start, disp_end, tp->pal.reset,
                tp->pal.dim, ntok, sz, age, tp->pal.reset);
 
         if (e->preview[0]) {
@@ -193,18 +194,23 @@ static void print_trie_children(cache_tree_printer *tp, uint64_t model_fp, uint3
         putchar('\n');
 
         char next_prefix[512];
-        snprintf(next_prefix, sizeof(next_prefix), "%s%s", prefix,
-                 is_last ? "   " : "\xE2\x94\x82  "); /* │   */
-        print_trie_children(tp, model_fp, kv_fmt, e->node_hash, next_prefix, prefix_cols + 3);
+        size_t plen = strlen(prefix);
+        const char *ext = is_last ? "   " : "\xE2\x94\x82  "; /* │   */
+        size_t elen = strlen(ext);
+        if (plen + elen < sizeof(next_prefix)) {
+            memcpy(next_prefix, prefix, plen);
+            memcpy(next_prefix + plen, ext, elen + 1);
+            print_trie_children(tp, model_fp, kv_fmt, e->node_hash, next_prefix, prefix_cols + 3);
+        }
     }
 }
 
 static void usage_cache(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith cache [list|clear] [options]\n\n"
+        "Usage: lfmolith cache [list|ls|clear] [options]\n\n"
         "Inspect or clear the global on-disk Prefix-Trie LRU KV cache.\n\n"
         "Subcommands:\n"
-        "  list                  Show cached models, trie branches, sizes, and previews (default)\n"
+        "  list, ls              Show cached models, trie branches, sizes, and previews (default)\n"
         "  clear                 Delete all cached KV nodes and reset the manifest\n\n"
         "Options:\n"
         "      --kv-cache-dir PATH   Override KV cache directory (default ~/.cache/lfmolith/kv)\n"
@@ -221,7 +227,9 @@ int cmd_cache(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         if (is_help(a)) { usage_cache(stdout); return 0; }
-        if (!strcmp(a, "list") || !strcmp(a, "clear")) {
+        if (!strcmp(a, "list") || !strcmp(a, "ls")) {
+            sub = "list";
+        } else if (!strcmp(a, "clear")) {
             sub = a;
         } else if (!strcmp(a, "--kv-cache-dir") && i + 1 < argc) {
             dir_override = argv[++i];
