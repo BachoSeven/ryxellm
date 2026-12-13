@@ -89,7 +89,7 @@ static void make_tc3(tool_call *tc, const char *fn,
 
 static void test_exec_read_file(void) {
     tool_call tc = {0};
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "start_line", "1", "end_line", "5");
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "1", "end_line", "5");
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
@@ -103,8 +103,8 @@ static void test_exec_read_file(void) {
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "error") != NULL);
 
-    /* end_line omitted on file with >20 lines (src/agent/tools.h has 79 lines) */
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "start_line", "1", NULL, NULL);
+    /* end_line omitted on file with >20 lines (src/agent/tools/tools.h has 79 lines) */
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "1", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strncmp(out, "1: ", 3) == 0);
@@ -113,7 +113,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "Use offset=22") != NULL);
     CHECK(strstr(out, "Showing lines 1-21") != NULL);
 
-    make_tc3(&tc, "read", "path", "./src/agent/tools.h", "offset", "4", "limit", "2");
+    make_tc3(&tc, "read", "path", "./src/agent/tools/tools.h", "offset", "4", "limit", "2");
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(!strncmp(out, "4: ", 3) && strstr(out, "\n5: ") && !strstr(out, "\n6: "));
     CHECK(strstr(out, "Use offset=6") != NULL);
@@ -122,21 +122,21 @@ static void test_exec_read_file(void) {
     make_tc3(&tc, "read", "path", "/etc/passwd", NULL, NULL, NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
 
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "offset", "1", "limit", "100");
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "offset", "1", "limit", "100");
     char page[185];
     CHECK(tools_execute(&tc, page, sizeof page) == 0);
     CHECK(!strncmp(page, "1: /*", 5) && !strstr(page, "\n2: ") && strstr(page, "Use offset=2"));
 
     /* end_line = -1 reads whole file (both with start_line omitted and start_line = 1) */
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "end_line", "-1", NULL, NULL);
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "end_line", "-1", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strncmp(out, "1: ", 3) == 0);
     CHECK(strstr(out, "\n79: #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative start_line and end_line: last 5 lines (-5..-1) of 79-line src/agent/tools.h -> lines 75..79 */
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "start_line", "-5", "end_line", "-1");
+    /* Negative start_line and end_line: last 5 lines (-5..-1) of 79-line src/agent/tools/tools.h -> lines 75..79 */
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "\n74:") == NULL);
@@ -145,7 +145,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "total lines") == NULL);
 
     /* Negative slice excluding last line (-5..-2) -> lines 75..78 with has_more notice */
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "start_line", "-5", "end_line", "-2");
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strncmp(out, "75: ", 4) == 0);
@@ -154,7 +154,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "lines 75-78 of 79") != NULL);
 
     /* Negative start_line with omitted end_line (-4 -> 76..79) */
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "start_line", "-4", NULL, NULL);
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "\n75:") == NULL);
@@ -162,14 +162,14 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "\n79: #endif") != NULL);
 
     /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..79) */
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "start_line", "-100", "end_line", "-1");
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strncmp(out, "1: ", 3) == 0);
     CHECK(strstr(out, "\n79: #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", "start_line", "-2", "end_line", "-5");
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-2", "end_line", "-5");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "empty range") != NULL);
@@ -221,7 +221,7 @@ static void test_exec_glob(void) {
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "src/agent/tools.h") != NULL);
+    CHECK(strstr(out, "src/agent/tools/tools.h") != NULL);
     CHECK(strstr(out, "src/core/quant.h") != NULL);
 
     /* VCS ignore test: test binaries in tests/ are git-ignored */
@@ -260,7 +260,7 @@ static void test_exec_grep(void) {
 
     char out[4096] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "src/agent/tools.h:") != NULL);
+    CHECK(strstr(out, "src/agent/tools/tools.h:") != NULL);
     CHECK(strstr(out, "tools_read_schema") != NULL);
 
     /* Regex test: outline markdown headers with ^#+ */
@@ -722,7 +722,7 @@ static void test_schema_flags_and_gating(void) {
 
     /* Gating: read fails when LFM_TOOLS_READ is off */
     tools_set_flags(LFM_TOOLS_WRITE);
-    make_tc3(&tc, "read", "path", "src/agent/tools.h", NULL, NULL, NULL, NULL);
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", NULL, NULL, NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "disabled") != NULL);
 

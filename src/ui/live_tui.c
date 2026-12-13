@@ -1,0 +1,1067 @@
+#define _GNU_SOURCE
+#include "ui_int.h"
+#include "arch_profile.h"
+#include "vendor/stb_ds.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+static void chat_block_free(chat_block *b) {
+    if (!b) return;
+    switch (b->type) {
+    case BLK_USER:   free(b->u.user.text); break;
+    case BLK_THINK:
+        free(b->u.think.text);
+        free(b->u.think.src);
+        break;
+    case BLK_TOOL:
+        tool_call_free(&b->u.tool.tc);
+        tool_renderer_free(&b->u.tool.tr);
+        free(b->u.tool.resp);
+        break;
+    case BLK_TEXT:
+        free(b->u.text.text);
+        free(b->u.text.src);
+        break;
+    case BLK_NOTICE: free(b->u.notice.text); break;
+    case BLK_STATS:  break;
+    case BLK_DIFF:   tools_vfs_diff_items_free(b->u.diff.items, b->u.diff.n_items); break;
+    }
+    memset(b, 0, sizeof *b);
+}
+
+void chat_log_clear(chat_log *log) {
+    if (!log) return;
+    for (int i = 0; i < log->n_blocks; i++) chat_block_free(&log->blocks[i]);
+    log->n_blocks = 0;
+    log->n_turns = 0;
+}
+
+void chat_log_free(chat_log *log) {
+    if (!log) return;
+    chat_log_clear(log);
+    free(log->blocks);
+    free(log->turn_starts);
+    memset(log, 0, sizeof *log);
+}
+
+void chat_log_truncate(chat_log *log, int n_blocks) {
+    if (!log || n_blocks < 0 || n_blocks >= log->n_blocks) return;
+    for (int i = n_blocks; i < log->n_blocks; i++) chat_block_free(&log->blocks[i]);
+    log->n_blocks = n_blocks;
+}
+
+void chat_log_push_turn(chat_log *log, int start_idx) {
+    if (!log) return;
+    LFM_DA_RESERVE(log->turn_starts, log->cap_turns, log->n_turns + 1);
+    if (log->n_turns < log->cap_turns) log->turn_starts[log->n_turns++] = start_idx;
+}
+
+static chat_block *chat_log_alloc_block(chat_log *log, chat_block_type type) {
+    if (!log) return NULL;
+    LFM_DA_RESERVE(log->blocks, log->cap_blocks, log->n_blocks + 1);
+    if (log->n_blocks >= log->cap_blocks) return NULL;
+    chat_block *b = &log->blocks[log->n_blocks++];
+    memset(b, 0, sizeof *b);
+    b->type = type;
+    return b;
+}
+
+void log_add_user(chat_log *log, const char *text) {
+    chat_block *b = chat_log_alloc_block(log, BLK_USER);
+    if (b) b->u.user.text = text ? strdup(text) : strdup("");
+}
+
+static void log_add_think_src(chat_log *log, const char *text, const uint8_t *src, int len, double duration) {
+    chat_block *b = chat_log_alloc_block(log, BLK_THINK);
+    if (!b) return;
+    b->u.think.text = malloc((size_t)len + 1);
+    if (b->u.think.text) {
+        if (len > 0 && text) memcpy(b->u.think.text, text, (size_t)len);
+        b->u.think.text[len] = 0;
+        b->u.think.len = len;
+        b->u.think.cap = len + 1;
+    }
+    if (src && len > 0) {
+        b->u.think.src = malloc((size_t)len);
+        if (b->u.think.src) memcpy(b->u.think.src, src, (size_t)len);
+    }
+    b->u.think.duration = duration;
+}
+
+void log_add_think(chat_log *log, const char *text, int len, double duration) {
+    log_add_think_src(log, text, NULL, len, duration);
+}
+
+static chat_block *log_add_tool(chat_log *log, int in_flight) {
+    chat_block *b = chat_log_alloc_block(log, BLK_TOOL);
+    if (b) b->u.tool.in_flight = in_flight;
+    return b;
+}
+
+static int is_all_whitespace(const char *s, int len) {
+    for (int i = 0; i < len; i++) {
+        if (!isspace((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+static void log_add_text_src_arr(chat_log *log, const char *text, const uint8_t *src_arr, spec_src_t fill_src, int len) {
+    if (!log || len <= 0) return;
+    int need_src = (src_arr != NULL || fill_src != SPEC_SRC_NONE);
+    chat_block *b = (log->n_blocks > 0 && log->blocks[log->n_blocks - 1].type == BLK_TEXT)
+                  ? &log->blocks[log->n_blocks - 1]
+                  : chat_log_alloc_block(log, BLK_TEXT);
+    if (!b) return;
+    if (b->u.text.len + len + 1 > b->u.text.cap) {
+        int ncap = b->u.text.cap ? b->u.text.cap * 2 : (len + 64);
+        while (ncap < b->u.text.len + len + 1) ncap *= 2;
+        char *nb = realloc(b->u.text.text, (size_t)ncap);
+        if (!nb) return;
+        b->u.text.text = nb;
+        if (b->u.text.src) {
+            uint8_t *ns = realloc(b->u.text.src, (size_t)ncap);
+            if (ns) b->u.text.src = ns;
+        }
+        b->u.text.cap = ncap;
+    }
+    if (!b->u.text.src && need_src) {
+        b->u.text.src = malloc((size_t)b->u.text.cap);
+        if (b->u.text.src && b->u.text.len > 0) memset(b->u.text.src, SPEC_SRC_NONE, (size_t)b->u.text.len);
+    }
+    memcpy(b->u.text.text + b->u.text.len, text, (size_t)len);
+    if (b->u.text.src) {
+        if (src_arr) memcpy(b->u.text.src + b->u.text.len, src_arr, (size_t)len);
+        else memset(b->u.text.src + b->u.text.len, (uint8_t)fill_src, (size_t)len);
+    }
+    b->u.text.len += len;
+    b->u.text.text[b->u.text.len] = 0;
+}
+
+static void log_add_text(chat_log *log, const char *text, int len) {
+    log_add_text_src_arr(log, text, NULL, SPEC_SRC_NONE, len);
+}
+
+static void log_mark_recent_buf(uint8_t **src_p, int len, int cap, int n_bytes, spec_src_t src) {
+    if (len <= 0 || n_bytes <= 0) return;
+    if (!*src_p) {
+        if (cap <= 0) return;
+        *src_p = malloc((size_t)cap);
+        if (!*src_p) return;
+        memset(*src_p, SPEC_SRC_NONE, (size_t)len);
+    }
+    int start = len - n_bytes;
+    if (start < 0) start = 0;
+    for (int i = start; i < len; i++) {
+        if ((*src_p)[i] == SPEC_SRC_NONE) (*src_p)[i] = (uint8_t)src;
+    }
+}
+
+static void log_mark_recent_src(chat_log *log, int n_bytes, spec_src_t src) {
+    if (!log || log->n_blocks <= 0 || n_bytes <= 0) return;
+    int rem = n_bytes;
+    for (int idx = log->n_blocks - 1; idx >= 0 && rem > 0; idx--) {
+        chat_block *b = &log->blocks[idx];
+        if (b->type == BLK_TEXT) {
+            int take = rem < b->u.text.len ? rem : b->u.text.len;
+            log_mark_recent_buf(&b->u.text.src, b->u.text.len, b->u.text.cap, take, src);
+            rem -= take;
+        } else if (b->type == BLK_THINK) {
+            int take = rem < b->u.think.len ? rem : b->u.think.len;
+            log_mark_recent_buf(&b->u.think.src, b->u.think.len, b->u.think.len + 1, take, src);
+            rem -= take;
+        } else {
+            break;
+        }
+    }
+}
+
+void log_add_notice(chat_log *log, const char *text, int dim) {
+    if (!log || !text) return;
+    chat_block *b = chat_log_alloc_block(log, BLK_NOTICE);
+    if (b) {
+        b->u.notice.text = strdup(text);
+        b->u.notice.dim = dim;
+    }
+}
+
+void log_add_stats(chat_log *log, int pp_toks, double pp_speed, int gen_toks, double tg_speed,
+                   int spec_draft, int spec_accept, int mtp_draft, int mtp_accept,
+                   int ctx_pos, int max_ctx) {
+    chat_block *b = chat_log_alloc_block(log, BLK_STATS);
+    if (!b) return;
+    b->u.stats.pp_toks = pp_toks; b->u.stats.pp_speed = pp_speed;
+    b->u.stats.gen_toks = gen_toks; b->u.stats.tg_speed = tg_speed;
+    b->u.stats.spec_draft = spec_draft; b->u.stats.spec_accept = spec_accept;
+    b->u.stats.mtp_draft = mtp_draft; b->u.stats.mtp_accept = mtp_accept;
+    b->u.stats.ctx_pos = ctx_pos; b->u.stats.max_ctx = max_ctx;
+}
+
+void log_add_diff(chat_log *log, tools_vfs_diff_item *items, int n_items) {
+    if (!log || !items || n_items <= 0) {
+        tools_vfs_diff_items_free(items, n_items);
+        return;
+    }
+    chat_block *b = chat_log_alloc_block(log, BLK_DIFF);
+    if (!b) { tools_vfs_diff_items_free(items, n_items); return; }
+    b->u.diff.items = items;
+    b->u.diff.n_items = n_items;
+}
+
+void live_footer_render(const live_footer *lf, chat_streamer *st) {
+    if (!lf || !st || !st->tty || lf->type == FOOTER_NONE) return;
+    st->stopping = lf->stopping;
+    if (lf->type == FOOTER_PP) {
+        st->pp_est_tps = lf->u.pp.est_tps;
+        streamer_draw_pp_progress_ex(st, lf->u.pp.cur, lf->u.pp.total, lf->u.pp.t0,
+                                     lf->u.pp.ctx_pos, lf->u.pp.max_ctx,
+                                     lf->u.pp.chunk_off, lf->u.pp.chunk_n,
+                                     lf->u.pp.cur_layer, lf->u.pp.n_layers,
+                                     lf->u.pp.chunk_t0);
+        return;
+    }
+    st->pp_toks = lf->u.gen.pp_toks;
+    st->pp_speed = lf->u.gen.pp_speed;
+    st->t_start = lf->u.gen.t_start;
+    st->spec_draft = lf->u.gen.spec_draft;
+    st->spec_accept = lf->u.gen.spec_accept;
+    st->mtp_draft = lf->u.gen.mtp_draft;
+    st->mtp_accept = lf->u.gen.mtp_accept;
+    st->ctx = lf->u.gen.max_ctx;
+    streamer_draw_footer_ex(st, lf->u.gen.gen, lf->u.gen.on_cur_line);
+}
+
+static void chat_emit_token_text(chat_streamer *st, chat_log *log, const char *buf, int bl,
+                                 int in_tool_call, int n_pending_tools, spec_src_t src) {
+    if (bl <= 0) return;
+    int was_in_think = st->in_think;
+    int has_text_cb = (st->on_text_cb != NULL || st->on_text_src_cb != NULL);
+    int skip_ws = (!st->in_think && !in_tool_call && n_pending_tools > 0 && is_all_whitespace(buf, bl));
+    if (!skip_ws) {
+        if (!has_text_cb && !was_in_think && !in_tool_call) {
+            log_add_text_src_arr(log, buf, NULL, src, bl);
+        }
+        streamer_write_ex(st, buf, bl, src);
+        if (!has_text_cb && was_in_think && !st->in_think && !in_tool_call) {
+            const char *tclose = streamer_think_close(st);
+            size_t tclose_len = strlen(tclose);
+            const char *ct = strstr(buf, tclose);
+            const char *after = ct ? (ct + tclose_len) : NULL;
+            if (!after) {
+                const char *gt = memchr(buf, '>', (size_t)bl);
+                if (gt) after = gt + 1;
+            }
+            if (after && after < buf + bl) {
+                log_add_text_src_arr(log, after, NULL, src, (int)(buf + bl - after));
+            }
+        }
+        if (*streamer_global_sync_depth() == 0) fflush(stdout);
+    }
+}
+
+static double chat_estimate_pp_tps(const chat_state *cs, int total_toks, int ctx_pos) {
+    if (!cs || !cs->m) return 0.0;
+    double base = lfm_estimate_pp_tps(cs->m, cs->e, total_toks, ctx_pos);
+    double sc = cs->pp_speed_scale > 0.0 ? cs->pp_speed_scale : 1.0;
+    return base * sc;
+}
+
+void chat_update_pp_calibration(chat_state *cs, int toks, int ctx_pos, double dt) {
+    if (!cs || !cs->m || toks < 4 || dt <= 0.002) return;
+    double measured = (double)toks / dt;
+    double pred = lfm_estimate_pp_tps(cs->m, cs->e, toks, ctx_pos);
+    if (pred <= 0.0) return;
+    double ratio = measured / pred;
+    if (ratio < 0.05) ratio = 0.05;
+    if (ratio > 20.0) ratio = 20.0;
+    double w = (toks >= 64) ? 0.65 : ((double)toks / 100.0);
+    if (w < 0.2) w = 0.2;
+    if (cs->pp_speed_scale <= 0.0) cs->pp_speed_scale = 1.0;
+    cs->pp_speed_scale = (1.0 - w) * cs->pp_speed_scale + w * ratio;
+}
+
+static int ui_get_pos(const void *p) { return p ? *(const int *)p : 0; }
+
+void chat_push_tokens(chat_state *cs, const int32_t *toks, int n) {
+    if (!cs || !toks || n <= 0) return;
+    LFM_DA_RESERVE(cs->tok_hist, cs->tok_hist_cap, cs->tok_hist_len + n);
+    if (cs->tok_hist && cs->tok_hist_len + n <= cs->tok_hist_cap) {
+        memcpy(cs->tok_hist + cs->tok_hist_len, toks, sizeof(int32_t) * (size_t)n);
+        cs->tok_hist_len += n;
+    }
+}
+
+void chat_push_token(chat_state *cs, int32_t tok) {
+    chat_push_tokens(cs, &tok, 1);
+}
+
+static void fmt_commas_long(long v, char *buf, size_t cap) {
+    char raw[32];
+    snprintf(raw, sizeof raw, "%ld", v);
+    int len = (int)strlen(raw), neg = (raw[0] == '-'), digits = neg ? len - 1 : len, out = 0;
+    if (neg && out + 1 < (int)cap) buf[out++] = '-';
+    const char *p = raw + (neg ? 1 : 0);
+    for (int i = 0; i < digits && out + 2 < (int)cap; i++) {
+        if (i > 0 && ((digits - i) % 3) == 0) buf[out++] = ',';
+        buf[out++] = p[i];
+    }
+    buf[out] = 0;
+}
+
+static void utf8_trunc_cols(const char *s, int max_cols, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!s || max_cols <= 0) { out[0] = 0; return; }
+    int vis = utf8_visible_cols(s, (int)strlen(s));
+    if (vis <= max_cols) { snprintf(out, cap, "%s", s); return; }
+    int keep = max_cols > 1 ? max_cols - 1 : 1;
+    int i = 0, cols = 0, len = (int)strlen(s);
+    while (i < len && cols < keep) {
+        int cl = utf8_char_len((unsigned char)s[i]);
+        if (i + cl > len) cl = len - i;
+        i += cl;
+        cols++;
+    }
+    size_t n = (size_t)i;
+    if (n + 4 > cap) n = cap > 4 ? cap - 4 : 0;
+    if (n > 0) memcpy(out, s, n);
+    if (max_cols > 1 && n + 3 < cap) {
+        out[n++] = (char)0xe2; out[n++] = (char)0x80; out[n++] = (char)0xa6;
+    }
+    out[n] = 0;
+}
+
+static void card_print_row(int inner_w, const char *k1, const char *v1, const char *k2, const char *v2) {
+    int left_w = inner_w / 2, right_w = inner_w - left_w;
+    int kv1_w = left_w - 12, kv2_w = right_w - 10;
+    if (kv1_w < 6) kv1_w = 6;
+    if (kv2_w < 6) kv2_w = 6;
+    char fv1[128], fv2[128];
+    utf8_trunc_cols(v1, kv1_w, fv1, sizeof fv1);
+    utf8_trunc_cols(v2, kv2_w, fv2, sizeof fv2);
+    int pad1 = left_w - 10 - utf8_visible_cols(fv1, (int)strlen(fv1));
+    int pad2 = right_w - 9 - utf8_visible_cols(fv2, (int)strlen(fv2));
+    if (pad1 < 1) pad1 = 1;
+    if (pad2 < 1) pad2 = 1;
+    fprintf(stdout, "\033[2m│\033[0m \033[2m%-8s\033[0m %s%*s\033[2m%-8s\033[0m %s%*s\033[2m│\033[0m\n",
+            k1, fv1, pad1, "", k2, fv2, pad2, "");
+}
+
+void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat_renderer *r,
+                             const char *model_path, int ctx, float temp, float topp,
+                             int topk, float repeat_penalty, int cols) {
+    if (!r || !r->tty || !m) return;
+    int bw = (cols >= 76) ? 76 : (cols >= 58 ? cols : 58);
+    int inner_w = bw - 2;
+
+    const char *base = model_path ? strrchr(model_path, '/') : NULL;
+    const char *mfile = (base && base[1]) ? (base + 1) : (model_path ? model_path : "model");
+    char stem[96];
+    snprintf(stem, sizeof stem, "%s", mfile);
+    size_t slen = strlen(stem);
+    if (slen > 5 && !strcasecmp(stem + slen - 5, ".gguf")) stem[slen - 5] = 0;
+
+    const char *aname = lfm_arch_profile_for(m)->name;
+    double gib = (double)lfm_model_weight_bytes(m) / (1024.0 * 1024.0 * 1024.0);
+    char meta[48];
+    snprintf(meta, sizeof meta, "(%s, %.1f GiB)", aname, gib);
+
+    int max_name = inner_w - 16 - (int)strlen(meta);
+    if (max_name < 10) max_name = 10;
+    char short_stem[96];
+    utf8_trunc_cols(stem, max_name, short_stem, sizeof short_stem);
+
+    char hdr_plain[192];
+    snprintf(hdr_plain, sizeof hdr_plain, "─ lfmolith · %s %s ", short_stem, meta);
+    int hdr_cols = utf8_visible_cols(hdr_plain, (int)strlen(hdr_plain));
+    fputs("\033[2m╭─\033[0m \033[1mlfmolith\033[0m · ", stdout);
+    fprintf(stdout, "\033[1m%s\033[0m \033[2m%s ", short_stem, meta);
+    for (int i = hdr_cols; i < inner_w; i++) fputs("─", stdout);
+    fputs("╮\033[0m\n", stdout);
+
+    char ctx_num[32], eng_buf[64], ctx_buf[48], samp_buf[64], pen_buf[64], sess_buf[64], disp_buf[64], th_buf[32];
+    fmt_commas_long(ctx, ctx_num, sizeof ctx_num);
+    snprintf(ctx_buf, sizeof ctx_buf, "%s tok", ctx_num);
+    snprintf(samp_buf, sizeof samp_buf, "temp %g · top-p %g", temp, topp);
+    snprintf(pen_buf, sizeof pen_buf, "top-k %d · rep %g", topk, repeat_penalty);
+    lfm_think_format_short(&r->think_cfg, r->fmt ? r->fmt->style : LFM_CHAT_CHATML, th_buf, sizeof th_buf);
+    char tools_buf[96] = "";
+    if (r->has_tools) {
+        int tp = 0, first = 1;
+        tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, " · tools: ");
+        if (r->has_tools & LFM_TOOLS_READ)  { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%sread", first ? "" : ","); first = 0; }
+        if (r->has_tools & LFM_TOOLS_WRITE) { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%swrite", first ? "" : ","); first = 0; }
+        if (r->has_tools & LFM_TOOLS_MEMTREE) {
+            char max_buf[24] = "";
+            if (r->memtree_max_ctx > 0) {
+                if (r->memtree_max_ctx >= 1024 && (r->memtree_max_ctx % 1024) == 0)
+                    snprintf(max_buf, sizeof max_buf, "<=%dk", r->memtree_max_ctx / 1024);
+                else
+                    snprintf(max_buf, sizeof max_buf, "<=%d", r->memtree_max_ctx);
+            }
+            if (r->memtree_mode != LFM_MEMTREE_MODE_NORMAL && max_buf[0]) {
+                tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree(%s, %s)",
+                               first ? "" : ",", memtree_mode_name((lfm_memtree_mode)r->memtree_mode), max_buf);
+            } else if (r->memtree_mode != LFM_MEMTREE_MODE_NORMAL) {
+                tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree(%s)",
+                               first ? "" : ",", memtree_mode_name((lfm_memtree_mode)r->memtree_mode));
+            } else if (max_buf[0]) {
+                tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree(%s)",
+                               first ? "" : ",", max_buf);
+            } else {
+                tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree", first ? "" : ",");
+            }
+        }
+    }
+    snprintf(sess_buf, sizeof sess_buf, "think %s%s", th_buf, tools_buf);
+    snprintf(disp_buf, sizeof disp_buf, "%s%s", display_mode_name(r->mode), r->has_vision ? " · vis" : "");
+
+    char mtp_buf[64], ngram_buf[64];
+    if (r->dspark) snprintf(mtp_buf, sizeof mtp_buf, "on (k=%d)", r->mtp_draft);
+    else if (r->mtp) snprintf(mtp_buf, sizeof mtp_buf, "on (k=%d, p_min=%g)", r->mtp_draft, r->mtp_p_min);
+    else snprintf(mtp_buf, sizeof mtp_buf, "off");
+
+    if (r->ngram) snprintf(ngram_buf, sizeof ngram_buf, "on (n=%d, d=%d)", r->ngram_n, r->ngram_draft);
+    else snprintf(ngram_buf, sizeof ngram_buf, "off");
+
+    const char *kern = e ? lfm_engine_kernel(e) : "cpu";
+    int nthr = e ? lfm_engine_threads(e) : 1;
+    snprintf(eng_buf, sizeof eng_buf, "%s · %d thr", kern, nthr);
+
+    card_print_row(inner_w, "Engine", eng_buf, "Context", ctx_buf);
+    card_print_row(inner_w, "Sampling", samp_buf, "Penalty", pen_buf);
+    card_print_row(inner_w, "Session", sess_buf, "Display", disp_buf);
+    const char *spec_lbl = (r->dspark || (r->has_dspark_avail && !r->has_mtp_avail)) ? "DSpark" : "MTP";
+    card_print_row(inner_w, spec_lbl, mtp_buf, "N-gram", ngram_buf);
+
+    fputs("\033[2m╰", stdout);
+    for (int i = 0; i < inner_w; i++) fputs("─", stdout);
+    fputs("╯\033[0m\n", stdout);
+
+    int is_ink = (r->fmt && r->fmt->style == LFM_CHAT_INKLING2);
+    size_t n_cmds = 0;
+    const slash_cmd_t *cmds = chat_slash_cmds(&n_cmds);
+    for (size_t i = 0; i < n_cmds; i++) {
+        if (!cmds[i].card_sig) continue;
+        if (!slash_vis_ok(cmds[i].vis, is_ink, r->has_dspark_avail, r->has_mtp_avail,
+                          r->has_tools, r->has_vision)) continue;
+        cmd_print_row(cmds[i].card_sig, cmds[i].card_desc, cmds[i].card_key);
+    }
+    if (!is_ink)
+        cmd_print_row("/think [val]", "Show/set max think tokens (off|on|N)", NULL);
+}
+
+static void chat_streamer_write_src_runs(chat_streamer *st, const char *text, const uint8_t *src, int len) {
+    if (!text || len <= 0) return;
+    if (!src || !st->display_spec) { streamer_write(st, text, len); return; }
+    int i = 0;
+    while (i < len) {
+        uint8_t cur = src[i];
+        int j = i + 1;
+        while (j < len && src[j] == cur) j++;
+        streamer_write_ex(st, text + i, j - i, (spec_src_t)cur);
+        i = j;
+    }
+}
+
+static void chat_replay_text_block(chat_renderer *r, int cols, const char *text, const uint8_t *src, int len) {
+    chat_streamer st_r;
+    streamer_init(&st_r, stdout, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
+    if (r && r->fmt) streamer_set_think_tags(&st_r, r->fmt->think_open, r->fmt->think_close);
+    st_r.disp_mode = r->mode;
+    st_r.cols = cols;
+    st_r.is_light = r->is_light;
+    st_r.display_spec = r->display_spec;
+    st_r.lt = &r->lines;
+    if (text) chat_streamer_write_src_runs(&st_r, text, src, len);
+    streamer_finish(&st_r);
+}
+
+void chat_emit_notice(chat_state *cs, const char *msg, int dim, int record_in_log) {
+    if (!cs || !msg) return;
+    if (record_in_log) log_add_notice(&cs->log, msg, dim);
+    if (cs->r.tty) {
+        if (dim) fprintf(stderr, "\033[2m%s\033[0m\n", msg);
+        else fprintf(stderr, "%s\n", msg);
+        line_tracker_add_text(&cs->r.lines, msg, 0, cs->r.cols);
+        cs->r.conv_lines = line_tracker_phys_rows(&cs->r.lines, cs->r.cols);
+    }
+}
+
+chat_block *chat_log_active_tool(chat_log *log) {
+    if (!log || log->n_blocks <= 0) return NULL;
+    chat_block *tail = &log->blocks[log->n_blocks - 1];
+    return (tail->type == BLK_TOOL && tail->u.tool.in_flight) ? tail : NULL;
+}
+
+static void on_log_think_finish_src(void *user, const char *think_text, const uint8_t *think_src, int len, double duration) {
+    log_add_think_src((chat_log *)user, think_text, think_src, len, duration);
+}
+
+static void on_log_text_src_append(void *user, const char *text, const uint8_t *src, int len) {
+    log_add_text_src_arr((chat_log *)user, text, src, SPEC_SRC_NONE, len);
+}
+
+void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
+    if (!cs || !cs->r.tty) return;
+    chat_renderer *r = &cs->r;
+    if (r->raw || r->st.raw) return;
+
+    int prev_cols = r->cols > 0 ? r->cols : 80;
+    int cols = streamer_get_terminal_cols();
+    if (cols < 10) cols = 80;
+    r->cols = cols;
+    int term_rows = streamer_get_terminal_rows();
+
+    int active_rows = 0, cur_line_extra = 0;
+    if (ui && ui->in_gen_phase) {
+        if (r->st.in_think && !r->st.raw) active_rows = r->st.think_rendered_lines;
+        else if (ui->in_tool_call && !r->st.raw) {
+            chat_block *ab = chat_log_active_tool(&cs->log);
+            if (ab) active_rows = ab->u.tool.tr.rendered_lines;
+        } else if (r->st.col > 0 && cols > 0) cur_line_extra = (r->st.col - 1) / cols;
+    }
+    int active_prev_rows = active_rows;
+    if (cols != prev_cols && active_rows > 0 && cols < prev_cols) {
+        active_rows = (active_rows * prev_cols + cols - 1) / cols;
+    }
+
+    int phys_lines = line_tracker_phys_rows(&r->lines, cols) + r->extra_up + active_rows + cur_line_extra;
+    int prev_phys_lines = line_tracker_phys_rows(&r->lines, prev_cols) + r->extra_up + active_prev_rows;
+    r->extra_up = 0;
+    if (term_rows > 1 && (phys_lines >= term_rows - 1 || prev_phys_lines >= term_rows - 1)) {
+        r->scrolled_viewport = 1;
+    }
+
+    int tail_text_idx = -1;
+    if (ui && ui->in_gen_phase && !r->st.in_think && !ui->in_tool_call &&
+        cs->log.n_blocks > ui->turn_block0 &&
+        cs->log.blocks[cs->log.n_blocks - 1].type == BLK_TEXT) {
+        tail_text_idx = cs->log.n_blocks - 1;
+    }
+
+    term_sync_begin(stdout, r->sync_output);
+    streamer_clear_for_redraw(stdout, phys_lines, r->scrolled_viewport);
+    line_tracker_reset(&r->lines);
+
+    chat_block *active_tool = (ui && ui->in_gen_phase && ui->in_tool_call && !r->st.raw)
+                              ? chat_log_active_tool(&cs->log) : NULL;
+    for (int i = 0; i < cs->log.n_blocks; i++) {
+        if (i == tail_text_idx) continue;
+        chat_block *b = &cs->log.blocks[i];
+        switch (b->type) {
+        case BLK_USER:
+            fputs("\033[1;32m▶ \033[0m", stdout);
+            if (b->u.user.text) fputs(b->u.user.text, stdout);
+            fputc('\n', stdout);
+            line_tracker_add_text(&r->lines, b->u.user.text, 2, cols);
+            break;
+        case BLK_THINK:
+            streamer_render_think_block_ex_src(stdout, cols, r->is_light, r->mode,
+                                               b->u.think.text, r->display_spec ? b->u.think.src : NULL,
+                                               b->u.think.text ? b->u.think.len : 0,
+                                               b->u.think.duration, &r->lines);
+            break;
+        case BLK_TOOL:
+            if (i > 0 && cs->log.blocks[i - 1].type == BLK_TEXT &&
+                cs->log.blocks[i - 1].u.text.text &&
+                !is_all_whitespace(cs->log.blocks[i - 1].u.text.text, cs->log.blocks[i - 1].u.text.len)) {
+                const char *pt = cs->log.blocks[i - 1].u.text.text;
+                int pl = cs->log.blocks[i - 1].u.text.len;
+                if (!(pl >= 2 && pt[pl - 1] == '\n' && pt[pl - 2] == '\n')) {
+                    fputc('\n', stdout);
+                    line_tracker_push(&r->lines, 0);
+                }
+            }
+            if (!b->u.tool.in_flight) {
+                streamer_render_tool_call_themed(stdout, cols, r->is_light, r->mode, &b->u.tool.tc, b->u.tool.resp, &r->lines);
+            } else {
+                r->st.disp_mode = r->mode; r->st.cols = cols; r->st.is_light = r->is_light;
+                b->u.tool.tr.st = &r->st;
+                b->u.tool.tr.rendered_lines = 0;
+                int tlines = tool_renderer_render(&b->u.tool.tr);
+                if (b != active_tool) {
+                    b->u.tool.tr.rendered_lines = 0;
+                    for (int k = 0; k < tlines; k++) line_tracker_push(&r->lines, cols > 4 ? cols / 2 : 40);
+                }
+            }
+            break;
+        case BLK_TEXT:
+            if (i > 0 && i + 1 < cs->log.n_blocks &&
+                cs->log.blocks[i - 1].type == BLK_THINK &&
+                cs->log.blocks[i + 1].type == BLK_TOOL &&
+                b->u.text.text && is_all_whitespace(b->u.text.text, b->u.text.len)) {
+                break;
+            }
+            if (b->u.text.text && !is_all_whitespace(b->u.text.text, b->u.text.len) &&
+                i > 0 && (cs->log.blocks[i - 1].type == BLK_THINK || cs->log.blocks[i - 1].type == BLK_TOOL)) {
+                fputc('\n', stdout);
+                line_tracker_push(&r->lines, 0);
+            }
+            chat_replay_text_block(r, cols, b->u.text.text, b->u.text.src, b->u.text.len);
+            break;
+        case BLK_NOTICE:
+            if (b->u.notice.text) {
+                if (b->u.notice.dim == 2) fprintf(stdout, "\033[35m%s\033[0m\n", b->u.notice.text);
+                else if (b->u.notice.dim) fprintf(stdout, "\033[2m%s\033[0m\n", b->u.notice.text);
+                else fprintf(stdout, "%s\n", b->u.notice.text);
+                line_tracker_add_text(&r->lines, b->u.notice.text, 0, cols);
+            }
+            break;
+        case BLK_STATS: {
+            char sbuf[256];
+            streamer_format_footer(sbuf, sizeof sbuf, b->u.stats.pp_toks, b->u.stats.pp_speed,
+                                   b->u.stats.gen_toks, b->u.stats.tg_speed,
+                                   b->u.stats.spec_accept, b->u.stats.spec_draft,
+                                   b->u.stats.mtp_accept, b->u.stats.mtp_draft,
+                                   b->u.stats.ctx_pos, b->u.stats.max_ctx);
+            fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
+            line_tracker_push(&r->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
+            break;
+        }
+        case BLK_DIFF:
+            chat_render_diff_block(stdout, r->is_light, cols, b->u.diff.items, b->u.diff.n_items, &r->lines);
+            break;
+        }
+    }
+
+    if (!ui && r->show_mode_msg) {
+        char mbuf[96];
+        snprintf(mbuf, sizeof mbuf, "⚙ display mode changed to %s", display_mode_name(r->mode));
+        fprintf(stdout, "\033[2m%s\033[0m\n", mbuf);
+        line_tracker_push(&r->lines, utf8_visible_cols(mbuf, (int)strlen(mbuf)));
+        r->show_mode_msg = 0;
+    }
+    if (!ui && r->show_theme_msg) {
+        char tmbuf[96];
+        snprintf(tmbuf, sizeof tmbuf, "⚙ theme: %s%s", r->is_light ? "light" : "dark", r->theme_override < 0 ? " (auto)" : "");
+        fprintf(stdout, "\033[2m%s\033[0m\n", tmbuf);
+        line_tracker_push(&r->lines, utf8_visible_cols(tmbuf, (int)strlen(tmbuf)));
+        r->show_theme_msg = 0;
+    }
+
+    if (ui && ui->in_gen_phase) {
+        if (r->st.in_think && !r->st.raw) {
+            r->st.disp_mode = r->mode; r->st.cols = cols; r->st.is_light = r->is_light;
+            r->st.lt = &r->lines; r->st.conv_lines = line_tracker_phys_rows(&r->lines, cols);
+            r->st.think_rendered_lines = 0;
+            if (ui->lf.type == FOOTER_GEN) {
+                r->st.pp_toks = ui->lf.u.gen.pp_toks; r->st.pp_speed = ui->lf.u.gen.pp_speed;
+                r->st.gen = ui->lf.u.gen.gen; r->st.spec_draft = ui->lf.u.gen.spec_draft;
+                r->st.spec_accept = ui->lf.u.gen.spec_accept; r->st.mtp_draft = ui->lf.u.gen.mtp_draft;
+                r->st.mtp_accept = ui->lf.u.gen.mtp_accept;
+            }
+            streamer_render_think(&r->st);
+        } else if (active_tool) {
+            r->st.disp_mode = r->mode; r->st.cols = cols; r->st.is_light = r->is_light;
+            r->st.lt = &r->lines; r->st.conv_lines = line_tracker_phys_rows(&r->lines, cols);
+            live_footer_render(&ui->lf, &r->st);
+        } else {
+            free(r->st.think_buf); r->st.think_buf = NULL;
+            free(r->st.think_src); r->st.think_src = NULL;
+            double pp_speed = (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0;
+            chat_streamer new_st;
+            streamer_init_ex(&new_st, stdout, 1, 0, r->raw,
+                             r->st.think_open ? r->st.think_open : (r->fmt ? r->fmt->think_open : NULL),
+                             r->st.think_close ? r->st.think_close : (r->fmt ? r->fmt->think_close : NULL),
+                             ui->pp_toks, pp_speed, ui->ctx, ui_get_pos, &ui->ui_ctx_pos, ui->t1);
+            new_st.disp_mode = r->mode; new_st.cols = cols; new_st.is_light = r->is_light;
+            new_st.display_spec = r->display_spec; new_st.lt = &r->lines;
+            new_st.conv_lines = line_tracker_phys_rows(&r->lines, cols); new_st.total_lines = 0;
+            new_st.gen = (ui->lf.type == FOOTER_GEN) ? ui->lf.u.gen.gen : 0;
+            new_st.spec_draft = r->st.spec_draft; new_st.spec_accept = r->st.spec_accept;
+            new_st.mtp_draft = r->st.mtp_draft; new_st.mtp_accept = r->st.mtp_accept;
+            new_st.on_think_finish_cb = r->st.on_think_finish_cb;
+            new_st.on_think_finish_src_cb = r->st.on_think_finish_src_cb;
+            new_st.think_finish_user = r->st.think_finish_user;
+            fputs("\r\n\033[A\r", stdout);
+            if (tail_text_idx >= 0 && cs->log.blocks[tail_text_idx].u.text.text) {
+                chat_streamer_write_src_runs(&new_st, cs->log.blocks[tail_text_idx].u.text.text,
+                                             cs->log.blocks[tail_text_idx].u.text.src,
+                                             cs->log.blocks[tail_text_idx].u.text.len);
+            }
+            new_st.on_text_cb = r->st.on_text_cb;
+            new_st.on_text_src_cb = r->st.on_text_src_cb;
+            new_st.text_user = r->st.text_user;
+            r->st = new_st;
+            live_footer_render(&ui->lf, &r->st);
+        }
+    } else if (ui && ui->lf.type == FOOTER_PP && ui->lf.u.pp.drawn) {
+        live_footer_render(&ui->lf, &r->st);
+    }
+
+    term_sync_end(stdout, r->sync_output);
+
+    r->conv_lines = line_tracker_phys_rows(&r->lines, cols);
+    int new_active = 0;
+    if (ui && ui->in_gen_phase) {
+        if (r->st.in_think && !r->st.raw) new_active = r->st.think_rendered_lines;
+        else if (active_tool) new_active = active_tool->u.tool.tr.rendered_lines;
+    }
+    r->scrolled_viewport = (term_rows > 1 && (r->conv_lines + new_active) >= term_rows - 1) ? 1 : 0;
+}
+
+int chat_check_auto_theme(chat_state *cs) {
+    if (!cs || !cs->r.tty || cs->r.theme_override >= 0) return 0;
+    int nl = streamer_refresh_light_theme();
+    if (nl != cs->r.is_light) {
+        cs->r.is_light = nl;
+        cs->r.st.is_light = nl;
+        return 1;
+    }
+    return 0;
+}
+
+static void ui_raw_account_and_emit(chat_streamer *st, const char *s, int len,
+                                    int tty, const char *sgr_prefix, const char *sgr_suffix) {
+    if (!s || len <= 0) return;
+    if (tty && sgr_prefix) fputs(sgr_prefix, stdout);
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n') {
+            if (tty) {
+                fputs("\033[0m\r\n\033[2K", stdout);
+                if (sgr_prefix) fputs(sgr_prefix, stdout);
+            } else fputc('\n', stdout);
+            if (st) {
+                if (st->lt) line_tracker_push(st->lt, st->col);
+                st->total_lines++; st->conv_lines++; st->col = 0; st->at_line_start = 1;
+            }
+        } else {
+            fputc(s[i], stdout);
+            if (st) { if ((c & 0xc0) != 0x80) st->col++; st->at_line_start = 0; }
+        }
+    }
+    if (tty && sgr_suffix) fputs(sgr_suffix, stdout);
+}
+
+static void ui_emit_raw_asst_continue(chat_streamer *st, const lfm_chat_fmt *fmt, int think, int tty) {
+    if (!fmt) return;
+    if (fmt->style == LFM_CHAT_GEMMA4) {
+        static const char gm_turn[] = "<|turn>model\n";
+        ui_raw_account_and_emit(st, gm_turn, (int)sizeof(gm_turn) - 1, tty, NULL, NULL);
+        if (think) {
+            const char *topen = fmt->think_open ? fmt->think_open : "<|channel>thought\n";
+            ui_raw_account_and_emit(st, topen, (int)strlen(topen), tty, tty ? "\033[2m" : NULL, NULL);
+        } else {
+            static const char gm_nothink[] = "<|channel>thought\n<channel|>";
+            ui_raw_account_and_emit(st, gm_nothink, (int)sizeof(gm_nothink) - 1, tty, NULL, NULL);
+        }
+        return;
+    }
+    const char *asst = chat_asst_continue(fmt, think);
+    if (!asst) return;
+    if (think && fmt->think_open && fmt->think_open[0]) {
+        const char *tp = strstr(asst, fmt->think_open);
+        if (tp) {
+            int pfx_len = (int)(tp - asst);
+            if (pfx_len > 0) ui_raw_account_and_emit(st, asst, pfx_len, tty, NULL, NULL);
+            ui_raw_account_and_emit(st, tp, (int)strlen(tp), tty, tty ? "\033[2m" : NULL, NULL);
+            return;
+        }
+    }
+    ui_raw_account_and_emit(st, asst, (int)strlen(asst), tty, NULL, NULL);
+}
+
+static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_ev_node *ev) {
+    chat_renderer *r = &ui->cs->r;
+    const lfm_chat_fmt *fmt = ui->fmt;
+    if (ui->tty) streamer_clear_footer(&r->st);
+
+    lfm_sbuf tr_buf;
+    lfm_sbuf_init(&tr_buf);
+    if (fmt->style == LFM_CHAT_INKLING2) {
+        for (int pi = 0; pi < ev->n_tools; pi++) {
+            lfm_sbuf_printf(&tr_buf, "<|message_tool|>%s<|content_text|>%s<|end_message|>",
+                            ev->tools[pi].tc.func_name ? ev->tools[pi].tc.func_name : "",
+                            ev->tools[pi].resp ? ev->tools[pi].resp : "");
+        }
+    } else {
+        for (int pi = 0; pi < ev->n_tools; pi++) {
+            lfm_format_tool_response(&tr_buf, fmt, ev->tools[pi].tc.func_name,
+                                     ev->tools[pi].resp, pi, ev->n_tools);
+        }
+    }
+    if (tr_buf.len > 0) {
+        ui_raw_account_and_emit(&r->st, tr_buf.data, (int)tr_buf.len,
+                                ui->tty, ui->tty ? "\033[2m" : NULL, ui->tty ? "\033[0m" : NULL);
+    }
+    lfm_sbuf_free(&tr_buf);
+
+    if (!ev->a) ui_emit_raw_asst_continue(&r->st, fmt, ui->think, ui->tty);
+    fflush(stdout);
+}
+
+void ui_handle_event(chat_ui_turn_state *ui, const chat_ev_node *ev) {
+    chat_renderer *r = &ui->cs->r;
+    chat_log *log = &ui->cs->log;
+    switch (ev->type) {
+    case CEV_PP_PROGRESS:
+        if (ev->ctx_pos > 0) ui->ui_ctx_pos = ev->ctx_pos;
+        ui->pp_chunk_off = ev->chunk_off; ui->pp_chunk_n = ev->chunk_n;
+        ui->lf.type = FOOTER_PP;
+        ui->lf.u.pp.cur = ev->a; ui->lf.u.pp.total = ev->b; ui->lf.u.pp.t0 = ev->d0;
+        ui->lf.u.pp.chunk_off = ev->chunk_off; ui->lf.u.pp.chunk_n = ev->chunk_n;
+        ui->lf.u.pp.cur_layer = ev->cur_layer; ui->lf.u.pp.n_layers = ev->n_layers;
+        ui->lf.u.pp.chunk_t0 = ev->chunk_t0;
+        ui->lf.u.pp.est_tps = chat_estimate_pp_tps(ui->cs, ev->b, ui->ui_ctx_pos);
+        ui->lf.u.pp.ctx_pos = ui->ui_ctx_pos; ui->lf.u.pp.max_ctx = ui->ctx; ui->lf.u.pp.drawn = 1;
+        live_footer_render(&ui->lf, &r->st);
+        break;
+    case CEV_GEN_BEGIN: {
+        ui->pp_toks = ev->a; ui->ui_ctx_pos = ev->ctx_pos; ui->t0 = ev->d0; ui->t1 = ev->d1;
+        double pp_speed0 = (ui->t1 > ui->t0) ? (ui->pp_toks / (ui->t1 - ui->t0)) : 0.0;
+        if (ui->tty && ui->lf.type == FOOTER_PP && ui->lf.u.pp.drawn) streamer_clear_footer(&r->st);
+        int init_think = (ui->fmt->style == LFM_CHAT_GEMMA4 || ui->fmt->style == LFM_CHAT_INKLING2) ? 0 : ui->think;
+        streamer_init_ex(&r->st, stdout, ui->tty, init_think, ui->raw,
+                         ui->fmt->think_open, ui->fmt->think_close,
+                         ui->pp_toks, pp_speed0, ui->ctx, ui_get_pos, &ui->ui_ctx_pos, ui->t1);
+        r->st.disp_mode = r->mode; r->st.display_spec = r->display_spec;
+        r->st.lt = &r->lines; r->st.conv_lines = r->conv_lines;
+        r->st.on_think_finish_src_cb = on_log_think_finish_src; r->st.think_finish_user = log;
+        if (ui->tty && !ui->raw) { r->st.on_text_src_cb = on_log_text_src_append; r->st.text_user = log; }
+        ui->in_gen_phase = 1; ui->n_pending_tools = 0; ui->tok_lens_head = 0; ui->tok_lens_count = 0;
+        ui->lf.type = FOOTER_GEN;
+        memset(&ui->lf.u.gen, 0, sizeof ui->lf.u.gen);
+        ui->lf.u.gen.pp_toks = ui->pp_toks; ui->lf.u.gen.pp_speed = pp_speed0;
+        ui->lf.u.gen.t_start = ui->t1; ui->lf.u.gen.ctx_pos = ui->ui_ctx_pos; ui->lf.u.gen.max_ctx = ui->ctx;
+        break;
+    }
+    case CEV_THINK_FORCE_CLOSE:
+        if (ui->in_gen_phase) streamer_finish_think(&r->st);
+        break;
+    case CEV_TOKEN_TEXT: {
+        if (!ui->in_gen_phase) break;
+        ui->ui_ctx_pos = ev->ctx_pos;
+        ui->lf.type = FOOTER_GEN;
+        ui->lf.u.gen.gen = ev->a + 1;
+        ui->lf.u.gen.spec_draft = ev->spec_draft; ui->lf.u.gen.spec_accept = ev->spec_accept;
+        ui->lf.u.gen.mtp_draft = ev->mtp_draft; ui->lf.u.gen.mtp_accept = ev->mtp_accept;
+        ui->lf.u.gen.ctx_pos = ev->ctx_pos;
+        r->st.gen = ev->a + 1;
+        r->st.spec_draft = ev->spec_draft; r->st.spec_accept = ev->spec_accept;
+        r->st.mtp_draft = ev->mtp_draft; r->st.mtp_accept = ev->mtp_accept;
+        int prev_lines = r->st.total_lines;
+        if (ui->tty) streamer_sync_begin(&r->st);
+        chat_emit_token_text(&r->st, log, ev->text, ev->text_len, ev->b, ev->c, ev->spec_src);
+        if (!ev->b && !(ui->n_pending_tools > 0 && is_all_whitespace(ev->text, ev->text_len))) {
+            ui->lf.u.gen.on_cur_line = 0;
+            if (ev->text_len > 0) {
+                ui->tok_lens[ui->tok_lens_head] = ev->text_len;
+                ui->tok_lens_head = (ui->tok_lens_head + 1) & 15;
+                if (ui->tok_lens_count < 16) ui->tok_lens_count++;
+            }
+        }
+        if (ui->tty) {
+            double tn = streamer_now();
+            if (ev->a == 0 || r->st.total_lines != prev_lines || tn - r->st.t_last_stat >= 0.08) {
+                live_footer_render(&ui->lf, &r->st);
+            }
+            streamer_sync_end(&r->st);
+        }
+        break;
+    }
+    case CEV_NGRAM_MATCH: {
+        if (!ui->in_gen_phase) break;
+        int n = ev->a < ui->tok_lens_count ? ev->a : ui->tok_lens_count;
+        if (n > 16) n = 16;
+        int match_bytes = 0;
+        for (int k = 0; k < n; k++) match_bytes += ui->tok_lens[(ui->tok_lens_head - 1 - k + 16) & 15];
+        if (match_bytes > 0) {
+            if (r->st.in_think) {
+                streamer_mark_recent_src(&r->st, match_bytes, SPEC_SRC_NGRAM_MATCH);
+            } else {
+                log_mark_recent_src(log, match_bytes, SPEC_SRC_NGRAM_MATCH);
+                streamer_mark_recent_src(&r->st, match_bytes, SPEC_SRC_NGRAM_MATCH);
+                if (ui->tty) live_footer_render(&ui->lf, &r->st);
+            }
+        }
+        break;
+    }
+    case CEV_STATS_TICK:
+        if (!ui->in_gen_phase) break;
+        ui->ui_ctx_pos = ev->ctx_pos;
+        if (ui->lf.type == FOOTER_GEN) {
+            ui->lf.u.gen.gen = ev->a;
+            ui->lf.u.gen.spec_draft = ev->spec_draft; ui->lf.u.gen.spec_accept = ev->spec_accept;
+            ui->lf.u.gen.mtp_draft = ev->mtp_draft; ui->lf.u.gen.mtp_accept = ev->mtp_accept;
+            ui->lf.u.gen.ctx_pos = ev->ctx_pos;
+        }
+        r->st.gen = ev->a;
+        r->st.spec_draft = ev->spec_draft; r->st.spec_accept = ev->spec_accept;
+        r->st.mtp_draft = ev->mtp_draft; r->st.mtp_accept = ev->mtp_accept;
+        if (ui->tty && ui->lf.type == FOOTER_GEN) {
+            double tn = streamer_now();
+            if (tn - r->st.t_last_stat >= 0.08) live_footer_render(&ui->lf, &r->st);
+        }
+        break;
+    case CEV_TOOL_START: {
+        if (!ui->in_gen_phase) break;
+        ui->in_tool_call = 1;
+        r->st.gen = ev->a + 1;
+        if (ui->lf.type == FOOTER_GEN) ui->lf.u.gen.gen = ev->a + 1;
+        if (ev->b == 1 && ev->text2 && ev->text2_len > 0 && !r->st.in_think) {
+            if (!(r->st.just_finished_think && is_all_whitespace(ev->text2, ev->text2_len))) {
+                if (!r->st.on_text_cb && !r->st.on_text_src_cb) log_add_text(log, ev->text2, ev->text2_len);
+                streamer_write(&r->st, ev->text2, ev->text2_len);
+            }
+        }
+        if (r->st.in_think) {
+            if (r->st.raw && ui->tty) streamer_clear_footer(&r->st);
+            streamer_finish_think(&r->st);
+        }
+        streamer_on_tool_call_start(&r->st);
+        chat_block *tb = log_add_tool(log, 1);
+        if (!r->st.raw && ui->tty) {
+            ui->lf.u.gen.on_cur_line = 1;
+            if (tb) {
+                streamer_sync_begin(&r->st);
+                tool_renderer_init(&tb->u.tool.tr, &r->st);
+                tb->u.tool.tr.in_flight = 1;
+                if (ev->text && ev->text_len > 0) tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
+                if (ui->lf.type == FOOTER_GEN) live_footer_render(&ui->lf, &r->st);
+                ui->t_last_tool_render = streamer_now();
+                streamer_sync_end(&r->st);
+            }
+        } else {
+            streamer_write_raw_tool(&r->st, ev->text, ev->text_len, SPEC_SRC_NONE);
+            if (ui->tty && ui->lf.type == FOOTER_GEN) live_footer_render(&ui->lf, &r->st);
+        }
+        break;
+    }
+    case CEV_TOOL_STREAM: {
+        if (!ui->in_gen_phase) break;
+        if (ev->a > 0) {
+            r->st.gen = ev->a;
+            if (ui->lf.type == FOOTER_GEN) ui->lf.u.gen.gen = ev->a;
+        }
+        chat_block *tb = chat_log_active_tool(log);
+        if (!r->st.raw && ui->tty) {
+            if (tb && ev->text) {
+                double tn = streamer_now();
+                if (tn - ui->t_last_tool_render >= 0.08) {
+                    streamer_sync_begin(&r->st);
+                    tool_renderer_update_stream(&tb->u.tool.tr, ev->text);
+                    if (ui->lf.type == FOOTER_GEN) live_footer_render(&ui->lf, &r->st);
+                    streamer_sync_end(&r->st);
+                    ui->t_last_tool_render = tn;
+                }
+            }
+        } else {
+            streamer_write_raw_tool(&r->st, ev->text2, ev->text2_len, ev->spec_src);
+            if (ui->tty && ui->lf.type == FOOTER_GEN) live_footer_render(&ui->lf, &r->st);
+        }
+        break;
+    }
+    case CEV_TOOL_DONE: {
+        if (!ui->in_gen_phase) break;
+        ui->in_tool_call = 0;
+        ui->t_last_tool_render = 0.0;
+        chat_block *tb = chat_log_active_tool(log);
+        if (ev->a && tb) {
+            tool_call_copy(&tb->u.tool.tc, &ev->tc);
+            tool_call_copy(&tb->u.tool.tr.tc, &ev->tc);
+            if (!r->st.raw && ui->tty) {
+                streamer_sync_begin(&r->st);
+                int tlines = tool_renderer_render(&tb->u.tool.tr);
+                r->st.total_lines += tlines;
+                r->st.conv_lines += tlines;
+                for (int k = 0; k < tlines; k++) line_tracker_push(&r->lines, r->cols > 4 ? r->cols / 2 : 40);
+                tb->u.tool.tr.rendered_lines = 0;
+                if (ui->lf.type == FOOTER_GEN) live_footer_render(&ui->lf, &r->st);
+                streamer_sync_end(&r->st);
+            }
+            ui->n_pending_tools++;
+        } else {
+            if (tb && !r->st.raw && ui->tty) tool_renderer_finish(&tb->u.tool.tr);
+            if (tb && log->n_blocks > 0) chat_block_free(&log->blocks[--log->n_blocks]);
+        }
+        break;
+    }
+    case CEV_TOOL_PREFILL_BEGIN: {
+        if (!ui->in_gen_phase) break;
+        int matched = 0;
+        for (int i = log->n_blocks - 1; i >= ui->turn_block0 && matched < ev->n_tools; i--) {
+            if (log->blocks[i].type == BLK_TOOL && log->blocks[i].u.tool.in_flight) {
+                int pi = ev->n_tools - 1 - matched;
+                tool_call_copy(&log->blocks[i].u.tool.tc, &ev->tools[pi].tc);
+                tool_call_copy(&log->blocks[i].u.tool.tr.tc, &ev->tools[pi].tc);
+                free(log->blocks[i].u.tool.resp);
+                log->blocks[i].u.tool.resp = ev->tools[pi].resp ? strdup(ev->tools[pi].resp) : NULL;
+                log->blocks[i].u.tool.in_flight = 0;
+                matched++;
+            }
+        }
+        ui->n_pending_tools = 0;
+        ui->lf.type = FOOTER_NONE;
+        memset(&ui->lf.u.pp, 0, sizeof ui->lf.u.pp);
+        if (ui->tool_pause_t0 <= 0.0) ui->tool_pause_t0 = streamer_now();
+        if (ui->tty && !ui->raw) chat_renderer_redraw(ui->cs, ui);
+        else if (r->st.raw || !ui->tty) ui_emit_raw_tool_responses(ui, ev);
+        break;
+    }
+    case CEV_TOOL_PREFILL_END:
+        if (!ui->in_gen_phase) break;
+        ui->ui_ctx_pos = ev->ctx_pos;
+        if (ui->tool_pause_t0 > 0.0) {
+            ui->lf.u.gen.t_start += (streamer_now() - ui->tool_pause_t0);
+            ui->tool_pause_t0 = 0.0;
+        }
+        ui->lf.type = FOOTER_GEN;
+        ui->lf.u.gen.on_cur_line = 0;
+        ui->lf.u.gen.pp_toks = ev->b; ui->lf.u.gen.pp_speed = ev->d0; ui->lf.u.gen.ctx_pos = ev->ctx_pos;
+        r->st.t_start = ui->lf.u.gen.t_start;
+        r->st.ctx = ui->lf.u.gen.max_ctx;
+        streamer_on_tool_call_end(&r->st, ev->a, ev->b, ev->d0);
+        break;
+    case CEV_MEMTREE_REWIND: {
+        if (!ui->in_gen_phase) break;
+        for (int i = log->n_blocks - 1; i >= ui->turn_block0; i--) {
+            if (log->blocks[i].type == BLK_TOOL && log->blocks[i].u.tool.in_flight) {
+                log->blocks[i].u.tool.in_flight = 0;
+                if (!log->blocks[i].u.tool.resp) log->blocks[i].u.tool.resp = strdup("[rewound]");
+                break;
+            }
+        }
+        ui->n_pending_tools = 0;
+        ui->lf.type = FOOTER_NONE;
+        memset(&ui->lf.u.pp, 0, sizeof ui->lf.u.pp);
+        if (ui->tool_pause_t0 <= 0.0) ui->tool_pause_t0 = streamer_now();
+        if (ev->text && *ev->text) {
+            log_add_notice(log, ev->text, 2);
+            if (ui->tty && !ui->raw) {
+                chat_renderer_redraw(ui->cs, ui);
+            } else {
+                if (ui->tty) streamer_clear_footer(&r->st);
+                ui_raw_account_and_emit(&r->st, ev->text, ev->text_len,
+                                        ui->tty, ui->tty ? "\033[35m" : NULL, ui->tty ? "\033[0m" : NULL);
+                ui_raw_account_and_emit(&r->st, "\n", 1, ui->tty, NULL, NULL);
+                if (ev->text2 && ev->text2_len > 0) {
+                    ui_raw_account_and_emit(&r->st, ev->text2, ev->text2_len,
+                                            ui->tty, ui->tty ? "\033[35m" : NULL, ui->tty ? "\033[0m" : NULL);
+                    ui_emit_raw_asst_continue(&r->st, ui->fmt, ui->think, ui->tty);
+                }
+                fflush(stdout);
+            }
+        }
+        break;
+    }
+    case CEV_MEMTREE_MARKER: {
+        if ((ui->raw || !ui->tty) && ev->text && ev->text_len > 0) {
+            if (ui->tty && ui->lf.type == FOOTER_PP && ui->lf.u.pp.drawn) {
+                streamer_clear_footer(&r->st);
+                ui->lf.u.pp.drawn = 0;
+            }
+            ui_raw_account_and_emit(&r->st, ev->text, ev->text_len,
+                                    ui->tty, ui->tty ? "\033[35m" : NULL, ui->tty ? "\033[0m" : NULL);
+            if (ev->a) ui_emit_raw_asst_continue(&r->st, ui->fmt, ui->think, ui->tty);
+            fflush(stdout);
+        }
+        break;
+    }
+    case CEV_TURN_DONE:
+        ui->worker_done = 1;
+        break;
+    }
+}
