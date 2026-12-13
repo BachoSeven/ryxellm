@@ -64,13 +64,13 @@ int lfm_ink_sconv_stride(const lfm_config *c) {
     return 2 * max_kvd + 2 * c->n_embd;
 }
 
-static inline void ink_emit_moe_trace(const fw_t *f, int phys_layer, const ink_ws_t *ws) {
+static inline void ink_emit_moe_trace(const lfm_fwd_ctx *f, int phys_layer, const ink_ws_t *ws) {
     if (f->s && f->s->moe_trace_cb)
         f->s->moe_trace_cb(f->s->moe_trace_user, f->pos0, f->n, phys_layer, ws->eff_step,
                            f->c->n_expert, f->c->n_expert_used, ws->moe_ids, ws->moe_weights);
 }
 
-static void run_ink_layer(fw_t *f, int il, int ip, float *cur, float **blocks, int *n_blocks,
+static void run_ink_layer(lfm_fwd_ctx *f, int il, int ip, float *cur, float **blocks, int *n_blocks,
                           const float *messages, ink_ws_t *ws) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
@@ -198,7 +198,7 @@ static void run_ink_layer(fw_t *f, int il, int ip, float *cur, float **blocks, i
     for (int i = 0; i < n * E; i++) cur[i] = ws->cur_save[i] + ws->moe_out[i];
 }
 
-static int ink_moe_gpu_grouped(fw_t *f, const float *x_norm, float *out) {
+static int ink_moe_gpu_grouped(lfm_fwd_ctx *f, const float *x_norm, float *out) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
@@ -265,7 +265,7 @@ static int ink_moe_gpu_grouped(fw_t *f, const float *x_norm, float *out) {
     return 0;
 }
 
-static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
+static int ink_moe_gpu(lfm_fwd_ctx *f, const float *x_norm, float *out, ink_ws_t *ws) {
     const qexps *gu = &f->L->ffn_gate_up_exps;
     const qexps *dn = &f->L->ffn_down_exps;
     if ((gu->type != GT_IQ4_NL && gu->type != GT_Q8_0 && gu->type != GT_Q4_0 && gu->type != GT_NVFP4) ||
@@ -290,7 +290,7 @@ static int ink_moe_gpu(fw_t *f, const float *x_norm, float *out, ink_ws_t *ws) {
     return lfm_moe_gpu_run(f, x_norm, out, &cfg);
 }
 
-static int run_ink_layer_gpu(fw_t *f, int il, int ip, float *cur, float **blocks, int *n_blocks,
+static int run_ink_layer_gpu(lfm_fwd_ctx *f, int il, int ip, float *cur, float **blocks, int *n_blocks,
                              const float *messages, ink_ws_t *ws) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
@@ -420,7 +420,7 @@ static int run_ink_layer_gpu(fw_t *f, int il, int ip, float *cur, float **blocks
     return 0;
 }
 
-static void dspark_tap_step(fw_t *f, int eff_step, const float *cur, int gpu_ink) {
+static void dspark_tap_step(lfm_fwd_ctx *f, int eff_step, const float *cur, int gpu_ink) {
     if (!f->dspark_tap) return;
     const int n_taps = f->dspark_n_taps;
     const int E = f->c->n_embd, n = f->n;
@@ -436,7 +436,7 @@ static void dspark_tap_step(fw_t *f, int eff_step, const float *cur, int gpu_ink
     }
 }
 
-int run_chunk_inkling2(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
+int run_chunk_inkling2(lfm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
     const int n = f->n, E = c->n_embd;

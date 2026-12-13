@@ -126,7 +126,7 @@ static void test_bonsai_runtime(void) {
         lfm_engine_set_fp16(e, fp16);
         CHECK(e->fp16 == fp16);
 
-        fw_t f = { .e = e, .m = &model, .c = &model.cfg, .L = &model.layer[0], .n = n, .layer = 0 };
+        lfm_fwd_ctx f = { .e = e, .m = &model, .c = &model.cfg, .L = &model.layer[0], .n = n, .layer = 0 };
         for (int t = 0; t < n; t++) memcpy(e->fa + (size_t)t * e->maxk, src[t], sizeof src[t]);
         ops_mm(&f, tasks, 2);
         for (int t = 0; t < n; t++) {
@@ -167,7 +167,7 @@ static void test_bonsai_runtime(void) {
     model.layer[0].ffn_up = model.layer[0].out_proj;
     model.layer[0].ffn_down = model.layer[0].out_proj;
     lfm_engine_set_fp16(e, 0);
-    fw_t pf = { .e = e, .m = &model, .c = &model.cfg, .L = &model.layer[0], .n = 2 };
+    lfm_fwd_ctx pf = { .e = e, .m = &model, .c = &model.cfg, .L = &model.layer[0], .n = 2 };
     float gu[2][ROWS], up[2][ROWS], reference[2][ROWS];
     mm_task gu_tasks[] = { { &model.layer[0].ffn_gate, &gu[0][0], ROWS },
                           { &model.layer[0].ffn_up, &up[0][0], ROWS } };
@@ -762,7 +762,7 @@ static void test_gdn_norm_reuse(void) {
     for (int i = 0; i < 3 * E; i++) { aw[i] = sinf(i * 0.13f) * 0.001f; bw[i] = cosf(i * 0.1f) * 0.01f; }
     float dt[] = {-21, 0, 21}, a[] = {-0.1f, -0.5f, -1};
     lfm_layer layer = { .attn_norm = M.layer[0].attn_norm, .ssm_alpha = aw, .ssm_beta = bw, .ssm_dt = dt, .ssm_a = a };
-    fw_t f = { .e = e, .m = &M, .c = &c, .L = &layer };
+    lfm_fwd_ctx f = { .e = e, .m = &M, .c = &c, .L = &layer };
     for (int n = 1; n <= 8; n++) {
         f.n = n;
         for (int i = 0; i < n * E; i++) e->x[i] = sinf(i * 0.017f);

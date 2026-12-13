@@ -1,9 +1,9 @@
 #include "registry.h"
 #include "mtp_nextn.h"
 
-int run_chunk_default(struct lfm_fw *f, const int32_t *tok, const float *embd, float *logits);
-int run_chunk_inkling2(struct lfm_fw *f, const int32_t *tok, const float *embd, float *logits);
-int run_chunk_qwen4exp(struct lfm_fw *f, const int32_t *tok, const float *embd, float *logits);
+int run_chunk_default(struct lfm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits);
+int run_chunk_inkling2(struct lfm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits);
+int run_chunk_qwen4exp(struct lfm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits);
 
 static const lfm_model_spec g_model_specs[] = {
     [ARCH_LFM2] = {

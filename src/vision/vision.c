@@ -903,11 +903,11 @@ typedef struct {
     int n_tok, nb;
     float *y;
     pool *pool;
-} q8_mm_t;
+} vis_q8_mm_job;
 
 static void q8_mm_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    q8_mm_t *j = c;
+    vis_q8_mm_job *j = c;
     const int total = j->n_tok * j->m->out;
     const int out_dim = j->m->out, nb = j->nb;
     const block_q8_0 *w = (const block_q8_0 *)j->m->w;
@@ -1037,7 +1037,7 @@ static void vis_linear(pool *p, const vis_mat *m, const float *bias,
         const int nb = m->in / QK;
         quant_job_t qj = { x, aq, n_tok, m->in, nb, norm_w, eps, tmp, p };
         pool_run(p, vis_norm_quant_job, &qj);
-        q8_mm_t mj = { m, bias, aq, n_tok, nb, y, p };
+        vis_q8_mm_job mj = { m, bias, aq, n_tok, nb, y, p };
         pool_run(p, q8_mm_job, &mj);
     } else {
         const float *ax = x;

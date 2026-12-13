@@ -4,7 +4,7 @@
 #include <string.h>
 
 /* ---------- attention ---------- */
-static void job_qk(fw_t *f, int t) {
+static void job_qk(lfm_fwd_ctx *f, int t) {
     const lfm_config *c = f->c; const lfm_layer *L = f->L;
     const int H = c->n_head, KV = lfm_layer_kv_head(c, f->layer), D = lfm_layer_head_dim(c, f->layer), p = f->pos0 + t;
     const int rd = c->window[f->layer] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : D) : (c->rope_dim > 0 ? c->rope_dim : D);
@@ -105,7 +105,7 @@ static void job_qk(fw_t *f, int t) {
         }
     }
 }
-void ops_qk_prep(fw_t *f, float *q, float *k, const float *v) {
+void ops_qk_prep(lfm_fwd_ctx *f, float *q, float *k, const float *v) {
     f->src = q; f->dst = k; f->src2 = v;
     run_tokens(f, job_qk);
 }
@@ -145,7 +145,7 @@ static inline float exp_fast1(float x) {
 }
 
 /* Computes 256-key L1-tiled FlashAttention-2 chunk [kp_lo, kp_hi) for bt tokens (1..ATTN_BT) and nh heads (1..4). */
-static void attn_chunk_tile(const fw_t *f, int a, int win, int cap_a, int kvh, int h0, int nh,
+static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                             int tb, int bt, int kp_lo, int kp_hi, const float *q_all, float scale,
                             float m_out[][4], float l_out[][4], float acc_out[][4][LFM_MAX_HEAD_DIM], int has_out[]) {
     const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), kv_eb = f->s->kv_eb;
@@ -452,13 +452,13 @@ static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const 
 }
 
 typedef struct {
-    fw_t *f; const float *q, *gate; float *out;
+    lfm_fwd_ctx *f; const float *q, *gate; float *out;
     int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate, kv_start, chunk_sz;
     float scale;
-} aj_t;
+} attn_job_ctx;
 
 /* Single-token (bt == 1) 256-key FlashAttention-2 chunk: 4 KiB stack (no vf_tile[64][512]). */
-static void attn_chunk_tile_tg1(const fw_t *f, int a, int win, int cap_a, int kvh, int h0, int nh,
+static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                                 int kp_lo, int kp_hi, const float *q_all, float scale,
                                 float m_out[4], float l_out[4], float acc_out[4][LFM_MAX_HEAD_DIM], int *has_out) {
     const int KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), kv_eb = f->s->kv_eb;
@@ -633,7 +633,7 @@ static void attn_chunk_tile_tg1(const fw_t *f, int a, int win, int cap_a, int kv
 /* Mode 1: TG long-context Flash-Decoding across (hg, chunk) on all fast cores */
 static void attn_tg_decode_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    aj_t *j = c; fw_t *f = j->f;
+    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->f;
     const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV;
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
     const int stride_p = D + 2, total = j->NG * j->n_chunks;
@@ -660,7 +660,7 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
 /* Mode 2: PP global attention tiled across [ATTN_BT tokens x 4 GQA heads] per KV pass */
 static void attn_pp_global_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    aj_t *j = c; fw_t *f = j->f;
+    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->f;
     const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV, n = f->n;
     const int total = j->n_tb * j->NG;
     int lo, hi;
@@ -692,7 +692,7 @@ static void attn_pp_global_job(void *c, int tid, int nth) {
 /* Mode 3: SWA layers (all n) & short global TG (n == 1, n_chunks == 1), ordered hg-outer for L1/L2 reuse */
 static void attn_local_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    aj_t *j = c; fw_t *f = j->f;
+    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->f;
     const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV, n = f->n;
     const int total = j->NG * n, grain = n > 1 ? 8 : 1;
     int lo, hi;
@@ -733,7 +733,7 @@ static void attn_local_job(void *c, int tid, int nth) {
 
 static void attn_tg_reduce_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    aj_t *j = c; fw_t *f = j->f;
+    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->f;
     const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV;
     const int stride_p = D + 2;
     int lo, hi;
@@ -756,7 +756,7 @@ static void attn_tg_reduce_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, float *out) {
+void ops_attention_ex(lfm_fwd_ctx *f, const float *q, const float *gate, int ld_gate, float *out) {
     const lfm_config *cf = f->c;
     const int H = cf->n_head, KV = lfm_layer_kv_head(cf, f->layer), D = lfm_layer_head_dim(cf, f->layer), grp = H / KV;
     const int a = f->kc_override ? 0 : f->s->attn_idx[f->layer], win = cf->window[f->layer];
@@ -765,7 +765,7 @@ void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, f
     const float scale = cf->attn_scale > 0.0f ? cf->attn_scale : 1.0f / sqrtf((float)D);
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
     const int kv_start = (win && kv_end > win) ? kv_end - win : 0;
-    aj_t j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, LFM_KV_CHUNK, scale };
+    attn_job_ctx j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, LFM_KV_CHUNK, scale };
     if (f->kv_limit > 0 && kv_end <= 0) {
         memset(out, 0, sizeof(float) * (size_t)f->n * H * D);
         return;
@@ -794,6 +794,6 @@ void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, f
     pool_run(f->e->pool, attn_local_job, &j);
 }
 
-void ops_attention(fw_t *f, const float *q, const float *gate, float *out) {
+void ops_attention(lfm_fwd_ctx *f, const float *q, const float *gate, float *out) {
     ops_attention_ex(f, q, gate, f->c->n_head, out);
 }

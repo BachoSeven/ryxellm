@@ -16,7 +16,7 @@ typedef lfm_sbuf sbuf;
 #define sbuf_append_json_str lfm_sbuf_append_json_str
 #define sbuf_puts_json_str   lfm_sbuf_puts_json_str
 
-typedef struct json_value_s jval;
+typedef struct json_value_s json_val;
 
 typedef struct {
     const char *urls[16];
@@ -30,16 +30,16 @@ typedef struct {
 } parsed_tool_call;
 
 void parsed_tool_call_free(parsed_tool_call *tc);
-int sbuf_append_jval(sbuf *b, const jval *v);
-int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const jval *root, const jval *messages, int think,
+int sbuf_append_jval(sbuf *b, const json_val *v);
+int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
                            sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
                            int *gen_in_think_out);
-int build_chatml_prompt(const char *sys_prompt, lfm_chat_style style, const jval *root, const jval *messages, int think,
+int build_chatml_prompt(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
                         sbuf *prompt_out, size_t *prefix_chars_out);
-int parse_one_tool_call(const char *body, size_t body_len, const jval *root, const char *sys_prompt,
+int parse_one_tool_call(const char *body, size_t body_len, const json_val *root, const char *sys_prompt,
                         uint64_t req_seq, int call_idx, parsed_tool_call *out);
 size_t prefix_hold_len(const char *s, size_t len, const char *tag, size_t tag_len);
-void lookup_param_schema_type(const jval *root, const char *sys_prompt,
+void lookup_param_schema_type(const json_val *root, const char *sys_prompt,
                               const char *func_name, const char *param_name,
                               char *type_out, size_t type_cap);
 

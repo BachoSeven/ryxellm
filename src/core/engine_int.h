@@ -169,7 +169,7 @@ struct lfm_ckpt {
 };
 
 /* one forward chunk (<= B tokens) */
-typedef struct lfm_fw {
+typedef struct lfm_fwd_ctx {
     lfm_engine *e; lfm_session *s; const lfm_model *m; const lfm_config *c;
     int n, pos0;
     const lfm_layer *L; int layer;
@@ -201,78 +201,78 @@ typedef struct lfm_fw {
     float *dspark_tap;
     const int *dspark_target_layers;
     int dspark_n_taps;
-} fw_t;
+} lfm_fwd_ctx;
 
 int lfm_dspark_ingest_hidden(lfm_session *s, const float *feats, int n_tok, int pos0);
 
-static inline int fw_had_block(const fw_t *f) {
+static inline int fw_had_block(const lfm_fwd_ctx *f) {
     return (f->m && !f->no_had) ? f->m->had_block : 0;
 }
 
-void ops_run_tokens(fw_t *f, void (*fn)(fw_t *, int));
+void ops_run_tokens(lfm_fwd_ctx *f, void (*fn)(lfm_fwd_ctx *, int));
 void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
 void ops_embed_raw_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
 void ops_rmsnorm(const float *x, const float *w, float *y, int n, float eps);
-void ops_embed(fw_t *f, const int32_t *tok);
-void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */
-void ops_quant(fw_t *f, const float *src, int ld, int k);                       /* qa <- q8(src) */
-void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, float scale);
-void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
-void ops_mm(fw_t *f, const mm_task *t, int nt);
-int ops_ffn_gate_up_quant(fw_t *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out);
-void ops_conv(fw_t *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
-void ops_split_q_gate(fw_t *f, const float *src, float *dst, int ld_dst);
+void ops_embed(lfm_fwd_ctx *f, const int32_t *tok);
+void ops_norm_quant(lfm_fwd_ctx *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */
+void ops_quant(lfm_fwd_ctx *f, const float *src, int ld, int k);                       /* qa <- q8(src) */
+void ops_postnorm_res_scale(lfm_fwd_ctx *f, const float *src, int ld, const float *w, float scale);
+void ops_postnorm_res(lfm_fwd_ctx *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
+void ops_mm(lfm_fwd_ctx *f, const mm_task *t, int nt);
+int ops_ffn_gate_up_quant(lfm_fwd_ctx *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out);
+void ops_conv(lfm_fwd_ctx *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
+void ops_split_q_gate(lfm_fwd_ctx *f, const float *src, float *dst, int ld_dst);
 void ops_gdn_project(const float *xn, const float *aw, const float *bw, int E, int n,
                      float dt, float a, float *dec, float *bet, int stride, int batched);
-void ops_gdn_prep_from_norm(fw_t *f, const float *xn, int xn_stride, float *dec, float *bet);
-void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet);
-void ops_gdn_conv_silu_qk(fw_t *f, float *qkv, float *conv_state);
-void ops_gdn_step(fw_t *f, const float *qkv, const float *dec, const float *bet, float *state, float *out);
-void ops_gdn_norm_gate(fw_t *f, const float *o, const float *z, float *dst);
-void ops_qk_prep(fw_t *f, float *q, float *k, const float *v);                  /* norm+rope, write cache */
-void ops_attention(fw_t *f, const float *q, const float *gate, float *out);
-void ops_attention_ex(fw_t *f, const float *q, const float *gate, int ld_gate, float *out);
-void ops_act_mul_quant(fw_t *f, const float *g, const float *u, int ld, lfm_act act);
-void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld);
-void ops_head(fw_t *f, float *logits);                                          /* last token of chunk */
+void ops_gdn_prep_from_norm(lfm_fwd_ctx *f, const float *xn, int xn_stride, float *dec, float *bet);
+void ops_gdn_prep_alpha_beta(lfm_fwd_ctx *f, float *dec, float *bet);
+void ops_gdn_conv_silu_qk(lfm_fwd_ctx *f, float *qkv, float *conv_state);
+void ops_gdn_step(lfm_fwd_ctx *f, const float *qkv, const float *dec, const float *bet, float *state, float *out);
+void ops_gdn_norm_gate(lfm_fwd_ctx *f, const float *o, const float *z, float *dst);
+void ops_qk_prep(lfm_fwd_ctx *f, float *q, float *k, const float *v);                  /* norm+rope, write cache */
+void ops_attention(lfm_fwd_ctx *f, const float *q, const float *gate, float *out);
+void ops_attention_ex(lfm_fwd_ctx *f, const float *q, const float *gate, int ld_gate, float *out);
+void ops_act_mul_quant(lfm_fwd_ctx *f, const float *g, const float *u, int ld, lfm_act act);
+void ops_silu_mul_quant(lfm_fwd_ctx *f, const float *g, const float *u, int ld);
+void ops_head(lfm_fwd_ctx *f, float *logits);                                          /* last token of chunk */
 
 /* Inkling2 / Inkling2-Loop operators */
-void ops_ink_mix(fw_t *f, const float *const *blocks, int n_blocks, const float *cur,
+void ops_ink_mix(lfm_fwd_ctx *f, const float *const *blocks, int n_blocks, const float *cur,
                  const float *query, int n_q, float *out);
-void ops_ink_control(fw_t *f, const float *cur, const float *msg, int ctrl, float *out,
+void ops_ink_control(lfm_fwd_ctx *f, const float *cur, const float *msg, int ctrl, float *out,
                      float *gate_tmp, float *gf_tmp);
-void ops_ink_convolve(fw_t *f, float *cur, int C, const float *weight, const float *dynamic,
+void ops_ink_convolve(lfm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
                       int n_heads, float *state, int sconv_stride, int ch_off);
-void ops_ink_clip_tau(fw_t *f, float *cur, int dim, int n_heads, const float *scale,
+void ops_ink_clip_tau(lfm_fwd_ctx *f, float *cur, int dim, int n_heads, const float *scale,
                       float threshold, int apply_tau);
-void ops_ink_kv_store(fw_t *f, const float *k, float *v);
-void ops_ink_attn(fw_t *f, const float *q, const float *r, const float *sinks, const float *gate,
+void ops_ink_kv_store(lfm_fwd_ctx *f, const float *k, float *v);
+void ops_ink_attn(lfm_fwd_ctx *f, const float *q, const float *r, const float *sinks, const float *gate,
                   float *out, float *table_tmp);
-void ops_ink_moe_route(fw_t *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp);
-void ops_ink_moe(fw_t *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
+void ops_ink_moe_route(lfm_fwd_ctx *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp);
+void ops_ink_moe(lfm_fwd_ctx *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
                  float *weights_tmp, float *h_tmp, block_q8 *hq_tmp);
 
 /* Qwen4exp operators */
-void ops_gdn_prep_beta_alpha_proj(fw_t *f, const float *ba, float *dec, float *bet);
-void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
+void ops_gdn_prep_beta_alpha_proj(lfm_fwd_ctx *f, const float *ba, float *dec, float *bet);
+void ops_q4_hc_mix(lfm_fwd_ctx *f, const float *res_hc, const float *w_norm,
                    const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
                    float *mixed_out, float *inject_out, float *ws);
-void ops_q4_hc_combine(fw_t *f, float *res_hc, const float *block_out, const float *inject);
-int  run_q4_hc_mix_gpu(fw_t *f, const float *res_hc, const float *w_norm,
+void ops_q4_hc_combine(lfm_fwd_ctx *f, float *res_hc, const float *block_out, const float *inject);
+int  run_q4_hc_mix_gpu(lfm_fwd_ctx *f, const float *res_hc, const float *w_norm,
                        const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
                        float *mixed_out, void *ha_out, float *inject_out, float *ws);
-void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws);
-int run_q4_gdn_gpu(fw_t *f, const float *cur, float *block_out);
-int run_q4_attn_dense_gpu(fw_t *f, const float *cur, float *block_out, float *ws);
-void ops_q4_qsa_update_kpool(fw_t *f, int a, const float *idx_k);
-void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float *gate,
+void ops_q4_ple(lfm_fwd_ctx *f, const int32_t *tok, float *res_hc, float *ws);
+int run_q4_gdn_gpu(lfm_fwd_ctx *f, const float *cur, float *block_out);
+int run_q4_attn_dense_gpu(lfm_fwd_ctx *f, const float *cur, float *block_out, float *ws);
+void ops_q4_qsa_update_kpool(lfm_fwd_ctx *f, int a, const float *idx_k);
+void ops_q4_qsa_attention(lfm_fwd_ctx *f, const float *cur, const float *q, const float *gate,
                           float *out, float *ws);
-void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws);
-int  ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready, int sync_out);
-int  run_q4_shexp_gpu(fw_t *f, const float *cur, float *out,
+void ops_q4_moe(lfm_fwd_ctx *f, const float *cur, float *out, float *ws);
+int  ops_q4_moe_ex(lfm_fwd_ctx *f, const float *cur, float *out, float *ws, int ha_ready, int sync_out);
+int  run_q4_shexp_gpu(lfm_fwd_ctx *f, const float *cur, float *out,
                       float *sh_g, float *sh_u, float *sh_out,
                       int ha_ready, int sync);
-int  qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
+int  qwen4_moe_gpu(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
 
 #define FNV_BASIS 0xcbf29ce484222325ull
 #define FNV_PRIME 0x100000001b3ull

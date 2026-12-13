@@ -35,7 +35,7 @@ struct pool_lane {
 struct pool {
     int nt;
     pthread_t *th;
-    struct warg { struct pool *p; int tid; } *args;
+    struct pool_worker_arg { struct pool *p; int tid; } *args;
     struct pool_lane *lanes;
     pool_fn fn;
     void *ctx;
@@ -441,7 +441,7 @@ static void wait_gen(struct pool *p, unsigned last) {
 }
 
 static void *worker(void *v) {
-    struct warg *a = v;
+    struct pool_worker_arg *a = v;
     struct pool *p = a->p;
     unsigned last = 0;
     for (;;) {

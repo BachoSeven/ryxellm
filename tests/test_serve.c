@@ -569,9 +569,9 @@ int main(void) {
             snprintf(jstr, sizeof jstr,
                      "{\"reasoning_effort\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
                      q4_cases[i].effort);
-            jval *root = json_parse(jstr, strlen(jstr));
+            json_val *root = json_parse(jstr, strlen(jstr));
             CHECK(root != NULL && root->type == json_type_object);
-            const jval *msgs = NULL;
+            const json_val *msgs = NULL;
             for (struct json_object_element_s *el = ((struct json_object_s *)root->payload)->start; el; el = el->next) {
                 if (el->name && !strcmp(el->name->string, "messages")) { msgs = el->value; break; }
             }

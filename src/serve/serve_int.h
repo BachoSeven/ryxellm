@@ -40,18 +40,18 @@ typedef lfm_sbuf sbuf;
 #define sbuf_puts_json_str   lfm_sbuf_puts_json_str
 
 
-typedef struct json_value_s jval;
+typedef struct json_value_s json_val;
 
-static inline void jval_free(jval *v) {
+static inline void jval_free(json_val *v) {
     free(v);
 }
 
-static inline jval *j_parse(const char *src) {
+static inline json_val *j_parse(const char *src) {
     if (!src) return NULL;
     return json_parse(src, strlen(src));
 }
 
-static inline const jval *j_get(const jval *obj, const char *key) {
+static inline const json_val *j_get(const json_val *obj, const char *key) {
     if (!obj || obj->type != json_type_object || !key) return NULL;
     const struct json_object_s *o = (const struct json_object_s *)obj->payload;
     for (const struct json_object_element_s *e = o->start; e; e = e->next) {
@@ -60,29 +60,29 @@ static inline const jval *j_get(const jval *obj, const char *key) {
     return NULL;
 }
 
-static inline const char *j_str(const jval *v, const char *def) {
+static inline const char *j_str(const json_val *v, const char *def) {
     if (!v || v->type != json_type_string) return def;
     const struct json_string_s *s = (const struct json_string_s *)v->payload;
     return s && s->string ? s->string : def;
 }
 
-static inline size_t j_slen(const jval *v) {
+static inline size_t j_slen(const json_val *v) {
     if (!v || v->type != json_type_string) return 0;
     const struct json_string_s *s = (const struct json_string_s *)v->payload;
     return s ? s->string_size : 0;
 }
 
-static inline double j_num(const jval *v, double def) {
+static inline double j_num(const json_val *v, double def) {
     if (!v || v->type != json_type_number) return def;
     const struct json_number_s *n = (const struct json_number_s *)v->payload;
     return n && n->number ? strtod(n->number, NULL) : def;
 }
 
-static inline int j_int(const jval *v, int def) {
+static inline int j_int(const json_val *v, int def) {
     return (int)j_num(v, (double)def);
 }
 
-static inline int j_bool(const jval *v, int def) {
+static inline int j_bool(const json_val *v, int def) {
     if (!v) return def;
     if (v->type == json_type_true) return 1;
     if (v->type == json_type_false) return 0;
@@ -90,12 +90,12 @@ static inline int j_bool(const jval *v, int def) {
     return def;
 }
 
-static inline int j_arr_len(const jval *arr) {
+static inline int j_arr_len(const json_val *arr) {
     if (!arr || arr->type != json_type_array) return 0;
     return (int)((const struct json_array_s *)arr->payload)->length;
 }
 
-static inline const jval *j_arr_get(const jval *arr, int idx) {
+static inline const json_val *j_arr_get(const json_val *arr, int idx) {
     if (!arr || arr->type != json_type_array || idx < 0) return NULL;
     const struct json_array_s *a = (const struct json_array_s *)arr->payload;
     int i = 0;
@@ -175,7 +175,7 @@ int  lfm_serve_send_http_json(int fd, int status, const char *status_text, const
 int  lfm_serve_send_http_error(int fd, int status, const char *status_text, const char *err_type, const char *msg);
 int  lfm_serve_send_sse_headers(int fd);
 size_t lfm_serve_utf8_incomplete_tail(const char *buf, size_t len);
-void lfm_serve_parse_stop_list(const jval *root, stop_list *sl);
+void lfm_serve_parse_stop_list(const json_val *root, stop_list *sl);
 int  lfm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                    const char *role, const char *reasoning, size_t reasoning_len,
                                    const char *content, size_t content_len, const char *finish_reason);
@@ -184,7 +184,7 @@ int  lfm_serve_send_chat_tool_call_start_sse_chunk(int fd, const char *req_id, l
 int  lfm_serve_send_chat_tool_call_arg_delta_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                                        int tc_index, const char *arg_delta, size_t delta_len);
 void lfm_serve_stream_tool_call_progress(lfm_server *srv, int fd, const char *req_id, long created,
-                                         const jval *root, uint64_t cur_seq, int n_tool_calls,
+                                         const json_val *root, uint64_t cur_seq, int n_tool_calls,
                                          const char *body, size_t body_len,
                                          tool_stream_state *st, int *client_closed);
 int  lfm_serve_send_text_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
@@ -194,6 +194,6 @@ int  lfm_serve_send_usage_sse_chunk(int fd, const char *req_id, long created, co
                                     int cached_tokens, int reasoning_tokens,
                                     double pp_tps, double tg_tps, double pp_dt, double tg_dt);
 int  lfm_serve_tokenize_prompt(const lfm_tok *tk, const char *text, size_t text_len, int add_bos, int32_t **out_ids);
-int  lfm_serve_handle_completions_common(lfm_server *srv, int fd, const jval *root, int is_chat);
+int  lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val *root, int is_chat);
 
 #endif /* LFM_SERVE_INT_H */

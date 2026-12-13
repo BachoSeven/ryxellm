@@ -158,7 +158,7 @@ static void q4_hc_combine_job(void *ctx, int tid, int nth) {
     }
 }
 
-void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
+void ops_q4_hc_mix(lfm_fwd_ctx *f, const float *res_hc, const float *w_norm,
                    const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
                    float *mixed_out, float *inject_out, float *ws) {
     const lfm_config *c = f->c;
@@ -221,7 +221,7 @@ void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
     }
 }
 
-void ops_q4_hc_combine(fw_t *f, float *res_hc, const float *block_out, const float *inject) {
+void ops_q4_hc_combine(lfm_fwd_ctx *f, float *res_hc, const float *block_out, const float *inject) {
     const int n = f->n, E = f->c->n_embd, hc = f->c->hc_count;
     if (n >= 8 && pool_size(f->e->pool) > 1) {
         q4_hc_j_t hj = { f->c, NULL, NULL, NULL, NULL, block_out, inject, NULL, NULL, res_hc, n, f->e->pool };
@@ -233,14 +233,14 @@ void ops_q4_hc_combine(fw_t *f, float *res_hc, const float *block_out, const flo
 }
 
 typedef struct {
-    fw_t *f;
+    lfm_fwd_ctx *f;
     const int32_t *tok;
     float *emb, *key, *val, *gated, *conv_in, *query, *res_hc;
     size_t row_bytes;
 } q4_ple_j_t;
 
 static void q4_ple_embed_tok(const q4_ple_j_t *j, int t) {
-    const fw_t *f = j->f;
+    const lfm_fwd_ctx *f = j->f;
     const lfm_config *c = f->c;
     const lfm_model *m = f->m;
     const int n_gram = c->ple_ngram_size, per_gram = c->ple_heads_per_ngram;
@@ -336,7 +336,7 @@ static void q4_ple_gate_job(void *ctx, int tid, int nth) {
 }
 
 static void q4_ple_conv_range(const q4_ple_j_t *j, int ch_lo, int ch_hi) {
-    const fw_t *f = j->f;
+    const lfm_fwd_ctx *f = j->f;
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
     const int n = f->n, hc_dim = c->hc_count * c->n_embd;
@@ -428,7 +428,7 @@ static void q4_ple_conv_job(void *ctx, int tid, int nth) {
         q4_ple_conv_range(j, ch_lo, ch_hi);
 }
 
-void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws) {
+void ops_q4_ple(lfm_fwd_ctx *f, const int32_t *tok, float *res_hc, float *ws) {
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
     const lfm_model *m = f->m;
@@ -469,7 +469,7 @@ void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws) {
     }
 }
 
-void ops_q4_qsa_update_kpool(fw_t *f, int a, const float *idx_k) {
+void ops_q4_qsa_update_kpool(lfm_fwd_ctx *f, int a, const float *idx_k) {
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
     const int n = f->n, KP = c->indexer_kpool, ID = c->indexer_head_dim;
@@ -500,7 +500,7 @@ void ops_q4_qsa_update_kpool(fw_t *f, int a, const float *idx_k) {
 }
 
 typedef struct {
-    const fw_t *f;
+    const lfm_fwd_ctx *f;
     const float *q;
     const float *gate;
     float *out;
@@ -524,7 +524,7 @@ typedef struct {
 
 static void qsa_select_tok(const qsa_sparse_j_t *j, int t, int *sel_pos, int *n_sel_out,
                            float *scores, int *pool_ids) {
-    const fw_t *f = j->f;
+    const lfm_fwd_ctx *f = j->f;
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
     const int KP = c->indexer_kpool, ID = c->indexer_head_dim, IH = c->indexer_n_head;
@@ -683,7 +683,7 @@ static void qsa_mha_job(void *ctx, int tid, int nth) {
     }
 }
 
-void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float *gate,
+void ops_q4_qsa_attention(lfm_fwd_ctx *f, const float *cur, const float *q, const float *gate,
                           float *out, float *ws) {
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
@@ -776,7 +776,7 @@ void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float
 }
 
 typedef struct {
-    fw_t *f;
+    lfm_fwd_ctx *f;
     const float *cur;
     float *out;
     float *logits;
@@ -798,7 +798,7 @@ typedef struct {
 static void q4_moe_route_proj_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     q4_moe_j_t *j = c;
-    fw_t *f = j->f;
+    lfm_fwd_ctx *f = j->f;
     const int E = f->c->n_embd, n_exp = f->c->n_expert, n = f->n, e_blocks = j->e_blocks;
     const float *gate_w = f->L->ffn_gate_inp;
 #if defined(__AVX2__) && defined(__FMA__)
@@ -902,7 +902,7 @@ static inline void q4_moe_route_topk_tok(int n_exp, int K, float *lp, int32_t *t
 static void q4_moe_route_topk_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     q4_moe_j_t *j = c;
-    fw_t *f = j->f;
+    lfm_fwd_ctx *f = j->f;
     const int n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
     const int grain = n >= 128 ? 8 : 1;
     int lo, hi;
@@ -963,7 +963,7 @@ static inline void q4_moe_gu_blk(int ge_type, int ue_type, int nb_e,
 
 static void q4_moe_gu_job(void *c, int tid, int nth) {
     q4_moe_j_t *j = c;
-    fw_t *f = j->f;
+    lfm_fwd_ctx *f = j->f;
     const lfm_layer *L = f->L;
     const int E = f->c->n_embd, FF = f->c->n_ff_exp, K = f->c->n_expert_used, n = f->n;
     const int nb_e = E / QK, n_ff_blk = j->n_ff_blk;
@@ -1121,7 +1121,7 @@ static inline void q4_moe_down_accum(int de_type, int nb_ff, size_t rb_de,
 
 static void q4_moe_down_job(void *c, int tid, int nth) {
     q4_moe_j_t *j = c;
-    fw_t *f = j->f;
+    lfm_fwd_ctx *f = j->f;
     const lfm_layer *L = f->L;
     const int E = f->c->n_embd, FF = f->c->n_ff_exp, K = f->c->n_expert_used, n = f->n;
     const int nb_ff = FF / QK, n_ff_blk = j->n_ff_blk, e_out_blk = j->e_out_blk;
@@ -1301,7 +1301,7 @@ static void q4_moe_down_job(void *c, int tid, int nth) {
     }
 }
 
-int run_q4_shexp_gpu(fw_t *f, const float *cur, float *out,
+int run_q4_shexp_gpu(lfm_fwd_ctx *f, const float *cur, float *out,
                      float *sh_g, float *sh_u, float *sh_out,
                      int ha_ready, int sync) {
     lfm_engine *e = f->e; const lfm_config *c = f->c; const lfm_layer *L = f->L;
@@ -1325,7 +1325,7 @@ int run_q4_shexp_gpu(fw_t *f, const float *cur, float *out,
     return sync ? lfm_gpu_sync(e->gpu) : 0;
 }
 
-int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready, int sync_out) {
+int ops_q4_moe_ex(lfm_fwd_ctx *f, const float *cur, float *out, float *ws, int ha_ready, int sync_out) {
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
     const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, FF_sh = c->n_ff_shared;
@@ -1467,7 +1467,7 @@ shared_expert:;
     return 0;
 }
 
-void ops_q4_moe(fw_t *f, const float *cur, float *out, float *ws) {
+void ops_q4_moe(lfm_fwd_ctx *f, const float *cur, float *out, float *ws) {
     ops_q4_moe_ex(f, cur, out, ws, 0, 1);
 }
 

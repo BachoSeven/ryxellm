@@ -7,16 +7,16 @@
 #define MAXK 32768     /* stack scratch bound for any activation row (checked in engine_new) */
 #define TB 32          /* token tile in matmul */
 
-typedef struct { fw_t *f; void (*fn)(fw_t *, int); } tj_t;
+typedef struct { lfm_fwd_ctx *f; void (*fn)(lfm_fwd_ctx *, int); } tok_job_ctx;
 static void tj_tramp(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    tj_t *j = c; int lo, hi;
+    tok_job_ctx *j = c; int lo, hi;
     while (pool_next(j->f->e->pool, j->f->n, 2, &lo, &hi))
         for (int t = lo; t < hi; t++) j->fn(j->f, t);
 }
-void ops_run_tokens(fw_t *f, void (*fn)(fw_t *, int)) {
+void ops_run_tokens(lfm_fwd_ctx *f, void (*fn)(lfm_fwd_ctx *, int)) {
     if (f->n < 4 || pool_size(f->e->pool) == 1) { for (int t = 0; t < f->n; t++) fn(f, t); return; }
-    tj_t j = { f, fn };
+    tok_job_ctx j = { f, fn };
     pool_run(f->e->pool, tj_tramp, &j);
 }
 
@@ -56,11 +56,11 @@ void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, fl
     }
 }
 
-void ops_embed(fw_t *f, const int32_t *tok) {
+void ops_embed(lfm_fwd_ctx *f, const int32_t *tok) {
     ops_embed_to(f->m, tok, f->n, f->c->embd_scale, f->e->x, f->c->n_embd);
 }
 
-static void job_norm_quant(fw_t *f, int t) {
+static void job_norm_quant(lfm_fwd_ctx *f, int t) {
     const int E = f->c->n_embd;
     const float *src = f->src + (size_t)t * f->ld_src, *w = f->w;
     if (f->e->fp16 || fw_had_block(f)) {
@@ -85,7 +85,7 @@ static void job_norm_quant(fw_t *f, int t) {
 #endif
     }
 }
-void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w) {
+void ops_norm_quant(lfm_fwd_ctx *f, const float *src, int ld, const float *w) {
     lfm_engine *e = f->e;
     if (gpu_pipeline_active(f)) {
         if (lfm_gpu_rmsnorm_quant(e->gpu, src, ld, w, e->qa, f->c->n_embd / QK, f->n, f->c->n_embd, f->c->eps) == 0) {
@@ -98,7 +98,7 @@ void ops_norm_quant(fw_t *f, const float *src, int ld, const float *w) {
     run_tokens(f, job_norm_quant);
 }
 
-static void job_quant(fw_t *f, int t) {
+static void job_quant(lfm_fwd_ctx *f, int t) {
     if (f->e->fp16 || fw_had_block(f)) {
         memcpy(f->e->fa + (size_t)t * f->e->maxk, f->src + (size_t)t * f->ld_src, sizeof(float) * (size_t)f->k);
     } else {
@@ -116,7 +116,7 @@ static inline void q4_pack_ha_f16_row(const float *sp, uint16_t *dp, int k) {
     for (; i < k; i++) dp[i] = lf_f32_to_f16(sp[i]);
 }
 
-static void job_q4_pack_ha_f16(fw_t *f, int t) {
+static void job_q4_pack_ha_f16(lfm_fwd_ctx *f, int t) {
     q4_pack_ha_f16_row(f->src + (size_t)t * f->ld_src, (uint16_t *)f->e->ha + (size_t)t * f->k, f->k);
 }
 
@@ -139,7 +139,7 @@ static void q4_ha_to_qa(lfm_engine *e, int n, int k, int *qstride_out) {
     *qstride_out = qs;
 }
 
-void ops_quant(fw_t *f, const float *src, int ld, int k) {
+void ops_quant(lfm_fwd_ctx *f, const float *src, int ld, int k) {
     lfm_engine *e = f->e;
     if (q4_gpu_f16_active(f) && e->ha_is_gpu) {
         if (f->n >= 8 && k >= 1024) {
@@ -165,7 +165,7 @@ void ops_quant(fw_t *f, const float *src, int ld, int k) {
     run_tokens(f, job_quant);
 }
 
-static void job_postnorm_res(fw_t *f, int t) {
+static void job_postnorm_res(lfm_fwd_ctx *f, int t) {
     const int E = f->c->n_embd;
     const float *src = f->src + (size_t)t * f->ld_src, *w = f->w;
     float *x = f->e->x + (size_t)t * E;
@@ -209,7 +209,7 @@ static void job_postnorm_res(fw_t *f, int t) {
         for (; i < E; i++) x[i] = (x[i] + (src[i] * s) * w[i]) * os;
     }
 }
-void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, float scale) {
+void ops_postnorm_res_scale(lfm_fwd_ctx *f, const float *src, int ld, const float *w, float scale) {
     lfm_engine *e = f->e;
     if (gpu_pipeline_active(f)) {
         if (lfm_gpu_postnorm_res_scale(e->gpu, e->x, f->c->n_embd, src, ld, w, f->n, f->c->n_embd, f->c->eps, scale) == 0) {
@@ -219,11 +219,11 @@ void ops_postnorm_res_scale(fw_t *f, const float *src, int ld, const float *w, f
     }
     f->src = src; f->ld_src = ld; f->w = w; f->scale = scale; run_tokens(f, job_postnorm_res);
 }
-void ops_postnorm_res(fw_t *f, const float *src, int ld, const float *w) {
+void ops_postnorm_res(lfm_fwd_ctx *f, const float *src, int ld, const float *w) {
     ops_postnorm_res_scale(f, src, ld, w, 1.0f);
 }
 
-static void job_act_mul_quant(fw_t *f, int t) {
+static void job_act_mul_quant(lfm_fwd_ctx *f, int t) {
     const int FF = f->c->n_ff, is_gelu = (f->k == LFM_ACT_GELU_TANH);
     const float *g = f->src + (size_t)t * f->ld_src, *u = f->src2 + (size_t)t * f->ld_src;
     if (f->e->fp16 || fw_had_block(f)) {
@@ -268,7 +268,7 @@ static void job_act_mul_quant(fw_t *f, int t) {
 #endif
     }
 }
-void ops_act_mul_quant(fw_t *f, const float *g, const float *u, int ld, lfm_act act) {
+void ops_act_mul_quant(lfm_fwd_ctx *f, const float *g, const float *u, int ld, lfm_act act) {
     lfm_engine *e = f->e;
     if (q4_gpu_f16_active(f) && e->ha_is_gpu) {
         const int FF = f->c->n_ff;
@@ -299,12 +299,12 @@ void ops_act_mul_quant(fw_t *f, const float *g, const float *u, int ld, lfm_act 
     f->src = g; f->src2 = u; f->ld_src = ld; f->k = (int)act; f->qstride = f->c->n_ff / QK;
     run_tokens(f, job_act_mul_quant);
 }
-void ops_silu_mul_quant(fw_t *f, const float *g, const float *u, int ld) {
+void ops_silu_mul_quant(lfm_fwd_ctx *f, const float *g, const float *u, int ld) {
     ops_act_mul_quant(f, g, u, ld, LFM_ACT_SILU);
 }
 
 /* ---------- matmul: Y[t][row] = dot(W[row], qa[t]) for several weight matrices sharing qa ---------- */
-typedef struct { fw_t *f; const mm_task *t; int nt, total; const float *input; } mmj_t;
+typedef struct { lfm_fwd_ctx *f; const mm_task *t; int nt, total; const float *input; } mm_job_ctx;
 
 static inline float mm_dot_unrepacked_q8(const qmat *m, int row, int nb, const block_q8 *aq) {
     float tmp[4096];
@@ -406,7 +406,7 @@ static inline int mm_repack_tile_pp(const lfm_engine *e, int type, int nb, size_
 
 static void mm_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    mmj_t *j = c; fw_t *f = j->f; lfm_engine *e = f->e;
+    mm_job_ctx *j = c; lfm_fwd_ctx *f = j->f; lfm_engine *e = f->e;
     const int is_tg = (f->n == 1);
     const int max_g = 64, min_g = 16;
     int use_f32 = e->fp16;
@@ -486,20 +486,20 @@ static void mm_job(void *c, int tid, int nth) {
         }
     }
 }
-static inline int mm_task_grouped(const fw_t *f, const qmat *m) {
+static inline int mm_task_grouped(const lfm_fwd_ctx *f, const qmat *m) {
     return f->c && f->c->gdn_v_grouped && f->L &&
            f->c->kind[f->layer] == L_GDN && m == &f->L->out_proj;
 }
 
 typedef struct {
-    fw_t *f;
+    lfm_fwd_ctx *f;
     const qmat *m;
     int grouped;
     int do_quant;
 } mm_prep_j_t;
 
 static void mm_prep_tok(const mm_prep_j_t *j, int tok) {
-    fw_t *f = j->f;
+    lfm_fwd_ctx *f = j->f;
     lfm_engine *e = f->e;
     const qmat *m = j->m;
     const float *src = e->fa + (size_t)tok * e->maxk;
@@ -538,7 +538,7 @@ static double ops_profile_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-void ops_mm(fw_t *f, const mm_task *t, int nt) {
+void ops_mm(lfm_fwd_ctx *f, const mm_task *t, int nt) {
     lfm_engine *e = f->e;
     if (fw_had_block(f)) {
         for (int i0 = 0; i0 < nt;) {
@@ -578,7 +578,7 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
                 else
                     for (int tok = 0; tok < f->n; tok++) mm_prep_tok(&pj, tok);
             }
-            mmj_t j = { f, t + i0, i1 - i0, total, m->had_block ? e->had : e->fa };
+            mm_job_ctx j = { f, t + i0, i1 - i0, total, m->had_block ? e->had : e->fa };
             double gemm_start = role >= 0 ? ops_profile_now() : 0;
             pool_run(e->pool, mm_job, &j);
             if (role >= 0) {
@@ -616,13 +616,13 @@ void ops_mm(fw_t *f, const mm_task *t, int nt) {
                 return;
         }
     }
-    mmj_t j = { f, t, nt, 0, e->fa };
+    mm_job_ctx j = { f, t, nt, 0, e->fa };
     for (int i = 0; i < nt; i++) j.total += t[i].m->out;
     pool_run(e->pool, mm_job, &j);
 }
 
 /* One output block per worker claim keeps input qa read-only until all dots finish. */
-typedef struct { fw_t *f; const qmat *gate, *up; lfm_act act; block_q8 *out; } ffnq_job_t;
+typedef struct { lfm_fwd_ctx *f; const qmat *gate, *up; lfm_act act; block_q8 *out; } ffnq_job_t;
 static void ffnq_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
     ffnq_job_t *j = ctx; lfm_engine *e = j->f->e;
@@ -657,7 +657,7 @@ static void ffnq_job(void *ctx, int tid, int nth) {
         }
     }
 }
-int ops_ffn_gate_up_quant(fw_t *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out) {
+int ops_ffn_gate_up_quant(lfm_fwd_ctx *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out) {
     lfm_engine *e = f->e;
     if (f->n != 1 || e->fp16 || !out || out == e->qa ||
         fw_had_block(f) || gate->had_block || up->had_block ||
@@ -679,10 +679,10 @@ int ops_ffn_gate_up_quant(fw_t *f, const qmat *gate, const qmat *up, lfm_act act
 }
 
 /* ---------- output head (tied embedding or output.weight) ---------- */
-typedef struct { fw_t *f; float *logits; int n_toks; const float *input; int input_stride; } hj_t;
+typedef struct { lfm_fwd_ctx *f; float *logits; int n_toks; const float *input; int input_stride; } head_job_ctx;
 static void head_job(void *c, int tid, int nth) {
     (void)nth;
-    hj_t *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, E = j->f->c->n_embd, nbk = E / 256, nb = E / QK;
+    head_job_ctx *j = c; lfm_engine *e = j->f->e; const int V = j->f->c->n_vocab, E = j->f->c->n_embd, nbk = E / 256, nb = E / QK;
     float *row_tmp = e->tmp + (size_t)tid * E;
     int lo, hi;
     int n_toks = j->n_toks;
@@ -906,7 +906,7 @@ static int reserve_gpu_head_logits(lfm_engine *e, size_t count) {
     return 1;
 }
 
-void ops_head(fw_t *f, float *logits) {
+void ops_head(lfm_fwd_ctx *f, float *logits) {
     const int E = f->c->n_embd, nbk = E / 256, nb = E / QK;
     const int etype = f->head_w ? f->head_type : (f->m->output_w ? f->m->output_type : f->m->embd_type);
     const float *norm_w = f->head_norm ? f->head_norm : f->m->out_norm;
@@ -997,18 +997,18 @@ void ops_head(fw_t *f, float *logits) {
         }
         head_input = e->had; head_stride = e->maxk;
     }
-    hj_t j = { f, logits, n_toks, head_input, head_stride };
+    head_job_ctx j = { f, logits, n_toks, head_input, head_stride };
     pool_run(f->e->pool, head_job, &j);
 }
 
-static void job_split_q_gate(fw_t *f, int t) {
+static void job_split_q_gate(lfm_fwd_ctx *f, int t) {
     const int H = f->c->n_head, D = lfm_layer_head_dim(f->c, f->layer);
     const float *sp = f->src + (size_t)t * 2 * H * D;
     float *dp = f->dst + (size_t)t * f->ld_dst;
     for (int h = 0; h < H; h++)
         memcpy(dp + (size_t)h * D, sp + (size_t)h * 2 * D, (size_t)D * sizeof(float));
 }
-void ops_split_q_gate(fw_t *f, const float *src, float *dst, int ld_dst) {
+void ops_split_q_gate(lfm_fwd_ctx *f, const float *src, float *dst, int ld_dst) {
     if (gpu_pipeline_active(f)) {
         const int H = f->c->n_head, D = lfm_layer_head_dim(f->c, f->layer);
         if (lfm_gpu_split_q_gate(f->e->gpu, src, 2 * H * D, dst, ld_dst, f->n, H, D) == 0) return;

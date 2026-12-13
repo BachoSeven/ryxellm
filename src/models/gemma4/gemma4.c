@@ -39,7 +39,7 @@ void lfm_mtp_post_proj_gemma4(lfm_session *s, float *h_next_out) {
     const int E = mtp->n_embd, E_tr = mtp->n_embd_out;
     lfm_config mc = m->cfg;
     mc.n_embd = E;
-    fw_t mf = { 0 };
+    lfm_fwd_ctx mf = { 0 };
     mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = 1;
     if (!e->fp16 && (mtp->output_type == GT_Q8_0 || mtp->output_type == GT_Q4_0 ||
                       mtp->output_type == GT_Q4_1 || mtp->output_type == GT_Q5_K)) {
@@ -64,7 +64,7 @@ int lfm_mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int po
     float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
     pool_set_spin(e->pool, 1);
 
-    fw_t mf = { 0 };
+    lfm_fwd_ctx mf = { 0 };
     mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = 1; mf.pos0 = pos_q;
 
     double mtp_t = e->prof_on ? lfm_prof_now() : 0;

@@ -6,33 +6,33 @@
 #include <stdlib.h>
 #include <string.h>
 
-static jval *j_parse(const char *src) {
+static json_val *j_parse(const char *src) {
     if (!src) return NULL;
     return json_parse(src, strlen(src));
 }
-static void jval_free(jval *v) { free(v); }
-static const jval *j_get(const jval *obj, const char *key) {
+static void jval_free(json_val *v) { free(v); }
+static const json_val *j_get(const json_val *obj, const char *key) {
     if (!obj || obj->type != json_type_object || !key) return NULL;
     const struct json_object_s *o = (const struct json_object_s *)obj->payload;
     for (const struct json_object_element_s *e = o->start; e; e = e->next)
         if (strcmp(e->name->string, key) == 0) return e->value;
     return NULL;
 }
-static const char *j_str(const jval *v, const char *def) {
+static const char *j_str(const json_val *v, const char *def) {
     if (!v || v->type != json_type_string) return def;
     const struct json_string_s *s = (const struct json_string_s *)v->payload;
     return s && s->string ? s->string : def;
 }
-static size_t j_slen(const jval *v) {
+static size_t j_slen(const json_val *v) {
     if (!v || v->type != json_type_string) return 0;
     const struct json_string_s *s = (const struct json_string_s *)v->payload;
     return s ? s->string_size : 0;
 }
-static int j_arr_len(const jval *arr) {
+static int j_arr_len(const json_val *arr) {
     if (!arr || arr->type != json_type_array) return 0;
     return (int)((const struct json_array_s *)arr->payload)->length;
 }
-static const jval *j_arr_get(const jval *arr, int idx) {
+static const json_val *j_arr_get(const json_val *arr, int idx) {
     if (!arr || arr->type != json_type_array || idx < 0) return NULL;
     const struct json_array_s *a = (const struct json_array_s *)arr->payload;
     int i = 0;
@@ -42,7 +42,7 @@ static const jval *j_arr_get(const jval *arr, int idx) {
 }
 /* ---------- message extraction, tool schemas & ChatML formatting ---------- */
 
-int sbuf_append_jval(sbuf *b, const jval *v) {
+int sbuf_append_jval(sbuf *b, const json_val *v) {
     if (!v || v->type == json_type_null) return sbuf_puts(b, "null");
     switch (v->type) {
         case json_type_true:
@@ -98,7 +98,7 @@ static int sbuf_put_upper(sbuf *out, const char *s) {
     return 0;
 }
 
-static int append_gemma4_arg(sbuf *out, const jval *v, int escape_keys) {
+static int append_gemma4_arg(sbuf *out, const json_val *v, int escape_keys) {
     if (!v || v->type == json_type_null) return sbuf_puts(out, "null");
     if (v->type == json_type_string) {
         const struct json_string_s *s = (const struct json_string_s *)v->payload;
@@ -135,10 +135,10 @@ static int append_gemma4_arg(sbuf *out, const jval *v, int escape_keys) {
     return 0;
 }
 
-static int append_gemma4_schema_obj(sbuf *out, const jval *obj) {
+static int append_gemma4_schema_obj(sbuf *out, const json_val *obj) {
     if (!obj || obj->type != json_type_object) return 0;
-    const jval *props = j_get(obj, "properties");
-    const jval *req = j_get(obj, "required");
+    const json_val *props = j_get(obj, "properties");
+    const json_val *req = j_get(obj, "required");
     const char *ptype = j_str(j_get(obj, "type"), NULL);
     const char *desc = j_str(j_get(obj, "description"), NULL);
     int comma = 0;
@@ -182,19 +182,19 @@ static int append_gemma4_schema_obj(sbuf *out, const jval *obj) {
     return sbuf_puts(out, "}");
 }
 
-static int append_tools_schema(sbuf *out, const jval *tools, lfm_chat_style style) {
+static int append_tools_schema(sbuf *out, const json_val *tools, lfm_chat_style style) {
     if (!tools || tools->type != json_type_array) return 0;
     const struct json_array_s *ta = (const struct json_array_s *)tools->payload;
     if (ta->length == 0) return 0;
     if (style == LFM_CHAT_GEMMA4) {
         for (const struct json_array_element_s *e = ta->start; e; e = e->next) {
-            const jval *el = e->value;
+            const json_val *el = e->value;
             if (!el || el->type != json_type_object) continue;
-            const jval *fn = j_get(el, "function");
+            const json_val *fn = j_get(el, "function");
             if (!fn || fn->type != json_type_object) fn = el;
             const char *name = j_str(j_get(fn, "name"), NULL);
             const char *desc = j_str(j_get(fn, "description"), "");
-            const jval *params = j_get(fn, "parameters");
+            const json_val *params = j_get(fn, "parameters");
             if (!name || !*name) continue;
             if (sbuf_printf(out, "<|tool>declaration:%s{description:", name) != 0) return -1;
             if (sbuf_put_g4_str(out, desc, strlen(desc)) != 0) return -1;
@@ -212,9 +212,9 @@ static int append_tools_schema(sbuf *out, const jval *tools, lfm_chat_style styl
     }
     if (sbuf_puts(out, "<tools>\n") != 0) return -1;
     for (const struct json_array_element_s *e = ta->start; e; e = e->next) {
-        const jval *el = e->value;
+        const json_val *el = e->value;
         if (!el || el->type != json_type_object) continue;
-        const jval *fn = j_get(el, "function");
+        const json_val *fn = j_get(el, "function");
         if (!fn || fn->type != json_type_object) fn = el;
         if (sbuf_append_jval(out, fn) != 0) return -1;
         if (sbuf_puts(out, "\n") != 0) return -1;
@@ -242,18 +242,18 @@ static int append_tools_schema(sbuf *out, const jval *tools, lfm_chat_style styl
     return sbuf_puts(out, "</tools>\n");
 }
 
-static int append_assistant_tool_calls(sbuf *out, const jval *tool_calls, lfm_chat_style style) {
+static int append_assistant_tool_calls(sbuf *out, const json_val *tool_calls, lfm_chat_style style) {
     if (!tool_calls || tool_calls->type != json_type_array) return 0;
     const struct json_array_s *ta = (const struct json_array_s *)tool_calls->payload;
     for (const struct json_array_element_s *te = ta->start; te; te = te->next) {
-        const jval *tc = te->value;
+        const json_val *tc = te->value;
         if (!tc || tc->type != json_type_object) continue;
-        const jval *fn = j_get(tc, "function");
+        const json_val *fn = j_get(tc, "function");
         const char *name = fn ? j_str(j_get(fn, "name"), NULL) : j_str(j_get(tc, "name"), NULL);
         if (!name || !*name) continue;
-        const jval *args_v = fn ? j_get(fn, "arguments") : j_get(tc, "arguments");
-        jval *parsed_args = NULL;
-        const jval *args_obj = NULL;
+        const json_val *args_v = fn ? j_get(fn, "arguments") : j_get(tc, "arguments");
+        json_val *parsed_args = NULL;
+        const json_val *args_obj = NULL;
         if (args_v && args_v->type == json_type_string) {
             const struct json_string_s *as = (const struct json_string_s *)args_v->payload;
             if (as && as->string) {
@@ -270,7 +270,7 @@ static int append_assistant_tool_calls(sbuf *out, const jval *tool_calls, lfm_ch
                 int k = 0;
                 for (const struct json_object_element_s *ae = ao->start; ae; ae = ae->next, k++) {
                     const char *pkey = ae->name->string;
-                    const jval *pval = ae->value;
+                    const json_val *pval = ae->value;
                     if (!pkey || !pval) continue;
                     if (k > 0) sbuf_puts(out, ",");
                     sbuf_printf(out, "%s:", pkey);
@@ -294,7 +294,7 @@ static int append_assistant_tool_calls(sbuf *out, const jval *tool_calls, lfm_ch
                 const struct json_object_s *ao = (const struct json_object_s *)args_obj->payload;
                 for (const struct json_object_element_s *ae = ao->start; ae; ae = ae->next) {
                     const char *pkey = ae->name->string;
-                    const jval *pval = ae->value;
+                    const json_val *pval = ae->value;
                     if (!pkey || !pval) continue;
                     sbuf_printf(out, "<parameter=%s>\n", pkey);
                     if (pval->type == json_type_string) {
@@ -314,7 +314,7 @@ static int append_assistant_tool_calls(sbuf *out, const jval *tool_calls, lfm_ch
 }
 
 
-static int append_message_content_ex(sbuf *out, const jval *content, serve_imgs *imgs) {
+static int append_message_content_ex(sbuf *out, const json_val *content, serve_imgs *imgs) {
     if (!content || content->type == json_type_null) return 0;
     if (content->type == json_type_string) {
         const struct json_string_s *s = (const struct json_string_s *)content->payload;
@@ -323,7 +323,7 @@ static int append_message_content_ex(sbuf *out, const jval *content, serve_imgs 
     if (content->type == json_type_array) {
         const struct json_array_s *a = (const struct json_array_s *)content->payload;
         for (const struct json_array_element_s *e = a->start; e; e = e->next) {
-            const jval *part = e->value;
+            const json_val *part = e->value;
             if (!part) continue;
             if (part->type == json_type_string) {
                 const struct json_string_s *s = (const struct json_string_s *)part->payload;
@@ -331,13 +331,13 @@ static int append_message_content_ex(sbuf *out, const jval *content, serve_imgs 
             } else if (part->type == json_type_object) {
                 const char *ptype = j_str(j_get(part, "type"), "text");
                 if (!strcmp(ptype, "text") || !strcmp(ptype, "input_text")) {
-                    const jval *txt = j_get(part, "text");
+                    const json_val *txt = j_get(part, "text");
                     if (txt && txt->type == json_type_string) {
                         const struct json_string_s *s = (const struct json_string_s *)txt->payload;
                         if (sbuf_append(out, s->string, s->string_size) != 0) return -1;
                     }
                 } else if (!strcmp(ptype, "image_url") || !strcmp(ptype, "input_image")) {
-                    const jval *iu = j_get(part, "image_url");
+                    const json_val *iu = j_get(part, "image_url");
                     const char *url = NULL;
                     if (iu && iu->type == json_type_object) url = j_str(j_get(iu, "url"), NULL);
                     else if (iu && iu->type == json_type_string) url = j_str(iu, NULL);
@@ -353,29 +353,29 @@ static int append_message_content_ex(sbuf *out, const jval *content, serve_imgs 
     return 0;
 }
 
-static int append_message_content(sbuf *out, const jval *content) {
+static int append_message_content(sbuf *out, const json_val *content) {
     return append_message_content_ex(out, content, NULL);
 }
 
-static const char *find_tool_name_for_msg(const jval *messages, int tool_idx) {
-    const jval *tmsg = j_arr_get(messages, tool_idx);
+static const char *find_tool_name_for_msg(const json_val *messages, int tool_idx) {
+    const json_val *tmsg = j_arr_get(messages, tool_idx);
     const char *explicit_name = j_str(j_get(tmsg, "name"), NULL);
     if (explicit_name && *explicit_name) return explicit_name;
     const char *tcid = j_str(j_get(tmsg, "tool_call_id"), NULL);
     for (int j = tool_idx - 1; j >= 0; j--) {
-        const jval *pm = j_arr_get(messages, j);
+        const json_val *pm = j_arr_get(messages, j);
         if (!pm || pm->type != json_type_object) continue;
         const char *r = j_str(j_get(pm, "role"), "");
         if (!strcmp(r, "tool")) continue;
         if (!strcmp(r, "assistant")) {
-            const jval *tcs = j_get(pm, "tool_calls");
+            const json_val *tcs = j_get(pm, "tool_calls");
             if (tcs && tcs->type == json_type_array) {
                 const struct json_array_s *ta = (const struct json_array_s *)tcs->payload;
                 for (const struct json_array_element_s *te = ta->start; te; te = te->next) {
-                    const jval *tc = te->value;
+                    const json_val *tc = te->value;
                     const char *id = j_str(j_get(tc, "id"), NULL);
                     if (!tcid || (id && !strcmp(id, tcid))) {
-                        const jval *fn = j_get(tc, "function");
+                        const json_val *fn = j_get(tc, "function");
                         const char *nm = fn ? j_str(j_get(fn, "name"), NULL) : j_str(j_get(tc, "name"), NULL);
                         if (nm && *nm) return nm;
                     }
@@ -387,13 +387,13 @@ static const char *find_tool_name_for_msg(const jval *messages, int tool_idx) {
     return "unknown";
 }
 
-static int build_gemma4_prompt(const char *sys_prompt, const jval *tools, const jval *messages, int think,
+static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, const json_val *messages, int think,
                                sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
                                int *gen_in_think_out) {
     int has_req_tools = (j_arr_len(tools) > 0);
     int n_msgs = j_arr_len(messages);
     int first_is_sys = 0;
-    const jval *m0 = j_arr_get(messages, 0);
+    const json_val *m0 = j_arr_get(messages, 0);
     if (m0 && m0->type == json_type_object) {
         const char *r0 = j_str(j_get(m0, "role"), "");
         if (!strcmp(r0, "system") || !strcmp(r0, "developer")) first_is_sys = 1;
@@ -415,7 +415,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const jval *tools, const 
 
     int last_user_idx = -1;
     for (int i = start_idx; i < n_msgs; i++) {
-        const jval *m = j_arr_get(messages, i);
+        const json_val *m = j_arr_get(messages, i);
         if (m && m->type == json_type_object && !strcmp(j_str(j_get(m, "role"), ""), "user")) last_user_idx = i;
     }
 
@@ -425,10 +425,10 @@ static int build_gemma4_prompt(const char *sys_prompt, const jval *tools, const 
         if (i == n_msgs - 1 && i > start_idx && prefix_chars_out) {
             *prefix_chars_out = prompt_out->len;
         }
-        const jval *msg = j_arr_get(messages, i);
+        const json_val *msg = j_arr_get(messages, i);
         if (!msg || msg->type != json_type_object) return -1;
         const char *role = j_str(j_get(msg, "role"), "user");
-        const jval *next_msg = (i + 1 < n_msgs) ? j_arr_get(messages, i + 1) : NULL;
+        const json_val *next_msg = (i + 1 < n_msgs) ? j_arr_get(messages, i + 1) : NULL;
         const char *next_role = (next_msg && next_msg->type == json_type_object)
             ? j_str(j_get(next_msg, "role"), "user") : NULL;
 
@@ -452,7 +452,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const jval *tools, const 
             if (strcmp(prev_role, "assistant") != 0 && strcmp(prev_role, "tool") != 0) {
                 sbuf_puts(prompt_out, "<|turn>model\n");
             }
-            const jval *reasoning = j_get(msg, "reasoning_content");
+            const json_val *reasoning = j_get(msg, "reasoning_content");
             if (!reasoning) reasoning = j_get(msg, "thinking");
             if (i > last_user_idx && reasoning && reasoning->type == json_type_string) {
                 const struct json_string_s *rs = (const struct json_string_s *)reasoning->payload;
@@ -463,7 +463,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const jval *tools, const 
                 }
             }
             if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
-            const jval *tcs = j_get(msg, "tool_calls");
+            const json_val *tcs = j_get(msg, "tool_calls");
             int has_tcs = (j_arr_len(tcs) > 0);
             if (has_tcs) append_assistant_tool_calls(prompt_out, tcs, LFM_CHAT_GEMMA4);
             if (!next_role || (strcmp(next_role, "tool") != 0 && strcmp(next_role, "assistant") != 0)) {
@@ -490,7 +490,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const jval *tools, const 
     return 0;
 }
 
-static int build_inkling2_prompt(const char *sys_prompt, const jval *tools, const jval *messages, int think,
+static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, const json_val *messages, int think,
                                  sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
                                  int *gen_in_think_out) {
     (void)imgs;
@@ -505,14 +505,14 @@ static int build_inkling2_prompt(const char *sys_prompt, const jval *tools, cons
             sbuf_puts(prompt_out, "<|message_system|>tool_declare<|content_xml|>[");
             int first = 1;
             for (const struct json_array_element_s *e = ta->start; e; e = e->next) {
-                const jval *el = e->value;
+                const json_val *el = e->value;
                 if (!el || el->type != json_type_object) continue;
-                const jval *fn = j_get(el, "function");
+                const json_val *fn = j_get(el, "function");
                 if (!fn || fn->type != json_type_object) fn = el;
                 const char *name = j_str(j_get(fn, "name"), NULL);
                 if (!name || !*name) continue;
                 const char *desc = j_str(j_get(fn, "description"), "");
-                const jval *params = j_get(fn, "parameters");
+                const json_val *params = j_get(fn, "parameters");
                 const char *ttype = j_str(j_get(el, "type"), "function");
                 if (!first) sbuf_puts(prompt_out, ",");
                 first = 0;
@@ -533,7 +533,7 @@ static int build_inkling2_prompt(const char *sys_prompt, const jval *tools, cons
 
     int effort_emitted = 0;
     int first_is_sys = 0;
-    const jval *m0 = j_arr_get(messages, 0);
+    const json_val *m0 = j_arr_get(messages, 0);
     if (m0 && m0->type == json_type_object) {
         const char *r0 = j_str(j_get(m0, "role"), "");
         if (!strcmp(r0, "system") || !strcmp(r0, "developer")) first_is_sys = 1;
@@ -547,7 +547,7 @@ static int build_inkling2_prompt(const char *sys_prompt, const jval *tools, cons
 
     for (int i = 0; i < n_msgs; i++) {
         if (i == n_msgs - 1 && i > 0 && prefix_chars_out) *prefix_chars_out = prompt_out->len;
-        const jval *msg = j_arr_get(messages, i);
+        const json_val *msg = j_arr_get(messages, i);
         if (!msg || msg->type != json_type_object) return -1;
         const char *role = j_str(j_get(msg, "role"), "user");
         if (!strcmp(role, "developer")) role = "system";
@@ -572,14 +572,14 @@ static int build_inkling2_prompt(const char *sys_prompt, const jval *tools, cons
             if (append_message_content(prompt_out, j_get(msg, "content")) != 0) return -1;
             sbuf_puts(prompt_out, "<|end_message|>");
         } else if (!strcmp(role, "assistant")) {
-            const jval *reasoning = j_get(msg, "reasoning_content");
+            const json_val *reasoning = j_get(msg, "reasoning_content");
             if (!reasoning) reasoning = j_get(msg, "thinking");
             if (reasoning && reasoning->type == json_type_string && j_slen(reasoning) > 0) {
                 sbuf_puts(prompt_out, "<|message_model|><|content_thinking|>");
                 sbuf_append(prompt_out, j_str(reasoning, ""), j_slen(reasoning));
                 sbuf_puts(prompt_out, "<|end_message|>");
             }
-            const jval *tcs = j_get(msg, "tool_calls");
+            const json_val *tcs = j_get(msg, "tool_calls");
             int has_tcs = (j_arr_len(tcs) > 0);
             sbuf ac; sbuf_init(&ac); sbuf_puts(&ac, "");
             if (append_message_content(&ac, j_get(msg, "content")) != 0) { sbuf_free(&ac); return -1; }
@@ -592,12 +592,12 @@ static int build_inkling2_prompt(const char *sys_prompt, const jval *tools, cons
             if (has_tcs) {
                 const struct json_array_s *ta = (const struct json_array_s *)tcs->payload;
                 for (const struct json_array_element_s *te = ta->start; te; te = te->next) {
-                    const jval *tc = te->value;
+                    const json_val *tc = te->value;
                     if (!tc || tc->type != json_type_object) continue;
-                    const jval *fn = j_get(tc, "function");
+                    const json_val *fn = j_get(tc, "function");
                     const char *name = fn ? j_str(j_get(fn, "name"), NULL) : j_str(j_get(tc, "name"), NULL);
                     if (!name || !*name) continue;
-                    const jval *av = fn ? j_get(fn, "arguments") : j_get(tc, "arguments");
+                    const json_val *av = fn ? j_get(fn, "arguments") : j_get(tc, "arguments");
                     sbuf_printf(prompt_out, "<|message_model|>%s<|content_invoke_tool_json|>{\"name\":", name);
                     sbuf_append_json_str(prompt_out, name, strlen(name));
                     sbuf_puts(prompt_out, ",\"args\":");
@@ -619,14 +619,14 @@ static int build_inkling2_prompt(const char *sys_prompt, const jval *tools, cons
     return 0;
 }
 
-int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const jval *root, const jval *messages, int think,
+int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
                                   sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
                                   int *gen_in_think_out) {
     int n_msgs = j_arr_len(messages);
     if (n_msgs == 0) return -1;
     if (prefix_chars_out) *prefix_chars_out = 0;
 
-    const jval *tools = root ? j_get(root, "tools") : NULL;
+    const json_val *tools = root ? j_get(root, "tools") : NULL;
     if (style == LFM_CHAT_GEMMA4) {
         return build_gemma4_prompt(sys_prompt, tools, messages, think, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
     }
@@ -638,7 +638,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
     int has_req_tools = (j_arr_len(tools) > 0);
 
     int first_is_sys = 0;
-    const jval *m0 = j_arr_get(messages, 0);
+    const json_val *m0 = j_arr_get(messages, 0);
     if (m0 && m0->type == json_type_object) {
         const char *r0 = j_str(j_get(m0, "role"), "");
         if (!strcmp(r0, "system") || !strcmp(r0, "developer")) first_is_sys = 1;
@@ -680,7 +680,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
         if (i == n_msgs - 1 && i > 0 && prefix_chars_out) {
             *prefix_chars_out = prompt_out->len;
         }
-        const jval *msg = j_arr_get(messages, i);
+        const json_val *msg = j_arr_get(messages, i);
         if (!msg || msg->type != json_type_object) return -1;
         const char *role = j_str(j_get(msg, "role"), "user");
         if (!strcmp(role, "developer")) role = "system";
@@ -705,7 +705,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
             if (!already_wrapped) sbuf_puts(prompt_out, "</tool_response>");
             sbuf_free(&tc_c);
             const char *next_role = NULL;
-            const jval *next_msg = (i + 1 < n_msgs) ? j_arr_get(messages, i + 1) : NULL;
+            const json_val *next_msg = (i + 1 < n_msgs) ? j_arr_get(messages, i + 1) : NULL;
             if (next_msg && next_msg->type == json_type_object) {
                 next_role = j_str(j_get(next_msg, "role"), "user");
             }
@@ -731,7 +731,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
             sbuf_puts(prompt_out, "<|im_end|>\n");
             continue;
         }
-        const jval *reasoning = j_get(msg, "reasoning_content");
+        const json_val *reasoning = j_get(msg, "reasoning_content");
         if (!reasoning) reasoning = j_get(msg, "thinking");
         if (!strcmp(role, "assistant") && reasoning && reasoning->type == json_type_string && j_slen(reasoning) > 0) {
             const char *rs = j_str(reasoning, "");
@@ -788,7 +788,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
     return 0;
 }
 
-int build_chatml_prompt(const char *sys_prompt, lfm_chat_style style, const jval *root, const jval *messages, int think,
+int build_chatml_prompt(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
                                sbuf *prompt_out, size_t *prefix_chars_out) {
     return build_chatml_prompt_ex(sys_prompt, style, root, messages, think, prompt_out, prefix_chars_out, NULL, NULL);
 }
@@ -811,30 +811,30 @@ size_t prefix_hold_len(const char *buf, size_t len, const char *tag, size_t tag_
     return 0;
 }
 
-static const char *lookup_param_type_in_schema_obj(const jval *fn_obj, const char *param_name) {
+static const char *lookup_param_type_in_schema_obj(const json_val *fn_obj, const char *param_name) {
     if (!fn_obj || fn_obj->type != json_type_object || !param_name) return NULL;
-    const jval *params = j_get(fn_obj, "parameters");
+    const json_val *params = j_get(fn_obj, "parameters");
     if (!params || params->type != json_type_object) return NULL;
-    const jval *props = j_get(params, "properties");
+    const json_val *props = j_get(params, "properties");
     if (!props || props->type != json_type_object) return NULL;
-    const jval *prop = j_get(props, param_name);
+    const json_val *prop = j_get(props, param_name);
     if (!prop || prop->type != json_type_object) return NULL;
     return j_str(j_get(prop, "type"), NULL);
 }
 
-void lookup_param_schema_type(const jval *root, const char *sys_prompt,
+void lookup_param_schema_type(const json_val *root, const char *sys_prompt,
                                      const char *func_name, const char *param_name,
                                      char *type_out, size_t type_cap) {
     type_out[0] = '\0';
     if (!func_name || !param_name || type_cap == 0) return;
 
-    const jval *tools = root ? j_get(root, "tools") : NULL;
+    const json_val *tools = root ? j_get(root, "tools") : NULL;
     if (tools && tools->type == json_type_array) {
         const struct json_array_s *ta = (const struct json_array_s *)tools->payload;
         for (const struct json_array_element_s *te = ta->start; te; te = te->next) {
-            const jval *el = te->value;
+            const json_val *el = te->value;
             if (!el || el->type != json_type_object) continue;
-            const jval *fn = j_get(el, "function");
+            const json_val *fn = j_get(el, "function");
             if (!fn || fn->type != json_type_object) fn = el;
             const char *nm = j_str(j_get(fn, "name"), "");
             if (!strcmp(nm, func_name)) {
@@ -847,11 +847,11 @@ void lookup_param_schema_type(const jval *root, const char *sys_prompt,
 
     /* Also check <tools>...</tools> embedded in system message or sys_prompt */
     const char *sources[2] = { sys_prompt, NULL };
-    const jval *msgs = root ? j_get(root, "messages") : NULL;
+    const json_val *msgs = root ? j_get(root, "messages") : NULL;
     if (j_arr_len(msgs) > 0) {
-        const jval *m0 = j_arr_get(msgs, 0);
+        const json_val *m0 = j_arr_get(msgs, 0);
         if (m0 && m0->type == json_type_object) {
-            const jval *c0 = j_get(m0, "content");
+            const json_val *c0 = j_get(m0, "content");
             if (c0 && c0->type == json_type_string) sources[1] = j_str(c0, NULL);
         }
     }
@@ -870,10 +870,10 @@ void lookup_param_schema_type(const jval *root, const char *sys_prompt,
             if (llen > 2 && *p == '{') {
                 char *line = strndup(p, llen);
                 if (line) {
-                    jval *obj = j_parse(line);
+                    json_val *obj = j_parse(line);
                     free(line);
                     if (obj && obj->type == json_type_object) {
-                        const jval *fn = j_get(obj, "function");
+                        const json_val *fn = j_get(obj, "function");
                         if (!fn || fn->type != json_type_object) fn = obj;
                         const char *nm = j_str(j_get(fn, "name"), "");
                         if (!strcmp(nm, func_name)) {
@@ -910,7 +910,7 @@ static void append_param_json_value(sbuf *args_out, const char *val, size_t val_
         if (!leading_zero_num && (!has_nl || *ts == '[' || *ts == '{')) {
             char *tmp = strndup(ts, tlen);
             if (tmp) {
-                jval *jv = j_parse(tmp);
+                json_val *jv = j_parse(tmp);
                 free(tmp);
                 if (jv) {
                     int match = 0;
@@ -935,7 +935,7 @@ static void append_param_json_value(sbuf *args_out, const char *val, size_t val_
     sbuf_append_json_str(args_out, val, val_len);
 }
 
-int parse_one_tool_call(const char *body, size_t body_len, const jval *root,
+int parse_one_tool_call(const char *body, size_t body_len, const json_val *root,
                                const char *sys_prompt, uint64_t req_seq, int call_idx,
                                parsed_tool_call *out) {
     memset(out, 0, sizeof *out);
@@ -967,16 +967,16 @@ int parse_one_tool_call(const char *body, size_t body_len, const jval *root,
     if (*s == '{') {
         char *jtxt = strndup(s, (size_t)(end - s));
         if (jtxt) {
-            jval *jo = j_parse(jtxt);
+            json_val *jo = j_parse(jtxt);
             free(jtxt);
             if (jo && jo->type == json_type_object) {
-                const jval *fn = j_get(jo, "function");
+                const json_val *fn = j_get(jo, "function");
                 const char *nm = (fn && fn->type == json_type_object)
                     ? j_str(j_get(fn, "name"), NULL)
                     : j_str(j_get(jo, "name"), j_str(fn, NULL));
                 if (nm && *nm) {
                     sbuf_puts(&out->name, nm);
-                    const jval *av = (fn && fn->type == json_type_object) ? j_get(fn, "arguments") : j_get(jo, "arguments");
+                    const json_val *av = (fn && fn->type == json_type_object) ? j_get(fn, "arguments") : j_get(jo, "arguments");
                     if (!av) av = j_get(jo, "parameters");
                     if (!av) av = j_get(jo, "args");
                     if (av && av->type == json_type_string && j_str(av, NULL)) {

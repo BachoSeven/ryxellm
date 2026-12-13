@@ -159,7 +159,7 @@ static inline float gelu_tanh(float v) {
     return 0.5f * v * (1.0f + t);
 }
 
-static inline int gpu_pipeline_active(fw_t *f) {
+static inline int gpu_pipeline_active(lfm_fwd_ctx *f) {
     if (f->s && f->s->image_width) return 0;
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;

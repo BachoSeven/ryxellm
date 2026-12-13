@@ -6,7 +6,7 @@
 /* ---------- gated short convolution ----------
  * in_proj output per token is [B | C | X] (3E). Bx = B*X, conv is causal depthwise with kernel K
  * over Bx, output = C * conv(Bx). State: the previous K-1 Bx rows per channel (time-major). */
-static void conv_range(fw_t *f, const float *in, float *out, int lo, int hi) {
+static void conv_range(lfm_fwd_ctx *f, const float *in, float *out, int lo, int hi) {
     const int E = f->c->n_embd, K = f->c->conv_k, n = f->n;
     const size_t conv_floats = (size_t)f->s->n_conv * (K - 1) * E;
     const size_t layer_off = (size_t)f->s->conv_idx[f->layer] * (K - 1) * E;
@@ -101,19 +101,19 @@ static void conv_range(fw_t *f, const float *in, float *out, int lo, int hi) {
     }
 }
 
-typedef struct { fw_t *f; const float *in; float *out; } cj_t;
+typedef struct { lfm_fwd_ctx *f; const float *in; float *out; } conv_job_ctx;
 static void conv_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    cj_t *j = c; fw_t *f = j->f; const int E = f->c->n_embd;
+    conv_job_ctx *j = c; lfm_fwd_ctx *f = j->f; const int E = f->c->n_embd;
     int lo, hi;
     while (pool_next(f->e->pool, E, 64, &lo, &hi))
         conv_range(f, j->in, j->out, lo, hi);
 }
-void ops_conv(fw_t *f, const float *in, float *out) {
+void ops_conv(lfm_fwd_ctx *f, const float *in, float *out) {
     if (f->n <= 2 || pool_size(f->e->pool) == 1) {
         conv_range(f, in, out, 0, f->c->n_embd);
         return;
     }
-    cj_t j = { f, in, out };
+    conv_job_ctx j = { f, in, out };
     pool_run(f->e->pool, conv_job, &j);
 }

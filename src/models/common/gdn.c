@@ -76,14 +76,14 @@ void ops_gdn_project(const float *xn, const float *aw, const float *bw, int E,
     gdn_project_strided(xn, aw, bw, E, n, dt, a, dec, bet, stride, batched, E);
 }
 
-static void job_gdn_prep_xn(fw_t *f, int t) {
+static void job_gdn_prep_xn(lfm_fwd_ctx *f, int t) {
     const int E = f->c->n_embd;
     rmsnorm(f->e->x + (size_t)t * E, f->L->attn_norm, f->dst + (size_t)t * E, E, f->c->eps);
 }
-typedef struct { fw_t *f; const float *xn; float *dec, *bet; int xn_stride; } gdn_prep_j_t;
+typedef struct { lfm_fwd_ctx *f; const float *xn; float *dec, *bet; int xn_stride; } gdn_prep_j_t;
 static void gdn_prep_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    gdn_prep_j_t *j = ctx; fw_t *f = j->f;
+    gdn_prep_j_t *j = ctx; lfm_fwd_ctx *f = j->f;
     const lfm_config *c = f->c; const lfm_layer *L = f->L;
     const int E = c->n_embd, Hv = c->ssm_dt_rank, n = f->n;
     int lo, hi;
@@ -97,7 +97,7 @@ static void gdn_prep_job(void *ctx, int tid, int nth) {
         }
     }
 }
-void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet) {
+void ops_gdn_prep_alpha_beta(lfm_fwd_ctx *f, float *dec, float *bet) {
     const int n = f->n, Hv = f->c->ssm_dt_rank, E = f->c->n_embd;
     if (n <= 0 || Hv <= 0) return;
     float *xn_buf = f->e->b[2];
@@ -113,14 +113,14 @@ void ops_gdn_prep_alpha_beta(fw_t *f, float *dec, float *bet) {
 }
 
 /* Caller supplies the unrotated RMS-normalized input, with explicit row stride. */
-void ops_gdn_prep_from_norm(fw_t *f, const float *xn, int xn_stride, float *dec, float *bet) {
+void ops_gdn_prep_from_norm(lfm_fwd_ctx *f, const float *xn, int xn_stride, float *dec, float *bet) {
     if (f->n <= 0 || f->c->ssm_dt_rank <= 0) return;
     gdn_prep_j_t j = { f, xn, dec, bet, xn_stride };
     pool_run(f->e->pool, gdn_prep_job, &j);
 }
 
-typedef struct { fw_t *f; float *qkv, *st; } gdn_conv_j_t;
-static void gdn_conv_range(fw_t *f, float *qkv, float *st, int lo, int hi) {
+typedef struct { lfm_fwd_ctx *f; float *qkv, *st; } gdn_conv_j_t;
+static void gdn_conv_range(lfm_fwd_ctx *f, float *qkv, float *st, int lo, int hi) {
     const lfm_config *c = f->c;
     const int n = f->n, K = c->conv_k, C = c->ssm_conv_channels;
     const size_t conv_floats = f->conv_bytes / sizeof(float);
@@ -191,7 +191,7 @@ static void gdn_l2_qk_vec(float *row, int Hk, int S, float qsc, float eps, int l
         for (; i < S; i++) vec[i] *= inv;
     }
 }
-static void job_gdn_l2_qk(fw_t *f, int t) {
+static void job_gdn_l2_qk(lfm_fwd_ctx *f, int t) {
     const lfm_config *c = f->c;
     const int Hk = c->ssm_n_group, S = c->ssm_d_state, C = c->ssm_conv_channels;
     const float qsc = 1.0f / sqrtf((float)S), eps = c->eps;
@@ -199,7 +199,7 @@ static void job_gdn_l2_qk(fw_t *f, int t) {
 }
 static void gdn_l2_qk_hk_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    fw_t *f = ctx;
+    lfm_fwd_ctx *f = ctx;
     const lfm_config *c = f->c;
     const int Hk = c->ssm_n_group, S = c->ssm_d_state;
     const float qsc = 1.0f / sqrtf((float)S), eps = c->eps;
@@ -207,7 +207,7 @@ static void gdn_l2_qk_hk_job(void *ctx, int tid, int nth) {
     while (pool_next(f->e->pool, 2 * Hk, 4, &lo, &hi))
         gdn_l2_qk_vec(f->dst, Hk, S, qsc, eps, lo, hi);
 }
-void ops_gdn_conv_silu_qk(fw_t *f, float *qkv, float *conv_state) {
+void ops_gdn_conv_silu_qk(lfm_fwd_ctx *f, float *qkv, float *conv_state) {
     if (pool_size(f->e->pool) == 1) {
         gdn_conv_range(f, qkv, conv_state, 0, f->c->ssm_conv_channels);
     } else {
@@ -222,10 +222,10 @@ void ops_gdn_conv_silu_qk(fw_t *f, float *qkv, float *conv_state) {
     }
 }
 
-typedef struct { fw_t *f; const float *qkv, *dec, *bet; float *state, *out; } gdn_step_j_t;
+typedef struct { lfm_fwd_ctx *f; const float *qkv, *dec, *bet; float *state, *out; } gdn_step_j_t;
 static void gdn_step_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    gdn_step_j_t *j = ctx; fw_t *f = j->f; const lfm_config *c = f->c;
+    gdn_step_j_t *j = ctx; lfm_fwd_ctx *f = j->f; const lfm_config *c = f->c;
     const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state, C = c->ssm_conv_channels;
     const int n = f->n, qk_off = Hk * S, v_off = 2 * Hk * S;
     const size_t gi_off = (f->gdn_in_state || f->gdn_verify)
@@ -299,7 +299,7 @@ static void gdn_step_job(void *ctx, int tid, int nth) {
         }
     }
 }
-void ops_gdn_step(fw_t *f, const float *qkv, const float *dec, const float *bet, float *state, float *out) {
+void ops_gdn_step(lfm_fwd_ctx *f, const float *qkv, const float *dec, const float *bet, float *state, float *out) {
     if (f->gdn_log && f->n > 0) {
         const lfm_config *c = f->c;
         const int C = c->ssm_conv_channels, Hv = c->ssm_dt_rank;
@@ -350,7 +350,7 @@ static void gdn_norm_gate_hv(const lfm_config *c, const lfm_layer *L,
         }
     }
 }
-static void job_gdn_norm_gate(fw_t *f, int t) {
+static void job_gdn_norm_gate(lfm_fwd_ctx *f, int t) {
     const lfm_config *c = f->c;
     const int Hv = c->ssm_dt_rank, DI = c->ssm_d_inner;
     gdn_norm_gate_hv(c, f->L, f->src + (size_t)t * DI, f->src2 + (size_t)t * DI,
@@ -358,13 +358,13 @@ static void job_gdn_norm_gate(fw_t *f, int t) {
 }
 static void gdn_norm_gate_hv_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    fw_t *f = ctx;
+    lfm_fwd_ctx *f = ctx;
     const int Hv = f->c->ssm_dt_rank;
     int lo, hi;
     while (pool_next(f->e->pool, Hv, 4, &lo, &hi))
         gdn_norm_gate_hv(f->c, f->L, f->src, f->src2, f->dst, lo, hi);
 }
-void ops_gdn_norm_gate(fw_t *f, const float *o, const float *z, float *dst) {
+void ops_gdn_norm_gate(lfm_fwd_ctx *f, const float *o, const float *z, float *dst) {
     f->src = o; f->src2 = z; f->dst = dst;
     if (f->n == 1 && pool_size(f->e->pool) > 1) {
         pool_run(f->e->pool, gdn_norm_gate_hv_job, f);
@@ -373,7 +373,7 @@ void ops_gdn_norm_gate(fw_t *f, const float *o, const float *z, float *dst) {
     }
 }
 
-void ops_gdn_prep_beta_alpha_proj(fw_t *f, const float *ba, float *dec, float *bet) {
+void ops_gdn_prep_beta_alpha_proj(lfm_fwd_ctx *f, const float *ba, float *dec, float *bet) {
     const lfm_config *c = f->c;
     const lfm_layer *L = f->L;
     const int n = f->n, Hv = c->ssm_dt_rank;

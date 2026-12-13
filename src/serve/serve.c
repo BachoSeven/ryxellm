@@ -143,7 +143,7 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
 /* ---------- SSE chunk emitters ---------- */
 
 
-static void parse_sampling_params(const lfm_server *srv, const jval *root,
+static void parse_sampling_params(const lfm_server *srv, const json_val *root,
                                   lfm_sampler *sp, int *max_tokens_out, int *think_out,
                                   int *stream_out, int *include_usage_out) {
     float temp = (float)j_num(j_get(root, "temperature"), srv->cfg.temp);
@@ -153,19 +153,19 @@ static void parse_sampling_params(const lfm_server *srv, const jval *root,
     float min_p = (float)j_num(j_get(root, "min_p"), srv->cfg.min_p);
     float repeat_pen = (float)j_num(j_get(root, "repeat_penalty"), srv->cfg.repeat_penalty);
     int pen_last_n = j_int(j_get(root, "repeat_last_n"), srv->cfg.penalty_last_n);
-    const jval *seed_v = j_get(root, "seed");
+    const json_val *seed_v = j_get(root, "seed");
     uint64_t seed = (seed_v && seed_v->type == json_type_number) ? (uint64_t)j_num(seed_v, 0.0) : srv->cfg.seed;
 
     lfm_sampler_init(sp, temp, top_k, top_p, min_p, repeat_pen, pen_last_n, seed);
 
     int max_toks = srv->cfg.max_tokens;
-    const jval *mt = j_get(root, "max_completion_tokens");
+    const json_val *mt = j_get(root, "max_completion_tokens");
     if (!mt) mt = j_get(root, "max_tokens");
     if (mt && mt->type == json_type_number) max_toks = j_int(mt, max_toks);
     *max_tokens_out = max_toks;
 
     int think = srv->cfg.think;
-    const jval *th_v = j_get(root, "think");
+    const json_val *th_v = j_get(root, "think");
     if (!th_v) th_v = j_get(root, "enable_thinking");
     if (th_v) think = j_bool(th_v, think);
     *think_out = think;
@@ -173,7 +173,7 @@ static void parse_sampling_params(const lfm_server *srv, const jval *root,
     *stream_out = j_bool(j_get(root, "stream"), 0);
 
     int inc_usage = 0;
-    const jval *so = j_get(root, "stream_options");
+    const json_val *so = j_get(root, "stream_options");
     if (so && so->type == json_type_object) {
         inc_usage = j_bool(j_get(so, "include_usage"), 0);
     }
@@ -193,7 +193,7 @@ typedef struct {
     int                stream;
     int                parse_tags;
     int                limit;
-    const jval        *root;
+    const json_val        *root;
     lfm_chat_fmt       fmt;
     size_t             tool_yield_len;
     const stop_list   *stops;
@@ -408,7 +408,7 @@ static int serve_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
     return LFM_GEN_CONT;
 }
 
-int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const jval *root, int is_chat) {
+int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val *root, int is_chat) {
     lfm_sampler sp;
     int max_tokens = 0, think = srv->cfg.think, stream = 0, include_usage = 0;
     parse_sampling_params(srv, root, &sp, &max_tokens, &think, &stream, &include_usage);
@@ -427,7 +427,7 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const jval *roo
 
     serve_imgs imgs = { .n = 0 };
     if (is_chat) {
-        const jval *messages = j_get(root, "messages");
+        const json_val *messages = j_get(root, "messages");
         if (build_chatml_prompt_ex(srv->cfg.system_prompt, lfm_serve_chat_style(srv), root, messages, think, &prompt, &prefix_chars, &imgs, &gen_in_think) != 0) {
             sbuf_free(&prompt);
             return lfm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
@@ -439,7 +439,7 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const jval *roo
                                    "Image input requires --mmproj vision encoder");
         }
     } else {
-        const jval *p_val = j_get(root, "prompt");
+        const json_val *p_val = j_get(root, "prompt");
         if (!p_val || p_val->type != json_type_string) {
             sbuf_free(&prompt);
             return lfm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
@@ -484,11 +484,11 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const jval *roo
     if (srv->cfg.verbose) {
         if (is_chat) {
             int n_msg = 0, n_sys = 0, n_user = 0, n_asst = 0, n_tool = 0;
-            const jval *messages = j_get(root, "messages");
+            const json_val *messages = j_get(root, "messages");
             if (messages && messages->type == json_type_array) {
                 n_msg = j_arr_len(messages);
                 for (int i = 0; i < n_msg; i++) {
-                    const jval *m = j_arr_get(messages, i);
+                    const json_val *m = j_arr_get(messages, i);
                     if (!m || m->type != json_type_object) continue;
                     const char *r = j_str(j_get(m, "role"), "");
                     if (!strcmp(r, "system")) n_sys++;
@@ -497,7 +497,7 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const jval *roo
                     else if (!strcmp(r, "tool")) n_tool++;
                 }
             }
-            const jval *tools_val = j_get(root, "tools");
+            const json_val *tools_val = j_get(root, "tools");
             int n_tools_def = j_arr_len(tools_val);
             fprintf(stderr,
                     "[serve] %s recv chat: %d messages (sys: %d, user: %d, asst: %d, tool: %d; %d tools def) | %d prompt tokens\n",

@@ -273,7 +273,7 @@ int main(void) {
     printf("Qwen4-35B-A3B Layer Micro-Benchmarks (median of %d runs)\n", N_RUNS);
     printf("Ceilings: CPU BW = %.2f GB/s | GPU XMX = %.2f TFLOPS\n\n", CPU_BW_CEIL_GBS, GPU_XMX_CEIL_TF);
 
-    fw_t f = { 0 };
+    lfm_fwd_ctx f = { 0 };
     f.e = e; f.s = s; f.m = m; f.c = c; f.L = L; f.layer = 0;
 
     /* 1. HC mix + combine (B=1, B=64, B=512 CPU vs GPU) */

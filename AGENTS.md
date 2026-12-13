@@ -17,6 +17,7 @@ For the technical system layout, see [ARCHITECTURE.md](ARCHITECTURE.md).
   - Use C tagged-union ADTs (`enum kind` + `union { ... }`) to connect composable stages cleanly (e.g., `lfm_gen_ev`, `lfm_parse_event`).
 - **Procedural Generation for Combinatorial Kernels**:
   - For Cartesian-product kernel families (`quant × act_mode × tile_m`), use `.tmpl.cl` templates + standalone stdlib `python3` generators under `tools/` emitting into `build/gen/` (never committed), or pure C `#include "*.tmpl.inc"` templates. Keep editor syntax highlighting intact and avoid adding third-party Python/packaging dependencies to `make`.
+- **Readable Type Names**: Use descriptive, readable names for `struct` and `typedef` types (avoid cryptic 1–3 char struct names like `fw_t`, `aj_t`, `cur_t`); short local variable names (`e`, `f`, `m`, `c`, `i`, `j`) are fine.
 - **Single-Source Sizing & Explicit Contexts**:
   - Use `lfm_arena` (`src/arena.h`) for scratch sizing (dry-run `base == NULL`) and aligned slicing (`base != NULL`) so size math and pointer layout cannot drift or alias.
   - Pass explicit config/context structs (`lfm_engine_cfg`, `lfm_tools_ctx`) instead of process-global state; parse `LFMX_*` environment variables once at init, never inside hot per-chunk/per-token loops.

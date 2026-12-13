@@ -16,7 +16,7 @@ synth_spec synth_spec_tiny(void) {
 }
 int synth_is_attn(int l) { return l >= 2 && l % 2 == 0; }
 
-typedef struct { char name[96]; int type; int64_t ne0, ne1, ne2; uint64_t off; size_t bytes; } td_t;
+typedef struct { char name[96]; int type; int64_t ne0, ne1, ne2; uint64_t off; size_t bytes; } synth_tensor_desc;
 
 static uint64_t rng_next(uint64_t *s) {
     uint64_t x = *s; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; *s = x;
@@ -33,7 +33,7 @@ static void pad_to(FILE *f, uint64_t align) {
 }
 
 /* writes one tensor's data: random blocks with sane magnitudes */
-static void write_data(FILE *f, const td_t *t, uint64_t *rng, float emb_std) {
+static void write_data(FILE *f, const synth_tensor_desc *t, uint64_t *rng, float emb_std) {
     const int64_t in = t->ne0, rows = (t->ne1 ? t->ne1 : 1) * (t->ne2 ? t->ne2 : 1);
     if (t->type == GT_F32) {
         int is_norm = strstr(t->name, "norm") != NULL || strstr(t->name, "clip") != NULL;
@@ -122,7 +122,7 @@ static void write_data(FILE *f, const td_t *t, uint64_t *rng, float emb_std) {
 int synth_write(const char *path, const synth_spec *sp, char *err, size_t cap) {
     const int E = sp->n_embd, FF = sp->n_ff, H = sp->n_head, KV = sp->n_kv_head, D = sp->head_dim, K = sp->conv_k;
     const int maxt = 16 * sp->n_layer + 8;
-    td_t *T = calloc((size_t)maxt, sizeof *T); int n = 0;
+    synth_tensor_desc *T = calloc((size_t)maxt, sizeof *T); int n = 0;
 #define ADD(fmt, l, ty, a, b) do { snprintf(T[n].name, sizeof T[n].name, fmt, l); T[n].type = (ty); T[n].ne0 = (a); T[n].ne1 = (b); n++; } while (0)
 #define ADDN(nm, ty, a, b) do { snprintf(T[n].name, sizeof T[n].name, "%s", nm); T[n].type = (ty); T[n].ne0 = (a); T[n].ne1 = (b); n++; } while (0)
     ADDN("token_embd.weight", GT_Q6_K, E, sp->n_vocab);
@@ -202,7 +202,7 @@ int synth_write_inkling2(const char *path, uint32_t seed, int looped, char *err,
     const char *arch = looped ? "inkling2_loop" : "inkling2";
 
     const int maxt = 40 * n_phys + 16;
-    td_t *T = calloc((size_t)maxt, sizeof *T);
+    synth_tensor_desc *T = calloc((size_t)maxt, sizeof *T);
     int n = 0;
 #define IADDN(nm, ty, a, b, c) do { snprintf(T[n].name, sizeof T[n].name, "%s", nm); T[n].type = (ty); T[n].ne0 = (a); T[n].ne1 = (b); T[n].ne2 = (c); n++; } while (0)
     IADDN("token_embd.weight", GT_Q8_0, E, V_pad, 0);
@@ -353,7 +353,7 @@ int synth_write_qwen4exp(const char *path, uint32_t seed, int indexer_top_k, cha
     const int ple_rows = ple_nh * 16;
 
     const int maxt = 32 * (n_layer + 1) + 24;
-    td_t *T = calloc((size_t)maxt, sizeof *T);
+    synth_tensor_desc *T = calloc((size_t)maxt, sizeof *T);
     int n = 0;
 #define QADD(nm, ty, a, b, c) do { snprintf(T[n].name, sizeof T[n].name, "%s", nm); T[n].type = (ty); T[n].ne0 = (a); T[n].ne1 = (b); T[n].ne2 = (c); n++; } while (0)
     QADD("token_embd.weight", GT_Q5_K, E, V, 0);

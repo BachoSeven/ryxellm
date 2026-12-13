@@ -8,14 +8,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-typedef struct { const uint8_t *p, *end; int bad; } cur_t;
+typedef struct { const uint8_t *p, *end; int bad; } gguf_cursor;
 
-static int need(cur_t *c, uint64_t n) {
+static int need(gguf_cursor *c, uint64_t n) {
     if (c->bad || n > (uint64_t)(c->end - c->p)) { c->bad = 1; return 0; }
     return 1;
 }
-static uint32_t rd32(cur_t *c) { uint32_t v = 0; if (need(c, 4)) { memcpy(&v, c->p, 4); c->p += 4; } return v; }
-static uint64_t rd64(cur_t *c) { uint64_t v = 0; if (need(c, 8)) { memcpy(&v, c->p, 8); c->p += 8; } return v; }
+static uint32_t rd32(gguf_cursor *c) { uint32_t v = 0; if (need(c, 4)) { memcpy(&v, c->p, 4); c->p += 4; } return v; }
+static uint64_t rd64(gguf_cursor *c) { uint64_t v = 0; if (need(c, 8)) { memcpy(&v, c->p, 8); c->p += 8; } return v; }
 
 static int scalar_size(int t) {
     switch (t) {
@@ -28,7 +28,7 @@ static int scalar_size(int t) {
 }
 
 /* skips one value of type t (payload only) */
-static void skip_value(cur_t *c, int t) {
+static void skip_value(gguf_cursor *c, int t) {
     if (t == GV_STR) { uint64_t n = rd64(c); if (need(c, n)) c->p += n; return; }
     int sz = scalar_size(t);
     if (!sz) { c->bad = 1; return; }
@@ -93,7 +93,7 @@ void gguf_close(gguf_file *g) {
 }
 
 /* reads a length-prefixed string, returns pointer into the map */
-static const char *rd_str(cur_t *c, uint32_t *len) {
+static const char *rd_str(gguf_cursor *c, uint32_t *len) {
     uint64_t n = rd64(c);
     if (!need(c, n)) { *len = 0; return NULL; }
     const char *s = (const char *)c->p; c->p += n; *len = (uint32_t)n;
@@ -146,7 +146,7 @@ static int mmap_shard(const char *path, gguf_shard *sh, char *err, size_t errcap
     return 0;
 }
 
-static int parse_tensors_section(cur_t *c, gguf_tensor *tensors, uint64_t n_tensors,
+static int parse_tensors_section(gguf_cursor *c, gguf_tensor *tensors, uint64_t n_tensors,
                                  const gguf_shard *sh, uint16_t shard_idx,
                                  uint32_t alignment, size_t *out_data_off,
                                  char *err, size_t errcap) {
@@ -232,7 +232,7 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
     g->size = g->shards[0].size;
     g->fd = g->shards[0].fd;
 
-    cur_t c = { g->shards[0].map, g->shards[0].map + g->shards[0].size, 0 };
+    gguf_cursor c = { g->shards[0].map, g->shards[0].map + g->shards[0].size, 0 };
     if (memcmp(c.p, "GGUF", 4)) { free(shard_path); FAIL("bad magic"); }
     c.p += 4;
     g->version = rd32(&c);
@@ -305,7 +305,7 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
         if (mmap_shard(shard_path, sh, err, errcap) != 0) {
             free(shard_path); gguf_close(g); return 1;
         }
-        cur_t sc = { sh->map, sh->map + sh->size, 0 };
+        gguf_cursor sc = { sh->map, sh->map + sh->size, 0 };
         if (memcmp(sc.p, "GGUF", 4)) { free(shard_path); FAIL("bad magic in shard %d", s + 1); }
         sc.p += 4;
         uint32_t s_ver = rd32(&sc);

@@ -624,7 +624,7 @@ static void test_gpu_head(lfm_gpu *g, const qmat *qm) {
     m.out_norm = norm;
     for (int i = 0; i < E; i++) norm[i] = 1.0f + 0.2f * frand();
     for (int i = 0; i < N * E; i++) e.x[i] = frand();
-    fw_t f = { .e = &e, .m = &m, .c = &m.cfg, .all_logits = 1 };
+    lfm_fwd_ctx f = { .e = &e, .m = &m, .c = &m.cfg, .all_logits = 1 };
     const int sizes[] = { 2, 3, 4, 5, 6, 8 };
     for (int mode = 1; mode <= 2; mode++) for (int cap = 0; cap < 2; cap++) {
         m.cfg.final_logit_softcap = cap ? 7.0f : 0.0f;
@@ -1607,7 +1607,7 @@ static void test_ffn_fused(void) {
     lfm_config c = {0}; c.n_ff = R;
     lfm_model model = {0};
     lfm_engine e = {0}; e.m = &model; e.qa = qa; e.dot8 = quant_pick_q4_kernel8(); e.dot16 = quant_pick_q4_kernel16();
-    fw_t f = { .e = &e, .m = &model, .c = &c, .n = 1, .qstride = NB };
+    lfm_fwd_ctx f = { .e = &e, .m = &model, .c = &c, .n = 1, .qstride = NB };
     for (int threads = 1; threads <= 4; threads += 3) {
         e.pool = pool_create(threads, 0);
         for (int t = 0; t < 4; t++) {

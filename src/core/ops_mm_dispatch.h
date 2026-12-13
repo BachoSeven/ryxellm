@@ -4,7 +4,7 @@
 
 #include "engine_int.h"
 
-static inline int q4_gpu_f16_active(const fw_t *f) {
+static inline int q4_gpu_f16_active(const lfm_fwd_ctx *f) {
     return f->c->arch == ARCH_QWEN4EXP && !fw_had_block(f) &&
            lfm_engine_gpu_active(f->e) && f->e->act_f16 && !f->e->fp16 &&
            (f->e->gpu_mode == 2 || f->n >= f->e->gpu_min_n);

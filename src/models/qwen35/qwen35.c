@@ -38,7 +38,7 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
 
     for (int off = 0; off < n; off += e->B) {
         int cn = n - off < e->B ? n - off : e->B;
-        fw_t mf = { 0 };
+        lfm_fwd_ctx mf = { 0 };
         mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = cn; mf.pos0 = pos0 + off;
         mf.L = L; mf.layer = 0;
         mf.kc_override = s->mtp_kc; mf.vc_override = s->mtp_vc; mf.kv_cap_override = s->mtp_cap;

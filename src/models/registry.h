@@ -5,7 +5,7 @@
 #include "chat_fmt.h"
 #include "model.h"
 
-struct lfm_fw;
+struct lfm_fwd_ctx;
 struct lfm_session;
 
 typedef struct lfm_arch_profile {
@@ -22,7 +22,7 @@ typedef struct lfm_arch_profile {
 
 typedef struct lfm_model_spec {
     lfm_arch_profile prof;
-    int (*run_chunk)(struct lfm_fw *f, const int32_t *tok, const float *embd, float *logits);
+    int (*run_chunk)(struct lfm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits);
     int (*mtp_run)(struct lfm_session *s, const int32_t *tok, const float *h_prev, int n,
                    int pos0, float *logits, float *h_next_out);
 } lfm_model_spec;

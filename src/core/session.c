@@ -404,7 +404,7 @@ static void lfm_session_rollback_impl(lfm_session *s, int target_pos, const floa
             const int cap = e->gdn_log_cap;
             const size_t layer_stride = (size_t)cap * (size_t)(C + 2 * Hv);
             lfm_engine_ensure_batch(e, keep);
-            fw_t rf = { 0 };
+            lfm_fwd_ctx rf = { 0 };
             rf.e = e; rf.s = s; rf.m = m; rf.c = c; rf.n = keep;
             double replay_start = e->prof_on ? lfm_prof_now() : 0;
             for (int l = 0; l < c->n_layer; l++) {

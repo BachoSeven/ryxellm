@@ -252,9 +252,9 @@ size_t lfm_serve_utf8_incomplete_tail(const char *buf, size_t len) {
     return 0;
 }
 
-void lfm_serve_parse_stop_list(const jval *root, stop_list *sl) {
+void lfm_serve_parse_stop_list(const json_val *root, stop_list *sl) {
     memset(sl, 0, sizeof *sl);
-    const jval *st = j_get(root, "stop");
+    const json_val *st = j_get(root, "stop");
     if (!st) return;
     if (st->type == json_type_string) {
         const struct json_string_s *s = (const struct json_string_s *)st->payload;
@@ -368,7 +368,7 @@ int lfm_serve_send_chat_tool_call_arg_delta_sse_chunk(int fd, const char *req_id
 }
 
 void lfm_serve_stream_tool_call_progress(lfm_server *srv, int fd, const char *req_id, long created,
-                                      const jval *root, uint64_t cur_seq, int n_tool_calls,
+                                      const json_val *root, uint64_t cur_seq, int n_tool_calls,
                                       const char *body, size_t body_len,
                                       tool_stream_state *st, int *client_closed) {
     if (*client_closed || !body || body_len == 0) return;
@@ -783,11 +783,11 @@ static long parse_content_length(const char *hdr, size_t hdr_len) {
     return 0;
 }
 
-static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, const jval *root) {
-    const jval *msgs = j_get(root, "messages");
+static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, const json_val *root) {
+    const json_val *msgs = j_get(root, "messages");
     if (!msgs) {
-        const jval *inp = j_get(root, "input");
-        const jval *inp0 = j_arr_get(inp, 0);
+        const json_val *inp = j_get(root, "input");
+        const json_val *inp0 = j_arr_get(inp, 0);
         if (inp0 && inp0->type == json_type_object) {
             msgs = inp;
         }
@@ -796,7 +796,7 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
     sbuf text_buf;
     sbuf_init(&text_buf);
     int add_bos = lfm_tok_add_bos(srv->tk);
-    const jval *as = j_get(root, "add_special");
+    const json_val *as = j_get(root, "add_special");
     if (!as) as = j_get(root, "add_bos");
     if (as) add_bos = j_bool(as, add_bos);
 
@@ -809,7 +809,7 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
         }
         has_input = 1;
     } else {
-        const jval *p = j_get(root, "prompt");
+        const json_val *p = j_get(root, "prompt");
         if (!p) p = j_get(root, "content");
         if (!p) p = j_get(root, "input");
         if (!p) p = j_get(root, "text");
@@ -821,7 +821,7 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
             has_input = 1;
             const struct json_array_s *pa = (const struct json_array_s *)p->payload;
             for (const struct json_array_element_s *pe = pa->start; pe; pe = pe->next) {
-                const jval *elem = pe->value;
+                const json_val *elem = pe->value;
                 if (elem && elem->type == json_type_string) {
                     if (text_buf.len > 0) sbuf_puts(&text_buf, " ");
                     sbuf_append(&text_buf, j_str(elem, ""), j_slen(elem));
@@ -986,7 +986,7 @@ int lfm_server_handle_fd(lfm_server *srv, int client_fd) {
 
     if (!strcmp(method, "POST") && (is_chat_ep || is_cmpl_ep || is_tokens_ep)) {
         const char *body = req.data + hdr_end;
-        jval *root = j_parse(body);
+        json_val *root = j_parse(body);
         if (!root || root->type != json_type_object) {
             jval_free(root);
             sbuf_free(&req);

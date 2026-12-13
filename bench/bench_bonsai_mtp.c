@@ -30,7 +30,7 @@ static int bench_norm_reuse(void) {
     for (int threads = 1; threads <= 10; threads += 9) {
         lfm_engine e = { .pool = pool_create(threads, 1), .x = x }; e.b[2] = scratch;
         if (!e.pool) return 1;
-        fw_t f = { .e = &e, .c = &c, .L = &layer };
+        lfm_fwd_ctx f = { .e = &e, .c = &c, .L = &layer };
         for (int n = 1; n <= 4; n++) {
             f.n = n;
             for (int t = 0; t < n; t++) ops_rmsnorm(x + t * E, norm, xn + t * LD, E, c.eps);
@@ -210,8 +210,8 @@ static int check_ptq_exactness(int nt) {
             mm_task t1[2] = { { &qm0, y1_a, ld }, { &qm1, y1_b, ld } };
             mm_task tn[2] = { { &qm0, yn_a, ld }, { &qm1, yn_b, ld } };
             mm_task tn_iso[2] = { { &qm0, yn_iso_a, ld }, { &qm1, yn_iso_b, ld } };
-            fw_t f1 = { .e = &e1, .m = &m1, .n = n, .qstride = in / QK };
-            fw_t fn = { .e = &en, .m = &mn, .n = n, .qstride = in / QK };
+            lfm_fwd_ctx f1 = { .e = &e1, .m = &m1, .n = n, .qstride = in / QK };
+            lfm_fwd_ctx fn = { .e = &en, .m = &mn, .n = n, .qstride = in / QK };
             ops_mm(&f1, t1, 2);
             ops_mm(&fn, tn, 2);
             if (memcmp(y1_a, yn_a, (size_t)n * ld * sizeof(float)) ||
@@ -219,7 +219,7 @@ static int check_ptq_exactness(int nt) {
                 fprintf(stderr, "EXACTNESS FAIL (prep+gemm nt=1 vs nt=%d) out=%d n=%d\n", nt, out, n);
                 return 1;
             }
-            fw_t fn_iso = { .e = &en, .m = &mn, .n = n, .qstride = in / QK, .no_had = 1 };
+            lfm_fwd_ctx fn_iso = { .e = &en, .m = &mn, .n = n, .qstride = in / QK, .no_had = 1 };
             ops_mm(&fn_iso, tn_iso, 2);
             if (memcmp(yn_a, yn_iso_a, (size_t)n * ld * sizeof(float)) ||
                 memcmp(yn_b, yn_iso_b, (size_t)n * ld * sizeof(float))) {
@@ -415,7 +415,7 @@ static int bench_grouped_ffn(int argc, char **argv) {
             double total_mib = (double)((size_t)eff_ring * slot_bytes) / (1024.0 * 1024.0);
             double llc_mult = (double)((size_t)eff_ring * slot_bytes) / (double)llc_bytes;
             for (int stage = 0; stage < 2; stage++) {
-                fw_t fw = { .e = &eng, .m = &model, .n = sh->n, .qstride = sh->in / QK, .no_had = stage };
+                lfm_fwd_ctx fw = { .e = &eng, .m = &model, .n = sh->n, .qstride = sh->in / QK, .no_had = stage };
                 double times[32];
                 for (int sample = -1; sample < samples; sample++) {
                     int nreps = (sample < 0) ? 4 : sh->reps;
@@ -1012,7 +1012,7 @@ static int bench_sweep_sched_pf(int mode, int nt) {
                 double arm_med[3];
                 for (int arm = 0; arm < 3; arm++) {
                     e.pool = (arm == 1) ? p_cand : p_ctrl;
-                    fw_t fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
+                    lfm_fwd_ctx fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
                     double times[6];
                     for (int sample = -1; sample < samples; sample++) {
                         int nreps = (sample < 0) ? 4 : sh->reps;
@@ -1067,7 +1067,7 @@ static int bench_sweep_sched_pf(int mode, int nt) {
                     { &qms[si][0], ref0, sh->ld },
                     { &qms[si][sh->n_mats > 1 ? 1 : 0], ref1, sh->ld }
                 };
-                fw_t fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
+                lfm_fwd_ctx fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
                 ops_mm(&fw, rtasks, sh->n_mats);
                 mm_task ctasks[2] = {
                     { &qms[si][0], y0, sh->ld },
@@ -1223,7 +1223,7 @@ static int bench_3a(int argc, char **argv) {
         for (size_t k = 0; k < nd; k++) { rng = rng * 1664525u + 1013904223u; td[k] = (uint16_t)(0x3000u + (rng & 0x0bffu)); }
         qmat tm = { .type = GT_PTQ1_0, .in = tin, .out = tout, .qs = tqs, .d = td, .had_sign = had_sign, .had_block = 128 };
         mm_task rtk = { &tm, tref, tld }, ctk = { &tm, tcand, tld };
-        fw_t fw = { .e = &e, .m = &model, .n = tn, .qstride = e.qstride, .no_had = 1 };
+        lfm_fwd_ctx fw = { .e = &e, .m = &model, .n = tn, .qstride = e.qstride, .no_had = 1 };
         memset(tref, 0, tn * tld * sizeof(float));
         ops_mm(&fw, &rtk, 1);
         for (int c = 1; c <= 3; c++) {
@@ -1249,7 +1249,7 @@ static int bench_3a(int argc, char **argv) {
                 { &qms[si][0], ref0, sh->ld },
                 { &qms[si][sh->n_mats > 1 ? 1 : 0], ref1, sh->ld }
             };
-            fw_t fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
+            lfm_fwd_ctx fw = { .e = &e, .m = &model, .n = sh->n, .qstride = e.qstride, .no_had = 1 };
             memset(ref0, 0, (size_t)sh->n * sh->ld * sizeof(float));
             memset(ref1, 0, (size_t)sh->n * sh->ld * sizeof(float));
             memset(y0, 0, (size_t)sh->n * sh->ld * sizeof(float));

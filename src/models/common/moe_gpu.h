@@ -28,6 +28,6 @@ typedef struct {
 } lfm_moe_gpu_cfg;
 
 int lfm_moe_gpu_ensure_stage(lfm_engine *e);
-int lfm_moe_gpu_run(fw_t *f, const float *x_in, float *out, const lfm_moe_gpu_cfg *cfg);
+int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe_gpu_cfg *cfg);
 
 #endif

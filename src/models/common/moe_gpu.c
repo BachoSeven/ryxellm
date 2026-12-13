@@ -248,7 +248,7 @@ static int moe_run_grouped_tiers(lfm_gpu *gpu, int type, const uint8_t *qs, cons
     return 0;
 }
 
-int lfm_moe_gpu_run(fw_t *f, const float *x_in, float *out, const lfm_moe_gpu_cfg *cfg) {
+int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe_gpu_cfg *cfg) {
     lfm_engine *e = f->e;
     const lfm_config *c = f->c;
     const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, n_exp = c->n_expert, K = c->n_expert_used;
