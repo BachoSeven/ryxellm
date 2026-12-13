@@ -57,7 +57,7 @@ build/gpu.o: src/gpu.c $(GEN_GPU_STUBS) $(wildcard src/*.h)
 	$(CC) $(CFLAGS) -Ibuild -c src/gpu.c -o $@
 endif
 
-build/%.o: src/%.c $(wildcard src/*.h)
+build/%.o: src/%.c $(wildcard src/*.h src/*.inc)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -128,7 +128,7 @@ $(COV_DIR)/gpu.o: src/gpu.c $(GEN_GPU_STUBS) $(wildcard src/*.h)
 	$(CC) $(COV_CFLAGS) -Ibuild -c src/gpu.c -o $@
 endif
 
-$(COV_DIR)/%.o: src/%.c $(wildcard src/*.h)
+$(COV_DIR)/%.o: src/%.c $(wildcard src/*.h src/*.inc)
 	@mkdir -p $(COV_DIR)
 	$(CC) $(COV_CFLAGS) -c $< -o $@
 
