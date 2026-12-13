@@ -37,15 +37,7 @@ static double now(void) {
 #include "cmd_bench.h"
 
 int cmd_bench(lfm_model *m, const opts *o) {
-    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
-    lfm_engine_set_fp16(e, o->fp16);
-    lfm_engine_set_act_f16(e, o->act_f16);
-    lfm_engine_set_act_f32(e, o->act_f32);
-    lfm_engine_set_kv_f16(e, o->kv_f16);
-    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
-    lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
-    lfm_engine_set_gpu_head(e, o->gpu_head);
-    lfm_engine_set_profile(e, o->profile);
+    lfm_engine *e = opts_create_engine(m, o);
     if (!e) { fprintf(stderr, "engine init failed\n"); return 1; }
     const int V = m->cfg.n_vocab;
     float *lg = malloc(sizeof(float) * (size_t)V);
@@ -769,15 +761,8 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     if (mt) tools_set_memtree(mt);
     const int V = m->cfg.n_vocab;
 
-    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
+    lfm_engine *e = opts_create_engine(m, o);
     if (!e) { lfm_tok_free(tk); fprintf(stderr, "error: engine init failed\n"); return 1; }
-    lfm_engine_set_fp16(e, o->fp16);
-    lfm_engine_set_act_f16(e, o->act_f16);
-    lfm_engine_set_act_f32(e, o->act_f32);
-    lfm_engine_set_kv_f16(e, o->kv_f16);
-    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
-    lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
-    lfm_engine_set_gpu_head(e, o->gpu_head);
 
     lfm_session *s = lfm_session_new(e, ctx);
     float *lg = malloc(sizeof(float) * (size_t)V);

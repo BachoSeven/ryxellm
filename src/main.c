@@ -17,6 +17,7 @@
 #include "ocr_output.h"
 #include <readline/readline.h>
 #include <readline/history.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,345 +89,6 @@ static void usage_main(FILE *f) {
         "  LFMX_GPU=auto|0|1|force     Control Intel Level Zero XMX GPU acceleration\n");
 }
 
-static void usage_info(FILE *f) {
-    fprintf(f,
-        "Usage: lfmolith info [options] MODEL.gguf\n\n"
-        "Print model hyperparameters, hybrid conv/attention layer schedule, and tensor sizes.\n");
-}
-
-static void usage_ocr(FILE *f) {
-    fprintf(f,
-        "Usage: lfmolith ocr MODEL.gguf --image PAGE [options]\n\n"
-        "Extract Markdown, layout, and figures from one page with LightOnOCR-3-4B.\n\n"
-        "Options:\n"
-        "      --image FILE              Page image (PNG, JPEG or PNM)\n"
-        "  -d, --dir | --no-dir          Save Markdown and separate PNGs in a new image-stem directory\n"
-        "  -O, --output-md | --no-output-md  Also save Markdown with embedded PNGs beside the image\n"
-        "      --mmproj FILE             Vision projector (auto-detected next to MODEL)\n"
-        "      --image-max-size N|none    Long-edge cap (default: 2048)\n"
-        "  -p, --prompt TEXT             Default: grounding. Pass an empty string for plain OCR.\n"
-        "  -n, --max-tokens N            Maximum output tokens (default: 4096)\n"
-        "      --ctx N                   Context limit (default: 18000)\n"
-        "      --temp off|FLOAT          Sampling temperature (default: off)\n"
-        "      --gpu | --no-gpu          Enable or disable Intel GPU matrix operations\n"
-        "      --raw | --no-raw          Plain Markdown or automatic terminal rendering\n"
-        "  -t N                          CPU worker threads (default: auto)\n"
-        "  -h, --help                    Show this help\n");
-}
-
-static void usage_run(FILE *f) {
-    fprintf(f,
-        "Usage: lfmolith run [options] MODEL.gguf [MMPROJ.gguf] (-p PROMPT | --ids ID,...)\n\n"
-        "Run single-shot completion from a text prompt or raw comma-separated token IDs.\n\n"
-        "Prompt Options:\n"
-        "  -p, --prompt TEXT    Input prompt string (tokenized with GGUF BPE vocabulary)\n"
-        "      --ids 1,2,3      Input raw token IDs (bypasses BPE tokenizer)\n"
-        "      --mmproj FILE    Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
-        "      --image FILE     Attach image file (repeatable; requires vision encoder)\n"
-        "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
-        "  -n TOKENS            Number of tokens to generate (default: 32)\n\n"
-        "Sampling Options:\n"
-        "      --temp inherit|off|FLOAT           Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
-        "      --top-k, --topk inherit|off|INT    Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
-        "      --top-p, --topp inherit|off|FLOAT  Top-P cumulative probability; off/1.0 = disabled (default: inherit)\n"
-        "      --min-p, --minp inherit|off|FLOAT  Min-P probability threshold; off/0.0 = disabled (default: inherit)\n"
-        "      --repeat-penalty inherit|off|FLOAT Repetition penalty; off/1.0 = disabled (default: inherit)\n"
-        "      --repeat-last-n inherit|off|INT    Window of recent tokens to penalize; off/0 = disabled (default: inherit)\n"
-        "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
-        "Engine Options:\n"
-        "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
-        "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
-        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
-        "      --profile, --no-profile Print timing breakdown (default: --no-profile)\n"
-        "      --moe-trace FILE, --no-moe-trace Log per-token MoE experts/weights as TSV ('-' = stderr)\n"
-        "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
-        "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
-        "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
-        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
-        "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
-        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
-        "      --act-q8, --no-act-q8 Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
-        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n\n"
-        "Speculative Decoding Options:\n"
-        "      --spec, --no-spec     Enable all speculative decoding (dspark -> mtp -> ngram) (default: --no-spec)\n"
-        "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
-        "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 2*spec-draft, or 5)\n"
-        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: floor(1.5*spec-draft), or 6)\n"
-        "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
-        "      --mtp-path, --mtp-file FILE Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
-        "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
-        "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
-        "      --dspark, --no-dspark Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
-        "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
-        "      --dspark-draft INT    Max DSpark draft tokens; 0 = model default (default: 0)\n"
-        "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n");
-}
-
-static void usage_chat(FILE *f) {
-    fprintf(f,
-        "Usage: lfmolith chat [options] MODEL.gguf [MMPROJ.gguf]\n\n"
-        "Start an interactive multi-turn ChatML REPL session.\n\n"
-        "Chat Options:\n"
-        "  -s, --system TEXT    Optional system prompt prepended to conversation\n"
-        "      --mmproj FILE    Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
-        "      --image FILE     Pre-stage an image for the first message (repeatable)\n"
-        "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
-        "      --tools MODES    Enable tool calling: read, write, memtree (comma-separated, default: --no-tools)\n"
-        "      --no-tools       Disable tool calling\n"
-        "      --memtree-mode MODE  Memory tree mode: normal, task, compact, explore (default: normal)\n"
-        "      --memtree-max-ctx N|Nk|off  Force rewind compaction once context reaches N tokens (default: off)\n"
-        "      --no-memtree-max-ctx          Disable automatic forced rewind compaction\n"
-        "      --display MODE   Tool call display mode: compact, standard, full (default: standard)\n"
-        "      --think [VAL], --no-think Reasoning trace: off, on/unlimited, effort (minimal..max), or token budget N\n"
-        "      --reasoning-effort LEVEL  Reasoning effort level (off|minimal|low|medium|high|xhigh|max|0%%..100%%)\n"
-        "      --reasoning-budget N      Max thinking tokens per reasoning block (-1 = unlimited, 0 = off)\n"
-        "      --raw, --no-raw  Output raw tool calls and responses without minimal UI (default: --no-raw)\n\n"
-        "Sampling Options:\n"
-        "      --temp inherit|off|FLOAT           Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
-        "      --top-k, --topk inherit|off|INT    Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
-        "      --top-p, --topp inherit|off|FLOAT  Top-P cumulative probability; off/1.0 = disabled (default: inherit)\n"
-        "      --min-p, --minp inherit|off|FLOAT  Min-P probability threshold; off/0.0 = disabled (default: inherit)\n"
-        "      --repeat-penalty inherit|off|FLOAT Repetition penalty; off/1.0 = disabled (default: inherit)\n"
-        "      --repeat-last-n inherit|off|INT    Window of recent tokens to penalize; off/0 = disabled (default: inherit)\n"
-        "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
-        "Engine Options:\n"
-        "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
-        "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
-        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
-        "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
-        "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
-        "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
-        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
-        "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
-        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
-        "      --act-q8, --no-act-q8 Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
-        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n\n"
-        "Speculative Decoding Options:\n"
-        "      --spec, --no-spec     Enable all speculative decoding (dspark -> mtp -> ngram) (default: --no-spec)\n"
-        "      --ngram, --no-ngram   Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)\n"
-        "      --ngram-n INT         N-gram length for prompt-lookup matching (default: 2*spec-draft, or 5)\n"
-        "      --ngram-draft INT     Max prompt-lookup draft tokens per step (default: floor(1.5*spec-draft), or 6)\n"
-        "      --mtp, --no-mtp       Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
-        "      --mtp-path, --mtp-file FILE Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
-        "      --mtp-draft INT       Max MTP draft tokens; 0 = model default (default: 0)\n"
-        "      --mtp-p-min FLOAT     Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
-        "      --dspark, --no-dspark Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
-        "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
-        "      --dspark-draft INT    Max DSpark draft tokens; 0 = model default (default: 0)\n"
-        "      --display-spec, --no-display-spec Highlight accepted speculative tokens (default: --no-display-spec)\n\n"
-        "REPL Slash Commands:\n"
-        "  /reset, /clear       Clear conversation history back to system prompt\n"
-        "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
-        "  /display [mode]      Set/cycle display mode (compact, standard, full) [Ctrl-O]\n"
-        "  /think [level|N]     Show or set reasoning effort / max token budget\n"
-        "  /spec [on|off]       Toggle all speculative decoding (/dspark or /mtp, and /ngram)\n"
-        "  /ngram [on|off]      Toggle prompt-lookup n-gram speculative decoding\n"
-        "  /mtp [on|off]        Toggle Multi-Token Prediction speculative decoding\n"
-        "  /dspark [on|off]     Toggle DSpark speculative decoding\n"
-        "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
-        "  /image <path|clipboard|list|clear> Stage image(s) for next message [Ctrl-V]\n"
-        "  /help                Show REPL commands\n"
-        "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n");
-}
-
-static void usage_serve(FILE *f) {
-    fprintf(f,
-        "Usage: lfmolith serve [options] MODEL.gguf [MMPROJ.gguf]\n\n"
-        "Start a minimal OpenAI-compatible HTTP server serving the given GGUF model.\n\n"
-        "Endpoints:\n"
-        "  GET  /v1/models             List the loaded model ID\n"
-        "  POST /v1/chat/completions   Chat completions (JSON & SSE stream=true)\n"
-        "  POST /v1/completions        Raw text completions (JSON & SSE stream=true)\n"
-        "  POST /v1/responses/input_tokens Count input tokens (OpenAI standard)\n"
-        "  POST /tokenize, /count_tokens Tokenize text or calculate token counts\n"
-        "  GET  /health, /v1/health    Health check endpoint\n\n"
-        "Server Options:\n"
-        "      --host ADDR             Bind address (default: 127.0.0.1)\n"
-        "  -P, --port PORT             Listen TCP port (default: 8080)\n"
-        "      --model-name, --alias N Override served model ID (default: MODEL filename stem)\n"
-        "  -s, --system TEXT           Default system prompt when none is in messages\n"
-        "      --mmproj FILE           Vision encoder GGUF (auto-detected next to MODEL if omitted)\n"
-    "      --image-max-size N|none Resize images to fit NxN preserving ratio (default: 512)\n"
-        "      --think, --no-think     Enable <think> reasoning trace by default (default: --think)\n"
-        "      --raw, --no-raw         Keep raw <think> tags inside content instead of reasoning_content (default: --no-raw)\n"
-        "  -n, --max-tokens TOKENS     Default max completion tokens; 0 = up to context (default: 0)\n"
-        "  -v, --verbose, --no-verbose Detailed conversation sizes, speeds, and live progress (default: --no-verbose)\n"
-        "      --spec, --no-spec       Enable speculative decoding (dspark -> mtp) (default: --no-spec)\n"
-        "      --mtp, --no-mtp         Enable Multi-Token Prediction speculative decoding (default: --no-mtp)\n"
-        "      --mtp-path, --mtp-file FILE Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)\n"
-        "      --mtp-draft INT         Max MTP draft tokens; 0 = model default (default: 0)\n"
-        "      --mtp-p-min FLOAT       Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)\n"
-        "      --dspark, --no-dspark   Enable DSpark speculative decoding (auto-discovers dspark-*.gguf) (default: --no-dspark)\n"
-        "      --dspark-path, --dspark-file FILE Companion DSpark DFlash GGUF drafter (auto-detected if omitted)\n"
-        "      --dspark-draft INT      Max DSpark draft tokens; 0 = model default (default: 0)\n"
-        "      --profile, --no-profile Print decode-only phase timings per request (default: off)\n\n"
-        "Default Sampling Options:\n"
-        "      --temp inherit|off|FLOAT            Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
-        "      --top-k, --topk inherit|off|INT     Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
-        "      --top-p, --topp inherit|off|FLOAT   Top-P cumulative probability; off/1.0 = disabled (default: inherit)\n"
-        "      --min-p, --minp inherit|off|FLOAT   Min-P probability threshold; off/0.0 = disabled (default: inherit)\n"
-        "      --repeat-penalty inherit|off|FLOAT  Repetition penalty; off/1.0 = disabled (default: inherit)\n"
-        "      --repeat-last-n inherit|off|INT     Window of recent tokens to penalize; off/0 = disabled (default: inherit)\n"
-        "      --seed UINT64                   RNG seed for stochastic sampling (default: 1)\n\n"
-        "Engine Options:\n"
-        "      --ctx inherit|TOKENS    Max context length (default: inherit)\n"
-        "  -t THREADS                  Worker thread count; 0 = auto fast cores (default: 0)\n"
-        "      --batch TOKENS          Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
-        "      --pin, --no-pin         Pin worker threads to logical CPUs (default: --pin)\n"
-        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
-        "      --gpu, --no-gpu         Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
-        "      --gpu-min-n N           Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
-        "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
-        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
-        "      --kv-f16, --no-kv-f16   Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16       Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
-        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
-        "      --act-q8, --no-act-q8   Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
-        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n");
-}
-
-static void usage_bench(FILE *f) {
-    fprintf(f,
-        "Usage: lfmolith bench [options] MODEL.gguf\n\n"
-        "Benchmark prompt processing (pp) and token generation (tg) throughput.\n\n"
-        "Benchmark Options:\n"
-        "      --pp TOKENS      Prompt tokens per prefill pass; 0 = skip (default: 128)\n"
-        "      --tg TOKENS      Generated tokens per decode pass; 0 = skip (default: 32)\n"
-        "      --depth D1,D2    Comma-separated prior KV cache depths (default: 0)\n"
-        "      --reps N         Repetitions per depth; reports median (default: 3)\n"
-        "      --profile, --no-profile Print per-operator timing breakdown (default: --no-profile)\n\n"
-        "Engine Options:\n"
-        "  -t THREADS           Worker thread count; 0 = auto fast cores (default: 0)\n"
-        "      --batch TOKENS   Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
-        "      --pin, --no-pin  Pin worker threads to logical CPUs (default: --pin)\n"
-        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
-        "      --gpu, --no-gpu  Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
-        "      --gpu-min-n N    Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
-        "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
-        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
-        "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16 Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
-        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
-        "      --act-q8, --no-act-q8 Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
-        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n");
-}
-
-static void usage_debug(FILE *f) {
-    fprintf(f,
-        "Usage:\n"
-        "  lfmolith debug markdown-renderer [--tps N] [--theme THEME]\n"
-        "  lfmolith debug tool-renderer [--display MODE] [--tps N] [--theme THEME]\n"
-        "  lfmolith debug edits [--display MODE] [--tps N] [--theme THEME]\n"
-        "  lfmolith debug tps [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
-        "Subcommands:\n"
-        "  markdown-renderer  Stream sample markdown through the terminal renderer\n"
-        "  tool-renderer      Stream sample thinking + tool calls through the renderer\n"
-        "  edits              Showcase streaming edit, write_file, /diff, and /ok\n"
-        "  tps                Run inference/agentic loop printing only pp and tg CSV speed data\n\n"
-        "Renderer Options:\n"
-        "      --display MODE   Display mode: compact, standard, full (default: standard)\n"
-        "      --tps, --tg-tps N Token generation speed in tokens/s (default: 25)\n"
-        "      --theme THEME    Theme override: light, dark (default: auto-detected)\n"
-        "      --light, --dark  Shorthand for --theme light / --theme dark\n"
-        "      --no-light       Shorthand for --theme dark\n\n"
-        "Run 'lfmolith debug tps --help' for tps telemetry options.\n");
-}
-
-static void usage_debug_tps(FILE *f) {
-    fprintf(f,
-        "Usage: lfmolith debug tps [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
-        "Run single-turn or agentic (--tools read) generation while printing ONLY CSV\n"
-        "prompt-processing (pp) and token-generation (tg) throughput telemetry to stdout.\n\n"
-        "Prompt & Task Options:\n"
-        "  -p, --prompt TEXT        User prompt string (repeatable for multi-turn sessions)\n"
-        "  -s, --system TEXT        Optional system prompt prepended to conversation\n"
-        "      --ids 1,2,3          Raw comma-separated token IDs (bypasses ChatML/BPE)\n"
-        "      --tools MODES        Enable agentic tool loop: read, write, memtree (comma-separated, default: --no-tools)\n"
-        "      --no-tools           Disable agentic tool calling\n"
-        "      --memtree-mode MODE  Memory tree mode: normal, task, compact, explore (default: normal)\n"
-        "      --memtree-max-ctx N|Nk|off  Force rewind compaction once context reaches N tokens (default: off)\n"
-        "      --no-memtree-max-ctx          Disable automatic forced rewind compaction\n"
-        "      --think, --no-think  Enable <think> reasoning trace (default: --think)\n"
-        "  -n, --max-tokens TOKENS  Max generated tokens; 0 = until EOS/completion (default: 0)\n"
-        "      --max-pos TOKENS     Stop once KV context position reaches TOKENS; 0 = disabled (default: 0)\n"
-        "      --no-max-pos         Disable KV context position stop limit\n"
-        "      --min-think TOKENS   Minimum <think> tokens before allowing </think> or EOS (default: 0)\n"
-        "      --no-min-think       Disable minimum thinking token floor\n"
-        "      --header, --no-header Print CSV header row on stdout (default: --header)\n\n"
-        "Sampling Options:\n"
-        "      --temp inherit|off|FLOAT           Sampling temperature; off/0 = greedy argmax (default: inherit)\n"
-        "      --top-k, --topk inherit|off|INT    Top-K sampling cutoff; off/0 = disabled (default: inherit)\n"
-        "      --top-p, --topp inherit|off|FLOAT  Top-P cumulative probability; off/1.0 = disabled (default: inherit)\n"
-        "      --min-p, --minp inherit|off|FLOAT  Min-P probability threshold; off/0.0 = disabled (default: inherit)\n"
-        "      --repeat-penalty inherit|off|FLOAT Repetition penalty; off/1.0 = disabled (default: inherit)\n"
-        "      --repeat-last-n inherit|off|INT    Window of recent tokens to penalize; off/0 = disabled (default: inherit)\n"
-        "      --seed UINT64                  RNG seed for stochastic sampling (default: 1)\n\n"
-        "Engine Options:\n"
-        "      --ctx inherit|TOKENS Max context length (default: inherit)\n"
-        "  -t THREADS               Worker thread count; 0 = auto fast cores (default: 0)\n"
-        "      --batch TOKENS       Prefill micro-batch chunk size; 0 = auto (default: 0)\n"
-        "      --pin, --no-pin      Pin worker threads to logical CPUs (default: --pin)\n"
-        "      --cpu-list LIST, --no-cpu-list Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)\n"
-        "      --gpu, --no-gpu      Enable Intel Level Zero XMX GPU hybrid acceleration (default: --gpu)\n"
-        "      --gpu-min-n N        Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
-        "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
-        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
-        "      --kv-f16, --no-kv-f16 Store attention KV cache in FP16 (default: --kv-f16)\n"
-        "      --fp16, --no-fp16    Use unquantized float activations instead of Q8_0/Q8_K (default: --no-fp16)\n"
-        "      --act-f16, --no-act-f16 Use GPU XMX FP16 activations with on-the-fly weight dequant (default: --act-f16)\n"
-        "      --act-q8, --no-act-q8  Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: --no-act-q8)\n"
-        "      --act-f32, --no-act-f32 Use GPU XMX F32 (split-FP16) activations with on-the-fly weight dequant (default: --no-act-f32)\n");
-}
-
-static int usage_cmd(const char *cmd, FILE *f) {
-    if (!cmd) { usage_main(f); return 0; }
-    if (!strcmp(cmd, "info"))  { usage_info(f);  return 0; }
-    if (!strcmp(cmd, "ocr"))   { usage_ocr(f);   return 0; }
-    if (!strcmp(cmd, "run"))   { usage_run(f);   return 0; }
-    if (!strcmp(cmd, "chat"))  { usage_chat(f);  return 0; }
-    if (!strcmp(cmd, "serve")) { usage_serve(f); return 0; }
-    if (!strcmp(cmd, "bench")) { usage_bench(f); return 0; }
-    if (!strcmp(cmd, "logits")) {
-        fprintf(f,
-            "Usage: lfmolith logits [options] MODEL.gguf\n\n"
-            "Tokenize text or dump full-vocabulary float32 logits for oracle parity checks.\n\n"
-            "Options:\n"
-            "  -p, --prompt TEXT         Input prompt string\n"
-            "      --prompt-file FILE    Read input prompt UTF-8 text from FILE\n"
-            "      --ids 1,2,3           Comma-separated raw token IDs\n"
-            "      --ids-file FILE       Read whitespace/comma-separated token IDs from FILE\n"
-            "      --dump-tokens         Print token IDs as JSON and exit (default: off)\n"
-            "      --no-dump-tokens      Run logits dump instead of exiting after tokenization\n"
-            "      --all-pos             Dump logits for every prompt position (default)\n"
-            "      --no-all-pos          Dump logits only for final prompt position (+ --gen)\n"
-            "      --gen N               Also run N greedy decode steps and dump their logits (default: 0)\n"
-            "  -o, --out FILE            Output binary logits file (LFMXLOG1 format)\n"
-            "      --ctx inherit|TOKENS  Context size (default: inherit)\n"
-            "      --chunk-size N        Override prefill chunk batch size (default: auto)\n"
-            "      --batch N             Alias for --chunk-size\n"
-            "  -t N                      CPU worker threads (default: 0 = auto)\n"
-            "      --gpu | --no-gpu      Enable or disable Intel Level Zero XMX GPU\n"
-            "      --gpu-min-n N         Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)\n"
-            "      --gpu-head, --no-gpu-head Use experimental GPU output head (default: --no-gpu-head)\n"
-        "      --repack-exps [auto|off|core|all], --no-repack-exps Pre-repack MoE expert weights into RAM/USM (default: auto)\n"
-            "      --fp16 | --no-fp16    Force FP16 reference path\n"
-            "      --act-f16 | --no-act-f16 GPU XMX FP16 activations (default: on)\n"
-            "      --act-q8 | --no-act-q8   Use quantized INT8 Q8_0 GPU XMX DPAS activations (default: off)\n"
-            "      --act-f32 | --no-act-f32 GPU XMX F32 split-FP16 activations (default: off)\n"
-            "      --kv-f16 | --no-kv-f16 Control FP16 KV cache\n");
-        return 0;
-    }
-    if (!strcmp(cmd, "debug")) { usage_debug(f); return 0; }
-    usage_main(f);
-    return -1;
-}
-
 static int is_help(const char *s) { return s && (!strcmp(s, "-h") || !strcmp(s, "--help") || !strcmp(s, "help")); }
 
 int parse_ids(const char *s, int32_t **out) {
@@ -440,8 +103,6 @@ int parse_ids(const char *s, int32_t **out) {
     }
     *out = v; return n;
 }
-
-
 
 int parse_bool(const char *v) {
     if (!v) return 1;
@@ -515,155 +176,514 @@ static void apply_think_cli_val(opts *o, const char *v) {
     o->think_effort = v;
 }
 
+enum {
+    CMD_OCR       = 1u << 0,
+    CMD_RUN       = 1u << 1,
+    CMD_CHAT      = 1u << 2,
+    CMD_SERVE     = 1u << 3,
+    CMD_BENCH     = 1u << 4,
+    CMD_LOGITS    = 1u << 5,
+    CMD_DEBUG_TPS = 1u << 6,
+};
+
+typedef enum {
+    SEC_OCR = 0,
+    SEC_PROMPT,
+    SEC_CHAT,
+    SEC_SERVE,
+    SEC_BENCH,
+    SEC_LOGITS,
+    SEC_SAMPLING,
+    SEC_ENGINE,
+    SEC_SPEC,
+    SEC_COUNT
+} cli_section_t;
+
+typedef enum {
+    OPT_BOOL_PAIR,
+    OPT_INT,
+    OPT_FLOAT,
+    OPT_U64,
+    OPT_STR,
+    OPT_CUSTOM
+} cli_opt_kind;
+
+enum {
+    OPT_F_INHERIT_NEG1 = 1u << 0,
+    OPT_F_OFF_ZERO     = 1u << 1,
+    OPT_F_OFF_ONE      = 1u << 2,
+    OPT_F_AUTO_ZERO    = 1u << 3,
+    OPT_F_NO_CLEARS    = 1u << 4,
+    OPT_F_BOOL_PAIR    = 1u << 5,
+    OPT_F_OPT_ARG      = 1u << 6,
+};
+
+enum {
+    CUST_PROMPT = 1, CUST_IMAGE, CUST_IMAGE_MAX_SIZE, CUST_MAX_TOKENS, CUST_TEMP,
+    CUST_CPU_LIST, CUST_GPU, CUST_GPU_MIN_N, CUST_REPACK_EXPS, CUST_ACT_F16,
+    CUST_ACT_Q8, CUST_THINK, CUST_REASONING_EFFORT, CUST_REASONING_BUDGET,
+    CUST_TOOLS, CUST_MEMTREE_MODE, CUST_MEMTREE_MAX_CTX, CUST_DISPLAY,
+    CUST_SPEC, CUST_MTP, CUST_MTP_PATH, CUST_DSPARK, CUST_DSPARK_PATH
+};
+
+typedef struct {
+    const char    *name;
+    const char    *short_name;
+    const char    *aliases[2];
+    cli_opt_kind   kind;
+    unsigned       flags;
+    uint32_t       subcmd_mask;
+    cli_section_t  section;
+    size_t         field_off;
+    int            custom_id;
+    const char    *arg_name;
+    const char    *help;
+} cli_opt_def;
+
+static int apply_custom_opt(opts *o, int id, int neg, const char *v, int *idx, int argc, char **argv) {
+    switch (id) {
+    case CUST_PROMPT:
+        o->prompt = v;
+        if (o->n_prompts < 64) o->prompts[o->n_prompts++] = v;
+        return 0;
+    case CUST_IMAGE:
+        if (o->n_images < 16) o->images[o->n_images++] = v;
+        return 0;
+    case CUST_IMAGE_MAX_SIZE: {
+        o->has_image_max_size = 1;
+        if (!strcasecmp(v, "none") || !strcmp(v, "0")) { o->image_max_size = -1; return 0; }
+        char *end = NULL;
+        long sz = strtol(v, &end, 10);
+        if (!*v || (end && *end) || sz <= 0 || sz > 32768) {
+            fprintf(stderr, "error: invalid --image-max-size '%s' (expected N or 'none')\n", v);
+            return -1;
+        }
+        o->image_max_size = (int)sz;
+        return 0;
+    }
+    case CUST_MAX_TOKENS:
+        o->n = atoi(v); o->has_n = 1; return 0;
+    case CUST_TEMP:
+        if (!strcasecmp(v, "inherit")) { o->has_temp = 0; o->temp = -1.0f; }
+        else if (!strcasecmp(v, "off")) { o->has_temp = 1; o->temp = 0.0f; }
+        else { o->temp = (float)atof(v); o->has_temp = 1; }
+        return 0;
+    case CUST_CPU_LIST:
+        if (neg) { if (!v || parse_bool(v)) o->cpu_list = NULL; return 0; }
+        if (pool_parse_cpu_list(v, NULL, 0) <= 0) {
+            fprintf(stderr, "error: invalid or disallowed --cpu-list '%s'\n", v); return -1;
+        }
+        o->cpu_list = v; return 0;
+    case CUST_GPU:
+        o->gpu = neg ? (v ? !parse_bool(v) : 0) : (v ? parse_gpu_mode(v) : 1);
+        return 0;
+    case CUST_GPU_MIN_N: {
+        char *end; errno = 0;
+        long n = strtol(v, &end, 10);
+        if (v == end || *end || errno == ERANGE || n < 1 || n > INT_MAX) {
+            fprintf(stderr, "error: --gpu-min-n requires a positive integer\n"); return -1;
+        }
+        o->gpu_min_n = (int)n; return 0;
+    }
+    case CUST_REPACK_EXPS:
+        if (neg) { o->repack_exps = (!v || parse_bool(v)) ? LFM_REPACK_EXPS_OFF : LFM_REPACK_EXPS_AUTO; return 0; }
+        if (v) {
+            int mode = parse_repack_exps_mode(v);
+            if (mode < 0) { fprintf(stderr, "error: --repack-exps must be auto, off, core, or all (got '%s')\n", v); return -1; }
+            o->repack_exps = mode; return 0;
+        }
+        o->repack_exps = (*idx + 1 < argc && is_repack_exps_val(argv[*idx + 1]))
+                         ? parse_repack_exps_mode(argv[++(*idx)]) : LFM_REPACK_EXPS_AUTO;
+        return 0;
+    case CUST_ACT_F16:
+        if (neg) { o->act_f16 = v ? !parse_bool(v) : 0; return 0; }
+        { int b = v ? parse_bool(v) : 1; o->act_f16 = b; if (b) o->act_f32 = 0; }
+        return 0;
+    case CUST_ACT_Q8:
+        if (neg) { o->act_f16 = v ? parse_bool(v) : 1; return 0; }
+        { int b = v ? parse_bool(v) : 1; o->act_f16 = !b; if (b) o->act_f32 = 0; }
+        return 0;
+    case CUST_THINK:
+        if (neg) {
+            int dis = v ? parse_bool(v) : 1;
+            o->think = !dis;
+            if (dis) { o->think_effort = "off"; o->think_budget = 0; }
+            return 0;
+        }
+        if (v) { apply_think_cli_val(o, v); return 0; }
+        if (*idx + 1 < argc && is_think_cli_val(argv[*idx + 1])) apply_think_cli_val(o, argv[++(*idx)]);
+        else o->think = 1;
+        return 0;
+    case CUST_REASONING_EFFORT:
+        apply_think_cli_val(o, v); return 0;
+    case CUST_REASONING_BUDGET: {
+        int tok_budget = 0;
+        long nb = -2;
+        if (!strcmp(v, "-1")) nb = -1;
+        else if (lfm_parse_tok_budget(v, &tok_budget) == 0) nb = tok_budget;
+        else { fprintf(stderr, "error: --reasoning-budget requires >= -1\n"); return -1; }
+        o->think_budget = (int)nb;
+        o->think = (nb == 0) ? 0 : 1;
+        if (nb == 0) o->think_effort = "off";
+        return 0;
+    }
+    case CUST_TOOLS: {
+        if (neg) { if (!v || parse_bool(v)) { o->tools = NULL; o->tools_flags = 0; } return 0; }
+        int flags = 0; const char *p = v;
+        if (!p || !*p) { fprintf(stderr, "error: --tools requires a mode (supported: read, write, memtree)\n"); return -1; }
+        while (*p) {
+            const char *comma = strchr(p, ',');
+            size_t len = comma ? (size_t)(comma - p) : strlen(p);
+            if (len == 4 && !strncmp(p, "read", 4)) flags |= LFM_TOOLS_READ;
+            else if (len == 5 && !strncmp(p, "write", 5)) flags |= LFM_TOOLS_WRITE;
+            else if (len == 7 && !strncmp(p, "memtree", 7)) flags |= LFM_TOOLS_MEMTREE;
+            else { fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, memtree)\n", v); return -1; }
+            if (!comma) break;
+            p = comma + 1;
+            if (!*p) { fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, memtree)\n", v); return -1; }
+        }
+        o->tools = v; o->tools_flags = flags; return 0;
+    }
+    case CUST_MEMTREE_MODE: {
+        lfm_memtree_mode mm;
+        if (memtree_mode_parse(v, &mm) != 0) {
+            fprintf(stderr, "error: unsupported --memtree-mode '%s' (supported: normal, task, compact, explore)\n", v); return -1;
+        }
+        o->memtree_mode = (int)mm; return 0;
+    }
+    case CUST_MEMTREE_MAX_CTX: {
+        if (neg) { if (!v || parse_bool(v)) o->memtree_max_ctx = 0; return 0; }
+        int tok_budget = 0;
+        if (!strcasecmp(v, "off") || !strcasecmp(v, "none") || !strcmp(v, "0")) o->memtree_max_ctx = 0;
+        else if (lfm_parse_tok_budget(v, &tok_budget) == 0 && tok_budget >= 0) o->memtree_max_ctx = tok_budget;
+        else { fprintf(stderr, "error: invalid --memtree-max-ctx '%s' (expected N, Nk, or off)\n", v); return -1; }
+        return 0;
+    }
+    case CUST_DISPLAY: {
+        display_mode dm;
+        if (display_mode_parse(v, &dm) != 0) {
+            fprintf(stderr, "error: unsupported --display mode '%s' (supported: compact, standard, full)\n", v); return -1;
+        }
+        o->display = v; return 0;
+    }
+    case CUST_SPEC: {
+        int b = v ? parse_bool(v) : 1; if (neg) b = !b;
+        o->ngram = b; o->mtp = b; o->dspark = b;
+        if (!b) { o->mtp_explicit = 0; o->dspark_explicit = 0; }
+        return 0;
+    }
+    case CUST_MTP: {
+        int b = v ? parse_bool(v) : 1; if (neg) b = !b;
+        o->mtp = b; o->mtp_explicit = b; return 0;
+    }
+    case CUST_MTP_PATH:    o->mtp_file = v; o->mtp = 1; o->mtp_explicit = 1; return 0;
+    case CUST_DSPARK: {
+        int b = v ? parse_bool(v) : 1; if (neg) b = !b;
+        o->dspark = b; o->dspark_explicit = b; if (!b) o->dspark_file = NULL;
+        return 0;
+    }
+    case CUST_DSPARK_PATH: o->dspark_file = v; o->dspark = 1; o->dspark_explicit = 1; return 0;
+    }
+    return -1;
+}
+
+static const cli_opt_def g_cli_opts[] = {
+    /* OCR Options */
+    { "dir",              "d", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR, SEC_OCR, offsetof(opts, ocr_dir), 0, NULL, "Save Markdown and separate PNGs in image-stem directory" },
+    { "output-md",        "O", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR, SEC_OCR, offsetof(opts, ocr_output_md), 0, NULL, "Also save Markdown with embedded PNGs beside the image" },
+
+    /* Prompt & Task Options */
+    { "prompt",           "p", {NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_LOGITS | CMD_DEBUG_TPS, SEC_PROMPT, 0, CUST_PROMPT, "TEXT", "Input prompt string (repeatable in debug tps)" },
+    { "prompt-file",      NULL,{NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_PROMPT, offsetof(opts, prompt_file), 0, "FILE", "Read input prompt UTF-8 text from FILE" },
+    { "ids",              NULL,{NULL, NULL},            OPT_STR,    0, CMD_RUN | CMD_LOGITS | CMD_DEBUG_TPS, SEC_PROMPT, offsetof(opts, ids), 0, "1,2,3", "Input raw comma-separated token IDs (bypasses BPE)" },
+    { "ids-file",         NULL,{NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_PROMPT, offsetof(opts, ids_file), 0, "FILE", "Read whitespace/comma-separated token IDs from FILE" },
+    { "mmproj",           NULL,{NULL, NULL},            OPT_STR,    0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_PROMPT, offsetof(opts, mmproj), 0, "FILE", "Vision encoder GGUF (auto-detected next to MODEL if omitted)" },
+    { "image",            NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_CHAT, SEC_PROMPT, 0, CUST_IMAGE, "FILE", "Attach image file (repeatable in run/chat)" },
+    { "image-max-size",   NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_PROMPT, 0, CUST_IMAGE_MAX_SIZE, "N|none", "Resize images to fit NxN preserving ratio (default: 512, ocr: 2048)" },
+    { "max-tokens",       "n", {NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_SERVE | CMD_DEBUG_TPS, SEC_PROMPT, 0, CUST_MAX_TOKENS, "TOKENS", "Max tokens to generate (default: 32, ocr: 4096, serve/tps: 0)" },
+    { "max-pos",          NULL,{NULL, NULL},            OPT_INT,    OPT_F_NO_CLEARS, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(opts, max_pos), 0, "TOKENS", "Stop once KV position reaches TOKENS; 0 = disabled" },
+    { "min-think",        NULL,{NULL, NULL},            OPT_INT,    OPT_F_NO_CLEARS, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(opts, min_think), 0, "TOKENS", "Minimum <think> tokens before </think> or EOS (default: 0)" },
+    { "header",           NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(opts, header), 0, NULL, "Print CSV header row on stdout (default: --header)" },
+
+    /* Chat & Agentic Options */
+    { "system",           "s", {NULL, NULL},            OPT_STR,    0, CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_CHAT, offsetof(opts, system), 0, "TEXT", "Optional system prompt prepended to conversation" },
+    { "tools",            NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_NO_CLEARS, CMD_CHAT | CMD_DEBUG_TPS, SEC_CHAT, 0, CUST_TOOLS, "MODES", "Enable tool calling: read, write, memtree (comma-separated)" },
+    { "memtree-mode",     NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_CHAT | CMD_DEBUG_TPS, SEC_CHAT, 0, CUST_MEMTREE_MODE, "MODE", "Memory tree mode: normal, task, compact, explore (default: normal)" },
+    { "memtree-max-ctx",  NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_NO_CLEARS, CMD_CHAT | CMD_DEBUG_TPS, SEC_CHAT, 0, CUST_MEMTREE_MAX_CTX, "N|Nk|off", "Force rewind compaction once context reaches N tokens (default: off)" },
+    { "display",          NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_CHAT, SEC_CHAT, 0, CUST_DISPLAY, "MODE", "Tool call display mode: compact, standard, full (default: standard)" },
+    { "think",            NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR | OPT_F_OPT_ARG, CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_CHAT, 0, CUST_THINK, "VAL", "Reasoning trace: off, on/unlimited, effort, or token budget N" },
+    { "reasoning-effort", NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_CHAT, SEC_CHAT, 0, CUST_REASONING_EFFORT, "LEVEL", "Reasoning effort (off|minimal|low|medium|high|xhigh|max|0%..100%)" },
+    { "reasoning-budget", NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_CHAT, SEC_CHAT, 0, CUST_REASONING_BUDGET, "N", "Max thinking tokens per reasoning block (-1 = unlimited, 0 = off)" },
+    { "raw",              NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR | CMD_CHAT | CMD_SERVE, SEC_CHAT, offsetof(opts, raw), 0, NULL, "Raw output without terminal rendering / <think> extraction" },
+
+    /* Server Options */
+    { "host",             NULL,{NULL, NULL},            OPT_STR,    0, CMD_SERVE, SEC_SERVE, offsetof(opts, host), 0, "ADDR", "Bind address (default: 127.0.0.1)" },
+    { "port",             "P", {NULL, NULL},            OPT_INT,    0, CMD_SERVE, SEC_SERVE, offsetof(opts, port), 0, "PORT", "Listen TCP port (default: 8080)" },
+    { "model-name",       NULL,{"alias", NULL},         OPT_STR,    0, CMD_SERVE, SEC_SERVE, offsetof(opts, model_name), 0, "NAME", "Override served model ID (default: MODEL filename stem)" },
+    { "verbose",          "v", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_SERVE, SEC_SERVE, offsetof(opts, verbose), 0, NULL, "Detailed conversation sizes, speeds, and live progress" },
+
+    /* Benchmark Options */
+    { "pp",               NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(opts, pp), 0, "TOKENS", "Prompt tokens per prefill pass; 0 = skip (default: 128)" },
+    { "tg",               NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(opts, tg), 0, "TOKENS", "Generated tokens per decode pass; 0 = skip (default: 32)" },
+    { "depth",            NULL,{NULL, NULL},            OPT_STR,    0, CMD_BENCH, SEC_BENCH, offsetof(opts, depth), 0, "D1,D2", "Comma-separated prior KV cache depths (default: 0)" },
+    { "reps",             NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(opts, reps), 0, "N", "Repetitions per depth; reports median (default: 3)" },
+
+    /* Logits Options */
+    { "dump-tokens",      NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_LOGITS, SEC_LOGITS, offsetof(opts, dump_tokens), 0, NULL, "Print token IDs as JSON and exit (default: --no-dump-tokens)" },
+    { "all-pos",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_LOGITS, SEC_LOGITS, offsetof(opts, all_pos), 0, NULL, "Dump logits for every prompt position (default: --all-pos)" },
+    { "gen",              NULL,{NULL, NULL},            OPT_INT,    0, CMD_LOGITS, SEC_LOGITS, offsetof(opts, gen), 0, "N", "Also run N greedy decode steps and dump their logits (default: 0)" },
+    { "out",              "o", {NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_LOGITS, offsetof(opts, out_path), 0, "FILE", "Output binary logits file (LFMXLOG1 format)" },
+
+    /* Sampling Options */
+    { "temp",             NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, 0, CUST_TEMP, "inherit|off|FLOAT", "Sampling temperature; off/0 = greedy argmax (default: inherit)" },
+    { "top-k",            NULL,{"topk", NULL},          OPT_INT,    OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, topk), 0, "inherit|off|INT", "Top-K sampling cutoff; off/0 = disabled (default: inherit)" },
+    { "top-p",            NULL,{"topp", NULL},          OPT_FLOAT,  OPT_F_INHERIT_NEG1 | OPT_F_OFF_ONE,  CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, topp), 0, "inherit|off|FLOAT", "Top-P cumulative probability; off/1.0 = disabled (default: inherit)" },
+    { "min-p",            NULL,{"minp", NULL},          OPT_FLOAT,  OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, minp), 0, "inherit|off|FLOAT", "Min-P probability threshold; off/0.0 = disabled (default: inherit)" },
+    { "repeat-penalty",   NULL,{"repeat_penalty", "repeat-pen"}, OPT_FLOAT, OPT_F_INHERIT_NEG1 | OPT_F_OFF_ONE, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, repeat_penalty), 0, "inherit|off|FLOAT", "Repetition penalty; off/1.0 = disabled (default: inherit)" },
+    { "repeat-last-n",    NULL,{"repeat_last_n", "penalty-last-n"}, OPT_INT, OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, penalty_last_n), 0, "inherit|off|INT", "Window of recent tokens to penalize; off/0 = disabled (default: inherit)" },
+    { "seed",             NULL,{NULL, NULL},            OPT_U64,    0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, seed), 0, "UINT64", "RNG seed for stochastic sampling (default: 1)" },
+
+    /* Engine Options */
+    { "ctx",              NULL,{NULL, NULL},            OPT_INT,    OPT_F_INHERIT_NEG1, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, ctx), 0, "inherit|TOKENS", "Max context length (default: inherit)" },
+    { NULL,               "t", {NULL, NULL},            OPT_INT,    0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, threads), 0, "THREADS", "Worker thread count; 0 = auto fast cores (default: 0)" },
+    { "batch",            NULL,{"chunk-size", NULL},    OPT_INT,    OPT_F_AUTO_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, batch), 0, "TOKENS", "Prefill micro-batch chunk size; 0 = auto (default: 0)" },
+    { "pin",              NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, pin), 0, NULL, "Pin worker threads to logical CPUs (default: --pin)" },
+    { "cpu-list",         NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_NO_CLEARS, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_CPU_LIST, "LIST", "Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)" },
+    { "profile",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_SERVE | CMD_BENCH, SEC_ENGINE, offsetof(opts, profile), 0, NULL, "Print timing breakdown (default: --no-profile)" },
+    { "moe-trace",        NULL,{NULL, NULL},            OPT_STR,    OPT_F_NO_CLEARS, CMD_RUN, SEC_ENGINE, offsetof(opts, moe_trace), 0, "FILE", "Log per-token MoE experts/weights as TSV ('-' = stderr)" },
+    { "gpu",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_GPU, NULL, "Enable Intel Level Zero XMX GPU acceleration (default: --gpu)" },
+    { "gpu-min-n",        NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_GPU_MIN_N, "N", "Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)" },
+    { "gpu-head",         NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, gpu_head), 0, NULL, "Use experimental GPU output head (default: --no-gpu-head)" },
+    { "repack-exps",      NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR | OPT_F_OPT_ARG, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_REPACK_EXPS, "auto|off|core|all", "Pre-repack MoE expert weights into RAM/USM (default: auto)" },
+    { "kv-f16",           NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, kv_f16), 0, NULL, "Store attention KV cache in FP16 (default: --kv-f16)" },
+    { "fp16",             NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, fp16), 0, NULL, "Use unquantized float activations instead of Q8 (default: --no-fp16)" },
+    { "act-f16",          NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_ACT_F16, NULL, "Use GPU XMX FP16 activations with on-the-fly dequant (default: --act-f16)" },
+    { "act-q8",           NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_ACT_Q8, NULL, "Use quantized INT8 Q8_0 GPU XMX DPAS activations (default: --no-act-q8)" },
+    { "act-f32",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, act_f32), 0, NULL, "Use GPU XMX F32 (split-FP16) activations (default: --no-act-f32)" },
+
+    /* Speculative Decoding Options */
+    { "spec",             NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_SPEC, NULL, "Enable all speculative decoding (dspark -> mtp -> ngram)" },
+    { "ngram",            NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(opts, ngram), 0, NULL, "Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)" },
+    { "ngram-n",          NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(opts, ngram_n), 0, "INT", "N-gram length for prompt-lookup matching (default: 2*spec-draft, or 5)" },
+    { "ngram-draft",      NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(opts, ngram_draft), 0, "INT", "Max prompt-lookup draft tokens per step (default: 6)" },
+    { "mtp",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP, NULL, "Enable Multi-Token Prediction speculative decoding (default: --no-mtp)" },
+    { "mtp-path",         NULL,{"mtp-file", NULL},      OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP_PATH, "FILE", "Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)" },
+    { "mtp-draft",        NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(opts, mtp_draft), 0, "INT", "Max MTP draft tokens; 0 = model default (default: 0)" },
+    { "mtp-p-min",        NULL,{NULL, NULL},            OPT_FLOAT,  0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(opts, mtp_p_min), 0, "FLOAT", "Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)" },
+    { "dspark",           NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_DSPARK, NULL, "Enable DSpark speculative decoding (auto-discovers dspark-*.gguf)" },
+    { "dspark-path",      NULL,{"dspark-file", NULL},   OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_DSPARK_PATH, "FILE", "Companion DSpark DFlash GGUF drafter (auto-detected if omitted)" },
+    { "dspark-draft",     NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(opts, dspark_draft), 0, "INT", "Max DSpark draft tokens; 0 = model default (default: 0)" },
+    { "display-spec",     NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(opts, display_spec), 0, NULL, "Highlight accepted speculative tokens (default: --no-display-spec)" },
+};
+
+static const char *section_title(cli_section_t sec, uint32_t cmd_mask) {
+    switch (sec) {
+    case SEC_OCR:      return (cmd_mask == CMD_OCR) ? "Options" : "OCR Options";
+    case SEC_PROMPT:   return (cmd_mask == CMD_DEBUG_TPS) ? "Prompt & Task Options" : "Prompt Options";
+    case SEC_CHAT:     return "Chat Options";
+    case SEC_SERVE:    return "Server Options";
+    case SEC_BENCH:    return "Benchmark Options";
+    case SEC_LOGITS:   return "Logits Options";
+    case SEC_SAMPLING: return (cmd_mask == CMD_SERVE) ? "Default Sampling Options" : "Sampling Options";
+    case SEC_ENGINE:   return "Engine Options";
+    case SEC_SPEC:     return "Speculative Decoding Options";
+    default:           return "Options";
+    }
+}
+
+static void format_opt_lhs(const cli_opt_def *d, char *buf, size_t cap) {
+    size_t pos = 0;
+    if (d->short_name) pos += (size_t)snprintf(buf + pos, cap - pos, "  -%s%s", d->short_name, d->name ? ", " : "");
+    else               pos += (size_t)snprintf(buf + pos, cap - pos, "      ");
+    if (d->name) pos += (size_t)snprintf(buf + pos, cap - pos, "--%s", d->name);
+    if (d->aliases[0] && !strchr(d->aliases[0], '_')) {
+        pos += (size_t)snprintf(buf + pos, cap - pos, ", --%s", d->aliases[0]);
+    }
+    if (d->arg_name) {
+        if (d->flags & OPT_F_OPT_ARG) pos += (size_t)snprintf(buf + pos, cap - pos, " [%s]", d->arg_name);
+        else pos += (size_t)snprintf(buf + pos, cap - pos, " %s", d->arg_name);
+    }
+    if (d->kind == OPT_BOOL_PAIR || (d->flags & (OPT_F_BOOL_PAIR | OPT_F_NO_CLEARS))) {
+        snprintf(buf + pos, cap - pos, ", --no-%s", d->name);
+    }
+}
+
+static void print_help_sections(FILE *f, uint32_t cmd_mask) {
+    const size_t n_opts = sizeof(g_cli_opts) / sizeof(g_cli_opts[0]);
+    for (int s = 0; s < SEC_COUNT; s++) {
+        int count = 0;
+        for (size_t i = 0; i < n_opts; i++) {
+            if ((g_cli_opts[i].subcmd_mask & cmd_mask) && g_cli_opts[i].section == (cli_section_t)s) count++;
+        }
+        if (!count) continue;
+        fprintf(f, "\n%s:\n", section_title((cli_section_t)s, cmd_mask));
+        for (size_t i = 0; i < n_opts; i++) {
+            const cli_opt_def *d = &g_cli_opts[i];
+            if (!(d->subcmd_mask & cmd_mask) || d->section != (cli_section_t)s) continue;
+            char lhs[128];
+            format_opt_lhs(d, lhs, sizeof lhs);
+            if (strlen(lhs) > 35) fprintf(f, "%s\n%36s%s\n", lhs, "", d->help);
+            else                  fprintf(f, "%-36s%s\n", lhs, d->help);
+        }
+    }
+}
+
+static void usage_debug(FILE *f) {
+    fprintf(f,
+        "Usage:\n"
+        "  lfmolith debug markdown-renderer [--tps N] [--theme THEME]\n"
+        "  lfmolith debug tool-renderer [--display MODE] [--tps N] [--theme THEME]\n"
+        "  lfmolith debug edits [--display MODE] [--tps N] [--theme THEME]\n"
+        "  lfmolith debug tps [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
+        "Subcommands:\n"
+        "  markdown-renderer  Stream sample markdown through the terminal renderer\n"
+        "  tool-renderer      Stream sample thinking + tool calls through the renderer\n"
+        "  edits              Showcase streaming edit, write_file, /diff, and /ok\n"
+        "  tps                Run inference/agentic loop printing only pp and tg CSV speed data\n\n"
+        "Renderer Options:\n"
+        "      --display MODE   Display mode: compact, standard, full (default: standard)\n"
+        "      --tps, --tg-tps N Token generation speed in tokens/s (default: 25)\n"
+        "      --theme THEME    Theme override: light, dark (default: auto-detected)\n"
+        "      --light, --dark  Shorthand for --theme light / --theme dark\n"
+        "      --no-light       Shorthand for --theme dark\n\n"
+        "Run 'lfmolith debug tps --help' for tps telemetry options.\n");
+}
+
+static int usage_cmd(const char *cmd, FILE *f) {
+    if (!cmd) { usage_main(f); return 0; }
+    if (!strcmp(cmd, "info")) {
+        fprintf(f,
+            "Usage: lfmolith info [options] MODEL.gguf\n\n"
+            "Print model hyperparameters, hybrid conv/attention layer schedule, and tensor sizes.\n");
+        return 0;
+    }
+    if (!strcmp(cmd, "debug")) { usage_debug(f); return 0; }
+    static const struct {
+        const char *name;
+        uint32_t    mask;
+        const char *header;
+        const char *footer;
+    } subcmds[] = {
+        { "ocr", CMD_OCR,
+          "Usage: lfmolith ocr MODEL.gguf --image PAGE [options]\n\n"
+          "Extract Markdown, layout, and figures from one page with LightOnOCR-3-4B.\n",
+          NULL },
+        { "run", CMD_RUN,
+          "Usage: lfmolith run [options] MODEL.gguf [MMPROJ.gguf] (-p PROMPT | --ids ID,...)\n\n"
+          "Run single-shot completion from a text prompt or raw comma-separated token IDs.\n",
+          NULL },
+        { "chat", CMD_CHAT,
+          "Usage: lfmolith chat [options] MODEL.gguf [MMPROJ.gguf]\n\n"
+          "Start an interactive multi-turn ChatML REPL session.\n",
+          "\nREPL Slash Commands:\n"
+          "  /reset, /clear       Clear conversation history back to system prompt\n"
+          "  /undo                Rewind last turn (exact conv + KV checkpoint restore)\n"
+          "  /display [mode]      Set/cycle display mode (compact, standard, full) [Ctrl-O]\n"
+          "  /think [level|N]     Show or set reasoning effort / max token budget\n"
+          "  /spec [on|off]       Toggle all speculative decoding (/dspark or /mtp, and /ngram)\n"
+          "  /ngram [on|off]      Toggle prompt-lookup n-gram speculative decoding\n"
+          "  /mtp [on|off]        Toggle Multi-Token Prediction speculative decoding\n"
+          "  /dspark [on|off]     Toggle DSpark speculative decoding\n"
+          "  /raw [on|off]        Toggle raw tool calling / thinking output\n"
+          "  /image <path|clipboard|list|clear> Stage image(s) for next message [Ctrl-V]\n"
+          "  /help                Show REPL commands\n"
+          "  /exit, /quit         Exit REPL (Ctrl+C interrupts current generation)\n" },
+        { "serve", CMD_SERVE,
+          "Usage: lfmolith serve [options] MODEL.gguf [MMPROJ.gguf]\n\n"
+          "Start a minimal OpenAI-compatible HTTP server serving the given GGUF model.\n\n"
+          "Endpoints:\n"
+          "  GET  /v1/models             List the loaded model ID\n"
+          "  POST /v1/chat/completions   Chat completions (JSON & SSE stream=true)\n"
+          "  POST /v1/completions        Raw text completions (JSON & SSE stream=true)\n"
+          "  POST /v1/responses/input_tokens Count input tokens (OpenAI standard)\n"
+          "  POST /tokenize, /count_tokens Tokenize text or calculate token counts\n"
+          "  GET  /health, /v1/health    Health check endpoint\n",
+          NULL },
+        { "bench", CMD_BENCH,
+          "Usage: lfmolith bench [options] MODEL.gguf\n\n"
+          "Benchmark prompt processing (pp) and token generation (tg) throughput.\n",
+          NULL },
+        { "logits", CMD_LOGITS,
+          "Usage: lfmolith logits [options] MODEL.gguf\n\n"
+          "Tokenize text or dump full-vocabulary float32 logits for oracle parity checks.\n",
+          NULL },
+        { "debug-tps", CMD_DEBUG_TPS,
+          "Usage: lfmolith debug tps [options] MODEL.gguf (-p PROMPT | --ids ID,...)\n\n"
+          "Run single-turn or agentic (--tools read) generation while printing ONLY CSV\n"
+          "prompt-processing (pp) and token-generation (tg) throughput telemetry to stdout.\n",
+          NULL },
+    };
+    for (size_t i = 0; i < sizeof(subcmds) / sizeof(subcmds[0]); i++) {
+        if (!strcmp(cmd, subcmds[i].name)) {
+            fputs(subcmds[i].header, f);
+            print_help_sections(f, subcmds[i].mask);
+            if (subcmds[i].footer) fputs(subcmds[i].footer, f);
+            return 0;
+        }
+    }
+    usage_main(f);
+    return -1;
+}
+
+static const cli_opt_def *find_cli_opt(const char *opt, int *is_neg_out) {
+    const size_t n_opts = sizeof(g_cli_opts) / sizeof(g_cli_opts[0]);
+    *is_neg_out = 0;
+    if (opt[0] == '-' && opt[1] != '-' && opt[2] == '\0') {
+        for (size_t i = 0; i < n_opts; i++) {
+            if (g_cli_opts[i].short_name && g_cli_opts[i].short_name[0] == opt[1]) return &g_cli_opts[i];
+        }
+        return NULL;
+    }
+    if (strncmp(opt, "--", 2) != 0) return NULL;
+    const char *lname = opt + 2;
+    int try_neg = (strncmp(lname, "no-", 3) == 0);
+    const char *pos_name = try_neg ? lname + 3 : lname;
+    for (size_t i = 0; i < n_opts; i++) {
+        const cli_opt_def *d = &g_cli_opts[i];
+        if (!d->name) continue;
+        if (!strcmp(lname, d->name) ||
+            (d->aliases[0] && !strcmp(lname, d->aliases[0])) ||
+            (d->aliases[1] && !strcmp(lname, d->aliases[1]))) {
+            *is_neg_out = 0;
+            return d;
+        }
+        if (try_neg && (d->kind == OPT_BOOL_PAIR || (d->flags & (OPT_F_BOOL_PAIR | OPT_F_NO_CLEARS)))) {
+            if (!strcmp(pos_name, d->name) ||
+                (d->aliases[0] && !strcmp(pos_name, d->aliases[0])) ||
+                (d->aliases[1] && !strcmp(pos_name, d->aliases[1]))) {
+                *is_neg_out = 1;
+                return d;
+            }
+        }
+    }
+    return NULL;
+}
+
 static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
     *o = (opts){
-        .threads = 0,
-        .ctx = -1,
-        .n = 32,
-        .has_n = 0,
-        .min_think = 0,
-        .header = 1,
-        .batch = 0,
-        .pp = 128,
-        .tg = 32,
-        .reps = 3,
-        .topk = -1,
-        .pin = 1,
-        .gpu = -1,
-        .gpu_min_n = 0,
-        .gpu_head = 0,
-        .repack_exps = LFM_REPACK_EXPS_AUTO,
-        .think = 1,
-        .think_budget = -1,
-        .think_effort = NULL,
-        .raw = 0,
-        .verbose = 0,
-        .fp16 = 0,
-        .act_f16 = -1,
-        .act_f32 = -1,
-        .kv_f16 = -1,
-        .has_temp = 0,
-        .temp = -1.0f,
-        .topp = -1.0f,
-        .minp = -1.0f,
-        .repeat_penalty = -1.0f,
-        .penalty_last_n = -1,
-        .seed = 1,
-        .image_max_size = 512,
-        .dump_tokens = 0,
-        .all_pos = 1,
-        .gen = 0,
-        .ids = NULL,
-        .ids_file = NULL,
-        .prompt = NULL,
-        .prompt_file = NULL,
-        .out_path = NULL,
-        .system = NULL,
-        .depth = "0",
-        .tools = NULL,
-        .tools_flags = 0,
-        .memtree_mode = LFM_MEMTREE_MODE_NORMAL,
-        .memtree_max_ctx = 0,
-        .display = NULL,
-        .model_path = NULL,
-        .host = "127.0.0.1",
-        .port = 8080,
-        .model_name = NULL,
-        .ngram = 0,
-        .ngram_n = 0,
-        .ngram_draft = 0,
-        .mtp = 0,
-        .mtp_explicit = 0,
-        .mtp_draft = 0,
-        .dspark_draft = 0,
-        .mtp_p_min = -1.0f,
-        .mtp_file = NULL
+        .threads = 0, .ctx = -1, .n = 32, .has_n = 0, .min_think = 0, .header = 1,
+        .batch = 0, .pp = 128, .tg = 32, .reps = 3, .topk = -1, .pin = 1,
+        .gpu = -1, .gpu_min_n = 0, .gpu_head = 0, .repack_exps = LFM_REPACK_EXPS_AUTO,
+        .think = 1, .think_budget = -1, .think_effort = NULL, .raw = 0, .verbose = 0,
+        .fp16 = 0, .act_f16 = -1, .act_f32 = -1, .kv_f16 = -1,
+        .has_temp = 0, .temp = -1.0f, .topp = -1.0f, .minp = -1.0f,
+        .repeat_penalty = -1.0f, .penalty_last_n = -1, .seed = 1,
+        .image_max_size = 512, .dump_tokens = 0, .all_pos = 1, .gen = 0,
+        .depth = "0", .memtree_mode = LFM_MEMTREE_MODE_NORMAL,
+        .host = "127.0.0.1", .port = 8080, .mtp_p_min = -1.0f
     };
     for (int i = start_idx; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] != '-') {
-            if (!o->model_path) {
-                o->model_path = a;
-                continue;
-            } else if (!o->mmproj) {
-                o->mmproj = a;
-                continue;
-            } else {
-                fprintf(stderr, "error: unexpected extra argument '%s'\n", a);
-                return -1;
-            }
+            if (!o->model_path)      { o->model_path = a; continue; }
+            else if (!o->mmproj)     { o->mmproj = a; continue; }
+            else { fprintf(stderr, "error: unexpected extra argument '%s'\n", a); return -1; }
         }
-        if (!strcmp(a, "-d") || !strcmp(a, "--dir")) { o->ocr_dir = 1; continue; }
-        if (!strcmp(a, "--no-dir")) { o->ocr_dir = 0; continue; }
-        if (!strcmp(a, "-O") || !strcmp(a, "--output-md")) { o->ocr_output_md = 1; continue; }
-        if (!strcmp(a, "--no-output-md")) { o->ocr_output_md = 0; continue; }
-        if (!strcmp(a, "--pin")) { o->pin = 1; continue; }
-        if (!strcmp(a, "--no-pin")) { o->pin = 0; continue; }
-        if (!strcmp(a, "--no-cpu-list")) { o->cpu_list = NULL; continue; }
-        if (!strcmp(a, "--gpu")) { o->gpu = 1; continue; }
-        if (!strcmp(a, "--no-gpu")) { o->gpu = 0; continue; }
-        if (!strcmp(a, "--gpu-head")) { o->gpu_head = 1; continue; }
-        if (!strcmp(a, "--no-gpu-head")) { o->gpu_head = 0; continue; }
-        if (!strcmp(a, "--repack-exps")) {
-            if (i + 1 < argc && is_repack_exps_val(argv[i + 1])) {
-                o->repack_exps = parse_repack_exps_mode(argv[++i]);
-            } else {
-                o->repack_exps = LFM_REPACK_EXPS_AUTO;
-            }
-            continue;
-        }
-        if (!strcmp(a, "--no-repack-exps")) { o->repack_exps = LFM_REPACK_EXPS_OFF; continue; }
-        if (!strcmp(a, "--think")) {
-            if (i + 1 < argc && is_think_cli_val(argv[i + 1])) {
-                apply_think_cli_val(o, argv[++i]);
-            } else {
-                o->think = 1;
-            }
-            continue;
-        }
-        if (!strcmp(a, "--no-think")) { o->think = 0; o->think_effort = "off"; o->think_budget = 0; continue; }
-        if (!strcmp(a, "--raw")) { o->raw = 1; continue; }
-        if (!strcmp(a, "--no-raw")) { o->raw = 0; continue; }
-        if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) { o->verbose = 1; continue; }
-        if (!strcmp(a, "--no-verbose")) { o->verbose = 0; continue; }
-        if (!strcmp(a, "--fp16")) { o->fp16 = 1; continue; }
-        if (!strcmp(a, "--no-fp16")) { o->fp16 = 0; continue; }
-        if (!strcmp(a, "--act-f16")) { o->act_f16 = 1; o->act_f32 = 0; continue; }
-        if (!strcmp(a, "--no-act-f16")) { o->act_f16 = 0; continue; }
-        if (!strcmp(a, "--act-q8")) { o->act_f16 = 0; o->act_f32 = 0; continue; }
-        if (!strcmp(a, "--no-act-q8")) { o->act_f16 = 1; continue; }
-        if (!strcmp(a, "--act-f32")) { o->act_f32 = 1; continue; }
-        if (!strcmp(a, "--no-act-f32")) { o->act_f32 = 0; continue; }
-        if (!strcmp(a, "--kv-f16")) { o->kv_f16 = 1; continue; }
-        if (!strcmp(a, "--no-kv-f16")) { o->kv_f16 = 0; continue; }
-        if (!strcmp(a, "--profile")) { o->profile = 1; continue; }
-        if (!strcmp(a, "--no-profile")) { o->profile = 0; continue; }
-        if (!strcmp(a, "--no-memtree-max-ctx")) { o->memtree_max_ctx = 0; continue; }
-        if (!strcmp(a, "--no-moe-trace")) { o->moe_trace = NULL; continue; }
-        if (!strcmp(a, "--header")) { o->header = 1; continue; }
-        if (!strcmp(a, "--no-header")) { o->header = 0; continue; }
-        if (!strcmp(a, "--no-min-think")) { o->min_think = 0; continue; }
-        if (!strcmp(a, "--no-max-pos")) { o->max_pos = 0; continue; }
-        if (!strcmp(a, "--spec")) { o->dspark = 1; o->mtp = 1; o->ngram = 1; continue; }
-        if (!strcmp(a, "--no-spec")) { o->dspark = 0; o->dspark_explicit = 0; o->mtp = 0; o->mtp_explicit = 0; o->ngram = 0; continue; }
-        if (!strcmp(a, "--ngram")) { o->ngram = 1; continue; }
-        if (!strcmp(a, "--no-ngram")) { o->ngram = 0; continue; }
-        if (!strcmp(a, "--mtp")) { o->mtp = 1; o->mtp_explicit = 1; continue; }
-        if (!strcmp(a, "--no-mtp")) { o->mtp = 0; o->mtp_explicit = 0; continue; }
-        if (!strcmp(a, "--dspark")) { o->dspark = 1; o->dspark_explicit = 1; continue; }
-        if (!strcmp(a, "--no-dspark")) { o->dspark = 0; o->dspark_explicit = 0; o->dspark_file = NULL; continue; }
-        if (!strcmp(a, "--display-spec")) { o->display_spec = 1; continue; }
-        if (!strcmp(a, "--no-display-spec")) { o->display_spec = 0; continue; }
-        if (!strcmp(a, "--dump-tokens")) { o->dump_tokens = 1; continue; }
-        if (!strcmp(a, "--no-dump-tokens")) { o->dump_tokens = 0; continue; }
-        if (!strcmp(a, "--all-pos")) { o->all_pos = 1; continue; }
-        if (!strcmp(a, "--no-all-pos")) { o->all_pos = 0; continue; }
-        if (!strcmp(a, "--no-tools")) { o->tools = NULL; o->tools_flags = 0; continue; }
-
         const char *eq = strchr(a, '=');
         char opt_buf[64];
         const char *opt = a;
         const char *v = NULL;
+        int has_eq = 0;
         if (eq) {
             size_t n = (size_t)(eq - a);
             if (n >= sizeof(opt_buf)) n = sizeof(opt_buf) - 1;
@@ -671,230 +691,63 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
             opt_buf[n] = 0;
             opt = opt_buf;
             v = eq + 1;
-        } else {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "error: option '%s' requires a value\n", a);
-                return -1;
-            }
-            v = argv[++i];
+            has_eq = 1;
         }
-
-        if (!strcmp(opt, "--pin")) o->pin = parse_bool(v);
-        else if (!strcmp(opt, "--no-pin")) o->pin = !parse_bool(v);
-        else if (!strcmp(opt, "--cpu-list")) {
-            if (pool_parse_cpu_list(v, NULL, 0) <= 0) {
-                fprintf(stderr, "error: invalid or disallowed --cpu-list '%s'\n", v);
-                return -1;
-            }
-            o->cpu_list = v;
-        }
-        else if (!strcmp(opt, "--gpu")) o->gpu = parse_gpu_mode(v);
-        else if (!strcmp(opt, "--gpu-head")) o->gpu_head = parse_bool(v);
-        else if (!strcmp(opt, "--no-gpu-head")) o->gpu_head = !parse_bool(v);
-        else if (!strcmp(opt, "--repack-exps")) {
-            int mode = parse_repack_exps_mode(v);
-            if (mode < 0) {
-                fprintf(stderr, "error: --repack-exps must be auto, off, core, or all (got '%s')\n", v);
-                return -1;
-            }
-            o->repack_exps = mode;
-        }
-        else if (!strcmp(opt, "--no-repack-exps")) o->repack_exps = parse_bool(v) ? LFM_REPACK_EXPS_OFF : LFM_REPACK_EXPS_AUTO;
-        else if (!strcmp(opt, "--gpu-min-n")) {
-            char *end;
-            errno = 0;
-            long n = strtol(v, &end, 10);
-            if (v == end || *end || errno == ERANGE || n < 1 || n > INT_MAX) {
-                fprintf(stderr, "error: --gpu-min-n requires a positive integer\n");
-                return -1;
-            }
-            o->gpu_min_n = (int)n;
-        }
-        else if (!strcmp(opt, "--no-gpu")) o->gpu = !parse_bool(v);
-        else if (!strcmp(opt, "--think")) apply_think_cli_val(o, v);
-        else if (!strcmp(opt, "--no-think")) {
-            int dis = parse_bool(v);
-            o->think = !dis;
-            if (dis) { o->think_effort = "off"; o->think_budget = 0; }
-        }
-        else if (!strcmp(opt, "--reasoning-effort")) apply_think_cli_val(o, v);
-        else if (!strcmp(opt, "--reasoning-budget")) {
-            long nb = -2;
-            int tok_budget = 0;
-            if (!strcmp(v, "-1")) {
-                nb = -1;
-            } else if (lfm_parse_tok_budget(v, &tok_budget) == 0) {
-                nb = tok_budget;
-            } else {
-                fprintf(stderr, "error: --reasoning-budget requires >= -1\n");
-                return -1;
-            }
-            o->think_budget = (int)nb;
-            o->think = (nb == 0) ? 0 : 1;
-            if (nb == 0) o->think_effort = "off";
-        }
-        else if (!strcmp(opt, "--raw")) o->raw = parse_bool(v);
-        else if (!strcmp(opt, "--no-raw")) o->raw = !parse_bool(v);
-        else if (!strcmp(opt, "-v") || !strcmp(opt, "--verbose")) o->verbose = parse_bool(v);
-        else if (!strcmp(opt, "--no-verbose")) o->verbose = !parse_bool(v);
-        else if (!strcmp(opt, "--fp16")) o->fp16 = parse_bool(v);
-        else if (!strcmp(opt, "--no-fp16")) o->fp16 = !parse_bool(v);
-        else if (!strcmp(opt, "--act-f16")) { int b = parse_bool(v); o->act_f16 = b; if (b) o->act_f32 = 0; }
-        else if (!strcmp(opt, "--no-act-f16")) o->act_f16 = !parse_bool(v);
-        else if (!strcmp(opt, "--act-q8")) { int b = parse_bool(v); o->act_f16 = !b; if (b) o->act_f32 = 0; }
-        else if (!strcmp(opt, "--no-act-q8")) o->act_f16 = parse_bool(v);
-        else if (!strcmp(opt, "--act-f32")) o->act_f32 = parse_bool(v);
-        else if (!strcmp(opt, "--no-act-f32")) o->act_f32 = !parse_bool(v);
-        else if (!strcmp(opt, "--kv-f16")) o->kv_f16 = parse_bool(v);
-        else if (!strcmp(opt, "--no-kv-f16")) o->kv_f16 = !parse_bool(v);
-        else if (!strcmp(opt, "--profile")) o->profile = parse_bool(v);
-        else if (!strcmp(opt, "--no-profile")) o->profile = !parse_bool(v);
-        else if (!strcmp(opt, "--header")) o->header = parse_bool(v);
-        else if (!strcmp(opt, "--no-header")) o->header = !parse_bool(v);
-        else if (!strcmp(opt, "--min-think")) o->min_think = atoi(v);
-        else if (!strcmp(opt, "--no-min-think")) { if (parse_bool(v)) o->min_think = 0; }
-        else if (!strcmp(opt, "--max-pos")) o->max_pos = atoi(v);
-        else if (!strcmp(opt, "--no-max-pos")) { if (parse_bool(v)) o->max_pos = 0; }
-        else if (!strcmp(opt, "--spec")) { int b = parse_bool(v); o->ngram = b; o->mtp = b; o->dspark = b; if (!b) { o->mtp_explicit = 0; o->dspark_explicit = 0; } }
-        else if (!strcmp(opt, "--no-spec")) { int b = !parse_bool(v); o->ngram = b; o->mtp = b; o->dspark = b; if (!b) { o->mtp_explicit = 0; o->dspark_explicit = 0; } }
-        else if (!strcmp(opt, "--ngram")) o->ngram = parse_bool(v);
-        else if (!strcmp(opt, "--no-ngram")) o->ngram = !parse_bool(v);
-        else if (!strcmp(opt, "--display-spec")) o->display_spec = parse_bool(v);
-        else if (!strcmp(opt, "--no-display-spec")) o->display_spec = !parse_bool(v);
-        else if (!strcmp(opt, "--ngram-n")) o->ngram_n = atoi(v);
-        else if (!strcmp(opt, "--ngram-draft")) o->ngram_draft = atoi(v);
-        else if (!strcmp(opt, "--mtp")) { int b = parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
-        else if (!strcmp(opt, "--no-mtp")) { int b = !parse_bool(v); o->mtp = b; o->mtp_explicit = b; }
-        else if (!strcmp(opt, "--mtp-file") || !strcmp(opt, "--mtp-path")) { o->mtp_file = v; o->mtp = 1; o->mtp_explicit = 1; }
-        else if (!strcmp(opt, "--mtp-draft")) o->mtp_draft = atoi(v);
-        else if (!strcmp(opt, "--mtp-p-min")) o->mtp_p_min = (float)atof(v);
-        else if (!strcmp(opt, "--dspark")) { int b = parse_bool(v); o->dspark = b; o->dspark_explicit = b; }
-        else if (!strcmp(opt, "--no-dspark")) { int b = !parse_bool(v); o->dspark = b; o->dspark_explicit = b; if (!b) o->dspark_file = NULL; }
-        else if (!strcmp(opt, "--dspark-path") || !strcmp(opt, "--dspark-file")) { o->dspark_file = v; o->dspark = 1; o->dspark_explicit = 1; }
-        else if (!strcmp(opt, "--dspark-draft")) o->dspark_draft = atoi(v);
-        else if (!strcmp(opt, "--tools")) {
-            int flags = 0;
-            const char *p = v;
-            if (!p || !*p) {
-                fprintf(stderr, "error: --tools requires a mode (supported: read, write, memtree)\n");
-                return -1;
-            }
-            while (*p) {
-                const char *comma = strchr(p, ',');
-                size_t len = comma ? (size_t)(comma - p) : strlen(p);
-                if (len == 4 && !strncmp(p, "read", 4)) {
-                    flags |= LFM_TOOLS_READ;
-                } else if (len == 5 && !strncmp(p, "write", 5)) {
-                    flags |= LFM_TOOLS_WRITE;
-                } else if (len == 7 && !strncmp(p, "memtree", 7)) {
-                    flags |= LFM_TOOLS_MEMTREE;
-                } else {
-                    fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, memtree)\n", v);
-                    return -1;
-                }
-                if (!comma) break;
-                p = comma + 1;
-                if (!*p) {
-                    fprintf(stderr, "error: unsupported --tools mode '%s' (supported: read, write, memtree)\n", v);
-                    return -1;
-                }
-            }
-            o->tools = v;
-            o->tools_flags = flags;
-        }
-        else if (!strcmp(opt, "--no-tools")) {
-            if (parse_bool(v)) { o->tools = NULL; o->tools_flags = 0; }
-        }
-        else if (!strcmp(opt, "--memtree-mode")) {
-            lfm_memtree_mode mm;
-            if (memtree_mode_parse(v, &mm) != 0) {
-                fprintf(stderr, "error: unsupported --memtree-mode '%s' (supported: normal, task, compact, explore)\n", v);
-                return -1;
-            }
-            o->memtree_mode = (int)mm;
-        }
-        else if (!strcmp(opt, "--memtree-max-ctx")) {
-            int tok_budget = 0;
-            if (!strcasecmp(v, "off") || !strcasecmp(v, "none") || !strcmp(v, "0")) {
-                o->memtree_max_ctx = 0;
-            } else if (lfm_parse_tok_budget(v, &tok_budget) == 0 && tok_budget >= 0) {
-                o->memtree_max_ctx = tok_budget;
-            } else {
-                fprintf(stderr, "error: invalid --memtree-max-ctx '%s' (expected N, Nk, or off)\n", v);
-                return -1;
-            }
-        }
-        else if (!strcmp(opt, "--no-memtree-max-ctx")) {
-            if (parse_bool(v)) o->memtree_max_ctx = 0;
-        }
-        else if (!strcmp(opt, "--display")) {
-            display_mode dm;
-            if (display_mode_parse(v, &dm) != 0) {
-                fprintf(stderr, "error: unsupported --display mode '%s' (supported: compact, standard, full)\n", v);
-                return -1;
-            }
-            o->display = v;
-        }
-        else if (!strcmp(opt, "--ids")) o->ids = v;
-        else if (!strcmp(opt, "--ids-file")) o->ids_file = v;
-        else if (!strcmp(opt, "-p") || !strcmp(opt, "--prompt")) {
-            o->prompt = v;
-            if (o->n_prompts < 64) o->prompts[o->n_prompts++] = v;
-        }
-        else if (!strcmp(opt, "--prompt-file")) o->prompt_file = v;
-        else if (!strcmp(opt, "-o") || !strcmp(opt, "--out")) o->out_path = v;
-        else if (!strcmp(opt, "--gen")) o->gen = atoi(v);
-        else if (!strcmp(opt, "--chunk-size")) o->batch = !strcmp(v, "auto") ? 0 : atoi(v);
-        else if (!strcmp(opt, "-s") || !strcmp(opt, "--system")) o->system = v;
-        else if (!strcmp(opt, "-n") || !strcmp(opt, "--max-tokens")) { o->n = atoi(v); o->has_n = 1; }
-        else if (!strcmp(opt, "--ctx")) o->ctx = !strcasecmp(v, "inherit") ? -1 : atoi(v);
-        else if (!strcmp(opt, "-t")) o->threads = atoi(v);
-        else if (!strcmp(opt, "--batch")) o->batch = !strcmp(v, "auto") ? 0 : atoi(v);
-        else if (!strcmp(opt, "--pp")) o->pp = atoi(v);
-        else if (!strcmp(opt, "--tg")) o->tg = atoi(v);
-        else if (!strcmp(opt, "--reps")) o->reps = atoi(v);
-        else if (!strcmp(opt, "--depth")) o->depth = v;
-        else if (!strcmp(opt, "--temp")) {
-            if (!strcasecmp(v, "inherit")) { o->has_temp = 0; o->temp = -1.0f; }
-            else if (!strcasecmp(v, "off")) { o->has_temp = 1; o->temp = 0.0f; }
-            else { o->temp = (float)atof(v); o->has_temp = 1; }
-        }
-        else if (!strcmp(opt, "--top-k") || !strcmp(opt, "--topk"))
-            o->topk = !strcasecmp(v, "inherit") ? -1 : (!strcasecmp(v, "off") ? 0 : atoi(v));
-        else if (!strcmp(opt, "--top-p") || !strcmp(opt, "--topp"))
-            o->topp = !strcasecmp(v, "inherit") ? -1.0f : (!strcasecmp(v, "off") ? 1.0f : (float)atof(v));
-        else if (!strcmp(opt, "--min-p") || !strcmp(opt, "--minp"))
-            o->minp = !strcasecmp(v, "inherit") ? -1.0f : (!strcasecmp(v, "off") ? 0.0f : (float)atof(v));
-        else if (!strcmp(opt, "--repeat-penalty") || !strcmp(opt, "--repeat_penalty") || !strcmp(opt, "--repeat-pen"))
-            o->repeat_penalty = !strcasecmp(v, "inherit") ? -1.0f : (!strcasecmp(v, "off") ? 1.0f : (float)atof(v));
-        else if (!strcmp(opt, "--repeat-last-n") || !strcmp(opt, "--repeat_last_n") || !strcmp(opt, "--penalty-last-n"))
-            o->penalty_last_n = !strcasecmp(v, "inherit") ? -1 : (!strcasecmp(v, "off") ? 0 : atoi(v));
-        else if (!strcmp(opt, "--seed")) o->seed = strtoull(v, NULL, 10);
-        else if (!strcmp(opt, "--host")) o->host = v;
-        else if (!strcmp(opt, "-P") || !strcmp(opt, "--port")) o->port = atoi(v);
-        else if (!strcmp(opt, "--model-name") || !strcmp(opt, "--alias")) o->model_name = v;
-        else if (!strcmp(opt, "--moe-trace")) o->moe_trace = v;
-        else if (!strcmp(opt, "--mmproj")) o->mmproj = v;
-        else if (!strcmp(opt, "--image")) {
-            if (o->n_images < 16) o->images[o->n_images++] = v;
-        }
-        else if (!strcmp(opt, "--image-max-size")) {
-            o->has_image_max_size = 1;
-            if (!strcasecmp(v, "none") || !strcmp(v, "0")) {
-                o->image_max_size = -1;
-            } else {
-                char *end = NULL;
-                long sz = strtol(v, &end, 10);
-                if (!*v || (end && *end) || sz <= 0 || sz > 32768) {
-                    fprintf(stderr, "error: invalid --image-max-size '%s' (expected N or 'none')\n", v);
-                    return -1;
-                }
-                o->image_max_size = (int)sz;
-            }
-        }
-        else {
+        int is_neg = 0;
+        const cli_opt_def *d = find_cli_opt(opt, &is_neg);
+        if (!d) {
             fprintf(stderr, "error: unknown option '%s'\n", opt);
             return -1;
+        }
+        void *field = (char *)o + d->field_off;
+        switch (d->kind) {
+        case OPT_BOOL_PAIR: {
+            int b = has_eq ? parse_bool(v) : 1;
+            *(int *)field = is_neg ? !b : b;
+            break;
+        }
+        case OPT_INT:
+        case OPT_FLOAT:
+        case OPT_U64:
+        case OPT_STR:
+            if (is_neg) {
+                if (!has_eq || parse_bool(v)) {
+                    if (d->kind == OPT_STR) *(const char **)field = NULL;
+                    else *(int *)field = 0;
+                }
+                break;
+            }
+            if (!has_eq) {
+                if (i + 1 >= argc) { fprintf(stderr, "error: option '%s' requires a value\n", a); return -1; }
+                v = argv[++i];
+            }
+            if (d->kind == OPT_INT) {
+                int val;
+                if ((d->flags & OPT_F_INHERIT_NEG1) && !strcasecmp(v, "inherit")) val = -1;
+                else if ((d->flags & OPT_F_OFF_ZERO) && !strcasecmp(v, "off"))    val = 0;
+                else if ((d->flags & OPT_F_AUTO_ZERO) && !strcmp(v, "auto"))      val = 0;
+                else val = atoi(v);
+                *(int *)field = val;
+            } else if (d->kind == OPT_FLOAT) {
+                float val;
+                if ((d->flags & OPT_F_INHERIT_NEG1) && !strcasecmp(v, "inherit")) val = -1.0f;
+                else if ((d->flags & OPT_F_OFF_ZERO) && !strcasecmp(v, "off"))    val = 0.0f;
+                else if ((d->flags & OPT_F_OFF_ONE) && !strcasecmp(v, "off"))     val = 1.0f;
+                else val = (float)atof(v);
+                *(float *)field = val;
+            } else if (d->kind == OPT_U64) {
+                *(uint64_t *)field = strtoull(v, NULL, 10);
+            } else {
+                *(const char **)field = v;
+            }
+            break;
+        case OPT_CUSTOM:
+            if (!has_eq && !(d->flags & (OPT_F_BOOL_PAIR | OPT_F_OPT_ARG)) && !(is_neg && (d->flags & OPT_F_NO_CLEARS))) {
+                if (i + 1 >= argc) { fprintf(stderr, "error: option '%s' requires a value\n", a); return -1; }
+                v = argv[++i];
+            }
+            if (apply_custom_opt(o, d->custom_id, is_neg, v, &i, argc, argv) != 0) return -1;
+            break;
         }
     }
     if (!o->model_path) {
@@ -906,6 +759,23 @@ static int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
 
 static int parse_opts(int argc, char **argv, opts *o) {
     return parse_opts_from(2, argc, argv, o);
+}
+
+lfm_engine *opts_create_engine(const lfm_model *m, const opts *o) {
+    lfm_engine_cfg cfg = lfm_engine_cfg_default();
+    cfg.nthreads = o->threads;
+    cfg.max_batch = o->batch;
+    cfg.pin = o->pin;
+    cfg.fp16 = o->fp16;
+    cfg.act_f16 = o->act_f16;
+    cfg.act_f32 = o->act_f32;
+    cfg.kv_f16 = o->kv_f16;
+    cfg.gpu_mode = o->gpu;
+    cfg.gpu_min_n = o->gpu_min_n;
+    cfg.gpu_head = o->gpu_head;
+    cfg.profile = o->profile;
+    cfg.cpu_list = o->cpu_list;
+    return lfm_engine_create(m, &cfg);
 }
 
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
@@ -1066,19 +936,12 @@ static int cmd_serve(lfm_model *m, const opts *o) {
     float temp, topp, minp, repeat_penalty;
     opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
 
-    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
+    lfm_engine *e = opts_create_engine(m, o);
     if (!e) {
         lfm_tok_free(tk);
         fprintf(stderr, "error: engine init failed\n");
         return 1;
     }
-    lfm_engine_set_fp16(e, o->fp16);
-    lfm_engine_set_act_f16(e, o->act_f16);
-    lfm_engine_set_act_f32(e, o->act_f32);
-    lfm_engine_set_kv_f16(e, o->kv_f16);
-    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
-    lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
-    lfm_engine_set_gpu_head(e, o->gpu_head);
 
     char default_name[256] = { 0 };
     const char *mname = o->model_name;
@@ -1327,12 +1190,8 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
         goto done;
     }
     chat_load_bar_update(progress, 91, "preparing decoder");
-    engine = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
+    engine = opts_create_engine(m, o);
     if (engine) {
-        lfm_engine_set_fp16(engine, o->fp16);
-        lfm_engine_set_kv_f16(engine, o->kv_f16);
-        if (o->gpu >= 0) lfm_engine_set_gpu(engine, o->gpu);
-        lfm_engine_set_gpu_min_n(engine, o->gpu_min_n);
         session = lfm_session_new(engine, ctx);
     }
     logits = malloc((size_t)m->cfg.n_vocab * sizeof(float));
@@ -1454,15 +1313,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     float temp, topp, minp, repeat_penalty;
     opts_resolve_sampling(m, o, 0.0f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
     if (ctx < n + o->n) { fprintf(stderr, "--ctx %d too small for %d prompt + %d new tokens\n", ctx, n, o->n); free(ids); lfm_tok_free(tk); return 2; }
-    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
-    lfm_engine_set_fp16(e, o->fp16);
-    lfm_engine_set_act_f16(e, o->act_f16);
-    lfm_engine_set_act_f32(e, o->act_f32);
-    lfm_engine_set_kv_f16(e, o->kv_f16);
-    if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
-    lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
-    lfm_engine_set_gpu_head(e, o->gpu_head);
-    lfm_engine_set_profile(e, o->profile);
+    lfm_engine *e = opts_create_engine(m, o);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) { fprintf(stderr, "out of memory / unsupported model dimensions\n"); return 1; }
@@ -1840,16 +1691,7 @@ static int cmd_logits(lfm_model *m, const opts *o) {
         return 2;
     }
 
-    lfm_engine *e = lfm_engine_new_ex(m, o->threads, o->batch, o->pin, o->cpu_list);
-    if (e) {
-        lfm_engine_set_fp16(e, o->fp16);
-        lfm_engine_set_act_f16(e, o->act_f16);
-        lfm_engine_set_act_f32(e, o->act_f32);
-        lfm_engine_set_kv_f16(e, o->kv_f16);
-        if (o->gpu >= 0) lfm_engine_set_gpu(e, o->gpu);
-        lfm_engine_set_gpu_min_n(e, o->gpu_min_n);
-        lfm_engine_set_gpu_head(e, o->gpu_head);
-    }
+    lfm_engine *e = opts_create_engine(m, o);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     const int n_prompt_out = o->all_pos ? n : 1;
     const int n_pos = n_prompt_out + o->gen;
@@ -2019,7 +1861,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { usage_main(stderr); return 2; }
     if (is_help(argv[1])) {
         if (argc >= 4 && !strcmp(argv[2], "debug") && (!strcmp(argv[3], "tps") || !strcmp(argv[3], "speed"))) {
-            usage_debug_tps(stdout);
+            usage_cmd("debug-tps", stdout);
         } else if (argc >= 3) {
             usage_cmd(argv[2], stdout);
         } else {
@@ -2031,17 +1873,17 @@ int main(int argc, char **argv) {
         if (argc >= 3 && (!strcmp(argv[2], "tps") || !strcmp(argv[2], "speed"))) {
             for (int i = 3; i < argc; i++) {
                 if (is_help(argv[i])) {
-                    usage_debug_tps(stdout);
+                    usage_cmd("debug-tps", stdout);
                     return 0;
                 }
             }
             if (argc < 4) {
-                usage_debug_tps(stderr);
+                usage_cmd("debug-tps", stderr);
                 return 2;
             }
             opts o;
             if (parse_opts_from(3, argc, argv, &o)) {
-                usage_debug_tps(stderr);
+                usage_cmd("debug-tps", stderr);
                 return 2;
             }
             if (o.gpu == 0) setenv("LFMX_GPU", "0", 0);

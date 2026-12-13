@@ -9,9 +9,26 @@ typedef struct lfm_engine lfm_engine;
 typedef struct lfm_session lfm_session;
 typedef struct lfm_ckpt lfm_ckpt;
 
+typedef struct lfm_engine_cfg {
+    int nthreads;
+    int max_batch;
+    int pin;
+    int fp16;
+    int act_f16;
+    int act_f32;
+    int kv_f16;
+    int gpu_mode;
+    int gpu_min_n;
+    int gpu_head;
+    int profile;
+    const char *cpu_list;
+} lfm_engine_cfg;
+
 /* max_batch: tokens per prefill chunk (<= 0 = dynamic power of 2 up to available memory). nthreads <= 0 -> online CPUs. */
-lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin);
-lfm_engine *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, int pin, const char *cpu_list);
+lfm_engine_cfg lfm_engine_cfg_default(void);
+lfm_engine    *lfm_engine_create(const lfm_model *m, const lfm_engine_cfg *cfg);
+lfm_engine    *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin);
+lfm_engine    *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, int pin, const char *cpu_list);
 void        lfm_engine_free(lfm_engine *e);
 const char *lfm_engine_kernel(const lfm_engine *e);
 int         lfm_engine_threads(const lfm_engine *e);

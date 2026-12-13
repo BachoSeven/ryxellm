@@ -58,5 +58,6 @@ void opts_resolve_sampling(const lfm_model *m, const opts *o, float fallback_tem
                            int *ctx_out, float *temp_out, int *topk_out,
                            float *topp_out, float *minp_out,
                            float *repeat_pen_out, int *penalty_last_n_out);
+lfm_engine *opts_create_engine(const lfm_model *m, const opts *o);
 
 #endif

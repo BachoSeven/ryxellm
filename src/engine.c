@@ -213,8 +213,27 @@ static int default_gpu_min_n(const lfm_model *m) {
     return prof->gpu_min_n > 0 ? prof->gpu_min_n : lfm_gpu_min_n();
 }
 
-lfm_engine *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, int pin, const char *cpu_list) {
+lfm_engine_cfg lfm_engine_cfg_default(void) {
+    return (lfm_engine_cfg){
+        .nthreads = 0,
+        .max_batch = 0,
+        .pin = 1,
+        .fp16 = 0,
+        .act_f16 = -1,
+        .act_f32 = -1,
+        .kv_f16 = -1,
+        .gpu_mode = -1,
+        .gpu_min_n = 0,
+        .gpu_head = 0,
+        .profile = 0,
+        .cpu_list = NULL,
+    };
+}
+
+lfm_engine *lfm_engine_create(const lfm_model *m, const lfm_engine_cfg *cfg) {
     if (!m) return NULL;
+    lfm_engine_cfg def;
+    if (!cfg) { def = lfm_engine_cfg_default(); cfg = &def; }
     const lfm_config *c = &m->cfg;
     const int E = c->n_embd, HD = c->n_head * c->head_dim, FF = c->n_ff;
     const int is_ink = (c->arch == ARCH_INKLING2 || c->arch == ARCH_INKLING2_LOOP);
@@ -223,8 +242,9 @@ lfm_engine *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, i
     if (E > MAXK || HD > MAXK || FF > MAXK || c->n_ff_exp > MAXK || c->ssm_d_inner > MAXK || c->head_dim > LFM_MAX_HEAD_DIM || c->head_dim % QK ||
         (has_conv && (c->conv_k < 2 || c->conv_k > 64)) || HD % QK)
         return NULL;
-    if (cpu_list && cpu_list[0]) {
-        int list_n = pool_parse_cpu_list(cpu_list, NULL, 0);
+    int nthreads = cfg->nthreads;
+    if (cfg->cpu_list && cfg->cpu_list[0]) {
+        int list_n = pool_parse_cpu_list(cfg->cpu_list, NULL, 0);
         if (list_n <= 0) return NULL;
         if (nthreads <= 0) nthreads = list_n;
     } else if (nthreads <= 0) {
@@ -233,14 +253,39 @@ lfm_engine *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, i
     if (nthreads < 1) nthreads = 1;
     lfm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
-    e->m = m; e->nt = nthreads; e->kv_f16 = 1;
+    e->m = m; e->nt = nthreads;
     const char *mtp_fused_env = getenv("LFMX_MTP_FUSED_FFN");
     e->mtp_fused_ffn = !mtp_fused_env || strcmp(mtp_fused_env, "0") != 0;
-    e->act_f16 = default_act_f16_for_model(m);
-    const char *act_f32_env = getenv("LFMX_ACT_F32");
-    e->act_f32 = (act_f32_env && *act_f32_env == '1') ? 1 : 0;
-    e->gpu_mode = lfm_gpu_env_mode();
-    e->gpu_min_n = default_gpu_min_n(m);
+    e->fp16 = (cfg->fp16 != 0);
+    e->act_f16 = (cfg->act_f16 < 0) ? default_act_f16_for_model(m) : (cfg->act_f16 != 0);
+    if (cfg->act_f32 < 0) {
+        const char *act_f32_env = getenv("LFMX_ACT_F32");
+        e->act_f32 = (act_f32_env && *act_f32_env == '1') ? 1 : 0;
+    } else {
+        e->act_f32 = (cfg->act_f32 != 0);
+    }
+    if (cfg->kv_f16 < 0) { e->kv_f16 = 1; e->kv_f16_set = 0; }
+    else { e->kv_f16 = (cfg->kv_f16 != 0); e->kv_f16_set = 1; }
+    e->gpu_mode = (cfg->gpu_mode < 0) ? lfm_gpu_env_mode() : cfg->gpu_mode;
+    e->gpu_min_n = (cfg->gpu_min_n > 0) ? cfg->gpu_min_n : default_gpu_min_n(m);
+    e->gpu_head = (cfg->gpu_head != 0);
+    e->prof_on = (cfg->profile != 0);
+    {
+        const char *gpu_f16_env = getenv("LFMX_GPU_F16");
+        int is_q4_0_model = (c->n_layer > 0);
+        for (int l = 0; l < c->n_layer && is_q4_0_model; l++) {
+            const lfm_layer *L0 = &m->layer[l];
+            if ((L0->ffn_gate.w && L0->ffn_gate.type != GT_Q4_0) ||
+                (L0->ffn_up.w   && L0->ffn_up.type   != GT_Q4_0) ||
+                (L0->ffn_down.w && L0->ffn_down.type != GT_Q4_0)) {
+                is_q4_0_model = 0;
+            }
+        }
+        e->gpu_f16_ok = is_q4_0_model ? (gpu_f16_env && *gpu_f16_env == '1')
+                                      : (!gpu_f16_env || *gpu_f16_env != '0');
+        const char *ev_env = getenv("LFMX_GPU_EVENTS");
+        e->gpu_events = (ev_env && *ev_env == '1') ? 1 : 0;
+    }
     if (m->repack_is_gpu && lfm_gpu_available() && (!m->had_block || (m->had_block <= 4096 && m->had_sign_is_gpu))) e->gpu = lfm_gpu_new();
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
@@ -269,6 +314,7 @@ lfm_engine *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, i
     size_t hq_row = (E % 256 == 0) ? (size_t)(E / 256) * sizeof(block_q8K) : 0;
     size_t hq_q8  = (size_t)(E / QK) * sizeof(block_q8);
     e->hq_row = hq_q8 > hq_row ? hq_q8 : hq_row;
+    int max_batch = cfg->max_batch;
     if (max_batch <= 0) {
         e->B_auto = 1;
         e->B_cap = engine_max_pow2_batch(e);
@@ -307,9 +353,18 @@ lfm_engine *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, i
         if (e->inv_freq_f32) e->inv_freq_f32[j] = (float)e->inv_freq[j];
         if (e->inv_freq_swa_f32) e->inv_freq_swa_f32[j] = (float)e->inv_freq_swa[j];
     }
-    e->pool = pool_create_ex(nthreads, pin, cpu_list);
+    e->pool = pool_create_ex(nthreads, cfg->pin, cfg->cpu_list);
     if (!e->pool) { lfm_engine_free(e); return NULL; }
     return e;
+}
+
+lfm_engine *lfm_engine_new_ex(const lfm_model *m, int nthreads, int max_batch, int pin, const char *cpu_list) {
+    lfm_engine_cfg cfg = lfm_engine_cfg_default();
+    cfg.nthreads = nthreads;
+    cfg.max_batch = max_batch;
+    cfg.pin = pin;
+    cfg.cpu_list = cpu_list;
+    return lfm_engine_create(m, &cfg);
 }
 
 lfm_engine *lfm_engine_new(const lfm_model *m, int nthreads, int max_batch, int pin) {
@@ -2834,18 +2889,7 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
     if (embd) memcpy(e->x, embd, (size_t)f->n * E * sizeof(float));
     else      ops_embed(f, tok);
     PT(embed);
-    const char *gpu_f16_env = getenv("LFMX_GPU_F16");
-    int is_q4_0_model = (c->n_layer > 0);
-    for (int l = 0; l < c->n_layer && is_q4_0_model; l++) {
-        const lfm_layer *L0 = &f->m->layer[l];
-        if ((L0->ffn_gate.w && L0->ffn_gate.type != GT_Q4_0) ||
-            (L0->ffn_up.w   && L0->ffn_up.type   != GT_Q4_0) ||
-            (L0->ffn_down.w && L0->ffn_down.type != GT_Q4_0)) {
-            is_q4_0_model = 0;
-        }
-    }
-    const int f16_env_ok = is_q4_0_model ? (gpu_f16_env && *gpu_f16_env == '1')
-                                         : (!gpu_f16_env || *gpu_f16_env != '0');
+    const int f16_env_ok = e->gpu_f16_ok;
     const int has_trace = (f->s && f->s->trace_cb != NULL);
     const int had_gpu_ok = !f->m->had_block || (f->m->had_block <= 4096 && f->m->had_sign_is_gpu && e->had_is_gpu);
     const int gpu_n_ok = f->m->had_block ? (e->gpu_mode == 2 || f->n >= e->gpu_min_n) : (f->n >= e->gpu_min_n);
@@ -2870,9 +2914,8 @@ static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logi
                            lfm_engine_gpu_active(e) && e->gpu_mode >= 1 &&
                            gpu_n_ok && !e->fp16 &&
                            c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && (E % QK) == 0 && (FF % QK) == 0;
-    const char *ev_env = getenv("LFMX_GPU_EVENTS");
     const int gpu_layer_events = (gpu_pipe || gpu_sys_f16 || gpu_act_f16 || gpu_had_q8 || gpu_act_f32) && f->n > 1 && !f->conv_snaps && f->s &&
-                                 (f->s->layer_cb || (ev_env && *ev_env == '1'));
+                                 (f->s->layer_cb || e->gpu_events);
     if (gpu_layer_events) lfm_gpu_events_reset(e->gpu, c->n_layer);
     if (gpu_act_f32) {
         const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
