@@ -306,13 +306,21 @@ static void chat_prefill_system_prompt(lfm_session *s, lfm_tok *tk, const lfm_cl
         if (n_pre > 0 && pre_ids) {
             lfm_sampler_accept_many(sp, pre_ids, n_pre);
             chat_push_tokens(cs, pre_ids, n_pre);
-            chat_load_bar_update(lb, 80, "sys prompt");
-            int sb = lfm_session_batch(s);
-            if (sb < 1) sb = 1;
-            chat_load_sys_state sys_prog = { lb, 0, 0, (n_pre + sb - 1) / sb };
-            lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
-            lfm_forward(s, pre_ids, n_pre, NULL);
-            lfm_session_set_layer_cb(s, NULL, NULL);
+            int hit = cs->kv_cache ? lfm_kv_cache_restore(cs->kv_cache, s, pre_ids, n_pre) : 0;
+            if (hit < 0) hit = 0;
+            if (hit < n_pre) {
+                chat_load_bar_update(lb, 80, "sys prompt");
+                int sb = lfm_session_batch(s);
+                if (sb < 1) sb = 1;
+                int rem = n_pre - hit;
+                chat_load_sys_state sys_prog = { lb, 0, 0, (rem + sb - 1) / sb };
+                lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
+                lfm_forward(s, pre_ids + hit, rem, NULL);
+                lfm_session_set_layer_cb(s, NULL, NULL);
+                if (cs->kv_cache) lfm_kv_cache_save_tok(cs->kv_cache, s, tk, pre_ids, n_pre);
+            } else {
+                chat_load_bar_update(lb, 95, "sys prompt (cached)");
+            }
         }
         free(pre_ids);
         *pre_effort_ckpt = lfm_ckpt_save(s);
@@ -356,7 +364,9 @@ static void chat_prefill_system_prompt(lfm_session *s, lfm_tok *tk, const lfm_cl
             lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
             lfm_forward(s, sys_ids + hit, rem, NULL);
             lfm_session_set_layer_cb(s, NULL, NULL);
-            if (cs->kv_cache) lfm_kv_cache_save(cs->kv_cache, s, sys_ids, n_sys);
+            if (cs->kv_cache) lfm_kv_cache_save_tok(cs->kv_cache, s, tk, sys_ids, n_sys);
+        } else {
+            chat_load_bar_update(lb, 95, "sys prompt (cached)");
         }
     }
     free(sys_ids);

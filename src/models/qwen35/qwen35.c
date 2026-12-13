@@ -42,6 +42,7 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
         mf.engine = e; mf.session = s; mf.model = m; mf.cfg = &mc; mf.n_tok = cn; mf.pos0 = pos0 + off;
         mf.layer_w = L; mf.layer = 0;
         mf.kc_override = s->mtp_kc; mf.vc_override = s->mtp_vc; mf.kv_cap_override = s->mtp_cap;
+        mf.kv_override_fmt_set = 1; mf.kv_override_fmt = (s->mtp_kv_eb == 4) ? LFM_KV_FMT_F32 : LFM_KV_FMT_F16;
         mf.ifreq_override = s->mtp_inv_freq;
         mf.no_had = (L->q.had_block == 0);
 

@@ -201,6 +201,70 @@ static void test_global_lru_eviction(const char *path_a, const char *path_b, con
     lfm_model_close(&mb);
 }
 
+static void test_qwen4_tq4_mtp_and_list_clear(const char *q4_path, const char *cache_dir) {
+    char err[256];
+    lfm_model m;
+    CHECK_MSG(lfm_model_open(&m, q4_path, err, sizeof(err)) == 0, "open q4: %s", err);
+    lfm_engine_cfg cfg = lfm_engine_cfg_default();
+    cfg.nthreads = 2; cfg.gpu_mode = 0; cfg.kv_tq4 = 1;
+    lfm_engine *e = lfm_engine_create(&m, &cfg);
+    CHECK(e != NULL);
+
+    lfm_session *s1 = lfm_session_new(e, 128);
+    CHECK(s1 != NULL);
+    lfm_session_set_mtp(s1, 1);
+    lfm_kv_cache *c = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s1), cache_dir, 64ULL * 1024ULL * 1024ULL);
+    CHECK(c != NULL);
+
+    int V = m.cfg.n_vocab;
+    int32_t toks[40];
+    for (int i = 0; i < 40; i++) toks[i] = (i * 11 + 3) % V;
+    float *lg1 = malloc((size_t)V * sizeof(float));
+    float *lg2 = malloc((size_t)V * sizeof(float));
+    CHECK(lg1 && lg2);
+
+    /* Prefill + MTP draft under TQ4 (regression test for kc_override + kv_eb == 1 crash) */
+    CHECK(lfm_forward(s1, toks, 32, lg1) == 0);
+    int32_t draft1[4] = {0};
+    int nd1 = lfm_mtp_draft(s1, toks[31], 2, 0.0f, draft1);
+    CHECK(nd1 >= 0);
+    CHECK(lfm_kv_cache_save(c, s1, toks, 32) == 0);
+
+    /* Verify list API reports the saved entry */
+    lfm_kv_cache_entry_info *entries = NULL;
+    uint32_t count = 0; uint64_t tbytes = 0;
+    CHECK(lfm_kv_cache_list(cache_dir, &entries, &count, &tbytes) == 0);
+    CHECK(count >= 1 && tbytes > 0);
+    CHECK(entries && entries[0].kv_format == LFM_KV_FMT_TQ4);
+    free(entries);
+
+    /* Fresh session immediate restore + continued forward + MTP draft */
+    lfm_session *s2 = lfm_session_new(e, 128);
+    CHECK(s2 != NULL);
+    lfm_session_set_mtp(s2, 1);
+    CHECK(lfm_kv_cache_restore(c, s2, toks, 40) == 32);
+    CHECK(lfm_forward(s1, toks + 32, 8, lg1) == 0);
+    CHECK(lfm_forward(s2, toks + 32, 8, lg2) == 0);
+    for (int i = 0; i < V; i++)
+        CHECK_MSG(fabsf(lg1[i] - lg2[i]) < 1e-4f, "q4 tq4+mtp logit mismatch at %d", i);
+    int32_t draft2[4] = {0};
+    CHECK(lfm_mtp_draft(s2, toks[39], 2, 0.0f, draft2) >= 0);
+
+    /* Clear cache and verify empty */
+    uint32_t rem = 0; uint64_t freed = 0;
+    CHECK(lfm_kv_cache_clear(cache_dir, &rem, &freed) == 0);
+    CHECK(rem >= 1 && freed > 0);
+    CHECK(lfm_kv_cache_list(cache_dir, &entries, &count, &tbytes) == 0);
+    CHECK(count == 0 && tbytes == 0);
+    free(entries);
+
+    free(lg1); free(lg2);
+    lfm_kv_cache_close(c);
+    lfm_session_free(s1); lfm_session_free(s2);
+    lfm_engine_free(e);
+    lfm_model_close(&m);
+}
+
 int main(void) {
     mkdir("build", 0777);
     test_parse_size();
@@ -229,6 +293,9 @@ int main(void) {
 
     rm_rf_cache(cache_dir);
     test_global_lru_eviction(lfm_path, q4_path, cache_dir);
+
+    rm_rf_cache(cache_dir);
+    test_qwen4_tq4_mtp_and_list_clear(q4_path, cache_dir);
 
     rm_rf_cache(cache_dir);
     remove(lfm_path);

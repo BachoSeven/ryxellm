@@ -4,6 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+static inline lfm_kv_fmt fwd_kv_fmt(const lfm_fwd_ctx *f) {
+    return f->kv_override_fmt_set ? f->kv_override_fmt : f->session->kv_fmt;
+}
+static inline int fwd_kv_eb(lfm_kv_fmt fmt) {
+    return (fmt == LFM_KV_FMT_F32) ? 4 : (fmt == LFM_KV_FMT_F16 ? 2 : 1);
+}
+
 /* ---------- attention ---------- */
 static void job_qk(lfm_fwd_ctx *f, int t) {
     const lfm_config *c = f->cfg; const lfm_layer *L = f->layer_w;
@@ -24,7 +31,8 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         vc_buf = f->vc_override ? (void *)f->vc_override : f->session->v_cache[a];
         slot = win ? (p % cap_a) : p;
         /* Write V to vc BEFORE mutating k in-place (supports k_eq_v where v == k). */
-        const lfm_kv_fmt kv_fmt = f->kc_override ? LFM_KV_FMT_F16 : f->session->kv_fmt;
+        const lfm_kv_fmt kv_fmt = fwd_kv_fmt(f);
+        const int kv_eb = fwd_kv_eb(kv_fmt);
         if (kv_fmt == LFM_KV_FMT_TQ4) {
             const size_t hb = LFM_TQ4_HEAD_BYTES(D);
             uint8_t *vd = (uint8_t *)vc_buf + (size_t)slot * KV * hb;
@@ -39,7 +47,7 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
             }
         } else if (c->v_norm) {
             float vn_buf[LFM_MAX_HEAD_DIM];
-            if (f->session->kv_eb == 2) {
+            if (kv_eb == 2) {
                 uint16_t *vd = (uint16_t *)vc_buf + (size_t)slot * kvd;
                 for (int kvh = 0; kvh < KV; kvh++) {
                     rmsnorm(v + (size_t)kvh * D, NULL, vn_buf, D, c->eps);
@@ -50,7 +58,7 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
                 for (int kvh = 0; kvh < KV; kvh++)
                     rmsnorm(v + (size_t)kvh * D, NULL, vd + (size_t)kvh * D, D, c->eps);
             }
-        } else if (f->session->kv_eb == 2) {
+        } else if (kv_eb == 2) {
             uint16_t *vd = (uint16_t *)vc_buf + (size_t)slot * kvd;
             size_t i = 0;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -106,13 +114,14 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         }
     }
     if (!f->kv_readonly) {
-        const lfm_kv_fmt kv_fmt = f->kc_override ? LFM_KV_FMT_F16 : f->session->kv_fmt;
+        const lfm_kv_fmt kv_fmt = fwd_kv_fmt(f);
+        const int kv_eb = fwd_kv_eb(kv_fmt);
         if (kv_fmt == LFM_KV_FMT_TQ4) {
             const size_t hb = LFM_TQ4_HEAD_BYTES(D);
             uint8_t *kd = (uint8_t *)kc_buf + (size_t)slot * KV * hb;
             for (int kvh = 0; kvh < KV; kvh++)
                 lfm_tq4_pack_head(k + (size_t)kvh * D, kd + (size_t)kvh * hb, f->layer, kvh, D);
-        } else if (f->session->kv_eb == 2) {
+        } else if (kv_eb == 2) {
             uint16_t *kd = (uint16_t *)kc_buf + (size_t)slot * kvd;
             size_t i = 0;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -168,8 +177,8 @@ static inline float exp_fast1(float x) {
 static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                             int tb, int bt, int kp_lo, int kp_hi, const float *q_all, float scale,
                             float m_out[][4], float l_out[][4], float acc_out[][4][LFM_MAX_HEAD_DIM], int has_out[]) {
-    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = f->session->kv_eb;
-    const lfm_kv_fmt kv_fmt = f->kc_override ? LFM_KV_FMT_F16 : f->session->kv_fmt;
+    const lfm_kv_fmt kv_fmt = fwd_kv_fmt(f);
+    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = fwd_kv_eb(kv_fmt);
     const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
     const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
     const int clen = kp_hi - kp_lo;
@@ -525,8 +534,8 @@ typedef struct {
 static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                                 int kp_lo, int kp_hi, const float *q_all, float scale,
                                 float m_out[4], float l_out[4], float acc_out[4][LFM_MAX_HEAD_DIM], int *has_out) {
-    const int KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = f->session->kv_eb;
-    const lfm_kv_fmt kv_fmt = f->kc_override ? LFM_KV_FMT_F16 : f->session->kv_fmt;
+    const lfm_kv_fmt kv_fmt = fwd_kv_fmt(f);
+    const int KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = fwd_kv_eb(kv_fmt);
     const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
     const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
     const int clen = kp_hi - kp_lo;

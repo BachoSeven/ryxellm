@@ -9,6 +9,7 @@
 #include "kv_cache.h"
 #include "chat_ui.h"
 #include "cmd_bench.h"
+#include "cmd_cache.h"
 #include "memtree.h"
 #include "gen_stream.h"
 #include "sbuf.h"
@@ -735,7 +736,7 @@ static int cmd_run(lfm_model *m, const lfm_cli_opts *o) {
         }
         if (disk_cache && n > 1 && start_off < n - 1) {
             rc = lfm_forward(s, ids + start_off, (n - 1) - start_off, NULL);
-            if (rc == 0) lfm_kv_cache_save(disk_cache, s, ids, n - 1);
+            if (rc == 0) lfm_kv_cache_save_tok(disk_cache, s, tk, ids, n - 1);
             if (rc == 0) rc = lfm_forward(s, ids + (n - 1), 1, lg);
         } else {
             rc = lfm_forward(s, ids + start_off, n - start_off, lg);
@@ -1119,6 +1120,9 @@ int main(int argc, char **argv) {
             usage_main(stdout);
         }
         return 0;
+    }
+    if (!strcmp(argv[1], "cache")) {
+        return cmd_cache(argc, argv);
     }
     if (!strcmp(argv[1], "debug")) {
         if (argc >= 3 && (!strcmp(argv[2], "tps") || !strcmp(argv[2], "speed"))) {

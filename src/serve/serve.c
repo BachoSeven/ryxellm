@@ -137,17 +137,17 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
         if (rc0 != 0) return rc0;
         int target_slot = (srv->cache[0].ckpt == NULL) ? 0 : 1;
         lfm_serve_cache_slot_save(&srv->cache[target_slot], srv->session, ids, prefix_tok_len, sp);
-        if (srv->disk_cache) lfm_kv_cache_save(srv->disk_cache, srv->session, ids, prefix_tok_len);
+        if (srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, prefix_tok_len);
         int rc1 = forward_range_chunked(srv, ids, prefix_tok_len, n_ids, srv->logits,
                                         req_id, t0, n_ids, start_off);
-        if (rc1 == 0 && srv->disk_cache) lfm_kv_cache_save(srv->disk_cache, srv->session, ids, n_ids);
+        if (rc1 == 0 && srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
         if (reused_out) *reused_out = start_off;
         return rc1;
     }
 
     int rc = forward_range_chunked(srv, ids, start_off, n_ids, srv->logits,
                                    req_id, t0, n_ids, start_off);
-    if (rc == 0 && srv->disk_cache) lfm_kv_cache_save(srv->disk_cache, srv->session, ids, n_ids);
+    if (rc == 0 && srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
     if (reused_out) *reused_out = start_off;
     return rc;
 }

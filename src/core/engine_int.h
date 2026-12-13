@@ -131,7 +131,7 @@ struct lfm_session {
     void *moe_trace_user;
     /* Speculative MTP runtime state */
     int mtp_on;
-    int mtp_cap, mtp_pos;
+    int mtp_cap, mtp_pos, mtp_kv_eb;
     int mtp_has_pending;
     int mtp_trunk_swa_l, mtp_trunk_glob_l;
     double mtp_inv_freq[LFM_MAX_HEAD_DIM / 2];
@@ -191,6 +191,8 @@ typedef struct lfm_fwd_ctx {
     int gdn_log_t0, gdn_log_cap;
     /* MTP overrides (NULL / 0 for normal trunk forward) */
     const void *kc_override, *vc_override;
+    int kv_override_fmt_set;
+    lfm_kv_fmt kv_override_fmt;
     int kv_cap_override;
     int kv_limit, kv_readonly;
     const double *ifreq_override;

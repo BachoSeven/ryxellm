@@ -729,7 +729,8 @@ void ops_q4_qsa_attention(lfm_fwd_ctx *f, const float *cur, const float *q, cons
         const int n_top_pool = c->indexer_top_k / KP;
         const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
         const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
-        const int eb = f->session->kv_eb;
+        const lfm_kv_fmt kv_fmt = f->kv_override_fmt_set ? f->kv_override_fmt : f->session->kv_fmt;
+        const int eb = (kv_fmt == LFM_KV_FMT_F32) ? 4 : (kv_fmt == LFM_KV_FMT_F16 ? 2 : 1);
 
         if (n == 1) {
             int max_sel = c->indexer_top_k + KP;

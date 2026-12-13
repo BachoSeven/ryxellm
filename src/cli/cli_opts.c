@@ -29,6 +29,7 @@ void usage_main(FILE *f) {
         "  serve   Start an OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models)\n"
         "  bench   Measure prompt processing (pp) and token generation (tg) speed\n"
         "  logits  Dump token IDs or full-vocabulary logits for oracle verification\n"
+        "  cache   Inspect or clear the global on-disk prefix-trie KV cache\n"
         "  debug   Development/debug tools (e.g. debug markdown-renderer)\n\n"
         "Environment:\n"
         "  LFMX_KERNEL=ref|avx2|vnni   Override quantized CPU dot-product kernel\n"

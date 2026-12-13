@@ -3,6 +3,7 @@
 #include "engine_int.h"
 #include "mtp_nextn.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -15,7 +16,7 @@
 
 #define LFM_KV_INDEX_MAGIC   0x31584449564B464Cull /* "LFKVIDX1" */
 #define LFM_KV_NODE_MAGIC    0x31444E564B464C31ull /* "1LFKVND1" */
-#define LFM_KV_CACHE_VERSION 1u
+#define LFM_KV_CACHE_VERSION 2u
 
 struct lfm_kv_cache {
     char *root_dir;
@@ -25,6 +26,7 @@ struct lfm_kv_cache {
     uint64_t max_bytes;
     uint64_t model_fingerprint;
     lfm_kv_fmt kv_format;
+    char model_name[64];
 };
 
 typedef struct {
@@ -34,16 +36,7 @@ typedef struct {
     uint64_t total_bytes;
 } lfm_kv_index_header;
 
-typedef struct {
-    uint64_t node_hash;
-    uint64_t parent_hash;
-    uint64_t model_fingerprint;
-    uint32_t kv_format;
-    uint32_t pos_start;
-    uint32_t pos_end;
-    uint64_t file_bytes;
-    uint64_t last_used_ns;
-} lfm_kv_index_entry;
+typedef lfm_kv_cache_entry_info lfm_kv_index_entry;
 
 typedef struct {
     uint64_t magic;
@@ -64,12 +57,14 @@ typedef struct {
     uint64_t global_kv_bytes;
     uint64_t qsa_bytes;
     uint64_t mtp_h_bytes;
+    uint64_t mtp_kv_bytes;
+    uint64_t mtp_qsa_bytes;
     int32_t  mtp_pos;
     int32_t  mtp_has_pending;
+    int32_t  mtp_kv_eb;
     int32_t  image_start;
     int32_t  image_width;
     int32_t  image_height;
-    int32_t  reserved_pad;
 } lfm_kv_node_header;
 
 typedef struct {
@@ -340,6 +335,64 @@ static int verify_node_tokens(const lfm_kv_cache *cache, const lfm_kv_index_entr
     return match;
 }
 
+static void extract_model_name(const lfm_model *model, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!model) return;
+    if (gguf_get_str(&model->gguf, "general.name", out, cap) && out[0]) return;
+    if (gguf_get_str(&model->gguf, "general.basename", out, cap) && out[0]) return;
+    if (gguf_get_str(&model->gguf, "general.architecture", out, cap) && out[0]) return;
+    static const char *const arch_names[] = { "lfm2", "gemma4", "qwen35", "inkling2", "inkling2_loop", "qwen4exp" };
+    int a = model->cfg.arch;
+    const char *an = (a >= 0 && a < (int)(sizeof(arch_names) / sizeof(arch_names[0]))) ? arch_names[a] : "model";
+    snprintf(out, cap, "%s-%dL", an, model->cfg.n_layer);
+}
+
+static void make_segment_preview(const lfm_tok *tok, const int32_t *tokens, uint32_t seg_len,
+                                 char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!tok || !tokens || seg_len == 0) return;
+    size_t pos = 0;
+    int prev_space = 0;
+    uint32_t limit = seg_len < 48u ? seg_len : 48u;
+    for (uint32_t i = 0; i < limit && pos + 4 < cap; i++) {
+        char piece[256];
+        int plen_i = lfm_tok_decode(tok, tokens[i], 0, piece, sizeof(piece));
+        if (plen_i <= 0) continue;
+        size_t plen = (size_t)plen_i;
+        if (plen >= sizeof(piece)) plen = sizeof(piece) - 1;
+        for (size_t k = 0; k < plen && pos + 4 < cap; k++) {
+            unsigned char ch = (unsigned char)piece[k];
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                if (pos > 0 && pos + 3 < cap) {
+                    /* UTF-8 '↵' (E2 86 B5) */
+                    out[pos++] = (char)0xE2;
+                    out[pos++] = (char)0x86;
+                    out[pos++] = (char)0xB5;
+                    prev_space = 0;
+                }
+                continue;
+            }
+            if (ch == '\t' || ch == ' ') {
+                if (pos > 0 && !prev_space) { out[pos++] = ' '; prev_space = 1; }
+                continue;
+            }
+            if (ch < 0x20 || ch == 0x7F) continue;
+            out[pos++] = (char)ch;
+            prev_space = 0;
+        }
+    }
+    /* Trim trailing incomplete UTF-8 continuation bytes */
+    while (pos > 0 && ((unsigned char)out[pos - 1] & 0xC0u) == 0x80u) pos--;
+    if (pos > 0 && ((unsigned char)out[pos - 1] & 0x80u)) {
+        unsigned char lead = (unsigned char)out[pos - 1];
+        if ((lead & 0xE0u) == 0xC0u || (lead & 0xF0u) == 0xE0u || (lead & 0xF8u) == 0xF0u) pos--;
+    }
+    while (pos > 0 && out[pos - 1] == ' ') pos--;
+    out[pos] = '\0';
+}
+
 lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
                                 const char *dir_override, uint64_t max_bytes) {
     if (!model || max_bytes == 0) return NULL;
@@ -371,6 +424,7 @@ lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
     cache->max_bytes = max_bytes;
     cache->model_fingerprint = lfm_kv_cache_model_fingerprint(model);
     cache->kv_format = kv_format;
+    extract_model_name(model, cache->model_name, sizeof(cache->model_name));
     return cache;
 }
 
@@ -588,12 +642,50 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
                 if (fread(session->mtp_pending_h, 1, hdr.mtp_h_bytes, fp) != hdr.mtp_h_bytes) {
                     fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
                 }
-                session->mtp_has_pending = hdr.mtp_has_pending;
-                session->mtp_pos = hdr.mtp_pos;
+                if (hdr.mtp_kv_bytes > 0 && lfm_mtp_is_nextn(session->engine->model)) {
+                    const lfm_mtp *mtp = &session->engine->model->mtp;
+                    int meb = hdr.mtp_kv_eb == 4 ? 4 : 2;
+                    size_t m_kvd = (size_t)mtp->kv_head[0] * (size_t)mtp->head_dim[0];
+                    size_t expect_kv = 2u * (size_t)hdr.mtp_pos * m_kvd * (size_t)meb;
+                    if (hdr.mtp_pos > 0 && lfm_mtp_reserve_kv(session, hdr.mtp_pos) == 0 &&
+                        session->mtp_kc && session->mtp_vc && session->mtp_kv_eb == meb &&
+                        hdr.mtp_kv_bytes == expect_kv) {
+                        size_t half_kv = expect_kv / 2u;
+                        if (fread(session->mtp_kc, 1, half_kv, fp) != half_kv ||
+                            fread(session->mtp_vc, 1, half_kv, fp) != half_kv) {
+                            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                        }
+                        if (hdr.mtp_qsa_bytes > 0 && session->mtp_idx_k_raw && session->mtp_idx_k_pool && c->indexer_kpool > 0) {
+                            size_t ihd = (size_t)c->indexer_head_dim * sizeof(float);
+                            size_t r_b = (size_t)hdr.mtp_pos * ihd;
+                            size_t p_b = (size_t)((uint32_t)hdr.mtp_pos / (uint32_t)c->indexer_kpool + 1u) * ihd;
+                            if (hdr.mtp_qsa_bytes == r_b + p_b) {
+                                if (fread(session->mtp_idx_k_raw, 1, r_b, fp) != r_b ||
+                                    fread(session->mtp_idx_k_pool, 1, p_b, fp) != p_b) {
+                                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                                }
+                            }
+                        }
+                        session->mtp_has_pending = hdr.mtp_has_pending;
+                        session->mtp_pos = hdr.mtp_pos;
+                    } else {
+                        session->mtp_has_pending = 0;
+                        session->mtp_pos = 0;
+                    }
+                } else if (!lfm_mtp_is_nextn(session->engine->model)) {
+                    session->mtp_has_pending = hdr.mtp_has_pending;
+                    session->mtp_pos = hdr.mtp_pos;
+                } else {
+                    session->mtp_has_pending = 0;
+                    session->mtp_pos = 0;
+                }
             } else {
                 session->mtp_has_pending = 0;
-                session->mtp_pos = hdr.pos_end > 0 ? (int)hdr.pos_end - 1 : 0;
+                session->mtp_pos = 0;
             }
+            session->mtp_pend_n = 0;
+            session->mtp_draft0_tok = -1;
+            session->mtp_draft0_pos = -1;
             session->image_start  = hdr.image_start;
             session->image_width  = hdr.image_width;
             session->image_height = hdr.image_height;
@@ -612,8 +704,8 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
     return (int)matched_pos;
 }
 
-int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
-                      const int32_t *tokens, int n_tokens) {
+int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const lfm_tok *tok,
+                          const int32_t *tokens, int n_tokens) {
     if (!cache || !session || !tokens || n_tokens <= 0) return -1;
     if (n_tokens != session->pos || session->kv_fmt != cache->kv_format) return -1;
 
@@ -659,6 +751,20 @@ int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
     const size_t qsa_bytes = compute_qsa_slice_bytes(session, pos_start, pos_end);
     const size_t mtp_h_bytes = (session->mtp_on && session->mtp_has_pending && session->mtp_pending_h)
                                    ? (size_t)lfm_mtp_h_dim(session->engine->model) * sizeof(float) : 0;
+    size_t mtp_kv_bytes = 0, mtp_qsa_bytes = 0;
+    int mtp_kv_eb = session->mtp_kv_eb == 4 ? 4 : 2;
+    if (mtp_h_bytes > 0 && lfm_mtp_is_nextn(session->engine->model) &&
+        session->mtp_pos > 0 && session->mtp_kc && session->mtp_vc && session->mtp_pend_n == 0) {
+        const lfm_mtp *mtp = &session->engine->model->mtp;
+        size_t m_kvd = (size_t)mtp->kv_head[0] * (size_t)mtp->head_dim[0];
+        mtp_kv_bytes = 2u * (size_t)session->mtp_pos * m_kvd * (size_t)mtp_kv_eb;
+        if (session->mtp_idx_k_raw && session->mtp_idx_k_pool && c->indexer_kpool > 0) {
+            size_t ihd = (size_t)c->indexer_head_dim * sizeof(float);
+            size_t r_b = (size_t)session->mtp_pos * ihd;
+            size_t p_b = (size_t)((uint32_t)session->mtp_pos / (uint32_t)c->indexer_kpool + 1u) * ihd;
+            mtp_qsa_bytes = r_b + p_b;
+        }
+    }
 
     lfm_kv_node_header hdr = {
         .magic = LFM_KV_NODE_MAGIC,
@@ -679,12 +785,14 @@ int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
         .global_kv_bytes = global_kv_bytes,
         .qsa_bytes = qsa_bytes,
         .mtp_h_bytes = mtp_h_bytes,
+        .mtp_kv_bytes = mtp_kv_bytes,
+        .mtp_qsa_bytes = mtp_qsa_bytes,
         .mtp_pos = session->mtp_pos,
         .mtp_has_pending = session->mtp_has_pending,
+        .mtp_kv_eb = mtp_kv_eb,
         .image_start = session->image_start,
         .image_width = session->image_width,
-        .image_height = session->image_height,
-        .reserved_pad = 0
+        .image_height = session->image_height
     };
 
     char node_path[4096], tmp_path[4128];
@@ -742,7 +850,7 @@ int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
         }
     }
 
-    /* 4. Recurrent states */
+    /* 4. Recurrent states + MTP */
     if (ok && conv_bytes > 0 && session->conv) ok = (fwrite(session->conv, 1, conv_bytes, fp) == conv_bytes);
     if (ok && gc_bytes > 0 && session->gdn_conv) ok = (fwrite(session->gdn_conv, 1, gc_bytes, fp) == gc_bytes);
     const float *gdn_src = (session->gdn_verify_pending && session->engine && session->engine->gdn_verify)
@@ -750,6 +858,18 @@ int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
     if (ok && gm_bytes > 0 && gdn_src) ok = (fwrite(gdn_src, 1, gm_bytes, fp) == gm_bytes);
     if (ok && pc_bytes > 0 && session->ple_conv) ok = (fwrite(session->ple_conv, 1, pc_bytes, fp) == pc_bytes);
     if (ok && mtp_h_bytes > 0) ok = (fwrite(session->mtp_pending_h, 1, mtp_h_bytes, fp) == mtp_h_bytes);
+    if (ok && mtp_kv_bytes > 0) {
+        size_t half_kv = mtp_kv_bytes / 2u;
+        ok = (fwrite(session->mtp_kc, 1, half_kv, fp) == half_kv) &&
+             (fwrite(session->mtp_vc, 1, half_kv, fp) == half_kv);
+        if (ok && mtp_qsa_bytes > 0) {
+            size_t ihd = (size_t)c->indexer_head_dim * sizeof(float);
+            size_t r_b = (size_t)session->mtp_pos * ihd;
+            size_t p_b = (size_t)((uint32_t)session->mtp_pos / (uint32_t)c->indexer_kpool + 1u) * ihd;
+            ok = (fwrite(session->mtp_idx_k_raw, 1, r_b, fp) == r_b) &&
+                 (fwrite(session->mtp_idx_k_pool, 1, p_b, fp) == p_b);
+        }
+    }
 
     long file_sz = ok ? ftell(fp) : -1;
     if (ok) ok = (fflush(fp) == 0);
@@ -761,12 +881,16 @@ int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
         return -1;
     }
 
+    char preview[96];
+    make_segment_preview(tok, tokens + pos_start, seg_len, preview, sizeof(preview));
+
     uint64_t fbytes = (uint64_t)file_sz;
     int existing = manifest_find_entry(&manifest, node_hash);
     if (existing >= 0) {
         manifest.total_bytes -= manifest.entries[existing].file_bytes;
         manifest.entries[existing].file_bytes = fbytes;
         manifest.entries[existing].last_used_ns = ts;
+        if (preview[0]) snprintf(manifest.entries[existing].preview, sizeof(manifest.entries[existing].preview), "%s", preview);
         manifest.total_bytes += fbytes;
     } else {
         if (manifest.count == manifest.capacity) {
@@ -776,16 +900,20 @@ int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
             manifest.entries = ne;
             manifest.capacity = ncap;
         }
-        manifest.entries[manifest.count++] = (lfm_kv_index_entry){
-            .node_hash = node_hash,
-            .parent_hash = parent_hash,
-            .model_fingerprint = cache->model_fingerprint,
-            .kv_format = (uint32_t)cache->kv_format,
-            .pos_start = pos_start,
-            .pos_end = pos_end,
-            .file_bytes = fbytes,
-            .last_used_ns = ts
-        };
+        lfm_kv_index_entry ent;
+        memset(&ent, 0, sizeof(ent));
+        ent.node_hash = node_hash;
+        ent.parent_hash = parent_hash;
+        ent.model_fingerprint = cache->model_fingerprint;
+        ent.kv_format = (uint32_t)cache->kv_format;
+        ent.pos_start = pos_start;
+        ent.pos_end = pos_end;
+        ent.flags = mtp_kv_bytes > 0 ? 1u : 0u;
+        ent.file_bytes = fbytes;
+        ent.last_used_ns = ts;
+        snprintf(ent.model_name, sizeof(ent.model_name), "%s", cache->model_name);
+        snprintf(ent.preview, sizeof(ent.preview), "%s", preview);
+        manifest.entries[manifest.count++] = ent;
         manifest.total_bytes += fbytes;
     }
 
@@ -793,6 +921,104 @@ int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
     int rc = manifest_save_atomic(cache, &manifest);
     manifest_free(&manifest);
     release_lock(lock_fd);
+    return rc;
+}
+
+int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
+                      const int32_t *tokens, int n_tokens) {
+    return lfm_kv_cache_save_tok(cache, session, NULL, tokens, n_tokens);
+}
+
+static lfm_kv_cache *kv_cache_open_dir_only(const char *dir_override) {
+    char dir_buf[4096];
+    const char *dir = dir_override;
+    if (!dir || !*dir) {
+        if (lfm_kv_cache_default_dir(dir_buf, sizeof(dir_buf)) != 0) return NULL;
+        dir = dir_buf;
+    }
+    lfm_kv_cache *cache = calloc(1, sizeof(*cache));
+    if (!cache) return NULL;
+    size_t dlen = strlen(dir);
+    cache->root_dir   = malloc(dlen + 1);
+    cache->nodes_dir  = malloc(dlen + 32);
+    cache->index_path = malloc(dlen + 32);
+    cache->lock_path  = malloc(dlen + 32);
+    if (!cache->root_dir || !cache->nodes_dir || !cache->index_path || !cache->lock_path) {
+        lfm_kv_cache_close(cache);
+        return NULL;
+    }
+    memcpy(cache->root_dir, dir, dlen + 1);
+    snprintf(cache->nodes_dir, dlen + 32, "%s/nodes", dir);
+    snprintf(cache->index_path, dlen + 32, "%s/index.bin", dir);
+    snprintf(cache->lock_path, dlen + 32, "%s/index.lock", dir);
+    return cache;
+}
+
+int lfm_kv_cache_list(const char *dir_override, lfm_kv_cache_entry_info **entries_out,
+                      uint32_t *count_out, uint64_t *total_bytes_out) {
+    if (entries_out) *entries_out = NULL;
+    if (count_out) *count_out = 0;
+    if (total_bytes_out) *total_bytes_out = 0;
+    lfm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
+    if (!cache) return -1;
+    struct stat st;
+    if (stat(cache->root_dir, &st) != 0) {
+        lfm_kv_cache_close(cache);
+        return 0; /* non-existent dir simply means empty cache */
+    }
+    int lock_fd = acquire_lock(cache);
+    if (lock_fd < 0) { lfm_kv_cache_close(cache); return 0; }
+    lfm_kv_manifest manifest;
+    int rc = manifest_load(cache, &manifest);
+    release_lock(lock_fd);
+    lfm_kv_cache_close(cache);
+    if (rc != 0) return -1;
+    if (entries_out) {
+        *entries_out = manifest.entries;
+        manifest.entries = NULL;
+    }
+    if (count_out) *count_out = manifest.count;
+    if (total_bytes_out) *total_bytes_out = manifest.total_bytes;
+    manifest_free(&manifest);
+    return 0;
+}
+
+int lfm_kv_cache_clear(const char *dir_override, uint32_t *removed_nodes_out,
+                       uint64_t *freed_bytes_out) {
+    if (removed_nodes_out) *removed_nodes_out = 0;
+    if (freed_bytes_out) *freed_bytes_out = 0;
+    lfm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
+    if (!cache) return -1;
+    struct stat st;
+    if (stat(cache->root_dir, &st) != 0) {
+        lfm_kv_cache_close(cache);
+        return 0;
+    }
+    int lock_fd = acquire_lock(cache);
+    if (lock_fd < 0) { lfm_kv_cache_close(cache); return -1; }
+    uint32_t removed = 0;
+    uint64_t freed = 0;
+    DIR *dp = opendir(cache->nodes_dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char p[4200];
+            snprintf(p, sizeof(p), "%s/%s", cache->nodes_dir, de->d_name);
+            struct stat fst;
+            if (stat(p, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                if (unlink(p) == 0) { removed++; freed += (uint64_t)fst.st_size; }
+            }
+        }
+        closedir(dp);
+    }
+    lfm_kv_manifest empty;
+    memset(&empty, 0, sizeof(empty));
+    int rc = manifest_save_atomic(cache, &empty);
+    release_lock(lock_fd);
+    lfm_kv_cache_close(cache);
+    if (removed_nodes_out) *removed_nodes_out = removed;
+    if (freed_bytes_out) *freed_bytes_out = freed;
     return rc;
 }
 

@@ -1377,7 +1377,7 @@ void *chat_worker_fn(void *arg) {
     }
     if (w->state->kv_cache && !aborted_mid_tool && tool_prefill_err == 0 &&
         w->state->tok_hist && w->state->tok_hist_len == lfm_session_pos(w->session)) {
-        lfm_kv_cache_save(w->state->kv_cache, w->session, w->state->tok_hist, w->state->tok_hist_len);
+        lfm_kv_cache_save_tok(w->state->kv_cache, w->session, w->tok, w->state->tok_hist, w->state->tok_hist_len);
     }
     free(w->line); w->line = NULL;
     w->t_gen_end = streamer_now();
