@@ -25,13 +25,19 @@ all: bin/lfmolith tools/mkgguf
 ifeq ($(USE_GPU),1)
 LDLIBS  += -lze_loader
 CL_SRCS = $(wildcard src/cl/*.cl)
+GEN_CL  = build/gen/gemm_q.cl build/gen/attn_xmx.cl
+
+$(GEN_CL): tools/gen_cl.py $(wildcard src/cl/*.tmpl.cl)
+	@mkdir -p build/gen
+	python3 tools/gen_cl.py
+
 build/gpu_base.spv: $(CL_SRCS)
 	@mkdir -p build
 	ocloc compile -file src/cl/gpu_base.cl -device xe-lp -spv_only -options "-cl-std=CL2.0 -I src/cl" -out_dir build -output gpu_base -output_no_suffix >/dev/null
 
-build/gpu_xmx.spv: $(CL_SRCS)
+build/gpu_xmx.spv: $(CL_SRCS) $(GEN_CL)
 	@mkdir -p build
-	ocloc compile -file src/cl/gpu_xmx.cl -device $(GPU_DEVICE) -spv_only -options "-cl-std=CL2.0 -I src/cl" -out_dir build -output gpu_xmx -output_no_suffix >/dev/null
+	ocloc compile -file src/cl/gpu_xmx.cl -device $(GPU_DEVICE) -spv_only -options "-cl-std=CL2.0 -I build/gen -I src/cl" -out_dir build -output gpu_xmx -output_no_suffix >/dev/null
 
 build/gpu_spv.h: build/gpu_base.spv build/gpu_xmx.spv
 	python3 -c 'import sys; out=open(sys.argv[3],"w"); [out.write("static const unsigned char " + n + "[] = {" + ",".join(str(b) for b in open(p,"rb").read()) + "};\n") for n,p in [("lfm_gpu_base_spv",sys.argv[1]),("lfm_gpu_xmx_spv",sys.argv[2])]]' build/gpu_base.spv build/gpu_xmx.spv $@
