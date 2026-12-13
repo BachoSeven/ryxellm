@@ -127,7 +127,7 @@ int exec_read_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, s
     if (page_limit > 2000) page_limit = 2000;
     const int end_line_omitted = !legacy_end;
     if (legacy_start && !legacy_end) page_limit = 21;
-    vfs_entry *ve = vfs_find(path);
+    vfs_entry *ve = vfs_find(tools_ctx_vfs(ctx), path);
     FILE *f = NULL;
     if (ve) {
         if (ve->len == 0) {

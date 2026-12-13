@@ -63,13 +63,14 @@ int exec_edit_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, s
     char *cur_data = NULL;
     size_t cur_len = 0;
     int existed = 0;
-    vfs_entry *existing = vfs_find(norm);
+    lfm_vfs *vfs = tools_ctx_vfs(ctx);
+    vfs_entry *existing = vfs_find(vfs, norm);
     if (create) {
         if (existing || !workspace_file_missing(norm)) {
             snprintf(out, cap, "error: empty oldString requires a missing file '%s'", norm);
             return 1;
         }
-        if (vfs_set(norm, new_text, strlen(new_text), 0, 1) != 0) {
+        if (vfs_set(vfs, norm, new_text, strlen(new_text), 0, 1) != 0) {
             snprintf(out, cap, "error: out of memory while updating '%s'", norm);
             return 1;
         }
@@ -168,7 +169,7 @@ int exec_edit_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, s
         }
         out_buf[wpos] = '\0';
 
-        if (vfs_set(norm, out_buf, wpos, existed, 0) != 0) {
+        if (vfs_set(vfs, norm, out_buf, wpos, existed, 0) != 0) {
             free(out_buf); free(cur_data);
             snprintf(out, cap, "error: out of memory while updating '%s'", norm);
             return 1;
@@ -222,7 +223,7 @@ int exec_edit_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, s
     if (tail_len > 0) { memcpy(out_buf + wpos, cur_data + rep_e, tail_len); wpos += tail_len; }
     out_buf[wpos] = '\0';
 
-    if (vfs_set(norm, out_buf, wpos, existed, 0) != 0) {
+    if (vfs_set(vfs, norm, out_buf, wpos, existed, 0) != 0) {
         free(out_buf); free(cur_data);
         snprintf(out, cap, "error: out of memory while updating '%s'", norm);
         return 1;

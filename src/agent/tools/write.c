@@ -21,7 +21,8 @@ int exec_write_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, 
         return 1;
     }
 
-    vfs_entry *existing = vfs_find(norm);
+    lfm_vfs *vfs = tools_ctx_vfs(ctx);
+    vfs_entry *existing = vfs_find(vfs, norm);
     int existed = 0;
     if (existing) {
         existed = existing->existed_on_disk;
@@ -37,7 +38,7 @@ int exec_write_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, 
     }
 
     size_t clen = strlen(content);
-    if (vfs_set(norm, content, clen, existed, 0) != 0) {
+    if (vfs_set(vfs, norm, content, clen, existed, 0) != 0) {
         snprintf(out, cap, "error: out of memory while updating '%s'", norm);
         return 1;
     }

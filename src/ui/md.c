@@ -902,6 +902,353 @@ void streamer_finish_think(chat_streamer *st) {
     streamer_finish_think_impl(st, 1);
 }
 
+typedef struct {
+    chat_streamer   *st;
+    const char      *combined;
+    const char      *end;
+    const uint8_t   *combined_src;
+    const char      *p;
+    spec_src_t       active_bg;
+    markdown_palette pal;
+} md_chunk_ctx;
+
+static void md_close_active_bg(md_chunk_ctx *mc) {
+    if (mc->active_bg != SPEC_SRC_NONE) {
+        fputs("\033[49m", mc->st->out);
+        mc->active_bg = SPEC_SRC_NONE;
+    }
+}
+
+static void md_step_done(md_chunk_ctx *mc, const char *plain_start, const uint8_t *plain_src) {
+    int n = (int)(mc->p - plain_start);
+    md_emit_on_text(mc->st, plain_start, plain_src, n);
+    md_tail_record_step(mc->st, plain_start, plain_src, n);
+}
+
+static void md_push_pending(md_chunk_ctx *mc) {
+    chat_streamer *st = mc->st;
+    while (mc->p < mc->end && st->n_pending < (int)sizeof(st->pending) - 1) {
+        st->pending_src[st->n_pending] = mc->combined_src[mc->p - mc->combined];
+        st->pending[st->n_pending++] = *mc->p++;
+    }
+}
+
+/* Returns: 1 = handled (continue), -1 = need more bytes (break), 0 = not a heading. */
+static int md_try_heading(md_chunk_ctx *mc) {
+    chat_streamer *st = mc->st;
+    if (!st->at_line_start || st->in_code_block) return 0;
+    const char *sp = mc->p;
+    while (sp < mc->end && (*sp == ' ' || *sp == '\t') && (sp - mc->p) < 4) sp++;
+    if (sp >= mc->end || *sp != '#') return 0;
+    const char *hp = sp;
+    while (hp < mc->end && *hp == '#') hp++;
+    if (hp == mc->end && (mc->end - sp) <= 6) { md_push_pending(mc); return -1; }
+    if (hp >= mc->end || *hp != ' ') return 0;
+    md_close_active_bg(mc);
+    if (st->raw) {
+        while (mc->p < sp) { fputc(*mc->p++, st->out); st->col++; }
+        st->is_heading = 1;
+        fputs(mc->pal.heading_style, st->out);
+        int hlen = (int)((hp + 1) - mc->p);
+        fwrite(mc->p, 1, (size_t)hlen, st->out);
+        st->col += hlen;
+        st->at_line_start = 0;
+        mc->p = hp + 1;
+        return 1;
+    }
+    if (sp > mc->p) md_tail_record_step(st, mc->p, mc->combined_src + (mc->p - mc->combined), (int)(sp - mc->p));
+    mc->p = sp;
+    st->is_heading = 1;
+    fputs(mc->pal.heading_style, st->out);
+    fputc(' ', st->out);
+    st->col += 1;
+    st->at_line_start = 0;
+    return 1;
+}
+
+/* Returns: 1 = handled (continue), -1 = pending (break), 2 = emit literal, 0 = not math. */
+static int md_try_math(md_chunk_ctx *mc, const char *plain_start, const uint8_t *plain_src) {
+    chat_streamer *st = mc->st;
+    if (!st->preserve_math || st->in_code_block || st->in_inline_code || st->in_think) return 0;
+    int escaped = st->math_escape;
+    st->math_escape = (*mc->p == '\\' && !escaped);
+    if (*mc->p == '$' && !escaped) {
+        if (mc->p + 1 == mc->end && !st->n_pending) {
+            st->pending_src[0] = mc->combined_src[mc->p - mc->combined];
+            st->pending[0] = *mc->p;
+            st->n_pending = 1;
+            return -1;
+        }
+        int delimiter = mc->p[1] == '$' ? 2 : 1;
+        if (!st->math_delimiter || st->math_delimiter == delimiter)
+            st->math_delimiter = st->math_delimiter ? 0 : delimiter;
+        if (!st->raw && st->col + delimiter > st->cols - 2) streamer_newline(st);
+        fwrite(mc->p, 1, (size_t)delimiter, st->out);
+        st->col += delimiter;
+        st->at_line_start = 0;
+        mc->p += delimiter;
+        md_step_done(mc, plain_start, plain_src);
+        return 1;
+    }
+    if (*mc->p == '\n' && st->math_delimiter == 1) st->math_delimiter = 0;
+    return (st->math_delimiter && *mc->p != '\n') ? 2 : 0;
+}
+
+static void md_emit_raw_fence(md_chunk_ctx *mc, int fence_len) {
+    chat_streamer *st = mc->st;
+    fputs("\033[2m", st->out);
+    for (int k = 0; k < fence_len; k++) {
+        if (st->display_spec) {
+            spec_src_t cs = (spec_src_t)mc->combined_src[(mc->p - mc->combined) + k];
+            streamer_update_code_spec_bg(st->out, cs, &mc->active_bg, st->is_light, st->in_think, mc->pal.code_style);
+        }
+        fputc(mc->p[k], st->out);
+        if ((mc->p[k] & 0xc0) != 0x80) st->col++;
+    }
+    mc->active_bg = SPEC_SRC_NONE;
+    fputs("\033[22m", st->out);
+    fputs(mc->pal.code_reset, st->out);
+}
+
+/* Returns: 1 = handled (continue), -1 = pending (break), 0 = not a fence. */
+static int md_try_code_fence(md_chunk_ctx *mc, const char *plain_start, const uint8_t *plain_src) {
+    chat_streamer *st = mc->st;
+    if (strncmp(mc->p, "```", 3) != 0) return 0;
+    if (!st->in_code_block) {
+        const char *nl = memchr(mc->p + 3, '\n', (size_t)(mc->end - (mc->p + 3)));
+        if (!nl) { md_push_pending(mc); return -1; }
+        md_close_active_bg(mc);
+        if (st->raw) {
+            fputs(mc->pal.code_style, st->out);
+            md_emit_raw_fence(mc, (int)(nl - mc->p));
+            streamer_newline(st);
+            mc->p = nl + 1;
+            st->in_code_block = 1; st->code_line_start = 1; st->is_first_code_line = 0;
+            md_emit_on_text(st, plain_start, plain_src, (int)(mc->p - plain_start));
+            return 1;
+        }
+        int lang_len = (int)(nl - (mc->p + 3));
+        while (lang_len > 0 && isspace((unsigned char)mc->p[3 + lang_len - 1])) lang_len--;
+        if (lang_len >= (int)sizeof(st->code_lang)) lang_len = (int)sizeof(st->code_lang) - 1;
+        memcpy(st->code_lang, mc->p + 3, (size_t)lang_len);
+        st->code_lang[lang_len] = 0;
+        mc->p = nl + 1;
+        if (st->col > 0) streamer_newline(st);
+        st->in_code_block = 1; st->code_line_start = 1; st->is_first_code_line = 0;
+        if (st->code_lang[0]) {
+            fputs(mc->pal.code_style, st->out);
+            fprintf(st->out, "\033[2m %s \033[22m", st->code_lang);
+            st->col = (int)strlen(st->code_lang) + 2;
+            fputs("\033[K", st->out);
+            fputs(mc->pal.code_reset, st->out);
+            streamer_newline(st);
+            st->code_line_start = 1;
+        }
+        md_step_done(mc, plain_start, plain_src);
+        return 1;
+    }
+    if (st->raw) {
+        const char *nl = memchr(mc->p + 3, '\n', (size_t)(mc->end - (mc->p + 3)));
+        const char *fence_end = nl ? nl : mc->end;
+        if (st->code_line_start) { fputs(mc->pal.code_style, st->out); st->code_line_start = 0; }
+        md_emit_raw_fence(mc, (int)(fence_end - mc->p));
+        st->in_code_block = 0; st->code_line_start = 0; st->is_first_code_line = 0; st->code_lang[0] = 0;
+        mc->p = fence_end;
+        if (nl) { mc->p++; streamer_newline(st); }
+        else { st->at_line_start = 0; streamer_reapply_styles(st); }
+        md_emit_on_text(st, plain_start, plain_src, (int)(mc->p - plain_start));
+        return 1;
+    }
+    mc->p += 3;
+    while (mc->p < mc->end && *mc->p != '\n') mc->p++;
+    if (mc->p < mc->end && *mc->p == '\n') mc->p++;
+    if (st->col > 0) {
+        if (st->code_line_start || mc->active_bg != SPEC_SRC_NONE) { fputs(mc->pal.code_style, st->out); mc->active_bg = SPEC_SRC_NONE; }
+        fputs("\033[K", st->out);
+        fputs(mc->pal.code_reset, st->out);
+        streamer_newline(st);
+    } else {
+        md_close_active_bg(mc);
+    }
+    st->in_code_block = 0; st->code_line_start = 0; st->is_first_code_line = 0; st->code_lang[0] = 0;
+    md_step_done(mc, plain_start, plain_src);
+    return 1;
+}
+
+static void md_emit_code_char(md_chunk_ctx *mc, const char *plain_start, const uint8_t *plain_src) {
+    chat_streamer *st = mc->st;
+    int is_blk = st->in_code_block;
+    if (is_blk && st->code_line_start) {
+        fputs(mc->pal.code_style, st->out);
+        if (!st->raw) st->col = 0;
+        st->code_line_start = 0;
+        mc->active_bg = SPEC_SRC_NONE;
+    }
+    char c = *mc->p++;
+    if (c == '\n') {
+        if (is_blk && mc->active_bg != SPEC_SRC_NONE) fputs(mc->pal.code_style, st->out);
+        mc->active_bg = SPEC_SRC_NONE;
+        if (is_blk && !st->raw) fputs("\033[K", st->out);
+        fputs(mc->pal.code_reset, st->out);
+        streamer_newline(st);
+        if (is_blk) { st->code_line_start = 1; st->at_line_start = 1; }
+    } else {
+        int wrap_lim = is_blk ? (st->cols - 1) : (st->cols - 2);
+        if (!st->raw && st->col >= wrap_lim) {
+            mc->active_bg = SPEC_SRC_NONE;
+            if (is_blk) fputs("\033[K", st->out);
+            fputs(mc->pal.code_reset, st->out);
+            streamer_newline(st);
+            fputs(mc->pal.code_style, st->out);
+            if (is_blk) { st->col = 0; st->is_first_code_line = 0; }
+        }
+        spec_src_t cs = st->display_spec ? (spec_src_t)mc->combined_src[(mc->p - 1) - mc->combined] : SPEC_SRC_NONE;
+        streamer_update_code_spec_bg(st->out, cs, &mc->active_bg, st->is_light, st->in_think, mc->pal.code_style);
+        fputc(c, st->out);
+        if ((c & 0xc0) != 0x80) st->col++;
+        st->at_line_start = 0;
+    }
+    md_step_done(mc, plain_start, plain_src);
+}
+
+static int md_try_inline_style(md_chunk_ctx *mc, const char *plain_start, const uint8_t *plain_src) {
+    chat_streamer *st = mc->st;
+    if (*mc->p == '`') {
+        if (!st->in_inline_code) md_close_active_bg(mc);
+        else mc->active_bg = SPEC_SRC_NONE;
+        st->in_inline_code = !st->in_inline_code;
+        if (st->raw) {
+            if (st->in_inline_code) fputs(mc->pal.code_style, st->out);
+            if (st->display_spec)
+                streamer_update_code_spec_bg(st->out, (spec_src_t)mc->combined_src[mc->p - mc->combined],
+                                             &mc->active_bg, st->is_light, st->in_think, mc->pal.code_style);
+            fputc('`', st->out);
+            st->col++; st->at_line_start = 0;
+            if (!st->in_inline_code) { mc->active_bg = SPEC_SRC_NONE; fputs(mc->pal.code_reset, st->out); streamer_reapply_styles(st); }
+            mc->p++;
+            md_emit_on_text(st, plain_start, plain_src, (int)(mc->p - plain_start));
+            return 1;
+        }
+        mc->p++;
+        if (st->in_inline_code) fputs(mc->pal.code_style, st->out);
+        else { fputs(mc->pal.code_reset, st->out); streamer_reapply_styles(st); }
+        md_step_done(mc, plain_start, plain_src);
+        return 1;
+    }
+    if (st->in_inline_code) return 0;
+
+    int is_bold_tok = !strncmp(mc->p, "**", 2);
+    int is_ital_tok = !is_bold_tok &&
+        !(st->raw && st->at_line_start && (mc->end - mc->p >= 2) && mc->p[0] == '*' && mc->p[1] == ' ') &&
+        (*mc->p == '*' || (*mc->p == '_' && !(mc->p > mc->combined && isalnum((unsigned char)*(mc->p - 1)) &&
+                                              mc->p + 1 < mc->end && isalnum((unsigned char)*(mc->p + 1)))));
+    if (!st->raw && st->at_line_start && (mc->end - mc->p >= 2) && mc->p[0] == '*' && mc->p[1] == ' ') {
+        if (st->display_spec && !st->is_heading) {
+            spec_src_t cs = (spec_src_t)mc->combined_src[mc->p - mc->combined];
+            if (cs != mc->active_bg) {
+                md_close_active_bg(mc);
+                if (cs != SPEC_SRC_NONE) { fputs(streamer_spec_bg(cs, st->is_light, st->in_think), st->out); mc->active_bg = cs; }
+            }
+        }
+        mc->p += 2;
+        fputs("  • ", st->out);
+        st->col += 4;
+        st->at_line_start = 0;
+        md_step_done(mc, plain_start, plain_src);
+        return 1;
+    }
+    if (!is_bold_tok && !is_ital_tok) return 0;
+
+    int tlen = is_bold_tok ? 2 : 1;
+    int *flag = is_bold_tok ? &st->is_bold : &st->is_italic;
+    const char *on_s = is_bold_tok ? mc->pal.bold_style : mc->pal.italic_style;
+    const char *off_s = is_bold_tok ? mc->pal.bold_reset : mc->pal.italic_reset;
+    *flag = !*flag;
+    if (st->raw) {
+        if (*flag) fputs(on_s, st->out);
+        if (st->display_spec && !st->is_heading)
+            streamer_emit_raw_with_spec_bg(st, mc->p, mc->combined_src + (mc->p - mc->combined), tlen, st->in_think);
+        else
+            fwrite(mc->p, 1, (size_t)tlen, st->out);
+        st->col += tlen;
+        st->at_line_start = 0;
+        if (!*flag) {
+            if (is_bold_tok) md_close_active_bg(mc);
+            fputs(off_s, st->out);
+            if (is_bold_tok) streamer_reapply_styles(st);
+        }
+        mc->p += tlen;
+        md_emit_on_text(st, plain_start, plain_src, (int)(mc->p - plain_start));
+        return 1;
+    }
+    mc->p += tlen;
+    if (*flag) fputs(on_s, st->out);
+    else {
+        if (is_bold_tok) md_close_active_bg(mc);
+        fputs(off_s, st->out);
+        if (is_bold_tok) streamer_reapply_styles(st);
+    }
+    md_step_done(mc, plain_start, plain_src);
+    return 1;
+}
+
+static void md_emit_plain_char(md_chunk_ctx *mc, const char *plain_start, const uint8_t *plain_src, int allow_wrap) {
+    chat_streamer *st = mc->st;
+    if (allow_wrap && !st->raw && (*mc->p == ' ' || *mc->p == '\t')) {
+        const char *w = mc->p + 1;
+        int wlen = 0;
+        while (w < mc->end && *w != ' ' && *w != '\t' && *w != '\n' && *w != '*' && *w != '`') {
+            if ((*w & 0xc0) != 0x80) wlen++;
+            w++;
+        }
+        if (st->col > 0 && st->col + 1 + wlen > st->cols - 2) {
+            md_close_active_bg(mc);
+            streamer_newline(st);
+            st->at_line_start = 0;
+            mc->p++;
+            md_step_done(mc, plain_start, plain_src);
+            return;
+        }
+    }
+    if (allow_wrap && *mc->p == '\n') {
+        md_close_active_bg(mc);
+        mc->p++;
+        if (st->is_heading) {
+            if (st->raw) fputs(mc->pal.heading_reset, st->out);
+            else fputs(" " HEADING_RESET, st->out);
+            st->is_heading = 0;
+        }
+        streamer_newline(st);
+        md_step_done(mc, plain_start, plain_src);
+        return;
+    }
+    if (st->display_spec && !st->is_heading) {
+        spec_src_t cs = (spec_src_t)mc->combined_src[mc->p - mc->combined];
+        if (cs != mc->active_bg) {
+            md_close_active_bg(mc);
+            if (cs != SPEC_SRC_NONE) { fputs(streamer_spec_bg(cs, st->is_light, st->in_think), st->out); mc->active_bg = cs; }
+        }
+    } else {
+        md_close_active_bg(mc);
+    }
+    char c = *mc->p++;
+    int wrapped = 0;
+    if (st->raw && st->cols > 0 && st->col >= st->cols && ((unsigned char)c & 0xc0) != 0x80) {
+        st->col = 0;
+        wrapped = 1;
+    }
+    if (!st->raw && st->col >= st->cols - 2) {
+        md_close_active_bg(mc);
+        streamer_newline(st);
+        st->at_line_start = 0;
+    }
+    fputc(c, st->out);
+    if (wrapped && ((unsigned char)c & 0x80) == 0) fputs("\033[K", st->out);
+    if ((c & 0xc0) != 0x80) st->col++;
+    st->at_line_start = 0;
+    md_step_done(mc, plain_start, plain_src);
+}
+
 void streamer_render_text_chunk(chat_streamer *st, const char *raw_buf, const uint8_t *raw_src, int raw_len) {
     while (raw_len > 0) {
         char combined[1024];
@@ -924,389 +1271,51 @@ void streamer_render_text_chunk(chat_streamer *st, const char *raw_buf, const ui
         if (raw_src) raw_src += take;
         raw_len -= take;
 
-        const char *p = combined, *end = combined + len;
-        spec_src_t active_bg = SPEC_SRC_NONE;
-
-        #define CLOSE_ACTIVE_BG() do { \
-            if (active_bg != SPEC_SRC_NONE) { fputs("\033[49m", st->out); active_bg = SPEC_SRC_NONE; } \
-        } while (0)
-        #define STEP_DONE() do { \
-            md_emit_on_text(st, plain_start, plain_src, (int)(p - plain_start)); \
-            md_tail_record_step(st, plain_start, plain_src, (int)(p - plain_start)); \
-        } while (0)
-
-        while (p < end) {
+        md_chunk_ctx mc = { st, combined, combined + len, combined_src, combined, SPEC_SRC_NONE, {0} };
+        while (mc.p < mc.end) {
             if (st->just_finished_think && !st->raw && st->tty) {
-                while (p < end && (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')) {
-                    if (st->n_post_think_ws < (int)sizeof(st->post_think_ws)) {
-                        st->post_think_ws[st->n_post_think_ws++] = *p++;
-                    } else {
-                        streamer_flush_post_think_ws(st);
-                        break;
-                    }
+                while (mc.p < mc.end && (*mc.p == '\n' || *mc.p == '\r' || *mc.p == ' ' || *mc.p == '\t')) {
+                    if (st->n_post_think_ws < (int)sizeof(st->post_think_ws))
+                        st->post_think_ws[st->n_post_think_ws++] = *mc.p++;
+                    else { streamer_flush_post_think_ws(st); break; }
                 }
-                if (p >= end) break;
+                if (mc.p >= mc.end) break;
                 streamer_flush_post_think_ws(st);
             }
+            mc.pal = streamer_get_palette(st->is_light, st->in_think);
+            int hrc = md_try_heading(&mc);
+            if (hrc < 0) break;
+            if (hrc > 0) continue;
 
-            markdown_palette pal = streamer_get_palette(st->is_light, st->in_think);
+            const char *plain_start = mc.p;
+            const uint8_t *plain_src = combined_src + (mc.p - combined);
+            if (st->dim_literal && *mc.p != '\n') { md_emit_plain_char(&mc, plain_start, plain_src, 0); continue; }
 
-            if (st->at_line_start && !st->in_code_block) {
-                const char *sp = p;
-                while (sp < end && (*sp == ' ' || *sp == '\t') && (sp - p) < 4) sp++;
-                if (sp < end && *sp == '#') {
-                    const char *hp = sp;
-                    while (hp < end && *hp == '#') hp++;
-                    if (hp == end && (end - sp) <= 6) {
-                        while (p < end && st->n_pending < (int)sizeof(st->pending) - 1) {
-                            st->pending_src[st->n_pending] = combined_src[p - combined];
-                            st->pending[st->n_pending++] = *p++;
-                        }
-                        break;
-                    }
-                    if (hp < end && *hp == ' ') {
-                        CLOSE_ACTIVE_BG();
-                        if (st->raw) {
-                            while (p < sp) { fputc(*p++, st->out); st->col++; }
-                            st->is_heading = 1;
-                            fputs(pal.heading_style, st->out);
-                            int hlen = (int)((hp + 1) - p);
-                            fwrite(p, 1, (size_t)hlen, st->out);
-                            st->col += hlen;
-                            st->at_line_start = 0;
-                            p = hp + 1;
-                            continue;
-                        }
-                        if (sp > p) md_tail_record_step(st, p, combined_src + (p - combined), (int)(sp - p));
-                        p = sp;
-                        st->is_heading = 1;
-                        fputs(pal.heading_style, st->out);
-                        fputc(' ', st->out);
-                        st->col += 1;
-                        st->at_line_start = 0;
-                        continue;
-                    }
-                }
-            }
+            int mrc = md_try_math(&mc, plain_start, plain_src);
+            if (mrc < 0) break;
+            if (mrc == 1) continue;
+            if (mrc == 2) { md_emit_plain_char(&mc, plain_start, plain_src, 0); continue; }
 
-            const char *plain_start = p;
-            const uint8_t *plain_src = combined_src + (p - combined);
-
-            if (st->dim_literal && *p != '\n') goto emit_character;
-
-            if (st->preserve_math && !st->in_code_block && !st->in_inline_code && !st->in_think) {
-                int escaped = st->math_escape;
-                st->math_escape = (*p == '\\' && !escaped);
-                if (*p == '$' && !escaped) {
-                    if (p + 1 == end && !st->n_pending) {
-                        st->pending_src[0] = combined_src[p - combined];
-                        st->pending[0] = *p;
-                        st->n_pending = 1;
-                        break;
-                    }
-                    int delimiter = p[1] == '$' ? 2 : 1;
-                    if (!st->math_delimiter || st->math_delimiter == delimiter)
-                        st->math_delimiter = st->math_delimiter ? 0 : delimiter;
-                    if (!st->raw && st->col + delimiter > st->cols - 2) streamer_newline(st);
-                    fwrite(p, 1, (size_t)delimiter, st->out);
-                    st->col += delimiter;
-                    st->at_line_start = 0;
-                    p += delimiter;
-                    STEP_DONE();
-                    continue;
-                }
-                if (*p == '\n' && st->math_delimiter == 1) st->math_delimiter = 0;
-                if (st->math_delimiter && *p != '\n') goto emit_character;
-            }
-
-            if (p == end - 1 && (*p == '*' || *p == '_' || *p == '`')) {
-                st->pending_src[st->n_pending] = combined_src[p - combined];
-                st->pending[st->n_pending++] = *p++;
+            if ((mc.p == mc.end - 1 && (*mc.p == '*' || *mc.p == '_' || *mc.p == '`')) ||
+                (mc.p == mc.end - 2 && mc.p[0] == '`' && mc.p[1] == '`')) {
+                md_push_pending(&mc);
                 break;
             }
-            if (p == end - 2 && (*p == '`' && p[1] == '`')) {
-                st->pending[0] = p[0]; st->pending[1] = p[1];
-                st->pending_src[0] = combined_src[p - combined];
-                st->pending_src[1] = combined_src[p - combined + 1];
-                st->n_pending = 2;
-                p += 2;
-                break;
-            }
+            int frc = md_try_code_fence(&mc, plain_start, plain_src);
+            if (frc < 0) break;
+            if (frc > 0) continue;
 
-            if (!st->in_code_block && !strncmp(p, "```", 3)) {
-                const char *nl = memchr(p + 3, '\n', (size_t)(end - (p + 3)));
-                if (!nl) {
-                    while (p < end && st->n_pending < (int)sizeof(st->pending) - 1) {
-                        st->pending_src[st->n_pending] = combined_src[p - combined];
-                        st->pending[st->n_pending++] = *p++;
-                    }
-                    break;
-                }
-                CLOSE_ACTIVE_BG();
-                if (st->raw) {
-                    int fence_len = (int)(nl - p);
-                    fputs(pal.code_style, st->out);
-                    fputs("\033[2m", st->out);
-                    for (int k = 0; k < fence_len; k++) {
-                        if (st->display_spec) {
-                            spec_src_t cs = (spec_src_t)combined_src[(p - combined) + k];
-                            streamer_update_code_spec_bg(st->out, cs, &active_bg, st->is_light, st->in_think, pal.code_style);
-                        }
-                        fputc(p[k], st->out);
-                        if ((p[k] & 0xc0) != 0x80) st->col++;
-                    }
-                    active_bg = SPEC_SRC_NONE;
-                    fputs("\033[22m", st->out);
-                    fputs(pal.code_reset, st->out);
-                    streamer_newline(st);
-                    p = nl + 1;
-                    st->in_code_block = 1; st->code_line_start = 1; st->is_first_code_line = 0;
-                    md_emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
-                    continue;
-                }
-                int lang_len = (int)(nl - (p + 3));
-                while (lang_len > 0 && isspace((unsigned char)p[3 + lang_len - 1])) lang_len--;
-                if (lang_len >= (int)sizeof(st->code_lang)) lang_len = (int)sizeof(st->code_lang) - 1;
-                memcpy(st->code_lang, p + 3, (size_t)lang_len);
-                st->code_lang[lang_len] = 0;
-                p = nl + 1;
-                if (st->col > 0) streamer_newline(st);
-                st->in_code_block = 1; st->code_line_start = 1; st->is_first_code_line = 0;
-                if (st->code_lang[0]) {
-                    fputs(pal.code_style, st->out);
-                    fprintf(st->out, "\033[2m %s \033[22m", st->code_lang);
-                    st->col = (int)strlen(st->code_lang) + 2;
-                    fputs("\033[K", st->out);
-                    fputs(pal.code_reset, st->out);
-                    streamer_newline(st);
-                    st->code_line_start = 1;
-                }
-                STEP_DONE();
-                continue;
-            }
-
-            if (st->in_code_block && !strncmp(p, "```", 3)) {
-                if (st->raw) {
-                    const char *nl = memchr(p + 3, '\n', (size_t)(end - (p + 3)));
-                    const char *fence_end = nl ? nl : end;
-                    int fence_len = (int)(fence_end - p);
-                    if (st->code_line_start) { fputs(pal.code_style, st->out); st->code_line_start = 0; }
-                    fputs("\033[2m", st->out);
-                    for (int k = 0; k < fence_len; k++) {
-                        if (st->display_spec) {
-                            spec_src_t cs = (spec_src_t)combined_src[(p - combined) + k];
-                            streamer_update_code_spec_bg(st->out, cs, &active_bg, st->is_light, st->in_think, pal.code_style);
-                        }
-                        fputc(p[k], st->out);
-                        if ((p[k] & 0xc0) != 0x80) st->col++;
-                    }
-                    active_bg = SPEC_SRC_NONE;
-                    fputs("\033[22m", st->out);
-                    fputs(pal.code_reset, st->out);
-                    st->in_code_block = 0; st->code_line_start = 0; st->is_first_code_line = 0; st->code_lang[0] = 0;
-                    p = fence_end;
-                    if (nl) { p++; streamer_newline(st); }
-                    else { st->at_line_start = 0; streamer_reapply_styles(st); }
-                    md_emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
-                    continue;
-                }
-                p += 3;
-                while (p < end && *p != '\n') p++;
-                if (p < end && *p == '\n') p++;
-                if (st->col > 0) {
-                    if (st->code_line_start || active_bg != SPEC_SRC_NONE) { fputs(pal.code_style, st->out); active_bg = SPEC_SRC_NONE; }
-                    fputs("\033[K", st->out);
-                    fputs(pal.code_reset, st->out);
-                    streamer_newline(st);
-                } else {
-                    CLOSE_ACTIVE_BG();
-                }
-                st->in_code_block = 0; st->code_line_start = 0; st->is_first_code_line = 0; st->code_lang[0] = 0;
-                STEP_DONE();
-                continue;
-            }
-
-            if (*p == '`' && !st->in_code_block) {
-                if (!st->in_inline_code) CLOSE_ACTIVE_BG();
-                else active_bg = SPEC_SRC_NONE;
-                st->in_inline_code = !st->in_inline_code;
-                if (st->raw) {
-                    if (st->in_inline_code) fputs(pal.code_style, st->out);
-                    if (st->display_spec) {
-                        streamer_update_code_spec_bg(st->out, (spec_src_t)combined_src[p - combined],
-                                                     &active_bg, st->is_light, st->in_think, pal.code_style);
-                    }
-                    fputc('`', st->out);
-                    st->col++; st->at_line_start = 0;
-                    if (!st->in_inline_code) { active_bg = SPEC_SRC_NONE; fputs(pal.code_reset, st->out); streamer_reapply_styles(st); }
-                    p++;
-                    md_emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
-                    continue;
-                }
-                p++;
-                if (st->in_inline_code) fputs(pal.code_style, st->out);
-                else { fputs(pal.code_reset, st->out); streamer_reapply_styles(st); }
-                STEP_DONE();
-                continue;
-            }
-
-            if (st->in_code_block || st->in_inline_code) {
-                int is_blk = st->in_code_block;
-                if (is_blk && st->code_line_start) {
-                    fputs(pal.code_style, st->out);
-                    if (!st->raw) st->col = 0;
-                    st->code_line_start = 0;
-                    active_bg = SPEC_SRC_NONE;
-                }
-                char c = *p++;
-                if (c == '\n') {
-                    if (is_blk && active_bg != SPEC_SRC_NONE) fputs(pal.code_style, st->out);
-                    active_bg = SPEC_SRC_NONE;
-                    if (is_blk && !st->raw) fputs("\033[K", st->out);
-                    fputs(pal.code_reset, st->out);
-                    streamer_newline(st);
-                    if (is_blk) { st->code_line_start = 1; st->at_line_start = 1; }
-                } else {
-                    int wrap_lim = is_blk ? (st->cols - 1) : (st->cols - 2);
-                    if (!st->raw && st->col >= wrap_lim) {
-                        active_bg = SPEC_SRC_NONE;
-                        if (is_blk) fputs("\033[K", st->out);
-                        fputs(pal.code_reset, st->out);
-                        streamer_newline(st);
-                        fputs(pal.code_style, st->out);
-                        if (is_blk) { st->col = 0; st->is_first_code_line = 0; }
-                    }
-                    spec_src_t cs = st->display_spec ? (spec_src_t)combined_src[(p - 1) - combined] : SPEC_SRC_NONE;
-                    streamer_update_code_spec_bg(st->out, cs, &active_bg, st->is_light, st->in_think, pal.code_style);
-                    fputc(c, st->out);
-                    if ((c & 0xc0) != 0x80) st->col++;
-                    st->at_line_start = 0;
-                }
-                STEP_DONE();
-                continue;
-            }
-
-            int is_bold_tok = !strncmp(p, "**", 2);
-            int is_ital_tok = !is_bold_tok &&
-                !(st->raw && st->at_line_start && (end - p >= 2) && p[0] == '*' && p[1] == ' ') &&
-                (*p == '*' || (*p == '_' && !(p > combined && isalnum((unsigned char)*(p - 1)) && p + 1 < end && isalnum((unsigned char)*(p + 1)))));
-            if (!st->raw && st->at_line_start && (end - p >= 2) && p[0] == '*' && p[1] == ' ') {
-                if (st->display_spec && !st->is_heading) {
-                    spec_src_t cs = (spec_src_t)combined_src[p - combined];
-                    if (cs != active_bg) {
-                        CLOSE_ACTIVE_BG();
-                        if (cs != SPEC_SRC_NONE) { fputs(streamer_spec_bg(cs, st->is_light, st->in_think), st->out); active_bg = cs; }
-                    }
-                }
-                p += 2;
-                fputs("  • ", st->out);
-                st->col += 4;
-                st->at_line_start = 0;
-                STEP_DONE();
-                continue;
-            }
-            if (is_bold_tok || is_ital_tok) {
-                int tlen = is_bold_tok ? 2 : 1;
-                int *flag = is_bold_tok ? &st->is_bold : &st->is_italic;
-                const char *on_s = is_bold_tok ? pal.bold_style : pal.italic_style;
-                const char *off_s = is_bold_tok ? pal.bold_reset : pal.italic_reset;
-                *flag = !*flag;
-                if (st->raw) {
-                    if (*flag) fputs(on_s, st->out);
-                    if (st->display_spec && !st->is_heading) {
-                        streamer_emit_raw_with_spec_bg(st, p, combined_src + (p - combined), tlen, st->in_think);
-                    } else {
-                        fwrite(p, 1, (size_t)tlen, st->out);
-                    }
-                    st->col += tlen;
-                    st->at_line_start = 0;
-                    if (!*flag) {
-                        if (is_bold_tok) CLOSE_ACTIVE_BG();
-                        fputs(off_s, st->out);
-                        if (is_bold_tok) streamer_reapply_styles(st);
-                    }
-                    p += tlen;
-                    md_emit_on_text(st, plain_start, plain_src, (int)(p - plain_start));
-                    continue;
-                }
-                p += tlen;
-                if (*flag) fputs(on_s, st->out);
-                else {
-                    if (is_bold_tok) CLOSE_ACTIVE_BG();
-                    fputs(off_s, st->out);
-                    if (is_bold_tok) streamer_reapply_styles(st);
-                }
-                STEP_DONE();
-                continue;
-            }
-
-            if (!st->raw && (*p == ' ' || *p == '\t')) {
-                const char *w = p + 1;
-                int wlen = 0;
-                while (w < end && *w != ' ' && *w != '\t' && *w != '\n' && *w != '*' && *w != '`') {
-                    if ((*w & 0xc0) != 0x80) wlen++;
-                    w++;
-                }
-                if (st->col > 0 && st->col + 1 + wlen > st->cols - 2) {
-                    CLOSE_ACTIVE_BG();
-                    streamer_newline(st);
-                    st->at_line_start = 0;
-                    p++;
-                    STEP_DONE();
-                    continue;
-                }
-            }
-
-            if (*p == '\n') {
-                CLOSE_ACTIVE_BG();
-                p++;
-                if (st->is_heading) {
-                    if (st->raw) fputs(pal.heading_reset, st->out);
-                    else fputs(" " HEADING_RESET, st->out);
-                    st->is_heading = 0;
-                }
-                streamer_newline(st);
-                STEP_DONE();
-                continue;
-            }
-
-            emit_character:
-            if (st->display_spec && !st->is_heading) {
-                spec_src_t cs = (spec_src_t)combined_src[p - combined];
-                if (cs != active_bg) {
-                    CLOSE_ACTIVE_BG();
-                    if (cs != SPEC_SRC_NONE) { fputs(streamer_spec_bg(cs, st->is_light, st->in_think), st->out); active_bg = cs; }
-                }
-            } else {
-                CLOSE_ACTIVE_BG();
-            }
-            char c = *p++;
-            int wrapped = 0;
-            if (st->raw && st->cols > 0 && st->col >= st->cols && ((unsigned char)c & 0xc0) != 0x80) {
-                st->col = 0;
-                wrapped = 1;
-            }
-            if (!st->raw && st->col >= st->cols - 2) {
-                CLOSE_ACTIVE_BG();
-                streamer_newline(st);
-                st->at_line_start = 0;
-            }
-            fputc(c, st->out);
-            if (wrapped && ((unsigned char)c & 0x80) == 0) fputs("\033[K", st->out);
-            if ((c & 0xc0) != 0x80) st->col++;
-            st->at_line_start = 0;
-            STEP_DONE();
+            if (!st->in_code_block && md_try_inline_style(&mc, plain_start, plain_src)) continue;
+            if (st->in_code_block || st->in_inline_code) { md_emit_code_char(&mc, plain_start, plain_src); continue; }
+            md_emit_plain_char(&mc, plain_start, plain_src, 1);
         }
-        if (active_bg != SPEC_SRC_NONE) {
+        if (mc.active_bg != SPEC_SRC_NONE) {
             if (st->in_code_block || st->in_inline_code) {
                 markdown_palette end_pal = streamer_get_palette(st->is_light, st->in_think);
                 fputs(end_pal.code_style, st->out);
             } else {
                 fputs("\033[49m", st->out);
             }
-            active_bg = SPEC_SRC_NONE;
         }
-        #undef CLOSE_ACTIVE_BG
-        #undef STEP_DONE
     }
 }

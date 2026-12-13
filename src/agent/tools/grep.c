@@ -12,11 +12,12 @@ typedef struct {
     int         count, max;
     char       *out;
     size_t      pos, cap;
+    lfm_vfs    *vfs;
 } grep_ctx;
 
 static void grep_file(const char *path, grep_ctx *gc) {
     if (gc->count >= gc->max) return;
-    vfs_entry *ve = vfs_find(path);
+    vfs_entry *ve = vfs_find(gc->vfs, path);
     FILE *f = NULL;
     if (ve) {
         if (ve->len == 0) return;
@@ -99,7 +100,7 @@ int exec_grep_files(const lfm_tools_ctx *ctx, const tool_call *call, char *out, 
     if (limit > 500) limit = 500;
     int include_ignored = tools_parse_bool_param(tool_get_param(call, "include_ignored", "false"));
 
-    grep_ctx gc = { NULL, pattern, 0, limit, out, 0, cap };
+    grep_ctx gc = { NULL, pattern, 0, limit, out, 0, cap, tools_ctx_vfs(ctx) };
     regex_t re;
     int is_re = (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) == 0);
     gc.re = is_re ? &re : NULL;
@@ -119,7 +120,7 @@ int exec_grep_files(const lfm_tools_ctx *ctx, const tool_call *call, char *out, 
     if (!did_git && !tools_aborted()) grep_walk(path, &gc, include_ignored);
 
     int vfs_n = 0;
-    vfs_entry *entries = vfs_entries(&vfs_n);
+    vfs_entry *entries = vfs_entries(tools_ctx_vfs(ctx), &vfs_n);
     for (int i = 0; i < vfs_n && gc.count < gc.max && !tools_aborted(); i++) {
         vfs_entry *ve = &entries[i];
         if (!ve->existed_on_disk && vfs_path_under_dir(ve->path, path)) {

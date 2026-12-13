@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
-#include "cmd_bench.h"
+#include "chat_ui.h"
 #include "streamer.h"
 #include "tools.h"
 #include <stdio.h>

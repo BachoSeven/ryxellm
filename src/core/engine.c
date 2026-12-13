@@ -224,6 +224,12 @@ lfm_engine *lfm_engine_create(const lfm_model *m, const lfm_engine_cfg *cfg) {
                                       : (!gpu_f16_env || *gpu_f16_env != '0');
         const char *ev_env = getenv("LFMX_GPU_EVENTS");
         e->gpu_events = (ev_env && *ev_env == '1') ? 1 : 0;
+        const char *q4_fuse_env = getenv("LFMX_QWEN4_SHARED_FUSION");
+        e->qwen4_shared_fusion = (q4_fuse_env && strcmp(q4_fuse_env, "1") == 0);
+        const char *q4_ht_env = getenv("LFMX_QWEN4_HEAD_TIMING");
+        e->qwen4_head_timing = (q4_ht_env && strcmp(q4_ht_env, "1") == 0);
+        const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
+        e->gdn_gpu = (!gdn_gpu_env || *gdn_gpu_env != '0');
     }
     if (m->repack_is_gpu && lfm_gpu_available() && (!m->had_block || (m->had_block <= 4096 && m->had_sign_is_gpu))) e->gpu = lfm_gpu_new();
     e->dot = quant_pick_q4_kernel(&e->kernel);
@@ -1115,12 +1121,11 @@ int run_chunk_default(fw_t *f, const int32_t *tok, const float *embd, float *log
     const gpu_act_mode mode = select_gpu_act_mode(f, &gpu_chunk, &gpu_layer_events);
     const lfm_gpu_act_ops *ops = &g_gpu_act_ops[mode];
     const int has_trace = (f->s && f->s->trace_cb != NULL);
-    const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
     gpu_act_state st = {
         .mode = mode, .ops = ops,
         .act_a = ops->is_f32 ? (void *)e->fa : (void *)e->ha,
         .sync = (mode != GPU_ACT_NONE),
-        .gdn_on_gpu = (!f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0')),
+        .gdn_on_gpu = (!f->conv_snaps && e->gdn_gpu),
         .pm = f->n > 1 ? 1 : 0,
         .pt = e->prof_on ? lfm_prof_now() : 0.0,
     };

@@ -1,4 +1,5 @@
 #include "chat_fmt.h"
+#include "tools.h"
 #include "gen_stream.h"
 #include "vendor/json.h"
 #include "check.h"
@@ -91,7 +92,7 @@ static void test_exec_read_file(void) {
     tool_call tc = {0};
     make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "1", "end_line", "5");
 
-    char out[4096] = {0};
+    char out[8192] = {0};
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strncmp(out, "1: ", 3) == 0);
     CHECK(strstr(out, "\n5: ") != NULL);
@@ -132,41 +133,41 @@ static void test_exec_read_file(void) {
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strncmp(out, "1: ", 3) == 0);
-    CHECK(strstr(out, "\n79: #endif") != NULL);
+    CHECK(strstr(out, "\n97: #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative start_line and end_line: last 5 lines (-5..-1) of 79-line src/agent/tools/tools.h -> lines 75..79 */
+    /* Negative start_line and end_line: last 5 lines (-5..-1) of 97-line src/agent/tools/tools.h -> lines 93..97 */
     make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-5", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "\n74:") == NULL);
-    CHECK(strncmp(out, "75: ", 4) == 0);
-    CHECK(strstr(out, "\n79: #endif") != NULL);
+    CHECK(strstr(out, "\n92:") == NULL);
+    CHECK(strncmp(out, "93: ", 4) == 0);
+    CHECK(strstr(out, "\n97: #endif") != NULL);
     CHECK(strstr(out, "total lines") == NULL);
 
-    /* Negative slice excluding last line (-5..-2) -> lines 75..78 with has_more notice */
+    /* Negative slice excluding last line (-5..-2) -> lines 93..96 with has_more notice */
     make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-5", "end_line", "-2");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strncmp(out, "75: ", 4) == 0);
-    CHECK(strstr(out, "\n78:") != NULL);
-    CHECK(strstr(out, "\n79:") == NULL);
-    CHECK(strstr(out, "lines 75-78 of 79") != NULL);
+    CHECK(strncmp(out, "93: ", 4) == 0);
+    CHECK(strstr(out, "\n96:") != NULL);
+    CHECK(strstr(out, "\n97:") == NULL);
+    CHECK(strstr(out, "lines 93-96 of 97") != NULL);
 
-    /* Negative start_line with omitted end_line (-4 -> 76..79) */
+    /* Negative start_line with omitted end_line (-4 -> 94..97) */
     make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-4", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "\n75:") == NULL);
-    CHECK(strncmp(out, "76: ", 4) == 0);
-    CHECK(strstr(out, "\n79: #endif") != NULL);
+    CHECK(strstr(out, "\n93:") == NULL);
+    CHECK(strncmp(out, "94: ", 4) == 0);
+    CHECK(strstr(out, "\n97: #endif") != NULL);
 
-    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..79) */
+    /* Negative start_line exceeding file length clamps to 1 (-100..-1 -> 1..97) */
     make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-100", "end_line", "-1");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strncmp(out, "1: ", 3) == 0);
-    CHECK(strstr(out, "\n79: #endif") != NULL);
+    CHECK(strstr(out, "\n97: #endif") != NULL);
 
     /* Inverted negative range (-2..-5 -> empty range) */
     make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", "start_line", "-2", "end_line", "-5");

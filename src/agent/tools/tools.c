@@ -15,17 +15,7 @@ int tools_aborted(void) {
     return g_tools_abort && *g_tools_abort;
 }
 
-static const char *READ_TOOLS_SCHEMA =
-"<tools>\n"
-"{\"name\":\"read\",\"description\":\"Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)\"}},\"required\":[\"path\"]}}\n"
-"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative base directory (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative directory or file path (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"</tools>";
-
-static const char *READ_TOOLS_SCHEMA_GEMMA4 =
-"<|tool>declaration:read{description:<|\"|>Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.<|\"|>,parameters:{properties:{path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>},offset:{description:<|\"|>First line to read, 1-based (default 1)<|\"|>,type:<|\"|>INTEGER<|\"|>},limit:{description:<|\"|>Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:glob_files{description:<|\"|>Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum number of files to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Relative base directory (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Glob pattern to match file paths<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:grep_files{description:<|\"|>Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum matches to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Relative directory or file path (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Search pattern or regular expression (e.g. '^#+' for markdown headers)<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+/* Tool schemas are generated from g_tool_schemas[] below. */
 
 static const char *QWEN35_TOOLS_HDR =
 "# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
@@ -44,46 +34,171 @@ static const char *QWEN4_TOOLS_TAIL =
 "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
 "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
-static const char *READ_TOOLS_SCHEMA_INKLING2 =
-"["
-"{\"name\":\"read\",\"description\":\"Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)\"}},\"required\":[\"path\"]},\"type\":\"function\"}, "
-"{\"description\":\"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\",\"name\":\"glob_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum number of files to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Relative base directory (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob pattern to match file paths\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"description\":\"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\",\"name\":\"grep_files\",\"parameters\":{\"properties\":{\"include_ignored\":{\"description\":\"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Maximum matches to return (default 15)\",\"type\":\"integer\"},\"path\":{\"description\":\"Relative directory or file path (default: .)\",\"type\":\"string\"},\"pattern\":{\"description\":\"Search pattern or regular expression (e.g. '^#+' for markdown headers)\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}"
-"]";
+typedef enum { TPT_STRING = 0, TPT_INTEGER = 1, TPT_BOOLEAN = 2 } tool_param_type_t;
 
-static const char *WRITE_TOOL_CHATML_WRITE_FILE =
-"{\"name\": \"write_file\", \"description\": \"Create a file or replace its entire contents. Missing parent directories are created automatically.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Path relative to the current working directory\"}, \"content\": {\"type\": \"string\", \"description\": \"Full file content to write\"}}, \"required\": [\"path\", \"content\"]}}";
+typedef struct {
+    const char       *name;
+    tool_param_type_t type;
+    const char       *description;
+    int               required;
+} tool_param_def_t;
 
-static const char *WRITE_TOOL_CHATML_EDIT_FILE =
-"{\"name\":\"edit\",\"description\":\"Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace, including indentation. Use an empty string only to create a missing file.\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text or complete contents for a new file. Empty text deletes a match.\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace every match (default false; otherwise the match must be unique)\"}},\"required\":[\"path\",\"oldString\",\"newString\"]}}\n";
+typedef struct {
+    const char             *name;
+    int                     group_flag;
+    const char             *description;
+    const tool_param_def_t *params;
+    int                     n_params;
+} tool_schema_def_t;
 
-static const char *WRITE_TOOL_GEMMA4 =
-"<|tool>declaration:write_file{description:<|\"|>Create a file or replace its entire contents. Missing parent directories are created automatically.<|\"|>,parameters:{properties:{content:{description:<|\"|>Full file content to write<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>content<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:edit{description:<|\"|>Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.<|\"|>,parameters:{properties:{path:{description:<|\"|>Path relative to the current working directory<|\"|>,type:<|\"|>STRING<|\"|>},oldString:{description:<|\"|>Exact text to replace, including indentation. Use an empty string only to create a missing file.<|\"|>,type:<|\"|>STRING<|\"|>},newString:{description:<|\"|>Replacement text or complete contents for a new file. Empty text deletes a match.<|\"|>,type:<|\"|>STRING<|\"|>},replaceAll:{description:<|\"|>Replace every match (default false; otherwise the match must be unique)<|\"|>,type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>path<|\"|>,<|\"|>oldString<|\"|>,<|\"|>newString<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+static const tool_param_def_t PARAMS_READ[] = {
+    { "path",   TPT_STRING,  "Path relative to the current working directory", 1 },
+    { "offset", TPT_INTEGER, "First line to read, 1-based (default 1)", 0 },
+    { "limit",  TPT_INTEGER, "Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)", 0 },
+};
+static const tool_param_def_t PARAMS_GLOB[] = {
+    { "pattern",         TPT_STRING,  "Glob pattern to match file paths", 1 },
+    { "path",            TPT_STRING,  "Relative base directory (default: .)", 0 },
+    { "limit",           TPT_INTEGER, "Maximum number of files to return (default 15)", 0 },
+    { "include_ignored", TPT_BOOLEAN, "If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.", 0 },
+};
+static const tool_param_def_t PARAMS_GREP[] = {
+    { "pattern",         TPT_STRING,  "Search pattern or regular expression (e.g. '^#+' for markdown headers)", 1 },
+    { "path",            TPT_STRING,  "Relative directory or file path (default: .)", 0 },
+    { "limit",           TPT_INTEGER, "Maximum matches to return (default 15)", 0 },
+    { "include_ignored", TPT_BOOLEAN, "If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.", 0 },
+};
+static const tool_param_def_t PARAMS_WRITE[] = {
+    { "path",    TPT_STRING, "Path relative to the current working directory", 1 },
+    { "content", TPT_STRING, "Full file content to write", 1 },
+};
+static const tool_param_def_t PARAMS_EDIT[] = {
+    { "path",       TPT_STRING,  "Path relative to the current working directory", 1 },
+    { "oldString",  TPT_STRING,  "Exact text to replace, including indentation. Use an empty string only to create a missing file.", 1 },
+    { "newString",  TPT_STRING,  "Replacement text or complete contents for a new file. Empty text deletes a match.", 1 },
+    { "replaceAll", TPT_BOOLEAN, "Replace every match (default false; otherwise the match must be unique)", 0 },
+};
+static const tool_param_def_t PARAMS_MEM_CKPT[] = {
+    { "name", TPT_STRING, "Checkpoint name (no spaces, e.g. 'plan/v1')", 1 },
+    { "note", TPT_STRING, "Optional short label", 0 },
+};
+static const tool_param_def_t PARAMS_REWIND[] = {
+    { "target", TPT_STRING, "Ancestor node ID (e.g. '0' for full compaction, '1', '10-2.1') or checkpoint name", 1 },
+    { "note",   TPT_STRING, "Concise note passed to the new branch (facts, results, or reason)", 0 },
+};
+static const tool_param_def_t PARAMS_MEM_READ[] = {
+    { "path",        TPT_STRING,  "'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')", 1 },
+    { "start",       TPT_INTEGER, "1-based turn index (default 1; negative counts from end)", 0 },
+    { "count",       TPT_INTEGER, "Turns to return (default 2, max 10)", 0 },
+    { "parts",       TPT_STRING,  "Comma list: user,think,answer,tools,tool_results,all (default 'user,answer')", 0 },
+    { "max_chars",   TPT_INTEGER, "Max chars (default 1200, range 100..4000)", 0 },
+    { "char_offset", TPT_INTEGER, "Char offset for pagination (default 0)", 0 },
+};
+static const tool_param_def_t PARAMS_MEM_GREP[] = {
+    { "pattern",       TPT_STRING,  "POSIX extended regex", 1 },
+    { "scope",         TPT_STRING,  "'all' (default), 'active', 'abandoned', or node/checkpoint subtree", 0 },
+    { "parts",         TPT_STRING,  "Parts to search (default 'user,answer,think')", 0 },
+    { "limit",         TPT_INTEGER, "Max matches (default 10, max 25)", 0 },
+    { "context_chars", TPT_INTEGER, "Snippet length (default 120, range 40..400)", 0 },
+    { "ignore_case",   TPT_BOOLEAN, "Case-insensitive (default false)", 0 },
+};
 
-static const char *WRITE_TOOL_INKLING2 =
-"{\"description\":\"Create a file or replace its entire contents. Missing parent directories are created automatically.\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Path relative to the current working directory\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"name\":\"edit\",\"description\":\"Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"oldString\":{\"type\":\"string\",\"description\":\"Exact text to replace, including indentation. Use an empty string only to create a missing file.\"},\"newString\":{\"type\":\"string\",\"description\":\"Replacement text or complete contents for a new file. Empty text deletes a match.\"},\"replaceAll\":{\"type\":\"boolean\",\"description\":\"Replace every match (default false; otherwise the match must be unique)\"}},\"required\":[\"path\",\"oldString\",\"newString\"]},\"type\":\"function\"}";
+static const tool_schema_def_t g_tool_schemas[] = {
+    { "read",           LFM_TOOLS_READ,    "Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.", PARAMS_READ, sizeof(PARAMS_READ)/sizeof(PARAMS_READ[0]) },
+    { "glob_files",     LFM_TOOLS_READ,    "Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.", PARAMS_GLOB, sizeof(PARAMS_GLOB)/sizeof(PARAMS_GLOB[0]) },
+    { "grep_files",     LFM_TOOLS_READ,    "Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.", PARAMS_GREP, sizeof(PARAMS_GREP)/sizeof(PARAMS_GREP[0]) },
+    { "write_file",     LFM_TOOLS_WRITE,   "Create a file or replace its entire contents. Missing parent directories are created automatically.", PARAMS_WRITE, sizeof(PARAMS_WRITE)/sizeof(PARAMS_WRITE[0]) },
+    { "edit",           LFM_TOOLS_WRITE,   "Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.", PARAMS_EDIT, sizeof(PARAMS_EDIT)/sizeof(PARAMS_EDIT[0]) },
+    { "mem_checkpoint", LFM_TOOLS_MEMTREE, "Save a named checkpoint at the current node (e.g. 'solve/tries').", PARAMS_MEM_CKPT, sizeof(PARAMS_MEM_CKPT)/sizeof(PARAMS_MEM_CKPT[0]) },
+    { "rewind",         LFM_TOOLS_MEMTREE, "Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.", PARAMS_REWIND, sizeof(PARAMS_REWIND)/sizeof(PARAMS_REWIND[0]) },
+    { "mem_read",       LFM_TOOLS_MEMTREE, "Show the tree outline or read turns from any branch in small chunks.", PARAMS_MEM_READ, sizeof(PARAMS_MEM_READ)/sizeof(PARAMS_MEM_READ[0]) },
+    { "mem_grep",       LFM_TOOLS_MEMTREE, "Regex search across active and abandoned branches.", PARAMS_MEM_GREP, sizeof(PARAMS_MEM_GREP)/sizeof(PARAMS_MEM_GREP[0]) },
+};
 
-static const char *MEMTREE_TOOLS_CHATML =
-"{\"name\": \"mem_checkpoint\", \"description\": \"Save a named checkpoint at the current node (e.g. 'solve/tries').\", \"parameters\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"Checkpoint name (no spaces, e.g. 'plan/v1')\"}, \"note\": {\"type\": \"string\", \"description\": \"Optional short label\"}}, \"required\": [\"name\"]}}\n"
-"{\"name\": \"rewind\", \"description\": \"Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"target\": {\"type\": \"string\", \"description\": \"Ancestor node ID (e.g. '0' for full compaction, '1', '10-2.1') or checkpoint name\"}, \"note\": {\"type\": \"string\", \"description\": \"Concise note passed to the new branch (facts, results, or reason)\"}}, \"required\": [\"target\"]}}\n"
-"{\"name\": \"mem_read\", \"description\": \"Show the tree outline or read turns from any branch in small chunks.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')\"}, \"start\": {\"type\": \"integer\", \"description\": \"1-based turn index (default 1; negative counts from end)\"}, \"count\": {\"type\": \"integer\", \"description\": \"Turns to return (default 2, max 10)\"}, \"parts\": {\"type\": \"string\", \"description\": \"Comma list: user,think,answer,tools,tool_results,all (default 'user,answer')\"}, \"max_chars\": {\"type\": \"integer\", \"description\": \"Max chars (default 1200, range 100..4000)\"}, \"char_offset\": {\"type\": \"integer\", \"description\": \"Char offset for pagination (default 0)\"}}, \"required\": [\"path\"]}}\n"
-"{\"name\": \"mem_grep\", \"description\": \"Regex search across active and abandoned branches.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"POSIX extended regex\"}, \"scope\": {\"type\": \"string\", \"description\": \"'all' (default), 'active', 'abandoned', or node/checkpoint subtree\"}, \"parts\": {\"type\": \"string\", \"description\": \"Parts to search (default 'user,answer,think')\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Max matches (default 10, max 25)\"}, \"context_chars\": {\"type\": \"integer\", \"description\": \"Snippet length (default 120, range 40..400)\"}, \"ignore_case\": {\"type\": \"boolean\", \"description\": \"Case-insensitive (default false)\"}}, \"required\": [\"pattern\"]}}";
+typedef struct { char *buf; size_t pos, cap; } schema_sb_t;
 
-static const char *MEMTREE_TOOLS_GEMMA4 =
-"<|tool>declaration:mem_checkpoint{description:<|\"|>Save a named checkpoint at the current node (e.g. 'solve/tries').<|\"|>,parameters:{properties:{name:{description:<|\"|>Checkpoint name (no spaces, e.g. 'plan/v1')<|\"|>,type:<|\"|>STRING<|\"|>},note:{description:<|\"|>Optional short label<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:rewind{description:<|\"|>Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.<|\"|>,parameters:{properties:{note:{description:<|\"|>Concise note passed to the new branch (facts, results, or reason)<|\"|>,type:<|\"|>STRING<|\"|>},target:{description:<|\"|>Ancestor node ID (e.g. '0' for full compaction, '1', '10-2.1') or checkpoint name<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>target<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:mem_read{description:<|\"|>Show the tree outline or read turns from any branch in small chunks.<|\"|>,parameters:{properties:{char_offset:{description:<|\"|>Char offset for pagination (default 0)<|\"|>,type:<|\"|>INTEGER<|\"|>},count:{description:<|\"|>Turns to return (default 2, max 10)<|\"|>,type:<|\"|>INTEGER<|\"|>},max_chars:{description:<|\"|>Max chars (default 1200, range 100..4000)<|\"|>,type:<|\"|>INTEGER<|\"|>},parts:{description:<|\"|>Comma list: user,think,answer,tools,tool_results,all (default 'user,answer')<|\"|>,type:<|\"|>STRING<|\"|>},path:{description:<|\"|>'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')<|\"|>,type:<|\"|>STRING<|\"|>},start:{description:<|\"|>1-based turn index (default 1; negative counts from end)<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
-"<|tool>declaration:mem_grep{description:<|\"|>Regex search across active and abandoned branches.<|\"|>,parameters:{properties:{context_chars:{description:<|\"|>Snippet length (default 120, range 40..400)<|\"|>,type:<|\"|>INTEGER<|\"|>},ignore_case:{description:<|\"|>Case-insensitive (default false)<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Max matches (default 10, max 25)<|\"|>,type:<|\"|>INTEGER<|\"|>},parts:{description:<|\"|>Parts to search (default 'user,answer,think')<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>POSIX extended regex<|\"|>,type:<|\"|>STRING<|\"|>},scope:{description:<|\"|>'all' (default), 'active', 'abandoned', or node/checkpoint subtree<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
+static void sb_puts(schema_sb_t *sb, const char *s) {
+    size_t n = strlen(s);
+    if (sb->pos + 1 < sb->cap) {
+        size_t cp = n < (sb->cap - sb->pos - 1) ? n : (sb->cap - sb->pos - 1);
+        memcpy(sb->buf + sb->pos, s, cp);
+        sb->pos += cp;
+        sb->buf[sb->pos] = '\0';
+    }
+}
 
-static const char *MEMTREE_TOOLS_INKLING2 =
-"{\"description\":\"Save a named checkpoint at the current node (e.g. 'solve/tries').\",\"name\":\"mem_checkpoint\",\"parameters\":{\"properties\":{\"name\":{\"description\":\"Checkpoint name (no spaces, e.g. 'plan/v1')\",\"type\":\"string\"},\"note\":{\"description\":\"Optional short label\",\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"description\":\"Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.\",\"name\":\"rewind\",\"parameters\":{\"properties\":{\"note\":{\"description\":\"Concise note passed to the new branch (facts, results, or reason)\",\"type\":\"string\"},\"target\":{\"description\":\"Ancestor node ID (e.g. '0' for full compaction, '1', '10-2.1') or checkpoint name\",\"type\":\"string\"}},\"required\":[\"target\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"description\":\"Show the tree outline or read turns from any branch in small chunks.\",\"name\":\"mem_read\",\"parameters\":{\"properties\":{\"char_offset\":{\"description\":\"Char offset for pagination (default 0)\",\"type\":\"integer\"},\"count\":{\"description\":\"Turns to return (default 2, max 10)\",\"type\":\"integer\"},\"max_chars\":{\"description\":\"Max chars (default 1200, range 100..4000)\",\"type\":\"integer\"},\"parts\":{\"description\":\"Comma list: user,think,answer,tools,tool_results,all (default 'user,answer')\",\"type\":\"string\"},\"path\":{\"description\":\"'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')\",\"type\":\"string\"},\"start\":{\"description\":\"1-based turn index (default 1; negative counts from end)\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},"
-"{\"description\":\"Regex search across active and abandoned branches.\",\"name\":\"mem_grep\",\"parameters\":{\"properties\":{\"context_chars\":{\"description\":\"Snippet length (default 120, range 40..400)\",\"type\":\"integer\"},\"ignore_case\":{\"description\":\"Case-insensitive (default false)\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 10, max 25)\",\"type\":\"integer\"},\"parts\":{\"description\":\"Parts to search (default 'user,answer,think')\",\"type\":\"string\"},\"pattern\":{\"description\":\"POSIX extended regex\",\"type\":\"string\"},\"scope\":{\"description\":\"'all' (default), 'active', 'abandoned', or node/checkpoint subtree\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}";
+static void sb_put_json_str(schema_sb_t *sb, const char *s) {
+    sb_puts(sb, "\"");
+    for (const char *p = s; *p; p++) {
+        char tmp[3] = { '\\', *p, 0 };
+        if (*p == '"' || *p == '\\') sb_puts(sb, tmp);
+        else { char c[2] = { *p, 0 }; sb_puts(sb, c); }
+    }
+    sb_puts(sb, "\"");
+}
 
-static lfm_tools_ctx g_default_ctx = { LFM_TOOLS_READ, NULL };
+static const char *param_type_str(tool_param_type_t t, int upper) {
+    if (t == TPT_INTEGER) return upper ? "INTEGER" : "integer";
+    if (t == TPT_BOOLEAN) return upper ? "BOOLEAN" : "boolean";
+    return upper ? "STRING" : "string";
+}
+
+static void emit_tool_json(schema_sb_t *sb, const tool_schema_def_t *t, int inkling2) {
+    sb_puts(sb, "{\"name\":");
+    sb_put_json_str(sb, t->name);
+    sb_puts(sb, ",\"description\":");
+    sb_put_json_str(sb, t->description);
+    sb_puts(sb, ",\"parameters\":{\"type\":\"object\",\"properties\":{");
+    for (int i = 0; i < t->n_params; i++) {
+        if (i > 0) sb_puts(sb, ",");
+        sb_put_json_str(sb, t->params[i].name);
+        sb_puts(sb, ":{\"type\":\"");
+        sb_puts(sb, param_type_str(t->params[i].type, 0));
+        sb_puts(sb, "\",\"description\":");
+        sb_put_json_str(sb, t->params[i].description);
+        sb_puts(sb, "}");
+    }
+    sb_puts(sb, "},\"required\":[");
+    int req_n = 0;
+    for (int i = 0; i < t->n_params; i++) {
+        if (!t->params[i].required) continue;
+        if (req_n++ > 0) sb_puts(sb, ",");
+        sb_put_json_str(sb, t->params[i].name);
+    }
+    sb_puts(sb, inkling2 ? "]},\"type\":\"function\"}" : "]}}");
+}
+
+static void emit_tool_gemma4(schema_sb_t *sb, const tool_schema_def_t *t) {
+    sb_puts(sb, "<|tool>declaration:");
+    sb_puts(sb, t->name);
+    sb_puts(sb, "{description:<|\"|>");
+    sb_puts(sb, t->description);
+    sb_puts(sb, "<|\"|>,parameters:{properties:{");
+    for (int i = 0; i < t->n_params; i++) {
+        if (i > 0) sb_puts(sb, ",");
+        sb_puts(sb, t->params[i].name);
+        sb_puts(sb, ":{description:<|\"|>");
+        sb_puts(sb, t->params[i].description);
+        sb_puts(sb, "<|\"|>,type:<|\"|>");
+        sb_puts(sb, param_type_str(t->params[i].type, 1));
+        sb_puts(sb, "<|\"|>");
+        sb_puts(sb, "}");
+    }
+    sb_puts(sb, "},required:[");
+    int req_n = 0;
+    for (int i = 0; i < t->n_params; i++) {
+        if (!t->params[i].required) continue;
+        if (req_n++ > 0) sb_puts(sb, ",");
+        sb_puts(sb, "<|\"|>");
+        sb_puts(sb, t->params[i].name);
+        sb_puts(sb, "<|\"|>");
+    }
+    sb_puts(sb, "],type:<|\"|>");
+    sb_puts(sb, "OBJECT<|\"|>");
+    sb_puts(sb, "}}<tool|>");
+}
+
+static lfm_tools_ctx g_default_ctx = { LFM_TOOLS_READ, NULL, NULL };
 static char g_schema_buf[32768];
 
 void tools_set_flags(int flags) {
@@ -141,7 +256,7 @@ const char *tools_memtree_sys_guide(void) {
 }
 
 const char *tools_read_schema(void) {
-    return READ_TOOLS_SCHEMA;
+    return tools_schema_for_style(LFM_CHAT_CHATML, LFM_TOOLS_READ);
 }
 
 const char *tools_file_path_guide(int flags) {
@@ -152,46 +267,27 @@ const char *tools_file_path_guide(int flags) {
 
 const char *tools_schema_for_style(lfm_chat_style style, int flags) {
     if (flags == 0) return "";
-    if (flags == LFM_TOOLS_READ) {
-        if (style == LFM_CHAT_GEMMA4) return READ_TOOLS_SCHEMA_GEMMA4;
-        if (style == LFM_CHAT_INKLING2) return READ_TOOLS_SCHEMA_INKLING2;
-        if (style == LFM_CHAT_CHATML) return READ_TOOLS_SCHEMA;
-    }
-
-    int has_r = (flags & LFM_TOOLS_READ) != 0;
-    int has_w = (flags & LFM_TOOLS_WRITE) != 0;
-    int has_m = (flags & LFM_TOOLS_MEMTREE) != 0;
-    size_t pos = 0, cap = sizeof(g_schema_buf);
+    schema_sb_t sb = { g_schema_buf, 0, sizeof(g_schema_buf) };
     g_schema_buf[0] = '\0';
+    const int n_tools = (int)(sizeof(g_tool_schemas) / sizeof(g_tool_schemas[0]));
 
     if (style == LFM_CHAT_GEMMA4) {
-        if (has_r) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", READ_TOOLS_SCHEMA_GEMMA4);
-        if (has_w) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", WRITE_TOOL_GEMMA4);
-        if (has_m) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", MEMTREE_TOOLS_GEMMA4);
+        for (int i = 0; i < n_tools; i++)
+            if (flags & g_tool_schemas[i].group_flag)
+                emit_tool_gemma4(&sb, &g_tool_schemas[i]);
         return g_schema_buf;
     }
 
     if (style == LFM_CHAT_INKLING2) {
-        int need_comma = 0;
-        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "[");
-        if (has_r) {
-            size_t rlen = strlen(READ_TOOLS_SCHEMA_INKLING2);
-            if (rlen >= 2) {
-                pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                         "%.*s", (int)(rlen - 2), READ_TOOLS_SCHEMA_INKLING2 + 1);
-                need_comma = 1;
-            }
+        sb_puts(&sb, "[");
+        int first = 1;
+        for (int i = 0; i < n_tools; i++) {
+            if (!(flags & g_tool_schemas[i].group_flag)) continue;
+            if (!first) sb_puts(&sb, ",");
+            emit_tool_json(&sb, &g_tool_schemas[i], 1);
+            first = 0;
         }
-        if (has_w) {
-            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s%s",
-                                    need_comma ? "," : "", WRITE_TOOL_INKLING2);
-            need_comma = 1;
-        }
-        if (has_m) {
-            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s%s",
-                                    need_comma ? "," : "", MEMTREE_TOOLS_INKLING2);
-        }
-        snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "]");
+        sb_puts(&sb, "]");
         return g_schema_buf;
     }
 
@@ -199,24 +295,13 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
                     : (style == LFM_CHAT_QWEN35) ? QWEN35_TOOLS_HDR : "<tools>\n";
     const char *tail = (style == LFM_CHAT_QWEN4) ? QWEN4_TOOLS_TAIL
                      : (style == LFM_CHAT_QWEN35) ? QWEN35_TOOLS_TAIL : "</tools>";
-    pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", hdr);
-    if (has_r) {
-        const char *inner = READ_TOOLS_SCHEMA + 8;
-        const char *end = strstr(inner, "</tools>");
-        if (end) {
-            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                    "%.*s", (int)(end - inner), inner);
-        }
+    sb_puts(&sb, hdr);
+    for (int i = 0; i < n_tools; i++) {
+        if (!(flags & g_tool_schemas[i].group_flag)) continue;
+        emit_tool_json(&sb, &g_tool_schemas[i], 0);
+        sb_puts(&sb, "\n");
     }
-    if (has_w) {
-        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
-    }
-    if (has_m) {
-        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                "%s\n", MEMTREE_TOOLS_CHATML);
-    }
-    snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", tail);
+    sb_puts(&sb, tail);
     return g_schema_buf;
 }
 

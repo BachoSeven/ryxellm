@@ -2,7 +2,6 @@
 #ifndef LFMX_CHAT_FMT_H
 #define LFMX_CHAT_FMT_H
 #include <stddef.h>
-#include "tools.h"
 
 typedef enum {
     LFM_CHAT_CHATML = 0,
@@ -43,16 +42,5 @@ const char *lfm_qwen4_effort_marker(const char *effort);
 int  lfm_utf8_complete(const char *s, int len);
 
 void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt);
-const char *tools_read_schema_for_style(lfm_chat_style style);
-const char *tools_schema_for_style(lfm_chat_style style, int flags);
-const char *tools_file_path_guide(int flags);
-const char *memtree_forced_rewind_call_prefix(lfm_chat_style style);
-
-/* Convert a Gemma-4 tool-call DSL snippet ("call:fn{...}" optionally wrapped in
- * <|tool_call>...<tool_call|>) into function name and JSON object arguments string.
- * Returns 1 on success, 0 otherwise. */
-int tools_gemma4_call_to_json(const char *body, size_t body_len,
-                              char *name_out, size_t name_cap,
-                              char *json_out, size_t json_cap);
 
 #endif

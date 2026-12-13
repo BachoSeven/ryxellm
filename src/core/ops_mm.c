@@ -917,8 +917,7 @@ void ops_head(fw_t *f, float *logits) {
         !norm_w && !f->head_w && !f->head_qm && !qm->had_block && f->c->final_logit_softcap <= 0.0f &&
         lfm_engine_gpu_active(e) && e->hq_is_gpu && qm->qs && qm->d && qm->in == E && E % 256 == 0 &&
         qm->out == f->c->n_vocab && reserve_gpu_head_logits(e, (size_t)qm->out)) {
-        const char *timing = getenv("LFMX_QWEN4_HEAD_TIMING");
-        const int timed = timing && strcmp(timing, "1") == 0;
+        const int timed = e->qwen4_head_timing;
         const double start = timed ? ops_profile_now() : 0;
         memcpy(e->hlast, e->x, (size_t)E * sizeof(float));
         quantize_q8(e->hlast, (block_q8 *)e->hq, E);

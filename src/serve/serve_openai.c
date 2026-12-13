@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "serve_openai.h"
+#include "tools.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>

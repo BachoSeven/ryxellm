@@ -15,6 +15,9 @@ struct lfm_engine {
     int gpu_head;             /* opt-in GPU output head */
     int gpu_f16_ok;           /* single-init from LFMX_GPU_F16 & model types */
     int gpu_events;           /* single-init from LFMX_GPU_EVENTS */
+    int qwen4_shared_fusion;  /* single-init from LFMX_QWEN4_SHARED_FUSION */
+    int qwen4_head_timing;    /* single-init from LFMX_QWEN4_HEAD_TIMING */
+    int gdn_gpu;              /* single-init from LFMX_GDN_GPU */
     dot_q4_fn dot;
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;

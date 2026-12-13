@@ -526,7 +526,7 @@ int tools_format_diff_pretty(const char *path, const char *old_text, const char 
 int tools_vfs_diff(char *out, size_t cap) {
     if (!out || cap == 0) return 0;
     int count = 0;
-    vfs_entry *entries = vfs_entries(&count);
+    vfs_entry *entries = vfs_entries(NULL, &count);
     if (count == 0) {
         snprintf(out, cap, "No pending writes.\n");
         return 0;
@@ -610,7 +610,7 @@ int tools_vfs_diff(char *out, size_t cap) {
 int tools_vfs_diff_pretty(int is_light, int use_color, char *out, size_t cap) {
     if (!out || cap == 0) return 0;
     int count = 0;
-    vfs_entry *entries = vfs_entries(&count);
+    vfs_entry *entries = vfs_entries(NULL, &count);
     if (count == 0) {
         snprintf(out, cap, "%sNo pending writes.%s\n",
                  use_color ? "\033[2m" : "", use_color ? "\033[0m" : "");
@@ -643,7 +643,7 @@ int tools_vfs_diff_pretty(int is_light, int use_color, char *out, size_t cap) {
 
 int tools_vfs_apply_pretty(int use_color, char *out, size_t cap) {
     int count = 0;
-    vfs_entry *entries = vfs_entries(&count);
+    vfs_entry *entries = vfs_entries(NULL, &count);
     if (count == 0) {
         if (out && cap > 0) snprintf(out, cap, "No pending writes to apply.\n");
         return 0;

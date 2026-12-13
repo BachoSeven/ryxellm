@@ -1417,8 +1417,7 @@ int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready
     }
     if (n == 1 && !use_gpu_moe && !f->e->fp16 && !fw_had_block(f) &&
         FF_sh > 0 && FF_sh % QK == 0 && E % QK == 0 && c->n_ff == FF_sh) {
-        const char *fuse = getenv("LFMX_QWEN4_SHARED_FUSION");
-        if (fuse && strcmp(fuse, "1") == 0 &&
+        if (f->e->qwen4_shared_fusion &&
             L->ffn_gate_shexp.qs && L->ffn_gate_shexp.d && !L->ffn_gate_shexp.had_block &&
             L->ffn_up_shexp.qs && L->ffn_up_shexp.d && !L->ffn_up_shexp.had_block &&
             L->ffn_down_shexp.qs && L->ffn_down_shexp.d && !L->ffn_down_shexp.had_block) {

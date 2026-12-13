@@ -7,13 +7,30 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static vfs_entry *g_vfs = NULL;
-static int g_vfs_count = 0;
-static int g_vfs_cap = 0;
+static lfm_vfs g_default_vfs = { NULL, 0, 0 };
 
-vfs_entry *vfs_entries(int *out_count) {
-    if (out_count) *out_count = g_vfs_count;
-    return g_vfs;
+lfm_vfs *tools_vfs_default(void) {
+    return &g_default_vfs;
+}
+
+lfm_vfs *tools_vfs_new(void) {
+    return calloc(1, sizeof(lfm_vfs));
+}
+
+void tools_vfs_free(lfm_vfs *v) {
+    if (!v) return;
+    for (int i = 0; i < v->count; i++) {
+        free(v->entries[i].path);
+        free(v->entries[i].data);
+    }
+    free(v->entries);
+    free(v);
+}
+
+vfs_entry *vfs_entries(lfm_vfs *v, int *out_count) {
+    if (!v) v = &g_default_vfs;
+    if (out_count) *out_count = v->count;
+    return v->entries;
 }
 
 /* POSIX realpath requires existing components. Normalize the relative key
@@ -129,16 +146,18 @@ DIR *workspace_opendir(const char *path) {
     return dir;
 }
 
-vfs_entry *vfs_find(const char *path) {
+vfs_entry *vfs_find(lfm_vfs *v, const char *path) {
+    if (!v) v = &g_default_vfs;
     char norm[1024];
     if (vfs_norm_path(path, norm, sizeof norm) != 0) return NULL;
-    for (int i = 0; i < g_vfs_count; i++) {
-        if (!strcmp(g_vfs[i].path, norm)) return &g_vfs[i];
+    for (int i = 0; i < v->count; i++) {
+        if (!strcmp(v->entries[i].path, norm)) return &v->entries[i];
     }
     return NULL;
 }
 
-int vfs_set(const char *path, const char *data, size_t len, int existed_on_disk, int create_only) {
+int vfs_set(lfm_vfs *v, const char *path, const char *data, size_t len, int existed_on_disk, int create_only) {
+    if (!v) v = &g_default_vfs;
     char norm[1024];
     if (vfs_norm_path(path, norm, sizeof norm) != 0) return -1;
     char *copy = malloc(len + 1);
@@ -146,7 +165,7 @@ int vfs_set(const char *path, const char *data, size_t len, int existed_on_disk,
     if (len > 0 && data) memcpy(copy, data, len);
     copy[len] = '\0';
 
-    vfs_entry *existing = vfs_find(norm);
+    vfs_entry *existing = vfs_find(v, norm);
     if (existing) {
         free(existing->data);
         existing->data = copy;
@@ -154,26 +173,26 @@ int vfs_set(const char *path, const char *data, size_t len, int existed_on_disk,
         return 0;
     }
 
-    if (g_vfs_count >= g_vfs_cap) {
-        int ncap = g_vfs_cap ? g_vfs_cap * 2 : 8;
-        vfs_entry *next = realloc(g_vfs, (size_t)ncap * sizeof(vfs_entry));
+    if (v->count >= v->cap) {
+        int ncap = v->cap ? v->cap * 2 : 8;
+        vfs_entry *next = realloc(v->entries, (size_t)ncap * sizeof(vfs_entry));
         if (!next) {
             free(copy);
             return -1;
         }
-        g_vfs = next;
-        g_vfs_cap = ncap;
+        v->entries = next;
+        v->cap = ncap;
     }
-    g_vfs[g_vfs_count].path = strdup(norm);
-    if (!g_vfs[g_vfs_count].path) {
+    v->entries[v->count].path = strdup(norm);
+    if (!v->entries[v->count].path) {
         free(copy);
         return -1;
     }
-    g_vfs[g_vfs_count].data = copy;
-    g_vfs[g_vfs_count].len = len;
-    g_vfs[g_vfs_count].existed_on_disk = existed_on_disk;
-    g_vfs[g_vfs_count].create_only = create_only;
-    g_vfs_count++;
+    v->entries[v->count].data = copy;
+    v->entries[v->count].len = len;
+    v->entries[v->count].existed_on_disk = existed_on_disk;
+    v->entries[v->count].create_only = create_only;
+    v->count++;
     return 0;
 }
 
@@ -238,48 +257,49 @@ int vfs_write_entry_to_disk(vfs_entry *ve, char *err, size_t err_cap) {
 }
 
 int tools_vfs_count(void) {
-    return g_vfs_count;
+    return g_default_vfs.count;
 }
 
 void tools_vfs_discard(void) {
-    for (int i = 0; i < g_vfs_count; i++) {
-        free(g_vfs[i].path);
-        free(g_vfs[i].data);
+    for (int i = 0; i < g_default_vfs.count; i++) {
+        free(g_default_vfs.entries[i].path);
+        free(g_default_vfs.entries[i].data);
     }
-    free(g_vfs);
-    g_vfs = NULL;
-    g_vfs_count = 0;
-    g_vfs_cap = 0;
+    free(g_default_vfs.entries);
+    g_default_vfs.entries = NULL;
+    g_default_vfs.count = 0;
+    g_default_vfs.cap = 0;
 }
 
 int tools_vfs_summary(char *out, size_t cap) {
     if (!out || cap == 0) return 0;
-    if (g_vfs_count == 0) {
+    if (g_default_vfs.count == 0) {
         snprintf(out, cap, "No pending writes.\n");
         return 0;
     }
     size_t pos = 0;
-    for (int i = 0; i < g_vfs_count; i++) {
-        int lines = vfs_count_buf_lines(g_vfs[i].data, g_vfs[i].len);
+    for (int i = 0; i < g_default_vfs.count; i++) {
+        vfs_entry *ve = &g_default_vfs.entries[i];
+        int lines = vfs_count_buf_lines(ve->data, ve->len);
         int n = snprintf(out + pos, cap > pos ? cap - pos : 0,
                          "  [%s] %s (%d lines, %zu bytes)\n",
-                         g_vfs[i].existed_on_disk ? "M" : "A",
-                         g_vfs[i].path, lines, g_vfs[i].len);
+                         ve->existed_on_disk ? "M" : "A",
+                         ve->path, lines, ve->len);
         if (n > 0) pos += (size_t)n;
         if (pos >= cap - 1) break;
     }
-    return g_vfs_count;
+    return g_default_vfs.count;
 }
 
 int tools_vfs_apply(char *out, size_t cap) {
-    if (g_vfs_count == 0) {
+    if (g_default_vfs.count == 0) {
         if (out && cap > 0) snprintf(out, cap, "No pending writes to apply.\n");
         return 0;
     }
     size_t pos = 0;
     int applied = 0;
-    for (int i = 0; i < g_vfs_count; i++) {
-        vfs_entry *ve = &g_vfs[i];
+    for (int i = 0; i < g_default_vfs.count; i++) {
+        vfs_entry *ve = &g_default_vfs.entries[i];
         if (vfs_write_entry_to_disk(ve, out, cap) != 0) return -1;
         applied++;
         if (out && cap > pos + 1) {
@@ -314,11 +334,11 @@ int tools_vfs_snapshot_diff(tools_vfs_diff_item **out_items, int *out_count) {
     if (!out_items || !out_count) return -1;
     *out_items = NULL;
     *out_count = 0;
-    if (g_vfs_count <= 0) return 0;
-    tools_vfs_diff_item *items = calloc((size_t)g_vfs_count, sizeof(*items));
+    if (g_default_vfs.count <= 0) return 0;
+    tools_vfs_diff_item *items = calloc((size_t)g_default_vfs.count, sizeof(*items));
     if (!items) return -1;
-    for (int i = 0; i < g_vfs_count; i++) {
-        vfs_entry *ve = &g_vfs[i];
+    for (int i = 0; i < g_default_vfs.count; i++) {
+        vfs_entry *ve = &g_default_vfs.entries[i];
         items[i].path = strdup(ve->path ? ve->path : "");
         items[i].is_new = !ve->existed_on_disk;
         if (ve->existed_on_disk) {
@@ -340,6 +360,6 @@ int tools_vfs_snapshot_diff(tools_vfs_diff_item **out_items, int *out_count) {
         }
     }
     *out_items = items;
-    *out_count = g_vfs_count;
-    return g_vfs_count;
+    *out_count = g_default_vfs.count;
+    return g_default_vfs.count;
 }

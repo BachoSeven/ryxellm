@@ -17,18 +17,18 @@ endif
 SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quant_gemm.c src/core/pool.c \
           src/gpu/gpu_core.c src/gpu/gpu_dispatch.c src/gpu/gpu_dispatch_ext.c \
           src/models/registry.c src/models/common/gdn.c src/models/common/moe_gpu.c src/models/common/mtp_nextn.c src/models/common/chat_base.c \
-          src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/gemma4/gemma4_dsl.c src/models/qwen35/qwen35.c \
+          src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/qwen35/qwen35.c \
           src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
           src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
           src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/engine.c src/core/session.c \
           src/core/dspark.c src/core/tok.c src/core/synth.c src/agent/memtree.c \
-          src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/vfs.c src/agent/tools/diff.c \
+          src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/gemma4_dsl.c src/agent/tools/vfs.c src/agent/tools/diff.c \
           src/agent/tools/read.c src/agent/tools/write.c src/agent/tools/edit.c src/agent/tools/glob.c \
           src/agent/tools/grep.c src/agent/tools/mem_tools.c \
           src/serve/serve.c src/serve/serve_http.c src/serve/serve_openai.c src/vision/vision.c src/vision/vision_gpu.c src/core/gen_stream.c \
           src/ui/term.c src/ui/md.c src/ui/tool_card.c src/ui/streamer.c
 CLI_SRC = src/ui/slash.c src/ui/live_tui.c src/ui/chat_worker.c src/ui/chat.c src/ui/debug_ui.c \
-          src/cli/cli_opts.c src/cli/cmd_bench.c src/vision/ocr_output.c src/ui/terminal_image.c
+          src/cli/cli_opts.c src/cli/cmd_bench.c src/ui/ocr_output.c src/ui/terminal_image.c
 ALL_HDRS := $(shell find src -name '*.h' -o -name '*.inc')
 CLI_LDLIBS = -lpng
 OBJ     = $(SRC:src/%.c=build/%.o)

@@ -43,457 +43,543 @@ static const gguf_tensor *want3d(const gguf_tensor *t, int n, int l, const char 
     return x;
 }
 
-int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
-    memset(c, 0, sizeof *c);
-    const gguf_tensor *emb = find(t, n, "token_embd.weight");
-    if (!emb) ERR("missing tensor token_embd.weight");
-    if (emb->type != GT_PTQ1_0 && emb->type != GT_Q4_0 && emb->type != GT_Q5_K && emb->type != GT_Q6_K && emb->type != GT_Q8_0)
-        ERR("token_embd.weight must be PTQ1_0, Q4_0, Q5_K, Q6_K or Q8_0 (got %s)", gguf_type_name(emb->type));
-    if (emb->n_dims != 2) ERR("token_embd.weight must be 2-D");
-    c->n_embd = (int)emb->ne[0]; c->n_vocab = (int)emb->ne[1]; c->n_vocab_padded = c->n_vocab;
-    if (c->n_embd % QK || c->n_embd <= 0 || c->n_vocab <= 0) ERR("bad embedding shape");
+static int plan_infer_attn_layer(const gguf_tensor *t, int n, int l, lfm_config *c,
+                                 int *max_d, int *min_d, int *max_kv, char *err, size_t cap) {
+    char nm[96];
+    snprintf(nm, sizeof nm, "blk.%d.attn_q_norm.weight", l);
+    const gguf_tensor *qn = find(t, n, nm);
+    snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", l);
+    const gguf_tensor *q = find(t, n, nm);
+    snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", l);
+    const gguf_tensor *k = find(t, n, nm);
+    snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", l);
+    const gguf_tensor *wo = find(t, n, nm);
+    if (!qn || !q || !k || !wo) ERR("missing attention tensors on layer %d", l);
+    int dl = (int)qn->ne[0];
+    if (dl <= 0 || dl > LFM_MAX_HEAD_DIM || (dl % 2) || q->ne[1] % dl || k->ne[1] % dl)
+        ERR("bad attention shapes on layer %d", l);
+    if (q->ne[1] == 2 * wo->ne[0]) c->q_gate[l] = 1;
+    else if (q->ne[1] != wo->ne[0]) ERR("bad attn_q/attn_output shape on layer %d", l);
+    int hl = (int)(wo->ne[0] / dl);
+    int kvl = (int)(k->ne[1] / dl);
+    if (kvl < 1 || hl % kvl) ERR("layer %d: n_head %d not a multiple of n_kv_head %d", l, hl, kvl);
+    if (c->n_head == 0) c->n_head = hl;
+    else if (hl != c->n_head) ERR("layer %d: inhomogeneous n_head (%d vs %d)", l, hl, c->n_head);
+    c->kv_head[l] = kvl;
+    c->head_dim_l[l] = dl;
+    if (dl > *max_d) *max_d = dl;
+    if (min_d && dl < *min_d) *min_d = dl;
+    if (kvl > *max_kv) *max_kv = kvl;
+    return 0;
+}
 
-    const gguf_tensor *out_t = find(t, n, "output.weight");
-    if (out_t) {
-        if (out_t->type != GT_PTQ1_0 && out_t->type != GT_Q4_0 && out_t->type != GT_Q5_K && out_t->type != GT_Q6_K && out_t->type != GT_Q8_0)
-            ERR("output.weight must be PTQ1_0, Q4_0, Q5_K, Q6_K or Q8_0 (got %s)", gguf_type_name(out_t->type));
-        if (out_t->n_dims != 2 || out_t->ne[0] != c->n_embd || out_t->ne[1] != c->n_vocab)
-            ERR("bad output.weight shape");
+static int plan_infer_gdn_layer(const gguf_tensor *t, int n, int l, lfm_config *c, char *err, size_t cap) {
+    char nm[96];
+    const gguf_tensor *cv = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", l), nm));
+    const gguf_tensor *sa = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_a", l), nm));
+    const gguf_tensor *sn = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_norm.weight", l), nm));
+    if (!cv || !sa || !sn) ERR("missing ssm tensors on layer %d", l);
+    c->conv_k = (int)cv->ne[0];
+    c->ssm_conv_channels = (int)cv->ne[1];
+    c->ssm_dt_rank = (int)sa->ne[0];
+    c->ssm_d_state = (int)sn->ne[0];
+    c->ssm_d_inner = c->ssm_dt_rank * c->ssm_d_state;
+    int rem = c->ssm_conv_channels - c->ssm_d_inner;
+    if (c->ssm_d_state <= 0 || rem <= 0 || (rem % (2 * c->ssm_d_state)))
+        ERR("bad GDN shapes on layer %d", l);
+    c->ssm_n_group = rem / (2 * c->ssm_d_state);
+    return 0;
+}
+
+static int plan_inkling2_layer(const gguf_tensor *t, int n, int l, lfm_config *c, char *err, size_t cap) {
+    char nm[96];
+    const int E = c->n_embd, K = c->conv_k, R = c->n_rel;
+    c->kind[l] = L_ATTN;
+    snprintf(nm, sizeof nm, "blk.%d.attn_norm.weight", l);
+    int is_swa = find(t, n, nm) != NULL;
+    c->window[l] = is_swa ? 1024 : 0;
+
+    snprintf(nm, sizeof nm, "blk.%d.attn_q_clip.weight", l);
+    const gguf_tensor *qc = find(t, n, nm);
+    snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", l);
+    const gguf_tensor *kt = find(t, n, nm);
+    snprintf(nm, sizeof nm, "blk.%d.attn_rel_bias.weight", l);
+    const gguf_tensor *rb = find(t, n, nm);
+    if (!qc || qc->n_dims != 2 || !kt || kt->n_dims != 2 || !rb || rb->n_dims != 2)
+        ERR("missing inkling2 attention tensors on layer %d", l);
+    int D = (int)qc->ne[0], H = (int)qc->ne[1];
+    int KV = D > 0 ? (int)(kt->ne[1] / D) : 0;
+    if (D <= 0 || D > LFM_MAX_HEAD_DIM || (D % 2) || H <= 0 || KV <= 0 || (H % KV))
+        ERR("bad inkling2 attention dims on layer %d", l);
+    if (c->n_head == 0) c->n_head = H;
+    else if (c->n_head != H) ERR("layer %d: inhomogeneous n_head (%d vs %d)", l, H, c->n_head);
+    c->kv_head[l] = KV;
+    c->head_dim_l[l] = D;
+    if (D > c->head_dim) c->head_dim = D;
+    if (KV > c->n_kv_head) c->n_kv_head = KV;
+    if (!is_swa) c->n_rel_extent = (int)rb->ne[1];
+
+    const char *anames[7] = {
+        "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+        "attn_gate.weight", "attn_sink_proj.weight", "attn_rel.weight"
+    };
+    int64_t ane0[7] = { E, E, E, (int64_t)H * D, E, E, E };
+    int64_t ane1[7] = { (int64_t)H * D, (int64_t)KV * D, (int64_t)KV * D, E, (int64_t)H * D, H, (int64_t)R * H };
+    for (int k = 0; k < 7; k++) {
+        snprintf(nm, sizeof nm, "blk.%d.%s", l, anames[k]);
+        const gguf_tensor *wt = find(t, n, nm);
+        int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
+        if (!want(t, n, l, anames[k], ty, ane0[k], ane1[k], err, cap)) return 1;
     }
+    if (!want(t, n, l, "attn_q_clip.weight", GT_F32, D, H, err, cap) ||
+        !want(t, n, l, "attn_rel_bias.weight", GT_F32, R, rb->ne[1], err, cap) ||
+        !want(t, n, l, "attn_rel_clip.weight", GT_F32, R, H, err, cap) ||
+        !want(t, n, l, "attn_k_conv.weight", GT_F32, K, (int64_t)KV * D, err, cap) ||
+        !want(t, n, l, "attn_v_conv.weight", GT_F32, K, (int64_t)KV * D, err, cap) ||
+        !want(t, n, l, "attn_post_conv.weight", GT_F32, K, E, err, cap) ||
+        !want(t, n, l, "ffn_post_conv.weight", GT_F32, K, E, err, cap)) return 1;
 
-    int L = 0; char nm[96];
-    c->nextn_layer = -1;
-
-    if (find(t, n, "token_embd_norm.weight") && find(t, n, "blk.0.ffn_gate_up_exps.weight")) {
-        const int E = c->n_embd;
-        for (;; L++) {
-            snprintf(nm, sizeof nm, "blk.%d.ffn_norm.weight", L);
-            if (!find(t, n, nm)) break;
+    if (is_swa) {
+        if (!want(t, n, l, "attn_norm.weight", GT_F32, E, 0, err, cap)) return 1;
+    } else {
+        if (!want(t, n, l, "attn_q_inp_norm.weight", GT_F32, E, 0, err, cap) ||
+            !want(t, n, l, "attn_k_inp_norm.weight", GT_F32, E, 0, err, cap) ||
+            !want(t, n, l, "attn_v_inp_norm.weight", GT_F32, E, 0, err, cap)) return 1;
+        const char *cproj[2] = { "attn_k_conv_proj.weight", "attn_v_conv_proj.weight" };
+        for (int k = 0; k < 2; k++) {
+            snprintf(nm, sizeof nm, "blk.%d.%s", l, cproj[k]);
+            const gguf_tensor *wt = find(t, n, nm);
+            int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
+            if (!want(t, n, l, cproj[k], ty, E, (int64_t)K * KV, err, cap)) return 1;
         }
-        if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
-        c->n_phys_layer = L;
-        c->n_layer = L;
+    }
+    if (l > 0 && !want(t, n, l, "attn_res_query.weight", GT_F32, E, is_swa ? 0 : 3, err, cap)) return 1;
+    if (!want(t, n, l, "ffn_res_query.weight", GT_F32, E, 0, err, cap) ||
+        !want(t, n, l, "ffn_norm.weight", GT_F32, E, 0, err, cap) ||
+        !want(t, n, l, "ffn_gate_inp.weight", GT_F32, E, c->n_expert, err, cap)) return 1;
+    snprintf(nm, sizeof nm, "blk.%d.exp_probs_b.bias", l);
+    if (find(t, n, nm) && !want(t, n, l, "exp_probs_b.bias", GT_F32, c->n_expert, 0, err, cap)) return 1;
 
-        int l_start = -1, l_end = -1;
-        for (int l = 0; l < L; l++) {
-            snprintf(nm, sizeof nm, "blk.%d.loop_msg_query.weight", l);
-            if (find(t, n, nm)) {
-                if (l_start < 0) l_start = l;
-                l_end = l + 1;
-            }
+    snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.weight", l);
+    const gguf_tensor *gu = find(t, n, nm);
+    int gu_ty = (gu && (gu->type == GT_IQ4_NL || is_supported_linear_type(gu->type))) ? gu->type : GT_IQ4_NL;
+    if (!want3d(t, n, l, "ffn_gate_up_exps.weight", gu_ty, E, 2LL * c->n_ff_exp, c->n_expert, err, cap)) return 1;
+
+    snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.weight", l);
+    const gguf_tensor *dn = find(t, n, nm);
+    int dn_ty = (dn && (dn->type == GT_IQ4_NL || is_supported_linear_type(dn->type))) ? dn->type : GT_IQ4_NL;
+    if (!want3d(t, n, l, "ffn_down_exps.weight", dn_ty, c->n_ff_exp, E, c->n_expert, err, cap)) return 1;
+
+    snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.scale", l);
+    if (find(t, n, nm) && !want(t, n, l, "ffn_gate_up_exps.scale", GT_F32, c->n_expert, 0, err, cap)) return 1;
+    snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.scale", l);
+    if (find(t, n, nm) && !want(t, n, l, "ffn_down_exps.scale", GT_F32, c->n_expert, 0, err, cap)) return 1;
+
+    if (c->arch == ARCH_INKLING2_LOOP && l >= c->loop_start && l < c->loop_end) {
+        const int rank = c->loop_gate_rank;
+        if (!want(t, n, l, "loop_msg_query.weight", GT_F32, E, 4, err, cap)) return 1;
+        const char *dn_nm[4] = { "loop_q_ctrl_down.weight", "loop_k_ctrl_down.weight", "loop_v_ctrl_down.weight", "loop_ffn_ctrl_down.weight" };
+        const char *gn_nm[4] = { "loop_q_ctrl_gain.weight", "loop_k_ctrl_gain.weight", "loop_v_ctrl_gain.weight", "loop_ffn_ctrl_gain.weight" };
+        const char *fg_nm[4] = { "loop_q_ctrl_forget.weight", "loop_k_ctrl_forget.weight", "loop_v_ctrl_forget.weight", "loop_ffn_ctrl_forget.weight" };
+        for (int k = 0; k < 4; k++) {
+            if (!want(t, n, l, dn_nm[k], GT_F32, 2LL * E, rank, err, cap) ||
+                !want(t, n, l, gn_nm[k], GT_F32, rank, E, err, cap) ||
+                !want(t, n, l, fg_nm[k], GT_F32, rank, E, err, cap)) return 1;
         }
-        if (l_start >= 0) {
-            c->arch = ARCH_INKLING2_LOOP;
-            c->loop_start = l_start;
-            c->loop_end = l_end;
-            c->loop_count = 3;
-            snprintf(nm, sizeof nm, "blk.%d.loop_q_ctrl_down.weight", l_start);
-            const gguf_tensor *cd = find(t, n, nm);
-            c->loop_gate_rank = cd ? (int)cd->ne[1] : 64;
+    }
+    return 0;
+}
+
+static int plan_inkling2(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+    char nm[96];
+    const int E = c->n_embd;
+    int L = 0;
+    for (;; L++) {
+        snprintf(nm, sizeof nm, "blk.%d.ffn_norm.weight", L);
+        if (!find(t, n, nm)) break;
+    }
+    if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
+    c->n_phys_layer = L;
+    c->n_layer = L;
+
+    int l_start = -1, l_end = -1;
+    for (int l = 0; l < L; l++) {
+        snprintf(nm, sizeof nm, "blk.%d.loop_msg_query.weight", l);
+        if (find(t, n, nm)) {
+            if (l_start < 0) l_start = l;
+            l_end = l + 1;
+        }
+    }
+    if (l_start >= 0) {
+        c->arch = ARCH_INKLING2_LOOP;
+        c->loop_start = l_start;
+        c->loop_end = l_end;
+        c->loop_count = 3;
+        snprintf(nm, sizeof nm, "blk.%d.loop_q_ctrl_down.weight", l_start);
+        const gguf_tensor *cd = find(t, n, nm);
+        c->loop_gate_rank = cd ? (int)cd->ne[1] : 64;
+    } else {
+        c->arch = ARCH_INKLING2;
+    }
+    c->ffn_act = LFM_ACT_SITU;
+    c->embd_scale = 1.0f;
+    c->eps = 1e-6f;
+    c->n_ctx = 1048576;
+    c->final_logit_softcap = 30.0f;
+    c->situ_beta = 4.0f;
+    c->situ_linear_beta = 25.0f;
+    c->expert_weights_scale = 8.0f;
+    c->attn_res_block_size = 6;
+    c->log_scale_floor = 8192;
+    c->log_scale_alpha = 0.1f;
+    c->qk_clip = 22.627417f;
+    c->rel_clip = 8.0f;
+
+    if (!want(t, n, -1, "token_embd_norm.weight", GT_F32, E, 0, err, cap) ||
+        !want(t, n, -1, "output_res_query.weight", GT_F32, E, 0, err, cap) ||
+        !want(t, n, -1, "output_norm.weight", GT_F32, E, 0, err, cap)) return 1;
+
+    const gguf_tensor *de0 = find(t, n, "blk.0.ffn_down_exps.weight");
+    if (!de0 || de0->n_dims != 3) ERR("blk.0.ffn_down_exps.weight missing or not 3-D");
+    c->n_ff_exp = (int)de0->ne[0];
+    c->n_ff = c->n_ff_exp;
+    c->n_expert = (int)de0->ne[2];
+    c->n_expert_used = 8;
+    if (c->n_ff_exp <= 0 || (c->n_ff_exp % QK) || c->n_expert <= 0) ERR("bad inkling2 expert dims");
+
+    const gguf_tensor *kc0 = find(t, n, "blk.0.attn_k_conv.weight");
+    const gguf_tensor *rb0 = find(t, n, "blk.0.attn_rel_bias.weight");
+    if (!kc0 || kc0->n_dims != 2 || !rb0 || rb0->n_dims != 2) ERR("missing inkling2 conv/rel_bias on blk.0");
+    c->conv_k = (int)kc0->ne[0];
+    c->n_rel = (int)rb0->ne[0];
+    c->n_rel_extent = (int)rb0->ne[1];
+
+    for (int l = 0; l < L; l++) {
+        if (plan_inkling2_layer(t, n, l, c, err, cap) != 0) return 1;
+    }
+    c->head_dim_swa = c->head_dim;
+    return 0;
+}
+
+static int plan_qwen4exp_layer(const gguf_tensor *t, int n, int l, lfm_config *c, int hc, char *err, size_t cap) {
+    char nm[96];
+    const int E = c->n_embd, hc_dim = hc * E;
+    const int H = c->n_head, K = c->conv_k, FF_exp = c->n_ff_exp, FF_sh = c->n_ff_shared, NE = c->n_expert;
+
+    if (!want(t, n, l, "hc_attn_norm.weight", GT_F32, hc_dim, 0, err, cap) ||
+        !want(t, n, l, "hc_ffn_norm.weight",  GT_F32, hc_dim, 0, err, cap)) return 1;
+    const char *hc_up[2] = { "hc_attn_up.weight", "hc_ffn_up.weight" };
+    for (int k = 0; k < 2; k++) {
+        snprintf(nm, sizeof nm, "blk.%d.%s", l, hc_up[k]);
+        const gguf_tensor *wt = find(t, n, nm);
+        int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
+        if (!want(t, n, l, hc_up[k], ty, c->hc_low_rank, hc_dim, err, cap)) return 1;
+    }
+    const char *hc_di[2] = { "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight" };
+    const char *hc_dn[2] = { "hc_attn_down.weight", "hc_ffn_down.weight" };
+    const char *hc_ij[2] = { "hc_attn_inject.weight", "hc_ffn_inject.weight" };
+    for (int k = 0; k < 2; k++) {
+        snprintf(nm, sizeof nm, "blk.%d.%s", l, hc_di[k]);
+        const gguf_tensor *wdi = find(t, n, nm);
+        if (wdi) {
+            int ty = is_supported_linear_type(wdi->type) ? wdi->type : GT_Q8_0;
+            if (!want(t, n, l, hc_di[k], ty, hc_dim, c->hc_low_rank + hc, err, cap)) return 1;
         } else {
-            c->arch = ARCH_INKLING2;
+            snprintf(nm, sizeof nm, "blk.%d.%s", l, hc_dn[k]);
+            const gguf_tensor *wdn = find(t, n, nm);
+            snprintf(nm, sizeof nm, "blk.%d.%s", l, hc_ij[k]);
+            const gguf_tensor *wij = find(t, n, nm);
+            int tyd = (wdn && is_supported_linear_type(wdn->type)) ? wdn->type : GT_Q8_0;
+            int tyi = (wij && is_supported_linear_type(wij->type)) ? wij->type : GT_Q8_0;
+            if (!want(t, n, l, hc_dn[k], tyd, hc_dim, c->hc_low_rank, err, cap) ||
+                !want(t, n, l, hc_ij[k], tyi, hc_dim, hc, err, cap)) return 1;
         }
-        c->ffn_act = LFM_ACT_SITU;
-        c->embd_scale = 1.0f;
-        c->eps = 1e-6f;
-        c->n_ctx = 1048576;
-        c->final_logit_softcap = 30.0f;
-        c->situ_beta = 4.0f;
-        c->situ_linear_beta = 25.0f;
-        c->expert_weights_scale = 8.0f;
-        c->attn_res_block_size = 6;
-        c->log_scale_floor = 8192;
-        c->log_scale_alpha = 0.1f;
-        c->qk_clip = 22.627417f;
-        c->rel_clip = 8.0f;
-
-        if (!want(t, n, -1, "token_embd_norm.weight", GT_F32, E, 0, err, cap) ||
-            !want(t, n, -1, "output_res_query.weight", GT_F32, E, 0, err, cap) ||
-            !want(t, n, -1, "output_norm.weight", GT_F32, E, 0, err, cap)) return 1;
-
-        const gguf_tensor *de0 = find(t, n, "blk.0.ffn_down_exps.weight");
-        if (!de0 || de0->n_dims != 3) ERR("blk.0.ffn_down_exps.weight missing or not 3-D");
-        c->n_ff_exp = (int)de0->ne[0];
-        c->n_ff = c->n_ff_exp;
-        c->n_expert = (int)de0->ne[2];
-        c->n_expert_used = 8;
-        if (c->n_ff_exp <= 0 || (c->n_ff_exp % QK) || c->n_expert <= 0) ERR("bad inkling2 expert dims");
-
-        const gguf_tensor *kc0 = find(t, n, "blk.0.attn_k_conv.weight");
-        const gguf_tensor *rb0 = find(t, n, "blk.0.attn_rel_bias.weight");
-        if (!kc0 || kc0->n_dims != 2 || !rb0 || rb0->n_dims != 2) ERR("missing inkling2 conv/rel_bias on blk.0");
-        c->conv_k = (int)kc0->ne[0];
-        c->n_rel = (int)rb0->ne[0];
-        c->n_rel_extent = (int)rb0->ne[1];
-        const int K = c->conv_k, R = c->n_rel;
-
-        for (int l = 0; l < L; l++) {
-            c->kind[l] = L_ATTN;
-            snprintf(nm, sizeof nm, "blk.%d.attn_norm.weight", l);
-            int is_swa = find(t, n, nm) != NULL;
-            c->window[l] = is_swa ? 1024 : 0;
-
-            snprintf(nm, sizeof nm, "blk.%d.attn_q_clip.weight", l);
-            const gguf_tensor *qc = find(t, n, nm);
-            snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", l);
-            const gguf_tensor *kt = find(t, n, nm);
-            snprintf(nm, sizeof nm, "blk.%d.attn_rel_bias.weight", l);
-            const gguf_tensor *rb = find(t, n, nm);
-            if (!qc || qc->n_dims != 2 || !kt || kt->n_dims != 2 || !rb || rb->n_dims != 2)
-                ERR("missing inkling2 attention tensors on layer %d", l);
-            int D = (int)qc->ne[0], H = (int)qc->ne[1];
-            int KV = D > 0 ? (int)(kt->ne[1] / D) : 0;
-            if (D <= 0 || D > LFM_MAX_HEAD_DIM || (D % 2) || H <= 0 || KV <= 0 || (H % KV))
-                ERR("bad inkling2 attention dims on layer %d", l);
-            if (c->n_head == 0) c->n_head = H;
-            else if (c->n_head != H) ERR("layer %d: inhomogeneous n_head (%d vs %d)", l, H, c->n_head);
-            c->kv_head[l] = KV;
-            c->head_dim_l[l] = D;
-            if (D > c->head_dim) c->head_dim = D;
-            if (KV > c->n_kv_head) c->n_kv_head = KV;
-            if (!is_swa) c->n_rel_extent = (int)rb->ne[1];
-
-            const char *anames[7] = {
-                "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
-                "attn_gate.weight", "attn_sink_proj.weight", "attn_rel.weight"
-            };
-            int64_t ane0[7] = { E, E, E, (int64_t)H * D, E, E, E };
-            int64_t ane1[7] = { (int64_t)H * D, (int64_t)KV * D, (int64_t)KV * D, E, (int64_t)H * D, H, (int64_t)R * H };
-            for (int k = 0; k < 7; k++) {
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, anames[k]);
-                const gguf_tensor *wt = find(t, n, nm);
-                int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
-                if (!want(t, n, l, anames[k], ty, ane0[k], ane1[k], err, cap)) return 1;
-            }
-            if (!want(t, n, l, "attn_q_clip.weight", GT_F32, D, H, err, cap) ||
-                !want(t, n, l, "attn_rel_bias.weight", GT_F32, R, rb->ne[1], err, cap) ||
-                !want(t, n, l, "attn_rel_clip.weight", GT_F32, R, H, err, cap) ||
-                !want(t, n, l, "attn_k_conv.weight", GT_F32, K, (int64_t)KV * D, err, cap) ||
-                !want(t, n, l, "attn_v_conv.weight", GT_F32, K, (int64_t)KV * D, err, cap) ||
-                !want(t, n, l, "attn_post_conv.weight", GT_F32, K, E, err, cap) ||
-                !want(t, n, l, "ffn_post_conv.weight", GT_F32, K, E, err, cap)) return 1;
-
-            if (is_swa) {
-                if (!want(t, n, l, "attn_norm.weight", GT_F32, E, 0, err, cap)) return 1;
-            } else {
-                if (!want(t, n, l, "attn_q_inp_norm.weight", GT_F32, E, 0, err, cap) ||
-                    !want(t, n, l, "attn_k_inp_norm.weight", GT_F32, E, 0, err, cap) ||
-                    !want(t, n, l, "attn_v_inp_norm.weight", GT_F32, E, 0, err, cap)) return 1;
-                const char *cproj[2] = { "attn_k_conv_proj.weight", "attn_v_conv_proj.weight" };
-                for (int k = 0; k < 2; k++) {
-                    snprintf(nm, sizeof nm, "blk.%d.%s", l, cproj[k]);
-                    const gguf_tensor *wt = find(t, n, nm);
-                    int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
-                    if (!want(t, n, l, cproj[k], ty, E, (int64_t)K * KV, err, cap)) return 1;
-                }
-            }
-            if (l > 0) {
-                if (!want(t, n, l, "attn_res_query.weight", GT_F32, E, is_swa ? 0 : 3, err, cap)) return 1;
-            }
-            if (!want(t, n, l, "ffn_res_query.weight", GT_F32, E, 0, err, cap) ||
-                !want(t, n, l, "ffn_norm.weight", GT_F32, E, 0, err, cap) ||
-                !want(t, n, l, "ffn_gate_inp.weight", GT_F32, E, c->n_expert, err, cap)) return 1;
-            snprintf(nm, sizeof nm, "blk.%d.exp_probs_b.bias", l);
-            if (find(t, n, nm) && !want(t, n, l, "exp_probs_b.bias", GT_F32, c->n_expert, 0, err, cap)) return 1;
-
-            snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.weight", l);
-            const gguf_tensor *gu = find(t, n, nm);
-            int gu_ty = (gu && (gu->type == GT_IQ4_NL || is_supported_linear_type(gu->type))) ? gu->type : GT_IQ4_NL;
-            if (!want3d(t, n, l, "ffn_gate_up_exps.weight", gu_ty, E, 2LL * c->n_ff_exp, c->n_expert, err, cap)) return 1;
-
-            snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.weight", l);
-            const gguf_tensor *dn = find(t, n, nm);
-            int dn_ty = (dn && (dn->type == GT_IQ4_NL || is_supported_linear_type(dn->type))) ? dn->type : GT_IQ4_NL;
-            if (!want3d(t, n, l, "ffn_down_exps.weight", dn_ty, c->n_ff_exp, E, c->n_expert, err, cap)) return 1;
-
-            snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.scale", l);
-            if (find(t, n, nm) && !want(t, n, l, "ffn_gate_up_exps.scale", GT_F32, c->n_expert, 0, err, cap)) return 1;
-            snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.scale", l);
-            if (find(t, n, nm) && !want(t, n, l, "ffn_down_exps.scale", GT_F32, c->n_expert, 0, err, cap)) return 1;
-
-            if (c->arch == ARCH_INKLING2_LOOP && l >= c->loop_start && l < c->loop_end) {
-                const int rank = c->loop_gate_rank;
-                if (!want(t, n, l, "loop_msg_query.weight", GT_F32, E, 4, err, cap)) return 1;
-                const char *dn_nm[4] = { "loop_q_ctrl_down.weight", "loop_k_ctrl_down.weight", "loop_v_ctrl_down.weight", "loop_ffn_ctrl_down.weight" };
-                const char *gn_nm[4] = { "loop_q_ctrl_gain.weight", "loop_k_ctrl_gain.weight", "loop_v_ctrl_gain.weight", "loop_ffn_ctrl_gain.weight" };
-                const char *fg_nm[4] = { "loop_q_ctrl_forget.weight", "loop_k_ctrl_forget.weight", "loop_v_ctrl_forget.weight", "loop_ffn_ctrl_forget.weight" };
-                for (int k = 0; k < 4; k++) {
-                    if (!want(t, n, l, dn_nm[k], GT_F32, 2LL * E, rank, err, cap) ||
-                        !want(t, n, l, gn_nm[k], GT_F32, rank, E, err, cap) ||
-                        !want(t, n, l, fg_nm[k], GT_F32, rank, E, err, cap)) return 1;
-                }
-            }
-        }
-        c->head_dim_swa = c->head_dim;
-        return 0;
     }
-    if (find(t, n, "output_hc_norm.weight") && find(t, n, "blk.0.hc_attn_norm.weight")) {
-        const int E = c->n_embd;
-        for (;; L++) {
-            snprintf(nm, sizeof nm, "blk.%d.nextn.eh_proj.weight", L);
-            if (find(t, n, nm)) { c->nextn_layer = L; break; }
-            snprintf(nm, sizeof nm, "blk.%d.hc_attn_norm.weight", L);
-            if (!find(t, n, nm)) break;
+
+    if (c->kind[l] == L_GDN) {
+        const int S = c->ssm_d_state, Hv = c->ssm_dt_rank, DI = c->ssm_d_inner, CC = c->ssm_conv_channels;
+        if (!want(t, n, l, "ssm_conv1d.weight", GT_F32, K, CC, err, cap) ||
+            !want(t, n, l, "ssm_dt.bias",       GT_F32, Hv, 0, err, cap) ||
+            !want(t, n, l, "ssm_a",             GT_F32, Hv, 0, err, cap) ||
+            !want(t, n, l, "ssm_norm.weight",   GT_F32, S,  0, err, cap)) return 1;
+        snprintf(nm, sizeof nm, "blk.%d.ssm_beta_alpha.weight", l);
+        const gguf_tensor *wba = find(t, n, nm);
+        if (wba) {
+            int ty = is_supported_linear_type(wba->type) ? wba->type : GT_Q8_0;
+            if (!want(t, n, l, "ssm_beta_alpha.weight", ty, E, 2 * Hv, err, cap)) return 1;
+        } else {
+            if (!want(t, n, l, "ssm_beta.weight",  GT_F32, E, Hv, err, cap) ||
+                !want(t, n, l, "ssm_alpha.weight", GT_F32, E, Hv, err, cap)) return 1;
         }
-        if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
-        c->n_layer = L;
-        c->n_phys_layer = L;
-        c->arch = ARCH_QWEN4EXP;
-        c->ffn_act = LFM_ACT_SILU;
-        c->attn_scale = 0.0f;
-        c->embd_scale = 1.0f;
-        c->gdn_sigmoid_gate = 1;
-        c->rope_dim = 64;
-        c->n_ctx = 1048576;
-        c->eps = 1e-6f;
-        c->rope_base = 10000000.0f;
-        c->rope_base_swa = 10000.0f;
-        c->ple_layer = -1;
-
-        const gguf_tensor *hhn = find(t, n, "output_hc_norm.weight");
-        if (!hhn || hhn->type != GT_F32 || hhn->ne[0] <= E || (hhn->ne[0] % E) != 0)
-            ERR("bad output_hc_norm.weight");
-        const int hc = (int)(hhn->ne[0] / E);
-        const int hc_dim = hc * E;
-        c->hc_count = hc;
-
-        const gguf_tensor *hhd = find(t, n, "output_hc_down.weight");
-        const gguf_tensor *hhu = find(t, n, "output_hc_up.weight");
-        if (!hhd || hhd->n_dims != 2 || hhd->ne[0] != hc_dim || !is_supported_linear_type(hhd->type))
-            ERR("bad output_hc_down.weight");
-        c->hc_low_rank = (int)hhd->ne[1];
-        if (c->hc_low_rank <= 0 || (c->hc_low_rank % QK)) ERR("bad hc_low_rank %d", c->hc_low_rank);
-        if (!hhu || hhu->n_dims != 2 || hhu->ne[0] != c->hc_low_rank || hhu->ne[1] != hc_dim || !is_supported_linear_type(hhu->type))
-            ERR("bad output_hc_up.weight");
-
-        const gguf_tensor *de0 = find(t, n, "blk.0.ffn_down_exps.weight");
-        if (!de0 || de0->n_dims != 3) ERR("blk.0.ffn_down_exps.weight missing or not 3-D");
-        c->n_ff_exp = (int)de0->ne[0];
-        c->n_ff = c->n_ff_exp;
-        c->n_expert = (int)de0->ne[2];
-        c->n_expert_used = 8;
-        if (c->n_ff_exp <= 0 || (c->n_ff_exp % QK) || c->n_expert <= 0) ERR("bad qwen4exp expert dims");
-
-        const gguf_tensor *sd0 = find(t, n, "blk.0.ffn_down_shexp.weight");
-        if (!sd0 || sd0->n_dims != 2 || sd0->ne[1] != E) ERR("blk.0.ffn_down_shexp.weight missing or bad shape");
-        c->n_ff_shared = (int)sd0->ne[0];
-        if (c->n_ff_shared <= 0 || (c->n_ff_shared % QK)) ERR("bad qwen4exp shared expert dims");
-
-        int first_attn = -1;
-        for (int l = 0; l < L; l++) {
-            snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", l);
-            int is_gdn = find(t, n, nm) != NULL;
-            snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", l);
-            int is_attn = find(t, n, nm) != NULL;
-            if (is_gdn + is_attn != 1) ERR("layer %d must be either gdn or attention", l);
-            c->kind[l] = is_gdn ? L_GDN : L_ATTN;
-            if (is_attn && first_attn < 0) first_attn = l;
+        snprintf(nm, sizeof nm, "blk.%d.attn_qkv_gate.weight", l);
+        const gguf_tensor *wqg = find(t, n, nm);
+        if (wqg) {
+            int ty = is_supported_linear_type(wqg->type) ? wqg->type : GT_Q5_K;
+            if (!want(t, n, l, "attn_qkv_gate.weight", ty, E, CC + DI, err, cap)) return 1;
+        } else {
+            const char *gnames[2] = { "attn_qkv.weight", "attn_gate.weight" };
+            int64_t gne1[2] = { CC, DI };
+            for (int k = 0; k < 2; k++) {
+                snprintf(nm, sizeof nm, "blk.%d.%s", l, gnames[k]);
+                const gguf_tensor *wt = find(t, n, nm);
+                int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q5_K;
+                if (!want(t, n, l, gnames[k], ty, E, gne1[k], err, cap)) return 1;
+            }
         }
-        if (first_attn < 0) ERR("model has no attention layers");
-
-        int max_d = 0, max_kv = 0;
-        for (int l = 0; l < L; l++) {
-            if (c->kind[l] != L_ATTN) continue;
-            snprintf(nm, sizeof nm, "blk.%d.attn_q_norm.weight", l);
-            const gguf_tensor *qn = find(t, n, nm);
-            snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", l);
-            const gguf_tensor *q = find(t, n, nm);
-            snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", l);
-            const gguf_tensor *k = find(t, n, nm);
-            snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", l);
-            const gguf_tensor *wo = find(t, n, nm);
-            if (!qn || !q || !k || !wo) ERR("missing attention tensors on layer %d", l);
-            int dl = (int)qn->ne[0];
-            if (dl <= 0 || dl > LFM_MAX_HEAD_DIM || (dl % 2) || q->ne[1] % dl || k->ne[1] % dl)
-                ERR("bad attention shapes on layer %d", l);
-            if (q->ne[1] == 2 * wo->ne[0]) c->q_gate[l] = 1;
-            else if (q->ne[1] != wo->ne[0]) ERR("bad attn_q/attn_output shape on layer %d", l);
-            int hl = (int)(wo->ne[0] / dl);
-            int kvl = (int)(k->ne[1] / dl);
-            if (kvl < 1 || hl % kvl) ERR("layer %d: n_head %d not a multiple of n_kv_head %d", l, hl, kvl);
-            if (c->n_head == 0) c->n_head = hl;
-            else if (hl != c->n_head) ERR("layer %d: inhomogeneous n_head (%d vs %d)", l, hl, c->n_head);
-            c->kv_head[l] = kvl;
-            c->head_dim_l[l] = dl;
-            if (dl > max_d) max_d = dl;
-            if (kvl > max_kv) max_kv = kvl;
-
+        snprintf(nm, sizeof nm, "blk.%d.ssm_out.weight", l);
+        const gguf_tensor *wo = find(t, n, nm);
+        int tyo = (wo && is_supported_linear_type(wo->type)) ? wo->type : GT_Q8_0;
+        if (!want(t, n, l, "ssm_out.weight", tyo, DI, E, err, cap)) return 1;
+    } else {
+        const int KV = c->kv_head[l], D = c->head_dim_l[l];
+        const char *anames[4] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight" };
+        int64_t ane0[4] = { E, E, E, (int64_t)H * D };
+        int64_t ane1[4] = { c->q_gate[l] ? 2 * (int64_t)H * D : (int64_t)H * D,
+                            (int64_t)KV * D, (int64_t)KV * D, E };
+        for (int k = 0; k < 4; k++) {
+            snprintf(nm, sizeof nm, "blk.%d.%s", l, anames[k]);
+            const gguf_tensor *wt = find(t, n, nm);
+            int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
+            if (!want(t, n, l, anames[k], ty, ane0[k], ane1[k], err, cap)) return 1;
+        }
+        if (!want(t, n, l, "attn_q_norm.weight", GT_F32, D, 0, err, cap) ||
+            !want(t, n, l, "attn_k_norm.weight", GT_F32, D, 0, err, cap)) return 1;
+        if (c->indexer_head_dim > 0) {
+            const int ID = c->indexer_head_dim, IH = c->indexer_n_head;
             snprintf(nm, sizeof nm, "blk.%d.indexer.q_proj.weight", l);
             const gguf_tensor *iq = find(t, n, nm);
-            snprintf(nm, sizeof nm, "blk.%d.indexer.k_norm.weight", l);
-            const gguf_tensor *ikn = find(t, n, nm);
-            if (iq && ikn) {
-                int idim = (int)ikn->ne[0];
-                if (idim <= 0 || (iq->ne[1] % idim) != 0) ERR("bad indexer shapes on layer %d", l);
-                c->indexer_head_dim = idim;
-                c->indexer_n_head = (int)(iq->ne[1] / idim);
-            }
+            snprintf(nm, sizeof nm, "blk.%d.indexer.k_proj.weight", l);
+            const gguf_tensor *ik = find(t, n, nm);
+            int tyq = (iq && is_supported_linear_type(iq->type)) ? iq->type : GT_BF16;
+            int tyk = (ik && is_supported_linear_type(ik->type)) ? ik->type : GT_BF16;
+            if (!want(t, n, l, "indexer.q_proj.weight", tyq, E, IH * ID, err, cap) ||
+                !want(t, n, l, "indexer.k_proj.weight", tyk, E, ID, err, cap) ||
+                !want(t, n, l, "indexer.q_norm.weight", GT_F32, ID, 0, err, cap) ||
+                !want(t, n, l, "indexer.k_norm.weight", GT_F32, ID, 0, err, cap)) return 1;
         }
-        c->head_dim = max_d;
-        c->head_dim_swa = max_d;
-        c->n_kv_head = max_kv;
+    }
 
-        for (int l = 0; l < L; l++) {
-            if (c->kind[l] != L_GDN) continue;
-            const gguf_tensor *cv = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", l), nm));
-            const gguf_tensor *sa = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_a", l), nm));
-            const gguf_tensor *sn = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_norm.weight", l), nm));
-            if (!cv || !sa || !sn) ERR("missing ssm tensors on layer %d", l);
-            c->conv_k = (int)cv->ne[0];
-            c->ssm_conv_channels = (int)cv->ne[1];
-            c->ssm_dt_rank = (int)sa->ne[0];
-            c->ssm_d_state = (int)sn->ne[0];
-            c->ssm_d_inner = c->ssm_dt_rank * c->ssm_d_state;
-            int rem = c->ssm_conv_channels - c->ssm_d_inner;
-            if (c->ssm_d_state <= 0 || rem <= 0 || (rem % (2 * c->ssm_d_state)))
-                ERR("bad GDN shapes on layer %d", l);
-            c->ssm_n_group = rem / (2 * c->ssm_d_state);
+    snprintf(nm, sizeof nm, "blk.%d.ple_key.weight", l);
+    const gguf_tensor *pk = find(t, n, nm);
+    if (pk) {
+        c->ple_layer = l;
+        int ple_in = (int)pk->ne[0];
+        snprintf(nm, sizeof nm, "blk.%d.ple_value.weight", l);
+        const gguf_tensor *pv = find(t, n, nm);
+        snprintf(nm, sizeof nm, "blk.%d.ple_conv1d.weight", l);
+        const gguf_tensor *pc = find(t, n, nm);
+        int tyk = is_supported_linear_type(pk->type) ? pk->type : GT_BF16;
+        int tyv = (pv && is_supported_linear_type(pv->type)) ? pv->type : GT_Q8_0;
+        int tyc = (pc && (pc->type == GT_F16 || pc->type == GT_F32)) ? pc->type : GT_F16;
+        if (!pc || pc->ne[0] <= 0) ERR("bad ple_conv1d.weight on layer %d", l);
+        c->ple_conv_k = (int)pc->ne[0];
+        if (!want(t, n, l, "ple_key.weight",        tyk, ple_in, hc_dim, err, cap) ||
+            !want(t, n, l, "ple_value.weight",      tyv, ple_in, E, err, cap) ||
+            !want(t, n, l, "ple_norm_key.weight",   GT_F32, hc_dim, 0, err, cap) ||
+            !want(t, n, l, "ple_norm_query.weight", GT_F32, hc_dim, 0, err, cap) ||
+            !want(t, n, l, "ple_norm_conv.weight",  GT_F32, hc_dim, 0, err, cap) ||
+            !want(t, n, l, "ple_conv1d.weight",     tyc, c->ple_conv_k, hc_dim, err, cap)) return 1;
+        const gguf_tensor *pte = find(t, n, "per_layer_token_embd.weight");
+        if (!pte || pte->n_dims != 2 || pte->type != GT_IQ4_NL || pte->ne[0] <= 0 || (ple_in % pte->ne[0]) != 0)
+            ERR("bad per_layer_token_embd.weight");
+        c->ple_dim = (int)pte->ne[0];
+        c->ple_n_heads = ple_in / c->ple_dim;
+    }
+
+    if (!want(t, n, l, "ffn_gate_inp.weight",       GT_F32, E, NE, err, cap) ||
+        !want(t, n, l, "ffn_gate_inp_shexp.weight", GT_F32, E, 0,  err, cap)) return 1;
+    const char *en[3] = { "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
+    int64_t ene0[3] = { E, E, FF_exp }, ene1[3] = { FF_exp, FF_exp, E };
+    for (int k = 0; k < 3; k++) {
+        snprintf(nm, sizeof nm, "blk.%d.%s", l, en[k]);
+        const gguf_tensor *wt = find(t, n, nm);
+        int ty = (wt && (wt->type == GT_IQ4_NL || is_supported_linear_type(wt->type))) ? wt->type : GT_IQ4_XS;
+        if (!want3d(t, n, l, en[k], ty, ene0[k], ene1[k], NE, err, cap)) return 1;
+    }
+    const char *sn[3] = { "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };
+    int64_t sne0[3] = { E, E, FF_sh }, sne1[3] = { FF_sh, FF_sh, E };
+    for (int k = 0; k < 3; k++) {
+        snprintf(nm, sizeof nm, "blk.%d.%s", l, sn[k]);
+        const gguf_tensor *wt = find(t, n, nm);
+        int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
+        if (!want(t, n, l, sn[k], ty, sne0[k], sne1[k], err, cap)) return 1;
+    }
+    return 0;
+}
+
+static int plan_qwen4exp(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+    char nm[96];
+    const int E = c->n_embd;
+    int L = 0;
+    for (;; L++) {
+        snprintf(nm, sizeof nm, "blk.%d.nextn.eh_proj.weight", L);
+        if (find(t, n, nm)) { c->nextn_layer = L; break; }
+        snprintf(nm, sizeof nm, "blk.%d.hc_attn_norm.weight", L);
+        if (!find(t, n, nm)) break;
+    }
+    if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
+    c->n_layer = L;
+    c->n_phys_layer = L;
+    c->arch = ARCH_QWEN4EXP;
+    c->ffn_act = LFM_ACT_SILU;
+    c->attn_scale = 0.0f;
+    c->embd_scale = 1.0f;
+    c->gdn_sigmoid_gate = 1;
+    c->rope_dim = 64;
+    c->n_ctx = 1048576;
+    c->eps = 1e-6f;
+    c->rope_base = 10000000.0f;
+    c->rope_base_swa = 10000.0f;
+    c->ple_layer = -1;
+
+    const gguf_tensor *hhn = find(t, n, "output_hc_norm.weight");
+    if (!hhn || hhn->type != GT_F32 || hhn->ne[0] <= E || (hhn->ne[0] % E) != 0)
+        ERR("bad output_hc_norm.weight");
+    const int hc = (int)(hhn->ne[0] / E);
+    const int hc_dim = hc * E;
+    c->hc_count = hc;
+
+    const gguf_tensor *hhd = find(t, n, "output_hc_down.weight");
+    const gguf_tensor *hhu = find(t, n, "output_hc_up.weight");
+    if (!hhd || hhd->n_dims != 2 || hhd->ne[0] != hc_dim || !is_supported_linear_type(hhd->type))
+        ERR("bad output_hc_down.weight");
+    c->hc_low_rank = (int)hhd->ne[1];
+    if (c->hc_low_rank <= 0 || (c->hc_low_rank % QK)) ERR("bad hc_low_rank %d", c->hc_low_rank);
+    if (!hhu || hhu->n_dims != 2 || hhu->ne[0] != c->hc_low_rank || hhu->ne[1] != hc_dim || !is_supported_linear_type(hhu->type))
+        ERR("bad output_hc_up.weight");
+
+    const gguf_tensor *de0 = find(t, n, "blk.0.ffn_down_exps.weight");
+    if (!de0 || de0->n_dims != 3) ERR("blk.0.ffn_down_exps.weight missing or not 3-D");
+    c->n_ff_exp = (int)de0->ne[0];
+    c->n_ff = c->n_ff_exp;
+    c->n_expert = (int)de0->ne[2];
+    c->n_expert_used = 8;
+    if (c->n_ff_exp <= 0 || (c->n_ff_exp % QK) || c->n_expert <= 0) ERR("bad qwen4exp expert dims");
+
+    const gguf_tensor *sd0 = find(t, n, "blk.0.ffn_down_shexp.weight");
+    if (!sd0 || sd0->n_dims != 2 || sd0->ne[1] != E) ERR("blk.0.ffn_down_shexp.weight missing or bad shape");
+    c->n_ff_shared = (int)sd0->ne[0];
+    if (c->n_ff_shared <= 0 || (c->n_ff_shared % QK)) ERR("bad qwen4exp shared expert dims");
+
+    int first_attn = -1;
+    for (int l = 0; l < L; l++) {
+        snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", l);
+        int is_gdn = find(t, n, nm) != NULL;
+        snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", l);
+        int is_attn = find(t, n, nm) != NULL;
+        if (is_gdn + is_attn != 1) ERR("layer %d must be either gdn or attention", l);
+        c->kind[l] = is_gdn ? L_GDN : L_ATTN;
+        if (is_attn && first_attn < 0) first_attn = l;
+    }
+    if (first_attn < 0) ERR("model has no attention layers");
+
+    int max_d = 0, max_kv = 0;
+    for (int l = 0; l < L; l++) {
+        if (c->kind[l] != L_ATTN) continue;
+        if (plan_infer_attn_layer(t, n, l, c, &max_d, NULL, &max_kv, err, cap) != 0) return 1;
+        snprintf(nm, sizeof nm, "blk.%d.indexer.q_proj.weight", l);
+        const gguf_tensor *iq = find(t, n, nm);
+        snprintf(nm, sizeof nm, "blk.%d.indexer.k_norm.weight", l);
+        const gguf_tensor *ikn = find(t, n, nm);
+        if (iq && ikn) {
+            int idim = (int)ikn->ne[0];
+            if (idim <= 0 || (iq->ne[1] % idim) != 0) ERR("bad indexer shapes on layer %d", l);
+            c->indexer_head_dim = idim;
+            c->indexer_n_head = (int)(iq->ne[1] / idim);
+        }
+    }
+    c->head_dim = max_d;
+    c->head_dim_swa = max_d;
+    c->n_kv_head = max_kv;
+
+    for (int l = 0; l < L; l++) {
+        if (c->kind[l] == L_GDN) {
+            if (plan_infer_gdn_layer(t, n, l, c, err, cap) != 0) return 1;
             break;
         }
-
-        const int H = c->n_head, K = c->conv_k, FF_exp = c->n_ff_exp, FF_sh = c->n_ff_shared, NE = c->n_expert;
-        for (int l = 0; l < L; l++) {
-            if (!want(t, n, l, "hc_attn_norm.weight", GT_F32, hc_dim, 0, err, cap) ||
-                !want(t, n, l, "hc_ffn_norm.weight",  GT_F32, hc_dim, 0, err, cap)) return 1;
-            const char *hc_up[2] = { "hc_attn_up.weight", "hc_ffn_up.weight" };
-            for (int k = 0; k < 2; k++) {
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, hc_up[k]);
-                const gguf_tensor *wt = find(t, n, nm);
-                int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
-                if (!want(t, n, l, hc_up[k], ty, c->hc_low_rank, hc_dim, err, cap)) return 1;
-            }
-            const char *hc_di[2] = { "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight" };
-            const char *hc_dn[2] = { "hc_attn_down.weight", "hc_ffn_down.weight" };
-            const char *hc_ij[2] = { "hc_attn_inject.weight", "hc_ffn_inject.weight" };
-            for (int k = 0; k < 2; k++) {
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, hc_di[k]);
-                const gguf_tensor *wdi = find(t, n, nm);
-                if (wdi) {
-                    int ty = is_supported_linear_type(wdi->type) ? wdi->type : GT_Q8_0;
-                    if (!want(t, n, l, hc_di[k], ty, hc_dim, c->hc_low_rank + hc, err, cap)) return 1;
-                } else {
-                    snprintf(nm, sizeof nm, "blk.%d.%s", l, hc_dn[k]);
-                    const gguf_tensor *wdn = find(t, n, nm);
-                    snprintf(nm, sizeof nm, "blk.%d.%s", l, hc_ij[k]);
-                    const gguf_tensor *wij = find(t, n, nm);
-                    int tyd = (wdn && is_supported_linear_type(wdn->type)) ? wdn->type : GT_Q8_0;
-                    int tyi = (wij && is_supported_linear_type(wij->type)) ? wij->type : GT_Q8_0;
-                    if (!want(t, n, l, hc_dn[k], tyd, hc_dim, c->hc_low_rank, err, cap) ||
-                        !want(t, n, l, hc_ij[k], tyi, hc_dim, hc, err, cap)) return 1;
-                }
-            }
-
-            if (c->kind[l] == L_GDN) {
-                const int S = c->ssm_d_state, Hv = c->ssm_dt_rank, DI = c->ssm_d_inner, CC = c->ssm_conv_channels;
-                if (!want(t, n, l, "ssm_conv1d.weight", GT_F32, K, CC, err, cap) ||
-                    !want(t, n, l, "ssm_dt.bias",       GT_F32, Hv, 0, err, cap) ||
-                    !want(t, n, l, "ssm_a",             GT_F32, Hv, 0, err, cap) ||
-                    !want(t, n, l, "ssm_norm.weight",   GT_F32, S,  0, err, cap)) return 1;
-                snprintf(nm, sizeof nm, "blk.%d.ssm_beta_alpha.weight", l);
-                const gguf_tensor *wba = find(t, n, nm);
-                if (wba) {
-                    int ty = is_supported_linear_type(wba->type) ? wba->type : GT_Q8_0;
-                    if (!want(t, n, l, "ssm_beta_alpha.weight", ty, E, 2 * Hv, err, cap)) return 1;
-                } else {
-                    if (!want(t, n, l, "ssm_beta.weight",  GT_F32, E, Hv, err, cap) ||
-                        !want(t, n, l, "ssm_alpha.weight", GT_F32, E, Hv, err, cap)) return 1;
-                }
-                snprintf(nm, sizeof nm, "blk.%d.attn_qkv_gate.weight", l);
-                const gguf_tensor *wqg = find(t, n, nm);
-                if (wqg) {
-                    int ty = is_supported_linear_type(wqg->type) ? wqg->type : GT_Q5_K;
-                    if (!want(t, n, l, "attn_qkv_gate.weight", ty, E, CC + DI, err, cap)) return 1;
-                } else {
-                    const char *gnames[2] = { "attn_qkv.weight", "attn_gate.weight" };
-                    int64_t gne1[2] = { CC, DI };
-                    for (int k = 0; k < 2; k++) {
-                        snprintf(nm, sizeof nm, "blk.%d.%s", l, gnames[k]);
-                        const gguf_tensor *wt = find(t, n, nm);
-                        int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q5_K;
-                        if (!want(t, n, l, gnames[k], ty, E, gne1[k], err, cap)) return 1;
-                    }
-                }
-                snprintf(nm, sizeof nm, "blk.%d.ssm_out.weight", l);
-                const gguf_tensor *wo = find(t, n, nm);
-                int tyo = (wo && is_supported_linear_type(wo->type)) ? wo->type : GT_Q8_0;
-                if (!want(t, n, l, "ssm_out.weight", tyo, DI, E, err, cap)) return 1;
-            } else {
-                const int KV = c->kv_head[l], D = c->head_dim_l[l];
-                const char *anames[4] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight" };
-                int64_t ane0[4] = { E, E, E, (int64_t)H * D };
-                int64_t ane1[4] = { c->q_gate[l] ? 2 * (int64_t)H * D : (int64_t)H * D,
-                                    (int64_t)KV * D, (int64_t)KV * D, E };
-                for (int k = 0; k < 4; k++) {
-                    snprintf(nm, sizeof nm, "blk.%d.%s", l, anames[k]);
-                    const gguf_tensor *wt = find(t, n, nm);
-                    int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
-                    if (!want(t, n, l, anames[k], ty, ane0[k], ane1[k], err, cap)) return 1;
-                }
-                if (!want(t, n, l, "attn_q_norm.weight", GT_F32, D, 0, err, cap) ||
-                    !want(t, n, l, "attn_k_norm.weight", GT_F32, D, 0, err, cap)) return 1;
-                if (c->indexer_head_dim > 0) {
-                    const int ID = c->indexer_head_dim, IH = c->indexer_n_head;
-                    snprintf(nm, sizeof nm, "blk.%d.indexer.q_proj.weight", l);
-                    const gguf_tensor *iq = find(t, n, nm);
-                    snprintf(nm, sizeof nm, "blk.%d.indexer.k_proj.weight", l);
-                    const gguf_tensor *ik = find(t, n, nm);
-                    int tyq = (iq && is_supported_linear_type(iq->type)) ? iq->type : GT_BF16;
-                    int tyk = (ik && is_supported_linear_type(ik->type)) ? ik->type : GT_BF16;
-                    if (!want(t, n, l, "indexer.q_proj.weight", tyq, E, IH * ID, err, cap) ||
-                        !want(t, n, l, "indexer.k_proj.weight", tyk, E, ID, err, cap) ||
-                        !want(t, n, l, "indexer.q_norm.weight", GT_F32, ID, 0, err, cap) ||
-                        !want(t, n, l, "indexer.k_norm.weight", GT_F32, ID, 0, err, cap)) return 1;
-                }
-            }
-
-            snprintf(nm, sizeof nm, "blk.%d.ple_key.weight", l);
-            const gguf_tensor *pk = find(t, n, nm);
-            if (pk) {
-                c->ple_layer = l;
-                int ple_in = (int)pk->ne[0];
-                snprintf(nm, sizeof nm, "blk.%d.ple_value.weight", l);
-                const gguf_tensor *pv = find(t, n, nm);
-                snprintf(nm, sizeof nm, "blk.%d.ple_conv1d.weight", l);
-                const gguf_tensor *pc = find(t, n, nm);
-                int tyk = is_supported_linear_type(pk->type) ? pk->type : GT_BF16;
-                int tyv = (pv && is_supported_linear_type(pv->type)) ? pv->type : GT_Q8_0;
-                int tyc = (pc && (pc->type == GT_F16 || pc->type == GT_F32)) ? pc->type : GT_F16;
-                if (!pc || pc->ne[0] <= 0) ERR("bad ple_conv1d.weight on layer %d", l);
-                c->ple_conv_k = (int)pc->ne[0];
-                if (!want(t, n, l, "ple_key.weight",        tyk, ple_in, hc_dim, err, cap) ||
-                    !want(t, n, l, "ple_value.weight",      tyv, ple_in, E, err, cap) ||
-                    !want(t, n, l, "ple_norm_key.weight",   GT_F32, hc_dim, 0, err, cap) ||
-                    !want(t, n, l, "ple_norm_query.weight", GT_F32, hc_dim, 0, err, cap) ||
-                    !want(t, n, l, "ple_norm_conv.weight",  GT_F32, hc_dim, 0, err, cap) ||
-                    !want(t, n, l, "ple_conv1d.weight",     tyc, c->ple_conv_k, hc_dim, err, cap)) return 1;
-                const gguf_tensor *pte = find(t, n, "per_layer_token_embd.weight");
-                if (!pte || pte->n_dims != 2 || pte->type != GT_IQ4_NL || pte->ne[0] <= 0 || (ple_in % pte->ne[0]) != 0)
-                    ERR("bad per_layer_token_embd.weight");
-                c->ple_dim = (int)pte->ne[0];
-                c->ple_n_heads = ple_in / c->ple_dim;
-            }
-
-            if (!want(t, n, l, "ffn_gate_inp.weight",       GT_F32, E, NE, err, cap) ||
-                !want(t, n, l, "ffn_gate_inp_shexp.weight", GT_F32, E, 0,  err, cap)) return 1;
-            const char *en[3] = { "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
-            int64_t ene0[3] = { E, E, FF_exp }, ene1[3] = { FF_exp, FF_exp, E };
-            for (int k = 0; k < 3; k++) {
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, en[k]);
-                const gguf_tensor *wt = find(t, n, nm);
-                int ty = (wt && (wt->type == GT_IQ4_NL || is_supported_linear_type(wt->type))) ? wt->type : GT_IQ4_XS;
-                if (!want3d(t, n, l, en[k], ty, ene0[k], ene1[k], NE, err, cap)) return 1;
-            }
-            const char *sn[3] = { "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };
-            int64_t sne0[3] = { E, E, FF_sh }, sne1[3] = { FF_sh, FF_sh, E };
-            for (int k = 0; k < 3; k++) {
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, sn[k]);
-                const gguf_tensor *wt = find(t, n, nm);
-                int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q8_0;
-                if (!want(t, n, l, sn[k], ty, sne0[k], sne1[k], err, cap)) return 1;
-            }
-        }
-        return 0;
     }
+    for (int l = 0; l < L; l++) {
+        if (plan_qwen4exp_layer(t, n, l, c, hc, err, cap) != 0) return 1;
+    }
+    return 0;
+}
+
+static int plan_standard_layer(const gguf_tensor *t, int n, int l, lfm_config *c,
+                               int is_qwen35, int is_gemma4, char *err, size_t cap) {
+    char nm[96];
+    const int E = c->n_embd, FF = c->n_ff, H = c->n_head, K = c->conv_k;
+    if (!want(t, n, l, "attn_norm.weight", GT_F32, E, 0, err, cap) ||
+        !want(t, n, l, "post_attention_norm.weight", GT_F32, E, 0, err, cap)) return 1;
+    if (!is_qwen35 && (!want(t, n, l, "ffn_norm.weight", GT_F32, E, 0, err, cap) ||
+                       !want(t, n, l, "post_ffw_norm.weight", GT_F32, E, 0, err, cap))) return 1;
+
+    const char *lnames[3] = { "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight" };
+    int64_t lne0[3] = { E, E, FF }, lne1[3] = { FF, FF, E };
+    for (int k = 0; k < 3; k++) {
+        snprintf(nm, sizeof nm, "blk.%d.%s", l, lnames[k]);
+        const gguf_tensor *wt = find(t, n, nm);
+        int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
+        if (!want(t, n, l, lnames[k], ty, lne0[k], lne1[k], err, cap)) return 1;
+    }
+    if (c->kind[l] == L_CONV) {
+        if (!want(t, n, l, "shortconv.conv.weight", GT_F32, K, E, err, cap)) return 1;
+        const char *cnames[2] = { "shortconv.in_proj.weight", "shortconv.out_proj.weight" };
+        int64_t cne1[2] = { 3 * (int64_t)E, E };
+        for (int k = 0; k < 2; k++) {
+            snprintf(nm, sizeof nm, "blk.%d.%s", l, cnames[k]);
+            const gguf_tensor *wt = find(t, n, nm);
+            int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
+            if (!want(t, n, l, cnames[k], ty, E, cne1[k], err, cap)) return 1;
+        }
+    } else if (c->kind[l] == L_GDN) {
+        const int S = c->ssm_d_state, Hv = c->ssm_dt_rank, DI = c->ssm_d_inner, CC = c->ssm_conv_channels;
+        const char *gate_names[] = { "ssm_alpha.weight", "ssm_beta.weight" };
+        for (int k = 0; k < 2; k++) {
+            snprintf(nm, sizeof nm, "blk.%d.%s", l, gate_names[k]);
+            const gguf_tensor *gate = find(t, n, nm);
+            const int type = gate && is_qwen35 && gate->type == GT_Q8_0 ? GT_Q8_0 : GT_F32;
+            if (!want(t, n, l, gate_names[k], type, E, Hv, err, cap)) return 1;
+        }
+        if (!want(t, n, l, "ssm_conv1d.weight", GT_F32, K, CC, err, cap) ||
+            !want(t, n, l, "ssm_dt.bias",       GT_F32, Hv, 0, err, cap) ||
+            !want(t, n, l, "ssm_a",             GT_F32, Hv, 0, err, cap) ||
+            !want(t, n, l, "ssm_norm.weight",   GT_F32, S,  0, err, cap)) return 1;
+        const char *gnames[3] = { "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight" };
+        int64_t gne0[3] = { E, E, DI }, gne1[3] = { CC, DI, E };
+        for (int k = 0; k < 3; k++) {
+            snprintf(nm, sizeof nm, "blk.%d.%s", l, gnames[k]);
+            const gguf_tensor *wt = find(t, n, nm);
+            int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
+            if (!want(t, n, l, gnames[k], ty, gne0[k], gne1[k], err, cap)) return 1;
+        }
+    } else {
+        const int KV = c->kv_head[l], D = c->head_dim_l[l];
+        const char *anames[5] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_gate.weight" };
+        int64_t ane0[5] = { E, E, E, (int64_t)H * D, E };
+        int64_t ane1[5] = { c->q_gate[l] ? 2 * (int64_t)H * D : (int64_t)H * D,
+                            (int64_t)KV * D, (int64_t)KV * D, E, H };
+        for (int k = 0; k < 5; k++) {
+            if ((is_gemma4 || c->q_gate[l]) && k == 4) continue;
+            snprintf(nm, sizeof nm, "blk.%d.%s", l, anames[k]);
+            const gguf_tensor *wt = find(t, n, nm);
+            if (is_gemma4 && k == 2 && !wt) continue; /* Gemma-4 k_eq_v: attn_v optional on global layers */
+            int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
+            if (!want(t, n, l, anames[k], ty, ane0[k], ane1[k], err, cap)) return 1;
+        }
+        if (!want(t, n, l, "attn_q_norm.weight", GT_F32, D, 0, err, cap) ||
+            !want(t, n, l, "attn_k_norm.weight", GT_F32, D, 0, err, cap)) return 1;
+        if (is_gemma4) {
+            snprintf(nm, sizeof nm, "blk.%d.layer_output_scale.weight", l);
+            if (find(t, n, nm) && !want(t, n, l, "layer_output_scale.weight", GT_F32, 1, 0, err, cap))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int plan_standard(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+    char nm[96];
+    int L = 0;
     for (;; L++) {
         snprintf(nm, sizeof nm, "blk.%d.nextn.eh_proj.weight", L);
         if (find(t, n, nm)) { c->nextn_layer = L; break; }
@@ -503,13 +589,12 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
     c->n_layer = L;
 
-    snprintf(nm, sizeof nm, "blk.0.ffn_gate.weight");
-    const gguf_tensor *fg = find(t, n, nm);
+    const gguf_tensor *fg = find(t, n, "blk.0.ffn_gate.weight");
     if (!fg || fg->n_dims != 2) ERR("blk.0.ffn_gate.weight missing or not 2-D");
     c->n_ff = (int)fg->ne[1];
     if (c->n_ff % QK) ERR("n_ff %d not a multiple of %d", c->n_ff, QK);
 
-    const int E = c->n_embd, FF = c->n_ff;
+    const int E = c->n_embd;
     int first_attn = -1, n_conv_l = 0, n_gdn_l = 0;
     for (int l = 0; l < L; l++) {
         snprintf(nm, sizeof nm, "blk.%d.shortconv.in_proj.weight", l);
@@ -552,31 +637,9 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
 
     int max_d = 0, min_d = 0x7fffffff, max_kv = 0;
     for (int l = 0; l < L; l++) {
-        if (c->kind[l] != L_ATTN) continue;
-        snprintf(nm, sizeof nm, "blk.%d.attn_q_norm.weight", l);
-        const gguf_tensor *qn = find(t, n, nm);
-        if (!qn) ERR("missing %s", nm);
-        int dl = (int)qn->ne[0];
-        snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", l);
-        const gguf_tensor *q = find(t, n, nm);
-        snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", l);
-        const gguf_tensor *k = find(t, n, nm);
-        snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", l);
-        const gguf_tensor *wo = find(t, n, nm);
-        if (!q || !k || !wo || dl <= 0 || dl > LFM_MAX_HEAD_DIM || (dl % 2) || q->ne[1] % dl || k->ne[1] % dl)
-            ERR("bad attention shapes on layer %d", l);
-        if (q->ne[1] == 2 * wo->ne[0]) c->q_gate[l] = 1;
-        else if (q->ne[1] != wo->ne[0]) ERR("bad attn_q/attn_output shape on layer %d", l);
-        int hl = (int)(wo->ne[0] / dl);
-        int kvl = (int)(k->ne[1] / dl);
-        if (kvl < 1 || hl % kvl) ERR("layer %d: n_head %d not a multiple of n_kv_head %d", l, hl, kvl);
-        if (c->n_head == 0) c->n_head = hl;
-        else if (hl != c->n_head) ERR("layer %d: inhomogeneous n_head (%d vs %d)", l, hl, c->n_head);
-        c->kv_head[l] = kvl;
-        c->head_dim_l[l] = dl;
-        if (dl > max_d) max_d = dl;
-        if (dl < min_d) min_d = dl;
-        if (kvl > max_kv) max_kv = kvl;
+        if (c->kind[l] == L_ATTN &&
+            plan_infer_attn_layer(t, n, l, c, &max_d, &min_d, &max_kv, err, cap) != 0)
+            return 1;
     }
     c->head_dim = max_d;
     c->head_dim_swa = min_d < max_d ? min_d : max_d;
@@ -589,23 +652,10 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
             c->conv_k = (int)cv->ne[0];
             break;
         } else if (c->kind[l] == L_GDN) {
-            const gguf_tensor *cv = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", l), nm));
-            const gguf_tensor *sa = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_a", l), nm));
-            const gguf_tensor *sn = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_norm.weight", l), nm));
-            if (!cv || !sa || !sn) ERR("missing ssm metadata tensors on layer %d", l);
-            c->conv_k = (int)cv->ne[0];
-            c->ssm_conv_channels = (int)cv->ne[1];
-            c->ssm_dt_rank = (int)sa->ne[0];
-            c->ssm_d_state = (int)sn->ne[0];
-            c->ssm_d_inner = c->ssm_dt_rank * c->ssm_d_state;
-            int rem = c->ssm_conv_channels - c->ssm_d_inner;
-            if (c->ssm_d_state <= 0 || rem <= 0 || (rem % (2 * c->ssm_d_state)))
-                ERR("bad GDN shapes on layer %d", l);
-            c->ssm_n_group = rem / (2 * c->ssm_d_state);
+            if (plan_infer_gdn_layer(t, n, l, c, err, cap) != 0) return 1;
             break;
         }
     }
-    const int H = c->n_head, K = c->conv_k;
     if (!want(t, n, -1, "output_norm.weight", GT_F32, E, 0, err, cap)) return 1;
     const gguf_tensor *rf = find(t, n, "rope_freqs.weight");
     if (rf) {
@@ -616,75 +666,8 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     }
 
     for (int l = 0; l < L; l++) {
-        if (!want(t, n, l, "attn_norm.weight", GT_F32, E, 0, err, cap) ||
-            !want(t, n, l, "post_attention_norm.weight", GT_F32, E, 0, err, cap)) return 1;
-        if (!is_qwen35) {
-            if (!want(t, n, l, "ffn_norm.weight", GT_F32, E, 0, err, cap) ||
-                !want(t, n, l, "post_ffw_norm.weight", GT_F32, E, 0, err, cap)) return 1;
-        }
-        const char *lnames[3] = { "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight" };
-        int64_t lne0[3] = { E, E, FF }, lne1[3] = { FF, FF, E };
-        for (int k = 0; k < 3; k++) {
-            snprintf(nm, sizeof nm, "blk.%d.%s", l, lnames[k]);
-            const gguf_tensor *wt = find(t, n, nm);
-            int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
-            if (!want(t, n, l, lnames[k], ty, lne0[k], lne1[k], err, cap)) return 1;
-        }
-        if (c->kind[l] == L_CONV) {
-            if (!want(t, n, l, "shortconv.conv.weight", GT_F32, K, E, err, cap)) return 1;
-            const char *cnames[2] = { "shortconv.in_proj.weight", "shortconv.out_proj.weight" };
-            int64_t cne1[2] = { 3 * (int64_t)E, E };
-            for (int k = 0; k < 2; k++) {
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, cnames[k]);
-                const gguf_tensor *wt = find(t, n, nm);
-                int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
-                if (!want(t, n, l, cnames[k], ty, E, cne1[k], err, cap)) return 1;
-            }
-        } else if (c->kind[l] == L_GDN) {
-            const int S = c->ssm_d_state, Hv = c->ssm_dt_rank, DI = c->ssm_d_inner, CC = c->ssm_conv_channels;
-            const char *gate_names[] = { "ssm_alpha.weight", "ssm_beta.weight" };
-            for (int k = 0; k < 2; k++) {
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, gate_names[k]);
-                const gguf_tensor *gate = find(t, n, nm);
-                const int type = gate && is_qwen35 && gate->type == GT_Q8_0 ? GT_Q8_0 : GT_F32;
-                if (!want(t, n, l, gate_names[k], type, E, Hv, err, cap)) return 1;
-            }
-            if (!want(t, n, l, "ssm_conv1d.weight", GT_F32, K, CC, err, cap) ||
-                !want(t, n, l, "ssm_dt.bias",       GT_F32, Hv, 0, err, cap) ||
-                !want(t, n, l, "ssm_a",             GT_F32, Hv, 0, err, cap) ||
-                !want(t, n, l, "ssm_norm.weight",   GT_F32, S,  0, err, cap)) return 1;
-            const char *gnames[3] = { "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight" };
-            int64_t gne0[3] = { E, E, DI }, gne1[3] = { CC, DI, E };
-            for (int k = 0; k < 3; k++) {
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, gnames[k]);
-                const gguf_tensor *wt = find(t, n, nm);
-                int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
-                if (!want(t, n, l, gnames[k], ty, gne0[k], gne1[k], err, cap)) return 1;
-            }
-        } else {
-            const int KV = c->kv_head[l], D = c->head_dim_l[l];
-            const char *anames[5] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_gate.weight" };
-            int64_t ane0[5] = { E, E, E, (int64_t)H * D, E };
-            int64_t ane1[5] = { c->q_gate[l] ? 2 * (int64_t)H * D : (int64_t)H * D,
-                                (int64_t)KV * D, (int64_t)KV * D, E, H };
-            for (int k = 0; k < 5; k++) {
-                if ((is_gemma4 || c->q_gate[l]) && k == 4) continue;
-                snprintf(nm, sizeof nm, "blk.%d.%s", l, anames[k]);
-                const gguf_tensor *wt = find(t, n, nm);
-                if (is_gemma4 && k == 2 && !wt) continue; /* Gemma-4 k_eq_v: attn_v optional on global layers */
-                int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_Q4_0;
-                if (!want(t, n, l, anames[k], ty, ane0[k], ane1[k], err, cap)) return 1;
-            }
-            if (!want(t, n, l, "attn_q_norm.weight", GT_F32, D, 0, err, cap) ||
-                !want(t, n, l, "attn_k_norm.weight", GT_F32, D, 0, err, cap)) return 1;
-            if (is_gemma4) {
-                snprintf(nm, sizeof nm, "blk.%d.layer_output_scale.weight", l);
-                if (find(t, n, nm) && !want(t, n, l, "layer_output_scale.weight", GT_F32, 1, 0, err, cap))
-                    return 1;
-            }
-        }
+        if (plan_standard_layer(t, n, l, c, is_qwen35, is_gemma4, err, cap) != 0) return 1;
     }
-    /* Defaults for values that tensor shapes cannot tell us. */
     c->n_ctx = 128000;
     c->eps = (is_gemma4 || is_qwen35) ? 1e-6f : 1e-5f;
     c->rope_base = is_qwen35 ? 10000000.0f : 1000000.0f;
@@ -699,6 +682,32 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
             if (c->kind[l] == L_ATTN) { c->window[l] = (a % 2 == 1) ? 256 : 0; a++; }
     }
     return 0;
+}
+
+int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+    memset(c, 0, sizeof *c);
+    const gguf_tensor *emb = find(t, n, "token_embd.weight");
+    if (!emb) ERR("missing tensor token_embd.weight");
+    if (emb->type != GT_PTQ1_0 && emb->type != GT_Q4_0 && emb->type != GT_Q5_K && emb->type != GT_Q6_K && emb->type != GT_Q8_0)
+        ERR("token_embd.weight must be PTQ1_0, Q4_0, Q5_K, Q6_K or Q8_0 (got %s)", gguf_type_name(emb->type));
+    if (emb->n_dims != 2) ERR("token_embd.weight must be 2-D");
+    c->n_embd = (int)emb->ne[0]; c->n_vocab = (int)emb->ne[1]; c->n_vocab_padded = c->n_vocab;
+    if (c->n_embd % QK || c->n_embd <= 0 || c->n_vocab <= 0) ERR("bad embedding shape");
+
+    const gguf_tensor *out_t = find(t, n, "output.weight");
+    if (out_t) {
+        if (out_t->type != GT_PTQ1_0 && out_t->type != GT_Q4_0 && out_t->type != GT_Q5_K && out_t->type != GT_Q6_K && out_t->type != GT_Q8_0)
+            ERR("output.weight must be PTQ1_0, Q4_0, Q5_K, Q6_K or Q8_0 (got %s)", gguf_type_name(out_t->type));
+        if (out_t->n_dims != 2 || out_t->ne[0] != c->n_embd || out_t->ne[1] != c->n_vocab)
+            ERR("bad output.weight shape");
+    }
+
+    c->nextn_layer = -1;
+    if (find(t, n, "token_embd_norm.weight") && find(t, n, "blk.0.ffn_gate_up_exps.weight"))
+        return plan_inkling2(t, n, c, err, cap);
+    if (find(t, n, "output_hc_norm.weight") && find(t, n, "blk.0.hc_attn_norm.weight"))
+        return plan_qwen4exp(t, n, c, err, cap);
+    return plan_standard(t, n, c, err, cap);
 }
 
 void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {

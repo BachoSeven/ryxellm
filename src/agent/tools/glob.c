@@ -203,7 +203,7 @@ int exec_glob_files(const lfm_tools_ctx *tctx, const tool_call *call, char *out,
     if (!did_git && !tools_aborted()) recursive_walk(base_dir, pattern, &ctx);
 
     int vfs_n = 0;
-    vfs_entry *entries = vfs_entries(&vfs_n);
+    vfs_entry *entries = vfs_entries(tools_ctx_vfs(tctx), &vfs_n);
     for (int i = 0; i < vfs_n && ctx.count < limit && !tools_aborted(); i++) {
         vfs_entry *ve = &entries[i];
         if (!vfs_path_under_dir(ve->path, base_dir)) continue;

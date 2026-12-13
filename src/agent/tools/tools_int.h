@@ -27,19 +27,29 @@ typedef struct {
     int    create_only;
 } vfs_entry;
 
+struct lfm_vfs {
+    vfs_entry *entries;
+    int count;
+    int cap;
+};
+
+static inline lfm_vfs *tools_ctx_vfs(const lfm_tools_ctx *ctx) {
+    return (ctx && ctx->vfs) ? ctx->vfs : tools_vfs_default();
+}
+
 int         vfs_norm_path(const char *path, char *out, size_t cap);
 int         workspace_path(const char *path, char *norm, size_t cap);
 int         workspace_file_missing(const char *norm);
 int         workspace_open(const char *path, int flags, int create_parents);
 FILE       *workspace_fopen(const char *path, int flags);
 DIR        *workspace_opendir(const char *path);
-vfs_entry  *vfs_find(const char *path);
-int         vfs_set(const char *path, const char *data, size_t len,
+vfs_entry  *vfs_find(lfm_vfs *v, const char *path);
+int         vfs_set(lfm_vfs *v, const char *path, const char *data, size_t len,
                     int existed_on_disk, int create_only);
 int         vfs_count_buf_lines(const char *data, size_t len);
 int         vfs_read_disk_all(const char *path, char **out_data, size_t *out_len);
 int         vfs_path_under_dir(const char *vpath, const char *base_dir);
-vfs_entry  *vfs_entries(int *out_count);
+vfs_entry  *vfs_entries(lfm_vfs *v, int *out_count);
 int         vfs_write_entry_to_disk(vfs_entry *ve, char *err, size_t err_cap);
 
 /* Diff helpers (diff.c) */

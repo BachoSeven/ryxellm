@@ -2,6 +2,7 @@
 #define LFM_CHAT_UI_H
 
 #include "model.h"
+#include "streamer.h"
 #include <stdio.h>
 
 typedef struct {
@@ -25,5 +26,8 @@ void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total)
 
 struct opts;
 int cmd_chat(lfm_model *m, const struct opts *o, chat_load_bar *lb);
+int cmd_debug_markdown_renderer(double tps, int theme_override);
+int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override);
+int cmd_debug_edits(display_mode mode, double tps, int theme_override);
 
 #endif
