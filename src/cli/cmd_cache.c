@@ -40,7 +40,7 @@ static cache_palette make_palette(int tty, int is_light) {
             .badge_f32 = "\x1b[38;5;242m",
             .bar_fill  = "\x1b[38;5;25m",
             .bar_empty = "\x1b[38;5;250m",
-            .preview   = "\x1b[38;5;238m",
+            .preview   = "\x1b[2;38;5;244m",
             .tree      = "\x1b[38;5;246m",
         };
         return p;
@@ -55,7 +55,7 @@ static cache_palette make_palette(int tty, int is_light) {
         .badge_f32 = "\x1b[38;5;245m",
         .bar_fill  = "\x1b[38;5;75m",
         .bar_empty = "\x1b[38;5;238m",
-        .preview   = "\x1b[38;5;250m",
+        .preview   = "\x1b[2;38;5;244m",
         .tree      = "\x1b[38;5;240m",
     };
     return p;
@@ -102,24 +102,34 @@ static const char *fmt_kv_color(const cache_palette *pal, uint32_t fmt) {
 
 static void print_truncated_utf8(const char *s, int max_cols) {
     if (!s || max_cols <= 0) return;
+    int total_cols = 0;
+    for (const unsigned char *q = (const unsigned char *)s; *q; ) {
+        size_t clen = 1;
+        if ((*q & 0xE0u) == 0xC0u) clen = 2;
+        else if ((*q & 0xF0u) == 0xE0u) clen = 3;
+        else if ((*q & 0xF8u) == 0xF0u) clen = 4;
+        for (size_t k = 1; k < clen; k++) if (!q[k]) { clen = k; break; }
+        q += clen;
+        total_cols++;
+    }
+    if (total_cols <= max_cols) {
+        fputs(s, stdout);
+        return;
+    }
+    int cut = max_cols > 3 ? (max_cols - 3) : 0;
     int col = 0;
     const unsigned char *p = (const unsigned char *)s;
-    while (*p && col < max_cols) {
+    while (*p && col < cut) {
         size_t clen = 1;
         if ((*p & 0xE0u) == 0xC0u) clen = 2;
         else if ((*p & 0xF0u) == 0xE0u) clen = 3;
         else if ((*p & 0xF8u) == 0xF0u) clen = 4;
-        for (size_t k = 1; k < clen; k++) {
-            if (!p[k]) { clen = k; break; }
-        }
-        if (col + 1 == max_cols && p[clen] != '\0') {
-            fputs("\xE2\x80\xA6", stdout); /* … */
-            return;
-        }
+        for (size_t k = 1; k < clen; k++) if (!p[k]) { clen = k; break; }
         fwrite(p, 1, clen, stdout);
         p += clen;
         col++;
     }
+    fputs("...", stdout);
 }
 
 typedef struct {

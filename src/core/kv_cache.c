@@ -385,20 +385,24 @@ static void make_segment_preview(const lfm_tok *tok, const int32_t *tokens, uint
     if (!out || cap == 0) return;
     out[0] = '\0';
     if (!tok || !tokens || seg_len == 0) return;
+    size_t max_body = (cap > 4u) ? (cap - 4u) : 0u;
     size_t pos = 0;
     int prev_space = 0;
-    uint32_t limit = seg_len < 48u ? seg_len : 48u;
-    for (uint32_t i = 0; i < limit && pos + 4 < cap; i++) {
+    int truncated = 0;
+    uint32_t limit = seg_len < 64u ? seg_len : 64u;
+    if (seg_len > limit) truncated = 1;
+    for (uint32_t i = 0; i < limit; i++) {
         char piece[256];
         int plen_i = lfm_tok_decode(tok, tokens[i], 0, piece, sizeof(piece));
         if (plen_i <= 0) continue;
         size_t plen = (size_t)plen_i;
         if (plen >= sizeof(piece)) plen = sizeof(piece) - 1;
-        for (size_t k = 0; k < plen && pos + 4 < cap; k++) {
+        for (size_t k = 0; k < plen; k++) {
             unsigned char ch = (unsigned char)piece[k];
             if (ch == '\r') continue;
             if (ch == '\n') {
-                if (pos > 0 && pos + 3 < cap) {
+                if (pos > 0) {
+                    if (pos + 3u > max_body) { truncated = 1; goto done; }
                     /* UTF-8 '↵' (E2 86 B5) */
                     out[pos++] = (char)0xE2;
                     out[pos++] = (char)0x86;
@@ -408,21 +412,32 @@ static void make_segment_preview(const lfm_tok *tok, const int32_t *tokens, uint
                 continue;
             }
             if (ch == '\t' || ch == ' ') {
-                if (pos > 0 && !prev_space) { out[pos++] = ' '; prev_space = 1; }
+                if (pos > 0 && !prev_space) {
+                    if (pos + 1u > max_body) { truncated = 1; goto done; }
+                    out[pos++] = ' ';
+                    prev_space = 1;
+                }
                 continue;
             }
             if (ch < 0x20 || ch == 0x7F) continue;
+            if (pos + 1u > max_body) { truncated = 1; goto done; }
             out[pos++] = (char)ch;
             prev_space = 0;
         }
     }
-    /* Trim trailing incomplete UTF-8 continuation bytes */
+done:
+    /* Trim trailing incomplete UTF-8 sequence */
     while (pos > 0 && ((unsigned char)out[pos - 1] & 0xC0u) == 0x80u) pos--;
     if (pos > 0 && ((unsigned char)out[pos - 1] & 0x80u)) {
         unsigned char lead = (unsigned char)out[pos - 1];
         if ((lead & 0xE0u) == 0xC0u || (lead & 0xF0u) == 0xE0u || (lead & 0xF8u) == 0xF0u) pos--;
     }
     while (pos > 0 && out[pos - 1] == ' ') pos--;
+    if (truncated && pos + 3u < cap) {
+        out[pos++] = '.';
+        out[pos++] = '.';
+        out[pos++] = '.';
+    }
     out[pos] = '\0';
 }
 
