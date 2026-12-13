@@ -1,4 +1,5 @@
 #include "engine_int.h"
+#include "arena.h"
 #include <math.h>
 #include <string.h>
 #include <time.h>
@@ -610,6 +611,46 @@ static inline void mm_gemm16(const lfm_engine *e, int type, int nb, const uint8_
     }
 }
 
+static inline int mm_repack_tile_tg(const lfm_engine *e, int type, int nb, size_t qs_step, size_t d_step,
+                                      const uint8_t *qs, const uint16_t *d, const block_q8 *aq,
+                                      int row, int avail, float *y) {
+    const int g = row >> 3;
+    const uint8_t *wqs = qs + (size_t)g * qs_step;
+    const uint16_t *wd = d + (size_t)g * d_step;
+    if ((row & 7) == 0 && avail >= 16) {
+        mm_dot16(e, type, nb, wqs, wd, wqs + qs_step, wd + d_step, aq, y);
+        return 16;
+    }
+    if ((row & 7) == 0 && avail >= 8) {
+        mm_dot8(e, type, nb, wqs, wd, aq, y);
+        return 8;
+    }
+    int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
+    float o[8];
+    mm_dot8(e, type, nb, wqs, wd, aq, o);
+    memcpy(y, o + (row & 7), (size_t)take * sizeof(float));
+    return take;
+}
+
+static inline int mm_repack_tile_pp(const lfm_engine *e, int type, int nb, size_t qs_step, size_t d_step,
+                                      const uint8_t *qs, const uint16_t *d, const block_q8 *aq, int qstride,
+                                      int nbt, int row, int avail, float *yt, int ld) {
+    const int g = row >> 3;
+    const uint8_t *wqs = qs + (size_t)g * qs_step;
+    const uint16_t *wd = d + (size_t)g * d_step;
+    if ((row & 7) == 0 && avail >= 16) {
+        mm_gemm16(e, type, nb, wqs, wd, wqs + qs_step, wd + d_step, aq, qstride, nbt, yt, ld);
+        return 16;
+    }
+    if ((row & 7) == 0 && avail >= 8) {
+        mm_gemm8(e, type, nb, wqs, wd, aq, qstride, nbt, yt, ld, 0, 8);
+        return 8;
+    }
+    int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
+    mm_gemm8(e, type, nb, wqs, wd, aq, qstride, nbt, yt, ld, row & 7, take);
+    return take;
+}
+
 static void mm_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     mmj_t *j = c; fw_t *f = j->f; lfm_engine *e = f->e;
@@ -662,24 +703,10 @@ static void mm_job(void *c, int tid, int nth) {
                     r += 1;
                     continue;
                 }
-                const int g = row >> 3;
                 size_t qs_step, d_step;
                 mm_repack_steps(tk->m->type, nb, &qs_step, &d_step);
-                const uint8_t *wqs = tk->m->qs + (size_t)g * qs_step;
-                const uint16_t *wd = tk->m->d + (size_t)g * d_step;
-                if ((row & 7) == 0 && avail >= 16) {
-                    mm_dot16(e, tk->m->type, nb, wqs, wd, wqs + qs_step, wd + d_step, e->qa, tk->y + row);
-                    r += 16;
-                } else if ((row & 7) == 0 && avail >= 8) {
-                    mm_dot8(e, tk->m->type, nb, wqs, wd, e->qa, tk->y + row);
-                    r += 8;
-                } else {
-                    int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
-                    float o[8];
-                    mm_dot8(e, tk->m->type, nb, wqs, wd, e->qa, o);
-                    memcpy(tk->y + row, o + (row & 7), (size_t)take * sizeof(float));
-                    r += take;
-                }
+                r += mm_repack_tile_tg(e, tk->m->type, nb, qs_step, d_step,
+                                       tk->m->qs, tk->m->d, e->qa, row, avail, tk->y + row);
             }
         } else {
             for (int tb = 0; tb < f->n; tb += 32) {
@@ -696,23 +723,11 @@ static void mm_job(void *c, int tid, int nth) {
                         r += 1;
                         continue;
                     }
-                    const int g = row >> 3;
                     size_t qs_step, d_step;
                     mm_repack_steps(tk->m->type, nb, &qs_step, &d_step);
-                    const uint8_t *wqs = tk->m->qs + (size_t)g * qs_step;
-                    const uint16_t *wd = tk->m->d + (size_t)g * d_step;
-                    float *yt = tk->y + (size_t)tb * tk->ld + row;
-                    if ((row & 7) == 0 && avail >= 16) {
-                        mm_gemm16(e, tk->m->type, nb, wqs, wd, wqs + qs_step, wd + d_step, aq, f->qstride, nbt, yt, tk->ld);
-                        r += 16;
-                    } else if ((row & 7) == 0 && avail >= 8) {
-                        mm_gemm8(e, tk->m->type, nb, wqs, wd, aq, f->qstride, nbt, yt, tk->ld, 0, 8);
-                        r += 8;
-                    } else {
-                        int take = avail < 8 - (row & 7) ? avail : 8 - (row & 7);
-                        mm_gemm8(e, tk->m->type, nb, wqs, wd, aq, f->qstride, nbt, yt, tk->ld, row & 7, take);
-                        r += take;
-                    }
+                    r += mm_repack_tile_pp(e, tk->m->type, nb, qs_step, d_step,
+                                           tk->m->qs, tk->m->d, aq, f->qstride, nbt,
+                                           row, avail, tk->y + (size_t)tb * tk->ld + row, tk->ld);
                 }
             }
         }
@@ -932,47 +947,17 @@ static void head_job(void *c, int tid, int nth) {
             mm_repack_steps(etype, nb, &qs_step, &d_step);
             if (n_toks == 1) {
                 const block_q8 *aq = (const block_q8 *)e->hq;
-                for (int r = lo; r < hi;) {
-                    int avail = hi - r;
-                    int g = r >> 3;
-                    const uint8_t *wqs = hqm->qs + (size_t)g * qs_step;
-                    const uint16_t *wd = hqm->d + (size_t)g * d_step;
-                    if ((r & 7) == 0 && avail >= 16) {
-                        mm_dot16(e, etype, nb, wqs, wd, wqs + qs_step, wd + d_step, aq, j->logits + r);
-                        r += 16;
-                    } else if ((r & 7) == 0 && avail >= 8) {
-                        mm_dot8(e, etype, nb, wqs, wd, aq, j->logits + r);
-                        r += 8;
-                    } else {
-                        int take = avail < 8 - (r & 7) ? avail : 8 - (r & 7);
-                        float o[8];
-                        mm_dot8(e, etype, nb, wqs, wd, aq, o);
-                        memcpy(j->logits + r, o + (r & 7), (size_t)take * sizeof(float));
-                        r += take;
-                    }
-                }
+                for (int r = lo; r < hi;)
+                    r += mm_repack_tile_tg(e, etype, nb, qs_step, d_step,
+                                           hqm->qs, hqm->d, aq, r, hi - r, j->logits + r);
             } else {
                 for (int tb = 0; tb < n_toks; tb += 32) {
                     int nbt = n_toks - tb < 32 ? n_toks - tb : 32;
                     const block_q8 *aq = (const block_q8 *)e->hq + (size_t)tb * nb;
-                    for (int r = lo; r < hi;) {
-                        int avail = hi - r;
-                        int g = r >> 3;
-                        const uint8_t *wqs = hqm->qs + (size_t)g * qs_step;
-                        const uint16_t *wd = hqm->d + (size_t)g * d_step;
-                        float *yt = j->logits + (size_t)tb * V + r;
-                        if ((r & 7) == 0 && avail >= 16) {
-                            mm_gemm16(e, etype, nb, wqs, wd, wqs + qs_step, wd + d_step, aq, nb, nbt, yt, V);
-                            r += 16;
-                        } else if ((r & 7) == 0 && avail >= 8) {
-                            mm_gemm8(e, etype, nb, wqs, wd, aq, nb, nbt, yt, V, 0, 8);
-                            r += 8;
-                        } else {
-                            int take = avail < 8 - (r & 7) ? avail : 8 - (r & 7);
-                            mm_gemm8(e, etype, nb, wqs, wd, aq, nb, nbt, yt, V, r & 7, take);
-                            r += take;
-                        }
-                    }
+                    for (int r = lo; r < hi;)
+                        r += mm_repack_tile_pp(e, etype, nb, qs_step, d_step,
+                                               hqm->qs, hqm->d, aq, nb, nbt,
+                                               r, hi - r, j->logits + (size_t)tb * V + r, V);
                 }
             }
         } else if (etype == GT_PTQ1_0) {
@@ -3734,9 +3719,10 @@ void ops_q4_hc_mix(fw_t *f, const float *res_hc, const float *w_norm,
     const lfm_config *c = f->c;
     const int n = f->n, E = c->n_embd, hc = c->hc_count, hc_dim = hc * E, lr = c->hc_low_rank;
     const float inv_hc = 1.0f / (float)hc;
-    float *xn    = ws;
-    float *lo_ij = xn + (size_t)n * hc_dim;
-    float *gate  = lo_ij + (size_t)n * (lr + hc);
+    lfm_arena a = lfm_arena_init(ws, SIZE_MAX);
+    float *xn    = LFM_ARENA_ALLOC(&a, (size_t)n * hc_dim, float);
+    float *lo_ij = LFM_ARENA_ALLOC(&a, (size_t)n * (lr + hc), float);
+    float *gate  = LFM_ARENA_ALLOC(&a, (size_t)n * hc, float);
 
     if (n >= 8 && pool_size(f->e->pool) > 1) {
         q4_hc_j_t hj = { c, res_hc, w_norm, xn, gate, NULL, NULL, xn, mixed_out, NULL, n, f->e->pool };
@@ -4005,12 +3991,13 @@ void ops_q4_ple(fw_t *f, const int32_t *tok, float *res_hc, float *ws) {
     const int ple_in = c->ple_n_heads * c->ple_dim;
     const int par = (n > 1 && pool_size(f->e->pool) > 1);
 
-    float *emb     = ws;
-    float *key     = emb + (size_t)n * ple_in;
-    float *val     = key + (size_t)n * hc_dim;
-    float *gated   = val + (size_t)n * E;
-    float *conv_in = gated + (size_t)n * hc_dim;
-    float *query   = conv_in + (size_t)n * hc_dim;
+    lfm_arena a = lfm_arena_init(ws, SIZE_MAX);
+    float *emb     = LFM_ARENA_ALLOC(&a, (size_t)n * ple_in, float);
+    float *key     = LFM_ARENA_ALLOC(&a, (size_t)n * hc_dim, float);
+    float *val     = LFM_ARENA_ALLOC(&a, (size_t)n * E, float);
+    float *gated   = LFM_ARENA_ALLOC(&a, (size_t)n * hc_dim, float);
+    float *conv_in = LFM_ARENA_ALLOC(&a, (size_t)n * hc_dim, float);
+    float *query   = LFM_ARENA_ALLOC(&a, (size_t)n * hc_dim, float);
 
     q4_ple_j_t j = {
         f, tok, emb, key, val, gated, conv_in, query, res_hc,
@@ -4265,8 +4252,9 @@ void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float
     float *k_raw_cache  = f->idx_k_raw_override  ? f->idx_k_raw_override  : (a >= 0 && f->s->idx_k_raw  ? f->s->idx_k_raw[a]  : NULL);
     float *k_pool_cache = f->idx_k_pool_override ? f->idx_k_pool_override : (a >= 0 && f->s->idx_k_pool ? f->s->idx_k_pool[a] : NULL);
     if (KP > 0 && L->index_q_proj.w && L->index_k_proj.w && k_raw_cache && k_pool_cache) {
-        float *idx_q = ws;
-        float *idx_k = idx_q + (size_t)n * IH * ID;
+        lfm_arena wa = lfm_arena_init(ws, SIZE_MAX);
+        float *idx_q = LFM_ARENA_ALLOC(&wa, (size_t)n * IH * ID, float);
+        float *idx_k = LFM_ARENA_ALLOC(&wa, (size_t)n * ID, float);
         ops_quant(f, cur, E, E);
         mm_task t1[] = { { &L->index_q_proj, idx_q, IH * ID }, { &L->index_k_proj, idx_k, ID } };
         ops_mm(f, t1, 2);
@@ -4286,11 +4274,11 @@ void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float
         const int eb = f->s->kv_eb;
 
         if (n == 1) {
-            int *sel_pos = (int *)(idx_k + (size_t)n * ID);
             int max_sel = c->indexer_top_k + KP;
-            float *scores = (float *)(sel_pos + max_sel);
             int max_full_p = (f->pos0 + 1) / KP;
-            int *pool_ids = (int *)(scores + max_full_p);
+            int *sel_pos  = LFM_ARENA_ALLOC(&wa, max_sel, int);
+            float *scores = LFM_ARENA_ALLOC(&wa, max_full_p, float);
+            int *pool_ids = LFM_ARENA_ALLOC(&wa, max_full_p, int);
             int n_sel = 0;
             qsa_sparse_j_t j = {
                 f, q, gate, out, idx_q, k_pool_cache, kc, vc, ifreq,
@@ -4308,16 +4296,17 @@ void ops_q4_qsa_attention(fw_t *f, const float *cur, const float *q, const float
 
         const size_t max_sel_per_tok = (size_t)(c->indexer_top_k + KP);
         const int max_full_p = (f->pos0 + n) / KP + 1;
-        size_t sel_bytes    = (size_t)n * max_sel_per_tok * sizeof(int);
-        size_t nsel_bytes   = (size_t)n * sizeof(int);
-        size_t scores_bytes = (size_t)n * (size_t)max_full_p * sizeof(float);
-        size_t pids_bytes   = (size_t)n * (size_t)max_full_p * sizeof(int);
-        uint8_t *scratch = malloc(sel_bytes + nsel_bytes + scores_bytes + pids_bytes);
-        if (!scratch) return;
-        int   *sel_all    = (int *)scratch;
-        int   *n_sel_arr  = (int *)(scratch + sel_bytes);
-        float *scores_all = (float *)(scratch + sel_bytes + nsel_bytes);
-        int   *pids_all   = (int *)(scratch + sel_bytes + nsel_bytes + scores_bytes);
+        uint8_t *scratch = NULL;
+        int *sel_all = NULL, *n_sel_arr = NULL, *pids_all = NULL;
+        float *scores_all = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lfm_arena sa = lfm_arena_init(scratch, scratch ? SIZE_MAX : 0);
+            sel_all    = LFM_ARENA_ALLOC(&sa, (size_t)n * max_sel_per_tok, int);
+            n_sel_arr  = LFM_ARENA_ALLOC(&sa, n, int);
+            scores_all = LFM_ARENA_ALLOC(&sa, (size_t)n * (size_t)max_full_p, float);
+            pids_all   = LFM_ARENA_ALLOC(&sa, (size_t)n * (size_t)max_full_p, int);
+            if (pass == 0 && !(scratch = malloc(lfm_arena_size(&sa)))) return;
+        }
 
         qsa_sparse_j_t j = {
             f, q, gate, out, idx_q, k_pool_cache, kc, vc, ifreq,
@@ -4506,6 +4495,27 @@ static void q4_shared_gate_up(q4_moe_j_t *j, int block) {
 #endif
 }
 
+static inline void q4_moe_gu_blk(int ge_type, int ue_type, int nb_e,
+                                 size_t rb_ge, size_t rb_ue,
+                                 const uint8_t *gw, const uint8_t *uw,
+                                 const block_q8 *aq, int r0, int r_end,
+                                 block_q8 *hq_dst) {
+    float go[QK], uo[QK], act[QK];
+    int r = r0;
+    for (; r + 4 <= r_end; r += 4)
+        moe_dot4_q8(ge_type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
+    for (; r < r_end; r++)
+        go[r - r0] = moe_dot1_q8(ge_type, nb_e, gw + (size_t)r * rb_ge, aq);
+    r = r0;
+    for (; r + 4 <= r_end; r += 4)
+        moe_dot4_q8(ue_type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
+    for (; r < r_end; r++)
+        uo[r - r0] = moe_dot1_q8(ue_type, nb_e, uw + (size_t)r * rb_ue, aq);
+    const int cnt_r = r_end - r0;
+    for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
+    quantize_q8(act, hq_dst, cnt_r);
+}
+
 static void q4_moe_gu_job(void *c, int tid, int nth) {
     q4_moe_j_t *j = c;
     fw_t *f = j->f;
@@ -4529,24 +4539,11 @@ static void q4_moe_gu_job(void *c, int tid, int nth) {
             }
             int k = idx / n_ff_blk, blk = idx % n_ff_blk;
             int exp_id = j->ids[k];
-            int r0 = blk * QK;
-            int r_end = r0 + QK <= FF ? r0 + QK : FF;
-            const uint8_t *gw = (const uint8_t *)ge->w + (size_t)exp_id * ge->expert_bytes;
-            const uint8_t *uw = (const uint8_t *)ue->w + (size_t)exp_id * ue->expert_bytes;
-            float go[QK], uo[QK], act[QK];
-            int r = r0;
-            for (; r + 4 <= r_end; r += 4)
-                moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
-            for (; r < r_end; r++)
-                go[r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
-            r = r0;
-            for (; r + 4 <= r_end; r += 4)
-                moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
-            for (; r < r_end; r++)
-                uo[r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
-            const int cnt_r = r_end - r0;
-            for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
-            quantize_q8(act, j->hq + (size_t)k * n_ff_blk + blk, cnt_r);
+            int r0 = blk * QK, r_end = r0 + QK <= FF ? r0 + QK : FF;
+            q4_moe_gu_blk(ge->type, ue->type, nb_e, rb_ge, rb_ue,
+                          (const uint8_t *)ge->w + (size_t)exp_id * ge->expert_bytes,
+                          (const uint8_t *)ue->w + (size_t)exp_id * ue->expert_bytes,
+                          aq, r0, r_end, j->hq + (size_t)k * n_ff_blk + blk);
         }
         return;
     }
@@ -4563,20 +4560,9 @@ static void q4_moe_gu_job(void *c, int tid, int nth) {
                 const int cnt_r = r_end - r0;
                 if (cnt == 1) {
                     int t = j->u_tok[off], k = j->u_k[off];
-                    const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
-                    float go[QK], uo[QK], act[QK];
-                    int r = r0;
-                    for (; r + 4 <= r_end; r += 4)
-                        moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
-                    for (; r < r_end; r++)
-                        go[r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
-                    r = r0;
-                    for (; r + 4 <= r_end; r += 4)
-                        moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
-                    for (; r < r_end; r++)
-                        uo[r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
-                    for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
-                    quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                    q4_moe_gu_blk(ge->type, ue->type, nb_e, rb_ge, rb_ue, gw, uw,
+                                  f->e->qa + (size_t)t * f->qstride, r0, r_end,
+                                  j->hq + ((size_t)t * K + k) * n_ff_blk + blk);
                     continue;
                 }
                 if (moe_dot2xN_supported(ge->type) && moe_dot2xN_supported(ue->type)) {
@@ -4584,20 +4570,9 @@ static void q4_moe_gu_job(void *c, int tid, int nth) {
                         int n_c = cnt - c0 < 4 ? cnt - c0 : 4;
                         if (n_c == 1) {
                             int t = j->u_tok[off + c0], k = j->u_k[off + c0];
-                            const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
-                            float go[QK], uo[QK], act[QK];
-                            int r = r0;
-                            for (; r + 4 <= r_end; r += 4)
-                                moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
-                            for (; r < r_end; r++)
-                                go[r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
-                            r = r0;
-                            for (; r + 4 <= r_end; r += 4)
-                                moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
-                            for (; r < r_end; r++)
-                                uo[r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
-                            for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
-                            quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                            q4_moe_gu_blk(ge->type, ue->type, nb_e, rb_ge, rb_ue, gw, uw,
+                                          f->e->qa + (size_t)t * f->qstride, r0, r_end,
+                                          j->hq + ((size_t)t * K + k) * n_ff_blk + blk);
                             continue;
                         }
                         int contig = 1;
@@ -4651,41 +4626,18 @@ static void q4_moe_gu_job(void *c, int tid, int nth) {
                         }
                         for (int c = 0; c < n_c; c++) {
                             int t = j->u_tok[off + c0 + c], k = j->u_k[off + c0 + c];
-                            const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
-                            float go[QK], uo[QK], act[QK];
-                            int r = r0;
-                            for (; r + 4 <= r_end; r += 4)
-                                moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go + (r - r0));
-                            for (; r < r_end; r++)
-                                go[r - r0] = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
-                            r = r0;
-                            for (; r + 4 <= r_end; r += 4)
-                                moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo + (r - r0));
-                            for (; r < r_end; r++)
-                                uo[r - r0] = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
-                            for (int i = 0; i < cnt_r; i++) act[i] = silu(go[i]) * uo[i];
-                            quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                            q4_moe_gu_blk(ge->type, ue->type, nb_e, rb_ge, rb_ue, gw, uw,
+                                          f->e->qa + (size_t)t * f->qstride, r0, r_end,
+                                          j->hq + ((size_t)t * K + k) * n_ff_blk + blk);
                         }
                     }
                     continue;
                 }
                 for (int c = 0; c < cnt; c++) {
                     int t = j->u_tok[off + c], k = j->u_k[off + c];
-                    const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
-                    float act[QK] = { 0 };
-                    int r = r0;
-                    for (; r + 4 <= r_end; r += 4) {
-                        float go[4], uo[4];
-                        moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go);
-                        moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo);
-                        for (int i = 0; i < 4; i++) act[r - r0 + i] = silu(go[i]) * uo[i];
-                    }
-                    for (; r < r_end; r++) {
-                        float go = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
-                        float uo = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
-                        act[r - r0] = silu(go) * uo;
-                    }
-                    quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, cnt_r);
+                    q4_moe_gu_blk(ge->type, ue->type, nb_e, rb_ge, rb_ue, gw, uw,
+                                  f->e->qa + (size_t)t * f->qstride, r0, r_end,
+                                  j->hq + ((size_t)t * K + k) * n_ff_blk + blk);
                 }
         }
         return;
@@ -4697,26 +4649,28 @@ static void q4_moe_gu_job(void *c, int tid, int nth) {
             int tk = idx / n_ff_blk, blk = idx % n_ff_blk;
             int t = tk / K, k = tk % K;
             int exp_id = j->ids[(size_t)t * K + k];
-            int r0 = blk * QK;
-            int r_end = r0 + QK <= FF ? r0 + QK : FF;
-            const block_q8 *aq = f->e->qa + (size_t)t * f->qstride;
-            const uint8_t *gw = (const uint8_t *)ge->w + (size_t)exp_id * ge->expert_bytes;
-            const uint8_t *uw = (const uint8_t *)ue->w + (size_t)exp_id * ue->expert_bytes;
-            float act[QK] = { 0 };
-            int r = r0;
-            for (; r + 4 <= r_end; r += 4) {
-                float go[4], uo[4];
-                moe_dot4_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq, go);
-                moe_dot4_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq, uo);
-                for (int i = 0; i < 4; i++) act[r - r0 + i] = silu(go[i]) * uo[i];
-            }
-            for (; r < r_end; r++) {
-                float go = moe_dot1_q8(ge->type, nb_e, gw + (size_t)r * rb_ge, aq);
-                float uo = moe_dot1_q8(ue->type, nb_e, uw + (size_t)r * rb_ue, aq);
-                act[r - r0] = silu(go) * uo;
-            }
-            quantize_q8(act, j->hq + ((size_t)t * K + k) * n_ff_blk + blk, r_end - r0);
+            int r0 = blk * QK, r_end = r0 + QK <= FF ? r0 + QK : FF;
+            q4_moe_gu_blk(ge->type, ue->type, nb_e, rb_ge, rb_ue,
+                          (const uint8_t *)ge->w + (size_t)exp_id * ge->expert_bytes,
+                          (const uint8_t *)ue->w + (size_t)exp_id * ue->expert_bytes,
+                          f->e->qa + (size_t)t * f->qstride, r0, r_end,
+                          j->hq + ((size_t)t * K + k) * n_ff_blk + blk);
         }
+    }
+}
+
+static inline void q4_moe_down_accum(int de_type, int nb_ff, size_t rb_de,
+                                     const uint8_t *dw_base, const block_q8 *hq_k,
+                                     float w_k, int r0, int r1, float *op, int init) {
+    int r = r0;
+    for (; r + 4 <= r1; r += 4) {
+        float do4[4];
+        moe_dot4_q8(de_type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
+        for (int i = 0; i < 4; i++) op[r + i] = (init ? 0.0f : op[r + i]) + w_k * do4[i];
+    }
+    for (; r < r1; r++) {
+        float v = w_k * moe_dot1_q8(de_type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
+        op[r] = init ? v : op[r] + v;
     }
 }
 
@@ -4737,27 +4691,9 @@ static void q4_moe_down_job(void *c, int tid, int nth) {
         float *op = j->out;
         for (int k = 0; k < K; k++) {
             const int exp_id = j->ids[k];
-            const float w_k = j->weights[k];
-            const uint8_t *dw_base = (const uint8_t *)de->w + (size_t)exp_id * de->expert_bytes;
-            const block_q8 *hq_k = j->hq + (size_t)k * n_ff_blk;
-            int r = r0;
-            if (k == 0) {
-                for (; r + 4 <= r1; r += 4) {
-                    float do4[4];
-                    moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
-                    for (int i = 0; i < 4; i++) op[r + i] = w_k * do4[i];
-                }
-                for (; r < r1; r++)
-                    op[r] = w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
-            } else {
-                for (; r + 4 <= r1; r += 4) {
-                    float do4[4];
-                    moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
-                    for (int i = 0; i < 4; i++) op[r + i] += w_k * do4[i];
-                }
-                for (; r < r1; r++)
-                    op[r] += w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
-            }
+            q4_moe_down_accum(de->type, nb_ff, rb_de,
+                              (const uint8_t *)de->w + (size_t)exp_id * de->expert_bytes,
+                              j->hq + (size_t)k * n_ff_blk, j->weights[k], r0, r1, op, k == 0);
         }
         if (j->shared_act) {
             const int groups = E / 8;
@@ -4839,17 +4775,9 @@ static void q4_moe_down_job(void *c, int tid, int nth) {
                     int n_c = cnt - c0 < 8 ? cnt - c0 : 8;
                     if (n_c == 1) {
                         int t = j->u_tok[off + c0], k = j->u_k[off + c0];
-                        float w_k = j->weights[(size_t)t * K + k];
-                        float *op = j->out + (size_t)t * E;
-                        const block_q8 *hq_k = j->hq + ((size_t)t * K + k) * n_ff_blk;
-                        int r = r0;
-                        for (; r + 4 <= r1; r += 4) {
-                            float do4[4];
-                            moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
-                            for (int i = 0; i < 4; i++) op[r + i] += w_k * do4[i];
-                        }
-                        for (; r < r1; r++)
-                            op[r] += w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
+                        q4_moe_down_accum(de->type, nb_ff, rb_de, dw_base,
+                                          j->hq + ((size_t)t * K + k) * n_ff_blk,
+                                          j->weights[(size_t)t * K + k], r0, r1, j->out + (size_t)t * E, 0);
                         continue;
                     }
                     block_q8 hq_buf[8 * 32];
@@ -4883,17 +4811,9 @@ static void q4_moe_down_job(void *c, int tid, int nth) {
             }
             for (int c = 0; c < cnt; c++) {
                 int t = j->u_tok[off + c], k = j->u_k[off + c];
-                float w_k = j->weights[(size_t)t * K + k];
-                float *op = j->out + (size_t)t * E;
-                const block_q8 *hq_k = j->hq + ((size_t)t * K + k) * n_ff_blk;
-                int r = r0;
-                for (; r + 4 <= r1; r += 4) {
-                    float do4[4];
-                    moe_dot4_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k, do4);
-                    for (int i = 0; i < 4; i++) op[r + i] += w_k * do4[i];
-                }
-                for (; r < r1; r++)
-                    op[r] += w_k * moe_dot1_q8(de->type, nb_ff, dw_base + (size_t)r * rb_de, hq_k);
+                q4_moe_down_accum(de->type, nb_ff, rb_de, dw_base,
+                                  j->hq + ((size_t)t * K + k) * n_ff_blk,
+                                  j->weights[(size_t)t * K + k], r0, r1, j->out + (size_t)t * E, 0);
             }
         }
         return;
@@ -4967,13 +4887,14 @@ int ops_q4_moe_ex(fw_t *f, const float *cur, float *out, float *ws, int ha_ready
     const int n_exp = c->n_expert, K = c->n_expert_used;
     const int n_ff_blk = (FF + QK - 1) / QK;
 
-    float *logits  = ws;
-    float *weights = logits + (size_t)n * n_exp;
-    float *sh_g    = weights + (size_t)n * K;
-    float *sh_u    = sh_g + (size_t)n * FF_sh;
-    float *sh_out  = sh_u + (size_t)n * FF_sh;
-    int32_t *ids   = (int32_t *)(sh_out + (size_t)n * E);
-    block_q8 *hq   = (block_q8 *)(ids + (size_t)n * K);
+    lfm_arena a = lfm_arena_init(ws, SIZE_MAX);
+    float *logits  = LFM_ARENA_ALLOC(&a, (size_t)n * n_exp, float);
+    float *weights = LFM_ARENA_ALLOC(&a, (size_t)n * K, float);
+    float *sh_g    = LFM_ARENA_ALLOC(&a, (size_t)n * FF_sh, float);
+    float *sh_u    = LFM_ARENA_ALLOC(&a, (size_t)n * FF_sh, float);
+    float *sh_out  = LFM_ARENA_ALLOC(&a, (size_t)n * E, float);
+    int32_t *ids   = LFM_ARENA_ALLOC(&a, (size_t)n * K, int32_t);
+    block_q8 *hq   = LFM_ARENA_ALLOC(&a, (size_t)n * K * n_ff_blk, block_q8);
 
     const int pr = f->e->prof_on, pm = n > 1 ? 1 : 0;
     double pt = pr ? ops_profile_now() : 0.0;

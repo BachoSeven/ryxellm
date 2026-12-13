@@ -44,47 +44,22 @@ static const char *READ_TOOLS_SCHEMA_GEMMA4 =
 "<|tool>declaration:glob_files{description:<|\"|>Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum number of files to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Relative base directory (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Glob pattern to match file paths<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
 "<|tool>declaration:grep_files{description:<|\"|>Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.<|\"|>,parameters:{properties:{include_ignored:{description:<|\"|>If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.<|\"|>,type:<|\"|>BOOLEAN<|\"|>},limit:{description:<|\"|>Maximum matches to return (default 15)<|\"|>,type:<|\"|>INTEGER<|\"|>},path:{description:<|\"|>Relative directory or file path (default: .)<|\"|>,type:<|\"|>STRING<|\"|>},pattern:{description:<|\"|>Search pattern or regular expression (e.g. '^#+' for markdown headers)<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>";
 
-static const char *READ_TOOLS_SCHEMA_QWEN35 =
-"# Tools\n\n"
-"You have access to the following functions:\n\n"
-"<tools>\n"
-"{\"name\":\"read\",\"description\":\"Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)\"}},\"required\":[\"path\"]}}\n"
-"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative base directory (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative directory or file path (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"</tools>\n\n"
-"If you choose to call a function only reply in the following format with NO suffix:\n\n"
-"<tool_call>\n"
-"<function=example_function>\n"
-"<parameter=example_parameter>\n"
-"value\n"
-"</parameter>\n"
-"</function>\n"
-"</tool_call>\n\n"
-"<IMPORTANT>\n"
-"Reminder:\n"
+static const char *QWEN35_TOOLS_HDR =
+"# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
+static const char *QWEN35_TOOLS_TAIL =
+"</tools>\n\nIf you choose to call a function only reply in the following format with NO suffix:\n\n"
+"<tool_call>\n<function=example_function>\n<parameter=example_parameter>\nvalue\n</parameter>\n</function>\n</tool_call>\n\n"
+"<IMPORTANT>\nReminder:\n"
 "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
-"- Required parameters MUST be specified\n"
-"- You may provide optional extra parameters\n"
-"- You MUST NOT include any other text in the response if you call a function\n"
-"</IMPORTANT>";
+"- Required parameters MUST be specified\n- You may provide optional extra parameters\n"
+"- You MUST NOT include any other text in the response if you call a function\n</IMPORTANT>";
 
-static const char *READ_TOOLS_SCHEMA_QWEN4 =
-"# Tools\n\n"
-"You may call one or more functions to assist with the user query.\n\n"
-"You are provided with function signatures within <tools></tools> XML tags:\n"
-"<tools>\n"
-"{\"name\":\"read\",\"description\":\"Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current working directory\"},\"offset\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)\"}},\"required\":[\"path\"]}}\n"
-"{\"name\": \"glob_files\", \"description\": \"Find files matching a glob pattern (e.g. \\\"*.c\\\", \\\"src/**/*.h\\\"). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Glob pattern to match file paths\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative base directory (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum number of files to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"{\"name\": \"grep_files\", \"description\": \"Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"pattern\": {\"type\": \"string\", \"description\": \"Search pattern or regular expression (e.g. '^#+' for markdown headers)\"}, \"path\": {\"type\": \"string\", \"description\": \"Relative directory or file path (default: .)\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Maximum matches to return (default 15)\"}, \"include_ignored\": {\"type\": \"boolean\", \"description\": \"If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.\"}}, \"required\": [\"pattern\"]}}\n"
-"</tools>\n\n"
-"If you choose to call a function, use exactly this format:\n"
-"<tool_call>\n"
-"<function={function-name}>\n"
-"<parameter={parameter-name}>\n"
-"{parameter-value}\n"
-"</parameter>\n"
-"</function>\n"
-"</tool_call>";
+static const char *QWEN4_TOOLS_HDR =
+"# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+"You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+static const char *QWEN4_TOOLS_TAIL =
+"</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+"<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
 static const char *READ_TOOLS_SCHEMA_INKLING2 =
 "["
@@ -125,24 +100,23 @@ static const char *MEMTREE_TOOLS_INKLING2 =
 "{\"description\":\"Show the tree outline or read turns from any branch in small chunks.\",\"name\":\"mem_read\",\"parameters\":{\"properties\":{\"char_offset\":{\"description\":\"Char offset for pagination (default 0)\",\"type\":\"integer\"},\"count\":{\"description\":\"Turns to return (default 2, max 10)\",\"type\":\"integer\"},\"max_chars\":{\"description\":\"Max chars (default 1200, range 100..4000)\",\"type\":\"integer\"},\"parts\":{\"description\":\"Comma list: user,think,answer,tools,tool_results,all (default 'user,answer')\",\"type\":\"string\"},\"path\":{\"description\":\"'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')\",\"type\":\"string\"},\"start\":{\"description\":\"1-based turn index (default 1; negative counts from end)\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},"
 "{\"description\":\"Regex search across active and abandoned branches.\",\"name\":\"mem_grep\",\"parameters\":{\"properties\":{\"context_chars\":{\"description\":\"Snippet length (default 120, range 40..400)\",\"type\":\"integer\"},\"ignore_case\":{\"description\":\"Case-insensitive (default false)\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 10, max 25)\",\"type\":\"integer\"},\"parts\":{\"description\":\"Parts to search (default 'user,answer,think')\",\"type\":\"string\"},\"pattern\":{\"description\":\"POSIX extended regex\",\"type\":\"string\"},\"scope\":{\"description\":\"'all' (default), 'active', 'abandoned', or node/checkpoint subtree\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"}";
 
-static int g_tools_flags = LFM_TOOLS_READ;
-static lfm_memtree *g_memtree = NULL;
+static lfm_tools_ctx g_default_ctx = { LFM_TOOLS_READ, NULL };
 static char g_schema_buf[32768];
 
 void tools_set_flags(int flags) {
-    g_tools_flags = flags;
+    g_default_ctx.flags = flags;
 }
 
 int tools_get_flags(void) {
-    return g_tools_flags;
+    return g_default_ctx.flags;
 }
 
 void tools_set_memtree(lfm_memtree *mt) {
-    g_memtree = mt;
+    g_default_ctx.memtree = mt;
 }
 
 lfm_memtree *tools_get_memtree(void) {
-    return g_memtree;
+    return g_default_ctx.memtree;
 }
 
 const char *tools_memtree_sys_guide_for(int mode) {
@@ -197,17 +171,14 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
     if (flags == 0) return "";
     if (flags == LFM_TOOLS_READ) {
         if (style == LFM_CHAT_GEMMA4) return READ_TOOLS_SCHEMA_GEMMA4;
-        if (style == LFM_CHAT_QWEN35) return READ_TOOLS_SCHEMA_QWEN35;
-        if (style == LFM_CHAT_QWEN4) return READ_TOOLS_SCHEMA_QWEN4;
         if (style == LFM_CHAT_INKLING2) return READ_TOOLS_SCHEMA_INKLING2;
-        return READ_TOOLS_SCHEMA;
+        if (style == LFM_CHAT_CHATML) return READ_TOOLS_SCHEMA;
     }
 
     int has_r = (flags & LFM_TOOLS_READ) != 0;
     int has_w = (flags & LFM_TOOLS_WRITE) != 0;
     int has_m = (flags & LFM_TOOLS_MEMTREE) != 0;
-    size_t pos = 0;
-    size_t cap = sizeof(g_schema_buf);
+    size_t pos = 0, cap = sizeof(g_schema_buf);
     g_schema_buf[0] = '\0';
 
     if (style == LFM_CHAT_GEMMA4) {
@@ -222,7 +193,6 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
         pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "[");
         if (has_r) {
             size_t rlen = strlen(READ_TOOLS_SCHEMA_INKLING2);
-            /* Strip leading '[' and trailing ']' */
             if (rlen >= 2) {
                 pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
                                          "%.*s", (int)(rlen - 2), READ_TOOLS_SCHEMA_INKLING2 + 1);
@@ -230,67 +200,40 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
             }
         }
         if (has_w) {
-            if (need_comma) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, ",");
-            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", WRITE_TOOL_INKLING2);
+            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s%s",
+                                    need_comma ? "," : "", WRITE_TOOL_INKLING2);
             need_comma = 1;
         }
         if (has_m) {
-            if (need_comma) pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, ",");
-            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", MEMTREE_TOOLS_INKLING2);
+            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s%s",
+                                    need_comma ? "," : "", MEMTREE_TOOLS_INKLING2);
         }
         snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "]");
         return g_schema_buf;
     }
 
-    if (style == LFM_CHAT_QWEN35 || style == LFM_CHAT_QWEN4) {
-        const char *hdr = (style == LFM_CHAT_QWEN4)
-            ? "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-            : "# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
-        const char *schema_src = (style == LFM_CHAT_QWEN4) ? READ_TOOLS_SCHEMA_QWEN4 : READ_TOOLS_SCHEMA_QWEN35;
-        pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", hdr);
-        if (has_r) {
-            /* Extract inner lines of READ_TOOLS_SCHEMA between "<tools>\n" and "</tools>" */
-            const char *inner = READ_TOOLS_SCHEMA + 8; /* skip "<tools>\n" */
-            const char *end = strstr(inner, "</tools>");
-            if (end) {
-                pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                         "%.*s", (int)(end - inner), inner);
-            }
-        }
-        if (has_w) {
-            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                     "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
-        }
-        if (has_m) {
-            pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                     "%s\n", MEMTREE_TOOLS_CHATML);
-        }
-        const char *qwen_tail = strstr(schema_src, "</tools>\n\n");
-        if (qwen_tail) {
-            snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", qwen_tail);
-        }
-        return g_schema_buf;
-    }
-
-    /* Default / LFM_CHAT_CHATML */
-    pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "<tools>\n");
+    const char *hdr = (style == LFM_CHAT_QWEN4) ? QWEN4_TOOLS_HDR
+                    : (style == LFM_CHAT_QWEN35) ? QWEN35_TOOLS_HDR : "<tools>\n";
+    const char *tail = (style == LFM_CHAT_QWEN4) ? QWEN4_TOOLS_TAIL
+                     : (style == LFM_CHAT_QWEN35) ? QWEN35_TOOLS_TAIL : "</tools>";
+    pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", hdr);
     if (has_r) {
         const char *inner = READ_TOOLS_SCHEMA + 8;
         const char *end = strstr(inner, "</tools>");
         if (end) {
             pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                     "%.*s", (int)(end - inner), inner);
+                                    "%.*s", (int)(end - inner), inner);
         }
     }
     if (has_w) {
         pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                 "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
+                                "%s\n%s\n", WRITE_TOOL_CHATML_WRITE_FILE, WRITE_TOOL_CHATML_EDIT_FILE);
     }
     if (has_m) {
         pos += (size_t)snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0,
-                                 "%s\n", MEMTREE_TOOLS_CHATML);
+                                "%s\n", MEMTREE_TOOLS_CHATML);
     }
-    snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "</tools>");
+    snprintf(g_schema_buf + pos, cap > pos ? cap - pos : 0, "%s", tail);
     return g_schema_buf;
 }
 
@@ -2685,7 +2628,8 @@ static int line_number(const char *text, int *value) {
     return 0;
 }
 
-static int exec_read_file(const tool_call *call, char *out, size_t cap) {
+static int exec_read_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+    (void)ctx;
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {
         snprintf(out, cap, "error: missing required parameter 'path'");
@@ -2998,7 +2942,8 @@ static void recursive_walk(const char *dir_path, const char *pattern, glob_walk_
     closedir(d);
 }
 
-static int exec_glob_files(const tool_call *call, char *out, size_t cap) {
+static int exec_glob_files(const lfm_tools_ctx *tctx, const tool_call *call, char *out, size_t cap) {
+    (void)tctx;
     const char *pattern = tool_get_param(call, "pattern", "");
     if (!pattern || !*pattern) {
         snprintf(out, cap, "error: missing required parameter 'pattern'");
@@ -3164,7 +3109,8 @@ static void grep_walk(const char *path, grep_ctx *gc, int include_ignored) {
     }
 }
 
-static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
+static int exec_grep_files(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+    (void)ctx;
     const char *pattern = tool_get_param(call, "pattern", "");
     if (!pattern || !*pattern) {
         snprintf(out, cap, "error: missing required parameter 'pattern'");
@@ -3240,7 +3186,8 @@ static int exec_grep_files(const tool_call *call, char *out, size_t cap) {
 }
 
 /* ---------- tool: write_file & edit (VFS-buffered) ---------- */
-static int exec_write_file(const tool_call *call, char *out, size_t cap) {
+static int exec_write_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+    (void)ctx;
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {
         snprintf(out, cap, "error: missing required parameter 'path'");
@@ -3312,7 +3259,8 @@ static void line_byte_bounds(const char *data, size_t len, int sl, int el,
     *out_e = e;
 }
 
-static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
+static int exec_edit_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+    (void)ctx;
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {
         snprintf(out, cap, "error: missing required parameter 'path'");
@@ -3547,94 +3495,84 @@ static int exec_edit_file(const tool_call *call, char *out, size_t cap) {
     return 0;
 }
 
-int tools_execute(const tool_call *call, char *out, size_t cap) {
+static int exec_mem_checkpoint(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+    return memtree_exec_checkpoint(ctx->memtree, tool_get_param(call, "name", ""),
+                                   tool_get_param(call, "note", ""), out, cap);
+}
+
+static int exec_mem_read(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+    return memtree_exec_read(ctx->memtree,
+                             tool_get_param(call, "path", "tree"),
+                             atoi(tool_get_param(call, "start", "1")),
+                             atoi(tool_get_param(call, "count", "2")),
+                             tool_get_param(call, "parts", "user,answer"),
+                             atoi(tool_get_param(call, "max_chars", "1200")),
+                             atoi(tool_get_param(call, "char_offset", "0")),
+                             out, cap);
+}
+
+static int exec_mem_grep(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+    return memtree_exec_grep(ctx->memtree,
+                             tool_get_param(call, "pattern", ""),
+                             tool_get_param(call, "scope", "all"),
+                             tool_get_param(call, "parts", "user,answer,think"),
+                             atoi(tool_get_param(call, "limit", "10")),
+                             atoi(tool_get_param(call, "context_chars", "120")),
+                             parse_bool_param(tool_get_param(call, "ignore_case", "false")),
+                             out, cap);
+}
+
+static int exec_rewind(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+    (void)ctx; (void)call;
+    snprintf(out, cap, "error: rewind must be handled by the chat loop");
+    return 1;
+}
+
+typedef int (*tool_handler_fn)(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap);
+
+typedef struct {
+    const char     *name;
+    int             req_flag;
+    int             needs_memtree;
+    tool_handler_fn handler;
+    const char     *flag_hint;
+} tool_entry_t;
+
+static const tool_entry_t g_tool_table[] = {
+    { "read",           LFM_TOOLS_READ,    0, exec_read_file,      "--tools read" },
+    { "glob_files",     LFM_TOOLS_READ,    0, exec_glob_files,     "--tools read" },
+    { "grep_files",     LFM_TOOLS_READ,    0, exec_grep_files,     "--tools read" },
+    { "write_file",     LFM_TOOLS_WRITE,   0, exec_write_file,     "--tools write or --tools read,write" },
+    { "edit",           LFM_TOOLS_WRITE,   0, exec_edit_file,      "--tools write or --tools read,write" },
+    { "mem_checkpoint", LFM_TOOLS_MEMTREE, 1, exec_mem_checkpoint, "--tools memtree" },
+    { "mem_read",       LFM_TOOLS_MEMTREE, 1, exec_mem_read,       "--tools memtree" },
+    { "mem_grep",       LFM_TOOLS_MEMTREE, 1, exec_mem_grep,       "--tools memtree" },
+    { "rewind",         LFM_TOOLS_MEMTREE, 0, exec_rewind,         "--tools memtree" },
+};
+
+int tools_execute_ctx(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     if (tools_aborted()) {
         snprintf(out, cap, "[aborted]\n");
         return -1;
     }
-    if (!strcmp(call->func_name, "read")) {
-        if (!(g_tools_flags & LFM_TOOLS_READ)) {
-            snprintf(out, cap, "error: tool 'read' is disabled (enable with --tools read)");
+    const lfm_tools_ctx *c = ctx ? ctx : &g_default_ctx;
+    for (size_t i = 0; i < sizeof(g_tool_table) / sizeof(g_tool_table[0]); i++) {
+        const tool_entry_t *e = &g_tool_table[i];
+        if (strcmp(call->func_name, e->name) != 0) continue;
+        if (!(c->flags & e->req_flag)) {
+            snprintf(out, cap, "error: tool '%s' is disabled (enable with %s)", e->name, e->flag_hint);
             return 1;
         }
-        return exec_read_file(call, out, cap);
-    } else if (!strcmp(call->func_name, "glob_files")) {
-        if (!(g_tools_flags & LFM_TOOLS_READ)) {
-            snprintf(out, cap, "error: tool 'glob_files' is disabled (enable with --tools read)");
-            return 1;
-        }
-        return exec_glob_files(call, out, cap);
-    } else if (!strcmp(call->func_name, "grep_files")) {
-        if (!(g_tools_flags & LFM_TOOLS_READ)) {
-            snprintf(out, cap, "error: tool 'grep_files' is disabled (enable with --tools read)");
-            return 1;
-        }
-        return exec_grep_files(call, out, cap);
-    } else if (!strcmp(call->func_name, "write_file")) {
-        if (!(g_tools_flags & LFM_TOOLS_WRITE)) {
-            snprintf(out, cap, "error: tool 'write_file' is disabled (enable with --tools write or --tools read,write)");
-            return 1;
-        }
-        return exec_write_file(call, out, cap);
-    } else if (!strcmp(call->func_name, "edit")) {
-        if (!(g_tools_flags & LFM_TOOLS_WRITE)) {
-            snprintf(out, cap, "error: tool 'edit' is disabled (enable with --tools write or --tools read,write)");
-            return 1;
-        }
-        return exec_edit_file(call, out, cap);
-    } else if (!strcmp(call->func_name, "mem_checkpoint")) {
-        if (!(g_tools_flags & LFM_TOOLS_MEMTREE)) {
-            snprintf(out, cap, "error: tool 'mem_checkpoint' is disabled (enable with --tools memtree)");
-            return 1;
-        }
-        if (!g_memtree) {
+        if (e->needs_memtree && !c->memtree) {
             snprintf(out, cap, "error: memory tree is not initialized");
             return 1;
         }
-        const char *name = tool_get_param(call, "name", "");
-        const char *note = tool_get_param(call, "note", "");
-        return memtree_exec_checkpoint(g_memtree, name, note, out, cap);
-    } else if (!strcmp(call->func_name, "mem_read")) {
-        if (!(g_tools_flags & LFM_TOOLS_MEMTREE)) {
-            snprintf(out, cap, "error: tool 'mem_read' is disabled (enable with --tools memtree)");
-            return 1;
-        }
-        if (!g_memtree) {
-            snprintf(out, cap, "error: memory tree is not initialized");
-            return 1;
-        }
-        const char *path = tool_get_param(call, "path", "tree");
-        int start = atoi(tool_get_param(call, "start", "1"));
-        int count = atoi(tool_get_param(call, "count", "2"));
-        const char *parts = tool_get_param(call, "parts", "user,answer");
-        int max_chars = atoi(tool_get_param(call, "max_chars", "1200"));
-        int char_offset = atoi(tool_get_param(call, "char_offset", "0"));
-        return memtree_exec_read(g_memtree, path, start, count, parts, max_chars, char_offset, out, cap);
-    } else if (!strcmp(call->func_name, "mem_grep")) {
-        if (!(g_tools_flags & LFM_TOOLS_MEMTREE)) {
-            snprintf(out, cap, "error: tool 'mem_grep' is disabled (enable with --tools memtree)");
-            return 1;
-        }
-        if (!g_memtree) {
-            snprintf(out, cap, "error: memory tree is not initialized");
-            return 1;
-        }
-        const char *pattern = tool_get_param(call, "pattern", "");
-        const char *scope = tool_get_param(call, "scope", "all");
-        const char *parts = tool_get_param(call, "parts", "user,answer,think");
-        int limit = atoi(tool_get_param(call, "limit", "10"));
-        int context_chars = atoi(tool_get_param(call, "context_chars", "120"));
-        int ignore_case = parse_bool_param(tool_get_param(call, "ignore_case", "false"));
-        return memtree_exec_grep(g_memtree, pattern, scope, parts, limit, context_chars, ignore_case, out, cap);
-    } else if (!strcmp(call->func_name, "rewind")) {
-        if (!(g_tools_flags & LFM_TOOLS_MEMTREE)) {
-            snprintf(out, cap, "error: tool 'rewind' is disabled (enable with --tools memtree)");
-            return 1;
-        }
-        snprintf(out, cap, "error: rewind must be handled by the chat loop");
-        return 1;
-    } else {
-        snprintf(out, cap, "error: unknown function '%s'", call->func_name);
-        return 1;
+        return e->handler(c, call, out, cap);
     }
+    snprintf(out, cap, "error: unknown function '%s'", call->func_name);
+    return 1;
+}
+
+int tools_execute(const tool_call *call, char *out, size_t cap) {
+    return tools_execute_ctx(&g_default_ctx, call, out, cap);
 }

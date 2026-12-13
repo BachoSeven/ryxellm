@@ -43,13 +43,18 @@ int tools_parse_streaming(const char *text, tool_call *call);
 /* Find parameter value by name, or default_val. */
 const char *tool_get_param(const tool_call *call, const char *param_name, const char *default_val);
 
-
 /* Optional abort flag for scans/subprocesses. */
 void tools_set_abort(const volatile sig_atomic_t *flag);
 
-/* Execute a tool call. Returns 0 on success, fills out (capped to cap). */
-int tools_execute(const tool_call *call, char *out, size_t cap);
+/* Explicit tool execution context (flags + optional memtree). */
+typedef struct lfm_tools_ctx {
+    int flags;
+    lfm_memtree *memtree;
+} lfm_tools_ctx;
 
+/* Execute a tool call. Returns 0 on success, fills out (capped to cap). */
+int tools_execute_ctx(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap);
+int tools_execute(const tool_call *call, char *out, size_t cap);
 /* In-memory VFS overlay lifecycle APIs for buffered write_file / edit. */
 int  tools_vfs_count(void);
 int  tools_vfs_summary(char *out, size_t cap);
@@ -60,12 +65,7 @@ int  tools_vfs_apply_pretty(int use_color, char *out, size_t cap);
 void tools_vfs_discard(void);
 int  tools_vfs_read_orig(const char *path, char **out_data, size_t *out_len);
 
-typedef struct {
-    char *path;
-    char *old_text;
-    char *new_text;
-    int is_new;
-} tools_vfs_diff_item;
+typedef struct { char *path, *old_text, *new_text; int is_new; } tools_vfs_diff_item;
 
 int  tools_vfs_snapshot_diff(tools_vfs_diff_item **out_items, int *out_count);
 void tools_vfs_diff_items_free(tools_vfs_diff_item *items, int count);

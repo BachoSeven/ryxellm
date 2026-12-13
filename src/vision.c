@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "vision.h"
+#include "arena.h"
 #include "gguf.h"
 #include "gpu.h"
 #include "pool.h"
@@ -664,16 +665,48 @@ static int vis_gpu_env_mode(void) {
     return lfm_gpu_env_mode() > 0 ? 1 : 0;
 }
 
-static size_t vis_mat_gpu_bytes(const vis_mat *m) {
-    if (!m || !m->w) return 0;
-    if (m->type == GT_Q8_0) {
-        size_t ng = (size_t)((m->out + 7) / 8);
-        size_t nb = (size_t)(m->in / QK);
-        return align64(ng * nb * 256u) + align64(ng * nb * 8u * sizeof(uint16_t));
+static void vis_stage_weights(lfm_arena *wa, vis_mat **mats, int nm) {
+    for (int i = 0; i < nm; i++) {
+        vis_mat *m = mats[i];
+        if (wa->base) {
+            memset(&m->qm, 0, sizeof m->qm);
+            m->qm.w = m->w; m->qm.in = m->in; m->qm.out = m->out; m->qm.type = m->type;
+        }
+        if (m->type == GT_Q8_0) {
+            size_t ng = (size_t)((m->out + 7) / 8), nb = (size_t)(m->in / QK);
+            uint8_t  *qs = LFM_ARENA_ALLOC_ALIGN(wa, ng * nb * 256u, uint8_t, 64);
+            uint16_t *d  = LFM_ARENA_ALLOC_ALIGN(wa, ng * nb * 8u, uint16_t, 64);
+            if (wa->base) { m->qm.qs = qs; m->qm.d = d; }
+        } else {
+            size_t n_b32 = (size_t)(((m->out + 127) / 128) * 4);
+            size_t k_blocks = (size_t)(m->in / 16);
+            uint32_t *fp16_b = LFM_ARENA_ALLOC_ALIGN(wa, n_b32 * k_blocks * 256u, uint32_t, 64);
+            if (wa->base) m->qm.fp16_b = fp16_b;
+        }
     }
-    size_t n_b32 = (size_t)(((m->out + 127) / 128) * 4);
-    size_t k_blocks = (size_t)(m->in / 16);
-    return align64(n_b32 * k_blocks * 256u * sizeof(uint32_t));
+}
+
+static void vis_stage_vecs(lfm_arena *va, lfm_vision *v) {
+    const int E = v->n_embd, FF = v->n_ff, D = v->head_dim;
+    const int merged_dim = E * v->merge_size * v->merge_size;
+#define VEC(ptr, len) do { \
+    if (ptr) { \
+        float *_dst = LFM_ARENA_ALLOC_ALIGN(va, (len), float, 64); \
+        if (_dst) { memcpy(_dst, (ptr), (size_t)(len) * sizeof(float)); (ptr) = _dst; } \
+    } \
+} while (0)
+    for (int l = 0; l < v->n_layer; l++) {
+        vis_layer *L = &v->layers[l];
+        VEC(L->ln1, E); VEC(L->ln2, E);
+        VEC(L->ln1_b, E); VEC(L->ln2_b, E);
+        VEC(L->qkv_b, 3 * E); VEC(L->o_b, E);
+        VEC(L->up_b, FF); VEC(L->down_b, E);
+        VEC(L->q_norm, D); VEC(L->k_norm, D);
+        VEC(L->conv_spatial, 9 * E);
+    }
+    VEC(v->mm_in_norm_w, E); VEC(v->mm_in_norm_b, E);
+    VEC(v->mm0_b, merged_dim); VEC(v->mm2_b, v->proj_dim);
+#undef VEC
 }
 
 static void repack_vis_f16_b(const vis_mat *m, uint32_t *dst_base) {
@@ -779,30 +812,18 @@ static void vision_gpu_init(lfm_vision *v) {
     ADD_MAT(&v->mm2);
 #undef ADD_MAT
 
-    size_t w_bytes = 0;
-    for (int i = 0; i < nm; i++) w_bytes += vis_mat_gpu_bytes(mats[i]);
+    lfm_arena wa = lfm_arena_init(NULL, 0);
+    vis_stage_weights(&wa, mats, nm);
+    size_t w_bytes = lfm_arena_size(&wa);
 
-    const int E = v->n_embd, FF = v->n_ff, D = v->head_dim;
-    const int merged_dim = E * v->merge_size * v->merge_size;
-    size_t vec_bytes = 0;
-#define ACC_VEC(ptr, len) do { if (ptr) vec_bytes += align64((size_t)(len) * sizeof(float)); } while (0)
-    for (int l = 0; l < v->n_layer; l++) {
-        vis_layer *L = &v->layers[l];
-        ACC_VEC(L->ln1, E); ACC_VEC(L->ln2, E);
-        ACC_VEC(L->ln1_b, E); ACC_VEC(L->ln2_b, E);
-        ACC_VEC(L->qkv_b, 3 * E); ACC_VEC(L->o_b, E);
-        ACC_VEC(L->up_b, FF); ACC_VEC(L->down_b, E);
-        ACC_VEC(L->q_norm, D); ACC_VEC(L->k_norm, D);
-        ACC_VEC(L->conv_spatial, 9 * E);
-    }
-    ACC_VEC(v->mm_in_norm_w, E); ACC_VEC(v->mm_in_norm_b, E);
-    ACC_VEC(v->mm0_b, merged_dim); ACC_VEC(v->mm2_b, v->proj_dim);
-#undef ACC_VEC
+    lfm_arena va = lfm_arena_init(NULL, 0);
+    vis_stage_vecs(&va, v);
+    size_t vec_bytes = lfm_arena_size(&va);
 
     lfm_gpu *g = lfm_gpu_new();
     if (!g) { free(mats); return; }
     int w_is_gpu = 0, vec_is_gpu = 0;
-    uint8_t *w_buf = lfm_gpu_alloc_host(w_bytes, 4096, &w_is_gpu);
+    uint8_t *w_buf = lfm_gpu_alloc_host(w_bytes ? w_bytes : 64, 4096, &w_is_gpu);
     uint8_t *vec_buf = lfm_gpu_alloc_host(vec_bytes ? vec_bytes : 64, 4096, &vec_is_gpu);
     if (!w_buf || !w_is_gpu || !vec_buf || !vec_is_gpu) {
         lfm_gpu_free_host(w_buf, w_is_gpu);
@@ -812,50 +833,15 @@ static void vision_gpu_init(lfm_vision *v) {
         return;
     }
 
-    size_t off = 0;
-    for (int i = 0; i < nm; i++) {
-        vis_mat *m = mats[i];
-        memset(&m->qm, 0, sizeof m->qm);
-        m->qm.w = m->w; m->qm.in = m->in; m->qm.out = m->out; m->qm.type = m->type;
-        if (m->type == GT_Q8_0) {
-            size_t ng = (size_t)((m->out + 7) / 8);
-            size_t nb = (size_t)(m->in / QK);
-            size_t qs_b = align64(ng * nb * 256u);
-            size_t d_b  = align64(ng * nb * 8u * sizeof(uint16_t));
-            m->qm.qs = w_buf + off; off += qs_b;
-            m->qm.d  = (uint16_t *)(void *)(w_buf + off); off += d_b;
-        } else {
-            size_t b = vis_mat_gpu_bytes(m);
-            m->qm.fp16_b = (uint32_t *)(void *)(w_buf + off); off += b;
-        }
-    }
+    wa = lfm_arena_init(w_buf, w_bytes);
+    vis_stage_weights(&wa, mats, nm);
 
     vis_repack_job_t rj = { mats, nm, v->pool };
     pool_run(v->pool, vis_repack_worker, &rj);
     free(mats);
 
-    size_t voff = 0;
-#define STAGE_VEC(ptr, len) do { \
-    if (ptr) { \
-        size_t _nb = (size_t)(len) * sizeof(float); \
-        float *_dst = (float *)(void *)(vec_buf + voff); \
-        memcpy(_dst, (ptr), _nb); \
-        (ptr) = _dst; \
-        voff += align64(_nb); \
-    } \
-} while (0)
-    for (int l = 0; l < v->n_layer; l++) {
-        vis_layer *L = &v->layers[l];
-        STAGE_VEC(L->ln1, E); STAGE_VEC(L->ln2, E);
-        STAGE_VEC(L->ln1_b, E); STAGE_VEC(L->ln2_b, E);
-        STAGE_VEC(L->qkv_b, 3 * E); STAGE_VEC(L->o_b, E);
-        STAGE_VEC(L->up_b, FF); STAGE_VEC(L->down_b, E);
-        STAGE_VEC(L->q_norm, D); STAGE_VEC(L->k_norm, D);
-        STAGE_VEC(L->conv_spatial, 9 * E);
-    }
-    STAGE_VEC(v->mm_in_norm_w, E); STAGE_VEC(v->mm_in_norm_b, E);
-    STAGE_VEC(v->mm0_b, merged_dim); STAGE_VEC(v->mm2_b, v->proj_dim);
-#undef STAGE_VEC
+    va = lfm_arena_init(vec_buf, vec_bytes);
+    vis_stage_vecs(&va, v);
 
     v->gpu = g;
     v->gpu_force = (mode == 2);

@@ -453,6 +453,7 @@ typedef struct {
     int display_spec;
     int think;
     int has_tools;
+    lfm_tools_ctx tools_ctx;
     int memtree_mode;
     int memtree_max_ctx;
     int has_mtp_avail;
@@ -1953,6 +1954,7 @@ typedef struct {
     char ink_effort_target[16];
     int tty;
     int has_tools;
+    lfm_tools_ctx tools_ctx;
     int32_t tc_start_tok, tc_end_tok, tc_yield_tok;
     int ngram_on, mtp_on, dspark_on;
     int ngram, max_draft, max_mtp;
@@ -2503,7 +2505,7 @@ static int chat_ui_exec_pending_tools(chat_ui_gen_ctx *gc) {
         if (!res_buf) { trc = -1; break; }
         if (w->mt && pi == rw_idx && !rw_valid) {
             snprintf(res_buf, 65536, "%s", rw_err);
-        } else if (tools_execute(&gc->pending[pi].tc, res_buf, 65536) < 0 && *w->abort_flag) {
+        } else if (tools_execute_ctx(&w->tools_ctx, &gc->pending[pi].tc, res_buf, 65536) < 0 && *w->abort_flag) {
             trc = -3;
             break;
         }
@@ -3850,9 +3852,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     int has_dspark_avail = model_has_dspark_available(m, o);
     int tools_flags = o->tools_flags;
     int has_tools = (tools_flags != 0);
-    if (has_tools) tools_set_flags(tools_flags);
     lfm_memtree *mt = (tools_flags & LFM_TOOLS_MEMTREE) ? memtree_new() : NULL;
-    if (mt) tools_set_memtree(mt);
     cs.r.has_tools = tools_flags;
     cs.r.memtree_mode = o->memtree_mode;
     cs.r.memtree_max_ctx = o->memtree_max_ctx;
@@ -4522,6 +4522,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
         }
         turn->wargs.tty = tty;
         turn->wargs.has_tools = has_tools;
+        turn->wargs.tools_ctx = (lfm_tools_ctx){ tools_flags, mt };
         turn->wargs.tc_start_tok = tc_start_tok;
         turn->wargs.tc_end_tok = tc_end_tok;
         turn->wargs.tc_yield_tok = tc_yield_tok;
@@ -4893,10 +4894,7 @@ int cmd_chat(lfm_model *m, const opts *o, chat_load_bar *lb) {
     }
     while (n_hist > 0) lfm_ckpt_free(history[--n_hist].ck);
     free(history);
-    if (mt) {
-        tools_set_memtree(NULL);
-        memtree_free(mt);
-    }
+    if (mt) memtree_free(mt);
     lfm_ckpt_free(pre_effort_ckpt);
     lfm_ckpt_free(base_ckpt);
     if (tty) fprintf(stderr, "\033]0;\007");

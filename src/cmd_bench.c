@@ -851,9 +851,8 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
     int max_tokens = o->has_n ? o->n : (o->ids ? 32 : 0);
     int has_tools = (tk && o->tools_flags != 0);
-    if (has_tools) tools_set_flags(o->tools_flags);
     lfm_memtree *mt = (has_tools && (o->tools_flags & LFM_TOOLS_MEMTREE)) ? memtree_new() : NULL;
-    if (mt) tools_set_memtree(mt);
+    lfm_tools_ctx tools_ctx = { has_tools ? o->tools_flags : 0, mt };
     const int V = m->cfg.n_vocab;
 
     lfm_engine *e = opts_create_engine(m, o);
@@ -895,7 +894,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         int n_ids = parse_ids(o->ids, &ids);
         if (n_ids < 1) {
             fprintf(stderr, "error: invalid --ids '%s'\n", o->ids);
-            if (mt) { tools_set_memtree(NULL); memtree_free(mt); }
+            if (mt) memtree_free(mt);
             free(ids); free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
             return 2;
         }
@@ -972,7 +971,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
 
     if (rc) {
         fprintf(stderr, "error: prompt prefill failed (%d)\n", rc);
-        if (mt) { tools_set_memtree(NULL); memtree_free(mt); }
+        if (mt) memtree_free(mt);
         free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
         return 1;
     }
@@ -1203,7 +1202,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                     }
                     char *res = malloc(65536);
                     if (!res) { tool_call_free(&tc); break; }
-                    tools_execute(&tc, res, 65536);
+                    tools_execute_ctx(&tools_ctx, &tc, res, 65536);
                     turn_step++;
                     lfm_sbuf tres;
                     lfm_sbuf_init(&tres);
@@ -1279,10 +1278,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         }
     }
 
-    if (mt) {
-        tools_set_memtree(NULL);
-        memtree_free(mt);
-    }
+    if (mt) memtree_free(mt);
     free(lg);
     lfm_session_free(s);
     lfm_engine_free(e);
