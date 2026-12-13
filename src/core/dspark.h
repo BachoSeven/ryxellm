@@ -72,12 +72,12 @@ typedef struct lfm_dspark_model {
 } lfm_dspark_model;
 
 typedef struct lfm_dspark_state {
-    const lfm_dspark_model *dm;
+    const lfm_dspark_model *model;
     int ctx;
-    int pos;                            /* number of committed target tokens ingested */
-    int cap_l[LFM_DSPARK_MAX_LAYERS];   /* KV capacity per layer (swa_window or ctx) */
-    uint16_t *kc[LFM_DSPARK_MAX_LAYERS]; /* [cap_l[l]][n_kv_head * head_dim] FP16 */
-    uint16_t *vc[LFM_DSPARK_MAX_LAYERS]; /* [cap_l[l]][n_kv_head * head_dim] FP16 */
+    int pos;                                 /* number of committed target tokens ingested */
+    int cap_l[LFM_DSPARK_MAX_LAYERS];        /* KV capacity per layer (swa_window or ctx) */
+    uint16_t *k_cache[LFM_DSPARK_MAX_LAYERS]; /* [cap_l[l]][n_kv_head * head_dim] FP16 */
+    uint16_t *v_cache[LFM_DSPARK_MAX_LAYERS]; /* [cap_l[l]][n_kv_head * head_dim] FP16 */
 
     /* Ring buffer for Markov context f_rnn vectors (indexed by pos % ctx_rows) */
     int ctx_rows;
@@ -90,10 +90,10 @@ typedef struct lfm_dspark_state {
 
     /* Scratch buffers for draft / ingest */
     double *inv_freq;                   /* [head_dim / 2] */
-    float *x;                           /* [block_size * n_embd] */
+    float *act_x;                       /* [block_size * n_embd] */
     float *qkv_tmp;                     /* scratch for Q/K/V/FFN */
     size_t qkv_tmp_floats;
-    block_q8 *qa;                       /* [block_size * max_nb] */
+    block_q8 *act_q8;                   /* [block_size * max_nb] */
     size_t qa_blocks;
     uint16_t *blk_k;                    /* [block_size * n_kv_head * head_dim] FP16 */
     uint16_t *blk_v;                    /* [block_size * n_kv_head * head_dim] FP16 */

@@ -5,9 +5,9 @@
 #include "engine_int.h"
 
 static inline int q4_gpu_f16_active(const lfm_fwd_ctx *f) {
-    return f->c->arch == ARCH_QWEN4EXP && !fw_had_block(f) &&
-           lfm_engine_gpu_active(f->e) && f->e->act_f16 && !f->e->fp16 &&
-           (f->e->gpu_mode == 2 || f->n >= f->e->gpu_min_n);
+    return f->cfg->arch == ARCH_QWEN4EXP && !fw_had_block(f) &&
+           lfm_engine_gpu_active(f->engine) && f->engine->act_f16 && !f->engine->fp16 &&
+           (f->engine->gpu_mode == 2 || f->n_tok >= f->engine->gpu_min_n);
 }
 
 static inline void mm_repack_steps(int type, int nb, size_t *qs_step, size_t *d_step) {

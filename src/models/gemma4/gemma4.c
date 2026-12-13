@@ -33,17 +33,17 @@ static void mtp_build_gemma4_cfg(const lfm_model *m, lfm_config *mc) {
 }
 
 void lfm_mtp_post_proj_gemma4(lfm_session *s, float *h_next_out) {
-    lfm_engine *e = s->e;
-    const lfm_model *m = e->m;
+    lfm_engine *e = s->engine;
+    const lfm_model *m = e->model;
     const lfm_mtp *mtp = &m->mtp;
     const int E = mtp->n_embd, E_tr = mtp->n_embd_out;
     lfm_config mc = m->cfg;
     mc.n_embd = E;
     lfm_fwd_ctx mf = { 0 };
-    mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = 1;
+    mf.engine = e; mf.session = s; mf.model = m; mf.cfg = &mc; mf.n_tok = 1;
     if (!e->fp16 && (mtp->output_type == GT_Q8_0 || mtp->output_type == GT_Q4_0 ||
                       mtp->output_type == GT_Q4_1 || mtp->output_type == GT_Q5_K)) {
-        memcpy(e->qa, e->hq, sizeof(block_q8) * (size_t)(E / QK));
+        memcpy(e->act_q8, e->head_q8, sizeof(block_q8) * (size_t)(E / QK));
         mf.qstride = E / QK;
     } else {
         ops_quant(&mf, e->hlast, E, E);
@@ -54,37 +54,37 @@ void lfm_mtp_post_proj_gemma4(lfm_session *s, float *h_next_out) {
 
 int lfm_mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int pos_q,
                         int kv_limit, float *logits, float *h_next_out) {
-    lfm_engine *e = s->e;
-    const lfm_model *m = e->m;
+    lfm_engine *e = s->engine;
+    const lfm_model *m = e->model;
     const lfm_mtp *mtp = &m->mtp;
     const int E_tr = mtp->n_embd_out, E = mtp->n_embd, FF = mtp->n_ff;
     if (s->mtp_trunk_swa_l < 0 || s->mtp_trunk_glob_l < 0) return -1;
     lfm_config mc;
     mtp_build_gemma4_cfg(m, &mc);
-    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
+    float *b0 = e->scratch_b[0], *b1 = e->scratch_b[1], *b2 = e->scratch_b[2], *b3 = e->scratch_b[3];
     pool_set_spin(e->pool, 1);
 
     lfm_fwd_ctx mf = { 0 };
-    mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = 1; mf.pos0 = pos_q;
+    mf.engine = e; mf.session = s; mf.model = m; mf.cfg = &mc; mf.n_tok = 1; mf.pos0 = pos_q;
 
     double mtp_t = e->prof_on ? lfm_prof_now() : 0;
     ops_embed_to(m, &tok, 1, mtp->embd_scale, b3, E_tr);
     memcpy(b3 + E_tr, h_prev, sizeof(float) * (size_t)E_tr);
     ops_quant(&mf, b3, 2 * E_tr, 2 * E_tr);
-    mm_task tp[] = { { &mtp->pre_proj, e->x, E } };
+    mm_task tp[] = { { &mtp->pre_proj, e->act_x, E } };
     ops_mm(&mf, tp, 1);
 
     for (int l = 0; l < mtp->n_layers; l++) {
         const lfm_layer *L = &mtp->layer[l];
-        mf.L = L; mf.layer = l;
+        mf.layer_w = L; mf.layer = l;
         const int is_swa = mtp->window[l] > 0;
         const int tl = is_swa ? s->mtp_trunk_swa_l : s->mtp_trunk_glob_l;
         const int a = s->attn_idx[tl];
-        mf.kc_override = s->kc[a]; mf.vc_override = s->vc[a]; mf.kv_cap_override = s->cap_a[a];
+        mf.kc_override = s->k_cache[a]; mf.vc_override = s->v_cache[a]; mf.kv_cap_override = s->cap_a[a];
         mf.kv_readonly = 1; mf.kv_limit = kv_limit;
         mf.ifreq_override = is_swa ? s->mtp_inv_freq_swa : s->mtp_inv_freq;
 
-        ops_norm_quant(&mf, e->x, E, L->attn_norm);
+        ops_norm_quant(&mf, e->act_x, E, L->attn_norm);
         const int hd_l = mtp->n_head * mtp->head_dim[l];
         mm_task t1[] = { { &L->q, b0, hd_l } };
         ops_mm(&mf, t1, 1);
@@ -95,12 +95,12 @@ int lfm_mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int po
         ops_mm(&mf, t2, 1);
         ops_postnorm_res(&mf, b0, E, L->post_attn_norm);
 
-        ops_norm_quant(&mf, e->x, E, L->ffn_norm);
-        block_q8 *saved_qa = e->qa;
+        ops_norm_quant(&mf, e->act_x, E, L->ffn_norm);
+        block_q8 *saved_qa = e->act_q8;
         const int saved_stride = mf.qstride;
         if (e->mtp_fused_ffn && ops_ffn_gate_up_quant(&mf, &L->ffn_gate, &L->ffn_up,
                                  mc.ffn_act, (block_q8 *)b0) == 0) {
-            e->qa = (block_q8 *)b0;
+            e->act_q8 = (block_q8 *)b0;
         } else {
             mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
             ops_mm(&mf, t3, 2);
@@ -108,7 +108,7 @@ int lfm_mtp_step_gemma4(lfm_session *s, int32_t tok, const float *h_prev, int po
         }
         mm_task t4[] = { { &L->ffn_down, b2, E } };
         ops_mm(&mf, t4, 1);
-        e->qa = saved_qa;
+        e->act_q8 = saved_qa;
         mf.qstride = saved_stride;
         const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
         ops_postnorm_res_scale(&mf, b2, E, L->post_ffn_norm, out_scale);

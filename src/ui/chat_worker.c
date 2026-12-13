@@ -1339,7 +1339,7 @@ void *chat_worker_fn(void *arg) {
     }
 
     lfm_gen_cfg gcfg = {
-        .s = w->session, .tk = w->tok, .sp = w->sampler, .lg = w->logits, .V = gc.vocab_size,
+        .session = w->session, .tok = w->tok, .sampler = w->sampler, .logits = w->logits, .vocab_size = gc.vocab_size,
         .max_tokens = 0, .stop_on_eos = 0,
         .ngram_on = w->ngram_on, .ngram_n = w->ngram, .ngram_draft = w->max_draft,
         .mtp_on = w->mtp_on, .dspark_on = w->dspark_on, .max_mtp = w->max_mtp, .mtp_p_min = w->mtp_p_min,

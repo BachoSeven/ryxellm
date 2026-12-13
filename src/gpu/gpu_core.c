@@ -3,7 +3,7 @@
 #if defined(LFMX_HAVE_GPU)
 #include "gpu_spv.h"
 
-lfm_gpu_ze_t g_ze;
+lfm_gpu_ze g_ze;
 static pthread_once_t g_ze_once = PTHREAD_ONCE_INIT;
 
 static const struct {

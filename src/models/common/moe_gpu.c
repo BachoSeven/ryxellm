@@ -61,7 +61,7 @@ typedef struct {
     int cnt[4];
     int off[4];
     int total;
-} moe_tiers_t;
+} moe_tiers;
 
 static inline int moe_max_tile_m(int t0, int t1, int t2) {
     int m = 32;
@@ -83,9 +83,9 @@ static inline int moe_tier_idx(int rem, int max_tile_m) {
 
 static void moe_build_tiles(const int32_t *active_exps, const int32_t *exp_cnt,
                             int ai, int n_batch, int max_tile_m,
-                            int32_t *tiles_out, int32_t *n_tiles_out, moe_tiers_t *tiers_out) {
+                            int32_t *tiles_out, int32_t *n_tiles_out, moe_tiers *tiers_out) {
     static const int tier_m[4] = { 8, 16, 32, 64 };
-    moe_tiers_t tr = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0 };
+    moe_tiers tr = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0 };
     for (int bi = 0; bi < n_batch; bi++) {
         int cnt = exp_cnt[active_exps[ai + bi]];
         for (int pos = 0; pos < cnt; ) {
@@ -124,19 +124,19 @@ static void moe_build_tiles(const int32_t *active_exps, const int32_t *exp_cnt,
 typedef struct {
     const lfm_moe_gpu_cfg *cfg;
     const int32_t *active_exps;
-    int ai_start, n_batch, E, FF;
+    int ai_start, n_batch, n_embd, n_ff_exp;
     uint8_t *w_base;
     size_t g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride;
     qmat *qm_g, *qm_u, *qm_d;
-    pool *p;
-} moe_stage_j_t;
+    pool *pool;
+} moe_stage_job;
 
-static void moe_stage_job(void *c, int tid, int nth) {
+static void moe_stage_worker(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    moe_stage_j_t *j = c;
+    moe_stage_job *j = c;
     const lfm_moe_gpu_cfg *cfg = j->cfg;
     int lo, hi;
-    while (pool_next(j->p, j->n_batch, 1, &lo, &hi)) {
+    while (pool_next(j->pool, j->n_batch, 1, &lo, &hi)) {
         for (int bi = lo; bi < hi; bi++) {
             int exp_id = j->active_exps[j->ai_start + bi];
             uint8_t *eb = j->w_base + (size_t)bi * j->exp_stride;
@@ -145,12 +145,12 @@ static void moe_stage_job(void *c, int tid, int nth) {
                 uint16_t *gu_d  = (uint16_t *)(gu_qs + j->g_qs_b);
                 uint8_t  *dn_qs = (uint8_t *)gu_d + j->g_d_b;
                 uint16_t *dn_d  = (uint16_t *)(dn_qs + j->d_qs_b);
-                const uint8_t *gu_src = (const uint8_t *)cfg->gu->w + (size_t)exp_id * cfg->gu->expert_bytes;
-                const uint8_t *dn_src = (const uint8_t *)cfg->dn->w + (size_t)exp_id * cfg->dn->expert_bytes;
-                moe_repack_expert(cfg->gu->type, gu_src, j->E, 2 * j->FF, gu_qs, gu_d);
-                moe_repack_expert(cfg->dn->type, dn_src, j->FF, j->E, dn_qs, dn_d);
-                j->qm_g[bi] = (qmat){ NULL, gu_qs, gu_d, NULL, j->E, 2 * j->FF, cfg->gu->type, NULL, 0 };
-                j->qm_d[bi] = (qmat){ NULL, dn_qs, dn_d, NULL, j->FF, j->E, cfg->dn->type, NULL, 0 };
+                const uint8_t *gu_src = (const uint8_t *)cfg->gate_up->w + (size_t)exp_id * cfg->gate_up->expert_bytes;
+                const uint8_t *dn_src = (const uint8_t *)cfg->down_exp->w + (size_t)exp_id * cfg->down_exp->expert_bytes;
+                moe_repack_expert(cfg->gate_up->type, gu_src, j->n_embd, 2 * j->n_ff_exp, gu_qs, gu_d);
+                moe_repack_expert(cfg->down_exp->type, dn_src, j->n_ff_exp, j->n_embd, dn_qs, dn_d);
+                j->qm_g[bi] = (qmat){ NULL, gu_qs, gu_d, NULL, j->n_embd, 2 * j->n_ff_exp, cfg->gate_up->type, NULL, 0 };
+                j->qm_d[bi] = (qmat){ NULL, dn_qs, dn_d, NULL, j->n_ff_exp, j->n_embd, cfg->down_exp->type, NULL, 0 };
             } else {
                 uint8_t  *g_qs = eb;
                 uint16_t *g_d  = (uint16_t *)(g_qs + j->g_qs_b);
@@ -158,15 +158,15 @@ static void moe_stage_job(void *c, int tid, int nth) {
                 uint16_t *u_d  = (uint16_t *)(u_qs + j->u_qs_b);
                 uint8_t  *d_qs = (uint8_t *)u_d + j->u_d_b;
                 uint16_t *d_d  = (uint16_t *)(d_qs + j->d_qs_b);
-                const uint8_t *g_src = (const uint8_t *)cfg->ge->w + (size_t)exp_id * cfg->ge->expert_bytes;
-                const uint8_t *u_src = (const uint8_t *)cfg->ue->w + (size_t)exp_id * cfg->ue->expert_bytes;
-                const uint8_t *d_src = (const uint8_t *)cfg->dn->w + (size_t)exp_id * cfg->dn->expert_bytes;
-                moe_repack_expert(cfg->ge->type, g_src, j->E, j->FF, g_qs, g_d);
-                moe_repack_expert(cfg->ue->type, u_src, j->E, j->FF, u_qs, u_d);
-                moe_repack_expert(cfg->dn->type, d_src, j->FF, j->E, d_qs, d_d);
-                j->qm_g[bi] = (qmat){ NULL, g_qs, g_d, NULL, j->E, j->FF, cfg->ge->type, NULL, 0 };
-                j->qm_u[bi] = (qmat){ NULL, u_qs, u_d, NULL, j->E, j->FF, cfg->ue->type, NULL, 0 };
-                j->qm_d[bi] = (qmat){ NULL, d_qs, d_d, NULL, j->FF, j->E, cfg->dn->type, NULL, 0 };
+                const uint8_t *g_src = (const uint8_t *)cfg->gate_exp->w + (size_t)exp_id * cfg->gate_exp->expert_bytes;
+                const uint8_t *u_src = (const uint8_t *)cfg->up_exp->w + (size_t)exp_id * cfg->up_exp->expert_bytes;
+                const uint8_t *d_src = (const uint8_t *)cfg->down_exp->w + (size_t)exp_id * cfg->down_exp->expert_bytes;
+                moe_repack_expert(cfg->gate_exp->type, g_src, j->n_embd, j->n_ff_exp, g_qs, g_d);
+                moe_repack_expert(cfg->up_exp->type, u_src, j->n_embd, j->n_ff_exp, u_qs, u_d);
+                moe_repack_expert(cfg->down_exp->type, d_src, j->n_ff_exp, j->n_embd, d_qs, d_d);
+                j->qm_g[bi] = (qmat){ NULL, g_qs, g_d, NULL, j->n_embd, j->n_ff_exp, cfg->gate_exp->type, NULL, 0 };
+                j->qm_u[bi] = (qmat){ NULL, u_qs, u_d, NULL, j->n_embd, j->n_ff_exp, cfg->up_exp->type, NULL, 0 };
+                j->qm_d[bi] = (qmat){ NULL, d_qs, d_d, NULL, j->n_ff_exp, j->n_embd, cfg->down_exp->type, NULL, 0 };
             }
         }
     }
@@ -181,11 +181,11 @@ static void moe_prepare_batch(lfm_engine *e, const lfm_moe_gpu_cfg *cfg,
                               size_t d_qs_b, size_t d_d_b, size_t exp_stride,
                               uint8_t *w_base, qmat *qm_g, qmat *qm_u, qmat *qm_d,
                               int32_t *tok_batch_slot, int32_t *pair_src_tok, float *pair_scales,
-                              int32_t *tiles_out, int32_t *n_tiles_out, moe_tiers_t *tiers_out) {
+                              int32_t *tiles_out, int32_t *n_tiles_out, moe_tiers *tiers_out) {
     const int pr = e->prof_on;
     double t0 = pr ? lfm_prof_now() : 0.0;
     if (use_pre_rp && cfg->fused_gu) {
-        const qexps *gu = cfg->gu, *dn = cfg->dn;
+        const qexps *gu = cfg->gate_up, *dn = cfg->down_exp;
         for (int bi = 0; bi < n_batch; bi++) {
             int exp_id = active_exps[ai + bi];
             qm_g[bi] = (qmat){ NULL, gu->rp_qs + (size_t)exp_id * gu->rp_qs_stride,
@@ -196,12 +196,12 @@ static void moe_prepare_batch(lfm_engine *e, const lfm_moe_gpu_cfg *cfg,
                                      NULL, FF, E, dn->type, NULL, 0 };
         }
     } else {
-        moe_stage_j_t sj = {
+        moe_stage_job sj = {
             cfg, active_exps, ai, n_batch, E, FF, w_base,
             g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride,
             qm_g, qm_u, qm_d, e->pool
         };
-        pool_run(e->pool, moe_stage_job, &sj);
+        pool_run(e->pool, moe_stage_worker, &sj);
     }
     double t1 = pr ? lfm_prof_now() : 0.0;
 
@@ -210,7 +210,7 @@ static void moe_prepare_batch(lfm_engine *e, const lfm_moe_gpu_cfg *cfg,
     for (int bi = 0; bi < n_batch; bi++) {
         int exp_id = active_exps[ai + bi];
         int eoff = exp_off[exp_id], cnt = exp_cnt[exp_id];
-        float g_scale = (cfg->apply_gu_scale && cfg->gu && cfg->gu->scale) ? cfg->gu->scale[exp_id] : 1.0f;
+        float g_scale = (cfg->apply_gu_scale && cfg->gate_up && cfg->gate_up->scale) ? cfg->gate_up->scale[exp_id] : 1.0f;
         for (int u = 0; u < cnt; u++) {
             int pk = pair_list[eoff + u];
             int slot_idx = pair_off + u;
@@ -235,7 +235,7 @@ static void moe_prepare_batch(lfm_engine *e, const lfm_moe_gpu_cfg *cfg,
 static int moe_run_grouped_tiers(lfm_gpu *gpu, int type, const uint8_t *qs, const uint16_t *d,
                                  size_t exp_stride, float *out, const void *in_f16,
                                  const int32_t *tiles, const int32_t *n_tiles_ptr,
-                                 const moe_tiers_t *tr, int out_dim, int in_dim) {
+                                 const moe_tiers *tr, int out_dim, int in_dim) {
     static const int tier_m[4] = { 8, 16, 32, 64 };
     for (int t = 0; t < 4; t++) {
         if (tr->cnt[t] <= 0) continue;
@@ -249,9 +249,9 @@ static int moe_run_grouped_tiers(lfm_gpu *gpu, int type, const uint8_t *qs, cons
 }
 
 int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe_gpu_cfg *cfg) {
-    lfm_engine *e = f->e;
-    const lfm_config *c = f->c;
-    const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, n_exp = c->n_expert, K = c->n_expert_used;
+    lfm_engine *e = f->engine;
+    const lfm_config *c = f->cfg;
+    const int n = f->n_tok, E = c->n_embd, FF = c->n_ff_exp, n_exp = c->n_expert, K = c->n_expert_used;
     if (n_exp > 512 || lfm_moe_gpu_ensure_stage(e) != 0) return -1;
 
     int32_t exp_cnt[512], exp_off[512], active_exps[512];
@@ -277,7 +277,7 @@ int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe
         lfm_arena ma = lfm_arena_init(dry ? NULL : e->moe_stage, dry ? 0 : e->moe_stage_bytes);
         moe_in_f16[0]     = LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)max_batch_pairs * E, uint16_t, 64);
         moe_in_f16[1]     = LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)max_batch_pairs * E, uint16_t, 64);
-        cur_f16           = (cfg->ha_ready && e->ha_is_gpu) ? (uint16_t *)e->ha : LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)n * E, uint16_t, 64);
+        cur_f16           = (cfg->ha_ready && e->ha_is_gpu) ? (uint16_t *)e->act_f16_buf : LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)n * E, uint16_t, 64);
         if (cfg->fused_gu) {
             moe_gu_out    = LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)max_batch_pairs * 2 * FF, float, 64);
         } else if (!cfg->use_grouped_gu_silu) {
@@ -314,8 +314,8 @@ int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe
     uint8_t *w_base[2] = { (uint8_t *)e->moe_stage + scratch_bytes,
                            (uint8_t *)e->moe_stage + scratch_bytes + w_cap_half };
 
-    if (cfg->apply_dn_scale && cfg->dn->scale) {
-        for (int pk = 0; pk < n * K; pk++) weights_usm[pk] = cfg->weights[pk] * cfg->dn->scale[cfg->ids[pk]];
+    if (cfg->apply_dn_scale && cfg->down_exp->scale) {
+        for (int pk = 0; pk < n * K; pk++) weights_usm[pk] = cfg->weights[pk] * cfg->down_exp->scale[cfg->ids[pk]];
     } else {
         memcpy(weights_usm, cfg->weights, (size_t)n * K * sizeof(float));
     }
@@ -329,14 +329,14 @@ int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe
 
     size_t g_qs_b = 0, g_d_b = 0, u_qs_b = 0, u_d_b = 0, d_qs_b = 0, d_d_b = 0;
     if (cfg->fused_gu) {
-        moe_exp_rp_sizes(cfg->gu->type, E, 2 * FF, &g_qs_b, &g_d_b);
+        moe_exp_rp_sizes(cfg->gate_up->type, E, 2 * FF, &g_qs_b, &g_d_b);
     } else {
-        moe_exp_rp_sizes(cfg->ge->type, E, FF, &g_qs_b, &g_d_b);
-        moe_exp_rp_sizes(cfg->ue->type, E, FF, &u_qs_b, &u_d_b);
+        moe_exp_rp_sizes(cfg->gate_exp->type, E, FF, &g_qs_b, &g_d_b);
+        moe_exp_rp_sizes(cfg->up_exp->type, E, FF, &u_qs_b, &u_d_b);
     }
-    moe_exp_rp_sizes(cfg->dn->type, FF, E, &d_qs_b, &d_d_b);
+    moe_exp_rp_sizes(cfg->down_exp->type, FF, E, &d_qs_b, &d_d_b);
     const int use_pre_rp = cfg->allow_pre_rp && cfg->fused_gu &&
-                           cfg->gu->rp_qs && cfg->gu->rp_d && cfg->dn->rp_qs && cfg->dn->rp_d && e->m->exp_rp_is_gpu;
+                           cfg->gate_up->rp_qs && cfg->gate_up->rp_d && cfg->down_exp->rp_qs && cfg->down_exp->rp_d && e->model->exp_rp_is_gpu;
     size_t exp_stride = (g_qs_b + g_d_b + u_qs_b + u_d_b + d_qs_b + d_d_b + 63u) & ~(size_t)63u;
     int max_exps_batch = use_pre_rp ? n_active : (int)(w_cap_half / exp_stride);
     if (max_exps_batch > 256) max_exps_batch = 256;
@@ -367,9 +367,9 @@ int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe
     }
 
     static const int tier_m[4] = { 8, 16, 32, 64 };
-    const int max_tile_m = cfg->fused_gu ? 16 : moe_max_tile_m(cfg->ge->type, cfg->ue->type, cfg->dn->type);
+    const int max_tile_m = cfg->fused_gu ? 16 : moe_max_tile_m(cfg->gate_exp->type, cfg->up_exp->type, cfg->down_exp->type);
     qmat qm_g[2][256], qm_u[2][256], qm_d[2][256];
-    moe_tiers_t tiers_slot[2];
+    moe_tiers tiers_slot[2];
     moe_prepare_batch(e, cfg, active_exps, exp_cnt, exp_off, pair_list,
                       n, K, E, FF, b_ai[0], b_end[0] - b_ai[0], use_pre_rp, max_tile_m,
                       g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride,
@@ -412,7 +412,7 @@ int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe
                 pair_off += cnt;
             }
         } else if (cfg->use_grouped) {
-            const moe_tiers_t *tr = &tiers_slot[slot];
+            const moe_tiers *tr = &tiers_slot[slot];
             const uint8_t *wb = w_base[slot];
             const uint8_t *g_qs = wb;
             const uint16_t *g_d = (const uint16_t *)(g_qs + g_qs_b);
@@ -434,16 +434,16 @@ int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe
                 }
                 if (lfm_gpu_barrier(e->gpu) != 0) { free(pair_list); return -1; }
             } else {
-                if (moe_run_grouped_tiers(e->gpu, cfg->ge->type, g_qs, g_d, exp_stride,
+                if (moe_run_grouped_tiers(e->gpu, cfg->gate_exp->type, g_qs, g_d, exp_stride,
                                           moe_g_out, moe_in_f16[slot], tiles[slot], n_tiles_ptr[slot], tr, FF, E) != 0 ||
-                    moe_run_grouped_tiers(e->gpu, cfg->ue->type, u_qs, u_d, exp_stride,
+                    moe_run_grouped_tiers(e->gpu, cfg->up_exp->type, u_qs, u_d, exp_stride,
                                           moe_u_out, moe_in_f16[slot], tiles[slot], n_tiles_ptr[slot], tr, FF, E) != 0 ||
                     lfm_gpu_barrier(e->gpu) != 0 ||
                     lfm_gpu_silu_mul_f16(e->gpu, moe_g_out, FF, moe_u_out, FF, moe_h_f16, FF, batch_pairs, FF) != 0) {
                     free(pair_list); return -1;
                 }
             }
-            if (moe_run_grouped_tiers(e->gpu, cfg->dn->type, d_qs, d_d, exp_stride,
+            if (moe_run_grouped_tiers(e->gpu, cfg->down_exp->type, d_qs, d_d, exp_stride,
                                       moe_dn_out, moe_h_f16, tiles[slot], n_tiles_ptr[slot], tr, E, FF) != 0 ||
                 lfm_gpu_barrier(e->gpu) != 0) {
                 free(pair_list); return -1;

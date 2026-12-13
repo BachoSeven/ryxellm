@@ -14,11 +14,11 @@ typedef struct {
     float *conv_snaps;
     size_t conv_floats;
     int max_blocks, sconv_stride, eff_step;
-} ink_ws_t;
+} inkling_workspace;
 
 static int imax(int a, int b) { return a > b ? a : b; }
 
-static size_t ink_ws_alloc(const lfm_config *c, int n, void *base, ink_ws_t *ws) {
+static size_t ink_ws_alloc(const lfm_config *c, int n, void *base, inkling_workspace *ws) {
     const int E = c->n_embd;
     const int n_phys = c->n_phys_layer > 0 ? c->n_phys_layer : c->n_layer;
     const int blk_sz = c->attn_res_block_size > 0 ? c->attn_res_block_size : 6;
@@ -28,7 +28,7 @@ static size_t ink_ws_alloc(const lfm_config *c, int n, void *base, ink_ws_t *ws)
     const int gf_sz = imax(2 * E, c->n_head + hd + 2 * kvd);
     const int nb_ff = c->n_ff_exp / QK;
     lfm_arena a = lfm_arena_init(base, base ? SIZE_MAX : 0);
-    ink_ws_t tmp = { 0 };
+    inkling_workspace tmp = { 0 };
     tmp.blocks_buf         = LFM_ARENA_ALLOC(&a, (size_t)max_blocks * n * E, float);
     tmp.prelude            = LFM_ARENA_ALLOC(&a, (size_t)n * E, float);
     tmp.prelude_blocks_buf = LFM_ARENA_ALLOC(&a, (size_t)max_blocks * n * E, float);
@@ -64,26 +64,26 @@ int lfm_ink_sconv_stride(const lfm_config *c) {
     return 2 * max_kvd + 2 * c->n_embd;
 }
 
-static inline void ink_emit_moe_trace(const lfm_fwd_ctx *f, int phys_layer, const ink_ws_t *ws) {
-    if (f->s && f->s->moe_trace_cb)
-        f->s->moe_trace_cb(f->s->moe_trace_user, f->pos0, f->n, phys_layer, ws->eff_step,
-                           f->c->n_expert, f->c->n_expert_used, ws->moe_ids, ws->moe_weights);
+static inline void ink_emit_moe_trace(const lfm_fwd_ctx *f, int phys_layer, const inkling_workspace *ws) {
+    if (f->session && f->session->moe_trace_cb)
+        f->session->moe_trace_cb(f->session->moe_trace_user, f->pos0, f->n_tok, phys_layer, ws->eff_step,
+                           f->cfg->n_expert, f->cfg->n_expert_used, ws->moe_ids, ws->moe_weights);
 }
 
 static void run_ink_layer(lfm_fwd_ctx *f, int il, int ip, float *cur, float **blocks, int *n_blocks,
-                          const float *messages, ink_ws_t *ws) {
-    lfm_engine *e = f->e;
-    const lfm_config *c = f->c;
-    const lfm_layer *L = &f->m->layer[ip];
-    const int n = f->n, E = c->n_embd;
+                          const float *messages, inkling_workspace *ws) {
+    lfm_engine *e = f->engine;
+    const lfm_config *c = f->cfg;
+    const lfm_layer *L = &f->model->layer[ip];
+    const int n = f->n_tok, E = c->n_embd;
     const int is_swa = c->window[il] > 0;
     const int H = c->n_head, KV = lfm_layer_kv_head(c, il), D = lfm_layer_head_dim(c, il);
     const int HD = H * D, KVD = KV * D;
-    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
-    float *sconv_st = f->s->conv + (size_t)il * (size_t)(c->conv_k - 1) * (size_t)ws->sconv_stride;
+    float *b0 = e->scratch_b[0], *b1 = e->scratch_b[1], *b2 = e->scratch_b[2], *b3 = e->scratch_b[3];
+    float *sconv_st = f->session->conv + (size_t)il * (size_t)(c->conv_k - 1) * (size_t)ws->sconv_stride;
 
     f->layer = il;
-    f->L = L;
+    f->layer_w = L;
     memcpy(ws->cur_save, cur, (size_t)n * E * sizeof(float));
 
     float *in0 = ws->inputs;
@@ -199,14 +199,14 @@ static void run_ink_layer(lfm_fwd_ctx *f, int il, int ip, float *cur, float **bl
 }
 
 static int ink_moe_gpu_grouped(lfm_fwd_ctx *f, const float *x_norm, float *out) {
-    lfm_engine *e = f->e;
-    const lfm_config *c = f->c;
-    const lfm_layer *L = f->L;
+    lfm_engine *e = f->engine;
+    const lfm_config *c = f->cfg;
+    const lfm_layer *L = f->layer_w;
     const qexps *gu = &L->ffn_gate_up_exps;
     const qexps *dn = &L->ffn_down_exps;
-    const int n = f->n, E = c->n_embd, FF = c->n_ff_exp, n_exp = c->n_expert, K = c->n_expert_used;
+    const int n = f->n_tok, E = c->n_embd, FF = c->n_ff_exp, n_exp = c->n_expert, K = c->n_expert_used;
 
-    if (!gu->rp_qs || !gu->rp_d || !dn->rp_qs || !dn->rp_d || !e->m->exp_rp_is_gpu)
+    if (!gu->rp_qs || !gu->rp_d || !dn->rp_qs || !dn->rp_d || !e->model->exp_rp_is_gpu)
         return -1;
     if ((gu->type != GT_NVFP4 && gu->type != GT_Q8_0) ||
         (dn->type != GT_NVFP4 && dn->type != GT_Q8_0) ||
@@ -265,9 +265,9 @@ static int ink_moe_gpu_grouped(lfm_fwd_ctx *f, const float *x_norm, float *out) 
     return 0;
 }
 
-static int ink_moe_gpu(lfm_fwd_ctx *f, const float *x_norm, float *out, ink_ws_t *ws) {
-    const qexps *gu = &f->L->ffn_gate_up_exps;
-    const qexps *dn = &f->L->ffn_down_exps;
+static int ink_moe_gpu(lfm_fwd_ctx *f, const float *x_norm, float *out, inkling_workspace *ws) {
+    const qexps *gu = &f->layer_w->ffn_gate_up_exps;
+    const qexps *dn = &f->layer_w->ffn_down_exps;
     if ((gu->type != GT_IQ4_NL && gu->type != GT_Q8_0 && gu->type != GT_Q4_0 && gu->type != GT_NVFP4) ||
         (dn->type != GT_IQ4_NL && dn->type != GT_Q8_0 && dn->type != GT_Q4_0 && dn->type != GT_NVFP4))
         return -1;
@@ -275,8 +275,8 @@ static int ink_moe_gpu(lfm_fwd_ctx *f, const float *x_norm, float *out, ink_ws_t
     ops_ink_moe_route(f, x_norm, ws->moe_logits, ws->moe_ids, ws->moe_weights);
 
     lfm_moe_gpu_cfg cfg = {
-        .gu                  = gu,
-        .dn                  = dn,
+        .gate_up             = gu,
+        .down_exp            = dn,
         .ids                 = ws->moe_ids,
         .weights             = ws->moe_weights,
         .fused_gu            = 1,
@@ -284,29 +284,29 @@ static int ink_moe_gpu(lfm_fwd_ctx *f, const float *x_norm, float *out, ink_ws_t
         .apply_dn_scale      = 1,
         .allow_pre_rp        = 1,
         .max_batch_pairs_cap = 1024,
-        .situ_beta           = f->c->situ_beta,
-        .situ_linear_beta    = f->c->situ_linear_beta,
+        .situ_beta           = f->cfg->situ_beta,
+        .situ_linear_beta    = f->cfg->situ_linear_beta,
     };
     return lfm_moe_gpu_run(f, x_norm, out, &cfg);
 }
 
 static int run_ink_layer_gpu(lfm_fwd_ctx *f, int il, int ip, float *cur, float **blocks, int *n_blocks,
-                             const float *messages, ink_ws_t *ws) {
-    lfm_engine *e = f->e;
-    const lfm_config *c = f->c;
-    const lfm_layer *L = &f->m->layer[ip];
-    const int n = f->n, E = c->n_embd;
+                             const float *messages, inkling_workspace *ws) {
+    lfm_engine *e = f->engine;
+    const lfm_config *c = f->cfg;
+    const lfm_layer *L = &f->model->layer[ip];
+    const int n = f->n_tok, E = c->n_embd;
     const int is_swa = c->window[il] > 0;
     const int H = c->n_head, KV = lfm_layer_kv_head(c, il), D = lfm_layer_head_dim(c, il);
     const int HD = H * D, KVD = KV * D;
-    const int a = f->s->attn_idx[il];
-    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
-    float *sconv_st = f->s->conv + (size_t)il * (size_t)(c->conv_k - 1) * (size_t)ws->sconv_stride;
+    const int a = f->session->attn_idx[il];
+    float *b0 = e->scratch_b[0], *b1 = e->scratch_b[1], *b2 = e->scratch_b[2], *b3 = e->scratch_b[3];
+    float *sconv_st = f->session->conv + (size_t)il * (size_t)(c->conv_k - 1) * (size_t)ws->sconv_stride;
     const size_t snap_layer_off = (size_t)il * (size_t)(c->conv_k - 1) * (size_t)ws->sconv_stride;
     const float inv_floor = 1.0f / (float)c->log_scale_floor;
 
     f->layer = il;
-    f->L = L;
+    f->layer_w = L;
     lfm_gpu_copy_f32(e->gpu, ws->cur_save, cur, (size_t)n * E);
 
     float *in0 = ws->inputs;
@@ -339,55 +339,55 @@ static int run_ink_layer_gpu(lfm_fwd_ctx *f, int il, int ip, float *cur, float *
         in2 = in0;
     }
 
-    lfm_gpu_rmsnorm_f16(e->gpu, in0, E, is_swa ? L->attn_norm : L->q_inp_norm, e->ha, E, n, E, c->eps);
+    lfm_gpu_rmsnorm_f16(e->gpu, in0, E, is_swa ? L->attn_norm : L->q_inp_norm, e->act_f16_buf, E, n, E, c->eps);
     mm_task t_q[] = {
         { &L->q,         b0, HD },
         { &L->attn_rel,  b1, c->n_rel * H },
         { &L->sink_proj, b2, H },
         { &L->gate,      b3, HD },
     };
-    lfm_gpu_mm_q_f16_async(e->gpu, t_q, 4, e->ha, E, n);
+    lfm_gpu_mm_q_f16_async(e->gpu, t_q, 4, e->act_f16_buf, E, n);
     float *sinks_save = ws->ctrl_gf;
     float *gate_save  = ws->ctrl_gf + (size_t)n * H;
     lfm_gpu_copy_f32(e->gpu, sinks_save, b2, (size_t)n * H);
     lfm_gpu_copy_f32(e->gpu, gate_save,  b3, (size_t)n * HD);
 
     if (!is_swa || messages)
-        lfm_gpu_rmsnorm_f16(e->gpu, in1, E, is_swa ? L->attn_norm : L->k_inp_norm, e->ha, E, n, E, c->eps);
+        lfm_gpu_rmsnorm_f16(e->gpu, in1, E, is_swa ? L->attn_norm : L->k_inp_norm, e->act_f16_buf, E, n, E, c->eps);
     if (is_swa) {
         mm_task t_k[] = { { &L->k, b2, KVD } };
-        lfm_gpu_mm_q_f16_async(e->gpu, t_k, 1, e->ha, E, n);
+        lfm_gpu_mm_q_f16_async(e->gpu, t_k, 1, e->act_f16_buf, E, n);
     } else {
         mm_task t_k[] = { { &L->k, b2, KVD }, { &L->k_conv_proj, b3, c->conv_k * KV } };
-        lfm_gpu_mm_q_f16_async(e->gpu, t_k, 2, e->ha, E, n);
+        lfm_gpu_mm_q_f16_async(e->gpu, t_k, 2, e->act_f16_buf, E, n);
     }
     lfm_gpu_ink_convolve(e->gpu, b2, KVD, L->k_conv, is_swa ? NULL : b3, KV, sconv_st, ws->sconv_stride, 0, n, c->conv_k,
                          ws->conv_snaps, ws->conv_floats, snap_layer_off);
     lfm_gpu_ink_clip_tau(e->gpu, b2, D, KV, NULL, c->qk_clip, 0, f->pos0, c->log_scale_alpha, inv_floor, n);
 
     if (!is_swa || messages)
-        lfm_gpu_rmsnorm_f16(e->gpu, in2, E, is_swa ? L->attn_norm : L->v_inp_norm, e->ha, E, n, E, c->eps);
+        lfm_gpu_rmsnorm_f16(e->gpu, in2, E, is_swa ? L->attn_norm : L->v_inp_norm, e->act_f16_buf, E, n, E, c->eps);
     if (is_swa) {
         mm_task t_v[] = { { &L->v, b3, KVD } };
-        lfm_gpu_mm_q_f16_async(e->gpu, t_v, 1, e->ha, E, n);
+        lfm_gpu_mm_q_f16_async(e->gpu, t_v, 1, e->act_f16_buf, E, n);
     } else {
         mm_task t_v[] = { { &L->v, b3, KVD }, { &L->v_conv_proj, cur, c->conv_k * KV } };
-        lfm_gpu_mm_q_f16_async(e->gpu, t_v, 2, e->ha, E, n);
+        lfm_gpu_mm_q_f16_async(e->gpu, t_v, 2, e->act_f16_buf, E, n);
     }
     lfm_gpu_ink_convolve(e->gpu, b3, KVD, L->v_conv, is_swa ? NULL : cur, KV, sconv_st, ws->sconv_stride, KVD, n, c->conv_k,
                          ws->conv_snaps, ws->conv_floats, snap_layer_off + (size_t)KVD);
-    lfm_gpu_ink_kv_store_f16(e->gpu, b2, b3, f->s->kc[a], f->s->vc[a], f->pos0, f->s->win_a[a], f->s->cap_a[a], c->eps, n, KV, D);
+    lfm_gpu_ink_kv_store_f16(e->gpu, b2, b3, f->session->k_cache[a], f->session->v_cache[a], f->pos0, f->session->win_a[a], f->session->cap_a[a], c->eps, n, KV, D);
 
     lfm_gpu_ink_clip_tau(e->gpu, b0, D, H, L->q_clip, c->qk_clip, !is_swa, f->pos0, c->log_scale_alpha, inv_floor, n);
     lfm_gpu_ink_clip_tau(e->gpu, b1, c->n_rel, H, L->rel_clip, c->rel_clip, !is_swa, f->pos0, c->log_scale_alpha, inv_floor, n);
     const int n_ext = c->window[il] > 0 ? c->window[il] : c->n_rel_extent;
     lfm_gpu_ink_rel_table(e->gpu, b1, L->rel_bias, sinks_save, ws->table_tmp, f->pos0, n, H, c->n_rel, n_ext);
-    lfm_gpu_ink_attn_flash(e->gpu, b0, HD, f->s->kc[a], f->s->vc[a], ws->table_tmp, n_ext, sinks_save,
-                           gate_save, HD, NULL, HD, e->ha, f->pos0, f->s->win_a[a], f->s->cap_a[a],
+    lfm_gpu_ink_attn_flash(e->gpu, b0, HD, f->session->k_cache[a], f->session->v_cache[a], ws->table_tmp, n_ext, sinks_save,
+                           gate_save, HD, NULL, HD, e->act_f16_buf, f->pos0, f->session->win_a[a], f->session->cap_a[a],
                            1.0f / sqrtf((float)D), n, H, KV, D);
 
     mm_task t_o[] = { { &L->o, b0, E } };
-    lfm_gpu_mm_q_f16_async(e->gpu, t_o, 1, e->ha, HD, n);
+    lfm_gpu_mm_q_f16_async(e->gpu, t_o, 1, e->act_f16_buf, HD, n);
     lfm_gpu_ink_convolve(e->gpu, b0, E, L->attn_post_conv, NULL, 0, sconv_st, ws->sconv_stride, 2 * KVD, n, c->conv_k,
                          ws->conv_snaps, ws->conv_floats, snap_layer_off + (size_t)2 * KVD);
 
@@ -423,11 +423,11 @@ static int run_ink_layer_gpu(lfm_fwd_ctx *f, int il, int ip, float *cur, float *
 static void dspark_tap_step(lfm_fwd_ctx *f, int eff_step, const float *cur, int gpu_ink) {
     if (!f->dspark_tap) return;
     const int n_taps = f->dspark_n_taps;
-    const int E = f->c->n_embd, n = f->n;
+    const int E = f->cfg->n_embd, n = f->n_tok;
     int synced = 0;
     for (int k = 0; k < n_taps; k++) {
         if (f->dspark_target_layers[k] == eff_step) {
-            if (gpu_ink && !synced) { lfm_gpu_sync(f->e->gpu); synced = 1; }
+            if (gpu_ink && !synced) { lfm_gpu_sync(f->engine->gpu); synced = 1; }
             for (int t = 0; t < n; t++) {
                 memcpy(f->dspark_tap + ((size_t)t * n_taps + k) * E,
                        cur + (size_t)t * E, (size_t)E * sizeof(float));
@@ -437,26 +437,26 @@ static void dspark_tap_step(lfm_fwd_ctx *f, int eff_step, const float *cur, int 
 }
 
 int run_chunk_inkling2(lfm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits) {
-    lfm_engine *e = f->e;
-    const lfm_config *c = f->c;
-    const int n = f->n, E = c->n_embd;
-    const int has_trace = (f->s && f->s->trace_cb != NULL);
+    lfm_engine *e = f->engine;
+    const lfm_config *c = f->cfg;
+    const int n = f->n_tok, E = c->n_embd;
+    const int has_trace = (f->session && f->session->trace_cb != NULL);
     int gpu_ink = !has_trace && !f->kv_readonly && !f->kc_override &&
                   lfm_engine_gpu_active(e) && e->act_f16 && !e->fp16 &&
-                  (e->gpu_mode == 2 || f->n >= e->gpu_min_n) &&
-                  f->s->kv_eb == 2 && c->head_dim == 128 &&
+                  (e->gpu_mode == 2 || f->n_tok >= e->gpu_min_n) &&
+                  f->session->kv_eb == 2 && c->head_dim == 128 &&
                   (E % QK) == 0 && (c->n_ff_exp % QK) == 0 &&
-                  f->m->vec_is_gpu && e->ink_is_gpu && e->ha_is_gpu;
+                  f->model->vec_is_gpu && e->ink_is_gpu && e->ha_is_gpu;
     if (gpu_ink && f->conv_snaps && f->conv_bytes > 0) {
         size_t need_snaps = (size_t)n * f->conv_bytes;
-        if (need_snaps > f->s->conv_snaps_gpu_bytes) {
+        if (need_snaps > f->session->conv_snaps_gpu_bytes) {
             int is_gpu = 0;
             float *buf = lfm_gpu_alloc_host(need_snaps, 4096, &is_gpu);
             if (buf && is_gpu) {
-                lfm_gpu_free_host(f->s->conv_snaps_gpu, f->s->conv_snaps_gpu_is_gpu);
-                f->s->conv_snaps_gpu = buf;
-                f->s->conv_snaps_gpu_bytes = need_snaps;
-                f->s->conv_snaps_gpu_is_gpu = is_gpu;
+                lfm_gpu_free_host(f->session->conv_snaps_gpu, f->session->conv_snaps_gpu_is_gpu);
+                f->session->conv_snaps_gpu = buf;
+                f->session->conv_snaps_gpu_bytes = need_snaps;
+                f->session->conv_snaps_gpu_is_gpu = is_gpu;
             } else {
                 lfm_gpu_free_host(buf, is_gpu);
                 gpu_ink = 0;
@@ -468,17 +468,17 @@ int run_chunk_inkling2(lfm_fwd_ctx *f, const int32_t *tok, const float *embd, fl
     const int blk_sz = c->attn_res_block_size > 0 ? c->attn_res_block_size : 6;
     const int max_blocks = (n_phys + blk_sz - 1) / blk_sz + 2;
 
-    ink_ws_t ws;
+    inkling_workspace ws;
     ink_ws_alloc(c, n, e->ink_buf, &ws);
-    ws.conv_snaps         = (gpu_ink && f->conv_snaps && f->conv_bytes > 0) ? f->s->conv_snaps_gpu : NULL;
+    ws.conv_snaps         = (gpu_ink && f->conv_snaps && f->conv_bytes > 0) ? f->session->conv_snaps_gpu : NULL;
     ws.conv_floats        = f->conv_bytes / sizeof(float);
     ws.max_blocks         = max_blocks;
     ws.sconv_stride       = lfm_ink_sconv_stride(c);
 
-    if (embd) memcpy(e->x, embd, (size_t)n * E * sizeof(float));
+    if (embd) memcpy(e->act_x, embd, (size_t)n * E * sizeof(float));
     else      ops_embed(f, tok);
 
-    float *cur = e->x;
+    float *cur = e->act_x;
     float *blocks[64];
     int n_blocks = 0;
 
@@ -488,7 +488,7 @@ int run_chunk_inkling2(lfm_fwd_ctx *f, const int32_t *tok, const float *embd, fl
     const int n_passes = is_loop ? c->loop_count : 1;
 
     for (int il = 0; il < start; il++) {
-        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) {
+        if (f->session && f->session->abort_flag && *f->session->abort_flag >= 2) {
             if (gpu_ink) lfm_gpu_sync(e->gpu);
             return -3;
         }
@@ -496,8 +496,8 @@ int run_chunk_inkling2(lfm_fwd_ctx *f, const int32_t *tok, const float *embd, fl
         dspark_tap_step(f, ws.eff_step, cur, gpu_ink);
         if (gpu_ink) run_ink_layer_gpu(f, il, il, cur, blocks, &n_blocks, NULL, &ws);
         else         run_ink_layer(f, il, il, cur, blocks, &n_blocks, NULL, &ws);
-        if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb)
-            f->s->layer_cb(f->s->layer_cb_user, il + 1, c->n_layer);
+        if (f->n_tok > 1 && !f->conv_snaps && f->session && f->session->layer_cb)
+            f->session->layer_cb(f->session->layer_cb_user, il + 1, c->n_layer);
     }
 
     if (is_loop) {
@@ -542,7 +542,7 @@ int run_chunk_inkling2(lfm_fwd_ctx *f, const int32_t *tok, const float *embd, fl
                 }
             }
             for (int ip = start; ip < end; ip++) {
-                if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) {
+                if (f->session && f->session->abort_flag && *f->session->abort_flag >= 2) {
                     if (gpu_ink) lfm_gpu_sync(e->gpu);
                     return -3;
                 }
@@ -550,25 +550,25 @@ int run_chunk_inkling2(lfm_fwd_ctx *f, const int32_t *tok, const float *embd, fl
                 const float *msgs = NULL;
                 if (pass > 0) {
                     if (gpu_ink) lfm_gpu_ink_mix(e->gpu, ws.bank_buf, n_bank, ws.bank_out,
-                                                 f->m->layer[ip].loop_msg_query, 4, ws.messages, n, E);
+                                                 f->model->layer[ip].loop_msg_query, 4, ws.messages, n, E);
                     else         ops_ink_mix(f, (const float *const *)bank, n_bank, ws.bank_out,
-                                             f->m->layer[ip].loop_msg_query, 4, ws.messages);
+                                             f->model->layer[ip].loop_msg_query, 4, ws.messages);
                     msgs = ws.messages;
                 }
                 ws.eff_step = start + pass * (end - start) + (ip - start);
                 dspark_tap_step(f, ws.eff_step, cur, gpu_ink);
                 if (gpu_ink) run_ink_layer_gpu(f, il, ip, cur, blocks, &n_blocks, msgs, &ws);
                 else         run_ink_layer(f, il, ip, cur, blocks, &n_blocks, msgs, &ws);
-                if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
+                if (f->n_tok > 1 && !f->conv_snaps && f->session && f->session->layer_cb) {
                     int done = start + pass * (end - start) + (ip - start) + 1;
-                    f->s->layer_cb(f->s->layer_cb_user, done, c->n_layer);
+                    f->session->layer_cb(f->session->layer_cb_user, done, c->n_layer);
                 }
             }
         }
     }
 
     for (int ip = end; ip < n_phys; ip++) {
-        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) {
+        if (f->session && f->session->abort_flag && *f->session->abort_flag >= 2) {
             if (gpu_ink) lfm_gpu_sync(e->gpu);
             return -3;
         }
@@ -576,33 +576,33 @@ int run_chunk_inkling2(lfm_fwd_ctx *f, const int32_t *tok, const float *embd, fl
         dspark_tap_step(f, ws.eff_step, cur, gpu_ink);
         if (gpu_ink) run_ink_layer_gpu(f, ip, ip, cur, blocks, &n_blocks, NULL, &ws);
         else         run_ink_layer(f, ip, ip, cur, blocks, &n_blocks, NULL, &ws);
-        if (f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
+        if (f->n_tok > 1 && !f->conv_snaps && f->session && f->session->layer_cb) {
             int done = (is_loop ? start + n_passes * (end - start) + (ip - end) : ip) + 1;
-            f->s->layer_cb(f->s->layer_cb_user, done, c->n_layer);
+            f->session->layer_cb(f->session->layer_cb_user, done, c->n_layer);
         }
     }
 
     if (gpu_ink) {
-        lfm_gpu_ink_mix(e->gpu, ws.blocks_buf, n_blocks, cur, f->m->output_res_query, 1, e->b[0], n, E);
-        lfm_gpu_copy_f32(e->gpu, e->x, e->b[0], (size_t)n * E);
+        lfm_gpu_ink_mix(e->gpu, ws.blocks_buf, n_blocks, cur, f->model->output_res_query, 1, e->scratch_b[0], n, E);
+        lfm_gpu_copy_f32(e->gpu, e->act_x, e->scratch_b[0], (size_t)n * E);
         lfm_gpu_sync(e->gpu);
         if (ws.conv_snaps) memcpy(f->conv_snaps, ws.conv_snaps, (size_t)n * f->conv_bytes);
     } else {
-        ops_ink_mix(f, (const float *const *)blocks, n_blocks, cur, f->m->output_res_query, 1, e->b[0]);
-        memcpy(e->x, e->b[0], (size_t)n * E * sizeof(float));
+        ops_ink_mix(f, (const float *const *)blocks, n_blocks, cur, f->model->output_res_query, 1, e->scratch_b[0]);
+        memcpy(e->act_x, e->scratch_b[0], (size_t)n * E * sizeof(float));
     }
     if (f->dspark_tap) {
         for (int k = 0; k < f->dspark_n_taps; k++) {
             if (f->dspark_target_layers[k] == c->n_layer) {
                 for (int t = 0; t < n; t++) {
-                    ops_rmsnorm(e->x + (size_t)t * E, f->m->out_norm,
+                    ops_rmsnorm(e->act_x + (size_t)t * E, f->model->out_norm,
                                 f->dspark_tap + ((size_t)t * f->dspark_n_taps + k) * E, E, c->eps);
                 }
             }
         }
     }
-    if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
+    if (f->session && f->session->abort_flag && *f->session->abort_flag >= 2) return -3;
     if (logits) ops_head(f, logits);
-    if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
+    if (f->session && f->session->abort_flag && *f->session->abort_flag >= 2) return -3;
     return 0;
 }

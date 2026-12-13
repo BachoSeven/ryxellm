@@ -10,10 +10,10 @@ static int mtp_want_kv_eb(const lfm_engine *e) {
 }
 
 int lfm_mtp_reserve_kv(lfm_session *s, int need) {
-    const lfm_model *m = s->e->m;
+    const lfm_model *m = s->engine->model;
     const lfm_mtp *mtp = &m->mtp;
     if (!lfm_mtp_is_nextn(m)) return 0;
-    const int eb = s->kv_eb ? s->kv_eb : mtp_want_kv_eb(s->e);
+    const int eb = s->kv_eb ? s->kv_eb : mtp_want_kv_eb(s->engine);
     const int need_idx = (mtp->kind == LFM_MTP_QWEN4EXP_NEXTN && m->cfg.indexer_kpool > 0);
     if (need <= s->mtp_cap && s->mtp_kc && s->mtp_vc && eb == s->kv_eb &&
         (!need_idx || (s->mtp_idx_k_raw && s->mtp_idx_k_pool)))
@@ -23,7 +23,7 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
     if (ncap > s->ctx) ncap = s->ctx;
     const size_t kvd = (size_t)mtp->kv_head[0] * (size_t)mtp->head_dim[0];
     const size_t new_sz = (size_t)ncap * kvd * (size_t)eb;
-    if (s->e->gpu) {
+    if (s->engine->gpu) {
         int nk_gpu = 0, nv_gpu = 0;
         void *nk = lfm_gpu_alloc_host(new_sz, 4096, &nk_gpu);
         void *nv = lfm_gpu_alloc_host(new_sz, 4096, &nv_gpu);
@@ -66,8 +66,8 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
 
 int lfm_mtp_ensure_h_buf(lfm_session *s, int need) {
     if (need <= s->mtp_h_cap && s->mtp_h_buf) return 0;
-    const int H = lfm_mtp_h_dim(s->e->m);
-    int ncap = s->mtp_h_cap ? s->mtp_h_cap : (s->e->B + 32);
+    const int H = lfm_mtp_h_dim(s->engine->model);
+    int ncap = s->mtp_h_cap ? s->mtp_h_cap : (s->engine->max_batch + 32);
     while (ncap < need) ncap *= 2;
     float *nb = realloc(s->mtp_h_buf, (size_t)ncap * (size_t)H * sizeof(float));
     if (!nb) return -1;
@@ -79,7 +79,7 @@ int lfm_mtp_ensure_h_buf(lfm_session *s, int need) {
 int lfm_mtp_ensure_pend_buf(lfm_session *s, int need) {
     if (need <= s->mtp_pend_cap) return 0;
     int ncap = need < 16 ? 16 : need;
-    const int H = lfm_mtp_h_dim(s->e->m);
+    const int H = lfm_mtp_h_dim(s->engine->model);
     int32_t *nt = realloc(s->mtp_pend_toks, (size_t)ncap * sizeof(int32_t));
     if (!nt) return -1;
     s->mtp_pend_toks = nt;
@@ -92,13 +92,13 @@ int lfm_mtp_ensure_pend_buf(lfm_session *s, int need) {
 
 int lfm_mtp_run_nextn(lfm_session *s, const int32_t *tok, const float *h_prev, int n,
                       int pos0, float *logits, float *h_next_out) {
-    const lfm_model_spec *spec = lfm_model_spec_for(s->e->m);
+    const lfm_model_spec *spec = lfm_model_spec_for(s->engine->model);
     return spec->mtp_run ? spec->mtp_run(s, tok, h_prev, n, pos0, logits, h_next_out) : -1;
 }
 
 void lfm_mtp_flush_pending(lfm_session *s) {
     if (!s || s->mtp_pend_n <= 0) return;
-    if (s->mtp_on && s->e && lfm_mtp_is_nextn(s->e->m)) {
+    if (s->mtp_on && s->engine && lfm_mtp_is_nextn(s->engine->model)) {
         lfm_mtp_run_nextn(s, s->mtp_pend_toks, s->mtp_pend_h, s->mtp_pend_n, s->mtp_pos, NULL, NULL);
         s->mtp_pos += s->mtp_pend_n;
     }
@@ -114,13 +114,13 @@ static void mtp_init_inv_freq(double *dst, int head_dim, int rd, float base, con
 }
 
 void lfm_session_set_mtp(lfm_session *s, int enable) {
-    if (!s || !s->e || !s->e->m) return;
-    const lfm_model *m = s->e->m;
+    if (!s || !s->engine || !s->engine->model) return;
+    const lfm_model *m = s->engine->model;
     const lfm_mtp *mtp = &m->mtp;
     if (!enable || mtp->kind == LFM_MTP_NONE) { s->mtp_on = 0; return; }
     const int H = lfm_mtp_h_dim(m);
     if (!s->mtp_pending_h) s->mtp_pending_h = calloc((size_t)H, sizeof(float));
-    if (!s->mtp_pending_h || lfm_mtp_ensure_h_buf(s, s->e->B + 32)) return;
+    if (!s->mtp_pending_h || lfm_mtp_ensure_h_buf(s, s->engine->max_batch + 32)) return;
 
     s->mtp_trunk_swa_l = -1;
     s->mtp_trunk_glob_l = -1;
@@ -160,7 +160,7 @@ void lfm_session_set_mtp(lfm_session *s, int enable) {
 }
 
 int lfm_session_has_mtp(const lfm_session *s) {
-    return s && s->mtp_on && s->e && s->e->m && s->e->m->mtp.kind != LFM_MTP_NONE;
+    return s && s->mtp_on && s->engine && s->engine->model && s->engine->model->mtp.kind != LFM_MTP_NONE;
 }
 
 int lfm_mtp_default_draft(const lfm_model *m) {
@@ -191,7 +191,7 @@ int lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_dra
 
 static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
     if (!lfm_session_has_mtp(s) || !s->mtp_has_pending || s->pos <= 0 || !draft_out || max_draft <= 0) return 0;
-    const lfm_model *m = s->e->m;
+    const lfm_model *m = s->engine->model;
     const int V = m->cfg.n_vocab, H = lfm_mtp_h_dim(m);
     if (last_tok < 0 || last_tok >= V) return 0;
     if (!s->mtp_logits) {
@@ -240,7 +240,7 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
             if (rc != 0) break;
         }
 
-        double select_start = s->e->prof_on ? lfm_prof_now() : 0;
+        double select_start = s->engine->prof_on ? lfm_prof_now() : 0;
         int best = 0;
         float mx = s->mtp_logits[0];
 #if defined(__AVX2__)
@@ -307,11 +307,11 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
             }
 #endif
             if ((1.0 / sum) < (double)p_min) {
-                if (s->e->prof_on) s->e->mtp_prof.selection += lfm_prof_now() - select_start;
+                if (s->engine->prof_on) s->engine->mtp_prof.selection += lfm_prof_now() - select_start;
                 break;
             }
         }
-        if (s->e->prof_on) s->e->mtp_prof.selection += lfm_prof_now() - select_start;
+        if (s->engine->prof_on) s->engine->mtp_prof.selection += lfm_prof_now() - select_start;
         draft_out[cnt++] = best;
         if (m->mtp.kind == LFM_MTP_GEMMA4_AST && next_h != NULL) {
             lfm_mtp_post_proj_gemma4(s, next_h);
@@ -319,12 +319,12 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
         cur_tok = best;
         cur_h = next_h;
     }
-    if (s->e->prof_on) { s->e->mtp_prof.drafts++; s->e->mtp_prof.draft_tokens += cnt; }
+    if (s->engine->prof_on) { s->engine->mtp_prof.drafts++; s->engine->mtp_prof.draft_tokens += cnt; }
     return cnt;
 }
 
 int lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
-    lfm_engine *e = s ? s->e : NULL;
+    lfm_engine *e = s ? s->engine : NULL;
     double start = e && e->prof_on ? lfm_prof_now() : 0;
     int rc = lfm_mtp_draft_impl(s, last_tok, max_draft, p_min, draft_out);
     if (e && e->prof_on) e->mtp_prof.draft_wall += lfm_prof_now() - start;
@@ -333,9 +333,9 @@ int lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, 
 
 static void lfm_mtp_on_accept_impl(lfm_session *s, const int32_t *tokens, int n_accept) {
     if (!lfm_session_has_mtp(s) || !tokens || n_accept < 1 || s->mtp_h_n < n_accept) return;
-    lfm_engine *e = s->e;
+    lfm_engine *e = s->engine;
     if (e->prof_on) { e->mtp_prof.accepts++; e->mtp_prof.accepted_tokens += n_accept - 1; }
-    const lfm_model *m = e->m;
+    const lfm_model *m = e->model;
     const int H = lfm_mtp_h_dim(m);
 
     if (lfm_mtp_is_nextn(m)) {
@@ -377,7 +377,7 @@ static void lfm_mtp_on_accept_impl(lfm_session *s, const int32_t *tokens, int n_
 }
 
 void lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept) {
-    lfm_engine *e = s ? s->e : NULL;
+    lfm_engine *e = s ? s->engine : NULL;
     double start = e && e->prof_on ? lfm_prof_now() : 0;
     lfm_mtp_on_accept_impl(s, tokens, n_accept);
     if (e && e->prof_on) e->mtp_prof.accept_wall += lfm_prof_now() - start;

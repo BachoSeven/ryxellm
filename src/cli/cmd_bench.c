@@ -682,7 +682,7 @@ int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
         hit_eos = 0;
 
         lfm_gen_cfg gcfg = {
-            .s = s, .tk = tk, .sp = &sp, .lg = lg, .V = V,
+            .session = s, .tok = tk, .sampler = &sp, .logits = lg, .vocab_size = V,
             .max_tokens = max_tokens > 0 ? max_tokens : 0, .stop_on_eos = 0,
             .pre_sample = tps_pre_sample_cb, .on_ev = tps_gen_ev_cb, .ctx = &tctx,
         };

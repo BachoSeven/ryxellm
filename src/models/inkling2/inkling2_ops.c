@@ -9,23 +9,23 @@
 #define INK_MAX_STATES 64
 
 typedef struct {
-    lfm_fwd_ctx *f;
+    lfm_fwd_ctx *fwd;
     const float *const *blocks;
     int n_blocks;
     const float *cur;
     const float *query;
     int n_q;
     float *out;
-} ink_mix_j_t;
+} inkling_mix_job;
 
 static void ink_mix_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_mix_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int E = f->c->n_embd, n = f->n, S = j->n_blocks + 1;
+    inkling_mix_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int E = f->cfg->n_embd, n = f->n_tok, S = j->n_blocks + 1;
     const float qscale = 1.0f / sqrtf((float)E);
     int lo, hi;
-    while (pool_next(f->e->pool, n, 1, &lo, &hi)) {
+    while (pool_next(f->engine->pool, n, 1, &lo, &hi)) {
         for (int t = lo; t < hi; t++) {
             float norm_s[8192];
             float *heap_s = NULL;
@@ -75,9 +75,9 @@ static void ink_mix_job(void *c, int tid, int nth) {
 void ops_ink_mix(lfm_fwd_ctx *f, const float *const *blocks, int n_blocks, const float *cur,
                  const float *query, int n_q, float *out) {
     if (n_blocks + 1 > INK_MAX_STATES) return;
-    ink_mix_j_t j = { f, blocks, n_blocks, cur, query, n_q, out };
-    if (f->n == 1 || pool_size(f->e->pool) == 1) {
-        const int E = f->c->n_embd, n = f->n, S = n_blocks + 1;
+    inkling_mix_job j = { f, blocks, n_blocks, cur, query, n_q, out };
+    if (f->n_tok == 1 || pool_size(f->engine->pool) == 1) {
+        const int E = f->cfg->n_embd, n = f->n_tok, S = n_blocks + 1;
         const float qscale = 1.0f / sqrtf((float)E);
         float norm_s[8192];
         float *heap_s = NULL;
@@ -119,27 +119,27 @@ void ops_ink_mix(lfm_fwd_ctx *f, const float *const *blocks, int n_blocks, const
         free(heap_s);
         return;
     }
-    pool_run(f->e->pool, ink_mix_job, &j);
+    pool_run(f->engine->pool, ink_mix_job, &j);
 }
 
 typedef struct {
-    lfm_fwd_ctx *f;
+    lfm_fwd_ctx *fwd;
     const float *cur;
     const float *msg;
     int ctrl;
     float *out;
     float *gate_tmp;
     float *gf_tmp;
-} ink_ctrl_j_t;
+} inkling_ctrl_job;
 
 static void ink_ctrl_down_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_ctrl_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int E = f->c->n_embd, rank = f->c->loop_gate_rank, n = f->n;
-    const float *w_down = f->L->loop_ctrl_down[j->ctrl];
+    inkling_ctrl_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int E = f->cfg->n_embd, rank = f->cfg->loop_gate_rank, n = f->n_tok;
+    const float *w_down = f->layer_w->loop_ctrl_down[j->ctrl];
     int lo, hi;
-    while (pool_next(f->e->pool, n * rank, 8, &lo, &hi)) {
+    while (pool_next(f->engine->pool, n * rank, 8, &lo, &hi)) {
         for (int idx = lo; idx < hi; idx++) {
             int t = idx / rank, r = idx % rank;
             const float *in = j->gf_tmp + (size_t)t * 2 * E;
@@ -150,13 +150,13 @@ static void ink_ctrl_down_job(void *c, int tid, int nth) {
 
 static void ink_ctrl_apply_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_ctrl_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int E = f->c->n_embd, rank = f->c->loop_gate_rank, n = f->n;
-    const float *w_gain = f->L->loop_ctrl_gain[j->ctrl];
-    const float *w_fgt  = f->L->loop_ctrl_forget[j->ctrl];
+    inkling_ctrl_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int E = f->cfg->n_embd, rank = f->cfg->loop_gate_rank, n = f->n_tok;
+    const float *w_gain = f->layer_w->loop_ctrl_gain[j->ctrl];
+    const float *w_fgt  = f->layer_w->loop_ctrl_forget[j->ctrl];
     int lo, hi;
-    while (pool_next(f->e->pool, n * E, 64, &lo, &hi)) {
+    while (pool_next(f->engine->pool, n * E, 64, &lo, &hi)) {
         for (int idx = lo; idx < hi; idx++) {
             int t = idx / E, i = idx % E;
             const float *g = j->gate_tmp + (size_t)t * rank;
@@ -170,31 +170,31 @@ static void ink_ctrl_apply_job(void *c, int tid, int nth) {
 
 void ops_ink_control(lfm_fwd_ctx *f, const float *cur, const float *msg, int ctrl, float *out,
                      float *gate_tmp, float *gf_tmp) {
-    const int E = f->c->n_embd, n = f->n;
+    const int E = f->cfg->n_embd, n = f->n_tok;
     for (int t = 0; t < n; t++) {
         rmsnorm(cur + (size_t)t * E, NULL, gf_tmp + (size_t)t * 2 * E, E, 1e-6f);
         rmsnorm(msg + (size_t)t * E, NULL, gf_tmp + (size_t)t * 2 * E + E, E, 1e-6f);
     }
-    ink_ctrl_j_t j = { f, cur, msg, ctrl, out, gate_tmp, gf_tmp };
-    pool_run(f->e->pool, ink_ctrl_down_job, &j);
-    pool_run(f->e->pool, ink_ctrl_apply_job, &j);
+    inkling_ctrl_job j = { f, cur, msg, ctrl, out, gate_tmp, gf_tmp };
+    pool_run(f->engine->pool, ink_ctrl_down_job, &j);
+    pool_run(f->engine->pool, ink_ctrl_apply_job, &j);
 }
 
 typedef struct {
-    lfm_fwd_ctx *f;
+    lfm_fwd_ctx *fwd;
     float *cur;
-    int C;
+    int channels;
     const float *weight;
     const float *dynamic;
     int n_heads;
     float *state;
     int sconv_stride;
     int ch_off;
-} ink_conv_j_t;
+} inkling_conv_job;
 
 static void ink_conv_range(lfm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
                            int n_heads, float *state, int sconv_stride, int ch_off, int lo, int hi) {
-    const int K = f->c->conv_k, n = f->n;
+    const int K = f->cfg->conv_k, n = f->n_tok;
     const int hd = n_heads > 0 ? C / n_heads : C;
     const float scale = 1.0f / sqrtf((float)((dynamic ? 2 : 1) * K + 1));
     const size_t conv_floats = f->conv_bytes / sizeof(float);
@@ -230,28 +230,28 @@ static void ink_conv_range(lfm_fwd_ctx *f, float *cur, int C, const float *weigh
 
 static void ink_conv_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_conv_j_t *j = c;
+    inkling_conv_job *j = c;
     int lo, hi;
-    while (pool_next(j->f->e->pool, j->C, 64, &lo, &hi))
-        ink_conv_range(j->f, j->cur, j->C, j->weight, j->dynamic, j->n_heads,
+    while (pool_next(j->fwd->engine->pool, j->channels, 64, &lo, &hi))
+        ink_conv_range(j->fwd, j->cur, j->channels, j->weight, j->dynamic, j->n_heads,
                        j->state, j->sconv_stride, j->ch_off, lo, hi);
 }
 
 void ops_ink_convolve(lfm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
                       int n_heads, float *state, int sconv_stride, int ch_off) {
-    if (f->n <= 2 || pool_size(f->e->pool) == 1) {
+    if (f->n_tok <= 2 || pool_size(f->engine->pool) == 1) {
         ink_conv_range(f, cur, C, weight, dynamic, n_heads, state, sconv_stride, ch_off, 0, C);
         return;
     }
-    ink_conv_j_t j = { f, cur, C, weight, dynamic, n_heads, state, sconv_stride, ch_off };
-    pool_run(f->e->pool, ink_conv_job, &j);
+    inkling_conv_job j = { f, cur, C, weight, dynamic, n_heads, state, sconv_stride, ch_off };
+    pool_run(f->engine->pool, ink_conv_job, &j);
 }
 
 void ops_ink_clip_tau(lfm_fwd_ctx *f, float *cur, int dim, int n_heads, const float *scale,
                       float threshold, int apply_tau) {
-    const int n = f->n;
-    const float alpha = f->c->log_scale_alpha;
-    const float inv_floor = 1.0f / (float)f->c->log_scale_floor;
+    const int n = f->n_tok;
+    const float alpha = f->cfg->log_scale_alpha;
+    const float inv_floor = 1.0f / (float)f->cfg->log_scale_floor;
     for (int t = 0; t < n; t++) {
         float tau = 1.0f;
         if (apply_tau) {
@@ -276,53 +276,53 @@ void ops_ink_clip_tau(lfm_fwd_ctx *f, float *cur, int dim, int n_heads, const fl
 }
 
 void ops_ink_kv_store(lfm_fwd_ctx *f, const float *k, float *v) {
-    const int KV = lfm_layer_kv_head(f->c, f->layer);
-    const int D  = lfm_layer_head_dim(f->c, f->layer);
+    const int KV = lfm_layer_kv_head(f->cfg, f->layer);
+    const int D  = lfm_layer_head_dim(f->cfg, f->layer);
     const int kvd = KV * D;
-    const int a = f->s->attn_idx[f->layer];
-    const int win = f->s->win_a[a], cap_a = f->s->cap_a[a], kv_eb = f->s->kv_eb;
-    for (int t = 0; t < f->n; t++) {
+    const int a = f->session->attn_idx[f->layer];
+    const int win = f->session->win_a[a], cap_a = f->session->cap_a[a], kv_eb = f->session->kv_eb;
+    for (int t = 0; t < f->n_tok; t++) {
         float *vt = v + (size_t)t * kvd;
         for (int h = 0; h < KV; h++)
-            rmsnorm(vt + (size_t)h * D, NULL, vt + (size_t)h * D, D, f->c->eps);
+            rmsnorm(vt + (size_t)h * D, NULL, vt + (size_t)h * D, D, f->cfg->eps);
         if (f->kv_readonly) continue;
         int pos = f->pos0 + t;
         int slot = win ? (pos % cap_a) : pos;
         const float *kt = k + (size_t)t * kvd;
         if (kv_eb == 2) {
-            uint16_t *kd = (uint16_t *)f->s->kc[a] + (size_t)slot * kvd;
-            uint16_t *vd = (uint16_t *)f->s->vc[a] + (size_t)slot * kvd;
+            uint16_t *kd = (uint16_t *)f->session->k_cache[a] + (size_t)slot * kvd;
+            uint16_t *vd = (uint16_t *)f->session->v_cache[a] + (size_t)slot * kvd;
             for (int i = 0; i < kvd; i++) {
                 kd[i] = lf_f32_to_f16(kt[i]);
                 vd[i] = lf_f32_to_f16(vt[i]);
             }
         } else {
-            memcpy((float *)f->s->kc[a] + (size_t)slot * kvd, kt, (size_t)kvd * sizeof(float));
-            memcpy((float *)f->s->vc[a] + (size_t)slot * kvd, vt, (size_t)kvd * sizeof(float));
+            memcpy((float *)f->session->k_cache[a] + (size_t)slot * kvd, kt, (size_t)kvd * sizeof(float));
+            memcpy((float *)f->session->v_cache[a] + (size_t)slot * kvd, vt, (size_t)kvd * sizeof(float));
         }
     }
 }
 
 typedef struct {
-    lfm_fwd_ctx *f;
-    const float *q, *r, *sinks, *gate;
+    lfm_fwd_ctx *fwd;
+    const float *query, *rel, *sinks, *gate;
     float *out, *table_tmp;
     int n_extent;
-} ink_attn_j_t;
+} inkling_attn_job;
 
 static void ink_attn_table_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_attn_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int H = f->c->n_head, n_rel = f->c->n_rel, n = f->n, n_ext = j->n_extent;
-    const float *rb = f->L->rel_bias;
+    inkling_attn_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, n_rel = f->cfg->n_rel, n = f->n_tok, n_ext = j->n_extent;
+    const float *rb = f->layer_w->rel_bias;
     int lo, hi;
-    while (pool_next(f->e->pool, n * H, 1, &lo, &hi)) {
+    while (pool_next(f->engine->pool, n * H, 1, &lo, &hi)) {
         for (int idx = lo; idx < hi; idx++) {
             int t = idx / H, h = idx % H;
             int qpos = f->pos0 + t;
             int dmax = qpos + 1 < n_ext ? qpos + 1 : n_ext;
-            const float *rh = j->r + ((size_t)t * H + h) * n_rel;
+            const float *rh = j->rel + ((size_t)t * H + h) * n_rel;
             const float sink = j->sinks[idx];
             float *tbl = j->table_tmp + (size_t)idx * n_ext;
             for (int d = 0; d < dmax; d++)
@@ -333,17 +333,17 @@ static void ink_attn_table_job(void *c, int tid, int nth) {
 
 static void ink_attn_head_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_attn_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer);
-    const int D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV;
-    const int n = f->n, a = f->s->attn_idx[f->layer];
-    const int win = f->s->win_a[a], cap_a = f->s->cap_a[a], kv_eb = f->s->kv_eb;
+    inkling_attn_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer);
+    const int D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
+    const int n = f->n_tok, a = f->session->attn_idx[f->layer];
+    const int win = f->session->win_a[a], cap_a = f->session->cap_a[a], kv_eb = f->session->kv_eb;
     const int n_ext = j->n_extent;
     const float qscale = 1.0f / sqrtf((float)D);
-    const void *kc = f->s->kc[a], *vc = f->s->vc[a];
+    const void *kc = f->session->k_cache[a], *vc = f->session->v_cache[a];
     int lo, hi;
-    while (pool_next(f->e->pool, n * H, 1, &lo, &hi)) {
+    while (pool_next(f->engine->pool, n * H, 1, &lo, &hi)) {
         float kf[LFM_MAX_HEAD_DIM], vf[LFM_MAX_HEAD_DIM];
         float acc[LFM_MAX_HEAD_DIM];
         for (int idx = lo; idx < hi; idx++) {
@@ -351,7 +351,7 @@ static void ink_attn_head_job(void *c, int tid, int nth) {
             int qpos = f->pos0 + t;
             int kv_end = f->kv_limit > 0 ? f->kv_limit : (qpos + 1);
             int start = (win && kv_end > win) ? kv_end - win : 0;
-            const float *qh = j->q + ((size_t)t * H + h) * D;
+            const float *qh = j->query + ((size_t)t * H + h) * D;
             const float *tbl = j->table_tmp + (size_t)idx * n_ext;
             const float neg_sink = -j->sinks[idx];
             float m = 0.0f, l = 1.0f;
@@ -418,11 +418,11 @@ static void ink_attn_head_job(void *c, int tid, int nth) {
 
 void ops_ink_attn(lfm_fwd_ctx *f, const float *q, const float *r, const float *sinks, const float *gate,
                   float *out, float *table_tmp) {
-    const int win = f->c->window[f->layer];
-    const int n_ext = win > 0 ? win : f->c->n_rel_extent;
-    ink_attn_j_t j = { f, q, r, sinks, gate, out, table_tmp, n_ext };
-    pool_run(f->e->pool, ink_attn_table_job, &j);
-    pool_run(f->e->pool, ink_attn_head_job, &j);
+    const int win = f->cfg->window[f->layer];
+    const int n_ext = win > 0 ? win : f->cfg->n_rel_extent;
+    inkling_attn_job j = { f, q, r, sinks, gate, out, table_tmp, n_ext };
+    pool_run(f->engine->pool, ink_attn_table_job, &j);
+    pool_run(f->engine->pool, ink_attn_head_job, &j);
 }
 
 static inline float situ_act(float g, float u, float beta, float lb) {
@@ -432,7 +432,7 @@ static inline float situ_act(float g, float u, float beta, float lb) {
 }
 
 typedef struct {
-    lfm_fwd_ctx *f;
+    lfm_fwd_ctx *fwd;
     const float *x_norm;
     float *out;
     float *logits_tmp;
@@ -442,30 +442,30 @@ typedef struct {
     block_q8 *hq_tmp;
     /* prefill grouping */
     int *exp_off, *exp_cnt, *pair_list, *active_exps, n_active;
-} ink_moe_j_t;
+} inkling_moe_job;
 
 static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_moe_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int E = f->c->n_embd, FF = f->c->n_ff_exp, K = f->c->n_expert_used;
+    inkling_moe_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int E = f->cfg->n_embd, FF = f->cfg->n_ff_exp, K = f->cfg->n_expert_used;
     const int nb_e = E / QK, nb_ff = FF / QK;
-    const qexps *gu = &f->L->ffn_gate_up_exps;
+    const qexps *gu = &f->layer_w->ffn_gate_up_exps;
     const size_t rb = gguf_row_bytes(gu->type, E);
-    const float beta = f->c->situ_beta, lb = f->c->situ_linear_beta;
-    const block_q8 *aq = f->e->qa;
-    const int use_rp = !f->e->fp16 && gu->rp_qs && gu->rp_d && gu->type != GT_IQ4_NL;
+    const float beta = f->cfg->situ_beta, lb = f->cfg->situ_linear_beta;
+    const block_q8 *aq = f->engine->act_q8;
+    const int use_rp = !f->engine->fp16 && gu->rp_qs && gu->rp_d && gu->type != GT_IQ4_NL;
     size_t qs_step = 0, d_step = 0;
     if (use_rp) mm_repack_steps(gu->type, nb_e, &qs_step, &d_step);
     int lo, hi;
-    while (pool_next(f->e->pool, K * nb_ff, 1, &lo, &hi)) {
+    while (pool_next(f->engine->pool, K * nb_ff, 1, &lo, &hi)) {
         for (int idx = lo; idx < hi; idx++) {
             int k = idx / nb_ff, blk = idx % nb_ff;
             int exp_id = j->ids_tmp[k];
             const float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
             int r0 = blk * QK;
             float act[QK];
-            if (f->e->fp16) {
+            if (f->engine->fp16) {
                 const uint8_t *ew = (const uint8_t *)gu->w + (size_t)exp_id * gu->expert_bytes;
                 float tmp_g[4096], tmp_u[4096];
                 for (int r = 0; r < QK; r++) {
@@ -482,11 +482,11 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
                 for (int r = 0; r < QK; r += 16) {
                     int gg = (r0 + r) >> 3, ug = (FF + r0 + r) >> 3;
                     float g[16], u[16];
-                    mm_dot16(f->e, gu->type, nb_e,
+                    mm_dot16(f->engine, gu->type, nb_e,
                              ew_qs + (size_t)gg * qs_step, ew_d + (size_t)gg * d_step,
                              ew_qs + (size_t)(gg + 1) * qs_step, ew_d + (size_t)(gg + 1) * d_step,
                              aq, g);
-                    mm_dot16(f->e, gu->type, nb_e,
+                    mm_dot16(f->engine, gu->type, nb_e,
                              ew_qs + (size_t)ug * qs_step, ew_d + (size_t)ug * d_step,
                              ew_qs + (size_t)(ug + 1) * qs_step, ew_d + (size_t)(ug + 1) * d_step,
                              aq, u);
@@ -511,17 +511,17 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
 
 static void ink_moe_tg_down_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_moe_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int E = f->c->n_embd, FF = f->c->n_ff_exp, K = f->c->n_expert_used;
+    inkling_moe_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int E = f->cfg->n_embd, FF = f->cfg->n_ff_exp, K = f->cfg->n_expert_used;
     const int nb_ff = FF / QK;
-    const qexps *dn = &f->L->ffn_down_exps;
+    const qexps *dn = &f->layer_w->ffn_down_exps;
     const size_t rb = gguf_row_bytes(dn->type, FF);
-    const int use_rp = !f->e->fp16 && dn->rp_qs && dn->rp_d && dn->type != GT_IQ4_NL;
+    const int use_rp = !f->engine->fp16 && dn->rp_qs && dn->rp_d && dn->type != GT_IQ4_NL;
     size_t qs_step = 0, d_step = 0;
     if (use_rp) mm_repack_steps(dn->type, nb_ff, &qs_step, &d_step);
     int lo, hi;
-    while (pool_next(f->e->pool, E, 16, &lo, &hi)) {
+    while (pool_next(f->engine->pool, E, 16, &lo, &hi)) {
         if (use_rp) {
             for (int r = lo; r < hi;) {
                 int avail = hi - r;
@@ -534,7 +534,7 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
                         const uint8_t *wqs = dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride + (size_t)g * qs_step;
                         const uint16_t *wd = dn->rp_d  + (size_t)exp_id * dn->rp_d_stride  + (size_t)g * d_step;
                         float o[16];
-                        mm_dot16(f->e, dn->type, nb_ff, wqs, wd, wqs + qs_step, wd + d_step, j->hq_tmp + (size_t)k * nb_ff, o);
+                        mm_dot16(f->engine, dn->type, nb_ff, wqs, wd, wqs + qs_step, wd + d_step, j->hq_tmp + (size_t)k * nb_ff, o);
                         for (int i = 0; i < 16; i++) acc[i] = fmaf(w, o[i], acc[i]);
                     }
                     for (int i = 0; i < 16; i++) j->out[r + i] = acc[i];
@@ -549,7 +549,7 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
                         const uint8_t *wqs = dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride + (size_t)g * qs_step;
                         const uint16_t *wd = dn->rp_d  + (size_t)exp_id * dn->rp_d_stride  + (size_t)g * d_step;
                         float o[8];
-                        mm_dot8(f->e, dn->type, nb_ff, wqs, wd, j->hq_tmp + (size_t)k * nb_ff, o);
+                        mm_dot8(f->engine, dn->type, nb_ff, wqs, wd, j->hq_tmp + (size_t)k * nb_ff, o);
                         for (int i = 0; i < take; i++) acc[i] = fmaf(w, o[off + i], acc[i]);
                     }
                     for (int i = 0; i < take; i++) j->out[r + i] = acc[i];
@@ -565,7 +565,7 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
                 float w = j->weights_tmp[k] * (dn->scale ? dn->scale[exp_id] : 1.0f);
                 const uint8_t *ew = (const uint8_t *)dn->w + (size_t)exp_id * dn->expert_bytes + (size_t)r * rb;
                 float o[4];
-                if (f->e->fp16) {
+                if (f->engine->fp16) {
                     float tmp_d[4096];
                     for (int i = 0; i < 4; i++) {
                         quant_dequant_row(dn->type, ew + (size_t)i * rb, tmp_d, FF);
@@ -585,7 +585,7 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
                 float w = j->weights_tmp[k] * (dn->scale ? dn->scale[exp_id] : 1.0f);
                 const uint8_t *ew = (const uint8_t *)dn->w + (size_t)exp_id * dn->expert_bytes + (size_t)r * rb;
                 float o = 0.0f;
-                if (f->e->fp16) {
+                if (f->engine->fp16) {
                     float tmp_d[4096];
                     quant_dequant_row(dn->type, ew, tmp_d, FF);
                     o = dot_f32(tmp_d, j->h_tmp + (size_t)k * FF, FF);
@@ -601,18 +601,18 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
 
 static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_moe_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int E = f->c->n_embd, FF = f->c->n_ff_exp, K = f->c->n_expert_used;
+    inkling_moe_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int E = f->cfg->n_embd, FF = f->cfg->n_ff_exp, K = f->cfg->n_expert_used;
     const int nb_e = E / QK, nb_ff = FF / QK;
-    const qexps *gu = &f->L->ffn_gate_up_exps;
+    const qexps *gu = &f->layer_w->ffn_gate_up_exps;
     const size_t rb = gguf_row_bytes(gu->type, E);
-    const float beta = f->c->situ_beta, lb = f->c->situ_linear_beta;
-    const int use_rp = !f->e->fp16 && gu->rp_qs && gu->rp_d && gu->type != GT_IQ4_NL;
+    const float beta = f->cfg->situ_beta, lb = f->cfg->situ_linear_beta;
+    const int use_rp = !f->engine->fp16 && gu->rp_qs && gu->rp_d && gu->type != GT_IQ4_NL;
     size_t qs_step = 0, d_step = 0;
     if (use_rp) mm_repack_steps(gu->type, nb_e, &qs_step, &d_step);
     int lo, hi;
-    while (pool_next(f->e->pool, j->n_active, 1, &lo, &hi)) {
+    while (pool_next(f->engine->pool, j->n_active, 1, &lo, &hi)) {
         for (int ai = lo; ai < hi; ai++) {
             int exp_id = j->active_exps[ai];
             const float g_scale = gu->scale ? gu->scale[exp_id] : 1.0f;
@@ -624,29 +624,29 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
                 int ntok = cnt - p < 6 ? cnt - p : 6;
                 block_q8 aq_pack[6 * (32768 / QK)];
                 float g_buf[6 * 4096], u_buf[6 * 4096];
-                if (!f->e->fp16) {
+                if (!f->engine->fp16) {
                     for (int u = 0; u < ntok; u++) {
                         int t = j->pair_list[off + p + u] / K;
-                        memcpy(aq_pack + (size_t)u * nb_e, f->e->qa + (size_t)t * f->qstride, (size_t)nb_e * sizeof(block_q8));
+                        memcpy(aq_pack + (size_t)u * nb_e, f->engine->act_q8 + (size_t)t * f->qstride, (size_t)nb_e * sizeof(block_q8));
                     }
                     if (use_rp) {
                         for (int r = 0; r < FF; r += 16) {
                             int gg = r >> 3, ug = (FF + r) >> 3;
                             if (ntok >= 2) {
-                                mm_gemm16(f->e, gu->type, nb_e,
+                                mm_gemm16(f->engine, gu->type, nb_e,
                                           ew_qs + (size_t)gg * qs_step, ew_d + (size_t)gg * d_step,
                                           ew_qs + (size_t)(gg + 1) * qs_step, ew_d + (size_t)(gg + 1) * d_step,
                                           aq_pack, nb_e, ntok, g_buf + r, FF);
-                                mm_gemm16(f->e, gu->type, nb_e,
+                                mm_gemm16(f->engine, gu->type, nb_e,
                                           ew_qs + (size_t)ug * qs_step, ew_d + (size_t)ug * d_step,
                                           ew_qs + (size_t)(ug + 1) * qs_step, ew_d + (size_t)(ug + 1) * d_step,
                                           aq_pack, nb_e, ntok, u_buf + r, FF);
                             } else {
-                                mm_dot16(f->e, gu->type, nb_e,
+                                mm_dot16(f->engine, gu->type, nb_e,
                                          ew_qs + (size_t)gg * qs_step, ew_d + (size_t)gg * d_step,
                                          ew_qs + (size_t)(gg + 1) * qs_step, ew_d + (size_t)(gg + 1) * d_step,
                                          aq_pack, g_buf + r);
-                                mm_dot16(f->e, gu->type, nb_e,
+                                mm_dot16(f->engine, gu->type, nb_e,
                                          ew_qs + (size_t)ug * qs_step, ew_d + (size_t)ug * d_step,
                                          ew_qs + (size_t)(ug + 1) * qs_step, ew_d + (size_t)(ug + 1) * d_step,
                                          aq_pack, u_buf + r);
@@ -655,8 +655,8 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
                     } else if (ntok >= 2 && moe_dot2xN_supported(gu->type)) {
                         for (int r = 0; r + 2 <= FF; r += 2) {
                             float og[6][2], ou[6][2];
-                            moe_dot2xN_q8(f->e, gu->type, nb_e, ew + (size_t)r * rb, aq_pack, nb_e, ntok, og);
-                            moe_dot2xN_q8(f->e, gu->type, nb_e, ew + (size_t)(FF + r) * rb, aq_pack, nb_e, ntok, ou);
+                            moe_dot2xN_q8(f->engine, gu->type, nb_e, ew + (size_t)r * rb, aq_pack, nb_e, ntok, og);
+                            moe_dot2xN_q8(f->engine, gu->type, nb_e, ew + (size_t)(FF + r) * rb, aq_pack, nb_e, ntok, ou);
                             for (int u = 0; u < ntok; u++) {
                                 g_buf[(size_t)u * FF + r]     = og[u][0];
                                 g_buf[(size_t)u * FF + r + 1] = og[u][1];
@@ -703,18 +703,18 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
 
 static void ink_moe_pp_down_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_moe_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int E = f->c->n_embd, FF = f->c->n_ff_exp, K = f->c->n_expert_used, n = f->n;
+    inkling_moe_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int E = f->cfg->n_embd, FF = f->cfg->n_ff_exp, K = f->cfg->n_expert_used, n = f->n_tok;
     const int nb_ff = FF / QK;
-    const qexps *dn = &f->L->ffn_down_exps;
+    const qexps *dn = &f->layer_w->ffn_down_exps;
     const size_t rb = gguf_row_bytes(dn->type, FF);
     const int row_blocks = (E + 63) / 64;
-    const int use_rp = !f->e->fp16 && dn->rp_qs && dn->rp_d && dn->type != GT_IQ4_NL;
+    const int use_rp = !f->engine->fp16 && dn->rp_qs && dn->rp_d && dn->type != GT_IQ4_NL;
     size_t qs_step = 0, d_step = 0;
     if (use_rp) mm_repack_steps(dn->type, nb_ff, &qs_step, &d_step);
     int lo, hi;
-    while (pool_next(f->e->pool, n * row_blocks, 1, &lo, &hi)) {
+    while (pool_next(f->engine->pool, n * row_blocks, 1, &lo, &hi)) {
         for (int idx = lo; idx < hi; idx++) {
             int t = idx / row_blocks, rb_i = idx % row_blocks;
             int r0 = rb_i * 64, r1 = r0 + 64 < E ? r0 + 64 : E;
@@ -732,7 +732,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
                             const uint8_t *wqs = dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride + (size_t)g * qs_step;
                             const uint16_t *wd = dn->rp_d  + (size_t)exp_id * dn->rp_d_stride  + (size_t)g * d_step;
                             float o[16];
-                            mm_dot16(f->e, dn->type, nb_ff, wqs, wd, wqs + qs_step, wd + d_step, j->hq_tmp + (size_t)pk * nb_ff, o);
+                            mm_dot16(f->engine, dn->type, nb_ff, wqs, wd, wqs + qs_step, wd + d_step, j->hq_tmp + (size_t)pk * nb_ff, o);
                             for (int i = 0; i < 16; i++) acc[i] = fmaf(w, o[i], acc[i]);
                         }
                         for (int i = 0; i < 16; i++) ot[r + i] = acc[i];
@@ -748,7 +748,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
                             const uint8_t *wqs = dn->rp_qs + (size_t)exp_id * dn->rp_qs_stride + (size_t)g * qs_step;
                             const uint16_t *wd = dn->rp_d  + (size_t)exp_id * dn->rp_d_stride  + (size_t)g * d_step;
                             float o[8];
-                            mm_dot8(f->e, dn->type, nb_ff, wqs, wd, j->hq_tmp + (size_t)pk * nb_ff, o);
+                            mm_dot8(f->engine, dn->type, nb_ff, wqs, wd, j->hq_tmp + (size_t)pk * nb_ff, o);
                             for (int i = 0; i < take; i++) acc[i] = fmaf(w, o[off + i], acc[i]);
                         }
                         for (int i = 0; i < take; i++) ot[r + i] = acc[i];
@@ -765,7 +765,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
                     float w = j->weights_tmp[pk] * (dn->scale ? dn->scale[exp_id] : 1.0f);
                     const uint8_t *ew = (const uint8_t *)dn->w + (size_t)exp_id * dn->expert_bytes + (size_t)r * rb;
                     float o[4];
-                    if (f->e->fp16) {
+                    if (f->engine->fp16) {
                         float tmp_d[4096];
                         for (int i = 0; i < 4; i++) {
                             quant_dequant_row(dn->type, ew + (size_t)i * rb, tmp_d, FF);
@@ -787,7 +787,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
                     float w = j->weights_tmp[pk] * (dn->scale ? dn->scale[exp_id] : 1.0f);
                     const uint8_t *ew = (const uint8_t *)dn->w + (size_t)exp_id * dn->expert_bytes + (size_t)r * rb;
                     float o = 0.0f;
-                    if (f->e->fp16) {
+                    if (f->engine->fp16) {
                         float tmp_d[4096];
                         quant_dequant_row(dn->type, ew, tmp_d, FF);
                         o = dot_f32(tmp_d, j->h_tmp + (size_t)pk * FF, FF);
@@ -803,24 +803,24 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
 }
 
 typedef struct {
-    lfm_fwd_ctx *f;
+    lfm_fwd_ctx *fwd;
     const float *x_norm;
     float *logits_tmp;
     int32_t *ids_tmp;
     float *weights_tmp;
     int e_blocks;
-} ink_moe_route_j_t;
+} inkling_moe_route_job;
 
 static void ink_moe_route_proj_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_moe_route_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int E = f->c->n_embd, n_exp = f->c->n_expert, n = f->n, e_blocks = j->e_blocks;
-    const float *gate_w = f->L->ffn_gate_inp;
+    inkling_moe_route_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int E = f->cfg->n_embd, n_exp = f->cfg->n_expert, n = f->n_tok, e_blocks = j->e_blocks;
+    const float *gate_w = f->layer_w->ffn_gate_inp;
     const int total = n * e_blocks;
     const int grain = total >= 64 ? 2 : 1;
     int lo, hi;
-    while (pool_next(f->e->pool, total, grain, &lo, &hi)) {
+    while (pool_next(f->engine->pool, total, grain, &lo, &hi)) {
         for (int idx = lo; idx < hi; idx++) {
             int t = idx / e_blocks;
             int e0 = (idx % e_blocks) * 4;
@@ -864,13 +864,13 @@ static inline void ink_moe_route_topk_tok(int n_exp, int K, const float *probs, 
 
 static void ink_moe_route_topk_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    ink_moe_route_j_t *j = c;
-    lfm_fwd_ctx *f = j->f;
-    const int n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
-    const float *exp_b = f->L->exp_probs_b;
-    const float w_scale = f->c->expert_weights_scale;
+    inkling_moe_route_job *j = c;
+    lfm_fwd_ctx *f = j->fwd;
+    const int n_exp = f->cfg->n_expert, K = f->cfg->n_expert_used, n = f->n_tok;
+    const float *exp_b = f->layer_w->exp_probs_b;
+    const float w_scale = f->cfg->expert_weights_scale;
     int lo, hi;
-    while (pool_next(f->e->pool, n, 1, &lo, &hi)) {
+    while (pool_next(f->engine->pool, n, 1, &lo, &hi)) {
         for (int t = lo; t < hi; t++) {
             ink_moe_route_topk_tok(n_exp, K, j->logits_tmp + (size_t)t * n_exp, exp_b, w_scale,
                                    j->ids_tmp + (size_t)t * K, j->weights_tmp + (size_t)t * K);
@@ -879,31 +879,31 @@ static void ink_moe_route_topk_job(void *c, int tid, int nth) {
 }
 
 void ops_ink_moe_route(lfm_fwd_ctx *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp) {
-    const int n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
-    const float *exp_b = f->L->exp_probs_b;
-    const float w_scale = f->c->expert_weights_scale;
+    const int n_exp = f->cfg->n_expert, K = f->cfg->n_expert_used, n = f->n_tok;
+    const float *exp_b = f->layer_w->exp_probs_b;
+    const float w_scale = f->cfg->expert_weights_scale;
 
     /* 1. Router: F32 logits -> sigmoid -> + exp_probs_b -> top-K -> normalize * w_scale */
-    ink_moe_route_j_t j = { f, x_norm, logits_tmp, ids_tmp, weights_tmp, (n_exp + 3) / 4 };
-    pool_run(f->e->pool, ink_moe_route_proj_job, &j);
+    inkling_moe_route_job j = { f, x_norm, logits_tmp, ids_tmp, weights_tmp, (n_exp + 3) / 4 };
+    pool_run(f->engine->pool, ink_moe_route_proj_job, &j);
     if (n == 1) {
         ink_moe_route_topk_tok(n_exp, K, logits_tmp, exp_b, w_scale, ids_tmp, weights_tmp);
     } else {
-        pool_run(f->e->pool, ink_moe_route_topk_job, &j);
+        pool_run(f->engine->pool, ink_moe_route_topk_job, &j);
     }
 }
 
 void ops_ink_moe(lfm_fwd_ctx *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
                  float *weights_tmp, float *h_tmp, block_q8 *hq_tmp) {
-    const int E = f->c->n_embd, n_exp = f->c->n_expert, K = f->c->n_expert_used, n = f->n;
+    const int E = f->cfg->n_embd, n_exp = f->cfg->n_expert, K = f->cfg->n_expert_used, n = f->n_tok;
     ops_ink_moe_route(f, x_norm, logits_tmp, ids_tmp, weights_tmp);
 
-    if (!f->e->fp16) ops_quant(f, x_norm, E, E);
+    if (!f->engine->fp16) ops_quant(f, x_norm, E, E);
 
-    ink_moe_j_t j = { f, x_norm, out, logits_tmp, ids_tmp, weights_tmp, h_tmp, hq_tmp, NULL, NULL, NULL, NULL, 0 };
+    inkling_moe_job j = { f, x_norm, out, logits_tmp, ids_tmp, weights_tmp, h_tmp, hq_tmp, NULL, NULL, NULL, NULL, 0 };
     if (n == 1) {
-        pool_run(f->e->pool, ink_moe_tg_gu_job, &j);
-        pool_run(f->e->pool, ink_moe_tg_down_job, &j);
+        pool_run(f->engine->pool, ink_moe_tg_gu_job, &j);
+        pool_run(f->engine->pool, ink_moe_tg_down_job, &j);
         return;
     }
 
@@ -925,7 +925,7 @@ void ops_ink_moe(lfm_fwd_ctx *f, const float *x_norm, float *out, float *logits_
     }
     j.exp_off = exp_off; j.exp_cnt = exp_cnt; j.pair_list = pair_list;
     j.active_exps = active_exps; j.n_active = n_active;
-    pool_run(f->e->pool, ink_moe_pp_gu_job, &j);
-    pool_run(f->e->pool, ink_moe_pp_down_job, &j);
+    pool_run(f->engine->pool, ink_moe_pp_gu_job, &j);
+    pool_run(f->engine->pool, ink_moe_pp_down_job, &j);
     free(pair_list);
 }

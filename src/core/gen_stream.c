@@ -332,8 +332,8 @@ static int runner_emit_tok(lfm_gen_runner *r, int32_t tok, int spec_src) {
     char buf[256];
     const char *piece = NULL;
     int plen = 0;
-    if (r->cfg.tk && !lfm_tok_is_eos(r->cfg.tk, tok)) {
-        plen = lfm_tok_decode(r->cfg.tk, tok, 0, buf, sizeof buf);
+    if (r->cfg.tok && !lfm_tok_is_eos(r->cfg.tok, tok)) {
+        plen = lfm_tok_decode(r->cfg.tok, tok, 0, buf, sizeof buf);
         if (plen < 0) plen = 0;
         buf[plen] = '\0';
         piece = buf;
@@ -349,7 +349,7 @@ static int runner_emit_tok(lfm_gen_runner *r, int32_t tok, int spec_src) {
         act = r->cfg.on_ev(r->cfg.ctx, &ev);
     }
     r->gen++;
-    if (act == LFM_GEN_CONT && r->cfg.stop_on_eos && r->cfg.tk && lfm_tok_is_eos(r->cfg.tk, tok)) {
+    if (act == LFM_GEN_CONT && r->cfg.stop_on_eos && r->cfg.tok && lfm_tok_is_eos(r->cfg.tok, tok)) {
         return LFM_GEN_STOP_EOS_ACT;
     }
     return act;
@@ -366,8 +366,8 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
         tok = r->next_tok;
         r->have_next_tok = 0;
     } else {
-        if (c->pre_sample) c->pre_sample(c->ctx, c->lg, c->V);
-        tok = lfm_sample(c->sp, c->lg, c->V);
+        if (c->pre_sample) c->pre_sample(c->ctx, c->logits, c->vocab_size);
+        tok = lfm_sample(c->sampler, c->logits, c->vocab_size);
     }
 
     int act = runner_emit_tok(r, tok, LFM_GEN_SRC_NONE);
@@ -383,10 +383,10 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
 
     lfm_gen_runner_push_hist(r, &tok, 1);
 
-    const int use_dspark = c->dspark_on && lfm_session_has_dspark(c->s);
-    const int use_mtp    = c->mtp_on && lfm_session_has_mtp(c->s);
+    const int use_dspark = c->dspark_on && lfm_session_has_dspark(c->session);
+    const int use_mtp    = c->mtp_on && lfm_session_has_mtp(c->session);
     if ((!c->ngram_on && !use_mtp && !use_dspark) || !c->spec_lg || !c->conv_snaps) {
-        if (lfm_forward(c->s, &tok, 1, c->lg) != 0) return runner_emit_stop(r, LFM_GEN_STOP_FORWARD_ERR);
+        if (lfm_forward(c->session, &tok, 1, c->logits) != 0) return runner_emit_stop(r, LFM_GEN_STOP_FORWARD_ERR);
         return 0;
     }
 
@@ -401,13 +401,13 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
     }
     if (K <= 0 && use_dspark) {
         int lim = c->max_mtp < rem ? c->max_mtp : rem;
-        K = lfm_dspark_draft(c->s, tok, lim, drafts);
+        K = lfm_dspark_draft(c->session, tok, lim, drafts);
         if (K > 0) src = LFM_GEN_SRC_DSPARK;
     }
     if (K <= 0 && use_mtp) {
         int lim = c->max_mtp < rem ? c->max_mtp : rem;
         float p_min = c->mtp_p_min >= 0.0f ? c->mtp_p_min : lfm_mtp_auto_p_min(c->max_mtp);
-        K = lfm_mtp_draft(c->s, tok, lim, p_min, drafts);
+        K = lfm_mtp_draft(c->session, tok, lim, p_min, drafts);
         if (K > 0) src = LFM_GEN_SRC_MTP;
     }
     if (K > rem) K = rem;
@@ -415,7 +415,7 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
 
     if (K <= 0) {
         r->fallback_cycles++;
-        if (lfm_forward(c->s, &tok, 1, c->lg) != 0) return runner_emit_stop(r, LFM_GEN_STOP_FORWARD_ERR);
+        if (lfm_forward(c->session, &tok, 1, c->logits) != 0) return runner_emit_stop(r, LFM_GEN_STOP_FORWARD_ERR);
         return 0;
     }
 
@@ -423,9 +423,9 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
     batch[0] = tok;
     for (int k = 0; k < K; k++) batch[k + 1] = drafts[k];
     int batch_n = K + 1;
-    int pos_before = lfm_session_pos(c->s);
+    int pos_before = lfm_session_pos(c->session);
 
-    if (lfm_forward_spec(c->s, batch, batch_n, c->spec_lg, c->conv_snaps) != 0) {
+    if (lfm_forward_spec(c->session, batch, batch_n, c->spec_lg, c->conv_snaps) != 0) {
         return runner_emit_stop(r, LFM_GEN_STOP_FORWARD_ERR);
     }
 
@@ -439,8 +439,8 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
     const size_t conv_stride = c->conv_bytes / sizeof(float);
 
     for (int i = 0; i < K; i++) {
-        float *cur_lg = c->spec_lg + (size_t)i * c->V;
-        int32_t pred = lfm_sample(c->sp, cur_lg, c->V);
+        float *cur_lg = c->spec_lg + (size_t)i * c->vocab_size;
+        int32_t pred = lfm_sample(c->sampler, cur_lg, c->vocab_size);
         if (pred == drafts[i]) {
             accepted++;
             if (is_ngram) r->spec_accept++;
@@ -448,23 +448,23 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
 
             int sact = runner_emit_tok(r, pred, src);
             if (sact == LFM_GEN_STOP_EOS_ACT) {
-                lfm_session_rollback(c->s, pos_before + accepted,
+                lfm_session_rollback(c->session, pos_before + accepted,
                                      c->conv_snaps + (size_t)(accepted - 1) * conv_stride);
-                lfm_mtp_on_accept(c->s, batch, accepted);
-                lfm_dspark_on_accept(c->s, accepted);
+                lfm_mtp_on_accept(c->session, batch, accepted);
+                lfm_dspark_on_accept(c->session, accepted);
                 rolled_back = 1;
                 stop_reason = LFM_GEN_STOP_EOS;
                 break;
             }
             if (sact == LFM_GEN_STOP_NOW || (c->max_tokens > 0 && r->gen >= c->max_tokens)) {
                 if (accepted < K) {
-                    lfm_session_rollback(c->s, pos_before + accepted + 1,
+                    lfm_session_rollback(c->session, pos_before + accepted + 1,
                                          c->conv_snaps + (size_t)accepted * conv_stride);
-                    lfm_mtp_on_accept(c->s, batch, accepted + 1);
-                    lfm_dspark_on_accept(c->s, accepted + 1);
+                    lfm_mtp_on_accept(c->session, batch, accepted + 1);
+                    lfm_dspark_on_accept(c->session, accepted + 1);
                 } else {
-                    lfm_mtp_on_accept(c->s, batch, K + 1);
-                    lfm_dspark_on_accept(c->s, K + 1);
+                    lfm_mtp_on_accept(c->session, batch, K + 1);
+                    lfm_dspark_on_accept(c->session, K + 1);
                 }
                 rolled_back = 1;
                 stop_reason = (sact == LFM_GEN_STOP_NOW) ? LFM_GEN_STOP_USER : LFM_GEN_STOP_MAX_TOKENS;
@@ -472,15 +472,15 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
             }
             if (sact == LFM_GEN_BREAK_SPEC) {
                 if (accepted < K) {
-                    lfm_session_rollback(c->s, pos_before + accepted + 1,
+                    lfm_session_rollback(c->session, pos_before + accepted + 1,
                                          c->conv_snaps + (size_t)accepted * conv_stride);
-                    lfm_mtp_on_accept(c->s, batch, accepted + 1);
-                    lfm_dspark_on_accept(c->s, accepted + 1);
-                    r->next_tok = lfm_sample(c->sp, c->spec_lg + (size_t)accepted * c->V, c->V);
+                    lfm_mtp_on_accept(c->session, batch, accepted + 1);
+                    lfm_dspark_on_accept(c->session, accepted + 1);
+                    r->next_tok = lfm_sample(c->sampler, c->spec_lg + (size_t)accepted * c->vocab_size, c->vocab_size);
                 } else {
-                    lfm_mtp_on_accept(c->s, batch, K + 1);
-                    lfm_dspark_on_accept(c->s, K + 1);
-                    r->next_tok = lfm_sample(c->sp, c->spec_lg + (size_t)K * c->V, c->V);
+                    lfm_mtp_on_accept(c->session, batch, K + 1);
+                    lfm_dspark_on_accept(c->session, K + 1);
+                    r->next_tok = lfm_sample(c->sampler, c->spec_lg + (size_t)K * c->vocab_size, c->vocab_size);
                 }
                 r->have_next_tok = 1;
                 rolled_back = 1;
@@ -493,10 +493,10 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
             }
             lfm_gen_runner_push_hist(r, &pred, 1);
         } else {
-            lfm_session_rollback(c->s, pos_before + accepted + 1,
+            lfm_session_rollback(c->session, pos_before + accepted + 1,
                                  c->conv_snaps + (size_t)accepted * conv_stride);
-            lfm_mtp_on_accept(c->s, batch, accepted + 1);
-            lfm_dspark_on_accept(c->s, accepted + 1);
+            lfm_mtp_on_accept(c->session, batch, accepted + 1);
+            lfm_dspark_on_accept(c->session, accepted + 1);
             r->next_tok = pred;
             r->have_next_tok = 1;
             rolled_back = 1;
@@ -521,9 +521,9 @@ int lfm_gen_runner_step(lfm_gen_runner *r) {
     }
 
     if (!rolled_back && accepted == K) {
-        lfm_mtp_on_accept(c->s, batch, K + 1);
-        lfm_dspark_on_accept(c->s, K + 1);
-        r->next_tok = lfm_sample(c->sp, c->spec_lg + (size_t)K * c->V, c->V);
+        lfm_mtp_on_accept(c->session, batch, K + 1);
+        lfm_dspark_on_accept(c->session, K + 1);
+        r->next_tok = lfm_sample(c->sampler, c->spec_lg + (size_t)K * c->vocab_size, c->vocab_size);
         r->have_next_tok = 1;
     }
     return 0;

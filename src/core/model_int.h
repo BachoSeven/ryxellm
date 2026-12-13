@@ -14,38 +14,38 @@
 
 #define ERR(...) do { snprintf(err, cap, __VA_ARGS__); return 1; } while (0)
 
-typedef struct { qmat *qm; uint8_t *qs; uint16_t *d; uint32_t *fp16_b; int groups; } rp_entry;
+typedef struct { qmat *qm; uint8_t *qs; uint16_t *d; uint32_t *fp16_b; int groups; } repack_entry;
 typedef struct {
-    rp_entry *ent;
+    repack_entry *ent;
     int n_ent, total_groups;
-    pool *p;
+    pool *pool;
     size_t done_groups;
     int cb_busy;
     lfm_load_progress_fn cb;
     void *cb_user;
-} rp_ctx;
+} repack_ctx;
 
 typedef struct {
     qexps *qe;
-} rp_exp_entry;
+} repack_expert_entry;
 
 typedef struct {
-    const rp_exp_entry *ent;
+    const repack_expert_entry *ent;
     int n_ent;
     int total_exps;
-    pool *p;
+    pool *pool;
     _Atomic int next_task;
     _Atomic size_t done_exps;
     lfm_load_progress_fn cb;
     void *cb_user;
-} rp_exp_ctx;
+} repack_expert_ctx;
 
 void lfm_evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *keep1);
 void lfm_evict_repacked_qexps(const gguf_file *g, const qexps *qe);
 void lfm_qmat_accum_bytes(const qmat *qm, size_t *qs_bytes, size_t *d_u16, size_t *f16_gb);
 void lfm_repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, uint16_t *d, uint32_t *fp16_b);
 void lfm_repack_job(void *c, int tid, int nt);
-void lfm_qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f16_p, rp_entry *ent, int *n_ent, int *tot_grp);
+void lfm_qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f16_p, repack_entry *ent, int *n_ent, int *tot_grp);
 int  lfm_qexps_rp_supported(int type);
 void lfm_qexps_rp_strides(const qexps *qe, size_t *qs_stride_out, size_t *d_stride_out);
 void lfm_repack_exp_one(const qexps *qe, int e_id);

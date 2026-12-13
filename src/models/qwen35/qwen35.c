@@ -23,9 +23,9 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
                    int pos0, float *logits, float *h_next_out) {
     if (n < 1) return 0;
     if (lfm_mtp_reserve_kv(s, pos0 + n)) return -1;
-    lfm_engine *e = s->e;
+    lfm_engine *e = s->engine;
     double prof_start = e->prof_on ? lfm_prof_now() : 0;
-    const lfm_model *m = e->m;
+    const lfm_model *m = e->model;
     const lfm_mtp *mtp = &m->mtp;
     const int E = mtp->n_embd, FF = mtp->n_ff;
     lfm_config mc;
@@ -33,14 +33,14 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
     const lfm_layer *L = &mtp->layer[0];
     const int kv_l = mtp->kv_head[0], d_l = mtp->head_dim[0];
     const int hd_l = mtp->n_head * d_l, kvd_l = kv_l * d_l;
-    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
+    float *b0 = e->scratch_b[0], *b1 = e->scratch_b[1], *b2 = e->scratch_b[2], *b3 = e->scratch_b[3];
     pool_set_spin(e->pool, 1);
 
-    for (int off = 0; off < n; off += e->B) {
-        int cn = n - off < e->B ? n - off : e->B;
+    for (int off = 0; off < n; off += e->max_batch) {
+        int cn = n - off < e->max_batch ? n - off : e->max_batch;
         lfm_fwd_ctx mf = { 0 };
-        mf.e = e; mf.s = s; mf.m = m; mf.c = &mc; mf.n = cn; mf.pos0 = pos0 + off;
-        mf.L = L; mf.layer = 0;
+        mf.engine = e; mf.session = s; mf.model = m; mf.cfg = &mc; mf.n_tok = cn; mf.pos0 = pos0 + off;
+        mf.layer_w = L; mf.layer = 0;
         mf.kc_override = s->mtp_kc; mf.vc_override = s->mtp_vc; mf.kv_cap_override = s->mtp_cap;
         mf.ifreq_override = s->mtp_inv_freq;
         mf.no_had = (L->q.had_block == 0);
@@ -52,10 +52,10 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
             ops_rmsnorm(h_prev + (size_t)(off + t) * E, mtp->hnorm, row + E, E, mc.eps);
         }
         ops_quant(&mf, b3, 2 * E, 2 * E);
-        mm_task tp[] = { { &mtp->eh_proj, e->x, E } };
+        mm_task tp[] = { { &mtp->eh_proj, e->act_x, E } };
         ops_mm(&mf, tp, 1);
 
-        ops_norm_quant(&mf, e->x, E, L->attn_norm);
+        ops_norm_quant(&mf, e->act_x, E, L->attn_norm);
         const int q_mult = mc.q_gate[0] ? 2 : 1;
         mm_task t1[3] = { { &L->q, b0, q_mult * hd_l }, { &L->k, b1, kvd_l }, { &L->v, b2, kvd_l } };
         ops_mm(&mf, t1, 3);
@@ -75,7 +75,7 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
         const float *ffn_in_w  = L->ffn_norm ? L->ffn_norm : L->post_attn_norm;
         ops_postnorm_res(&mf, b0, E, post_op_w);
 
-        ops_norm_quant(&mf, e->x, E, ffn_in_w);
+        ops_norm_quant(&mf, e->act_x, E, ffn_in_w);
         mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
         ops_mm(&mf, t3, 2);
         ops_act_mul_quant(&mf, b0, b1, FF, mc.ffn_act);
@@ -85,7 +85,7 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
 
         if (off + cn == n) {
             if (h_next_out)
-                ops_rmsnorm(e->x + (size_t)(cn - 1) * E, mtp->shared_head_norm, h_next_out, E, mc.eps);
+                ops_rmsnorm(e->act_x + (size_t)(cn - 1) * E, mtp->shared_head_norm, h_next_out, E, mc.eps);
             if (logits) {
                 mf.head_w = m->output_w;
                 mf.head_qm = &m->output_qm;

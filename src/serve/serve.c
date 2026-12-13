@@ -619,11 +619,11 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
         ? srv->cfg.mtp_p_min : lfm_mtp_auto_p_min(srv->max_mtp);
 
     lfm_gen_cfg gcfg = {
-        .s = srv->session,
-        .tk = srv->tok,
-        .sp = &sp,
-        .lg = srv->logits,
-        .V = V,
+        .session = srv->session,
+        .tok = srv->tok,
+        .sampler = &sp,
+        .logits = srv->logits,
+        .vocab_size = V,
         .max_tokens = limit,
         .stop_on_eos = 0,
         .mtp_on = use_mtp && !use_dspark,

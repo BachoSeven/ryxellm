@@ -5,10 +5,10 @@
 #include "pool.h"
 
 struct lfm_engine {
-    const lfm_model *m;
+    const lfm_model *model;
     pool *pool;
     lfm_gpu *gpu;
-    int nt, B, B_auto, B_cap;  /* threads, active batch, auto dynamic flag, max power-of-2 batch */
+    int n_threads, max_batch, B_auto, B_cap; /* threads, active batch, auto dynamic flag, max power-of-2 batch */
     size_t hq_row;
     int mtp_fused_ffn;         /* experimental CPU assistant fusion, opt-in */
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
@@ -35,23 +35,23 @@ struct lfm_engine {
     int act_f32;               /* 1 = GPU XMX F32 (split-FP16) activations with on-the-fly quantized weight dequant */
     int kv_f16, kv_f16_set;    /* 1 = FP16 attention KV cache (default, matching llama.cpp) */
     int x_is_gpu, qa_is_gpu, fa_is_gpu, b_is_gpu[4];
-    float *x;                  /* [B][E] residual stream */
-    block_q8 *qa;              /* [B][qstride] quantized activations */
-    float *fa;                 /* [B][maxk] unquantized activations (for --fp16) */
-    float *had;                /* [max(B,16)][maxk] transformed inputs, preserving fa/hlast */
+    float *act_x;              /* [max_batch][E] residual stream */
+    block_q8 *act_q8;          /* [max_batch][qstride] quantized activations */
+    float *act_f32_buf;        /* [max_batch][maxk] unquantized activations (for --fp16) */
+    float *had;                /* [max(max_batch,16)][maxk] transformed inputs, preserving act_f32_buf/hlast */
     int had_is_gpu;
-    void *ha;                  /* [B][maxk] FP16 activations for GPU systolic DPAS */
+    void *act_f16_buf;         /* [max_batch][maxk] FP16 activations for GPU systolic DPAS */
     int ha_is_gpu;
-    void *hb;                  /* [B][maxk] FP16 activations for fused Gate+Up output */
+    void *act_f16_buf_b;       /* [max_batch][maxk] FP16 activations for fused Gate+Up output */
     int hb_is_gpu;
-    float *b[4];               /* [B][maxout] scratch */
+    float *scratch_b[4];       /* [max_batch][maxout] scratch */
     double *inv_freq;          /* [head_dim/2]: global layers: base^(-2j/D) / rope_freqs[j] */
     double *inv_freq_swa;      /* [head_dim/2]: SWA layers: base_swa^(-2j/D) */
     float *inv_freq_f32;       /* GPU USM float copy */
     float *inv_freq_swa_f32;   /* GPU USM float copy */
     int inv_freq_is_gpu;
     float *hlast;              /* [E] final normed hidden */
-    void *hq;                  /* [E/256] block_q8K or [E/32] block_q8 quantized for head */
+    void *head_q8;             /* [E/256] block_q8K or [E/32] block_q8 quantized for head */
     int hlast_is_gpu, hq_is_gpu;
     float *head_logits;        /* lazy USM scratch for speculative GPU output head */
     size_t head_logits_cap;    /* floats */
@@ -97,7 +97,7 @@ struct lfm_engine {
 #define LFM_KV_MIN_CHUNK 64
 
 struct lfm_session {
-    lfm_engine *e;
+    lfm_engine *engine;
     int image_start, image_width, image_height;
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
     int kv_eb;                 /* bytes per KV element: 2 (FP16) or 4 (FP32) */
@@ -109,14 +109,14 @@ struct lfm_session {
     int conv_snaps_gpu_is_gpu;
     float *gdn;                /* [n_gdn][Hv * S * S] */
     float *gdn_conv;           /* [n_gdn][(K-1) * C] */
-    void **kc, **vc;           /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */
+    void **k_cache, **v_cache; /* per attention layer: [cap_a[a]][KV*D] (uint16_t or float) */
     int *kc_is_gpu, *vc_is_gpu;/* USM tracking per attention layer */
     int *cap_a, *win_a;        /* per attention layer: ring/global slot capacity & window size */
     size_t *kvd_a;             /* per attention layer: KV * D elements per slot */
-    int *conv_idx, *gdn_idx, *attn_idx; /* layer -> index in conv[] / gdn[] / kc[] */
+    int *conv_idx, *gdn_idx, *attn_idx; /* layer -> index in conv[] / gdn[] / k_cache[] */
     float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
     int max_chunks;
-    uint64_t *ph;              /* prefix hashes, cap+1 */
+    uint64_t *prefix_hash;     /* prefix hashes, cap+1 */
     const volatile sig_atomic_t *abort_flag;
     void (*layer_cb)(void *user, int cur_layer, int n_layers);
     void *layer_cb_user;
@@ -168,13 +168,13 @@ struct lfm_ckpt {
     uint8_t data[];
 };
 
-/* one forward chunk (<= B tokens) */
+/* one forward chunk (<= max_batch tokens) */
 typedef struct lfm_fwd_ctx {
-    lfm_engine *e; lfm_session *s; const lfm_model *m; const lfm_config *c;
-    int n, pos0;
-    const lfm_layer *L; int layer;
+    lfm_engine *engine; lfm_session *session; const lfm_model *model; const lfm_config *cfg;
+    int n_tok, pos0;
+    const lfm_layer *layer_w; int layer;
     /* generic job parameters */
-    const float *src; int ld_src; const float *w; float *dst; int ld_dst; int k, qstride;
+    const float *src; int ld_src; const float *weights; float *dst; int ld_dst; int k_dim, qstride;
     const float *src2;
     float scale;
     int all_logits;
@@ -206,7 +206,7 @@ typedef struct lfm_fwd_ctx {
 int lfm_dspark_ingest_hidden(lfm_session *s, const float *feats, int n_tok, int pos0);
 
 static inline int fw_had_block(const lfm_fwd_ctx *f) {
-    return (f->m && !f->no_had) ? f->m->had_block : 0;
+    return (f->model && !f->no_had) ? f->model->had_block : 0;
 }
 
 void ops_run_tokens(lfm_fwd_ctx *f, void (*fn)(lfm_fwd_ctx *, int));

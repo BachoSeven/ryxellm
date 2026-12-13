@@ -561,7 +561,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         if (!is_gpu) m->repack_is_gpu = 0;
     }
 
-    rp_entry *ent = malloc(sizeof(rp_entry) * (size_t)(n_phys * 16 + 8));
+    repack_entry *ent = malloc(sizeof(repack_entry) * (size_t)(n_phys * 16 + 8));
     if (!ent) { lfm_model_close(m); ERR("out of memory"); }
     int n_ent = 0, tot_grp = 0;
     uint32_t *f16_cur = m->fp16_b_buf;
@@ -645,7 +645,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     LOAD_PROG("repack", 0, tot_grp > 0 ? tot_grp : 1);
     pool *rp = pool_create(rth, 0);
     if (rp) {
-        rp_ctx rc = { ent, n_ent, tot_grp, rp, 0, 0, progress_cb, progress_user };
+        repack_ctx rc = { ent, n_ent, tot_grp, rp, 0, 0, progress_cb, progress_user };
         pool_run(rp, lfm_repack_job, &rc);
         pool_destroy(rp);
     } else {
@@ -757,7 +757,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                     if (m->exp_rp_slabs[s] && !m->exp_rp_slab_gpu[s]) { m->exp_rp_is_gpu = 0; break; }
                 }
             }
-            rp_exp_entry *eent = malloc(sizeof(rp_exp_entry) * (size_t)(n_phys * 2 + 1));
+            repack_expert_entry *eent = malloc(sizeof(repack_expert_entry) * (size_t)(n_phys * 2 + 1));
             if (!eent) { lfm_model_close(m); ERR("out of memory"); }
             int n_eent = 0, tot_exps = 0;
             int el_start = 0;
@@ -781,7 +781,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                             qes[q]->rp_d_stride  = d_s;
                             qs_cur += (size_t)qes[q]->n_exp * qs_s;
                             d_cur  += (size_t)qes[q]->n_exp * d_s;
-                            eent[n_eent++] = (rp_exp_entry){ qes[q] };
+                            eent[n_eent++] = (repack_expert_entry){ qes[q] };
                             tot_exps += qes[q]->n_exp;
                         }
                     }
@@ -792,7 +792,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 LOAD_PROG("repack_exps", 0, tot_exps);
                 pool *erp = pool_create(pool_default_threads(), 0);
                 if (erp) {
-                    rp_exp_ctx erc = { eent, n_eent, tot_exps, erp, 0, 0, progress_cb, progress_user };
+                    repack_expert_ctx erc = { eent, n_eent, tot_exps, erp, 0, 0, progress_cb, progress_user };
                     pool_run(erp, lfm_repack_exp_job, &erc);
                     pool_destroy(erp);
                 } else {

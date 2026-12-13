@@ -7,11 +7,11 @@
  * in_proj output per token is [B | C | X] (3E). Bx = B*X, conv is causal depthwise with kernel K
  * over Bx, output = C * conv(Bx). State: the previous K-1 Bx rows per channel (time-major). */
 static void conv_range(lfm_fwd_ctx *f, const float *in, float *out, int lo, int hi) {
-    const int E = f->c->n_embd, K = f->c->conv_k, n = f->n;
-    const size_t conv_floats = (size_t)f->s->n_conv * (K - 1) * E;
-    const size_t layer_off = (size_t)f->s->conv_idx[f->layer] * (K - 1) * E;
-    float *st = f->s->conv + layer_off;
-    const float *cwt = f->L->conv_t;
+    const int E = f->cfg->n_embd, K = f->cfg->conv_k, n = f->n_tok;
+    const size_t conv_floats = (size_t)f->session->n_conv * (K - 1) * E;
+    const size_t layer_off = (size_t)f->session->conv_idx[f->layer] * (K - 1) * E;
+    float *st = f->session->conv + layer_off;
+    const float *cwt = f->layer_w->conv_t;
     int ch = lo;
 #if defined(__AVX2__)
     if (cwt && K == 3) {
@@ -80,7 +80,7 @@ static void conv_range(lfm_fwd_ctx *f, const float *in, float *out, int lo, int 
         }
     }
 #endif
-    const float *cw = f->L->conv;
+    const float *cw = f->layer_w->conv;
     for (; ch < hi; ch++) {
         float hist[16]; const float *w = cw + (size_t)ch * K;
         for (int k = 0; k < K - 1; k++) hist[k] = st[(size_t)k * E + ch];
@@ -101,19 +101,19 @@ static void conv_range(lfm_fwd_ctx *f, const float *in, float *out, int lo, int 
     }
 }
 
-typedef struct { lfm_fwd_ctx *f; const float *in; float *out; } conv_job_ctx;
+typedef struct { lfm_fwd_ctx *fwd; const float *in; float *out; } conv_job_ctx;
 static void conv_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    conv_job_ctx *j = c; lfm_fwd_ctx *f = j->f; const int E = f->c->n_embd;
+    conv_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd; const int E = f->cfg->n_embd;
     int lo, hi;
-    while (pool_next(f->e->pool, E, 64, &lo, &hi))
+    while (pool_next(f->engine->pool, E, 64, &lo, &hi))
         conv_range(f, j->in, j->out, lo, hi);
 }
 void ops_conv(lfm_fwd_ctx *f, const float *in, float *out) {
-    if (f->n <= 2 || pool_size(f->e->pool) == 1) {
-        conv_range(f, in, out, 0, f->c->n_embd);
+    if (f->n_tok <= 2 || pool_size(f->engine->pool) == 1) {
+        conv_range(f, in, out, 0, f->cfg->n_embd);
         return;
     }
     conv_job_ctx j = { f, in, out };
-    pool_run(f->e->pool, conv_job, &j);
+    pool_run(f->engine->pool, conv_job, &j);
 }

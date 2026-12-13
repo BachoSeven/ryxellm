@@ -7,14 +7,14 @@
 #define LFM_MOE_STAGE_BYTES (256u << 20)
 
 typedef struct {
-    const qexps *gu;           /* fused gate_up_exps (when fused_gu == 1) */
-    const qexps *ge;           /* separate gate_exps (when fused_gu == 0) */
-    const qexps *ue;           /* separate up_exps   (when fused_gu == 0) */
-    const qexps *dn;           /* down_exps */
+    const qexps *gate_up;      /* fused gate_up_exps (when fused_gu == 1) */
+    const qexps *gate_exp;     /* separate gate_exps (when fused_gu == 0) */
+    const qexps *up_exp;       /* separate up_exps   (when fused_gu == 0) */
+    const qexps *down_exp;     /* down_exps */
     const int32_t *ids;        /* [n * K] selected expert ids */
     const float *weights;      /* [n * K] router weights */
     int fused_gu;              /* 1 = fused gate_up + SiTU (Inkling2), 0 = separate gate/up + SiLU (Qwen4) */
-    int ha_ready;              /* 1 = e->ha already holds FP16 activations */
+    int ha_ready;              /* 1 = e->act_f16_buf already holds FP16 activations */
     int apply_gu_scale;        /* 1 = multiply gate_up by gu->scale[exp_id] (Inkling2) */
     int apply_dn_scale;        /* 1 = multiply weights by dn->scale[exp_id] (Inkling2) */
     int zero_empty;            /* 1 = memset out to 0 if n_active == 0 */

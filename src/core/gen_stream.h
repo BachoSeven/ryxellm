@@ -131,11 +131,11 @@ typedef void (*lfm_gen_pre_sample_cb)(void *ctx, float *logits, int n_vocab);
 typedef int  (*lfm_gen_filter_draft_cb)(void *ctx, const int32_t *drafts, int K);
 
 typedef struct {
-    lfm_session   *s;
-    const lfm_tok *tk;
-    lfm_sampler   *sp;
-    float         *lg;
-    int            V;
+    lfm_session   *session;
+    const lfm_tok *tok;
+    lfm_sampler   *sampler;
+    float         *logits;
+    int            vocab_size;
     int            max_tokens;      /* <= 0 means unlimited */
     int            stop_on_eos;     /* 1: auto-stop on lfm_tok_is_eos */
 

@@ -33,11 +33,11 @@ struct pool_lane {
 };
 
 struct pool {
-    int nt;
-    pthread_t *th;
-    struct pool_worker_arg { struct pool *p; int tid; } *args;
+    int n_threads;
+    pthread_t *threads;
+    struct pool_worker_arg { struct pool *pool; int tid; } *args;
     struct pool_lane *lanes;
-    pool_fn fn;
+    pool_fn work_fn;
     void *ctx;
     int caller_participates;
     int in_flight;
@@ -442,7 +442,7 @@ static void wait_gen(struct pool *p, unsigned last) {
 
 static void *worker(void *v) {
     struct pool_worker_arg *a = v;
-    struct pool *p = a->p;
+    struct pool *p = a->pool;
     unsigned last = 0;
     for (;;) {
         wait_gen(p, last);
@@ -450,8 +450,8 @@ static void *worker(void *v) {
         if (atomic_load_explicit(&p->quit, memory_order_relaxed)) return NULL;
         int cp = p->caller_participates;
         int w_tid = cp ? a->tid : (a->tid - 1);
-        int w_nt  = cp ? p->nt  : (p->nt - 1);
-        p->fn(p->ctx, w_tid, w_nt);
+        int w_nt  = cp ? p->n_threads : (p->n_threads - 1);
+        p->work_fn(p->ctx, w_tid, w_nt);
         atomic_store_explicit(&p->lanes[a->tid].done_gen, last, memory_order_release);
     }
 }
@@ -475,17 +475,17 @@ pool *pool_create_ex(int nt, int pin, const char *cpu_list) {
     struct pool *p = NULL;
     if (posix_memalign((void **)&p, 64, sizeof *p)) return NULL;
     memset(p, 0, sizeof *p);
-    p->nt = nt;
+    p->n_threads = nt;
     p->wait_mode = resolve_wait_mode();
     p->cpu_spin_iters = worker_cpu_spin_iters();
     atomic_store_explicit(&p->spin_iters, p->cpu_spin_iters, memory_order_relaxed);
 
-    p->th = calloc((size_t)nt, sizeof(pthread_t));
+    p->threads = calloc((size_t)nt, sizeof(pthread_t));
     p->args = calloc((size_t)nt, sizeof *p->args);
     if (posix_memalign((void **)&p->lanes, 64, (size_t)nt * sizeof(struct pool_lane)) != 0)
         p->lanes = NULL;
-    if (!p->th || !p->args || !p->lanes) {
-        free(p->lanes); free(p->th); free(p->args); free(p);
+    if (!p->threads || !p->args || !p->lanes) {
+        free(p->lanes); free(p->threads); free(p->args); free(p);
         return NULL;
     }
     memset(p->lanes, 0, (size_t)nt * sizeof(struct pool_lane));
@@ -498,12 +498,12 @@ pool *pool_create_ex(int nt, int pin, const char *cpu_list) {
         sched_setaffinity(0, sizeof s, &s);
     }
     for (int i = 1; i < nt; i++) {
-        p->args[i].p = p;
+        p->args[i].pool = p;
         p->args[i].tid = i;
-        pthread_create(&p->th[i], NULL, worker, &p->args[i]);
+        pthread_create(&p->threads[i], NULL, worker, &p->args[i]);
         if (pin && ord_n > 0) {
             cpu_set_t s; CPU_ZERO(&s); CPU_SET(order[i % ord_n], &s);
-            pthread_setaffinity_np(p->th[i], sizeof s, &s);
+            pthread_setaffinity_np(p->threads[i], sizeof s, &s);
         }
     }
     return p;
@@ -521,16 +521,16 @@ void pool_destroy(pool *p) {
     atomic_fetch_add_explicit(&p->gen, 1, memory_order_seq_cst);
     if (atomic_load_explicit(&p->sleepers, memory_order_seq_cst) > 0)
         futex_wake(&p->gen);
-    for (int i = 1; i < p->nt; i++) pthread_join(p->th[i], NULL);
+    for (int i = 1; i < p->n_threads; i++) pthread_join(p->threads[i], NULL);
     if (p->has_orig_mask)
         sched_setaffinity(0, sizeof p->orig_mask, &p->orig_mask);
     free(p->lanes);
-    free(p->th);
+    free(p->threads);
     free(p->args);
     free(p);
 }
 
-int pool_size(const pool *p) { return p ? p->nt : 0; }
+int pool_size(const pool *p) { return p ? p->n_threads : 0; }
 
 void pool_set_spin(pool *p, int enable) {
     if (!p) return;
@@ -559,11 +559,11 @@ void pool_park(pool *p) {
 void pool_submit(pool *p, pool_fn fn, void *ctx, int caller_participates) {
     if (!p || !fn) return;
     if (p->in_flight) pool_wait(p);
-    p->fn = fn;
+    p->work_fn = fn;
     p->ctx = ctx;
     p->caller_participates = caller_participates ? 1 : 0;
     atomic_store_explicit(&p->next, 0, memory_order_relaxed);
-    if (p->nt == 1) {
+    if (p->n_threads == 1) {
         fn(ctx, 0, 1);
         return;
     }
@@ -574,7 +574,7 @@ void pool_submit(pool *p, pool_fn fn, void *ctx, int caller_participates) {
     if (atomic_load_explicit(&p->sleepers, memory_order_seq_cst) > 0)
         futex_wake(&p->gen);
     if (caller_participates)
-        fn(ctx, 0, p->nt);
+        fn(ctx, 0, p->n_threads);
 }
 
 void pool_wait(pool *p) {
@@ -584,7 +584,7 @@ void pool_wait(pool *p) {
     const int wmode = p->wait_mode;
     const unsigned umwait_ctrl = (wmode == WAIT_UMWAIT_C01) ? 1u : 0u;
 #endif
-    for (int i = 1; i < p->nt; i++) {
+    for (int i = 1; i < p->n_threads; i++) {
         _Atomic unsigned *lane = &p->lanes[i].done_gen;
         int spins = 0;
         unsigned cur;
@@ -622,7 +622,7 @@ int pool_next(pool *p, int n, int grain, int *lo, int *hi) {
 
 int pool_next_guided(pool *p, int n, int max_grain, int min_grain, int *lo, int *hi) {
     int cur = atomic_load_explicit(&p->next, memory_order_relaxed);
-    int nt = p->caller_participates ? p->nt : (p->nt > 1 ? p->nt - 1 : 1);
+    int nt = p->caller_participates ? p->n_threads : (p->n_threads > 1 ? p->n_threads - 1 : 1);
     for (;;) {
         if (cur >= n) return 0;
         int rem = n - cur;

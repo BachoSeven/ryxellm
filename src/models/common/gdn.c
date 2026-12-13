@@ -77,17 +77,17 @@ void ops_gdn_project(const float *xn, const float *aw, const float *bw, int E,
 }
 
 static void job_gdn_prep_xn(lfm_fwd_ctx *f, int t) {
-    const int E = f->c->n_embd;
-    rmsnorm(f->e->x + (size_t)t * E, f->L->attn_norm, f->dst + (size_t)t * E, E, f->c->eps);
+    const int E = f->cfg->n_embd;
+    rmsnorm(f->engine->act_x + (size_t)t * E, f->layer_w->attn_norm, f->dst + (size_t)t * E, E, f->cfg->eps);
 }
-typedef struct { lfm_fwd_ctx *f; const float *xn; float *dec, *bet; int xn_stride; } gdn_prep_j_t;
-static void gdn_prep_job(void *ctx, int tid, int nth) {
+typedef struct { lfm_fwd_ctx *fwd; const float *xn; float *dec, *bet; int xn_stride; } gdn_prep_job;
+static void gdn_prep_worker(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    gdn_prep_j_t *j = ctx; lfm_fwd_ctx *f = j->f;
-    const lfm_config *c = f->c; const lfm_layer *L = f->L;
-    const int E = c->n_embd, Hv = c->ssm_dt_rank, n = f->n;
+    gdn_prep_job *j = ctx; lfm_fwd_ctx *f = j->fwd;
+    const lfm_config *c = f->cfg; const lfm_layer *L = f->layer_w;
+    const int E = c->n_embd, Hv = c->ssm_dt_rank, n = f->n_tok;
     int lo, hi;
-    while (pool_next_guided(f->e->pool, Hv, 2, 1, &lo, &hi)) {
+    while (pool_next_guided(f->engine->pool, Hv, 2, 1, &lo, &hi)) {
         for (int hv = lo; hv < hi; hv++) {
             const float *aw = L->ssm_alpha + (size_t)hv * E;
             const float *bw = L->ssm_beta  + (size_t)hv * E;
@@ -98,35 +98,35 @@ static void gdn_prep_job(void *ctx, int tid, int nth) {
     }
 }
 void ops_gdn_prep_alpha_beta(lfm_fwd_ctx *f, float *dec, float *bet) {
-    const int n = f->n, Hv = f->c->ssm_dt_rank, E = f->c->n_embd;
+    const int n = f->n_tok, Hv = f->cfg->ssm_dt_rank, E = f->cfg->n_embd;
     if (n <= 0 || Hv <= 0) return;
-    float *xn_buf = f->e->b[2];
-    if (n >= 4 && pool_size(f->e->pool) > 1) {
+    float *xn_buf = f->engine->scratch_b[2];
+    if (n >= 4 && pool_size(f->engine->pool) > 1) {
         f->dst = xn_buf;
         run_tokens(f, job_gdn_prep_xn);
     } else {
         for (int t = 0; t < n; t++)
-            rmsnorm(f->e->x + (size_t)t * E, f->L->attn_norm, xn_buf + (size_t)t * E, E, f->c->eps);
+            rmsnorm(f->engine->act_x + (size_t)t * E, f->layer_w->attn_norm, xn_buf + (size_t)t * E, E, f->cfg->eps);
     }
-    gdn_prep_j_t j = { f, xn_buf, dec, bet, E };
-    pool_run(f->e->pool, gdn_prep_job, &j);
+    gdn_prep_job j = { f, xn_buf, dec, bet, E };
+    pool_run(f->engine->pool, gdn_prep_worker, &j);
 }
 
 /* Caller supplies the unrotated RMS-normalized input, with explicit row stride. */
 void ops_gdn_prep_from_norm(lfm_fwd_ctx *f, const float *xn, int xn_stride, float *dec, float *bet) {
-    if (f->n <= 0 || f->c->ssm_dt_rank <= 0) return;
-    gdn_prep_j_t j = { f, xn, dec, bet, xn_stride };
-    pool_run(f->e->pool, gdn_prep_job, &j);
+    if (f->n_tok <= 0 || f->cfg->ssm_dt_rank <= 0) return;
+    gdn_prep_job j = { f, xn, dec, bet, xn_stride };
+    pool_run(f->engine->pool, gdn_prep_worker, &j);
 }
 
-typedef struct { lfm_fwd_ctx *f; float *qkv, *st; } gdn_conv_j_t;
+typedef struct { lfm_fwd_ctx *fwd; float *qkv, *state; } gdn_conv_job;
 static void gdn_conv_range(lfm_fwd_ctx *f, float *qkv, float *st, int lo, int hi) {
-    const lfm_config *c = f->c;
-    const int n = f->n, K = c->conv_k, C = c->ssm_conv_channels;
+    const lfm_config *c = f->cfg;
+    const int n = f->n_tok, K = c->conv_k, C = c->ssm_conv_channels;
     const size_t conv_floats = f->conv_bytes / sizeof(float);
-    const size_t layer_off = (size_t)f->s->n_conv * (K - 1) * c->n_embd +
-                             (size_t)f->s->gdn_idx[f->layer] * (K - 1) * C;
-    const float *cwt = f->L->conv_t;
+    const size_t layer_off = (size_t)f->session->n_conv * (K - 1) * c->n_embd +
+                             (size_t)f->session->gdn_idx[f->layer] * (K - 1) * C;
+    const float *cwt = f->layer_w->conv_t;
     int ch = lo;
 #if defined(__AVX2__)
     if (cwt) {
@@ -152,7 +152,7 @@ static void gdn_conv_range(lfm_fwd_ctx *f, float *qkv, float *st, int lo, int hi
         }
     }
 #endif
-    const float *cw = f->L->conv;
+    const float *cw = f->layer_w->conv;
     for (; ch < hi; ch++) {
         float hist[16]; const float *w = cw + (size_t)ch * K;
         for (int k = 0; k < K - 1; k++) hist[k] = st[(size_t)k * C + ch];
@@ -171,13 +171,13 @@ static void gdn_conv_range(lfm_fwd_ctx *f, float *qkv, float *st, int lo, int hi
         for (int k = 0; k < K - 1; k++) st[(size_t)k * C + ch] = hist[k];
     }
 }
-static void gdn_conv_job(void *ctx, int tid, int nth) {
+static void gdn_conv_worker(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    gdn_conv_j_t *j = ctx;
-    const int C = j->f->c->ssm_conv_channels;
+    gdn_conv_job *j = ctx;
+    const int C = j->fwd->cfg->ssm_conv_channels;
     int lo, hi;
-    while (pool_next(j->f->e->pool, C, 256, &lo, &hi))
-        gdn_conv_range(j->f, j->qkv, j->st, lo, hi);
+    while (pool_next(j->fwd->engine->pool, C, 256, &lo, &hi))
+        gdn_conv_range(j->fwd, j->qkv, j->state, lo, hi);
 }
 static void gdn_l2_qk_vec(float *row, int Hk, int S, float qsc, float eps, int lo, int hi) {
     for (int hk2 = lo; hk2 < hi; hk2++) {
@@ -192,7 +192,7 @@ static void gdn_l2_qk_vec(float *row, int Hk, int S, float qsc, float eps, int l
     }
 }
 static void job_gdn_l2_qk(lfm_fwd_ctx *f, int t) {
-    const lfm_config *c = f->c;
+    const lfm_config *c = f->cfg;
     const int Hk = c->ssm_n_group, S = c->ssm_d_state, C = c->ssm_conv_channels;
     const float qsc = 1.0f / sqrtf((float)S), eps = c->eps;
     gdn_l2_qk_vec(f->dst + (size_t)t * C, Hk, S, qsc, eps, 0, 2 * Hk);
@@ -200,41 +200,41 @@ static void job_gdn_l2_qk(lfm_fwd_ctx *f, int t) {
 static void gdn_l2_qk_hk_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
     lfm_fwd_ctx *f = ctx;
-    const lfm_config *c = f->c;
+    const lfm_config *c = f->cfg;
     const int Hk = c->ssm_n_group, S = c->ssm_d_state;
     const float qsc = 1.0f / sqrtf((float)S), eps = c->eps;
     int lo, hi;
-    while (pool_next(f->e->pool, 2 * Hk, 4, &lo, &hi))
+    while (pool_next(f->engine->pool, 2 * Hk, 4, &lo, &hi))
         gdn_l2_qk_vec(f->dst, Hk, S, qsc, eps, lo, hi);
 }
 void ops_gdn_conv_silu_qk(lfm_fwd_ctx *f, float *qkv, float *conv_state) {
-    if (pool_size(f->e->pool) == 1) {
-        gdn_conv_range(f, qkv, conv_state, 0, f->c->ssm_conv_channels);
+    if (pool_size(f->engine->pool) == 1) {
+        gdn_conv_range(f, qkv, conv_state, 0, f->cfg->ssm_conv_channels);
     } else {
-        gdn_conv_j_t j = { f, qkv, conv_state };
-        pool_run(f->e->pool, gdn_conv_job, &j);
+        gdn_conv_job j = { f, qkv, conv_state };
+        pool_run(f->engine->pool, gdn_conv_worker, &j);
     }
     f->dst = qkv;
-    if (f->n == 1 && pool_size(f->e->pool) > 1) {
-        pool_run(f->e->pool, gdn_l2_qk_hk_job, f);
+    if (f->n_tok == 1 && pool_size(f->engine->pool) > 1) {
+        pool_run(f->engine->pool, gdn_l2_qk_hk_job, f);
     } else {
         run_tokens(f, job_gdn_l2_qk);
     }
 }
 
-typedef struct { lfm_fwd_ctx *f; const float *qkv, *dec, *bet; float *state, *out; } gdn_step_j_t;
-static void gdn_step_job(void *ctx, int tid, int nth) {
+typedef struct { lfm_fwd_ctx *fwd; const float *qkv, *dec, *bet; float *state, *out; } gdn_step_job;
+static void gdn_step_worker(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    gdn_step_j_t *j = ctx; lfm_fwd_ctx *f = j->f; const lfm_config *c = f->c;
+    gdn_step_job *j = ctx; lfm_fwd_ctx *f = j->fwd; const lfm_config *c = f->cfg;
     const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state, C = c->ssm_conv_channels;
-    const int n = f->n, qk_off = Hk * S, v_off = 2 * Hk * S;
+    const int n = f->n_tok, qk_off = Hk * S, v_off = 2 * Hk * S;
     const size_t gi_off = (f->gdn_in_state || f->gdn_verify)
-        ? (size_t)f->s->gdn_idx[f->layer] * Hv * S * S : 0;
+        ? (size_t)f->session->gdn_idx[f->layer] * Hv * S * S : 0;
     const float *src_state = f->gdn_in_state ? (f->gdn_in_state + gi_off) : j->state;
     float *dst_state = f->gdn_verify ? (f->gdn_verify + gi_off) : j->state;
     const int RB = 8;
     int lo, hi;
-    while (pool_next_guided(f->e->pool, Hv, 2, 1, &lo, &hi)) {
+    while (pool_next_guided(f->engine->pool, Hv, 2, 1, &lo, &hi)) {
         for (int hv = lo; hv < hi; hv++) {
             const int hk = hv % Hk;
             const float *src_M = src_state + (size_t)hv * S * S;
@@ -300,22 +300,22 @@ static void gdn_step_job(void *ctx, int tid, int nth) {
     }
 }
 void ops_gdn_step(lfm_fwd_ctx *f, const float *qkv, const float *dec, const float *bet, float *state, float *out) {
-    if (f->gdn_log && f->n > 0) {
-        const lfm_config *c = f->c;
+    if (f->gdn_log && f->n_tok > 0) {
+        const lfm_config *c = f->cfg;
         const int C = c->ssm_conv_channels, Hv = c->ssm_dt_rank;
-        const int gi = f->s->gdn_idx[f->layer];
+        const int gi = f->session->gdn_idx[f->layer];
         const int cap = f->gdn_log_cap;
         const size_t layer_stride = (size_t)cap * (size_t)(C + 2 * Hv);
         float *base = f->gdn_log + (size_t)gi * layer_stride;
         float *lq = base + (size_t)f->gdn_log_t0 * C;
         float *ld = base + (size_t)cap * C + (size_t)f->gdn_log_t0 * Hv;
         float *lb = base + (size_t)cap * (C + Hv) + (size_t)f->gdn_log_t0 * Hv;
-        memcpy(lq, qkv, (size_t)f->n * C * sizeof(float));
-        memcpy(ld, dec, (size_t)f->n * Hv * sizeof(float));
-        memcpy(lb, bet, (size_t)f->n * Hv * sizeof(float));
+        memcpy(lq, qkv, (size_t)f->n_tok * C * sizeof(float));
+        memcpy(ld, dec, (size_t)f->n_tok * Hv * sizeof(float));
+        memcpy(lb, bet, (size_t)f->n_tok * Hv * sizeof(float));
     }
-    gdn_step_j_t j = { f, qkv, dec, bet, state, out };
-    pool_run(f->e->pool, gdn_step_job, &j);
+    gdn_step_job j = { f, qkv, dec, bet, state, out };
+    pool_run(f->engine->pool, gdn_step_worker, &j);
 }
 
 static void gdn_norm_gate_hv(const lfm_config *c, const lfm_layer *L,
@@ -351,32 +351,32 @@ static void gdn_norm_gate_hv(const lfm_config *c, const lfm_layer *L,
     }
 }
 static void job_gdn_norm_gate(lfm_fwd_ctx *f, int t) {
-    const lfm_config *c = f->c;
+    const lfm_config *c = f->cfg;
     const int Hv = c->ssm_dt_rank, DI = c->ssm_d_inner;
-    gdn_norm_gate_hv(c, f->L, f->src + (size_t)t * DI, f->src2 + (size_t)t * DI,
+    gdn_norm_gate_hv(c, f->layer_w, f->src + (size_t)t * DI, f->src2 + (size_t)t * DI,
                      f->dst + (size_t)t * DI, 0, Hv);
 }
 static void gdn_norm_gate_hv_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
     lfm_fwd_ctx *f = ctx;
-    const int Hv = f->c->ssm_dt_rank;
+    const int Hv = f->cfg->ssm_dt_rank;
     int lo, hi;
-    while (pool_next(f->e->pool, Hv, 4, &lo, &hi))
-        gdn_norm_gate_hv(f->c, f->L, f->src, f->src2, f->dst, lo, hi);
+    while (pool_next(f->engine->pool, Hv, 4, &lo, &hi))
+        gdn_norm_gate_hv(f->cfg, f->layer_w, f->src, f->src2, f->dst, lo, hi);
 }
 void ops_gdn_norm_gate(lfm_fwd_ctx *f, const float *o, const float *z, float *dst) {
     f->src = o; f->src2 = z; f->dst = dst;
-    if (f->n == 1 && pool_size(f->e->pool) > 1) {
-        pool_run(f->e->pool, gdn_norm_gate_hv_job, f);
+    if (f->n_tok == 1 && pool_size(f->engine->pool) > 1) {
+        pool_run(f->engine->pool, gdn_norm_gate_hv_job, f);
     } else {
         run_tokens(f, job_gdn_norm_gate);
     }
 }
 
 void ops_gdn_prep_beta_alpha_proj(lfm_fwd_ctx *f, const float *ba, float *dec, float *bet) {
-    const lfm_config *c = f->c;
-    const lfm_layer *L = f->L;
-    const int n = f->n, Hv = c->ssm_dt_rank;
+    const lfm_config *c = f->cfg;
+    const lfm_layer *L = f->layer_w;
+    const int n = f->n_tok, Hv = c->ssm_dt_rank;
     for (int t = 0; t < n; t++) {
         const float *row = ba + (size_t)t * (2 * Hv);
         float *dp = dec + (size_t)t * Hv;

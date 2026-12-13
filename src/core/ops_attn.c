@@ -5,7 +5,7 @@
 
 /* ---------- attention ---------- */
 static void job_qk(lfm_fwd_ctx *f, int t) {
-    const lfm_config *c = f->c; const lfm_layer *L = f->L;
+    const lfm_config *c = f->cfg; const lfm_layer *L = f->layer_w;
     const int H = c->n_head, KV = lfm_layer_kv_head(c, f->layer), D = lfm_layer_head_dim(c, f->layer), p = f->pos0 + t;
     const int rd = c->window[f->layer] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : D) : (c->rope_dim > 0 ? c->rope_dim : D);
     const int r2 = rd / 2;
@@ -16,16 +16,16 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
     int slot = 0;
     const size_t kvd = (size_t)KV * D;
     if (!f->kv_readonly) {
-        const int a = f->kc_override ? 0 : f->s->attn_idx[f->layer];
+        const int a = f->kc_override ? 0 : f->session->attn_idx[f->layer];
         const int win = c->window[f->layer];
-        const int cap_a = f->kc_override ? f->kv_cap_override : f->s->cap_a[a];
-        kc_buf = f->kc_override ? (void *)f->kc_override : f->s->kc[a];
-        vc_buf = f->vc_override ? (void *)f->vc_override : f->s->vc[a];
+        const int cap_a = f->kc_override ? f->kv_cap_override : f->session->cap_a[a];
+        kc_buf = f->kc_override ? (void *)f->kc_override : f->session->k_cache[a];
+        vc_buf = f->vc_override ? (void *)f->vc_override : f->session->v_cache[a];
         slot = win ? (p % cap_a) : p;
         /* Write V to vc BEFORE mutating k in-place (supports k_eq_v where v == k). */
         if (c->v_norm) {
             float vn_buf[LFM_MAX_HEAD_DIM];
-            if (f->s->kv_eb == 2) {
+            if (f->session->kv_eb == 2) {
                 uint16_t *vd = (uint16_t *)vc_buf + (size_t)slot * kvd;
                 for (int kvh = 0; kvh < KV; kvh++) {
                     rmsnorm(v + (size_t)kvh * D, NULL, vn_buf, D, c->eps);
@@ -36,7 +36,7 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
                 for (int kvh = 0; kvh < KV; kvh++)
                     rmsnorm(v + (size_t)kvh * D, NULL, vd + (size_t)kvh * D, D, c->eps);
             }
-        } else if (f->s->kv_eb == 2) {
+        } else if (f->session->kv_eb == 2) {
             uint16_t *vd = (uint16_t *)vc_buf + (size_t)slot * kvd;
             size_t i = 0;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -49,11 +49,11 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         }
     }
 
-    const double *ifreq = f->ifreq_override ? f->ifreq_override : (c->window[f->layer] ? f->e->inv_freq_swa : f->e->inv_freq);
+    const double *ifreq = f->ifreq_override ? f->ifreq_override : (c->window[f->layer] ? f->engine->inv_freq_swa : f->engine->inv_freq);
     float cs[LFM_MAX_HEAD_DIM / 2], sn[LFM_MAX_HEAD_DIM / 2];
     int rope_base = p, image_row = 0, image_col = 0;
-    if (f->s && f->s->image_width && p >= f->s->image_start) {
-        const int start = f->s->image_start, width = f->s->image_width, height = f->s->image_height;
+    if (f->session && f->session->image_width && p >= f->session->image_start) {
+        const int start = f->session->image_start, width = f->session->image_width, height = f->session->image_height;
         const int i = p - start;
         if (i < width * height) {
             rope_base = start;
@@ -92,7 +92,7 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         }
     }
     if (!f->kv_readonly) {
-        if (f->s->kv_eb == 2) {
+        if (f->session->kv_eb == 2) {
             uint16_t *kd = (uint16_t *)kc_buf + (size_t)slot * kvd;
             size_t i = 0;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -148,9 +148,9 @@ static inline float exp_fast1(float x) {
 static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                             int tb, int bt, int kp_lo, int kp_hi, const float *q_all, float scale,
                             float m_out[][4], float l_out[][4], float acc_out[][4][LFM_MAX_HEAD_DIM], int has_out[]) {
-    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), kv_eb = f->s->kv_eb;
-    const void *kc = f->kc_override ? f->kc_override : f->s->kc[a];
-    const void *vc = f->vc_override ? f->vc_override : f->s->vc[a];
+    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = f->session->kv_eb;
+    const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
+    const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
     const int clen = kp_hi - kp_lo;
     int vlen[ATTN_BT];
     const float *qp[ATTN_BT][4];
@@ -452,8 +452,8 @@ static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const 
 }
 
 typedef struct {
-    lfm_fwd_ctx *f; const float *q, *gate; float *out;
-    int a, win, cap_a, gpk, NG, n_chunks, n_tb, ld_gate, kv_start, chunk_sz;
+    lfm_fwd_ctx *fwd; const float *query, *gate; float *out;
+    int attn_idx, win, cap_a, gpk, n_groups, n_chunks, n_tb, ld_gate, kv_start, chunk_sz;
     float scale;
 } attn_job_ctx;
 
@@ -461,9 +461,9 @@ typedef struct {
 static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                                 int kp_lo, int kp_hi, const float *q_all, float scale,
                                 float m_out[4], float l_out[4], float acc_out[4][LFM_MAX_HEAD_DIM], int *has_out) {
-    const int KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), kv_eb = f->s->kv_eb;
-    const void *kc = f->kc_override ? f->kc_override : f->s->kc[a];
-    const void *vc = f->vc_override ? f->vc_override : f->s->vc[a];
+    const int KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = f->session->kv_eb;
+    const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
+    const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
     const int clen = kp_hi - kp_lo;
     int lim = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
     if (lim > kp_hi) lim = kp_hi;
@@ -633,13 +633,13 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
 /* Mode 1: TG long-context Flash-Decoding across (hg, chunk) on all fast cores */
 static void attn_tg_decode_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->f;
-    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV;
+    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
-    const int stride_p = D + 2, total = j->NG * j->n_chunks;
+    const int stride_p = D + 2, total = j->n_groups * j->n_chunks;
     int lo, hi;
-    while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
-        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) break;
+    while (pool_next(f->engine->pool, total, 1, &lo, &hi)) {
+        if (f->session && f->session->abort_flag && *f->session->abort_flag >= 2) break;
         for (int idx = lo; idx < hi; idx++) {
             const int hg = idx / j->n_chunks, ch = idx % j->n_chunks;
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
@@ -647,9 +647,9 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
             const int kp_lo = j->kv_start + ch * j->chunk_sz;
             const int kp_hi = kp_lo + j->chunk_sz < kv_end ? kp_lo + j->chunk_sz : kv_end;
             float mc[4], lc[4], acc_c[4][LFM_MAX_HEAD_DIM]; int has = 0;
-            attn_chunk_tile_tg1(f, j->a, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->q, j->scale, mc, lc, acc_c, &has);
+            attn_chunk_tile_tg1(f, j->attn_idx, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->query, j->scale, mc, lc, acc_c, &has);
             for (int r = 0; r < nh; r++) {
-                float *dst = f->s->attn_part + ((size_t)ch * H + h0 + r) * stride_p;
+                float *dst = f->session->attn_part + ((size_t)ch * H + h0 + r) * stride_p;
                 dst[0] = mc[r]; dst[1] = lc[r];
                 memcpy(dst + 2, acc_c[r], sizeof(float) * (size_t)D);
             }
@@ -660,12 +660,12 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
 /* Mode 2: PP global attention tiled across [ATTN_BT tokens x 4 GQA heads] per KV pass */
 static void attn_pp_global_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->f;
-    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV, n = f->n;
-    const int total = j->n_tb * j->NG;
+    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV, n = f->n_tok;
+    const int total = j->n_tb * j->n_groups;
     int lo, hi;
-    while (pool_next(f->e->pool, total, 1, &lo, &hi)) {
-        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) break;
+    while (pool_next(f->engine->pool, total, 1, &lo, &hi)) {
+        if (f->session && f->session->abort_flag && *f->session->abort_flag >= 2) break;
         for (int idx = lo; idx < hi; idx++) {
             const int tb = (idx % j->n_tb) * ATTN_BT, hg = idx / j->n_tb;
             const int bt = n - tb < ATTN_BT ? n - tb : ATTN_BT;
@@ -679,7 +679,7 @@ static void attn_pp_global_job(void *c, int tid, int nth) {
             for (int ch = 0; ch < nch; ch++) {
                 const int kp_lo = ch * LFM_KV_CHUNK;
                 const int kp_hi = kp_lo + LFM_KV_CHUNK < p_max + 1 ? kp_lo + LFM_KV_CHUNK : p_max + 1;
-                attn_chunk_tile(f, j->a, 0, j->cap_a, kvh, h0, nh, tb, bt, kp_lo, kp_hi, j->q, j->scale, m_c, l_c, acc_c, has);
+                attn_chunk_tile(f, j->attn_idx, 0, j->cap_a, kvh, h0, nh, tb, bt, kp_lo, kp_hi, j->query, j->scale, m_c, l_c, acc_c, has);
                 for (int u = 0; u < bt; u++)
                     if (has[u]) attn_merge_4h(nh, D, m_tot[u], l_tot[u], acc_tot[u], m_c[u], l_c[u], acc_c[u], &init[u]);
             }
@@ -692,12 +692,12 @@ static void attn_pp_global_job(void *c, int tid, int nth) {
 /* Mode 3: SWA layers (all n) & short global TG (n == 1, n_chunks == 1), ordered hg-outer for L1/L2 reuse */
 static void attn_local_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->f;
-    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV, n = f->n;
-    const int total = j->NG * n, grain = n > 1 ? 8 : 1;
+    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV, n = f->n_tok;
+    const int total = j->n_groups * n, grain = n > 1 ? 8 : 1;
     int lo, hi;
-    while (pool_next(f->e->pool, total, grain, &lo, &hi)) {
-        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) break;
+    while (pool_next(f->engine->pool, total, grain, &lo, &hi)) {
+        if (f->session && f->session->abort_flag && *f->session->abort_flag >= 2) break;
         for (int idx = lo; idx < hi; idx++) {
             const int hg = idx / n, t = idx % n;
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
@@ -713,7 +713,7 @@ static void attn_local_job(void *c, int tid, int nth) {
                 for (int ch = 0; ch < nch; ch++) {
                     const int kp_lo = start + ch * LFM_KV_CHUNK;
                     const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
-                    attn_chunk_tile_tg1(f, j->a, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->q, j->scale, mc, lc, acc_c, &has);
+                    attn_chunk_tile_tg1(f, j->attn_idx, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->query, j->scale, mc, lc, acc_c, &has);
                     if (has) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, mc, lc, acc_c, &init);
                 }
             } else {
@@ -722,7 +722,7 @@ static void attn_local_job(void *c, int tid, int nth) {
                 for (int ch = 0; ch < nch; ch++) {
                     const int kp_lo = start + ch * LFM_KV_CHUNK;
                     const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
-                    attn_chunk_tile(f, j->a, j->win, j->cap_a, kvh, h0, nh, t, 1, kp_lo, kp_hi, j->q, j->scale, m_c, l_c, acc_c, has);
+                    attn_chunk_tile(f, j->attn_idx, j->win, j->cap_a, kvh, h0, nh, t, 1, kp_lo, kp_hi, j->query, j->scale, m_c, l_c, acc_c, has);
                     if (has[0]) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, m_c[0], l_c[0], acc_c[0], &init);
                 }
             }
@@ -733,11 +733,11 @@ static void attn_local_job(void *c, int tid, int nth) {
 
 static void attn_tg_reduce_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->f;
-    const int H = f->c->n_head, KV = lfm_layer_kv_head(f->c, f->layer), D = lfm_layer_head_dim(f->c, f->layer), grp = H / KV;
+    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
     const int stride_p = D + 2;
     int lo, hi;
-    while (pool_next(f->e->pool, j->NG, 1, &lo, &hi)) {
+    while (pool_next(f->engine->pool, j->n_groups, 1, &lo, &hi)) {
         for (int hg = lo; hg < hi; hg++) {
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
             const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
@@ -745,7 +745,7 @@ static void attn_tg_reduce_job(void *c, int tid, int nth) {
             int init = 0;
             for (int ch = 0; ch < j->n_chunks; ch++) {
                 for (int r = 0; r < nh; r++) {
-                    const float *src = f->s->attn_part + ((size_t)ch * H + h0 + r) * stride_p;
+                    const float *src = f->session->attn_part + ((size_t)ch * H + h0 + r) * stride_p;
                     m_c[r] = src[0]; l_c[r] = src[1];
                     memcpy(acc_c[r], src + 2, sizeof(float) * (size_t)D);
                 }
@@ -757,43 +757,43 @@ static void attn_tg_reduce_job(void *c, int tid, int nth) {
 }
 
 void ops_attention_ex(lfm_fwd_ctx *f, const float *q, const float *gate, int ld_gate, float *out) {
-    const lfm_config *cf = f->c;
+    const lfm_config *cf = f->cfg;
     const int H = cf->n_head, KV = lfm_layer_kv_head(cf, f->layer), D = lfm_layer_head_dim(cf, f->layer), grp = H / KV;
-    const int a = f->kc_override ? 0 : f->s->attn_idx[f->layer], win = cf->window[f->layer];
-    const int cap_a = f->kc_override ? f->kv_cap_override : f->s->cap_a[a];
+    const int a = f->kc_override ? 0 : f->session->attn_idx[f->layer], win = cf->window[f->layer];
+    const int cap_a = f->kc_override ? f->kv_cap_override : f->session->cap_a[a];
     const int gpk = (grp + 3) / 4, NG = KV * gpk;
     const float scale = cf->attn_scale > 0.0f ? cf->attn_scale : 1.0f / sqrtf((float)D);
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
     const int kv_start = (win && kv_end > win) ? kv_end - win : 0;
     attn_job_ctx j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, LFM_KV_CHUNK, scale };
     if (f->kv_limit > 0 && kv_end <= 0) {
-        memset(out, 0, sizeof(float) * (size_t)f->n * H * D);
+        memset(out, 0, sizeof(float) * (size_t)f->n_tok * H * D);
         return;
     }
-    if (f->n == 1) {
+    if (f->n_tok == 1) {
         const int kv_len = kv_end - kv_start;
-        int chunk_sz = (NG < pool_size(f->e->pool) && D >= 256) ? LFM_KV_MIN_CHUNK : LFM_KV_CHUNK;
+        int chunk_sz = (NG < pool_size(f->engine->pool) && D >= 256) ? LFM_KV_MIN_CHUNK : LFM_KV_CHUNK;
         int nch = (kv_len + chunk_sz - 1) / chunk_sz;
-        if (nch > f->s->max_chunks) {
+        if (nch > f->session->max_chunks) {
             chunk_sz = LFM_KV_CHUNK;
             nch = (kv_len + chunk_sz - 1) / chunk_sz;
         }
         j.chunk_sz = chunk_sz;
-        if (nch > 1 && pool_size(f->e->pool) > 1) {
+        if (nch > 1 && pool_size(f->engine->pool) > 1) {
             j.n_chunks = nch;
-            pool_run(f->e->pool, attn_tg_decode_job, &j);
-            pool_run(f->e->pool, attn_tg_reduce_job, &j);
+            pool_run(f->engine->pool, attn_tg_decode_job, &j);
+            pool_run(f->engine->pool, attn_tg_reduce_job, &j);
             return;
         }
     }
-    if (win == 0 && f->n > 1) {
-        j.n_tb = (f->n + ATTN_BT - 1) / ATTN_BT;
-        pool_run(f->e->pool, attn_pp_global_job, &j);
+    if (win == 0 && f->n_tok > 1) {
+        j.n_tb = (f->n_tok + ATTN_BT - 1) / ATTN_BT;
+        pool_run(f->engine->pool, attn_pp_global_job, &j);
         return;
     }
-    pool_run(f->e->pool, attn_local_job, &j);
+    pool_run(f->engine->pool, attn_local_job, &j);
 }
 
 void ops_attention(lfm_fwd_ctx *f, const float *q, const float *gate, float *out) {
-    ops_attention_ex(f, q, gate, f->c->n_head, out);
+    ops_attention_ex(f, q, gate, f->cfg->n_head, out);
 }

@@ -742,7 +742,7 @@ static int cmd_run(lfm_model *m, const lfm_cli_opts *o) {
     int is_light = (o->display_spec && is_tty) ? streamer_detect_light_theme() : 0;
     run_gen_ctx rctx = { tk, o->display_spec, is_tty, is_light };
     lfm_gen_cfg gcfg = {
-        .s = s, .tk = tk, .sp = &sp, .lg = lg, .V = V,
+        .session = s, .tok = tk, .sampler = &sp, .logits = lg, .vocab_size = V,
         .max_tokens = o->n_predict,
         .stop_on_eos = 1,
         .ngram_on = o->ngram,

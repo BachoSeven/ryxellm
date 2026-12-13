@@ -137,13 +137,13 @@ void lfm_repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, uint
 
 void lfm_repack_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    rp_ctx *rc = c;
+    repack_ctx *rc = c;
     int lo, hi;
-    while (pool_next_guided(rc->p, rc->total_groups, 64, 8, &lo, &hi)) {
+    while (pool_next_guided(rc->pool, rc->total_groups, 64, 8, &lo, &hi)) {
         int base = 0, ei = 0;
         for (int g = lo; g < hi;) {
             while (g >= base + rc->ent[ei].groups) { base += rc->ent[ei].groups; ei++; }
-            const rp_entry *e = &rc->ent[ei];
+            const repack_entry *e = &rc->ent[ei];
             const qmat *qm = e->qm;
             int g0 = g - base, take = e->groups - g0;
             if (hi - g < take) take = hi - g;
@@ -164,7 +164,7 @@ void lfm_repack_job(void *c, int tid, int nt) {
     }
 }
 
-void lfm_qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f16_p, rp_entry *ent, int *n_ent, int *tot_grp) {
+void lfm_qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f16_p, repack_entry *ent, int *n_ent, int *tot_grp) {
     if (!qm->w) return;
     int nb = qm->in / QK, groups = (qm->out + 7) / 8;
     int f16_groups = ((qm->out + 127) / 128) * 16;
@@ -172,7 +172,7 @@ void lfm_qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f
     qmat_rp_strides(qm, &qs_g, &d_g, NULL);
     qm->qs = *qs_p; qm->d = *d_p;
     qm->fp16_b = (qm->type != GT_PTQ1_0 && f16_p && *f16_p) ? *f16_p : NULL;
-    ent[*n_ent] = (rp_entry){ qm, *qs_p, *d_p, (uint32_t *)qm->fp16_b, groups };
+    ent[*n_ent] = (repack_entry){ qm, *qs_p, *d_p, (uint32_t *)qm->fp16_b, groups };
     (*n_ent)++;
     *tot_grp += groups;
     *qs_p += (size_t)groups * qs_g;
@@ -209,7 +209,7 @@ void lfm_repack_exp_one(const qexps *qe, int e_id) {
 
 void lfm_repack_exp_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    rp_exp_ctx *rc = c;
+    repack_expert_ctx *rc = c;
     const int chunk = 8;
     for (;;) {
         int t0 = atomic_fetch_add_explicit(&rc->next_task, chunk, memory_order_relaxed);
@@ -346,7 +346,7 @@ static int mtp_repack_mats(lfm_mtp *mtp, const gguf_file *g, const void *keep_em
     mtp->repack_bytes = alloc_b;
     mtp->repack_is_gpu = is_gpu;
 
-    rp_entry *ent = malloc(sizeof(rp_entry) * (size_t)(n_mats + 1));
+    repack_entry *ent = malloc(sizeof(repack_entry) * (size_t)(n_mats + 1));
     if (!ent) return 1;
     int n_ent = 0, tot_grp = 0;
     uint8_t *qs_cur = (uint8_t *)slab;
@@ -356,7 +356,7 @@ static int mtp_repack_mats(lfm_mtp *mtp, const gguf_file *g, const void *keep_em
     int rth = tot_grp >= 8192 ? pool_default_threads() : 1;
     pool *rp = pool_create(rth, 0);
     if (rp) {
-        rp_ctx rc = { ent, n_ent, tot_grp, rp, 0, 0, NULL, NULL };
+        repack_ctx rc = { ent, n_ent, tot_grp, rp, 0, 0, NULL, NULL };
         pool_run(rp, lfm_repack_job, &rc);
         pool_destroy(rp);
     } else {

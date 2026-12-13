@@ -160,11 +160,11 @@ static inline float gelu_tanh(float v) {
 }
 
 static inline int gpu_pipeline_active(lfm_fwd_ctx *f) {
-    if (f->s && f->s->image_width) return 0;
-    lfm_engine *e = f->e;
-    const lfm_config *c = f->c;
+    if (f->session && f->session->image_width) return 0;
+    lfm_engine *e = f->engine;
+    const lfm_config *c = f->cfg;
     return !fw_had_block(f) && !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
-           (e->gpu_mode == 2 || f->n >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
+           (e->gpu_mode == 2 || f->n_tok >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
            e->gpu_mode >= 1;
 }
 

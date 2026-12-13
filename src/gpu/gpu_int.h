@@ -82,8 +82,8 @@ typedef struct {
     pfn_zeEventQueryStatus EventQueryStatus;
     ze_result_t (*EventQueryKernelTimestamp)(ze_event_handle_t, ze_kernel_timestamp_result_t *);
     pfn_zeCommandListAppendSignalEvent CommandListAppendSignalEvent;
-} lfm_gpu_ze_t;
-extern lfm_gpu_ze_t g_ze;
+} lfm_gpu_ze;
+extern lfm_gpu_ze g_ze;
 
 
 enum { MOD_STD = 0, MOD_FAST = 1 };
