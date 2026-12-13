@@ -226,7 +226,7 @@ static void test_exec_glob(void) {
     CHECK(strstr(out, "src/core/quant.h") != NULL);
 
     /* VCS ignore test: test binaries in tests/ are git-ignored */
-    make_tc3(&tc, "glob_files", "pattern", "test_*", "path", "tests", NULL, NULL);
+    make_tc3(&tc, "glob_files", "pattern", "test_*", "path", "tests", "limit", "100");
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(strstr(out, "tests/test_tools.c") != NULL);

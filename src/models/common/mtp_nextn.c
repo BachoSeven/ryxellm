@@ -13,7 +13,7 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
     const lfm_model *m = s->engine->model;
     const lfm_mtp *mtp = &m->mtp;
     if (!lfm_mtp_is_nextn(m)) return 0;
-    const int eb = s->kv_eb ? s->kv_eb : mtp_want_kv_eb(s->engine);
+    const int eb = (s->kv_eb == 2 || s->kv_eb == 4) ? s->kv_eb : mtp_want_kv_eb(s->engine);
     const int need_idx = (mtp->kind == LFM_MTP_QWEN4EXP_NEXTN && m->cfg.indexer_kpool > 0);
     if (need <= s->mtp_cap && s->mtp_kc && s->mtp_vc && eb == s->kv_eb &&
         (!need_idx || (s->mtp_idx_k_raw && s->mtp_idx_k_pool)))

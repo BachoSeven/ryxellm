@@ -3,6 +3,7 @@
 
 #define _GNU_SOURCE
 #include "serve.h"
+#include "kv_cache.h"
 #include "arch_profile.h"
 #include "chat_fmt.h"
 #include "gen_stream.h"
@@ -132,6 +133,7 @@ struct lfm_server {
     int32_t          think_end_ids[8];
     int              n_think_end;
     cached_prefix    cache[MAX_CACHED_CKPTS];
+    lfm_kv_cache    *disk_cache;
     int              mtp_on;
     int              dspark_on;
     lfm_dspark_model *dspark_model;
