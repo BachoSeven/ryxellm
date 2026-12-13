@@ -1289,6 +1289,28 @@ done:
     return result;
 }
 
+typedef struct {
+    const lfm_tok *tk;
+    int display_spec;
+    int is_tty;
+    int is_light;
+} run_gen_ctx;
+
+static int run_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
+    if (ev->kind != LFM_GEN_EV_TOKEN) return LFM_GEN_CONT;
+    const run_gen_ctx *rc = (const run_gen_ctx *)ctx;
+    if (rc->tk) {
+        if (lfm_tok_is_eos(rc->tk, ev->u.tok.id)) return LFM_GEN_STOP_EOS_ACT;
+        spec_src_t src = (ev->u.tok.spec_src == LFM_GEN_SRC_NGRAM) ? SPEC_SRC_NGRAM
+                       : (ev->u.tok.spec_src != LFM_GEN_SRC_NONE ? SPEC_SRC_MTP : SPEC_SRC_NONE);
+        run_emit_tok(ev->u.tok.piece, ev->u.tok.piece_len, src, rc->display_spec, rc->is_tty, rc->is_light);
+    } else {
+        printf(" %d", ev->u.tok.id);
+    }
+    fflush(stdout);
+    return LFM_GEN_CONT;
+}
+
 static int cmd_run(lfm_model *m, const opts *o) {
     lfm_tok *tk = o->prompt ? lfm_tok_new(&m->gguf) : NULL;
     int32_t *ids = NULL; int n = -1;
@@ -1388,11 +1410,6 @@ static int cmd_run(lfm_model *m, const opts *o) {
     double t1 = now();
     if (rc) { fprintf(stderr, "forward failed (%d): token id out of range?\n", rc); return 1; }
     if (!tk) printf("generated:");
-    int gen = 0;
-    int spec_draft = 0, spec_accept = 0;
-    int mtp_draft = 0, mtp_accept = 0;
-    int32_t *hist = NULL;
-    int hist_len = 0;
     float *spec_lg = NULL;
     float *conv_snaps = NULL;
     size_t conv_bytes = 0;
@@ -1408,140 +1425,39 @@ static int cmd_run(lfm_model *m, const opts *o) {
     lfm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
 
-    if (o->ngram) {
-        int cap_hist = n + o->n + 32;
-        hist = malloc(sizeof(int32_t) * (size_t)cap_hist);
-        if (hist && ids && n > 0) {
-            memcpy(hist, ids, sizeof(int32_t) * (size_t)n);
-            hist_len = n;
-        }
-    }
     if (o->ngram || mtp_on || dspark_on) {
         ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
     }
 
     int is_tty = isatty(STDOUT_FILENO);
     int is_light = (o->display_spec && is_tty) ? streamer_detect_light_theme() : 0;
-    int have_next_tok = 0;
-    int32_t next_tok = 0;
-    while (gen < o->n) {
-        int32_t tok = have_next_tok ? next_tok : lfm_sample(&sp, lg, V);
-        have_next_tok = 0;
-        if (tk) {
-            if (lfm_tok_is_eos(tk, tok)) { gen++; break; }
-            char buf[256];
-            int bl = lfm_tok_decode(tk, tok, 0, buf, sizeof buf);
-            run_emit_tok(buf, bl, SPEC_SRC_NONE, o->display_spec, is_tty, is_light);
-        } else {
-            printf(" %d", tok);
-        }
-        fflush(stdout);
-        gen++;
-        if (gen >= o->n) break;
-
-        if ((!o->ngram && !mtp_on && !dspark_on) || !spec_lg || !conv_snaps) {
-            if (lfm_forward(s, &tok, 1, lg)) break;
-            continue;
-        }
-
-        if (hist) hist[hist_len++] = tok;
-        int32_t drafts[16];
-        int K = 0, used_mtp = 0;
-        if (o->ngram && hist) {
-            K = lfm_prompt_lookup_draft(hist, hist_len, ngram, max_draft, drafts);
-        }
-        if (K <= 0 && dspark_on) {
-            int rem = o->n - gen;
-            int lim = max_mtp < rem ? max_mtp : rem;
-            K = lfm_dspark_draft(s, tok, lim, drafts);
-            if (K > 0) used_mtp = 1;
-        }
-        if (K <= 0 && mtp_on) {
-            int rem = o->n - gen;
-            int lim = max_mtp < rem ? max_mtp : rem;
-            float p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : lfm_mtp_auto_p_min(max_mtp);
-            K = lfm_mtp_draft(s, tok, lim, p_min, drafts);
-            used_mtp = 1;
-        }
-        if (K <= 0) {
-            if (lfm_forward(s, &tok, 1, lg)) break;
-            continue;
-        }
-
-        int rem = o->n - gen;
-        if (K > rem) K = rem;
-
-        int32_t batch[20];
-        batch[0] = tok;
-        for (int k = 0; k < K; k++) batch[k + 1] = drafts[k];
-        int batch_n = K + 1;
-        int pos_before = lfm_session_pos(s);
-
-        if (lfm_forward_spec(s, batch, batch_n, spec_lg, conv_snaps)) break;
-        if (used_mtp) mtp_draft += K;
-        else spec_draft += K;
-
-        int accepted = 0, hit_eos_spec = 0;
-        for (int i = 0; i < K; i++) {
-            float *cur_lg = spec_lg + (size_t)i * V;
-            int32_t pred = lfm_sample(&sp, cur_lg, V);
-            if (pred == drafts[i]) {
-                if (tk && lfm_tok_is_eos(tk, pred)) {
-                    accepted++;
-                    if (used_mtp) mtp_accept++;
-                    else spec_accept++;
-                    gen++;
-                    int last_idx = accepted;
-                    lfm_session_rollback(s, pos_before + last_idx,
-                                         conv_snaps + (size_t)(last_idx - 1) * (conv_bytes / sizeof(float)));
-                    lfm_mtp_on_accept(s, batch, last_idx);
-                    lfm_dspark_on_accept(s, last_idx);
-                    hit_eos_spec = 1;
-                    break;
-                }
-                accepted++;
-                if (used_mtp) mtp_accept++;
-                else spec_accept++;
-                if (hist) hist[hist_len++] = pred;
-                if (tk) {
-                    char buf[256];
-                    int bl = lfm_tok_decode(tk, pred, 0, buf, sizeof buf);
-                    spec_src_t src = used_mtp ? SPEC_SRC_MTP : SPEC_SRC_NGRAM;
-                    run_emit_tok(buf, bl, src, o->display_spec, is_tty, is_light);
-                } else {
-                    printf(" %d", pred);
-                }
-                fflush(stdout);
-                gen++;
-                if (gen >= o->n) {
-                    lfm_session_rollback(s, pos_before + accepted + 1,
-                                         conv_snaps + (size_t)accepted * (conv_bytes / sizeof(float)));
-                    lfm_mtp_on_accept(s, batch, accepted + 1);
-                    lfm_dspark_on_accept(s, accepted + 1);
-                    hit_eos_spec = 1;
-                    break;
-                }
-            } else {
-                int last_idx = accepted;
-                lfm_session_rollback(s, pos_before + last_idx + 1,
-                                     conv_snaps + (size_t)last_idx * (conv_bytes / sizeof(float)));
-                lfm_mtp_on_accept(s, batch, last_idx + 1);
-                lfm_dspark_on_accept(s, last_idx + 1);
-                next_tok = pred;
-                have_next_tok = 1;
-                break;
-            }
-        }
-        if (hit_eos_spec) {
-            if (gen >= o->n || (tk && lfm_tok_is_eos(tk, drafts[accepted - 1]))) break;
-        }
-        if (accepted == K && !hit_eos_spec) {
-            lfm_mtp_on_accept(s, batch, K + 1);
-            lfm_dspark_on_accept(s, K + 1);
-            next_tok = lfm_sample(&sp, spec_lg + (size_t)K * V, V);
-            have_next_tok = 1;
-        }
-    }
+    run_gen_ctx rctx = { tk, o->display_spec, is_tty, is_light };
+    lfm_gen_cfg gcfg = {
+        .s = s, .tk = tk, .sp = &sp, .lg = lg, .V = V,
+        .max_tokens = o->n,
+        .stop_on_eos = 1,
+        .ngram_on = o->ngram,
+        .ngram_n = o->ngram_n,
+        .ngram_draft = o->ngram_draft,
+        .mtp_on = mtp_on,
+        .dspark_on = dspark_on,
+        .max_mtp = max_mtp,
+        .mtp_p_min = o->mtp_p_min,
+        .spec_lg = spec_lg,
+        .conv_snaps = conv_snaps,
+        .conv_bytes = conv_bytes,
+        .init_hist = ids,
+        .init_hist_len = n,
+        .on_ev = run_gen_ev_cb,
+        .ctx = &rctx,
+    };
+    lfm_gen_runner runner;
+    lfm_gen_runner_init(&runner, &gcfg);
+    lfm_gen_runner_run(&runner);
+    int gen = runner.gen;
+    int spec_draft = runner.spec_draft, spec_accept = runner.spec_accept;
+    int mtp_draft = runner.mtp_draft, mtp_accept = runner.mtp_accept;
+    lfm_gen_runner_free(&runner);
     double t2 = now();
     char spec_str[128] = { 0 };
     int slen = 0;
@@ -1565,7 +1481,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
             lfm_engine_kernel(e), lfm_engine_threads(e), spec_str);
     if (o->profile) lfm_engine_print_profile(e, stderr);
     if (moe_fp && moe_fp != stderr) fclose(moe_fp);
-    free(hist); free(spec_lg); free(conv_snaps);
+    free(spec_lg); free(conv_snaps);
     free(lg); free(ids); lfm_tok_free(tk); lfm_session_free(s); lfm_dspark_free(dspark_m); lfm_engine_free(e);
     return 0;
 }

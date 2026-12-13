@@ -3,6 +3,7 @@
 #define LFMX_STREAMER_H
 
 #define _GNU_SOURCE
+#include "gen_stream.h"
 #include "tools.h"
 #include <ctype.h>
 #include <poll.h>
@@ -177,6 +178,7 @@ typedef struct {
     int md_cur_rows;         /* visual rows emitted on active md_tail[1] so far */
     int md_replay;           /* 1 during temporary tail replay */
     raw_tool_state raw_tool; /* streaming overlay state for --raw tool calls */
+    lfm_stream_parser parser; /* pure tag/UTF-8 stream parser */
 } chat_streamer;
 
 const char *streamer_think_open(const chat_streamer *st);
