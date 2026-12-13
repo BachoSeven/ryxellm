@@ -97,7 +97,7 @@ static int is_think_cli_val(const char *s) {
     return 1;
 }
 
-static void apply_think_cli_val(opts *o, const char *v) {
+static void apply_think_cli_val(lfm_cli_opts *o, const char *v) {
     if (!v || !*v) return;
     if (!strcasecmp(v, "off") || !strcasecmp(v, "none") || !strcasecmp(v, "false") || !strcmp(v, "0") || !strcmp(v, "0%")) {
         o->think = 0;
@@ -186,7 +186,7 @@ typedef struct {
     const char    *help;
 } cli_opt_def;
 
-static int apply_custom_opt(opts *o, int id, int neg, const char *v, int *idx, int argc, char **argv) {
+static int apply_custom_opt(lfm_cli_opts *o, int id, int neg, const char *v, int *idx, int argc, char **argv) {
     switch (id) {
     case CUST_PROMPT:
         o->prompt = v;
@@ -208,7 +208,7 @@ static int apply_custom_opt(opts *o, int id, int neg, const char *v, int *idx, i
         return 0;
     }
     case CUST_MAX_TOKENS:
-        o->n = atoi(v); o->has_n = 1; return 0;
+        o->n_predict = atoi(v); o->has_n = 1; return 0;
     case CUST_TEMP:
         if (!strcasecmp(v, "inherit")) { o->has_temp = 0; o->temp = -1.0f; }
         else if (!strcasecmp(v, "off")) { o->has_temp = 1; o->temp = 0.0f; }
@@ -335,24 +335,24 @@ static int apply_custom_opt(opts *o, int id, int neg, const char *v, int *idx, i
 
 static const cli_opt_def g_cli_opts[] = {
     /* OCR Options */
-    { "dir",              "d", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR, SEC_OCR, offsetof(opts, ocr_dir), 0, NULL, "Save Markdown and separate PNGs in image-stem directory" },
-    { "output-md",        "O", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR, SEC_OCR, offsetof(opts, ocr_output_md), 0, NULL, "Also save Markdown with embedded PNGs beside the image" },
+    { "dir",              "d", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR, SEC_OCR, offsetof(lfm_cli_opts, ocr_dir), 0, NULL, "Save Markdown and separate PNGs in image-stem directory" },
+    { "output-md",        "O", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR, SEC_OCR, offsetof(lfm_cli_opts, ocr_output_md), 0, NULL, "Also save Markdown with embedded PNGs beside the image" },
 
     /* Prompt & Task Options */
     { "prompt",           "p", {NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_LOGITS | CMD_DEBUG_TPS, SEC_PROMPT, 0, CUST_PROMPT, "TEXT", "Input prompt string (repeatable in debug tps)" },
-    { "prompt-file",      NULL,{NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_PROMPT, offsetof(opts, prompt_file), 0, "FILE", "Read input prompt UTF-8 text from FILE" },
-    { "ids",              NULL,{NULL, NULL},            OPT_STR,    0, CMD_RUN | CMD_LOGITS | CMD_DEBUG_TPS, SEC_PROMPT, offsetof(opts, ids), 0, "1,2,3", "Input raw comma-separated token IDs (bypasses BPE)" },
-    { "ids-file",         NULL,{NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_PROMPT, offsetof(opts, ids_file), 0, "FILE", "Read whitespace/comma-separated token IDs from FILE" },
-    { "mmproj",           NULL,{NULL, NULL},            OPT_STR,    0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_PROMPT, offsetof(opts, mmproj), 0, "FILE", "Vision encoder GGUF (auto-detected next to MODEL if omitted)" },
+    { "prompt-file",      NULL,{NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_PROMPT, offsetof(lfm_cli_opts, prompt_file), 0, "FILE", "Read input prompt UTF-8 text from FILE" },
+    { "ids",              NULL,{NULL, NULL},            OPT_STR,    0, CMD_RUN | CMD_LOGITS | CMD_DEBUG_TPS, SEC_PROMPT, offsetof(lfm_cli_opts, ids), 0, "1,2,3", "Input raw comma-separated token IDs (bypasses BPE)" },
+    { "ids-file",         NULL,{NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_PROMPT, offsetof(lfm_cli_opts, ids_file), 0, "FILE", "Read whitespace/comma-separated token IDs from FILE" },
+    { "mmproj",           NULL,{NULL, NULL},            OPT_STR,    0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_PROMPT, offsetof(lfm_cli_opts, mmproj), 0, "FILE", "Vision encoder GGUF (auto-detected next to MODEL if omitted)" },
     { "image",            NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_CHAT, SEC_PROMPT, 0, CUST_IMAGE, "FILE", "Attach image file (repeatable in run/chat)" },
     { "image-max-size",   NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_PROMPT, 0, CUST_IMAGE_MAX_SIZE, "N|none", "Resize images to fit NxN preserving ratio (default: 512, ocr: 2048)" },
     { "max-tokens",       "n", {NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_SERVE | CMD_DEBUG_TPS, SEC_PROMPT, 0, CUST_MAX_TOKENS, "TOKENS", "Max tokens to generate (default: 32, ocr: 4096, serve/tps: 0)" },
-    { "max-pos",          NULL,{NULL, NULL},            OPT_INT,    OPT_F_NO_CLEARS, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(opts, max_pos), 0, "TOKENS", "Stop once KV position reaches TOKENS; 0 = disabled" },
-    { "min-think",        NULL,{NULL, NULL},            OPT_INT,    OPT_F_NO_CLEARS, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(opts, min_think), 0, "TOKENS", "Minimum <think> tokens before </think> or EOS (default: 0)" },
-    { "header",           NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(opts, header), 0, NULL, "Print CSV header row on stdout (default: --header)" },
+    { "max-pos",          NULL,{NULL, NULL},            OPT_INT,    OPT_F_NO_CLEARS, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(lfm_cli_opts, max_pos), 0, "TOKENS", "Stop once KV position reaches TOKENS; 0 = disabled" },
+    { "min-think",        NULL,{NULL, NULL},            OPT_INT,    OPT_F_NO_CLEARS, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(lfm_cli_opts, min_think), 0, "TOKENS", "Minimum <think> tokens before </think> or EOS (default: 0)" },
+    { "header",           NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_DEBUG_TPS, SEC_PROMPT, offsetof(lfm_cli_opts, header), 0, NULL, "Print CSV header row on stdout (default: --header)" },
 
     /* Chat & Agentic Options */
-    { "system",           "s", {NULL, NULL},            OPT_STR,    0, CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_CHAT, offsetof(opts, system), 0, "TEXT", "Optional system prompt prepended to conversation" },
+    { "system",           "s", {NULL, NULL},            OPT_STR,    0, CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_CHAT, offsetof(lfm_cli_opts, system), 0, "TEXT", "Optional system prompt prepended to conversation" },
     { "tools",            NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_NO_CLEARS, CMD_CHAT | CMD_DEBUG_TPS, SEC_CHAT, 0, CUST_TOOLS, "MODES", "Enable tool calling: read, write, memtree (comma-separated)" },
     { "memtree-mode",     NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_CHAT | CMD_DEBUG_TPS, SEC_CHAT, 0, CUST_MEMTREE_MODE, "MODE", "Memory tree mode: normal, task, compact, explore (default: normal)" },
     { "memtree-max-ctx",  NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_NO_CLEARS, CMD_CHAT | CMD_DEBUG_TPS, SEC_CHAT, 0, CUST_MEMTREE_MAX_CTX, "N|Nk|off", "Force rewind compaction once context reaches N tokens (default: off)" },
@@ -360,66 +360,66 @@ static const cli_opt_def g_cli_opts[] = {
     { "think",            NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR | OPT_F_OPT_ARG, CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_CHAT, 0, CUST_THINK, "VAL", "Reasoning trace: off, on/unlimited, effort, or token budget N" },
     { "reasoning-effort", NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_CHAT, SEC_CHAT, 0, CUST_REASONING_EFFORT, "LEVEL", "Reasoning effort (off|minimal|low|medium|high|xhigh|max|0%..100%)" },
     { "reasoning-budget", NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_CHAT, SEC_CHAT, 0, CUST_REASONING_BUDGET, "N", "Max thinking tokens per reasoning block (-1 = unlimited, 0 = off)" },
-    { "raw",              NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR | CMD_CHAT | CMD_SERVE, SEC_CHAT, offsetof(opts, raw), 0, NULL, "Raw output without terminal rendering / <think> extraction" },
+    { "raw",              NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR | CMD_CHAT | CMD_SERVE, SEC_CHAT, offsetof(lfm_cli_opts, raw), 0, NULL, "Raw output without terminal rendering / <think> extraction" },
 
     /* Server Options */
-    { "host",             NULL,{NULL, NULL},            OPT_STR,    0, CMD_SERVE, SEC_SERVE, offsetof(opts, host), 0, "ADDR", "Bind address (default: 127.0.0.1)" },
-    { "port",             "P", {NULL, NULL},            OPT_INT,    0, CMD_SERVE, SEC_SERVE, offsetof(opts, port), 0, "PORT", "Listen TCP port (default: 8080)" },
-    { "model-name",       NULL,{"alias", NULL},         OPT_STR,    0, CMD_SERVE, SEC_SERVE, offsetof(opts, model_name), 0, "NAME", "Override served model ID (default: MODEL filename stem)" },
-    { "verbose",          "v", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_SERVE, SEC_SERVE, offsetof(opts, verbose), 0, NULL, "Detailed conversation sizes, speeds, and live progress" },
+    { "host",             NULL,{NULL, NULL},            OPT_STR,    0, CMD_SERVE, SEC_SERVE, offsetof(lfm_cli_opts, host), 0, "ADDR", "Bind address (default: 127.0.0.1)" },
+    { "port",             "P", {NULL, NULL},            OPT_INT,    0, CMD_SERVE, SEC_SERVE, offsetof(lfm_cli_opts, port), 0, "PORT", "Listen TCP port (default: 8080)" },
+    { "model-name",       NULL,{"alias", NULL},         OPT_STR,    0, CMD_SERVE, SEC_SERVE, offsetof(lfm_cli_opts, model_name), 0, "NAME", "Override served model ID (default: MODEL filename stem)" },
+    { "verbose",          "v", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_SERVE, SEC_SERVE, offsetof(lfm_cli_opts, verbose), 0, NULL, "Detailed conversation sizes, speeds, and live progress" },
 
     /* Benchmark Options */
-    { "pp",               NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(opts, pp), 0, "TOKENS", "Prompt tokens per prefill pass; 0 = skip (default: 128)" },
-    { "tg",               NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(opts, tg), 0, "TOKENS", "Generated tokens per decode pass; 0 = skip (default: 32)" },
-    { "depth",            NULL,{NULL, NULL},            OPT_STR,    0, CMD_BENCH, SEC_BENCH, offsetof(opts, depth), 0, "D1,D2", "Comma-separated prior KV cache depths (default: 0)" },
-    { "reps",             NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(opts, reps), 0, "N", "Repetitions per depth; reports median (default: 3)" },
+    { "pp",               NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(lfm_cli_opts, pp), 0, "TOKENS", "Prompt tokens per prefill pass; 0 = skip (default: 128)" },
+    { "tg",               NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(lfm_cli_opts, tg), 0, "TOKENS", "Generated tokens per decode pass; 0 = skip (default: 32)" },
+    { "depth",            NULL,{NULL, NULL},            OPT_STR,    0, CMD_BENCH, SEC_BENCH, offsetof(lfm_cli_opts, depth), 0, "D1,D2", "Comma-separated prior KV cache depths (default: 0)" },
+    { "reps",             NULL,{NULL, NULL},            OPT_INT,    0, CMD_BENCH, SEC_BENCH, offsetof(lfm_cli_opts, reps), 0, "N", "Repetitions per depth; reports median (default: 3)" },
 
     /* Logits Options */
-    { "dump-tokens",      NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_LOGITS, SEC_LOGITS, offsetof(opts, dump_tokens), 0, NULL, "Print token IDs as JSON and exit (default: --no-dump-tokens)" },
-    { "all-pos",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_LOGITS, SEC_LOGITS, offsetof(opts, all_pos), 0, NULL, "Dump logits for every prompt position (default: --all-pos)" },
-    { "gen",              NULL,{NULL, NULL},            OPT_INT,    0, CMD_LOGITS, SEC_LOGITS, offsetof(opts, gen), 0, "N", "Also run N greedy decode steps and dump their logits (default: 0)" },
-    { "out",              "o", {NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_LOGITS, offsetof(opts, out_path), 0, "FILE", "Output binary logits file (LFMXLOG1 format)" },
+    { "dump-tokens",      NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_LOGITS, SEC_LOGITS, offsetof(lfm_cli_opts, dump_tokens), 0, NULL, "Print token IDs as JSON and exit (default: --no-dump-tokens)" },
+    { "all-pos",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_LOGITS, SEC_LOGITS, offsetof(lfm_cli_opts, all_pos), 0, NULL, "Dump logits for every prompt position (default: --all-pos)" },
+    { "gen",              NULL,{NULL, NULL},            OPT_INT,    0, CMD_LOGITS, SEC_LOGITS, offsetof(lfm_cli_opts, gen), 0, "N", "Also run N greedy decode steps and dump their logits (default: 0)" },
+    { "out",              "o", {NULL, NULL},            OPT_STR,    0, CMD_LOGITS, SEC_LOGITS, offsetof(lfm_cli_opts, out_path), 0, "FILE", "Output binary logits file (LFMXLOG1 format)" },
 
     /* Sampling Options */
     { "temp",             NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, 0, CUST_TEMP, "inherit|off|FLOAT", "Sampling temperature; off/0 = greedy argmax (default: inherit)" },
-    { "top-k",            NULL,{"topk", NULL},          OPT_INT,    OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, topk), 0, "inherit|off|INT", "Top-K sampling cutoff; off/0 = disabled (default: inherit)" },
-    { "top-p",            NULL,{"topp", NULL},          OPT_FLOAT,  OPT_F_INHERIT_NEG1 | OPT_F_OFF_ONE,  CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, topp), 0, "inherit|off|FLOAT", "Top-P cumulative probability; off/1.0 = disabled (default: inherit)" },
-    { "min-p",            NULL,{"minp", NULL},          OPT_FLOAT,  OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, minp), 0, "inherit|off|FLOAT", "Min-P probability threshold; off/0.0 = disabled (default: inherit)" },
-    { "repeat-penalty",   NULL,{"repeat_penalty", "repeat-pen"}, OPT_FLOAT, OPT_F_INHERIT_NEG1 | OPT_F_OFF_ONE, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, repeat_penalty), 0, "inherit|off|FLOAT", "Repetition penalty; off/1.0 = disabled (default: inherit)" },
-    { "repeat-last-n",    NULL,{"repeat_last_n", "penalty-last-n"}, OPT_INT, OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, penalty_last_n), 0, "inherit|off|INT", "Window of recent tokens to penalize; off/0 = disabled (default: inherit)" },
-    { "seed",             NULL,{NULL, NULL},            OPT_U64,    0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(opts, seed), 0, "UINT64", "RNG seed for stochastic sampling (default: 1)" },
+    { "top-k",            NULL,{"topk", NULL},          OPT_INT,    OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(lfm_cli_opts, topk), 0, "inherit|off|INT", "Top-K sampling cutoff; off/0 = disabled (default: inherit)" },
+    { "top-p",            NULL,{"topp", NULL},          OPT_FLOAT,  OPT_F_INHERIT_NEG1 | OPT_F_OFF_ONE,  CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(lfm_cli_opts, topp), 0, "inherit|off|FLOAT", "Top-P cumulative probability; off/1.0 = disabled (default: inherit)" },
+    { "min-p",            NULL,{"minp", NULL},          OPT_FLOAT,  OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(lfm_cli_opts, minp), 0, "inherit|off|FLOAT", "Min-P probability threshold; off/0.0 = disabled (default: inherit)" },
+    { "repeat-penalty",   NULL,{"repeat_penalty", "repeat-pen"}, OPT_FLOAT, OPT_F_INHERIT_NEG1 | OPT_F_OFF_ONE, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(lfm_cli_opts, repeat_penalty), 0, "inherit|off|FLOAT", "Repetition penalty; off/1.0 = disabled (default: inherit)" },
+    { "repeat-last-n",    NULL,{"repeat_last_n", "penalty-last-n"}, OPT_INT, OPT_F_INHERIT_NEG1 | OPT_F_OFF_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(lfm_cli_opts, penalty_last_n), 0, "inherit|off|INT", "Window of recent tokens to penalize; off/0 = disabled (default: inherit)" },
+    { "seed",             NULL,{NULL, NULL},            OPT_U64,    0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DEBUG_TPS, SEC_SAMPLING, offsetof(lfm_cli_opts, seed), 0, "UINT64", "RNG seed for stochastic sampling (default: 1)" },
 
     /* Engine Options */
-    { "ctx",              NULL,{NULL, NULL},            OPT_INT,    OPT_F_INHERIT_NEG1, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, ctx), 0, "inherit|TOKENS", "Max context length (default: inherit)" },
-    { NULL,               "t", {NULL, NULL},            OPT_INT,    0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, threads), 0, "THREADS", "Worker thread count; 0 = auto fast cores (default: 0)" },
-    { "batch",            NULL,{"chunk-size", NULL},    OPT_INT,    OPT_F_AUTO_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, batch), 0, "TOKENS", "Prefill micro-batch chunk size; 0 = auto (default: 0)" },
-    { "pin",              NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, pin), 0, NULL, "Pin worker threads to logical CPUs (default: --pin)" },
+    { "ctx",              NULL,{NULL, NULL},            OPT_INT,    OPT_F_INHERIT_NEG1, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, ctx), 0, "inherit|TOKENS", "Max context length (default: inherit)" },
+    { NULL,               "t", {NULL, NULL},            OPT_INT,    0, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, threads), 0, "THREADS", "Worker thread count; 0 = auto fast cores (default: 0)" },
+    { "batch",            NULL,{"chunk-size", NULL},    OPT_INT,    OPT_F_AUTO_ZERO, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, batch), 0, "TOKENS", "Prefill micro-batch chunk size; 0 = auto (default: 0)" },
+    { "pin",              NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, pin), 0, NULL, "Pin worker threads to logical CPUs (default: --pin)" },
     { "cpu-list",         NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_NO_CLEARS, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_CPU_LIST, "LIST", "Pin workers to explicit CPU list/ranges (e.g. 0-5,6,10)" },
-    { "profile",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_SERVE | CMD_BENCH, SEC_ENGINE, offsetof(opts, profile), 0, NULL, "Print timing breakdown (default: --no-profile)" },
-    { "moe-trace",        NULL,{NULL, NULL},            OPT_STR,    OPT_F_NO_CLEARS, CMD_RUN, SEC_ENGINE, offsetof(opts, moe_trace), 0, "FILE", "Log per-token MoE experts/weights as TSV ('-' = stderr)" },
+    { "profile",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_SERVE | CMD_BENCH, SEC_ENGINE, offsetof(lfm_cli_opts, profile), 0, NULL, "Print timing breakdown (default: --no-profile)" },
+    { "moe-trace",        NULL,{NULL, NULL},            OPT_STR,    OPT_F_NO_CLEARS, CMD_RUN, SEC_ENGINE, offsetof(lfm_cli_opts, moe_trace), 0, "FILE", "Log per-token MoE experts/weights as TSV ('-' = stderr)" },
     { "gpu",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_GPU, NULL, "Enable Intel Level Zero XMX GPU acceleration (default: --gpu)" },
     { "gpu-min-n",        NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_GPU_MIN_N, "N", "Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)" },
-    { "gpu-head",         NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, gpu_head), 0, NULL, "Use experimental GPU output head (default: --no-gpu-head)" },
+    { "gpu-head",         NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, gpu_head), 0, NULL, "Use experimental GPU output head (default: --no-gpu-head)" },
     { "repack-exps",      NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR | OPT_F_OPT_ARG, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_REPACK_EXPS, "auto|off|core|all", "Pre-repack MoE expert weights into RAM/USM (default: auto)" },
-    { "kv-f16",           NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, kv_f16), 0, NULL, "Store attention KV cache in FP16 (default: --kv-f16)" },
-    { "fp16",             NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, fp16), 0, NULL, "Use unquantized float activations instead of Q8 (default: --no-fp16)" },
+    { "kv-f16",           NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, kv_f16), 0, NULL, "Store attention KV cache in FP16 (default: --kv-f16)" },
+    { "fp16",             NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, fp16), 0, NULL, "Use unquantized float activations instead of Q8 (default: --no-fp16)" },
     { "act-f16",          NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_ACT_F16, NULL, "Use GPU XMX FP16 activations with on-the-fly dequant (default: --act-f16)" },
     { "act-q8",           NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_ACT_Q8, NULL, "Use quantized INT8 Q8_0 GPU XMX DPAS activations (default: --no-act-q8)" },
-    { "act-f32",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(opts, act_f32), 0, NULL, "Use GPU XMX F32 (split-FP16) activations (default: --no-act-f32)" },
+    { "act-f32",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, act_f32), 0, NULL, "Use GPU XMX F32 (split-FP16) activations (default: --no-act-f32)" },
 
     /* Speculative Decoding Options */
     { "spec",             NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_SPEC, NULL, "Enable all speculative decoding (dspark -> mtp -> ngram)" },
-    { "ngram",            NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(opts, ngram), 0, NULL, "Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)" },
-    { "ngram-n",          NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(opts, ngram_n), 0, "INT", "N-gram length for prompt-lookup matching (default: 2*spec-draft, or 5)" },
-    { "ngram-draft",      NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(opts, ngram_draft), 0, "INT", "Max prompt-lookup draft tokens per step (default: 6)" },
+    { "ngram",            NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(lfm_cli_opts, ngram), 0, NULL, "Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)" },
+    { "ngram-n",          NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(lfm_cli_opts, ngram_n), 0, "INT", "N-gram length for prompt-lookup matching (default: 2*spec-draft, or 5)" },
+    { "ngram-draft",      NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(lfm_cli_opts, ngram_draft), 0, "INT", "Max prompt-lookup draft tokens per step (default: 6)" },
     { "mtp",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP, NULL, "Enable Multi-Token Prediction speculative decoding (default: --no-mtp)" },
     { "mtp-path",         NULL,{"mtp-file", NULL},      OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP_PATH, "FILE", "Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)" },
-    { "mtp-draft",        NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(opts, mtp_draft), 0, "INT", "Max MTP draft tokens; 0 = model default (default: 0)" },
-    { "mtp-p-min",        NULL,{NULL, NULL},            OPT_FLOAT,  0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(opts, mtp_p_min), 0, "FLOAT", "Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)" },
+    { "mtp-draft",        NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(lfm_cli_opts, mtp_draft), 0, "INT", "Max MTP draft tokens; 0 = model default (default: 0)" },
+    { "mtp-p-min",        NULL,{NULL, NULL},            OPT_FLOAT,  0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(lfm_cli_opts, mtp_p_min), 0, "FLOAT", "Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)" },
     { "dspark",           NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_DSPARK, NULL, "Enable DSpark speculative decoding (auto-discovers dspark-*.gguf)" },
     { "dspark-path",      NULL,{"dspark-file", NULL},   OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_DSPARK_PATH, "FILE", "Companion DSpark DFlash GGUF drafter (auto-detected if omitted)" },
-    { "dspark-draft",     NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(opts, dspark_draft), 0, "INT", "Max DSpark draft tokens; 0 = model default (default: 0)" },
-    { "display-spec",     NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(opts, display_spec), 0, NULL, "Highlight accepted speculative tokens (default: --no-display-spec)" },
+    { "dspark-draft",     NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(lfm_cli_opts, dspark_draft), 0, "INT", "Max DSpark draft tokens; 0 = model default (default: 0)" },
+    { "display-spec",     NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(lfm_cli_opts, display_spec), 0, NULL, "Highlight accepted speculative tokens (default: --no-display-spec)" },
 };
 
 static const char *section_title(cli_section_t sec, uint32_t cmd_mask) {
@@ -605,9 +605,9 @@ static const cli_opt_def *find_cli_opt(const char *opt, int *is_neg_out) {
     return NULL;
 }
 
-int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
-    *o = (opts){
-        .threads = 0, .ctx = -1, .n = 32, .has_n = 0, .min_think = 0, .header = 1,
+int parse_opts_from(int start_idx, int argc, char **argv, lfm_cli_opts *o) {
+    *o = (lfm_cli_opts){
+        .threads = 0, .ctx = -1, .n_predict = 32, .has_n = 0, .min_think = 0, .header = 1,
         .batch = 0, .pp = 128, .tg = 32, .reps = 3, .topk = -1, .pin = 1,
         .gpu = -1, .gpu_min_n = 0, .gpu_head = 0, .repack_exps = LFM_REPACK_EXPS_AUTO,
         .think = 1, .think_budget = -1, .think_effort = NULL, .raw = 0, .verbose = 0,
@@ -703,6 +703,6 @@ int parse_opts_from(int start_idx, int argc, char **argv, opts *o) {
     return 0;
 }
 
-int parse_opts(int argc, char **argv, opts *o) {
+int parse_opts(int argc, char **argv, lfm_cli_opts *o) {
     return parse_opts_from(2, argc, argv, o);
 }

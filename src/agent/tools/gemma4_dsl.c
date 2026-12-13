@@ -19,13 +19,13 @@ typedef struct {
     char  *buf;
     size_t len;
     size_t cap;
-} g4_jbuf;
+} gemma4_json_buf;
 
-static void g4_putc(g4_jbuf *b, char c) {
+static void g4_putc(gemma4_json_buf *b, char c) {
     if (b->buf && b->len + 1 < b->cap) b->buf[b->len++] = c;
 }
 
-static void g4_puts(g4_jbuf *b, const char *s, size_t n) {
+static void g4_puts(gemma4_json_buf *b, const char *s, size_t n) {
     if (!b->buf) return;
     size_t avail = (b->cap > b->len + 1) ? (b->cap - b->len - 1) : 0;
     size_t cp = n < avail ? n : avail;
@@ -33,7 +33,7 @@ static void g4_puts(g4_jbuf *b, const char *s, size_t n) {
     b->len += cp;
 }
 
-static void g4_put_json_str(g4_jbuf *b, const char *s, size_t n) {
+static void g4_put_json_str(gemma4_json_buf *b, const char *s, size_t n) {
     g4_putc(b, '"');
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -129,7 +129,7 @@ static const char *gemma4_scan_kv(const char *p, const char *lim,
     return ve;
 }
 
-static void gemma4_emit_json_value(g4_jbuf *jb, const char *s, const char *end) {
+static void gemma4_emit_json_value(gemma4_json_buf *jb, const char *s, const char *end) {
     gemma4_trim_span(&s, &end);
     if (s >= end) { g4_puts(jb, "null", 4); return; }
     size_t len = (size_t)(end - s);
@@ -227,7 +227,7 @@ int gemma4_parse_dsl(const char *text, size_t len, int streaming,
     if (!close_brace && !streaming) return 0;
 
     if (json_out && json_cap > 0) {
-        g4_jbuf jb = { json_out, 0, json_cap };
+        gemma4_json_buf jb = { json_out, 0, json_cap };
         gemma4_emit_json_value(&jb, brace, close_brace ? close_brace + 1 : end);
         if (jb.len == 0) g4_puts(&jb, "{}", 2);
         if (jb.len < jb.cap) jb.buf[jb.len] = 0;

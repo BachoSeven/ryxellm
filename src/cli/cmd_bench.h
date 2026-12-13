@@ -3,8 +3,8 @@
 
 #include "model.h"
 
-struct opts;
-int cmd_bench(lfm_model *m, const struct opts *o);
-int cmd_debug_tps(lfm_model *m, const struct opts *o);
+struct lfm_cli_opts;
+int cmd_bench(lfm_model *m, const struct lfm_cli_opts *o);
+int cmd_debug_tps(lfm_model *m, const struct lfm_cli_opts *o);
 
 #endif

@@ -642,9 +642,9 @@ void tool_renderer_finish(tool_renderer *tr) {
     if (tr->st) {
         tr->st->total_lines += lines;
         tr->st->conv_lines += lines;
-        if (tr->st->lt) {
+        if (tr->st->lines) {
             for (int i = 0; i < lines; i++) {
-                line_tracker_push(tr->st->lt, tr->st->cols > 4 ? tr->st->cols - 4 : 40);
+                line_tracker_push(tr->st->lines, tr->st->cols > 4 ? tr->st->cols - 4 : 40);
             }
         }
     }

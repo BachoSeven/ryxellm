@@ -21,7 +21,7 @@ typedef struct json_value_s json_val;
 typedef struct {
     const char *urls[16];
     int n;
-} serve_imgs;
+} serve_images;
 
 typedef struct {
     char id[64];
@@ -32,7 +32,7 @@ typedef struct {
 void parsed_tool_call_free(parsed_tool_call *tc);
 int sbuf_append_jval(sbuf *b, const json_val *v);
 int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
-                           sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
+                           sbuf *prompt_out, size_t *prefix_chars_out, serve_images *imgs,
                            int *gen_in_think_out);
 int build_chatml_prompt(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
                         sbuf *prompt_out, size_t *prefix_chars_out);

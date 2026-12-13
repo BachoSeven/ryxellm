@@ -68,7 +68,7 @@ void streamer_init_ex(chat_streamer *st, FILE *out, int tty, int think, int raw,
                 fputs("\r\033[2K\033[2m", st->out);
                 for (const char *q = topen; *q; q++) {
                     if (*q == '\n') {
-                        if (st->lt) line_tracker_push(st->lt, st->col);
+                        if (st->lines) line_tracker_push(st->lines, st->col);
                         st->total_lines++;
                         st->conv_lines++;
                         fputs("\033[0m\r\n\033[2K\033[2m", st->out);
@@ -246,7 +246,7 @@ void streamer_finish(chat_streamer *st) {
         streamer_flush_pending_text(st);
         if (st->raw) streamer_clear_footer(st);
         if (st->col > 0) {
-            if (st->lt) line_tracker_push(st->lt, st->col);
+            if (st->lines) line_tracker_push(st->lines, st->col);
             st->total_lines++;
             st->conv_lines++;
             st->col = 0;
@@ -258,7 +258,7 @@ void streamer_finish(chat_streamer *st) {
         fflush(st->out);
     } else {
         if (st->col > 0 || st->at_line_start == 0) {
-            if (st->lt) line_tracker_push(st->lt, st->col);
+            if (st->lines) line_tracker_push(st->lines, st->col);
             st->total_lines++;
             st->conv_lines++;
         }
@@ -390,7 +390,7 @@ void streamer_write_raw_tool(chat_streamer *st, const char *s, int len, spec_src
         for (int i = 0; i < len; i++) {
             unsigned char c = (unsigned char)s[i];
             if (c == '\n') {
-                if (st->lt) line_tracker_push(st->lt, st->col);
+                if (st->lines) line_tracker_push(st->lines, st->col);
                 st->total_lines++; st->conv_lines++; st->col = 0; st->at_line_start = 1;
             } else {
                 if ((c & 0xc0) != 0x80) st->col++;
@@ -415,7 +415,7 @@ void streamer_write_raw_tool(chat_streamer *st, const char *s, int len, spec_src
         char ch = s[i];
         if (ch == '\n') {
             fputs("\033[0m\r\n\033[2K", st->out);
-            if (st->lt) line_tracker_push(st->lt, st->col);
+            if (st->lines) line_tracker_push(st->lines, st->col);
             st->total_lines++; st->conv_lines++; st->col = 0; st->at_line_start = 1;
             cur_fg = NULL; bg_on = 0;
             continue;

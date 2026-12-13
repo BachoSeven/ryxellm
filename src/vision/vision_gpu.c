@@ -93,14 +93,14 @@ static void repack_vis_f16_b(const vis_mat *m, uint32_t *dst_base) {
 typedef struct {
     vis_mat **mats;
     int n_mats;
-    pool *p;
-} vis_repack_job_t;
+    pool *pool;
+} vis_repack_job;
 
 static void vis_repack_worker(void *arg, int tid, int nt) {
     (void)tid; (void)nt;
-    vis_repack_job_t *j = arg;
+    vis_repack_job *j = arg;
     int lo, hi;
-    while (pool_next(j->p, j->n_mats, 1, &lo, &hi)) {
+    while (pool_next(j->pool, j->n_mats, 1, &lo, &hi)) {
         for (int i = lo; i < hi; i++) {
             vis_mat *m = j->mats[i];
             if (m->type == GT_Q8_0) {
@@ -146,12 +146,12 @@ void lfm_vision_gpu_init(lfm_vision *v) {
     for (int l = 0; l < v->n_layer; l++) {
         vis_layer *L = &v->layers[l];
         if (v->qwen) {
-            ADD_MAT(&L->q); ADD_MAT(&L->o); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
+            ADD_MAT(&L->wq); ADD_MAT(&L->wo); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
         } else if (L->is_conv) {
             ADD_MAT(&L->conv_in); ADD_MAT(&L->conv_out);
             ADD_MAT(&L->ffn_gate); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
         } else {
-            ADD_MAT(&L->q); ADD_MAT(&L->k); ADD_MAT(&L->v); ADD_MAT(&L->o);
+            ADD_MAT(&L->wq); ADD_MAT(&L->wk); ADD_MAT(&L->wv); ADD_MAT(&L->wo);
             ADD_MAT(&L->ffn_gate); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
         }
     }
@@ -183,7 +183,7 @@ void lfm_vision_gpu_init(lfm_vision *v) {
     wa = lfm_arena_init(w_buf, w_bytes);
     vis_stage_weights(&wa, mats, nm);
 
-    vis_repack_job_t rj = { mats, nm, v->pool };
+    vis_repack_job rj = { mats, nm, v->pool };
     pool_run(v->pool, vis_repack_worker, &rj);
     free(mats);
 
@@ -222,10 +222,10 @@ static int vis_gpu_mm1(lfm_vision *v, const vis_mat *m, const void *ha, int ld_h
 typedef struct {
     void (*cb)(void *user, int step, int total);
     void *user;
-} vis_prog_wrap_t;
+} vis_progress_wrap;
 
 static void vis_gpu_prog_cb(void *u, int cur_layer, int n_layers) {
-    vis_prog_wrap_t *pw = u;
+    vis_progress_wrap *pw = u;
     if (pw && pw->cb) pw->cb(pw->user, cur_layer + 1, n_layers + 2);
 }
 
@@ -267,14 +267,14 @@ int lfm_vision_encode_gpu(lfm_vision *v, const float *rgb, int dw, int wp, int h
         const vis_layer *L = &v->layers[l];
         if (v->qwen) {
             if (lfm_gpu_vis_layernorm_f16(g, v->g_x, L->ln1, L->ln1_b, v->g_ha, np, E, v->eps)) goto gpu_fail;
-            if (vis_gpu_mm1(v, &L->q, v->g_ha, E, np, v->g_b0, 3 * E)) goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->wq, v->g_ha, E, np, v->g_b0, 3 * E)) goto gpu_fail;
             if (lfm_gpu_vis_qkv_prep_rope(g, v->g_b0, L->qkv_b, v->g_b1, v->g_b2, v->g_b3,
                                           NULL, NULL, np, wp, v->n_head, v->n_kv_head, v->head_dim, v->eps, 1))
                 goto gpu_fail;
             if (lfm_gpu_vis_attn_bidir_f16(g, v->g_b1, v->g_b2, v->g_b3, v->g_ha,
                                            np, v->n_head, v->n_kv_head, v->head_dim, attn_scale))
                 goto gpu_fail;
-            if (vis_gpu_mm1(v, &L->o, v->g_ha, E, np, v->g_b2, E)) goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->wo, v->g_ha, E, np, v->g_b2, E)) goto gpu_fail;
             if (lfm_gpu_vis_bias_add_res(g, v->g_x, v->g_b2, L->o_b, np, E)) goto gpu_fail;
 
             if (lfm_gpu_vis_layernorm_f16(g, v->g_x, L->ln2, L->ln2_b, v->g_ha, np, E, v->eps)) goto gpu_fail;
@@ -290,9 +290,9 @@ int lfm_vision_encode_gpu(lfm_vision *v, const float *rgb, int dw, int wp, int h
                 if (vis_gpu_mm1(v, &L->conv_out, v->g_ha, E, np, v->g_b2, E)) goto gpu_fail;
             } else {
                 mm_task tqkv[3] = {
-                    { &L->q.qm, v->g_b0, E },
-                    { &L->k.qm, v->g_b1, KVD },
-                    { &L->v.qm, v->g_b3, KVD }
+                    { &L->wq.qm, v->g_b0, E },
+                    { &L->wk.qm, v->g_b1, KVD },
+                    { &L->wv.qm, v->g_b3, KVD }
                 };
                 if (vis_gpu_mm_tasks(v, tqkv, 3, v->g_ha, E, np)) goto gpu_fail;
                 if (lfm_gpu_vis_qkv_prep_rope(g, NULL, NULL, v->g_b0, v->g_b1, v->g_b3,
@@ -302,7 +302,7 @@ int lfm_vision_encode_gpu(lfm_vision *v, const float *rgb, int dw, int wp, int h
                 if (lfm_gpu_vis_attn_bidir_f16(g, v->g_b0, v->g_b1, v->g_b3, v->g_ha,
                                                np, v->n_head, v->n_kv_head, v->head_dim, attn_scale))
                     goto gpu_fail;
-                if (vis_gpu_mm1(v, &L->o, v->g_ha, E, np, v->g_b2, E)) goto gpu_fail;
+                if (vis_gpu_mm1(v, &L->wo, v->g_ha, E, np, v->g_b2, E)) goto gpu_fail;
             }
             if (lfm_gpu_vis_bias_add_res(g, v->g_x, v->g_b2, NULL, np, E)) goto gpu_fail;
 
@@ -342,7 +342,7 @@ int lfm_vision_encode_gpu(lfm_vision *v, const float *rgb, int dw, int wp, int h
     if (vis_gpu_mm1(v, &v->mm2, v->g_ha, merged_dim, n_vis, v->g_out, v->proj_dim)) goto gpu_fail;
     if (lfm_gpu_vis_add_bias_f32(g, v->g_out, v->mm2_b, n_vis, v->proj_dim)) goto gpu_fail;
 
-    vis_prog_wrap_t pw = { v->prog_cb, v->prog_user };
+    vis_progress_wrap pw = { v->prog_cb, v->prog_user };
     int rc = lfm_gpu_sync_cb(g, v->prog_cb ? vis_gpu_prog_cb : NULL, &pw, v->abort_flag);
     if (rc == -2) return -3;
     if (rc != 0) return -1;

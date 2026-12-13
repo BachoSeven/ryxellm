@@ -314,7 +314,7 @@ static int append_assistant_tool_calls(sbuf *out, const json_val *tool_calls, lf
 }
 
 
-static int append_message_content_ex(sbuf *out, const json_val *content, serve_imgs *imgs) {
+static int append_message_content_ex(sbuf *out, const json_val *content, serve_images *imgs) {
     if (!content || content->type == json_type_null) return 0;
     if (content->type == json_type_string) {
         const struct json_string_s *s = (const struct json_string_s *)content->payload;
@@ -388,7 +388,7 @@ static const char *find_tool_name_for_msg(const json_val *messages, int tool_idx
 }
 
 static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, const json_val *messages, int think,
-                               sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
+                               sbuf *prompt_out, size_t *prefix_chars_out, serve_images *imgs,
                                int *gen_in_think_out) {
     int has_req_tools = (j_arr_len(tools) > 0);
     int n_msgs = j_arr_len(messages);
@@ -491,7 +491,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, co
 }
 
 static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, const json_val *messages, int think,
-                                 sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
+                                 sbuf *prompt_out, size_t *prefix_chars_out, serve_images *imgs,
                                  int *gen_in_think_out) {
     (void)imgs;
     int n_msgs = j_arr_len(messages);
@@ -620,7 +620,7 @@ static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, 
 }
 
 int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
-                                  sbuf *prompt_out, size_t *prefix_chars_out, serve_imgs *imgs,
+                                  sbuf *prompt_out, size_t *prefix_chars_out, serve_images *imgs,
                                   int *gen_in_think_out) {
     int n_msgs = j_arr_len(messages);
     if (n_msgs == 0) return -1;

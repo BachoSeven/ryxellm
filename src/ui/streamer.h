@@ -164,7 +164,7 @@ typedef struct {
     void (*on_think_finish_src_cb)(void *user, const char *think_text, const uint8_t *think_src, int len, double duration);
     void *think_finish_user;
     int sync_output; /* 1 if terminal supports DEC Mode 2026 synchronized output */
-    term_line_tracker *lt; /* optional line-width tracker for reflow-compensated redraws */
+    term_line_tracker *lines; /* optional line-width tracker for reflow-compensated redraws */
     const char *think_open;  /* optional override (default "<think>") */
     const char *think_close; /* optional override (default "</think>") */
     void (*on_text_cb)(void *user, const char *text, int len);

@@ -36,7 +36,7 @@ static double now(void) {
 }
 #include "cmd_bench.h"
 
-int cmd_bench(lfm_model *m, const opts *o) {
+int cmd_bench(lfm_model *m, const lfm_cli_opts *o) {
     lfm_engine *e = opts_create_engine(m, o);
     if (!e) { fprintf(stderr, "engine init failed\n"); return 1; }
     const int V = m->cfg.n_vocab;
@@ -208,10 +208,10 @@ static int bench_feed_mt_node(lfm_session *s, const lfm_tok *tk, const lfm_chat_
 }
 
 typedef struct {
-    const lfm_tok *tk;
-    lfm_memtree   *mt;
+    const lfm_tok *tok;
+    lfm_memtree   *memtree;
     lfm_chat_fmt   fmt;
-    int            V;
+    int            vocab_size;
     int            has_tools;
     int            min_think;
     int32_t        tc_start_tok;
@@ -223,7 +223,7 @@ typedef struct {
     int            think_toks;
     int            in_tool_call;
     lfm_sbuf       tc_buf;
-    lfm_think_tail_state tt;
+    lfm_think_tail_state tracker;
     const char    *phase;
     int            hit_eos;
     int            tool_ended;
@@ -231,15 +231,15 @@ typedef struct {
 
 static void tps_pre_sample_cb(void *ctx, float *lg, int V) {
     tps_gen_ctx *tc = (tps_gen_ctx *)ctx;
-    if (tc->tk && tc->min_think > 0 && tc->in_think && !tc->in_tool_call && tc->think_toks < tc->min_think) {
-        mask_logit_id(lg, V, lfm_tok_eos(tc->tk));
-        mask_logit_id(lg, V, lfm_tok_im_end(tc->tk));
-        mask_logit_id(lg, V, lfm_tok_eot(tc->tk));
+    if (tc->tok && tc->min_think > 0 && tc->in_think && !tc->in_tool_call && tc->think_toks < tc->min_think) {
+        mask_logit_id(lg, V, lfm_tok_eos(tc->tok));
+        mask_logit_id(lg, V, lfm_tok_im_end(tc->tok));
+        mask_logit_id(lg, V, lfm_tok_eot(tc->tok));
         if (tc->tc_start_tok >= 0) mask_logit_id(lg, V, tc->tc_start_tok);
         if (tc->tc_yield_tok >= 0) mask_logit_id(lg, V, tc->tc_yield_tok);
         if (tc->n_think_end == 1) {
             mask_logit_id(lg, V, tc->think_end_ids[0]);
-        } else if (tc->n_think_end > 1 && tc->tt.tail_len >= 2 && strstr(tc->tt.tail, "</") != NULL) {
+        } else if (tc->n_think_end > 1 && tc->tracker.tail_len >= 2 && strstr(tc->tracker.tail, "</") != NULL) {
             for (int k = 0; k < tc->n_think_end; k++) mask_logit_id(lg, V, tc->think_end_ids[k]);
         }
     }
@@ -249,8 +249,8 @@ static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
     if (ev->kind != LFM_GEN_EV_TOKEN) return LFM_GEN_CONT;
     tps_gen_ctx *tc = (tps_gen_ctx *)ctx;
     int32_t tok = ev->u.tok.id;
-    int is_eos = tc->tk ? lfm_tok_is_eos(tc->tk, tok) : 0;
-    int is_tool_yield = (tc->tk && tc->has_tools && !tc->in_tool_call && tc->tc_yield_tok >= 0 && tok == tc->tc_yield_tok);
+    int is_eos = tc->tok ? lfm_tok_is_eos(tc->tok, tok) : 0;
+    int is_tool_yield = (tc->tok && tc->has_tools && !tc->in_tool_call && tc->tc_yield_tok >= 0 && tok == tc->tc_yield_tok);
     if ((is_eos || is_tool_yield) && !tc->in_tool_call) {
         tc->hit_eos = 1;
         return LFM_GEN_STOP_EOS_ACT;
@@ -260,8 +260,8 @@ static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
     int raw_len = ev->u.tok.piece_len;
     char buf[256] = { 0 };
     int bl = 0;
-    if (tc->tk && !is_eos) {
-        bl = lfm_tok_decode(tc->tk, tok, 1, buf, sizeof buf);
+    if (tc->tok && !is_eos) {
+        bl = lfm_tok_decode(tc->tok, tok, 1, buf, sizeof buf);
         if (bl < 0) bl = 0;
         buf[bl] = 0;
     }
@@ -291,25 +291,25 @@ static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
 
     tc->phase = tc->in_tool_call ? "tool_call" : (tc->in_think ? "think" : "text");
 
-    if (tc->tk && !tc->in_tool_call && raw_len > 0) {
+    if (tc->tok && !tc->in_tool_call && raw_len > 0) {
         if (tc->in_think) tc->think_toks++;
-        tc->tt.in_think = tc->in_think;
-        lfm_think_tail_update(&tc->tt, raw_str, raw_len, &tc->fmt);
-        if (tc->in_think && ((tc->n_think_end == 1 && tok == tc->think_end_ids[0]) || !tc->tt.in_think)) {
+        tc->tracker.in_think = tc->in_think;
+        lfm_think_tail_update(&tc->tracker, raw_str, raw_len, &tc->fmt);
+        if (tc->in_think && ((tc->n_think_end == 1 && tok == tc->think_end_ids[0]) || !tc->tracker.in_think)) {
             tc->in_think = 0;
-            lfm_think_tail_init(&tc->tt, 0);
-        } else if (!tc->in_think && tc->tt.in_think) {
+            lfm_think_tail_init(&tc->tracker, 0);
+        } else if (!tc->in_think && tc->tracker.in_think) {
             tc->in_think = 1;
-            lfm_think_tail_init(&tc->tt, 1);
+            lfm_think_tail_init(&tc->tracker, 1);
         }
     } else if (tc->in_think) {
         tc->think_toks++;
     }
 
-    if (tc->mt && !tc->in_tool_call && bl > 0) {
-        int cur_n = memtree_cur_node(tc->mt);
-        if (tc->in_think) memtree_append_think(tc->mt, cur_n, buf, (size_t)bl);
-        else memtree_append_answer(tc->mt, cur_n, buf, (size_t)bl);
+    if (tc->memtree && !tc->in_tool_call && bl > 0) {
+        int cur_n = memtree_cur_node(tc->memtree);
+        if (tc->in_think) memtree_append_think(tc->memtree, cur_n, buf, (size_t)bl);
+        else memtree_append_answer(tc->memtree, cur_n, buf, (size_t)bl);
     }
 
     tc->tool_ended = tc->in_tool_call &&
@@ -319,7 +319,7 @@ static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
     return LFM_GEN_CONT;
 }
 
-static int tps_prefill_initial(const opts *o, lfm_session *s, lfm_tok *tk,
+static int tps_prefill_initial(const lfm_cli_opts *o, lfm_session *s, lfm_tok *tk,
                                const lfm_chat_fmt *fmt, const lfm_think_cfg *think_cfg,
                                lfm_memtree *mt, int has_tools, float *lg,
                                lfm_sampler *sp, tps_tracker *trk) {
@@ -393,7 +393,7 @@ static int tps_prefill_initial(const opts *o, lfm_session *s, lfm_tok *tk,
     return rc ? 1 : 0;
 }
 
-static int tps_prefill_turn(const opts *o, lfm_session *s, lfm_tok *tk,
+static int tps_prefill_turn(const lfm_cli_opts *o, lfm_session *s, lfm_tok *tk,
                             const lfm_chat_fmt *fmt, int think, lfm_memtree *mt,
                             const char *prompt, float *lg, lfm_sampler *sp, tps_tracker *trk,
                             int turn_step, int gen, int *forced_compact_done,
@@ -515,7 +515,7 @@ static int tps_handle_rewind(lfm_session *s, lfm_tok *tk,
     return trc;
 }
 
-static int tps_handle_tool_call(const opts *o, lfm_session *s, lfm_tok *tk,
+static int tps_handle_tool_call(const lfm_cli_opts *o, lfm_session *s, lfm_tok *tk,
                                 const lfm_chat_fmt *fmt, int think, lfm_memtree *mt,
                                 const lfm_tools_ctx *tools_ctx, const tool_call *tc,
                                 float *lg, lfm_sampler *sp, tps_tracker *trk,
@@ -575,11 +575,11 @@ static int tps_handle_tool_call(const opts *o, lfm_session *s, lfm_tok *tk,
     } else {
         tctx->in_think = think ? 1 : 0;
     }
-    lfm_think_tail_init(&tctx->tt, tctx->in_think);
+    lfm_think_tail_init(&tctx->tracker, tctx->in_think);
     return 0;
 }
 
-int cmd_debug_tps(lfm_model *m, const opts *o) {
+int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
     if (!o->prompt && !o->ids) {
         fprintf(stderr, "error: debug tps requires -p PROMPT or --ids ID,...\n");
         return 2;
@@ -593,7 +593,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
     int ctx, topk, penalty_last_n;
     float temp, topp, minp, repeat_penalty;
     opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
-    int max_tokens = o->has_n ? o->n : (o->ids ? 32 : 0);
+    int max_tokens = o->has_n ? o->n_predict : (o->ids ? 32 : 0);
     int has_tools = (tk && o->tools_flags != 0);
     lfm_memtree *mt = (has_tools && (o->tools_flags & LFM_TOOLS_MEMTREE)) ? memtree_new() : NULL;
     lfm_tools_ctx tools_ctx = { has_tools ? o->tools_flags : 0, mt, NULL };
@@ -669,7 +669,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         }
 
         tps_gen_ctx tctx = {
-            .tk = tk, .mt = mt, .fmt = fmt, .V = V,
+            .tok = tk, .memtree = mt, .fmt = fmt, .vocab_size = V,
             .has_tools = has_tools, .min_think = o->min_think,
             .tc_start_tok = tc_start_tok, .tc_end_tok = tc_end_tok, .tc_yield_tok = tc_yield_tok,
             .think_end_ids = think_end_ids, .n_think_end = n_think_end,
@@ -678,7 +678,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
         };
         lfm_sbuf_init(&tctx.tc_buf);
         lfm_sbuf_puts(&tctx.tc_buf, start_in_tool_call ? memtree_forced_rewind_call_prefix(fmt.style) : "");
-        lfm_think_tail_init(&tctx.tt, tctx.in_think);
+        lfm_think_tail_init(&tctx.tracker, tctx.in_think);
         hit_eos = 0;
 
         lfm_gen_cfg gcfg = {
@@ -724,7 +724,7 @@ int cmd_debug_tps(lfm_model *m, const opts *o) {
                                            lg, &sp, &trk, &turn_step, gen, &forced_compact_done, &tctx);
                 if (mt && !strcmp(tc.func_name, "rewind") && !trc) {
                     tctx.in_think = think ? 1 : 0;
-                    lfm_think_tail_init(&tctx.tt, tctx.in_think);
+                    lfm_think_tail_init(&tctx.tracker, tctx.in_think);
                 }
                 tool_call_free(&tc);
                 if (trc) break;

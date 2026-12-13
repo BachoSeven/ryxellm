@@ -70,7 +70,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 
 
 
-lfm_engine *opts_create_engine(const lfm_model *m, const opts *o) {
+lfm_engine *opts_create_engine(const lfm_model *m, const lfm_cli_opts *o) {
     lfm_engine_cfg cfg = lfm_engine_cfg_default();
     cfg.nthreads = o->threads;
     cfg.max_batch = o->batch;
@@ -90,13 +90,13 @@ lfm_engine *opts_create_engine(const lfm_model *m, const opts *o) {
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
 double median(double *v, int n) { qsort(v, (size_t)n, sizeof *v, cmp_d); return v[n / 2]; }
 
-const char *resolve_mmproj(const opts *o, char *buf, size_t cap) {
+const char *resolve_mmproj(const lfm_cli_opts *o, char *buf, size_t cap) {
     if (o->mmproj && *o->mmproj) return o->mmproj;
     if (o->model_path && lfm_vision_find_mmproj(o->model_path, buf, cap) == 0) return buf;
     return NULL;
 }
 
-static const char *resolve_dspark_file(const opts *o, char *buf, size_t cap) {
+static const char *resolve_dspark_file(const lfm_cli_opts *o, char *buf, size_t cap) {
     if (o && o->dspark_file && *o->dspark_file) return o->dspark_file;
     if (o && o->model_path && *o->model_path &&
         lfm_find_spec_gguf(o->model_path, "dspark-", buf, cap) == 0) {
@@ -109,7 +109,7 @@ static inline int model_has_embedded_nextn(const lfm_model *m) {
     return m && lfm_arch_profile_for(m)->has_embedded_nextn && m->cfg.nextn_layer >= 0;
 }
 
-static const char *resolve_mtp_file(const lfm_model *m, const opts *o, char *buf, size_t cap) {
+static const char *resolve_mtp_file(const lfm_model *m, const lfm_cli_opts *o, char *buf, size_t cap) {
     if (o && o->mtp_file && *o->mtp_file) return o->mtp_file;
     if (!m || model_has_embedded_nextn(m)) return NULL;
     if (!o || !o->model_path || !*o->model_path || m->cfg.arch != ARCH_GEMMA4) return NULL;
@@ -117,14 +117,14 @@ static const char *resolve_mtp_file(const lfm_model *m, const opts *o, char *buf
     return NULL;
 }
 
-int model_has_dspark_available(const lfm_model *m, const opts *o) {
+int model_has_dspark_available(const lfm_model *m, const lfm_cli_opts *o) {
     (void)m;
     if (!o) return 0;
     char buf[1024];
     return resolve_dspark_file(o, buf, sizeof buf) != NULL;
 }
 
-int init_dspark_for_session(lfm_model *m, lfm_session *s, const opts *o,
+int init_dspark_for_session(lfm_model *m, lfm_session *s, const lfm_cli_opts *o,
                             lfm_dspark_model **dm_out, int *dspark_enabled, int warn_if_missing) {
     (void)m;
     if (!dspark_enabled || !*dspark_enabled) return 0;
@@ -168,7 +168,7 @@ int init_dspark_for_session(lfm_model *m, lfm_session *s, const opts *o,
     return 1;
 }
 
-int model_has_mtp_available(const lfm_model *m, const opts *o) {
+int model_has_mtp_available(const lfm_model *m, const lfm_cli_opts *o) {
     if (!m) return 0;
     if (m->mtp.kind != LFM_MTP_NONE) return 1;
     if (model_has_embedded_nextn(m)) return 1;
@@ -177,7 +177,7 @@ int model_has_mtp_available(const lfm_model *m, const opts *o) {
     return 0;
 }
 
-int init_mtp_for_session(lfm_model *m, lfm_session *s, const opts *o, int *mtp_enabled, int warn_if_missing) {
+int init_mtp_for_session(lfm_model *m, lfm_session *s, const lfm_cli_opts *o, int *mtp_enabled, int warn_if_missing) {
     if (!*mtp_enabled) return 0;
     if (m->mtp.kind == LFM_MTP_NONE) {
         char mtp_buf[1024] = { 0 }, err[256] = { 0 };
@@ -220,7 +220,7 @@ int ensure_spec_bufs(const lfm_session *s, int V, int need_slots,
     return 0;
 }
 
-void opts_resolve_sampling(const lfm_model *m, const opts *o, float fallback_temp,
+void opts_resolve_sampling(const lfm_model *m, const lfm_cli_opts *o, float fallback_temp,
                            int *ctx_out, float *temp_out, int *topk_out,
                            float *topp_out, float *minp_out,
                            float *repeat_pen_out, int *penalty_last_n_out) {
@@ -235,7 +235,7 @@ void opts_resolve_sampling(const lfm_model *m, const opts *o, float fallback_tem
     if (penalty_last_n_out) *penalty_last_n_out = (o->penalty_last_n >= 0) ? o->penalty_last_n : ((c && c->has_def_penalty_last_n) ? c->def_penalty_last_n : 0);
 }
 
-static int cmd_serve(lfm_model *m, const opts *o) {
+static int cmd_serve(lfm_model *m, const lfm_cli_opts *o) {
     lfm_tok *tk = lfm_tok_new(&m->gguf);
     if (!tk) {
         fprintf(stderr, "error: model has no BPE tokenizer in GGUF metadata\n");
@@ -309,7 +309,7 @@ static int cmd_serve(lfm_model *m, const opts *o) {
         .think = o->think,
         .raw = o->raw,
         .verbose = o->verbose,
-        .max_tokens = o->has_n ? o->n : 0,
+        .max_tokens = o->has_n ? o->n_predict : 0,
         .temp = temp,
         .top_k = topk,
         .top_p = topp,
@@ -373,7 +373,7 @@ static void run_emit_tok(const char *buf, int bl, spec_src_t src, int display_sp
     }
 }
 
-static int ocr_terminal(int fd, const opts *o) {
+static int ocr_terminal(int fd, const lfm_cli_opts *o) {
     const char *term = getenv("TERM");
     return !o->raw && isatty(fd) && (!term || strcmp(term, "dumb"));
 }
@@ -386,9 +386,9 @@ static int ocr_session_pos(const void *session) {
     return lfm_session_pos(session);
 }
 
-static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
+static int cmd_ocr(lfm_model *m, const lfm_cli_opts *o, chat_load_bar *progress) {
     if (m->cfg.arch != ARCH_QWEN35 || !m->cfg.mrope_sections[0] ||
-        o->n_images != 1 || o->ids || (o->has_n && o->n < 1)) {
+        o->n_images != 1 || o->ids || (o->has_n && o->n_predict < 1)) {
         chat_load_bar_clear(progress);
         fprintf(stderr, "error: OCR requires a Qwen3.5 vision model, one --image, and a positive output limit\n");
         return 2;
@@ -485,7 +485,7 @@ static int cmd_ocr(lfm_model *m, const opts *o, chat_load_bar *progress) {
         goto done;
     }
     int ctx = o->ctx > 0 ? o->ctx : 18000;
-    int max_tokens = o->has_n ? o->n : 4096;
+    int max_tokens = o->has_n ? o->n_predict : 4096;
     int nv = 0, width, height;
     lfm_vision_target_size(vision, image.width, image.height, NULL, NULL, &nv);
     if ((int64_t)np + nv + 1 + ns + max_tokens > ctx) {
@@ -620,7 +620,7 @@ static int run_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
     return LFM_GEN_CONT;
 }
 
-static int cmd_run(lfm_model *m, const opts *o) {
+static int cmd_run(lfm_model *m, const lfm_cli_opts *o) {
     lfm_tok *tk = o->prompt ? lfm_tok_new(&m->gguf) : NULL;
     int32_t *ids = NULL; int n = -1;
     if (o->ids) {
@@ -643,7 +643,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     int ctx, topk, penalty_last_n;
     float temp, topp, minp, repeat_penalty;
     opts_resolve_sampling(m, o, 0.0f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
-    if (ctx < n + o->n) { fprintf(stderr, "--ctx %d too small for %d prompt + %d new tokens\n", ctx, n, o->n); free(ids); lfm_tok_free(tk); return 2; }
+    if (ctx < n + o->n_predict) { fprintf(stderr, "--ctx %d too small for %d prompt + %d new tokens\n", ctx, n, o->n_predict); free(ids); lfm_tok_free(tk); return 2; }
     lfm_engine *e = opts_create_engine(m, o);
     lfm_session *s = e ? lfm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
@@ -743,7 +743,7 @@ static int cmd_run(lfm_model *m, const opts *o) {
     run_gen_ctx rctx = { tk, o->display_spec, is_tty, is_light };
     lfm_gen_cfg gcfg = {
         .s = s, .tk = tk, .sp = &sp, .lg = lg, .V = V,
-        .max_tokens = o->n,
+        .max_tokens = o->n_predict,
         .stop_on_eos = 1,
         .ngram_on = o->ngram,
         .ngram_n = o->ngram_n,
@@ -843,7 +843,7 @@ static int32_t argmax_f32(const float *v, int n) {
     return best;
 }
 
-static int cmd_logits(lfm_model *m, const opts *o) {
+static int cmd_logits(lfm_model *m, const lfm_cli_opts *o) {
     lfm_tok *tk = NULL;
     int32_t *ids = NULL;
     int n = -1;
@@ -1106,7 +1106,7 @@ int main(int argc, char **argv) {
                 usage_cmd("debug-tps", stderr);
                 return 2;
             }
-            opts o;
+            lfm_cli_opts o;
             if (parse_opts_from(3, argc, argv, &o)) {
                 usage_cmd("debug-tps", stderr);
                 return 2;
@@ -1226,7 +1226,7 @@ int main(int argc, char **argv) {
         }
     }
     if (argc < 3) { usage_cmd(argv[1], stderr); return 2; }
-    opts o;
+    lfm_cli_opts o;
     if (parse_opts(argc, argv, &o)) { usage_cmd(argv[1], stderr); return 2; }
     if (o.gpu == 0) setenv("LFMX_GPU", "0", 0);
     int is_chat = !strcmp(argv[1], "chat");

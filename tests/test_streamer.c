@@ -1055,7 +1055,7 @@ static void test_line_tracker_reflow_and_redraw(void) {
     chat_streamer st;
     streamer_init(&st, mem, 1, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     st.cols = 80;
-    st.lt = &lt;
+    st.lines = &lt;
 
     streamer_write(&st, "First response line.\nSecond response line.\n", 43);
     streamer_finish(&st);
@@ -2282,7 +2282,7 @@ static void test_fenced_code_block_header_and_padding(void) {
         chat_streamer st;
         streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
         st.cols = 20;
-        st.lt = &lt;
+        st.lines = &lt;
 
         const char *md = "```python\nprint(1)\n```\n";
         streamer_write(&st, md, (int)strlen(md));
@@ -2319,7 +2319,7 @@ static void test_fenced_code_block_header_and_padding(void) {
         chat_streamer st;
         streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
         st.cols = 20;
-        st.lt = &lt;
+        st.lines = &lt;
 
         const char *md = "```\nprint(1)\n```\n";
         streamer_write(&st, md, (int)strlen(md));
@@ -2347,7 +2347,7 @@ static void test_fenced_code_block_header_and_padding(void) {
         chat_streamer st;
         streamer_init(&st, mem, 1, 0, 0, 0, 0.0, 4096, NULL, NULL, streamer_now());
         st.cols = 10;
-        st.lt = &lt;
+        st.lines = &lt;
 
         /* 10 chars 'abcdefghij': with cols=10 and 1-space right padding (wrap at col >= 9),
          * 'abcdefghi' (9 chars) fits on line 1, 'j' wraps to line 2. */

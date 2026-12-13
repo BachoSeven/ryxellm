@@ -59,7 +59,7 @@ int diff_split_lines_view(const char *data, size_t len, const char ***out_ptrs, 
 }
 
 typedef struct {
-    const char *p;
+    const char *ptr;
     size_t len;
 } diff_tok;
 
@@ -89,7 +89,7 @@ static int tokenize_diff_line(const char *line, size_t len, diff_tok **out_toks)
             if (!nt) { free(toks); return -1; }
             toks = nt;
         }
-        toks[cnt].p = line + s;
+        toks[cnt].ptr = line + s;
         toks[cnt].len = i - s;
         cnt++;
     }
@@ -98,7 +98,7 @@ static int tokenize_diff_line(const char *line, size_t len, diff_tok **out_toks)
 }
 
 static int diff_tok_eq(const diff_tok *a, const diff_tok *b) {
-    return a->len == b->len && memcmp(a->p, b->p, a->len) == 0;
+    return a->len == b->len && memcmp(a->ptr, b->ptr, a->len) == 0;
 }
 
 static void word_lcs_mask(const diff_tok *a, int na, const diff_tok *b, int nb,
@@ -189,7 +189,7 @@ static void emit_diff_change_line(char *out, size_t cap, size_t *pos,
                 diff_buf_append(out, cap, pos, base_bg, strlen(base_bg));
                 in_hl = 0;
             }
-            diff_buf_append(out, cap, pos, toks[t].p, toks[t].len);
+            diff_buf_append(out, cap, pos, toks[t].ptr, toks[t].len);
         }
     } else {
         diff_buf_append(out, cap, pos, line, len);

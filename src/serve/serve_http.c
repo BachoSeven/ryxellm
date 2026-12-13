@@ -56,28 +56,28 @@ static void derive_model_id(const char *cfg_name, const char *path, char *out, s
 }
 
 lfm_chat_style lfm_serve_chat_style(const lfm_server *srv) {
-    return lfm_arch_profile_for(srv ? srv->m : NULL)->chat_style;
+    return lfm_arch_profile_for(srv ? srv->model : NULL)->chat_style;
 }
 
 lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const lfm_serve_cfg *cfg) {
     if (!e || !m || !tk || !cfg) return NULL;
     lfm_server *srv = calloc(1, sizeof(lfm_server));
     if (!srv) return NULL;
-    srv->e = e;
-    srv->m = m;
-    srv->tk = tk;
+    srv->engine = e;
+    srv->model = m;
+    srv->tok = tk;
     srv->ctx = ctx > 0 ? ctx : m->cfg.n_ctx;
     srv->cfg = *cfg;
     derive_model_id(cfg->model_name, NULL, srv->model_id, sizeof srv->model_id);
-    srv->s = lfm_session_new(e, srv->ctx);
-    srv->lg = malloc(sizeof(float) * (size_t)m->cfg.n_vocab);
+    srv->session = lfm_session_new(e, srv->ctx);
+    srv->logits = malloc(sizeof(float) * (size_t)m->cfg.n_vocab);
     if (cfg->mmproj_path && *cfg->mmproj_path) {
-        srv->vis = lfm_vision_open(cfg->mmproj_path, lfm_engine_threads(e));
-        if (srv->vis && cfg->image_max_size != 0) {
-            lfm_vision_set_max_size(srv->vis, cfg->image_max_size);
+        srv->vision = lfm_vision_open(cfg->mmproj_path, lfm_engine_threads(e));
+        if (srv->vision && cfg->image_max_size != 0) {
+            lfm_vision_set_max_size(srv->vision, cfg->image_max_size);
         }
     }
-    if (!srv->s || !srv->lg) {
+    if (!srv->session || !srv->logits) {
         lfm_server_free(srv);
         return NULL;
     }
@@ -88,27 +88,27 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
     if ((cfg->dspark || (cfg->dspark_file && *cfg->dspark_file)) &&
         cfg->dspark_file && *cfg->dspark_file) {
         char derr[256] = { 0 };
-        srv->dspark_m = lfm_dspark_load(cfg->dspark_file, derr, sizeof derr);
-        if (!srv->dspark_m || lfm_session_attach_dspark(srv->s, srv->dspark_m) != 0) {
+        srv->dspark_model = lfm_dspark_load(cfg->dspark_file, derr, sizeof derr);
+        if (!srv->dspark_model || lfm_session_attach_dspark(srv->session, srv->dspark_model) != 0) {
             if (cfg->dspark_explicit) {
                 fprintf(stderr, "warning: DSpark load/attach failed (%s); disabling DSpark\n",
                         derr[0] ? derr : "incompatible model");
             }
-            lfm_dspark_free(srv->dspark_m);
-            srv->dspark_m = NULL;
+            lfm_dspark_free(srv->dspark_model);
+            srv->dspark_model = NULL;
         } else {
-            int max_ds = cfg->dspark_draft > 0 ? cfg->dspark_draft : lfm_dspark_default_draft(srv->s);
+            int max_ds = cfg->dspark_draft > 0 ? cfg->dspark_draft : lfm_dspark_default_draft(srv->session);
             if (max_ds > 15) max_ds = 15;
             if (max_ds > 0) {
-                size_t cb = lfm_session_conv_bytes(srv->s);
-                srv->spec_lg = malloc(sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_ds + 1));
+                size_t cb = lfm_session_conv_bytes(srv->session);
+                srv->spec_logits = malloc(sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_ds + 1));
                 srv->conv_snaps = malloc(cb > 0 ? cb * (size_t)(max_ds + 1) : 64);
                 srv->conv_bytes = cb;
-                if (srv->spec_lg && srv->conv_snaps) {
+                if (srv->spec_logits && srv->conv_snaps) {
                     srv->dspark_on = 1;
                     srv->max_mtp = max_ds;
                 } else {
-                    free(srv->spec_lg); srv->spec_lg = NULL;
+                    free(srv->spec_logits); srv->spec_logits = NULL;
                     free(srv->conv_snaps); srv->conv_snaps = NULL;
                 }
             }
@@ -128,17 +128,17 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
             }
         }
         if (m->mtp.kind != LFM_MTP_NONE) {
-            lfm_session_set_mtp(srv->s, 1);
-            if (lfm_session_has_mtp(srv->s)) {
+            lfm_session_set_mtp(srv->session, 1);
+            if (lfm_session_has_mtp(srv->session)) {
                 int max_mtp = cfg->mtp_draft > 0 ? cfg->mtp_draft : lfm_mtp_default_draft(m);
                 if (max_mtp > 15) max_mtp = 15;
                 if (max_mtp > 0) {
-                    if (!srv->spec_lg || !srv->conv_snaps || max_mtp > srv->max_mtp) {
-                        size_t cb = lfm_session_conv_bytes(srv->s);
-                        float *nlg = realloc(srv->spec_lg, sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_mtp + 1));
+                    if (!srv->spec_logits || !srv->conv_snaps || max_mtp > srv->max_mtp) {
+                        size_t cb = lfm_session_conv_bytes(srv->session);
+                        float *nlg = realloc(srv->spec_logits, sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_mtp + 1));
                         float *ncs = realloc(srv->conv_snaps, cb > 0 ? cb * (size_t)(max_mtp + 1) : 64);
                         if (nlg && ncs) {
-                            srv->spec_lg = nlg;
+                            srv->spec_logits = nlg;
                             srv->conv_snaps = ncs;
                             srv->conv_bytes = cb;
                             srv->mtp_on = 1;
@@ -159,12 +159,12 @@ void lfm_server_free(lfm_server *srv) {
     for (int i = 0; i < MAX_CACHED_CKPTS; i++) {
         lfm_serve_cache_slot_clear(&srv->cache[i]);
     }
-    free(srv->spec_lg);
+    free(srv->spec_logits);
     free(srv->conv_snaps);
-    free(srv->lg);
-    lfm_vision_close(srv->vis);
-    lfm_session_free(srv->s);
-    lfm_dspark_free(srv->dspark_m);
+    free(srv->logits);
+    lfm_vision_close(srv->vision);
+    lfm_session_free(srv->session);
+    lfm_dspark_free(srv->dspark_model);
     free(srv);
 }
 
@@ -795,7 +795,7 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
 
     sbuf text_buf;
     sbuf_init(&text_buf);
-    int add_bos = lfm_tok_add_bos(srv->tk);
+    int add_bos = lfm_tok_add_bos(srv->tok);
     const json_val *as = j_get(root, "add_special");
     if (!as) as = j_get(root, "add_bos");
     if (as) add_bos = j_bool(as, add_bos);
@@ -837,7 +837,7 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
     }
 
     int32_t *ids = NULL;
-    int n_toks = lfm_serve_tokenize_prompt(srv->tk, text_buf.data ? text_buf.data : "", text_buf.len, add_bos, &ids);
+    int n_toks = lfm_serve_tokenize_prompt(srv->tok, text_buf.data ? text_buf.data : "", text_buf.len, add_bos, &ids);
     sbuf_free(&text_buf);
 
     if (n_toks < 0) {
@@ -866,7 +866,7 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
             for (int i = 0; i < n_toks; i++) {
                 if (i > 0) sbuf_puts(&resp, ",");
                 char piece[256];
-                int pl = lfm_tok_decode(srv->tk, ids[i], 0, piece, sizeof piece);
+                int pl = lfm_tok_decode(srv->tok, ids[i], 0, piece, sizeof piece);
                 sbuf_append_json_str(&resp, pl > 0 ? piece : "", pl > 0 ? (size_t)pl : 0);
             }
             sbuf_puts(&resp, "]");

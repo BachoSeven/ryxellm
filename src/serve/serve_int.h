@@ -119,12 +119,12 @@ typedef struct {
 } cached_prefix;
 
 struct lfm_server {
-    lfm_engine      *e;
-    const lfm_model *m;
-    lfm_tok         *tk;
-    lfm_vision      *vis;
-    lfm_session     *s;
-    float           *lg;
+    lfm_engine      *engine;
+    const lfm_model *model;
+    lfm_tok         *tok;
+    lfm_vision      *vision;
+    lfm_session     *session;
+    float           *logits;
     int              ctx;
     lfm_serve_cfg    cfg;
     char             model_id[256];
@@ -134,9 +134,9 @@ struct lfm_server {
     cached_prefix    cache[MAX_CACHED_CKPTS];
     int              mtp_on;
     int              dspark_on;
-    lfm_dspark_model *dspark_m;
+    lfm_dspark_model *dspark_model;
     int              max_mtp;
-    float           *spec_lg;
+    float           *spec_logits;
     float           *conv_snaps;
     size_t           conv_bytes;
 };

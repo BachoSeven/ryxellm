@@ -7,16 +7,16 @@
 #include <sys/stat.h>
 
 typedef struct {
-    regex_t    *re;
+    regex_t    *regex;
     const char *lit_pat;
-    int         count, max;
+    int         count, max_matches;
     char       *out;
     size_t      pos, cap;
     lfm_vfs    *vfs;
 } grep_ctx;
 
 static void grep_file(const char *path, grep_ctx *gc) {
-    if (gc->count >= gc->max) return;
+    if (gc->count >= gc->max_matches) return;
     vfs_entry *ve = vfs_find(gc->vfs, path);
     FILE *f = NULL;
     if (ve) {
@@ -37,10 +37,10 @@ static void grep_file(const char *path, grep_ctx *gc) {
     size_t lcap = 0;
     ssize_t len;
     int line_no = 0;
-    while (!tools_aborted() && (len = getline(&line, &lcap, f)) >= 0 && gc->count < gc->max) {
+    while (!tools_aborted() && (len = getline(&line, &lcap, f)) >= 0 && gc->count < gc->max_matches) {
         line_no++;
         while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = 0;
-        int match = gc->re ? (regexec(gc->re, line, 0, NULL, 0) == 0)
+        int match = gc->regex ? (regexec(gc->regex, line, 0, NULL, 0) == 0)
                            : (strstr(line, gc->lit_pat) != NULL);
         if (match) {
             gc->count++;
@@ -48,7 +48,7 @@ static void grep_file(const char *path, grep_ctx *gc) {
                              "%s:%d: %s\n", path, line_no, line);
             if (n > 0) gc->pos += (size_t)n;
             if (gc->pos >= gc->cap - 256) {
-                gc->count = gc->max;
+                gc->count = gc->max_matches;
                 break;
             }
         }
@@ -58,7 +58,7 @@ static void grep_file(const char *path, grep_ctx *gc) {
 }
 
 static void grep_walk(const char *path, grep_ctx *gc, int include_ignored) {
-    if (gc->count >= gc->max || tools_aborted()) return;
+    if (gc->count >= gc->max_matches || tools_aborted()) return;
     struct stat st;
     if (lstat(path, &st) != 0) return;
     if (S_ISREG(st.st_mode)) {
@@ -67,7 +67,7 @@ static void grep_walk(const char *path, grep_ctx *gc, int include_ignored) {
         DIR *d = workspace_opendir(path);
         if (!d) return;
         struct dirent *de;
-        while (!tools_aborted() && (de = readdir(d)) != NULL && gc->count < gc->max) {
+        while (!tools_aborted() && (de = readdir(d)) != NULL && gc->count < gc->max_matches) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
             if (!strcmp(de->d_name, ".git")) continue;
             if (!include_ignored && (!strcmp(de->d_name, "build") || !strcmp(de->d_name, "bin"))) continue;
@@ -103,7 +103,7 @@ int exec_grep_files(const lfm_tools_ctx *ctx, const tool_call *call, char *out, 
     grep_ctx gc = { NULL, pattern, 0, limit, out, 0, cap, tools_ctx_vfs(ctx) };
     regex_t re;
     int is_re = (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) == 0);
-    gc.re = is_re ? &re : NULL;
+    gc.regex = is_re ? &re : NULL;
 
     int did_git = 0;
     if (!include_ignored) {
@@ -111,7 +111,7 @@ int exec_grep_files(const lfm_tools_ctx *ctx, const tool_call *call, char *out, 
         int num_files = 0;
         if (tools_git_list_files(path, &files, &num_files) == 0) {
             did_git = 1;
-            for (int i = 0; i < num_files && gc.count < gc.max; i++) grep_file(files[i], &gc);
+            for (int i = 0; i < num_files && gc.count < gc.max_matches; i++) grep_file(files[i], &gc);
             for (int i = 0; i < num_files; i++) free(files[i]);
             free(files);
         }
@@ -121,7 +121,7 @@ int exec_grep_files(const lfm_tools_ctx *ctx, const tool_call *call, char *out, 
 
     int vfs_n = 0;
     vfs_entry *entries = vfs_entries(tools_ctx_vfs(ctx), &vfs_n);
-    for (int i = 0; i < vfs_n && gc.count < gc.max && !tools_aborted(); i++) {
+    for (int i = 0; i < vfs_n && gc.count < gc.max_matches && !tools_aborted(); i++) {
         vfs_entry *ve = &entries[i];
         if (!ve->existed_on_disk && vfs_path_under_dir(ve->path, path)) {
             grep_file(ve->path, &gc);

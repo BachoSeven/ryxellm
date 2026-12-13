@@ -303,7 +303,7 @@ void streamer_newline(chat_streamer *st) {
     } else {
         fputc('\n', st->out);
     }
-    if (st->lt) line_tracker_push(st->lt, st->col);
+    if (st->lines) line_tracker_push(st->lines, st->col);
     st->total_lines++;
     st->conv_lines++;
     if (st->display_spec && st->tty && !st->raw && !st->in_think && !st->md_replay) st->md_cur_rows++;
@@ -861,12 +861,12 @@ void streamer_finish_think_impl(chat_streamer *st, int flush_parser) {
             int tlen = 0;
             streamer_trim_think_slice(st->think_buf, st->think_len, &tp, &tlen);
             const uint8_t *tsrc = (st->display_spec && st->think_src && tp) ? (st->think_src + (tp - st->think_buf)) : NULL;
-            n = streamer_render_full_think_range(st->out, tp, tsrc, tlen, max_w, &pal, "⧖", st->lt, st->is_light, start_row);
+            n = streamer_render_full_think_range(st->out, tp, tsrc, tlen, max_w, &pal, "⧖", st->lines, st->is_light, start_row);
         } else {
             streamer_clear_lines(st->out, st->think_rendered_lines, 0, 1);
             n = streamer_render_think_block_ex_src(st->out, st->cols, st->is_light, st->disp_mode,
                                                    st->think_buf, st->display_spec ? st->think_src : NULL,
-                                                   st->think_len, dur, st->lt);
+                                                   st->think_len, dur, st->lines);
         }
         st->total_lines += n;
         st->conv_lines += n;
@@ -887,7 +887,7 @@ void streamer_finish_think_impl(chat_streamer *st, int flush_parser) {
         fputs(tclose, st->out);
         if (st->tty) fputs("\033[0m", st->out);
         fputc('\n', st->out);
-        if (st->lt) line_tracker_push(st->lt, st->col + tlen);
+        if (st->lines) line_tracker_push(st->lines, st->col + tlen);
         st->total_lines++;
         st->conv_lines++;
         st->think_rendered_lines = 0;

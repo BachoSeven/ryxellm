@@ -34,59 +34,59 @@ static const char *QWEN4_TOOLS_TAIL =
 "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
 "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
-typedef enum { TPT_STRING = 0, TPT_INTEGER = 1, TPT_BOOLEAN = 2 } tool_param_type_t;
+typedef enum { TPT_STRING = 0, TPT_INTEGER = 1, TPT_BOOLEAN = 2 } tool_param_type;
 
 typedef struct {
     const char       *name;
-    tool_param_type_t type;
+    tool_param_type type;
     const char       *description;
     int               required;
-} tool_param_def_t;
+} tool_param_def;
 
 typedef struct {
     const char             *name;
     int                     group_flag;
     const char             *description;
-    const tool_param_def_t *params;
+    const tool_param_def *params;
     int                     n_params;
-} tool_schema_def_t;
+} tool_schema_def;
 
-static const tool_param_def_t PARAMS_READ[] = {
+static const tool_param_def PARAMS_READ[] = {
     { "path",   TPT_STRING,  "Path relative to the current working directory", 1 },
     { "offset", TPT_INTEGER, "First line to read, 1-based (default 1)", 0 },
     { "limit",  TPT_INTEGER, "Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)", 0 },
 };
-static const tool_param_def_t PARAMS_GLOB[] = {
+static const tool_param_def PARAMS_GLOB[] = {
     { "pattern",         TPT_STRING,  "Glob pattern to match file paths", 1 },
     { "path",            TPT_STRING,  "Relative base directory (default: .)", 0 },
     { "limit",           TPT_INTEGER, "Maximum number of files to return (default 15)", 0 },
     { "include_ignored", TPT_BOOLEAN, "If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.", 0 },
 };
-static const tool_param_def_t PARAMS_GREP[] = {
+static const tool_param_def PARAMS_GREP[] = {
     { "pattern",         TPT_STRING,  "Search pattern or regular expression (e.g. '^#+' for markdown headers)", 1 },
     { "path",            TPT_STRING,  "Relative directory or file path (default: .)", 0 },
     { "limit",           TPT_INTEGER, "Maximum matches to return (default 15)", 0 },
     { "include_ignored", TPT_BOOLEAN, "If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.", 0 },
 };
-static const tool_param_def_t PARAMS_WRITE[] = {
+static const tool_param_def PARAMS_WRITE[] = {
     { "path",    TPT_STRING, "Path relative to the current working directory", 1 },
     { "content", TPT_STRING, "Full file content to write", 1 },
 };
-static const tool_param_def_t PARAMS_EDIT[] = {
+static const tool_param_def PARAMS_EDIT[] = {
     { "path",       TPT_STRING,  "Path relative to the current working directory", 1 },
     { "oldString",  TPT_STRING,  "Exact text to replace, including indentation. Use an empty string only to create a missing file.", 1 },
     { "newString",  TPT_STRING,  "Replacement text or complete contents for a new file. Empty text deletes a match.", 1 },
     { "replaceAll", TPT_BOOLEAN, "Replace every match (default false; otherwise the match must be unique)", 0 },
 };
-static const tool_param_def_t PARAMS_MEM_CKPT[] = {
+static const tool_param_def PARAMS_MEM_CKPT[] = {
     { "name", TPT_STRING, "Checkpoint name (no spaces, e.g. 'plan/v1')", 1 },
     { "note", TPT_STRING, "Optional short label", 0 },
 };
-static const tool_param_def_t PARAMS_REWIND[] = {
+static const tool_param_def PARAMS_REWIND[] = {
     { "target", TPT_STRING, "Ancestor node ID (e.g. '0' for full compaction, '1', '10-2.1') or checkpoint name", 1 },
     { "note",   TPT_STRING, "Concise note passed to the new branch (facts, results, or reason)", 0 },
 };
-static const tool_param_def_t PARAMS_MEM_READ[] = {
+static const tool_param_def PARAMS_MEM_READ[] = {
     { "path",        TPT_STRING,  "'tree' for outline, or node/branch/checkpoint (e.g. '10-2', 'solve/tries')", 1 },
     { "start",       TPT_INTEGER, "1-based turn index (default 1; negative counts from end)", 0 },
     { "count",       TPT_INTEGER, "Turns to return (default 2, max 10)", 0 },
@@ -94,7 +94,7 @@ static const tool_param_def_t PARAMS_MEM_READ[] = {
     { "max_chars",   TPT_INTEGER, "Max chars (default 1200, range 100..4000)", 0 },
     { "char_offset", TPT_INTEGER, "Char offset for pagination (default 0)", 0 },
 };
-static const tool_param_def_t PARAMS_MEM_GREP[] = {
+static const tool_param_def PARAMS_MEM_GREP[] = {
     { "pattern",       TPT_STRING,  "POSIX extended regex", 1 },
     { "scope",         TPT_STRING,  "'all' (default), 'active', 'abandoned', or node/checkpoint subtree", 0 },
     { "parts",         TPT_STRING,  "Parts to search (default 'user,answer,think')", 0 },
@@ -103,7 +103,7 @@ static const tool_param_def_t PARAMS_MEM_GREP[] = {
     { "ignore_case",   TPT_BOOLEAN, "Case-insensitive (default false)", 0 },
 };
 
-static const tool_schema_def_t g_tool_schemas[] = {
+static const tool_schema_def g_tool_schemas[] = {
     { "read",           LFM_TOOLS_READ,    "Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.", PARAMS_READ, sizeof(PARAMS_READ)/sizeof(PARAMS_READ[0]) },
     { "glob_files",     LFM_TOOLS_READ,    "Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.", PARAMS_GLOB, sizeof(PARAMS_GLOB)/sizeof(PARAMS_GLOB[0]) },
     { "grep_files",     LFM_TOOLS_READ,    "Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.", PARAMS_GREP, sizeof(PARAMS_GREP)/sizeof(PARAMS_GREP[0]) },
@@ -115,9 +115,9 @@ static const tool_schema_def_t g_tool_schemas[] = {
     { "mem_grep",       LFM_TOOLS_MEMTREE, "Regex search across active and abandoned branches.", PARAMS_MEM_GREP, sizeof(PARAMS_MEM_GREP)/sizeof(PARAMS_MEM_GREP[0]) },
 };
 
-typedef struct { char *buf; size_t pos, cap; } schema_sb_t;
+typedef struct { char *buf; size_t pos, cap; } schema_buf;
 
-static void sb_puts(schema_sb_t *sb, const char *s) {
+static void sb_puts(schema_buf *sb, const char *s) {
     size_t n = strlen(s);
     if (sb->pos + 1 < sb->cap) {
         size_t cp = n < (sb->cap - sb->pos - 1) ? n : (sb->cap - sb->pos - 1);
@@ -127,7 +127,7 @@ static void sb_puts(schema_sb_t *sb, const char *s) {
     }
 }
 
-static void sb_put_json_str(schema_sb_t *sb, const char *s) {
+static void sb_put_json_str(schema_buf *sb, const char *s) {
     sb_puts(sb, "\"");
     for (const char *p = s; *p; p++) {
         char tmp[3] = { '\\', *p, 0 };
@@ -137,13 +137,13 @@ static void sb_put_json_str(schema_sb_t *sb, const char *s) {
     sb_puts(sb, "\"");
 }
 
-static const char *param_type_str(tool_param_type_t t, int upper) {
+static const char *param_type_str(tool_param_type t, int upper) {
     if (t == TPT_INTEGER) return upper ? "INTEGER" : "integer";
     if (t == TPT_BOOLEAN) return upper ? "BOOLEAN" : "boolean";
     return upper ? "STRING" : "string";
 }
 
-static void emit_tool_json(schema_sb_t *sb, const tool_schema_def_t *t, int inkling2) {
+static void emit_tool_json(schema_buf *sb, const tool_schema_def *t, int inkling2) {
     sb_puts(sb, "{\"name\":");
     sb_put_json_str(sb, t->name);
     sb_puts(sb, ",\"description\":");
@@ -168,7 +168,7 @@ static void emit_tool_json(schema_sb_t *sb, const tool_schema_def_t *t, int inkl
     sb_puts(sb, inkling2 ? "]},\"type\":\"function\"}" : "]}}");
 }
 
-static void emit_tool_gemma4(schema_sb_t *sb, const tool_schema_def_t *t) {
+static void emit_tool_gemma4(schema_buf *sb, const tool_schema_def *t) {
     sb_puts(sb, "<|tool>declaration:");
     sb_puts(sb, t->name);
     sb_puts(sb, "{description:<|\"|>");
@@ -267,7 +267,7 @@ const char *tools_file_path_guide(int flags) {
 
 const char *tools_schema_for_style(lfm_chat_style style, int flags) {
     if (flags == 0) return "";
-    schema_sb_t sb = { g_schema_buf, 0, sizeof(g_schema_buf) };
+    schema_buf sb = { g_schema_buf, 0, sizeof(g_schema_buf) };
     g_schema_buf[0] = '\0';
     const int n_tools = (int)(sizeof(g_tool_schemas) / sizeof(g_tool_schemas[0]));
 
@@ -331,9 +331,9 @@ typedef struct {
     int             needs_memtree;
     tool_handler_fn handler;
     const char     *flag_hint;
-} tool_entry_t;
+} tool_entry;
 
-static const tool_entry_t g_tool_table[] = {
+static const tool_entry g_tool_table[] = {
     { "read",           LFM_TOOLS_READ,    0, exec_read_file,      "--tools read" },
     { "glob_files",     LFM_TOOLS_READ,    0, exec_glob_files,     "--tools read" },
     { "grep_files",     LFM_TOOLS_READ,    0, exec_grep_files,     "--tools read" },
@@ -352,7 +352,7 @@ int tools_execute_ctx(const lfm_tools_ctx *ctx, const tool_call *call, char *out
     }
     const lfm_tools_ctx *c = ctx ? ctx : &g_default_ctx;
     for (size_t i = 0; i < sizeof(g_tool_table) / sizeof(g_tool_table[0]); i++) {
-        const tool_entry_t *e = &g_tool_table[i];
+        const tool_entry *e = &g_tool_table[i];
         if (strcmp(call->func_name, e->name) != 0) continue;
         if (!(c->flags & e->req_flag)) {
             snprintf(out, cap, "error: tool '%s' is disabled (enable with %s)", e->name, e->flag_hint);

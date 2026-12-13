@@ -409,11 +409,11 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
     lfm_vision *v = calloc(1, sizeof *v);
     if (!v) return NULL;
     char err[256] = { 0 };
-    if (gguf_open(&v->gf, mmproj_path, err, sizeof err) != 0) {
+    if (gguf_open(&v->gguf, mmproj_path, err, sizeof err) != 0) {
         free(v); return NULL;
     }
-    v->gf_open = 1;
-    const gguf_file *gf = &v->gf;
+    v->gguf_open = 1;
+    const gguf_file *gf = &v->gguf;
     char projector[64];
     v->qwen = gguf_get_str(gf, "clip.projector_type", projector, sizeof projector) &&
               !strcmp(projector, "qwen3vl_merger");
@@ -506,7 +506,7 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
 
         if (v->qwen) {
             const char *weights[] = { "attn_qkv", "attn_out", "ffn_up", "ffn_down" };
-            vis_mat *matrices[] = { &L->q, &L->o, &L->ffn_up, &L->ffn_down };
+            vis_mat *matrices[] = { &L->wq, &L->wo, &L->ffn_up, &L->ffn_down };
             const int in[] = { E, E, E, FF }, out[] = { 3 * E, E, FF, E };
             const float **biases[] = { &L->qkv_b, &L->o_b, &L->up_b, &L->down_b };
             for (int i = 0; i < 4; i++) {
@@ -542,13 +542,13 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
         } else {
             L->is_conv = 0;
             snprintf(nm, sizeof nm, "v.blk.%d.attn_q.weight", l);
-            if (bind_vis_mat(gf, nm, E, E, &L->q)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, E, &L->wq)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_k.weight", l);
-            if (bind_vis_mat(gf, nm, E, KVD, &L->k)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, KVD, &L->wk)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_v.weight", l);
-            if (bind_vis_mat(gf, nm, E, KVD, &L->v)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, KVD, &L->wv)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l);
-            if (bind_vis_mat(gf, nm, E, E, &L->o)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, E, &L->wo)) { lfm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_q_norm.weight", l);
             L->q_norm = bind_f32_vec(gf, nm, v->head_dim);
             snprintf(nm, sizeof nm, "v.blk.%d.attn_k_norm.weight", l);
@@ -588,7 +588,7 @@ void lfm_vision_close(lfm_vision *v) {
     if (v->pool) pool_destroy(v->pool);
     free(v->layers);
     free(v->patch_w);
-    if (v->gf_open) gguf_close(&v->gf);
+    if (v->gguf_open) gguf_close(&v->gguf);
     free(v);
 }
 
@@ -846,27 +846,27 @@ static void vis_layernorm(const float *x, const float *w, const float *b, float 
 }
 
 typedef struct {
-    const lfm_vision *v;
+    const lfm_vision *vision;
     const float *rgb;
-    int dw, wp, hp;
+    int disp_w, grid_w, grid_h;
     float *out;
-} patch_job_t;
+} vis_patch_job;
 
 static void patch_embd_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    patch_job_t *j = c;
-    const lfm_vision *v = j->v;
+    vis_patch_job *j = c;
+    const lfm_vision *v = j->vision;
     const int ps = v->patch_size, E = v->n_embd, pdim = 3 * ps * ps;
-    const int np = j->wp * j->hp;
+    const int np = j->grid_w * j->grid_h;
     float patch[3 * 32 * 32]; /* ps <= 32 */
     int lo, hi;
     while (pool_next(v->pool, np, 1, &lo, &hi)) {
         for (int p = lo; p < hi; p++) {
-            int pr = p / j->wp, pc = p % j->wp;
+            int pr = p / j->grid_w, pc = p % j->grid_w;
             int y0 = pr * ps, x0 = pc * ps;
             for (int ch = 0; ch < 3; ch++) {
                 for (int py = 0; py < ps; py++) {
-                    const float *row = j->rgb + ((size_t)(y0 + py) * j->dw + x0) * 3;
+                    const float *row = j->rgb + ((size_t)(y0 + py) * j->disp_w + x0) * 3;
                     for (int px = 0; px < ps; px++) {
                         patch[(ch * ps + py) * ps + px] = row[px * 3 + ch];
                     }
@@ -877,8 +877,8 @@ static void patch_embd_job(void *c, int tid, int nt) {
                 dst[oc] = dot_f32(v->patch_w + (size_t)oc * pdim, patch, pdim);
             if (v->qwen) {
                 const int side = v->position_side;
-                const float y = j->hp > 1 ? (float)pr * (side - 1) / (j->hp - 1) : 0;
-                const float x = j->wp > 1 ? (float)pc * (side - 1) / (j->wp - 1) : 0;
+                const float y = j->grid_h > 1 ? (float)pr * (side - 1) / (j->grid_h - 1) : 0;
+                const float x = j->grid_w > 1 ? (float)pc * (side - 1) / (j->grid_w - 1) : 0;
                 const int iy = (int)y, ix = (int)x;
                 const int jy = iy + (iy + 1 < side), jx = ix + (ix + 1 < side);
                 const float fy = y - iy, fx = x - ix;
@@ -897,28 +897,28 @@ static void patch_embd_job(void *c, int tid, int nt) {
 }
 
 typedef struct {
-    const vis_mat *m;
+    const vis_mat *mat;
     const float *bias;
-    const block_q8 *aq;
-    int n_tok, nb;
-    float *y;
+    const block_q8 *act_q8;
+    int n_tok, n_blocks;
+    float *out;
     pool *pool;
 } vis_q8_mm_job;
 
 static void q8_mm_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
     vis_q8_mm_job *j = c;
-    const int total = j->n_tok * j->m->out;
-    const int out_dim = j->m->out, nb = j->nb;
-    const block_q8_0 *w = (const block_q8_0 *)j->m->w;
+    const int total = j->n_tok * j->mat->out;
+    const int out_dim = j->mat->out, nb = j->n_blocks;
+    const block_q8_0 *w = (const block_q8_0 *)j->mat->w;
     int lo, hi;
     while (pool_next_guided(j->pool, total, 256, 16, &lo, &hi)) {
         for (int idx = lo; idx < hi;) {
             int t = idx / out_dim, r = idx % out_dim;
             int avail = out_dim - r;
             if (hi - idx < avail) avail = hi - idx;
-            const block_q8 *a = j->aq + (size_t)t * nb;
-            float *yt = j->y + (size_t)t * out_dim + r;
+            const block_q8 *a = j->act_q8 + (size_t)t * nb;
+            float *yt = j->out + (size_t)t * out_dim + r;
             if (avail >= 4) {
                 float o[4];
                 dot4_q8_0_q8(nb, w + (size_t)r * nb, nb, a, o);
@@ -939,59 +939,59 @@ static void q8_mm_job(void *c, int tid, int nt) {
 }
 
 typedef struct {
-    const float *x;
-    block_q8 *aq;
-    int n_tok, dim, nb;
+    const float *in;
+    block_q8 *act_q8;
+    int n_tok, dim, n_blocks;
     const float *norm_w;
     float eps;
     float *tmp;
     pool *pool;
-} quant_job_t;
+} vis_quant_job;
 
 static void vis_norm_quant_job(void *c, int tid, int nt) {
     (void)nt;
-    quant_job_t *j = c;
+    vis_quant_job *j = c;
     float *buf = j->tmp + (size_t)tid * j->dim;
     int lo, hi;
     while (pool_next(j->pool, j->n_tok, 1, &lo, &hi)) {
         for (int t = lo; t < hi; t++) {
-            const float *src = j->x + (size_t)t * j->dim;
+            const float *src = j->in + (size_t)t * j->dim;
             if (j->norm_w) {
                 vis_rmsnorm(src, j->norm_w, buf, j->dim, j->eps);
-                quantize_q8(buf, j->aq + (size_t)t * j->nb, j->dim);
+                quantize_q8(buf, j->act_q8 + (size_t)t * j->n_blocks, j->dim);
             } else {
-                quantize_q8(src, j->aq + (size_t)t * j->nb, j->dim);
+                quantize_q8(src, j->act_q8 + (size_t)t * j->n_blocks, j->dim);
             }
         }
     }
 }
 
 typedef struct {
-    const vis_mat *m;
+    const vis_mat *mat;
     const float *bias;
-    const float *ax;
+    const float *act_x;
     int n_tok;
-    float *y;
+    float *out;
     pool *pool;
-} f16_mm_t;
+} vis_f16_mm_job;
 
 static void f16_mm_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    f16_mm_t *j = c;
-    const int total = j->n_tok * j->m->out;
-    const int in_dim = j->m->in, out_dim = j->m->out;
-    const int is_f32 = (j->m->type == GT_F32);
+    vis_f16_mm_job *j = c;
+    const int total = j->n_tok * j->mat->out;
+    const int in_dim = j->mat->in, out_dim = j->mat->out;
+    const int is_f32 = (j->mat->type == GT_F32);
     int lo, hi;
     while (pool_next_guided(j->pool, total, 256, 16, &lo, &hi)) {
         for (int idx = lo; idx < hi;) {
             int t = idx / out_dim, r = idx % out_dim;
             int avail = out_dim - r;
             if (hi - idx < avail) avail = hi - idx;
-            const float *a = j->ax + (size_t)t * in_dim;
-            float *yt = j->y + (size_t)t * out_dim + r;
+            const float *a = j->act_x + (size_t)t * in_dim;
+            float *yt = j->out + (size_t)t * out_dim + r;
             if (!is_f32 && avail >= 4) {
                 float o[4];
-                dot4_f16_f32(in_dim, (const uint16_t *)j->m->w + (size_t)r * in_dim, in_dim, a, o);
+                dot4_f16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, in_dim, a, o);
                 if (j->bias) {
                     yt[0] = o[0] + j->bias[r + 0]; yt[1] = o[1] + j->bias[r + 1];
                     yt[2] = o[2] + j->bias[r + 2]; yt[3] = o[3] + j->bias[r + 3];
@@ -1001,8 +1001,8 @@ static void f16_mm_job(void *c, int tid, int nt) {
                 idx += 4;
             } else {
                 float val = is_f32
-                    ? dot_f32((const float *)j->m->w + (size_t)r * in_dim, a, in_dim)
-                    : dot_f16_f32(in_dim, (const uint16_t *)j->m->w + (size_t)r * in_dim, a);
+                    ? dot_f32((const float *)j->mat->w + (size_t)r * in_dim, a, in_dim)
+                    : dot_f16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, a);
                 *yt = j->bias ? val + j->bias[r] : val;
                 idx += 1;
             }
@@ -1011,21 +1011,21 @@ static void f16_mm_job(void *c, int tid, int nt) {
 }
 
 typedef struct {
-    const float *x;
-    float *xf;
+    const float *in;
+    float *out;
     int n_tok, dim;
     const float *norm_w;
     float eps;
     pool *pool;
-} norm_f32_job_t;
+} vis_norm_f32_job;
 
-static void vis_norm_f32_job(void *c, int tid, int nt) {
+static void vis_norm_f32_job_fn(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    norm_f32_job_t *j = c;
+    vis_norm_f32_job *j = c;
     int lo, hi;
     while (pool_next(j->pool, j->n_tok, 1, &lo, &hi)) {
         for (int t = lo; t < hi; t++) {
-            vis_rmsnorm(j->x + (size_t)t * j->dim, j->norm_w, j->xf + (size_t)t * j->dim, j->dim, j->eps);
+            vis_rmsnorm(j->in + (size_t)t * j->dim, j->norm_w, j->out + (size_t)t * j->dim, j->dim, j->eps);
         }
     }
 }
@@ -1035,7 +1035,7 @@ static void vis_linear(pool *p, const vis_mat *m, const float *bias,
                        block_q8 *aq, float *tmp, int n_tok, float *y) {
     if (m->type == GT_Q8_0) {
         const int nb = m->in / QK;
-        quant_job_t qj = { x, aq, n_tok, m->in, nb, norm_w, eps, tmp, p };
+        vis_quant_job qj = { x, aq, n_tok, m->in, nb, norm_w, eps, tmp, p };
         pool_run(p, vis_norm_quant_job, &qj);
         vis_q8_mm_job mj = { m, bias, aq, n_tok, nb, y, p };
         pool_run(p, q8_mm_job, &mj);
@@ -1043,31 +1043,31 @@ static void vis_linear(pool *p, const vis_mat *m, const float *bias,
         const float *ax = x;
         if (norm_w) {
             float *xf = (float *)(void *)aq;
-            norm_f32_job_t nj = { x, xf, n_tok, m->in, norm_w, eps, p };
-            pool_run(p, vis_norm_f32_job, &nj);
+            vis_norm_f32_job nj = { x, xf, n_tok, m->in, norm_w, eps, p };
+            pool_run(p, vis_norm_f32_job_fn, &nj);
             ax = xf;
         } else if (x == y) {
             float *xf = (float *)(void *)aq;
             memcpy(xf, x, (size_t)n_tok * (size_t)m->in * sizeof(float));
             ax = xf;
         }
-        f16_mm_t mj = { m, bias, ax, n_tok, y, p };
+        vis_f16_mm_job mj = { m, bias, ax, n_tok, y, p };
         pool_run(p, f16_mm_job, &mj);
     }
 }
 
 typedef struct {
-    const float *in;   /* [hp * wp, 3 * E] = [B | C | X] */
-    const float *w;    /* [E, 3, 3] */
-    float *out;        /* [hp * wp, E] */
-    int hp, wp, E;
+    const float *in;   /* [grid_h * grid_w, 3 * n_embd] = [B | C | X] */
+    const float *weights;    /* [n_embd, 3, 3] */
+    float *out;        /* [grid_h * grid_w, n_embd] */
+    int grid_h, grid_w, n_embd;
     pool *pool;
-} conv2d_job_t;
+} vis_conv2d_job;
 
 static void conv2d_spatial_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    conv2d_job_t *j = c;
-    const int E = j->E, hp = j->hp, wp = j->wp, np = hp * wp;
+    vis_conv2d_job *j = c;
+    const int E = j->n_embd, hp = j->grid_h, wp = j->grid_w, np = hp * wp;
     int lo, hi;
     while (pool_next(j->pool, np, 1, &lo, &hi)) {
         for (int p = lo; p < hi; p++) {
@@ -1076,7 +1076,7 @@ static void conv2d_spatial_job(void *c, int tid, int nt) {
             float *dst = j->out + (size_t)p * E;
             for (int ch = 0; ch < E; ch++) {
                 float acc = 0.0f;
-                const float *wc = j->w + (size_t)ch * 9;
+                const float *wc = j->weights + (size_t)ch * 9;
                 for (int ky = 0; ky < 3; ky++) {
                     int nr = pr + ky - 1;
                     if (nr < 0 || nr >= hp) continue;
@@ -1095,11 +1095,11 @@ static void conv2d_spatial_job(void *c, int tid, int nt) {
 }
 
 typedef struct {
-    const lfm_vision *v;
-    const vis_layer *L;
+    const lfm_vision *vision;
+    const vis_layer *layer;
     float *q, *k, *v_buf, *out;
-    int np, wp;
-} vis_attn_t;
+    int n_patches, grid_w;
+} vis_attn_job;
 
 static void apply_rope_2d(float *vec, int hd, int y, int x) {
     const int qd = hd / 2; /* 32 */
@@ -1120,33 +1120,33 @@ static void apply_rope_2d(float *vec, int hd, int y, int x) {
 
 static void vis_qk_prep_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    vis_attn_t *j = c;
-    const lfm_vision *v = j->v;
+    vis_attn_job *j = c;
+    const lfm_vision *v = j->vision;
     const int H = v->n_head, KV = v->n_kv_head, D = v->head_dim;
     int lo, hi;
-    while (pool_next(v->pool, j->np, 1, &lo, &hi)) {
+    while (pool_next(v->pool, j->n_patches, 1, &lo, &hi)) {
         for (int p = lo; p < hi; p++) {
-            int y = p / j->wp, x = p % j->wp;
+            int y = p / j->grid_w, x = p % j->grid_w;
             for (int h = 0; h < H; h++) {
                 float *qh = j->q + ((size_t)p * H + h) * D;
-                if (!v->qwen) vis_rmsnorm(qh, j->L->q_norm, qh, D, v->eps);
+                if (!v->qwen) vis_rmsnorm(qh, j->layer->q_norm, qh, D, v->eps);
                 apply_rope_2d(qh, D, y, x);
             }
             for (int kvh = 0; kvh < KV; kvh++) {
                 float *kh = j->k + ((size_t)p * KV + kvh) * D;
-                if (!v->qwen) vis_rmsnorm(kh, j->L->k_norm, kh, D, v->eps);
+                if (!v->qwen) vis_rmsnorm(kh, j->layer->k_norm, kh, D, v->eps);
                 apply_rope_2d(kh, D, y, x);
             }
         }
     }
 }
 
-static void vis_attn_job(void *c, int tid, int nt) {
+static void vis_attn_job_fn(void *c, int tid, int nt) {
     (void)tid; (void)nt;
-    vis_attn_t *j = c;
-    const lfm_vision *v = j->v;
+    vis_attn_job *j = c;
+    const lfm_vision *v = j->vision;
     const int H = v->n_head, KV = v->n_kv_head, D = v->head_dim, grp = H / KV;
-    const int np = j->np;
+    const int np = j->n_patches;
     const float sc = 1.0f / sqrtf((float)D);
     int lo, hi;
     while (pool_next(v->pool, np * H, 1, &lo, &hi)) {
@@ -1233,7 +1233,7 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
     const int prog_total = v->n_layer + 2;
     if (v->prog_cb) v->prog_cb(v->prog_user, 0, prog_total);
 
-    patch_job_t pj = { v, rgb, dw, wp, hp, x };
+    vis_patch_job pj = { v, rgb, dw, wp, hp, x };
     pool_run(v->pool, patch_embd_job, &pj);
     free(rgb);
     if (v->prog_cb) v->prog_cb(v->prog_user, 1, prog_total);
@@ -1249,30 +1249,30 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
         if (v->qwen) {
             for (int p = 0; p < np; p++)
                 vis_layernorm(x + (size_t)p * E, L->ln1, L->ln1_b, b2 + (size_t)p * E, E, v->eps);
-            vis_linear(v->pool, &L->q, L->qkv_b, b2, NULL, v->eps, aq, tmp, np, b0);
+            vis_linear(v->pool, &L->wq, L->qkv_b, b2, NULL, v->eps, aq, tmp, np, b0);
             for (int p = 0; p < np; p++) {
                 const float *qkv = b0 + (size_t)p * 3 * E;
                 memcpy(b1 + (size_t)p * E, qkv, (size_t)E * sizeof(float));
                 memcpy(b2 + (size_t)p * E, qkv + E, (size_t)E * sizeof(float));
                 memcpy(b3 + (size_t)p * E, qkv + 2 * E, (size_t)E * sizeof(float));
             }
-            vis_attn_t aj = { v, L, b1, b2, b3, b0, np, wp };
+            vis_attn_job aj = { v, L, b1, b2, b3, b0, np, wp };
             pool_run(v->pool, vis_qk_prep_job, &aj);
-            pool_run(v->pool, vis_attn_job, &aj);
-            vis_linear(v->pool, &L->o, L->o_b, b0, NULL, v->eps, aq, tmp, np, b2);
+            pool_run(v->pool, vis_attn_job_fn, &aj);
+            vis_linear(v->pool, &L->wo, L->o_b, b0, NULL, v->eps, aq, tmp, np, b2);
         } else if (L->is_conv) {
             vis_linear(v->pool, &L->conv_in, NULL, x, L->ln1, v->eps, aq, tmp, np, b0);
-            conv2d_job_t cj = { b0, L->conv_spatial, b1, hp, wp, E, v->pool };
+            vis_conv2d_job cj = { b0, L->conv_spatial, b1, hp, wp, E, v->pool };
             pool_run(v->pool, conv2d_spatial_job, &cj);
             vis_linear(v->pool, &L->conv_out, NULL, b1, NULL, v->eps, aq, tmp, np, b2);
         } else {
-            vis_linear(v->pool, &L->q, NULL, x, L->ln1, v->eps, aq, tmp, np, b0);
-            vis_linear(v->pool, &L->k, NULL, x, L->ln1, v->eps, aq, tmp, np, b1);
-            vis_linear(v->pool, &L->v, NULL, x, L->ln1, v->eps, aq, tmp, np, b3);
-            vis_attn_t aj = { v, L, b0, b1, b3, b2, np, wp };
+            vis_linear(v->pool, &L->wq, NULL, x, L->ln1, v->eps, aq, tmp, np, b0);
+            vis_linear(v->pool, &L->wk, NULL, x, L->ln1, v->eps, aq, tmp, np, b1);
+            vis_linear(v->pool, &L->wv, NULL, x, L->ln1, v->eps, aq, tmp, np, b3);
+            vis_attn_job aj = { v, L, b0, b1, b3, b2, np, wp };
             pool_run(v->pool, vis_qk_prep_job, &aj);
-            pool_run(v->pool, vis_attn_job, &aj);
-            vis_linear(v->pool, &L->o, NULL, b2, NULL, v->eps, aq, tmp, np, b2);
+            pool_run(v->pool, vis_attn_job_fn, &aj);
+            vis_linear(v->pool, &L->wo, NULL, b2, NULL, v->eps, aq, tmp, np, b2);
         }
         for (size_t i = 0; i < (size_t)np * E; i++) x[i] += b2[i];
 
@@ -1383,7 +1383,7 @@ int lfm_vision_find_mmproj(const char *model_path, char *out, size_t cap) {
 }
 
 void lfm_vis_patch_embd(const lfm_vision *v, const float *rgb, int dw, int wp, int hp, float *out) {
-    patch_job_t pj = { v, rgb, dw, wp, hp, out };
+    vis_patch_job pj = { v, rgb, dw, wp, hp, out };
     pool_enter(v->pool);
     pool_run(v->pool, patch_embd_job, &pj);
     pool_leave(v->pool);

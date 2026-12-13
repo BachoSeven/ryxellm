@@ -25,15 +25,15 @@ typedef struct {
     vis_mat conv_in, conv_out;
     const float *conv_spatial; /* [3 * 3 * E] (F32, ch-major: c*9 + ky*3 + kx) */
     /* attn block */
-    vis_mat q, k, v, o;
+    vis_mat wq, wk, wv, wo;
     const float *q_norm, *k_norm;
     /* ffn */
     vis_mat ffn_gate, ffn_up, ffn_down;
 } vis_layer;
 
 struct lfm_vision {
-    gguf_file gf;
-    int gf_open;
+    gguf_file gguf;
+    int gguf_open;
     pool *pool;
     int patch_size, merge_size;
     int n_embd, n_ff, n_layer, n_head, n_kv_head, head_dim;
