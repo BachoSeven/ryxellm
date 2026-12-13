@@ -6,3 +6,4 @@
 #include "inkling.cl"
 #include "attn.cl"
 #include "vision.cl"
+#include "gemv.cl"

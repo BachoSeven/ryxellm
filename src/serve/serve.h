@@ -34,6 +34,9 @@ typedef struct {
     int         profile;
     const char *mtp_file;
     const char *dspark_file;
+    int         kv_cache;       /* -1/1 = enabled (default), 0 = disabled */
+    const char *kv_cache_dir;
+    const char *kv_cache_max;
 } lfm_serve_cfg;
 
 typedef struct lfm_server lfm_server;

@@ -6,6 +6,7 @@
 #include "cli_opts.h"
 #include "chat_fmt.h"
 #include "dspark.h"
+#include "kv_cache.h"
 #include "engine.h"
 #include "memtree.h"
 #include "registry.h"
@@ -104,6 +105,7 @@ typedef struct {
     int tok_hist_len, tok_hist_cap;
     const lfm_model *model;
     const lfm_engine *engine;
+    lfm_kv_cache *kv_cache;
     double pp_speed_scale;
     char active_ink_effort_val[16];
 } chat_state;

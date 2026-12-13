@@ -161,9 +161,11 @@ lfm_engine_cfg lfm_engine_cfg_default(void) {
         .act_f16 = -1,
         .act_f32 = -1,
         .kv_f16 = -1,
+        .kv_tq4 = 0,
         .gpu_mode = -1,
         .gpu_min_n = 0,
         .gpu_head = 0,
+        .gpu_tg = -1,
         .profile = 0,
         .cpu_list = NULL,
     };
@@ -205,9 +207,16 @@ lfm_engine *lfm_engine_create(const lfm_model *m, const lfm_engine_cfg *cfg) {
     }
     if (cfg->kv_f16 < 0) { e->kv_f16 = 1; e->kv_f16_set = 0; }
     else { e->kv_f16 = (cfg->kv_f16 != 0); e->kv_f16_set = 1; }
+    e->kv_tq4 = (cfg->kv_tq4 > 0);
     e->gpu_mode = (cfg->gpu_mode < 0) ? lfm_gpu_env_mode() : cfg->gpu_mode;
     e->gpu_min_n = (cfg->gpu_min_n > 0) ? cfg->gpu_min_n : default_gpu_min_n(m);
     e->gpu_head = (cfg->gpu_head != 0);
+    if (cfg->gpu_tg < 0) {
+        const char *tg_env = getenv("LFMX_GPU_TG");
+        e->gpu_tg = (tg_env && (!strcmp(tg_env, "1") || !strcasecmp(tg_env, "on") || !strcasecmp(tg_env, "true"))) ? 1 : 0;
+    } else {
+        e->gpu_tg = (cfg->gpu_tg != 0);
+    }
     e->prof_on = (cfg->profile != 0);
     {
         const char *gpu_f16_env = getenv("LFMX_GPU_F16");
@@ -375,10 +384,22 @@ void lfm_engine_set_gpu_min_n(lfm_engine *e, int n) {
 void lfm_engine_set_gpu_head(lfm_engine *e, int enable) {
     if (e) e->gpu_head = enable != 0;
 }
+void lfm_engine_set_gpu_tg(lfm_engine *e, int enable) {
+    if (!e) return;
+    if (enable < 0) {
+        const char *tg_env = getenv("LFMX_GPU_TG");
+        e->gpu_tg = (tg_env && (!strcmp(tg_env, "1") || !strcasecmp(tg_env, "on") || !strcasecmp(tg_env, "true"))) ? 1 : 0;
+    } else {
+        e->gpu_tg = enable != 0;
+    }
+}
 void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
     if (!e) return;
     if (kv_f16 < 0) { e->kv_f16 = 1; e->kv_f16_set = 0; }
     else { e->kv_f16 = kv_f16 != 0; e->kv_f16_set = 1; }
+}
+void lfm_engine_set_kv_tq4(lfm_engine *e, int kv_tq4) {
+    if (e) e->kv_tq4 = (kv_tq4 > 0);
 }
 void lfm_engine_set_profile(lfm_engine *e, int enable) { if (e) e->prof_on = enable != 0; }
 void lfm_engine_reset_profile(lfm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(e->q4_prof, 0, sizeof e->q4_prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); memset(e->ffn_prof, 0, sizeof e->ffn_prof); memset(&e->ink_moe_prof, 0, sizeof e->ink_moe_prof); } }
@@ -472,9 +493,16 @@ void lfm_engine_print_profile(const lfm_engine *e, FILE *out) {
 }
 
 
-int lfm_engine_want_kv_eb(const lfm_engine *e) {
+lfm_kv_fmt lfm_engine_want_kv_fmt(const lfm_engine *e) {
+    if (e && e->kv_tq4) return LFM_KV_FMT_TQ4;
     int f16 = e->kv_f16 && (!e->fp16 || e->kv_f16_set);
-    return f16 ? 2 : 4;
+    return f16 ? LFM_KV_FMT_F16 : LFM_KV_FMT_F32;
+}
+
+int lfm_engine_want_kv_eb(const lfm_engine *e) {
+    lfm_kv_fmt fmt = lfm_engine_want_kv_fmt(e);
+    if (fmt == LFM_KV_FMT_TQ4) return 1;
+    return (fmt == LFM_KV_FMT_F16) ? 2 : 4;
 }
 
 
@@ -487,7 +515,16 @@ static void trace_emit_kv(lfm_fwd_ctx *f, int gpu_sync, int layer, const char *t
     if (gpu_sync) lfm_gpu_sync(f->engine->gpu);
     float *tmp = xalloc(sizeof(float) * (size_t)n);
     if (!tmp) return;
-    if (f->session->kv_eb == 2) {
+    if (f->session->kv_fmt == LFM_KV_FMT_TQ4) {
+        const lfm_config *c = f->cfg;
+        int kv_h = lfm_layer_kv_head(c, layer);
+        int d    = lfm_layer_head_dim(c, layer);
+        size_t hb = LFM_TQ4_HEAD_BYTES(d);
+        const uint8_t *row = (const uint8_t *)buf + (size_t)slot * (size_t)kv_h * hb;
+        for (int kvh = 0; kvh < kv_h; kvh++) {
+            lfm_tq4_unpack_head(row + (size_t)kvh * hb, tmp + (size_t)kvh * d, layer, kvh, d);
+        }
+    } else if (f->session->kv_eb == 2) {
         const uint16_t *h = (const uint16_t *)buf + (size_t)slot * (size_t)n;
         for (int i = 0; i < n; i++) tmp[i] = lf_f16_to_f32(h[i]);
     } else {
@@ -1003,21 +1040,40 @@ static float *run_layer_attn(lfm_fwd_ctx *f, gpu_act_state *st) {
         const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
         const int r_dim = c->window[l] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : d_l)
                                        : (c->rope_dim > 0 ? c->rope_dim : d_l);
-        lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
-                                  ifreq, f->session->k_cache[a], f->session->v_cache[a], f->pos0, c->window[l], f->session->cap_a[a],
-                                  f->n_tok, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim);
-        prof_tick(f, 1, &st->pt, &e->prof[st->pm].qk_prep);
-        if (st->trace_on) trace_emit_attn_prep(f, 1, l, a, st->tt, hd_l, kvd_l, q_ptr);
-        float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
-        if (st->ops->gpu_act) {
-            lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->session->k_cache[a], f->session->v_cache[a], g_in, ld_gate,
-                               st->ops->is_f32 ? e->act_f32_buf : NULL, hd_l, st->ops->is_f32 ? NULL : e->act_f16_buf,
-                               f->pos0, c->window[l], f->session->cap_a[a], sc, f->n_tok, c->n_head, kv_l, d_l);
+        if (f->session->kv_fmt == LFM_KV_FMT_TQ4) {
+            lfm_gpu_attn_qk_prep_tq4(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
+                                     ifreq, f->session->k_cache[a], f->session->v_cache[a], f->pos0, c->window[l], f->session->cap_a[a],
+                                     f->n_tok, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim, l);
+            prof_tick(f, 1, &st->pt, &e->prof[st->pm].qk_prep);
+            if (st->trace_on) trace_emit_attn_prep(f, 1, l, a, st->tt, hd_l, kvd_l, q_ptr);
+            float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
+            if (st->ops->gpu_act) {
+                lfm_gpu_attn_flash_tq4(e->gpu, q_ptr, hd_l, f->session->k_cache[a], f->session->v_cache[a], g_in, ld_gate,
+                                       st->ops->is_f32 ? e->act_f32_buf : NULL, hd_l, st->ops->is_f32 ? NULL : e->act_f16_buf,
+                                       NULL, 0, f->pos0, c->window[l], f->session->cap_a[a], sc, f->n_tok, c->n_head, kv_l, d_l, l);
+            } else {
+                f->qstride = hd_l / QK;
+                lfm_gpu_attn_flash_tq4(e->gpu, q_ptr, hd_l, f->session->k_cache[a], f->session->v_cache[a], g_in, ld_gate,
+                                       b2, hd_l, NULL, e->act_q8, f->qstride,
+                                       f->pos0, c->window[l], f->session->cap_a[a], sc, f->n_tok, c->n_head, kv_l, d_l, l);
+            }
         } else {
-            f->qstride = hd_l / QK;
-            lfm_gpu_attn_flash_q8(e->gpu, q_ptr, hd_l, f->session->k_cache[a], f->session->v_cache[a], g_in, ld_gate,
-                                  b2, hd_l, NULL, e->act_q8, f->qstride,
-                                  f->pos0, c->window[l], f->session->cap_a[a], sc, f->n_tok, c->n_head, kv_l, d_l);
+            lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
+                                      ifreq, f->session->k_cache[a], f->session->v_cache[a], f->pos0, c->window[l], f->session->cap_a[a],
+                                      f->n_tok, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim);
+            prof_tick(f, 1, &st->pt, &e->prof[st->pm].qk_prep);
+            if (st->trace_on) trace_emit_attn_prep(f, 1, l, a, st->tt, hd_l, kvd_l, q_ptr);
+            float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
+            if (st->ops->gpu_act) {
+                lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->session->k_cache[a], f->session->v_cache[a], g_in, ld_gate,
+                                   st->ops->is_f32 ? e->act_f32_buf : NULL, hd_l, st->ops->is_f32 ? NULL : e->act_f16_buf,
+                                   f->pos0, c->window[l], f->session->cap_a[a], sc, f->n_tok, c->n_head, kv_l, d_l);
+            } else {
+                f->qstride = hd_l / QK;
+                lfm_gpu_attn_flash_q8(e->gpu, q_ptr, hd_l, f->session->k_cache[a], f->session->v_cache[a], g_in, ld_gate,
+                                      b2, hd_l, NULL, e->act_q8, f->qstride,
+                                      f->pos0, c->window[l], f->session->cap_a[a], sc, f->n_tok, c->n_head, kv_l, d_l);
+            }
         }
     } else {
         ops_qk_prep(f, q_ptr, b1, v_in);

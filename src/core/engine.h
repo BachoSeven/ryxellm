@@ -2,6 +2,7 @@
 #ifndef LFMX_ENGINE_H
 #define LFMX_ENGINE_H
 #include "model.h"
+#include "kv_tq4.h"
 #include <signal.h>
 #include <stdint.h>
 
@@ -17,9 +18,11 @@ typedef struct lfm_engine_cfg {
     int act_f16;
     int act_f32;
     int kv_f16;
+    int kv_tq4;
     int gpu_mode;
     int gpu_min_n;
     int gpu_head;
+    int gpu_tg;
     int profile;
     const char *cpu_list;
 } lfm_engine_cfg;
@@ -38,9 +41,11 @@ void        lfm_engine_set_fp16(lfm_engine *e, int fp16);
 void        lfm_engine_set_act_f16(lfm_engine *e, int act_f16);
 void        lfm_engine_set_act_f32(lfm_engine *e, int act_f32);
 void        lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16);
+void        lfm_engine_set_kv_tq4(lfm_engine *e, int kv_tq4);
 void        lfm_engine_set_gpu(lfm_engine *e, int mode);        /* -1=env/auto, 0=off, 1=auto, 2=force */
 void        lfm_engine_set_gpu_min_n(lfm_engine *e, int n);     /* n<=0: env/default, otherwise minimum auto GPU batch */
 void        lfm_engine_set_gpu_head(lfm_engine *e, int enable); /* opt-in GPU output head; default off */
+void        lfm_engine_set_gpu_tg(lfm_engine *e, int enable);   /* opt-in GPU n=1 MoE GEMV; -1=env, 0=off, 1=on */
 int         lfm_engine_gpu_active(const lfm_engine *e);
 void        lfm_engine_set_profile(lfm_engine *e, int enable);
 void        lfm_engine_reset_profile(lfm_engine *e);
@@ -52,6 +57,7 @@ void         lfm_session_reset(lfm_session *s);
 int          lfm_session_pos(const lfm_session *s);
 int          lfm_session_ctx(const lfm_session *s);
 int          lfm_session_batch(const lfm_session *s);
+lfm_kv_fmt   lfm_session_kv_fmt(const lfm_session *s);
 size_t       lfm_session_state_bytes(const lfm_session *s);   /* allocated KV + conv state */
 
 /* Feeds n >= 1 tokens at the current position. If logits != NULL it receives n_vocab floats for the

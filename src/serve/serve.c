@@ -116,6 +116,15 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
             start_off = cp->n_ids;
         }
     }
+    if (srv->disk_cache && n_ids > 1) {
+        int disk_pos = lfm_kv_cache_restore(srv->disk_cache, srv->session, ids, n_ids - 1);
+        if (disk_pos > start_off) {
+            start_off = disk_pos;
+        } else if (disk_pos >= 0 && start_off > 0 && disk_pos < start_off) {
+            /* In-RAM checkpoint was deeper; restore it again */
+            lfm_ckpt_restore(srv->session, srv->cache[best_slot].ckpt);
+        }
+    }
     if (start_off == 0) {
         lfm_session_reset(srv->session);
     }
@@ -128,14 +137,17 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
         if (rc0 != 0) return rc0;
         int target_slot = (srv->cache[0].ckpt == NULL) ? 0 : 1;
         lfm_serve_cache_slot_save(&srv->cache[target_slot], srv->session, ids, prefix_tok_len, sp);
+        if (srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, prefix_tok_len);
         int rc1 = forward_range_chunked(srv, ids, prefix_tok_len, n_ids, srv->logits,
                                         req_id, t0, n_ids, start_off);
+        if (rc1 == 0 && srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
         if (reused_out) *reused_out = start_off;
         return rc1;
     }
 
     int rc = forward_range_chunked(srv, ids, start_off, n_ids, srv->logits,
                                    req_id, t0, n_ids, start_off);
+    if (rc == 0 && srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
     if (reused_out) *reused_out = start_off;
     return rc;
 }

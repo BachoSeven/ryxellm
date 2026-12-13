@@ -81,6 +81,15 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
         lfm_server_free(srv);
         return NULL;
     }
+    if (cfg->kv_cache != 0) {
+        uint64_t max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
+        if (cfg->kv_cache_max && *cfg->kv_cache_max) {
+            if (lfm_kv_cache_parse_size(cfg->kv_cache_max, &max_b) != 0) max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
+        }
+        if (max_b > 0) {
+            srv->disk_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(srv->session), cfg->kv_cache_dir, max_b);
+        }
+    }
     lfm_chat_fmt fmt;
     tools_get_chat_fmt(lfm_serve_chat_style(srv), &fmt);
     srv->n_think_end = lfm_tok_encode(tk, fmt.think_close, (int)strlen(fmt.think_close), 1, srv->think_end_ids, 8);
@@ -159,6 +168,7 @@ void lfm_server_free(lfm_server *srv) {
     for (int i = 0; i < MAX_CACHED_CKPTS; i++) {
         lfm_serve_cache_slot_clear(&srv->cache[i]);
     }
+    lfm_kv_cache_close(srv->disk_cache);
     free(srv->spec_logits);
     free(srv->conv_snaps);
     free(srv->logits);

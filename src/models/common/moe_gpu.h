@@ -28,6 +28,8 @@ typedef struct {
 } lfm_moe_gpu_cfg;
 
 int lfm_moe_gpu_ensure_stage(lfm_engine *e);
+void lfm_moe_exp_rp_sizes(int type, int in_dim, int out_dim, size_t *qs_b, size_t *d_b);
+void lfm_moe_repack_expert(int type, const uint8_t *src, int in_dim, int out_dim, uint8_t *qs, uint16_t *d);
 int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe_gpu_cfg *cfg);
 
 #endif

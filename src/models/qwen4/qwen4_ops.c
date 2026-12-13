@@ -1,4 +1,5 @@
 #include "ops_simd.h"
+#include "kv_tq4.h"
 #include "ops_mm_dispatch.h"
 #include "arena.h"
 #include <stdlib.h>
@@ -592,7 +593,13 @@ static void qsa_mha_one(const qsa_sparse_job *j, int t, int h, const int *sel_po
     for (int si = 0; si < n_sel; si++) {
         const int kp = sel_pos[si];
         float sc = 0.0f;
-        if (j->kv_elem_bytes == 2) {
+        if (j->kv_elem_bytes == 1) {
+            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+            const uint8_t *k_ptr = (const uint8_t *)j->k_cache + ((size_t)kp * KV + kvh) * hb;
+            float kf[LFM_MAX_HEAD_DIM];
+            lfm_tq4_unpack_head(k_ptr, kf, j->fwd->layer, kvh, D);
+            for (int d = 0; d < D; d++) sc += qp[d] * kf[d];
+        } else if (j->kv_elem_bytes == 2) {
             const uint16_t *k_ptr = (const uint16_t *)j->k_cache + (size_t)kp * kvd + (size_t)kvh * D;
             int d = 0;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -620,7 +627,13 @@ static void qsa_mha_one(const qsa_sparse_job *j, int t, int h, const int *sel_po
         float alpha = m_val == -INFINITY ? 0.0f : expf(m_val - m_new);
         float w = expf(sc - m_new);
         l_val = l_val * alpha + w;
-        if (j->kv_elem_bytes == 2) {
+        if (j->kv_elem_bytes == 1) {
+            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+            const uint8_t *v_ptr = (const uint8_t *)j->v_cache + ((size_t)kp * KV + kvh) * hb;
+            float vf[LFM_MAX_HEAD_DIM];
+            lfm_tq4_unpack_head(v_ptr, vf, j->fwd->layer, kvh, D);
+            for (int d = 0; d < D; d++) op[d] = op[d] * alpha + w * vf[d];
+        } else if (j->kv_elem_bytes == 2) {
             const uint16_t *v_ptr = (const uint16_t *)j->v_cache + (size_t)kp * kvd + (size_t)kvh * D;
             int d = 0;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -716,7 +729,8 @@ void ops_q4_qsa_attention(lfm_fwd_ctx *f, const float *cur, const float *q, cons
         const int n_top_pool = c->indexer_top_k / KP;
         const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
         const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
-        const int eb = f->session->kv_eb;
+        const lfm_kv_fmt kv_fmt = f->kv_override_fmt_set ? f->kv_override_fmt : f->session->kv_fmt;
+        const int eb = (kv_fmt == LFM_KV_FMT_F32) ? 4 : (kv_fmt == LFM_KV_FMT_F16 ? 2 : 1);
 
         if (n == 1) {
             int max_sel = c->indexer_top_k + KP;
@@ -1308,6 +1322,24 @@ int run_q4_shexp_gpu(lfm_fwd_ctx *f, const float *cur, float *out,
     const int n = f->n_tok, E = c->n_embd, FF_sh = c->n_ff_shared;
     if (!e->gpu || !e->ha_is_gpu || !e->q4_buf_is_gpu) return -1;
     if (!ha_ready && lfm_gpu_quant_f16(e->gpu, cur, E, e->act_f16_buf, E, n, E) != 0) return -1;
+    if (n == 1 && e->gpu_tg && e->act_f16_buf_b &&
+        L->ffn_gate_shexp.type == GT_Q8_0 && L->ffn_gate_shexp.qs && L->ffn_gate_shexp.d &&
+        L->ffn_up_shexp.type == GT_Q8_0 && L->ffn_up_shexp.qs && L->ffn_up_shexp.d &&
+        L->ffn_down_shexp.type == GT_Q8_0 && L->ffn_down_shexp.qs && L->ffn_down_shexp.d &&
+        (E % QK) == 0 && (FF_sh % QK) == 0) {
+        if (lfm_gpu_gemv_q8_0_f16_gu_silu_async(e->gpu, L->ffn_gate_shexp.qs, L->ffn_gate_shexp.d,
+                                                L->ffn_up_shexp.qs, L->ffn_up_shexp.d,
+                                                e->act_f16_buf_b, e->act_f16_buf, FF_sh, E) != 0)
+            return -1;
+        if (lfm_gpu_barrier(e->gpu) != 0) return -1;
+        if (lfm_gpu_gemv_q_f16_async(e->gpu, GT_Q8_0, L->ffn_down_shexp.qs, L->ffn_down_shexp.d,
+                                     sh_out, e->act_f16_buf_b, E, FF_sh) != 0)
+            return -1;
+        if (lfm_gpu_barrier(e->gpu) != 0) return -1;
+        if (lfm_gpu_q4_shexp_gate_add(e->gpu, out, cur, L->ffn_gate_inp_shexp, sh_out, n, E) != 0)
+            return -1;
+        return sync ? lfm_gpu_sync(e->gpu) : 0;
+    }
     /* Fused 2D SLM gate+up+silu -> f16 into e->act_f16_buf_b (LFMX_GPU_GU_2D=0: 2 GEMMs + silu_mul into e->act_f16_buf). */
     const void *act_buf = e->act_f16_buf;
     if (lfm_gpu_gu_2d_enabled(e->gpu) && e->act_f16_buf_b &&
@@ -1360,8 +1392,17 @@ int ops_q4_moe_ex(lfm_fwd_ctx *f, const float *cur, float *out, float *ws, int h
     if (pr) { double now = lfm_prof_now(); f->engine->q4_prof[pm].moe_route += now - pt; pt = now; }
 
     const int use_gpu_moe = q4_gpu_f16_active(f) && f->engine->q4_buf_is_gpu;
+    const int use_gpu_tg = !use_gpu_moe && n == 1 && f->engine->gpu_tg &&
+                           lfm_engine_gpu_active(f->engine) && f->engine->ha_is_gpu &&
+                           f->engine->q4_buf_is_gpu && !fw_had_block(f);
+    int gpu_tg_active = 0;
     int cpu_quant_done = 0;
     if (use_gpu_moe && qwen4_moe_gpu(f, cur, out, ids, weights, ha_ready) == 0) {
+        if (pr) { double now = lfm_prof_now(); f->engine->q4_prof[pm].moe_exps += now - pt; pt = now; }
+        goto shared_expert;
+    }
+    if (use_gpu_tg && qwen4_moe_gpu_tg(f, cur, out, ids, weights, ha_ready) == 0) {
+        gpu_tg_active = 1;
         if (pr) { double now = lfm_prof_now(); f->engine->q4_prof[pm].moe_exps += now - pt; pt = now; }
         goto shared_expert;
     }
@@ -1434,12 +1475,15 @@ int ops_q4_moe_ex(lfm_fwd_ctx *f, const float *cur, float *out, float *ws, int h
 
     /* 3. Shared expert */
 shared_expert:;
-    if (use_gpu_moe && f->engine->ha_is_gpu &&
-        run_q4_shexp_gpu(f, cur, out, sh_g, sh_u, sh_out, ha_ready, sync_out) == 0) {
+    if (gpu_tg_active) pool_set_spin(f->engine->pool, 0);
+    if ((use_gpu_moe || gpu_tg_active) && f->engine->ha_is_gpu &&
+        run_q4_shexp_gpu(f, cur, out, sh_g, sh_u, sh_out, ha_ready || gpu_tg_active, sync_out) == 0) {
+        if (gpu_tg_active) pool_set_spin(f->engine->pool, 1);
         if (pr) f->engine->q4_prof[pm].shexp += lfm_prof_now() - pt;
         return !sync_out;
     }
-    if (use_gpu_moe) lfm_gpu_sync(f->engine->gpu);
+    if (use_gpu_moe || gpu_tg_active) lfm_gpu_sync(f->engine->gpu);
+    if (gpu_tg_active) pool_set_spin(f->engine->pool, 1);
     if (!j.shared_act) {
         if (!cpu_quant_done) ops_quant(f, cur, E, E);
         mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };

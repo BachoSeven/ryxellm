@@ -306,13 +306,21 @@ static void chat_prefill_system_prompt(lfm_session *s, lfm_tok *tk, const lfm_cl
         if (n_pre > 0 && pre_ids) {
             lfm_sampler_accept_many(sp, pre_ids, n_pre);
             chat_push_tokens(cs, pre_ids, n_pre);
-            chat_load_bar_update(lb, 80, "sys prompt");
-            int sb = lfm_session_batch(s);
-            if (sb < 1) sb = 1;
-            chat_load_sys_state sys_prog = { lb, 0, 0, (n_pre + sb - 1) / sb };
-            lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
-            lfm_forward(s, pre_ids, n_pre, NULL);
-            lfm_session_set_layer_cb(s, NULL, NULL);
+            int hit = cs->kv_cache ? lfm_kv_cache_restore(cs->kv_cache, s, pre_ids, n_pre) : 0;
+            if (hit < 0) hit = 0;
+            if (hit < n_pre) {
+                chat_load_bar_update(lb, 80, "sys prompt");
+                int sb = lfm_session_batch(s);
+                if (sb < 1) sb = 1;
+                int rem = n_pre - hit;
+                chat_load_sys_state sys_prog = { lb, 0, 0, (rem + sb - 1) / sb };
+                lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
+                lfm_forward(s, pre_ids + hit, rem, NULL);
+                lfm_session_set_layer_cb(s, NULL, NULL);
+                if (cs->kv_cache) lfm_kv_cache_save_tok(cs->kv_cache, s, tk, pre_ids, n_pre);
+            } else {
+                chat_load_bar_update(lb, 95, "sys prompt (cached)");
+            }
         }
         free(pre_ids);
         *pre_effort_ckpt = lfm_ckpt_save(s);
@@ -345,13 +353,21 @@ static void chat_prefill_system_prompt(lfm_session *s, lfm_tok *tk, const lfm_cl
     if (n_sys > 0 && sys_ids) {
         lfm_sampler_accept_many(sp, sys_ids, n_sys);
         chat_push_tokens(cs, sys_ids, n_sys);
-        chat_load_bar_update(lb, 80, "sys prompt");
-        int sb = lfm_session_batch(s);
-        if (sb < 1) sb = 1;
-        chat_load_sys_state sys_prog = { lb, 0, 0, (n_sys + sb - 1) / sb };
-        lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
-        lfm_forward(s, sys_ids, n_sys, NULL);
-        lfm_session_set_layer_cb(s, NULL, NULL);
+        int hit = cs->kv_cache ? lfm_kv_cache_restore(cs->kv_cache, s, sys_ids, n_sys) : 0;
+        if (hit < 0) hit = 0;
+        if (hit < n_sys) {
+            chat_load_bar_update(lb, 80, "sys prompt");
+            int sb = lfm_session_batch(s);
+            if (sb < 1) sb = 1;
+            int rem = n_sys - hit;
+            chat_load_sys_state sys_prog = { lb, 0, 0, (rem + sb - 1) / sb };
+            lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
+            lfm_forward(s, sys_ids + hit, rem, NULL);
+            lfm_session_set_layer_cb(s, NULL, NULL);
+            if (cs->kv_cache) lfm_kv_cache_save_tok(cs->kv_cache, s, tk, sys_ids, n_sys);
+        } else {
+            chat_load_bar_update(lb, 95, "sys prompt (cached)");
+        }
     }
     free(sys_ids);
     if (fmt->style == LFM_CHAT_QWEN4) snprintf(active_qwen4_effort, qwen4_effort_cap, "%s", think_cfg->effort_val);
@@ -748,6 +764,13 @@ int cmd_chat(lfm_model *m, const lfm_cli_opts *o, chat_load_bar *lb) {
     cs.renderer.memtree_mode = o->memtree_mode; cs.renderer.memtree_max_ctx = o->memtree_max_ctx;
     cs.renderer.has_mtp_avail = has_mtp_avail; cs.renderer.has_dspark_avail = has_dspark_avail;
     cs.renderer.has_vision = (vis != NULL);
+    if (o->kv_cache != 0) {
+        uint64_t max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
+        if (o->kv_cache_max && *o->kv_cache_max) {
+            if (lfm_kv_cache_parse_size(o->kv_cache_max, &max_b) != 0) max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
+        }
+        if (max_b > 0) cs.kv_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(s), o->kv_cache_dir, max_b);
+    }
     g_chat_has_mtp = has_mtp_avail; g_chat_has_dspark = has_dspark_avail;
     g_chat_has_effort = (fmt.style == LFM_CHAT_INKLING2) ? 1 : (fmt.style == LFM_CHAT_QWEN4) ? 2 : 0;
 
@@ -977,6 +1000,7 @@ int cmd_chat(lfm_model *m, const lfm_cli_opts *o, chat_load_bar *lb) {
     clear_staged_images(staged_imgs, &n_staged);
     lfm_vision_close(vis);
     free(spec_lg); free(conv_snaps); free(cs.tok_hist);
+    lfm_kv_cache_close(cs.kv_cache);
     free(lg); lfm_tok_free(tk); lfm_session_free(s); lfm_dspark_free(dspark_m); lfm_engine_free(e);
     return 0;
 }

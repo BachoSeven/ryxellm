@@ -797,6 +797,71 @@ static void test_gdn_project_exact(void) {
             }
 }
 
+static void test_tq4_engine(void) {
+    /* Verify --kv-tq4 memory reduction, logit parity vs FP16, and GPU vs CPU parity */
+    lfm_engine_cfg cfg_f16 = lfm_engine_cfg_default();
+    cfg_f16.nthreads = 2; cfg_f16.max_batch = 32; cfg_f16.gpu_mode = 0; cfg_f16.kv_f16 = 1;
+    lfm_engine *ef = lfm_engine_create(&M, &cfg_f16);
+    lfm_session *sf = lfm_session_new(ef, 256);
+
+    lfm_engine_cfg cfg_tq4 = lfm_engine_cfg_default();
+    cfg_tq4.nthreads = 2; cfg_tq4.max_batch = 32; cfg_tq4.gpu_mode = 0; cfg_tq4.kv_tq4 = 1;
+    lfm_engine *et = lfm_engine_create(&M, &cfg_tq4);
+    lfm_session *st = lfm_session_new(et, 256);
+
+    CHECK(lfm_session_kv_fmt(sf) == LFM_KV_FMT_F16);
+    CHECK(lfm_session_kv_fmt(st) == LFM_KV_FMT_TQ4);
+    CHECK_MSG(lfm_session_state_bytes(st) < lfm_session_state_bytes(sf),
+              "tq4 state_bytes=%zu should be < f16 state_bytes=%zu",
+              lfm_session_state_bytes(st), lfm_session_state_bytes(sf));
+
+    float lg_f16[V], lg_tq4[V];
+    CHECK(lfm_forward(sf, toks, 64, lg_f16) == 0);
+    CHECK(lfm_forward(st, toks, 64, lg_tq4) == 0);
+    /* Decode 1 token as well to exercise Flash-Decoding */
+    CHECK(lfm_forward(sf, toks + 64, 1, lg_f16) == 0);
+    CHECK(lfm_forward(st, toks + 64, 1, lg_tq4) == 0);
+
+    double dot = 0, nf = 0, nt = 0, sq_diff = 0;
+    for (int i = 0; i < V; i++) {
+        dot += (double)lg_f16[i] * lg_tq4[i];
+        nf += (double)lg_f16[i] * lg_f16[i];
+        nt += (double)lg_tq4[i] * lg_tq4[i];
+        double d = (double)lg_f16[i] - lg_tq4[i];
+        sq_diff += d * d;
+    }
+    double cos_sim = dot / sqrt(nf * nt);
+    double rel_rms = sqrt(sq_diff / nf);
+    CHECK_MSG(cos_sim >= 0.995 && rel_rms <= 0.08,
+              "tq4 vs f16 parity cos=%.5f rel_rms=%.5f", cos_sim, rel_rms);
+
+    /* GPU vs CPU parity with TQ4 if GPU is available */
+    lfm_engine_cfg cfg_gpu = cfg_tq4;
+    cfg_gpu.gpu_mode = 2;
+    lfm_engine *eg = lfm_engine_create(&M, &cfg_gpu);
+    if (eg && lfm_engine_gpu_active(eg)) {
+        lfm_session *sg = lfm_session_new(eg, 256);
+        float lg_gpu[V];
+        CHECK(lfm_forward(sg, toks, 64, lg_gpu) == 0);
+        CHECK(lfm_forward(sg, toks + 64, 1, lg_gpu) == 0);
+        double gdot = 0, gsq = 0, gn = 0;
+        for (int i = 0; i < V; i++) {
+            gdot += (double)lg_tq4[i] * lg_gpu[i];
+            gn += (double)lg_tq4[i] * lg_tq4[i];
+            double d = (double)lg_tq4[i] - lg_gpu[i];
+            gsq += d * d;
+        }
+        double gcos = gdot / sqrt(gn * gdot + 1e-12);
+        double grel = sqrt(gsq / (gn + 1e-12));
+        (void)gcos;
+        CHECK_MSG(grel <= 0.05, "tq4 gpu vs cpu rel_rms=%.5f", grel);
+        lfm_session_free(sg);
+    }
+    lfm_engine_free(eg);
+    lfm_session_free(sf); lfm_engine_free(ef);
+    lfm_session_free(st); lfm_engine_free(et);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -812,6 +877,7 @@ int main(void) {
     test_determinism(); test_chunking(); test_checkpoint(); test_errors(); test_fake_fill(); test_sampler(); test_long_flash_decoding(); test_dynamic_batch(); test_abort(); test_all_pos_logits();
     test_model_open_progress();
     test_gpu_layer_cb();
+    test_tq4_engine();
     lfm_model_close(&M); remove(PATH);
     test_inkling2(0);
     test_inkling2(1);

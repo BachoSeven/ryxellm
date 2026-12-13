@@ -193,6 +193,18 @@ int lfm_gpu_attn_flash_q8(lfm_gpu *g, const float *q, int ld_q,
                           void *out_q8, int qstride,
                           int pos0, int win, int cap_a, float scale,
                           int n_tok, int H, int KV, int D);
+int lfm_gpu_attn_qk_prep_tq4(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
+                             const float *v, int ld_v, const float *q_norm, const float *k_norm,
+                             const float *ifreq, void *kc, void *vc,
+                             int pos0, int win, int cap_a,
+                             int n_tok, int H, int KV, int D, float eps, int v_norm, int r_dim, int layer);
+int lfm_gpu_attn_flash_tq4(lfm_gpu *g, const float *q, int ld_q,
+                           const void *kc, const void *vc,
+                           const float *gate, int ld_gate,
+                           float *out, int ld_out, void *out_f16,
+                           void *out_q8, int qstride,
+                           int pos0, int win, int cap_a, float scale,
+                           int n_tok, int H, int KV, int D, int layer);
 int lfm_gpu_split_q_gate(lfm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
                          int n_tok, int H, int D);
 int lfm_gpu_gdn_prep_alpha_beta(lfm_gpu *g, const void *ha, int ld_ha,
@@ -298,6 +310,26 @@ int lfm_gpu_mm_iq4_nl_f16_grouped_gu_silu_async(lfm_gpu *g,
                                                 void *h_out, const void *A,
                                                 const int32_t *tiles, const int32_t *n_tiles_ptr, int max_tiles,
                                                 int out_rows, int ldy, int in_dim, int tile_m);
+int lfm_gpu_gemv_grouped_gu_silu_async(lfm_gpu *g, int qtype,
+                                       const void *g_wqs, const void *g_wd,
+                                       const void *u_wqs, const void *u_wd,
+                                       uint64_t wqs_stride, uint64_t wd_stride,
+                                       void *h_out, const void *x_f16,
+                                       int out_rows, int ldy, int in_dim, int n_exp_used);
+int lfm_gpu_gemv_grouped_down_acc_async(lfm_gpu *g, int qtype,
+                                        const void *d_wqs, const void *d_wd,
+                                        uint64_t wqs_stride, uint64_t wd_stride,
+                                        float *out, const void *h_in, const float *weights,
+                                        int out_rows, int ld_in, int in_dim, int n_exp_used);
+int lfm_gpu_gemv_q_f16_async(lfm_gpu *g, int qtype,
+                             const void *wqs, const void *wd,
+                             float *out, const void *x_f16,
+                             int out_rows, int in_dim);
+int lfm_gpu_gemv_q8_0_f16_gu_silu_async(lfm_gpu *g,
+                                        const void *g_wqs, const void *g_wd,
+                                        const void *u_wqs, const void *u_wd,
+                                        void *h_out, const void *x_f16,
+                                        int out_rows, int in_dim);
 int lfm_gpu_hadamard_f16(lfm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
                          const int8_t *sign, int width, int block_size,
                          int nk, int rep, int hd, int n_tok);

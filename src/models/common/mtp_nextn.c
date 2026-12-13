@@ -13,9 +13,9 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
     const lfm_model *m = s->engine->model;
     const lfm_mtp *mtp = &m->mtp;
     if (!lfm_mtp_is_nextn(m)) return 0;
-    const int eb = s->kv_eb ? s->kv_eb : mtp_want_kv_eb(s->engine);
+    const int eb = (s->kv_eb == 2 || s->kv_eb == 4) ? s->kv_eb : mtp_want_kv_eb(s->engine);
     const int need_idx = (mtp->kind == LFM_MTP_QWEN4EXP_NEXTN && m->cfg.indexer_kpool > 0);
-    if (need <= s->mtp_cap && s->mtp_kc && s->mtp_vc && eb == s->kv_eb &&
+    if (need <= s->mtp_cap && s->mtp_kc && s->mtp_vc && eb == s->mtp_kv_eb &&
         (!need_idx || (s->mtp_idx_k_raw && s->mtp_idx_k_pool)))
         return 0;
     int ncap = s->mtp_cap ? s->mtp_cap : 256;
@@ -32,7 +32,7 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
             lfm_gpu_free_host(nv, nv_gpu);
             return -1;
         }
-        if (s->mtp_kc && s->mtp_cap > 0 && eb == s->kv_eb) {
+        if (s->mtp_kc && s->mtp_cap > 0 && eb == s->mtp_kv_eb) {
             int copy_cnt = s->mtp_pos < ncap ? s->mtp_pos : ncap;
             if (copy_cnt > s->mtp_cap) copy_cnt = s->mtp_cap;
             memcpy(nk, s->mtp_kc, (size_t)copy_cnt * kvd * (size_t)eb);
@@ -61,6 +61,7 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
         s->mtp_idx_k_pool = np;
     }
     s->mtp_cap = ncap;
+    s->mtp_kv_eb = eb;
     return 0;
 }
 

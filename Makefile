@@ -20,7 +20,7 @@ SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quan
           src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/qwen35/qwen35.c \
           src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
           src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
-          src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/engine.c src/core/session.c \
+          src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/kv_tq4.c src/core/kv_cache.c src/core/engine.c src/core/session.c \
           src/core/dspark.c src/core/tok.c src/core/synth.c src/agent/memtree.c \
           src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/gemma4_dsl.c src/agent/tools/vfs.c src/agent/tools/diff.c \
           src/agent/tools/read.c src/agent/tools/write.c src/agent/tools/edit.c src/agent/tools/glob.c \
@@ -28,12 +28,12 @@ SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quan
           src/serve/serve.c src/serve/serve_http.c src/serve/serve_openai.c src/vision/vision.c src/vision/vision_gpu.c src/core/gen_stream.c \
           src/ui/term.c src/ui/md.c src/ui/tool_card.c src/ui/streamer.c
 CLI_SRC = src/ui/slash.c src/ui/live_tui.c src/ui/chat_worker.c src/ui/chat.c src/ui/debug_ui.c \
-          src/cli/cli_opts.c src/cli/cmd_bench.c src/ui/ocr_output.c src/ui/terminal_image.c
+          src/cli/cli_opts.c src/cli/cmd_bench.c src/cli/cmd_cache.c src/ui/ocr_output.c src/ui/terminal_image.c
 ALL_HDRS := $(shell find src -name '*.h' -o -name '*.inc')
 CLI_LDLIBS = -lpng
 OBJ     = $(SRC:src/%.c=build/%.o)
 CLI_OBJ = $(CLI_SRC:src/%.c=build/%.o)
-TESTS   = tests/test_layout tests/test_pool tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
+TESTS   = tests/test_layout tests/test_pool tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_kv_cache tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
 BENCHES = bench/bench_bonsai_mtp bench/bench_ptq bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx bench/bench_qwen4_quants bench/bench_qwen4_layers bench/bench_gate_up
 
 all: bin/lfmolith tools/mkgguf

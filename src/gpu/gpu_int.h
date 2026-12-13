@@ -103,7 +103,9 @@ enum { MOD_STD = 0, MOD_FAST = 1 };
     X(krn_quant_q8, "quant_q8", 64, MOD_FAST, 0) \
     X(krn_short_conv, "short_conv_1d", 64, MOD_FAST, 0) \
     X(krn_attn_qk_prep, "attn_qk_prep", 64, MOD_FAST, 0) \
+    X(krn_attn_qk_prep_tq4, "attn_qk_prep_tq4", 64, MOD_STD, 0) \
     X(krn_attn_flash, "attn_flash", 64, MOD_STD, 0) \
+    X(krn_attn_flash_tq4, "attn_flash_tq4", 64, MOD_STD, 0) \
     X(krn_attn_flash_gen, "attn_flash_gen", 64, MOD_STD, 0) \
     X(krn_attn_flash_xmx, "attn_flash_xmx", 64, MOD_STD, 1) \
     X(krn_f16_systolic, "gemm_f16_systolic_64x128", 64, MOD_STD, 1) \
@@ -226,7 +228,15 @@ enum { MOD_STD = 0, MOD_FAST = 1 };
     X(krn_vis_attn_bidir_f16, "vis_attn_bidir_f16", 64, MOD_STD, 0) \
     X(krn_vis_attn_bidir_xmx_f16, "vis_attn_bidir_xmx_f16", 64, MOD_STD, 1) \
     X(krn_vis_conv2d_spatial_f16, "vis_conv2d_spatial_f16", 64, MOD_STD, 0) \
-    X(krn_vis_merge_norm_f16, "vis_merge_norm_f16", 64, MOD_STD, 0)
+    X(krn_vis_merge_norm_f16, "vis_merge_norm_f16", 64, MOD_STD, 0) \
+    X(krn_gemv_iq4_nl_f16_grouped_gu_silu, "gemv_iq4_nl_f16_grouped_gu_silu", 64, MOD_STD, 0) \
+    X(krn_gemv_q4_1_f16_grouped_gu_silu, "gemv_q4_1_f16_grouped_gu_silu", 64, MOD_STD, 0) \
+    X(krn_gemv_iq4_nl_f16_grouped_down_acc, "gemv_iq4_nl_f16_grouped_down_acc", 64, MOD_STD, 0) \
+    X(krn_gemv_q4_1_f16_grouped_down_acc, "gemv_q4_1_f16_grouped_down_acc", 64, MOD_STD, 0) \
+    X(krn_gemv_iq4_nl_f16, "gemv_iq4_nl_f16", 64, MOD_STD, 0) \
+    X(krn_gemv_q4_1_f16, "gemv_q4_1_f16", 64, MOD_STD, 0) \
+    X(krn_gemv_q8_0_f16_gu_silu, "gemv_q8_0_f16_gu_silu", 64, MOD_STD, 0) \
+    X(krn_gemv_q8_0_f16, "gemv_q8_0_f16", 64, MOD_STD, 0)
 
 struct lfm_gpu {
     ze_command_list_handle_t cl;

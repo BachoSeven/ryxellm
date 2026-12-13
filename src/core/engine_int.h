@@ -13,6 +13,7 @@ struct lfm_engine {
     int mtp_fused_ffn;         /* experimental CPU assistant fusion, opt-in */
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
     int gpu_head;             /* opt-in GPU output head */
+    int gpu_tg;               /* opt-in GPU n=1 MoE GEMV */
     int gpu_f16_ok;           /* single-init from LFMX_GPU_F16 & model types */
     int gpu_events;           /* single-init from LFMX_GPU_EVENTS */
     int qwen4_shared_fusion;  /* single-init from LFMX_QWEN4_SHARED_FUSION */
@@ -34,6 +35,7 @@ struct lfm_engine {
     int act_f16;               /* 1 = GPU XMX FP16 activations with on-the-fly quantized weight dequant */
     int act_f32;               /* 1 = GPU XMX F32 (split-FP16) activations with on-the-fly quantized weight dequant */
     int kv_f16, kv_f16_set;    /* 1 = FP16 attention KV cache (default, matching llama.cpp) */
+    int kv_tq4;                /* 1 = TurboQuant 4-bit attention KV cache (--kv-tq4) */
     int x_is_gpu, qa_is_gpu, fa_is_gpu, b_is_gpu[4];
     float *act_x;              /* [max_batch][E] residual stream */
     block_q8 *act_q8;          /* [max_batch][qstride] quantized activations */
@@ -100,7 +102,8 @@ struct lfm_session {
     lfm_engine *engine;
     int image_start, image_width, image_height;
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
-    int kv_eb;                 /* bytes per KV element: 2 (FP16) or 4 (FP32) */
+    int kv_eb;                 /* bytes per KV element: 2 (FP16), 4 (FP32), or 1 (TQ4) */
+    lfm_kv_fmt kv_fmt;         /* active attention KV cache format */
     int n_conv, n_gdn, n_attn, conv_is_gpu, gdn_is_gpu;
     int gdn_verify_pending, gdn_verify_pos0, gdn_verify_n;
     float *conv;               /* [n_conv][(K-1)*E] */
@@ -113,6 +116,7 @@ struct lfm_session {
     int *kc_is_gpu, *vc_is_gpu;/* USM tracking per attention layer */
     int *cap_a, *win_a;        /* per attention layer: ring/global slot capacity & window size */
     size_t *kvd_a;             /* per attention layer: KV * D elements per slot */
+    size_t *kv_row_bytes_a;    /* per attention layer: bytes per slot in k_cache / v_cache */
     int *conv_idx, *gdn_idx, *attn_idx; /* layer -> index in conv[] / gdn[] / k_cache[] */
     float *attn_part;          /* Flash-Decoding scratch: [max_chunks * H * (D + 2)] */
     int max_chunks;
@@ -127,7 +131,7 @@ struct lfm_session {
     void *moe_trace_user;
     /* Speculative MTP runtime state */
     int mtp_on;
-    int mtp_cap, mtp_pos;
+    int mtp_cap, mtp_pos, mtp_kv_eb;
     int mtp_has_pending;
     int mtp_trunk_swa_l, mtp_trunk_glob_l;
     double mtp_inv_freq[LFM_MAX_HEAD_DIM / 2];
@@ -160,6 +164,7 @@ struct lfm_session {
 
 struct lfm_ckpt {
     int pos, kv_eb;
+    lfm_kv_fmt kv_fmt;
     int image_start, image_width, image_height;
     uint64_t hash;
     size_t conv_bytes, gdn_bytes, swa_bytes, ple_conv_bytes;
@@ -186,6 +191,8 @@ typedef struct lfm_fwd_ctx {
     int gdn_log_t0, gdn_log_cap;
     /* MTP overrides (NULL / 0 for normal trunk forward) */
     const void *kc_override, *vc_override;
+    int kv_override_fmt_set;
+    lfm_kv_fmt kv_override_fmt;
     int kv_cap_override;
     int kv_limit, kv_readonly;
     const double *ifreq_override;
@@ -273,6 +280,7 @@ int  run_q4_shexp_gpu(lfm_fwd_ctx *f, const float *cur, float *out,
                       float *sh_g, float *sh_u, float *sh_out,
                       int ha_ready, int sync);
 int  qwen4_moe_gpu(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
+int  qwen4_moe_gpu_tg(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
 
 #define FNV_BASIS 0xcbf29ce484222325ull
 #define FNV_PRIME 0x100000001b3ull
@@ -283,7 +291,9 @@ void   lfm_engine_ensure_batch(lfm_engine *e, int need);
 size_t lfm_ink_buf_per_tok(const lfm_config *c);
 int    lfm_ink_sconv_stride(const lfm_config *c);
 size_t lfm_q4_buf_per_tok(const lfm_engine *e);
-int    lfm_engine_want_kv_eb(const lfm_engine *e);
+int        lfm_engine_want_kv_eb(const lfm_engine *e);
+lfm_kv_fmt lfm_engine_want_kv_fmt(const lfm_engine *e);
+size_t     lfm_session_kv_row_bytes(const lfm_session *s, int attn_idx, lfm_kv_fmt fmt);
 int    lfm_session_reserve(lfm_session *s, int need);
 void   lfm_gdn_verify_commit(lfm_session *s);
 int    lfm_gdn_verify_ensure(lfm_session *s, int n);
