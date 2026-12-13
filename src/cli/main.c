@@ -84,6 +84,7 @@ lfm_engine *opts_create_engine(const lfm_model *m, const lfm_cli_opts *o) {
     cfg.gpu_mode = o->gpu;
     cfg.gpu_min_n = o->gpu_min_n;
     cfg.gpu_head = o->gpu_head;
+    cfg.gpu_tg = o->gpu_tg;
     cfg.profile = o->profile;
     cfg.cpu_list = o->cpu_list;
     return lfm_engine_create(m, &cfg);

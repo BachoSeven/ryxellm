@@ -322,6 +322,44 @@ static void test_gpu_parity(void) {
         lfm_engine_free(head_engine);
     }
     CHECK(unsetenv("LFMX_QWEN4_HEAD_VARIANT") == 0);
+
+    /* 0b. GPU TG n=1 MoE GEMV parity against CPU */
+    {
+        lfm_engine *tg_engine = lfm_engine_new(&m, 2, 16, 0);
+        CHECK(tg_engine);
+        lfm_engine_set_gpu(tg_engine, 1);
+        lfm_engine_set_gpu_min_n(tg_engine, 48);
+        lfm_engine_set_fp16(tg_engine, 0);
+        lfm_engine_set_gpu_tg(tg_engine, 1);
+        lfm_session *sc_tg0 = lfm_session_new(e_cpu, 64);
+        lfm_session *sg_tg0 = lfm_session_new(tg_engine, 64);
+        float *lc_tg0 = malloc((size_t)V * sizeof(float));
+        float *lg_tg0 = malloc((size_t)V * sizeof(float));
+        CHECK(sc_tg0 && sg_tg0 && lc_tg0 && lg_tg0);
+        for (int i = 0; i < 4; i++) {
+            CHECK(lfm_forward(sc_tg0, &toks[i], 1, lc_tg0) == 0);
+            CHECK(lfm_forward(sg_tg0, &toks[i], 1, lg_tg0) == 0);
+            float dmax = max_abs_diff(lc_tg0, lg_tg0, V);
+            double num = 0.0, den = 0.0;
+            int arg_c = 0, arg_g = 0;
+            for (int v = 0; v < V; v++) {
+                double d = (double)lc_tg0[v] - (double)lg_tg0[v];
+                num += d * d;
+                den += (double)lc_tg0[v] * (double)lc_tg0[v];
+                if (lc_tg0[v] > lc_tg0[arg_c]) arg_c = v;
+                if (lg_tg0[v] > lg_tg0[arg_g]) arg_g = v;
+            }
+            double rel = sqrt(num / (den + 1e-12));
+            CHECK_MSG(rel < 6e-2 && dmax < 0.25f && arg_c == arg_g,
+                      "gpu_tg step %d max_diff=%g rel_rms=%g arg_c=%d arg_g=%d",
+                      i, dmax, rel, arg_c, arg_g);
+        }
+        printf("  GPU TG n=1 MoE GEMV parity (4 steps): OK\n");
+        free(lc_tg0); free(lg_tg0);
+        lfm_session_free(sc_tg0); lfm_session_free(sg_tg0);
+        lfm_engine_free(tg_engine);
+    }
+
     lfm_engine_set_gpu_head(e_gpu, 0);
     lfm_engine_set_gpu(e_gpu, 2);
     lfm_engine_set_gpu_min_n(e_gpu, 1);

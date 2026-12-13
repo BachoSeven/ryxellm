@@ -102,6 +102,121 @@ int qwen4_moe_gpu(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *i
     return lfm_moe_gpu_run(f, cur, out, &cfg);
 }
 
+static inline int q4_tg_type_group(int type) {
+    if (type == GT_IQ4_XS || type == GT_IQ4_NL) return 1;
+    if (type == GT_Q4_K   || type == GT_Q4_1)   return 2;
+    return 0;
+}
+
+typedef struct {
+    const qexps *gate_exp;
+    const qexps *up_exp;
+    const qexps *down_exp;
+    const int32_t *expert_ids;
+    int n_expert_used;
+    int n_embd;
+    int n_ff_exp;
+    uint8_t *gate_qs;
+    uint16_t *gate_d;
+    uint8_t *up_qs;
+    uint16_t *up_d;
+    uint8_t *down_qs;
+    uint16_t *down_d;
+    size_t gu_qs_bytes;
+    size_t gu_d_bytes;
+    size_t dn_qs_bytes;
+    size_t dn_d_bytes;
+} q4_tg_stage_ctx;
+
+static void q4_tg_stage_job(void *ctx, int tid, int nth) {
+    const q4_tg_stage_ctx *st = ctx;
+    const int K = st->n_expert_used;
+    const int total = 3 * K;
+    const int lo = (total * tid) / nth;
+    const int hi = (total * (tid + 1)) / nth;
+    for (int task = lo; task < hi; task++) {
+        const int kind = task / K;
+        const int k = task % K;
+        const int exp_id = st->expert_ids[k];
+        if (kind == 0) {
+            const uint8_t *src = (const uint8_t *)st->gate_exp->w + (size_t)exp_id * st->gate_exp->expert_bytes;
+            lfm_moe_repack_expert(st->gate_exp->type, src, st->n_embd, st->n_ff_exp,
+                                  st->gate_qs + (size_t)k * st->gu_qs_bytes,
+                                  (uint16_t *)((uint8_t *)st->gate_d + (size_t)k * st->gu_d_bytes));
+        } else if (kind == 1) {
+            const uint8_t *src = (const uint8_t *)st->up_exp->w + (size_t)exp_id * st->up_exp->expert_bytes;
+            lfm_moe_repack_expert(st->up_exp->type, src, st->n_embd, st->n_ff_exp,
+                                  st->up_qs + (size_t)k * st->gu_qs_bytes,
+                                  (uint16_t *)((uint8_t *)st->up_d + (size_t)k * st->gu_d_bytes));
+        } else {
+            const uint8_t *src = (const uint8_t *)st->down_exp->w + (size_t)exp_id * st->down_exp->expert_bytes;
+            lfm_moe_repack_expert(st->down_exp->type, src, st->n_ff_exp, st->n_embd,
+                                  st->down_qs + (size_t)k * st->dn_qs_bytes,
+                                  (uint16_t *)((uint8_t *)st->down_d + (size_t)k * st->dn_d_bytes));
+        }
+    }
+}
+
+int qwen4_moe_gpu_tg(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready) {
+    lfm_engine *e = f->engine;
+    const lfm_config *c = f->cfg;
+    const lfm_layer *L = f->layer_w;
+    const qexps *ge = &L->ffn_gate_exps;
+    const qexps *ue = &L->ffn_up_exps;
+    const qexps *de = &L->ffn_down_exps;
+    const int E = c->n_embd, FF = c->n_ff_exp, K = c->n_expert_used;
+    if (!e->gpu || !e->ha_is_gpu || !e->q4_buf_is_gpu || K < 1 || K > 16 || (E % QK) != 0 || (FF % QK) != 0)
+        return -1;
+    const int gu_grp = q4_tg_type_group(ge->type);
+    if (gu_grp == 0 || gu_grp != q4_tg_type_group(ue->type) || q4_tg_type_group(de->type) == 0)
+        return -1;
+    if (lfm_moe_gpu_ensure_stage(e) != 0)
+        return -1;
+
+    size_t gu_qs_b = 0, gu_d_b = 0, dn_qs_b = 0, dn_d_b = 0;
+    lfm_moe_exp_rp_sizes(ge->type, E, FF, &gu_qs_b, &gu_d_b);
+    lfm_moe_exp_rp_sizes(de->type, FF, E, &dn_qs_b, &dn_d_b);
+
+    lfm_arena ma = lfm_arena_init(e->moe_stage, e->moe_stage_bytes);
+    uint16_t *h_f16   = LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)K * FF, uint16_t, 64);
+    float    *w_usm   = LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)K, float, 64);
+    uint8_t  *gate_qs = LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)K * gu_qs_b, uint8_t, 64);
+    uint16_t *gate_d  = LFM_ARENA_ALLOC_ALIGN(&ma, ((size_t)K * gu_d_b) / sizeof(uint16_t), uint16_t, 64);
+    uint8_t  *up_qs   = LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)K * gu_qs_b, uint8_t, 64);
+    uint16_t *up_d    = LFM_ARENA_ALLOC_ALIGN(&ma, ((size_t)K * gu_d_b) / sizeof(uint16_t), uint16_t, 64);
+    uint8_t  *down_qs = LFM_ARENA_ALLOC_ALIGN(&ma, (size_t)K * dn_qs_b, uint8_t, 64);
+    uint16_t *down_d  = LFM_ARENA_ALLOC_ALIGN(&ma, ((size_t)K * dn_d_b) / sizeof(uint16_t), uint16_t, 64);
+    if (lfm_arena_size(&ma) > e->moe_stage_bytes) return -1;
+
+    if (!ha_ready) {
+        uint16_t *x_f16 = (uint16_t *)e->act_f16_buf;
+        for (int i = 0; i < E; i++) x_f16[i] = lf_f32_to_f16(cur[i]);
+    }
+    memcpy(w_usm, weights, (size_t)K * sizeof(float));
+
+    q4_tg_stage_ctx st = {
+        .gate_exp = ge, .up_exp = ue, .down_exp = de,
+        .expert_ids = ids, .n_expert_used = K, .n_embd = E, .n_ff_exp = FF,
+        .gate_qs = gate_qs, .gate_d = gate_d,
+        .up_qs = up_qs, .up_d = up_d,
+        .down_qs = down_qs, .down_d = down_d,
+        .gu_qs_bytes = gu_qs_b, .gu_d_bytes = gu_d_b,
+        .dn_qs_bytes = dn_qs_b, .dn_d_bytes = dn_d_b,
+    };
+    pool_run(e->pool, q4_tg_stage_job, &st);
+
+    if (lfm_gpu_gemv_grouped_gu_silu_async(e->gpu, ge->type, gate_qs, gate_d, up_qs, up_d,
+                                           (uint64_t)gu_qs_b, (uint64_t)(gu_d_b / sizeof(uint16_t)),
+                                           h_f16, e->act_f16_buf, FF, FF, E, K) != 0)
+        return -1;
+    if (lfm_gpu_barrier(e->gpu) != 0) return -1;
+    if (lfm_gpu_gemv_grouped_down_acc_async(e->gpu, de->type, down_qs, down_d,
+                                            (uint64_t)dn_qs_b, (uint64_t)(dn_d_b / sizeof(uint16_t)),
+                                            out, h_f16, w_usm, E, FF, FF, K) != 0)
+        return -1;
+    return 0;
+}
+
 int run_q4_hc_mix_gpu(lfm_fwd_ctx *f, const float *res_hc, const float *w_norm,
                       const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
                       float *mixed_out, void *ha_out, float *inject_out, float *ws) {

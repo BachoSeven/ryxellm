@@ -22,6 +22,7 @@ typedef struct lfm_engine_cfg {
     int gpu_mode;
     int gpu_min_n;
     int gpu_head;
+    int gpu_tg;
     int profile;
     const char *cpu_list;
 } lfm_engine_cfg;
@@ -44,6 +45,7 @@ void        lfm_engine_set_kv_tq4(lfm_engine *e, int kv_tq4);
 void        lfm_engine_set_gpu(lfm_engine *e, int mode);        /* -1=env/auto, 0=off, 1=auto, 2=force */
 void        lfm_engine_set_gpu_min_n(lfm_engine *e, int n);     /* n<=0: env/default, otherwise minimum auto GPU batch */
 void        lfm_engine_set_gpu_head(lfm_engine *e, int enable); /* opt-in GPU output head; default off */
+void        lfm_engine_set_gpu_tg(lfm_engine *e, int enable);   /* opt-in GPU n=1 MoE GEMV; -1=env, 0=off, 1=on */
 int         lfm_engine_gpu_active(const lfm_engine *e);
 void        lfm_engine_set_profile(lfm_engine *e, int enable);
 void        lfm_engine_reset_profile(lfm_engine *e);

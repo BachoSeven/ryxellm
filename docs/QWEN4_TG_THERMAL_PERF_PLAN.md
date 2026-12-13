@@ -254,3 +254,26 @@ Even when running on CPU, cutting wasted barriers, L3 cache pollution, and redun
    - `make clean && make -j && make check` (0 warnings, 0 failures).
    - 16/16+ greedy token parity (`--temp 0`) between CPU TG, GPU TG, and `llama-sycl`.
    - Update `docs/bench/qwen4_35b_a3b_compare_tg*.png` (and `README.md` if merging to `main`).
+
+---
+
+## 7. Track 3C & Track 1a Measured Results (`perf/qwen4-tg-thermal`)
+
+### Track 3C — `_MM_HINT_NTA` Prefetch A/B Test
+- Tested replacing `_MM_HINT_T0` with `_MM_HINT_NTA` in `dot4_iq4_xs_q8` and `dot4_q4_K_q8` (`src/core/quant.c`) on `tg128` (`--reps 3 --profile -t 8`, `flock`):
+  - Baseline (`_MM_HINT_T0`): **22.23 tok/s**
+  - Candidate (`_MM_HINT_NTA`): **22.04 tok/s** (`gdn=11.33 ms`, `moe_exps=14.78 ms`)
+- Reverted cleanly because `_MM_HINT_NTA` showed no repeatable throughput gain.
+
+### Track 1a — Subgroup-Reduction GPU `n=1` GEMV (`--gpu-tg` / `--no-gpu-tg`)
+- Implemented 8 `xe-lp` `sg_size=16` subgroup-reduction GEMV kernels in `src/gpu/cl/gemv.cl` (`gemv_iq4_nl_f16_grouped_gu_silu`, `gemv_q4_1_f16_grouped_gu_silu`, `gemv_iq4_nl_f16_grouped_down_acc`, `gemv_q4_1_f16_grouped_down_acc`, `gemv_q8_0_f16_gu_silu`, `gemv_q8_0_f16`, `gemv_iq4_nl_f16`, `gemv_q4_1_f16`) wired into `LFM_GPU_KERNELS(X)`, `qwen4_moe_gpu_tg`, and `run_q4_shexp_gpu`.
+- **Greedy parity** (`"The capital of France is"`, `--temp 0 -n 64 --no-spec`): **64/64 exact token match** (`--gpu-tg` vs `--no-gpu-tg`).
+- **Hardware constraint**: `zeDeviceGetMemoryAccessProperties` reports `sharedSystemAllocCapabilities=0` on this host, so mmap'd MoE experts (`17.45 GB`) cannot be read directly by Level Zero and must be staged/repacked per token into USM (`moe_stage`, ~510 MB/tok).
+
+| Mode | `tg128` (tok/s, med/3) | Sustained `-n 600` (tok/s) | Late `x86_pkg_temp` (°C) | Peak `x86_pkg_temp` (°C) | Late `coretemp` (°C) | Peak `coretemp` (°C) |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU baseline (`--no-gpu-tg`) | **21.28** | 10.68 | 65.0 | 84.0 | 65.5 | 77.0 |
+| GPU TG (`--gpu-tg`) | 8.30 | **11.00** | 64.0 | **71.0** | 64.0 | **71.0** |
+| GPU TG + Head (`--gpu-tg --gpu-head`) | 6.03 | 10.82 | 64.0 | 97.0 | 64.0 | 97.0 |
+
+- **Default recommendation**: Keep `--gpu-tg` **opt-in (`default off`)** since warm `tg128` is 39% of CPU throughput (`8.30` vs `21.28 tok/s`) due to per-token CPU→USM expert staging (`moe_exps=31.51 ms`, `shexp=33.25 ms` including GPU sync), and late steady-state package temp is only 1 °C cooler (`64.0` vs `65.0 °C`), though peak package temp drops by 13 °C (`71.0` vs `84.0 °C`).

@@ -165,6 +165,7 @@ lfm_engine_cfg lfm_engine_cfg_default(void) {
         .gpu_mode = -1,
         .gpu_min_n = 0,
         .gpu_head = 0,
+        .gpu_tg = -1,
         .profile = 0,
         .cpu_list = NULL,
     };
@@ -210,6 +211,12 @@ lfm_engine *lfm_engine_create(const lfm_model *m, const lfm_engine_cfg *cfg) {
     e->gpu_mode = (cfg->gpu_mode < 0) ? lfm_gpu_env_mode() : cfg->gpu_mode;
     e->gpu_min_n = (cfg->gpu_min_n > 0) ? cfg->gpu_min_n : default_gpu_min_n(m);
     e->gpu_head = (cfg->gpu_head != 0);
+    if (cfg->gpu_tg < 0) {
+        const char *tg_env = getenv("LFMX_GPU_TG");
+        e->gpu_tg = (tg_env && (!strcmp(tg_env, "1") || !strcasecmp(tg_env, "on") || !strcasecmp(tg_env, "true"))) ? 1 : 0;
+    } else {
+        e->gpu_tg = (cfg->gpu_tg != 0);
+    }
     e->prof_on = (cfg->profile != 0);
     {
         const char *gpu_f16_env = getenv("LFMX_GPU_F16");
@@ -376,6 +383,15 @@ void lfm_engine_set_gpu_min_n(lfm_engine *e, int n) {
 }
 void lfm_engine_set_gpu_head(lfm_engine *e, int enable) {
     if (e) e->gpu_head = enable != 0;
+}
+void lfm_engine_set_gpu_tg(lfm_engine *e, int enable) {
+    if (!e) return;
+    if (enable < 0) {
+        const char *tg_env = getenv("LFMX_GPU_TG");
+        e->gpu_tg = (tg_env && (!strcmp(tg_env, "1") || !strcasecmp(tg_env, "on") || !strcasecmp(tg_env, "true"))) ? 1 : 0;
+    } else {
+        e->gpu_tg = enable != 0;
+    }
 }
 void lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16) {
     if (!e) return;
