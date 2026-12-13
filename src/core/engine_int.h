@@ -166,7 +166,7 @@ struct lfm_ckpt {
 };
 
 /* one forward chunk (<= B tokens) */
-typedef struct {
+typedef struct lfm_fw {
     lfm_engine *e; lfm_session *s; const lfm_model *m; const lfm_config *c;
     int n, pos0;
     const lfm_layer *L; int layer;
@@ -206,6 +206,7 @@ static inline int fw_had_block(const fw_t *f) {
     return (f->m && !f->no_had) ? f->m->had_block : 0;
 }
 
+void ops_run_tokens(fw_t *f, void (*fn)(fw_t *, int));
 void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
 void ops_embed_raw_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
 void ops_rmsnorm(const float *x, const float *w, float *y, int n, float eps);
@@ -269,5 +270,23 @@ int  run_q4_shexp_gpu(fw_t *f, const float *cur, float *out,
                       float *sh_g, float *sh_u, float *sh_out,
                       int ha_ready, int sync);
 int  qwen4_moe_gpu(fw_t *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
+
+#define FNV_BASIS 0xcbf29ce484222325ull
+#define FNV_PRIME 0x100000001b3ull
+#define LFM_MAXK  32768
+
+void   lfm_engine_ensure_batch(lfm_engine *e, int need);
+
+size_t lfm_ink_buf_per_tok(const lfm_config *c);
+int    lfm_ink_sconv_stride(const lfm_config *c);
+size_t lfm_q4_buf_per_tok(const lfm_engine *e);
+int    lfm_engine_want_kv_eb(const lfm_engine *e);
+int    lfm_session_reserve(lfm_session *s, int need);
+void   lfm_gdn_verify_commit(lfm_session *s);
+int    lfm_gdn_verify_ensure(lfm_session *s, int n);
+size_t lfm_conv_state_bytes(const lfm_session *s);
+size_t lfm_gdn_conv_bytes(const lfm_session *s);
+size_t lfm_gdn_mat_bytes(const lfm_session *s);
+size_t lfm_ple_conv_bytes(const lfm_session *s);
 
 #endif

@@ -1,5 +1,5 @@
 CC      ?= gcc
-INC_FLAGS = -Isrc -Isrc/core -Isrc/gpu -Isrc/vision -Isrc/agent -Isrc/ui -Isrc/serve -Isrc/cli
+INC_FLAGS = -Isrc -Isrc/core -Isrc/models -Isrc/models/common -Isrc/gpu -Isrc/vision -Isrc/agent -Isrc/ui -Isrc/serve -Isrc/cli
 # -ffp-contract=off: fma only where written explicitly (fmaf / intrinsics), so results are reproducible
 CFLAGS  ?= -O3 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread
 CFLAGS  += $(INC_FLAGS)
@@ -14,7 +14,14 @@ else ifeq ($(GPU),auto)
 else
   USE_GPU := 0
 endif
-SRC     = src/core/gguf.c src/core/quant.c src/core/pool.c src/gpu/gpu.c src/core/arch_profile.c src/core/model.c src/core/ops.c src/core/engine.c src/core/dspark.c src/core/tok.c src/core/synth.c src/agent/memtree.c src/agent/tools.c src/serve/serve.c src/serve/serve_openai.c src/vision/vision.c src/core/gen_stream.c src/ui/streamer.c
+SRC     = src/core/gguf.c src/core/quant.c src/core/pool.c src/gpu/gpu.c \
+          src/models/registry.c src/models/common/gdn.c src/models/common/moe_gpu.c src/models/common/mtp_nextn.c src/models/common/chat_base.c \
+          src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/qwen35/qwen35.c \
+          src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
+          src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
+          src/core/model.c src/core/ops_mm.c src/core/ops_attn.c src/core/engine.c src/core/session.c \
+          src/core/dspark.c src/core/tok.c src/core/synth.c src/agent/memtree.c src/agent/tools.c \
+          src/serve/serve.c src/serve/serve_openai.c src/vision/vision.c src/core/gen_stream.c src/ui/streamer.c
 CLI_SRC = src/ui/chat_ui.c src/cli/cmd_bench.c src/vision/ocr_output.c src/ui/terminal_image.c
 ALL_HDRS := $(shell find src -name '*.h' -o -name '*.inc')
 CLI_LDLIBS = -lpng
