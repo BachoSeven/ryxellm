@@ -22,6 +22,12 @@ BENCHES = bench/bench_bonsai_mtp bench/bench_ptq bench/bench_kernels bench/bench
 
 all: bin/lfmolith tools/mkgguf
 
+GEN_GPU_STUBS = build/gen/gpu_stubs.inc
+
+$(GEN_GPU_STUBS): tools/gen_gpu_stubs.py src/gpu.h
+	@mkdir -p build/gen
+	python3 tools/gen_gpu_stubs.py src/gpu.h $@
+
 ifeq ($(USE_GPU),1)
 LDLIBS  += -lze_loader
 CL_SRCS = $(wildcard src/cl/*.cl)
@@ -45,6 +51,10 @@ build/gpu_spv.h: build/gpu_base.spv build/gpu_xmx.spv
 build/gpu.o: src/gpu.c build/gpu_spv.h $(wildcard src/*.h)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c src/gpu.c -o $@
+else
+build/gpu.o: src/gpu.c $(GEN_GPU_STUBS) $(wildcard src/*.h)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Ibuild -c src/gpu.c -o $@
 endif
 
 build/%.o: src/%.c $(wildcard src/*.h)
@@ -88,11 +98,11 @@ check: all $(TESTS)
 	@python3 -m unittest tests/test_review_chat.py
 
 # Same tests under ASan+UBSan (slower; uses the tiny synthetic model)
-check-asan:
+check-asan: $(GEN_GPU_STUBS)
 	@mkdir -p build-asan
 	@set -e; for t in $(notdir $(TESTS)); do \
 		$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -march=native -ffp-contract=off \
-		  -std=gnu11 -Wall -Wextra -pthread -o build-asan/$$t tests/$$t.c $(SRC) -lm -ldl; \
+		  -std=gnu11 -Wall -Wextra -pthread -Ibuild -o build-asan/$$t tests/$$t.c $(SRC) -lm -ldl; \
 		./build-asan/$$t; done
 
 bench: $(BENCHES) bin/lfmolith tools/mkgguf
@@ -112,6 +122,10 @@ ifeq ($(USE_GPU),1)
 $(COV_DIR)/gpu.o: src/gpu.c build/gpu_spv.h $(wildcard src/*.h)
 	@mkdir -p $(COV_DIR)
 	$(CC) $(COV_CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c src/gpu.c -o $@
+else
+$(COV_DIR)/gpu.o: src/gpu.c $(GEN_GPU_STUBS) $(wildcard src/*.h)
+	@mkdir -p $(COV_DIR)
+	$(CC) $(COV_CFLAGS) -Ibuild -c src/gpu.c -o $@
 endif
 
 $(COV_DIR)/%.o: src/%.c $(wildcard src/*.h)
