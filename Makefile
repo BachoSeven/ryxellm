@@ -1,6 +1,8 @@
 CC      ?= gcc
+INC_FLAGS = -Isrc -Isrc/core -Isrc/models -Isrc/models/common -Isrc/gpu -Isrc/vision -Isrc/agent -Isrc/agent/tools -Isrc/ui -Isrc/serve -Isrc/cli
 # -ffp-contract=off: fma only where written explicitly (fmaf / intrinsics), so results are reproducible
 CFLAGS  ?= -O3 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread
+CFLAGS  += $(INC_FLAGS)
 LDLIBS  = -lm -pthread -lreadline -ldl
 GPU        ?= auto
 GPU_DEVICE ?= 0x7d51
@@ -12,8 +14,22 @@ else ifeq ($(GPU),auto)
 else
   USE_GPU := 0
 endif
-SRC     = src/gguf.c src/quant.c src/pool.c src/gpu.c src/arch_profile.c src/model.c src/ops.c src/engine.c src/dspark.c src/tok.c src/synth.c src/memtree.c src/tools.c src/serve.c src/serve_openai.c src/vision.c src/gen_stream.c src/streamer.c
-CLI_SRC = src/chat_ui.c src/cmd_bench.c src/ocr_output.c src/terminal_image.c
+SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quant_gemm.c src/core/pool.c \
+          src/gpu/gpu_core.c src/gpu/gpu_dispatch.c src/gpu/gpu_dispatch_ext.c \
+          src/models/registry.c src/models/common/gdn.c src/models/common/moe_gpu.c src/models/common/mtp_nextn.c src/models/common/chat_base.c \
+          src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/qwen35/qwen35.c \
+          src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
+          src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
+          src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/engine.c src/core/session.c \
+          src/core/dspark.c src/core/tok.c src/core/synth.c src/agent/memtree.c \
+          src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/gemma4_dsl.c src/agent/tools/vfs.c src/agent/tools/diff.c \
+          src/agent/tools/read.c src/agent/tools/write.c src/agent/tools/edit.c src/agent/tools/glob.c \
+          src/agent/tools/grep.c src/agent/tools/mem_tools.c \
+          src/serve/serve.c src/serve/serve_http.c src/serve/serve_openai.c src/vision/vision.c src/vision/vision_gpu.c src/core/gen_stream.c \
+          src/ui/term.c src/ui/md.c src/ui/tool_card.c src/ui/streamer.c
+CLI_SRC = src/ui/slash.c src/ui/live_tui.c src/ui/chat_worker.c src/ui/chat.c src/ui/debug_ui.c \
+          src/cli/cli_opts.c src/cli/cmd_bench.c src/ui/ocr_output.c src/ui/terminal_image.c
+ALL_HDRS := $(shell find src -name '*.h' -o -name '*.inc')
 CLI_LDLIBS = -lpng
 OBJ     = $(SRC:src/%.c=build/%.o)
 CLI_OBJ = $(CLI_SRC:src/%.c=build/%.o)
@@ -24,44 +40,44 @@ all: bin/lfmolith tools/mkgguf
 
 GEN_GPU_STUBS = build/gen/gpu_stubs.inc
 
-$(GEN_GPU_STUBS): tools/gen_gpu_stubs.py src/gpu.h
+$(GEN_GPU_STUBS): tools/gen_gpu_stubs.py src/gpu/gpu.h
 	@mkdir -p build/gen
-	python3 tools/gen_gpu_stubs.py src/gpu.h $@
+	python3 tools/gen_gpu_stubs.py src/gpu/gpu.h $@
 
 ifeq ($(USE_GPU),1)
 LDLIBS  += -lze_loader
-CL_SRCS = $(wildcard src/cl/*.cl)
-GEN_CL  = build/gen/gemm_q.cl build/gen/attn_xmx.cl
+CL_SRCS = $(wildcard src/gpu/cl/*.cl)
+GEN_CL  = build/gen/gemm_q.cl build/gen/attn_xmx.cl build/gen/elementwise_norm.cl
 
-$(GEN_CL): tools/gen_cl.py $(wildcard src/cl/*.tmpl.cl)
+$(GEN_CL): tools/gen_cl.py $(wildcard src/gpu/cl/*.tmpl.cl)
 	@mkdir -p build/gen
 	python3 tools/gen_cl.py
 
-build/gpu_base.spv: $(CL_SRCS)
+build/gpu_base.spv: $(CL_SRCS) $(GEN_CL)
 	@mkdir -p build
-	ocloc compile -file src/cl/gpu_base.cl -device xe-lp -spv_only -options "-cl-std=CL2.0 -I src/cl" -out_dir build -output gpu_base -output_no_suffix >/dev/null
+	ocloc compile -file src/gpu/cl/gpu_base.cl -device xe-lp -spv_only -options "-cl-std=CL2.0 -I build/gen -I src/gpu/cl" -out_dir build -output gpu_base -output_no_suffix >/dev/null
 
 build/gpu_xmx.spv: $(CL_SRCS) $(GEN_CL)
 	@mkdir -p build
-	ocloc compile -file src/cl/gpu_xmx.cl -device $(GPU_DEVICE) -spv_only -options "-cl-std=CL2.0 -I build/gen -I src/cl" -out_dir build -output gpu_xmx -output_no_suffix >/dev/null
+	ocloc compile -file src/gpu/cl/gpu_xmx.cl -device $(GPU_DEVICE) -spv_only -options "-cl-std=CL2.0 -I build/gen -I src/gpu/cl" -out_dir build -output gpu_xmx -output_no_suffix >/dev/null
 
 build/gpu_spv.h: build/gpu_base.spv build/gpu_xmx.spv
 	python3 -c 'import sys; out=open(sys.argv[3],"w"); [out.write("static const unsigned char " + n + "[] = {" + ",".join(str(b) for b in open(p,"rb").read()) + "};\n") for n,p in [("lfm_gpu_base_spv",sys.argv[1]),("lfm_gpu_xmx_spv",sys.argv[2])]]' build/gpu_base.spv build/gpu_xmx.spv $@
 
-build/gpu.o: src/gpu.c build/gpu_spv.h $(wildcard src/*.h)
-	@mkdir -p build
-	$(CC) $(CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c src/gpu.c -o $@
+build/gpu/%.o: src/gpu/%.c build/gpu_spv.h $(ALL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c $< -o $@
 else
-build/gpu.o: src/gpu.c $(GEN_GPU_STUBS) $(wildcard src/*.h)
-	@mkdir -p build
-	$(CC) $(CFLAGS) -Ibuild -c src/gpu.c -o $@
+build/gpu/%.o: src/gpu/%.c $(GEN_GPU_STUBS) $(ALL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 endif
 
-build/%.o: src/%.c $(wildcard src/*.h src/*.inc)
-	@mkdir -p build
+build/%.o: src/%.c $(ALL_HDRS)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-bin/lfmolith: src/main.c $(OBJ) $(CLI_OBJ)
+bin/lfmolith: src/cli/main.c $(OBJ) $(CLI_OBJ)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) $(CLI_LDLIBS)
 
@@ -102,7 +118,7 @@ check-asan: $(GEN_GPU_STUBS)
 	@mkdir -p build-asan
 	@set -e; for t in $(notdir $(TESTS)); do \
 		$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -march=native -ffp-contract=off \
-		  -std=gnu11 -Wall -Wextra -pthread -Ibuild -o build-asan/$$t tests/$$t.c $(SRC) -lm -ldl; \
+		  -std=gnu11 -Wall -Wextra -pthread $(INC_FLAGS) -Ibuild -o build-asan/$$t tests/$$t.c $(SRC) -lm -ldl; \
 		./build-asan/$$t; done
 
 bench: $(BENCHES) bin/lfmolith tools/mkgguf
@@ -114,32 +130,32 @@ clean:
 	rm -rf build build-asan build-cov bin lfmx tools/mkgguf tools/sycl_diverge $(TESTS) $(BENCHES)
 
 COV_DIR    = build-cov
-COV_CFLAGS = -O2 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread --coverage -fprofile-abs-path
+COV_CFLAGS = -O2 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread $(INC_FLAGS) --coverage -fprofile-abs-path
 COV_OBJ    = $(SRC:src/%.c=$(COV_DIR)/%.o)
 COV_CLIOBJ = $(CLI_SRC:src/%.c=$(COV_DIR)/%.o)
 
 ifeq ($(USE_GPU),1)
-$(COV_DIR)/gpu.o: src/gpu.c build/gpu_spv.h $(wildcard src/*.h)
-	@mkdir -p $(COV_DIR)
-	$(CC) $(COV_CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c src/gpu.c -o $@
+$(COV_DIR)/gpu/%.o: src/gpu/%.c build/gpu_spv.h $(ALL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(COV_CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c $< -o $@
 else
-$(COV_DIR)/gpu.o: src/gpu.c $(GEN_GPU_STUBS) $(wildcard src/*.h)
-	@mkdir -p $(COV_DIR)
-	$(CC) $(COV_CFLAGS) -Ibuild -c src/gpu.c -o $@
+$(COV_DIR)/gpu/%.o: src/gpu/%.c $(GEN_GPU_STUBS) $(ALL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(COV_CFLAGS) -Ibuild -c $< -o $@
 endif
 
-$(COV_DIR)/%.o: src/%.c $(wildcard src/*.h src/*.inc)
-	@mkdir -p $(COV_DIR)
+$(COV_DIR)/%.o: src/%.c $(ALL_HDRS)
+	@mkdir -p $(dir $@)
 	$(CC) $(COV_CFLAGS) -c $< -o $@
 
-bin/lfmolith-cov: $(COV_DIR)/main.o $(COV_OBJ) $(COV_CLIOBJ)
+bin/lfmolith-cov: $(COV_DIR)/cli/main.o $(COV_OBJ) $(COV_CLIOBJ)
 	@mkdir -p bin
 	$(CC) $(COV_CFLAGS) -o $@ $^ $(LDLIBS) $(CLI_LDLIBS)
 
 coverage-bin: bin/lfmolith-cov
 
 coverage-reset:
-	rm -f $(COV_DIR)/*.gcda $(COV_DIR)/tests/*.gcda
+	find $(COV_DIR) -name '*.gcda' -delete 2>/dev/null || true
 
 check-cov: bin/lfmolith-cov
 	@mkdir -p $(COV_DIR)/tests

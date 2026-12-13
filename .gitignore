@@ -6,7 +6,7 @@ build-cov/
 bin/
 docs/verify/.cache/
 
-models
+/models
 
 tools/mkgguf
 tools/sycl_diverge

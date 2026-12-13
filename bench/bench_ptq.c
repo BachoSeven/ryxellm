@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../src/quant.h"
-#include "../src/model.h"
+#include "quant.h"
+#include "model.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

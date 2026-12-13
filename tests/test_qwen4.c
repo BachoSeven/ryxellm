@@ -1,9 +1,9 @@
 #include "check.h"
-#include "../src/arch_profile.h"
-#include "../src/synth.h"
-#include "../src/model.h"
-#include "../src/engine.h"
-#include "../src/engine_int.h"
+#include "arch_profile.h"
+#include "synth.h"
+#include "model.h"
+#include "engine.h"
+#include "engine_int.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

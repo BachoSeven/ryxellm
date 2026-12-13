@@ -1,6 +1,6 @@
 /* Tokenizer unit tests: GPT-2 byte-level BPE, special tokens, ignore_merges, round-trip UTF-8. */
-#include "../src/tok.h"
-#include "../src/gen_stream.h"
+#include "tok.h"
+#include "gen_stream.h"
 #include "check.h"
 #include <stdio.h>
 #include <string.h>

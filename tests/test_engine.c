@@ -1,8 +1,8 @@
 /* Engine invariants on the tiny synthetic model (real layout, small dims):
  * bitwise determinism across threads / kernels / chunking, exact rewind, error handling, sampler. */
-#include "../src/engine.h"
-#include "../src/engine_int.h"
-#include "../src/synth.h"
+#include "engine.h"
+#include "engine_int.h"
+#include "synth.h"
 #include "check.h"
 #include <math.h>
 #include <string.h>
@@ -126,8 +126,8 @@ static void test_bonsai_runtime(void) {
         lfm_engine_set_fp16(e, fp16);
         CHECK(e->fp16 == fp16);
 
-        fw_t f = { .e = e, .m = &model, .c = &model.cfg, .L = &model.layer[0], .n = n, .layer = 0 };
-        for (int t = 0; t < n; t++) memcpy(e->fa + (size_t)t * e->maxk, src[t], sizeof src[t]);
+        lfm_fwd_ctx f = { .engine = e, .model = &model, .cfg = &model.cfg, .layer_w = &model.layer[0], .n_tok = n, .layer = 0 };
+        for (int t = 0; t < n; t++) memcpy(e->act_f32_buf + (size_t)t * e->maxk, src[t], sizeof src[t]);
         ops_mm(&f, tasks, 2);
         for (int t = 0; t < n; t++) {
             /* Four tiled heads become [0,2,1,3], without changing recurrence indexing. */
@@ -139,10 +139,10 @@ static void test_bonsai_runtime(void) {
             for (int r = 0; r < ROWS; r++)
                 check_bonsai_dot_parity(out[t][r], GT_PTQ1_0, w + r * N / B, expected, qexp, N, !fp16);
             check_bonsai_dot_parity(plain_out[t], GT_Q4_0, qw, src[t], qsrc, N, !fp16);
-            CHECK(memcmp(e->fa + (size_t)t * e->maxk, src[t], sizeof src[t]) == 0);
+            CHECK(memcmp(e->act_f32_buf + (size_t)t * e->maxk, src[t], sizeof src[t]) == 0);
         }
 
-        memcpy(e->x, src, (size_t)n * sizeof src[0]);
+        memcpy(e->act_x, src, (size_t)n * sizeof src[0]);
         f.all_logits = 1;
         ops_head(&f, &out[0][0]);
         for (int t = 0; t < n; t++) {
@@ -167,11 +167,11 @@ static void test_bonsai_runtime(void) {
     model.layer[0].ffn_up = model.layer[0].out_proj;
     model.layer[0].ffn_down = model.layer[0].out_proj;
     lfm_engine_set_fp16(e, 0);
-    fw_t pf = { .e = e, .m = &model, .c = &model.cfg, .L = &model.layer[0], .n = 2 };
+    lfm_fwd_ctx pf = { .engine = e, .model = &model, .cfg = &model.cfg, .layer_w = &model.layer[0], .n_tok = 2 };
     float gu[2][ROWS], up[2][ROWS], reference[2][ROWS];
     mm_task gu_tasks[] = { { &model.layer[0].ffn_gate, &gu[0][0], ROWS },
                           { &model.layer[0].ffn_up, &up[0][0], ROWS } };
-    for (int t = 0; t < 2; t++) memcpy(e->fa + (size_t)t * e->maxk, src[t], sizeof src[t]);
+    for (int t = 0; t < 2; t++) memcpy(e->act_f32_buf + (size_t)t * e->maxk, src[t], sizeof src[t]);
     ops_mm(&pf, gu_tasks, 2);
     memcpy(reference, gu, sizeof gu);
     CHECK(e->ffn_prof[0][2].calls == 0);
@@ -762,14 +762,14 @@ static void test_gdn_norm_reuse(void) {
     for (int i = 0; i < 3 * E; i++) { aw[i] = sinf(i * 0.13f) * 0.001f; bw[i] = cosf(i * 0.1f) * 0.01f; }
     float dt[] = {-21, 0, 21}, a[] = {-0.1f, -0.5f, -1};
     lfm_layer layer = { .attn_norm = M.layer[0].attn_norm, .ssm_alpha = aw, .ssm_beta = bw, .ssm_dt = dt, .ssm_a = a };
-    fw_t f = { .e = e, .m = &M, .c = &c, .L = &layer };
+    lfm_fwd_ctx f = { .engine = e, .model = &M, .cfg = &c, .layer_w = &layer };
     for (int n = 1; n <= 8; n++) {
-        f.n = n;
-        for (int i = 0; i < n * E; i++) e->x[i] = sinf(i * 0.017f);
-        ops_norm_quant(&f, e->x, E, layer.attn_norm);
+        f.n_tok = n;
+        for (int i = 0; i < n * E; i++) e->act_x[i] = sinf(i * 0.017f);
+        ops_norm_quant(&f, e->act_x, E, layer.attn_norm);
         float d[24], b[24], rd[24], rb[24];
         ops_gdn_prep_alpha_beta(&f, rd, rb);
-        ops_gdn_prep_from_norm(&f, e->fa, e->maxk, d, b);
+        ops_gdn_prep_from_norm(&f, e->act_f32_buf, e->maxk, d, b);
         CHECK(memcmp(d, rd, n * 3 * sizeof(float)) == 0);
         CHECK(memcmp(b, rb, n * 3 * sizeof(float)) == 0);
     }

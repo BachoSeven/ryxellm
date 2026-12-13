@@ -3,10 +3,10 @@
  * 2. lfm_forward_spec multi-token logits bit-exactness vs sequential lfm_forward
  * 3. Exact session rollback bit-exactness vs clean forward
  * 4. Full greedy speculative decode bit-exactness vs sequential generation */
-#include "../src/engine.h"
-#include "../src/engine_int.h"
-#include "../src/dspark.h"
-#include "../src/synth.h"
+#include "engine.h"
+#include "engine_int.h"
+#include "dspark.h"
+#include "synth.h"
 #include "check.h"
 #include <math.h>
 #include <stdio.h>

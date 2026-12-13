@@ -2,8 +2,8 @@
  * activations, no batching, full recomputation of attention) compared with the engine.
  * It checks the implementation against the written spec (see docs/NOTES.md); it cannot validate
  * the spec itself -- that needs the real model and a trusted reference. */
-#include "../src/engine.h"
-#include "../src/synth.h"
+#include "engine.h"
+#include "synth.h"
 #include "check.h"
 #include <math.h>
 #include <string.h>

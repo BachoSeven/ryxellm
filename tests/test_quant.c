@@ -1,8 +1,8 @@
-#include "../src/quant.h"
-#include "../src/gguf.h"
-#include "../src/gpu.h"
-#include "../src/engine_int.h"
-#include "../src/pool.h"
+#include "quant.h"
+#include "gguf.h"
+#include "gpu.h"
+#include "engine_int.h"
+#include "pool.h"
 #include "check.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -600,7 +600,7 @@ static void test_gpu_head(lfm_gpu *g, const qmat *qm) {
     m.output_qm = *qm; m.output_w = qm->w; m.output_type = qm->type;
     m.repack_is_gpu = 1; m.vec_is_gpu = 1;
     lfm_engine e = { 0 };
-    e.m = &m; e.gpu = g; e.gpu_min_n = 4; e.gpu_head = 1;
+    e.model = &m; e.gpu = g; e.gpu_min_n = 4; e.gpu_head = 1;
     e.dot8 = quant_pick_q4_kernel8();
     e.dot16 = quant_pick_q4_kernel16();
     e.gemm8 = quant_pick_q4_gemm8();
@@ -609,45 +609,45 @@ static void test_gpu_head(lfm_gpu *g, const qmat *qm) {
     CHECK(e.pool != NULL);
     int norm_gpu = 0;
     float *norm = lfm_gpu_alloc_host(sizeof(float) * E, 4096, &norm_gpu);
-    e.x = lfm_gpu_alloc_host(sizeof(float) * N * E, 4096, &e.x_is_gpu);
+    e.act_x = lfm_gpu_alloc_host(sizeof(float) * N * E, 4096, &e.x_is_gpu);
     e.hlast = lfm_gpu_alloc_host(sizeof(float) * N * E, 4096, &e.hlast_is_gpu);
-    e.hq = lfm_gpu_alloc_host(sizeof(block_q8) * N * (E / QK), 4096, &e.hq_is_gpu);
+    e.head_q8 = lfm_gpu_alloc_host(sizeof(block_q8) * N * (E / QK), 4096, &e.hq_is_gpu);
     e.tmp = malloc(sizeof(float) * 2 * E);
     float *ref = malloc(sizeof(float) * N * V), *got = malloc(sizeof(float) * N * V);
     float *hidden = malloc(sizeof(float) * N * E);
-    CHECK(norm && e.x && e.hlast && e.hq && e.tmp && ref && got && hidden);
+    CHECK(norm && e.act_x && e.hlast && e.head_q8 && e.tmp && ref && got && hidden);
     CHECK(norm_gpu && e.x_is_gpu && e.hlast_is_gpu && e.hq_is_gpu);
     /* The head only needs x/hq; alias the unused trunk scratch so the engine's
      * GPU availability predicate reflects these actual USM allocations. */
-    e.qa = e.hq; e.qa_is_gpu = e.hq_is_gpu;
-    for (int i = 0; i < 4; i++) { e.b[i] = e.x; e.b_is_gpu[i] = e.x_is_gpu; }
+    e.act_q8 = e.head_q8; e.qa_is_gpu = e.hq_is_gpu;
+    for (int i = 0; i < 4; i++) { e.scratch_b[i] = e.act_x; e.b_is_gpu[i] = e.x_is_gpu; }
     m.out_norm = norm;
     for (int i = 0; i < E; i++) norm[i] = 1.0f + 0.2f * frand();
-    for (int i = 0; i < N * E; i++) e.x[i] = frand();
-    fw_t f = { .e = &e, .m = &m, .c = &m.cfg, .all_logits = 1 };
+    for (int i = 0; i < N * E; i++) e.act_x[i] = frand();
+    lfm_fwd_ctx f = { .engine = &e, .model = &m, .cfg = &m.cfg, .all_logits = 1 };
     const int sizes[] = { 2, 3, 4, 5, 6, 8 };
     for (int mode = 1; mode <= 2; mode++) for (int cap = 0; cap < 2; cap++) {
         m.cfg.final_logit_softcap = cap ? 7.0f : 0.0f;
         for (unsigned ni = 0; ni < sizeof sizes / sizeof *sizes; ni++) {
-            f.n = sizes[ni];
+            f.n_tok = sizes[ni];
             e.gpu_mode = 0;
             ops_head(&f, ref);
-            memcpy(hidden, e.hlast, sizeof(float) * f.n * E);
+            memcpy(hidden, e.hlast, sizeof(float) * f.n_tok * E);
             e.gpu_mode = mode;
             ops_head(&f, got);
-            if (mode == 2 || f.n >= 4) CHECK(e.head_logits_cap >= (size_t)f.n * V);
-            for (int i = 0; i < f.n * E; i++)
+            if (mode == 2 || f.n_tok >= 4) CHECK(e.head_logits_cap >= (size_t)f.n_tok * V);
+            for (int i = 0; i < f.n_tok * E; i++)
                 CHECK_MSG(fabsf(hidden[i] - e.hlast[i]) < 3e-5f,
-                          "head hidden type=%d n=%d i=%d", qm->type, f.n, i);
-            for (int i = 0; i < f.n * V; i++)
+                          "head hidden type=%d n=%d i=%d", qm->type, f.n_tok, i);
+            for (int i = 0; i < f.n_tok * V; i++)
                 CHECK_MSG(fabsf(ref[i] - got[i]) < 2e-2f * (1.0f + fabsf(ref[i])),
                           "head logits type=%d n=%d cap=%d i=%d cpu=%g gpu=%g",
-                          qm->type, f.n, cap, i, ref[i], got[i]);
+                          qm->type, f.n_tok, cap, i, ref[i], got[i]);
         }
     }
-    lfm_gpu_free_host(e.x, e.x_is_gpu);
+    lfm_gpu_free_host(e.act_x, e.x_is_gpu);
     lfm_gpu_free_host(e.hlast, e.hlast_is_gpu);
-    lfm_gpu_free_host(e.hq, e.hq_is_gpu);
+    lfm_gpu_free_host(e.head_q8, e.hq_is_gpu);
     lfm_gpu_free_host(e.head_logits, e.head_logits_is_gpu);
     lfm_gpu_free_host(norm, norm_gpu);
     pool_destroy(e.pool);
@@ -1606,8 +1606,8 @@ static void test_ffn_fused(void) {
     quantize_q8(input, qa, K); memcpy(original, qa, sizeof qa);
     lfm_config c = {0}; c.n_ff = R;
     lfm_model model = {0};
-    lfm_engine e = {0}; e.m = &model; e.qa = qa; e.dot8 = quant_pick_q4_kernel8(); e.dot16 = quant_pick_q4_kernel16();
-    fw_t f = { .e = &e, .m = &model, .c = &c, .n = 1, .qstride = NB };
+    lfm_engine e = {0}; e.model = &model; e.act_q8 = qa; e.dot8 = quant_pick_q4_kernel8(); e.dot16 = quant_pick_q4_kernel16();
+    lfm_fwd_ctx f = { .engine = &e, .model = &model, .cfg = &c, .n_tok = 1, .qstride = NB };
     for (int threads = 1; threads <= 4; threads += 3) {
         e.pool = pool_create(threads, 0);
         for (int t = 0; t < 4; t++) {

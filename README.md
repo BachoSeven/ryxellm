@@ -84,8 +84,8 @@ Install the libpng development headers for CLI builds (`libpng-dev` on Debian/Ub
 hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf \
   --local-dir ./models/liquidai-lfm3-vl-2b-gguf
 
-make                       # ./bin/lfmolith, ./tools/mkgguf (compiles src/gpu.cl if ocloc + Level Zero headers exist)
-make check                 # 13 C unit/reference/spec/vision test suites + Python tests (needs no real model)
+make                       # ./bin/lfmolith, ./tools/mkgguf (compiles src/gpu/cl/ SPIR-V if ocloc + Level Zero headers exist)
+make check                 # 14 C unit/reference/spec/vision/pool test suites + Python tests (needs no real model)
 make check-asan            # same under ASan + UBSan
 make bench                 # kernel micro-benchmarks + synthetic full-size model benchmark
 ```
@@ -162,8 +162,7 @@ compares facing gaps and side alignment between directional neighbors and looks 
 corrected figures. The default method is `baseline`.
 `--output-dir` saves the selected PNGs, aligned Markdown, and updated crops.
 
-Vision encoding and multimodal rotary position preparation run on the CPU. Supported
-decoder matrix operations can run on Intel Arc.
+Vision encoding runs on Intel Arc XMX GPU by default (`LFMX_VISION_GPU=auto|1|0`, 4.5×–6.7× faster on LFM3-VL and LightOnOCR via bidirectional XMX FlashAttention) with transparent CPU fallback. Supported decoder matrix operations also run on Intel Arc.
 
 The built-in file tools use paths relative to the directory where you start
 `lfmolith`, for example `foo/bar.txt`. Tab completes the write commands when
@@ -264,26 +263,21 @@ Recorded via `./tools/plot_tps.py` (`lfmolith debug tps`) across 16K-token reaso
 
 ## Layout
 
-| File | Role |
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full execution pipeline and architecture notes.
+
+| Path | Role |
 |---|---|
-| `src/gguf.c`, `src/gguf.h` | Bounds-checked GGUF v3 reader |
-| `src/model.c`, `src/model.h` | Architecture config (`lfm2`/`lfm3`, `qwen35`, `gemma4`, `inkling2`/`inkling2_loop`), layout verification, Prism Hadamard metadata, weight binding & GPU repacking |
-| `src/quant.c`, `src/quant.h` | FP16, Q4_0 / Q4_1 / IQ4_NL / Q5_K / Q6_K / Q8_0 / Q8_K / PTQ1_0 formats and scalar / AVX2 / AVX-VNNI kernels |
-| `src/gpu.c`, `src/gpu.cl`, `src/gpu.h` | Intel Level Zero runtime & OpenCL C kernels (INT8/FP16/PTQ1_0 XMX GEMM, Walsh-Hadamard + grouped GDN transform, fused Gate+Up+Act+Q8, ShortConv, GDN, RoPE, tiled FlashAttention, MoE/SiTU & rel-pos sink attention) |
-| `src/pool.c`, `src/pool.h` | Hybrid futex/spin fork-join worker thread pool |
-| `src/ops.c`, `src/engine.c` | Forward pass, hybrid CPU/GPU dispatch, sessions, exact ShortConv/GDN + KV checkpoints, sampler (`src/engine.h`, `src/engine_int.h`) |
-| `src/vision.c`, `src/vision.h` | LFM3-VL and LightOnOCR vision encoders & PNG/JPEG/PNM image loader via `stb_image.h` (`--mmproj`) |
-| `src/tok.c`, `src/tok.h` | GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens) |
-| `src/tools.c`, `src/tools.h`, `src/chat_fmt.h`, `src/gen_stream.c` | Read-only agentic tools (`read`, `glob_files`, `grep_files`), `<tool_call>` parser, ChatML / Gemma4 / Inkling-2 templates & think/tool stream helpers |
-| `src/streamer.c`, `src/streamer.h` | Streaming terminal Markdown, `<think>`, and tool-call renderer |
-| `src/chat_ui.c`, `src/cmd_bench.c`, `src/main.c` | CLI entrypoint, interactive ChatML REPL UI/worker, benchmarks & debug harnesses |
-| `src/serve.c`, `src/serve_openai.c`, `src/serve.h` | OpenAI-compatible HTTP server & JSON/prompt codec (`/v1/models`, `/v1/chat/completions`, `/v1/completions`) |
-| `src/sbuf.h`, `src/vendor/` | Dynamic string builder and vendored single-header libraries (`stb_ds.h`, `stb_image.h`, `json.h`) |
-| `src/synth.c`, `src/synth.h` | Synthetic GGUF writer (`full` and `tiny` layouts for tests and benchmarks) |
-| `tools/bench_compare.py` | Sequentially benchmarks `lfmolith` vs `llama.cpp` (Vulkan & SYCL) and renders timestamped plots (`docs/bench/`) |
-| `tools/plot_tps.py` | Long-running `pp` & `tg` telemetry runner and Altair plot generator (`docs/tps/`) |
-| `tools/verify_sycl_oracle.py` | `llama.cpp` SYCL oracle logit/token verification (`tools/sycl_oracle.c`, `tools/sycl_diverge.c`), `gcov` coverage & drift plots (`docs/verify/`) |
-| `tests/` | 13 C suites + Python tests (`test_layout`: 38, `test_quant`: 1,377,514, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,301, `test_serve`: 135, `test_spec`: 380, `test_vision`: 131,106, `test_qwen4`: 341, Python: 3) |
+| `src/core/` | GGUF v3 reader (`gguf.c`), model loader/plan/repacker (`model*.c`), AVX2/VNNI quant kernels (`quant*.c`, `quant_*.tmpl.inc`), `WAITPKG` thread pool (`pool.c`), engine/session/ops (`engine.c`, `session.c`, `ops_{mm,attn}.c`), DSpark, BPE tokenizer (`tok.c`), composable `gen_stream.c`, `arena.h`, `synth.c` |
+| `src/models/` | Declarative `registry.{h,c}`, shared `common/{chat_base,gdn,moe_gpu,mtp_nextn}.c`, and per-model directories (`lfm/`, `gemma4/`, `qwen35/`, `inkling2/`, `qwen4/`) |
+| `src/gpu/` | Level Zero runtime (`gpu_core.c`, `gpu_dispatch*.c`) & OpenCL C kernels/templates (`src/gpu/cl/*.{cl,tmpl.cl}`, generated via `tools/gen_cl.py` into `build/gen/`) |
+| `src/vision/` | LFM3-VL and LightOnOCR vision encoders (`vision.c`, `vision_gpu.c`) & image loading via `stb_image.h` (`--mmproj`) |
+| `src/agent/` | Branching conversation `memtree.c` (`rewind`/`mem_read`/`mem_grep`) & modular workspace tools (`src/agent/tools/{tools,vfs,diff,parse,gemma4_dsl,read,write,edit,glob,grep,mem_tools}.c`) |
+| `src/ui/` | Isolated terminal UI components (`term.c`, `md.c`, `tool_card.c`, `streamer.c`, `slash.c`, `live_tui.c`, `chat.c`, `chat_worker.c`, `debug_ui.c`, `terminal_image.c`, `ocr_output.c`) |
+| `src/serve/` | OpenAI-compatible HTTP/SSE server (`serve.c`, `serve_http.c`, `serve_openai.c`) |
+| `src/cli/` | CLI entrypoint (`main.c`), declarative option/help table (`cli_opts.c`), benchmarks & debug harnesses (`cmd_bench.c`) |
+| `src/vendor/` | Vendored single-header libraries (`stb_ds.h`, `stb_image.h`, `json.h`) |
+| `tools/` | Kernel/stub codegen (`gen_cl.py`, `gen_gpu_stubs.py`), benchmark/plot scripts (`bench_compare.py`, `plot_tps.py`), and `llama.cpp` SYCL oracle verifier (`verify_sycl_oracle.py`) |
+| `tests/` | 14 C suites + Python tests (`test_layout`: 38, `test_pool`: 2,720, `test_quant`: 2,351,712, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,813, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,301, `test_serve`: 135, `test_spec`: 380, `test_vision`: 139,313, `test_qwen4`: 341, Python: 3) |
 
 ## Contributing
 

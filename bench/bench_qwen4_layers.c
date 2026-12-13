@@ -3,11 +3,11 @@
  *   ff_shared=512, IQ4_XS gate/up + Q4_K down, PLE (16x128), QSA (4x128, top-2048).
  * Reports median of 7 runs as % of measured ceilings (74.79 GB/s CPU BW, 4.89 TFLOPS GPU XMX). */
 #define _GNU_SOURCE
-#include "../src/engine.h"
-#include "../src/engine_int.h"
-#include "../src/gpu.h"
-#include "../src/model.h"
-#include "../src/quant.h"
+#include "engine.h"
+#include "engine_int.h"
+#include "gpu.h"
+#include "model.h"
+#include "quant.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -254,12 +254,12 @@ int main(void) {
     s->cap_a[0] = ctx_len + 64;
     s->kvd_a[0] = kvd;
     int kc_gpu = 0, vc_gpu = 0;
-    s->kc[0] = lfm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &kc_gpu);
-    s->vc[0] = lfm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &vc_gpu);
+    s->k_cache[0] = lfm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &kc_gpu);
+    s->v_cache[0] = lfm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &vc_gpu);
     if (s->kc_is_gpu) s->kc_is_gpu[0] = kc_gpu;
     if (s->vc_is_gpu) s->vc_is_gpu[0] = vc_gpu;
-    memset(s->kc[0], 0x3C, (size_t)s->cap_a[0] * kvd * 2);
-    memset(s->vc[0], 0x3C, (size_t)s->cap_a[0] * kvd * 2);
+    memset(s->k_cache[0], 0x3C, (size_t)s->cap_a[0] * kvd * 2);
+    memset(s->v_cache[0], 0x3C, (size_t)s->cap_a[0] * kvd * 2);
     s->idx_k_raw[0] = aligned_alloc(64, (size_t)s->cap_a[0] * idx_d * sizeof(float));
     s->idx_k_pool[0] = aligned_alloc(64, (size_t)(s->cap_a[0] / kpool + 2) * idx_d * sizeof(float));
     fill_f32(s->idx_k_raw[0], (size_t)s->cap_a[0] * idx_d, 200);
@@ -273,8 +273,8 @@ int main(void) {
     printf("Qwen4-35B-A3B Layer Micro-Benchmarks (median of %d runs)\n", N_RUNS);
     printf("Ceilings: CPU BW = %.2f GB/s | GPU XMX = %.2f TFLOPS\n\n", CPU_BW_CEIL_GBS, GPU_XMX_CEIL_TF);
 
-    fw_t f = { 0 };
-    f.e = e; f.s = s; f.m = m; f.c = c; f.L = L; f.layer = 0;
+    lfm_fwd_ctx f = { 0 };
+    f.engine = e; f.session = s; f.model = m; f.cfg = c; f.layer_w = L; f.layer = 0;
 
     /* 1. HC mix + combine (B=1, B=64, B=512 CPU vs GPU) */
     lfm_engine_set_gpu(e, 0);
@@ -282,7 +282,7 @@ int main(void) {
         int bs[3] = { 1, 64, 512 };
         for (int bi = 0; bi < 3; bi++) {
             int B = bs[bi];
-            f.n = B;
+            f.n_tok = B;
             double ts[N_RUNS];
             ops_q4_hc_mix(&f, res_hc, L->hc_attn_norm, &L->hc_attn_down_inject, NULL, NULL, &L->hc_attn_up, cur, inject, ws);
             ops_q4_hc_combine(&f, res_hc, block_out, inject);
@@ -305,11 +305,11 @@ int main(void) {
         int bs[2] = { 64, 512 };
         for (int bi = 0; bi < 2; bi++) {
             int B = bs[bi];
-            f.n = B;
+            f.n_tok = B;
             double ts[N_RUNS];
             for (int r = 0; r < N_RUNS + 1; r++) {
                 double t0 = now_sec();
-                int rc = run_q4_hc_mix_gpu(&f, res_hc, L->hc_attn_norm, &L->hc_attn_down_inject, NULL, NULL, &L->hc_attn_up, cur, e->ha, inject, ws);
+                int rc = run_q4_hc_mix_gpu(&f, res_hc, L->hc_attn_norm, &L->hc_attn_down_inject, NULL, NULL, &L->hc_attn_up, cur, e->act_f16_buf, inject, ws);
                 if (rc == 0) rc = lfm_gpu_q4_hc_combine(e->gpu, res_hc, block_out, inject, B, E, hc);
                 if (rc == 0) rc = lfm_gpu_sync(e->gpu);
                 if (rc != 0 && r == 0) fprintf(stderr, "hc_mix_gpu rc=%d\n", rc);
@@ -325,7 +325,7 @@ int main(void) {
     /* 2. PLE hash + gather + dilated-conv (B=1, B=64 CPU) */
     for (int bi = 0; bi < 2; bi++) {
         int B = (bi == 0) ? 1 : 64;
-        f.n = B; f.pos0 = 16;
+        f.n_tok = B; f.pos0 = 16;
         double ts[N_RUNS];
         ops_q4_ple(&f, toks, res_hc, ws);
         for (int r = 0; r < N_RUNS; r++) {
@@ -347,7 +347,7 @@ int main(void) {
     fill_f32(g_buf, (size_t)64 * 2 * H * D, 301);
     for (int bi = 0; bi < 2; bi++) {
         int B = (bi == 0) ? 1 : 64;
-        f.n = B; f.pos0 = ctx_len - B;
+        f.n_tok = B; f.pos0 = ctx_len - B;
         double ts[N_RUNS];
         ops_q4_qsa_attention(&f, cur, q_buf, g_buf, o_buf, ws);
         for (int r = 0; r < N_RUNS; r++) {
@@ -364,7 +364,7 @@ int main(void) {
 
     /* 4. 1 MoE layer (IQ4_XS gate/up + Q4_K down + Q8_0 shexp) */
     {
-        f.n = 1;
+        f.n_tok = 1;
         lfm_engine_set_gpu(e, 0);
         double ts[N_RUNS];
         ops_q4_moe(&f, cur, block_out, ws);
@@ -386,7 +386,7 @@ int main(void) {
         int bs[2] = { 64, 512 };
         for (int bi = 0; bi < 2; bi++) {
             int B = bs[bi];
-            f.n = B;
+            f.n_tok = B;
             double ts[N_RUNS];
             ops_q4_moe(&f, cur, block_out, ws);
             for (int r = 0; r < N_RUNS; r++) {
@@ -410,7 +410,7 @@ int main(void) {
             if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
             for (int bi = 0; bi < 2; bi++) {
                 int B = bs[bi];
-                f.n = B; f.pos0 = 0; f.layer = 1; f.L = Lg;
+                f.n_tok = B; f.pos0 = 0; f.layer = 1; f.layer_w = Lg;
                 double ts[N_RUNS];
                 for (int r = 0; r < N_RUNS + 1; r++) {
                     double t0 = now_sec();
@@ -419,20 +419,20 @@ int main(void) {
                         if (rc != 0 && r == 0) fprintf(stderr, "run_q4_gdn_gpu rc=%d\n", rc);
                     } else {
                         ops_quant(&f, cur, E, E);
-                        mm_task t1[] = { { &Lg->attn_qkv_gate, e->b[0], ssm_cc + ssm_di } };
+                        mm_task t1[] = { { &Lg->attn_qkv_gate, e->scratch_b[0], ssm_cc + ssm_di } };
                         ops_mm(&f, t1, 1);
                         for (int t = 0; t < B; t++) {
-                            memcpy(e->b[1] + (size_t)t * ssm_di, e->b[0] + (size_t)t * (ssm_cc + ssm_di) + ssm_cc, (size_t)ssm_di * sizeof(float));
-                            if (t > 0) memmove(e->b[0] + (size_t)t * ssm_cc, e->b[0] + (size_t)t * (ssm_cc + ssm_di), (size_t)ssm_cc * sizeof(float));
+                            memcpy(e->scratch_b[1] + (size_t)t * ssm_di, e->scratch_b[0] + (size_t)t * (ssm_cc + ssm_di) + ssm_cc, (size_t)ssm_di * sizeof(float));
+                            if (t > 0) memmove(e->scratch_b[0] + (size_t)t * ssm_cc, e->scratch_b[0] + (size_t)t * (ssm_cc + ssm_di), (size_t)ssm_cc * sizeof(float));
                         }
-                        float *dec = e->b[3], *bet = dec + (size_t)B * ssm_dt, *ba = bet + (size_t)B * ssm_dt;
+                        float *dec = e->scratch_b[3], *bet = dec + (size_t)B * ssm_dt, *ba = bet + (size_t)B * ssm_dt;
                         mm_task tba[] = { { &Lg->ssm_beta_alpha, ba, 2 * ssm_dt } };
                         ops_mm(&f, tba, 1);
                         ops_gdn_prep_beta_alpha_proj(&f, ba, dec, bet);
-                        ops_gdn_conv_silu_qk(&f, e->b[0], s->gdn_conv);
-                        ops_gdn_step(&f, e->b[0], dec, bet, s->gdn, e->b[2]);
-                        ops_gdn_norm_gate(&f, e->b[2], e->b[1], e->b[0]);
-                        ops_quant(&f, e->b[0], ssm_di, ssm_di);
+                        ops_gdn_conv_silu_qk(&f, e->scratch_b[0], s->gdn_conv);
+                        ops_gdn_step(&f, e->scratch_b[0], dec, bet, s->gdn, e->scratch_b[2]);
+                        ops_gdn_norm_gate(&f, e->scratch_b[2], e->scratch_b[1], e->scratch_b[0]);
+                        ops_quant(&f, e->scratch_b[0], ssm_di, ssm_di);
                         mm_task t2[] = { { &Lg->out_proj, block_out, E } };
                         ops_mm(&f, t2, 1);
                     }
@@ -453,7 +453,7 @@ int main(void) {
             if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
             for (int bi = 0; bi < 2; bi++) {
                 int B = bs[bi];
-                f.n = B; f.pos0 = 0; f.layer = 0; f.L = L;
+                f.n_tok = B; f.pos0 = 0; f.layer = 0; f.layer_w = L;
                 double ts[N_RUNS];
                 for (int r = 0; r < N_RUNS + 1; r++) {
                     double t0 = now_sec();
@@ -462,12 +462,12 @@ int main(void) {
                         if (rc != 0 && r == 0) fprintf(stderr, "run_q4_attn_dense_gpu rc=%d\n", rc);
                     } else {
                         ops_quant(&f, cur, E, E);
-                        mm_task t1[3] = { { &L->q, e->b[0], 2 * H * D }, { &L->k, e->b[1], kvd }, { &L->v, e->b[2], kvd } };
+                        mm_task t1[3] = { { &L->q, e->scratch_b[0], 2 * H * D }, { &L->k, e->scratch_b[1], kvd }, { &L->v, e->scratch_b[2], kvd } };
                         ops_mm(&f, t1, 3);
-                        ops_split_q_gate(&f, e->b[0], e->b[3], H * D);
-                        ops_qk_prep(&f, e->b[3], e->b[1], e->b[2]);
-                        ops_q4_qsa_attention(&f, cur, e->b[3], e->b[0], e->b[2], ws);
-                        ops_quant(&f, e->b[2], H * D, H * D);
+                        ops_split_q_gate(&f, e->scratch_b[0], e->scratch_b[3], H * D);
+                        ops_qk_prep(&f, e->scratch_b[3], e->scratch_b[1], e->scratch_b[2]);
+                        ops_q4_qsa_attention(&f, cur, e->scratch_b[3], e->scratch_b[0], e->scratch_b[2], ws);
+                        ops_quant(&f, e->scratch_b[2], H * D, H * D);
                         mm_task t2[] = { { &L->o, block_out, E } };
                         ops_mm(&f, t2, 1);
                     }
@@ -488,7 +488,7 @@ int main(void) {
             if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
             for (int bi = 0; bi < 2; bi++) {
                 int B = bs[bi];
-                f.n = B; f.pos0 = 0; f.layer = 0; f.L = L;
+                f.n_tok = B; f.pos0 = 0; f.layer = 0; f.layer_w = L;
                 float *sh_g   = ws;
                 float *sh_u   = sh_g + (size_t)B * FF_sh;
                 float *sh_out = sh_u + (size_t)B * FF_sh;
@@ -525,10 +525,10 @@ int main(void) {
     }
 
     free(q_buf); free(g_buf); free(o_buf); free(toks);
-    lfm_gpu_free_host(s->kc[0], kc_gpu);
-    lfm_gpu_free_host(s->vc[0], vc_gpu);
+    lfm_gpu_free_host(s->k_cache[0], kc_gpu);
+    lfm_gpu_free_host(s->v_cache[0], vc_gpu);
     free(s->idx_k_raw[0]); free(s->idx_k_pool[0]);
-    s->kc[0] = NULL; s->vc[0] = NULL; s->idx_k_raw[0] = NULL; s->idx_k_pool[0] = NULL;
+    s->k_cache[0] = NULL; s->v_cache[0] = NULL; s->idx_k_raw[0] = NULL; s->idx_k_pool[0] = NULL;
     lfm_session_free(s);
     lfm_engine_free(e);
     free_repacked(&L->hc_attn_down_inject, is_gpu);
