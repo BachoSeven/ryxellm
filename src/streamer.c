@@ -54,31 +54,21 @@ int display_mode_parse(const char *str, display_mode *out) {
 }
 
 markdown_palette streamer_get_palette(int is_light, int is_dim) {
-    markdown_palette pal;
-    pal.is_dim = is_dim;
-    if (is_dim) {
-        pal.base_style    = "\033[2m";
-        pal.heading_style = "\033[2;1;38;2;230;230;230;48;2;45;75;130m";
-        pal.heading_reset = "\033[22;39;49;2m";
-        pal.code_style    = is_light ? "\033[2;48;2;230;230;230;38;2;60;60;60m"
-                                     : "\033[2;48;2;40;44;52;38;2;190;190;190m";
-        pal.code_reset    = "\033[49;39;2m";
-        pal.bold_style    = "\033[1m";
-        pal.bold_reset    = "\033[22;2m";
-        pal.italic_style  = "\033[3m";
-        pal.italic_reset  = "\033[23;2m";
-    } else {
-        pal.base_style    = "";
-        pal.heading_style = HEADING_STYLE;
-        pal.heading_reset = HEADING_RESET;
-        pal.code_style    = is_light ? CODE_STYLE_LIGHT : CODE_STYLE_DARK;
-        pal.code_reset    = CODE_RESET;
-        pal.bold_style    = "\033[1m";
-        pal.bold_reset    = "\033[22m";
-        pal.italic_style  = "\033[3m";
-        pal.italic_reset  = "\033[23m";
-    }
-    return pal;
+    static const markdown_palette pal_tbl[2][2] = {
+        /* !is_dim */
+        {
+            { 0, "", HEADING_STYLE, HEADING_RESET, CODE_STYLE_DARK,  CODE_RESET, "\033[1m", "\033[22m", "\033[3m", "\033[23m" },
+            { 0, "", HEADING_STYLE, HEADING_RESET, CODE_STYLE_LIGHT, CODE_RESET, "\033[1m", "\033[22m", "\033[3m", "\033[23m" },
+        },
+        /* is_dim */
+        {
+            { 1, "\033[2m", "\033[2;1;38;2;230;230;230;48;2;45;75;130m", "\033[22;39;49;2m",
+              "\033[2;48;2;40;44;52;38;2;190;190;190m", "\033[49;39;2m", "\033[1m", "\033[22;2m", "\033[3m", "\033[23;2m" },
+            { 1, "\033[2m", "\033[2;1;38;2;230;230;230;48;2;45;75;130m", "\033[22;39;49;2m",
+              "\033[2;48;2;230;230;230;38;2;60;60;60m", "\033[49;39;2m", "\033[1m", "\033[22;2m", "\033[3m", "\033[23;2m" },
+        },
+    };
+    return pal_tbl[is_dim ? 1 : 0][is_light ? 1 : 0];
 }
 
 const char *streamer_spec_bg_ex(spec_src_t src, int is_light, int is_dim, int is_code) {
@@ -1590,24 +1580,61 @@ static int count_nonempty_lines(const char *s) {
     return n;
 }
 
+typedef enum {
+    TOOL_R_READ = 0,
+    TOOL_R_GLOB,
+    TOOL_R_GREP,
+    TOOL_R_WRITE,
+    TOOL_R_EDIT,
+    TOOL_R_REWIND,
+    TOOL_R_DEFAULT
+} tool_render_kind;
+
+typedef struct {
+    const char *name;
+    tool_render_kind kind;
+    const char *long_params[5];
+    const char *compact_in_flight_param;
+    int compact_quote_param;
+} tool_render_spec;
+
+static const tool_render_spec g_tool_render_tbl[] = {
+    { "read",       TOOL_R_READ,    { NULL }, "path", 0 },
+    { "glob_files", TOOL_R_GLOB,    { NULL }, "pattern", 1 },
+    { "grep_files", TOOL_R_GREP,    { NULL }, "pattern", 1 },
+    { "write_file", TOOL_R_WRITE,   { "content", NULL }, "path", 0 },
+    { "edit",       TOOL_R_EDIT,    { "content", "old_text", "oldString", "new_text", "newString" }, "path", 0 },
+    { "rewind",     TOOL_R_REWIND,  { "note", NULL }, "target", 0 },
+    { NULL,         TOOL_R_DEFAULT, { NULL }, NULL, 0 },
+};
+
+static const tool_render_spec *tool_render_lookup(const char *fn) {
+    size_t n = sizeof g_tool_render_tbl / sizeof g_tool_render_tbl[0];
+    if (fn) {
+        for (size_t i = 0; i < n - 1; i++) {
+            if (!strcmp(fn, g_tool_render_tbl[i].name)) return &g_tool_render_tbl[i];
+        }
+    }
+    return &g_tool_render_tbl[n - 1];
+}
+
+static void compact_emit_status(FILE *out, const char *res, const char *ok_fmt, int ok_val) {
+    if (res && !strncmp(res, "error:", 6)) fputs(" \033[31m(error)\033[0m\n", out);
+    else if (ok_val >= 0)                   fprintf(out, ok_fmt, ok_val);
+    else                                    fputs(ok_fmt, out);
+}
+
 void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
-    char fn_buf[96];
+    char fn_buf[96], path_buf[512], s_buf[32], e_buf[32];
     tool_sanitize_inline((tc->func_name && tc->func_name[0]) ? tc->func_name : "tool", fn_buf, sizeof fn_buf, 64);
     const char *fn = fn_buf[0] ? fn_buf : "tool";
-    fputs("\033[32m●\033[0m \033[1m", out);
-    fputs(fn, out);
-    fputs("\033[0m", out);
+    const tool_render_spec *spec = tool_render_lookup(fn);
+    fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
 
-    if (!strcmp(fn, "read")) {
-        char path_buf[512], s_buf[32], e_buf[32];
+    switch (spec->kind) {
+    case TOOL_R_READ: {
         tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
-        const char *raw_start = tool_get_param(tc, "start_line", NULL);
-        const char *raw_end = tool_get_param(tc, "end_line", NULL);
-        tool_sanitize_inline(raw_start ? raw_start : "", s_buf, sizeof s_buf, 0);
-        tool_sanitize_inline(raw_end ? raw_end : "", e_buf, sizeof e_buf, 0);
-        if (path_buf[0]) {
-            fprintf(out, " \033[36m%s\033[0m", path_buf);
-        }
+        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", path_buf);
         const char *offset = tool_get_param(tc, "offset", NULL);
         const char *limit = tool_get_param(tc, "limit", NULL);
         if (offset || limit) {
@@ -1616,95 +1643,76 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
             fprintf(out, " \033[34moffset=%s\033[0m", s_buf);
             if (e_buf[0]) fprintf(out, " \033[34mlimit=%s\033[0m", e_buf);
             s_buf[0] = e_buf[0] = 0;
+        } else {
+            const char *rs = tool_get_param(tc, "start_line", NULL), *re = tool_get_param(tc, "end_line", NULL);
+            tool_sanitize_inline(rs ? rs : "", s_buf, sizeof s_buf, 0);
+            tool_sanitize_inline(re ? re : "", e_buf, sizeof e_buf, 0);
         }
-        int has_s = (s_buf[0] != 0);
-        int has_e = (e_buf[0] != 0);
-        if (has_s || has_e) {
-            const char *s_disp = has_s ? s_buf : "1";
-            if (has_e && !strcmp(e_buf, "-1") && !strcmp(s_disp, "1")) {
-                /* Whole file: no range suffix needed */
-            } else if (has_e && !strcmp(e_buf, "-1")) {
-                fprintf(out, s_disp[0] == '-' ? "\033[34m:%s..EOF\033[0m" : "\033[34m:%s-EOF\033[0m", s_disp);
-            } else if (has_e) {
-                fprintf(out, (s_disp[0] == '-' || e_buf[0] == '-') ? "\033[34m:%s..%s\033[0m" : "\033[34m:%s-%s\033[0m", s_disp, e_buf);
-            } else {
-                fprintf(out, "\033[34m:%s+\033[0m", s_disp);
-            }
+        if (s_buf[0] || e_buf[0]) {
+            const char *sd = s_buf[0] ? s_buf : "1";
+            if (e_buf[0] && !strcmp(e_buf, "-1") && !strcmp(sd, "1")) { /* whole file */ }
+            else if (e_buf[0] && !strcmp(e_buf, "-1"))
+                fprintf(out, sd[0] == '-' ? "\033[34m:%s..EOF\033[0m" : "\033[34m:%s-EOF\033[0m", sd);
+            else if (e_buf[0])
+                fprintf(out, (sd[0] == '-' || e_buf[0] == '-') ? "\033[34m:%s..%s\033[0m" : "\033[34m:%s-%s\033[0m", sd, e_buf);
+            else
+                fprintf(out, "\033[34m:%s+\033[0m", sd);
         }
         int lcnt = 0;
-        if (res) {
-            for (const char *cp = res; *cp; cp++) if (*cp == '\n') lcnt++;
-        }
+        if (res) for (const char *cp = res; *cp; cp++) if (*cp == '\n') lcnt++;
         fprintf(out, " \033[2m(%d lines)\033[0m\n", lcnt);
-    } else if (!strcmp(fn, "glob_files") || !strcmp(fn, "grep_files")) {
-        int is_glob = (fn[1] == 'l');
-        char pat_buf[256], path_buf[512];
+        break;
+    }
+    case TOOL_R_GLOB:
+    case TOOL_R_GREP: {
+        int is_glob = (spec->kind == TOOL_R_GLOB);
+        char pat_buf[256];
         tool_sanitize_inline(tool_get_param(tc, "pattern", is_glob ? "*" : ""), pat_buf, sizeof pat_buf, 0);
         tool_sanitize_inline(tool_get_param(tc, "path", "."), path_buf, sizeof path_buf, 0);
         fprintf(out, " \033[32m\"%s\"\033[0m", pat_buf);
         if (path_buf[0] && strcmp(path_buf, ".")) fprintf(out, " in \033[36m%s\033[0m", path_buf);
         fprintf(out, " \033[2m(%d %s)\033[0m\n", count_nonempty_lines(res), is_glob ? "files" : "matches");
-    } else if (!strcmp(fn, "write_file")) {
-        char path_buf[512];
+        break;
+    }
+    case TOOL_R_WRITE:
         tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
-        if (path_buf[0]) {
-            fprintf(out, " \033[36m%s\033[0m", path_buf);
-        }
-        int lcnt = count_text_lines(tool_get_param(tc, "content", NULL), 1);
-        if (res && !strncmp(res, "error:", 6)) {
-            fprintf(out, " \033[31m(error)\033[0m\n");
-        } else {
-            fprintf(out, " \033[2m(%d lines, buffered)\033[0m\n", lcnt);
-        }
-    } else if (!strcmp(fn, "edit")) {
-        char path_buf[512], s_buf[32], e_buf[32];
+        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", path_buf);
+        compact_emit_status(out, res, " \033[2m(%d lines, buffered)\033[0m\n",
+                            count_text_lines(tool_get_param(tc, "content", NULL), 1));
+        break;
+    case TOOL_R_EDIT: {
         tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
-        const char *raw_start = tool_get_param(tc, "start_line", NULL);
-        const char *raw_end = tool_get_param(tc, "end_line", NULL);
-        const char *old_t = tool_get_param(tc, "old_text", NULL);
-        const char *new_t = tool_get_param(tc, "new_text", NULL);
-        tool_sanitize_inline(raw_start ? raw_start : "", s_buf, sizeof s_buf, 0);
-        tool_sanitize_inline(raw_end ? raw_end : "", e_buf, sizeof e_buf, 0);
-        if (path_buf[0]) {
-            fprintf(out, " \033[36m%s\033[0m", path_buf);
-        }
-        if (s_buf[0] && e_buf[0]) {
-            fprintf(out, "\033[34m:%s-%s\033[0m", s_buf, e_buf);
-        } else if (s_buf[0]) {
-            fprintf(out, "\033[34m:%s+\033[0m", s_buf);
-        }
-        if (old_t || new_t) {
-            fprintf(out, " \033[32m+%d\033[0m \033[31m-%d\033[0m",
-                    count_text_lines(new_t, 1), count_text_lines(old_t, 1));
-        }
-        if (res && !strncmp(res, "error:", 6)) {
-            fprintf(out, " \033[31m(error)\033[0m\n");
-        } else {
-            fprintf(out, " \033[2m(buffered)\033[0m\n");
-        }
-    } else if (!strcmp(fn, "rewind")) {
+        const char *rs = tool_get_param(tc, "start_line", NULL), *re = tool_get_param(tc, "end_line", NULL);
+        const char *old_t = tool_get_param(tc, "old_text", NULL), *new_t = tool_get_param(tc, "new_text", NULL);
+        tool_sanitize_inline(rs ? rs : "", s_buf, sizeof s_buf, 0);
+        tool_sanitize_inline(re ? re : "", e_buf, sizeof e_buf, 0);
+        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", path_buf);
+        if (s_buf[0] && e_buf[0]) fprintf(out, "\033[34m:%s-%s\033[0m", s_buf, e_buf);
+        else if (s_buf[0])        fprintf(out, "\033[34m:%s+\033[0m", s_buf);
+        if (old_t || new_t) fprintf(out, " \033[32m+%d\033[0m \033[31m-%d\033[0m",
+                                    count_text_lines(new_t, 1), count_text_lines(old_t, 1));
+        compact_emit_status(out, res, " \033[2m(buffered)\033[0m\n", -1);
+        break;
+    }
+    case TOOL_R_REWIND: {
         char tgt_buf[128], note_buf[256];
         tool_sanitize_inline(tool_get_param(tc, "target", ""), tgt_buf, sizeof tgt_buf, 64);
         tool_sanitize_inline(tool_get_param(tc, "note", ""), note_buf, sizeof note_buf, 120);
-        if (tgt_buf[0]) {
-            fprintf(out, " \033[36m%s\033[0m", tgt_buf);
-        }
-        if (res && !strncmp(res, "error:", 6)) {
-            fprintf(out, " \033[31m(error)\033[0m\n");
-        } else if (note_buf[0]) {
-            fprintf(out, " \033[35m%s\033[0m\n", note_buf);
-        } else {
-            fprintf(out, " \033[2m(rewound)\033[0m\n");
-        }
-    } else {
+        if (tgt_buf[0]) fprintf(out, " \033[36m%s\033[0m", tgt_buf);
+        if (res && !strncmp(res, "error:", 6)) fputs(" \033[31m(error)\033[0m\n", out);
+        else if (note_buf[0]) fprintf(out, " \033[35m%s\033[0m\n", note_buf);
+        else fputs(" \033[2m(rewound)\033[0m\n", out);
+        break;
+    }
+    default:
         for (int i = 0; i < tc->n_params && i < 2; i++) {
             char nb[64], vb[256];
             tool_sanitize_inline(tc->params[i].name, nb, sizeof nb, 48);
             tool_sanitize_inline(tc->params[i].value, vb, sizeof vb, 160);
             fprintf(out, " %s=%s", nb, vb);
         }
-        size_t sz = res ? strlen(res) : 0;
-        fprintf(out, " \033[2m(%zu bytes)\033[0m\n", sz);
+        fprintf(out, " \033[2m(%zu bytes)\033[0m\n", res ? strlen(res) : 0);
+        break;
     }
 }
 
@@ -1743,15 +1751,9 @@ void tool_renderer_free(tool_renderer *tr) {
 
 int tool_param_is_short(const char *fn, const char *param_name) {
     if (!param_name) return 1;
-    if (fn && !strcmp(fn, "write_file") && !strcmp(param_name, "content")) {
-        return 0;
-    }
-    if (fn && !strcmp(fn, "edit") &&
-        (!strcmp(param_name, "content") || (!strcmp(param_name, "old_text") || !strcmp(param_name, "oldString")) || (!strcmp(param_name, "new_text") || !strcmp(param_name, "newString")))) {
-        return 0;
-    }
-    if (fn && !strcmp(fn, "rewind") && !strcmp(param_name, "note")) {
-        return 0;
+    const tool_render_spec *spec = tool_render_lookup(fn);
+    for (int i = 0; i < 5 && spec->long_params[i]; i++) {
+        if (!strcmp(param_name, spec->long_params[i])) return 0;
     }
     return 1;
 }
@@ -1851,6 +1853,108 @@ static const char *tool_renderer_get_orig(tool_renderer *tr, const char *path, c
     return tmp;
 }
 
+static int emit_tool_param(FILE *out, const char *name, const char *val, int max_w,
+                           const char *lead, const char *trail) {
+    char pname_buf[96], val_buf[256];
+    tool_sanitize_inline(name, pname_buf, sizeof pname_buf, 64);
+    int avail = max_w - (int)strlen(pname_buf) - 1;
+    if (avail < 5) avail = 5;
+    tool_sanitize_inline(val, val_buf, sizeof val_buf, avail);
+    fprintf(out, "%s\033[36m%s\033[0m %s%s\033[0m%s", lead, pname_buf, tool_param_val_color(val_buf), val_buf, trail);
+    return (int)strlen(lead) + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
+         + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
+}
+
+static int emit_tracked_lines(FILE *out, const char *text, const char *prefix, int pfx_cols,
+                              const char *style_open, const char *style_close,
+                              int cols, term_line_tracker *lt, int skip_trailing_empty) {
+    int lines = 0;
+    const char *p = text;
+    while (p && *p) {
+        const char *nl = strchr(p, '\n');
+        int len = nl ? (int)(nl - p) : (int)strlen(p);
+        fprintf(out, "%s%s%.*s%s\n", prefix, style_open, len, p, style_close);
+        int rcols = pfx_cols + utf8_visible_cols(p, len);
+        if (lt) line_tracker_push(lt, rcols);
+        lines += lt ? 1 : tool_phys_rows(rcols, cols);
+        if (!nl) break;
+        p = nl + 1;
+        if (skip_trailing_empty && *p == 0) break;
+    }
+    return lines;
+}
+
+static void format_edit_live_diff(const tool_call *tc, tool_renderer *tr, int in_flight,
+                                  const char *edit_old, const char *edit_new,
+                                  int ctx_lines, int max_diff_lines, int is_light,
+                                  char *diff_buf, size_t diff_cap) {
+    const char *s_line_str = tool_get_param(tc, "start_line", "1");
+    int start_line = atoi(s_line_str);
+    if (start_line <= 0) start_line = 1;
+    const char *path = tool_get_param(tc, "path", NULL);
+    const char *old_s = edit_old ? edit_old : "";
+    const char *new_s = edit_new ? edit_new : "";
+    if (in_flight && (!edit_new || !edit_new[0])) {
+        /* Streaming old_text only: render pure red '-' lines without partial file-match glitching */
+        tools_format_diff_pretty(NULL, old_s, "", 0, start_line, 0, is_light, 1,
+                                 max_diff_lines, diff_buf, diff_cap);
+        return;
+    }
+    char *owned_orig = NULL;
+    const char *orig_data = NULL;
+    int used_ctx = 0;
+    if (path && *path && *old_s &&
+        (orig_data = tool_renderer_get_orig(tr, path, &owned_orig)) != NULL) {
+        const char *match = strstr(orig_data, old_s);
+        if (match) {
+            size_t old_slen = strlen(old_s), new_slen = strlen(new_s);
+            const char *ctx_start = match;
+            while (ctx_start > orig_data && ctx_start[-1] != '\n') ctx_start--;
+            if (ctx_lines > 0 && ctx_start > orig_data) {
+                ctx_start--;
+                while (ctx_start > orig_data && ctx_start[-1] != '\n') ctx_start--;
+            }
+            const char *m_end = match + old_slen, *ctx_end = m_end;
+            if (*ctx_end) {
+                if (m_end > match && m_end[-1] != '\n') {
+                    while (*ctx_end && *ctx_end != '\n') ctx_end++;
+                    if (*ctx_end == '\n') ctx_end++;
+                }
+                if (ctx_lines > 0 && *ctx_end) {
+                    while (*ctx_end && *ctx_end != '\n') ctx_end++;
+                    if (*ctx_end == '\n') ctx_end++;
+                }
+            }
+            int ctx_lno = 1;
+            for (const char *p = orig_data; p < ctx_start; p++) if (*p == '\n') ctx_lno++;
+            size_t pre_len = (size_t)(match - ctx_start);
+            size_t post_len = (size_t)(ctx_end - m_end);
+            char *old_ctx = malloc(pre_len + old_slen + post_len + 1);
+            char *new_ctx = malloc(pre_len + new_slen + post_len + 1);
+            if (old_ctx && new_ctx) {
+                memcpy(old_ctx, ctx_start, pre_len);
+                memcpy(old_ctx + pre_len, old_s, old_slen);
+                memcpy(old_ctx + pre_len + old_slen, m_end, post_len);
+                old_ctx[pre_len + old_slen + post_len] = '\0';
+                memcpy(new_ctx, ctx_start, pre_len);
+                memcpy(new_ctx + pre_len, new_s, new_slen);
+                memcpy(new_ctx + pre_len + new_slen, m_end, post_len);
+                new_ctx[pre_len + new_slen + post_len] = '\0';
+                tools_format_diff_pretty(NULL, old_ctx, new_ctx, 0, ctx_lno, ctx_lines,
+                                         is_light, 1, max_diff_lines, diff_buf, diff_cap);
+                used_ctx = 1;
+            }
+            free(old_ctx);
+            free(new_ctx);
+        }
+    }
+    free(owned_orig);
+    if (!used_ctx) {
+        tools_format_diff_pretty(NULL, old_s, new_s, 0, start_line, ctx_lines,
+                                 is_light, 1, max_diff_lines, diff_buf, diff_cap);
+    }
+}
+
 static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_flight,
                                  int is_light, const char *fallback_fn, const tool_call *tc,
                                  const char *full_resp, const char *preview_str,
@@ -1864,31 +1968,21 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
     tool_sanitize_inline((tc->func_name && tc->func_name[0]) ? tc->func_name : fallback_fn,
                          fn_buf, sizeof fn_buf, 64);
     const char *fn = fn_buf[0] ? fn_buf : fallback_fn;
+    const tool_render_spec *spec = tool_render_lookup(fn);
 
-    int is_edit = !strcmp(fn, "edit");
-    int is_write = !strcmp(fn, "write_file");
-    int is_rewind = !strcmp(fn, "rewind");
-    const char *edit_old = is_edit ? tool_get_param(tc, "old_text", NULL) : NULL;
-    const char *edit_new = is_edit ? tool_get_param(tc, "new_text", NULL) : NULL;
-    const char *write_content = is_write ? tool_get_param(tc, "content", NULL) : NULL;
-    const char *rewind_note = is_rewind ? tool_get_param(tc, "note", NULL) : NULL;
-    int has_live_diff = (is_edit && (edit_old != NULL || edit_new != NULL)) ||
-                        (is_write && write_content != NULL);
+    const char *edit_old = (spec->kind == TOOL_R_EDIT) ? tool_get_param(tc, "old_text", NULL) : NULL;
+    const char *edit_new = (spec->kind == TOOL_R_EDIT) ? tool_get_param(tc, "new_text", NULL) : NULL;
+    const char *write_content = (spec->kind == TOOL_R_WRITE) ? tool_get_param(tc, "content", NULL) : NULL;
+    const char *rewind_note = (spec->kind == TOOL_R_REWIND) ? tool_get_param(tc, "note", NULL) : NULL;
+    int has_live_diff = (spec->kind == TOOL_R_EDIT && (edit_old != NULL || edit_new != NULL)) ||
+                        (spec->kind == TOOL_R_WRITE && write_content != NULL);
 
     int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn));
-    if (in_flight) fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
-    else           fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
+    fprintf(out, "%s \033[1m%s\033[0m", in_flight ? "\033[33m○\033[0m" : "\033[32m●\033[0m", fn);
 
     for (int i = 0; i < tc->n_params; i++) {
         if (!tool_param_is_short(fn, tc->params[i].name)) continue;
-        char pname_buf[96], val_buf[256];
-        tool_sanitize_inline(tc->params[i].name, pname_buf, sizeof pname_buf, 64);
-        int avail = max_w - (int)strlen(pname_buf) - 1;
-        if (avail < 5) avail = 5;
-        tool_sanitize_inline(tc->params[i].value, val_buf, sizeof val_buf, avail);
-        fprintf(out, " \033[36m%s\033[0m %s%s\033[0m", pname_buf, tool_param_val_color(val_buf), val_buf);
-        l1_cols += 1 + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
-                 + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
+        l1_cols += emit_tool_param(out, tc->params[i].name, tc->params[i].value, max_w, " ", "");
     }
     fputc('\n', out);
     if (lt) line_tracker_push(lt, l1_cols);
@@ -1896,23 +1990,9 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
 
     for (int i = 0; i < tc->n_params; i++) {
         if (tool_param_is_short(fn, tc->params[i].name)) continue;
-        if (has_live_diff &&
-            ((!strcmp(tc->params[i].name, "old_text") || !strcmp(tc->params[i].name, "oldString")) ||
-             (!strcmp(tc->params[i].name, "new_text") || !strcmp(tc->params[i].name, "newString")) ||
-             !strcmp(tc->params[i].name, "content"))) {
-            continue;
-        }
-        if (is_rewind && !strcmp(tc->params[i].name, "note")) {
-            continue;
-        }
-        char pname_buf[96], val_buf[256];
-        tool_sanitize_inline(tc->params[i].name, pname_buf, sizeof pname_buf, 64);
-        int avail = max_w - (int)strlen(pname_buf) - 1;
-        if (avail < 5) avail = 5;
-        tool_sanitize_inline(tc->params[i].value, val_buf, sizeof val_buf, avail);
-        fprintf(out, "  \033[36m%s\033[0m %s%s\033[0m\n", pname_buf, tool_param_val_color(val_buf), val_buf);
-        int pcols = 2 + utf8_visible_cols(pname_buf, (int)strlen(pname_buf))
-                  + 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
+        if (has_live_diff && strcmp(tc->params[i].name, "note") != 0) continue;
+        if (spec->kind == TOOL_R_REWIND && !strcmp(tc->params[i].name, "note")) continue;
+        int pcols = emit_tool_param(out, tc->params[i].name, tc->params[i].value, max_w, "  ", "\n");
         if (lt) line_tracker_push(lt, pcols);
         lines += tool_phys_rows(pcols, cols);
     }
@@ -1923,129 +2003,32 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
         char *diff_buf = malloc(16384);
         if (diff_buf) {
             diff_buf[0] = '\0';
-            if (is_edit) {
-                const char *s_line_str = tool_get_param(tc, "start_line", "1");
-                int start_line = atoi(s_line_str);
-                if (start_line <= 0) start_line = 1;
-                const char *path = tool_get_param(tc, "path", NULL);
-                const char *old_s = edit_old ? edit_old : "";
-                const char *new_s = edit_new ? edit_new : "";
-                if (in_flight && (!edit_new || !edit_new[0])) {
-                    /* Streaming old_text only: render pure red '-' lines without partial file-match glitching */
-                    tools_format_diff_pretty(NULL, old_s, "",
-                                             0, start_line, 0, is_light, 1,
-                                             max_diff_lines, diff_buf, 16384);
-                } else {
-                    char *owned_orig = NULL;
-                    const char *orig_data = NULL;
-                    int used_ctx = 0;
-                    if (path && *path && *old_s &&
-                        (orig_data = tool_renderer_get_orig(tr, path, &owned_orig)) != NULL) {
-                        const char *match = strstr(orig_data, old_s);
-                        if (match) {
-                            size_t old_slen = strlen(old_s);
-                            size_t new_slen = strlen(new_s);
-                            const char *ctx_start = match;
-                            while (ctx_start > orig_data && ctx_start[-1] != '\n') ctx_start--;
-                            if (ctx_lines > 0 && ctx_start > orig_data) {
-                                ctx_start--;
-                                while (ctx_start > orig_data && ctx_start[-1] != '\n') ctx_start--;
-                            }
-                            const char *m_end = match + old_slen;
-                            const char *ctx_end = m_end;
-                            if (*ctx_end) {
-                                if (m_end > match && m_end[-1] != '\n') {
-                                    while (*ctx_end && *ctx_end != '\n') ctx_end++;
-                                    if (*ctx_end == '\n') ctx_end++;
-                                }
-                                if (ctx_lines > 0 && *ctx_end) {
-                                    while (*ctx_end && *ctx_end != '\n') ctx_end++;
-                                    if (*ctx_end == '\n') ctx_end++;
-                                }
-                            }
-                            int ctx_lno = 1;
-                            for (const char *p = orig_data; p < ctx_start; p++) {
-                                if (*p == '\n') ctx_lno++;
-                            }
-                            size_t pre_len = (size_t)(match - ctx_start);
-                            size_t post_len = (size_t)(ctx_end - m_end);
-                            size_t old_ctx_len = pre_len + old_slen + post_len;
-                            size_t new_ctx_len = pre_len + new_slen + post_len;
-                            char *old_ctx = malloc(old_ctx_len + 1);
-                            char *new_ctx = malloc(new_ctx_len + 1);
-                            if (old_ctx && new_ctx) {
-                                memcpy(old_ctx, ctx_start, pre_len);
-                                memcpy(old_ctx + pre_len, old_s, old_slen);
-                                memcpy(old_ctx + pre_len + old_slen, m_end, post_len);
-                                old_ctx[old_ctx_len] = '\0';
-
-                                memcpy(new_ctx, ctx_start, pre_len);
-                                memcpy(new_ctx + pre_len, new_s, new_slen);
-                                memcpy(new_ctx + pre_len + new_slen, m_end, post_len);
-                                new_ctx[new_ctx_len] = '\0';
-
-                                tools_format_diff_pretty(NULL, old_ctx, new_ctx,
-                                                         0, ctx_lno, ctx_lines, is_light, 1,
-                                                         max_diff_lines, diff_buf, 16384);
-                                used_ctx = 1;
-                            }
-                            free(old_ctx);
-                            free(new_ctx);
-                        }
-                    }
-                    free(owned_orig);
-                    if (!used_ctx) {
-                        tools_format_diff_pretty(NULL, old_s, new_s,
-                                                 0, start_line, ctx_lines, is_light, 1,
-                                                 max_diff_lines, diff_buf, 16384);
-                    }
-                }
+            if (spec->kind == TOOL_R_EDIT) {
+                format_edit_live_diff(tc, tr, in_flight, edit_old, edit_new,
+                                      ctx_lines, max_diff_lines, is_light, diff_buf, 16384);
             } else {
                 const char *path = tool_get_param(tc, "path", NULL);
                 char *owned_orig = NULL;
                 const char *orig_data = tool_renderer_get_orig(tr, path, &owned_orig);
-                int is_new = (orig_data == NULL) ? 1 : 0;
-                tools_format_diff_pretty(NULL,
-                                         orig_data ? orig_data : "",
+                tools_format_diff_pretty(NULL, orig_data ? orig_data : "",
                                          write_content ? write_content : "",
-                                         is_new, 1, ctx_lines, is_light, 1,
+                                         orig_data == NULL, 1, ctx_lines, is_light, 1,
                                          max_diff_lines, diff_buf, 16384);
                 free(owned_orig);
             }
-            const char *dp = diff_buf;
-            while (*dp) {
-                const char *nl = strchr(dp, '\n');
-                int len = nl ? (int)(nl - dp) : (int)strlen(dp);
-                fprintf(out, "%.*s\n", len, dp);
-                int rcols = utf8_visible_cols(dp, len);
-                if (lt) line_tracker_push(lt, rcols);
-                lines += lt ? 1 : tool_phys_rows(rcols, cols);
-                if (!nl) break;
-                dp = nl + 1;
-            }
+            lines += emit_tracked_lines(out, diff_buf, "", 0, "", "", cols, lt, 0);
             free(diff_buf);
         }
     }
 
-    if (is_rewind && rewind_note && rewind_note[0]) {
-        const char *np = rewind_note;
-        while (*np) {
-            const char *nl = strchr(np, '\n');
-            int len = nl ? (int)(nl - np) : (int)strlen(np);
-            fprintf(out, "  \033[35m%.*s\033[0m\n", len, np);
-            int rcols = 2 + utf8_visible_cols(np, len);
-            if (lt) line_tracker_push(lt, rcols);
-            lines += lt ? 1 : tool_phys_rows(rcols, cols);
-            if (!nl) break;
-            np = nl + 1;
-        }
+    if (spec->kind == TOOL_R_REWIND && rewind_note && rewind_note[0]) {
+        lines += emit_tracked_lines(out, rewind_note, "  ", 2, "\033[35m", "\033[0m", cols, lt, 0);
     }
 
-    int suppress_resp = is_rewind &&
+    int suppress_resp = (spec->kind == TOOL_R_REWIND) &&
                         ((full_resp && !strcmp(full_resp, "[rewound]")) ||
                          (preview_str && strstr(preview_str, "[rewound]")));
-    const char *src = NULL;
-    const char *prefix = "";
+    const char *src = NULL, *prefix = "";
     int pfx_cols = 0;
     if (!suppress_resp) {
         if (mode == DISPLAY_MODE_FULL && full_resp && full_resp[0]) {
@@ -2056,20 +2039,7 @@ static int render_tool_card_body(FILE *out, int cols, display_mode mode, int in_
             src = preview_str;
         }
     }
-    if (src) {
-        const char *p = src;
-        while (*p) {
-            const char *nl = strchr(p, '\n');
-            int len = nl ? (int)(nl - p) : (int)strlen(p);
-            fprintf(out, "%s%.*s\n", prefix, len, p);
-            int rcols = pfx_cols + utf8_visible_cols(p, len);
-            if (lt) line_tracker_push(lt, rcols);
-            lines += lt ? 1 : tool_phys_rows(rcols, cols);
-            if (!nl) break;
-            p = nl + 1;
-            if (*p == 0) break;
-        }
-    }
+    if (src) lines += emit_tracked_lines(out, src, prefix, pfx_cols, "", "", cols, lt, 1);
 
     if (progress_line && progress_line[0]) {
         fprintf(out, "  %s\n", progress_line);
@@ -2098,22 +2068,18 @@ int tool_renderer_render(tool_renderer *tr) {
         if (tr->in_flight && !tr->full_resp) {
             int l1_cols = 2 + utf8_visible_cols(fn, (int)strlen(fn)) + 4;
             fprintf(out, "\033[33m○\033[0m \033[1m%s\033[0m", fn);
-            const char *path = tool_get_param(&tr->tc, "path", NULL);
-            const char *pat = tool_get_param(&tr->tc, "pattern", NULL);
-            const char *tgt = !strcmp(fn, "rewind") ? tool_get_param(&tr->tc, "target", NULL) : NULL;
-            char val_buf[256];
-            if (path && *path) {
-                tool_sanitize_inline(path, val_buf, sizeof val_buf, max_w > 10 ? max_w - 8 : 10);
-                fprintf(out, " \033[36m%s\033[0m", val_buf);
-                l1_cols += 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
-            } else if (pat && *pat) {
-                tool_sanitize_inline(pat, val_buf, sizeof val_buf, max_w > 12 ? max_w - 10 : 10);
-                fprintf(out, " \033[32m\"%s\"\033[0m", val_buf);
-                l1_cols += 3 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
-            } else if (tgt && *tgt) {
-                tool_sanitize_inline(tgt, val_buf, sizeof val_buf, max_w > 10 ? max_w - 8 : 10);
-                fprintf(out, " \033[36m%s\033[0m", val_buf);
-                l1_cols += 1 + utf8_visible_cols(val_buf, (int)strlen(val_buf));
+            const tool_render_spec *spec = tool_render_lookup(fn);
+            const char *pnames[2] = { spec->compact_in_flight_param, "path" };
+            for (int pi = 0; pi < 2; pi++) {
+                const char *pv = pnames[pi] ? tool_get_param(&tr->tc, pnames[pi], NULL) : NULL;
+                if (!pv || !*pv) continue;
+                int quote = (pi == 0 && spec->compact_quote_param);
+                char val_buf[256];
+                tool_sanitize_inline(pv, val_buf, sizeof val_buf,
+                                     quote ? (max_w > 12 ? max_w - 10 : 10) : (max_w > 10 ? max_w - 8 : 10));
+                fprintf(out, quote ? " \033[32m\"%s\"\033[0m" : " \033[36m%s\033[0m", val_buf);
+                l1_cols += (quote ? 3 : 1) + utf8_visible_cols(val_buf, (int)strlen(val_buf));
+                break;
             }
             fputs(" ...\n", out);
             lines = tool_phys_rows(l1_cols, cols);

@@ -1949,9 +1949,35 @@ static int gpu_mm_had_f32(fw_t *f, const mm_task *tasks, int nt, float *fa_in, i
 }
 
 
-static int gpu_mm_had_f16(fw_t *f, int gpu_sys_f16, int gpu_had_q8,
+typedef enum {
+    GPU_ACT_NONE = 0,
+    GPU_ACT_Q8,
+    GPU_ACT_F16,
+    GPU_ACT_SYS_F16,
+    GPU_ACT_F32,
+    GPU_ACT_HAD_Q8,
+} gpu_act_mode;
+
+typedef struct {
+    const char *name;
+    int gpu_act;    /* 1 if activations stay on GPU (fa/ha/qa), 0 for NONE/Q8 */
+    int is_f32;     /* 1 for GPU_ACT_F32 */
+    int is_pipe;    /* 1 for GPU_ACT_Q8 */
+    int is_sys_f16; /* 1 for GPU_ACT_SYS_F16 */
+    int is_had_q8;  /* 1 for GPU_ACT_HAD_Q8 */
+    int (*mm_had)(fw_t *f, gpu_act_mode mode, const mm_task *tasks, int nt, void *act, int ld);
+} lfm_gpu_act_ops;
+
+static int gpu_mm_had_f32_wrap(fw_t *f, gpu_act_mode mode, const mm_task *tasks, int nt, void *act, int ld) {
+    (void)mode;
+    return gpu_mm_had_f32(f, tasks, nt, (float *)act, ld);
+}
+
+static int gpu_mm_had_f16(fw_t *f, gpu_act_mode mode,
                           const mm_task *tasks, int nt, void *ha_in, int ld_in) {
     lfm_engine *e = f->e;
+    const int gpu_sys_f16 = (mode == GPU_ACT_SYS_F16);
+    const int gpu_had_q8  = (mode == GPU_ACT_HAD_Q8);
     for (int i0 = 0; i0 < nt;) {
         int hb = 0, nk = 0, rep = 0, hd = 0;
         const int8_t *sign = NULL;
@@ -1984,6 +2010,21 @@ static int gpu_mm_had_f16(fw_t *f, int gpu_sys_f16, int gpu_had_q8,
     }
     return 0;
 }
+
+static int gpu_mm_ops_wrap(fw_t *f, gpu_act_mode mode, const mm_task *tasks, int nt, void *act, int ld) {
+    (void)mode; (void)act; (void)ld;
+    ops_mm(f, tasks, nt);
+    return 0;
+}
+
+static const lfm_gpu_act_ops g_gpu_act_ops[] = {
+    [GPU_ACT_NONE]    = { "none",    0, 0, 0, 0, 0, gpu_mm_ops_wrap },
+    [GPU_ACT_Q8]      = { "q8",      0, 0, 1, 0, 0, gpu_mm_ops_wrap },
+    [GPU_ACT_F16]     = { "f16",     1, 0, 0, 0, 0, gpu_mm_had_f16 },
+    [GPU_ACT_SYS_F16] = { "sys_f16", 1, 0, 0, 1, 0, gpu_mm_had_f16 },
+    [GPU_ACT_F32]     = { "f32",     1, 1, 0, 0, 0, gpu_mm_had_f32_wrap },
+    [GPU_ACT_HAD_Q8]  = { "had_q8",  1, 0, 0, 0, 1, gpu_mm_had_f16 },
+};
 
 static int gpu_tasks_match_had128(const fw_t *f, const mm_task *tasks, int nt, const int8_t *qa_sign) {
     for (int i = 0; i < nt; i++) {
@@ -2859,58 +2900,397 @@ static void trace_emit_attn_prep(fw_t *f, int gpu_pipe, int l, int a, int tt,
 
 static int run_chunk(fw_t *f, const int32_t *tok, const float *embd, float *logits);
 
-static int run_chunk_default(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
-    lfm_engine *e = f->e; const lfm_config *c = f->c;
-    const int gpu_chunk = lfm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n >= e->gpu_min_n);
-    const int positioned_image = f->s->image_width > 0;
-    const int gpu_pipe = !positioned_image && !f->m->had_block && !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
-                         (e->gpu_mode == 2 || f->n >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
-                         e->gpu_mode >= 1;
-    pool_set_spin(e->pool, !gpu_chunk);
-    if (gpu_chunk) pool_park(e->pool);
+static inline void prof_tick(const fw_t *f, int sync_gpu, double *pt, double *dst) {
+    if (!f->e->prof_on) return;
+    if (sync_gpu) lfm_gpu_sync(f->e->gpu);
+    double n = prof_now();
+    *dst += n - *pt;
+    *pt = n;
+}
+
+static gpu_act_mode select_gpu_act_mode(const fw_t *f, int *gpu_chunk_out, int *gpu_layer_events_out) {
+    const lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
     const int E = c->n_embd, FF = c->n_ff;
-    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
-    const int pr = e->prof_on, pm = f->n > 1 ? 1 : 0;
-    double pt = pr ? prof_now() : 0.0;
-#define PT(fld) do { if (pr) { if (gpu_pipe) lfm_gpu_sync(e->gpu); double _n = prof_now(); e->prof[pm].fld += _n - pt; pt = _n; } } while (0)
-    if (pr) { e->prof[pm].calls++; e->prof[pm].toks += f->n; }
-    if (embd) memcpy(e->x, embd, (size_t)f->n * E * sizeof(float));
-    else      ops_embed(f, tok);
-    PT(embed);
-    const int f16_env_ok = e->gpu_f16_ok;
+    const int positioned_image = f->s->image_width > 0;
     const int has_trace = (f->s && f->s->trace_cb != NULL);
+    const int gpu_active = lfm_engine_gpu_active(e);
+    const int gpu_chunk = gpu_active && (e->gpu_mode == 2 || f->n >= e->gpu_min_n);
     const int had_gpu_ok = !f->m->had_block || (f->m->had_block <= 4096 && f->m->had_sign_is_gpu && e->had_is_gpu);
     const int gpu_n_ok = f->m->had_block ? (e->gpu_mode == 2 || f->n >= e->gpu_min_n) : (f->n >= e->gpu_min_n);
-    const int gpu_common = !positioned_image && !has_trace && lfm_engine_gpu_active(e) && e->gpu_mode >= 1 &&
+    const int gpu_common = !positioned_image && !has_trace && gpu_active && e->gpu_mode >= 1 &&
                            !e->fp16 && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
                            (E % QK) == 0 && (FF % QK) == 0;
     const int gpu_had_ok = gpu_common && had_gpu_ok && !f->kc_override && !f->kv_readonly && gpu_n_ok;
-    const int gpu_act_f32 = gpu_had_ok && e->act_f32 && e->fa_is_gpu;
-    const int gpu_sys_f16 = gpu_common && !f->m->had_block && !gpu_act_f32 && f->m->fp16_b_buf &&
-                            !e->act_f16 && f16_env_ok && f->n >= e->gpu_min_n && f->n >= 32 &&
-                            (E % 64) == 0 && (FF % 64) == 0;
-    const int gpu_act_f16 = gpu_had_ok && !gpu_act_f32 && !gpu_sys_f16 && e->act_f16;
-    const int gpu_had_q8  = gpu_had_ok && !gpu_act_f32 && !gpu_sys_f16 && !e->act_f16 &&
-                            f->m->had_block && e->qa_is_gpu;
-    const int gpu_layer_events = (gpu_pipe || gpu_sys_f16 || gpu_act_f16 || gpu_had_q8 || gpu_act_f32) && f->n > 1 && !f->conv_snaps && f->s &&
-                                 (f->s->layer_cb || e->gpu_events);
+    const int gpu_pipe = !positioned_image && !f->m->had_block && !f->kc_override && !f->kv_readonly &&
+                         gpu_active && !e->fp16 && (e->gpu_mode == 2 || f->n >= e->gpu_min_n) &&
+                         c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM && e->gpu_mode >= 1;
+    gpu_act_mode mode = GPU_ACT_NONE;
+    if (gpu_had_ok && e->act_f32 && e->fa_is_gpu) {
+        mode = GPU_ACT_F32;
+    } else if (gpu_common && !f->m->had_block && f->m->fp16_b_buf && !e->act_f16 &&
+               e->gpu_f16_ok && f->n >= e->gpu_min_n && f->n >= 32 && (E % 64) == 0 && (FF % 64) == 0) {
+        mode = GPU_ACT_SYS_F16;
+    } else if (gpu_had_ok && e->act_f16) {
+        mode = GPU_ACT_F16;
+    } else if (gpu_had_ok && f->m->had_block && e->qa_is_gpu) {
+        mode = GPU_ACT_HAD_Q8;
+    } else if (gpu_pipe) {
+        mode = GPU_ACT_Q8;
+    }
+    *gpu_chunk_out = gpu_chunk;
+    *gpu_layer_events_out = (mode != GPU_ACT_NONE) && f->n > 1 && !f->conv_snaps && f->s &&
+                            (f->s->layer_cb || e->gpu_events);
+    return mode;
+}
+
+typedef struct {
+    gpu_act_mode mode;
+    const lfm_gpu_act_ops *ops;
+    void *act_a;
+    int sync;
+    int qa_ready;
+    const int8_t *qa_sign;
+    int gdn_on_gpu;
+    int trace_on;
+    int tt;
+    int pm;
+    double pt;
+} gpu_act_state;
+
+static void gpu_act_mm_dispatch(fw_t *f, gpu_act_state *st, const mm_task *tasks, int nt, int ld) {
+    if (st->ops->gpu_act && st->qa_ready && gpu_tasks_match_had128(f, tasks, nt, st->qa_sign))
+        lfm_gpu_mm_async(f->e->gpu, tasks, nt, f->e->qa, ld / QK_PTQ1_0, f->n);
+    else
+        st->ops->mm_had(f, st->mode, tasks, nt, st->act_a, ld);
+    st->qa_ready = 0;
+}
+
+static void gpu_act_postnorm_res(fw_t *f, gpu_act_state *st,
+                                 float *res, const float *post_op_w, const float *next_w,
+                                 float out_scale, int next_is_gdn, const qmat *next_had_m) {
+    lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
+    const int E = c->n_embd;
+    st->qa_ready = 0;
+    st->qa_sign = NULL;
+    if (st->ops->is_f32) {
+        lfm_gpu_fused_add_rmsnorm_scale_f32(e->gpu, e->x, E, res, E, post_op_w, next_w,
+                                            e->fa, E, f->n, E, c->eps, out_scale);
+        return;
+    }
+    if (st->ops->is_had_q8 && next_had_m && next_had_m->had_block == 128 && (E % 128) == 0 &&
+        lfm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(e->gpu, e->x, E, res, E, post_op_w, next_w,
+                                                      next_is_gdn ? e->ha : NULL, E,
+                                                      e->qa, E / QK_PTQ1_0, next_had_m->had_sign,
+                                                      f->n, E, c->eps, out_scale) == 0) {
+        st->qa_ready = 1;
+        st->qa_sign = next_had_m->had_sign;
+        return;
+    }
+    lfm_gpu_fused_add_rmsnorm_scale_f16(e->gpu, e->x, E, res, E, post_op_w, next_w,
+                                        e->ha, E, f->n, E, c->eps, out_scale);
+}
+
+static float *run_layer_conv(fw_t *f, gpu_act_state *st) {
+    lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int E = c->n_embd;
+    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2];
+    mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
+    gpu_act_mm_dispatch(f, st, t1, 1, E);
+    prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_conv);
+
+    float *cst = f->s->conv + (size_t)f->s->conv_idx[f->layer] * (c->conv_k - 1) * E;
+    if (st->ops->is_f32) {
+        lfm_gpu_short_conv_f32(e->gpu, b0, 3 * E, e->fa, E, cst, L->conv, f->n, E, c->conv_k);
+    } else if (st->ops->gpu_act) {
+        lfm_gpu_short_conv(e->gpu, b0, 3 * E, e->ha, E, cst, L->conv, f->n, E, c->conv_k);
+    } else if (!st->ops->is_pipe || f->conv_snaps ||
+               lfm_gpu_short_conv_f32(e->gpu, b0, 3 * E, b1, E, cst, L->conv, f->n, E, c->conv_k) != 0) {
+        if (st->ops->is_pipe) lfm_gpu_sync(e->gpu);
+        ops_conv(f, b0, b1);
+    }
+    prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].conv);
+    if (!st->ops->gpu_act) {
+        ops_quant(f, b1, E, E);
+        prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].norm_q);
+    }
+    mm_task t2[] = { { &L->out_proj, b2, E } };
+    st->ops->mm_had(f, st->mode, t2, 1, st->act_a, E);
+    prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_conv);
+    return b2;
+}
+
+static float *run_layer_gdn(fw_t *f, gpu_act_state *st) {
+    lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int l = f->layer, E = c->n_embd;
+    const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
+    const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
+    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
+    float *dec = b3, *bet = b3 + (size_t)f->n * Hv;
+
+    if (st->ops->is_f32)
+        lfm_gpu_gdn_prep_alpha_beta_f32(e->gpu, e->fa, E, L->ssm_alpha, L->ssm_beta, L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv);
+    else if (st->ops->gpu_act)
+        lfm_gpu_gdn_prep_alpha_beta(e->gpu, e->ha, E, L->ssm_alpha, L->ssm_beta, L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv);
+
+    mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
+    gpu_act_mm_dispatch(f, st, t1, 2, E);
+    prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_conv);
+
+    const int gi = f->s->gdn_idx[l];
+    float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
+    float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
+    int gdn_gpu_ran = 0;
+    if (st->gdn_on_gpu && (st->ops->gpu_act ||
+                           (st->ops->is_pipe && lfm_gpu_gdn_prep_alpha_beta_q8(e->gpu, e->qa, f->qstride, L->ssm_alpha,
+                                                                                L->ssm_beta, L->ssm_dt, L->ssm_a,
+                                                                                dec, bet, f->n, E, Hv) == 0))) {
+        lfm_gpu_gdn_conv_silu(e->gpu, b0, CC, g_conv, L->conv_t, f->n, CC, c->conv_k);
+        lfm_gpu_gdn_l2_norm_qk(e->gpu, b0, CC, f->n, Hk, S, c->eps, 1.0f / sqrtf((float)S));
+        if (st->trace_on) trace_emit_f32(f, 1, l, "gdn_qk_v", b0 + (size_t)st->tt * CC, CC);
+        lfm_gpu_gdn_recurrence(e->gpu, b0, CC, b0 + Hk * S, CC, b0 + 2 * Hk * S, CC,
+                               dec, bet, g_st, b2, DI, f->n, Hk, Hv, S);
+        if (st->trace_on) trace_emit_f32(f, 1, l, "gdn_out", b2 + (size_t)st->tt * DI, DI);
+        gdn_gpu_ran = 1;
+    } else {
+        if (st->sync) lfm_gpu_sync(e->gpu);
+        if (!st->ops->gpu_act) {
+            /* Bonsai CPU norm writes fa; ops_mm rotates a separate scratch copy. */
+            if (fw_had_block(f) && !st->ops->is_pipe)
+                ops_gdn_prep_from_norm(f, e->fa, e->maxk, dec, bet);
+            else
+                ops_gdn_prep_alpha_beta(f, dec, bet);
+        }
+        ops_gdn_conv_silu_qk(f, b0, g_conv);
+        if (st->trace_on) trace_emit_f32(f, 0, l, "gdn_qk_v", b0 + (size_t)st->tt * CC, CC);
+        ops_gdn_step(f, b0, dec, bet, g_st, b2);
+        if (st->trace_on) trace_emit_f32(f, 0, l, "gdn_out", b2 + (size_t)st->tt * DI, DI);
+    }
+
+    float *out_buf = st->ops->gpu_act ? b0 : b2;
+    mm_task t2[] = { { &L->out_proj, out_buf, E } };
+    if (st->ops->gpu_act) {
+        prof_tick(f, gdn_gpu_ran, &st->pt, &e->prof[st->pm].conv);
+        if (st->ops->is_f32) {
+            lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, NULL, 0, e->fa, DI, NULL, 0, f->n, Hv, S, c->eps);
+            gpu_mm_had_f32(f, t2, 1, e->fa, DI);
+        } else if (st->ops->is_had_q8 && L->out_proj.had_block == 128 && S == 128 && (DI % 128) == 0) {
+            int hb_tmp = 0, nk = 0, rep = 0, hd = 0;
+            const int8_t *out_sign = NULL;
+            task_had_params(f, &L->out_proj, &hb_tmp, &out_sign, &nk, &rep, &hd);
+            lfm_gpu_gdn_norm_gate_had128_q8(e->gpu, b2, DI, b1, DI, L->ssm_norm,
+                                            e->qa, DI / QK_PTQ1_0, out_sign, f->n, Hv, nk, rep, c->eps);
+            lfm_gpu_mm_async(e->gpu, t2, 1, e->qa, DI / QK_PTQ1_0, f->n);
+        } else {
+            lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, e->ha, DI, NULL, 0, NULL, 0, f->n, Hv, S, c->eps);
+            gpu_mm_had_f16(f, st->mode, t2, 1, e->ha, DI);
+        }
+    } else {
+        if (gdn_gpu_ran) {
+            lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, NULL, 0, NULL, 0,
+                                  e->qa, DI / QK, f->n, Hv, S, c->eps);
+            f->qstride = DI / QK;
+            prof_tick(f, 1, &st->pt, &e->prof[st->pm].conv);
+        } else {
+            prof_tick(f, 0, &st->pt, &e->prof[st->pm].conv);
+            ops_gdn_norm_gate(f, b2, b1, b0);
+            ops_quant(f, b0, DI, DI);
+            prof_tick(f, 0, &st->pt, &e->prof[st->pm].norm_q);
+        }
+        if (st->trace_on) trace_emit_q8(f, st->ops->is_pipe, l, "gdn_q8", e->qa + (size_t)st->tt * f->qstride, DI);
+        ops_mm(f, t2, 1);
+    }
+    prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_conv);
+    if (st->trace_on) trace_emit_f32(f, st->ops->is_pipe, l, "gdn_o", out_buf + (size_t)st->tt * E, E);
+    return out_buf;
+}
+
+static float *run_layer_attn(fw_t *f, gpu_act_state *st) {
+    lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int l = f->layer, E = c->n_embd;
+    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
+    const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
+    const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
+    const int q_mult = c->q_gate[l] ? 2 : 1;
+
+    mm_task t1[4];
+    int nt1 = 0;
+    t1[nt1++] = (mm_task){ &L->q, b0, q_mult * hd_l };
+    t1[nt1++] = (mm_task){ &L->k, b1, kvd_l };
+    if (L->v.w)    t1[nt1++] = (mm_task){ &L->v, b2, kvd_l };
+    if (L->gate.w) t1[nt1++] = (mm_task){ &L->gate, b3, c->n_head };
+    gpu_act_mm_dispatch(f, st, t1, nt1, E);
+    if (st->ops->gpu_act || st->ops->is_pipe) prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_attn);
+
+    const float *v_in = L->v.w ? b2 : b1;
+    float *q_ptr = b0;
+    const float *g_in = L->gate.w ? b3 : NULL;
+    int ld_gate = c->n_head;
+    int a = f->s->attn_idx[l];
+    if (c->q_gate[l]) {
+        if (st->sync) lfm_gpu_split_q_gate(e->gpu, b0, 2 * hd_l, b3, hd_l, f->n, c->n_head, d_l);
+        else          ops_split_q_gate(f, b0, b3, hd_l);
+        q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
+    }
+    if (!st->ops->gpu_act && !st->ops->is_pipe) prof_tick(f, 0, &st->pt, &e->prof[st->pm].mm_attn);
+    if (st->trace_on) {
+        trace_emit_f32(f, st->ops->is_pipe, l, "attn_q_pre", q_ptr + (size_t)st->tt * hd_l, hd_l);
+        trace_emit_f32(f, 0, l, "attn_k_pre", b1 + (size_t)st->tt * kvd_l, kvd_l);
+    }
+    if (st->sync) {
+        const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
+        const int r_dim = c->window[l] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : d_l)
+                                       : (c->rope_dim > 0 ? c->rope_dim : d_l);
+        lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
+                                  ifreq, f->s->kc[a], f->s->vc[a], f->pos0, c->window[l], f->s->cap_a[a],
+                                  f->n, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim);
+        prof_tick(f, 1, &st->pt, &e->prof[st->pm].qk_prep);
+        if (st->trace_on) trace_emit_attn_prep(f, 1, l, a, st->tt, hd_l, kvd_l, q_ptr);
+        float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
+        if (st->ops->gpu_act) {
+            lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
+                               st->ops->is_f32 ? e->fa : NULL, hd_l, st->ops->is_f32 ? NULL : e->ha,
+                               f->pos0, c->window[l], f->s->cap_a[a], sc, f->n, c->n_head, kv_l, d_l);
+        } else {
+            f->qstride = hd_l / QK;
+            lfm_gpu_attn_flash_q8(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
+                                  b2, hd_l, NULL, e->qa, f->qstride,
+                                  f->pos0, c->window[l], f->s->cap_a[a], sc, f->n, c->n_head, kv_l, d_l);
+        }
+    } else {
+        ops_qk_prep(f, q_ptr, b1, v_in);
+        prof_tick(f, 0, &st->pt, &e->prof[st->pm].qk_prep);
+        if (st->trace_on) trace_emit_attn_prep(f, 0, l, a, st->tt, hd_l, kvd_l, q_ptr);
+        ops_attention_ex(f, q_ptr, g_in, ld_gate, b2);
+    }
+    prof_tick(f, st->sync, &st->pt, c->window[l] ? &e->prof[st->pm].attn_swa : &e->prof[st->pm].attn_glob);
+    if (!st->ops->gpu_act) {
+        if (!st->ops->is_pipe) ops_quant(f, b2, hd_l, hd_l);
+        if (st->trace_on) trace_emit_q8(f, st->ops->is_pipe, l, "attn_out_q8", e->qa + (size_t)st->tt * f->qstride, hd_l);
+        prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].norm_q);
+    }
+    mm_task t2[] = { { &L->o, b0, E } };
+    st->ops->mm_had(f, st->mode, t2, 1, st->act_a, hd_l);
+    prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_attn);
+    if (st->trace_on) trace_emit_f32(f, st->ops->is_pipe, l, "attn_o", b0 + (size_t)st->tt * E, E);
+    return b0;
+}
+
+static void run_layer_ffn(fw_t *f, gpu_act_state *st, int ffn_fused_ptq) {
+    lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
+    const lfm_layer *L = f->L;
+    const int E = c->n_embd, FF = c->n_ff;
+    float *b0 = e->b[0], *b1 = e->b[1], *b2 = e->b[2], *b3 = e->b[3];
+    mm_task t4[] = { { &L->ffn_down, b2, E } };
+    const int is_q4_pair = (L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
+                            !L->ffn_gate.had_block && !L->ffn_up.had_block);
+
+    if (st->ops->is_f32) {
+        float *ffn_in = b0;
+        if (is_q4_pair) {
+            lfm_gpu_mm_q4_f32_gate_up_act_async(e->gpu, &L->ffn_gate, &L->ffn_up, e->fa, E, b0, FF, f->n, c->ffn_act);
+        } else {
+            mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
+            gpu_mm_had_f32(f, t3, 2, e->fa, E);
+            lfm_gpu_act_mul_f32(e->gpu, b0, FF, b1, FF, b3, FF, f->n, FF, c->ffn_act);
+            ffn_in = b3;
+        }
+        prof_tick(f, 1, &st->pt, &e->prof[st->pm].mm_ffn);
+        gpu_mm_had_f32(f, t4, 1, ffn_in, FF);
+    } else if (st->ops->gpu_act) {
+        if (st->ops->is_sys_f16) {
+            lfm_gpu_gemm_gate_up_act_f16_async(e->gpu, e->ha, E, L->ffn_gate.fp16_b, L->ffn_up.fp16_b,
+                                               e->hb, FF, f->n, E, FF, c->ffn_act);
+        } else if (is_q4_pair) {
+            lfm_gpu_mm_q4_f16_gate_up_act_async(e->gpu, &L->ffn_gate, &L->ffn_up, e->ha, E, e->hb, FF, f->n, c->ffn_act);
+        } else if (ffn_fused_ptq) {
+            lfm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(e->gpu, &L->ffn_gate, &L->ffn_up,
+                                                           e->qa, E / QK_PTQ1_0, (block_q8 *)e->hb, FF / QK_PTQ1_0,
+                                                           L->ffn_down.had_sign, f->n, c->ffn_act);
+        } else {
+            mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
+            gpu_mm_had_f16(f, st->mode, t3, 2, e->ha, E);
+            lfm_gpu_act_mul_f16(e->gpu, b0, FF, b1, FF, e->hb, FF, f->n, FF, c->ffn_act);
+        }
+        prof_tick(f, 1, &st->pt, &e->prof[st->pm].mm_ffn);
+        if (ffn_fused_ptq)
+            lfm_gpu_mm_async(e->gpu, t4, 1, (const block_q8 *)e->hb, FF / QK_PTQ1_0, f->n);
+        else
+            gpu_mm_had_f16(f, st->mode, t4, 1, e->hb, FF);
+    } else if (st->ops->is_pipe && L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
+               lfm_gpu_gemm_q4_gate_up_act_async(e->gpu, L->ffn_gate.qs, L->ffn_gate.d,
+                                                 L->ffn_up.qs, L->ffn_up.d,
+                                                 e->qa, f->qstride, (block_q8 *)b0, FF / QK,
+                                                 f->n, E, FF, c->ffn_act) == 0) {
+        prof_tick(f, 1, &st->pt, &e->prof[st->pm].mm_ffn);
+        if (lfm_gpu_mm_async(e->gpu, t4, 1, (const block_q8 *)b0, FF / QK, f->n) != 0) {
+            lfm_gpu_sync(e->gpu);
+            block_q8 *saved_qa = e->qa;
+            e->qa = (block_q8 *)b0;
+            f->qstride = FF / QK;
+            ops_mm(f, t4, 1);
+            e->qa = saved_qa;
+        }
+    } else if (!st->ops->is_pipe && !st->trace_on && f->n == 1 && e->mtp_fused_ffn &&
+               ops_ffn_gate_up_quant(f, &L->ffn_gate, &L->ffn_up, c->ffn_act, (block_q8 *)b0) == 0) {
+        prof_tick(f, 0, &st->pt, &e->prof[st->pm].mm_ffn);
+        block_q8 *saved_qa = e->qa;
+        int saved_qs = f->qstride;
+        e->qa = (block_q8 *)b0;
+        f->qstride = FF / QK;
+        ops_mm(f, t4, 1);
+        e->qa = saved_qa;
+        f->qstride = saved_qs;
+    } else {
+        mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
+        ops_mm(f, t3, 2);     prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_ffn);
+        ops_act_mul_quant(f, b0, b1, FF, c->ffn_act); prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].silu_q);
+        ops_mm(f, t4, 1);
+    }
+    prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_ffn);
+}
+
+static int run_chunk_default(fw_t *f, const int32_t *tok, const float *embd, float *logits) {
+    lfm_engine *e = f->e;
+    const lfm_config *c = f->c;
+    const int E = c->n_embd, FF = c->n_ff;
+    int gpu_chunk = 0, gpu_layer_events = 0;
+    const gpu_act_mode mode = select_gpu_act_mode(f, &gpu_chunk, &gpu_layer_events);
+    const lfm_gpu_act_ops *ops = &g_gpu_act_ops[mode];
+    const int has_trace = (f->s && f->s->trace_cb != NULL);
+    const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
+    gpu_act_state st = {
+        .mode = mode, .ops = ops,
+        .act_a = ops->is_f32 ? (void *)e->fa : (void *)e->ha,
+        .sync = (mode != GPU_ACT_NONE),
+        .gdn_on_gpu = (!f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0')),
+        .pm = f->n > 1 ? 1 : 0,
+        .pt = e->prof_on ? prof_now() : 0.0,
+    };
+
+    pool_set_spin(e->pool, !gpu_chunk);
+    if (gpu_chunk) pool_park(e->pool);
+
+    if (e->prof_on) { e->prof[st.pm].calls++; e->prof[st.pm].toks += f->n; }
+    if (embd) memcpy(e->x, embd, (size_t)f->n * E * sizeof(float));
+    else      ops_embed(f, tok);
+    prof_tick(f, st.sync, &st.pt, &e->prof[st.pm].embed);
+
     if (gpu_layer_events) lfm_gpu_events_reset(e->gpu, c->n_layer);
-    if (gpu_act_f32 || gpu_sys_f16 || gpu_act_f16 || gpu_had_q8) {
-        const int is_f32 = gpu_act_f32;
-        void *act_a = is_f32 ? (void *)e->fa : (void *)e->ha;
-        const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
-        const int gdn_on_gpu = (!f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0'));
-        int qa_ready = 0;
-        const int8_t *qa_sign = NULL;
-#define GPT(fld) do { if (pr) { lfm_gpu_sync(e->gpu); PT(fld); } } while (0)
-#define GPU_MM_HAD(tasks, ntasks, act, ld) do { \
-    if (is_f32) gpu_mm_had_f32(f, (tasks), (ntasks), (float *)(act), (ld)); \
-    else        gpu_mm_had_f16(f, gpu_sys_f16, gpu_had_q8, (tasks), (ntasks), (act), (ld)); \
-} while (0)
-        if (is_f32) {
+
+    if (ops->gpu_act) {
+        if (ops->is_f32) {
             lfm_gpu_rmsnorm_f32(e->gpu, e->x, E, f->m->layer[0].attn_norm, e->fa, E, f->n, E, c->eps);
         } else {
-            if (gpu_had_q8 && f->m->had_block == 128 && c->n_layer > 0 && (E % 128) == 0) {
+            if (ops->is_had_q8 && f->m->had_block == 128 && c->n_layer > 0 && (E % 128) == 0) {
                 const lfm_layer *L0 = &f->m->layer[0];
                 const qmat *m0 = (c->kind[0] == L_ATTN) ? &L0->q : &L0->in_proj;
                 if (m0->had_block == 128 &&
@@ -2918,446 +3298,100 @@ static int run_chunk_default(fw_t *f, const int32_t *tok, const float *embd, flo
                                                   (c->kind[0] == L_GDN) ? e->ha : NULL, E,
                                                   e->qa, E / QK_PTQ1_0, m0->had_sign,
                                                   f->n, E, c->eps) == 0) {
-                    qa_ready = 1;
-                    qa_sign = m0->had_sign;
+                    st.qa_ready = 1;
+                    st.qa_sign = m0->had_sign;
                 }
             }
-            if (!qa_ready)
+            if (!st.qa_ready)
                 lfm_gpu_rmsnorm_f16(e->gpu, e->x, E, f->m->layer[0].attn_norm, e->ha, E, f->n, E, c->eps);
         }
-
-        for (int l = 0; l < c->n_layer; l++) {
-            if (f->s && f->s->abort_flag &&
-                (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
-                lfm_gpu_sync(e->gpu);
-                return -3;
-            }
-            const lfm_layer *L = &f->m->layer[l];
-            f->L = L; f->layer = l;
-            float *res;
-            if (c->kind[l] == L_CONV) {
-                mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
-                if (qa_ready && gpu_tasks_match_had128(f, t1, 1, qa_sign))
-                    lfm_gpu_mm_async(e->gpu, t1, 1, e->qa, E / QK_PTQ1_0, f->n);
-                else
-                    GPU_MM_HAD(t1, 1, act_a, E);
-                qa_ready = 0;
-                GPT(mm_conv);
-                float *st = f->s->conv + (size_t)f->s->conv_idx[l] * (c->conv_k - 1) * E;
-                if (is_f32) lfm_gpu_short_conv_f32(e->gpu, b0, 3 * E, e->fa, E, st, L->conv, f->n, E, c->conv_k);
-                else        lfm_gpu_short_conv(e->gpu, b0, 3 * E, e->ha, E, st, L->conv, f->n, E, c->conv_k);
-                GPT(conv);
-                mm_task t2[] = { { &L->out_proj, b2, E } };
-                GPU_MM_HAD(t2, 1, act_a, E);
-                GPT(mm_conv);
-                res = b2;
-            } else if (c->kind[l] == L_GDN) {
-                const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
-                const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
-                float *dec = b3, *bet = b3 + (size_t)f->n * Hv;
-                if (is_f32)
-                    lfm_gpu_gdn_prep_alpha_beta_f32(e->gpu, e->fa, E, L->ssm_alpha, L->ssm_beta,
-                                                    L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv);
-                else
-                    lfm_gpu_gdn_prep_alpha_beta(e->gpu, e->ha, E, L->ssm_alpha, L->ssm_beta,
-                                                L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv);
-                mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
-                if (qa_ready && gpu_tasks_match_had128(f, t1, 2, qa_sign))
-                    lfm_gpu_mm_async(e->gpu, t1, 2, e->qa, E / QK_PTQ1_0, f->n);
-                else
-                    GPU_MM_HAD(t1, 2, act_a, E);
-                qa_ready = 0;
-                GPT(mm_conv);
-                const int gi = f->s->gdn_idx[l];
-                float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
-                float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
-                if (gdn_on_gpu) {
-                    lfm_gpu_gdn_conv_silu(e->gpu, b0, CC, g_conv, L->conv_t, f->n, CC, c->conv_k);
-                    lfm_gpu_gdn_l2_norm_qk(e->gpu, b0, CC, f->n, Hk, S, c->eps, 1.0f / sqrtf((float)S));
-                    lfm_gpu_gdn_recurrence(e->gpu, b0, CC, b0 + Hk * S, CC, b0 + 2 * Hk * S, CC,
-                                           dec, bet, g_st, b2, DI, f->n, Hk, Hv, S);
-                } else {
-                    lfm_gpu_sync(e->gpu);
-                    ops_gdn_conv_silu_qk(f, b0, g_conv);
-                    ops_gdn_step(f, b0, dec, bet, g_st, b2);
-                }
-                if (pr) { if (gdn_on_gpu) lfm_gpu_sync(e->gpu); PT(conv); }
-                mm_task t2[] = { { &L->out_proj, b0, E } };
-                if (is_f32) {
-                    lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, NULL, 0, e->fa, DI, NULL, 0, f->n, Hv, S, c->eps);
-                    gpu_mm_had_f32(f, t2, 1, e->fa, DI);
-                } else if (gpu_had_q8 && L->out_proj.had_block == 128 && S == 128 && (DI % 128) == 0) {
-                    int hb_tmp = 0, nk = 0, rep = 0, hd = 0;
-                    const int8_t *out_sign = NULL;
-                    task_had_params(f, &L->out_proj, &hb_tmp, &out_sign, &nk, &rep, &hd);
-                    lfm_gpu_gdn_norm_gate_had128_q8(e->gpu, b2, DI, b1, DI, L->ssm_norm,
-                                                    e->qa, DI / QK_PTQ1_0, out_sign,
-                                                    f->n, Hv, nk, rep, c->eps);
-                    lfm_gpu_mm_async(e->gpu, t2, 1, e->qa, DI / QK_PTQ1_0, f->n);
-                } else {
-                    lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, e->ha, DI, NULL, 0, NULL, 0, f->n, Hv, S, c->eps);
-                    gpu_mm_had_f16(f, gpu_sys_f16, gpu_had_q8, t2, 1, e->ha, DI);
-                }
-                GPT(mm_conv);
-                res = b0;
-            } else {
-                const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
-                const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
-                const int q_mult = c->q_gate[l] ? 2 : 1;
-                mm_task t1[4];
-                int nt1 = 0;
-                t1[nt1++] = (mm_task){ &L->q, b0, q_mult * hd_l };
-                t1[nt1++] = (mm_task){ &L->k, b1, kvd_l };
-                if (L->v.w)    t1[nt1++] = (mm_task){ &L->v, b2, kvd_l };
-                if (L->gate.w) t1[nt1++] = (mm_task){ &L->gate, b3, c->n_head };
-                if (qa_ready && gpu_tasks_match_had128(f, t1, nt1, qa_sign))
-                    lfm_gpu_mm_async(e->gpu, t1, nt1, e->qa, E / QK_PTQ1_0, f->n);
-                else
-                    GPU_MM_HAD(t1, nt1, act_a, E);
-                qa_ready = 0;
-                GPT(mm_attn);
-                int a = f->s->attn_idx[l];
-                const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
-                const float *v_in = L->v.w ? b2 : b1;
-                float *q_ptr = b0;
-                const float *g_in = L->gate.w ? b3 : NULL;
-                int ld_gate = c->n_head;
-                if (c->q_gate[l]) {
-                    lfm_gpu_split_q_gate(e->gpu, b0, 2 * hd_l, b3, hd_l, f->n, c->n_head, d_l);
-                    q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
-                }
-                const int r_dim = c->window[l] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : d_l)
-                                               : (c->rope_dim > 0 ? c->rope_dim : d_l);
-                lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
-                                          ifreq, f->s->kc[a], f->s->vc[a],
-                                          f->pos0, c->window[l], f->s->cap_a[a],
-                                          f->n, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim);
-                GPT(qk_prep);
-                float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
-                lfm_gpu_attn_flash(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
-                                   is_f32 ? e->fa : NULL, hd_l, is_f32 ? NULL : e->ha,
-                                   f->pos0, c->window[l], f->s->cap_a[a], sc,
-                                   f->n, c->n_head, kv_l, d_l);
-                if (pr) { lfm_gpu_sync(e->gpu); if (c->window[l]) PT(attn_swa); else PT(attn_glob); }
-                mm_task t2[] = { { &L->o, b0, E } };
-                GPU_MM_HAD(t2, 1, act_a, hd_l);
-                GPT(mm_attn);
-                res = b0;
-            }
-            const float *post_op_w = L->ffn_norm ? L->post_attn_norm : NULL;
-            const float *ffn_in_w  = L->ffn_norm ? L->ffn_norm : L->post_attn_norm;
-            const int ffn_fused_ptq = !is_f32 && gpu_had_q8 &&
-                                      L->ffn_gate.type == GT_PTQ1_0 && L->ffn_up.type == GT_PTQ1_0 &&
-                                      L->ffn_down.type == GT_PTQ1_0 &&
-                                      L->ffn_gate.had_block == 128 && L->ffn_up.had_block == 128 &&
-                                      L->ffn_down.had_block == 128 &&
-                                      L->ffn_gate.had_sign == L->ffn_up.had_sign &&
-                                      (E % 128) == 0 && (FF % 128) == 0;
-            if (is_f32) {
-                lfm_gpu_fused_add_rmsnorm_f32(e->gpu, e->x, E, res, E, post_op_w, ffn_in_w, e->fa, E, f->n, E, c->eps);
-            } else if (ffn_fused_ptq) {
-                lfm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(e->gpu, e->x, E, res, E, post_op_w, ffn_in_w,
-                                                              NULL, E, e->qa, E / QK_PTQ1_0, L->ffn_gate.had_sign,
-                                                              f->n, E, c->eps, 1.0f);
-            } else {
-                lfm_gpu_fused_add_rmsnorm_f16(e->gpu, e->x, E, res, E, post_op_w, ffn_in_w, e->ha, E, f->n, E, c->eps);
-            }
-            GPT(postnorm);
-
-            mm_task t4[] = { { &L->ffn_down, b2, E } };
-            if (is_f32) {
-                float *ffn_in = b0;
-                if (L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
-                    !L->ffn_gate.had_block && !L->ffn_up.had_block) {
-                    lfm_gpu_mm_q4_f32_gate_up_act_async(e->gpu, &L->ffn_gate, &L->ffn_up,
-                                                        e->fa, E, b0, FF, f->n, c->ffn_act);
-                } else {
-                    mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
-                    gpu_mm_had_f32(f, t3, 2, e->fa, E);
-                    lfm_gpu_act_mul_f32(e->gpu, b0, FF, b1, FF, b3, FF, f->n, FF, c->ffn_act);
-                    ffn_in = b3;
-                }
-                GPT(mm_ffn);
-                gpu_mm_had_f32(f, t4, 1, ffn_in, FF);
-            } else if (gpu_sys_f16) {
-                lfm_gpu_gemm_gate_up_act_f16_async(e->gpu, e->ha, E, L->ffn_gate.fp16_b, L->ffn_up.fp16_b,
-                                                   e->hb, FF, f->n, E, FF, c->ffn_act);
-                GPT(mm_ffn);
-                gpu_mm_had_f16(f, gpu_sys_f16, gpu_had_q8, t4, 1, e->hb, FF);
-            } else if (L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
-                       !L->ffn_gate.had_block && !L->ffn_up.had_block) {
-                lfm_gpu_mm_q4_f16_gate_up_act_async(e->gpu, &L->ffn_gate, &L->ffn_up,
-                                                    e->ha, E, e->hb, FF, f->n, c->ffn_act);
-                GPT(mm_ffn);
-                gpu_mm_had_f16(f, gpu_sys_f16, gpu_had_q8, t4, 1, e->hb, FF);
-            } else if (ffn_fused_ptq) {
-                lfm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(e->gpu, &L->ffn_gate, &L->ffn_up,
-                                                               e->qa, E / QK_PTQ1_0,
-                                                               (block_q8 *)e->hb, FF / QK_PTQ1_0,
-                                                               L->ffn_down.had_sign, f->n, c->ffn_act);
-                GPT(mm_ffn);
-                lfm_gpu_mm_async(e->gpu, t4, 1, (const block_q8 *)e->hb, FF / QK_PTQ1_0, f->n);
-            } else {
-                mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
-                gpu_mm_had_f16(f, gpu_sys_f16, gpu_had_q8, t3, 2, e->ha, E);
-                lfm_gpu_act_mul_f16(e->gpu, b0, FF, b1, FF, e->hb, FF, f->n, FF, c->ffn_act);
-                GPT(mm_ffn);
-                gpu_mm_had_f16(f, gpu_sys_f16, gpu_had_q8, t4, 1, e->hb, FF);
-            }
-            GPT(mm_ffn);
-
-            const float *next_w = l + 1 < c->n_layer ? f->m->layer[l + 1].attn_norm : f->m->out_norm;
-            const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
-            qa_ready = 0;
-            qa_sign = NULL;
-            if (is_f32) {
-                lfm_gpu_fused_add_rmsnorm_scale_f32(e->gpu, e->x, E, b2, E, L->post_ffn_norm, next_w, e->fa, E, f->n, E, c->eps, out_scale);
-            } else {
-                if (gpu_had_q8 && l + 1 < c->n_layer && (E % 128) == 0) {
-                    const lfm_layer *L1 = &f->m->layer[l + 1];
-                    const qmat *m1 = (c->kind[l + 1] == L_ATTN) ? &L1->q : &L1->in_proj;
-                    if (m1->had_block == 128 &&
-                        lfm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(e->gpu, e->x, E, b2, E,
-                                                                      L->post_ffn_norm, next_w,
-                                                                      (c->kind[l + 1] == L_GDN) ? e->ha : NULL, E,
-                                                                      e->qa, E / QK_PTQ1_0, m1->had_sign,
-                                                                      f->n, E, c->eps, out_scale) == 0) {
-                        qa_ready = 1;
-                        qa_sign = m1->had_sign;
-                    }
-                }
-                if (!qa_ready)
-                    lfm_gpu_fused_add_rmsnorm_scale_f16(e->gpu, e->x, E, b2, E, L->post_ffn_norm, next_w, e->ha, E, f->n, E, c->eps, out_scale);
-            }
-            GPT(postnorm);
-            if (gpu_layer_events) lfm_gpu_signal_layer(e->gpu, l);
-        }
-#undef GPU_MM_HAD
-#undef GPT
-        if (gpu_sync_layers(f, gpu_layer_events) != 0) return -3;
-        PT(mm_ffn);
-        if (f->s && f->s->abort_flag &&
-            (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) return -3;
-        if (logits) { ops_head(f, logits); PT(head); }
-        if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
-        return 0;
     }
+
     int norm_q_ready = 0;
     for (int l = 0; l < c->n_layer; l++) {
         if (f->s && f->s->abort_flag &&
             (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
-            if (gpu_pipe) lfm_gpu_sync(e->gpu);
+            if (st.sync) lfm_gpu_sync(e->gpu);
             return -3;
         }
         const lfm_layer *L = &f->m->layer[l];
         f->L = L; f->layer = l;
-        const int trace_on = (f->s && f->s->trace_cb && f->s->trace_pos >= f->pos0 && f->s->trace_pos < f->pos0 + f->n);
-        const int tt = trace_on ? (f->s->trace_pos - f->pos0) : 0;
+        st.trace_on = (f->s && f->s->trace_cb && f->s->trace_pos >= f->pos0 && f->s->trace_pos < f->pos0 + f->n);
+        st.tt = st.trace_on ? (f->s->trace_pos - f->pos0) : 0;
         const float *post_op_w = L->ffn_norm ? L->post_attn_norm : NULL;
         const float *ffn_in_w  = L->ffn_norm ? L->ffn_norm : L->post_attn_norm;
+
+        if (!ops->gpu_act) {
+            if (!norm_q_ready) { ops_norm_quant(f, e->x, E, L->attn_norm); prof_tick(f, st.sync, &st.pt, &e->prof[st.pm].norm_q); }
+            norm_q_ready = 0;
+            if (st.trace_on) trace_emit_q8(f, ops->is_pipe, l, "norm_q8", e->qa + (size_t)st.tt * f->qstride, E);
+        }
+
+        float *res;
+        if (c->kind[l] == L_CONV)     res = run_layer_conv(f, &st);
+        else if (c->kind[l] == L_GDN) res = run_layer_gdn(f, &st);
+        else                          res = run_layer_attn(f, &st);
+
+        const int ffn_fused_ptq = ops->is_had_q8 &&
+                                  L->ffn_gate.type == GT_PTQ1_0 && L->ffn_up.type == GT_PTQ1_0 &&
+                                  L->ffn_down.type == GT_PTQ1_0 &&
+                                  L->ffn_gate.had_block == 128 && L->ffn_up.had_block == 128 &&
+                                  L->ffn_down.had_block == 128 &&
+                                  L->ffn_gate.had_sign == L->ffn_up.had_sign &&
+                                  (E % 128) == 0 && (FF % 128) == 0;
         int ffn_nq_done = 0;
-        if (!norm_q_ready) { ops_norm_quant(f, e->x, E, L->attn_norm); PT(norm_q); }
-        norm_q_ready = 0;
-        if (trace_on) trace_emit_q8(f, gpu_pipe, l, "norm_q8", e->qa + (size_t)tt * f->qstride, E);
-        if (c->kind[l] == L_CONV) {
-            mm_task t1[] = { { &L->in_proj, b0, 3 * E } };
-            ops_mm(f, t1, 1); PT(mm_conv);
-            if (gpu_pipe && !f->conv_snaps &&
-                lfm_gpu_short_conv_f32(e->gpu, b0, 3 * E, b1, E,
-                                       f->s->conv + (size_t)f->s->conv_idx[l] * (c->conv_k - 1) * E,
-                                       L->conv, f->n, E, c->conv_k) == 0) {
-                PT(conv);
-            } else {
-                if (gpu_pipe) lfm_gpu_sync(e->gpu);
-                ops_conv(f, b0, b1); PT(conv);
-            }
-            ops_quant(f, b1, E, E); PT(norm_q);
-            mm_task t2[] = { { &L->out_proj, b2, E } };
-            ops_mm(f, t2, 1); PT(mm_conv);
-            pipe_fused_postnorm(f, gpu_pipe, has_trace, b2, post_op_w, ffn_in_w, 1.0f, &ffn_nq_done);
-            PT(postnorm);
-        } else if (c->kind[l] == L_GDN) {
-            const int CC = c->ssm_conv_channels, DI = c->ssm_d_inner;
-            const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state;
-            mm_task t1[] = { { &L->in_proj, b0, CC }, { &L->gate, b1, DI } };
-            ops_mm(f, t1, 2);
-            PT(mm_conv);
-            float *dec = b3, *bet = b3 + (size_t)f->n * Hv;
-            const int gi = f->s->gdn_idx[l];
-            float *g_conv = f->s->gdn_conv + (size_t)gi * (c->conv_k - 1) * CC;
-            float *g_st   = f->s->gdn + (size_t)gi * Hv * S * S;
-            const char *gdn_gpu_env = getenv("LFMX_GDN_GPU");
-            if (gpu_pipe && !f->conv_snaps && (!gdn_gpu_env || *gdn_gpu_env != '0') &&
-                lfm_gpu_gdn_prep_alpha_beta_q8(e->gpu, e->qa, f->qstride, L->ssm_alpha, L->ssm_beta,
-                                               L->ssm_dt, L->ssm_a, dec, bet, f->n, E, Hv) == 0) {
-                lfm_gpu_gdn_conv_silu(e->gpu, b0, CC, g_conv, L->conv_t, f->n, CC, c->conv_k);
-                lfm_gpu_gdn_l2_norm_qk(e->gpu, b0, CC, f->n, Hk, S, c->eps, 1.0f / sqrtf((float)S));
-                if (trace_on) trace_emit_f32(f, 1, l, "gdn_qk_v", b0 + (size_t)tt * CC, CC);
-                lfm_gpu_gdn_recurrence(e->gpu, b0, CC, b0 + Hk * S, CC, b0 + 2 * Hk * S, CC,
-                                       dec, bet, g_st, b2, DI, f->n, Hk, Hv, S);
-                if (trace_on) trace_emit_f32(f, 1, l, "gdn_out", b2 + (size_t)tt * DI, DI);
-                lfm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, NULL, 0, NULL, 0,
-                                      e->qa, DI / QK, f->n, Hv, S, c->eps);
-                f->qstride = DI / QK;
-                if (pr) lfm_gpu_sync(e->gpu);
-                PT(conv);
-            } else {
-                if (gpu_pipe) lfm_gpu_sync(e->gpu);
-                /* Bonsai CPU norm writes fa; ops_mm rotates a separate scratch copy. */
-                if (fw_had_block(f) && !gpu_pipe)
-                    ops_gdn_prep_from_norm(f, e->fa, e->maxk, dec, bet);
-                else
-                    ops_gdn_prep_alpha_beta(f, dec, bet);
-                ops_gdn_conv_silu_qk(f, b0, g_conv);
-                if (trace_on) trace_emit_f32(f, 0, l, "gdn_qk_v", b0 + (size_t)tt * CC, CC);
-                ops_gdn_step(f, b0, dec, bet, g_st, b2); PT(conv);
-                if (trace_on) trace_emit_f32(f, 0, l, "gdn_out", b2 + (size_t)tt * DI, DI);
-                ops_gdn_norm_gate(f, b2, b1, b0);
-                ops_quant(f, b0, DI, DI);
-                PT(norm_q);
-            }
-            if (trace_on) trace_emit_q8(f, gpu_pipe, l, "gdn_q8", e->qa + (size_t)tt * f->qstride, DI);
-            mm_task t2[] = { { &L->out_proj, b2, E } };
-            ops_mm(f, t2, 1);
-            PT(mm_conv);
-            if (trace_on) trace_emit_f32(f, gpu_pipe, l, "gdn_o", b2 + (size_t)tt * E, E);
-            pipe_fused_postnorm(f, gpu_pipe, has_trace, b2, post_op_w, ffn_in_w, 1.0f, &ffn_nq_done);
-            PT(postnorm);
-            if (trace_on) trace_emit_f32(f, gpu_pipe, l, "post_attn", e->x + (size_t)tt * E, E);
+        if (ops->gpu_act) {
+            gpu_act_postnorm_res(f, &st, res, post_op_w, ffn_in_w, 1.0f, 0,
+                                 ffn_fused_ptq ? &L->ffn_gate : NULL);
+            st.qa_ready = 0; st.qa_sign = NULL;
         } else {
-            const int kv_l = lfm_layer_kv_head(c, l), d_l = lfm_layer_head_dim(c, l);
-            const int hd_l = c->n_head * d_l, kvd_l = kv_l * d_l;
-            const int q_mult = c->q_gate[l] ? 2 : 1;
-            mm_task t1[4];
-            int nt1 = 0;
-            t1[nt1++] = (mm_task){ &L->q, b0, q_mult * hd_l };
-            t1[nt1++] = (mm_task){ &L->k, b1, kvd_l };
-            if (L->v.w)    t1[nt1++] = (mm_task){ &L->v, b2, kvd_l };
-            if (L->gate.w) t1[nt1++] = (mm_task){ &L->gate, b3, c->n_head };
-            ops_mm(f, t1, nt1);
-            const float *v_in = L->v.w ? b2 : b1;
-            float *q_ptr = b0;
-            const float *g_in = L->gate.w ? b3 : NULL;
-            int ld_gate = c->n_head;
-            int a = f->s->attn_idx[l];
-            if (gpu_pipe) {
-                if (pr) { lfm_gpu_sync(e->gpu); PT(mm_attn); }
-                if (c->q_gate[l]) {
-                    lfm_gpu_split_q_gate(e->gpu, b0, 2 * hd_l, b3, hd_l, f->n, c->n_head, d_l);
-                    q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
-                }
-                if (trace_on) {
-                    trace_emit_f32(f, 1, l, "attn_q_pre", q_ptr + (size_t)tt * hd_l, hd_l);
-                    trace_emit_f32(f, 0, l, "attn_k_pre", b1 + (size_t)tt * kvd_l, kvd_l);
-                }
-                const float *ifreq = c->window[l] ? e->inv_freq_swa_f32 : e->inv_freq_f32;
-                const int r_dim = c->window[l] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : d_l)
-                                               : (c->rope_dim > 0 ? c->rope_dim : d_l);
-                lfm_gpu_attn_qk_prep_rope(e->gpu, q_ptr, hd_l, b1, kvd_l, v_in, kvd_l, L->q_norm, L->k_norm,
-                                          ifreq, f->s->kc[a], f->s->vc[a],
-                                          f->pos0, c->window[l], f->s->cap_a[a],
-                                          f->n, c->n_head, kv_l, d_l, c->eps, c->v_norm, r_dim);
-                if (pr) lfm_gpu_sync(e->gpu);
-                PT(qk_prep);
-                if (trace_on) trace_emit_attn_prep(f, 1, l, a, tt, hd_l, kvd_l, q_ptr);
-                float sc = c->attn_scale > 0.0f ? c->attn_scale : 1.0f / sqrtf((float)d_l);
-                f->qstride = hd_l / QK;
-                lfm_gpu_attn_flash_q8(e->gpu, q_ptr, hd_l, f->s->kc[a], f->s->vc[a], g_in, ld_gate,
-                                      b2, hd_l, NULL, e->qa, f->qstride,
-                                      f->pos0, c->window[l], f->s->cap_a[a], sc,
-                                      f->n, c->n_head, kv_l, d_l);
-                if (pr) lfm_gpu_sync(e->gpu);
-                if (c->window[l]) PT(attn_swa); else PT(attn_glob);
-            } else {
-                if (c->q_gate[l]) {
-                    ops_split_q_gate(f, b0, b3, hd_l);
-                    q_ptr = b3; g_in = b0; ld_gate = 2 * hd_l;
-                }
-                PT(mm_attn);
-                if (trace_on) {
-                    trace_emit_f32(f, 0, l, "attn_q_pre", q_ptr + (size_t)tt * hd_l, hd_l);
-                    trace_emit_f32(f, 0, l, "attn_k_pre", b1 + (size_t)tt * kvd_l, kvd_l);
-                }
-                ops_qk_prep(f, q_ptr, b1, v_in); PT(qk_prep);
-                if (trace_on) trace_emit_attn_prep(f, 0, l, a, tt, hd_l, kvd_l, q_ptr);
-                ops_attention_ex(f, q_ptr, g_in, ld_gate, b2);
-                if (c->window[l]) PT(attn_swa); else PT(attn_glob);
-                ops_quant(f, b2, hd_l, hd_l);
-            }
-            if (trace_on) trace_emit_q8(f, gpu_pipe, l, "attn_out_q8", e->qa + (size_t)tt * f->qstride, hd_l);
-            PT(norm_q);
-            mm_task t2[] = { { &L->o, b0, E } };
-            ops_mm(f, t2, 1);
-            PT(mm_attn);
-            if (trace_on) trace_emit_f32(f, gpu_pipe, l, "attn_o", b0 + (size_t)tt * E, E);
-            pipe_fused_postnorm(f, gpu_pipe, has_trace, b0, post_op_w, ffn_in_w, 1.0f, &ffn_nq_done);
-            PT(postnorm);
-            if (trace_on) trace_emit_f32(f, gpu_pipe, l, "post_attn", e->x + (size_t)tt * E, E);
+            pipe_fused_postnorm(f, ops->is_pipe, has_trace, res, post_op_w, ffn_in_w, 1.0f, &ffn_nq_done);
         }
-        if (!ffn_nq_done) { ops_norm_quant(f, e->x, E, ffn_in_w); PT(norm_q); }
-        mm_task t4[] = { { &L->ffn_down, b2, E } };
-        if (gpu_pipe && L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
-            lfm_gpu_gemm_q4_gate_up_act_async(e->gpu, L->ffn_gate.qs, L->ffn_gate.d,
-                                              L->ffn_up.qs, L->ffn_up.d,
-                                              e->qa, f->qstride, (block_q8 *)b0, FF / QK,
-                                              f->n, E, FF, c->ffn_act) == 0) {
-            PT(mm_ffn);
-            if (lfm_gpu_mm_async(e->gpu, t4, 1, (const block_q8 *)b0, FF / QK, f->n) != 0) {
-                lfm_gpu_sync(e->gpu);
-                block_q8 *saved_qa = e->qa;
-                e->qa = (block_q8 *)b0;
-                f->qstride = FF / QK;
-                ops_mm(f, t4, 1);
-                e->qa = saved_qa;
-            }
-            PT(mm_ffn);
-        } else {
-            if (!gpu_pipe && !trace_on && f->n == 1 && e->mtp_fused_ffn &&
-                ops_ffn_gate_up_quant(f, &L->ffn_gate, &L->ffn_up, c->ffn_act, (block_q8 *)b0) == 0) {
-                PT(mm_ffn);
-                block_q8 *saved_qa = e->qa;
-                int saved_qs = f->qstride;
-                e->qa = (block_q8 *)b0;
-                f->qstride = FF / QK;
-                ops_mm(f, t4, 1); PT(mm_ffn);
-                e->qa = saved_qa;
-                f->qstride = saved_qs;
-            } else {
-                mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
-                ops_mm(f, t3, 2); PT(mm_ffn);
-                ops_act_mul_quant(f, b0, b1, FF, c->ffn_act); PT(silu_q);
-                ops_mm(f, t4, 1); PT(mm_ffn);
-            }
+        prof_tick(f, st.sync, &st.pt, &e->prof[st.pm].postnorm);
+        if (st.trace_on) trace_emit_f32(f, ops->is_pipe, l, "post_attn", e->x + (size_t)st.tt * E, E);
+
+        if (!ops->gpu_act && !ffn_nq_done) {
+            ops_norm_quant(f, e->x, E, ffn_in_w);
+            prof_tick(f, st.sync, &st.pt, &e->prof[st.pm].norm_q);
         }
+        run_layer_ffn(f, &st, ffn_fused_ptq);
+
         const float out_scale = L->out_scale ? *L->out_scale : 1.0f;
-        pipe_fused_postnorm(f, gpu_pipe, has_trace, b2, L->post_ffn_norm,
-                            l + 1 < c->n_layer ? f->m->layer[l + 1].attn_norm : NULL,
-                            out_scale, &norm_q_ready);
-        PT(postnorm);
-        if (trace_on) {
-            trace_emit_f32(f, gpu_pipe, l, "ffn_down", b2 + (size_t)tt * E, E);
-            trace_emit_f32(f, gpu_pipe, l, "post_ffn", e->x + (size_t)tt * E, E);
+        if (ops->gpu_act) {
+            const float *next_w = l + 1 < c->n_layer ? f->m->layer[l + 1].attn_norm : f->m->out_norm;
+            const lfm_layer *L1 = l + 1 < c->n_layer ? &f->m->layer[l + 1] : NULL;
+            const qmat *m1 = L1 ? ((c->kind[l + 1] == L_ATTN) ? &L1->q : &L1->in_proj) : NULL;
+            const int next_gdn = (l + 1 < c->n_layer && c->kind[l + 1] == L_GDN);
+            gpu_act_postnorm_res(f, &st, e->b[2], L->post_ffn_norm, next_w, out_scale, next_gdn, m1);
+        } else {
+            pipe_fused_postnorm(f, ops->is_pipe, has_trace, e->b[2], L->post_ffn_norm,
+                                l + 1 < c->n_layer ? f->m->layer[l + 1].attn_norm : NULL,
+                                out_scale, &norm_q_ready);
+        }
+        prof_tick(f, st.sync, &st.pt, &e->prof[st.pm].postnorm);
+        if (st.trace_on) {
+            trace_emit_f32(f, ops->is_pipe, l, "ffn_down", e->b[2] + (size_t)st.tt * E, E);
+            trace_emit_f32(f, ops->is_pipe, l, "post_ffn", e->x + (size_t)st.tt * E, E);
         }
         if (gpu_layer_events) {
             lfm_gpu_signal_layer(e->gpu, l);
-        } else if (!gpu_pipe && f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
+        } else if (!ops->gpu_act && !ops->is_pipe && f->n > 1 && !f->conv_snaps && f->s && f->s->layer_cb) {
             f->s->layer_cb(f->s->layer_cb_user, l + 1, c->n_layer);
         }
     }
     /* A speculative GPU head can follow the trunk without a host barrier.
      * ops_head synchronizes before CPU fallback and before returning logits. */
-    if (gpu_pipe && (!e->gpu_head || !logits || !f->all_logits || (gpu_layer_events && f->s && f->s->layer_cb))) {
+    if (ops->gpu_act || (ops->is_pipe && (!e->gpu_head || !logits || !f->all_logits || (gpu_layer_events && f->s && f->s->layer_cb)))) {
         if (gpu_sync_layers(f, gpu_layer_events) != 0) return -3;
-        PT(mm_ffn);
+        prof_tick(f, st.sync, &st.pt, &e->prof[st.pm].mm_ffn);
     }
     if (f->s && f->s->abort_flag &&
         (*f->s->abort_flag >= 2 || (f->n > 1 && !f->conv_snaps && *f->s->abort_flag))) {
-        if (gpu_pipe) lfm_gpu_sync(e->gpu);
+        if (st.sync) lfm_gpu_sync(e->gpu);
         return -3;
     }
-    if (logits) { ops_head(f, logits); PT(head); }
+    if (logits) { ops_head(f, logits); prof_tick(f, st.sync, &st.pt, &e->prof[st.pm].head); }
     if (f->s && f->s->abort_flag && *f->s->abort_flag >= 2) return -3;
-#undef PT
     return 0;
 }
 
