@@ -6,6 +6,7 @@
 #include "chat_fmt.h"
 #include "streamer.h"
 #include "cli_opts.h"
+#include "kv_cache.h"
 #include "chat_ui.h"
 #include "cmd_bench.h"
 #include "memtree.h"
@@ -79,6 +80,7 @@ lfm_engine *opts_create_engine(const lfm_model *m, const lfm_cli_opts *o) {
     cfg.act_f16 = o->act_f16;
     cfg.act_f32 = o->act_f32;
     cfg.kv_f16 = o->kv_f16;
+    cfg.kv_tq4 = o->kv_tq4;
     cfg.gpu_mode = o->gpu;
     cfg.gpu_min_n = o->gpu_min_n;
     cfg.gpu_head = o->gpu_head;
@@ -322,6 +324,9 @@ static int cmd_serve(lfm_model *m, const lfm_cli_opts *o) {
         .mtp_draft = o->mtp_draft,
         .mtp_p_min = o->mtp_p_min,
         .dspark = dspark_on,
+        .kv_cache = o->kv_cache,
+        .kv_cache_dir = o->kv_cache_dir,
+        .kv_cache_max = o->kv_cache_max,
         .dspark_explicit = o->dspark_explicit,
         .dspark_draft = o->dspark_draft,
         .profile = o->profile,
@@ -714,7 +719,27 @@ static int cmd_run(lfm_model *m, const lfm_cli_opts *o) {
         if (rc == 0 && n > pos) rc = lfm_forward(s, ids + pos, n - pos, lg);
         else if (rc == 0 && n == pos) { fprintf(stderr, "error: prompt cannot be empty after images\n"); rc = 1; }
     } else {
-        rc = lfm_forward(s, ids, n, lg);
+        lfm_kv_cache *disk_cache = NULL;
+        int start_off = 0;
+        if (o->kv_cache == 1 && n > 1) {
+            uint64_t max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
+            if (o->kv_cache_max && *o->kv_cache_max) {
+                if (lfm_kv_cache_parse_size(o->kv_cache_max, &max_b) != 0) max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
+            }
+            disk_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(s), o->kv_cache_dir, max_b);
+            if (disk_cache) {
+                int hit = lfm_kv_cache_restore(disk_cache, s, ids, n - 1);
+                if (hit > 0) start_off = hit;
+            }
+        }
+        if (disk_cache && n > 1 && start_off < n - 1) {
+            rc = lfm_forward(s, ids + start_off, (n - 1) - start_off, NULL);
+            if (rc == 0) lfm_kv_cache_save(disk_cache, s, ids, n - 1);
+            if (rc == 0) rc = lfm_forward(s, ids + (n - 1), 1, lg);
+        } else {
+            rc = lfm_forward(s, ids + start_off, n - start_off, lg);
+        }
+        lfm_kv_cache_close(disk_cache);
     }
     double t1 = now();
     if (rc) { fprintf(stderr, "forward failed (%d): token id out of range?\n", rc); return 1; }

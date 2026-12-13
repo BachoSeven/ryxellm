@@ -1,4 +1,5 @@
 #include "ops_simd.h"
+#include "kv_tq4.h"
 #include "arena.h"
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,20 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         vc_buf = f->vc_override ? (void *)f->vc_override : f->session->v_cache[a];
         slot = win ? (p % cap_a) : p;
         /* Write V to vc BEFORE mutating k in-place (supports k_eq_v where v == k). */
-        if (c->v_norm) {
+        const lfm_kv_fmt kv_fmt = f->kc_override ? LFM_KV_FMT_F16 : f->session->kv_fmt;
+        if (kv_fmt == LFM_KV_FMT_TQ4) {
+            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+            uint8_t *vd = (uint8_t *)vc_buf + (size_t)slot * KV * hb;
+            float vn_buf[LFM_MAX_HEAD_DIM];
+            for (int kvh = 0; kvh < KV; kvh++) {
+                const float *vp = v + (size_t)kvh * D;
+                if (c->v_norm) {
+                    rmsnorm(vp, NULL, vn_buf, D, c->eps);
+                    vp = vn_buf;
+                }
+                lfm_tq4_pack_head(vp, vd + (size_t)kvh * hb, f->layer, kvh, D);
+            }
+        } else if (c->v_norm) {
             float vn_buf[LFM_MAX_HEAD_DIM];
             if (f->session->kv_eb == 2) {
                 uint16_t *vd = (uint16_t *)vc_buf + (size_t)slot * kvd;
@@ -92,7 +106,13 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         }
     }
     if (!f->kv_readonly) {
-        if (f->session->kv_eb == 2) {
+        const lfm_kv_fmt kv_fmt = f->kc_override ? LFM_KV_FMT_F16 : f->session->kv_fmt;
+        if (kv_fmt == LFM_KV_FMT_TQ4) {
+            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+            uint8_t *kd = (uint8_t *)kc_buf + (size_t)slot * KV * hb;
+            for (int kvh = 0; kvh < KV; kvh++)
+                lfm_tq4_pack_head(k + (size_t)kvh * D, kd + (size_t)kvh * hb, f->layer, kvh, D);
+        } else if (f->session->kv_eb == 2) {
             uint16_t *kd = (uint16_t *)kc_buf + (size_t)slot * kvd;
             size_t i = 0;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -149,6 +169,7 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
                             int tb, int bt, int kp_lo, int kp_hi, const float *q_all, float scale,
                             float m_out[][4], float l_out[][4], float acc_out[][4][LFM_MAX_HEAD_DIM], int has_out[]) {
     const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = f->session->kv_eb;
+    const lfm_kv_fmt kv_fmt = f->kc_override ? LFM_KV_FMT_F16 : f->session->kv_fmt;
     const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
     const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
     const int clen = kp_hi - kp_lo;
@@ -171,6 +192,28 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
     const __m128 vscale = _mm_set1_ps(scale);
 
     int i = 0;
+    if (kv_fmt == LFM_KV_FMT_TQ4) {
+        const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+        float q_had[ATTN_BT][4][LFM_MAX_HEAD_DIM];
+        for (int u = 0; u < bt; u++) {
+            if (!has_out[u]) continue;
+            for (int r = 0; r < nh; r++) {
+                memcpy(q_had[u][r], qp[u][r], sizeof(float) * (size_t)D);
+                lfm_tq4_transform_q(q_had[u][r], f->layer, kvh, D);
+            }
+        }
+        for (int k = 0; k < clen; k++) {
+            const int kp = kp_lo + k, slot = win ? (kp % cap_a) : kp;
+            const uint8_t *kp_tq4 = (const uint8_t *)kc + ((size_t)slot * KV + kvh) * hb;
+            for (int u = 0; u < bt; u++) {
+                if (k >= vlen[u]) continue;
+                float tmp[4] = {0, 0, 0, 0};
+                lfm_tq4_dot_k_1q(q_had[u][0], q_had[u][1], q_had[u][2], q_had[u][3], nh, kp_tq4, D, scale, tmp);
+                for (int r = 0; r < nh; r++) sc[u][r][k] = tmp[r];
+            }
+        }
+        i = clen;
+    }
 #if defined(__AVX2__) && defined(__F16C__)
     if (kv_eb == 2 && bt == 1) {
         const float *q0 = qp[0][0], *q1 = qp[0][1], *q2 = qp[0][2], *q3 = qp[0][3];
@@ -300,7 +343,28 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
         }
     }
 
-    /* 3. Register-resident P @ V: unpack V in 64-row sub-tiles (16 KiB for D=64) so each query keeps 8 YMMs in regs */
+    /* 3. Register-resident P @ V */
+    if (kv_fmt == LFM_KV_FMT_TQ4) {
+        const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+        for (int u = 0; u < bt; u++)
+            if (has_out[u])
+                for (int r = 0; r < nh; r++)
+                    memset(acc_out[u][r], 0, sizeof(float) * (size_t)D);
+        for (int k = 0; k < clen; k++) {
+            const int kp = kp_lo + k, slot = win ? (kp % cap_a) : kp;
+            const uint8_t *vp_tq4 = (const uint8_t *)vc + ((size_t)slot * KV + kvh) * hb;
+            for (int u = 0; u < bt; u++) {
+                if (k >= vlen[u]) continue;
+                for (int r = 0; r < nh; r++)
+                    lfm_tq4_accum_v(vp_tq4, sc[u][r][k], acc_out[u][r], D);
+            }
+        }
+        for (int u = 0; u < bt; u++)
+            if (has_out[u])
+                for (int r = 0; r < nh; r++)
+                    lfm_tq4_untransform_o(acc_out[u][r], f->layer, kvh, D);
+        return;
+    }
 #if defined(__AVX2__)
     float vf_tile[64][LFM_MAX_HEAD_DIM];
     for (int u = 0; u < bt; u++)
@@ -462,6 +526,7 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
                                 int kp_lo, int kp_hi, const float *q_all, float scale,
                                 float m_out[4], float l_out[4], float acc_out[4][LFM_MAX_HEAD_DIM], int *has_out) {
     const int KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = f->session->kv_eb;
+    const lfm_kv_fmt kv_fmt = f->kc_override ? LFM_KV_FMT_F16 : f->session->kv_fmt;
     const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
     const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
     const int clen = kp_hi - kp_lo;
@@ -479,6 +544,31 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
 
     _Alignas(32) float sc[4][LFM_KV_CHUNK];
     int i = 0;
+    if (kv_fmt == LFM_KV_FMT_TQ4) {
+        const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+        float q_had[4][LFM_MAX_HEAD_DIM];
+        for (int r = 0; r < nh; r++) {
+            memcpy(q_had[r], qp[r], sizeof(float) * (size_t)D);
+            lfm_tq4_transform_q(q_had[r], f->layer, kvh, D);
+        }
+        for (; i + 2 <= vl; i += 2) {
+            const int kp0 = kp_lo + i, slot0 = win ? (kp0 % cap_a) : kp0;
+            const int kp1 = kp_lo + i + 1, slot1 = win ? (kp1 % cap_a) : kp1;
+            const uint8_t *k0_ptr = (const uint8_t *)kc + ((size_t)slot0 * KV + kvh) * hb;
+            const uint8_t *k1_ptr = (const uint8_t *)kc + ((size_t)slot1 * KV + kvh) * hb;
+            float t0[4] = {0, 0, 0, 0}, t1[4] = {0, 0, 0, 0};
+            lfm_tq4_dot_k_4q(q_had[0], q_had[1], q_had[2], q_had[3], nh, k0_ptr, k1_ptr, D, scale, t0, t1);
+            for (int r = 0; r < nh; r++) { sc[r][i] = t0[r]; sc[r][i + 1] = t1[r]; }
+        }
+        if (i < vl) {
+            const int kp = kp_lo + i, slot = win ? (kp % cap_a) : kp;
+            const uint8_t *k_ptr = (const uint8_t *)kc + ((size_t)slot * KV + kvh) * hb;
+            float t[4] = {0, 0, 0, 0};
+            lfm_tq4_dot_k_1q(q_had[0], q_had[1], q_had[2], q_had[3], nh, k_ptr, D, scale, t);
+            for (int r = 0; r < nh; r++) sc[r][i] = t[r];
+            i++;
+        }
+    }
 #if defined(__AVX2__) && defined(__F16C__)
     const __m128 vscale = _mm_set1_ps(scale);
     if (kv_eb == 2) {
@@ -591,6 +681,18 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
     }
 
     for (int r = 0; r < nh; r++) memset(acc_out[r], 0, sizeof(float) * (size_t)D);
+    if (kv_fmt == LFM_KV_FMT_TQ4) {
+        const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+        for (int k = 0; k < vl; k++) {
+            const int kp = kp_lo + k, slot = win ? (kp % cap_a) : kp;
+            const uint8_t *vp = (const uint8_t *)vc + ((size_t)slot * KV + kvh) * hb;
+            for (int r = 0; r < nh; r++)
+                lfm_tq4_accum_v(vp, sc[r][k], acc_out[r], D);
+        }
+        for (int r = 0; r < nh; r++)
+            lfm_tq4_untransform_o(acc_out[r], f->layer, kvh, D);
+        return;
+    }
 #if defined(__AVX2__) && defined(__F16C__)
     if (kv_eb == 2) {
         for (int k = 0; k < vl; k++) {

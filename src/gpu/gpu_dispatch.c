@@ -580,6 +580,78 @@ int lfm_gpu_attn_flash_q8(lfm_gpu *g, const float *q, int ld_q,
     return 0;
 }
 
+int lfm_gpu_attn_qk_prep_tq4(lfm_gpu *g, float *q, int ld_q, float *k, int ld_k,
+                             const float *v, int ld_v, const float *q_norm, const float *k_norm,
+                             const float *ifreq, void *kc, void *vc,
+                             int pos0, int win, int cap_a,
+                             int n_tok, int H, int KV, int D, float eps, int v_norm, int r_dim, int layer) {
+    if (!g || !g->krn_attn_qk_prep_tq4 || n_tok < 1) return -1;
+    int32_t ldq = ld_q, ldk = ld_k, ldv = ld_v, p0 = pos0, w = win, cap = cap_a;
+    int32_t nt = n_tok, h_dim = H, kv_dim = KV, d_dim = D, vn = v_norm, rd = r_dim, lyr = layer;
+    ZE_PTR(g->krn_attn_qk_prep_tq4, 0, q);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 1, ldq);
+    ZE_PTR(g->krn_attn_qk_prep_tq4, 2, k);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 3, ldk);
+    ZE_PTR(g->krn_attn_qk_prep_tq4, 4, v);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 5, ldv);
+    ZE_PTR(g->krn_attn_qk_prep_tq4, 6, q_norm);
+    ZE_PTR(g->krn_attn_qk_prep_tq4, 7, k_norm);
+    ZE_PTR(g->krn_attn_qk_prep_tq4, 8, ifreq);
+    ZE_PTR(g->krn_attn_qk_prep_tq4, 9, kc);
+    ZE_PTR(g->krn_attn_qk_prep_tq4, 10, vc);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 11, p0);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 12, w);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 13, cap);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 14, nt);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 15, h_dim);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 16, kv_dim);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 17, d_dim);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 18, eps);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 19, vn);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 20, rd);
+    ZE_ARG(g->krn_attn_qk_prep_tq4, 21, lyr);
+    ZE_LAUNCH_B(g, g->krn_attn_qk_prep_tq4, (uint32_t)n_tok, 1, 1);
+}
+
+int lfm_gpu_attn_flash_tq4(lfm_gpu *g, const float *q, int ld_q,
+                           const void *kc, const void *vc,
+                           const float *gate, int ld_gate,
+                           float *out, int ld_out, void *out_f16,
+                           void *out_q8, int qstride,
+                           int pos0, int win, int cap_a, float scale,
+                           int n_tok, int H, int KV, int D, int layer) {
+    if (!g || !g->krn_attn_flash_tq4 || n_tok < 1) return -1;
+    int32_t ldq = ld_q, ldg = ld_gate, ldo = ld_out;
+    int32_t p0 = pos0, w = win, cap = cap_a;
+    int32_t nt = n_tok, h_dim = H, kv_dim = KV, d_dim = D, lyr = layer;
+    ZE_PTR(g->krn_attn_flash_tq4, 0, q);
+    ZE_ARG(g->krn_attn_flash_tq4, 1, ldq);
+    ZE_PTR(g->krn_attn_flash_tq4, 2, kc);
+    ZE_PTR(g->krn_attn_flash_tq4, 3, vc);
+    ZE_PTR(g->krn_attn_flash_tq4, 4, gate);
+    ZE_ARG(g->krn_attn_flash_tq4, 5, ldg);
+    ZE_PTR(g->krn_attn_flash_tq4, 6, out);
+    ZE_ARG(g->krn_attn_flash_tq4, 7, ldo);
+    ZE_PTR(g->krn_attn_flash_tq4, 8, out_f16);
+    ZE_ARG(g->krn_attn_flash_tq4, 9, p0);
+    ZE_ARG(g->krn_attn_flash_tq4, 10, w);
+    ZE_ARG(g->krn_attn_flash_tq4, 11, cap);
+    ZE_ARG(g->krn_attn_flash_tq4, 12, scale);
+    ZE_ARG(g->krn_attn_flash_tq4, 13, nt);
+    ZE_ARG(g->krn_attn_flash_tq4, 14, h_dim);
+    ZE_ARG(g->krn_attn_flash_tq4, 15, kv_dim);
+    ZE_ARG(g->krn_attn_flash_tq4, 16, d_dim);
+    ZE_ARG(g->krn_attn_flash_tq4, 17, lyr);
+    ze_group_count_t gc = { (uint32_t)H, (uint32_t)((n_tok + 7) / 8), 1 };
+    if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_attn_flash_tq4, &gc, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
+        return -1;
+    if (lfm_gpu_barrier(g) != 0) return -1;
+    if (out_q8 && out) {
+        return lfm_gpu_quant(g, out, ld_out, out_q8, qstride, n_tok, H * D);
+    }
+    return 0;
+}
+
 int lfm_gpu_attn_flash(lfm_gpu *g, const float *q, int ld_q,
                        const void *kc, const void *vc,
                        const float *gate, int ld_gate,

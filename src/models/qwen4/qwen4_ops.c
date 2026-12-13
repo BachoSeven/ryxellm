@@ -1,4 +1,5 @@
 #include "ops_simd.h"
+#include "kv_tq4.h"
 #include "ops_mm_dispatch.h"
 #include "arena.h"
 #include <stdlib.h>
@@ -592,7 +593,13 @@ static void qsa_mha_one(const qsa_sparse_job *j, int t, int h, const int *sel_po
     for (int si = 0; si < n_sel; si++) {
         const int kp = sel_pos[si];
         float sc = 0.0f;
-        if (j->kv_elem_bytes == 2) {
+        if (j->kv_elem_bytes == 1) {
+            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+            const uint8_t *k_ptr = (const uint8_t *)j->k_cache + ((size_t)kp * KV + kvh) * hb;
+            float kf[LFM_MAX_HEAD_DIM];
+            lfm_tq4_unpack_head(k_ptr, kf, j->fwd->layer, kvh, D);
+            for (int d = 0; d < D; d++) sc += qp[d] * kf[d];
+        } else if (j->kv_elem_bytes == 2) {
             const uint16_t *k_ptr = (const uint16_t *)j->k_cache + (size_t)kp * kvd + (size_t)kvh * D;
             int d = 0;
 #if defined(__F16C__) && defined(__AVX2__)
@@ -620,7 +627,13 @@ static void qsa_mha_one(const qsa_sparse_job *j, int t, int h, const int *sel_po
         float alpha = m_val == -INFINITY ? 0.0f : expf(m_val - m_new);
         float w = expf(sc - m_new);
         l_val = l_val * alpha + w;
-        if (j->kv_elem_bytes == 2) {
+        if (j->kv_elem_bytes == 1) {
+            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+            const uint8_t *v_ptr = (const uint8_t *)j->v_cache + ((size_t)kp * KV + kvh) * hb;
+            float vf[LFM_MAX_HEAD_DIM];
+            lfm_tq4_unpack_head(v_ptr, vf, j->fwd->layer, kvh, D);
+            for (int d = 0; d < D; d++) op[d] = op[d] * alpha + w * vf[d];
+        } else if (j->kv_elem_bytes == 2) {
             const uint16_t *v_ptr = (const uint16_t *)j->v_cache + (size_t)kp * kvd + (size_t)kvh * D;
             int d = 0;
 #if defined(__F16C__) && defined(__AVX2__)

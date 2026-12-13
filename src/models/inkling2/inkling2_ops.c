@@ -1,4 +1,5 @@
 #include "ops_simd.h"
+#include "kv_tq4.h"
 #include "ops_mm_dispatch.h"
 #include "arena.h"
 #include <stdlib.h>
@@ -289,7 +290,15 @@ void ops_ink_kv_store(lfm_fwd_ctx *f, const float *k, float *v) {
         int pos = f->pos0 + t;
         int slot = win ? (pos % cap_a) : pos;
         const float *kt = k + (size_t)t * kvd;
-        if (kv_eb == 2) {
+        if (kv_eb == 1) {
+            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+            uint8_t *kd = (uint8_t *)f->session->k_cache[a] + (size_t)slot * KV * hb;
+            uint8_t *vd = (uint8_t *)f->session->v_cache[a] + (size_t)slot * KV * hb;
+            for (int h = 0; h < KV; h++) {
+                lfm_tq4_pack_head(kt + (size_t)h * D, kd + (size_t)h * hb, f->layer, h, D);
+                lfm_tq4_pack_head(vt + (size_t)h * D, vd + (size_t)h * hb, f->layer, h, D);
+            }
+        } else if (kv_eb == 2) {
             uint16_t *kd = (uint16_t *)f->session->k_cache[a] + (size_t)slot * kvd;
             uint16_t *vd = (uint16_t *)f->session->v_cache[a] + (size_t)slot * kvd;
             for (int i = 0; i < kvd; i++) {
@@ -359,7 +368,14 @@ static void ink_attn_head_job(void *c, int tid, int nth) {
             for (int p = start; p < kv_end; p++) {
                 int slot = win ? (p % cap_a) : p;
                 const float *kp, *vp;
-                if (kv_eb == 2) {
+                if (kv_eb == 1) {
+                    const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+                    const uint8_t *k_tq = (const uint8_t *)kc + ((size_t)slot * KV + kvh) * hb;
+                    const uint8_t *v_tq = (const uint8_t *)vc + ((size_t)slot * KV + kvh) * hb;
+                    lfm_tq4_unpack_head(k_tq, kf, f->layer, kvh, D);
+                    lfm_tq4_unpack_head(v_tq, vf, f->layer, kvh, D);
+                    kp = kf; vp = vf;
+                } else if (kv_eb == 2) {
                     const uint16_t *k16 = (const uint16_t *)kc + ((size_t)slot * KV + kvh) * D;
                     const uint16_t *v16 = (const uint16_t *)vc + ((size_t)slot * KV + kvh) * D;
                 #if defined(__AVX2__) && defined(__F16C__)

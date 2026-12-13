@@ -103,7 +103,9 @@ enum { MOD_STD = 0, MOD_FAST = 1 };
     X(krn_quant_q8, "quant_q8", 64, MOD_FAST, 0) \
     X(krn_short_conv, "short_conv_1d", 64, MOD_FAST, 0) \
     X(krn_attn_qk_prep, "attn_qk_prep", 64, MOD_FAST, 0) \
+    X(krn_attn_qk_prep_tq4, "attn_qk_prep_tq4", 64, MOD_STD, 0) \
     X(krn_attn_flash, "attn_flash", 64, MOD_STD, 0) \
+    X(krn_attn_flash_tq4, "attn_flash_tq4", 64, MOD_STD, 0) \
     X(krn_attn_flash_gen, "attn_flash_gen", 64, MOD_STD, 0) \
     X(krn_attn_flash_xmx, "attn_flash_xmx", 64, MOD_STD, 1) \
     X(krn_f16_systolic, "gemm_f16_systolic_64x128", 64, MOD_STD, 1) \

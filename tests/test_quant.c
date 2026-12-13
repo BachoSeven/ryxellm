@@ -1,4 +1,5 @@
 #include "quant.h"
+#include "kv_tq4.h"
 #include "gguf.h"
 #include "gpu.h"
 #include "engine_int.h"
@@ -2873,6 +2874,72 @@ static void test_q4_K_kernels(void) {
     }
 }
 
+static void test_kv_tq4(void) {
+    const int dims[4] = { 64, 128, 256, 512 };
+    for (int di = 0; di < 4; di++) {
+        int D = dims[di];
+        float x[512], x_rec[512], q[512], q_had[512];
+        uint8_t k0_buf[258], k1_buf[258], v_buf[258];
+        for (int i = 0; i < D; i++) {
+            x[i] = frand() * 1.5f;
+            q[i] = frand() * 1.5f;
+        }
+        /* 1. FWHT orthogonality */
+        float w[512];
+        memcpy(w, x, (size_t)D * sizeof(float));
+        lfm_tq4_fwht(w, D);
+        lfm_tq4_fwht(w, D);
+        for (int i = 0; i < D; i++)
+            CHECK_MSG(fabsf(w[i] - x[i]) < 1e-4f, "fwht involutory D=%d i=%d", D, i);
+
+        /* 2. Pack / unpack round-trip cosine >= 0.985 */
+        lfm_tq4_pack_head(x, k0_buf, 3, 2, D);
+        lfm_tq4_unpack_head(k0_buf, x_rec, 3, 2, D);
+        double dot = 0, nx = 0, nr = 0;
+        for (int i = 0; i < D; i++) {
+            dot += (double)x[i] * x_rec[i];
+            nx += (double)x[i] * x[i];
+            nr += (double)x_rec[i] * x_rec[i];
+        }
+        double cos_sim = dot / sqrt(nx * nr);
+        CHECK_MSG(cos_sim >= 0.985, "tq4 roundtrip D=%d cos=%.4f", D, cos_sim);
+
+        /* 3. Hadamard-domain Q*K dot product parity (4q and 1q) */
+        float x1[512], x1_rec[512];
+        for (int i = 0; i < D; i++) x1[i] = frand() * 1.5f;
+        lfm_tq4_pack_head(x1, k1_buf, 3, 2, D);
+        lfm_tq4_unpack_head(k1_buf, x1_rec, 3, 2, D);
+
+        memcpy(q_had, q, (size_t)D * sizeof(float));
+        lfm_tq4_transform_q(q_had, 3, 2, D);
+        float out0[4], out1[4], out_single[4];
+        float scale = 1.0f / sqrtf((float)D);
+        lfm_tq4_dot_k_4q(q_had, q_had, q_had, q_had, 4, k0_buf, k1_buf, D, scale, out0, out1);
+        lfm_tq4_dot_k_1q(q_had, q_had, q_had, q_had, 4, k0_buf, D, scale, out_single);
+        double ref0 = 0, ref1 = 0;
+        for (int i = 0; i < D; i++) {
+            ref0 += (double)q[i] * x_rec[i];
+            ref1 += (double)q[i] * x1_rec[i];
+        }
+        ref0 *= scale; ref1 *= scale;
+        for (int r = 0; r < 4; r++) {
+            CHECK_MSG(fabs((double)out0[r] - ref0) < 2e-2, "tq4 dot4q_0 D=%d got=%g ref=%g", D, out0[r], ref0);
+            CHECK_MSG(fabs((double)out1[r] - ref1) < 2e-2, "tq4 dot4q_1 D=%d got=%g ref=%g", D, out1[r], ref1);
+            CHECK_MSG(fabs((double)out_single[r] - ref0) < 2e-2, "tq4 dot1q D=%d got=%g ref=%g", D, out_single[r], ref0);
+        }
+
+        /* 4. Hadamard-domain V accumulation + untransform parity */
+        float acc[512] = {0}, v_rec[512];
+        lfm_tq4_pack_head(x, v_buf, 3, 2, D);
+        lfm_tq4_unpack_head(v_buf, v_rec, 3, 2, D);
+        lfm_tq4_accum_v(v_buf, 0.75f, acc, D);
+        lfm_tq4_untransform_o(acc, 3, 2, D);
+        for (int i = 0; i < D; i++)
+            CHECK_MSG(fabsf(acc[i] - 0.75f * v_rec[i]) < 1e-2f, "tq4 accum_v D=%d i=%d", D, i);
+    }
+    printf("  kv_tq4: D=64/128/256/512 roundtrip & Hadamard dot/accum OK\n");
+}
+
 int main(void) {
     test_ffn_fused(); test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
     test_small_batch_q4();
@@ -2883,5 +2950,6 @@ int main(void) {
     test_iq4_xs_kernels(); test_q4_K_kernels();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     test_ptq1_0(); test_ptq1_0_repack();
+    test_kv_tq4();
     DONE("test_quant");
 }
