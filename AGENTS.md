@@ -1,28 +1,43 @@
-# AGENTS.md — Working Directives
+# AGENTS.md — Working Directives & Code Style
 
-Working directives for AI agents collaborating on this repository.
+Working directives, code style, and experimentation rules for agents collaborating on `lfmolith`.
+For the technical system layout, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## 1. Git & Branching Workflow
 
-- **Separate Feature Branches**:
-  - Always work on dedicated, separate git branches when developing new features, architectural changes, or performance experiments. Merge into `main` only after thorough verification and testing.
-- **Automatic Commits**:
-  - Always commit changes to git automatically upon completing tasks or milestones. Do not leave uncommitted modifications in the working tree. Write clear, concise commit messages.
-- **Benchmarking Before Merge**:
-  - Benchmark prompt processing (`pp`) and token generation (`tg`) speeds against established baselines before merging optimization branches to `main`.
+- **Separate Feature Branches**: Always develop features, refactors, and performance experiments on dedicated git branches. Merge into `main` only after full verification (`make check`, `GPU=0` build check, and relevant benchmarks).
+- **Automatic Milestone Commits**: Commit cleanly at completed tasks or milestones with concise, descriptive commit messages. Do not leave uncommitted changes in the working tree.
+- **Keep Docs Current**: Update `README.md` (supported models, CLI flags, test counts, benchmark tables/plots) and `ARCHITECTURE.md` whenever capabilities, module boundaries, or verified merges to `main` change them.
 
-## 2. Engineering & Code Integrity
+## 2. Code Style & Engineering Principles
 
-- **Clean Implementation & No Direct Copying**:
-  - When consulting external reference codebases (such as `llama.cpp`), do not copy code directly. Maintain a clean, standalone, dependency-minimal implementation.
-- **Test Integrity**:
-  - Run `make check` after making changes to verify all unit tests and regressions pass cleanly before concluding work.
-- **Keep `README.md` Up to Date**:
-  - Update `README.md` (supported models/features, build dependencies, test counts, layout table, benchmark tables, and latest `docs/bench/*_compare_*` plots) whenever architectural changes, new capabilities, CLI updates, or verified merges to `main` affect it.
+- **Clean-Room & Dependency-Minimal**: Never copy code directly from external reference codebases (`llama.cpp`, `xenolith`, etc.). Keep the engine standalone C11 + OpenCL C with minimal external dependencies (`libc`, `libm`, `pthreads`, `libdl`, `libreadline`, `libpng`, optional Level Zero `libze_loader` + `ocloc`, stdlib `python3` for build-time codegen).
+- **Declarative Tables & Tagged-Union ADTs**:
+  - Prefer declarative lookup/dispatch tables and X-macros over repetitive `if/else` or `switch` ladders (e.g., `LFM_GPU_KERNELS(X)`, `g_cli_opts[]`, `g_arch_ops[]`, `g_tool_table[]`).
+  - Use C tagged-union ADTs (`enum kind` + `union { ... }`) to connect composable stages cleanly (e.g., `lfm_gen_ev`, `lfm_parse_event`).
+- **Procedural Generation for Combinatorial Kernels**:
+  - For Cartesian-product kernel families (`quant × act_mode × tile_m`), use `.tmpl.cl` templates + standalone stdlib `python3` generators under `tools/` emitting into `build/gen/` (never committed), or pure C `#include "*.tmpl.inc"` templates. Keep editor syntax highlighting intact and avoid adding third-party Python/packaging dependencies to `make`.
+- **Single-Source Sizing & Explicit Contexts**:
+  - Use `lfm_arena` (`src/arena.h`) for scratch sizing (dry-run `base == NULL`) and aligned slicing (`base != NULL`) so size math and pointer layout cannot drift or alias.
+  - Pass explicit config/context structs (`lfm_engine_cfg`, `lfm_tools_ctx`) instead of process-global state; parse `LFMX_*` environment variables once at init, never inside hot per-chunk/per-token loops.
+- **Test & Build Integrity**:
+  - Run `make check` after changes (0 warnings, 0 failures) and verify `make GPU=0 bin/lfmolith` whenever touching `src/gpu.*` or `Makefile`.
 
-## 3. CLI Design & Conventions
+## 3. Performance, Roofline Ceilings & Benchmarking
 
-- **Flag Symmetry**:
-  - Support positive and negative boolean flag pairs (e.g. `--pin` and `--no-pin`).
-- **Help Usage Messages**:
-  - Provide dedicated, well-formatted `-h` / `--help` usage messages for all subcommands.
+- **Compute Hardware Ceilings First**: Before optimizing an existing kernel or adding a new model/architecture, calculate the theoretical hardware ceiling first:
+  - **Decode (`tg`, memory-bandwidth bound)**: `ceiling_tok_s = sustained_DRAM_BW / active_weight_bytes_per_token`.
+  - **Prefill (`pp`, compute bound)**: `ceiling_tok_s = sustained_TFLOPS / FLOPs_per_token`.
+  - Use the gap between measured throughput and ceiling (plus `--profile` phase breakdown) to pick high-impact targets instead of guessing.
+- **Serialize All Benchmarks with `flock`**:
+  - Always wrap real-model and micro-benchmarks in `flock /tmp/lfmolith-bench.lock <cmd>` so concurrent shells or agents never contend on shared DRAM bandwidth, CPU thermal/turbo budget, or GPU queues.
+  - Warm the page cache before trusting timings (`--reps >= 2`, report median); log package temperature (`coretemp`) when tuning CPU threading, wait modes, or sustained thermals.
+- **Verify Numerical Parity**:
+  - Validate new or refactored GPU/CPU kernels against exact references (`test_quant`, `test_vision`, `test_qwen4`, or `lfmolith logits`) before benchmarking or merging.
+- **Track Non-Test LoC**: When refactoring, aim for compact, net-negative `src/` LoC (excluding `tests/` and `src/vendor/`).
+
+## 4. CLI Conventions
+
+- **Declarative Registration**: Add new flags in `g_cli_opts[]` (`src/main.c`) so parsing and per-subcommand `-h` / `--help` stay in sync automatically.
+- **Flag Symmetry**: Always support paired positive and negative boolean flags (`--flag` and `--no-flag`, plus `--flag=true|false`).
+- **Subcommand Help**: Ensure every subcommand provides clean, well-formatted `-h` / `--help` output.
