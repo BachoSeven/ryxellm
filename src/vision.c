@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "vision.h"
 #include "gguf.h"
+#include "gpu.h"
 #include "pool.h"
 #include "quant.h"
+#include <strings.h>
 #include <dirent.h>
 #include <math.h>
 #include <limits.h>
@@ -380,6 +382,7 @@ int lfm_image_load_clipboard(lfm_image *out, char *err, size_t err_cap) {
 typedef struct {
     const void *w; /* block_q8_0*, uint16_t* (F16), or float* (F32) */
     int in, out, type;
+    qmat qm;       /* GPU repacked descriptor (Q8_0 qs/d or FP16 fp16_b in USM) */
 } vis_mat;
 
 typedef struct {
@@ -416,6 +419,19 @@ struct lfm_vision {
     void (*prog_cb)(void *user, int step, int total);
     void *prog_user;
     const volatile sig_atomic_t *abort_flag;
+
+    /* Optional Intel Level Zero XMX GPU acceleration */
+    lfm_gpu *gpu;
+    int gpu_force;
+    void *gpu_w_buf;   int gpu_w_is_gpu;
+    void *gpu_vec_buf; int gpu_vec_is_gpu;
+    float *g_x;   int g_x_is_gpu;   size_t g_x_bytes;
+    void  *g_ha;  int g_ha_is_gpu;  size_t g_ha_bytes;
+    float *g_b0;  int g_b0_is_gpu;  size_t g_b0_bytes;
+    float *g_b1;  int g_b1_is_gpu;  size_t g_b1_bytes;
+    float *g_b2;  int g_b2_is_gpu;  size_t g_b2_bytes;
+    float *g_b3;  int g_b3_is_gpu;  size_t g_b3_bytes;
+    float *g_out; int g_out_is_gpu; size_t g_out_bytes;
 };
 
 static int bind_vis_mat(const gguf_file *gf, const char *name, int in, int out, vis_mat *m) {
@@ -445,6 +461,9 @@ static float kv_f32(const gguf_file *gf, const char *k, float def) {
     float f;
     return gguf_get_f32(gf, k, &f) ? f : def;
 }
+
+static void vision_gpu_init(lfm_vision *v);
+static void vision_gpu_free(lfm_vision *v);
 
 static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) {
     if (!mmproj_path) return NULL;
@@ -620,17 +639,264 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
     int nt = nthreads <= 0 ? pool_default_threads() : nthreads;
     v->pool = pool_create(nt, 0);
     if (!v->pool) { lfm_vision_close(v); return NULL; }
+    vision_gpu_init(v);
     return v;
 }
 
 void lfm_vision_close(lfm_vision *v) {
     if (!v) return;
+    vision_gpu_free(v);
     if (v->pool) pool_destroy(v->pool);
     free(v->layers);
     free(v->patch_w);
     if (v->gf_open) gguf_close(&v->gf);
     free(v);
 }
+
+static size_t align64(size_t n) { return (n + 63u) & ~(size_t)63u; }
+
+static int vis_gpu_env_mode(void) {
+    const char *s = getenv("LFMX_VISION_GPU");
+    if (s && *s) {
+        if (!strcmp(s, "0") || !strcasecmp(s, "off") || !strcasecmp(s, "false") || !strcasecmp(s, "no")) return 0;
+        if (!strcmp(s, "1") || !strcasecmp(s, "on") || !strcasecmp(s, "true") || !strcasecmp(s, "force")) return 2;
+    }
+    return lfm_gpu_env_mode() > 0 ? 1 : 0;
+}
+
+static size_t vis_mat_gpu_bytes(const vis_mat *m) {
+    if (!m || !m->w) return 0;
+    if (m->type == GT_Q8_0) {
+        size_t ng = (size_t)((m->out + 7) / 8);
+        size_t nb = (size_t)(m->in / QK);
+        return align64(ng * nb * 256u) + align64(ng * nb * 8u * sizeof(uint16_t));
+    }
+    size_t n_b32 = (size_t)(((m->out + 127) / 128) * 4);
+    size_t k_blocks = (size_t)(m->in / 16);
+    return align64(n_b32 * k_blocks * 256u * sizeof(uint32_t));
+}
+
+static void repack_vis_f16_b(const vis_mat *m, uint32_t *dst_base) {
+    const int K = m->in, rows = m->out;
+    const int k_blocks = K / 16;
+    const size_t n_b32 = (size_t)(((rows + 127) / 128) * 4);
+    const size_t b_block_stride = (size_t)k_blocks * 256u;
+    memset(dst_base, 0, n_b32 * b_block_stride * sizeof(uint32_t));
+    for (int r = 0; r < rows; r++) {
+        int b32 = r / 32;
+        int sub_g = (r % 32) / 8;
+        int lane = r % 8;
+        uint32_t *dst = dst_base + (size_t)b32 * b_block_stride + sub_g * 64 + lane;
+        if (m->type == GT_F16) {
+            const uint16_t *src = (const uint16_t *)m->w + (size_t)r * K;
+            for (int kb = 0; kb < k_blocks; kb++) {
+                uint32_t *d = dst + (size_t)kb * 256u;
+                const uint16_t *s = src + (size_t)kb * 16u;
+                for (int i = 0; i < 8; i++)
+                    d[i * 8] = (uint32_t)s[2 * i] | ((uint32_t)s[2 * i + 1] << 16);
+            }
+        } else {
+            const float *src = (const float *)m->w + (size_t)r * K;
+            for (int kb = 0; kb < k_blocks; kb++) {
+                uint32_t *d = dst + (size_t)kb * 256u;
+                const float *s = src + (size_t)kb * 16u;
+                for (int i = 0; i < 8; i++) {
+                    uint16_t h0 = lf_f32_to_f16(s[2 * i]);
+                    uint16_t h1 = lf_f32_to_f16(s[2 * i + 1]);
+                    d[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    vis_mat **mats;
+    int n_mats;
+    pool *p;
+} vis_repack_job_t;
+
+static void vis_repack_worker(void *arg, int tid, int nt) {
+    (void)tid; (void)nt;
+    vis_repack_job_t *j = arg;
+    int lo, hi;
+    while (pool_next(j->p, j->n_mats, 1, &lo, &hi)) {
+        for (int i = lo; i < hi; i++) {
+            vis_mat *m = j->mats[i];
+            if (m->type == GT_Q8_0) {
+                repack_q8_0((const block_q8_0 *)m->w, m->in / QK, m->out,
+                            (uint8_t *)(void *)m->qm.qs, (uint16_t *)(void *)m->qm.d);
+            } else {
+                repack_vis_f16_b(m, (uint32_t *)(void *)m->qm.fp16_b);
+            }
+        }
+    }
+}
+
+static void vision_gpu_free(lfm_vision *v) {
+    if (!v) return;
+    lfm_gpu_free_host(v->g_x, v->g_x_is_gpu);       v->g_x = NULL;   v->g_x_bytes = 0;
+    lfm_gpu_free_host(v->g_ha, v->g_ha_is_gpu);     v->g_ha = NULL;  v->g_ha_bytes = 0;
+    lfm_gpu_free_host(v->g_b0, v->g_b0_is_gpu);     v->g_b0 = NULL;  v->g_b0_bytes = 0;
+    lfm_gpu_free_host(v->g_b1, v->g_b1_is_gpu);     v->g_b1 = NULL;  v->g_b1_bytes = 0;
+    lfm_gpu_free_host(v->g_b2, v->g_b2_is_gpu);     v->g_b2 = NULL;  v->g_b2_bytes = 0;
+    lfm_gpu_free_host(v->g_b3, v->g_b3_is_gpu);     v->g_b3 = NULL;  v->g_b3_bytes = 0;
+    lfm_gpu_free_host(v->g_out, v->g_out_is_gpu);   v->g_out = NULL; v->g_out_bytes = 0;
+    lfm_gpu_free_host(v->gpu_w_buf, v->gpu_w_is_gpu);     v->gpu_w_buf = NULL;
+    lfm_gpu_free_host(v->gpu_vec_buf, v->gpu_vec_is_gpu); v->gpu_vec_buf = NULL;
+    if (v->gpu) { lfm_gpu_free(v->gpu); v->gpu = NULL; }
+}
+
+static void vision_gpu_init(lfm_vision *v) {
+    int mode = vis_gpu_env_mode();
+    if (mode <= 0 || !lfm_gpu_available()) return;
+    if (v->head_dim <= 0 || v->head_dim > 128 || (v->head_dim % 4) != 0) return;
+
+    int max_mats = v->n_layer * 7 + 2;
+    vis_mat **mats = malloc((size_t)max_mats * sizeof(vis_mat *));
+    if (!mats) return;
+    int nm = 0;
+#define ADD_MAT(mp) do { \
+    vis_mat *_m = (mp); \
+    if (_m && _m->w) { \
+        if ((_m->in % 64) != 0 || (_m->out % 8) != 0) { free(mats); return; } \
+        mats[nm++] = _m; \
+    } \
+} while (0)
+    for (int l = 0; l < v->n_layer; l++) {
+        vis_layer *L = &v->layers[l];
+        if (v->qwen) {
+            ADD_MAT(&L->q); ADD_MAT(&L->o); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
+        } else if (L->is_conv) {
+            ADD_MAT(&L->conv_in); ADD_MAT(&L->conv_out);
+            ADD_MAT(&L->ffn_gate); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
+        } else {
+            ADD_MAT(&L->q); ADD_MAT(&L->k); ADD_MAT(&L->v); ADD_MAT(&L->o);
+            ADD_MAT(&L->ffn_gate); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
+        }
+    }
+    ADD_MAT(&v->mm0);
+    ADD_MAT(&v->mm2);
+#undef ADD_MAT
+
+    size_t w_bytes = 0;
+    for (int i = 0; i < nm; i++) w_bytes += vis_mat_gpu_bytes(mats[i]);
+
+    const int E = v->n_embd, FF = v->n_ff, D = v->head_dim;
+    const int merged_dim = E * v->merge_size * v->merge_size;
+    size_t vec_bytes = 0;
+#define ACC_VEC(ptr, len) do { if (ptr) vec_bytes += align64((size_t)(len) * sizeof(float)); } while (0)
+    for (int l = 0; l < v->n_layer; l++) {
+        vis_layer *L = &v->layers[l];
+        ACC_VEC(L->ln1, E); ACC_VEC(L->ln2, E);
+        ACC_VEC(L->ln1_b, E); ACC_VEC(L->ln2_b, E);
+        ACC_VEC(L->qkv_b, 3 * E); ACC_VEC(L->o_b, E);
+        ACC_VEC(L->up_b, FF); ACC_VEC(L->down_b, E);
+        ACC_VEC(L->q_norm, D); ACC_VEC(L->k_norm, D);
+        ACC_VEC(L->conv_spatial, 9 * E);
+    }
+    ACC_VEC(v->mm_in_norm_w, E); ACC_VEC(v->mm_in_norm_b, E);
+    ACC_VEC(v->mm0_b, merged_dim); ACC_VEC(v->mm2_b, v->proj_dim);
+#undef ACC_VEC
+
+    lfm_gpu *g = lfm_gpu_new();
+    if (!g) { free(mats); return; }
+    int w_is_gpu = 0, vec_is_gpu = 0;
+    uint8_t *w_buf = lfm_gpu_alloc_host(w_bytes, 4096, &w_is_gpu);
+    uint8_t *vec_buf = lfm_gpu_alloc_host(vec_bytes ? vec_bytes : 64, 4096, &vec_is_gpu);
+    if (!w_buf || !w_is_gpu || !vec_buf || !vec_is_gpu) {
+        lfm_gpu_free_host(w_buf, w_is_gpu);
+        lfm_gpu_free_host(vec_buf, vec_is_gpu);
+        lfm_gpu_free(g);
+        free(mats);
+        return;
+    }
+
+    size_t off = 0;
+    for (int i = 0; i < nm; i++) {
+        vis_mat *m = mats[i];
+        memset(&m->qm, 0, sizeof m->qm);
+        m->qm.w = m->w; m->qm.in = m->in; m->qm.out = m->out; m->qm.type = m->type;
+        if (m->type == GT_Q8_0) {
+            size_t ng = (size_t)((m->out + 7) / 8);
+            size_t nb = (size_t)(m->in / QK);
+            size_t qs_b = align64(ng * nb * 256u);
+            size_t d_b  = align64(ng * nb * 8u * sizeof(uint16_t));
+            m->qm.qs = w_buf + off; off += qs_b;
+            m->qm.d  = (uint16_t *)(void *)(w_buf + off); off += d_b;
+        } else {
+            size_t b = vis_mat_gpu_bytes(m);
+            m->qm.fp16_b = (uint32_t *)(void *)(w_buf + off); off += b;
+        }
+    }
+
+    vis_repack_job_t rj = { mats, nm, v->pool };
+    pool_run(v->pool, vis_repack_worker, &rj);
+    free(mats);
+
+    size_t voff = 0;
+#define STAGE_VEC(ptr, len) do { \
+    if (ptr) { \
+        size_t _nb = (size_t)(len) * sizeof(float); \
+        float *_dst = (float *)(void *)(vec_buf + voff); \
+        memcpy(_dst, (ptr), _nb); \
+        (ptr) = _dst; \
+        voff += align64(_nb); \
+    } \
+} while (0)
+    for (int l = 0; l < v->n_layer; l++) {
+        vis_layer *L = &v->layers[l];
+        STAGE_VEC(L->ln1, E); STAGE_VEC(L->ln2, E);
+        STAGE_VEC(L->ln1_b, E); STAGE_VEC(L->ln2_b, E);
+        STAGE_VEC(L->qkv_b, 3 * E); STAGE_VEC(L->o_b, E);
+        STAGE_VEC(L->up_b, FF); STAGE_VEC(L->down_b, E);
+        STAGE_VEC(L->q_norm, D); STAGE_VEC(L->k_norm, D);
+        STAGE_VEC(L->conv_spatial, 9 * E);
+    }
+    STAGE_VEC(v->mm_in_norm_w, E); STAGE_VEC(v->mm_in_norm_b, E);
+    STAGE_VEC(v->mm0_b, merged_dim); STAGE_VEC(v->mm2_b, v->proj_dim);
+#undef STAGE_VEC
+
+    v->gpu = g;
+    v->gpu_force = (mode == 2);
+    v->gpu_w_buf = w_buf;     v->gpu_w_is_gpu = w_is_gpu;
+    v->gpu_vec_buf = vec_buf; v->gpu_vec_is_gpu = vec_is_gpu;
+}
+
+static int ensure_usm(void **ptr, int *is_gpu, size_t *cap, size_t need) {
+    if (need <= *cap && *ptr && *is_gpu) return 0;
+    lfm_gpu_free_host(*ptr, *is_gpu);
+    *ptr = NULL; *is_gpu = 0; *cap = 0;
+    size_t alloc_sz = align64(need < 64 ? 64 : need);
+    int ig = 0;
+    void *p = lfm_gpu_alloc_host(alloc_sz, 4096, &ig);
+    if (!p || !ig) { lfm_gpu_free_host(p, ig); return -1; }
+    *ptr = p; *is_gpu = ig; *cap = alloc_sz;
+    return 0;
+}
+
+static int vis_gpu_mm_tasks(lfm_vision *v, const mm_task *tasks, int nt, const void *ha, int ld_ha, int n_tok) {
+    if (tasks[0].m->type == GT_Q8_0)
+        return lfm_gpu_mm_q_f16_async(v->gpu, tasks, nt, ha, ld_ha, n_tok);
+    return lfm_gpu_mm_f16_async(v->gpu, tasks, nt, ha, ld_ha, n_tok);
+}
+
+static int vis_gpu_mm1(lfm_vision *v, const vis_mat *m, const void *ha, int ld_ha, int n_tok, float *dst, int ld_dst) {
+    mm_task t = { &m->qm, dst, ld_dst };
+    return vis_gpu_mm_tasks(v, &t, 1, ha, ld_ha, n_tok);
+}
+
+typedef struct {
+    void (*cb)(void *user, int step, int total);
+    void *user;
+} vis_prog_wrap_t;
+
+static void vis_gpu_prog_cb(void *u, int cur_layer, int n_layers) {
+    vis_prog_wrap_t *pw = u;
+    if (pw && pw->cb) pw->cb(pw->user, cur_layer + 1, n_layers + 2);
+}
+
+static int vision_encode_gpu(lfm_vision *v, const float *rgb, int dw, int wp, int hp, int n_vis, float *out);
 
 void lfm_vision_set_max_size(lfm_vision *v, int max_dim) {
     if (v) v->max_dim = max_dim;
@@ -1216,6 +1482,133 @@ static void vis_attn_job(void *c, int tid, int nt) {
     }
 }
 
+static int vision_encode_gpu(lfm_vision *v, const float *rgb, int dw, int wp, int hp, int n_vis, float *out) {
+    const int np = wp * hp;
+    const int E = v->n_embd, FF = v->n_ff, KVD = v->n_kv_head * v->head_dim;
+    const int merged_dim = E * v->merge_size * v->merge_size;
+    const int max_in = FF > E ? FF : E;
+    size_t ha_elems = (size_t)np * (size_t)max_in;
+    if ((size_t)n_vis * (size_t)merged_dim > ha_elems) ha_elems = (size_t)n_vis * (size_t)merged_dim;
+    size_t b0_elems = (size_t)np * (size_t)(3 * E > FF ? 3 * E : FF);
+    if ((size_t)n_vis * (size_t)merged_dim > b0_elems) b0_elems = (size_t)n_vis * (size_t)merged_dim;
+
+    if (ensure_usm((void **)&v->g_x,   &v->g_x_is_gpu,   &v->g_x_bytes,   (size_t)np * E * sizeof(float)) ||
+        ensure_usm(&v->g_ha,           &v->g_ha_is_gpu,  &v->g_ha_bytes,  ha_elems * sizeof(uint16_t)) ||
+        ensure_usm((void **)&v->g_b0,  &v->g_b0_is_gpu,  &v->g_b0_bytes,  b0_elems * sizeof(float)) ||
+        ensure_usm((void **)&v->g_b1,  &v->g_b1_is_gpu,  &v->g_b1_bytes,  (size_t)np * (FF > E ? FF : E) * sizeof(float)) ||
+        ensure_usm((void **)&v->g_b2,  &v->g_b2_is_gpu,  &v->g_b2_bytes,  (size_t)np * E * sizeof(float)) ||
+        ensure_usm((void **)&v->g_b3,  &v->g_b3_is_gpu,  &v->g_b3_bytes,  (size_t)np * KVD * sizeof(float)) ||
+        ensure_usm((void **)&v->g_out, &v->g_out_is_gpu, &v->g_out_bytes, (size_t)n_vis * v->proj_dim * sizeof(float)))
+        return -1;
+
+    const int prog_total = v->n_layer + 2;
+    if (v->prog_cb) v->prog_cb(v->prog_user, 0, prog_total);
+
+    patch_job_t pj = { v, rgb, dw, wp, hp, v->g_x };
+    pool_enter(v->pool);
+    pool_run(v->pool, patch_embd_job, &pj);
+    pool_leave(v->pool);
+    if (v->prog_cb) v->prog_cb(v->prog_user, 1, prog_total);
+
+    lfm_gpu *g = v->gpu;
+    lfm_gpu_events_reset(g, v->n_layer);
+    const float attn_scale = 1.0f / sqrtf((float)v->head_dim);
+
+    for (int l = 0; l < v->n_layer; l++) {
+        if (v->abort_flag && *v->abort_flag) {
+            (void)lfm_gpu_sync(g);
+            return -3;
+        }
+        const vis_layer *L = &v->layers[l];
+        if (v->qwen) {
+            if (lfm_gpu_vis_layernorm_f16(g, v->g_x, L->ln1, L->ln1_b, v->g_ha, np, E, v->eps)) goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->q, v->g_ha, E, np, v->g_b0, 3 * E)) goto gpu_fail;
+            if (lfm_gpu_vis_qkv_prep_rope(g, v->g_b0, L->qkv_b, v->g_b1, v->g_b2, v->g_b3,
+                                          NULL, NULL, np, wp, v->n_head, v->n_kv_head, v->head_dim, v->eps, 1))
+                goto gpu_fail;
+            if (lfm_gpu_vis_attn_bidir_f16(g, v->g_b1, v->g_b2, v->g_b3, v->g_ha,
+                                           np, v->n_head, v->n_kv_head, v->head_dim, attn_scale))
+                goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->o, v->g_ha, E, np, v->g_b2, E)) goto gpu_fail;
+            if (lfm_gpu_vis_bias_add_res(g, v->g_x, v->g_b2, L->o_b, np, E)) goto gpu_fail;
+
+            if (lfm_gpu_vis_layernorm_f16(g, v->g_x, L->ln2, L->ln2_b, v->g_ha, np, E, v->eps)) goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->ffn_up, v->g_ha, E, np, v->g_b0, FF)) goto gpu_fail;
+            if (lfm_gpu_vis_bias_gelu_f16(g, v->g_b0, L->up_b, v->g_ha, np, FF, 0)) goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->ffn_down, v->g_ha, FF, np, v->g_b2, E)) goto gpu_fail;
+            if (lfm_gpu_vis_bias_add_res(g, v->g_x, v->g_b2, L->down_b, np, E)) goto gpu_fail;
+        } else {
+            if (lfm_gpu_rmsnorm_f16(g, v->g_x, E, L->ln1, v->g_ha, E, np, E, v->eps)) goto gpu_fail;
+            if (L->is_conv) {
+                if (vis_gpu_mm1(v, &L->conv_in, v->g_ha, E, np, v->g_b0, 3 * E)) goto gpu_fail;
+                if (lfm_gpu_vis_conv2d_spatial_f16(g, v->g_b0, L->conv_spatial, v->g_ha, hp, wp, E)) goto gpu_fail;
+                if (vis_gpu_mm1(v, &L->conv_out, v->g_ha, E, np, v->g_b2, E)) goto gpu_fail;
+            } else {
+                mm_task tqkv[3] = {
+                    { &L->q.qm, v->g_b0, E },
+                    { &L->k.qm, v->g_b1, KVD },
+                    { &L->v.qm, v->g_b3, KVD }
+                };
+                if (vis_gpu_mm_tasks(v, tqkv, 3, v->g_ha, E, np)) goto gpu_fail;
+                if (lfm_gpu_vis_qkv_prep_rope(g, NULL, NULL, v->g_b0, v->g_b1, v->g_b3,
+                                              L->q_norm, L->k_norm, np, wp, v->n_head, v->n_kv_head,
+                                              v->head_dim, v->eps, 0))
+                    goto gpu_fail;
+                if (lfm_gpu_vis_attn_bidir_f16(g, v->g_b0, v->g_b1, v->g_b3, v->g_ha,
+                                               np, v->n_head, v->n_kv_head, v->head_dim, attn_scale))
+                    goto gpu_fail;
+                if (vis_gpu_mm1(v, &L->o, v->g_ha, E, np, v->g_b2, E)) goto gpu_fail;
+            }
+            if (lfm_gpu_vis_bias_add_res(g, v->g_x, v->g_b2, NULL, np, E)) goto gpu_fail;
+
+            if (lfm_gpu_rmsnorm_f16(g, v->g_x, E, L->ln2, v->g_ha, E, np, E, v->eps)) goto gpu_fail;
+            void *ffn_in_f16 = v->g_ha;
+            int fused_ok = 0;
+            if (L->ffn_gate.type == GT_Q8_0 && L->ffn_up.type == GT_Q8_0 && lfm_gpu_gu_2d_enabled(g) && np >= 16) {
+                if (lfm_gpu_mm_q4_f16_gate_up_act_async(g, &L->ffn_gate.qm, &L->ffn_up.qm,
+                                                        v->g_ha, E, (void *)v->g_b0, FF, np, LFM_ACT_SILU) == 0) {
+                    ffn_in_f16 = (void *)v->g_b0;
+                    fused_ok = 1;
+                }
+            } else if (L->ffn_gate.qm.fp16_b && L->ffn_up.qm.fp16_b && (FF % 64) == 0) {
+                if (lfm_gpu_gemm_gate_up_act_f16_async(g, v->g_ha, E, L->ffn_gate.qm.fp16_b, L->ffn_up.qm.fp16_b,
+                                                       (void *)v->g_b0, FF, np, E, FF, LFM_ACT_SILU) == 0) {
+                    ffn_in_f16 = (void *)v->g_b0;
+                    fused_ok = 1;
+                }
+            }
+            if (!fused_ok) {
+                mm_task tgu[2] = { { &L->ffn_gate.qm, v->g_b0, FF }, { &L->ffn_up.qm, v->g_b1, FF } };
+                if (vis_gpu_mm_tasks(v, tgu, 2, v->g_ha, E, np)) goto gpu_fail;
+                if (lfm_gpu_silu_mul_f16(g, v->g_b0, FF, v->g_b1, FF, v->g_ha, FF, np, FF)) goto gpu_fail;
+            }
+            if (vis_gpu_mm1(v, &L->ffn_down, ffn_in_f16, FF, np, v->g_b2, E)) goto gpu_fail;
+            if (lfm_gpu_vis_bias_add_res(g, v->g_x, v->g_b2, NULL, np, E)) goto gpu_fail;
+        }
+        lfm_gpu_signal_layer(g, l);
+    }
+
+    /* Projector: input LayerNorm + ms x ms merge -> mm0 + GELU(erf) -> mm2 + bias */
+    if (lfm_gpu_vis_merge_norm_f16(g, v->g_x, v->mm_in_norm_w, v->mm_in_norm_b, v->g_ha,
+                                   hp, wp, E, v->merge_size, v->qwen ? v->eps : 1e-6f))
+        goto gpu_fail;
+    if (vis_gpu_mm1(v, &v->mm0, v->g_ha, merged_dim, n_vis, v->g_b0, merged_dim)) goto gpu_fail;
+    if (lfm_gpu_vis_bias_gelu_f16(g, v->g_b0, v->mm0_b, v->g_ha, n_vis, merged_dim, 1)) goto gpu_fail;
+    if (vis_gpu_mm1(v, &v->mm2, v->g_ha, merged_dim, n_vis, v->g_out, v->proj_dim)) goto gpu_fail;
+    if (lfm_gpu_vis_add_bias_f32(g, v->g_out, v->mm2_b, n_vis, v->proj_dim)) goto gpu_fail;
+
+    vis_prog_wrap_t pw = { v->prog_cb, v->prog_user };
+    int rc = lfm_gpu_sync_cb(g, v->prog_cb ? vis_gpu_prog_cb : NULL, &pw, v->abort_flag);
+    if (rc == -2) return -3;
+    if (rc != 0) return -1;
+    memcpy(out, v->g_out, (size_t)n_vis * (size_t)v->proj_dim * sizeof(float));
+    return 0;
+
+gpu_fail:
+    (void)lfm_gpu_sync(g);
+    return -1;
+}
+
 int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
                       float **embd_out, int *n_tokens_out,
                       int *grid_w_out, int *grid_h_out) {
@@ -1228,6 +1621,23 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
 
     float *rgb = v->qwen ? preprocess_qwen(v, img, dw, dh) : preprocess_bicubic(v, img, dw, dh);
     if (!rgb) return -1;
+
+    if (v->gpu && (v->gpu_force || np >= 16)) {
+        float *out_gpu = malloc((size_t)n_vis * (size_t)v->proj_dim * sizeof(float));
+        if (out_gpu) {
+            int grc = vision_encode_gpu(v, rgb, dw, wp, hp, n_vis, out_gpu);
+            if (grc == 0) {
+                free(rgb);
+                *embd_out = out_gpu;
+                if (n_tokens_out) *n_tokens_out = n_vis;
+                if (grid_w_out) *grid_w_out = wp / v->merge_size;
+                if (grid_h_out) *grid_h_out = hp / v->merge_size;
+                return 0;
+            }
+            free(out_gpu);
+            if (grc == -3) { free(rgb); return -3; }
+        }
+    }
 
     int max_in = FF > merged_dim ? FF : merged_dim;
     if (E > max_in) max_in = E;
@@ -1250,6 +1660,7 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
         return -1;
     }
 
+    pool_enter(v->pool);
     const int prog_total = v->n_layer + 2;
     if (v->prog_cb) v->prog_cb(v->prog_user, 0, prog_total);
 
@@ -1260,6 +1671,7 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
 
     for (int l = 0; l < v->n_layer; l++) {
         if (v->abort_flag && *v->abort_flag) {
+            pool_leave(v->pool);
             free(x); free(b0); free(b1); free(b2); free(b3);
             free(merged); free(mm_h); free(out); free(aq); free(tmp);
             return -3;
@@ -1342,6 +1754,7 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
         mm_h[i] = 0.5f * g * (1.0f + erff(g * 0.7071067811865475f));
     }
     vis_linear(v->pool, &v->mm2, v->mm2_b, mm_h, NULL, v->eps, aq, tmp, n_vis, out);
+    pool_leave(v->pool);
 
     free(x); free(b0); free(b1); free(b2); free(b3);
     free(merged); free(mm_h); free(aq); free(tmp);

@@ -328,4 +328,23 @@ int lfm_gpu_q4_qsa_update_kpool(lfm_gpu *g, const float *idx_k,
                                 const float *w_norm, const float *inv_freq,
                                 int pos0, int n_tok, int KP, int ID, int r_dim, float eps);
 
+/* Vision encoder GPU kernels (async in command list + barrier): */
+int lfm_gpu_vis_layernorm_f16(lfm_gpu *g, const float *x, const float *w, const float *b,
+                              void *dst_f16, int n_tok, int E, float eps);
+int lfm_gpu_vis_bias_gelu_f16(lfm_gpu *g, const float *src, const float *bias,
+                              void *dst_f16, int n_tok, int D, int use_erf);
+int lfm_gpu_vis_bias_add_res(lfm_gpu *g, float *x, const float *src, const float *bias,
+                             int n_tok, int E);
+int lfm_gpu_vis_add_bias_f32(lfm_gpu *g, float *dst, const float *bias, int n_tok, int D);
+int lfm_gpu_vis_qkv_prep_rope(lfm_gpu *g, const float *qkv_in, const float *qkv_b,
+                              float *q, float *k, float *v,
+                              const float *q_norm, const float *k_norm,
+                              int np, int wp, int H, int KV, int D, float eps, int is_fused);
+int lfm_gpu_vis_attn_bidir_f16(lfm_gpu *g, const float *q, const float *k, const float *v,
+                               void *out_f16, int np, int H, int KV, int D, float scale);
+int lfm_gpu_vis_conv2d_spatial_f16(lfm_gpu *g, const float *in, const float *w,
+                                   void *out_f16, int hp, int wp, int E);
+int lfm_gpu_vis_merge_norm_f16(lfm_gpu *g, const float *x, const float *norm_w, const float *norm_b,
+                               void *out_f16, int hp, int wp, int E, int ms, float eps);
+
 #endif

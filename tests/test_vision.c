@@ -3,10 +3,179 @@
 #include "../src/engine.h"
 #include "../src/model.h"
 #include "../src/synth.h"
+#include "../src/gpu.h"
+#include "../src/gguf.h"
+#include "../src/quant.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+typedef struct {
+    char name[96];
+    int type;
+    int n_dims;
+    int64_t ne[4];
+    uint8_t *data;
+    size_t nbytes;
+    size_t offset;
+} mm_ten_t;
+
+typedef struct {
+    mm_ten_t *t;
+    int n, cap;
+    uint32_t seed;
+} mm_builder_t;
+
+static float mm_randf(uint32_t *s, float scale) {
+    *s = *s * 1664525u + 1013904223u;
+    int32_t v = (int32_t)((*s >> 16) & 0x7fff) - 16384;
+    return ((float)v / 16384.0f) * scale;
+}
+
+static void mm_add_tensor(mm_builder_t *b, const char *name, int type, int nd,
+                          int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+                          float scale, float bias_val) {
+    if (b->n == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 64;
+        b->t = realloc(b->t, (size_t)b->cap * sizeof(mm_ten_t));
+    }
+    mm_ten_t *t = &b->t[b->n++];
+    memset(t, 0, sizeof *t);
+    snprintf(t->name, sizeof t->name, "%s", name);
+    t->type = type;
+    t->n_dims = nd;
+    t->ne[0] = d0; t->ne[1] = d1; t->ne[2] = d2; t->ne[3] = d3;
+    size_t elems = (size_t)d0 * (nd > 1 ? (size_t)d1 : 1) * (nd > 2 ? (size_t)d2 : 1) * (nd > 3 ? (size_t)d3 : 1);
+    t->nbytes = elems * (type == GT_F16 ? sizeof(uint16_t) : sizeof(float));
+    t->data = malloc(t->nbytes);
+    if (type == GT_F16) {
+        uint16_t *p = (uint16_t *)(void *)t->data;
+        for (size_t i = 0; i < elems; i++)
+            p[i] = lf_f32_to_f16(bias_val + mm_randf(&b->seed, scale));
+    } else {
+        float *p = (float *)(void *)t->data;
+        for (size_t i = 0; i < elems; i++)
+            p[i] = bias_val + mm_randf(&b->seed, scale);
+    }
+}
+
+static void wf_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void wf_i32(FILE *f, int32_t v)  { fwrite(&v, 4, 1, f); }
+static void wf_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void wf_str(FILE *f, const char *s) {
+    uint64_t l = strlen(s);
+    wf_u64(f, l);
+    fwrite(s, 1, l, f);
+}
+static void wf_kv_str(FILE *f, const char *k, const char *v) {
+    wf_str(f, k); wf_u32(f, GV_STR); wf_str(f, v);
+}
+static void wf_kv_i32(FILE *f, const char *k, int32_t v) {
+    wf_str(f, k); wf_u32(f, GV_I32); wf_i32(f, v);
+}
+static void wf_kv_bool(FILE *f, const char *k, uint8_t v) {
+    wf_str(f, k); wf_u32(f, GV_BOOL); fwrite(&v, 1, 1, f);
+}
+
+static int write_synth_mmproj(const char *path, int qwen) {
+    const int E = 64, FF = 128, H = 4, KV = qwen ? 4 : 2, D = 16;
+    const int n_layer = qwen ? 1 : 2, ps = 16, ms = 2, merged = E * ms * ms, pd = 64;
+    mm_builder_t b = { .seed = qwen ? 12345u : 67890u };
+
+    mm_add_tensor(&b, "v.patch_embd.weight", GT_F16, 4, ps, ps, 3, E, 0.05f, 0.0f);
+    if (qwen) {
+        mm_add_tensor(&b, "v.patch_embd.weight.1", GT_F16, 4, ps, ps, 3, E, 0.05f, 0.0f);
+        mm_add_tensor(&b, "v.patch_embd.bias", GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+        mm_add_tensor(&b, "v.position_embd.weight", GT_F32, 2, E, 16, 1, 1, 0.05f, 0.0f);
+    } else {
+        mm_add_tensor(&b, "v.embedding_norm.weight", GT_F32, 1, E, 1, 1, 1, 0.1f, 1.0f);
+    }
+
+    for (int l = 0; l < n_layer; l++) {
+        char nm[96];
+        snprintf(nm, sizeof nm, "v.blk.%d.ln1.weight", l); mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.1f, 1.0f);
+        snprintf(nm, sizeof nm, "v.blk.%d.ln2.weight", l); mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.1f, 1.0f);
+        if (qwen) {
+            snprintf(nm, sizeof nm, "v.blk.%d.ln1.bias", l); mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ln2.bias", l); mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_qkv.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, E, 3 * E, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_qkv.bias", l);   mm_add_tensor(&b, nm, GT_F32, 1, 3 * E, 1, 1, 1, 0.05f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, E, E, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_out.bias", l);   mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);   mm_add_tensor(&b, nm, GT_F16, 2, E, FF, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.bias", l);     mm_add_tensor(&b, nm, GT_F32, 1, FF, 1, 1, 1, 0.05f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, FF, E, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.bias", l);   mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+        } else {
+            if (l == 0) {
+                snprintf(nm, sizeof nm, "v.blk.%d.conv2d_in_proj.weight", l);  mm_add_tensor(&b, nm, GT_F16, 2, E, 3 * E, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.conv2d_out_proj.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, E, E, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.conv2d_spatial.weight", l);  mm_add_tensor(&b, nm, GT_F32, 4, 3, 3, 1, E, 0.08f, 0.0f);
+            } else {
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_q.weight", l);      mm_add_tensor(&b, nm, GT_F16, 2, E, E, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_k.weight", l);      mm_add_tensor(&b, nm, GT_F16, 2, E, KV * D, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_v.weight", l);      mm_add_tensor(&b, nm, GT_F16, 2, E, KV * D, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l);    mm_add_tensor(&b, nm, GT_F16, 2, E, E, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_q_norm.weight", l); mm_add_tensor(&b, nm, GT_F32, 1, D, 1, 1, 1, 0.1f, 1.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_k_norm.weight", l); mm_add_tensor(&b, nm, GT_F32, 1, D, 1, 1, 1, 0.1f, 1.0f);
+            }
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_gate.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, E, FF, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);   mm_add_tensor(&b, nm, GT_F16, 2, E, FF, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, FF, E, 1, 1, 0.08f, 0.0f);
+        }
+    }
+
+    mm_add_tensor(&b, qwen ? "v.post_ln.weight" : "mm.input_norm.weight", GT_F32, 1, E, 1, 1, 1, 0.1f, 1.0f);
+    mm_add_tensor(&b, qwen ? "v.post_ln.bias"   : "mm.input_norm.bias",   GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "mm.0.weight", GT_F16, 2, merged, merged, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "mm.0.bias",   GT_F32, 1, merged, 1, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "mm.2.weight", GT_F16, 2, merged, pd, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "mm.2.bias",   GT_F32, 1, pd, 1, 1, 1, 0.05f, 0.0f);
+
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite("GGUF", 1, 4, f);
+    wf_u32(f, 3);
+    wf_u64(f, (uint64_t)b.n);
+    wf_u64(f, 12);
+
+    wf_kv_str(f, "clip.projector_type", qwen ? "qwen3vl_merger" : "lfm3vl");
+    wf_kv_i32(f, "clip.vision.patch_size", ps);
+    wf_kv_i32(f, "clip.vision.spatial_merge_size", ms);
+    wf_kv_i32(f, "clip.vision.embedding_length", E);
+    wf_kv_i32(f, "clip.vision.feed_forward_length", FF);
+    wf_kv_i32(f, "clip.vision.block_count", n_layer);
+    wf_kv_i32(f, "clip.vision.attention.head_count", H);
+    wf_kv_i32(f, "clip.vision.attention.head_count_kv", KV);
+    wf_kv_i32(f, "clip.vision.projection_dim", pd);
+    wf_kv_i32(f, "clip.vision.image_min_pixels", 65536);
+    wf_kv_i32(f, "clip.vision.image_max_pixels", 16777216);
+    wf_kv_bool(f, "clip.use_silu", qwen ? 0 : 1);
+
+    size_t off = 0;
+    for (int i = 0; i < b.n; i++) {
+        b.t[i].offset = off;
+        off = (off + b.t[i].nbytes + 31u) & ~(size_t)31u;
+        wf_str(f, b.t[i].name);
+        wf_u32(f, (uint32_t)b.t[i].n_dims);
+        for (int d = 0; d < b.t[i].n_dims; d++) wf_u64(f, (uint64_t)b.t[i].ne[d]);
+        wf_u32(f, (uint32_t)b.t[i].type);
+        wf_u64(f, b.t[i].offset);
+    }
+    long cur = ftell(f);
+    size_t pad = (32u - ((size_t)cur & 31u)) & 31u;
+    for (size_t i = 0; i < pad; i++) fputc(0, f);
+    for (int i = 0; i < b.n; i++) {
+        fwrite(b.t[i].data, 1, b.t[i].nbytes, f);
+        size_t tpad = (32u - (b.t[i].nbytes & 31u)) & 31u;
+        for (size_t j = 0; j < tpad; j++) fputc(0, f);
+        free(b.t[i].data);
+    }
+    free(b.t);
+    fclose(f);
+    return 0;
+}
 
 int main(void) {
     /* 1. PPM P6 / PGM P5 / Base64 data URL decoding */
@@ -167,6 +336,60 @@ int main(void) {
         CHECK(resized.rgb && resized.width == 7 && resized.height == 3 &&
               !memcmp(resized.rgb, vertical, sizeof vertical));
         lfm_image_free(&resized);
+    }
+
+    /* 5. Synthetic GPU vs CPU parity tests (LFM3-VL conv+attn+SwiGLU & Qwen LN+QKV+GELU) */
+    if (lfm_gpu_available()) {
+        lfm_image im = { .width = 256, .height = 256, .rgb = malloc(256 * 256 * 3) };
+        CHECK(im.rgb != NULL);
+        for (int y = 0; y < 256; y++) {
+            for (int x = 0; x < 256; x++) {
+                size_t idx = ((size_t)y * 256 + (size_t)x) * 3;
+                im.rgb[idx + 0] = (uint8_t)x;
+                im.rgb[idx + 1] = (uint8_t)y;
+                im.rgb[idx + 2] = (uint8_t)(((x ^ y) * 3) & 255);
+            }
+        }
+        for (int qwen = 0; qwen <= 1; qwen++) {
+            const char *mpath = qwen ? "build/test-vis-qwen.gguf" : "build/test-vis-lfm.gguf";
+            CHECK(write_synth_mmproj(mpath, qwen) == 0);
+
+            setenv("LFMX_VISION_GPU", "0", 1);
+            lfm_vision *vc = qwen ? lfm_vision_open_qwen(mpath, 2) : lfm_vision_open(mpath, 2);
+            CHECK(vc != NULL);
+            lfm_vision_set_max_size(vc, 256);
+            float *ec = NULL; int nvc = 0, gwc = 0, ghc = 0;
+            CHECK(lfm_vision_encode(vc, &im, &ec, &nvc, &gwc, &ghc) == 0);
+            lfm_vision_close(vc);
+
+            setenv("LFMX_VISION_GPU", "1", 1);
+            lfm_vision *vg = qwen ? lfm_vision_open_qwen(mpath, 2) : lfm_vision_open(mpath, 2);
+            CHECK(vg != NULL);
+            lfm_vision_set_max_size(vg, 256);
+            float *eg = NULL; int nvg = 0, gwg = 0, ghg = 0;
+            CHECK(lfm_vision_encode(vg, &im, &eg, &nvg, &gwg, &ghg) == 0);
+            lfm_vision_close(vg);
+
+            CHECK(nvc == 64 && nvg == 64 && gwc == 8 && ghc == 8 && gwg == 8 && ghg == 8);
+            double dot = 0.0, nc = 0.0, ng = 0.0, ds = 0.0, md = 0.0;
+            for (int i = 0; i < nvc * 64; i++) {
+                CHECK(isfinite(ec[i]) && isfinite(eg[i]));
+                double a = ec[i], b = eg[i], d = fabs(a - b);
+                if (d > md) md = d;
+                dot += a * b; nc += a * a; ng += b * b; ds += (a - b) * (a - b);
+            }
+            double cosine = dot / sqrt(nc * ng);
+            double rel_rms = sqrt(ds / nc);
+            printf("  vis GPU vs CPU (%s): cosine=%.6f rel_rms=%.6f max_diff=%.6f\n",
+                   qwen ? "qwen" : "lfm", cosine, rel_rms, md);
+            CHECK_MSG(cosine > 0.9999 && rel_rms < 0.01 && md < 0.01,
+                      "%s cosine=%g rel_rms=%g max_diff=%g", qwen ? "qwen" : "lfm", cosine, rel_rms, md);
+
+            free(ec); free(eg);
+            remove(mpath);
+        }
+        unsetenv("LFMX_VISION_GPU");
+        free(im.rgb);
     }
 
     DONE("test_vision");
