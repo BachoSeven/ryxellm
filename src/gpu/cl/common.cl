@@ -18,6 +18,18 @@ static inline float reduce_wg_sum64(float v, int sg_id, int lane, __local float 
     return slm_sum[0];
 }
 
+static inline float reduce_wg_sum128(float v, int sg_id, int lane, __local float *slm_sum) {
+    float sg_s = sub_group_reduce_add(v);
+    if (lane == 0) slm_sum[sg_id] = sg_s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg_id == 0) {
+        float tot = sub_group_reduce_add(lane < 8 ? slm_sum[lane] : 0.0f);
+        if (lane == 0) slm_sum[0] = tot;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return slm_sum[0];
+}
+
 static inline void store_q8_block4(float4 v, int lane, __global uchar *out_bytes) {
     float lmax = fmax(fmax(fabs(v.s0), fabs(v.s1)), fmax(fabs(v.s2), fabs(v.s3)));
     float d    = sub_group_reduce_max(lmax) / 127.0f;

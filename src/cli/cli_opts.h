@@ -60,4 +60,10 @@ void opts_resolve_sampling(const lfm_model *m, const opts *o, float fallback_tem
                            float *repeat_pen_out, int *penalty_last_n_out);
 lfm_engine *opts_create_engine(const lfm_model *m, const opts *o);
 
+void usage_main(FILE *f);
+int  is_help(const char *s);
+int  usage_cmd(const char *cmd, FILE *f);
+int  parse_opts_from(int start_idx, int argc, char **argv, opts *o);
+int  parse_opts(int argc, char **argv, opts *o);
+
 #endif

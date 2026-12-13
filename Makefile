@@ -14,20 +14,21 @@ else ifeq ($(GPU),auto)
 else
   USE_GPU := 0
 endif
-SRC     = src/core/gguf.c src/core/quant.c src/core/pool.c src/gpu/gpu.c \
+SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quant_gemm.c src/core/pool.c \
+          src/gpu/gpu_core.c src/gpu/gpu_dispatch.c src/gpu/gpu_dispatch_ext.c \
           src/models/registry.c src/models/common/gdn.c src/models/common/moe_gpu.c src/models/common/mtp_nextn.c src/models/common/chat_base.c \
           src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/gemma4/gemma4_dsl.c src/models/qwen35/qwen35.c \
           src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
           src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
-          src/core/model.c src/core/ops_mm.c src/core/ops_attn.c src/core/engine.c src/core/session.c \
+          src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/engine.c src/core/session.c \
           src/core/dspark.c src/core/tok.c src/core/synth.c src/agent/memtree.c \
           src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/vfs.c src/agent/tools/diff.c \
           src/agent/tools/read.c src/agent/tools/write.c src/agent/tools/edit.c src/agent/tools/glob.c \
           src/agent/tools/grep.c src/agent/tools/mem_tools.c \
-          src/serve/serve.c src/serve/serve_openai.c src/vision/vision.c src/core/gen_stream.c \
+          src/serve/serve.c src/serve/serve_http.c src/serve/serve_openai.c src/vision/vision.c src/vision/vision_gpu.c src/core/gen_stream.c \
           src/ui/term.c src/ui/md.c src/ui/tool_card.c src/ui/streamer.c
 CLI_SRC = src/ui/slash.c src/ui/live_tui.c src/ui/chat_worker.c src/ui/chat.c src/ui/debug_ui.c \
-          src/cli/cmd_bench.c src/vision/ocr_output.c src/ui/terminal_image.c
+          src/cli/cli_opts.c src/cli/cmd_bench.c src/vision/ocr_output.c src/ui/terminal_image.c
 ALL_HDRS := $(shell find src -name '*.h' -o -name '*.inc')
 CLI_LDLIBS = -lpng
 OBJ     = $(SRC:src/%.c=build/%.o)
@@ -46,15 +47,15 @@ $(GEN_GPU_STUBS): tools/gen_gpu_stubs.py src/gpu/gpu.h
 ifeq ($(USE_GPU),1)
 LDLIBS  += -lze_loader
 CL_SRCS = $(wildcard src/gpu/cl/*.cl)
-GEN_CL  = build/gen/gemm_q.cl build/gen/attn_xmx.cl
+GEN_CL  = build/gen/gemm_q.cl build/gen/attn_xmx.cl build/gen/elementwise_norm.cl
 
 $(GEN_CL): tools/gen_cl.py $(wildcard src/gpu/cl/*.tmpl.cl)
 	@mkdir -p build/gen
 	python3 tools/gen_cl.py
 
-build/gpu_base.spv: $(CL_SRCS)
+build/gpu_base.spv: $(CL_SRCS) $(GEN_CL)
 	@mkdir -p build
-	ocloc compile -file src/gpu/cl/gpu_base.cl -device xe-lp -spv_only -options "-cl-std=CL2.0 -I src/gpu/cl" -out_dir build -output gpu_base -output_no_suffix >/dev/null
+	ocloc compile -file src/gpu/cl/gpu_base.cl -device xe-lp -spv_only -options "-cl-std=CL2.0 -I build/gen -I src/gpu/cl" -out_dir build -output gpu_base -output_no_suffix >/dev/null
 
 build/gpu_xmx.spv: $(CL_SRCS) $(GEN_CL)
 	@mkdir -p build
@@ -63,13 +64,13 @@ build/gpu_xmx.spv: $(CL_SRCS) $(GEN_CL)
 build/gpu_spv.h: build/gpu_base.spv build/gpu_xmx.spv
 	python3 -c 'import sys; out=open(sys.argv[3],"w"); [out.write("static const unsigned char " + n + "[] = {" + ",".join(str(b) for b in open(p,"rb").read()) + "};\n") for n,p in [("lfm_gpu_base_spv",sys.argv[1]),("lfm_gpu_xmx_spv",sys.argv[2])]]' build/gpu_base.spv build/gpu_xmx.spv $@
 
-build/gpu/gpu.o: src/gpu/gpu.c build/gpu_spv.h $(ALL_HDRS)
+build/gpu/%.o: src/gpu/%.c build/gpu_spv.h $(ALL_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c src/gpu/gpu.c -o $@
+	$(CC) $(CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c $< -o $@
 else
-build/gpu/gpu.o: src/gpu/gpu.c $(GEN_GPU_STUBS) $(ALL_HDRS)
+build/gpu/%.o: src/gpu/%.c $(GEN_GPU_STUBS) $(ALL_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Ibuild -c src/gpu/gpu.c -o $@
+	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 endif
 
 build/%.o: src/%.c $(ALL_HDRS)
@@ -134,13 +135,13 @@ COV_OBJ    = $(SRC:src/%.c=$(COV_DIR)/%.o)
 COV_CLIOBJ = $(CLI_SRC:src/%.c=$(COV_DIR)/%.o)
 
 ifeq ($(USE_GPU),1)
-$(COV_DIR)/gpu/gpu.o: src/gpu/gpu.c build/gpu_spv.h $(ALL_HDRS)
+$(COV_DIR)/gpu/%.o: src/gpu/%.c build/gpu_spv.h $(ALL_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(COV_CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c src/gpu/gpu.c -o $@
+	$(CC) $(COV_CFLAGS) -DLFMX_HAVE_GPU -Ibuild -c $< -o $@
 else
-$(COV_DIR)/gpu/gpu.o: src/gpu/gpu.c $(GEN_GPU_STUBS) $(ALL_HDRS)
+$(COV_DIR)/gpu/%.o: src/gpu/%.c $(GEN_GPU_STUBS) $(ALL_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(COV_CFLAGS) -Ibuild -c src/gpu/gpu.c -o $@
+	$(CC) $(COV_CFLAGS) -Ibuild -c $< -o $@
 endif
 
 $(COV_DIR)/%.o: src/%.c $(ALL_HDRS)
