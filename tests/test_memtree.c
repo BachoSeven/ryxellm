@@ -1,11 +1,11 @@
 #define _GNU_SOURCE
 #include "check.h"
-#include "../src/memtree.h"
-#include "../src/tools.h"
-#include "../src/chat_fmt.h"
-#include "../src/synth.h"
-#include "../src/engine.h"
-#include "../src/model.h"
+#include "memtree.h"
+#include "tools.h"
+#include "chat_fmt.h"
+#include "synth.h"
+#include "engine.h"
+#include "model.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

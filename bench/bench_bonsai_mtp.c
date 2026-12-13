@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "../src/engine_int.h"
+#include "engine_int.h"
 #include <math.h>
 #include <sched.h>
 #include <stdint.h>

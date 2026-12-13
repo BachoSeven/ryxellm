@@ -1,8 +1,8 @@
 /* GGUF reader: round trip with the synthetic writer, then hostile inputs (truncation, bit flips,
  * crafted headers). The reader must reject or tolerate them without crashing (run under ASan). */
-#include "../src/gguf.h"
-#include "../src/model.h"
-#include "../src/synth.h"
+#include "gguf.h"
+#include "model.h"
+#include "synth.h"
 #include "check.h"
 #include <string.h>
 #include <sys/stat.h>

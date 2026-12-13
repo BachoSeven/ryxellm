@@ -1,6 +1,6 @@
 /* Validates model.c against the real LFM3-1.7B-QAD-Q4_0 tensor list supplied by the user
  * (tests/fixtures/lfm3-1.7b-q4_0-tensors.txt). No weights needed. */
-#include "../src/model.h"
+#include "model.h"
 #include "check.h"
 #include <string.h>
 

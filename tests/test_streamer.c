@@ -1,5 +1,5 @@
-#include "../src/streamer.h"
-#include "../src/chat_fmt.h"
+#include "streamer.h"
+#include "chat_fmt.h"
 #include "check.h"
 #include <string.h>
 

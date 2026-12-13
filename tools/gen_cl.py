@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate OpenCL C kernel families from src/cl/*.tmpl.cl into build/gen/."""
+"""Generate OpenCL C kernel families from src/gpu/cl/*.tmpl.cl into build/gen/."""
 
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CL_DIR = ROOT / "src" / "cl"
+CL_DIR = ROOT / "src" / "gpu" / "cl"
 GEN_DIR = ROOT / "build" / "gen"
 
 

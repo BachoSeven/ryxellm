@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "check.h"
-#include "../src/pool.h"
+#include "pool.h"
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>

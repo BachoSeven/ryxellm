@@ -1,8 +1,8 @@
-#include "../src/quant.h"
-#include "../src/gguf.h"
-#include "../src/gpu.h"
-#include "../src/engine_int.h"
-#include "../src/pool.h"
+#include "quant.h"
+#include "gguf.h"
+#include "gpu.h"
+#include "engine_int.h"
+#include "pool.h"
 #include "check.h"
 #include <math.h>
 #include <stdatomic.h>

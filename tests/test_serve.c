@@ -1,8 +1,8 @@
 /* Unit and integration tests for the OpenAI-compatible HTTP server (src/serve.c). */
 #define _GNU_SOURCE
-#include "../src/serve.h"
-#include "../src/serve_openai.h"
-#include "../src/synth.h"
+#include "serve.h"
+#include "serve_openai.h"
+#include "synth.h"
 #include "check.h"
 #include <stdio.h>
 #include <stdlib.h>

@@ -3,11 +3,11 @@
  *   ff_shared=512, IQ4_XS gate/up + Q4_K down, PLE (16x128), QSA (4x128, top-2048).
  * Reports median of 7 runs as % of measured ceilings (74.79 GB/s CPU BW, 4.89 TFLOPS GPU XMX). */
 #define _GNU_SOURCE
-#include "../src/engine.h"
-#include "../src/engine_int.h"
-#include "../src/gpu.h"
-#include "../src/model.h"
-#include "../src/quant.h"
+#include "engine.h"
+#include "engine_int.h"
+#include "gpu.h"
+#include "model.h"
+#include "quant.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

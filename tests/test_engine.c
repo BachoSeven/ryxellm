@@ -1,8 +1,8 @@
 /* Engine invariants on the tiny synthetic model (real layout, small dims):
  * bitwise determinism across threads / kernels / chunking, exact rewind, error handling, sampler. */
-#include "../src/engine.h"
-#include "../src/engine_int.h"
-#include "../src/synth.h"
+#include "engine.h"
+#include "engine_int.h"
+#include "synth.h"
 #include "check.h"
 #include <math.h>
 #include <string.h>
