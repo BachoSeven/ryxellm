@@ -2873,6 +2873,252 @@ static void test_q4_K_kernels(void) {
     }
 }
 
+static void test_gpu_gemv_kernels(void) {
+#if defined(LFMX_HAVE_GPU)
+    if (!lfm_gpu_available()) return;
+    lfm_gpu *g = lfm_gpu_new();
+    CHECK(g);
+    const int E = 256, FF = 64, K_EXP = 4;
+    const int nb_e = E / QK, nb_ff = FF / QK;
+    const int ng_e = (E + 7) / 8, ng_ff = (FF + 7) / 8;
+    int ig_a = 0, ig_h = 0, ig_y = 0, ig_w = 0, ig_wg = 0, ig_dg = 0, ig_wu = 0, ig_du = 0, ig_wd = 0, ig_dd = 0;
+
+    uint16_t *x_f16 = lfm_gpu_alloc_host((size_t)E * sizeof(uint16_t), 64, &ig_a);
+    uint16_t *h_f16 = lfm_gpu_alloc_host((size_t)K_EXP * FF * sizeof(uint16_t), 64, &ig_h);
+    float *y_gpu = lfm_gpu_alloc_host((size_t)E * sizeof(float), 64, &ig_y);
+    float *weights = lfm_gpu_alloc_host((size_t)K_EXP * sizeof(float), 64, &ig_w);
+    CHECK(x_f16 && h_f16 && y_gpu && weights);
+    for (int i = 0; i < E; i++) x_f16[i] = lf_f32_to_f16(0.25f * sinf(0.11f * (float)i));
+    for (int k = 0; k < K_EXP; k++) weights[k] = 0.15f + 0.1f * (float)k;
+
+    /* 1. IQ4_XS (repacked iq4_nl) single + grouped gu_silu + grouped down_acc */
+    {
+        const size_t gu_qs_b = (size_t)ng_ff * nb_e * 128u, gu_d_b = (size_t)ng_ff * nb_e * 8u * sizeof(uint16_t);
+        const size_t dn_qs_b = (size_t)ng_e * nb_ff * 128u, dn_d_b = (size_t)ng_e * nb_ff * 8u * sizeof(uint16_t);
+        uint8_t *g_qs = lfm_gpu_alloc_host(K_EXP * gu_qs_b, 64, &ig_wg);
+        uint16_t *g_d = lfm_gpu_alloc_host(K_EXP * gu_d_b, 64, &ig_dg);
+        uint8_t *u_qs = lfm_gpu_alloc_host(K_EXP * gu_qs_b, 64, &ig_wu);
+        uint16_t *u_d = lfm_gpu_alloc_host(K_EXP * gu_d_b, 64, &ig_du);
+        uint8_t *d_qs = lfm_gpu_alloc_host(K_EXP * dn_qs_b, 64, &ig_wd);
+        uint16_t *d_d = lfm_gpu_alloc_host(K_EXP * dn_d_b, 64, &ig_dd);
+        block_iq4_xs *gw = malloc((size_t)K_EXP * FF * (nb_e / 8) * sizeof(block_iq4_xs));
+        block_iq4_xs *uw = malloc((size_t)K_EXP * FF * (nb_e / 8) * sizeof(block_iq4_xs));
+        block_iq4_xs *dw = malloc((size_t)K_EXP * E * (nb_ff / 8) * sizeof(block_iq4_xs));
+        float *gref = malloc((size_t)K_EXP * FF * E * sizeof(float));
+        float *uref = malloc((size_t)K_EXP * FF * E * sizeof(float));
+        float *dref = malloc((size_t)K_EXP * E * FF * sizeof(float));
+        CHECK(g_qs && g_d && u_qs && u_d && d_qs && d_d && gw && uw && dw && gref && uref && dref);
+        for (int k = 0; k < K_EXP; k++) {
+            fill_iq4_xs(gw + (size_t)k * FF * (nb_e / 8), FF, E, 100u + (unsigned)k * 17u);
+            fill_iq4_xs(uw + (size_t)k * FF * (nb_e / 8), FF, E, 200u + (unsigned)k * 19u);
+            fill_iq4_xs(dw + (size_t)k * E * (nb_ff / 8), E, FF, 300u + (unsigned)k * 23u);
+            dequant_mat_iq4_xs(gw + (size_t)k * FF * (nb_e / 8), FF, E, gref + (size_t)k * FF * E);
+            dequant_mat_iq4_xs(uw + (size_t)k * FF * (nb_e / 8), FF, E, uref + (size_t)k * FF * E);
+            dequant_mat_iq4_xs(dw + (size_t)k * E * (nb_ff / 8), E, FF, dref + (size_t)k * E * FF);
+            repack_iq4_xs(gw + (size_t)k * FF * (nb_e / 8), nb_e, FF, g_qs + (size_t)k * gu_qs_b, (uint16_t *)((uint8_t *)g_d + (size_t)k * gu_d_b));
+            repack_iq4_xs(uw + (size_t)k * FF * (nb_e / 8), nb_e, FF, u_qs + (size_t)k * gu_qs_b, (uint16_t *)((uint8_t *)u_d + (size_t)k * gu_d_b));
+            repack_iq4_xs(dw + (size_t)k * E * (nb_ff / 8), nb_ff, E, d_qs + (size_t)k * dn_qs_b, (uint16_t *)((uint8_t *)d_d + (size_t)k * dn_d_b));
+        }
+
+        CHECK(lfm_gpu_gemv_q_f16_async(g, GT_IQ4_XS, g_qs, g_d, y_gpu, x_f16, FF, E) == 0);
+        lfm_gpu_sync(g);
+        for (int r = 0; r < FF; r++) {
+            double ref = 0.0, mag = 0.0;
+            for (int i = 0; i < E; i++) {
+                double t = (double)gref[r * E + i] * lf_f16_to_f32(x_f16[i]);
+                ref += t; mag += fabs(t);
+            }
+            CHECK_MSG(fabsf(y_gpu[r] - (float)ref) <= 2e-3f * ((float)mag + 1.0f),
+                      "gemv_iq4_nl_f16 r=%d gpu=%g ref=%g", r, y_gpu[r], (float)ref);
+        }
+
+        CHECK(lfm_gpu_gemv_grouped_gu_silu_async(g, GT_IQ4_XS, g_qs, g_d, u_qs, u_d,
+                                                 gu_qs_b, gu_d_b / sizeof(uint16_t), h_f16, x_f16, FF, FF, E, K_EXP) == 0);
+        lfm_gpu_sync(g);
+        for (int k = 0; k < K_EXP; k++) {
+            for (int r = 0; r < FF; r++) {
+                double gv = 0.0, uv = 0.0;
+                for (int i = 0; i < E; i++) {
+                    double xv = lf_f16_to_f32(x_f16[i]);
+                    gv += (double)gref[((size_t)k * FF + r) * E + i] * xv;
+                    uv += (double)uref[((size_t)k * FF + r) * E + i] * xv;
+                }
+                float ref = (float)((gv / (1.0 + exp(-gv))) * uv);
+                float got = lf_f16_to_f32(h_f16[(size_t)k * FF + r]);
+                CHECK_MSG(fabsf(got - ref) <= 5e-3f * (fabsf(ref) + 1.0f),
+                          "gemv_iq4_nl_grouped_gu_silu k=%d r=%d gpu=%g ref=%g", k, r, got, ref);
+            }
+        }
+
+        CHECK(lfm_gpu_gemv_grouped_down_acc_async(g, GT_IQ4_XS, d_qs, d_d,
+                                                  dn_qs_b, dn_d_b / sizeof(uint16_t), y_gpu, h_f16, weights, E, FF, FF, K_EXP) == 0);
+        lfm_gpu_sync(g);
+        for (int r = 0; r < E; r++) {
+            double ref = 0.0, mag = 0.0;
+            for (int k = 0; k < K_EXP; k++) {
+                double ev = 0.0;
+                for (int i = 0; i < FF; i++) {
+                    double t = (double)dref[((size_t)k * E + r) * FF + i] * lf_f16_to_f32(h_f16[(size_t)k * FF + i]);
+                    ev += t; mag += fabs(weights[k] * t);
+                }
+                ref += (double)weights[k] * ev;
+            }
+            CHECK_MSG(fabsf(y_gpu[r] - (float)ref) <= 3e-3f * ((float)mag + 1.0f),
+                      "gemv_iq4_nl_grouped_down_acc r=%d gpu=%g ref=%g", r, y_gpu[r], (float)ref);
+        }
+        lfm_gpu_free_host(g_qs, ig_wg); lfm_gpu_free_host(g_d, ig_dg);
+        lfm_gpu_free_host(u_qs, ig_wu); lfm_gpu_free_host(u_d, ig_du);
+        lfm_gpu_free_host(d_qs, ig_wd); lfm_gpu_free_host(d_d, ig_dd);
+        free(gw); free(uw); free(dw); free(gref); free(uref); free(dref);
+    }
+
+    /* 2. Q4_K (repacked q4_1) single + grouped gu_silu + grouped down_acc */
+    {
+        const size_t gu_qs_b = (size_t)ng_ff * nb_e * 128u, gu_d_b = (size_t)ng_ff * nb_e * 16u * sizeof(uint16_t);
+        const size_t dn_qs_b = (size_t)ng_e * nb_ff * 128u, dn_d_b = (size_t)ng_e * nb_ff * 16u * sizeof(uint16_t);
+        uint8_t *g_qs = lfm_gpu_alloc_host(K_EXP * gu_qs_b, 64, &ig_wg);
+        uint16_t *g_d = lfm_gpu_alloc_host(K_EXP * gu_d_b, 64, &ig_dg);
+        uint8_t *u_qs = lfm_gpu_alloc_host(K_EXP * gu_qs_b, 64, &ig_wu);
+        uint16_t *u_d = lfm_gpu_alloc_host(K_EXP * gu_d_b, 64, &ig_du);
+        uint8_t *d_qs = lfm_gpu_alloc_host(K_EXP * dn_qs_b, 64, &ig_wd);
+        uint16_t *d_d = lfm_gpu_alloc_host(K_EXP * dn_d_b, 64, &ig_dd);
+        block_q4_K *gw = malloc((size_t)K_EXP * FF * (nb_e / 8) * sizeof(block_q4_K));
+        block_q4_K *uw = malloc((size_t)K_EXP * FF * (nb_e / 8) * sizeof(block_q4_K));
+        block_q4_K *dw = malloc((size_t)K_EXP * E * (nb_ff / 8) * sizeof(block_q4_K));
+        float *gref = malloc((size_t)K_EXP * FF * E * sizeof(float));
+        float *uref = malloc((size_t)K_EXP * FF * E * sizeof(float));
+        float *dref = malloc((size_t)K_EXP * E * FF * sizeof(float));
+        CHECK(g_qs && g_d && u_qs && u_d && d_qs && d_d && gw && uw && dw && gref && uref && dref);
+        for (int k = 0; k < K_EXP; k++) {
+            fill_q4_K(gw + (size_t)k * FF * (nb_e / 8), FF, E, 400u + (unsigned)k * 13u);
+            fill_q4_K(uw + (size_t)k * FF * (nb_e / 8), FF, E, 500u + (unsigned)k * 17u);
+            fill_q4_K(dw + (size_t)k * E * (nb_ff / 8), E, FF, 600u + (unsigned)k * 29u);
+            dequant_mat_q4_K(gw + (size_t)k * FF * (nb_e / 8), FF, E, gref + (size_t)k * FF * E);
+            dequant_mat_q4_K(uw + (size_t)k * FF * (nb_e / 8), FF, E, uref + (size_t)k * FF * E);
+            dequant_mat_q4_K(dw + (size_t)k * E * (nb_ff / 8), E, FF, dref + (size_t)k * E * FF);
+            repack_q4_K(gw + (size_t)k * FF * (nb_e / 8), nb_e, FF, g_qs + (size_t)k * gu_qs_b, (uint16_t *)((uint8_t *)g_d + (size_t)k * gu_d_b));
+            repack_q4_K(uw + (size_t)k * FF * (nb_e / 8), nb_e, FF, u_qs + (size_t)k * gu_qs_b, (uint16_t *)((uint8_t *)u_d + (size_t)k * gu_d_b));
+            repack_q4_K(dw + (size_t)k * E * (nb_ff / 8), nb_ff, E, d_qs + (size_t)k * dn_qs_b, (uint16_t *)((uint8_t *)d_d + (size_t)k * dn_d_b));
+        }
+
+        CHECK(lfm_gpu_gemv_q_f16_async(g, GT_Q4_K, g_qs, g_d, y_gpu, x_f16, FF, E) == 0);
+        lfm_gpu_sync(g);
+        for (int r = 0; r < FF; r++) {
+            double ref = 0.0, mag = 0.0;
+            for (int i = 0; i < E; i++) {
+                double t = (double)gref[r * E + i] * lf_f16_to_f32(x_f16[i]);
+                ref += t; mag += fabs(t);
+            }
+            CHECK_MSG(fabsf(y_gpu[r] - (float)ref) <= 2e-3f * ((float)mag + 1.0f),
+                      "gemv_q4_1_f16 r=%d gpu=%g ref=%g", r, y_gpu[r], (float)ref);
+        }
+
+        CHECK(lfm_gpu_gemv_grouped_gu_silu_async(g, GT_Q4_K, g_qs, g_d, u_qs, u_d,
+                                                 gu_qs_b, gu_d_b / sizeof(uint16_t), h_f16, x_f16, FF, FF, E, K_EXP) == 0);
+        lfm_gpu_sync(g);
+        for (int k = 0; k < K_EXP; k++) {
+            for (int r = 0; r < FF; r++) {
+                double gv = 0.0, uv = 0.0;
+                for (int i = 0; i < E; i++) {
+                    double xv = lf_f16_to_f32(x_f16[i]);
+                    gv += (double)gref[((size_t)k * FF + r) * E + i] * xv;
+                    uv += (double)uref[((size_t)k * FF + r) * E + i] * xv;
+                }
+                float ref = (float)((gv / (1.0 + exp(-gv))) * uv);
+                float got = lf_f16_to_f32(h_f16[(size_t)k * FF + r]);
+                CHECK_MSG(fabsf(got - ref) <= 5e-3f * (fabsf(ref) + 1.0f),
+                          "gemv_q4_1_grouped_gu_silu k=%d r=%d gpu=%g ref=%g", k, r, got, ref);
+            }
+        }
+
+        CHECK(lfm_gpu_gemv_grouped_down_acc_async(g, GT_Q4_K, d_qs, d_d,
+                                                  dn_qs_b, dn_d_b / sizeof(uint16_t), y_gpu, h_f16, weights, E, FF, FF, K_EXP) == 0);
+        lfm_gpu_sync(g);
+        for (int r = 0; r < E; r++) {
+            double ref = 0.0, mag = 0.0;
+            for (int k = 0; k < K_EXP; k++) {
+                double ev = 0.0;
+                for (int i = 0; i < FF; i++) {
+                    double t = (double)dref[((size_t)k * E + r) * FF + i] * lf_f16_to_f32(h_f16[(size_t)k * FF + i]);
+                    ev += t; mag += fabs(weights[k] * t);
+                }
+                ref += (double)weights[k] * ev;
+            }
+            CHECK_MSG(fabsf(y_gpu[r] - (float)ref) <= 3e-3f * ((float)mag + 1.0f),
+                      "gemv_q4_1_grouped_down_acc r=%d gpu=%g ref=%g", r, y_gpu[r], (float)ref);
+        }
+        lfm_gpu_free_host(g_qs, ig_wg); lfm_gpu_free_host(g_d, ig_dg);
+        lfm_gpu_free_host(u_qs, ig_wu); lfm_gpu_free_host(u_d, ig_du);
+        lfm_gpu_free_host(d_qs, ig_wd); lfm_gpu_free_host(d_d, ig_dd);
+        free(gw); free(uw); free(dw); free(gref); free(uref); free(dref);
+    }
+
+    /* 3. Q8_0 single GEMV + gu_silu (shared expert) */
+    {
+        const size_t qs_b = (size_t)ng_ff * nb_e * 256u, d_b = (size_t)ng_ff * nb_e * 8u * sizeof(uint16_t);
+        uint8_t *g_qs = lfm_gpu_alloc_host(qs_b, 64, &ig_wg);
+        uint16_t *g_d = lfm_gpu_alloc_host(d_b, 64, &ig_dg);
+        uint8_t *u_qs = lfm_gpu_alloc_host(qs_b, 64, &ig_wu);
+        uint16_t *u_d = lfm_gpu_alloc_host(d_b, 64, &ig_du);
+        block_q8_0 *gw = malloc((size_t)FF * nb_e * sizeof(block_q8_0));
+        block_q8_0 *uw = malloc((size_t)FF * nb_e * sizeof(block_q8_0));
+        float *gref = malloc((size_t)FF * E * sizeof(float));
+        float *uref = malloc((size_t)FF * E * sizeof(float));
+        CHECK(g_qs && g_d && u_qs && u_d && gw && uw && gref && uref);
+        for (int r = 0; r < FF; r++) {
+            for (int b = 0; b < nb_e; b++) {
+                float fg[QK], fu[QK];
+                for (int i = 0; i < QK; i++) {
+                    fg[i] = 0.4f * sinf(0.07f * (float)(r * E + b * QK + i));
+                    fu[i] = 0.4f * cosf(0.05f * (float)(r * E + b * QK + i));
+                }
+                quantize_q8_0(fg, &gw[(size_t)r * nb_e + b], QK);
+                quantize_q8_0(fu, &uw[(size_t)r * nb_e + b], QK);
+            }
+        }
+        dequant_row_q8_0(gw, gref, FF * E);
+        dequant_row_q8_0(uw, uref, FF * E);
+        repack_q8_0(gw, nb_e, FF, g_qs, g_d);
+        repack_q8_0(uw, nb_e, FF, u_qs, u_d);
+
+        CHECK(lfm_gpu_gemv_q_f16_async(g, GT_Q8_0, g_qs, g_d, y_gpu, x_f16, FF, E) == 0);
+        lfm_gpu_sync(g);
+        for (int r = 0; r < FF; r++) {
+            double ref = 0.0, mag = 0.0;
+            for (int i = 0; i < E; i++) {
+                double t = (double)gref[r * E + i] * lf_f16_to_f32(x_f16[i]);
+                ref += t; mag += fabs(t);
+            }
+            CHECK_MSG(fabsf(y_gpu[r] - (float)ref) <= 2e-3f * ((float)mag + 1.0f),
+                      "gemv_q8_0_f16 r=%d gpu=%g ref=%g", r, y_gpu[r], (float)ref);
+        }
+
+        CHECK(lfm_gpu_gemv_q8_0_f16_gu_silu_async(g, g_qs, g_d, u_qs, u_d, h_f16, x_f16, FF, E) == 0);
+        lfm_gpu_sync(g);
+        for (int r = 0; r < FF; r++) {
+            double gv = 0.0, uv = 0.0;
+            for (int i = 0; i < E; i++) {
+                double xv = lf_f16_to_f32(x_f16[i]);
+                gv += (double)gref[r * E + i] * xv;
+                uv += (double)uref[r * E + i] * xv;
+            }
+            float ref = (float)((gv / (1.0 + exp(-gv))) * uv);
+            float got = lf_f16_to_f32(h_f16[r]);
+            CHECK_MSG(fabsf(got - ref) <= 5e-3f * (fabsf(ref) + 1.0f),
+                      "gemv_q8_0_f16_gu_silu r=%d gpu=%g ref=%g", r, got, ref);
+        }
+        lfm_gpu_free_host(g_qs, ig_wg); lfm_gpu_free_host(g_d, ig_dg);
+        lfm_gpu_free_host(u_qs, ig_wu); lfm_gpu_free_host(u_d, ig_du);
+        free(gw); free(uw); free(gref); free(uref);
+    }
+
+    lfm_gpu_free_host(x_f16, ig_a); lfm_gpu_free_host(h_f16, ig_h);
+    lfm_gpu_free_host(y_gpu, ig_y); lfm_gpu_free_host(weights, ig_w);
+    lfm_gpu_free(g);
+    printf("  gpu_gemv (iq4_nl, q4_1, q8_0, grouped gu_silu + down_acc): OK\n");
+#endif
+}
+
 int main(void) {
     test_ffn_fused(); test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
     test_small_batch_q4();
@@ -2881,6 +3127,7 @@ int main(void) {
     test_nvfp4_kernels();
     test_bf16_kernels();
     test_iq4_xs_kernels(); test_q4_K_kernels();
+    test_gpu_gemv_kernels();
     test_q6k(); test_q6k_dot(); test_dot_f32(); test_pool();
     test_ptq1_0(); test_ptq1_0_repack();
     DONE("test_quant");

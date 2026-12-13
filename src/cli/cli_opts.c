@@ -400,6 +400,7 @@ static const cli_opt_def g_cli_opts[] = {
     { "gpu",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_GPU, NULL, "Enable Intel Level Zero XMX GPU acceleration (default: --gpu)" },
     { "gpu-min-n",        NULL,{NULL, NULL},            OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_GPU_MIN_N, "N", "Minimum batch for auto GPU dispatch (CLI > LFMX_GPU_MIN_N > 4)" },
     { "gpu-head",         NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, gpu_head), 0, NULL, "Use experimental GPU output head (default: --no-gpu-head)" },
+    { "gpu-tg",           NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, gpu_tg), 0, NULL, "Use GPU n=1 MoE GEMV offload (default: --no-gpu-tg)" },
     { "repack-exps",      NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR | OPT_F_OPT_ARG, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, 0, CUST_REPACK_EXPS, "auto|off|core|all", "Pre-repack MoE expert weights into RAM/USM (default: auto)" },
     { "kv-f16",           NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, kv_f16), 0, NULL, "Store attention KV cache in FP16 (default: --kv-f16)" },
     { "fp16",             NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS, SEC_ENGINE, offsetof(lfm_cli_opts, fp16), 0, NULL, "Use unquantized float activations instead of Q8 (default: --no-fp16)" },
@@ -609,7 +610,7 @@ int parse_opts_from(int start_idx, int argc, char **argv, lfm_cli_opts *o) {
     *o = (lfm_cli_opts){
         .threads = 0, .ctx = -1, .n_predict = 32, .has_n = 0, .min_think = 0, .header = 1,
         .batch = 0, .pp = 128, .tg = 32, .reps = 3, .topk = -1, .pin = 1,
-        .gpu = -1, .gpu_min_n = 0, .gpu_head = 0, .repack_exps = LFM_REPACK_EXPS_AUTO,
+        .gpu = -1, .gpu_min_n = 0, .gpu_head = 0, .gpu_tg = -1, .repack_exps = LFM_REPACK_EXPS_AUTO,
         .think = 1, .think_budget = -1, .think_effort = NULL, .raw = 0, .verbose = 0,
         .fp16 = 0, .act_f16 = -1, .act_f32 = -1, .kv_f16 = -1,
         .has_temp = 0, .temp = -1.0f, .topp = -1.0f, .minp = -1.0f,

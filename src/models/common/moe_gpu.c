@@ -12,7 +12,7 @@ int lfm_moe_gpu_ensure_stage(lfm_engine *e) {
     return (e->moe_stage && e->moe_stage_is_gpu) ? 0 : -1;
 }
 
-static void moe_exp_rp_sizes(int type, int in_dim, int out_dim, size_t *qs_b, size_t *d_b) {
+void lfm_moe_exp_rp_sizes(int type, int in_dim, int out_dim, size_t *qs_b, size_t *d_b) {
     const size_t ng = (size_t)((out_dim + 7) / 8);
     const size_t nb = (size_t)(in_dim / QK);
     switch (type) {
@@ -24,7 +24,7 @@ static void moe_exp_rp_sizes(int type, int in_dim, int out_dim, size_t *qs_b, si
     }
 }
 
-static void moe_repack_expert(int type, const uint8_t *src, int in_dim, int out_dim, uint8_t *qs, uint16_t *d) {
+void lfm_moe_repack_expert(int type, const uint8_t *src, int in_dim, int out_dim, uint8_t *qs, uint16_t *d) {
     const int nb = in_dim / QK;
     switch (type) {
     case GT_Q8_0:   repack_q8_0((const block_q8_0 *)src, nb, out_dim, qs, d);     break;
@@ -147,8 +147,8 @@ static void moe_stage_worker(void *c, int tid, int nth) {
                 uint16_t *dn_d  = (uint16_t *)(dn_qs + j->d_qs_b);
                 const uint8_t *gu_src = (const uint8_t *)cfg->gate_up->w + (size_t)exp_id * cfg->gate_up->expert_bytes;
                 const uint8_t *dn_src = (const uint8_t *)cfg->down_exp->w + (size_t)exp_id * cfg->down_exp->expert_bytes;
-                moe_repack_expert(cfg->gate_up->type, gu_src, j->n_embd, 2 * j->n_ff_exp, gu_qs, gu_d);
-                moe_repack_expert(cfg->down_exp->type, dn_src, j->n_ff_exp, j->n_embd, dn_qs, dn_d);
+                lfm_moe_repack_expert(cfg->gate_up->type, gu_src, j->n_embd, 2 * j->n_ff_exp, gu_qs, gu_d);
+                lfm_moe_repack_expert(cfg->down_exp->type, dn_src, j->n_ff_exp, j->n_embd, dn_qs, dn_d);
                 j->qm_g[bi] = (qmat){ NULL, gu_qs, gu_d, NULL, j->n_embd, 2 * j->n_ff_exp, cfg->gate_up->type, NULL, 0 };
                 j->qm_d[bi] = (qmat){ NULL, dn_qs, dn_d, NULL, j->n_ff_exp, j->n_embd, cfg->down_exp->type, NULL, 0 };
             } else {
@@ -161,9 +161,9 @@ static void moe_stage_worker(void *c, int tid, int nth) {
                 const uint8_t *g_src = (const uint8_t *)cfg->gate_exp->w + (size_t)exp_id * cfg->gate_exp->expert_bytes;
                 const uint8_t *u_src = (const uint8_t *)cfg->up_exp->w + (size_t)exp_id * cfg->up_exp->expert_bytes;
                 const uint8_t *d_src = (const uint8_t *)cfg->down_exp->w + (size_t)exp_id * cfg->down_exp->expert_bytes;
-                moe_repack_expert(cfg->gate_exp->type, g_src, j->n_embd, j->n_ff_exp, g_qs, g_d);
-                moe_repack_expert(cfg->up_exp->type, u_src, j->n_embd, j->n_ff_exp, u_qs, u_d);
-                moe_repack_expert(cfg->down_exp->type, d_src, j->n_ff_exp, j->n_embd, d_qs, d_d);
+                lfm_moe_repack_expert(cfg->gate_exp->type, g_src, j->n_embd, j->n_ff_exp, g_qs, g_d);
+                lfm_moe_repack_expert(cfg->up_exp->type, u_src, j->n_embd, j->n_ff_exp, u_qs, u_d);
+                lfm_moe_repack_expert(cfg->down_exp->type, d_src, j->n_ff_exp, j->n_embd, d_qs, d_d);
                 j->qm_g[bi] = (qmat){ NULL, g_qs, g_d, NULL, j->n_embd, j->n_ff_exp, cfg->gate_exp->type, NULL, 0 };
                 j->qm_u[bi] = (qmat){ NULL, u_qs, u_d, NULL, j->n_embd, j->n_ff_exp, cfg->up_exp->type, NULL, 0 };
                 j->qm_d[bi] = (qmat){ NULL, d_qs, d_d, NULL, j->n_ff_exp, j->n_embd, cfg->down_exp->type, NULL, 0 };
@@ -329,12 +329,12 @@ int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe
 
     size_t g_qs_b = 0, g_d_b = 0, u_qs_b = 0, u_d_b = 0, d_qs_b = 0, d_d_b = 0;
     if (cfg->fused_gu) {
-        moe_exp_rp_sizes(cfg->gate_up->type, E, 2 * FF, &g_qs_b, &g_d_b);
+        lfm_moe_exp_rp_sizes(cfg->gate_up->type, E, 2 * FF, &g_qs_b, &g_d_b);
     } else {
-        moe_exp_rp_sizes(cfg->gate_exp->type, E, FF, &g_qs_b, &g_d_b);
-        moe_exp_rp_sizes(cfg->up_exp->type, E, FF, &u_qs_b, &u_d_b);
+        lfm_moe_exp_rp_sizes(cfg->gate_exp->type, E, FF, &g_qs_b, &g_d_b);
+        lfm_moe_exp_rp_sizes(cfg->up_exp->type, E, FF, &u_qs_b, &u_d_b);
     }
-    moe_exp_rp_sizes(cfg->down_exp->type, FF, E, &d_qs_b, &d_d_b);
+    lfm_moe_exp_rp_sizes(cfg->down_exp->type, FF, E, &d_qs_b, &d_d_b);
     const int use_pre_rp = cfg->allow_pre_rp && cfg->fused_gu &&
                            cfg->gate_up->rp_qs && cfg->gate_up->rp_d && cfg->down_exp->rp_qs && cfg->down_exp->rp_d && e->model->exp_rp_is_gpu;
     size_t exp_stride = (g_qs_b + g_d_b + u_qs_b + u_d_b + d_qs_b + d_d_b + 63u) & ~(size_t)63u;

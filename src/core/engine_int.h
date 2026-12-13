@@ -13,6 +13,7 @@ struct lfm_engine {
     int mtp_fused_ffn;         /* experimental CPU assistant fusion, opt-in */
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
     int gpu_head;             /* opt-in GPU output head */
+    int gpu_tg;               /* opt-in GPU n=1 MoE GEMV */
     int gpu_f16_ok;           /* single-init from LFMX_GPU_F16 & model types */
     int gpu_events;           /* single-init from LFMX_GPU_EVENTS */
     int qwen4_shared_fusion;  /* single-init from LFMX_QWEN4_SHARED_FUSION */
@@ -273,6 +274,7 @@ int  run_q4_shexp_gpu(lfm_fwd_ctx *f, const float *cur, float *out,
                       float *sh_g, float *sh_u, float *sh_out,
                       int ha_ready, int sync);
 int  qwen4_moe_gpu(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
+int  qwen4_moe_gpu_tg(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
 
 #define FNV_BASIS 0xcbf29ce484222325ull
 #define FNV_PRIME 0x100000001b3ull

@@ -832,5 +832,104 @@ int lfm_gpu_vis_merge_norm_f16(lfm_gpu *g, const float *x, const float *norm_w, 
     ZE_LAUNCH_B(g, krn, (uint32_t)((size_t)hp * wp), 1, 1);
 }
 
+static inline int gemv_is_iq4(int qtype) {
+    return qtype == GT_IQ4_NL || qtype == GT_IQ4_XS;
+}
+
+static inline int gemv_is_q4_1(int qtype) {
+    return qtype == GT_Q4_1 || qtype == GT_Q4_K;
+}
+
+int lfm_gpu_gemv_grouped_gu_silu_async(lfm_gpu *g, int qtype,
+                                       const void *g_wqs, const void *g_wd,
+                                       const void *u_wqs, const void *u_wd,
+                                       uint64_t wqs_stride, uint64_t wd_stride,
+                                       void *h_out, const void *x_f16,
+                                       int out_rows, int ldy, int in_dim, int n_exp_used) {
+    if (!g || out_rows < 1 || in_dim < QK || (in_dim % QK) != 0 || n_exp_used < 1) return -1;
+    ze_kernel_handle_t krn = gemv_is_iq4(qtype) ? g->krn_gemv_iq4_nl_f16_grouped_gu_silu
+                           : gemv_is_q4_1(qtype) ? g->krn_gemv_q4_1_f16_grouped_gu_silu : NULL;
+    if (!krn) return -1;
+    int32_t orow = out_rows, ldyv = ldy, nb = in_dim / QK;
+    ZE_PTR(krn, 0, g_wqs);
+    ZE_PTR(krn, 1, g_wd);
+    ZE_PTR(krn, 2, u_wqs);
+    ZE_PTR(krn, 3, u_wd);
+    ZE_PTR(krn, 4, h_out);
+    ZE_PTR(krn, 5, x_f16);
+    ZE_ARG(krn, 6, wqs_stride);
+    ZE_ARG(krn, 7, wd_stride);
+    ZE_ARG(krn, 8, orow);
+    ZE_ARG(krn, 9, ldyv);
+    ZE_ARG(krn, 10, nb);
+    ZE_LAUNCH(g, krn, (uint32_t)((out_rows + 7) / 8), (uint32_t)n_exp_used, 1);
+    return 0;
+}
+
+int lfm_gpu_gemv_grouped_down_acc_async(lfm_gpu *g, int qtype,
+                                        const void *d_wqs, const void *d_wd,
+                                        uint64_t wqs_stride, uint64_t wd_stride,
+                                        float *out, const void *h_in, const float *weights,
+                                        int out_rows, int ld_in, int in_dim, int n_exp_used) {
+    if (!g || out_rows < 1 || in_dim < QK || (in_dim % QK) != 0 || n_exp_used < 1) return -1;
+    ze_kernel_handle_t krn = gemv_is_iq4(qtype) ? g->krn_gemv_iq4_nl_f16_grouped_down_acc
+                           : gemv_is_q4_1(qtype) ? g->krn_gemv_q4_1_f16_grouped_down_acc : NULL;
+    if (!krn) return -1;
+    int32_t orow = out_rows, ldi = ld_in, nb = in_dim / QK, nexp = n_exp_used;
+    ZE_PTR(krn, 0, d_wqs);
+    ZE_PTR(krn, 1, d_wd);
+    ZE_PTR(krn, 2, out);
+    ZE_PTR(krn, 3, h_in);
+    ZE_PTR(krn, 4, weights);
+    ZE_ARG(krn, 5, wqs_stride);
+    ZE_ARG(krn, 6, wd_stride);
+    ZE_ARG(krn, 7, orow);
+    ZE_ARG(krn, 8, ldi);
+    ZE_ARG(krn, 9, nb);
+    ZE_ARG(krn, 10, nexp);
+    ZE_LAUNCH(g, krn, (uint32_t)((out_rows + 7) / 8), 1, 1);
+    return 0;
+}
+
+int lfm_gpu_gemv_q_f16_async(lfm_gpu *g, int qtype,
+                             const void *wqs, const void *wd,
+                             float *out, const void *x_f16,
+                             int out_rows, int in_dim) {
+    if (!g || out_rows < 1 || in_dim < QK || (in_dim % QK) != 0) return -1;
+    ze_kernel_handle_t krn = gemv_is_iq4(qtype) ? g->krn_gemv_iq4_nl_f16
+                           : gemv_is_q4_1(qtype) ? g->krn_gemv_q4_1_f16
+                           : (qtype == GT_Q8_0)  ? g->krn_gemv_q8_0_f16 : NULL;
+    if (!krn) return -1;
+    int32_t orow = out_rows, nb = in_dim / QK;
+    ZE_PTR(krn, 0, wqs);
+    ZE_PTR(krn, 1, wd);
+    ZE_PTR(krn, 2, out);
+    ZE_PTR(krn, 3, x_f16);
+    ZE_ARG(krn, 4, orow);
+    ZE_ARG(krn, 5, nb);
+    ZE_LAUNCH(g, krn, (uint32_t)((out_rows + 7) / 8), 1, 1);
+    return 0;
+}
+
+int lfm_gpu_gemv_q8_0_f16_gu_silu_async(lfm_gpu *g,
+                                        const void *g_wqs, const void *g_wd,
+                                        const void *u_wqs, const void *u_wd,
+                                        void *h_out, const void *x_f16,
+                                        int out_rows, int in_dim) {
+    if (!g || !g->krn_gemv_q8_0_f16_gu_silu || out_rows < 1 || in_dim < QK || (in_dim % QK) != 0)
+        return -1;
+    ze_kernel_handle_t krn = g->krn_gemv_q8_0_f16_gu_silu;
+    int32_t orow = out_rows, nb = in_dim / QK;
+    ZE_PTR(krn, 0, g_wqs);
+    ZE_PTR(krn, 1, g_wd);
+    ZE_PTR(krn, 2, u_wqs);
+    ZE_PTR(krn, 3, u_wd);
+    ZE_PTR(krn, 4, h_out);
+    ZE_PTR(krn, 5, x_f16);
+    ZE_ARG(krn, 6, orow);
+    ZE_ARG(krn, 7, nb);
+    ZE_LAUNCH(g, krn, (uint32_t)((out_rows + 7) / 8), 1, 1);
+    return 0;
+}
 
 #endif /* LFMX_HAVE_GPU */
