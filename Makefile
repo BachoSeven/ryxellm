@@ -2,7 +2,8 @@ CC      ?= gcc
 # -ffp-contract=off: fma only where written explicitly (fmaf / intrinsics), so results are reproducible
 CFLAGS  ?= -O3 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread
 LDLIBS  = -lm -pthread -lreadline -ldl
-GPU     ?= auto
+GPU        ?= auto
+GPU_DEVICE ?= 0x7d51
 HAVE_GPU_SDK := $(shell command -v ocloc >/dev/null 2>&1 && test -f /usr/include/level_zero/ze_api.h && echo 1 || echo 0)
 ifeq ($(GPU),1)
   USE_GPU := 1
@@ -23,12 +24,17 @@ all: bin/lfmolith tools/mkgguf
 
 ifeq ($(USE_GPU),1)
 LDLIBS  += -lze_loader
-build/gpu.spv: src/gpu.cl
+CL_SRCS = $(wildcard src/cl/*.cl)
+build/gpu_base.spv: $(CL_SRCS)
 	@mkdir -p build
-	ocloc compile -file src/gpu.cl -device 0x7d51 -spv_only -options "-cl-std=CL2.0" -out_dir build -output gpu -output_no_suffix >/dev/null
+	ocloc compile -file src/cl/gpu_base.cl -device xe-lp -spv_only -options "-cl-std=CL2.0 -I src/cl" -out_dir build -output gpu_base -output_no_suffix >/dev/null
 
-build/gpu_spv.h: build/gpu.spv
-	python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"w").write("static const unsigned char lfm_gpu_spv[] = {" + ",".join(str(b) for b in d) + "};\n")' $< $@
+build/gpu_xmx.spv: $(CL_SRCS)
+	@mkdir -p build
+	ocloc compile -file src/cl/gpu_xmx.cl -device $(GPU_DEVICE) -spv_only -options "-cl-std=CL2.0 -I src/cl" -out_dir build -output gpu_xmx -output_no_suffix >/dev/null
+
+build/gpu_spv.h: build/gpu_base.spv build/gpu_xmx.spv
+	python3 -c 'import sys; out=open(sys.argv[3],"w"); [out.write("static const unsigned char " + n + "[] = {" + ",".join(str(b) for b in open(p,"rb").read()) + "};\n") for n,p in [("lfm_gpu_base_spv",sys.argv[1]),("lfm_gpu_xmx_spv",sys.argv[2])]]' build/gpu_base.spv build/gpu_xmx.spv $@
 
 build/gpu.o: src/gpu.c build/gpu_spv.h $(wildcard src/*.h)
 	@mkdir -p build

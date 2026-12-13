@@ -43,3 +43,4 @@ bench/bench_ptq
 
 bench/bench_bonsai_mtp
 bench/bench_vision
+bench/bench_gate_up
