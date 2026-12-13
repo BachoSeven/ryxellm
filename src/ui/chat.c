@@ -315,7 +315,14 @@ static void chat_prefill_system_prompt(lfm_session *s, lfm_tok *tk, const lfm_cl
                 int rem = n_pre - hit;
                 chat_load_sys_state sys_prog = { lb, 0, 0, (rem + sb - 1) / sb };
                 lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
-                lfm_forward(s, pre_ids + hit, rem, NULL);
+                int split = cs->kv_cache ? lfm_kv_cache_split_hint(cs->kv_cache, s, pre_ids, n_pre, hit) : 0;
+                if (split > hit && split < n_pre) {
+                    lfm_forward(s, pre_ids + hit, split - hit, NULL);
+                    lfm_kv_cache_save_tok(cs->kv_cache, s, tk, pre_ids, split);
+                    lfm_forward(s, pre_ids + split, n_pre - split, NULL);
+                } else {
+                    lfm_forward(s, pre_ids + hit, rem, NULL);
+                }
                 lfm_session_set_layer_cb(s, NULL, NULL);
                 if (cs->kv_cache) lfm_kv_cache_save_tok(cs->kv_cache, s, tk, pre_ids, n_pre);
             } else {
@@ -362,7 +369,14 @@ static void chat_prefill_system_prompt(lfm_session *s, lfm_tok *tk, const lfm_cl
             int rem = n_sys - hit;
             chat_load_sys_state sys_prog = { lb, 0, 0, (rem + sb - 1) / sb };
             lfm_session_set_layer_cb(s, chat_load_sys_cb, &sys_prog);
-            lfm_forward(s, sys_ids + hit, rem, NULL);
+            int split = cs->kv_cache ? lfm_kv_cache_split_hint(cs->kv_cache, s, sys_ids, n_sys, hit) : 0;
+            if (split > hit && split < n_sys) {
+                lfm_forward(s, sys_ids + hit, split - hit, NULL);
+                lfm_kv_cache_save_tok(cs->kv_cache, s, tk, sys_ids, split);
+                lfm_forward(s, sys_ids + split, n_sys - split, NULL);
+            } else {
+                lfm_forward(s, sys_ids + hit, rem, NULL);
+            }
             lfm_session_set_layer_cb(s, NULL, NULL);
             if (cs->kv_cache) lfm_kv_cache_save_tok(cs->kv_cache, s, tk, sys_ids, n_sys);
         } else {

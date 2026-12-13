@@ -131,6 +131,16 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
 
     lfm_sampler_accept_many(sp, ids, n_ids);
 
+    if (srv->disk_cache && start_off < n_ids - 1) {
+        int split = lfm_kv_cache_split_hint(srv->disk_cache, srv->session, ids, n_ids - 1, start_off);
+        if (split > start_off && split < n_ids - 1 && split != prefix_tok_len) {
+            int rcs = forward_range_chunked(srv, ids, start_off, split, NULL, req_id, t0, n_ids, start_off);
+            if (rcs != 0) return rcs;
+            lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, split);
+            start_off = split;
+        }
+    }
+
     if (prefix_tok_len > start_off && prefix_tok_len < n_ids) {
         int rc0 = forward_range_chunked(srv, ids, start_off, prefix_tok_len, NULL,
                                         req_id, t0, n_ids, start_off);

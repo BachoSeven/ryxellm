@@ -735,7 +735,15 @@ static int cmd_run(lfm_model *m, const lfm_cli_opts *o) {
             }
         }
         if (disk_cache && n > 1 && start_off < n - 1) {
-            rc = lfm_forward(s, ids + start_off, (n - 1) - start_off, NULL);
+            int split = lfm_kv_cache_split_hint(disk_cache, s, ids, n - 1, start_off);
+            if (split > start_off && split < n - 1) {
+                rc = lfm_forward(s, ids + start_off, split - start_off, NULL);
+                if (rc == 0) {
+                    lfm_kv_cache_save_tok(disk_cache, s, tk, ids, split);
+                    start_off = split;
+                }
+            }
+            if (rc == 0) rc = lfm_forward(s, ids + start_off, (n - 1) - start_off, NULL);
             if (rc == 0) lfm_kv_cache_save_tok(disk_cache, s, tk, ids, n - 1);
             if (rc == 0) rc = lfm_forward(s, ids + (n - 1), 1, lg);
         } else {

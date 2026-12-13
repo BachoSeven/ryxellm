@@ -3,6 +3,8 @@ INC_FLAGS = -Isrc -Isrc/core -Isrc/models -Isrc/models/common -Isrc/gpu -Isrc/vi
 # -ffp-contract=off: fma only where written explicitly (fmaf / intrinsics), so results are reproducible
 CFLAGS  ?= -O3 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread
 CFLAGS  += $(INC_FLAGS)
+KV_HASH_DEPS = src/core/kv_tq4.h src/core/kv_tq4.c src/core/kv_cache.h src/core/kv_cache.c src/core/session.c src/core/ops_attn.c
+KV_CODE_HASH := $(shell sha256sum $(KV_HASH_DEPS) 2>/dev/null | sha256sum | cut -c1-16)
 LDLIBS  = -lm -pthread -lreadline -ldl
 GPU        ?= auto
 GPU_DEVICE ?= 0x7d51
@@ -72,6 +74,9 @@ build/gpu/%.o: src/gpu/%.c $(GEN_GPU_STUBS) $(ALL_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
 endif
+
+build/core/kv_cache.o: $(KV_HASH_DEPS)
+build/core/kv_cache.o: CFLAGS += -DLFMX_KV_CODE_HASH=0x$(if $(KV_CODE_HASH),$(KV_CODE_HASH),0)ULL
 
 build/%.o: src/%.c $(ALL_HDRS)
 	@mkdir -p $(dir $@)

@@ -265,6 +265,155 @@ static void test_qwen4_tq4_mtp_and_list_clear(const char *q4_path, const char *c
     lfm_model_close(&m);
 }
 
+static void test_radix_split_and_code_hash_invalidation(const char *lfm_path, const char *q4_path,
+                                                        const char *cache_dir) {
+    char err[256];
+    /* 1. Verify stale manifest / wrong KV code hash auto-purges nodes on disk */
+    lfm_model m;
+    CHECK_MSG(lfm_model_open(&m, lfm_path, err, sizeof(err)) == 0, "open lfm: %s", err);
+    lfm_engine_cfg cfg = lfm_engine_cfg_default();
+    cfg.nthreads = 2; cfg.gpu_mode = 0;
+    lfm_engine *e = lfm_engine_create(&m, &cfg);
+    CHECK(e != NULL);
+    lfm_session *s = lfm_session_new(e, 256);
+    CHECK(s != NULL);
+    lfm_kv_cache *c = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s), cache_dir, 64ULL * 1024ULL * 1024ULL);
+    CHECK(c != NULL);
+    CHECK(lfm_kv_cache_code_hash() != 0);
+
+    int V = m.cfg.n_vocab;
+    int32_t branch_a[100], branch_b[100];
+    for (int i = 0; i < 100; i++) branch_a[i] = (i * 7 + 5) % V;
+    memcpy(branch_b, branch_a, sizeof(branch_b));
+    /* Diverge at token 48 (> LFM ShortConv min_split = 32) */
+    for (int i = 48; i < 100; i++) branch_b[i] = (i * 13 + 11) % V;
+
+    float *lg_ref = malloc((size_t)V * sizeof(float));
+    float *lg_a   = malloc((size_t)V * sizeof(float));
+    float *lg_b   = malloc((size_t)V * sizeof(float));
+    CHECK(lg_ref && lg_a && lg_b);
+
+    /* Save [0..80) then child [80..100) on branch A */
+    CHECK(lfm_forward(s, branch_a, 80, NULL) == 0);
+    CHECK(lfm_kv_cache_save(c, s, branch_a, 80) == 0);
+    CHECK(lfm_forward(s, branch_a + 80, 20, lg_ref) == 0);
+    CHECK(lfm_kv_cache_save(c, s, branch_a, 100) == 0);
+
+    /* Branch B arrives: split_hint should pinpoint exact divergence at 48 */
+    lfm_session_reset(s);
+    CHECK(lfm_kv_cache_restore(c, s, branch_b, 90) == 0);
+    int split = lfm_kv_cache_split_hint(c, s, branch_b, 90, 0);
+    CHECK_MSG(split == 48, "expected split_hint=48, got %d", split);
+    CHECK(lfm_forward(s, branch_b, split, NULL) == 0);
+    CHECK(lfm_kv_cache_save(c, s, branch_b, split) == 0);
+    CHECK(lfm_forward(s, branch_b + split, 90 - split, lg_b) == 0);
+    CHECK(lfm_kv_cache_save(c, s, branch_b, 90) == 0);
+
+    /* Verify trie now has 4 non-overlapping nodes: [0..48), [48..80), [80..100), [48..90) */
+    lfm_kv_cache_entry_info *ents = NULL;
+    uint32_t cnt = 0; uint64_t tb = 0;
+    CHECK(lfm_kv_cache_list(cache_dir, &ents, &cnt, &tb) == 0);
+    CHECK_MSG(cnt == 4, "expected 4 radix nodes after split, got %u", cnt);
+    int found_root48 = 0, found_a_mid = 0, found_a_leaf = 0, found_b_leaf = 0;
+    uint64_t hash48 = 0, hash80 = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (ents[i].pos_start == 0 && ents[i].pos_end == 48 && ents[i].parent_hash == 0) {
+            found_root48 = 1; hash48 = ents[i].node_hash;
+        }
+    }
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (ents[i].pos_start == 48 && ents[i].pos_end == 80 && ents[i].parent_hash == hash48) {
+            found_a_mid = 1; hash80 = ents[i].node_hash;
+        }
+        if (ents[i].pos_start == 48 && ents[i].pos_end == 90 && ents[i].parent_hash == hash48) {
+            found_b_leaf = 1;
+        }
+    }
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (ents[i].pos_start == 80 && ents[i].pos_end == 100 && ents[i].parent_hash == hash80)
+            found_a_leaf = 1;
+    }
+    CHECK(found_root48 && found_a_mid && found_a_leaf && found_b_leaf);
+    free(ents);
+
+    /* Restore branch A full chain [0..48)->[48..80)->[80..100) and verify exact logits on token 100 */
+    lfm_session_reset(s);
+    CHECK(lfm_kv_cache_restore(c, s, branch_a, 100) == 100);
+    int32_t next_tok = 7 % V;
+    CHECK(lfm_forward(s, &next_tok, 1, lg_a) == 0);
+    lfm_session_reset(s);
+    CHECK(lfm_forward(s, branch_a, 100, NULL) == 0);
+    CHECK(lfm_forward(s, &next_tok, 1, lg_ref) == 0);
+    for (int i = 0; i < V; i++)
+        CHECK_MSG(fabsf(lg_a[i] - lg_ref[i]) < 1e-4f, "post-split branch A logit mismatch at %d", i);
+
+    /* Verify stale index.bin with wrong code hash auto-purges nodes */
+    char idx_path[512];
+    snprintf(idx_path, sizeof(idx_path), "%s/index.bin", cache_dir);
+    FILE *fp = fopen(idx_path, "r+b");
+    CHECK(fp != NULL);
+    uint64_t bad_hash = lfm_kv_cache_code_hash() ^ 0xdeadbeefULL;
+    CHECK(fseek(fp, 24, SEEK_SET) == 0);
+    CHECK(fwrite(&bad_hash, sizeof(bad_hash), 1, fp) == 1);
+    fclose(fp);
+    CHECK(lfm_kv_cache_list(cache_dir, &ents, &cnt, &tb) == 0);
+    CHECK_MSG(cnt == 0 && tb == 0, "stale code hash should auto-purge cache (got cnt=%u)", cnt);
+    free(ents);
+
+    /* 2. Zero-recompute radix split directly inside restore() for pure-attention (1 SWA + 1 global, 0 recurrent state) */
+    lfm_model mg;
+    CHECK_MSG(lfm_model_open(&mg, lfm_path, err, sizeof(err)) == 0, "open lfm for attn-only: %s", err);
+    int attn_l = -1;
+    for (int l = 0; l < mg.cfg.n_layer; l++) {
+        if (mg.cfg.kind[l] == L_ATTN) { attn_l = l; break; }
+    }
+    CHECK(attn_l >= 0);
+    mg.layer[0] = mg.layer[attn_l];
+    mg.layer[1] = mg.layer[attn_l];
+    mg.cfg.n_layer = 2;
+    mg.cfg.kind[0] = L_ATTN; mg.cfg.window[0] = 64;
+    mg.cfg.kind[1] = L_ATTN; mg.cfg.window[1] = 0;
+    mg.cfg.conv_k = 0;
+    lfm_engine *eg = lfm_engine_create(&mg, &cfg);
+    CHECK(eg != NULL);
+    lfm_session *sg = lfm_session_new(eg, 128);
+    CHECK(sg != NULL);
+    lfm_kv_cache *cg = lfm_kv_cache_open(&mg, lfm_session_kv_fmt(sg), cache_dir, 64ULL * 1024ULL * 1024ULL);
+    CHECK(cg != NULL);
+
+    int Vg = mg.cfg.n_vocab;
+    int32_t ga[48], gb[40];
+    for (int i = 0; i < 48; i++) ga[i] = (i * 5 + 3) % Vg;
+    memcpy(gb, ga, 20 * sizeof(int32_t));
+    for (int i = 20; i < 40; i++) gb[i] = (i * 9 + 1) % Vg;
+    float *lgg_ref = malloc((size_t)Vg * sizeof(float));
+    float *lgg_hit = malloc((size_t)Vg * sizeof(float));
+    CHECK(lgg_ref && lgg_hit);
+
+    CHECK(lfm_forward(sg, ga, 48, NULL) == 0);
+    CHECK(lfm_kv_cache_save(cg, sg, ga, 48) == 0);
+
+    /* Restore gb[0..40): pure-attention auto-splits [0..48) at 20 with ZERO recompute! */
+    lfm_session_reset(sg);
+    int ghit = lfm_kv_cache_restore(cg, sg, gb, 40);
+    CHECK_MSG(ghit == 20, "expected pure-attn zero-recompute split hit=20, got %d", ghit);
+    CHECK(lfm_forward(sg, gb + 20, 20, lgg_hit) == 0);
+    lfm_session_reset(sg);
+    CHECK(lfm_forward(sg, gb, 40, lgg_ref) == 0);
+    for (int i = 0; i < Vg; i++)
+        CHECK_MSG(fabsf(lgg_hit[i] - lgg_ref[i]) < 1e-4f, "attn-only split logit mismatch at %d", i);
+
+    free(lgg_ref); free(lgg_hit);
+    lfm_kv_cache_close(cg); lfm_session_free(sg); lfm_engine_free(eg);
+    /* Restore original layers[0..1] pointer metadata? lfm_model_close only frees model-owned arrays, not layer clones. */
+    mg.cfg.n_layer = 0;
+    lfm_model_close(&mg);
+    (void)q4_path;
+
+    free(lg_ref); free(lg_a); free(lg_b);
+    lfm_kv_cache_close(c); lfm_session_free(s); lfm_engine_free(e); lfm_model_close(&m);
+}
+
 int main(void) {
     mkdir("build", 0777);
     test_parse_size();
@@ -296,6 +445,9 @@ int main(void) {
 
     rm_rf_cache(cache_dir);
     test_qwen4_tq4_mtp_and_list_clear(q4_path, cache_dir);
+
+    rm_rf_cache(cache_dir);
+    test_radix_split_and_code_hash_invalidation(lfm_path, q4_path, cache_dir);
 
     rm_rf_cache(cache_dir);
     remove(lfm_path);

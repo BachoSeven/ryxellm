@@ -38,6 +38,9 @@ int lfm_kv_cache_default_dir(char *out, size_t cap);
 /* Compute collision-resistant 64-bit model fingerprint from GGUF + architectural config. */
 uint64_t lfm_kv_cache_model_fingerprint(const lfm_model *model);
 
+/* Compile-time 64-bit fingerprint of KV/attention/TQ4 code; mismatches auto-purge stale cache. */
+uint64_t lfm_kv_cache_code_hash(void);
+
 /* Open/attach to a global KV cache directory. Returns NULL if max_bytes == 0 or on error. */
 lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
                                 const char *dir_override, uint64_t max_bytes);
@@ -45,9 +48,16 @@ lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
 void lfm_kv_cache_close(lfm_kv_cache *cache);
 
 /* Walk the prefix trie from token 0 and restore the deepest exact-matching prefix into session.
+ * For attention-only models, may also radix-split a partially matching node with zero recompute.
  * Returns matched_pos (0 if no prefix hit, < 0 on error). */
 int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
                          const int32_t *tokens, int n_tokens);
+
+/* After restore returned matched_pos < n_tokens, inspect sibling child nodes under matched_pos
+ * for a shared prefix worth radix-splitting during prefill. Returns split_pos (matched_pos < split_pos < n_tokens)
+ * if the caller should prefill up to split_pos and save first, or 0 if no split is worthwhile. */
+int lfm_kv_cache_split_hint(lfm_kv_cache *cache, const lfm_session *session,
+                            const int32_t *tokens, int n_tokens, int matched_pos);
 
 /* Save the current session prefix tokens[0..n_tokens) (must equal lfm_session_pos(session)),
  * creating a child node from the deepest already-cached prefix and enforcing global LRU cap.

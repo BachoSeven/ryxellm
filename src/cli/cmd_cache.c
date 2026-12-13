@@ -354,7 +354,8 @@ int cmd_cache(int argc, char **argv) {
     int filled = (int)((pct / 100.0) * bar_w + 0.5);
     if (filled > bar_w) filled = bar_w;
 
-    printf("%sKV Cache%s  %s%s%s\n", pal.accent, pal.reset, pal.dim, dir, pal.reset);
+    printf("%sKV Cache%s  %s%s  (code:%08llx)%s\n", pal.accent, pal.reset, pal.dim, dir,
+           (unsigned long long)(lfm_kv_cache_code_hash() & 0xffffffffULL), pal.reset);
     printf("  %s", pal.bar_fill);
     for (int i = 0; i < filled; i++) fputs("\xE2\x96\x88", stdout); /* █ */
     printf("%s", pal.bar_empty);

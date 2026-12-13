@@ -277,7 +277,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full execution pipeline and archi
 | `src/cli/` | CLI entrypoint (`main.c`), declarative option/help table (`cli_opts.c`), KV cache inspector (`cmd_cache.c`), benchmarks & debug harnesses (`cmd_bench.c`) |
 | `src/vendor/` | Vendored single-header libraries (`stb_ds.h`, `stb_image.h`, `json.h`) |
 | `tools/` | Kernel/stub codegen (`gen_cl.py`, `gen_gpu_stubs.py`), benchmark/plot scripts (`bench_compare.py`, `plot_tps.py`), and `llama.cpp` SYCL oracle verifier (`verify_sycl_oracle.py`) |
-| `tests/` | 15 C suites + Python tests (`test_layout`: 38, `test_pool`: 2,720, `test_quant`: 2,353,684, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,824, `test_kv_cache`: 632, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,301, `test_serve`: 135, `test_spec`: 380, `test_vision`: 139,313, `test_qwen4`: 355, Python: 3) |
+| `tests/` | 15 C suites + Python tests (`test_layout`: 38, `test_pool`: 2,720, `test_quant`: 2,353,684, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,824, `test_kv_cache`: 1,695, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,301, `test_serve`: 135, `test_spec`: 380, `test_vision`: 139,313, `test_qwen4`: 355, Python: 3) |
 
 ## Contributing
 
