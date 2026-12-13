@@ -122,10 +122,11 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
     const tool_render_spec *spec = tool_render_lookup(fn);
     fprintf(out, "\033[32m●\033[0m \033[1m%s\033[0m", fn);
 
+    char short_path[512];
     switch (spec->kind) {
     case TOOL_R_READ: {
         tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
-        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", path_buf);
+        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", term_shorten_home(path_buf, short_path, sizeof short_path));
         const char *offset = tool_get_param(tc, "offset", NULL);
         const char *limit = tool_get_param(tc, "limit", NULL);
         if (offset || limit) {
@@ -161,13 +162,13 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
         tool_sanitize_inline(tool_get_param(tc, "pattern", is_glob ? "*" : ""), pat_buf, sizeof pat_buf, 0);
         tool_sanitize_inline(tool_get_param(tc, "path", "."), path_buf, sizeof path_buf, 0);
         fprintf(out, " \033[32m\"%s\"\033[0m", pat_buf);
-        if (path_buf[0] && strcmp(path_buf, ".")) fprintf(out, " in \033[36m%s\033[0m", path_buf);
+        if (path_buf[0] && strcmp(path_buf, ".")) fprintf(out, " in \033[36m%s\033[0m", term_shorten_home(path_buf, short_path, sizeof short_path));
         fprintf(out, " \033[2m(%d %s)\033[0m\n", count_nonempty_lines(res), is_glob ? "files" : "matches");
         break;
     }
     case TOOL_R_WRITE:
         tool_sanitize_inline(tool_get_param(tc, "path", ""), path_buf, sizeof path_buf, 0);
-        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", path_buf);
+        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", term_shorten_home(path_buf, short_path, sizeof short_path));
         compact_emit_status(out, res, " \033[2m(%d lines, buffered)\033[0m\n",
                             count_text_lines(tool_get_param(tc, "content", NULL), 1));
         break;
@@ -177,7 +178,7 @@ void render_compact_tool_line(FILE *out, const tool_call *tc, const char *res) {
         const char *old_t = tool_get_param(tc, "old_text", NULL), *new_t = tool_get_param(tc, "new_text", NULL);
         tool_sanitize_inline(rs ? rs : "", s_buf, sizeof s_buf, 0);
         tool_sanitize_inline(re ? re : "", e_buf, sizeof e_buf, 0);
-        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", path_buf);
+        if (path_buf[0]) fprintf(out, " \033[36m%s\033[0m", term_shorten_home(path_buf, short_path, sizeof short_path));
         if (s_buf[0] && e_buf[0]) fprintf(out, "\033[34m:%s-%s\033[0m", s_buf, e_buf);
         else if (s_buf[0])        fprintf(out, "\033[34m:%s+\033[0m", s_buf);
         if (old_t || new_t) fprintf(out, " \033[32m+%d\033[0m \033[31m-%d\033[0m",

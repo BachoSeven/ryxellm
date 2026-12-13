@@ -721,7 +721,8 @@ int cmd_chat(lfm_model *m, const lfm_cli_opts *o, chat_load_bar *lb) {
     lfm_vision *vis = mm_path ? lfm_vision_open(mm_path, o->threads) : NULL;
     if (mm_path && !vis && o->mmproj) {
         if (lb && lb->enabled) { fputs("\r\033[2K", stdout); fflush(stdout); }
-        fprintf(stderr, "warning: failed to load mmproj '%s'\n", mm_path);
+        char sp_mm[512];
+        fprintf(stderr, "warning: failed to load mmproj '%s'\n", term_shorten_home(mm_path, sp_mm, sizeof sp_mm));
     }
     if (vis) lfm_vision_set_max_size(vis, o->image_max_size);
     g_chat_has_vision = (vis != NULL);

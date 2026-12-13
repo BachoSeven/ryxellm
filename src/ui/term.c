@@ -513,3 +513,18 @@ void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total)
         chat_load_bar_update_ex(lb, 60.0 + frac * 4.0, 0.0, 0, 0, "copying vectors");
     }
 }
+
+const char *term_shorten_home(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return path ? path : "";
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/' && home[1] != '\0') {
+        size_t hlen = strlen(home);
+        while (hlen > 1 && home[hlen - 1] == '/') hlen--;
+        if (!strncmp(path, home, hlen) && (path[hlen] == '\0' || path[hlen] == '/')) {
+            snprintf(buf, cap, "~%s", path + hlen);
+            return buf;
+        }
+    }
+    snprintf(buf, cap, "%s", path);
+    return buf;
+}

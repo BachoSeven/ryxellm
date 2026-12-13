@@ -3,6 +3,7 @@
 #include "cli_opts.h"
 #include "kv_cache.h"
 #include "streamer.h"
+#include "term.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -288,17 +289,20 @@ int cmd_cache(int argc, char **argv) {
         dir = dir_buf;
     }
 
+    char disp_dir[4096];
+    const char *pretty_dir = term_shorten_home(dir, disp_dir, sizeof(disp_dir));
+
     if (!strcmp(sub, "clear")) {
         uint32_t removed = 0;
         uint64_t freed = 0;
         if (lfm_kv_cache_clear(dir, &removed, &freed) != 0) {
-            fprintf(stderr, "error: failed to clear KV cache at %s\n", dir);
+            fprintf(stderr, "error: failed to clear KV cache at %s\n", pretty_dir);
             return 1;
         }
         char freed_str[32];
         fmt_bytes(freed, freed_str, sizeof(freed_str));
         printf("%sKV cache cleared%s %s(%u nodes, %s freed, %s)%s\n",
-               pal.accent, pal.reset, pal.dim, removed, freed_str, dir, pal.reset);
+               pal.accent, pal.reset, pal.dim, removed, freed_str, pretty_dir, pal.reset);
         return 0;
     }
 
@@ -306,7 +310,7 @@ int cmd_cache(int argc, char **argv) {
     uint32_t count = 0;
     uint64_t total_bytes = 0;
     if (lfm_kv_cache_list(dir, &entries, &count, &total_bytes) != 0) {
-        fprintf(stderr, "error: failed to read KV cache at %s\n", dir);
+        fprintf(stderr, "error: failed to read KV cache at %s\n", pretty_dir);
         return 1;
     }
 
@@ -364,7 +368,7 @@ int cmd_cache(int argc, char **argv) {
     int filled = (int)((pct / 100.0) * bar_w + 0.5);
     if (filled > bar_w) filled = bar_w;
 
-    printf("%sKV Cache%s  %s%s  (code:%08llx)%s\n", pal.accent, pal.reset, pal.dim, dir,
+    printf("%sKV Cache%s  %s%s  (code:%08llx)%s\n", pal.accent, pal.reset, pal.dim, pretty_dir,
            (unsigned long long)(lfm_kv_cache_code_hash() & 0xffffffffULL), pal.reset);
     printf("  %s", pal.bar_fill);
     for (int i = 0; i < filled; i++) fputs("\xE2\x96\x88", stdout); /* █ */
