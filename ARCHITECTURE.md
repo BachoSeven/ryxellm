@@ -6,42 +6,46 @@ High-level architecture of `lfmolith`, a standalone C11 + Intel Level Zero XMX L
 
 `lfmolith` uses a **hybrid CPU + Intel Level Zero iGPU** pipeline over zero-copy Unified Shared Memory (`zeMemAllocHost` Host-Cached pointers):
 
-- **Decode (`tg`, small batch)**: runs on CPU (AVX2 / AVX-VNNI + F16C) via a fork-join thread pool (`src/pool.c`) with per-lane `_Alignas(64)` barriers, hybrid PMU core discovery (`--cpu-list`), token-scoped `pool_enter`/`pool_leave` parking, and 3-stage waits (64× `_mm_pause` → `WAITPKG` `_umonitor`/`_umwait` C0.2 → `futex_wait`).
+- **Decode (`tg`, small batch)**: runs on CPU (AVX2 / AVX-VNNI + F16C) via a fork-join thread pool (`src/core/pool.c`) with per-lane `_Alignas(64)` barriers, hybrid PMU core discovery (`--cpu-list`), token-scoped `pool_enter`/`pool_leave` parking, and 3-stage waits (64× `_mm_pause` → `WAITPKG` `_umonitor`/`_umwait` C0.2 → `futex_wait`).
 - **Prefill (`pp`, batch ≥ `gpu_min_n`) & Vision Encoding**: runs asynchronously on Intel Arc/Xe iGPUs via Level Zero immediate command lists + host-visible per-layer `ze_event_t` progress tracking.
 - **Two-Module SPIR-V Split**:
   - `build/gpu_base.spv` (compiled with `-device xe-lp`): non-XMX elementwise, norms, FlashAttention, and vision kernels — runs on all Intel Xe iGPUs (Tiger/Rocket/Alder/Raptor Lake Xe-LP, Meteor Lake Xe-LPG, Arrow/Lunar/Panther/Nova Lake).
   - `build/gpu_xmx.spv` (compiled with `-device $(GPU_DEVICE)`, default `0x7d51`): systolic XMX DPAS GEMMs, grouped MoE, and XMX FlashAttention — loaded opportunistically (`g_ze.has_xmx`) with clean fallback when unavailable.
   - Build without GPU SDK via `make GPU=0`.
 
-## 2. Module Map (`src/`)
+## 2. Directory Tree (`src/`)
 
-| Layer | Files | Responsibility |
+More nesting ↔ more specialized code; shared primitives live in `core/`, `models/common/`, and `agent/tools/`, while per-model directories contain only architecture-specific extensions:
+
+| Directory | Files | Responsibility |
 |---|---|---|
-| **Model & Quant** | `gguf.{h,c}`, `model.{h,c}`, `arch_profile.c`, `quant.{h,c}` | GGUF v3 mmap loader, tensor-shape arch detection, 8/16-row weight repacking, AVX2/VNNI quantized dot/GEMM kernels (`Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `NVFP4`, `PTQ1_0`, `BF16`). |
-| **Runtime Core** | `pool.{h,c}`, `arena.h`, `engine.{h,c}`, `engine_int.h`, `ops.c`, `dspark.{h,c}` | Fork-join `WAITPKG` thread pool, `lfm_arena` dry-run/alloc bump arena, unified `lfm_engine_cfg`, declarative `g_arch_ops[]` forward/MTP dispatch, KV/conv/GDN/QSA state & exact checkpoints, speculative decoding (DSpark, MTP NextN/Gemma, n-gram). |
-| **GPU Backend** | `gpu.{h,c}`, `src/cl/*.cl`, `src/cl/*.tmpl.cl`, `tools/gen_cl.py` | Declarative `LFM_GPU_KERNELS(X)` X-macro registry, `ZE_LAUNCH_B` macros, stdlib Python `.tmpl.cl` kernel codegen into `build/gen/`. |
-| **Vision** | `vision.{h,c}`, `src/cl/vision*.cl`, `ocr_output.{h,c}`, `terminal_image.{h,c}` | LFM3-VL and Qwen3.5/LightOnOCR encoders (CPU + XMX GPU with bidirectional XMX FlashAttention), bicubic/Qwen preprocessing, terminal image protocols & OCR Markdown sidecars. |
-| **Composable Pipeline** | `gen_stream.{h,c}`, `chat_fmt.h`, `streamer.{h,c}`, `tok.{h,c}`, `sbuf.h` | `lfm_gen_runner` (shared decode + spec loop emitting `lfm_gen_ev`), pure zero-ANSI `lfm_stream_parser` (emitting `lfm_parse_event` ADT to pluggable `lfm_parse_sink`s), pretty & overlay-only `--raw` terminal renderers. |
-| **Agentic & Frontends** | `tools.{h,c}`, `memtree.{h,c}`, `main.c`, `cli_opts.h`, `chat_ui.c`, `serve.{h,c}`, `serve_openai.{h,c}`, `cmd_bench.{h,c}` | Explicit `lfm_tools_ctx` + `g_tool_table[]` (confined workspace `read`/`edit`/`write_file`/`glob`/`grep` + `memtree` branching & `rewind`), declarative `g_cli_opts[]` CLI/help table, interactive chat REPL, OpenAI-compatible HTTP/SSE server, `bench` & `debug tps`. |
+| `src/core/` | `gguf.{h,c}`, `model{,_plan,_repack}.c`, `quant{,_gemm,_repack}.c`, `quant_*.tmpl.inc`, `pool.{h,c}`, `arena.h`, `engine.c`, `session.c`, `ops_{mm,attn}.c`, `dspark.{h,c}`, `tok.{h,c}`, `gen_stream.{h,c}`, `chat_fmt.h`, `sbuf.h`, `synth.{h,c}` | GGUF v3 mmap loader, weight repacking, AVX2/VNNI quantized kernels, `WAITPKG` thread pool, `lfm_arena` scratch allocator, forward/session/checkpoint runtime, DSpark, BPE tokenizer, composable `lfm_gen_runner` & zero-ANSI `lfm_stream_parser`. |
+| `src/models/` | `registry.{h,c}` + `common/{chat_base,gdn,moe_gpu,mtp_nextn}.{h,c}` + `{lfm,gemma4,qwen35,inkling2,qwen4}/` | Declarative `g_model_specs[]` unifying architecture profiles & forward/MTP ops; shared ChatML/GDN/async-MoE/NextN helpers in `common/`; per-model forward, ops, and format tweaks in dedicated subdirs (e.g. `gemma4/gemma4_dsl.c`, `qwen4/qwen4_{ops,fwd,fmt}.c`, `inkling2/inkling2_{ops,fwd,fmt}.c`). |
+| `src/gpu/` | `gpu.h`, `gpu_core.c`, `gpu_dispatch{,_ext}.c`, `cl/*.cl`, `cl/*.tmpl.cl` (+ `tools/gen_cl.py`, `tools/gen_gpu_stubs.py`) | Level Zero lifecycle/USM/sync (`gpu_core.c`), `LFM_GPU_KERNELS(X)` + `ZE_LAUNCH_B` dispatch (`gpu_dispatch*.c`), OpenCL C kernels & `.tmpl.cl` templates compiled into `build/gen/`. |
+| `src/vision/` | `vision.{h,c}`, `vision_gpu.c`, `ocr_output.{h,c}` | LFM3-VL and Qwen3.5/LightOnOCR encoders (CPU + Intel Arc XMX GPU bidirectional FlashAttention), bicubic/Qwen preprocessing, OCR Markdown sidecars. |
+| `src/agent/` | `memtree.{h,c}` + `tools/{tools,vfs,diff,parse,read,write,edit,glob,grep,mem_tools}.c` | Branching conversation `memtree` (`rewind`/`mem_read`/`mem_grep`/`mem_checkpoint`), explicit `lfm_tools_ctx` + `g_tool_table[]`, confined workspace VFS & word-level diffs, one small `.c` per tool. |
+| `src/ui/` | `term.{h,c}`, `md.c`, `tool_card.c`, `streamer.{h,c}`, `slash.c`, `live_tui.c`, `chat.c`, `chat_worker.c`, `debug_ui.c`, `terminal_image.{h,c}` | Isolated terminal primitives, Markdown renderer, tool/rewind cards, pretty & overlay-only `--raw` stream sinks, slash commands, interactive REPL & terminal image previews. |
+| `src/serve/` | `serve.{h,c}`, `serve_http.c`, `serve_openai.{h,c}` | OpenAI-compatible HTTP/SSE server, socket/routing layer, and JSON/prompt codec. |
+| `src/cli/` | `main.c`, `cli_opts.{h,c}`, `cmd_bench.{h,c}` | Declarative `g_cli_opts[]` option parser & per-subcommand help, CLI entrypoints, `bench` & `debug tps`. |
 
 ## 3. Composable Generation & Streaming Pipeline
 
 ```
-  lfm_forward / lfm_forward_spec (engine.c + ops.c + gpu.c)
+  lfm_forward / lfm_forward_spec (core/engine.c + models/ + gpu/)
                          │
                          ▼
-         lfm_gen_runner (gen_stream.c)
+         lfm_gen_runner (core/gen_stream.c)
          • DSpark -> MTP -> n-gram draft, verify & rollback
          • emits tagged-union ADT: lfm_gen_ev (TOKEN / SPEC_ACCEPT / STOP)
                          │
                          ▼
-         lfm_stream_parser (gen_stream.c)   [zero ANSI, zero I/O]
+         lfm_stream_parser (core/gen_stream.c)   [zero ANSI, zero I/O]
          • lfm_chat_fmt tag state machine (<think>, <|channel>, <tool_call>)
          • emits tagged-union ADT: lfm_parse_event -> lfm_parse_sink
            ┌─────────────┼─────────────┬─────────────┐
            ▼             ▼             ▼             ▼
-    sink_term_pretty  sink_term_raw  serve.c SSE   cmd_bench / ocr
-    (markdown/cards)  (SGR overlay)  (OpenAI JSON) (CSV / Markdown)
+    ui/streamer.c    ui/streamer.c  serve/serve.c  cli/cmd_bench.c
+    (pretty md/card) (--raw SGR)    (OpenAI SSE)   (CSV / OCR)
 ```
 
 ## 4. Supported Model Architectures
