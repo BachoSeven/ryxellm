@@ -48,6 +48,15 @@ typedef struct {
 
 typedef lfm_kv_cache_entry_info lfm_kv_index_entry;
 
+static void drop_file_page_cache(FILE *fp) {
+    if (!fp) return;
+#ifdef POSIX_FADV_DONTNEED
+    fflush(fp);
+    int fd = fileno(fp);
+    if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+}
+
 typedef struct {
     uint64_t magic;
     uint32_t version;
@@ -1087,6 +1096,7 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
             session->image_width  = hdr.image_width;
             session->image_height = hdr.image_height;
         }
+        drop_file_page_cache(fp);
         fclose(fp);
     }
 
@@ -1373,6 +1383,7 @@ int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const
 
     long file_sz = ok ? ftell(fp) : -1;
     if (ok) ok = (fflush(fp) == 0);
+    drop_file_page_cache(fp);
     fclose(fp);
     if (!ok || file_sz <= 0 || rename(tmp_path, node_path) != 0) {
         unlink(tmp_path);
