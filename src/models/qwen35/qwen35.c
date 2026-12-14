@@ -101,3 +101,22 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
     if (e->prof_on) { e->mtp_prof.qwen_total += lfm_prof_now() - prof_start; if (n <= 16) e->mtp_prof.qwen_batch[n]++; }
     return 0;
 }
+
+int lfm_forward_qwen_image(lfm_session *s, const float *embd, int width, int height) {
+    if (!s || !embd || s->image_width || width <= 0 || height <= 0 ||
+        width > (s->ctx - s->pos) / height)
+        return -1;
+    const lfm_config *c = &s->engine->model->cfg;
+    const int32_t *sections = c->mrope_sections;
+    if (c->arch != ARCH_QWEN35 || c->rope_dim <= 0 || sections[0] <= 0 ||
+        sections[1] <= 0 || sections[2] <= 0 || sections[3] != 0 ||
+        (int64_t)sections[0] + sections[1] + sections[2] != c->rope_dim / 2)
+        return -1;
+    s->image_start = s->pos;
+    s->image_width = width;
+    s->image_height = height;
+    int rc = lfm_forward_embd(s, embd, width * height, NULL);
+    if (rc && s->pos == s->image_start)
+        s->image_width = s->image_height = 0;
+    return rc;
+}

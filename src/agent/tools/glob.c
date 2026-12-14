@@ -10,11 +10,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int tools_parse_bool_param(const char *val) {
-    if (!val || !*val) return 0;
-    return (!strcmp(val, "true") || !strcmp(val, "1") || !strcmp(val, "yes") || !strcmp(val, "on"));
-}
-
 /* Execute git ls-files to get all tracked + untracked non-ignored files. */
 int tools_git_list_files(const char *subpath, char ***out_files, int *out_count) {
     *out_files = NULL;

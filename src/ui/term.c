@@ -1,4 +1,5 @@
 #include "term.h"
+#include "sbuf.h"
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -338,11 +339,7 @@ void streamer_format_footer(char *buf, size_t cap, int pp_toks, double pp_speed,
 }
 
 int utf8_char_len(unsigned char c) {
-    if ((c & 0x80) == 0) return 1;
-    if ((c & 0xe0) == 0xc0) return 2;
-    if ((c & 0xf0) == 0xe0) return 3;
-    if ((c & 0xf8) == 0xf0) return 4;
-    return 1;
+    return lfm_utf8_char_len(c);
 }
 
 int utf8_skip_chars(const char *p, int len, int n_chars) {

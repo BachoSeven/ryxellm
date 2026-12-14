@@ -1315,7 +1315,7 @@ static void q4_moe_down_job(void *c, int tid, int nth) {
     }
 }
 
-int run_q4_shexp_gpu(lfm_fwd_ctx *f, const float *cur, float *out,
+static int run_q4_shexp_gpu(lfm_fwd_ctx *f, const float *cur, float *out,
                      float *sh_g, float *sh_u, float *sh_out,
                      int ha_ready, int sync) {
     lfm_engine *e = f->engine; const lfm_config *c = f->cfg; const lfm_layer *L = f->layer_w;

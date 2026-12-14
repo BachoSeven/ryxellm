@@ -55,10 +55,6 @@ static void derive_model_id(const char *cfg_name, const char *path, char *out, s
     }
 }
 
-lfm_chat_style lfm_serve_chat_style(const lfm_server *srv) {
-    return lfm_arch_profile_for(srv ? srv->model : NULL)->chat_style;
-}
-
 lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const lfm_serve_cfg *cfg) {
     if (!e || !m || !tk || !cfg) return NULL;
     lfm_server *srv = calloc(1, sizeof(lfm_server));
@@ -91,7 +87,7 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
         }
     }
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(lfm_serve_chat_style(srv), &fmt);
+    lfm_get_chat_fmt(lfm_model_chat_style(srv->model), &fmt);
     srv->n_think_end = lfm_tok_encode(tk, fmt.think_close, (int)strlen(fmt.think_close), 1, srv->think_end_ids, 8);
 
     if ((cfg->dspark || (cfg->dspark_file && *cfg->dspark_file)) &&
@@ -245,23 +241,6 @@ int lfm_serve_send_sse_headers(int fd) {
 /* ---------- UTF-8 & stop-sequence helpers ---------- */
 
 /* Returns number of trailing bytes (0..3) that form an incomplete multi-byte UTF-8 sequence. */
-size_t lfm_serve_utf8_incomplete_tail(const char *buf, size_t len) {
-    if (len == 0) return 0;
-    size_t max_back = len < 3 ? len : 3;
-    for (size_t back = 1; back <= max_back; back++) {
-        unsigned char c = (unsigned char)buf[len - back];
-        if ((c & 0x80) == 0) return 0; /* ASCII */
-        if ((c & 0xC0) == 0x80) continue; /* continuation byte */
-        size_t need = 0;
-        if ((c & 0xE0) == 0xC0) need = 2;
-        else if ((c & 0xF0) == 0xE0) need = 3;
-        else if ((c & 0xF8) == 0xF0) need = 4;
-        else return 0;
-        return (back < need) ? back : 0;
-    }
-    return 0;
-}
-
 void lfm_serve_parse_stop_list(const json_val *root, stop_list *sl) {
     memset(sl, 0, sizeof *sl);
     const json_val *st = j_get(root, "stop");
@@ -618,7 +597,7 @@ void lfm_serve_stream_tool_call_progress(lfm_server *srv, int fd, const char *re
                         if (hold2 > hold) hold = hold2;
                         size_t safe_len = rem > hold ? rem - hold : 0;
                         if (safe_len > 0) {
-                            size_t inc = lfm_serve_utf8_incomplete_tail(vstart, safe_len);
+                            size_t inc = lfm_utf8_incomplete_tail(vstart, safe_len);
                             safe_len -= inc;
                         }
                         if (st->param_type_decided && safe_len > st->param_val_sent) {
@@ -812,7 +791,7 @@ static int handle_tokens_endpoint(lfm_server *srv, int fd, const char *path, con
 
     int has_input = 0;
     if (j_arr_len(msgs) > 0) {
-        if (build_chatml_prompt(srv->cfg.system_prompt, lfm_serve_chat_style(srv), root, msgs, srv->cfg.think, &text_buf, NULL) != 0) {
+        if (build_chatml_prompt(srv->cfg.system_prompt, lfm_model_chat_style(srv->model), root, msgs, srv->cfg.think, &text_buf, NULL) != 0) {
             sbuf_free(&text_buf);
             return lfm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Failed to build chat prompt from 'messages'");

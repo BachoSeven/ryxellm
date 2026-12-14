@@ -96,4 +96,30 @@ static inline int lfm_sbuf_puts_json_str(lfm_sbuf *b, const char *s) {
     return lfm_sbuf_append_json_str(b, s, strlen(s));
 }
 
+static inline int lfm_utf8_char_len(unsigned char c) {
+    if ((c & 0x80) == 0) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+static inline size_t lfm_utf8_incomplete_tail(const char *buf, size_t len) {
+    if (!buf || len == 0) return 0;
+    size_t max_back = len < 3 ? len : 3;
+    for (size_t back = 1; back <= max_back; back++) {
+        unsigned char c = (unsigned char)buf[len - back];
+        if ((c & 0x80) == 0) return 0;
+        if ((c & 0xC0) == 0x80) continue;
+        size_t need = (size_t)lfm_utf8_char_len(c);
+        return (need > 1 && back < need) ? back : 0;
+    }
+    return 0;
+}
+
+static inline int lfm_utf8_complete(const char *s, int len) {
+    if (!s || len <= 0) return 1;
+    return lfm_utf8_incomplete_tail(s, (size_t)len) == 0;
+}
+
 #endif

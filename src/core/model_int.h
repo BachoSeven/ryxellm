@@ -3,7 +3,7 @@
 
 #define _GNU_SOURCE
 #include "model.h"
-#include "arch_profile.h"
+#include "registry.h"
 #include "gpu.h"
 #include "pool.h"
 #include <math.h>

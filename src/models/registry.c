@@ -130,7 +130,3 @@ const lfm_model_spec *lfm_model_spec_for(const lfm_model *m) {
 const lfm_arch_profile *lfm_arch_profile_for(const lfm_model *m) {
     return &lfm_model_spec_for(m)->prof;
 }
-
-float lfm_mtp_auto_p_min(int max_mtp) {
-    return max_mtp > 1 ? 0.5f : 0.0f;
-}

@@ -16,6 +16,17 @@
 #include <pthread.h>
 #include <signal.h>
 
+#ifndef LFM_DA_RESERVE
+#define LFM_DA_RESERVE(ptr, cap, need) do { \
+    if ((need) > (cap)) { \
+        int _ncap = (cap) ? (cap) * 2 : 16; \
+        while (_ncap < (need)) _ncap *= 2; \
+        void *_np = realloc((ptr), sizeof(*(ptr)) * (size_t)_ncap); \
+        if (_np) { (ptr) = _np; (cap) = _ncap; } \
+    } \
+} while (0)
+#endif
+
 /* md.c internal helpers */
 void md_tail_reset(chat_streamer *st);
 void md_tail_free(chat_streamer *st);
@@ -311,9 +322,6 @@ int  stage_image_file(const lfm_vision *vis, const char *path, staged_image *sta
                       char *err, size_t err_cap, lfm_image *out_im);
 int  stage_image_clipboard(const lfm_vision *vis, staged_image *staged, int *n_staged,
                            char *err, size_t err_cap, lfm_image *out_im);
-const char *chat_user_open(const lfm_chat_fmt *fmt);
-const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think);
-const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think);
 void *chat_worker_fn(void *arg);
 
 /* chat.c */

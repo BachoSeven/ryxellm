@@ -367,48 +367,6 @@ int lfm_session_completed_layers(const lfm_session *s, int *n_layers_out) {
     return lfm_gpu_completed_layers(s->engine->gpu, nl);
 }
 
-
-void lfm_gdn_verify_commit(lfm_session *s) {
-    if (!s || !s->gdn_verify_pending) return;
-    lfm_engine *e = s->engine;
-    double commit_start = e && e->prof_on ? lfm_prof_now() : 0;
-    if (e && e->gdn_verify && e->gdn_verify_owner == s) {
-        float *tmp = s->gdn; s->gdn = e->gdn_verify; e->gdn_verify = tmp;
-        int tg = s->gdn_is_gpu; s->gdn_is_gpu = e->gdn_verify_is_gpu; e->gdn_verify_is_gpu = tg;
-        e->gdn_verify_owner = NULL;
-    }
-    s->gdn_verify_pending = 0;
-    if (e && e->prof_on) e->mtp_prof.commit += lfm_prof_now() - commit_start;
-}
-
-int lfm_gdn_verify_ensure(lfm_session *s, int n) {
-    if (!s || s->n_gdn <= 0) return 0;
-    lfm_engine *e = s->engine;
-    if (e->gdn_verify_owner && e->gdn_verify_owner != s && e->gdn_verify_owner->gdn_verify_pending)
-        lfm_gdn_verify_commit(e->gdn_verify_owner);
-    const size_t gm = lfm_gdn_mat_bytes(s);
-    if (gm > e->gdn_verify_bytes) {
-        int is_gpu = 0;
-        float *nb = lfm_gpu_alloc_host(gm, 4096, &is_gpu);
-        if (!nb) return -1;
-        lfm_gpu_free_host(e->gdn_verify, e->gdn_verify_is_gpu);
-        e->gdn_verify = nb;
-        e->gdn_verify_is_gpu = is_gpu;
-        e->gdn_verify_bytes = gm;
-    }
-    if (n > e->gdn_log_cap) {
-        const lfm_config *c = &e->model->cfg;
-        int ncap = n < 16 ? 16 : n;
-        size_t per_tok = (size_t)c->ssm_conv_channels + 2 * (size_t)c->ssm_dt_rank;
-        float *nl = realloc(e->gdn_log, (size_t)s->n_gdn * (size_t)ncap * per_tok * sizeof(float));
-        if (!nl) return -1;
-        e->gdn_log = nl;
-        e->gdn_log_cap = ncap;
-    }
-    return 0;
-}
-
-
 static void lfm_session_rollback_impl(lfm_session *s, int target_pos, const float *saved_conv) {
     if (!s || target_pos < 0 || target_pos > s->pos) return;
     if (saved_conv) {
@@ -472,40 +430,6 @@ void lfm_session_rollback(lfm_session *s, int target_pos, const float *saved_con
 size_t lfm_session_conv_bytes(const lfm_session *s) {
     if (!s || !s->engine || !s->engine->model) return 0;
     return lfm_conv_state_bytes(s) + lfm_gdn_conv_bytes(s) + lfm_ple_conv_bytes(s);
-}
-
-
-int lfm_session_attach_dspark(lfm_session *s, const lfm_dspark_model *dm) {
-    if (!s || !s->engine || !s->engine->model) return -1;
-    lfm_dspark_state_free(s->dspark);
-    s->dspark = NULL;
-    s->dspark_tap_pos0 = 0;
-    s->dspark_tap_n = 0;
-    if (!dm) return 0;
-    const lfm_config *c = &s->engine->model->cfg;
-    if (dm->n_embd != c->n_embd) return -1;
-    for (int k = 0; k < dm->n_target_layers; k++) {
-        if (dm->target_layers[k] < 0 || dm->target_layers[k] > c->n_layer) return -1;
-    }
-    s->dspark = lfm_dspark_state_new(dm, s->ctx);
-    return s->dspark ? 0 : -1;
-}
-
-int lfm_session_has_dspark(const lfm_session *s) {
-    return (s && s->dspark) ? 1 : 0;
-}
-
-int lfm_dspark_default_draft(const lfm_session *s) {
-    if (!s || !s->dspark || !s->dspark->model) return 0;
-    int d = s->dspark->model->block_size - 1;
-    return d > 3 ? 3 : d;
-}
-
-void lfm_dspark_on_accept(lfm_session *s, int n_accept) {
-    if (!s || !s->dspark || s->dspark_tap_n <= 0 || n_accept <= 0) return;
-    int keep = n_accept < s->dspark_tap_n ? n_accept : s->dspark_tap_n;
-    lfm_dspark_ingest_hidden(s, s->dspark->tap_buf, keep, s->dspark_tap_pos0);
-    s->dspark_tap_n = 0;
 }
 
 /* ---------- checkpoints ---------- */

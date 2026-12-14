@@ -8,17 +8,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#ifndef LFM_DA_RESERVE
-#define LFM_DA_RESERVE(ptr, cap, need) do { \
-    if ((need) > (cap)) { \
-        int _ncap = (cap) ? (cap) * 2 : 16; \
-        while (_ncap < (need)) _ncap *= 2; \
-        void *_np = realloc((ptr), sizeof(*(ptr)) * (size_t)_ncap); \
-        if (_np) { (ptr) = _np; (cap) = _ncap; } \
-    } \
-} while (0)
-#endif
-
 typedef struct lfm_cli_opts {
     int threads, ctx, n_predict, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, think_budget, raw, verbose, fp16, act_f16, act_f32, kv_f16, kv_tq4, kv_cache, profile, has_temp, penalty_last_n, n_prompts, port;
     int ngram, ngram_n, ngram_draft, mtp, mtp_explicit, mtp_draft, dspark, dspark_explicit, dspark_draft, display_spec, n_images, image_max_size, has_image_max_size, ocr_dir;
@@ -50,10 +39,6 @@ const char *resolve_mmproj(const lfm_cli_opts *o, char *buf, size_t cap);
 int ensure_spec_bufs(const lfm_session *s, int V, int need_slots,
                      float **spec_lg, float **conv_snaps, size_t *conv_bytes, int *alloc_slots);
 char **chat_completion(const char *text, int start, int end);
-lfm_chat_style model_chat_style(const lfm_model *m);
-const char *chat_user_open(const lfm_chat_fmt *fmt);
-const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think);
-const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think);
 void opts_resolve_sampling(const lfm_model *m, const lfm_cli_opts *o, float fallback_temp,
                            int *ctx_out, float *temp_out, int *topk_out,
                            float *topp_out, float *minp_out,

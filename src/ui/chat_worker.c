@@ -458,36 +458,6 @@ int stage_image_clipboard(const lfm_vision *vis, staged_image *staged, int *n_st
     return 0;
 }
 
-const char *chat_user_open(const lfm_chat_fmt *fmt) {
-    if (fmt && fmt->style == LFM_CHAT_GEMMA4) return "<|turn>user\n";
-    if (fmt && fmt->style == LFM_CHAT_INKLING2) return "<|message_user|><|content_text|>";
-    return "<|im_start|>user\n";
-}
-
-const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think) {
-    if (fmt && fmt->style == LFM_CHAT_GEMMA4) return think ? fmt->think_open : NULL;
-    if (fmt && fmt->style == LFM_CHAT_INKLING2) return "<|message_model|>";
-    if (fmt && fmt->style == LFM_CHAT_QWEN35) {
-        return think ? "<|im_start|>assistant\n<think>\n"
-                     : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
-    }
-    return think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
-}
-
-const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think) {
-    if (fmt && fmt->style == LFM_CHAT_GEMMA4) {
-        return think ? "<turn|>\n<|turn>model\n"
-                     : "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
-    }
-    if (fmt && fmt->style == LFM_CHAT_INKLING2) return "<|end_message|><|message_model|>";
-    if (fmt && fmt->style == LFM_CHAT_QWEN35) {
-        return think ? "<|im_end|>\n<|im_start|>assistant\n<think>\n"
-                     : "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-    }
-    return think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
-                 : "<|im_end|>\n<|im_start|>assistant\n<think></think>";
-}
-
 static void think_tail_update(int *in_think, char *tail, int *tail_len,
                               const char *buf, int bl, const lfm_chat_fmt *fmt) {
     lfm_think_tail_state st = { *in_think, {0}, *tail_len };

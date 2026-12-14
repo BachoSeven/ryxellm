@@ -1,6 +1,7 @@
 /* Model-aware chat template tags & formatting conventions (ChatML / Gemma-4). */
 #ifndef LFMX_CHAT_FMT_H
 #define LFMX_CHAT_FMT_H
+#include "sbuf.h"
 #include <stddef.h>
 
 typedef enum {
@@ -39,8 +40,10 @@ int  lfm_think_parse_arg(lfm_think_cfg *cfg, lfm_chat_style style, const char *a
 void lfm_think_format_short(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap);
 void lfm_think_format_status(const lfm_think_cfg *cfg, lfm_chat_style style, char *buf, size_t cap);
 const char *lfm_qwen4_effort_marker(const char *effort);
-int  lfm_utf8_complete(const char *s, int len);
 
-void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt);
+void lfm_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt);
+const char *chat_user_open(const lfm_chat_fmt *fmt);
+const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think);
+const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think);
 
 #endif

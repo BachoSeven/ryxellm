@@ -2489,7 +2489,7 @@ static void test_qwen4_tool_response_and_think_transition(void) {
     CHECK(mem != NULL);
 
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+    lfm_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
 
     chat_streamer st;
     streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
@@ -2536,7 +2536,7 @@ static void test_think_close_no_newline_before_heading(void) {
     CHECK(mem != NULL);
 
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+    lfm_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
 
     chat_streamer st;
     streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
@@ -2585,7 +2585,7 @@ static void test_nontty_think_no_ansi_escapes(void) {
     CHECK(mem != NULL);
 
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+    lfm_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
 
     chat_streamer st;
     streamer_init(&st, mem, 0, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
@@ -2961,7 +2961,7 @@ static void test_raw_think_tags_all_styles(void) {
     int fmts[3] = { LFM_CHAT_QWEN4, LFM_CHAT_GEMMA4, LFM_CHAT_INKLING2 };
     for (int fi = 0; fi < 3; fi++) {
         lfm_chat_fmt fmt;
-        tools_get_chat_fmt(fmts[fi], &fmt);
+        lfm_get_chat_fmt(fmts[fi], &fmt);
 
         char *buf = NULL;
         size_t sz = 0;

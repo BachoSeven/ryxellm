@@ -389,3 +389,43 @@ void ops_gdn_prep_beta_alpha_proj(lfm_fwd_ctx *f, const float *ba, float *dec, f
         }
     }
 }
+
+void lfm_gdn_verify_commit(lfm_session *s) {
+    if (!s || !s->gdn_verify_pending) return;
+    lfm_engine *e = s->engine;
+    double commit_start = e && e->prof_on ? lfm_prof_now() : 0;
+    if (e && e->gdn_verify && e->gdn_verify_owner == s) {
+        float *tmp = s->gdn; s->gdn = e->gdn_verify; e->gdn_verify = tmp;
+        int tg = s->gdn_is_gpu; s->gdn_is_gpu = e->gdn_verify_is_gpu; e->gdn_verify_is_gpu = tg;
+        e->gdn_verify_owner = NULL;
+    }
+    s->gdn_verify_pending = 0;
+    if (e && e->prof_on) e->mtp_prof.commit += lfm_prof_now() - commit_start;
+}
+
+int lfm_gdn_verify_ensure(lfm_session *s, int n) {
+    if (!s || s->n_gdn <= 0) return 0;
+    lfm_engine *e = s->engine;
+    if (e->gdn_verify_owner && e->gdn_verify_owner != s && e->gdn_verify_owner->gdn_verify_pending)
+        lfm_gdn_verify_commit(e->gdn_verify_owner);
+    const size_t gm = lfm_gdn_mat_bytes(s);
+    if (gm > e->gdn_verify_bytes) {
+        int is_gpu = 0;
+        float *nb = lfm_gpu_alloc_host(gm, 4096, &is_gpu);
+        if (!nb) return -1;
+        lfm_gpu_free_host(e->gdn_verify, e->gdn_verify_is_gpu);
+        e->gdn_verify = nb;
+        e->gdn_verify_is_gpu = is_gpu;
+        e->gdn_verify_bytes = gm;
+    }
+    if (n > e->gdn_log_cap) {
+        const lfm_config *c = &e->model->cfg;
+        int ncap = n < 16 ? 16 : n;
+        size_t per_tok = (size_t)c->ssm_conv_channels + 2 * (size_t)c->ssm_dt_rank;
+        float *nl = realloc(e->gdn_log, (size_t)s->n_gdn * (size_t)ncap * per_tok * sizeof(float));
+        if (!nl) return -1;
+        e->gdn_log = nl;
+        e->gdn_log_cap = ncap;
+    }
+    return 0;
+}

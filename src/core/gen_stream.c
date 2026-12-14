@@ -1,5 +1,5 @@
 #include "gen_stream.h"
-#include "arch_profile.h"
+#include "registry.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,7 +44,7 @@ void lfm_stream_parser_init(lfm_stream_parser *p, const lfm_chat_fmt *fmt,
     if (fmt) {
         p->fmt = *fmt;
     } else {
-        tools_get_chat_fmt(LFM_CHAT_CHATML, &p->fmt);
+        lfm_get_chat_fmt(LFM_CHAT_CHATML, &p->fmt);
     }
     p->parse_think = 1;
     p->parse_tools = 1;

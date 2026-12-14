@@ -71,12 +71,42 @@ static const lfm_chat_fmt g_chat_fmt_table[] = {
     },
 };
 
-void tools_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
+void lfm_get_chat_fmt(lfm_chat_style style, lfm_chat_fmt *fmt) {
     if (!fmt) return;
     int idx = (int)style;
     if (idx < 0 || idx >= (int)(sizeof(g_chat_fmt_table) / sizeof(g_chat_fmt_table[0])))
         idx = LFM_CHAT_CHATML;
     *fmt = g_chat_fmt_table[idx];
+}
+
+const char *chat_user_open(const lfm_chat_fmt *fmt) {
+    if (fmt && fmt->style == LFM_CHAT_GEMMA4) return "<|turn>user\n";
+    if (fmt && fmt->style == LFM_CHAT_INKLING2) return "<|message_user|><|content_text|>";
+    return "<|im_start|>user\n";
+}
+
+const char *chat_asst_continue(const lfm_chat_fmt *fmt, int think) {
+    if (fmt && fmt->style == LFM_CHAT_GEMMA4) return think ? fmt->think_open : NULL;
+    if (fmt && fmt->style == LFM_CHAT_INKLING2) return "<|message_model|>";
+    if (fmt && fmt->style == LFM_CHAT_QWEN35) {
+        return think ? "<|im_start|>assistant\n<think>\n"
+                     : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    }
+    return think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+}
+
+const char *chat_user_to_asst_suffix(const lfm_chat_fmt *fmt, int think) {
+    if (fmt && fmt->style == LFM_CHAT_GEMMA4) {
+        return think ? "<turn|>\n<|turn>model\n"
+                     : "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+    }
+    if (fmt && fmt->style == LFM_CHAT_INKLING2) return "<|end_message|><|message_model|>";
+    if (fmt && fmt->style == LFM_CHAT_QWEN35) {
+        return think ? "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+                     : "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    }
+    return think ? "<|im_end|>\n<|im_start|>assistant\n<think>"
+                 : "<|im_end|>\n<|im_start|>assistant\n<think></think>";
 }
 
 int lfm_parse_tok_budget(const char *s, int *out) {
@@ -222,22 +252,6 @@ void lfm_think_format_status(const lfm_think_cfg *cfg, lfm_chat_style style, cha
         snprintf(buf, cap,
                  "[thinking: on (unlimited) — this model uses a max token count: /think <off|on|N>]");
     }
-}
-
-int lfm_utf8_complete(const char *s, int len) {
-    if (!s || len <= 0) return 1;
-    int i = 0;
-    while (i < len) {
-        unsigned char c = (unsigned char)s[i];
-        int need = 1;
-        if ((c & 0x80) == 0) need = 1;
-        else if ((c & 0xE0) == 0xC0) need = 2;
-        else if ((c & 0xF0) == 0xE0) need = 3;
-        else if ((c & 0xF8) == 0xF0) need = 4;
-        if (i + need > len) return 0;
-        i += need;
-    }
-    return 1;
 }
 
 void lfm_format_tool_response(lfm_sbuf *out, const lfm_chat_fmt *fmt,

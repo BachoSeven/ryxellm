@@ -1,5 +1,5 @@
 #include "check.h"
-#include "arch_profile.h"
+#include "registry.h"
 #include "synth.h"
 #include "model.h"
 #include "engine.h"

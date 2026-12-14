@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "cli_opts.h"
-#include "arch_profile.h"
+#include "registry.h"
 #include "gpu.h"
 #include "memtree.h"
 #include "pool.h"

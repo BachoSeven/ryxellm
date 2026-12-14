@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "ui_int.h"
-#include "arch_profile.h"
+#include "registry.h"
 #include "vendor/stb_ds.h"
 #include <errno.h>
 #include <pthread.h>
@@ -261,10 +261,6 @@ static void chat_load_sys_cb(void *user, int cur_layer, int n_layers) {
     char lbl[32];
     snprintf(lbl, sizeof lbl, "sys prompt %d/%d", cur_layer, n_layers);
     chat_load_bar_update_ex(st->lb, base, span, cur_layer, n_layers, lbl);
-}
-
-lfm_chat_style model_chat_style(const lfm_model *m) {
-    return lfm_arch_profile_for(m)->chat_style;
 }
 
 static void chat_prefill_system_prompt(lfm_session *s, lfm_tok *tk, const lfm_cli_opts *o,
@@ -768,7 +764,7 @@ int cmd_chat(lfm_model *m, const lfm_cli_opts *o, chat_load_bar *lb) {
         ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
 
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(model_chat_style(m), &fmt);
+    lfm_get_chat_fmt(lfm_model_chat_style(m), &fmt);
     cs.renderer.fmt = &fmt;
 
     int has_mtp_avail = model_has_mtp_available(m, o);

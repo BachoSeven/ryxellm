@@ -1163,3 +1163,36 @@ int lfm_find_spec_gguf(const char *model_path, const char *prefix, char *out, si
     if (wn < 0 || (size_t)wn >= cap) return -1;
     return 0;
 }
+
+int lfm_session_attach_dspark(lfm_session *s, const lfm_dspark_model *dm) {
+    if (!s || !s->engine || !s->engine->model) return -1;
+    lfm_dspark_state_free(s->dspark);
+    s->dspark = NULL;
+    s->dspark_tap_pos0 = 0;
+    s->dspark_tap_n = 0;
+    if (!dm) return 0;
+    const lfm_config *c = &s->engine->model->cfg;
+    if (dm->n_embd != c->n_embd) return -1;
+    for (int k = 0; k < dm->n_target_layers; k++) {
+        if (dm->target_layers[k] < 0 || dm->target_layers[k] > c->n_layer) return -1;
+    }
+    s->dspark = lfm_dspark_state_new(dm, s->ctx);
+    return s->dspark ? 0 : -1;
+}
+
+int lfm_session_has_dspark(const lfm_session *s) {
+    return (s && s->dspark) ? 1 : 0;
+}
+
+int lfm_dspark_default_draft(const lfm_session *s) {
+    if (!s || !s->dspark || !s->dspark->model) return 0;
+    int d = s->dspark->model->block_size - 1;
+    return d > 3 ? 3 : d;
+}
+
+void lfm_dspark_on_accept(lfm_session *s, int n_accept) {
+    if (!s || !s->dspark || s->dspark_tap_n <= 0 || n_accept <= 0) return;
+    int keep = n_accept < s->dspark_tap_n ? n_accept : s->dspark_tap_n;
+    lfm_dspark_ingest_hidden(s, s->dspark->tap_buf, keep, s->dspark_tap_pos0);
+    s->dspark_tap_n = 0;
+}

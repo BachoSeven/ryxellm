@@ -444,13 +444,13 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
     size_t prefix_chars = 0;
 
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(lfm_serve_chat_style(srv), &fmt);
+    lfm_get_chat_fmt(lfm_model_chat_style(srv->model), &fmt);
     int gen_in_think = think;
 
     serve_images imgs = { .n = 0 };
     if (is_chat) {
         const json_val *messages = j_get(root, "messages");
-        if (build_chatml_prompt_ex(srv->cfg.system_prompt, lfm_serve_chat_style(srv), root, messages, think, &prompt, &prefix_chars, &imgs, &gen_in_think) != 0) {
+        if (build_chatml_prompt_ex(srv->cfg.system_prompt, lfm_model_chat_style(srv->model), root, messages, think, &prompt, &prefix_chars, &imgs, &gen_in_think) != 0) {
             sbuf_free(&prompt);
             return lfm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Missing or invalid 'messages' array");

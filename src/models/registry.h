@@ -30,6 +30,8 @@ typedef struct lfm_model_spec {
 const lfm_model_spec *lfm_model_spec_for(const lfm_model *m);
 const lfm_model_spec *lfm_model_spec_by_arch(lfm_arch arch);
 const lfm_arch_profile *lfm_arch_profile_for(const lfm_model *m);
-float lfm_mtp_auto_p_min(int max_mtp);
+static inline lfm_chat_style lfm_model_chat_style(const lfm_model *m) {
+    return lfm_arch_profile_for(m)->chat_style;
+}
 
 #endif

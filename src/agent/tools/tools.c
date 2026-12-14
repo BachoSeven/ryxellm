@@ -15,6 +15,30 @@ int tools_aborted(void) {
     return g_tools_abort && *g_tools_abort;
 }
 
+int tools_parse_bool_param(const char *val) {
+    if (!val || !*val) return 0;
+    return (!strcmp(val, "true") || !strcmp(val, "1") || !strcmp(val, "yes") || !strcmp(val, "on"));
+}
+
+int tools_is_binary_buffer(const unsigned char *buf, size_t len) {
+    static const struct { const char *sig; size_t len; } hdrs[] = {
+        { "\x7f\x45\x4c\x46", 4 }, /* ELF */
+        { "GGUF",             4 }, /* GGUF */
+        { "\x89PNG",          4 }, /* PNG */
+        { "\xff\xd8\xff",     3 }, /* JPEG */
+        { "GIF8",             4 }, /* GIF */
+        { "PK\x03\x04",       4 }, /* ZIP */
+        { "\x00asm",          4 }, /* WASM */
+    };
+    for (size_t i = 0; i < sizeof(hdrs) / sizeof(hdrs[0]); i++) {
+        if (len >= hdrs[i].len && memcmp(buf, hdrs[i].sig, hdrs[i].len) == 0) return 1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == 0) return 1;
+    }
+    return 0;
+}
+
 /* Tool schemas are generated from g_tool_schemas[] below. */
 
 static const char *QWEN35_TOOLS_HDR =

@@ -302,7 +302,7 @@ static void test_exec_grep(void) {
 
 static void test_gemma4_tools_and_fmt(void) {
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(LFM_CHAT_GEMMA4, &fmt);
+    lfm_get_chat_fmt(LFM_CHAT_GEMMA4, &fmt);
     CHECK(fmt.style == LFM_CHAT_GEMMA4);
     CHECK(!strcmp(fmt.asst_role, "model"));
     CHECK(!strcmp(fmt.think_open, "<|channel>thought\n"));
@@ -357,7 +357,7 @@ static void test_gemma4_tools_and_fmt(void) {
 
 static void test_qwen35_tools_and_fmt(void) {
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(LFM_CHAT_QWEN35, &fmt);
+    lfm_get_chat_fmt(LFM_CHAT_QWEN35, &fmt);
     CHECK(fmt.style == LFM_CHAT_QWEN35);
     CHECK(!strcmp(fmt.asst_role, "assistant"));
     CHECK(!strcmp(fmt.think_open, "<think>"));
@@ -393,7 +393,7 @@ static void test_qwen35_tools_and_fmt(void) {
 
 static void test_qwen4_tools_and_fmt(void) {
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+    lfm_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
     CHECK(fmt.style == LFM_CHAT_QWEN4);
     CHECK(!strcmp(fmt.asst_role, "assistant"));
     CHECK(!strcmp(fmt.think_sys_marker, "Reasoning effort is set to high."));
@@ -507,7 +507,7 @@ static void test_dynamic_tool_params(void) {
 
 static void test_inkling2_chat_fmt(void) {
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(LFM_CHAT_INKLING2, &fmt);
+    lfm_get_chat_fmt(LFM_CHAT_INKLING2, &fmt);
     CHECK(fmt.style == LFM_CHAT_INKLING2);
     CHECK(!strcmp(fmt.asst_role, "model"));
     CHECK(!strcmp(fmt.think_open, "<|content_thinking|>"));

@@ -172,6 +172,10 @@ int lfm_mtp_default_draft(const lfm_model *m) {
     return prof->mtp_default_draft > 0 ? prof->mtp_default_draft : 1;
 }
 
+float lfm_mtp_auto_p_min(int max_mtp) {
+    return max_mtp > 1 ? 0.5f : 0.0f;
+}
+
 static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
     if (!lfm_session_has_mtp(s) || !s->mtp_has_pending || s->pos <= 0 || !draft_out || max_draft <= 0) return 0;
     const lfm_model *m = s->engine->model;

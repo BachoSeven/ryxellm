@@ -91,6 +91,7 @@ int    lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_
 void   lfm_session_set_mtp(lfm_session *s, int enable);
 int    lfm_session_has_mtp(const lfm_session *s);
 int    lfm_mtp_default_draft(const lfm_model *m);
+float  lfm_mtp_auto_p_min(int max_mtp);
 int    lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out);
 void   lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept);
 

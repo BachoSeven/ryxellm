@@ -19,12 +19,12 @@ endif
 SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quant_gemm.c src/core/pool.c \
           src/gpu/gpu_core.c src/gpu/gpu_dispatch.c src/gpu/gpu_dispatch_ext.c \
           src/models/registry.c src/models/common/gdn.c src/models/common/moe_gpu.c src/models/common/mtp_nextn.c src/models/common/chat_base.c \
-          src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/qwen35/qwen35.c \
+          src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/gemma4/gemma4_dsl.c src/models/qwen35/qwen35.c \
           src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
           src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
           src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/kv_tq4.c src/core/kv_cache.c src/core/engine.c src/core/session.c \
-          src/core/dspark.c src/core/tok.c src/core/synth.c src/agent/memtree.c \
-          src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/gemma4_dsl.c src/agent/tools/vfs.c src/agent/tools/diff.c \
+          src/core/dspark.c src/core/tok.c src/agent/memtree.c \
+          src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/vfs.c src/agent/tools/diff.c \
           src/agent/tools/read.c src/agent/tools/write.c src/agent/tools/edit.c src/agent/tools/glob.c \
           src/agent/tools/grep.c src/agent/tools/mem_tools.c \
           src/serve/serve.c src/serve/serve_http.c src/serve/serve_openai.c src/vision/vision.c src/vision/vision_gpu.c src/core/gen_stream.c \
@@ -33,8 +33,9 @@ CLI_SRC = src/ui/slash.c src/ui/live_tui.c src/ui/chat_worker.c src/ui/chat.c sr
           src/cli/cli_opts.c src/cli/cmd_bench.c src/cli/cmd_cache.c src/ui/ocr_output.c src/ui/terminal_image.c
 ALL_HDRS := $(shell find src -name '*.h' -o -name '*.inc')
 CLI_LDLIBS = -lpng
-OBJ     = $(SRC:src/%.c=build/%.o)
-CLI_OBJ = $(CLI_SRC:src/%.c=build/%.o)
+OBJ       = $(SRC:src/%.c=build/%.o)
+SYNTH_OBJ = build/core/synth.o
+CLI_OBJ   = $(CLI_SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_pool tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_kv_cache tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
 BENCHES = bench/bench_bonsai_mtp bench/bench_ptq bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx bench/bench_qwen4_quants bench/bench_qwen4_layers bench/bench_gate_up
 
@@ -86,7 +87,7 @@ bin/lfmolith: src/cli/main.c $(OBJ) $(CLI_OBJ)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) $(CLI_LDLIBS)
 
-tools/mkgguf: tools/mkgguf.c $(OBJ)
+tools/mkgguf: tools/mkgguf.c $(OBJ) $(SYNTH_OBJ)
 	$(CC) $(CFLAGS) -Isrc -o $@ $^ $(LDLIBS)
 
 LLAMA_SYCL     ?=
@@ -108,11 +109,11 @@ tools/sycl_diverge: tools/sycl_diverge.c $(OBJ)
 	  for _d in "$${_dirs[@]}"; do [ -d "$$_d" ] && RFLAGS="$$RFLAGS -Wl,-rpath,$$_d -L$$_d"; done; \
 	  exec $(CC) $(CFLAGS) -o $@ build/sycl_diverge_bundle.o $(LDLIBS) -L"$(SYCL_BIN)" $$RFLAGS -Wl,--allow-shlib-undefined -lllama -lggml -lggml-base'
 
-tests/%: tests/%.c tests/check.h $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $< $(OBJ) $(LDLIBS)
+tests/%: tests/%.c tests/check.h $(OBJ) $(SYNTH_OBJ)
+	$(CC) $(CFLAGS) -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
 
-bench/%: bench/%.c $(OBJ)
-	$(CC) $(CFLAGS) -Isrc -o $@ $< $(OBJ) $(LDLIBS)
+bench/%: bench/%.c $(OBJ) $(SYNTH_OBJ)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
 
 check: all $(TESTS)
 	@set -e; for t in $(TESTS); do ./$$t; done
@@ -123,7 +124,7 @@ check-asan: $(GEN_GPU_STUBS)
 	@mkdir -p build-asan
 	@set -e; for t in $(notdir $(TESTS)); do \
 		$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -march=native -ffp-contract=off \
-		  -std=gnu11 -Wall -Wextra -pthread $(INC_FLAGS) -Ibuild -o build-asan/$$t tests/$$t.c $(SRC) -lm -ldl; \
+		  -std=gnu11 -Wall -Wextra -pthread $(INC_FLAGS) -Ibuild -o build-asan/$$t tests/$$t.c $(SRC) src/core/synth.c -lm -ldl; \
 		./build-asan/$$t; done
 
 bench: $(BENCHES) bin/lfmolith tools/mkgguf

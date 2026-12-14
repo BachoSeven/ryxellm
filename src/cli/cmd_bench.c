@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#include "registry.h"
 #include "cli_opts.h"
 #include "chat_fmt.h"
 #include "engine.h"
@@ -626,7 +627,7 @@ int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
 
     tps_tracker trk = { .t_run0 = now(), .max_pos = o->max_pos };
     lfm_chat_fmt fmt;
-    tools_get_chat_fmt(model_chat_style(m), &fmt);
+    lfm_get_chat_fmt(lfm_model_chat_style(m), &fmt);
     lfm_think_cfg think_cfg;
     lfm_think_init(&think_cfg, fmt.style, o->think, o->think_effort, o->think_budget);
     int think = think_cfg.enabled;

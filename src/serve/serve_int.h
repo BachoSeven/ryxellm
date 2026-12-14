@@ -4,7 +4,7 @@
 #define _GNU_SOURCE
 #include "serve.h"
 #include "kv_cache.h"
-#include "arch_profile.h"
+#include "registry.h"
 #include "chat_fmt.h"
 #include "gen_stream.h"
 #include "sbuf.h"
@@ -169,14 +169,12 @@ typedef struct {
 extern volatile sig_atomic_t g_lfm_serve_stop;
 
 double lfm_serve_now(void);
-lfm_chat_style lfm_serve_chat_style(const lfm_server *srv);
 void lfm_serve_cache_slot_clear(cached_prefix *cp);
 void lfm_serve_cache_slot_save(cached_prefix *cp, const lfm_session *s, const int32_t *ids, int n_ids, const lfm_sampler *sp);
 int  lfm_serve_send_all(int fd, const void *buf, size_t len);
 int  lfm_serve_send_http_json(int fd, int status, const char *status_text, const char *body, size_t body_len);
 int  lfm_serve_send_http_error(int fd, int status, const char *status_text, const char *err_type, const char *msg);
 int  lfm_serve_send_sse_headers(int fd);
-size_t lfm_serve_utf8_incomplete_tail(const char *buf, size_t len);
 void lfm_serve_parse_stop_list(const json_val *root, stop_list *sl);
 int  lfm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                    const char *role, const char *reasoning, size_t reasoning_len,
