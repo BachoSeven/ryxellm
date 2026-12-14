@@ -780,7 +780,7 @@ int cmd_chat(lfm_model *m, const lfm_cli_opts *o, chat_load_bar *lb) {
         if (o->kv_cache_max && *o->kv_cache_max) {
             if (lfm_kv_cache_parse_size(o->kv_cache_max, &max_b) != 0) max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
         }
-        if (max_b > 0) cs.kv_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(s), o->kv_cache_dir, max_b);
+        if (max_b > 0) cs.kv_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(s), lfm_engine_kv_cache_flags(e), o->kv_cache_dir, max_b);
     }
     g_chat_has_mtp = has_mtp_avail; g_chat_has_dspark = has_dspark_avail;
     g_chat_has_effort = (fmt.style == LFM_CHAT_INKLING2) ? 1 : (fmt.style == LFM_CHAT_QWEN4) ? 2 : 0;

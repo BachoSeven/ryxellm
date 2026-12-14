@@ -83,7 +83,7 @@ lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int c
             if (lfm_kv_cache_parse_size(cfg->kv_cache_max, &max_b) != 0) max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
         }
         if (max_b > 0) {
-            srv->disk_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(srv->session), cfg->kv_cache_dir, max_b);
+            srv->disk_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(srv->session), lfm_engine_kv_cache_flags(srv->engine), cfg->kv_cache_dir, max_b);
         }
     }
     lfm_chat_fmt fmt;

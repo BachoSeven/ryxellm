@@ -41,8 +41,10 @@ uint64_t lfm_kv_cache_model_fingerprint(const lfm_model *model);
 /* Compile-time 64-bit fingerprint of KV/attention/TQ4 code; mismatches auto-purge stale cache. */
 uint64_t lfm_kv_cache_code_hash(void);
 
-/* Open/attach to a global KV cache directory. Returns NULL if max_bytes == 0 or on error. */
+/* Open/attach to a global KV cache directory. Returns NULL if max_bytes == 0 or on error.
+ * precision_flags (from lfm_engine_kv_cache_flags) isolates buckets across numerical precision modes. */
 lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
+                                uint32_t precision_flags,
                                 const char *dir_override, uint64_t max_bytes);
 
 void lfm_kv_cache_close(lfm_kv_cache *cache);

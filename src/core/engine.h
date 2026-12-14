@@ -40,6 +40,7 @@ int         lfm_engine_max_batch(const lfm_engine *e);
 void        lfm_engine_set_fp16(lfm_engine *e, int fp16);
 void        lfm_engine_set_act_f16(lfm_engine *e, int act_f16);
 void        lfm_engine_set_act_f32(lfm_engine *e, int act_f32);
+uint32_t    lfm_engine_kv_cache_flags(const lfm_engine *e);
 void        lfm_engine_set_kv_f16(lfm_engine *e, int kv_f16);
 void        lfm_engine_set_kv_tq4(lfm_engine *e, int kv_tq4);
 void        lfm_engine_set_gpu(lfm_engine *e, int mode);        /* -1=env/auto, 0=off, 1=auto, 2=force */

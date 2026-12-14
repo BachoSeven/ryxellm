@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "kv_cache.h"
 #include "kv_tq4.h"
+#include "engine_int.h"
 #include "synth.h"
 #include "check.h"
 #include <math.h>
@@ -58,7 +59,7 @@ static void verify_model_roundtrip(const char *gguf_path, const char *cache_dir,
 
     /* Fresh prefill reference */
     CHECK(lfm_forward(s_ref, toks, n_prefix, NULL) == 0);
-    lfm_kv_cache *cache = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s_ref), cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    lfm_kv_cache *cache = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s_ref), lfm_engine_kv_cache_flags(e), cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
     CHECK(cache != NULL);
     CHECK_MSG(lfm_kv_cache_save(cache, s_ref, toks, n_prefix) == 0, "%s save failed", label);
     CHECK(lfm_forward(s_ref, toks + n_prefix, n_total - n_prefix, lg_ref) == 0);
@@ -97,7 +98,7 @@ static void test_trie_sharing_and_format_isolation(const char *gguf_path, const 
     for (int i = 40; i < 72; i++) branch_a[i] = (i * 31 + 5) % m.cfg.n_vocab;
     for (int i = 40; i < 80; i++) branch_b[i] = (i * 53 + 11) % m.cfg.n_vocab;
 
-    lfm_kv_cache *cache = lfm_kv_cache_open(&m, LFM_KV_FMT_F16, cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    lfm_kv_cache *cache = lfm_kv_cache_open(&m, LFM_KV_FMT_F16, lfm_engine_kv_cache_flags(e), cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
     CHECK(cache != NULL);
 
     /* Save common root [0..40) */
@@ -126,7 +127,7 @@ static void test_trie_sharing_and_format_isolation(const char *gguf_path, const 
     CHECK(lfm_kv_cache_restore(cache, s, branch_b, 80) == 80);
 
     /* Format isolation: TQ4 cache does NOT hit FP16 nodes */
-    lfm_kv_cache *cache_tq4 = lfm_kv_cache_open(&m, LFM_KV_FMT_TQ4, cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    lfm_kv_cache *cache_tq4 = lfm_kv_cache_open(&m, LFM_KV_FMT_TQ4, lfm_engine_kv_cache_flags(e), cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
     lfm_engine_set_kv_tq4(e, 1);
     lfm_session *s_tq4 = lfm_session_new(e, 256);
     CHECK(lfm_kv_cache_restore(cache_tq4, s_tq4, branch_a, 72) == 0);
@@ -161,7 +162,7 @@ static void test_global_lru_eviction(const char *path_a, const char *path_b, con
     CHECK(lfm_forward(sb, tb, 48, NULL) == 0);
 
     /* First measure size of model B's node */
-    lfm_kv_cache *cb_probe = lfm_kv_cache_open(&mb, LFM_KV_FMT_F16, cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    lfm_kv_cache *cb_probe = lfm_kv_cache_open(&mb, LFM_KV_FMT_F16, 0u, cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
     CHECK(lfm_kv_cache_save(cb_probe, sb, tb, 48) == 0);
     uint32_t nodes1 = 0; uint64_t bytes_b = 0;
     CHECK(lfm_kv_cache_stats(cb_probe, &nodes1, &bytes_b) == 0);
@@ -171,8 +172,8 @@ static void test_global_lru_eviction(const char *path_a, const char *path_b, con
 
     /* Now set tight cap = bytes_b + 1024 (enough for 1 model node, not both!) */
     uint64_t cap = bytes_b + 1024;
-    lfm_kv_cache *ca = lfm_kv_cache_open(&ma, LFM_KV_FMT_F16, cache_dir, cap);
-    lfm_kv_cache *cb = lfm_kv_cache_open(&mb, LFM_KV_FMT_F16, cache_dir, cap);
+    lfm_kv_cache *ca = lfm_kv_cache_open(&ma, LFM_KV_FMT_F16, 0u, cache_dir, cap);
+    lfm_kv_cache *cb = lfm_kv_cache_open(&mb, LFM_KV_FMT_F16, 0u, cache_dir, cap);
     CHECK(lfm_kv_cache_save(ca, sa, ta, 48) == 0);
     struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000L };
     nanosleep(&ts, NULL); /* ensure distinct last_used_ns */
@@ -213,7 +214,7 @@ static void test_qwen4_tq4_mtp_and_list_clear(const char *q4_path, const char *c
     lfm_session *s1 = lfm_session_new(e, 128);
     CHECK(s1 != NULL);
     lfm_session_set_mtp(s1, 1);
-    lfm_kv_cache *c = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s1), cache_dir, 64ULL * 1024ULL * 1024ULL);
+    lfm_kv_cache *c = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s1), lfm_engine_kv_cache_flags(e), cache_dir, 64ULL * 1024ULL * 1024ULL);
     CHECK(c != NULL);
 
     int V = m.cfg.n_vocab;
@@ -277,7 +278,7 @@ static void test_radix_split_and_code_hash_invalidation(const char *lfm_path, co
     CHECK(e != NULL);
     lfm_session *s = lfm_session_new(e, 256);
     CHECK(s != NULL);
-    lfm_kv_cache *c = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s), cache_dir, 64ULL * 1024ULL * 1024ULL);
+    lfm_kv_cache *c = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s), lfm_engine_kv_cache_flags(e), cache_dir, 64ULL * 1024ULL * 1024ULL);
     CHECK(c != NULL);
     CHECK(lfm_kv_cache_code_hash() != 0);
 
@@ -378,7 +379,7 @@ static void test_radix_split_and_code_hash_invalidation(const char *lfm_path, co
     CHECK(eg != NULL);
     lfm_session *sg = lfm_session_new(eg, 128);
     CHECK(sg != NULL);
-    lfm_kv_cache *cg = lfm_kv_cache_open(&mg, lfm_session_kv_fmt(sg), cache_dir, 64ULL * 1024ULL * 1024ULL);
+    lfm_kv_cache *cg = lfm_kv_cache_open(&mg, lfm_session_kv_fmt(sg), lfm_engine_kv_cache_flags(eg), cache_dir, 64ULL * 1024ULL * 1024ULL);
     CHECK(cg != NULL);
 
     int Vg = mg.cfg.n_vocab;
@@ -412,6 +413,103 @@ static void test_radix_split_and_code_hash_invalidation(const char *lfm_path, co
 
     free(lg_ref); free(lg_a); free(lg_b);
     lfm_kv_cache_close(c); lfm_session_free(s); lfm_engine_free(e); lfm_model_close(&m);
+}
+
+static void test_precision_isolation_and_nan_guard(const char *lfm_path, const char *cache_dir) {
+    lfm_model m;
+    char err[256];
+    CHECK_MSG(lfm_model_open(&m, lfm_path, err, sizeof(err)) == 0, "open lfm: %s", err);
+
+    lfm_engine_cfg cfg_q8 = lfm_engine_cfg_default();
+    cfg_q8.nthreads = 2; cfg_q8.max_batch = 32; cfg_q8.gpu_mode = 0; cfg_q8.kv_f16 = 1;
+    cfg_q8.fp16 = 0; cfg_q8.act_f16 = 0; cfg_q8.act_f32 = 0;
+
+    lfm_engine_cfg cfg_q8_alt = cfg_q8;
+    cfg_q8_alt.nthreads = 1; cfg_q8_alt.max_batch = 16; /* non-precision settings share cache */
+
+    lfm_engine_cfg cfg_f16a = cfg_q8; cfg_f16a.act_f16 = 1;
+    lfm_engine_cfg cfg_f32a = cfg_q8; cfg_f32a.act_f32 = 1;
+    lfm_engine_cfg cfg_fp16 = cfg_q8; cfg_fp16.fp16 = 1;
+
+    lfm_engine *e_q8     = lfm_engine_create(&m, &cfg_q8);
+    lfm_engine *e_q8_alt = lfm_engine_create(&m, &cfg_q8_alt);
+    lfm_engine *e_f16a   = lfm_engine_create(&m, &cfg_f16a);
+    lfm_engine *e_f32a   = lfm_engine_create(&m, &cfg_f32a);
+    lfm_engine *e_fp16   = lfm_engine_create(&m, &cfg_fp16);
+    CHECK(e_q8 && e_q8_alt && e_f16a && e_f32a && e_fp16);
+
+    CHECK(lfm_engine_kv_cache_flags(e_q8) == lfm_engine_kv_cache_flags(e_q8_alt));
+    CHECK(lfm_engine_kv_cache_flags(e_q8) != lfm_engine_kv_cache_flags(e_f16a));
+    CHECK(lfm_engine_kv_cache_flags(e_q8) != lfm_engine_kv_cache_flags(e_f32a));
+    CHECK(lfm_engine_kv_cache_flags(e_q8) != lfm_engine_kv_cache_flags(e_fp16));
+    CHECK(lfm_engine_kv_cache_flags(e_f16a) != lfm_engine_kv_cache_flags(e_f32a));
+
+    lfm_session *s_q8     = lfm_session_new(e_q8, 128);
+    lfm_session *s_q8_alt = lfm_session_new(e_q8_alt, 128);
+    lfm_session *s_f16a   = lfm_session_new(e_f16a, 128);
+    lfm_session *s_f32a   = lfm_session_new(e_f32a, 128);
+    lfm_session *s_fp16   = lfm_session_new(e_fp16, 128);
+    CHECK(s_q8 && s_q8_alt && s_f16a && s_f32a && s_fp16);
+
+    int32_t toks[48];
+    for (int i = 0; i < 48; i++) toks[i] = (i * 19 + 5) % m.cfg.n_vocab;
+
+    lfm_kv_cache *c_q8     = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s_q8),     lfm_engine_kv_cache_flags(e_q8),     cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    lfm_kv_cache *c_q8_alt = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s_q8_alt), lfm_engine_kv_cache_flags(e_q8_alt), cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    lfm_kv_cache *c_f16a   = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s_f16a),   lfm_engine_kv_cache_flags(e_f16a),   cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    lfm_kv_cache *c_f32a   = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s_f32a),   lfm_engine_kv_cache_flags(e_f32a),   cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    lfm_kv_cache *c_fp16   = lfm_kv_cache_open(&m, lfm_session_kv_fmt(s_fp16),   lfm_engine_kv_cache_flags(e_fp16),   cache_dir, LFM_KV_CACHE_DEFAULT_MAX_BYTES);
+    CHECK(c_q8 && c_q8_alt && c_f16a && c_f32a && c_fp16);
+
+    /* Save under q8 activation mode */
+    CHECK(lfm_forward(s_q8, toks, 48, NULL) == 0);
+    CHECK(lfm_kv_cache_save(c_q8, s_q8, toks, 48) == 0);
+
+    /* Same precision with different nthreads/max_batch hits */
+    CHECK(lfm_kv_cache_restore(c_q8_alt, s_q8_alt, toks, 48) == 48);
+
+    /* Different precision modes miss */
+    CHECK(lfm_kv_cache_restore(c_f16a, s_f16a, toks, 48) == 0);
+    CHECK(lfm_kv_cache_restore(c_f32a, s_f32a, toks, 48) == 0);
+    CHECK(lfm_kv_cache_restore(c_fp16, s_fp16, toks, 48) == 0);
+
+    /* NaN/Inf guard: corrupt fp16 KV cache with NaN (0x7E00) and verify save fails without writing a node */
+    uint32_t nodes_before = 0;
+    uint64_t bytes_before = 0;
+    CHECK(lfm_kv_cache_stats(c_f16a, &nodes_before, &bytes_before) == 0);
+    CHECK(lfm_forward(s_f16a, toks, 48, NULL) == 0);
+    uint16_t *k0 = (uint16_t *)s_f16a->k_cache[0];
+    uint16_t saved_k0 = k0[0];
+    k0[0] = 0x7E00u; /* fp16 NaN */
+    CHECK(lfm_kv_cache_save(c_f16a, s_f16a, toks, 48) != 0);
+    uint32_t nodes_after = 0;
+    uint64_t bytes_after = 0;
+    CHECK(lfm_kv_cache_stats(c_f16a, &nodes_after, &bytes_after) == 0);
+    CHECK(nodes_after == nodes_before && bytes_after == bytes_before);
+
+    /* Restore k0 and inject +Inf into recurrent conv state */
+    k0[0] = saved_k0;
+    if (s_f16a->conv && lfm_conv_state_bytes(s_f16a) > 0) {
+        float saved_conv = s_f16a->conv[0];
+        s_f16a->conv[0] = INFINITY;
+        CHECK(lfm_kv_cache_save(c_f16a, s_f16a, toks, 48) != 0);
+        CHECK(lfm_kv_cache_stats(c_f16a, &nodes_after, &bytes_after) == 0);
+        CHECK(nodes_after == nodes_before && bytes_after == bytes_before);
+        s_f16a->conv[0] = saved_conv;
+    }
+
+    /* Clean state saves normally */
+    CHECK(lfm_kv_cache_save(c_f16a, s_f16a, toks, 48) == 0);
+    CHECK(lfm_kv_cache_stats(c_f16a, &nodes_after, &bytes_after) == 0);
+    CHECK(nodes_after == nodes_before + 1);
+
+    lfm_kv_cache_close(c_q8); lfm_kv_cache_close(c_q8_alt);
+    lfm_kv_cache_close(c_f16a); lfm_kv_cache_close(c_f32a); lfm_kv_cache_close(c_fp16);
+    lfm_session_free(s_q8); lfm_session_free(s_q8_alt);
+    lfm_session_free(s_f16a); lfm_session_free(s_f32a); lfm_session_free(s_fp16);
+    lfm_engine_free(e_q8); lfm_engine_free(e_q8_alt);
+    lfm_engine_free(e_f16a); lfm_engine_free(e_f32a); lfm_engine_free(e_fp16);
+    lfm_model_close(&m);
 }
 
 int main(void) {
@@ -448,6 +546,9 @@ int main(void) {
 
     rm_rf_cache(cache_dir);
     test_radix_split_and_code_hash_invalidation(lfm_path, q4_path, cache_dir);
+
+    rm_rf_cache(cache_dir);
+    test_precision_isolation_and_nan_guard(lfm_path, cache_dir);
 
     rm_rf_cache(cache_dir);
     remove(lfm_path);

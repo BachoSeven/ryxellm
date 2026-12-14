@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -442,6 +443,7 @@ done:
 }
 
 lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
+                                uint32_t precision_flags,
                                 const char *dir_override, uint64_t max_bytes) {
     if (!model || max_bytes == 0) return NULL;
     char dir_buf[4096];
@@ -470,7 +472,11 @@ lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
         return NULL;
     }
     cache->max_bytes = max_bytes;
-    cache->model_fingerprint = lfm_kv_cache_model_fingerprint(model);
+    uint64_t fp = lfm_kv_cache_model_fingerprint(model);
+    if (precision_flags != 0u) {
+        fp = fnv1a_mix(fp, &precision_flags, sizeof(precision_flags));
+    }
+    cache->model_fingerprint = fp;
     cache->kv_format = kv_format;
     extract_model_name(model, cache->model_name, sizeof(cache->model_name));
     return cache;
@@ -1095,6 +1101,101 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
     return (int)matched_pos;
 }
 
+static int has_nonfinite_f32(const float *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(p[i])) return 1;
+    }
+    return 0;
+}
+
+static int has_nonfinite_f16(const uint16_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if ((p[i] & 0x7C00u) == 0x7C00u) return 1;
+    }
+    return 0;
+}
+
+static int kv_slice_has_nonfinite(const void *data, size_t n_bytes, lfm_kv_fmt fmt) {
+    if (!data || n_bytes == 0) return 0;
+    if (fmt == LFM_KV_FMT_F32) return has_nonfinite_f32((const float *)data, n_bytes / sizeof(float));
+    if (fmt == LFM_KV_FMT_F16) return has_nonfinite_f16((const uint16_t *)data, n_bytes / sizeof(uint16_t));
+    return 0;
+}
+
+static int session_state_has_nonfinite(const lfm_session *session, uint32_t pos_start, uint32_t pos_end,
+                                       size_t conv_bytes, size_t gc_bytes, size_t gm_bytes, size_t pc_bytes,
+                                       size_t qsa_bytes, size_t mtp_h_bytes, size_t mtp_kv_bytes,
+                                       size_t mtp_qsa_bytes, int mtp_kv_eb) {
+    const lfm_config *c = &session->engine->model->cfg;
+    uint32_t seg_len = pos_end - pos_start;
+    lfm_kv_fmt fmt = session->kv_fmt;
+
+    for (int a = 0; a < session->n_attn; a++) {
+        size_t row_b = session->kv_row_bytes_a[a];
+        if (session->win_a[a] == 0) {
+            size_t slice_b = (size_t)seg_len * row_b;
+            const uint8_t *ks = (const uint8_t *)session->k_cache[a] + (size_t)pos_start * row_b;
+            const uint8_t *vs = (const uint8_t *)session->v_cache[a] + (size_t)pos_start * row_b;
+            if (kv_slice_has_nonfinite(ks, slice_b, fmt) || kv_slice_has_nonfinite(vs, slice_b, fmt))
+                return 1;
+        } else {
+            uint32_t cnt = pos_end < (uint32_t)session->win_a[a] ? pos_end : (uint32_t)session->win_a[a];
+            uint32_t q0 = pos_end - cnt;
+            int cap_a = session->cap_a[a];
+            const uint8_t *kc = (const uint8_t *)session->k_cache[a];
+            const uint8_t *vc = (const uint8_t *)session->v_cache[a];
+            for (uint32_t q = q0; q < pos_end; q++) {
+                size_t off = (size_t)(q % (uint32_t)cap_a) * row_b;
+                if (kv_slice_has_nonfinite(kc + off, row_b, fmt) || kv_slice_has_nonfinite(vc + off, row_b, fmt))
+                    return 1;
+            }
+        }
+    }
+
+    if (qsa_bytes > 0) {
+        size_t hd = (size_t)c->indexer_head_dim * sizeof(float);
+        uint32_t p0 = pos_start / (uint32_t)c->indexer_kpool;
+        uint32_t p1 = pos_end / (uint32_t)c->indexer_kpool;
+        size_t raw_b = (size_t)seg_len * hd;
+        size_t pool_b = (size_t)(p1 - p0 + 1u) * hd;
+        for (int a = 0; a < session->n_attn; a++) {
+            const float *kr = (const float *)((const uint8_t *)session->idx_k_raw[a] + (size_t)pos_start * hd);
+            const float *kp = (const float *)((const uint8_t *)session->idx_k_pool[a] + (size_t)p0 * hd);
+            if (has_nonfinite_f32(kr, raw_b / sizeof(float)) || has_nonfinite_f32(kp, pool_b / sizeof(float)))
+                return 1;
+        }
+    }
+
+    if (conv_bytes > 0 && session->conv && has_nonfinite_f32(session->conv, conv_bytes / sizeof(float)))
+        return 1;
+    if (gc_bytes > 0 && session->gdn_conv && has_nonfinite_f32(session->gdn_conv, gc_bytes / sizeof(float)))
+        return 1;
+    const float *gdn_src = (session->gdn_verify_pending && session->engine && session->engine->gdn_verify)
+                               ? session->engine->gdn_verify : session->gdn;
+    if (gm_bytes > 0 && gdn_src && has_nonfinite_f32(gdn_src, gm_bytes / sizeof(float)))
+        return 1;
+    if (pc_bytes > 0 && session->ple_conv && has_nonfinite_f32(session->ple_conv, pc_bytes / sizeof(float)))
+        return 1;
+    if (mtp_h_bytes > 0 && session->mtp_pending_h && has_nonfinite_f32(session->mtp_pending_h, mtp_h_bytes / sizeof(float)))
+        return 1;
+    if (mtp_kv_bytes > 0) {
+        size_t half_kv = mtp_kv_bytes / 2u;
+        lfm_kv_fmt mfmt = (mtp_kv_eb == 4) ? LFM_KV_FMT_F32 : LFM_KV_FMT_F16;
+        if (kv_slice_has_nonfinite(session->mtp_kc, half_kv, mfmt) ||
+            kv_slice_has_nonfinite(session->mtp_vc, half_kv, mfmt))
+            return 1;
+        if (mtp_qsa_bytes > 0) {
+            size_t ihd = (size_t)c->indexer_head_dim * sizeof(float);
+            size_t r_b = (size_t)session->mtp_pos * ihd;
+            size_t p_b = (size_t)((uint32_t)session->mtp_pos / (uint32_t)c->indexer_kpool + 1u) * ihd;
+            if (has_nonfinite_f32(session->mtp_idx_k_raw, r_b / sizeof(float)) ||
+                has_nonfinite_f32(session->mtp_idx_k_pool, p_b / sizeof(float)))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const lfm_tok *tok,
                           const int32_t *tokens, int n_tokens) {
     if (!cache || !session || !tokens || n_tokens <= 0) return -1;
@@ -1155,6 +1256,13 @@ int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const
             size_t p_b = (size_t)((uint32_t)session->mtp_pos / (uint32_t)c->indexer_kpool + 1u) * ihd;
             mtp_qsa_bytes = r_b + p_b;
         }
+    }
+
+    if (session_state_has_nonfinite(session, pos_start, pos_end, conv_bytes, gc_bytes, gm_bytes,
+                                    pc_bytes, qsa_bytes, mtp_h_bytes, mtp_kv_bytes, mtp_qsa_bytes, mtp_kv_eb)) {
+        manifest_free(&manifest);
+        release_lock(lock_fd);
+        return -1;
     }
 
     lfm_kv_node_header hdr = {

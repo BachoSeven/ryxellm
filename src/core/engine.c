@@ -373,6 +373,14 @@ void lfm_engine_set_act_f32(lfm_engine *e, int act_f32) {
     }
     refresh_kernel_desc(e);
 }
+uint32_t lfm_engine_kv_cache_flags(const lfm_engine *e) {
+    if (!e) return 0u;
+    uint32_t flags = 0u;
+    if (e->fp16)    flags |= (1u << 0);
+    if (e->act_f16) flags |= (1u << 1);
+    if (e->act_f32) flags |= (1u << 2);
+    return flags;
+}
 void lfm_engine_set_gpu(lfm_engine *e, int mode) {
     if (!e) return;
     e->gpu_mode = mode < 0 ? lfm_gpu_env_mode() : mode;

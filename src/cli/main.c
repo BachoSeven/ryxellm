@@ -728,7 +728,7 @@ static int cmd_run(lfm_model *m, const lfm_cli_opts *o) {
             if (o->kv_cache_max && *o->kv_cache_max) {
                 if (lfm_kv_cache_parse_size(o->kv_cache_max, &max_b) != 0) max_b = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
             }
-            disk_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(s), o->kv_cache_dir, max_b);
+            disk_cache = lfm_kv_cache_open(m, lfm_session_kv_fmt(s), lfm_engine_kv_cache_flags(e), o->kv_cache_dir, max_b);
             if (disk_cache) {
                 int hit = lfm_kv_cache_restore(disk_cache, s, ids, n - 1);
                 if (hit > 0) start_off = hit;
