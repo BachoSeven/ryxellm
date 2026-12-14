@@ -656,6 +656,73 @@ static void test_resolve_spec_windows(void) {
     CHECK(n == 2 && d == 15);
 }
 
+static void test_gpu_act_f16_conv_snaps_rollback(void) {
+    /* head_dim=128 triggers GPU_ACT_F16 in run_chunk_default; verify conv_snaps are populated on GPU verify */
+    const char *p128 = "build/test_spec_hd128.gguf";
+    synth_spec sp = synth_spec_tiny();
+    sp.n_layer = 4;
+    sp.n_embd = 256;
+    sp.n_ff = 512;
+    sp.n_head = 2;
+    sp.n_kv_head = 2; /* head_dim = 128 */
+    char err[256];
+    lfm_model m128;
+    CHECK(synth_write(p128, &sp, err, sizeof err) == 0);
+    CHECK(lfm_model_open(&m128, p128, err, sizeof err) == 0);
+
+    lfm_engine *e = lfm_engine_new(&m128, 2, 16, 0);
+    CHECK(e != NULL);
+    lfm_engine_set_act_f16(e, 1);
+    lfm_engine_set_gpu_min_n(e, 4);
+
+    const int nv = m128.cfg.n_vocab;
+    const int32_t pref[3] = { 1, 17, 42 };
+    const int32_t spec5[5] = { 9, 23, 55, 77, 99 };
+    const int32_t next_tok = 111;
+
+    lfm_session *s_ref = lfm_session_new(e, 64);
+    lfm_session *s_spec = lfm_session_new(e, 64);
+    float *lg_ref = malloc(sizeof(float) * (size_t)nv);
+    float *lg_spec = malloc(sizeof(float) * (size_t)nv * 5);
+    size_t cb = lfm_session_conv_bytes(s_spec);
+    CHECK(cb > 0);
+    float *snaps = calloc(5, cb);
+    CHECK(snaps != NULL);
+
+    /* Reference: pref(3) + spec5[0..1] + next_tok */
+    CHECK(lfm_forward(s_ref, pref, 3, NULL) == 0);
+    CHECK(lfm_forward(s_ref, spec5, 2, NULL) == 0);
+    CHECK(lfm_forward(s_ref, &next_tok, 1, lg_ref) == 0);
+
+    /* Spec: pref(3) + lfm_forward_spec(spec5, 5, snaps) -> rollback to pos 5 (keep 2) -> next_tok */
+    CHECK(lfm_forward(s_spec, pref, 3, NULL) == 0);
+    CHECK(lfm_forward_spec(s_spec, spec5, 5, lg_spec, snaps) == 0);
+    /* Verify conv_snaps[1] is non-zero (was actually populated, not skipped by GPU short_conv) */
+    const float *snap1 = (const float *)((const char *)snaps + cb);
+    float snap_norm = 0.0f;
+    for (size_t i = 0; i < cb / sizeof(float); i++) snap_norm += snap1[i] * snap1[i];
+    CHECK(snap_norm > 0.0f);
+
+    lfm_session_rollback(s_spec, 5, snap1);
+    CHECK(lfm_forward(s_spec, &next_tok, 1, lg_spec) == 0);
+
+    double max_diff = 0.0;
+    for (int i = 0; i < nv; i++) {
+        double d = fabs((double)lg_ref[i] - (double)lg_spec[i]);
+        if (d > max_diff) max_diff = d;
+    }
+    CHECK(max_diff < 0.05);
+
+    free(snaps);
+    free(lg_spec);
+    free(lg_ref);
+    lfm_session_free(s_spec);
+    lfm_session_free(s_ref);
+    lfm_engine_free(e);
+    lfm_model_close(&m128);
+    remove(p128);
+}
+
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
@@ -674,6 +741,7 @@ int main(void) {
     test_dspark_anchor_no_double_norm();
     test_find_spec_gguf();
     test_resolve_spec_windows();
+    test_gpu_act_f16_conv_snaps_rollback();
     lfm_model_close(&M);
     remove(PATH);
     DONE("test_spec");

@@ -903,14 +903,19 @@ static float *run_layer_conv(lfm_fwd_ctx *f, gpu_act_state *st) {
     prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_conv);
 
     float *cst = f->session->conv + (size_t)f->session->conv_idx[f->layer] * (c->conv_k - 1) * E;
-    if (st->ops->is_f32) {
+    if (st->ops->is_f32 && !f->conv_snaps) {
         lfm_gpu_short_conv_f32(e->gpu, b0, 3 * E, e->act_f32_buf, E, cst, L->conv, f->n_tok, E, c->conv_k);
-    } else if (st->ops->gpu_act) {
+    } else if (st->ops->gpu_act && !f->conv_snaps) {
         lfm_gpu_short_conv(e->gpu, b0, 3 * E, e->act_f16_buf, E, cst, L->conv, f->n_tok, E, c->conv_k);
     } else if (!st->ops->is_pipe || f->conv_snaps ||
                lfm_gpu_short_conv_f32(e->gpu, b0, 3 * E, b1, E, cst, L->conv, f->n_tok, E, c->conv_k) != 0) {
-        if (st->ops->is_pipe) lfm_gpu_sync(e->gpu);
+        if (st->sync) lfm_gpu_sync(e->gpu);
         ops_conv(f, b0, b1);
+        if (st->ops->is_f32) {
+            memcpy(e->act_f32_buf, b1, (size_t)f->n_tok * E * sizeof(float));
+        } else if (st->ops->gpu_act) {
+            lfm_gpu_quant_f16(e->gpu, b1, E, e->act_f16_buf, E, f->n_tok, E);
+        }
     }
     prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].conv);
     if (!st->ops->gpu_act) {
