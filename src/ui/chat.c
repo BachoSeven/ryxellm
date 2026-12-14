@@ -20,7 +20,7 @@ static int g_term_raw_active = 0;
 
 static int on_ctrl_o(int count, int key) {
     (void)count; (void)key;
-    if (g_chat_ctx) {
+    if (g_chat_ctx && !g_chat_ctx->renderer.raw && !g_chat_ctx->renderer.streamer.raw) {
         int cols = streamer_get_terminal_cols();
         if (cols < 10) cols = 80;
         chat_check_auto_theme(g_chat_ctx);
@@ -47,6 +47,11 @@ static int check_sigint(void) {
     if (g_chat_ctx && g_chat_ctx->renderer.tty) {
         int cur_cols = streamer_get_terminal_cols();
         if (cur_cols >= 10 && cur_cols != g_chat_ctx->renderer.cols) {
+            if (g_chat_ctx->renderer.raw || g_chat_ctx->renderer.streamer.raw) {
+                g_chat_ctx->renderer.cols = cur_cols;
+                g_chat_ctx->renderer.streamer.cols = cur_cols;
+                return 0;
+            }
             chat_check_auto_theme(g_chat_ctx);
             g_chat_ctx->renderer.extra_up = (rl_line_buffer && cur_cols > 0) ? (2 + rl_point) / cur_cols : 0;
             g_chat_ctx->renderer.show_mode_msg = 0;
