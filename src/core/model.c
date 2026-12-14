@@ -135,8 +135,19 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     if (lfm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
     lfm_config_apply_metadata(&m->cfg, &m->gguf);
     size_t avail = lfm_mem_available_bytes();
-    if (m->gguf.size >= (1u << 20) && (avail == 0 || m->gguf.size <= avail / 2))
-        madvise((void *)m->gguf.map, m->gguf.size, MADV_WILLNEED);
+    const size_t headroom = (size_t)2u << 30;
+    size_t budget = (avail == 0) ? (size_t)-1 : (avail > headroom ? avail - headroom : 0);
+    if (budget > 0) {
+        int n_sh = m->gguf.n_shards > 0 ? m->gguf.n_shards : 1;
+        for (int si = 0; si < n_sh && budget > 0; si++) {
+            const uint8_t *smap = m->gguf.shards ? m->gguf.shards[si].map : m->gguf.map;
+            size_t ssz = m->gguf.shards ? m->gguf.shards[si].size : m->gguf.size;
+            if (!smap || ssz < (1u << 20)) continue;
+            size_t take = ssz < budget ? ssz : budget;
+            madvise((void *)smap, take, MADV_WILLNEED);
+            if (budget != (size_t)-1) budget -= take;
+        }
+    }
     LOAD_PROG("gguf", 1, 1);
     const gguf_file *g = &m->gguf;
     const int is_ink = (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP);
