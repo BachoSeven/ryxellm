@@ -2721,6 +2721,7 @@ typedef struct {
     int rows, cols;
     int r, c;
     int sr, sc;
+    int onlcr;
     uint32_t cur_attr;
     vt_cell cells[VT_MAX_ROWS][VT_MAX_COLS];
 } vt_screen;
@@ -2830,10 +2831,12 @@ static void vt_screen_feed(vt_screen *vt, const char *s, size_t len) {
         i++;
         if (ch == '\r') { vt->c = 0; continue; }
         if (ch == '\n') {
+            if (vt->onlcr) vt->c = 0;
             if (vt->r + 1 < vt->rows) vt->r++;
             else vt_scroll_up(vt);
             continue;
         }
+        if (vt->onlcr && (ch & 0xc0) == 0x80) continue;
         if (vt->c >= vt->cols) {
             vt->c = 0;
             if (vt->r + 1 < vt->rows) vt->r++;
@@ -3193,6 +3196,55 @@ static void test_raw_bottom_scroll_no_staircase(void) {
     }
 }
 
+static void test_full_think_interrupt_footer_no_duplicate_line(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    streamer_init(&st, mem, 1, 1, 0, 13, 37.8, 1048576, mock_session_pos, NULL, streamer_now() - 70.0);
+    st.cols = 134;
+    st.disp_mode = DISPLAY_MODE_FULL;
+    st.gen = 1527;
+    st.spec_accept = 55;
+    st.spec_draft = 194;
+    st.mtp_accept = 487;
+    st.mtp_draft = 790;
+
+    const char *p1 =
+        "Hmm, actually the emotional logic: For twenty years, Peter has posted letters to The Causeway, Wray, knowing no one lives there, ";
+    const char *p2 =
+        "because the alternative -- that the address is dead -- is unbearable. He writes to his sister Verity after a falling out. Then the ";
+    const char *p3 =
+        "village was drowned/moved. He kept writing. The post office stopped receiving mail for the drowned houses";
+
+    streamer_write(&st, p1, (int)strlen(p1));
+    streamer_write(&st, p2, (int)strlen(p2));
+    streamer_write(&st, p3, (int)strlen(p3));
+    streamer_render_think(&st);
+
+    /* Simulate first Ctrl+C: stopping suffix makes unclamped footer 139 cols > 134 cols */
+    st.stopping = 1;
+    streamer_draw_footer(&st, 1527);
+    streamer_finish(&st);
+    fflush(mem);
+
+    vt_screen vt;
+    vt_screen_init(&vt, 20, 134);
+    vt.onlcr = 1;
+    vt_screen_feed(&vt, buf, sz);
+
+    char flat[4096];
+    vt_extract_text(&vt, flat, sizeof flat);
+    CHECK(count_substr(flat, "because the alternative") == 1);
+    CHECK(count_substr(flat, "village was drowned/moved.") == 1);
+    CHECK(!vt_find_substr(&vt, "stopping...", NULL, NULL));
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -3238,5 +3290,6 @@ int main(void) {
     test_raw_zero_ghost_footers_on_vt_screen();
     test_raw_nontty_zero_ansi();
     test_raw_bottom_scroll_no_staircase();
+    test_full_think_interrupt_footer_no_duplicate_line();
     DONE("test_streamer");
 }

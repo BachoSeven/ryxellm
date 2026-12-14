@@ -432,6 +432,26 @@ void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0,
     streamer_draw_pp_progress_ex(st, cur, total, t0, ctx_pos, max_ctx, cur, 0, 0, 0, t0);
 }
 
+static int streamer_build_live_footer(const chat_streamer *st, int gen, double tn,
+                                      char *fbuf, size_t fcap, double *out_tps, int *out_pos) {
+    double tps = (tn > st->t_start && gen > 0) ? gen / (tn - st->t_start) : 0.0;
+    int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+    streamer_format_footer(fbuf, fcap, st->pp_toks, st->pp_speed, gen, tps,
+                           st->spec_accept, st->spec_draft,
+                           st->mtp_accept, st->mtp_draft, pos, st->ctx);
+    if (st->stopping) {
+        size_t flen = strlen(fbuf);
+        if (flen > 0 && fbuf[flen - 1] == ']') {
+            snprintf(fbuf + flen - 1, fcap - (flen - 1), " | stopping... (Ctrl+C to abort)]");
+        }
+    }
+    int flen = (int)strlen(fbuf);
+    if (st->cols > 1 && flen > st->cols - 1) flen = st->cols - 1;
+    if (out_tps) *out_tps = tps;
+    if (out_pos) *out_pos = pos;
+    return flen;
+}
+
 void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
     if (!st->tty) return;
     st->gen = gen;
@@ -439,21 +459,10 @@ void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
         streamer_render_think(st);
         return;
     }
-    double tn = streamer_now();
-    double tps = (tn > st->t_start && gen > 0) ? gen / (tn - st->t_start) : 0.0;
-    int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+    double tn = streamer_now(), tps = 0.0;
+    int pos = 0;
     char fbuf[320];
-    streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, gen, tps,
-                           st->spec_accept, st->spec_draft,
-                           st->mtp_accept, st->mtp_draft, pos, st->ctx);
-    if (st->stopping) {
-        size_t flen = strlen(fbuf);
-        if (flen > 0 && fbuf[flen - 1] == ']') {
-            snprintf(fbuf + flen - 1, sizeof(fbuf) - (flen - 1), " | stopping... (Ctrl+C to abort)]");
-        }
-    }
-    int flen = (int)strlen(fbuf);
-    if (st->cols > 1 && flen > st->cols - 1) flen = st->cols - 1;
+    int flen = streamer_build_live_footer(st, gen, tn, fbuf, sizeof fbuf, &tps, &pos);
     streamer_sync_begin(st);
     if (on_cur_line) {
         fprintf(st->out, "\033[0m\r\033[2K\033[2m%.*s\033[0m\r", flen, fbuf);
@@ -666,19 +675,11 @@ static void render_think_rows_src(FILE *out, const char *hg, const markdown_pale
 }
 
 static void render_think_live_footer(chat_streamer *st, double tn) {
-    double tps = (tn > st->t_start && st->gen > 0) ? st->gen / (tn - st->t_start) : 0.0;
-    int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
+    double tps = 0.0;
+    int pos = 0;
     char fbuf[320];
-    streamer_format_footer(fbuf, sizeof fbuf, st->pp_toks, st->pp_speed, st->gen, tps,
-                           st->spec_accept, st->spec_draft,
-                           st->mtp_accept, st->mtp_draft, pos, st->ctx);
-    if (st->stopping) {
-        size_t flen = strlen(fbuf);
-        if (flen > 0 && fbuf[flen - 1] == ']') {
-            snprintf(fbuf + flen - 1, sizeof(fbuf) - (flen - 1), " | stopping... (Ctrl+C to abort)]");
-        }
-    }
-    fprintf(st->out, "\033[2m%s\033[0m", fbuf);
+    int flen = streamer_build_live_footer(st, st->gen, tn, fbuf, sizeof fbuf, &tps, &pos);
+    fprintf(st->out, "\033[2m%.*s\033[0m", flen, fbuf);
     fprintf(st->out, "\033]0;%s [%.1f tok/s | ctx %d/%d]\007",
             st->title ? st->title : "lfmolith chat", tps, pos, st->ctx);
     streamer_sync_end(st);
