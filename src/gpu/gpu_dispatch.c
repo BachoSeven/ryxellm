@@ -24,12 +24,12 @@ typedef struct {
     MM_E(qt, INT32_MAX, k64, 256, 64, 0, nd)
 
 static const gpu_mm_entry g_mm_q8_tbl[] = {
-    MM_Q4_ALL(GT_Q8_0, krn_q8_8,   krn_q8_16,   krn_q8_32,   krn_q8_64,   0),
-    MM_Q4_ALL(GT_Q4_1, krn_q4_1_8, krn_q4_1_16, krn_q4_1_32, krn_q4_1_64, 0),
-    MM_Q4_ALL(GT_Q4_K, krn_q4_1_8, krn_q4_1_16, krn_q4_1_32, krn_q4_1_64, 0),
-    MM_Q4_ALL(GT_Q5_K, krn_q5_k_8, krn_q5_k_16, krn_q5_k_32, krn_q5_k_64, 0),
-    MM_Q4_ALL(GT_Q4_0, krn8,       krn16,       krn32,       krn64,       0),
-    MM_E(GT_PTQ1_0, INT32_MAX, krn_ptq1_0_64, 256, 64, 1, 0),
+    MM_Q4_ALL(GT_Q8_0, krn_q8_8,   krn_q8_16,   krn_q8_32,   krn_q8_64,   1),
+    MM_Q4_ALL(GT_Q4_1, krn_q4_1_8, krn_q4_1_16, krn_q4_1_32, krn_q4_1_64, 1),
+    MM_Q4_ALL(GT_Q4_K, krn_q4_1_8, krn_q4_1_16, krn_q4_1_32, krn_q4_1_64, 1),
+    MM_Q4_ALL(GT_Q5_K, krn_q5_k_8, krn_q5_k_16, krn_q5_k_32, krn_q5_k_64, 1),
+    MM_Q4_ALL(GT_Q4_0, krn8,       krn16,       krn32,       krn64,       1),
+    MM_E(GT_PTQ1_0, INT32_MAX, krn_ptq1_0_64, 256, 64, 1, 1),
 };
 
 static const gpu_mm_entry g_mm_f16_tbl[] = {
@@ -129,7 +129,7 @@ static int gpu_mm_same_type(lfm_gpu *g, const mm_task *tasks, int n_tasks,
     int mtype = tasks[0].m->type;
     const gpu_mm_entry *e = gpu_mm_lookup(g_mm_q8_tbl, sizeof(g_mm_q8_tbl) / sizeof(g_mm_q8_tbl[0]), mtype, n_tok);
     int32_t qsb = qstride * (int32_t)(mtype == GT_PTQ1_0 ? sizeof(block_q8_128) : sizeof(block_q8));
-    return gpu_mm_launch_4(g, e, 0, tasks, n_tasks, qa, qsb, n_tok, do_barrier);
+    return gpu_mm_launch_4(g, e, 1, tasks, n_tasks, qa, qsb, n_tok, do_barrier);
 }
 
 int lfm_gpu_mm_async(lfm_gpu *g, const mm_task *tasks, int n_tasks,

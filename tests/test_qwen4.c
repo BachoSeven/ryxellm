@@ -427,6 +427,26 @@ static void test_gpu_parity(void) {
     printf("  GPU vs CPU n=16 pp: max_diff=%g rel_rms=%.6f\n", diff_16, rel_16);
     CHECK_MSG(rel_16 < 5e-2 && diff_16 < 0.25f, "GPU vs CPU n=16 pp max_diff=%g rel_rms=%g", diff_16, rel_16);
 
+    /* 4. --act-q8 (act_f16=0) GPU vs CPU n=16 prefill parity */
+    lfm_engine_set_act_f16(e_gpu, 0);
+    lfm_session_reset(sc_pp);
+    lfm_session_reset(sg_pp);
+    CHECK(lfm_forward_spec(sc_pp, toks16, 16, lc_16, NULL) == 0);
+    CHECK(lfm_forward_spec(sg_pp, toks16, 16, lg_16, NULL) == 0);
+    CHECK(all_finite(lc_16, 16 * V));
+    CHECK(all_finite(lg_16, 16 * V));
+    float diff_q8 = max_abs_diff(lc_16, lg_16, 16 * V);
+    double num_q8 = 0.0, den_q8 = 0.0;
+    for (int i = 0; i < 16 * V; i++) {
+        double d = (double)lc_16[i] - (double)lg_16[i];
+        num_q8 += d * d;
+        den_q8 += (double)lc_16[i] * (double)lc_16[i];
+    }
+    double rel_q8 = sqrt(num_q8 / (den_q8 + 1e-12));
+    printf("  GPU (--act-q8) vs CPU n=16 pp: max_diff=%g rel_rms=%.6f\n", diff_q8, rel_q8);
+    CHECK_MSG(rel_q8 < 5e-2 && diff_q8 < 0.25f, "GPU (--act-q8) vs CPU n=16 pp max_diff=%g rel_rms=%g", diff_q8, rel_q8);
+    lfm_engine_set_act_f16(e_gpu, 1);
+
     free(lc_16); free(lg_16);
     free(lc_pp); free(lg_pp); free(lc_tg); free(lg_tg);
     lfm_session_free(sc_pp); lfm_session_free(sg_pp);

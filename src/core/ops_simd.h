@@ -163,6 +163,8 @@ static inline int gpu_pipeline_active(lfm_fwd_ctx *f) {
     if (f->session && f->session->image_width) return 0;
     lfm_engine *e = f->engine;
     const lfm_config *c = f->cfg;
+    if (c->arch == ARCH_QWEN4EXP || c->arch == ARCH_INKLING2 || c->arch == ARCH_INKLING2_LOOP)
+        return 0;
     return !fw_had_block(f) && !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
            (e->gpu_mode == 2 || f->n_tok >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
            e->gpu_mode >= 1;
