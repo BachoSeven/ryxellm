@@ -1163,16 +1163,3 @@ int lfm_find_spec_gguf(const char *model_path, const char *prefix, char *out, si
     if (wn < 0 || (size_t)wn >= cap) return -1;
     return 0;
 }
-
-void lfm_resolve_spec_windows(int spec_k, int opt_ngram_n, int opt_ngram_draft,
-                              int *ngram_n_out, int *ngram_draft_out) {
-    if (spec_k < 0) spec_k = 0;
-    if (spec_k > 15) spec_k = 15;
-    int ngram_n = opt_ngram_n > 0 ? opt_ngram_n : (spec_k > 0 ? 2 * spec_k : 5);
-    if (ngram_n < 2) ngram_n = 2;
-    int ngram_draft = opt_ngram_draft > 0 ? opt_ngram_draft : (spec_k > 0 ? (spec_k * 3) / 2 : 6);
-    if (ngram_draft < 1) ngram_draft = 1;
-    if (ngram_draft > 15) ngram_draft = 15;
-    if (ngram_n_out) *ngram_n_out = ngram_n;
-    if (ngram_draft_out) *ngram_draft_out = ngram_draft;
-}

@@ -628,14 +628,23 @@ static void test_find_spec_gguf(void) {
 static void test_resolve_spec_windows(void) {
     int n = 0, d = 0;
 
-    lfm_resolve_spec_windows(7, 0, 0, &n, &d);
-    CHECK(n == 14 && d == 10);
+    lfm_resolve_spec_windows(0, 0, 0, &n, &d);
+    CHECK(n == 4 && d == 4);
+
+    lfm_resolve_spec_windows(1, 0, 0, &n, &d);
+    CHECK(n == 4 && d == 4);
+
+    lfm_resolve_spec_windows(2, 0, 0, &n, &d);
+    CHECK(n == 4 && d == 4);
 
     lfm_resolve_spec_windows(3, 0, 0, &n, &d);
     CHECK(n == 6 && d == 4);
 
-    lfm_resolve_spec_windows(0, 0, 0, &n, &d);
-    CHECK(n == 5 && d == 6);
+    lfm_resolve_spec_windows(4, 0, 0, &n, &d);
+    CHECK(n == 8 && d == 6);
+
+    lfm_resolve_spec_windows(7, 0, 0, &n, &d);
+    CHECK(n == 14 && d == 10);
 
     lfm_resolve_spec_windows(7, 3, 8, &n, &d);
     CHECK(n == 3 && d == 8);

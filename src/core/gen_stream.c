@@ -266,6 +266,43 @@ void lfm_stream_parser_flush(lfm_stream_parser *p) {
     p->pending[0] = '\0';
 }
 
+/* ---------------- Prompt-Lookup N-Gram Speculation ---------------- */
+
+int lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_draft, int32_t *draft_out) {
+    if (n < ngram + 1 || ngram <= 0 || max_draft <= 0 || !tokens || !draft_out) return 0;
+    const int32_t *target = tokens + n - ngram;
+    int best_match = -1;
+    for (int i = n - ngram - 1; i >= 0; i--) {
+        int match = 1;
+        for (int k = 0; k < ngram; k++) {
+            if (tokens[i + k] != target[k]) { match = 0; break; }
+        }
+        if (match) { best_match = i + ngram; break; }
+    }
+    if (best_match < 0) return 0;
+    int avail = n - best_match;
+    int cnt = avail < max_draft ? avail : max_draft;
+    for (int k = 0; k < cnt; k++) draft_out[k] = tokens[best_match + k];
+    return cnt;
+}
+
+void lfm_resolve_spec_windows(int spec_k, int opt_ngram_n, int opt_ngram_draft,
+                              int *ngram_n_out, int *ngram_draft_out) {
+    if (spec_k < 0) spec_k = 0;
+    if (spec_k > 15) spec_k = 15;
+    int def_n = 2 * spec_k;
+    if (def_n < 4) def_n = 4;
+    int ngram_n = opt_ngram_n > 0 ? opt_ngram_n : def_n;
+    if (ngram_n < 2) ngram_n = 2;
+    int def_d = (spec_k * 3) / 2;
+    if (def_d < 4) def_d = 4;
+    int ngram_draft = opt_ngram_draft > 0 ? opt_ngram_draft : def_d;
+    if (ngram_draft < 1) ngram_draft = 1;
+    if (ngram_draft > 15) ngram_draft = 15;
+    if (ngram_n_out) *ngram_n_out = ngram_n;
+    if (ngram_draft_out) *ngram_draft_out = ngram_draft;
+}
+
 /* ---------------- Composable Generation Runner ---------------- */
 
 static void runner_ensure_hist_cap(lfm_gen_runner *r, int need) {

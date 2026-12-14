@@ -172,24 +172,6 @@ int lfm_mtp_default_draft(const lfm_model *m) {
     return prof->mtp_default_draft > 0 ? prof->mtp_default_draft : 1;
 }
 
-int lfm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_draft, int32_t *draft_out) {
-    if (n < ngram + 1 || ngram <= 0 || max_draft <= 0 || !tokens || !draft_out) return 0;
-    const int32_t *target = tokens + n - ngram;
-    int best_match = -1;
-    for (int i = n - ngram - 1; i >= 0; i--) {
-        int match = 1;
-        for (int k = 0; k < ngram; k++) {
-            if (tokens[i + k] != target[k]) { match = 0; break; }
-        }
-        if (match) { best_match = i + ngram; break; }
-    }
-    if (best_match < 0) return 0;
-    int avail = n - best_match;
-    int cnt = avail < max_draft ? avail : max_draft;
-    for (int k = 0; k < cnt; k++) draft_out[k] = tokens[best_match + k];
-    return cnt;
-}
-
 static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
     if (!lfm_session_has_mtp(s) || !s->mtp_has_pending || s->pos <= 0 || !draft_out || max_draft <= 0) return 0;
     const lfm_model *m = s->engine->model;
