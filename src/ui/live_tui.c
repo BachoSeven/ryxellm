@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "ui_int.h"
+#include "chat_int.h"
 #include "registry.h"
 #include "vendor/stb_ds.h"
 #include <ctype.h>

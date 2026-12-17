@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
-#include "ui_int.h"
+#include "chat_int.h"
 #include "registry.h"
 #include "vendor/stb_ds.h"
 #include <errno.h>
@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 static chat_state *g_chat_ctx = NULL;
+static const xellm_chat_cfg *g_chat_cfg = NULL;
 static struct termios g_orig_termios;
 static int g_term_raw_active = 0;
 
@@ -43,7 +44,7 @@ static int on_ctrl_v(int count, int key) {
 }
 
 static int check_sigint(void) {
-    if (g_stop) { rl_done = 1; return 0; }
+    if (g_chat_cfg && g_chat_cfg->stop_flag && *g_chat_cfg->stop_flag) { rl_done = 1; return 0; }
     if (g_chat_ctx && g_chat_ctx->renderer.tty) {
         int cur_cols = streamer_get_terminal_cols();
         if (cur_cols >= 10 && cur_cols != g_chat_ctx->renderer.cols) {
@@ -206,7 +207,7 @@ void join_pending_turn(active_turn **pt, xellm_session *s, chat_state *cs,
     active_turn *t = *pt;
     t->abort_flag = 1;
     pthread_join(t->thr, NULL);
-    xellm_session_set_abort(s, &g_stop);
+    xellm_session_set_abort(s, g_chat_cfg ? (const volatile sig_atomic_t *)g_chat_cfg->stop_flag : NULL);
     chat_event_node *rem = chat_ev_q_pop_all(&t->evq);
     while (rem) {
         chat_event_node *nxt = rem->next;
@@ -268,7 +269,7 @@ static void chat_load_sys_cb(void *user, int cur_layer, int n_layers) {
     chat_load_bar_update_ex(st->lb, base, span, cur_layer, n_layers, lbl);
 }
 
-static void chat_prefill_system_prompt(xellm_session *s, xellm_tok *tk, const xellm_cli_opts *o,
+static void chat_prefill_system_prompt(xellm_session *s, xellm_tok *tk, const xellm_chat_cfg *cfg,
                                      const xellm_chat_fmt *fmt, const xellm_think_cfg *think_cfg,
                                      xellm_sampler *sp, chat_state *cs, chat_load_bar *lb,
                                      int32_t bos, int has_tools, int tools_flags,
@@ -295,13 +296,13 @@ static void chat_prefill_system_prompt(xellm_session *s, xellm_tok *tk, const xe
             }
             if (tools_flags & XELLM_TOOLS_MEMTREE) {
                 append_encoded_text(tk, "<|message_system|><|content_text|>", &pre_ids, &n_pre, &cap_pre);
-                append_encoded_text(tk, tools_memtree_sys_guide_for(o->memtree_mode), &pre_ids, &n_pre, &cap_pre);
+                append_encoded_text(tk, tools_memtree_sys_guide_for(cfg->memtree_mode), &pre_ids, &n_pre, &cap_pre);
                 append_encoded_text(tk, "<|end_message|>", &pre_ids, &n_pre, &cap_pre);
             }
         }
-        if (o->system && *o->system) {
+        if (cfg->system && *cfg->system) {
             append_encoded_text(tk, "<|message_system|><|content_text|>", &pre_ids, &n_pre, &cap_pre);
-            append_encoded_text(tk, o->system, &pre_ids, &n_pre, &cap_pre);
+            append_encoded_text(tk, cfg->system, &pre_ids, &n_pre, &cap_pre);
             append_encoded_text(tk, "<|end_message|>", &pre_ids, &n_pre, &cap_pre);
         }
         if (n_pre > 0 && pre_ids) {
@@ -357,7 +358,7 @@ static void chat_prefill_system_prompt(xellm_session *s, xellm_tok *tk, const xe
 
     int32_t *sys_ids = NULL;
     int n_sys = 0;
-    build_chatml_sys_ids(tk, fmt, think_cfg->effort_val, bos, has_tools, tools_flags, o->memtree_mode, o->system, &sys_ids, &n_sys);
+    build_chatml_sys_ids(tk, fmt, think_cfg->effort_val, bos, has_tools, tools_flags, cfg->memtree_mode, cfg->system, &sys_ids, &n_sys);
     if (n_sys > 0 && sys_ids) {
         xellm_sampler_accept_many(sp, sys_ids, n_sys);
         chat_push_tokens(cs, sys_ids, n_sys);
@@ -420,8 +421,9 @@ static char *chat_read_input_line(int tty, chat_state *cs, active_turn **pending
                     staged_imgs[ii].disp_w, staged_imgs[ii].disp_h, staged_imgs[ii].n_vis);
         }
         line = readline("\001\033[1;32m\002▶ \001\033[0m\002");
-        if (g_stop || !line) {
-            if (g_stop && (*pending_turn != NULL ||
+        int stopped = (g_chat_cfg && g_chat_cfg->stop_flag && *g_chat_cfg->stop_flag);
+        if (stopped || !line) {
+            if (stopped && (*pending_turn != NULL ||
                            (last_aggressive_abort_t > 0.0 && streamer_now() - last_aggressive_abort_t < 2.0))) {
                 chat_term_restore();
                 free(line);
@@ -437,7 +439,7 @@ static char *chat_read_input_line(int tty, chat_state *cs, active_turn **pending
     }
     size_t lcap = 0;
     ssize_t ll = getline(&line, &lcap, stdin);
-    if (g_stop || ll < 0) {
+    if ((g_chat_cfg && g_chat_cfg->stop_flag && *g_chat_cfg->stop_flag) || ll < 0) {
         join_pending_turn(pending_turn, s, cs, n_staged, history, n_hist, cap_hist, 1);
         free(line);
         return NULL;
@@ -480,7 +482,7 @@ static void chat_handle_aggressive_abort(active_turn *turn, chat_ui_turn_state *
 }
 
 static void chat_poll_turn(active_turn *turn, chat_ui_turn_state *ui, chat_state *cs,
-                           int tty, int raw, int turn_start_idx,
+                           const xellm_chat_cfg *cfg, int tty, int raw, int turn_start_idx,
                            double *last_aggressive_abort_t, int *ui_aggressive_abort) {
     int abort_stage = 0, tty_in_closed = 0;
     while (!ui->worker_done) {
@@ -489,9 +491,9 @@ static void chat_poll_turn(active_turn *turn, chat_ui_turn_state *ui, chat_state
         int idx_ev = nfds++;
         pfds[idx_ev].fd = turn->ev_pipe[0]; pfds[idx_ev].events = POLLIN; pfds[idx_ev].revents = 0;
         int idx_sig = -1;
-        if (g_sig_pipe[0] >= 0) {
+        if (cfg->sig_pipe && cfg->sig_pipe[0] >= 0) {
             idx_sig = nfds++;
-            pfds[idx_sig].fd = g_sig_pipe[0]; pfds[idx_sig].events = POLLIN; pfds[idx_sig].revents = 0;
+            pfds[idx_sig].fd = cfg->sig_pipe[0]; pfds[idx_sig].events = POLLIN; pfds[idx_sig].revents = 0;
         }
         int idx_in = -1;
         if (tty && !tty_in_closed) {
@@ -500,8 +502,11 @@ static void chat_poll_turn(active_turn *turn, chat_ui_turn_state *ui, chat_state
         }
         (void)poll(pfds, (nfds_t)nfds, 50);
 
-        int got_interrupt = (g_stop != 0);
-        if (idx_sig >= 0 && (pfds[idx_sig].revents & POLLIN)) { drain_pipe_fd(g_sig_pipe[0]); got_interrupt = 1; }
+        int got_interrupt = (cfg->stop_flag && *cfg->stop_flag != 0);
+        if (idx_sig >= 0 && (pfds[idx_sig].revents & POLLIN)) {
+            if (cfg->drain_pipe_fd) cfg->drain_pipe_fd(cfg->sig_pipe[0]);
+            got_interrupt = 1;
+        }
         int n_toggle = 0;
         if (idx_in >= 0) {
             if (pfds[idx_in].revents & POLLIN) {
@@ -511,7 +516,7 @@ static void chat_poll_turn(active_turn *turn, chat_ui_turn_state *ui, chat_state
                 while ((nr = read(STDIN_FILENO, buf, sizeof buf)) > 0) {
                     got_any = 1;
                     for (ssize_t bi = 0; bi < nr; bi++) {
-                        if (buf[bi] == 3) { got_interrupt = 1; g_stop = 1; }
+                        if (buf[bi] == 3) { got_interrupt = 1; if (cfg->stop_flag) *cfg->stop_flag = 1; }
                         else if (buf[bi] == 15) n_toggle++;
                         else if (buf[bi] == 27 && bi + 7 < nr && !memcmp(buf + bi, "\033[111;5u", 8)) { n_toggle++; bi += 7; }
                     }
@@ -522,8 +527,8 @@ static void chat_poll_turn(active_turn *turn, chat_ui_turn_state *ui, chat_state
         }
 
         if (got_interrupt) {
-            g_stop = 0;
-            drain_pipe_fd(g_sig_pipe[0]);
+            if (cfg->stop_flag) *cfg->stop_flag = 0;
+            if (cfg->drain_pipe_fd && cfg->sig_pipe) cfg->drain_pipe_fd(cfg->sig_pipe[0]);
             if (abort_stage == 0) {
                 abort_stage = 1; turn->abort_flag = 1;
                 ui->footer.stopping = 1; cs->renderer.streamer.stopping = 1;
@@ -538,7 +543,7 @@ static void chat_poll_turn(active_turn *turn, chat_ui_turn_state *ui, chat_state
         }
 
         if (pfds[idx_ev].revents & (POLLIN | POLLHUP)) {
-            drain_pipe_fd(turn->ev_pipe[0]);
+            if (cfg->drain_pipe_fd) cfg->drain_pipe_fd(turn->ev_pipe[0]);
             chat_event_node *batch = chat_ev_q_pop_all(&turn->evq);
             while (batch) {
                 chat_event_node *nxt = batch->next;
@@ -596,7 +601,7 @@ static int chat_finish_turn(const chat_turn_worker_args *wargs, chat_ui_turn_sta
             if (tty) { chat_emit_notice(cs, "[interrupted]", 0, 1); cs->renderer.conv_lines = line_tracker_phys_rows(&cs->renderer.lines, term_cols); }
             else { chat_log_truncate(&cs->log, turn_start_idx); cs->renderer.lines.count = lines_count_pre; cs->renderer.conv_lines = conv_lines_pre; }
         }
-        return (wargs->outcome == TURN_OUTCOME_ABORTED_PREFILL && g_stop && !tty) ? -1 : 1;
+        return (wargs->outcome == TURN_OUTCOME_ABORTED_PREFILL && g_chat_cfg && g_chat_cfg->stop_flag && *g_chat_cfg->stop_flag && !tty) ? -1 : 1;
     }
 
     chat_log_push_turn(&cs->log, turn_start_idx);
@@ -673,10 +678,10 @@ static int chat_finish_turn(const chat_turn_worker_args *wargs, chat_ui_turn_sta
     cs->renderer.conv_lines = line_tracker_phys_rows(&cs->renderer.lines, cs->renderer.cols);
     int term_rows = streamer_get_terminal_rows();
     if (term_rows > 1 && cs->renderer.conv_lines >= term_rows - 1) cs->renderer.scrolled_viewport = 1;
-    return (g_stop && !tty) ? -1 : 0;
+    return (g_chat_cfg && g_chat_cfg->stop_flag && *g_chat_cfg->stop_flag && !tty) ? -1 : 0;
 }
 
-int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
+int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
     chat_load_bar_update(lb, 66, "tokenizer");
     xellm_tok *tk = xellm_tok_new(&m->gguf);
     if (!tk) {
@@ -686,12 +691,12 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
     }
     int ctx, topk, penalty_last_n;
     float temp, topp, minp, repeat_penalty;
-    opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
-    int think = o->think, raw = o->raw;
+    cfg->resolve_sampling(m, cfg->host_ctx, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
+    int think = cfg->think, raw = cfg->raw;
     const int V = m->cfg.n_vocab;
 
     chat_load_bar_update(lb, 70, "engine & gpu");
-    xellm_engine *e = opts_create_engine(m, o);
+    xellm_engine *e = cfg->create_engine(m, cfg->host_ctx);
     chat_load_bar_update(lb, 75, "session cache");
     xellm_session *s = e ? xellm_session_new(e, ctx) : NULL;
     float *lg = malloc(sizeof(float) * (size_t)V);
@@ -701,103 +706,106 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
         return 1;
     }
     xellm_dspark_model *dspark_m = NULL;
-    int dspark_on = o->dspark;
+    int dspark_on = cfg->dspark;
     if (dspark_on) chat_load_bar_update(lb, 77, "dspark drafter");
-    if (init_dspark_for_session(m, s, o, &dspark_m, &dspark_on, o->dspark_explicit) < 0) {
+    if (cfg->init_dspark && cfg->init_dspark(m, s, cfg->host_ctx, &dspark_m, &dspark_on, cfg->dspark_explicit) < 0) {
         chat_load_bar_clear(lb);
         free(lg); xellm_session_free(s); xellm_engine_free(e); xellm_tok_free(tk);
         return 1;
     }
-    int mtp_on = (!dspark_on || o->mtp_explicit) ? o->mtp : 0;
+    int mtp_on = (!dspark_on || cfg->mtp_explicit) ? cfg->mtp : 0;
     if (mtp_on) chat_load_bar_update(lb, 78, "mtp head");
-    if (init_mtp_for_session(m, s, o, &mtp_on, o->mtp_explicit) < 0) {
+    if (cfg->init_mtp && cfg->init_mtp(m, s, cfg->host_ctx, &mtp_on, cfg->mtp_explicit) < 0) {
         chat_load_bar_clear(lb);
         xellm_dspark_free(dspark_m);
         free(lg); xellm_session_free(s); xellm_engine_free(e); xellm_tok_free(tk);
         return 1;
     }
     char mm_buf[1024] = { 0 };
-    const char *mm_path = resolve_mmproj(o, mm_buf, sizeof mm_buf);
+    const char *mm_path = cfg->resolve_mmproj ? cfg->resolve_mmproj(cfg->host_ctx, mm_buf, sizeof mm_buf) : NULL;
     if (mm_path) chat_load_bar_update(lb, 79, "vision encoder");
-    xellm_vision *vis = mm_path ? xellm_vision_open(mm_path, o->threads) : NULL;
-    if (mm_path && !vis && o->mmproj) {
+    xellm_vision *vis = mm_path ? xellm_vision_open(mm_path, cfg->threads) : NULL;
+    if (mm_path && !vis && cfg->mmproj) {
         if (lb && lb->enabled) { fputs("\r\033[2K", stdout); fflush(stdout); }
         char sp_mm[512];
         fprintf(stderr, "warning: failed to load mmproj '%s'\n", term_shorten_home(mm_path, sp_mm, sizeof sp_mm));
     }
-    if (vis) xellm_vision_set_max_size(vis, o->image_max_size);
+    if (vis) xellm_vision_set_max_size(vis, cfg->image_max_size);
     g_chat_has_vision = (vis != NULL);
     staged_image staged_imgs[16];
     int n_staged = 0;
-    for (int ii = 0; ii < o->n_images; ii++) {
+    for (int ii = 0; ii < cfg->n_images; ii++) {
         char imsg[256];
-        if (stage_image_file(vis, o->images[ii], staged_imgs, &n_staged, imsg, sizeof imsg, NULL) != 0)
+        if (stage_image_file(vis, cfg->images[ii], staged_imgs, &n_staged, imsg, sizeof imsg, NULL) != 0)
             fprintf(stderr, "%s\n", imsg);
     }
     xellm_sampler sp;
-    xellm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, o->seed);
+    xellm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, cfg->seed);
 
     int tty = isatty(STDIN_FILENO);
-    make_nonblock_pipe(g_sig_pipe);
-    struct sigaction sa = { 0 }; sa.sa_handler = on_sigint; sigaction(SIGINT, &sa, NULL);
-    xellm_session_set_abort(s, &g_stop);
+    if (cfg->make_nonblock_pipe && cfg->sig_pipe) cfg->make_nonblock_pipe(cfg->sig_pipe);
+    if (cfg->on_sigint) {
+        struct sigaction sa = { 0 }; sa.sa_handler = cfg->on_sigint; sigaction(SIGINT, &sa, NULL);
+    }
+    xellm_session_set_abort(s, (const volatile sig_atomic_t *)cfg->stop_flag);
 
     chat_state cs;
     memset(&cs, 0, sizeof cs);
     cs.model = m; cs.engine = e; cs.pp_speed_scale = 1.0;
     cs.renderer.mode = DISPLAY_MODE_STANDARD;
-    if (o->display) display_mode_parse(o->display, &cs.renderer.mode);
-    cs.renderer.tty = tty; cs.renderer.raw = raw; cs.renderer.display_spec = o->display_spec; cs.renderer.think = think;
-    cs.ngram = o->ngram; cs.mtp = mtp_on; cs.dspark = dspark_on;
+    if (cfg->display) display_mode_parse(cfg->display, &cs.renderer.mode);
+    cs.renderer.tty = tty; cs.renderer.raw = raw; cs.renderer.display_spec = cfg->display_spec; cs.renderer.think = think;
+    cs.ngram = cfg->ngram; cs.mtp = mtp_on; cs.dspark = dspark_on;
     cs.renderer.ngram = cs.ngram; cs.renderer.mtp = cs.mtp; cs.renderer.dspark = cs.dspark;
     cs.renderer.is_light = streamer_detect_light_theme();
     cs.renderer.theme_override = -1;
     cs.renderer.sync_output = tty ? streamer_detect_sync_output() : 0;
     cs.renderer.cols = streamer_get_terminal_cols();
     g_chat_ctx = &cs;
+    g_chat_cfg = cfg;
     atexit(chat_term_restore);
 
     chat_ckpt_entry *history = NULL;
     int n_hist = 0, cap_hist = 0;
 
     int max_mtp = 0, ngram = 0, max_draft = 0, max_verify = 0;
-    chat_sync_spec_windows(m, s, o, &cs, &max_mtp, &ngram, &max_draft, &max_verify);
+    chat_sync_spec_windows(m, s, cfg, &cs, &max_mtp, &ngram, &max_draft, &max_verify);
     size_t conv_bytes = 0;
     float *spec_lg = NULL, *conv_snaps = NULL;
     int spec_alloc_slots = 0;
-    if (cs.ngram || cs.mtp || cs.dspark)
-        ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
+    if ((cs.ngram || cs.mtp || cs.dspark) && cfg->ensure_spec_bufs)
+        cfg->ensure_spec_bufs(s, V, max_verify + 1, &spec_lg, &conv_snaps, &conv_bytes, &spec_alloc_slots);
 
     xellm_chat_fmt fmt;
     xellm_get_chat_fmt(xellm_model_chat_style(m), &fmt);
     cs.renderer.fmt = &fmt;
 
-    int has_mtp_avail = model_has_mtp_available(m, o);
-    int has_dspark_avail = model_has_dspark_available(m, o);
-    int tools_flags = o->tools_flags, has_tools = (tools_flags != 0);
+    int has_mtp_avail = cfg->has_mtp ? cfg->has_mtp(m, cfg->host_ctx) : 0;
+    int has_dspark_avail = cfg->has_dspark ? cfg->has_dspark(m, cfg->host_ctx) : 0;
+    int tools_flags = cfg->tools_flags, has_tools = (tools_flags != 0);
     xellm_memtree *mt = (tools_flags & XELLM_TOOLS_MEMTREE) ? memtree_new() : NULL;
     cs.renderer.has_tools = tools_flags;
-    cs.renderer.memtree_mode = o->memtree_mode; cs.renderer.memtree_max_ctx = o->memtree_max_ctx;
+    cs.renderer.memtree_mode = cfg->memtree_mode; cs.renderer.memtree_max_ctx = cfg->memtree_max_ctx;
     cs.renderer.has_mtp_avail = has_mtp_avail; cs.renderer.has_dspark_avail = has_dspark_avail;
     cs.renderer.has_vision = (vis != NULL);
-    if (o->kv_cache != 0) {
+    if (cfg->kv_cache != 0) {
         uint64_t max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
-        if (o->kv_cache_max && *o->kv_cache_max) {
-            if (xellm_kv_cache_parse_size(o->kv_cache_max, &max_b) != 0) max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
+        if (cfg->kv_cache_max && *cfg->kv_cache_max) {
+            if (xellm_kv_cache_parse_size(cfg->kv_cache_max, &max_b) != 0) max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
         }
-        if (max_b > 0) cs.kv_cache = xellm_kv_cache_open(m, xellm_session_kv_fmt(s), xellm_engine_kv_cache_flags(e), o->kv_cache_dir, max_b);
+        if (max_b > 0) cs.kv_cache = xellm_kv_cache_open(m, xellm_session_kv_fmt(s), xellm_engine_kv_cache_flags(e), cfg->kv_cache_dir, max_b);
     }
     g_chat_has_mtp = has_mtp_avail; g_chat_has_dspark = has_dspark_avail;
     g_chat_has_effort = (fmt.style == XELLM_CHAT_INKLING2) ? 1 : (fmt.style == XELLM_CHAT_QWEN4) ? 2 : 0;
 
     xellm_think_cfg think_cfg;
-    xellm_think_init(&think_cfg, fmt.style, o->think, o->think_effort, o->think_budget);
+    xellm_think_init(&think_cfg, fmt.style, cfg->think, cfg->think_effort, cfg->think_budget);
     think = think_cfg.enabled;
     cs.renderer.think = think; cs.renderer.think_cfg = think_cfg;
-    if (tty && o->think_effort && *o->think_effort) {
+    if (tty && cfg->think_effort && *cfg->think_effort) {
         xellm_think_cfg check_tmp = think_cfg;
         char wmsg[192] = { 0 };
-        if (xellm_think_parse_arg(&check_tmp, fmt.style, o->think_effort, wmsg, sizeof wmsg) != 0 && *wmsg) {
+        if (xellm_think_parse_arg(&check_tmp, fmt.style, cfg->think_effort, wmsg, sizeof wmsg) != 0 && *wmsg) {
             if (lb && lb->enabled) { fputs("\r\033[2K", stdout); fflush(stdout); }
             fprintf(stderr, "note: %s\n", wmsg);
         }
@@ -808,7 +816,7 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
     xellm_sampler pre_effort_sp = sp;
     int pre_effort_hist_len = 0;
     char base_effort_val[16] = { 0 }, active_qwen4_effort[16] = { 0 };
-    chat_prefill_system_prompt(s, tk, o, &fmt, &think_cfg, &sp, &cs, lb, bos, has_tools, tools_flags,
+    chat_prefill_system_prompt(s, tk, cfg, &fmt, &think_cfg, &sp, &cs, lb, bos, has_tools, tools_flags,
                                &pre_effort_ckpt, &pre_effort_sp, &pre_effort_hist_len,
                                base_effort_val, sizeof base_effort_val,
                                active_qwen4_effort, sizeof active_qwen4_effort);
@@ -821,7 +829,7 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
     chat_load_bar_clear(lb);
 
     if (tty) {
-        chat_print_startup_card(m, e, &cs.renderer, o->model_path, ctx, temp, topp, topk, repeat_penalty, cs.renderer.cols);
+        chat_print_startup_card(m, e, &cs.renderer, cfg->model_path, ctx, temp, topp, topk, repeat_penalty, cs.renderer.cols);
         fflush(stdout);
         cs.renderer.conv_lines = line_tracker_phys_rows(&cs.renderer.lines, cs.renderer.cols);
     }
@@ -841,8 +849,8 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
     active_turn *pending_turn = NULL;
     double last_aggressive_abort_t = 0.0;
     for (;;) {
-        g_stop = 0;
-        drain_pipe_fd(g_sig_pipe[0]);
+        if (cfg->stop_flag) *cfg->stop_flag = 0;
+        if (cfg->drain_pipe_fd && cfg->sig_pipe) cfg->drain_pipe_fd(cfg->sig_pipe[0]);
         char *line = chat_read_input_line(tty, &cs, &pending_turn, s, staged_imgs, &n_staged,
                                           &history, &n_hist, &cap_hist, last_aggressive_abort_t);
         if (!line) break;
@@ -863,7 +871,7 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
         const slash_command *scmd = match_slash_cmd(line, &slash_arg);
         if (scmd && scmd->pre_track) {
             chat_repl_ctx rctx = {
-                .session = s, .state = &cs, .n_staged = &n_staged, .pending_turn = &pending_turn,
+                .session = s, .cfg = cfg, .state = &cs, .n_staged = &n_staged, .pending_turn = &pending_turn,
                 .history = &history, .n_hist = &n_hist, .cap_hist = &cap_hist,
             };
             int keep_going = scmd->handler(&rctx, slash_arg, line);
@@ -880,7 +888,7 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
 
         if (scmd) {
             chat_repl_ctx rctx = {
-                .model = m, .session = s, .opts = o, .tok = tk, .fmt = &fmt, .sampler = &sp,
+                .model = m, .session = s, .cfg = cfg, .tok = tk, .fmt = &fmt, .sampler = &sp,
                 .base_ckpt = &base_ckpt, .base_sampler = &base_sp, .base_hist_len = &base_hist_len,
                 .pre_effort_ckpt = pre_effort_ckpt, .pre_effort_sampler = &pre_effort_sp,
                 .pre_effort_hist_len = pre_effort_hist_len,
@@ -916,7 +924,7 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
             break;
         }
         turn->ev_pipe[0] = turn->ev_pipe[1] = -1;
-        if (make_nonblock_pipe(turn->ev_pipe) != 0) {
+        if (cfg->make_nonblock_pipe && cfg->make_nonblock_pipe(turn->ev_pipe) != 0) {
             free(turn); free(line); chat_log_truncate(&cs.log, turn_start_idx); xellm_ckpt_free(turn_ck);
             fprintf(stderr, "error: pipe allocation failed\n");
             break;
@@ -955,9 +963,9 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
         turn->wargs.tc_start_tok = tc_start_tok; turn->wargs.tc_end_tok = tc_end_tok; turn->wargs.tc_yield_tok = tc_yield_tok;
         turn->wargs.ngram_on = cs.ngram; turn->wargs.mtp_on = cs.mtp; turn->wargs.dspark_on = cs.dspark;
         turn->wargs.ngram = ngram; turn->wargs.max_draft = max_draft; turn->wargs.max_mtp = max_mtp;
-        turn->wargs.mtp_p_min = o->mtp_p_min >= 0.0f ? o->mtp_p_min : xellm_mtp_auto_p_min(max_mtp);
+        turn->wargs.mtp_p_min = cfg->mtp_p_min >= 0.0f ? cfg->mtp_p_min : xellm_mtp_auto_p_min(max_mtp);
         turn->wargs.line = line; turn->wargs.staged_imgs = staged_imgs; turn->wargs.n_staged = &turn->n_staged_copy;
-        turn->wargs.turn_ckpt = turn_ck; turn->wargs.memtree_max_ctx = o->memtree_max_ctx;
+        turn->wargs.turn_ckpt = turn_ck; turn->wargs.memtree_max_ctx = cfg->memtree_max_ctx;
         turn->wargs.forced_rewind_active = 0; turn->wargs.deferred_user_prompt = 0;
         turn->wargs.pre_turn_sampler = sp; turn->wargs.pre_turn_hist_len = cs.tok_hist_len;
         turn->wargs.memtree = mt; turn->wargs.pre_turn_mt_node = mt ? memtree_cur_node(mt) : -1;
@@ -974,7 +982,7 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
         }
 
         int ui_aggressive_abort = 0;
-        chat_poll_turn(turn, &ui, &cs, tty, raw, turn_start_idx, &last_aggressive_abort_t, &ui_aggressive_abort);
+        chat_poll_turn(turn, &ui, &cs, cfg, tty, raw, turn_start_idx, &last_aggressive_abort_t, &ui_aggressive_abort);
         if (ui_aggressive_abort && tty) {
             chat_term_restore();
             pending_turn = turn;
@@ -982,7 +990,7 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
             continue;
         }
         pthread_join(turn->thr, NULL);
-        xellm_session_set_abort(s, &g_stop);
+        xellm_session_set_abort(s, (const volatile sig_atomic_t *)cfg->stop_flag);
         chat_ev_q_destroy(&turn->evq);
         close(turn->ev_pipe[0]); close(turn->ev_pipe[1]);
         n_staged = turn->n_staged_copy;
@@ -1000,8 +1008,9 @@ int cmd_chat(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *lb) {
     chat_log_free(&cs.log);
     line_tracker_free(&cs.renderer.lines);
     g_chat_ctx = NULL;
-    if (g_sig_pipe[0] >= 0) { close(g_sig_pipe[0]); g_sig_pipe[0] = -1; }
-    if (g_sig_pipe[1] >= 0) { close(g_sig_pipe[1]); g_sig_pipe[1] = -1; }
+    g_chat_cfg = NULL;
+    if (cfg->sig_pipe && cfg->sig_pipe[0] >= 0) { close(cfg->sig_pipe[0]); cfg->sig_pipe[0] = -1; }
+    if (cfg->sig_pipe && cfg->sig_pipe[1] >= 0) { close(cfg->sig_pipe[1]); cfg->sig_pipe[1] = -1; }
 
     if (hist_path[0]) {
         write_history(hist_path);

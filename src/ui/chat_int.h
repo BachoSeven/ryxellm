@@ -1,9 +1,9 @@
-/* Internal declarations shared across src/ui/ modules. */
-#ifndef XELLM_UI_INT_H
-#define XELLM_UI_INT_H
+/* Internal declarations shared across chat UI modules (chat, chat_worker, slash, live_tui). */
+#ifndef XELLM_CHAT_INT_H
+#define XELLM_CHAT_INT_H
 
-#include "term.h"
-#include "cli_opts.h"
+#include "chat_ui.h"
+#include "streamer_int.h"
 #include "chat_fmt.h"
 #include "dspark.h"
 #include "kv_cache.h"
@@ -15,32 +15,6 @@
 #include "vision.h"
 #include <pthread.h>
 #include <signal.h>
-
-#ifndef XELLM_DA_RESERVE
-#define XELLM_DA_RESERVE(ptr, cap, need) do { \
-    if ((need) > (cap)) { \
-        int _ncap = (cap) ? (cap) * 2 : 16; \
-        while (_ncap < (need)) _ncap *= 2; \
-        void *_np = realloc((ptr), sizeof(*(ptr)) * (size_t)_ncap); \
-        if (_np) { (ptr) = _np; (cap) = _ncap; } \
-    } \
-} while (0)
-#endif
-
-/* md.c internal helpers */
-void md_tail_reset(chat_streamer *st);
-void md_tail_free(chat_streamer *st);
-void md_tail_record_step(chat_streamer *st, const char *start, const uint8_t *src, int len);
-void md_emit_on_text(chat_streamer *st, const char *p, const uint8_t *src_p, int len);
-void streamer_emit_raw_with_spec_bg(chat_streamer *st, const char *s, const uint8_t *src_p, int len, int is_dim);
-void streamer_append_think_src(chat_streamer *st, const char *p, const uint8_t *src, int len);
-void streamer_finish_think_impl(chat_streamer *st, int flush_parser);
-void streamer_render_text_chunk(chat_streamer *st, const char *raw_buf, const uint8_t *raw_src, int raw_len);
-
-/* tool_card.c internal helpers */
-void chat_render_diff_block(FILE *out, int is_light, int cols,
-                            const tools_vfs_diff_item *items, int n_items,
-                            term_line_tracker *lt);
 
 /* Chat log & renderer state */
 typedef enum {
@@ -240,7 +214,7 @@ typedef struct {
 struct chat_repl_ctx {
     xellm_model *model;
     xellm_session *session;
-    const xellm_cli_opts *opts;
+    const xellm_chat_cfg *cfg;
     xellm_tok *tok;
     xellm_chat_fmt *fmt;
     xellm_sampler *sampler;
@@ -301,11 +275,16 @@ void ui_handle_event(chat_ui_turn_state *ui, const chat_event_node *ev);
 void live_footer_render(const live_footer *lf, chat_streamer *st);
 
 /* slash.c */
+extern int g_chat_has_vision;
+extern int g_chat_has_mtp;
+extern int g_chat_has_dspark;
+extern int g_chat_has_effort;
+char **chat_completion(const char *text, int start, int end);
 int  slash_vis_ok(slash_visibility v, int is_ink, int has_dspark, int has_mtp, int tools_flags, int has_vision);
 void cmd_print_row(const char *sig, const char *desc, const char *shortcut);
 const slash_command *chat_slash_cmds(size_t *n_out);
 const slash_command *match_slash_cmd(const char *line, const char **arg_out);
-void chat_sync_spec_windows(const xellm_model *m, const xellm_session *s, const xellm_cli_opts *o,
+void chat_sync_spec_windows(const xellm_model *m, const xellm_session *s, const xellm_chat_cfg *cfg,
                             chat_state *cs, int *max_mtp_out, int *ngram_out,
                             int *max_draft_out, int *max_verify_out);
 

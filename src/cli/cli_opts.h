@@ -19,10 +19,8 @@ typedef struct xellm_cli_opts {
 
 extern volatile sig_atomic_t g_stop;
 extern int g_sig_pipe[2];
-extern int g_chat_has_vision;
-extern int g_chat_has_mtp;
-extern int g_chat_has_dspark;
-extern int g_chat_has_effort;
+
+struct xellm_chat_cfg;
 
 void on_sigint(int s);
 int make_nonblock_pipe(int fds[2]);
@@ -30,6 +28,9 @@ void drain_pipe_fd(int fd);
 int parse_bool(const char *v);
 int parse_ids(const char *s, int32_t **out);
 double median(double *a, int n);
+const char *resolve_dspark_file(const xellm_cli_opts *o, char *buf, size_t cap);
+int model_has_embedded_nextn(const xellm_model *m);
+const char *resolve_mtp_file(const xellm_model *m, const xellm_cli_opts *o, char *buf, size_t cap);
 int model_has_mtp_available(const xellm_model *m, const xellm_cli_opts *o);
 int init_mtp_for_session(xellm_model *m, xellm_session *s, const xellm_cli_opts *o, int *mtp_enabled, int warn_if_missing);
 int model_has_dspark_available(const xellm_model *m, const xellm_cli_opts *o);
@@ -38,12 +39,12 @@ int init_dspark_for_session(xellm_model *m, xellm_session *s, const xellm_cli_op
 const char *resolve_mmproj(const xellm_cli_opts *o, char *buf, size_t cap);
 int ensure_spec_bufs(const xellm_session *s, int V, int need_slots,
                      float **spec_lg, float **conv_snaps, size_t *conv_bytes, int *alloc_slots);
-char **chat_completion(const char *text, int start, int end);
 void opts_resolve_sampling(const xellm_model *m, const xellm_cli_opts *o, float fallback_temp,
                            int *ctx_out, float *temp_out, int *topk_out,
                            float *topp_out, float *minp_out,
                            float *repeat_pen_out, int *penalty_last_n_out);
 xellm_engine *opts_create_engine(const xellm_model *m, const xellm_cli_opts *o);
+void cli_build_chat_cfg(const xellm_cli_opts *o, struct xellm_chat_cfg *cfg);
 
 void usage_main(FILE *f);
 int  is_help(const char *s);

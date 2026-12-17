@@ -1,9 +1,18 @@
 #define _GNU_SOURCE
-#include "ui_int.h"
+#include "chat_int.h"
 #include "terminal_image.h"
+#include <readline/readline.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+static int slash_parse_bool(const char *v) {
+    if (!v) return 1;
+    if (!strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcasecmp(v, "on")) return 1;
+    if (!strcmp(v, "0") || !strcasecmp(v, "false") || !strcasecmp(v, "no") || !strcasecmp(v, "off")) return 0;
+    return atoi(v) != 0;
+}
 
 int slash_vis_ok(slash_visibility v, int is_ink, int has_dspark, int has_mtp,
                  int tools_flags, int has_vision) {
@@ -34,20 +43,20 @@ void cmd_print_row(const char *sig, const char *desc, const char *shortcut) {
     }
 }
 
-void chat_sync_spec_windows(const xellm_model *m, const xellm_session *s, const xellm_cli_opts *o,
+void chat_sync_spec_windows(const xellm_model *m, const xellm_session *s, const xellm_chat_cfg *cfg,
                             chat_state *cs, int *max_mtp_out, int *ngram_out,
                             int *max_draft_out, int *max_verify_out) {
-    int max_mtp = cs->dspark ? (o->dspark_draft > 0 ? o->dspark_draft : xellm_dspark_default_draft(s))
-                             : (cs->mtp ? (o->mtp_draft > 0 ? o->mtp_draft : xellm_mtp_default_draft(m)) : 0);
+    int max_mtp = cs->dspark ? (cfg->dspark_draft > 0 ? cfg->dspark_draft : xellm_dspark_default_draft(s))
+                             : (cs->mtp ? (cfg->mtp_draft > 0 ? cfg->mtp_draft : xellm_mtp_default_draft(m)) : 0);
     if (cs->dspark && cs->mtp) {
-        int md = o->mtp_draft > 0 ? o->mtp_draft : xellm_mtp_default_draft(m);
+        int md = cfg->mtp_draft > 0 ? cfg->mtp_draft : xellm_mtp_default_draft(m);
         if (md > max_mtp) max_mtp = md;
     }
     if (max_mtp > 15) max_mtp = 15;
     int ngram = 0, max_draft = 0;
-    xellm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
+    xellm_resolve_spec_windows(max_mtp, cfg->ngram_n, cfg->ngram_draft, &ngram, &max_draft);
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
-    float pmin = o->mtp_p_min >= 0.0f ? o->mtp_p_min : xellm_mtp_auto_p_min(max_mtp);
+    float pmin = cfg->mtp_p_min >= 0.0f ? cfg->mtp_p_min : xellm_mtp_auto_p_min(max_mtp);
     cs->renderer.ngram_n = ngram;
     cs->renderer.ngram_draft = max_draft;
     cs->renderer.mtp_draft = max_mtp;
@@ -59,7 +68,7 @@ void chat_sync_spec_windows(const xellm_model *m, const xellm_session *s, const 
 }
 
 static void chat_toggle_spec_cmd(const char *cmd, const char *line,
-                                 xellm_model *m, xellm_session *s, const xellm_cli_opts *o,
+                                 xellm_model *m, xellm_session *s, const xellm_chat_cfg *cfg,
                                  xellm_dspark_model **dspark_m, chat_state *cs,
                                  int has_dspark_avail, int has_mtp_avail,
                                  int *max_mtp, int *ngram, int *max_draft, int *max_verify,
@@ -71,24 +80,24 @@ static void chat_toggle_spec_cmd(const char *cmd, const char *line,
     char msg[128] = { 0 };
 
     if (!strcmp(cmd, "/spec")) {
-        int val = arg ? parse_bool(arg) : !(cs->ngram || cs->mtp || cs->dspark);
+        int val = arg ? slash_parse_bool(arg) : !(cs->ngram || cs->mtp || cs->dspark);
         cs->ngram = cs->renderer.ngram = val;
         if (val) {
-            if (has_dspark_avail) {
+            if (has_dspark_avail && cfg->init_dspark) {
                 int req = 1;
-                if (init_dspark_for_session(m, s, o, dspark_m, &req, 0) >= 0) cs->dspark = cs->renderer.dspark = req;
+                if (cfg->init_dspark(m, s, cfg->host_ctx, dspark_m, &req, 0) >= 0) cs->dspark = cs->renderer.dspark = req;
             }
-            if (!cs->dspark && has_mtp_avail) {
+            if (!cs->dspark && has_mtp_avail && cfg->init_mtp) {
                 int req = 1;
-                if (init_mtp_for_session(m, s, o, &req, 0) >= 0) cs->mtp = cs->renderer.mtp = req;
+                if (cfg->init_mtp(m, s, cfg->host_ctx, &req, 0) >= 0) cs->mtp = cs->renderer.mtp = req;
             }
         } else {
             cs->dspark = cs->renderer.dspark = 0;
             if (cs->mtp) xellm_session_set_mtp(s, 0);
             cs->mtp = cs->renderer.mtp = 0;
         }
-        chat_sync_spec_windows(m, s, o, cs, max_mtp, ngram, max_draft, max_verify);
-        if (val) ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
+        chat_sync_spec_windows(m, s, cfg, cs, max_mtp, ngram, max_draft, max_verify);
+        if (val && cfg->ensure_spec_bufs) cfg->ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
         if (has_dspark_avail && (cs->dspark || !has_mtp_avail))
             snprintf(msg, sizeof msg, "[speculative decoding: ngram %s, dspark %s]", cs->ngram ? "on" : "off", cs->dspark ? "on" : "off");
         else if (has_mtp_avail)
@@ -96,40 +105,40 @@ static void chat_toggle_spec_cmd(const char *cmd, const char *line,
         else
             snprintf(msg, sizeof msg, "[ngram speculative decoding %s]", cs->ngram ? "on" : "off");
     } else if (!strcmp(cmd, "/ngram")) {
-        int val = arg ? parse_bool(arg) : !cs->ngram;
+        int val = arg ? slash_parse_bool(arg) : !cs->ngram;
         cs->ngram = cs->renderer.ngram = val;
-        if (cs->ngram) ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
+        if (cs->ngram && cfg->ensure_spec_bufs) cfg->ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
         snprintf(msg, sizeof msg, "[ngram speculative decoding %s]", cs->ngram ? "on" : "off");
     } else if (!strcmp(cmd, "/mtp")) {
-        int val = arg ? parse_bool(arg) : !cs->mtp;
+        int val = arg ? slash_parse_bool(arg) : !cs->mtp;
         if (!has_mtp_avail) {
             snprintf(msg, sizeof msg, "[MTP is not available for this model (no embedded NextN or companion mtp-*.gguf)]");
         } else {
-            if (val) {
+            if (val && cfg->init_mtp) {
                 int req = 1;
-                init_mtp_for_session(m, s, o, &req, 1);
+                cfg->init_mtp(m, s, cfg->host_ctx, &req, 1);
                 cs->mtp = cs->renderer.mtp = req;
             } else {
                 xellm_session_set_mtp(s, 0);
                 cs->mtp = cs->renderer.mtp = 0;
             }
-            chat_sync_spec_windows(m, s, o, cs, max_mtp, ngram, max_draft, max_verify);
-            if (cs->mtp) ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
+            chat_sync_spec_windows(m, s, cfg, cs, max_mtp, ngram, max_draft, max_verify);
+            if (cs->mtp && cfg->ensure_spec_bufs) cfg->ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
             snprintf(msg, sizeof msg, "[MTP speculative decoding %s]", cs->mtp ? "on" : "off");
         }
     } else if (!strcmp(cmd, "/dspark")) {
-        int val = arg ? parse_bool(arg) : !cs->dspark;
+        int val = arg ? slash_parse_bool(arg) : !cs->dspark;
         if (!has_dspark_avail) {
             snprintf(msg, sizeof msg, "[DSpark is not available for this model (no companion dspark-*.gguf)]");
         } else {
-            if (val) {
+            if (val && cfg->init_dspark) {
                 int req = 1;
-                if (init_dspark_for_session(m, s, o, dspark_m, &req, 1) >= 0) cs->dspark = cs->renderer.dspark = req;
+                if (cfg->init_dspark(m, s, cfg->host_ctx, dspark_m, &req, 1) >= 0) cs->dspark = cs->renderer.dspark = req;
             } else {
                 cs->dspark = cs->renderer.dspark = 0;
             }
-            chat_sync_spec_windows(m, s, o, cs, max_mtp, ngram, max_draft, max_verify);
-            if (cs->dspark) ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
+            chat_sync_spec_windows(m, s, cfg, cs, max_mtp, ngram, max_draft, max_verify);
+            if (cs->dspark && cfg->ensure_spec_bufs) cfg->ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
             snprintf(msg, sizeof msg, "[DSpark speculative decoding %s]", cs->dspark ? "on" : "off");
         }
     }
@@ -358,7 +367,7 @@ static int slash_think(chat_repl_ctx *ctx, const char *arg, const char *raw_line
                 qwen4_rebuild_effort_kv(ctx->session, ctx->tok, ctx->fmt, ctx->state, ctx->sampler,
                                         ctx->base_ckpt, ctx->base_sampler, ctx->base_hist_len,
                                         ctx->memtree, ctx->think_cfg->effort_val, ctx->bos, ctx->has_tools,
-                                        ctx->tools_flags, ctx->opts->memtree_mode, ctx->opts->system);
+                                        ctx->tools_flags, ctx->cfg->memtree_mode, ctx->cfg->system);
                 snprintf(ctx->active_qwen4_effort, ctx->active_qwen4_cap, "%s", ctx->think_cfg->effort_val);
             }
         }
@@ -369,7 +378,7 @@ static int slash_think(chat_repl_ctx *ctx, const char *arg, const char *raw_line
 
 static int slash_raw(chat_repl_ctx *ctx, const char *arg, const char *raw_line) {
     (void)raw_line;
-    *ctx->raw = *arg ? parse_bool(arg) : !*ctx->raw;
+    *ctx->raw = *arg ? slash_parse_bool(arg) : !*ctx->raw;
     ctx->state->renderer.raw = ctx->state->renderer.streamer.raw = *ctx->raw;
     if (ctx->tty) {
         char rbuf[64];
@@ -388,7 +397,7 @@ static int slash_spec_toggle(chat_repl_ctx *ctx, const char *arg, const char *ra
     memcpy(cmd, raw_line, clen);
     cmd[clen] = '\0';
     join_pending_turn(ctx->pending_turn, ctx->session, ctx->state, ctx->n_staged, ctx->history, ctx->n_hist, ctx->cap_hist, 1);
-    chat_toggle_spec_cmd(cmd, raw_line, ctx->model, ctx->session, ctx->opts, ctx->dspark_model, ctx->state,
+    chat_toggle_spec_cmd(cmd, raw_line, ctx->model, ctx->session, ctx->cfg, ctx->dspark_model, ctx->state,
                          ctx->has_dspark_avail, ctx->has_mtp_avail,
                          ctx->max_mtp, ctx->ngram, ctx->max_draft, ctx->max_verify,
                          ctx->vocab_size, ctx->spec_logits, ctx->conv_snaps, ctx->conv_bytes, ctx->spec_alloc_slots, ctx->tty);
@@ -531,6 +540,115 @@ const slash_command *match_slash_cmd(const char *line, const char **arg_out) {
                 return &g_slash_cmds[i];
             }
         }
+    }
+    return NULL;
+}
+
+int g_chat_has_vision = 0;
+int g_chat_has_mtp = 0;
+int g_chat_has_dspark = 0;
+int g_chat_has_effort = 0;
+
+static char *chat_cmd_generator(const char *text, int state) {
+    static const char *cmds[] = {
+        "/reset", "/undo", "/think", "/raw", "/display", "/theme", "/lines",
+        "/spec", "/ngram", "/mtp", "/dspark", "/image", "/approve", "/ok", "/diff",
+        "/discard", "/tree", "/quit", "/exit", "/help", "/clear", NULL
+    };
+    static int idx, len;
+    if (!state) {
+        idx = 0;
+        len = (int)strlen(text);
+    }
+    const int tool_flags = tools_get_flags();
+    while (cmds[idx]) {
+        const char *name = cmds[idx++];
+        if (!(tool_flags & XELLM_TOOLS_WRITE) &&
+            (!strcmp(name, "/approve") || !strcmp(name, "/ok") || !strcmp(name, "/diff") ||
+             !strcmp(name, "/discard"))) continue;
+        if (!(tool_flags & XELLM_TOOLS_MEMTREE) && !strcmp(name, "/tree")) continue;
+        if (!g_chat_has_vision && !strcmp(name, "/image")) continue;
+        if (!g_chat_has_mtp && !strcmp(name, "/mtp")) continue;
+        if (!g_chat_has_dspark && !strcmp(name, "/dspark")) continue;
+        if (!g_chat_has_mtp && !g_chat_has_dspark && !strcmp(name, "/spec")) continue;
+        if (strncmp(name, text, (size_t)len) == 0) {
+            return strdup(name);
+        }
+    }
+    return NULL;
+}
+
+static char *think_arg_generator(const char *text, int state) {
+    static const char * const ink_effort_opts[] = {
+        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", NULL
+    };
+    static const char * const q4_effort_opts[] = {
+        "off", "low", "high", "xhigh", "on", "256", "512", "1024", NULL
+    };
+    static const char * const budget_opts[] = {
+        "off", "on", "unlimited", "128", "256", "512", "1024", NULL
+    };
+    static int idx, len;
+    const char * const *list = g_chat_has_effort == 1 ? ink_effort_opts :
+                               g_chat_has_effort == 2 ? q4_effort_opts : budget_opts;
+    if (!state) {
+        idx = 0;
+        len = (int)strlen(text);
+    }
+    while (list[idx]) {
+        const char *name = list[idx++];
+        if (strncmp(name, text, (size_t)len) == 0) {
+            return strdup(name);
+        }
+    }
+    return NULL;
+}
+
+static char *display_mode_generator(const char *text, int state) {
+    static const char *modes[] = { "compact", "standard", "full", NULL };
+    static int idx, len;
+    if (!state) {
+        idx = 0;
+        len = (int)strlen(text);
+    }
+    while (modes[idx]) {
+        const char *name = modes[idx++];
+        if (strncmp(name, text, (size_t)len) == 0) {
+            return strdup(name);
+        }
+    }
+    return NULL;
+}
+
+static char *theme_arg_generator(const char *text, int state) {
+    static const char *modes[] = { "light", "dark", "auto", NULL };
+    static int idx, len;
+    if (!state) {
+        idx = 0;
+        len = (int)strlen(text);
+    }
+    while (modes[idx]) {
+        const char *name = modes[idx++];
+        if (strncmp(name, text, (size_t)len) == 0) {
+            return strdup(name);
+        }
+    }
+    return NULL;
+}
+
+char **chat_completion(const char *text, int start, int end) {
+    (void)end;
+    if (start == 0 && text[0] == '/') {
+        return rl_completion_matches(text, chat_cmd_generator);
+    }
+    if (start > 0 && rl_line_buffer && !strncmp(rl_line_buffer, "/display ", 9)) {
+        return rl_completion_matches(text, display_mode_generator);
+    }
+    if (start > 0 && rl_line_buffer && !strncmp(rl_line_buffer, "/theme ", 7)) {
+        return rl_completion_matches(text, theme_arg_generator);
+    }
+    if (start > 0 && rl_line_buffer && !strncmp(rl_line_buffer, "/think ", 7)) {
+        return rl_completion_matches(text, think_arg_generator);
     }
     return NULL;
 }

@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
-#include "ui_int.h"
+#include "chat_int.h"
 #include "vendor/stb_ds.h"
 #include <limits.h>
 #include <stdio.h>

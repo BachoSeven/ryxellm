@@ -30,7 +30,7 @@ SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quan
           src/serve/serve.c src/serve/serve_http.c src/serve/serve_openai.c src/vision/vision.c src/vision/vision_gpu.c src/core/gen_stream.c \
           src/ui/term.c src/ui/md.c src/ui/tool_card.c src/ui/streamer.c
 CLI_SRC = src/ui/slash.c src/ui/live_tui.c src/ui/chat_worker.c src/ui/chat.c src/ui/debug_ui.c \
-          src/cli/cli_opts.c src/cli/cmd_bench.c src/cli/cmd_cache.c src/ui/ocr_output.c src/ui/terminal_image.c
+          src/cli/cli_opts.c src/cli/cli_runtime.c src/cli/cmd_bench.c src/cli/cmd_cache.c src/ui/ocr_output.c src/ui/terminal_image.c
 ALL_HDRS := $(shell find src -name '*.h' -o -name '*.inc')
 CLI_LDLIBS = -lpng
 OBJ       = $(SRC:src/%.c=build/%.o)
