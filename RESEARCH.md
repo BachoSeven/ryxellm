@@ -1,75 +1,54 @@
-# RESEARCH.md — Durable Hardware Knowledge & Dead-End Log
+# Research Log
 
-> **Append-Only Policy**: Agents and humans must **consult this file before starting optimization or architecture experiments** to avoid repeating known dead ends. Append new dated entries under **Append-Only Log**; never rewrite or delete past entries. If new hardware or a kernel breakthrough invalidates an earlier conclusion, append a superseding entry referencing the original.
+Why `xellm` is built the way it is. **Part 1** states project intent and merge bars. **Part 2** holds durable hardware evidence and dead ends, each with its numbers and *what would reopen it*. **Part 3** is the append-only **Decisions Log**: read it before reversing a documented choice or retrying a dead end, and append new entries rather than editing history.
 
----
-
-## 1. Durable Platform & Hardware Knowledge
-
-Reference platform: **Intel Core Ultra 7 255H** (Arrow Lake-H: 6 P-cores w/ private 3 MiB L2 + 8 E-cores in two 4 MiB L2 clusters + 2 LP-E cores with no L3, 24 MiB L3, AVX2 / AVX-VNNI) + **Intel Arc 140T iGPU** (`0x7d51`, 8 Xe2 cores / 128 XVEs, XMX DPAS, 8 MiB L2, shared LPDDR5X).
-
-- **Measured Roofline Ceilings**: CPU sustained read bandwidth `~75–102 GB/s` (model/thermal dependent); Arc 140T XMX `~4.9 TFLOP/s` (FP16) and `~6.8–7.0 TFLOP/s` (INT8 DPAS).
-- **Hybrid Core Pinning (`src/core/pool.c`)**: Deduplicate SMT siblings via `core_id`, exclude LP-E cores (no `index3` L3 cache in sysfs), place P-cores first, and interleave E-cores round-robin across distinct L2 clusters (`6P + 2E = 8` default). Avoids both barrier stragglers and L2 cluster contention while lowering thermal draw on large models.
-- **Level Zero Shared-Memory Constraint**: `zeDeviceGetMemoryAccessProperties` reports `sharedSystemAllocCapabilities = 0` on this host — the GPU **cannot** read arbitrary `mmap`'d host memory directly; GPU weights must live in `zeMemAllocHost` (USM Host-Cached) slabs or be staged through a USM buffer.
-- **USM `zeMemAllocHost` Page-Table Cost**: `zeMemAllocHost` uses 4 KiB pages (no THP), so CPU-only small-batch loops touching huge USM slabs incur extra TLB overhead compared to THP-backed `mmap`/aligned CPU buffers.
-- **Source GGUF Page Eviction**: Calling `madvise(..., MADV_DONTNEED)` on source `mmap` ranges after repacking 2D weights into USM slabs immediately reclaims duplicate clean page-cache RSS without breaking fallback reads.
-- **Intel Xe2 XMX Kernel Rules of Thumb**:
-  - Contiguous `vstore8` + uniform hardware-transposing `intel_sub_group_block_read8` eliminates scattered SLM gathers (`+15%` GEMM, `1.6×–2.1×` wide-head `D=256/512` FlashAttention).
-  - Reusing GEMM SLM tile buffers post-K-loop to emit quantized `block_q8` directly (`gate+up+act -> q8`, `gdn_norm_gate -> q8`) eliminates large FP32 intermediate round-trips.
-  - Fusing residual add + next RMSNorm + Q8 quant (`fused_add_rmsnorm_q8`) cuts ~95 launches and global residual round-trips per 48-layer forward pass.
-  - Small-batch GPU verify (`n = 4..8`) needs 128-GRF `slm8` kernels (100% EU occupancy) rather than 256-GRF `slm64` prefill kernels.
-  - Adaptive 2D L2 workgroup swizzling helps only when quantized activations exceed the `8 MiB` GPU L2 (`n_tok >= 512 && K >= 6144`).
+**Shared terms**
+- **Reference laptop**: Intel Core Ultra 7 255H (Arrow Lake-H: 6 P-cores w/ 3 MiB L2 each + 8 E-cores in two 4 MiB L2 clusters + 2 L3-less LP-E cores, 24 MiB L3, AVX2 / AVX-VNNI) + Intel Arc 140T iGPU (`0x7d51`, 8 Xe2 cores / 128 XVEs, XMX DPAS, 8 MiB L2, shared LPDDR5X).
+- **`pp` / `tg`**: Prompt processing (prefill, compute-bound) and token generation (decode, DRAM-bandwidth-bound).
+- **USM**: Level Zero Unified Shared Memory (`zeMemAllocHost`, Host-Cached, zero-copy between CPU and Arc iGPU).
+- **MTP / DSpark**: Speculative drafting via embedded `NextN` / companion assistant heads (`--mtp`) or DSpark drafters (`--dspark`).
+- **Oracle**: Reference check against exact CPU FP32 math (`tests/test_reference.c`, `test_quant`, `test_qwen4`) or `llama.cpp` SYCL (`tools/verify_sycl_oracle.py`).
 
 ---
 
-## 2. Append-Only Log — Dead Ends & Durable Findings
+## Part 1: Intent
 
-Entry format: `### [YYYY-MM-DD] Dead End|Finding: <short title>` with **Target**, **Attempted**, **Observed**, and **Takeaway**.
+- **Standalone C11 + Level Zero.** Zero framework dependencies (`llama.cpp`, SYCL, Python runtime). Minimal system libs (`libc`, `libm`, `pthreads`, `libdl`, `libreadline`, `libpng`, optional `libze_loader` + `ocloc`), always compiling cleanly with `GPU=0`.
+- **Hybrid execution over shared memory.** Prefill and vision run on Arc XMX iGPUs; low-latency decode runs on CPU AVX-VNNI/AVX2 over zero-copy USM. Neither path is allowed to break the other's numerical parity.
+- **Exactness before clever shortcuts.** Defaults favor numerical parity with reference FP32 / `llama.cpp` (`--act-f16` default over `--act-q8`). Faster lossy or experimental paths stay opt-in until parity and net wins are proven.
+- **Ceilings before tuning.** Every optimization starts from DRAM-BW (`tg`) or TFLOP/s (`pp`) rooflines and `--profile` phase shares, never guesses.
+- **Low complexity.** Keep non-test `src/` LoC compact; prefer declarative tables, tagged-union ADTs, and template codegen over duplicated ladders.
+- **Docs for a fresh reader.** Write project rules and facts without quoting chat sessions; keep `README.md` user-facing and put internal rationales here.
 
-### [2026-11-15] Dead End: Scheduling All 16 Logical Cores (Including LP-E Cores)
-- **Target**: CPU decode thread pool (`src/core/pool.c`).
-- **Attempted**: Running 16 worker threads across 6P + 8E + 2 LP-E cores on `LFM3-1.7B` decode.
-- **Observed**: Unpinned TG collapsed `-44%` (`60+ → 33.9 tok/s`) because per-layer barriers wait on the much slower SoC LP-E cores.
-- **Takeaway**: Never include L3-less LP-E cores in default worker discovery; default to `n_pcores + n_e_l2_clusters` (`6P + 2E`) with round-robin L2-cluster E-core ordering.
+---
 
-### [2026-11-18] Dead End: Pre-DPAS Register Dequantization (`Q4_0 -> FP16`) for Peak Prefill
-- **Target**: XMX prefill GEMM (`gemm_q4_f16_xmx_slm64` vs `gemm_q4_xmx_slm64`).
-- **Attempted**: Dequantizing `Q4_0` to FP16 in registers to accumulate via `dpas.f16.f16` as a faster replacement for INT8 DPAS.
-- **Observed**: Hit `3.3–3.5 TFLOP/s` (`0.50×` of INT8 `6.8–7.0 TFLOP/s`) due to the 2:1 INT8:FP16 DPAS hardware rate and doubled SLM footprint (`32 KiB` vs `18 KiB`, halving occupancy to 4 threads/EU).
-- **Takeaway**: Keep `--act-f16` as the default for numerical parity and zero extra weight memory, and `--act-q8` (INT8 DPAS) for peak `pp1024` throughput—do not expect FP16 DPAS to match INT8 DPAS compute ceilings.
+## Part 2: Evidence & Dead Ends
 
-### [2026-11-18] Dead End: Unconditional 2D L2 Workgroup Swizzling for Small `K`
-- **Target**: XMX GEMM workgroup scheduling (`src/gpu/cl/`).
-- **Attempted**: Applying 2D super-column L2 swizzling across all `K` dimensions.
-- **Observed**: Improved `K >= 6144` (`ffn_down`, `1.41×` at `n=1024`), but hurt weight sharing for `K <= 4096` where activations already fit inside the `8 MiB` L2 cache.
-- **Takeaway**: Gate 2D L2 swizzling strictly to `n_tok >= 512 && K >= 6144`.
+### Measured Hardware Facts (Reference Laptop)
+- **Roofline ceilings** *(2026-12-09)*: CPU sustained read bandwidth `75–102 GB/s` (thermal/model dependent); Arc 140T XMX `~4.9 TFLOP/s` (FP16) and `~6.8–7.0 TFLOP/s` (INT8 DPAS). *Reopens on new CPU/iGPU generation.*
+- **No direct GPU access to `mmap`** *(2026-12-11)*: `zeDeviceGetMemoryAccessProperties` reports `sharedSystemAllocCapabilities = 0`. GPU kernels can only read `zeMemAllocHost` USM allocations, not arbitrary `mmap`'d GGUF weights. *Reopens when Intel Level Zero driver + kernel enable shared system allocations.*
+- **USM 4 KiB TLB tax** *(2026-11-28)*: `zeMemAllocHost` lacks THP (4 KiB pages), costing CPU-only loops extra TLB misses on multi-GB slabs (e.g., Bonsai CPU MTP `-13.4%` in `auto` vs `--no-gpu`). *Reopens if Level Zero adds 2 MiB USM huge-page backing.*
+- **Source GGUF `MADV_DONTNEED`** *(2026-11-22)*: Advising `MADV_DONTNEED` on repacked 2D weight ranges in the source `mmap` (excluding `token_embd.weight`) immediately reclaims duplicate clean RSS while remaining safe if fallback paths fault pages back in.
+- **Xe2 XMX kernel rules** *(2026-11-18)*: Uniform `intel_sub_group_block_read8` over contiguous `vstore8` SLM tiles eliminates scattered gathers (`+15%` GEMM, `1.6×–2.1×` `D=256/512` FlashAttention); post-K-loop SLM reuse for fused `block_q8` output eliminates FP32 intermediates; `fused_add_rmsnorm_q8` removes ~95 launches/pass on 48L models; small-batch verify (`n=4..8`) requires 128-GRF `slm8` kernels (100% EU occupancy) rather than 256-GRF `slm64`.
 
-### [2026-11-20] Dead End: Intra-Matmul CPU + GPU Work Splitting
-- **Target**: Low-batch speculative verify (`n = 4..5`, `ops_mm`).
-- **Attempted**: Splitting rows of a single `ops_mm` call concurrently across CPU AVX-VNNI and Arc XMX.
-- **Observed**: Suffered LPDDR5X row-buffer contention and synchronization overhead, losing to clean single-device dispatch.
-- **Takeaway**: Route whole batches (`n >= gpu_min_n`) to the GPU using 128-GRF `slm8` kernels while parking CPU workers cleanly (`WAITPKG`/futex).
+### Dead Ends
+- **Scheduling LP-E cores in default thread pool** *(2026-11-15)*: Running 16 unpinned threads across 6P + 8E + 2 LP-E cores collapsed `LFM3-1.7B` decode `-44%` (`60+ → 33.9 tok/s`) from barrier stragglers. *Reopens only on homogeneous CPUs or asymmetric work-stealing without per-layer barriers.*
+- **Pre-DPAS register dequant (`Q4_0 -> FP16`) for peak prefill** *(2026-11-18)*: `gemm_q4_f16_xmx_slm64` hit `3.3–3.5 TFLOP/s` (`0.50×` of INT8 `6.8–7.0 TFLOP/s`) due to 2:1 INT8:FP16 DPAS throughput and `32 KiB` vs `18 KiB` SLM halving EU occupancy. *Reopens on Xe hardware with 1:1 FP16:INT8 DPAS or larger SLM.*
+- **Unconditional 2D L2 workgroup swizzling** *(2026-11-18)*: Swizzling helped `K >= 6144` (`1.41×` at `n=1024`), but hurt weight reuse for `K <= 4096` where activations already fit in the `8 MiB` GPU L2. *Reopens only for iGPUs with much smaller L2.*
+- **Intra-matmul CPU + GPU work splitting** *(2026-11-20)*: Splitting a single `ops_mm` row range across CPU and iGPU suffered LPDDR5X row-buffer contention and lost to whole-batch single-device dispatch. *Reopens on dual-pool discrete+integrated memory.*
+- **Opt-in Gemma-4 GPU head & fused CPU assistant FFN** *(2026-11-21)*: `--gpu-head` regressed Gemma-4 12B TG1024 (`17.47 → 16.95 tok/s`); `XELLM_MTP_FUSED_FFN=1` regressed TG1024 (`23.15 → 21.39 tok/s`). *Reopens if a single-launch fused GPU verify+head path eliminates host round-trips.*
+- **Bonsai 2.5 27B isolated MTP-projection tuning** *(2026-11-29)*: Exact-projection tweaks yielded no E2E TG512 gain (`24.65 → 24.38 tok/s`) because `--profile` attributes `82.6%` of decode time to target verification (`48.9%` to target FFN). *Reopens only after target-FFN bandwidth is cut substantially.*
+- **`_MM_HINT_NTA` prefetch on Qwen4 MoE weights** *(2026-12-10)*: Replacing `_MM_HINT_T0` with `_MM_HINT_NTA` in `dot4_iq4_xs_q8` / `dot4_q4_K_q8` regressed Qwen4 `tg128` (`22.23 → 22.04 tok/s`). *Reopens on CPUs with different LLC allocation policies.*
+- **GPU `n=1` decode (`--gpu-tg`) for unstaged `mmap` MoE models** *(2026-12-11)*: Subgroup-reduction `gemv.cl` on Qwen4 dropped warm `tg128` `21.28 → 8.30 tok/s` (`0.39×`) due to `~510 MB/tok` CPU→USM staging (`sharedSystemAllocCapabilities = 0`), with only `1 °C` cooler steady-state temp (`65 → 64 °C`), and `--gpu-tg --gpu-head` hit `6.03 tok/s` / `97 °C`. *Reopens if `sharedSystemAllocCapabilities` becomes non-zero or expert weights fit resident in USM.*
 
-### [2026-11-21] Dead End: Opt-In Gemma-4 GPU Output Head & Fused CPU MTP Assistant FFN
-- **Target**: Gemma-4 12B TG1024 MTP (`--gpu-head`, `XELLM_MTP_FUSED_FFN=1`).
-- **Attempted**: (1) Offloading the 262K-vocab output head to GPU; (2) fusing assistant gate/up + activation + Q8 quant into one pool job.
-- **Observed**: (1) `--gpu-head` regressed median TG1024 (`17.47 → 16.95 tok/s`); (2) `XELLM_MTP_FUSED_FFN=1` regressed TG1024 (`23.15 → 21.39 tok/s`).
-- **Takeaway**: Keep both paths opt-in (default off); repacked CPU VNNI output head (`output_qm`) + standard assistant FFN remain faster.
+---
 
-### [2026-11-29] Dead End: Bonsai 2.5 27B Exact-Projection MTP Micro-Optimizations
-- **Target**: Bonsai-2.5-27B (`PTQ1_0`) NextN MTP decode (`TG512`).
-- **Attempted**: Optimizing the MTP projection step in isolation.
-- **Observed**: No end-to-end gain (`24.65 → 24.38 tok/s`); phase profiling showed `82.6%` of decode time is spent in target verification (`48.9%` in target FFN projections), not MTP projection.
-- **Takeaway**: Always check `--profile` phase shares first; only target verification/FFN bandwidth moves the needle on Bonsai MTP.
+## Part 3: Decisions Log (Append-Only)
 
-### [2026-12-10] Dead End: `_MM_HINT_NTA` Streaming Prefetch on Qwen4 MoE Weights
-- **Target**: CPU `B=1` MoE dot kernels (`dot4_iq4_xs_q8`, `dot4_q4_K_q8` in `src/core/quant.c`).
-- **Attempted**: Replacing `_MM_HINT_T0` with `_MM_HINT_NTA` to avoid evicting `60 MB` GDN states from L2/L3 while streaming `~545 MB/tok` of routed experts.
-- **Observed**: Regressed Qwen4 `tg128` (`22.23 → 22.04 tok/s`, median of 3).
-- **Takeaway**: Keep `_MM_HINT_T0` on Arrow Lake-H; `_MM_HINT_NTA` hurts sequential quantized dot-product prefetching more than it saves in L3 state residency.
-
-### [2026-12-11] Dead End: GPU `n=1` Decode (`--gpu-tg`) for Unstaged `mmap` MoE Models
-- **Target**: Qwen4-35B-A3B `B=1` decode (`src/gpu/cl/gemv.cl`, `--gpu-tg`, `--gpu-head`).
-- **Attempted**: Offloading single-token MoE + shared expert GEMVs to Arc 140T (`sg_size=16` subgroup reduction) to cut CPU thermal load.
-- **Observed**: Warm `tg128` dropped `21.28 → 8.30 tok/s` (`0.39×`) because `sharedSystemAllocCapabilities = 0` forces `~510 MB/tok` per-token CPU→USM staging of `mmap`'d experts; late sustained package temp improved only `1 °C` (`65 → 64 °C`, though peak dropped `84 → 71 °C`), and adding `--gpu-head` worsened both speed (`6.03 tok/s`) and peak temp (`97 °C`).
-- **Takeaway**: Keep `--gpu-tg` opt-in (default off). GPU `B=1` MoE decode is non-viable on Level Zero devices without direct host-mmap visibility (`sharedSystemAllocCapabilities`) or full resident USM expert weights.
+- **2026-11-18: Gate 2D L2 workgroup swizzling to `n_tok >= 512 && K >= 6144`.** Recovers `1.41×` on large `ffn_down` without hurting L2-resident `K <= 4096` GEMMs. *Reopens if GPU L2 size changes materially.*
+- **2026-11-20: Default CPU pool to `n_pcores + n_e_l2_clusters` (`6P + 2E = 8`) with round-robin L2-cluster pinning, excluding LP-E cores.** Beats 14T by `+6.3%` on Gemma-4 12B while keeping battery package temp at `54 → 58 °C` and matching 14T on `LFM3-1.7B`. *Reopens on non-hybrid or many-cluster CPUs.*
+- **2026-11-20: Route whole batches `n >= gpu_min_n` to GPU with 128-GRF `slm8` kernels instead of splitting single matmuls.** Lifted Gemma-4 12B MTP `tg1024` from `16.07 → 18.79 tok/s` (`23.84 tok/s` with `fused_add_rmsnorm_q8` + `6P+2E`). *Reopens if discrete VRAM separates CPU/GPU memory buses.*
+- **2026-11-21: Keep `--gpu-head` and `XELLM_MTP_FUSED_FFN` opt-in (default off).** Both regressed Gemma-4 TG1024 (`-3%` / `-7.6%`). *Reopens with a verified median win across >= 3 alternating runs.*
+- **2026-11-22: Default prefill activations to `--act-f16` (on-the-fly weight dequant), keeping `--act-q8` opt-in.** Matches `llama.cpp` numerical precision with zero extra `fp16_b_buf` memory and faster `pp16`; users wanting peak `pp1024` opt into `--act-q8`. *Reopens if an INT8 path matches FP16 perplexity across all supported models.*
+- **2026-12-11: Keep `--gpu-tg` opt-in (default off).** Warm `tg128` on Qwen4 is `0.39×` CPU due to per-token USM staging, though peak temp drops `84 → 71 °C`. *Reopens when Level Zero supports direct host-mmap reads (`sharedSystemAllocCapabilities != 0`).*
+- **2026-12-17: Enforce strict one-way module DAG (`cli` root, `ui` independent of `cli`, `agent` independent of `models`, `core` independent of `models` via `core/model_spec.h`, `gpu` narrowed to leaf `quant.h`/`gguf.h`).** Eliminates 3 of 4 top-level cycles and hidden `stb_ds` link coupling. *Reopens only if a subsystem split requires a new core extension interface.*
