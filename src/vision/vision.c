@@ -10,11 +10,16 @@
 #include <string.h>
 
 #define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNM
 #define STBI_NO_STDIO
+#define STBI_NO_GIF
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "vendor/stb_image.h"
+#pragma GCC diagnostic pop
 
 /* ---------- Image Decoding (PPM/PGM, PNG, JPEG, Base64 Data URL) ---------- */
 

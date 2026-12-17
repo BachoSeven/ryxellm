@@ -23,7 +23,7 @@ SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quan
           src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
           src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
           src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/kv_tq4.c src/core/kv_cache.c src/core/engine.c src/core/session.c \
-          src/core/dspark.c src/core/tok.c src/agent/memtree.c \
+          src/core/dspark.c src/core/tok.c src/core/stb_impl.c src/agent/memtree.c \
           src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/vfs.c src/agent/tools/diff.c \
           src/agent/tools/read.c src/agent/tools/write.c src/agent/tools/edit.c src/agent/tools/glob.c \
           src/agent/tools/grep.c src/agent/tools/mem_tools.c \

@@ -325,10 +325,6 @@ int  stage_image_clipboard(const xellm_vision *vis, staged_image *staged, int *n
 void *chat_worker_fn(void *arg);
 
 /* chat.c */
-extern volatile sig_atomic_t g_chat_sigint;
-int  chat_check_sigint(void);
-void chat_term_restore(void);
-void chat_term_enter_raw(void);
 void qwen4_rebuild_effort_kv(xellm_session *s, const xellm_tok *tk, const xellm_chat_fmt *fmt,
                              chat_state *cs, xellm_sampler *sp, xellm_ckpt **base_ckpt,
                              xellm_sampler *base_sp, int *base_hist_len, xellm_memtree *mt,

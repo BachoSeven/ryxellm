@@ -1,5 +1,4 @@
 #include "gen_stream.h"
-#include "registry.h"
 #include <stdlib.h>
 #include <string.h>
 

@@ -9,7 +9,6 @@
 #include "gen_stream.h"
 #include "sbuf.h"
 #include "vendor/json.h"
-#define STB_DS_IMPLEMENTATION
 #include "vision.h"
 #include <arpa/inet.h>
 #include <ctype.h>

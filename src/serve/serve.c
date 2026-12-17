@@ -1,6 +1,5 @@
 #include "serve_int.h"
 #include "serve_openai.h"
-#define STB_DS_IMPLEMENTATION
 #include "vendor/stb_ds.h"
 
 static int check_stop_seqs(const char *buf, size_t len, const stop_list *sl,

@@ -63,7 +63,7 @@ static int check_sigint(void) {
     return 0;
 }
 
-void chat_term_restore(void) {
+static void chat_term_restore(void) {
     int *d = streamer_global_sync_depth();
     if (*d > 0) {
         *d = 0;
@@ -78,7 +78,7 @@ void chat_term_restore(void) {
     }
 }
 
-void chat_term_enter_raw(void) {
+static void chat_term_enter_raw(void) {
     if (!isatty(STDIN_FILENO) || g_term_raw_active) return;
     if (tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
         struct termios raw_t = g_orig_termios;
