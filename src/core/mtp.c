@@ -1,5 +1,5 @@
-#include "mtp_nextn.h"
-#include "registry.h"
+#include "mtp.h"
+#include "model_spec.h"
 #include "ops_simd.h"
 #include <math.h>
 #include <stdlib.h>
@@ -223,7 +223,9 @@ static int xellm_mtp_draft_impl(xellm_session *s, int32_t last_tok, int max_draf
                 s->mtp_pos = step_pos + 1;
             }
         } else {
-            rc = xellm_mtp_step_gemma4(s, cur_tok, cur_h, base_pos, base_pos, s->mtp_logits, NULL);
+            const xellm_model_spec *spec = xellm_model_spec_for(m);
+            if (!spec || !spec->mtp_step) break;
+            rc = spec->mtp_step(s, cur_tok, cur_h, base_pos, base_pos, s->mtp_logits, NULL);
             if (rc != 0) break;
         }
 
@@ -300,8 +302,9 @@ static int xellm_mtp_draft_impl(xellm_session *s, int32_t last_tok, int max_draf
         }
         if (s->engine->prof_on) s->engine->mtp_prof.selection += xellm_prof_now() - select_start;
         draft_out[cnt++] = best;
-        if (m->mtp.kind == XELLM_MTP_GEMMA4_AST && next_h != NULL) {
-            xellm_mtp_post_proj_gemma4(s, next_h);
+        const xellm_model_spec *spec = xellm_model_spec_for(m);
+        if (spec && spec->mtp_post_proj && next_h != NULL) {
+            spec->mtp_post_proj(s, next_h);
         }
         cur_tok = best;
         cur_h = next_h;

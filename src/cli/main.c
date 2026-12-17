@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "engine.h"
 #include "pool.h"
-#include "registry.h"
+#include "model_spec.h"
 #include "tok.h"
 #include "chat_fmt.h"
 #include "streamer.h"

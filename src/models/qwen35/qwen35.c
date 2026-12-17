@@ -1,4 +1,5 @@
-#include "mtp_nextn.h"
+#include "qwen35/qwen35.h"
+#include "mtp.h"
 #include "ops_simd.h"
 
 static void mtp_build_qwen35_cfg(const xellm_model *m, xellm_config *mc) {

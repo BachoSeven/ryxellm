@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
-#include "registry.h"
+#include "model_spec.h"
 #include "cli_opts.h"
 #include "chat_fmt.h"
 #include "engine.h"

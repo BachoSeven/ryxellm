@@ -242,42 +242,10 @@ void ops_attention_ex(xellm_fwd_ctx *f, const float *q, const float *gate, int l
 void ops_act_mul_quant(xellm_fwd_ctx *f, const float *g, const float *u, int ld, xellm_act act);
 void ops_silu_mul_quant(xellm_fwd_ctx *f, const float *g, const float *u, int ld);
 void ops_head(xellm_fwd_ctx *f, float *logits);                                          /* last token of chunk */
+int  run_chunk_default(xellm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits);
 
-/* Inkling2 / Inkling2-Loop operators */
-void ops_ink_mix(xellm_fwd_ctx *f, const float *const *blocks, int n_blocks, const float *cur,
-                 const float *query, int n_q, float *out);
-void ops_ink_control(xellm_fwd_ctx *f, const float *cur, const float *msg, int ctrl, float *out,
-                     float *gate_tmp, float *gf_tmp);
-void ops_ink_convolve(xellm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
-                      int n_heads, float *state, int sconv_stride, int ch_off);
-void ops_ink_clip_tau(xellm_fwd_ctx *f, float *cur, int dim, int n_heads, const float *scale,
-                      float threshold, int apply_tau);
-void ops_ink_kv_store(xellm_fwd_ctx *f, const float *k, float *v);
-void ops_ink_attn(xellm_fwd_ctx *f, const float *q, const float *r, const float *sinks, const float *gate,
-                  float *out, float *table_tmp);
-void ops_ink_moe_route(xellm_fwd_ctx *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp);
-void ops_ink_moe(xellm_fwd_ctx *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
-                 float *weights_tmp, float *h_tmp, block_q8 *hq_tmp);
-
-/* Qwen4exp operators */
+/* GDN / conv operators */
 void ops_gdn_prep_beta_alpha_proj(xellm_fwd_ctx *f, const float *ba, float *dec, float *bet);
-void ops_q4_hc_mix(xellm_fwd_ctx *f, const float *res_hc, const float *w_norm,
-                   const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
-                   float *mixed_out, float *inject_out, float *ws);
-void ops_q4_hc_combine(xellm_fwd_ctx *f, float *res_hc, const float *block_out, const float *inject);
-int  run_q4_hc_mix_gpu(xellm_fwd_ctx *f, const float *res_hc, const float *w_norm,
-                       const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
-                       float *mixed_out, void *ha_out, float *inject_out, float *ws);
-void ops_q4_ple(xellm_fwd_ctx *f, const int32_t *tok, float *res_hc, float *ws);
-int run_q4_gdn_gpu(xellm_fwd_ctx *f, const float *cur, float *block_out);
-int run_q4_attn_dense_gpu(xellm_fwd_ctx *f, const float *cur, float *block_out, float *ws);
-void ops_q4_qsa_update_kpool(xellm_fwd_ctx *f, int a, const float *idx_k);
-void ops_q4_qsa_attention(xellm_fwd_ctx *f, const float *cur, const float *q, const float *gate,
-                          float *out, float *ws);
-void ops_q4_moe(xellm_fwd_ctx *f, const float *cur, float *out, float *ws);
-int  ops_q4_moe_ex(xellm_fwd_ctx *f, const float *cur, float *out, float *ws, int ha_ready, int sync_out);
-int  qwen4_moe_gpu(xellm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
-int  qwen4_moe_gpu_tg(xellm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
 
 #define FNV_BASIS 0xcbf29ce484222325ull
 #define FNV_PRIME 0x100000001b3ull
@@ -285,9 +253,6 @@ int  qwen4_moe_gpu_tg(xellm_fwd_ctx *f, const float *cur, float *out, const int3
 
 void   xellm_engine_ensure_batch(xellm_engine *e, int need);
 
-size_t xellm_ink_buf_per_tok(const xellm_config *c);
-int    xellm_ink_sconv_stride(const xellm_config *c);
-size_t xellm_q4_buf_per_tok(const xellm_engine *e);
 int        xellm_engine_want_kv_eb(const xellm_engine *e);
 xellm_kv_fmt xellm_engine_want_kv_fmt(const xellm_engine *e);
 size_t     xellm_session_kv_row_bytes(const xellm_session *s, int attn_idx, xellm_kv_fmt fmt);

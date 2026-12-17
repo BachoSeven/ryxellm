@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "chat_int.h"
-#include "registry.h"
+#include "model_spec.h"
 #include "vendor/stb_ds.h"
 #include <ctype.h>
 #include <stdio.h>

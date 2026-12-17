@@ -1,3 +1,4 @@
+#include "inkling2/inkling2.h"
 #include "moe_gpu.h"
 #include "ops_simd.h"
 #include "arena.h"
@@ -53,6 +54,10 @@ static size_t ink_ws_alloc(const xellm_config *c, int n, void *base, inkling_wor
 size_t xellm_ink_buf_per_tok(const xellm_config *c) {
     if (c->arch != ARCH_INKLING2 && c->arch != ARCH_INKLING2_LOOP) return 0;
     return ink_ws_alloc(c, 1, NULL, NULL) + 64 * sizeof(float);
+}
+
+size_t xellm_ink_buf_per_tok_engine(const xellm_engine *e) {
+    return xellm_ink_buf_per_tok(&e->model->cfg);
 }
 
 int xellm_ink_sconv_stride(const xellm_config *c) {

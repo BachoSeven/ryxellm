@@ -4,7 +4,7 @@
 #define _GNU_SOURCE
 #include "serve.h"
 #include "kv_cache.h"
-#include "registry.h"
+#include "model_spec.h"
 #include "chat_fmt.h"
 #include "gen_stream.h"
 #include "sbuf.h"

@@ -1,9 +1,10 @@
-#include "registry.h"
-#include "mtp_nextn.h"
-
-int run_chunk_default(struct xellm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits);
-int run_chunk_inkling2(struct xellm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits);
-int run_chunk_qwen4exp(struct xellm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits);
+#include "model_spec.h"
+#include "engine_int.h"
+#include "mtp.h"
+#include "gemma4/gemma4.h"
+#include "inkling2/inkling2.h"
+#include "qwen35/qwen35.h"
+#include "qwen4/qwen4.h"
 
 static const xellm_model_spec g_model_specs[] = {
     [ARCH_LFM2] = {
@@ -33,8 +34,12 @@ static const xellm_model_spec g_model_specs[] = {
             .has_embedded_nextn = 0,
             .mtp_default_draft  = 4,
         },
-        .run_chunk = run_chunk_default,
-        .mtp_run   = NULL,
+        .run_chunk     = run_chunk_default,
+        .buf_per_tok   = NULL,
+        .sconv_stride  = NULL,
+        .mtp_run       = NULL,
+        .mtp_step      = xellm_mtp_step_gemma4,
+        .mtp_post_proj = xellm_mtp_post_proj_gemma4,
     },
     [ARCH_QWEN35] = {
         .prof = {
@@ -63,8 +68,10 @@ static const xellm_model_spec g_model_specs[] = {
             .has_embedded_nextn = 0,
             .mtp_default_draft  = 0,
         },
-        .run_chunk = run_chunk_inkling2,
-        .mtp_run   = NULL,
+        .run_chunk    = run_chunk_inkling2,
+        .buf_per_tok  = xellm_ink_buf_per_tok_engine,
+        .sconv_stride = xellm_ink_sconv_stride,
+        .mtp_run      = NULL,
     },
     [ARCH_INKLING2_LOOP] = {
         .prof = {
@@ -78,8 +85,10 @@ static const xellm_model_spec g_model_specs[] = {
             .has_embedded_nextn = 0,
             .mtp_default_draft  = 0,
         },
-        .run_chunk = run_chunk_inkling2,
-        .mtp_run   = NULL,
+        .run_chunk    = run_chunk_inkling2,
+        .buf_per_tok  = xellm_ink_buf_per_tok_engine,
+        .sconv_stride = xellm_ink_sconv_stride,
+        .mtp_run      = NULL,
     },
     [ARCH_QWEN4EXP] = {
         .prof = {
@@ -93,8 +102,9 @@ static const xellm_model_spec g_model_specs[] = {
             .has_embedded_nextn = 1,
             .mtp_default_draft  = 1,
         },
-        .run_chunk = run_chunk_qwen4exp,
-        .mtp_run   = mtp_run_qwen4exp,
+        .run_chunk   = run_chunk_qwen4exp,
+        .buf_per_tok = xellm_q4_buf_per_tok,
+        .mtp_run     = mtp_run_qwen4exp,
     },
 };
 

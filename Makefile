@@ -18,11 +18,11 @@ else
 endif
 SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quant_gemm.c src/core/pool.c \
           src/gpu/gpu_core.c src/gpu/gpu_dispatch.c src/gpu/gpu_dispatch_ext.c \
-          src/models/registry.c src/models/common/gdn.c src/models/common/moe_gpu.c src/models/common/mtp_nextn.c src/models/common/chat_base.c \
-          src/models/lfm/lfm.c src/models/gemma4/gemma4.c src/models/qwen35/qwen35.c \
+          src/models/registry.c src/models/common/moe_gpu.c src/models/common/chat_base.c \
+          src/models/gemma4/gemma4.c src/models/qwen35/qwen35.c \
           src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
           src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
-          src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/kv_tq4.c src/core/kv_cache.c src/core/engine.c src/core/session.c \
+          src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/ops_gdn.c src/core/ops_conv.c src/core/mtp.c src/core/kv_tq4.c src/core/kv_cache.c src/core/engine.c src/core/session.c \
           src/core/dspark.c src/core/tok.c src/core/stb_impl.c src/agent/memtree.c \
           src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/vfs.c src/agent/tools/diff.c \
           src/agent/tools/read.c src/agent/tools/write.c src/agent/tools/edit.c src/agent/tools/glob.c \

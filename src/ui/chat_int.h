@@ -9,7 +9,7 @@
 #include "kv_cache.h"
 #include "engine.h"
 #include "memtree.h"
-#include "registry.h"
+#include "model_spec.h"
 #include "sbuf.h"
 #include "tok.h"
 #include "vision.h"

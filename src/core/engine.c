@@ -1,6 +1,6 @@
 #include "engine_int.h"
-#include "registry.h"
-#include "mtp_nextn.h"
+#include "model_spec.h"
+#include "mtp.h"
 #include "ops_simd.h"
 #include "dspark.h"
 #include "arena.h"
@@ -39,10 +39,11 @@ static void free_scratch_buffers(float *x, int x_gpu, block_q8 *qa, int qa_gpu,
 
 static size_t engine_scratch_per_tok(const xellm_engine *e) {
     const int E = e->model->cfg.n_embd;
+    const xellm_model_spec *spec = xellm_model_spec_for(e->model);
+    size_t model_pt = (spec && spec->buf_per_tok) ? spec->buf_per_tok(e) : 0;
     size_t s = sizeof(float) * (size_t)E + sizeof(block_q8) * (size_t)e->qstride +
                4 * sizeof(float) * (size_t)e->maxout + sizeof(float) * (size_t)e->maxk +
-               sizeof(float) * (size_t)E + e->hq_row + xellm_ink_buf_per_tok(&e->model->cfg) +
-               xellm_q4_buf_per_tok(e);
+               sizeof(float) * (size_t)E + e->hq_row + model_pt;
     if (e->gpu) s += 2 * sizeof(uint16_t) * (size_t)e->maxk;
     if (e->model->had_block) s += sizeof(float) * (size_t)e->maxk;
     return s ? s : 1;
@@ -88,7 +89,10 @@ static int engine_alloc_scratch(xellm_engine *e, int batch) {
     float *nhad = e->model->had_block ? scratch_alloc(e, sizeof(float) * (size_t)max_h * e->maxk, &nhad_gpu) : NULL;
     float *nhlast = scratch_alloc(e, sizeof(float) * (size_t)max_h * E, &nhlast_gpu);
     void *nhq = scratch_alloc(e, e->hq_row * (size_t)max_h, &nhq_gpu);
-    size_t ink_pt = xellm_ink_buf_per_tok(&e->model->cfg);
+    const xellm_arch arch = e->model->cfg.arch;
+    const xellm_model_spec *spec = xellm_model_spec_for(e->model);
+    size_t ink_pt = (arch == ARCH_INKLING2 || arch == ARCH_INKLING2_LOOP) && spec && spec->buf_per_tok
+                        ? spec->buf_per_tok(e) : 0;
     size_t ink_sz = ink_pt * (size_t)batch;
     float *nink = ink_sz > 0 ? scratch_alloc(e, ink_sz, &nink_gpu) : NULL;
     if (!nx || !nqa || (e->gpu && (!nha || !nhb)) || !nb[0] || !nb[1] || !nb[2] || !nb[3] ||

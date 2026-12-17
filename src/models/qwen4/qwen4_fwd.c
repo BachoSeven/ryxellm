@@ -1,5 +1,6 @@
+#include "qwen4/qwen4.h"
 #include "moe_gpu.h"
-#include "mtp_nextn.h"
+#include "mtp.h"
 #include "ops_simd.h"
 #include "arena.h"
 #include <math.h>

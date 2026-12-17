@@ -1,5 +1,6 @@
 #include "engine_int.h"
-#include "mtp_nextn.h"
+#include "model_spec.h"
+#include "mtp.h"
 #include "ops_simd.h"
 #include "dspark.h"
 #include <math.h>
@@ -12,8 +13,9 @@
 size_t xellm_conv_state_bytes(const xellm_session *s) {
     const xellm_config *c = &s->engine->model->cfg;
     if (c->conv_k <= 1) return 0;
-    if (c->arch == ARCH_INKLING2 || c->arch == ARCH_INKLING2_LOOP)
-        return (size_t)c->n_layer * (size_t)(c->conv_k - 1) * (size_t)xellm_ink_sconv_stride(c) * sizeof(float);
+    const xellm_model_spec *spec = xellm_model_spec_for(s->engine->model);
+    if (spec && spec->sconv_stride)
+        return (size_t)c->n_layer * (size_t)(c->conv_k - 1) * (size_t)spec->sconv_stride(c) * sizeof(float);
     if (s->n_conv <= 0) return 0;
     return (size_t)s->n_conv * (size_t)(c->conv_k - 1) * (size_t)c->n_embd * sizeof(float);
 }

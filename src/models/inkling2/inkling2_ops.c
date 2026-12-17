@@ -1,3 +1,4 @@
+#include "inkling2/inkling2.h"
 #include "ops_simd.h"
 #include "kv_tq4.h"
 #include "ops_mm_dispatch.h"

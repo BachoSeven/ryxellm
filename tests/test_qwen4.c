@@ -1,9 +1,10 @@
 #include "check.h"
-#include "registry.h"
+#include "model_spec.h"
 #include "synth.h"
 #include "model.h"
 #include "engine.h"
 #include "engine_int.h"
+#include "qwen4/qwen4.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

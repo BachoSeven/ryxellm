@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "chat_int.h"
-#include "registry.h"
+#include "model_spec.h"
 #include "vendor/stb_ds.h"
 #include <errno.h>
 #include <pthread.h>

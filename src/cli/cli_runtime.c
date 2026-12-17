@@ -2,7 +2,7 @@
 #include "cli_opts.h"
 #include "chat_ui.h"
 #include "dspark.h"
-#include "registry.h"
+#include "model_spec.h"
 #include "vision.h"
 #include <errno.h>
 #include <fcntl.h>
