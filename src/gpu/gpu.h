@@ -3,7 +3,7 @@
 #define XELLM_GPU_H
 #include <signal.h>
 #include <stddef.h>
-#include "model.h"
+#include "quant.h"
 
 typedef struct xellm_gpu xellm_gpu;
 typedef struct { const qmat *m; float *y; int ld; } mm_task;

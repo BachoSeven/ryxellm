@@ -297,4 +297,13 @@ void  gemm16_nvfp4(int nb32, const uint8_t *wqs0, const uint16_t *wd0,
                    const uint8_t *wqs1, const uint16_t *wd1,
                    const block_q8 *a, int astride, int ntok, float *y, int ldy);
 
+typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; const int8_t *had_sign; int had_block; } qmat;
+typedef struct {
+    const void *w; const float *scale;
+    uint8_t *rp_qs; uint16_t *rp_d;
+    size_t rp_qs_stride, rp_d_stride;
+    int in, out, n_exp, type;
+    size_t expert_bytes;
+} qexps;
+
 #endif

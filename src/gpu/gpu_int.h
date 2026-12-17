@@ -3,6 +3,11 @@
 
 #define _GNU_SOURCE
 #include "gpu.h"
+#include "gguf.h"
+
+#ifndef XELLM_MAX_LAYERS
+#define XELLM_MAX_LAYERS 64
+#endif
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>

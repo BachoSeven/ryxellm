@@ -82,15 +82,6 @@ static inline int xellm_layer_phys(const xellm_config *c, int il) {
     return c->loop_start + (il - np) % (c->loop_end - c->loop_start);
 }
 
-typedef struct { const void *w; const uint8_t *qs; const uint16_t *d; const uint32_t *fp16_b; int in, out, type; const int8_t *had_sign; int had_block; } qmat;
-typedef struct {
-    const void *w; const float *scale;
-    uint8_t *rp_qs; uint16_t *rp_d;
-    size_t rp_qs_stride, rp_d_stride;
-    int in, out, n_exp, type;
-    size_t expert_bytes;
-} qexps;
-
 typedef struct {
     const float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm;
     const float *out_scale;

@@ -1,4 +1,5 @@
 #include "vision_int.h"
+#include "model.h"
 #include <strings.h>
 
 static size_t align64(size_t n) { return (n + 63u) & ~(size_t)63u; }
