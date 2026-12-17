@@ -28,7 +28,26 @@ More nesting ↔ more specialized code; shared primitives live in `core/`, `mode
 | `src/serve/` | `serve.{h,c}`, `serve_http.c`, `serve_openai.{h,c}` | OpenAI-compatible HTTP/SSE server, socket/routing layer, and JSON/prompt codec. |
 | `src/cli/` | `main.c`, `cli_opts.{h,c}`, `cli_runtime.c`, `cmd_bench.{h,c}`, `cmd_cache.{h,c}` | Declarative `g_cli_opts[]` option parser & per-subcommand help, shared CLI/session runtime helpers (`cli_runtime.c`), CLI entrypoints, `bench`, `cache` (`list`/`clear`), & `debug tps`. |
 
-## 3. Composable Generation & Streaming Pipeline
+## 3. Module Dependency DAG
+
+```
+                 cli  (root entrypoint & subcommands)
+          ┌───────┼────────┬──────────┬──────────┐
+          ▼       ▼        ▼          ▼          ▼
+        serve     ui    vision      agent      models
+          │    ┌──┴──┐     │          │          │
+          │    ▼     ▼     │          │          │
+          └──►agent vision │          │          │
+          │    │     │     │          │          │
+          └────┴─────┴─────┴──────────┴──────────┘
+                           │
+                           ▼
+                         core ◄──► gpu (leaf quant.h / gguf.h only)
+```
+
+`core/` has zero `#include` edges into `models/` (dispatching through `xellm_model_spec` in `core/model_spec.h`), `ui/` has zero dependencies on `cli/` (configured via `xellm_chat_cfg`), and `agent/` has zero dependencies on `models/`.
+
+## 4. Composable Generation & Streaming Pipeline
 
 ```
   xellm_forward / xellm_forward_spec (core/engine.c + models/ + gpu/)
@@ -48,12 +67,12 @@ More nesting ↔ more specialized code; shared primitives live in `core/`, `mode
     (pretty md/card) (--raw SGR)    (OpenAI SSE)   (CSV / OCR)
 ```
 
-## 4. Supported Model Architectures
+## 5. Supported Model Architectures
 
 | `xellm_arch` | Models | Layer Mix | Speculative / Multimodal |
 |---|---|---|---|
-| `ARCH_LFM2` | LFM2, LFM3-1.7B, LFM3-VL-2B, Bonsai-2.5-27B (`PTQ1_0` + Hadamard) | Short conv + GQA attention (SWA/global) | N-gram, Bonsai NextN MTP, LFM3-VL GPU vision |
+| `ARCH_LFM2` | LFM2, LFM3-1.7B, LFM3-VL-2B | Short conv + GQA attention (SWA/global) | N-gram, LFM3-VL GPU vision |
 | `ARCH_GEMMA4` | Gemma-4 12B / 26B-A4B | SWA + global GQA attention, softcap | Gemma-4 Assistant MTP, n-gram |
-| `ARCH_QWEN35` | Qwen3.5, LightOnOCR-3-4B | Gated DeltaNet (GDN) + GQA | Qwen3.5 NextN MTP, LightOnOCR GPU vision |
-| `ARCH_INKLING2` / `_LOOP` | Inkling-2 Mini | Residual-bank mixing, conv, relative attn, MoE | DSpark / n-gram |
+| `ARCH_QWEN35` | Qwen3.5, LightOnOCR-3-4B, Bonsai-2.5-27B (`PTQ1_0` + Hadamard) | Gated DeltaNet (GDN) + GQA | Qwen3.5 / Bonsai NextN MTP, n-gram, LightOnOCR GPU vision |
+| `ARCH_INKLING2` / `_LOOP` | Inkling-2 Mini | Residual-bank mixing, conv, relative attn, MoE | DSpark, n-gram |
 | `ARCH_QWEN4EXP` | Qwen4-35B-A3B | Hyper-Connections (HC), PLE, GDN + QSA sparse attn, 256-expert MoE + Q8_0 shared expert | Qwen4 NextN MTP, n-gram |

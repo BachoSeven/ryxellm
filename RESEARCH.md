@@ -1,12 +1,12 @@
 # Performance & Hardware Research
 
-Empirical benchmarks and performance characteristics for **lfmolith** on modern hybrid x86-64 CPU architectures.
+Empirical benchmarks and performance characteristics for **xellm** on modern hybrid x86-64 CPU and Intel Arc iGPU architectures.
 
 ---
 
 ## 1. Environment & Test Platform
 
-- **Processor**: Intel Core Ultra 7 255H (Meteor Lake, 16 logical cores)
+- **Processor**: Intel Core Ultra 7 255H (Arrow Lake-H, 16 logical cores)
   - 6 P-Cores (Performance)
   - 8 E-Cores (Efficient)
   - 2 LP E-Cores (Low Power Island on SoC tile)
@@ -18,7 +18,7 @@ Empirical benchmarks and performance characteristics for **lfmolith** on modern 
 
 ## 2. Token Generation (TG) Scaling vs. Thread Count
 
-Measured using `lfmolith bench --pp 0 --tg 64 --reps 3 build/synth-full.gguf` across thread counts (1 to 16), comparing unpinned vs. pinned (`--pin`) worker threads.
+Measured using `xellm bench --pp 0 --tg 64 --reps 3 build/synth-full.gguf` across thread counts (1 to 16), comparing unpinned vs. pinned (`--pin`) worker threads.
 
 | Threads | Unpinned TG (tok/s) | Pinned TG (tok/s) | Speedup vs 1T | Notes |
 |:-------:|:-------------------:|:-----------------:|:-------------:|:------|
@@ -48,7 +48,7 @@ Measured using `lfmolith bench --pp 0 --tg 64 --reps 3 build/synth-full.gguf` ac
 
 ## 3. Prefill (PP) Micro-Batch Chunk Size (`--batch`)
 
-Measured using `lfmolith bench --pp 512 --tg 0 --reps 3 build/synth-full.gguf` across chunk sizes $B \in [32, 512]$ with 16 worker threads:
+Measured using `xellm bench --pp 512 --tg 0 --reps 3 build/synth-full.gguf` across chunk sizes $B \in [32, 512]$ with 16 worker threads:
 
 | Batch Size ($B$) | PP Throughput (tok/s) | Scratch Buffer Footprint | Notes |
 |:----------------:|:---------------------:|:------------------------:|:------|
@@ -88,24 +88,24 @@ Empirical findings on **Gemma-4 12B QAT (`Q4_K_XL`)** with companion 4-layer `ge
 
 ### 5.1 L2-Cluster-Aware Hybrid CPU Thread Policy (`6P + 2E = 8` Threads)
 - **Sysfs Cache Topology**: On the 255H test system, `cpu0..5` (P-cores, `highest_perf=82`) each have a private **`3 MiB`** (`3072K`) L2 cache, `cpu6..9` and `cpu10..13` (E-cores, `highest_perf=62`) share two **`4 MiB`** (`4096K`) L2 clusters (`l2=2` and `l2=3`), and `cpu14..15` (LP-E cores, `highest_perf=25`) have no L3 cache (`index3` absent).
-- **Round-Robin E-Core Cluster Pinning**: `pool_discover_cpus` (`src/pool.c`) deduplicates SMT siblings via `core_id`, places L3-attached P-cores first, and interleaves E-cores round-robin across distinct L2 clusters (`cpu6`, `cpu10`, `cpu7`, `cpu11`, ...). Selecting **`n_pcores + n_e_l2_clusters = 8`** threads by default (`6P + 2E`) gives each active E-core an uncontended `4 MiB` L2 cluster while still saturating memory bandwidth for large models.
+- **Round-Robin E-Core Cluster Pinning**: `pool_discover_cpus` (`src/core/pool.c`) deduplicates SMT siblings via `core_id`, places L3-attached P-cores first, and interleaves E-cores round-robin across distinct L2 clusters (`cpu6`, `cpu10`, `cpu7`, `cpu11`, ...). Selecting **`n_pcores + n_e_l2_clusters = 8`** threads by default (`6P + 2E`) gives each active E-core an uncontended `4 MiB` L2 cluster while still saturating memory bandwidth for large models.
 - **Large-Model vs Small-Model Scaling**: Unlike `LFM3-1.7B` (where `8` threads at `88.88 tok/s` matches `14` threads at `89.34 tok/s`), on `Gemma-4-12B` (`Q4_K_XL`, `--pp 5 --tg 32 --reps 3`), **`-t 8` (`14.50 tok/s` `tg32` with fused FFN)** outperforms **`-t 14` (`13.64 tok/s` `tg32`)** by **`+6.3%`** while lowering CPU package power draw and thermal buildup on battery (`Discharging`).
 
 ### 5.2 Repacked 262K-Vocab LM Head, Fused CPU FFN & 64-Token KV Sharding
 - **Repacked Vocabulary Head & Vectorized Softcap (`5b29b1d`)**: Repacking the `262144 × 3840` `output.weight` into 8-row VNNI `qmat` tiles (`output_qm`) with `mm_dot16`/`mm_gemm16` (`max_g=64`), AVX2 `softcap256_ps`, vectorized greedy `argmax`, and deferring `mtp_post_proj_gemma4` until after `p_min` filtering lifted Gemma-4 12B non-MTP `tg1024` from `9.17` -> `10.82 tok/s` and baseline MTP `tg1024` to `16.07 tok/s`.
-- **Single-Token Fused CPU FFN (`ops_ffn_gate_up_quant`) & Dynamic 64-Token KV Sharding**: Enabling `ops_ffn_gate_up_quant` by default for single-token CPU decode (`n=1`, combining `gate` + `up` + GeGLU/SiLU + `block_q8` output) and sharding low-`NG`, wide-head (`D >= 256`) single-token attention across `LFM_KV_MIN_CHUNK = 64` KV slices (`src/ops.c`) raised `-t 8` `tg32` on Gemma-4 12B from `13.84` -> **`14.50 tok/s` (`+4.8%`)**.
+- **Single-Token Fused CPU FFN (`ops_ffn_gate_up_quant`) & Dynamic 64-Token KV Sharding**: Enabling `ops_ffn_gate_up_quant` by default for single-token CPU decode (`n=1`, combining `gate` + `up` + GeGLU/SiLU + `block_q8` output) and sharding low-`NG`, wide-head (`D >= 256`) single-token attention across `XELLM_KV_MIN_CHUNK = 64` KV slices (`src/core/ops_attn.c`) raised `-t 8` `tg32` on Gemma-4 12B from `13.84` -> **`14.50 tok/s` (`+4.8%`)**.
 
 ### 5.3 Low-Batch (`n >= 4`) Level Zero XMX Verification & `fused_add_rmsnorm_q8`
 - **Whole-Batch GPU Verify (`n >= gpu_min_n = 4`) vs Intra-Matmul Split**: Concurrent CPU+GPU splitting inside a single `ops_mm` call suffers LPDDR5X row-buffer contention, whereas routing whole `n = 4..5` speculative verification batches onto the Intel Arc iGPU via conflict-free `intel_sub_group_block_read8` `slm8` kernels + `gemm_q4_gate_up_act_slm8` compiled in 128-GRF `g_ze.mod_fast` (100% EU occupancy, `f2be487`) raised `tg1024` MTP throughput from `16.07` -> **`18.79 tok/s`** while CPU workers sleep (`WORKER_GPU_SPIN_ITERS`).
-- **Residual + Next RMSNorm + Quant Fusion (`fused_add_rmsnorm_q8`)**: Fusing `postnorm_res_scale` with the subsequent sub-layer's `rmsnorm_quant` in `run_chunk` (`src/gpu.cl`, `src/engine.c`) eliminates 95 kernel launches and 95 global-memory round-trips of the residual tensor `e->x` across a 48-layer `gpu_pipe` forward pass (`n >= 4`).
+- **Residual + Next RMSNorm + Quant Fusion (`fused_add_rmsnorm_q8`)**: Fusing `postnorm_res_scale` with the subsequent sub-layer's `rmsnorm_quant` in `run_chunk` (`src/gpu/cl/`, `src/core/engine.c`) eliminates 95 kernel launches and 95 global-memory round-trips of the residual tensor `e->x` across a 48-layer `gpu_pipe` forward pass (`n >= 4`).
 
 ### 5.4 Source GGUF Page Eviction After Repacking (`MADV_DONTNEED`)
-- Because all 2D layer matrices are repacked into page-aligned Level Zero USM Host-Cached slabs at load time (`src/model.c`), calling `madvise(..., MADV_DONTNEED)` on the source GGUF `mmap` ranges of repacked matrices (excluding `token_embd.weight`) immediately releases duplicate clean file-backed page-cache pages from RSS on shared-memory laptops while remaining transparent to on-demand page faults if fallback paths read `qm->w`.
+- Because all 2D layer matrices are repacked into page-aligned Level Zero USM Host-Cached slabs at load time (`src/core/model_repack.c`), calling `madvise(..., MADV_DONTNEED)` on the source GGUF `mmap` ranges of repacked matrices (excluding `token_embd.weight`) immediately releases duplicate clean file-backed page-cache pages from RSS on shared-memory laptops while remaining transparent to on-demand page faults if fallback paths read `qm->w`.
 
 ### 5.5 End-to-End Gemma-4 12B `tg1024` Comparison (`0c54e14`)
 - **Battery Thermal Stability (`6P + 2E = 8` Threads)**: Running the standard 1024-token `gemma-4-12B QAT UD-Q4_K_XL` (`ctx=2048`, `temp=0`, `--think`) benchmark on battery power (`Discharging`) with `-t 0` (`8` threads) raised package temperature (`x86_pkg_temp`) only **`54 °C -> 58 °C`**, completely avoiding thermal throttling.
 - **Throughput Summary (`0c54e14` vs Baseline & `llama.cpp`)**:
-  - **`lfmolith (MTP, 0c54e14, -t 8)`**: **`23.84 tok/s`** (`42.95 s` wall, **`244.44 tok/s` prefill**, `686/1144 = 60.0%` MTP acceptance; **`23.99 tok/s`** with `LFMX_MTP_FUSED_FFN=0` in matched `51 -> 57 °C` run).
-  - **`lfmolith (MTP, f2be487 / main)`**: `18.79 tok/s` (`54.50 s` wall, `225.43 tok/s` prefill) -> **`+26.9%` faster**.
-  - **`llama.cpp (Vulkan, MTP, f2f85fb3)`**: `16.48 tok/s` (`63.26 s` wall, `102.62 tok/s` prefill) -> **`+44.7%` faster TG (`2.38×` PP)**.
-  - **`llama.cpp (SYCL, MTP, f2f85fb3)`**: `14.65 tok/s` (`71.94 s` wall, `56.03 tok/s` prefill) -> **`+62.7%` faster TG (`4.36×` PP)**.
+  - **`xellm` (MTP, `0c54e14`, `-t 8`)**: **`23.84 tok/s`** (`42.95 s` wall, **`244.44 tok/s` prefill**, `686/1144 = 60.0%` MTP acceptance; **`23.99 tok/s`** with `XELLM_MTP_FUSED_FFN=0` in matched `51 -> 57 °C` run).
+  - **`xellm` (MTP, `f2be487` / earlier `main`)**: `18.79 tok/s` (`54.50 s` wall, `225.43 tok/s` prefill) -> **`+26.9%` faster**.
+  - **`llama.cpp` (Vulkan, MTP, `f2f85fb3`)**: `16.48 tok/s` (`63.26 s` wall, `102.62 tok/s` prefill) -> **`+44.7%` faster TG (`2.38×` PP)**.
+  - **`llama.cpp` (SYCL, MTP, `f2f85fb3`)**: `14.65 tok/s` (`71.94 s` wall, `56.03 tok/s` prefill) -> **`+62.7%` faster TG (`4.36×` PP)**.
