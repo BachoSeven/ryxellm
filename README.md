@@ -5,7 +5,7 @@
 >
 > It started as a from-scratch exploration inspired by [Xenolith](https://github.com/simoneiacomino/xenolith), targeting LiquidAI's LFM3 on a laptop with an Intel Core Ultra 7 255H and an Intel Arc 140T iGPU. I wanted to see how far a bespoke C + Intel Level Zero engine could be pushed—and how well modern coding models could build an iGPU inference engine from the ground up. Early on, the codebase diverged from Xenolith and grew to support a wider family of models (formerly `lfmolith`).
 
-**xellm** is a standalone C inference engine built for **Intel Arc integrated GPUs and modern x86-64 laptops**. It runs quantized GGUF models directly—no `llama.cpp`, no SYCL runtime, and no Python stack required—supporting **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (and **LightOnOCR-3-4B**), **Ternary Bonsai 2.5 27B**, **Gemma-4 (12B / 26B-A4B)**, **Inkling-2 Mini**, and **Qwen4-35B-A3B**.
+**xellm** is a standalone C inference engine built for **Intel Arc integrated GPUs and modern x86-64 laptops**. It runs quantized GGUF models directly—no `llama.cpp`, no SYCL runtime, and no Python stack required—supporting **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (and **LightOnOCR-3-4B**), **Ternary Bonsai 2.5 27B**, **Gemma-4 (dense)**, **Inkling-2 Mini**, and **Qwen4-35B-A3B**.
 
 ## Highlights
 
@@ -51,8 +51,8 @@ Ultra-compact 2-bit ternary model with embedded NextN MTP speculative decoding.
 
 ![Bonsai 2.5 27B benchmark placeholder](docs/placeholder.svg)
 
-### Gemma-4 (12B / 26B-A4B)
-Dense and MoE sliding-window attention models with companion Gemma-4 assistant MTP drafting.
+### Gemma-4 (Dense)
+Dense sliding-window + global attention models (e.g., Gemma-4 12B) with companion Gemma-4 assistant MTP drafting.
 
 | Engine | `pp16` (tok/s) | `pp512` (tok/s) | `pp1024` (tok/s) | `tg` (tok/s) | `tg` MTP (tok/s) |
 |---|---:|---:|---:|---:|---:|

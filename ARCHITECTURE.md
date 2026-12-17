@@ -72,7 +72,7 @@ More nesting ↔ more specialized code; shared primitives live in `core/`, `mode
 | `xellm_arch` | Models | Layer Mix | Speculative / Multimodal |
 |---|---|---|---|
 | `ARCH_LFM2` | LFM2, LFM3-1.7B, LFM3-VL-2B | Short conv + GQA attention (SWA/global) | N-gram, LFM3-VL GPU vision |
-| `ARCH_GEMMA4` | Gemma-4 12B / 26B-A4B | SWA + global GQA attention, softcap | Gemma-4 Assistant MTP, n-gram |
+| `ARCH_GEMMA4` | Gemma-4 (dense, e.g. 12B) | SWA + global GQA attention, softcap | Gemma-4 Assistant MTP, n-gram |
 | `ARCH_QWEN35` | Qwen3.5, LightOnOCR-3-4B, Bonsai-2.5-27B (`PTQ1_0` + Hadamard) | Gated DeltaNet (GDN) + GQA | Qwen3.5 / Bonsai NextN MTP, n-gram, LightOnOCR GPU vision |
 | `ARCH_INKLING2` / `_LOOP` | Inkling-2 Mini | Residual-bank mixing, conv, relative attn, MoE | DSpark, n-gram |
 | `ARCH_QWEN4EXP` | Qwen4-35B-A3B | Hyper-Connections (HC), PLE, GDN + QSA sparse attn, 256-expert MoE + Q8_0 shared expert | Qwen4 NextN MTP, n-gram |
