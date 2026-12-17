@@ -1,4 +1,4 @@
-/* Internal declarations shared across src/agent/tools/ and model DSL parsers. */
+/* Internal declarations shared across src/agent/tools/. */
 #ifndef XELLM_TOOLS_INT_H
 #define XELLM_TOOLS_INT_H
 
@@ -14,7 +14,7 @@ size_t tools_clamp_partial_tag_span(const char *s, size_t len,
 int    tools_parse_bool_param(const char *val);
 int    tools_is_binary_buffer(const unsigned char *buf, size_t len);
 
-/* Gemma-4 DSL parser (implemented in src/models/gemma4/gemma4_dsl.c) */
+/* Gemma-4 DSL parser (implemented in src/agent/tools/gemma4_dsl.c) */
 int gemma4_parse_dsl(const char *text, size_t len, int streaming,
                      tool_call *call, char *json_out, size_t json_cap);
 

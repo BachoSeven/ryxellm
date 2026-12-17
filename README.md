@@ -9,31 +9,31 @@
 
 A self-contained C inference engine with **Intel Level Zero XMX GPU + AVX-VNNI hybrid acceleration** for **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (GDN, including **LightOnOCR-3-4B** for CLI OCR), **Gemma-4**, **Ternary Bonsai 2.5 27B** (`PTQ1_0`), and **Inkling-2** (`inkling2`, `inkling2_loop`) GGUF models (`LFM3-1.7B-QAD-Q4_0.gguf`, `Qwen3.5-9B-Q4_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`). Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) (minimal standalone C, hand-written kernels, exact ShortConv/GDN + KV checkpoint rewind, and an in-tree reference oracle).
 
-* **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, `libreadline`, and `libpng` (CLI figure export) (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
-* **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoders (`lfm3vl` and `qwen3vl_merger`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens).
-* **Inkling-2 MoE & Looped Architecture (`inkling2`, `inkling2_loop`)**: Supports `IQ4_NL` quantization, looped core layers (`loop.core` multi-pass execution with gate-projected recurrence), block attention residuals (`attn_res_block`), relative-position sink attention, and top-8 MoE routing with `SiTU` activation and hybrid USM staging.
-* **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
-  * **Prefill (`pp`)**: Defaults to **GPU XMX FP16 activations with on-the-fly quantized weight dequantization** (`--act-f16`, matching `llama.cpp` numerical precision while avoiding `Q8_0` outlier drift and `fp16_b_buf` memory bloat, and running faster at small batches like `pp16` and within `0–6%` up to `pp512`), alongside GPU ShortConv & GDN recurrence/norm-gate and `D=128/256/512` XMX FlashAttention. Users can optionally enable the quantized **INT8 DPAS `Q8_0` activation path** (`--act-q8` / `--no-act-f16` / `XELLM_ACT_Q8=1`, with 128-thread SLM64 tiling, `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, and adaptive `8 MiB` L2 workgroup swizzling) for peak `pp1024` throughput (**2,325 tok/s** on `LFM3-1.7B`), or `--act-f32` for split-FP16 F32 activations.
-  * **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `IQ4_NL`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec + zero-stack small-batch (`n=2..6`) verify kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context), and **21.7 tok/s** on `Qwen3.5-9B` with `--mtp` (**+25%** over `llama.cpp` MTP).
-* **Agentic Chat REPL & OpenAI HTTP Server**:
-  * Interactive multi-turn ChatML REPL (`xellm chat`) with streaming Markdown, collapsible `<think>` blocks, agentic tools (`--tools read`: `read`, `glob_files`, `grep_files`; `--tools read,write`: in-memory VFS overlay with `write_file`/`edit`, live word-level colored diffs, `/diff`, `/approve`/`/ok`, `/discard`), `/theme [light|dark|auto]`, `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
-  * OpenAI-compatible HTTP server (`xellm serve`) supporting `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming (`stream: true`), `reasoning_content`, `--mtp` speculative decoding, and automatic prefix checkpoint caching.
+- **Zero external framework dependencies**: Only `libc`, `libm`, `pthreads`, `libdl`, `libreadline`, and `libpng` (CLI figure export) (plus header-only `src/vendor/` libs `stb_ds.h`, `stb_image.h`, `json.h`, and Intel Level Zero `libze_loader.so.1` loaded dynamically via `dlopen` when available). No `llama.cpp` or SYCL runtime required.
+- **Direct GGUF v3 & BPE Tokenizer**: Bounds-checked `mmap` reader, full tensor shape/type verification, multimodal `mmproj` vision encoders (`lfm3vl` and `qwen3vl_merger`), and GPT-2 byte-level BPE tokenizer (`lfm2` / `qwen2` / `gemma4` / `gpt4o` pre-tokenizers + special tokens).
+- **Inkling-2 MoE & Looped Architecture (`inkling2`, `inkling2_loop`)**: Supports `IQ4_NL` quantization, looped core layers (`loop.core` multi-pass execution with gate-projected recurrence), block attention residuals (`attn_res_block`), relative-position sink attention, and top-8 MoE routing with `SiTU` activation and hybrid USM staging.
+- **Hybrid AVX-VNNI CPU + Intel Arc XMX GPU Pipeline**:
+    - **Prefill (`pp`)**: Defaults to **GPU XMX FP16 activations with on-the-fly quantized weight dequantization** (`--act-f16`, matching `llama.cpp` numerical precision while avoiding `Q8_0` outlier drift and `fp16_b_buf` memory bloat, and running faster at small batches like `pp16` and within `0–6%` up to `pp512`), alongside GPU ShortConv & GDN recurrence/norm-gate and `D=128/256/512` XMX FlashAttention. Users can optionally enable the quantized **INT8 DPAS `Q8_0` activation path** (`--act-q8` / `--no-act-f16` / `XELLM_ACT_Q8=1`, with 128-thread SLM64 tiling, `intel_sub_group_block_read8`, fused `gate+up+act -> block_q8`, and adaptive `8 MiB` L2 workgroup swizzling) for peak `pp1024` throughput (**2,325 tok/s** on `LFM3-1.7B`), or `--act-f32` for split-FP16 F32 activations.
+    - **Decode (`tg`)**: Low-latency AVX-VNNI / AVX2 `Q4_0`, `Q4_1`, `IQ4_NL`, `Q5_K`, `Q6_K`, and `Q8_0` $\times$ `Q8_K` matvec + zero-stack small-batch (`n=2..6`) verify kernels with zero-copy USM host-cached FP16 KV cache and speculative MTP support. Reaches **~73–85 tok/s** on `LFM3-1.7B` (`1.59x–2.04x` over `llama.cpp` Vulkan/SYCL across 4K context), and **21.7 tok/s** on `Qwen3.5-9B` with `--mtp` (**+25%** over `llama.cpp` MTP).
+- **Agentic Chat REPL & OpenAI HTTP Server**:
+    - Interactive multi-turn ChatML REPL (`xellm chat`) with streaming Markdown, collapsible `<think>` blocks, agentic tools (`--tools read`: `read`, `glob_files`, `grep_files`; `--tools read,write`: in-memory VFS overlay with `write_file`/`edit`, live word-level colored diffs, `/diff`, `/approve`/`/ok`, `/discard`), `/theme [light|dark|auto]`, `Ctrl+O` display modes (`compact`, `standard`, `full`), and instant `/undo` via exact ShortConv + KV checkpoints.
+    - OpenAI-compatible HTTP server (`xellm serve`) supporting `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, SSE streaming (`stream: true`), `reasoning_content`, `--mtp` speculative decoding, and automatic prefix checkpoint caching.
 
 ## Benchmarks (`xellm` vs `llama.cpp`)
 
 Measured on **Intel Core Ultra 7 255H** (Arrow Lake-H, AVX-VNNI) + **Intel Arc 140T** (`0x7d51`, XMX, shared LPDDR5x) using [`tools/bench_compare.py`](tools/bench_compare.py) (`xellm` `2b2a473` for `pp`, `8c7919a` for `tg`, vs `llama.cpp` `f2f85fb3` Vulkan & SYCL, 14 CPU threads):
 
-| Model | Backend | `tg` 4K Avg (tok/s) | 4K Wall (s) | `pp16` @ d=0 | `pp512` @ d=0 | `pp1024` @ d=0 |
-|---|---|---:|---:|---:|---:|---:|
-| **LFM3-1.7B Q4_0** | **`xellm`** | **73.4** | **55.8** | **719** | **2,101** | **2,325** |
-| | `llama.cpp` (Vulkan) | 36.4 | 112.8 | 270 | 779 | 954 |
-| | `llama.cpp` (SYCL) | 36.0 | 115.0 | 103 | 1,849 | 1,922 |
-| **Qwen3.5-9B-Q4_0** | **`xellm`** | **17.3** | **236.2** | **164** | **493** | **512** |
-| | `llama.cpp` (Vulkan) | 10.5 | 390.3 | 65 | 313 | 278 |
-| | `llama.cpp` (SYCL) | 10.2 | 402.4 | 24 | 430 | 436 |
-| **gemma-4-12B QAT UD-Q4_K_XL** | **`xellm`** | **11.5** | **357.0** | **116** | **344** | **347** |
-| | `llama.cpp` (Vulkan) | 7.2 | 567.8 | 50 | 198 | 171 |
-| | `llama.cpp` (SYCL) | 5.7 | 727.5 | 15 | 254 | 266 |
+| Model                          | Backend              | `tg` 4K Avg (tok/s) | 4K Wall (s) | `pp16` @ d=0 | `pp512` @ d=0 | `pp1024` @ d=0 |
+| ------------------------------ | -------------------- | ------------------: | ----------: | -----------: | ------------: | -------------: |
+| **LFM3-1.7B Q4_0**             | **`xellm`**          |            **73.4** |    **55.8** |      **719** |     **2,101** |      **2,325** |
+|                                | `llama.cpp` (Vulkan) |                36.4 |       112.8 |          270 |           779 |            954 |
+|                                | `llama.cpp` (SYCL)   |                36.0 |       115.0 |          103 |         1,849 |          1,922 |
+| **Qwen3.5-9B-Q4_0**            | **`xellm`**          |            **17.3** |   **236.2** |      **164** |       **493** |        **512** |
+|                                | `llama.cpp` (Vulkan) |                10.5 |       390.3 |           65 |           313 |            278 |
+|                                | `llama.cpp` (SYCL)   |                10.2 |       402.4 |           24 |           430 |            436 |
+| **gemma-4-12B QAT UD-Q4_K_XL** | **`xellm`**          |            **11.5** |   **357.0** |      **116** |       **344** |        **347** |
+|                                | `llama.cpp` (Vulkan) |                 7.2 |       567.8 |           50 |           198 |            171 |
+|                                | `llama.cpp` (SYCL)   |                 5.7 |       727.5 |           15 |           254 |            266 |
 
 Across 4,096 generated tokens (`ctx = 5120`), `xellm` delivers **1.59x–2.04x** higher decode throughput than both `llama.cpp` Vulkan and SYCL across all three models, and beats both Vulkan and SYCL across the full prefill range (`pp2–pp1024`, including small MTP chunks where `xellm` is **2.3–2.7x** faster than Vulkan and **4.8–7.8x** faster than SYCL at `pp16`). Full CSVs are in [`docs/bench/`](docs/bench/).
 
@@ -45,11 +45,11 @@ Across 4,096 generated tokens (`ctx = 5120`), `xellm` delivers **1.59x–2.04x**
 
 Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`Inkling-2-Mini-IQ4_NL.gguf`, `xellm bench` median of 3 vs `llama-bench` SYCL `c212d25a` `-r 3`):
 
-| Backend | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `tg64` (tok/s) |
-|---|---:|---:|---:|---:|
-| **`xellm` GPU (`--gpu --act-f16`)** | 32.71 | 48.22 | 78.33 | 12.94 |
-| **`xellm` CPU (`--no-gpu`)** | **35.13** | 41.34 | 39.66 | **14.58** |
-| `llama.cpp` (SYCL) | 22.34 | **78.39** | **106.55** | 6.72 |
+| Backend                             | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `tg64` (tok/s) |
+| ----------------------------------- | -------------: | --------------: | --------------: | -------------: |
+| **`xellm` GPU (`--gpu --act-f16`)** |          32.71 |           48.22 |           78.33 |          12.94 |
+| **`xellm` CPU (`--no-gpu`)**        |      **35.13** |           41.34 |           39.66 |      **14.58** |
+| `llama.cpp` (SYCL)                  |          22.34 |       **78.39** |      **106.55** |           6.72 |
 
 `xellm` delivers **~1.9x–2.2x** higher decode (`tg64`) throughput than `llama.cpp` SYCL and **1.46x–1.57x** faster small-batch `pp16` (auto-dispatched to CPU via default `gpu_min_n = 96` for `inkling2` / `inkling2_loop` MoE).
 
@@ -63,11 +63,11 @@ Supports `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` (5,933.5 MiB packed / 6,490.0 
 
 Measured on **Intel Core Ultra 7 255H** + **Intel Arc 140T** (`-t 10 --reps 3 --depth 0`, median of 3; `tg1024` with `--mtp --mtp-draft 3 --mtp-p-min 0.5`):
 
-| Backend | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `pp1024` (tok/s) | `tg32` (tok/s) | `tg1024` MTP (tok/s) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`xellm` Auto (`--act-q8` XMX INT8 pp + CPU Q8 tg, `ee4ea33`)** | **53.14** | **126.29** | **138.46** | **136.30** | **13.02** | **24.73** |
-| **`xellm` GPU (`--gpu --act-f16`)** | 41.14 | 108.36 | 124.98 | — | 12.42 | — |
-| **`xellm` CPU (`--no-gpu`)** | 43.93 | 43.34 | 41.35 | — | 12.54 | — |
+| Backend                                                          | `pp16` (tok/s) | `pp128` (tok/s) | `pp512` (tok/s) | `pp1024` (tok/s) | `tg32` (tok/s) | `tg1024` MTP (tok/s) |
+| ---------------------------------------------------------------- | -------------: | --------------: | --------------: | ---------------: | -------------: | -------------------: |
+| **`xellm` Auto (`--act-q8` XMX INT8 pp + CPU Q8 tg, `ee4ea33`)** |      **53.14** |      **126.29** |      **138.46** |       **136.30** |      **13.02** |            **24.73** |
+| **`xellm` GPU (`--gpu --act-f16`)**                              |          41.14 |          108.36 |          124.98 |                — |          12.42 |                    — |
+| **`xellm` CPU (`--no-gpu`)**                                     |          43.93 |           43.34 |           41.35 |                — |          12.54 |                    — |
 
 ![Bonsai 2.5 27B Prefill Throughput (pp2..pp1024)](docs/bench/20261128_2145_pp_compare_Bonsai-2.5-27B_lfmolith-ee4ea33.png)
 
@@ -265,19 +265,19 @@ Recorded via `./tools/plot_tps.py` (`xellm debug tps`) across 16K-token reasonin
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full execution pipeline and architecture notes.
 
-| Path | Role |
-|---|---|
-| `src/core/` | GGUF v3 reader (`gguf.c`), model loader/plan/repacker (`model*.c`), AVX2/VNNI quant kernels (`quant*.c`, `quant_*.tmpl.inc`), `WAITPKG` thread pool (`pool.c`), engine/session/ops (`engine.c`, `session.c`, `ops_{mm,attn}.c`), TurboQuant `--kv-tq4` (`kv_tq4.c`), global prefix-trie LRU disk cache `--kv-cache` (`kv_cache.c`), DSpark, BPE tokenizer (`tok.c`), composable `gen_stream.c`, `arena.h`, `synth.c` |
-| `src/models/` | Declarative `registry.{h,c}`, shared `common/{chat_base,gdn,moe_gpu,mtp_nextn}.c`, and per-model directories (`lfm/`, `gemma4/`, `qwen35/`, `inkling2/`, `qwen4/`) |
-| `src/gpu/` | Level Zero runtime (`gpu_core.c`, `gpu_dispatch*.c`) & OpenCL C kernels/templates (`src/gpu/cl/*.{cl,tmpl.cl}`, generated via `tools/gen_cl.py` into `build/gen/`) |
-| `src/vision/` | LFM3-VL and LightOnOCR vision encoders (`vision.c`, `vision_gpu.c`) & image loading via `stb_image.h` (`--mmproj`) |
-| `src/agent/` | Branching conversation `memtree.c` (`rewind`/`mem_read`/`mem_grep`) & modular workspace tools (`src/agent/tools/{tools,vfs,diff,parse,read,write,edit,glob,grep,mem_tools}.c`) |
-| `src/ui/` | Isolated terminal UI components (`term.c`, `md.c`, `tool_card.c`, `streamer.c`, `slash.c`, `live_tui.c`, `chat.c`, `chat_worker.c`, `debug_ui.c`, `terminal_image.c`, `ocr_output.c`) |
-| `src/serve/` | OpenAI-compatible HTTP/SSE server (`serve.c`, `serve_http.c`, `serve_openai.c`) |
-| `src/cli/` | CLI entrypoint (`main.c`), declarative option/help table (`cli_opts.{h,c}`), KV cache inspector (`cmd_cache.c`), benchmarks & debug harnesses (`cmd_bench.c`) |
-| `src/vendor/` | Vendored single-header libraries (`stb_ds.h`, `stb_image.h`, `json.h`) |
-| `tools/` | Kernel/stub codegen (`gen_cl.py`, `gen_gpu_stubs.py`), benchmark/plot scripts (`bench_compare.py`, `plot_tps.py`), and `llama.cpp` SYCL oracle verifier (`verify_sycl_oracle.py`) |
-| `tests/` | 15 C suites + Python tests (`test_layout`: 38, `test_pool`: 2,720, `test_quant`: 2,353,684, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,824, `test_kv_cache`: 1,695, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,305, `test_serve`: 135, `test_spec`: 383, `test_vision`: 139,313, `test_qwen4`: 355, Python: 3) |
+| Path          | Role                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/core/`   | GGUF v3 reader (`gguf.c`), model loader/plan/repacker (`model*.c`), AVX2/VNNI quant kernels (`quant*.c`, `quant_*.tmpl.inc`), `WAITPKG` thread pool (`pool.c`), engine/session/ops (`engine.c`, `session.c`, `ops_{mm,attn}.c`), TurboQuant `--kv-tq4` (`kv_tq4.c`), global prefix-trie LRU disk cache `--kv-cache` (`kv_cache.c`), DSpark, BPE tokenizer (`tok.c`), composable `gen_stream.c`, `arena.h`, `synth.c` |
+| `src/models/` | Declarative `registry.{h,c}`, shared `common/{chat_base,gdn,moe_gpu,mtp_nextn}.c`, and per-model directories (`lfm/`, `gemma4/`, `qwen35/`, `inkling2/`, `qwen4/`)                                                                                                                                                                                                                                                   |
+| `src/gpu/`    | Level Zero runtime (`gpu_core.c`, `gpu_dispatch*.c`) & OpenCL C kernels/templates (`src/gpu/cl/*.{cl,tmpl.cl}`, generated via `tools/gen_cl.py` into `build/gen/`)                                                                                                                                                                                                                                                   |
+| `src/vision/` | LFM3-VL and LightOnOCR vision encoders (`vision.c`, `vision_gpu.c`) & image loading via `stb_image.h` (`--mmproj`)                                                                                                                                                                                                                                                                                                   |
+| `src/agent/`  | Branching conversation `memtree.c` (`rewind`/`mem_read`/`mem_grep`) & modular workspace tools (`src/agent/tools/{tools,vfs,diff,parse,read,write,edit,glob,grep,mem_tools}.c`)                                                                                                                                                                                                                                       |
+| `src/ui/`     | Isolated terminal UI components (`term.c`, `md.c`, `tool_card.c`, `streamer.c`, `slash.c`, `live_tui.c`, `chat.c`, `chat_worker.c`, `debug_ui.c`, `terminal_image.c`, `ocr_output.c`)                                                                                                                                                                                                                                |
+| `src/serve/`  | OpenAI-compatible HTTP/SSE server (`serve.c`, `serve_http.c`, `serve_openai.c`)                                                                                                                                                                                                                                                                                                                                      |
+| `src/cli/`    | CLI entrypoint (`main.c`), declarative option/help table (`cli_opts.{h,c}`), KV cache inspector (`cmd_cache.c`), benchmarks & debug harnesses (`cmd_bench.c`)                                                                                                                                                                                                                                                        |
+| `src/vendor/` | Vendored single-header libraries (`stb_ds.h`, `stb_image.h`, `json.h`)                                                                                                                                                                                                                                                                                                                                               |
+| `tools/`      | Kernel/stub codegen (`gen_cl.py`, `gen_gpu_stubs.py`), benchmark/plot scripts (`bench_compare.py`, `plot_tps.py`), and `llama.cpp` SYCL oracle verifier (`verify_sycl_oracle.py`)                                                                                                                                                                                                                                    |
+| `tests/`      | 15 C suites + Python tests (`test_layout`: 38, `test_pool`: 2,720, `test_quant`: 2,353,684, `test_gguf`: 102, `test_tok`: 65, `test_engine`: 1,824, `test_kv_cache`: 1,695, `test_reference`: 6, `test_tools`: 517, `test_memtree`: 350, `test_streamer`: 1,305, `test_serve`: 135, `test_spec`: 383, `test_vision`: 139,313, `test_qwen4`: 355, Python: 3)                                                          |
 
 ## Contributing
 
@@ -287,5 +287,5 @@ Feel free to fork and experiment with the project! Just don't expect any long-te
 
 ## Notes & License
 
-* Vision encoding is supported for LFM3-VL and for LightOnOCR-3-4B through the OCR CLI. See [RESEARCH.md](RESEARCH.md), [docs/BENCH.md](docs/BENCH.md), and [docs/NOTES.md](docs/NOTES.md) for hardware research and architecture notes.
-* Xenolith is MIT licensed (c) 2026 Simone Iacomino; no Xenolith source is copied here. The LFM3, Qwen3.5, and Gemma-4 weights remain under their respective model licenses.
+- Vision encoding is supported for LFM3-VL and for LightOnOCR-3-4B through the OCR CLI. See [RESEARCH.md](RESEARCH.md), [docs/BENCH.md](docs/BENCH.md), and [docs/NOTES.md](docs/NOTES.md) for hardware research and architecture notes.
+- Xenolith is MIT licensed (c) 2026 Simone Iacomino; no Xenolith source is copied here. The LFM3, Qwen3.5, and Gemma-4 weights remain under their respective model licenses.
