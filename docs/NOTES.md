@@ -1,4 +1,4 @@
-# lfmx notes: architecture & verification
+# xellm notes: architecture & verification
 
 ## Verified Architecture (`LFM3-1.7B` / `LFM3-VL-2B` Text Backbone)
 

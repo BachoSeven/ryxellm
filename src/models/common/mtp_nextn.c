@@ -5,16 +5,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int mtp_want_kv_eb(const lfm_engine *e) {
+static int mtp_want_kv_eb(const xellm_engine *e) {
     return (e && e->kv_f16) ? 2 : 4;
 }
 
-int lfm_mtp_reserve_kv(lfm_session *s, int need) {
-    const lfm_model *m = s->engine->model;
-    const lfm_mtp *mtp = &m->mtp;
-    if (!lfm_mtp_is_nextn(m)) return 0;
+int xellm_mtp_reserve_kv(xellm_session *s, int need) {
+    const xellm_model *m = s->engine->model;
+    const xellm_mtp *mtp = &m->mtp;
+    if (!xellm_mtp_is_nextn(m)) return 0;
     const int eb = (s->kv_eb == 2 || s->kv_eb == 4) ? s->kv_eb : mtp_want_kv_eb(s->engine);
-    const int need_idx = (mtp->kind == LFM_MTP_QWEN4EXP_NEXTN && m->cfg.indexer_kpool > 0);
+    const int need_idx = (mtp->kind == XELLM_MTP_QWEN4EXP_NEXTN && m->cfg.indexer_kpool > 0);
     if (need <= s->mtp_cap && s->mtp_kc && s->mtp_vc && eb == s->mtp_kv_eb &&
         (!need_idx || (s->mtp_idx_k_raw && s->mtp_idx_k_pool)))
         return 0;
@@ -25,11 +25,11 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
     const size_t new_sz = (size_t)ncap * kvd * (size_t)eb;
     if (s->engine->gpu) {
         int nk_gpu = 0, nv_gpu = 0;
-        void *nk = lfm_gpu_alloc_host(new_sz, 4096, &nk_gpu);
-        void *nv = lfm_gpu_alloc_host(new_sz, 4096, &nv_gpu);
+        void *nk = xellm_gpu_alloc_host(new_sz, 4096, &nk_gpu);
+        void *nv = xellm_gpu_alloc_host(new_sz, 4096, &nv_gpu);
         if (!nk || !nv) {
-            lfm_gpu_free_host(nk, nk_gpu);
-            lfm_gpu_free_host(nv, nv_gpu);
+            xellm_gpu_free_host(nk, nk_gpu);
+            xellm_gpu_free_host(nv, nv_gpu);
             return -1;
         }
         if (s->mtp_kc && s->mtp_cap > 0 && eb == s->mtp_kv_eb) {
@@ -38,8 +38,8 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
             memcpy(nk, s->mtp_kc, (size_t)copy_cnt * kvd * (size_t)eb);
             memcpy(nv, s->mtp_vc, (size_t)copy_cnt * kvd * (size_t)eb);
         }
-        lfm_gpu_free_host(s->mtp_kc, s->mtp_kc_is_gpu);
-        lfm_gpu_free_host(s->mtp_vc, s->mtp_vc_is_gpu);
+        xellm_gpu_free_host(s->mtp_kc, s->mtp_kc_is_gpu);
+        xellm_gpu_free_host(s->mtp_vc, s->mtp_vc_is_gpu);
         s->mtp_kc = nk; s->mtp_vc = nv;
         s->mtp_kc_is_gpu = nk_gpu; s->mtp_vc_is_gpu = nv_gpu;
     } else {
@@ -65,9 +65,9 @@ int lfm_mtp_reserve_kv(lfm_session *s, int need) {
     return 0;
 }
 
-int lfm_mtp_ensure_h_buf(lfm_session *s, int need) {
+int xellm_mtp_ensure_h_buf(xellm_session *s, int need) {
     if (need <= s->mtp_h_cap && s->mtp_h_buf) return 0;
-    const int H = lfm_mtp_h_dim(s->engine->model);
+    const int H = xellm_mtp_h_dim(s->engine->model);
     int ncap = s->mtp_h_cap ? s->mtp_h_cap : (s->engine->max_batch + 32);
     while (ncap < need) ncap *= 2;
     float *nb = realloc(s->mtp_h_buf, (size_t)ncap * (size_t)H * sizeof(float));
@@ -77,10 +77,10 @@ int lfm_mtp_ensure_h_buf(lfm_session *s, int need) {
     return 0;
 }
 
-int lfm_mtp_ensure_pend_buf(lfm_session *s, int need) {
+int xellm_mtp_ensure_pend_buf(xellm_session *s, int need) {
     if (need <= s->mtp_pend_cap) return 0;
     int ncap = need < 16 ? 16 : need;
-    const int H = lfm_mtp_h_dim(s->engine->model);
+    const int H = xellm_mtp_h_dim(s->engine->model);
     int32_t *nt = realloc(s->mtp_pend_toks, (size_t)ncap * sizeof(int32_t));
     if (!nt) return -1;
     s->mtp_pend_toks = nt;
@@ -91,16 +91,16 @@ int lfm_mtp_ensure_pend_buf(lfm_session *s, int need) {
     return 0;
 }
 
-int lfm_mtp_run_nextn(lfm_session *s, const int32_t *tok, const float *h_prev, int n,
+int xellm_mtp_run_nextn(xellm_session *s, const int32_t *tok, const float *h_prev, int n,
                       int pos0, float *logits, float *h_next_out) {
-    const lfm_model_spec *spec = lfm_model_spec_for(s->engine->model);
+    const xellm_model_spec *spec = xellm_model_spec_for(s->engine->model);
     return spec->mtp_run ? spec->mtp_run(s, tok, h_prev, n, pos0, logits, h_next_out) : -1;
 }
 
-void lfm_mtp_flush_pending(lfm_session *s) {
+void xellm_mtp_flush_pending(xellm_session *s) {
     if (!s || s->mtp_pend_n <= 0) return;
-    if (s->mtp_on && s->engine && lfm_mtp_is_nextn(s->engine->model)) {
-        lfm_mtp_run_nextn(s, s->mtp_pend_toks, s->mtp_pend_h, s->mtp_pend_n, s->mtp_pos, NULL, NULL);
+    if (s->mtp_on && s->engine && xellm_mtp_is_nextn(s->engine->model)) {
+        xellm_mtp_run_nextn(s, s->mtp_pend_toks, s->mtp_pend_h, s->mtp_pend_n, s->mtp_pos, NULL, NULL);
         s->mtp_pos += s->mtp_pend_n;
     }
     s->mtp_pend_n = 0;
@@ -114,21 +114,21 @@ static void mtp_init_inv_freq(double *dst, int head_dim, int rd, float base, con
     }
 }
 
-void lfm_session_set_mtp(lfm_session *s, int enable) {
+void xellm_session_set_mtp(xellm_session *s, int enable) {
     if (!s || !s->engine || !s->engine->model) return;
-    const lfm_model *m = s->engine->model;
-    const lfm_mtp *mtp = &m->mtp;
-    if (!enable || mtp->kind == LFM_MTP_NONE) { s->mtp_on = 0; return; }
-    const int H = lfm_mtp_h_dim(m);
+    const xellm_model *m = s->engine->model;
+    const xellm_mtp *mtp = &m->mtp;
+    if (!enable || mtp->kind == XELLM_MTP_NONE) { s->mtp_on = 0; return; }
+    const int H = xellm_mtp_h_dim(m);
     if (!s->mtp_pending_h) s->mtp_pending_h = calloc((size_t)H, sizeof(float));
-    if (!s->mtp_pending_h || lfm_mtp_ensure_h_buf(s, s->engine->max_batch + 32)) return;
+    if (!s->mtp_pending_h || xellm_mtp_ensure_h_buf(s, s->engine->max_batch + 32)) return;
 
     s->mtp_trunk_swa_l = -1;
     s->mtp_trunk_glob_l = -1;
-    if (lfm_mtp_is_nextn(m)) {
+    if (xellm_mtp_is_nextn(m)) {
         mtp_init_inv_freq(s->mtp_inv_freq, mtp->head_dim[0], mtp->rope_dim[0], mtp->rope_base[0], NULL);
-        if (lfm_mtp_reserve_kv(s, s->cap > 0 ? s->cap : 256)) return;
-    } else if (mtp->kind == LFM_MTP_GEMMA4_AST) {
+        if (xellm_mtp_reserve_kv(s, s->cap > 0 ? s->cap : 256)) return;
+    } else if (mtp->kind == XELLM_MTP_GEMMA4_AST) {
         int swa_idx = -1, glob_idx = -1;
         for (int l = 0; l < mtp->n_layers; l++) {
             if (mtp->window[l] > 0 && swa_idx < 0) swa_idx = l;
@@ -143,13 +143,13 @@ void lfm_session_set_mtp(lfm_session *s, int enable) {
         for (int l = m->cfg.n_layer - 1; l >= 0; l--) {
             if (m->cfg.kind[l] != L_ATTN) continue;
             if (m->cfg.window[l] > 0 && s->mtp_trunk_swa_l < 0 && swa_idx >= 0 &&
-                lfm_layer_kv_head(&m->cfg, l) == mtp->kv_head[swa_idx] &&
-                lfm_layer_head_dim(&m->cfg, l) == mtp->head_dim[swa_idx]) {
+                xellm_layer_kv_head(&m->cfg, l) == mtp->kv_head[swa_idx] &&
+                xellm_layer_head_dim(&m->cfg, l) == mtp->head_dim[swa_idx]) {
                 s->mtp_trunk_swa_l = l;
             }
             if (m->cfg.window[l] == 0 && s->mtp_trunk_glob_l < 0 && glob_idx >= 0 &&
-                lfm_layer_kv_head(&m->cfg, l) == mtp->kv_head[glob_idx] &&
-                lfm_layer_head_dim(&m->cfg, l) == mtp->head_dim[glob_idx]) {
+                xellm_layer_kv_head(&m->cfg, l) == mtp->kv_head[glob_idx] &&
+                xellm_layer_head_dim(&m->cfg, l) == mtp->head_dim[glob_idx]) {
                 s->mtp_trunk_glob_l = l;
             }
         }
@@ -160,32 +160,32 @@ void lfm_session_set_mtp(lfm_session *s, int enable) {
     s->mtp_on = 1;
 }
 
-int lfm_session_has_mtp(const lfm_session *s) {
-    return s && s->mtp_on && s->engine && s->engine->model && s->engine->model->mtp.kind != LFM_MTP_NONE;
+int xellm_session_has_mtp(const xellm_session *s) {
+    return s && s->mtp_on && s->engine && s->engine->model && s->engine->model->mtp.kind != XELLM_MTP_NONE;
 }
 
-int lfm_mtp_default_draft(const lfm_model *m) {
-    if (!m || m->mtp.kind == LFM_MTP_NONE) return 0;
-    const lfm_arch_profile *prof = lfm_arch_profile_for(m);
-    if (m->had_block > 0 && m->mtp.kind == LFM_MTP_QWEN35_NEXTN) return prof->mtp_default_draft;
+int xellm_mtp_default_draft(const xellm_model *m) {
+    if (!m || m->mtp.kind == XELLM_MTP_NONE) return 0;
+    const xellm_arch_profile *prof = xellm_arch_profile_for(m);
+    if (m->had_block > 0 && m->mtp.kind == XELLM_MTP_QWEN35_NEXTN) return prof->mtp_default_draft;
     if (m->mtp.predict_layers > 0) return m->mtp.predict_layers;
     return prof->mtp_default_draft > 0 ? prof->mtp_default_draft : 1;
 }
 
-float lfm_mtp_auto_p_min(int max_mtp) {
+float xellm_mtp_auto_p_min(int max_mtp) {
     return max_mtp > 1 ? 0.5f : 0.0f;
 }
 
-static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
-    if (!lfm_session_has_mtp(s) || !s->mtp_has_pending || s->pos <= 0 || !draft_out || max_draft <= 0) return 0;
-    const lfm_model *m = s->engine->model;
-    const int V = m->cfg.n_vocab, H = lfm_mtp_h_dim(m);
+static int xellm_mtp_draft_impl(xellm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
+    if (!xellm_session_has_mtp(s) || !s->mtp_has_pending || s->pos <= 0 || !draft_out || max_draft <= 0) return 0;
+    const xellm_model *m = s->engine->model;
+    const int V = m->cfg.n_vocab, H = xellm_mtp_h_dim(m);
     if (last_tok < 0 || last_tok >= V) return 0;
     if (!s->mtp_logits) {
         s->mtp_logits = malloc(sizeof(float) * (size_t)V);
         if (!s->mtp_logits) return 0;
     }
-    if (lfm_mtp_ensure_h_buf(s, 2)) return 0;
+    if (xellm_mtp_ensure_h_buf(s, 2)) return 0;
     float *h_step_a = s->mtp_h_buf;
     float *h_step_b = s->mtp_h_buf + H;
     const int base_pos = s->pos;
@@ -197,18 +197,18 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
     for (int k = 0; k < max_draft; k++) {
         float *next_h = (k + 1 < max_draft) ? ((k & 1) ? h_step_a : h_step_b) : NULL;
         int rc = 0;
-        if (lfm_mtp_is_nextn(m)) {
+        if (xellm_mtp_is_nextn(m)) {
             if (k == 0 && s->mtp_pend_n > 0) {
                 int batch_n = s->mtp_pend_n + 1;
                 if (s->mtp_pos + batch_n > s->ctx) {
-                    lfm_mtp_flush_pending(s);
+                    xellm_mtp_flush_pending(s);
                     break;
                 }
-                if (lfm_mtp_ensure_pend_buf(s, batch_n) != 0) break;
+                if (xellm_mtp_ensure_pend_buf(s, batch_n) != 0) break;
                 s->mtp_pend_toks[s->mtp_pend_n] = cur_tok;
                 memcpy(s->mtp_pend_h + (size_t)s->mtp_pend_n * H, cur_h, sizeof(float) * (size_t)H);
                 int step_pos = s->mtp_pos;
-                rc = lfm_mtp_run_nextn(s, s->mtp_pend_toks, s->mtp_pend_h, batch_n, step_pos, s->mtp_logits, next_h);
+                rc = xellm_mtp_run_nextn(s, s->mtp_pend_toks, s->mtp_pend_h, batch_n, step_pos, s->mtp_logits, next_h);
                 s->mtp_pend_n = 0;
                 if (rc != 0) break;
                 s->mtp_draft0_tok = cur_tok;
@@ -217,17 +217,17 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
             } else {
                 if (s->mtp_pos >= s->ctx) break;
                 int step_pos = s->mtp_pos;
-                rc = lfm_mtp_run_nextn(s, &cur_tok, cur_h, 1, step_pos, s->mtp_logits, next_h);
+                rc = xellm_mtp_run_nextn(s, &cur_tok, cur_h, 1, step_pos, s->mtp_logits, next_h);
                 if (rc != 0) break;
                 if (k == 0) { s->mtp_draft0_tok = cur_tok; s->mtp_draft0_pos = step_pos; }
                 s->mtp_pos = step_pos + 1;
             }
         } else {
-            rc = lfm_mtp_step_gemma4(s, cur_tok, cur_h, base_pos, base_pos, s->mtp_logits, NULL);
+            rc = xellm_mtp_step_gemma4(s, cur_tok, cur_h, base_pos, base_pos, s->mtp_logits, NULL);
             if (rc != 0) break;
         }
 
-        double select_start = s->engine->prof_on ? lfm_prof_now() : 0;
+        double select_start = s->engine->prof_on ? xellm_prof_now() : 0;
         int best = 0;
         float mx = s->mtp_logits[0];
 #if defined(__AVX2__)
@@ -294,14 +294,14 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
             }
 #endif
             if ((1.0 / sum) < (double)p_min) {
-                if (s->engine->prof_on) s->engine->mtp_prof.selection += lfm_prof_now() - select_start;
+                if (s->engine->prof_on) s->engine->mtp_prof.selection += xellm_prof_now() - select_start;
                 break;
             }
         }
-        if (s->engine->prof_on) s->engine->mtp_prof.selection += lfm_prof_now() - select_start;
+        if (s->engine->prof_on) s->engine->mtp_prof.selection += xellm_prof_now() - select_start;
         draft_out[cnt++] = best;
-        if (m->mtp.kind == LFM_MTP_GEMMA4_AST && next_h != NULL) {
-            lfm_mtp_post_proj_gemma4(s, next_h);
+        if (m->mtp.kind == XELLM_MTP_GEMMA4_AST && next_h != NULL) {
+            xellm_mtp_post_proj_gemma4(s, next_h);
         }
         cur_tok = best;
         cur_h = next_h;
@@ -310,22 +310,22 @@ static int lfm_mtp_draft_impl(lfm_session *s, int32_t last_tok, int max_draft, f
     return cnt;
 }
 
-int lfm_mtp_draft(lfm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
-    lfm_engine *e = s ? s->engine : NULL;
-    double start = e && e->prof_on ? lfm_prof_now() : 0;
-    int rc = lfm_mtp_draft_impl(s, last_tok, max_draft, p_min, draft_out);
-    if (e && e->prof_on) e->mtp_prof.draft_wall += lfm_prof_now() - start;
+int xellm_mtp_draft(xellm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
+    xellm_engine *e = s ? s->engine : NULL;
+    double start = e && e->prof_on ? xellm_prof_now() : 0;
+    int rc = xellm_mtp_draft_impl(s, last_tok, max_draft, p_min, draft_out);
+    if (e && e->prof_on) e->mtp_prof.draft_wall += xellm_prof_now() - start;
     return rc;
 }
 
-static void lfm_mtp_on_accept_impl(lfm_session *s, const int32_t *tokens, int n_accept) {
-    if (!lfm_session_has_mtp(s) || !tokens || n_accept < 1 || s->mtp_h_n < n_accept) return;
-    lfm_engine *e = s->engine;
+static void xellm_mtp_on_accept_impl(xellm_session *s, const int32_t *tokens, int n_accept) {
+    if (!xellm_session_has_mtp(s) || !tokens || n_accept < 1 || s->mtp_h_n < n_accept) return;
+    xellm_engine *e = s->engine;
     if (e->prof_on) { e->mtp_prof.accepts++; e->mtp_prof.accepted_tokens += n_accept - 1; }
-    const lfm_model *m = e->model;
-    const int H = lfm_mtp_h_dim(m);
+    const xellm_model *m = e->model;
+    const int H = xellm_mtp_h_dim(m);
 
-    if (lfm_mtp_is_nextn(m)) {
+    if (xellm_mtp_is_nextn(m)) {
         s->mtp_pend_n = 0;
         const int start_trunk_pos = s->pos - n_accept;
         const int base_mtp_pos = start_trunk_pos > 0 ? start_trunk_pos - 1 : 0;
@@ -340,7 +340,7 @@ static void lfm_mtp_on_accept_impl(lfm_session *s, const int32_t *tokens, int n_
         }
         int rem = n_accept - start_i;
         if (rem > 0) {
-            if (lfm_mtp_ensure_pend_buf(s, rem + 1)) return;
+            if (xellm_mtp_ensure_pend_buf(s, rem + 1)) return;
             memcpy(s->mtp_pend_toks, tokens + start_i, (size_t)rem * sizeof(int32_t));
             if (start_i == 0) {
                 memcpy(s->mtp_pend_h, s->mtp_pending_h, sizeof(float) * (size_t)H);
@@ -363,9 +363,9 @@ static void lfm_mtp_on_accept_impl(lfm_session *s, const int32_t *tokens, int n_
     s->mtp_h_n = 0;
 }
 
-void lfm_mtp_on_accept(lfm_session *s, const int32_t *tokens, int n_accept) {
-    lfm_engine *e = s ? s->engine : NULL;
-    double start = e && e->prof_on ? lfm_prof_now() : 0;
-    lfm_mtp_on_accept_impl(s, tokens, n_accept);
-    if (e && e->prof_on) e->mtp_prof.accept_wall += lfm_prof_now() - start;
+void xellm_mtp_on_accept(xellm_session *s, const int32_t *tokens, int n_accept) {
+    xellm_engine *e = s ? s->engine : NULL;
+    double start = e && e->prof_on ? xellm_prof_now() : 0;
+    xellm_mtp_on_accept_impl(s, tokens, n_accept);
+    if (e && e->prof_on) e->mtp_prof.accept_wall += xellm_prof_now() - start;
 }

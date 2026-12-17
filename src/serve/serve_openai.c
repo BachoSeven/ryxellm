@@ -182,11 +182,11 @@ static int append_gemma4_schema_obj(sbuf *out, const json_val *obj) {
     return sbuf_puts(out, "}");
 }
 
-static int append_tools_schema(sbuf *out, const json_val *tools, lfm_chat_style style) {
+static int append_tools_schema(sbuf *out, const json_val *tools, xellm_chat_style style) {
     if (!tools || tools->type != json_type_array) return 0;
     const struct json_array_s *ta = (const struct json_array_s *)tools->payload;
     if (ta->length == 0) return 0;
-    if (style == LFM_CHAT_GEMMA4) {
+    if (style == XELLM_CHAT_GEMMA4) {
         for (const struct json_array_element_s *e = ta->start; e; e = e->next) {
             const json_val *el = e->value;
             if (!el || el->type != json_type_object) continue;
@@ -205,9 +205,9 @@ static int append_tools_schema(sbuf *out, const json_val *tools, lfm_chat_style 
         }
         return 0;
     }
-    if (style == LFM_CHAT_QWEN35) {
+    if (style == XELLM_CHAT_QWEN35) {
         if (sbuf_puts(out, "# Tools\n\nYou have access to the following functions:\n\n") != 0) return -1;
-    } else if (style == LFM_CHAT_QWEN4) {
+    } else if (style == XELLM_CHAT_QWEN4) {
         if (sbuf_puts(out, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n") != 0) return -1;
     }
     if (sbuf_puts(out, "<tools>\n") != 0) return -1;
@@ -219,7 +219,7 @@ static int append_tools_schema(sbuf *out, const json_val *tools, lfm_chat_style 
         if (sbuf_append_jval(out, fn) != 0) return -1;
         if (sbuf_puts(out, "\n") != 0) return -1;
     }
-    if (style == LFM_CHAT_QWEN35) {
+    if (style == XELLM_CHAT_QWEN35) {
         return sbuf_puts(out,
             "</tools>\n\n"
             "If you choose to call a function only reply in the following format with NO suffix:\n\n"
@@ -232,7 +232,7 @@ static int append_tools_schema(sbuf *out, const json_val *tools, lfm_chat_style 
             "- You MUST NOT include any other text in the response if you call a function\n"
             "</IMPORTANT>\n");
     }
-    if (style == LFM_CHAT_QWEN4) {
+    if (style == XELLM_CHAT_QWEN4) {
         return sbuf_puts(out,
             "</tools>\n\n"
             "If you choose to call a function, use exactly this format:\n"
@@ -242,7 +242,7 @@ static int append_tools_schema(sbuf *out, const json_val *tools, lfm_chat_style 
     return sbuf_puts(out, "</tools>\n");
 }
 
-static int append_assistant_tool_calls(sbuf *out, const json_val *tool_calls, lfm_chat_style style) {
+static int append_assistant_tool_calls(sbuf *out, const json_val *tool_calls, xellm_chat_style style) {
     if (!tool_calls || tool_calls->type != json_type_array) return 0;
     const struct json_array_s *ta = (const struct json_array_s *)tool_calls->payload;
     for (const struct json_array_element_s *te = ta->start; te; te = te->next) {
@@ -263,7 +263,7 @@ static int append_assistant_tool_calls(sbuf *out, const json_val *tool_calls, lf
         } else if (args_v && args_v->type == json_type_object) {
             args_obj = args_v;
         }
-        if (style == LFM_CHAT_GEMMA4) {
+        if (style == XELLM_CHAT_GEMMA4) {
             sbuf_printf(out, "<|tool_call>call:%s{", name);
             if (args_obj) {
                 const struct json_object_s *ao = (const struct json_object_s *)args_obj->payload;
@@ -408,7 +408,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, co
         } else if (sys_prompt && *sys_prompt) {
             sbuf_puts(prompt_out, sys_prompt);
         }
-        if (has_req_tools) append_tools_schema(prompt_out, tools, LFM_CHAT_GEMMA4);
+        if (has_req_tools) append_tools_schema(prompt_out, tools, XELLM_CHAT_GEMMA4);
         sbuf_puts(prompt_out, "<turn|>\n");
         if (prefix_chars_out && start_idx == 1) *prefix_chars_out = prompt_out->len;
     }
@@ -465,7 +465,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, co
             if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
             const json_val *tcs = j_get(msg, "tool_calls");
             int has_tcs = (j_arr_len(tcs) > 0);
-            if (has_tcs) append_assistant_tool_calls(prompt_out, tcs, LFM_CHAT_GEMMA4);
+            if (has_tcs) append_assistant_tool_calls(prompt_out, tcs, XELLM_CHAT_GEMMA4);
             if (!next_role || (strcmp(next_role, "tool") != 0 && strcmp(next_role, "assistant") != 0)) {
                 sbuf_puts(prompt_out, "<turn|>\n");
             }
@@ -619,7 +619,7 @@ static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, 
     return 0;
 }
 
-int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
+int build_chatml_prompt_ex(const char *sys_prompt, xellm_chat_style style, const json_val *root, const json_val *messages, int think,
                                   sbuf *prompt_out, size_t *prefix_chars_out, serve_images *imgs,
                                   int *gen_in_think_out) {
     int n_msgs = j_arr_len(messages);
@@ -627,10 +627,10 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
     if (prefix_chars_out) *prefix_chars_out = 0;
 
     const json_val *tools = root ? j_get(root, "tools") : NULL;
-    if (style == LFM_CHAT_GEMMA4) {
+    if (style == XELLM_CHAT_GEMMA4) {
         return build_gemma4_prompt(sys_prompt, tools, messages, think, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
     }
-    if (style == LFM_CHAT_INKLING2) {
+    if (style == XELLM_CHAT_INKLING2) {
         return build_inkling2_prompt(sys_prompt, tools, messages, think, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
     }
     if (gen_in_think_out) *gen_in_think_out = think ? 1 : 0;
@@ -644,14 +644,14 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
         if (!strcmp(r0, "system") || !strcmp(r0, "developer")) first_is_sys = 1;
     }
 
-    if (style == LFM_CHAT_QWEN4) {
+    if (style == XELLM_CHAT_QWEN4) {
         const char *req_eff = root ? j_str(j_get(root, "reasoning_effort"), NULL) : NULL;
-        lfm_think_cfg q4_tcfg;
-        lfm_think_init(&q4_tcfg, LFM_CHAT_QWEN4, think, req_eff, -1);
+        xellm_think_cfg q4_tcfg;
+        xellm_think_init(&q4_tcfg, XELLM_CHAT_QWEN4, think, req_eff, -1);
         think = q4_tcfg.enabled;
         if (gen_in_think_out) *gen_in_think_out = think ? 1 : 0;
         sbuf_puts(prompt_out, "<|im_start|>system\n");
-        sbuf_puts(prompt_out, lfm_qwen4_effort_marker(q4_tcfg.effort_val));
+        sbuf_puts(prompt_out, xellm_qwen4_effort_marker(q4_tcfg.effort_val));
         if (has_req_tools) {
             sbuf_puts(prompt_out, "\n\n");
             append_tools_schema(prompt_out, tools, style);
@@ -668,7 +668,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
             append_tools_schema(prompt_out, tools, style);
         }
         if (sys_prompt && *sys_prompt) {
-            if (style == LFM_CHAT_QWEN35 && has_req_tools) sbuf_puts(prompt_out, "\n");
+            if (style == XELLM_CHAT_QWEN35 && has_req_tools) sbuf_puts(prompt_out, "\n");
             sbuf_puts(prompt_out, sys_prompt);
         }
         sbuf_puts(prompt_out, "<|im_end|>\n");
@@ -685,7 +685,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
         const char *role = j_str(j_get(msg, "role"), "user");
         if (!strcmp(role, "developer")) role = "system";
 
-        if (style == LFM_CHAT_QWEN35 && !strcmp(role, "tool")) {
+        if (style == XELLM_CHAT_QWEN35 && !strcmp(role, "tool")) {
             if (!in_qwen_tool_group) {
                 sbuf_puts(prompt_out, "<|im_start|>user\n");
                 in_qwen_tool_group = 1;
@@ -717,14 +717,14 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
         }
 
         sbuf_printf(prompt_out, "<|im_start|>%s\n", role);
-        if (i == 0 && first_is_sys && has_req_tools && style != LFM_CHAT_QWEN4) {
+        if (i == 0 && first_is_sys && has_req_tools && style != XELLM_CHAT_QWEN4) {
             sbuf sys_c;
             sbuf_init(&sys_c);
             sbuf_puts(&sys_c, "");
             append_message_content(&sys_c, j_get(msg, "content"));
             if (!strstr(sys_c.data, "<tools>")) {
                 append_tools_schema(prompt_out, tools, style);
-                if (style == LFM_CHAT_QWEN35 && sys_c.len > 0) sbuf_puts(prompt_out, "\n");
+                if (style == XELLM_CHAT_QWEN35 && sys_c.len > 0) sbuf_puts(prompt_out, "\n");
             }
             if (sys_c.len > 0) sbuf_append(prompt_out, sys_c.data, sys_c.len);
             sbuf_free(&sys_c);
@@ -736,7 +736,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
         if (!strcmp(role, "assistant") && reasoning && reasoning->type == json_type_string && j_slen(reasoning) > 0) {
             const char *rs = j_str(reasoning, "");
             size_t rl = j_slen(reasoning);
-            if (style == LFM_CHAT_QWEN35) {
+            if (style == XELLM_CHAT_QWEN35) {
                 sbuf_puts(prompt_out, "<think>\n");
                 sbuf_append(prompt_out, rs, rl);
                 sbuf_puts(prompt_out, "\n</think>\n\n");
@@ -751,7 +751,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
             sbuf_init(&tc_c);
             sbuf_puts(&tc_c, "");
             append_message_content(&tc_c, j_get(msg, "content"));
-            if (style == LFM_CHAT_QWEN4) {
+            if (style == XELLM_CHAT_QWEN4) {
                 if (tc_c.len > 0) {
                     sbuf_append(prompt_out, tc_c.data, tc_c.len);
                     if (tc_c.data[tc_c.len - 1] != '\n') sbuf_puts(prompt_out, "\n");
@@ -777,7 +777,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
         sbuf_puts(prompt_out, "<|im_end|>\n");
     }
 
-    if (style == LFM_CHAT_QWEN35) {
+    if (style == XELLM_CHAT_QWEN35) {
         sbuf_puts(prompt_out, think ? "<|im_start|>assistant\n<think>\n"
                                     : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
     } else if (think) {
@@ -788,7 +788,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, lfm_chat_style style, const j
     return 0;
 }
 
-int build_chatml_prompt(const char *sys_prompt, lfm_chat_style style, const json_val *root, const json_val *messages, int think,
+int build_chatml_prompt(const char *sys_prompt, xellm_chat_style style, const json_val *root, const json_val *messages, int think,
                                sbuf *prompt_out, size_t *prefix_chars_out) {
     return build_chatml_prompt_ex(sys_prompt, style, root, messages, think, prompt_out, prefix_chars_out, NULL, NULL);
 }

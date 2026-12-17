@@ -1,5 +1,5 @@
-#ifndef LFM_VISION_INT_H
-#define LFM_VISION_INT_H
+#ifndef XELLM_VISION_INT_H
+#define XELLM_VISION_INT_H
 
 #include "vision.h"
 #include "arena.h"
@@ -31,7 +31,7 @@ typedef struct {
     vis_mat ffn_gate, ffn_up, ffn_down;
 } vis_layer;
 
-struct lfm_vision {
+struct xellm_vision {
     gguf_file gguf;
     int gguf_open;
     pool *pool;
@@ -53,7 +53,7 @@ struct lfm_vision {
     const volatile sig_atomic_t *abort_flag;
 
     /* Optional Intel Level Zero XMX GPU acceleration */
-    lfm_gpu *gpu;
+    xellm_gpu *gpu;
     int gpu_force;
     void *gpu_w_buf;   int gpu_w_is_gpu;
     void *gpu_vec_buf; int gpu_vec_is_gpu;
@@ -67,9 +67,9 @@ struct lfm_vision {
 };
 
 
-void lfm_vis_patch_embd(const lfm_vision *v, const float *rgb, int dw, int wp, int hp, float *out);
-void lfm_vision_gpu_init(lfm_vision *v);
-void lfm_vision_gpu_free(lfm_vision *v);
-int  lfm_vision_encode_gpu(lfm_vision *v, const float *rgb, int dw, int wp, int hp, int n_vis, float *out);
+void xellm_vis_patch_embd(const xellm_vision *v, const float *rgb, int dw, int wp, int hp, float *out);
+void xellm_vision_gpu_init(xellm_vision *v);
+void xellm_vision_gpu_free(xellm_vision *v);
+int  xellm_vision_encode_gpu(xellm_vision *v, const float *rgb, int dw, int wp, int hp, int n_vis, float *out);
 
-#endif /* LFM_VISION_INT_H */
+#endif /* XELLM_VISION_INT_H */

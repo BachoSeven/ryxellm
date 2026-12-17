@@ -29,7 +29,7 @@ static void line_byte_bounds(const char *data, size_t len, int sl, int el,
     *out_e = e;
 }
 
-int exec_edit_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int exec_edit_file(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     (void)ctx;
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {
@@ -63,7 +63,7 @@ int exec_edit_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, s
     char *cur_data = NULL;
     size_t cur_len = 0;
     int existed = 0;
-    lfm_vfs *vfs = tools_ctx_vfs(ctx);
+    xellm_vfs *vfs = tools_ctx_vfs(ctx);
     vfs_entry *existing = vfs_find(vfs, norm);
     if (create) {
         if (existing || !workspace_file_missing(norm)) {

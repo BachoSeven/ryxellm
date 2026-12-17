@@ -34,7 +34,7 @@ README.md
 </tool_call><|im_end|>
 <|im_start|>tool
 <tool_response>
-1 | # lfmx
+1 | # xellm
 2 | A self-contained C inference engine for LFM3-1.7B
 </tool_response><|im_end|>
 <|im_start|>assistant
@@ -43,7 +43,7 @@ The user asked read the readme. I have read README.md.
 </think>
 Here's the content of the README.md file:
 
-## lfmx
+## xellm
 A self-contained C inference engine.
 <|im_end|>
 """
@@ -72,7 +72,7 @@ A self-contained C inference engine.
 
         # Final answer text
         ans = turn.items[4].content
-        self.assertIn("## lfmx", ans)
+        self.assertIn("## xellm", ans)
         self.assertNotIn("</think>", ans)
 
     def test_raw_chatml_implicit_continuation_thinking(self):
@@ -111,12 +111,12 @@ The file has an empty main function.
 ● glob_files pattern README*
   README.md
 ● read path README.md
-       1 | # lfmx
+       1 | # xellm
        2 | A self-contained C inference engine
 The user asked "read the readme". I've read the README.md file.
 Let me respond with the summary and offer to read more if needed.</think>Here's the content of the README.md file:
 
- ## lfmx
+ ## xellm
 A self-contained C inference engine for LFM3-1.7B.
 """
         turns = parse_text_stream(sample)

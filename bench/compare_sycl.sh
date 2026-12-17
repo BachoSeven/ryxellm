@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Compare lfmolith vs llama.cpp (Intel oneAPI SYCL) on:
+# Compare xellm vs llama.cpp (Intel oneAPI SYCL) on:
 #   1. Prompt processing (pp) & token generation (tg) throughput at depths 0 and 2048
 #   2. Greedy (temp=0) generation accuracy & end-to-end tok/s on identical prompts
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LFMOLITH_BIN="${LFMOLITH_BIN:-$ROOT_DIR/bin/lfmolith}"
+XELLM_BIN="${XELLM_BIN:-$ROOT_DIR/bin/xellm}"
 MODEL="${MODEL:-}"
 LLAMA_BIN_DIR="${LLAMA_BIN_DIR:-}"
 ONEAPI_SETVARS="${ONEAPI_SETVARS:-/opt/intel/oneapi/setvars.sh}"
@@ -14,13 +14,13 @@ usage() {
     cat <<'EOF'
 Usage: bench/compare_sycl.sh [options] <MODEL.gguf> <LLAMA_BIN_DIR>
 
-Compare lfmolith against llama.cpp (SYCL) on prefill/decode throughput and
+Compare xellm against llama.cpp (SYCL) on prefill/decode throughput and
 greedy generation accuracy.
 
 Arguments / Options:
   -m, --model PATH          Path to GGUF model file (or 1st positional arg)
   -l, --llama-bin-dir DIR   Directory containing llama-bench and llama-cli (or 2nd positional arg)
-      --lfmolith-bin PATH   Path to lfmolith binary (default: ./bin/lfmolith)
+      --xellm-bin PATH   Path to xellm binary (default: ./bin/xellm)
       --oneapi-setvars PATH Path to Intel oneAPI setvars.sh (default: /opt/intel/oneapi/setvars.sh)
   -h, --help                Show this help message
 EOF
@@ -49,12 +49,12 @@ while [[ $# -gt 0 ]]; do
             LLAMA_BIN_DIR="${1#*=}"
             shift
             ;;
-        --lfmolith-bin)
-            LFMOLITH_BIN="${2:-}"
+        --xellm-bin)
+            XELLM_BIN="${2:-}"
             shift 2
             ;;
-        --lfmolith-bin=*)
-            LFMOLITH_BIN="${1#*=}"
+        --xellm-bin=*)
+            XELLM_BIN="${1#*=}"
             shift
             ;;
         --oneapi-setvars)
@@ -97,8 +97,8 @@ elif [[ ! -x "$LLAMA_BIN_DIR/llama-bench" && -x "$LLAMA_BIN_DIR/build-sycl-full/
     LLAMA_BIN_DIR="$LLAMA_BIN_DIR/build-sycl-full/bin"
 fi
 
-if [[ ! -x "$LFMOLITH_BIN" ]]; then
-    echo "error: $LFMOLITH_BIN not found (run 'make' first)" >&2
+if [[ ! -x "$XELLM_BIN" ]]; then
+    echo "error: $XELLM_BIN not found (run 'make' first)" >&2
     exit 1
 fi
 if [[ ! -f "$MODEL" ]]; then
@@ -122,13 +122,13 @@ echo "========================================================================"
 echo "1. Throughput Benchmark: pp128 / pp512 & tg64 at depth 0 and 2048"
 echo "========================================================================"
 echo
-echo "--- [lfmolith bench (vnni+xmx)] ---"
-"$LFMOLITH_BIN" bench "$MODEL" --pp 128 --tg 64 --depth 0,2048 --reps 3
-"$LFMOLITH_BIN" bench "$MODEL" --pp 512 --tg 0  --depth 0,2048 --reps 3
+echo "--- [xellm bench (vnni+xmx)] ---"
+"$XELLM_BIN" bench "$MODEL" --pp 128 --tg 64 --depth 0,2048 --reps 3
+"$XELLM_BIN" bench "$MODEL" --pp 512 --tg 0  --depth 0,2048 --reps 3
 
 echo
-echo "--- [lfmolith bench (--fp16)] ---"
-"$LFMOLITH_BIN" bench "$MODEL" --fp16 --pp 128 --tg 64 --depth 0,2048 --reps 3
+echo "--- [xellm bench (--fp16)] ---"
+"$XELLM_BIN" bench "$MODEL" --fp16 --pp 128 --tg 64 --depth 0,2048 --reps 3
 
 echo
 echo "--- [llama.cpp SYCL llama-bench] ---"
@@ -158,12 +158,12 @@ for idx in "${!USER_PROMPTS[@]}"; do
     echo "Prompt #$((idx + 1)): $UPROMPT"
     echo "------------------------------------------------------------------------"
 
-    echo "[lfmolith run (vnni+xmx) --temp 0 -n 128]"
-    "$LFMOLITH_BIN" run "$MODEL" -p "$CHATML_PROMPT" --temp 0 -n 128
+    echo "[xellm run (vnni+xmx) --temp 0 -n 128]"
+    "$XELLM_BIN" run "$MODEL" -p "$CHATML_PROMPT" --temp 0 -n 128
     echo
 
-    echo "[lfmolith run (--fp16) --temp 0 -n 128]"
-    "$LFMOLITH_BIN" run "$MODEL" --fp16 -p "$CHATML_PROMPT" --temp 0 -n 128
+    echo "[xellm run (--fp16) --temp 0 -n 128]"
+    "$XELLM_BIN" run "$MODEL" --fp16 -p "$CHATML_PROMPT" --temp 0 -n 128
     echo
 
     echo "[llama.cpp SYCL llama-cli --single-turn --temp 0 -n 128]"

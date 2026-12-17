@@ -4,29 +4,29 @@
 #include <string.h>
 #include <strings.h>
 
-const char *lfm_qwen4_tool_prefix(int first) {
+const char *xellm_qwen4_tool_prefix(int first) {
     return first ? "<|im_end|>\n<|im_start|>tool\n" : "<|im_start|>tool\n";
 }
 
-const char *lfm_qwen4_tool_suffix(const char *res) {
+const char *xellm_qwen4_tool_suffix(const char *res) {
     const size_t len = strlen(res);
     return len && res[len - 1] == '\n' ? "<|im_end|>\n" : "\n<|im_end|>\n";
 }
 
-int lfm_encode_qwen4_tool_result(const lfm_tok *tk, const char *result, int first,
+int xellm_encode_qwen4_tool_result(const xellm_tok *tk, const char *result, int first,
                                  int32_t *out, int cap) {
     if (!result) result = "";
-    const char *pieces[] = { lfm_qwen4_tool_prefix(first), result, lfm_qwen4_tool_suffix(result) };
+    const char *pieces[] = { xellm_qwen4_tool_prefix(first), result, xellm_qwen4_tool_suffix(result) };
     int total = 0;
     for (int i = 0; i < 3; i++) {
-        int n = lfm_tok_encode(tk, pieces[i], -1, i != 1, out + total, cap - total);
+        int n = xellm_tok_encode(tk, pieces[i], -1, i != 1, out + total, cap - total);
         if (n < 0 || n > cap - total) return -1;
         total += n;
     }
     return total;
 }
 
-const char *lfm_qwen4_effort_marker(const char *effort) {
+const char *xellm_qwen4_effort_marker(const char *effort) {
     if (!effort || !*effort) return "Reasoning effort is set to high.";
     if (!strcasecmp(effort, "off") || !strcasecmp(effort, "none") || !strcmp(effort, "0"))
         return "Reasoning effort is set to off.";
@@ -35,7 +35,7 @@ const char *lfm_qwen4_effort_marker(const char *effort) {
     return "Reasoning effort is set to high.";
 }
 
-int lfm_qwen4_think_parse(lfm_think_cfg *cfg, const char *a, char *msg, size_t msg_cap) {
+int xellm_qwen4_think_parse(xellm_think_cfg *cfg, const char *a, char *msg, size_t msg_cap) {
     static const struct {
         const char *alias;
         const char *val;
@@ -53,25 +53,25 @@ int lfm_qwen4_think_parse(lfm_think_cfg *cfg, const char *a, char *msg, size_t m
     };
     for (size_t i = 0; i < sizeof(q4_map) / sizeof(q4_map[0]); i++) {
         if (!strcasecmp(a, q4_map[i].alias)) {
-            lfm_think_set(cfg, q4_map[i].enabled, q4_map[i].enabled ? -1 : 0, q4_map[i].val, q4_map[i].val);
+            xellm_think_set(cfg, q4_map[i].enabled, q4_map[i].enabled ? -1 : 0, q4_map[i].val, q4_map[i].val);
             if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: %s]", cfg->effort_val);
             return 0;
         }
     }
     if (!strcmp(a, "-1")) {
-        lfm_think_set(cfg, 1, -1, "high", "high");
+        xellm_think_set(cfg, 1, -1, "high", "high");
         if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: high]");
         return 0;
     }
     int tok_budget = 0;
-    if (lfm_parse_tok_budget(a, &tok_budget) == 0) {
+    if (xellm_parse_tok_budget(a, &tok_budget) == 0) {
         if (tok_budget == 0) {
-            lfm_think_set(cfg, 0, 0, "off", "off");
+            xellm_think_set(cfg, 0, 0, "off", "off");
             if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: off]");
             return 0;
         }
         if (!cfg->effort_val[0] || !strcmp(cfg->effort_val, "off") || !strcmp(cfg->effort_val, "0"))
-            lfm_think_set(cfg, 1, tok_budget, "high", "high");
+            xellm_think_set(cfg, 1, tok_budget, "high", "high");
         else { cfg->enabled = 1; cfg->budget = tok_budget; }
         if (msg && msg_cap > 0) snprintf(msg, msg_cap, "[thinking effort: %s (max %d tok)]", cfg->effort_val, cfg->budget);
         return 0;
@@ -82,13 +82,13 @@ int lfm_qwen4_think_parse(lfm_think_cfg *cfg, const char *a, char *msg, size_t m
     return -1;
 }
 
-void lfm_qwen4_think_format_short(const lfm_think_cfg *cfg, char *buf, size_t cap) {
+void xellm_qwen4_think_format_short(const xellm_think_cfg *cfg, char *buf, size_t cap) {
     if (cfg->budget > 0) snprintf(buf, cap, "%s (max %d tok)", cfg->effort_val, cfg->budget);
     else                 snprintf(buf, cap, "%s", cfg->effort_val);
 }
 
-void lfm_qwen4_think_format_status(const lfm_think_cfg *cfg, char *buf, size_t cap) {
+void xellm_qwen4_think_format_status(const xellm_think_cfg *cfg, char *buf, size_t cap) {
     char sh[48];
-    lfm_think_format_short(cfg, LFM_CHAT_QWEN4, sh, sizeof sh);
+    xellm_think_format_short(cfg, XELLM_CHAT_QWEN4, sh, sizeof sh);
     snprintf(buf, cap, "[thinking effort: %s — usage: /think <off|low|high|xhigh|N>]", sh);
 }

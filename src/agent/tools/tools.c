@@ -128,15 +128,15 @@ static const tool_param_def PARAMS_MEM_GREP[] = {
 };
 
 static const tool_schema_def g_tool_schemas[] = {
-    { "read",           LFM_TOOLS_READ,    "Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.", PARAMS_READ, sizeof(PARAMS_READ)/sizeof(PARAMS_READ[0]) },
-    { "glob_files",     LFM_TOOLS_READ,    "Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.", PARAMS_GLOB, sizeof(PARAMS_GLOB)/sizeof(PARAMS_GLOB[0]) },
-    { "grep_files",     LFM_TOOLS_READ,    "Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.", PARAMS_GREP, sizeof(PARAMS_GREP)/sizeof(PARAMS_GREP[0]) },
-    { "write_file",     LFM_TOOLS_WRITE,   "Create a file or replace its entire contents. Missing parent directories are created automatically.", PARAMS_WRITE, sizeof(PARAMS_WRITE)/sizeof(PARAMS_WRITE[0]) },
-    { "edit",           LFM_TOOLS_WRITE,   "Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.", PARAMS_EDIT, sizeof(PARAMS_EDIT)/sizeof(PARAMS_EDIT[0]) },
-    { "mem_checkpoint", LFM_TOOLS_MEMTREE, "Save a named checkpoint at the current node (e.g. 'solve/tries').", PARAMS_MEM_CKPT, sizeof(PARAMS_MEM_CKPT)/sizeof(PARAMS_MEM_CKPT[0]) },
-    { "rewind",         LFM_TOOLS_MEMTREE, "Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.", PARAMS_REWIND, sizeof(PARAMS_REWIND)/sizeof(PARAMS_REWIND[0]) },
-    { "mem_read",       LFM_TOOLS_MEMTREE, "Show the tree outline or read turns from any branch in small chunks.", PARAMS_MEM_READ, sizeof(PARAMS_MEM_READ)/sizeof(PARAMS_MEM_READ[0]) },
-    { "mem_grep",       LFM_TOOLS_MEMTREE, "Regex search across active and abandoned branches.", PARAMS_MEM_GREP, sizeof(PARAMS_MEM_GREP)/sizeof(PARAMS_MEM_GREP[0]) },
+    { "read",           XELLM_TOOLS_READ,    "Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.", PARAMS_READ, sizeof(PARAMS_READ)/sizeof(PARAMS_READ[0]) },
+    { "glob_files",     XELLM_TOOLS_READ,    "Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.", PARAMS_GLOB, sizeof(PARAMS_GLOB)/sizeof(PARAMS_GLOB[0]) },
+    { "grep_files",     XELLM_TOOLS_READ,    "Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.", PARAMS_GREP, sizeof(PARAMS_GREP)/sizeof(PARAMS_GREP[0]) },
+    { "write_file",     XELLM_TOOLS_WRITE,   "Create a file or replace its entire contents. Missing parent directories are created automatically.", PARAMS_WRITE, sizeof(PARAMS_WRITE)/sizeof(PARAMS_WRITE[0]) },
+    { "edit",           XELLM_TOOLS_WRITE,   "Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.", PARAMS_EDIT, sizeof(PARAMS_EDIT)/sizeof(PARAMS_EDIT[0]) },
+    { "mem_checkpoint", XELLM_TOOLS_MEMTREE, "Save a named checkpoint at the current node (e.g. 'solve/tries').", PARAMS_MEM_CKPT, sizeof(PARAMS_MEM_CKPT)/sizeof(PARAMS_MEM_CKPT[0]) },
+    { "rewind",         XELLM_TOOLS_MEMTREE, "Jump back to an earlier node, checkpoint, or '0' for full conversation compaction. Prior turns stay searchable via mem_read/mem_grep.", PARAMS_REWIND, sizeof(PARAMS_REWIND)/sizeof(PARAMS_REWIND[0]) },
+    { "mem_read",       XELLM_TOOLS_MEMTREE, "Show the tree outline or read turns from any branch in small chunks.", PARAMS_MEM_READ, sizeof(PARAMS_MEM_READ)/sizeof(PARAMS_MEM_READ[0]) },
+    { "mem_grep",       XELLM_TOOLS_MEMTREE, "Regex search across active and abandoned branches.", PARAMS_MEM_GREP, sizeof(PARAMS_MEM_GREP)/sizeof(PARAMS_MEM_GREP[0]) },
 };
 
 typedef struct { char *buf; size_t pos, cap; } schema_buf;
@@ -222,7 +222,7 @@ static void emit_tool_gemma4(schema_buf *sb, const tool_schema_def *t) {
     sb_puts(sb, "}}<tool|>");
 }
 
-static lfm_tools_ctx g_default_ctx = { LFM_TOOLS_READ, NULL, NULL };
+static xellm_tools_ctx g_default_ctx = { XELLM_TOOLS_READ, NULL, NULL };
 static char g_schema_buf[32768];
 
 void tools_set_flags(int flags) {
@@ -233,38 +233,38 @@ int tools_get_flags(void) {
     return g_default_ctx.flags;
 }
 
-void tools_set_memtree(lfm_memtree *mt) {
+void tools_set_memtree(xellm_memtree *mt) {
     g_default_ctx.memtree = mt;
 }
 
-lfm_memtree *tools_get_memtree(void) {
+xellm_memtree *tools_get_memtree(void) {
     return g_default_ctx.memtree;
 }
 
 const char *tools_memtree_sys_guide_for(int mode) {
     switch (mode) {
-    case 1: /* LFM_MEMTREE_MODE_TASK */
+    case 1: /* XELLM_MEMTREE_MODE_TASK */
         return
             "Memory Tree Guide (Mode: task):\n"
             "- Markers: [memtree] node=<id> (user_node=<u_id>).\n"
             "- TASK AUTO-COMPACTION: Before multi-step or tool work, call mem_checkpoint('task/<slug>') or note <u_id>.\n"
             "- Do all reads/greps/attempts on branch #1. Once done, call rewind back to that checkpoint/<u_id> with a dense note (exact paths, lines, values), then give only the clean answer on branch #2.\n"
             "- For full conversation compaction across turns, call rewind(target='0', note=...). Old steps stay searchable via mem_read/mem_grep.";
-    case 2: /* LFM_MEMTREE_MODE_COMPACT */
+    case 2: /* XELLM_MEMTREE_MODE_COMPACT */
         return
             "Memory Tree Protocol (Mode: compact, MANDATORY):\n"
             "- Markers: [memtree] node=<id> (user_node=<u_id>).\n"
             "- STRICT PER-TURN COMPACTION: If a turn uses ANY tool call or long reasoning, NEVER skip rewinding. If none, answer directly.\n"
             "- On branch #1: finish ALL tool calls first, then call rewind(target=<u_id>, note=<...>) ONCE (or target='0' for full conversation compaction). Pack every exact value needed (paths, lines, names, counts) in terse no-prose style (e.g. \"tools.h:7 READ=1,WRITE=2,MEMTREE=4\").\n"
             "- On branch #2 (after 'REWOUND ... Note: ...'): answer IMMEDIATELY from the note alone—NO extra tool calls, NO second rewind.";
-    case 3: /* LFM_MEMTREE_MODE_EXPLORE */
+    case 3: /* XELLM_MEMTREE_MODE_EXPLORE */
         return
             "Memory Tree Guide (Mode: explore):\n"
             "- Markers: [memtree] node=<id> ('10-3.1' = branch 3 step 1 under 10).\n"
             "- MULTI-ATTEMPT EXPLORATION: Call mem_checkpoint (e.g. 'solve/tries') and state your plan.\n"
             "- Try 2-3 approaches on ...-1, ...-2, ...-3, rewinding after each with a short note.\n"
             "- On ...-4, stop trying new ideas; inspect branches 1-3 with mem_read/mem_grep and give the best answer.";
-    case 0: /* LFM_MEMTREE_MODE_NORMAL */
+    case 0: /* XELLM_MEMTREE_MODE_NORMAL */
     default:
         return
             "Memory Tree Guide:\n"
@@ -280,29 +280,29 @@ const char *tools_memtree_sys_guide(void) {
 }
 
 const char *tools_read_schema(void) {
-    return tools_schema_for_style(LFM_CHAT_CHATML, LFM_TOOLS_READ);
+    return tools_schema_for_style(XELLM_CHAT_CHATML, XELLM_TOOLS_READ);
 }
 
 const char *tools_file_path_guide(int flags) {
-    if (!(flags & (LFM_TOOLS_READ | LFM_TOOLS_WRITE))) return NULL;
+    if (!(flags & (XELLM_TOOLS_READ | XELLM_TOOLS_WRITE))) return NULL;
     return "Use paths relative to the current working directory, such as foo/bar.txt. "
            "Reuse the same relative path when reading or editing a file.";
 }
 
-const char *tools_schema_for_style(lfm_chat_style style, int flags) {
+const char *tools_schema_for_style(xellm_chat_style style, int flags) {
     if (flags == 0) return "";
     schema_buf sb = { g_schema_buf, 0, sizeof(g_schema_buf) };
     g_schema_buf[0] = '\0';
     const int n_tools = (int)(sizeof(g_tool_schemas) / sizeof(g_tool_schemas[0]));
 
-    if (style == LFM_CHAT_GEMMA4) {
+    if (style == XELLM_CHAT_GEMMA4) {
         for (int i = 0; i < n_tools; i++)
             if (flags & g_tool_schemas[i].group_flag)
                 emit_tool_gemma4(&sb, &g_tool_schemas[i]);
         return g_schema_buf;
     }
 
-    if (style == LFM_CHAT_INKLING2) {
+    if (style == XELLM_CHAT_INKLING2) {
         sb_puts(&sb, "[");
         int first = 1;
         for (int i = 0; i < n_tools; i++) {
@@ -315,10 +315,10 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
         return g_schema_buf;
     }
 
-    const char *hdr = (style == LFM_CHAT_QWEN4) ? QWEN4_TOOLS_HDR
-                    : (style == LFM_CHAT_QWEN35) ? QWEN35_TOOLS_HDR : "<tools>\n";
-    const char *tail = (style == LFM_CHAT_QWEN4) ? QWEN4_TOOLS_TAIL
-                     : (style == LFM_CHAT_QWEN35) ? QWEN35_TOOLS_TAIL : "</tools>";
+    const char *hdr = (style == XELLM_CHAT_QWEN4) ? QWEN4_TOOLS_HDR
+                    : (style == XELLM_CHAT_QWEN35) ? QWEN35_TOOLS_HDR : "<tools>\n";
+    const char *tail = (style == XELLM_CHAT_QWEN4) ? QWEN4_TOOLS_TAIL
+                     : (style == XELLM_CHAT_QWEN35) ? QWEN35_TOOLS_TAIL : "</tools>";
     sb_puts(&sb, hdr);
     for (int i = 0; i < n_tools; i++) {
         if (!(flags & g_tool_schemas[i].group_flag)) continue;
@@ -330,24 +330,24 @@ const char *tools_schema_for_style(lfm_chat_style style, int flags) {
 }
 
 const char *tools_schema_for(int flags) {
-    return tools_schema_for_style(LFM_CHAT_CHATML, flags);
+    return tools_schema_for_style(XELLM_CHAT_CHATML, flags);
 }
 
-const char *tools_read_schema_for_style(lfm_chat_style style) {
-    return tools_schema_for_style(style, LFM_TOOLS_READ);
+const char *tools_read_schema_for_style(xellm_chat_style style) {
+    return tools_schema_for_style(style, XELLM_TOOLS_READ);
 }
 
-const char *memtree_forced_rewind_call_prefix(lfm_chat_style style) {
-    if (style == LFM_CHAT_GEMMA4) {
+const char *memtree_forced_rewind_call_prefix(xellm_chat_style style) {
+    if (style == XELLM_CHAT_GEMMA4) {
         return "<|tool_call>call:rewind{";
     }
-    if (style == LFM_CHAT_INKLING2) {
+    if (style == XELLM_CHAT_INKLING2) {
         return "<|content_invoke_tool_json|>{\"name\":\"rewind\",\"args\":{";
     }
     return "<tool_call>\n<function=rewind>\n";
 }
 
-typedef int (*tool_handler_fn)(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap);
+typedef int (*tool_handler_fn)(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap);
 
 typedef struct {
     const char     *name;
@@ -358,23 +358,23 @@ typedef struct {
 } tool_entry;
 
 static const tool_entry g_tool_table[] = {
-    { "read",           LFM_TOOLS_READ,    0, exec_read_file,      "--tools read" },
-    { "glob_files",     LFM_TOOLS_READ,    0, exec_glob_files,     "--tools read" },
-    { "grep_files",     LFM_TOOLS_READ,    0, exec_grep_files,     "--tools read" },
-    { "write_file",     LFM_TOOLS_WRITE,   0, exec_write_file,     "--tools write or --tools read,write" },
-    { "edit",           LFM_TOOLS_WRITE,   0, exec_edit_file,      "--tools write or --tools read,write" },
-    { "mem_checkpoint", LFM_TOOLS_MEMTREE, 1, exec_mem_checkpoint, "--tools memtree" },
-    { "mem_read",       LFM_TOOLS_MEMTREE, 1, exec_mem_read,       "--tools memtree" },
-    { "mem_grep",       LFM_TOOLS_MEMTREE, 1, exec_mem_grep,       "--tools memtree" },
-    { "rewind",         LFM_TOOLS_MEMTREE, 0, exec_rewind,         "--tools memtree" },
+    { "read",           XELLM_TOOLS_READ,    0, exec_read_file,      "--tools read" },
+    { "glob_files",     XELLM_TOOLS_READ,    0, exec_glob_files,     "--tools read" },
+    { "grep_files",     XELLM_TOOLS_READ,    0, exec_grep_files,     "--tools read" },
+    { "write_file",     XELLM_TOOLS_WRITE,   0, exec_write_file,     "--tools write or --tools read,write" },
+    { "edit",           XELLM_TOOLS_WRITE,   0, exec_edit_file,      "--tools write or --tools read,write" },
+    { "mem_checkpoint", XELLM_TOOLS_MEMTREE, 1, exec_mem_checkpoint, "--tools memtree" },
+    { "mem_read",       XELLM_TOOLS_MEMTREE, 1, exec_mem_read,       "--tools memtree" },
+    { "mem_grep",       XELLM_TOOLS_MEMTREE, 1, exec_mem_grep,       "--tools memtree" },
+    { "rewind",         XELLM_TOOLS_MEMTREE, 0, exec_rewind,         "--tools memtree" },
 };
 
-int tools_execute_ctx(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int tools_execute_ctx(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     if (tools_aborted()) {
         snprintf(out, cap, "[aborted]\n");
         return -1;
     }
-    const lfm_tools_ctx *c = ctx ? ctx : &g_default_ctx;
+    const xellm_tools_ctx *c = ctx ? ctx : &g_default_ctx;
     for (size_t i = 0; i < sizeof(g_tool_table) / sizeof(g_tool_table[0]); i++) {
         const tool_entry *e = &g_tool_table[i];
         if (strcmp(call->func_name, e->name) != 0) continue;

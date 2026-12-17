@@ -1,6 +1,6 @@
 /* Minimal, bounds-checked GGUF v3 reader (mmap). Treats the file as untrusted. */
-#ifndef LFMX_GGUF_H
-#define LFMX_GGUF_H
+#ifndef XELLM_GGUF_H
+#define XELLM_GGUF_H
 #include <stddef.h>
 #include <stdint.h>
 

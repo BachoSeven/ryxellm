@@ -1,5 +1,5 @@
-#ifndef LFM_MODEL_INT_H
-#define LFM_MODEL_INT_H
+#ifndef XELLM_MODEL_INT_H
+#define XELLM_MODEL_INT_H
 
 #define _GNU_SOURCE
 #include "model.h"
@@ -21,7 +21,7 @@ typedef struct {
     pool *pool;
     size_t done_groups;
     int cb_busy;
-    lfm_load_progress_fn cb;
+    xellm_load_progress_fn cb;
     void *cb_user;
 } repack_ctx;
 
@@ -36,21 +36,21 @@ typedef struct {
     pool *pool;
     _Atomic int next_task;
     _Atomic size_t done_exps;
-    lfm_load_progress_fn cb;
+    xellm_load_progress_fn cb;
     void *cb_user;
 } repack_expert_ctx;
 
-void lfm_evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *keep1);
-void lfm_evict_repacked_qexps(const gguf_file *g, const qexps *qe);
-void lfm_qmat_accum_bytes(const qmat *qm, size_t *qs_bytes, size_t *d_u16, size_t *f16_gb);
-void lfm_repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, uint16_t *d, uint32_t *fp16_b);
-void lfm_repack_job(void *c, int tid, int nt);
-void lfm_qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f16_p, repack_entry *ent, int *n_ent, int *tot_grp);
-int  lfm_qexps_rp_supported(int type);
-void lfm_qexps_rp_strides(const qexps *qe, size_t *qs_stride_out, size_t *d_stride_out);
-void lfm_repack_exp_one(const qexps *qe, int e_id);
-void lfm_repack_exp_job(void *c, int tid, int nt);
-void lfm_mtp_close(lfm_mtp *mtp);
+void xellm_evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *keep1);
+void xellm_evict_repacked_qexps(const gguf_file *g, const qexps *qe);
+void xellm_qmat_accum_bytes(const qmat *qm, size_t *qs_bytes, size_t *d_u16, size_t *f16_gb);
+void xellm_repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, uint16_t *d, uint32_t *fp16_b);
+void xellm_repack_job(void *c, int tid, int nt);
+void xellm_qmat_plan_repack(qmat *qm, uint8_t **qs_p, uint16_t **d_p, uint32_t **f16_p, repack_entry *ent, int *n_ent, int *tot_grp);
+int  xellm_qexps_rp_supported(int type);
+void xellm_qexps_rp_strides(const qexps *qe, size_t *qs_stride_out, size_t *d_stride_out);
+void xellm_repack_exp_one(const qexps *qe, int e_id);
+void xellm_repack_exp_job(void *c, int tid, int nt);
+void xellm_mtp_close(xellm_mtp *mtp);
 
 static inline qmat mk(const gguf_file *g, int l, const char *suffix) {
     char nm[96]; snprintf(nm, sizeof nm, "blk.%d.%s", l, suffix);
@@ -85,4 +85,4 @@ static inline qexps mk_exps(const gguf_file *g, int l, const char *suffix) {
     return e;
 }
 
-#endif /* LFM_MODEL_INT_H */
+#endif /* XELLM_MODEL_INT_H */

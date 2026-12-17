@@ -55,13 +55,13 @@ void chat_log_truncate(chat_log *log, int n_blocks) {
 
 void chat_log_push_turn(chat_log *log, int start_idx) {
     if (!log) return;
-    LFM_DA_RESERVE(log->turn_starts, log->cap_turns, log->n_turns + 1);
+    XELLM_DA_RESERVE(log->turn_starts, log->cap_turns, log->n_turns + 1);
     if (log->n_turns < log->cap_turns) log->turn_starts[log->n_turns++] = start_idx;
 }
 
 static chat_block *chat_log_alloc_block(chat_log *log, chat_block_type type) {
     if (!log) return NULL;
-    LFM_DA_RESERVE(log->blocks, log->cap_blocks, log->n_blocks + 1);
+    XELLM_DA_RESERVE(log->blocks, log->cap_blocks, log->n_blocks + 1);
     if (log->n_blocks >= log->cap_blocks) return NULL;
     chat_block *b = &log->blocks[log->n_blocks++];
     memset(b, 0, sizeof *b);
@@ -263,7 +263,7 @@ static void chat_emit_token_text(chat_streamer *st, chat_log *log, const char *b
 
 static double chat_estimate_pp_tps(const chat_state *cs, int total_toks, int ctx_pos) {
     if (!cs || !cs->model) return 0.0;
-    double base = lfm_estimate_pp_tps(cs->model, cs->engine, total_toks, ctx_pos);
+    double base = xellm_estimate_pp_tps(cs->model, cs->engine, total_toks, ctx_pos);
     double sc = cs->pp_speed_scale > 0.0 ? cs->pp_speed_scale : 1.0;
     return base * sc;
 }
@@ -271,7 +271,7 @@ static double chat_estimate_pp_tps(const chat_state *cs, int total_toks, int ctx
 void chat_update_pp_calibration(chat_state *cs, int toks, int ctx_pos, double dt) {
     if (!cs || !cs->model || toks < 4 || dt <= 0.002) return;
     double measured = (double)toks / dt;
-    double pred = lfm_estimate_pp_tps(cs->model, cs->engine, toks, ctx_pos);
+    double pred = xellm_estimate_pp_tps(cs->model, cs->engine, toks, ctx_pos);
     if (pred <= 0.0) return;
     double ratio = measured / pred;
     if (ratio < 0.05) ratio = 0.05;
@@ -286,7 +286,7 @@ static int ui_get_pos(const void *p) { return p ? *(const int *)p : 0; }
 
 void chat_push_tokens(chat_state *cs, const int32_t *toks, int n) {
     if (!cs || !toks || n <= 0) return;
-    LFM_DA_RESERVE(cs->tok_hist, cs->tok_hist_cap, cs->tok_hist_len + n);
+    XELLM_DA_RESERVE(cs->tok_hist, cs->tok_hist_cap, cs->tok_hist_len + n);
     if (cs->tok_hist && cs->tok_hist_len + n <= cs->tok_hist_cap) {
         memcpy(cs->tok_hist + cs->tok_hist_len, toks, sizeof(int32_t) * (size_t)n);
         cs->tok_hist_len += n;
@@ -348,7 +348,7 @@ static void card_print_row(int inner_w, const char *k1, const char *v1, const ch
             k1, fv1, pad1, "", k2, fv2, pad2, "");
 }
 
-void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat_renderer *r,
+void chat_print_startup_card(const xellm_model *m, const xellm_engine *e, const chat_renderer *r,
                              const char *model_path, int ctx, float temp, float topp,
                              int topk, float repeat_penalty, int cols) {
     if (!r || !r->tty || !m) return;
@@ -362,8 +362,8 @@ void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat
     size_t slen = strlen(stem);
     if (slen > 5 && !strcasecmp(stem + slen - 5, ".gguf")) stem[slen - 5] = 0;
 
-    const char *aname = lfm_arch_profile_for(m)->name;
-    double gib = (double)lfm_model_weight_bytes(m) / (1024.0 * 1024.0 * 1024.0);
+    const char *aname = xellm_arch_profile_for(m)->name;
+    double gib = (double)xellm_model_weight_bytes(m) / (1024.0 * 1024.0 * 1024.0);
     char meta[48];
     snprintf(meta, sizeof meta, "(%s, %.1f GiB)", aname, gib);
 
@@ -373,9 +373,9 @@ void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat
     utf8_trunc_cols(stem, max_name, short_stem, sizeof short_stem);
 
     char hdr_plain[192];
-    snprintf(hdr_plain, sizeof hdr_plain, "─ lfmolith · %s %s ", short_stem, meta);
+    snprintf(hdr_plain, sizeof hdr_plain, "─ xellm · %s %s ", short_stem, meta);
     int hdr_cols = utf8_visible_cols(hdr_plain, (int)strlen(hdr_plain));
-    fputs("\033[2m╭─\033[0m \033[1mlfmolith\033[0m · ", stdout);
+    fputs("\033[2m╭─\033[0m \033[1mxellm\033[0m · ", stdout);
     fprintf(stdout, "\033[1m%s\033[0m \033[2m%s ", short_stem, meta);
     for (int i = hdr_cols; i < inner_w; i++) fputs("─", stdout);
     fputs("╮\033[0m\n", stdout);
@@ -385,14 +385,14 @@ void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat
     snprintf(ctx_buf, sizeof ctx_buf, "%s tok", ctx_num);
     snprintf(samp_buf, sizeof samp_buf, "temp %g · top-p %g", temp, topp);
     snprintf(pen_buf, sizeof pen_buf, "top-k %d · rep %g", topk, repeat_penalty);
-    lfm_think_format_short(&r->think_cfg, r->fmt ? r->fmt->style : LFM_CHAT_CHATML, th_buf, sizeof th_buf);
+    xellm_think_format_short(&r->think_cfg, r->fmt ? r->fmt->style : XELLM_CHAT_CHATML, th_buf, sizeof th_buf);
     char tools_buf[96] = "";
     if (r->has_tools) {
         int tp = 0, first = 1;
         tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, " · tools: ");
-        if (r->has_tools & LFM_TOOLS_READ)  { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%sread", first ? "" : ","); first = 0; }
-        if (r->has_tools & LFM_TOOLS_WRITE) { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%swrite", first ? "" : ","); first = 0; }
-        if (r->has_tools & LFM_TOOLS_MEMTREE) {
+        if (r->has_tools & XELLM_TOOLS_READ)  { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%sread", first ? "" : ","); first = 0; }
+        if (r->has_tools & XELLM_TOOLS_WRITE) { tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%swrite", first ? "" : ","); first = 0; }
+        if (r->has_tools & XELLM_TOOLS_MEMTREE) {
             char max_buf[24] = "";
             if (r->memtree_max_ctx > 0) {
                 if (r->memtree_max_ctx >= 1024 && (r->memtree_max_ctx % 1024) == 0)
@@ -400,12 +400,12 @@ void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat
                 else
                     snprintf(max_buf, sizeof max_buf, "<=%d", r->memtree_max_ctx);
             }
-            if (r->memtree_mode != LFM_MEMTREE_MODE_NORMAL && max_buf[0]) {
+            if (r->memtree_mode != XELLM_MEMTREE_MODE_NORMAL && max_buf[0]) {
                 tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree(%s, %s)",
-                               first ? "" : ",", memtree_mode_name((lfm_memtree_mode)r->memtree_mode), max_buf);
-            } else if (r->memtree_mode != LFM_MEMTREE_MODE_NORMAL) {
+                               first ? "" : ",", memtree_mode_name((xellm_memtree_mode)r->memtree_mode), max_buf);
+            } else if (r->memtree_mode != XELLM_MEMTREE_MODE_NORMAL) {
                 tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree(%s)",
-                               first ? "" : ",", memtree_mode_name((lfm_memtree_mode)r->memtree_mode));
+                               first ? "" : ",", memtree_mode_name((xellm_memtree_mode)r->memtree_mode));
             } else if (max_buf[0]) {
                 tp += snprintf(tools_buf + tp, sizeof tools_buf - (size_t)tp, "%smemtree(%s)",
                                first ? "" : ",", max_buf);
@@ -425,8 +425,8 @@ void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat
     if (r->ngram) snprintf(ngram_buf, sizeof ngram_buf, "on (n=%d, d=%d)", r->ngram_n, r->ngram_draft);
     else snprintf(ngram_buf, sizeof ngram_buf, "off");
 
-    const char *kern = e ? lfm_engine_kernel(e) : "cpu";
-    int nthr = e ? lfm_engine_threads(e) : 1;
+    const char *kern = e ? xellm_engine_kernel(e) : "cpu";
+    int nthr = e ? xellm_engine_threads(e) : 1;
     snprintf(eng_buf, sizeof eng_buf, "%s · %d thr", kern, nthr);
 
     card_print_row(inner_w, "Engine", eng_buf, "Context", ctx_buf);
@@ -439,7 +439,7 @@ void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat
     for (int i = 0; i < inner_w; i++) fputs("─", stdout);
     fputs("╯\033[0m\n", stdout);
 
-    int is_ink = (r->fmt && r->fmt->style == LFM_CHAT_INKLING2);
+    int is_ink = (r->fmt && r->fmt->style == XELLM_CHAT_INKLING2);
     size_t n_cmds = 0;
     const slash_command *cmds = chat_slash_cmds(&n_cmds);
     for (size_t i = 0; i < n_cmds; i++) {
@@ -736,9 +736,9 @@ static void ui_raw_account_and_emit(chat_streamer *st, const char *s, int len,
     if (tty && sgr_suffix) fputs(sgr_suffix, stdout);
 }
 
-static void ui_emit_raw_asst_continue(chat_streamer *st, const lfm_chat_fmt *fmt, int think, int tty) {
+static void ui_emit_raw_asst_continue(chat_streamer *st, const xellm_chat_fmt *fmt, int think, int tty) {
     if (!fmt) return;
-    if (fmt->style == LFM_CHAT_GEMMA4) {
+    if (fmt->style == XELLM_CHAT_GEMMA4) {
         static const char gm_turn[] = "<|turn>model\n";
         ui_raw_account_and_emit(st, gm_turn, (int)sizeof(gm_turn) - 1, tty, NULL, NULL);
         if (think) {
@@ -766,20 +766,20 @@ static void ui_emit_raw_asst_continue(chat_streamer *st, const lfm_chat_fmt *fmt
 
 static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_event_node *ev) {
     chat_renderer *r = &ui->state->renderer;
-    const lfm_chat_fmt *fmt = ui->fmt;
+    const xellm_chat_fmt *fmt = ui->fmt;
     if (ui->tty) streamer_clear_footer(&r->streamer);
 
-    lfm_sbuf tr_buf;
-    lfm_sbuf_init(&tr_buf);
-    if (fmt->style == LFM_CHAT_INKLING2) {
+    xellm_sbuf tr_buf;
+    xellm_sbuf_init(&tr_buf);
+    if (fmt->style == XELLM_CHAT_INKLING2) {
         for (int pi = 0; pi < ev->n_tools; pi++) {
-            lfm_sbuf_printf(&tr_buf, "<|message_tool|>%s<|content_text|>%s<|end_message|>",
+            xellm_sbuf_printf(&tr_buf, "<|message_tool|>%s<|content_text|>%s<|end_message|>",
                             ev->tools[pi].call.func_name ? ev->tools[pi].call.func_name : "",
                             ev->tools[pi].resp ? ev->tools[pi].resp : "");
         }
     } else {
         for (int pi = 0; pi < ev->n_tools; pi++) {
-            lfm_format_tool_response(&tr_buf, fmt, ev->tools[pi].call.func_name,
+            xellm_format_tool_response(&tr_buf, fmt, ev->tools[pi].call.func_name,
                                      ev->tools[pi].resp, pi, ev->n_tools);
         }
     }
@@ -787,7 +787,7 @@ static void ui_emit_raw_tool_responses(chat_ui_turn_state *ui, const chat_event_
         ui_raw_account_and_emit(&r->streamer, tr_buf.data, (int)tr_buf.len,
                                 ui->tty, ui->tty ? "\033[2m" : NULL, ui->tty ? "\033[0m" : NULL);
     }
-    lfm_sbuf_free(&tr_buf);
+    xellm_sbuf_free(&tr_buf);
 
     if (!ev->arg0) ui_emit_raw_asst_continue(&r->streamer, fmt, ui->think, ui->tty);
     fflush(stdout);
@@ -813,7 +813,7 @@ void ui_handle_event(chat_ui_turn_state *ui, const chat_event_node *ev) {
         ui->pp_toks = ev->arg0; ui->ui_ctx_pos = ev->ctx_pos; ui->prefill_start = ev->fval0; ui->gen_start = ev->fval1;
         double pp_speed0 = (ui->gen_start > ui->prefill_start) ? (ui->pp_toks / (ui->gen_start - ui->prefill_start)) : 0.0;
         if (ui->tty && ui->footer.type == FOOTER_PP && ui->footer.u.pp.drawn) streamer_clear_footer(&r->streamer);
-        int init_think = (ui->fmt->style == LFM_CHAT_GEMMA4 || ui->fmt->style == LFM_CHAT_INKLING2) ? 0 : ui->think;
+        int init_think = (ui->fmt->style == XELLM_CHAT_GEMMA4 || ui->fmt->style == XELLM_CHAT_INKLING2) ? 0 : ui->think;
         streamer_init_ex(&r->streamer, stdout, ui->tty, init_think, ui->raw,
                          ui->fmt->think_open, ui->fmt->think_close,
                          ui->pp_toks, pp_speed0, ui->ctx, ui_get_pos, &ui->ui_ctx_pos, ui->gen_start);

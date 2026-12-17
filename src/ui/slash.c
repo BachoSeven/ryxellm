@@ -13,8 +13,8 @@ int slash_vis_ok(slash_visibility v, int is_ink, int has_dspark, int has_mtp,
         case SLASH_VIS_DSPARK:  return has_dspark;
         case SLASH_VIS_MTP:     return has_mtp;
         case SLASH_VIS_SPEC:    return has_dspark || has_mtp;
-        case SLASH_VIS_WRITE:   return (tools_flags & LFM_TOOLS_WRITE) != 0;
-        case SLASH_VIS_MEMTREE: return (tools_flags & LFM_TOOLS_MEMTREE) != 0;
+        case SLASH_VIS_WRITE:   return (tools_flags & XELLM_TOOLS_WRITE) != 0;
+        case SLASH_VIS_MEMTREE: return (tools_flags & XELLM_TOOLS_MEMTREE) != 0;
         case SLASH_VIS_VISION:  return has_vision;
         default:                return 1;
     }
@@ -34,20 +34,20 @@ void cmd_print_row(const char *sig, const char *desc, const char *shortcut) {
     }
 }
 
-void chat_sync_spec_windows(const lfm_model *m, const lfm_session *s, const lfm_cli_opts *o,
+void chat_sync_spec_windows(const xellm_model *m, const xellm_session *s, const xellm_cli_opts *o,
                             chat_state *cs, int *max_mtp_out, int *ngram_out,
                             int *max_draft_out, int *max_verify_out) {
-    int max_mtp = cs->dspark ? (o->dspark_draft > 0 ? o->dspark_draft : lfm_dspark_default_draft(s))
-                             : (cs->mtp ? (o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m)) : 0);
+    int max_mtp = cs->dspark ? (o->dspark_draft > 0 ? o->dspark_draft : xellm_dspark_default_draft(s))
+                             : (cs->mtp ? (o->mtp_draft > 0 ? o->mtp_draft : xellm_mtp_default_draft(m)) : 0);
     if (cs->dspark && cs->mtp) {
-        int md = o->mtp_draft > 0 ? o->mtp_draft : lfm_mtp_default_draft(m);
+        int md = o->mtp_draft > 0 ? o->mtp_draft : xellm_mtp_default_draft(m);
         if (md > max_mtp) max_mtp = md;
     }
     if (max_mtp > 15) max_mtp = 15;
     int ngram = 0, max_draft = 0;
-    lfm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
+    xellm_resolve_spec_windows(max_mtp, o->ngram_n, o->ngram_draft, &ngram, &max_draft);
     int max_verify = max_draft > max_mtp ? max_draft : max_mtp;
-    float pmin = o->mtp_p_min >= 0.0f ? o->mtp_p_min : lfm_mtp_auto_p_min(max_mtp);
+    float pmin = o->mtp_p_min >= 0.0f ? o->mtp_p_min : xellm_mtp_auto_p_min(max_mtp);
     cs->renderer.ngram_n = ngram;
     cs->renderer.ngram_draft = max_draft;
     cs->renderer.mtp_draft = max_mtp;
@@ -59,8 +59,8 @@ void chat_sync_spec_windows(const lfm_model *m, const lfm_session *s, const lfm_
 }
 
 static void chat_toggle_spec_cmd(const char *cmd, const char *line,
-                                 lfm_model *m, lfm_session *s, const lfm_cli_opts *o,
-                                 lfm_dspark_model **dspark_m, chat_state *cs,
+                                 xellm_model *m, xellm_session *s, const xellm_cli_opts *o,
+                                 xellm_dspark_model **dspark_m, chat_state *cs,
                                  int has_dspark_avail, int has_mtp_avail,
                                  int *max_mtp, int *ngram, int *max_draft, int *max_verify,
                                  int V, float **spec_lg, float **conv_snaps,
@@ -84,7 +84,7 @@ static void chat_toggle_spec_cmd(const char *cmd, const char *line,
             }
         } else {
             cs->dspark = cs->renderer.dspark = 0;
-            if (cs->mtp) lfm_session_set_mtp(s, 0);
+            if (cs->mtp) xellm_session_set_mtp(s, 0);
             cs->mtp = cs->renderer.mtp = 0;
         }
         chat_sync_spec_windows(m, s, o, cs, max_mtp, ngram, max_draft, max_verify);
@@ -110,7 +110,7 @@ static void chat_toggle_spec_cmd(const char *cmd, const char *line,
                 init_mtp_for_session(m, s, o, &req, 1);
                 cs->mtp = cs->renderer.mtp = req;
             } else {
-                lfm_session_set_mtp(s, 0);
+                xellm_session_set_mtp(s, 0);
                 cs->mtp = cs->renderer.mtp = 0;
             }
             chat_sync_spec_windows(m, s, o, cs, max_mtp, ngram, max_draft, max_verify);
@@ -200,12 +200,12 @@ static int slash_reset(chat_repl_ctx *ctx, const char *arg, const char *raw_line
     int vfs_disc = tools_vfs_count();
     if (vfs_disc > 0) tools_vfs_discard();
     clear_staged_images(ctx->staged_imgs, ctx->n_staged);
-    while (*ctx->n_hist > 0) lfm_ckpt_free((*ctx->history)[--(*ctx->n_hist)].ck);
+    while (*ctx->n_hist > 0) xellm_ckpt_free((*ctx->history)[--(*ctx->n_hist)].ck);
     chat_log_clear(&ctx->state->log);
-    if (ctx->fmt->style == LFM_CHAT_INKLING2 && ctx->pre_effort_ckpt &&
+    if (ctx->fmt->style == XELLM_CHAT_INKLING2 && ctx->pre_effort_ckpt &&
         strcmp(ctx->think_cfg->effort_val, ctx->base_effort_val) != 0) {
         ctx->state->tok_hist_len = ctx->pre_effort_hist_len;
-        lfm_ckpt_restore(ctx->session, ctx->pre_effort_ckpt);
+        xellm_ckpt_restore(ctx->session, ctx->pre_effort_ckpt);
         *ctx->sampler = *ctx->pre_effort_sampler;
         int32_t *eff_ids = NULL;
         int n_eff = 0, cap_eff = 0;
@@ -213,27 +213,27 @@ static int slash_reset(chat_repl_ctx *ctx, const char *arg, const char *raw_line
         append_encoded_text(ctx->tok, ctx->think_cfg->effort_val, &eff_ids, &n_eff, &cap_eff);
         append_encoded_text(ctx->tok, "<|end_message|>", &eff_ids, &n_eff, &cap_eff);
         if (n_eff > 0 && eff_ids) {
-            lfm_sampler_accept_many(ctx->sampler, eff_ids, n_eff);
+            xellm_sampler_accept_many(ctx->sampler, eff_ids, n_eff);
             chat_push_tokens(ctx->state, eff_ids, n_eff);
-            lfm_forward(ctx->session, eff_ids, n_eff, NULL);
+            xellm_forward(ctx->session, eff_ids, n_eff, NULL);
         }
         free(eff_ids);
-        lfm_ckpt_free(*ctx->base_ckpt);
-        *ctx->base_ckpt = lfm_ckpt_save(ctx->session);
+        xellm_ckpt_free(*ctx->base_ckpt);
+        *ctx->base_ckpt = xellm_ckpt_save(ctx->session);
         *ctx->base_sampler = *ctx->sampler;
         *ctx->base_hist_len = ctx->state->tok_hist_len;
         snprintf(ctx->base_effort_val, ctx->base_effort_cap, "%s", ctx->think_cfg->effort_val);
     } else {
         ctx->state->tok_hist_len = *ctx->base_hist_len;
-        lfm_ckpt_restore(ctx->session, *ctx->base_ckpt);
+        xellm_ckpt_restore(ctx->session, *ctx->base_ckpt);
         *ctx->sampler = *ctx->base_sampler;
     }
-    if (ctx->fmt->style == LFM_CHAT_INKLING2) {
+    if (ctx->fmt->style == XELLM_CHAT_INKLING2) {
         snprintf(ctx->state->active_ink_effort_val, sizeof ctx->state->active_ink_effort_val, "%s", ctx->base_effort_val);
     }
     if (ctx->memtree) {
         memtree_reset(ctx->memtree);
-        memtree_attach_ckpt(ctx->memtree, 0, lfm_ckpt_save(ctx->session), ctx->sampler, ctx->state->tok_hist_len, lfm_session_pos(ctx->session), 1);
+        memtree_attach_ckpt(ctx->memtree, 0, xellm_ckpt_save(ctx->session), ctx->sampler, ctx->state->tok_hist_len, xellm_session_pos(ctx->session), 1);
     }
     if (ctx->tty) {
         ctx->state->renderer.show_mode_msg = 0;
@@ -244,7 +244,7 @@ static int slash_reset(chat_repl_ctx *ctx, const char *arg, const char *raw_line
             chat_emit_notice(ctx->state, dbuf, 1, 0);
         }
         char rbuf[96];
-        snprintf(rbuf, sizeof rbuf, "[reset to pos %d]", lfm_session_pos(ctx->session));
+        snprintf(rbuf, sizeof rbuf, "[reset to pos %d]", xellm_session_pos(ctx->session));
         chat_emit_notice(ctx->state, rbuf, 0, 1);
     } else {
         ctx->state->renderer.conv_lines = 0;
@@ -312,18 +312,18 @@ static int slash_undo(chat_repl_ctx *ctx, const char *arg, const char *raw_line)
     if (*ctx->n_hist > 0) {
         (*ctx->n_hist)--;
         int idx = *ctx->n_hist;
-        lfm_ckpt *ck = (*ctx->history)[idx].ck;
+        xellm_ckpt *ck = (*ctx->history)[idx].ck;
         if (ctx->state->log.n_turns > 0) {
             chat_log_truncate(&ctx->state->log, ctx->state->log.turn_starts[--ctx->state->log.n_turns]);
         }
         ctx->state->tok_hist_len = (*ctx->history)[idx].tok_hist_len;
-        if (ctx->fmt->style == LFM_CHAT_INKLING2 && (*ctx->history)[idx].ink_effort_val[0]) {
+        if (ctx->fmt->style == XELLM_CHAT_INKLING2 && (*ctx->history)[idx].ink_effort_val[0]) {
             snprintf(ctx->state->active_ink_effort_val, sizeof ctx->state->active_ink_effort_val,
                      "%s", (*ctx->history)[idx].ink_effort_val);
         }
-        lfm_ckpt_restore(ctx->session, ck);
-        lfm_ckpt_free(ck);
-        lfm_sampler_reset(ctx->sampler);
+        xellm_ckpt_restore(ctx->session, ck);
+        xellm_ckpt_free(ck);
+        xellm_sampler_reset(ctx->sampler);
         if (ctx->memtree && (*ctx->history)[idx].mt_node >= 0) {
             memtree_undo_to_node(ctx->memtree, (*ctx->history)[idx].mt_node);
         }
@@ -331,7 +331,7 @@ static int slash_undo(chat_repl_ctx *ctx, const char *arg, const char *raw_line)
             ctx->state->renderer.show_mode_msg = 0;
             chat_renderer_redraw(ctx->state, NULL);
             char ubuf[96];
-            snprintf(ubuf, sizeof ubuf, "[rewound to pos %d | lines %d]", lfm_session_pos(ctx->session), ctx->state->renderer.conv_lines);
+            snprintf(ubuf, sizeof ubuf, "[rewound to pos %d | lines %d]", xellm_session_pos(ctx->session), ctx->state->renderer.conv_lines);
             chat_emit_notice(ctx->state, ubuf, 0, 1);
         }
     } else if (ctx->tty) {
@@ -344,15 +344,15 @@ static int slash_think(chat_repl_ctx *ctx, const char *arg, const char *raw_line
     (void)raw_line;
     char tbuf[256] = { 0 };
     if (!*arg) {
-        lfm_think_format_status(ctx->think_cfg, ctx->fmt->style, tbuf, sizeof tbuf);
+        xellm_think_format_status(ctx->think_cfg, ctx->fmt->style, tbuf, sizeof tbuf);
     } else {
-        lfm_think_cfg next_cfg = *ctx->think_cfg;
-        if (lfm_think_parse_arg(&next_cfg, ctx->fmt->style, arg, tbuf, sizeof tbuf) == 0) {
+        xellm_think_cfg next_cfg = *ctx->think_cfg;
+        if (xellm_think_parse_arg(&next_cfg, ctx->fmt->style, arg, tbuf, sizeof tbuf) == 0) {
             *ctx->think_cfg = next_cfg;
             *ctx->think = ctx->think_cfg->enabled;
             ctx->state->renderer.think = *ctx->think;
             ctx->state->renderer.think_cfg = *ctx->think_cfg;
-            if (ctx->fmt->style == LFM_CHAT_QWEN4 &&
+            if (ctx->fmt->style == XELLM_CHAT_QWEN4 &&
                 strcmp(ctx->think_cfg->effort_val, ctx->active_qwen4_effort) != 0) {
                 join_pending_turn(ctx->pending_turn, ctx->session, ctx->state, ctx->n_staged, ctx->history, ctx->n_hist, ctx->cap_hist, 1);
                 qwen4_rebuild_effort_kv(ctx->session, ctx->tok, ctx->fmt, ctx->state, ctx->sampler,
@@ -399,7 +399,7 @@ static int slash_image(chat_repl_ctx *ctx, const char *arg, const char *raw_line
     (void)raw_line;
     join_pending_turn(ctx->pending_turn, ctx->session, ctx->state, ctx->n_staged, ctx->history, ctx->n_hist, ctx->cap_hist, 1);
     char ibuf[1280] = { 0 };
-    lfm_image preview = { 0 };
+    xellm_image preview = { 0 };
     int show_preview = 0;
     if (!*arg || !strcmp(arg, "list")) {
         if (!ctx->vision) snprintf(ibuf, sizeof ibuf, "[this model does not support images (no mmproj loaded)]");
@@ -418,13 +418,13 @@ static int slash_image(chat_repl_ctx *ctx, const char *arg, const char *raw_line
     if (ctx->tty && *ibuf) {
         chat_emit_notice(ctx->state, ibuf, 0, 1);
         if (show_preview) {
-            int img_rows = lfm_terminal_image(stderr, preview.rgb, preview.width,
+            int img_rows = xellm_terminal_image(stderr, preview.rgb, preview.width,
                                               preview.height, preview.width * 3, 10, 1);
             for (int r = 0; r < img_rows; r++) line_tracker_push(&ctx->state->renderer.lines, 1);
         }
         ctx->state->renderer.conv_lines = line_tracker_phys_rows(&ctx->state->renderer.lines, ctx->term_cols);
     }
-    lfm_image_free(&preview);
+    xellm_image_free(&preview);
     return 1;
 }
 
@@ -452,16 +452,16 @@ static int slash_help(chat_repl_ctx *ctx, const char *arg, const char *raw_line)
     (void)arg; (void)raw_line;
     if (!ctx->tty) return 1;
     const char *think_help =
-        (ctx->fmt->style == LFM_CHAT_INKLING2)
+        (ctx->fmt->style == XELLM_CHAT_INKLING2)
             ? "  /think [level]     Show/set effort (off|minimal|low|medium|high|xhigh|max|0%..100%)\n"
-        : (ctx->fmt->style == LFM_CHAT_QWEN4)
+        : (ctx->fmt->style == XELLM_CHAT_QWEN4)
             ? "  /think [level]     Show/set effort (off|low|high|xhigh|N)\n"
             : "  /think [off|on|N]  Show/set max thinking token budget\n";
     char hmsg[1536];
     int hpos = snprintf(hmsg, sizeof hmsg, "REPL Commands:\n");
     size_t n_cmds = 0;
     const slash_command *cmds = chat_slash_cmds(&n_cmds);
-    int is_ink = (ctx->fmt->style == LFM_CHAT_INKLING2);
+    int is_ink = (ctx->fmt->style == XELLM_CHAT_INKLING2);
     for (size_t i = 0; i < n_cmds; i++) {
         if (!cmds[i].help) continue;
         if (!slash_vis_ok(cmds[i].vis, is_ink, ctx->has_dspark_avail, ctx->has_mtp_avail,

@@ -16,9 +16,9 @@ int cmd_debug_markdown_renderer(double tps, int theme_override) {
     if (theme_override >= 0) st.is_light = theme_override;
 
     const char *sample =
-        "# Overview of lfmolith\n\n"
+        "# Overview of xellm\n\n"
         "This is a demonstration of the streaming **markdown renderer** with *italic emphasis*, "
-        "and inline code `lfm_forward(session, tokens, n, logits)`.\n\n"
+        "and inline code `xellm_forward(session, tokens, n, logits)`.\n\n"
         "## C Inference Kernel\n\n"
         "```c\n"
         "#include <stdio.h>\n"
@@ -184,8 +184,8 @@ int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override) {
 
     const char *res2 =
         "1: /* Minimal streaming markdown renderer and live status line */\n"
-        "2: #ifndef LFMX_STREAMER_H\n"
-        "3: #define LFMX_STREAMER_H\n"
+        "2: #ifndef XELLM_STREAMER_H\n"
+        "3: #define XELLM_STREAMER_H\n"
         "4: #include <stdio.h>\n"
         "5: #include <stdlib.h>\n"
         "6: #include \"tools.h\"\n"
@@ -397,13 +397,13 @@ static void debug_stream_tool_call(chat_streamer *st, const char *raw_xml, long 
 
 int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
     int tty = isatty(STDOUT_FILENO);
-    const char *demo_c = "/tmp/lfmolith_debug_edits_demo.c";
-    const char *demo_h = "/tmp/lfmolith_debug_edits_helper.h";
+    const char *demo_c = "/tmp/xellm_debug_edits_demo.c";
+    const char *demo_h = "/tmp/xellm_debug_edits_helper.h";
 
     remove(demo_c);
     remove(demo_h);
     tools_vfs_discard();
-    tools_set_flags(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    tools_set_flags(XELLM_TOOLS_READ | XELLM_TOOLS_WRITE);
 
     FILE *fp = fopen(demo_c, "w");
     if (!fp) {
@@ -457,7 +457,7 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
     /* 1. Streaming edit: oldString only (pure red '-') -> live word-diff with +-1 context */
     const char *raw_tc1 =
         "<tool_call>\n<function=edit>\n"
-        "<parameter=path>/tmp/lfmolith_debug_edits_demo.c</parameter>\n"
+        "<parameter=path>/tmp/xellm_debug_edits_demo.c</parameter>\n"
         "<parameter=oldString>    int avail = cfg->max_tokens - prompt_len;\n"
         "    if (avail < 16) avail = 16;</parameter>\n"
         "<parameter=newString>    int avail = cfg->max_tokens - prompt_len - 8;\n"
@@ -473,7 +473,7 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
     /* 2. Streaming multi-hunk word-level edit on the same file */
     const char *raw_tc2 =
         "<tool_call>\n<function=edit>\n"
-        "<parameter=path>/tmp/lfmolith_debug_edits_demo.c</parameter>\n"
+        "<parameter=path>/tmp/xellm_debug_edits_demo.c</parameter>\n"
         "<parameter=oldString>static void log_cfg(const engine_cfg *cfg) {\n"
         "    if (!cfg) return;\n"
         "    printf(\"max=%d temp=%.2f cache=%d\\n\",\n"
@@ -490,9 +490,9 @@ int cmd_debug_edits(display_mode mode, double tps, int theme_override) {
     /* 3. Streaming write_file (new file) */
     const char *raw_tc3 =
         "<tool_call>\n<function=write_file>\n"
-        "<parameter=path>/tmp/lfmolith_debug_edits_helper.h</parameter>\n"
-        "<parameter=content>#ifndef LFM_DEBUG_EDITS_HELPER_H\n"
-        "#define LFM_DEBUG_EDITS_HELPER_H\n\n"
+        "<parameter=path>/tmp/xellm_debug_edits_helper.h</parameter>\n"
+        "<parameter=content>#ifndef XELLM_DEBUG_EDITS_HELPER_H\n"
+        "#define XELLM_DEBUG_EDITS_HELPER_H\n\n"
         "static inline int clamp_budget(int v, int lo) { return v < lo ? lo : v; }\n\n"
         "#endif\n</parameter>\n"
         "</tool_call>";

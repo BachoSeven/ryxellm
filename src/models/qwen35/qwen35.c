@@ -1,8 +1,8 @@
 #include "mtp_nextn.h"
 #include "ops_simd.h"
 
-static void mtp_build_qwen35_cfg(const lfm_model *m, lfm_config *mc) {
-    const lfm_mtp *mtp = &m->mtp;
+static void mtp_build_qwen35_cfg(const xellm_model *m, xellm_config *mc) {
+    const xellm_mtp *mtp = &m->mtp;
     *mc = m->cfg;
     mc->n_layer = 1;
     mc->kind[0] = L_ATTN;
@@ -19,18 +19,18 @@ static void mtp_build_qwen35_cfg(const lfm_model *m, lfm_config *mc) {
     mc->final_logit_softcap = 0.0f;
 }
 
-int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int n,
+int mtp_run_qwen35(xellm_session *s, const int32_t *tok, const float *h_prev, int n,
                    int pos0, float *logits, float *h_next_out) {
     if (n < 1) return 0;
-    if (lfm_mtp_reserve_kv(s, pos0 + n)) return -1;
-    lfm_engine *e = s->engine;
-    double prof_start = e->prof_on ? lfm_prof_now() : 0;
-    const lfm_model *m = e->model;
-    const lfm_mtp *mtp = &m->mtp;
+    if (xellm_mtp_reserve_kv(s, pos0 + n)) return -1;
+    xellm_engine *e = s->engine;
+    double prof_start = e->prof_on ? xellm_prof_now() : 0;
+    const xellm_model *m = e->model;
+    const xellm_mtp *mtp = &m->mtp;
     const int E = mtp->n_embd, FF = mtp->n_ff;
-    lfm_config mc;
+    xellm_config mc;
     mtp_build_qwen35_cfg(m, &mc);
-    const lfm_layer *L = &mtp->layer[0];
+    const xellm_layer *L = &mtp->layer[0];
     const int kv_l = mtp->kv_head[0], d_l = mtp->head_dim[0];
     const int hd_l = mtp->n_head * d_l, kvd_l = kv_l * d_l;
     float *b0 = e->scratch_b[0], *b1 = e->scratch_b[1], *b2 = e->scratch_b[2], *b3 = e->scratch_b[3];
@@ -38,11 +38,11 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
 
     for (int off = 0; off < n; off += e->max_batch) {
         int cn = n - off < e->max_batch ? n - off : e->max_batch;
-        lfm_fwd_ctx mf = { 0 };
+        xellm_fwd_ctx mf = { 0 };
         mf.engine = e; mf.session = s; mf.model = m; mf.cfg = &mc; mf.n_tok = cn; mf.pos0 = pos0 + off;
         mf.layer_w = L; mf.layer = 0;
         mf.kc_override = s->mtp_kc; mf.vc_override = s->mtp_vc; mf.kv_cap_override = s->mtp_cap;
-        mf.kv_override_fmt_set = 1; mf.kv_override_fmt = (s->mtp_kv_eb == 4) ? LFM_KV_FMT_F32 : LFM_KV_FMT_F16;
+        mf.kv_override_fmt_set = 1; mf.kv_override_fmt = (s->mtp_kv_eb == 4) ? XELLM_KV_FMT_F32 : XELLM_KV_FMT_F16;
         mf.ifreq_override = s->mtp_inv_freq;
         mf.no_had = (L->q.had_block == 0);
 
@@ -92,21 +92,21 @@ int mtp_run_qwen35(lfm_session *s, const int32_t *tok, const float *h_prev, int 
                 mf.head_qm = &m->output_qm;
                 mf.head_type = m->output_type;
                 mf.head_norm = mtp->shared_head_norm;
-                double head_start = e->prof_on ? lfm_prof_now() : 0;
+                double head_start = e->prof_on ? xellm_prof_now() : 0;
                 ops_head(&mf, logits);
-                if (e->prof_on) e->mtp_prof.qwen_head += lfm_prof_now() - head_start;
+                if (e->prof_on) e->mtp_prof.qwen_head += xellm_prof_now() - head_start;
             }
         }
     }
-    if (e->prof_on) { e->mtp_prof.qwen_total += lfm_prof_now() - prof_start; if (n <= 16) e->mtp_prof.qwen_batch[n]++; }
+    if (e->prof_on) { e->mtp_prof.qwen_total += xellm_prof_now() - prof_start; if (n <= 16) e->mtp_prof.qwen_batch[n]++; }
     return 0;
 }
 
-int lfm_forward_qwen_image(lfm_session *s, const float *embd, int width, int height) {
+int xellm_forward_qwen_image(xellm_session *s, const float *embd, int width, int height) {
     if (!s || !embd || s->image_width || width <= 0 || height <= 0 ||
         width > (s->ctx - s->pos) / height)
         return -1;
-    const lfm_config *c = &s->engine->model->cfg;
+    const xellm_config *c = &s->engine->model->cfg;
     const int32_t *sections = c->mrope_sections;
     if (c->arch != ARCH_QWEN35 || c->rope_dim <= 0 || sections[0] <= 0 ||
         sections[1] <= 0 || sections[2] <= 0 || sections[3] != 0 ||
@@ -115,7 +115,7 @@ int lfm_forward_qwen_image(lfm_session *s, const float *embd, int width, int hei
     s->image_start = s->pos;
     s->image_width = width;
     s->image_height = height;
-    int rc = lfm_forward_embd(s, embd, width * height, NULL);
+    int rc = xellm_forward_embd(s, embd, width * height, NULL);
     if (rc && s->pos == s->image_start)
         s->image_width = s->image_height = 0;
     return rc;

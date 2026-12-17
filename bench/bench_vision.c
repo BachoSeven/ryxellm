@@ -19,8 +19,8 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-static lfm_image make_synth_image(int size) {
-    lfm_image im = { .width = size, .height = size, .rgb = NULL };
+static xellm_image make_synth_image(int size) {
+    xellm_image im = { .width = size, .height = size, .rgb = NULL };
     im.rgb = malloc((size_t)size * (size_t)size * 3);
     if (!im.rgb) return im;
     for (int y = 0; y < size; y++) {
@@ -38,8 +38,8 @@ static lfm_image make_synth_image(int size) {
     return im;
 }
 
-static lfm_vision *open_mode(const char *path, int is_qwen, int nthreads) {
-    return is_qwen ? lfm_vision_open_qwen(path, nthreads) : lfm_vision_open(path, nthreads);
+static xellm_vision *open_mode(const char *path, int is_qwen, int nthreads) {
+    return is_qwen ? xellm_vision_open_qwen(path, nthreads) : xellm_vision_open(path, nthreads);
 }
 
 int main(int argc, char **argv) {
@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
     int nthreads = (argc >= 6) ? atoi(argv[5]) : (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (nthreads < 1) nthreads = 4;
 
-    lfm_image im = make_synth_image(size);
+    xellm_image im = make_synth_image(size);
     if (!im.rgb) {
         fprintf(stderr, "error: OOM allocating %dx%d image\n", size, size);
         return 1;
@@ -73,83 +73,83 @@ int main(int argc, char **argv) {
     double *cpu_times = malloc((size_t)reps * sizeof(double));
     double *gpu_times = malloc((size_t)reps * sizeof(double));
     if (!cpu_times || !gpu_times) {
-        free(cpu_times); free(gpu_times); lfm_image_free(&im);
+        free(cpu_times); free(gpu_times); xellm_image_free(&im);
         return 1;
     }
 
     /* 1. CPU reference */
-    setenv("LFMX_VISION_GPU", "0", 1);
+    setenv("XELLM_VISION_GPU", "0", 1);
     double t0 = now_ms();
-    lfm_vision *v_cpu = open_mode(path, is_qwen, nthreads);
+    xellm_vision *v_cpu = open_mode(path, is_qwen, nthreads);
     double open_cpu_ms = now_ms() - t0;
     if (!v_cpu) {
         fprintf(stderr, "error: failed to open %s (CPU)\n", path);
-        free(cpu_times); free(gpu_times); lfm_image_free(&im);
+        free(cpu_times); free(gpu_times); xellm_image_free(&im);
         return 1;
     }
-    lfm_vision_set_max_size(v_cpu, size);
+    xellm_vision_set_max_size(v_cpu, size);
 
     float *ref_embd = NULL;
     int ref_nv = 0, ref_gw = 0, ref_gh = 0;
-    if (lfm_vision_encode(v_cpu, &im, &ref_embd, &ref_nv, &ref_gw, &ref_gh) != 0) {
+    if (xellm_vision_encode(v_cpu, &im, &ref_embd, &ref_nv, &ref_gw, &ref_gh) != 0) {
         fprintf(stderr, "error: CPU encode warmup failed\n");
-        lfm_vision_close(v_cpu); free(cpu_times); free(gpu_times); lfm_image_free(&im);
+        xellm_vision_close(v_cpu); free(cpu_times); free(gpu_times); xellm_image_free(&im);
         return 1;
     }
     for (int r = 0; r < reps; r++) {
         float *tmp = NULL; int nv = 0, gw = 0, gh = 0;
         double ts = now_ms();
-        int rc = lfm_vision_encode(v_cpu, &im, &tmp, &nv, &gw, &gh);
+        int rc = xellm_vision_encode(v_cpu, &im, &tmp, &nv, &gw, &gh);
         cpu_times[r] = now_ms() - ts;
         free(tmp);
         if (rc != 0) {
             fprintf(stderr, "error: CPU encode rep %d failed\n", r);
-            free(ref_embd); lfm_vision_close(v_cpu); free(cpu_times); free(gpu_times); lfm_image_free(&im);
+            free(ref_embd); xellm_vision_close(v_cpu); free(cpu_times); free(gpu_times); xellm_image_free(&im);
             return 1;
         }
     }
-    int proj_dim = lfm_vision_proj_dim(v_cpu);
-    lfm_vision_close(v_cpu);
+    int proj_dim = xellm_vision_proj_dim(v_cpu);
+    xellm_vision_close(v_cpu);
 
     /* 2. GPU run */
-    setenv("LFMX_VISION_GPU", "1", 1);
+    setenv("XELLM_VISION_GPU", "1", 1);
     t0 = now_ms();
-    lfm_vision *v_gpu = open_mode(path, is_qwen, nthreads);
+    xellm_vision *v_gpu = open_mode(path, is_qwen, nthreads);
     double open_gpu_ms = now_ms() - t0;
     if (!v_gpu) {
         fprintf(stderr, "error: failed to open %s (GPU)\n", path);
-        free(ref_embd); free(cpu_times); free(gpu_times); lfm_image_free(&im);
+        free(ref_embd); free(cpu_times); free(gpu_times); xellm_image_free(&im);
         return 1;
     }
-    lfm_vision_set_max_size(v_gpu, size);
+    xellm_vision_set_max_size(v_gpu, size);
 
     float *gpu_embd = NULL;
     int gpu_nv = 0, gpu_gw = 0, gpu_gh = 0;
     double tw = now_ms();
-    if (lfm_vision_encode(v_gpu, &im, &gpu_embd, &gpu_nv, &gpu_gw, &gpu_gh) != 0) {
+    if (xellm_vision_encode(v_gpu, &im, &gpu_embd, &gpu_nv, &gpu_gw, &gpu_gh) != 0) {
         fprintf(stderr, "error: GPU encode warmup failed\n");
-        free(ref_embd); lfm_vision_close(v_gpu); free(cpu_times); free(gpu_times); lfm_image_free(&im);
+        free(ref_embd); xellm_vision_close(v_gpu); free(cpu_times); free(gpu_times); xellm_image_free(&im);
         return 1;
     }
     double gpu_warmup_ms = now_ms() - tw;
     for (int r = 0; r < reps; r++) {
         float *tmp = NULL; int nv = 0, gw = 0, gh = 0;
         double ts = now_ms();
-        int rc = lfm_vision_encode(v_gpu, &im, &tmp, &nv, &gw, &gh);
+        int rc = xellm_vision_encode(v_gpu, &im, &tmp, &nv, &gw, &gh);
         gpu_times[r] = now_ms() - ts;
         free(tmp);
         if (rc != 0) {
             fprintf(stderr, "error: GPU encode rep %d failed\n", r);
-            free(gpu_embd); free(ref_embd); lfm_vision_close(v_gpu); free(cpu_times); free(gpu_times); lfm_image_free(&im);
+            free(gpu_embd); free(ref_embd); xellm_vision_close(v_gpu); free(cpu_times); free(gpu_times); xellm_image_free(&im);
             return 1;
         }
     }
-    lfm_vision_close(v_gpu);
+    xellm_vision_close(v_gpu);
 
     if (gpu_nv != ref_nv || gpu_gw != ref_gw || gpu_gh != ref_gh) {
         fprintf(stderr, "error: shape mismatch CPU (%d, %dx%d) vs GPU (%d, %dx%d)\n",
                 ref_nv, ref_gw, ref_gh, gpu_nv, gpu_gw, gpu_gh);
-        free(gpu_embd); free(ref_embd); free(cpu_times); free(gpu_times); lfm_image_free(&im);
+        free(gpu_embd); free(ref_embd); free(cpu_times); free(gpu_times); xellm_image_free(&im);
         return 1;
     }
 
@@ -185,6 +185,6 @@ int main(int argc, char **argv) {
     free(ref_embd);
     free(cpu_times);
     free(gpu_times);
-    lfm_image_free(&im);
+    xellm_image_free(&im);
     return non_finite > 0 ? 1 : 0;
 }

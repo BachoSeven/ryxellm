@@ -7,21 +7,21 @@
 #endif
 
 /* Optimal 16-level (4-bit) Gaussian Lloyd-Max codebook for N(0, 1). */
-const float lfm_tq4_centroids[16] = {
+const float xellm_tq4_centroids[16] = {
     -2.73316633f, -2.06967329f, -1.61873319f, -1.25688789f,
     -0.94292430f, -0.65724577f, -0.38839055f, -0.12852205f,
      0.12852205f,  0.38839055f,  0.65724577f,  0.94292430f,
      1.25688789f,  1.61873319f,  2.06967329f,  2.73316633f
 };
 
-const float lfm_tq4_bounds[15] = {
+const float xellm_tq4_bounds[15] = {
     -2.40141981f, -1.84420324f, -1.43781054f, -1.09990609f,
     -0.80008503f, -0.52281816f, -0.25845630f,  0.00000000f,
      0.25845630f,  0.52281816f,  0.80008503f,  1.09990609f,
      1.43781054f,  1.84420324f,  2.40141981f
 };
 
-const uint16_t lfm_tq4_centroids_f16[16] = {
+const uint16_t xellm_tq4_centroids_f16[16] = {
     0xc177, 0xc024, 0xbe7a, 0xbd07, 0xbb8b, 0xb942, 0xb637, 0xb01d,
     0x301d, 0x3637, 0x3942, 0x3b8b, 0x3d07, 0x3e7a, 0x4024, 0x4177
 };
@@ -45,7 +45,7 @@ static inline uint32_t splitmix32(uint64_t x) {
     return (uint32_t)(x ^ (x >> 31));
 }
 
-void lfm_tq4_apply_signs(float *vec, int layer, int kv_head, int dim) {
+void xellm_tq4_apply_signs(float *vec, int layer, int kv_head, int dim) {
     uint64_t seed = ((uint64_t)(uint32_t)layer << 32) | (uint64_t)(uint32_t)kv_head;
     uint32_t *bits = (uint32_t *)vec;
     for (int i = 0; i < dim; i += 32) {
@@ -57,7 +57,7 @@ void lfm_tq4_apply_signs(float *vec, int layer, int kv_head, int dim) {
     }
 }
 
-void lfm_tq4_fwht(float *vec, int dim) {
+void xellm_tq4_fwht(float *vec, int dim) {
     if (dim <= 1) return;
 #if defined(__AVX2__)
     /* Butterfly stages h = 1, 2, 4 within 8-float YMM registers for dim >= 8. */
@@ -115,30 +115,30 @@ void lfm_tq4_fwht(float *vec, int dim) {
     for (int i = 0; i < dim; i++) vec[i] *= inv_sqrt;
 }
 
-void lfm_tq4_transform_q(float *q, int layer, int kv_head, int dim) {
-    lfm_tq4_apply_signs(q, layer, kv_head, dim);
-    lfm_tq4_fwht(q, dim);
+void xellm_tq4_transform_q(float *q, int layer, int kv_head, int dim) {
+    xellm_tq4_apply_signs(q, layer, kv_head, dim);
+    xellm_tq4_fwht(q, dim);
 }
 
-void lfm_tq4_untransform_o(float *out, int layer, int kv_head, int dim) {
-    lfm_tq4_fwht(out, dim);
-    lfm_tq4_apply_signs(out, layer, kv_head, dim);
+void xellm_tq4_untransform_o(float *out, int layer, int kv_head, int dim) {
+    xellm_tq4_fwht(out, dim);
+    xellm_tq4_apply_signs(out, layer, kv_head, dim);
 }
 
 static inline uint8_t quantize_scalar_lloyd_max(float z) {
     int idx = 0;
-    if (z >= lfm_tq4_bounds[7])  idx += 8;
-    if (z >= lfm_tq4_bounds[idx + 3]) idx += 4;
-    if (z >= lfm_tq4_bounds[idx + 1]) idx += 2;
-    if (z >= lfm_tq4_bounds[idx])     idx += 1;
+    if (z >= xellm_tq4_bounds[7])  idx += 8;
+    if (z >= xellm_tq4_bounds[idx + 3]) idx += 4;
+    if (z >= xellm_tq4_bounds[idx + 1]) idx += 2;
+    if (z >= xellm_tq4_bounds[idx])     idx += 1;
     return (uint8_t)idx;
 }
 
-void lfm_tq4_pack_head(const float *src, void *dst, int layer, int kv_head, int dim) {
+void xellm_tq4_pack_head(const float *src, void *dst, int layer, int kv_head, int dim) {
     float buf[512];
     memcpy(buf, src, (size_t)dim * sizeof(float));
-    lfm_tq4_apply_signs(buf, layer, kv_head, dim);
-    lfm_tq4_fwht(buf, dim);
+    xellm_tq4_apply_signs(buf, layer, kv_head, dim);
+    xellm_tq4_fwht(buf, dim);
 
     float sum_sq = 0.0f;
 #if defined(__AVX2__)
@@ -163,7 +163,7 @@ void lfm_tq4_pack_head(const float *src, void *dst, int layer, int kv_head, int 
     float scale_val = lf_f16_to_f32(scale_f16);
     uint8_t *out = (uint8_t *)dst;
     if (scale_val == 0.0f) {
-        memset(out, 0, LFM_TQ4_HEAD_BYTES(dim));
+        memset(out, 0, XELLM_TQ4_HEAD_BYTES(dim));
         return;
     }
 
@@ -181,7 +181,7 @@ void lfm_tq4_pack_head(const float *src, void *dst, int layer, int kv_head, int 
     memcpy(out + (dim >> 1), &scale_f16, sizeof(scale_f16));
 }
 
-void lfm_tq4_unpack_had(const void *src, float *dst, int dim) {
+void xellm_tq4_unpack_had(const void *src, float *dst, int dim) {
     const uint8_t *p = (const uint8_t *)src;
     uint16_t scale_f16;
     memcpy(&scale_f16, p + (dim >> 1), sizeof(scale_f16));
@@ -220,17 +220,17 @@ void lfm_tq4_unpack_had(const void *src, float *dst, int dim) {
         const uint8_t *blk = p + (b >> 1);
         for (int j = 0; j < 16; j++) {
             uint8_t byte = blk[j];
-            dst[b + j]      = lfm_tq4_centroids[byte & 0x0Fu] * scale;
-            dst[b + 16 + j] = lfm_tq4_centroids[byte >> 4]    * scale;
+            dst[b + j]      = xellm_tq4_centroids[byte & 0x0Fu] * scale;
+            dst[b + 16 + j] = xellm_tq4_centroids[byte >> 4]    * scale;
         }
     }
 #endif
 }
 
-void lfm_tq4_unpack_head(const void *src, float *dst, int layer, int kv_head, int dim) {
-    lfm_tq4_unpack_had(src, dst, dim);
-    lfm_tq4_fwht(dst, dim);
-    lfm_tq4_apply_signs(dst, layer, kv_head, dim);
+void xellm_tq4_unpack_head(const void *src, float *dst, int layer, int kv_head, int dim) {
+    xellm_tq4_unpack_had(src, dst, dim);
+    xellm_tq4_fwht(dst, dim);
+    xellm_tq4_apply_signs(dst, layer, kv_head, dim);
 }
 
 #if defined(__AVX2__)
@@ -244,7 +244,7 @@ static inline __m128 tq4_hsum4_256(__m256 s0, __m256 s1, __m256 s2, __m256 s3) {
 }
 #endif
 
-void lfm_tq4_dot_k_4q(const float *q0, const float *q1, const float *q2, const float *q3, int nh,
+void xellm_tq4_dot_k_4q(const float *q0, const float *q1, const float *q2, const float *q3, int nh,
                       const void *k0_tq4, const void *k1_tq4, int dim, float attn_scale,
                       float out0[4], float out1[4]) {
     const uint8_t *p0 = (const uint8_t *)k0_tq4;
@@ -319,8 +319,8 @@ void lfm_tq4_dot_k_4q(const float *q0, const float *q1, const float *q2, const f
     _mm_storeu_ps(out1, vs1);
 #else
     float buf0[512], buf1[512];
-    lfm_tq4_unpack_had(k0_tq4, buf0, dim);
-    lfm_tq4_unpack_had(k1_tq4, buf1, dim);
+    xellm_tq4_unpack_had(k0_tq4, buf0, dim);
+    xellm_tq4_unpack_had(k1_tq4, buf1, dim);
     const float *qs[4] = { q0, q1, q2, q3 };
     for (int r = 0; r < nh; r++) {
         float s0 = 0.0f, s1 = 0.0f;
@@ -335,7 +335,7 @@ void lfm_tq4_dot_k_4q(const float *q0, const float *q1, const float *q2, const f
 #endif
 }
 
-void lfm_tq4_dot_k_1q(const float *q0, const float *q1, const float *q2, const float *q3, int nh,
+void xellm_tq4_dot_k_1q(const float *q0, const float *q1, const float *q2, const float *q3, int nh,
                       const void *k_tq4, int dim, float attn_scale, float out[4]) {
     const uint8_t *p = (const uint8_t *)k_tq4;
     uint16_t s_f16;
@@ -374,7 +374,7 @@ void lfm_tq4_dot_k_1q(const float *q0, const float *q1, const float *q2, const f
     _mm_storeu_ps(out, vs);
 #else
     float buf[512];
-    lfm_tq4_unpack_had(k_tq4, buf, dim);
+    xellm_tq4_unpack_had(k_tq4, buf, dim);
     const float *qs[4] = { q0, q1, q2, q3 };
     for (int r = 0; r < nh; r++) {
         float s = 0.0f;
@@ -385,7 +385,7 @@ void lfm_tq4_dot_k_1q(const float *q0, const float *q1, const float *q2, const f
 #endif
 }
 
-void lfm_tq4_accum_v(const void *v_tq4, float weight, float *acc, int dim) {
+void xellm_tq4_accum_v(const void *v_tq4, float weight, float *acc, int dim) {
     const uint8_t *p = (const uint8_t *)v_tq4;
     uint16_t s_f16;
     memcpy(&s_f16, p + (dim >> 1), sizeof(s_f16));
@@ -416,7 +416,7 @@ void lfm_tq4_accum_v(const void *v_tq4, float weight, float *acc, int dim) {
     }
 #else
     float buf[512];
-    lfm_tq4_unpack_had(v_tq4, buf, dim);
+    xellm_tq4_unpack_had(v_tq4, buf, dim);
     for (int d = 0; d < dim; d++) acc[d] += weight * buf[d];
 #endif
 }

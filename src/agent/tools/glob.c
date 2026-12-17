@@ -155,7 +155,7 @@ static void recursive_walk(const char *dir_path, const char *pattern, glob_walk_
     closedir(d);
 }
 
-int exec_glob_files(const lfm_tools_ctx *tctx, const tool_call *call, char *out, size_t cap) {
+int exec_glob_files(const xellm_tools_ctx *tctx, const tool_call *call, char *out, size_t cap) {
     (void)tctx;
     const char *pattern = tool_get_param(call, "pattern", "");
     if (!pattern || !*pattern) {

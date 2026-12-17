@@ -1,6 +1,6 @@
 /* Shared SIMD math, quantization, and RMSNorm inline helpers for core & model ops. */
-#ifndef LFMX_OPS_SIMD_H
-#define LFMX_OPS_SIMD_H
+#ifndef XELLM_OPS_SIMD_H
+#define XELLM_OPS_SIMD_H
 
 #include "engine_int.h"
 #include <math.h>
@@ -9,7 +9,7 @@
 #include <immintrin.h>
 #endif
 
-static inline double lfm_prof_now(void) {
+static inline double xellm_prof_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
@@ -159,14 +159,14 @@ static inline float gelu_tanh(float v) {
     return 0.5f * v * (1.0f + t);
 }
 
-static inline int gpu_pipeline_active(lfm_fwd_ctx *f) {
+static inline int gpu_pipeline_active(xellm_fwd_ctx *f) {
     if (f->session && f->session->image_width) return 0;
-    lfm_engine *e = f->engine;
-    const lfm_config *c = f->cfg;
+    xellm_engine *e = f->engine;
+    const xellm_config *c = f->cfg;
     if (c->arch == ARCH_QWEN4EXP || c->arch == ARCH_INKLING2 || c->arch == ARCH_INKLING2_LOOP)
         return 0;
-    return !fw_had_block(f) && !f->kc_override && !f->kv_readonly && lfm_engine_gpu_active(e) && !e->fp16 &&
-           (e->gpu_mode == 2 || f->n_tok >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= LFM_MAX_HEAD_DIM &&
+    return !fw_had_block(f) && !f->kc_override && !f->kv_readonly && xellm_engine_gpu_active(e) && !e->fp16 &&
+           (e->gpu_mode == 2 || f->n_tok >= e->gpu_min_n) && c->head_dim >= 128 && c->head_dim <= XELLM_MAX_HEAD_DIM &&
            e->gpu_mode >= 1;
 }
 

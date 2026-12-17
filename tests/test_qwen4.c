@@ -30,8 +30,8 @@ static void test_load_and_parity(int fp16_mode) {
     char err[256] = "";
     CHECK_MSG(synth_write_qwen4exp(path, 42, 2048, err, sizeof err) == 0, "%s", err);
 
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
     CHECK(m.cfg.arch == ARCH_QWEN4EXP);
     CHECK(m.cfg.n_layer == 4);
     CHECK(m.cfg.hc_count == 4);
@@ -40,30 +40,30 @@ static void test_load_and_parity(int fp16_mode) {
     CHECK(m.cfg.ple_n_heads == 8);
     CHECK(m.cfg.indexer_kpool == 4);
     CHECK(m.cfg.gdn_sigmoid_gate == 1);
-    CHECK(m.repack_exps_mode == LFM_REPACK_EXPS_OFF);
+    CHECK(m.repack_exps_mode == XELLM_REPACK_EXPS_OFF);
     CHECK(m.layer[1].ple_conv != NULL);
 
-    lfm_engine *e = lfm_engine_new(&m, 2, 16, 0);
+    xellm_engine *e = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e != NULL);
-    lfm_engine_set_gpu(e, 0);
-    lfm_engine_set_fp16(e, fp16_mode);
+    xellm_engine_set_gpu(e, 0);
+    xellm_engine_set_fp16(e, fp16_mode);
 
     const int V = m.cfg.n_vocab;
     const int32_t toks[8] = { 10, 25, 510, 42, 7, 99, 123, 5 }; /* includes ple_eos_id=510 */
 
     /* 1. Multi-token prefill (n=8) */
-    lfm_session *s_pp = lfm_session_new(e, 64);
+    xellm_session *s_pp = xellm_session_new(e, 64);
     CHECK(s_pp != NULL);
     float *logits_pp = malloc(sizeof(float) * 8 * (size_t)V);
-    CHECK(lfm_forward_spec(s_pp, toks, 8, logits_pp, NULL) == 0);
+    CHECK(xellm_forward_spec(s_pp, toks, 8, logits_pp, NULL) == 0);
     CHECK(all_finite(logits_pp, 8 * V));
 
     /* 2. 8x single-token decode */
-    lfm_session *s_tg = lfm_session_new(e, 64);
+    xellm_session *s_tg = xellm_session_new(e, 64);
     CHECK(s_tg != NULL);
     float *logits_tg = malloc(sizeof(float) * 8 * (size_t)V);
     for (int i = 0; i < 8; i++) {
-        CHECK(lfm_forward(s_tg, &toks[i], 1, logits_tg + (size_t)i * V) == 0);
+        CHECK(xellm_forward(s_tg, &toks[i], 1, logits_tg + (size_t)i * V) == 0);
     }
     CHECK(all_finite(logits_tg, 8 * V));
 
@@ -72,38 +72,38 @@ static void test_load_and_parity(int fp16_mode) {
     CHECK_MSG(diff < tol, "fp16=%d pp vs 8x tg max_diff=%g", fp16_mode, diff);
 
     /* 3. Speculative forward + rollback parity */
-    lfm_session_reset(s_tg);
+    xellm_session_reset(s_tg);
     const int32_t prefix[4] = { 10, 25, 510, 42 };
     const int32_t draft[4]  = { 7, 99, 123, 5 };
     const int32_t real_tail[3] = { 88, 17, 200 };
-    for (int i = 0; i < 4; i++) CHECK(lfm_forward(s_tg, &prefix[i], 1, logits_tg) == 0);
+    for (int i = 0; i < 4; i++) CHECK(xellm_forward(s_tg, &prefix[i], 1, logits_tg) == 0);
 
-    size_t cbytes = lfm_session_conv_bytes(s_tg);
+    size_t cbytes = xellm_session_conv_bytes(s_tg);
     CHECK(cbytes > 0);
     float *snaps = malloc(cbytes * 4);
     float *spec_logits = malloc(sizeof(float) * 4 * (size_t)V);
-    CHECK(lfm_forward_spec(s_tg, draft, 4, spec_logits, snaps) == 0);
+    CHECK(xellm_forward_spec(s_tg, draft, 4, spec_logits, snaps) == 0);
     CHECK(all_finite(spec_logits, 4 * V));
     /* Accept draft[0] (pos=5), rollback draft[1..3] */
-    lfm_session_rollback(s_tg, 5, snaps);
-    CHECK(lfm_session_pos(s_tg) == 5);
+    xellm_session_rollback(s_tg, 5, snaps);
+    CHECK(xellm_session_pos(s_tg) == 5);
     float *rb_logits = malloc(sizeof(float) * 3 * (size_t)V);
-    for (int i = 0; i < 3; i++) CHECK(lfm_forward(s_tg, &real_tail[i], 1, rb_logits + (size_t)i * V) == 0);
+    for (int i = 0; i < 3; i++) CHECK(xellm_forward(s_tg, &real_tail[i], 1, rb_logits + (size_t)i * V) == 0);
 
     /* Ground truth: 4 prefix + draft[0] + real_tail[0..2] */
-    lfm_session_reset(s_pp);
+    xellm_session_reset(s_pp);
     const int32_t gt_toks[8] = { 10, 25, 510, 42, 7, 88, 17, 200 };
     float *gt_logits = malloc(sizeof(float) * 3 * (size_t)V);
-    for (int i = 0; i < 5; i++) CHECK(lfm_forward(s_pp, &gt_toks[i], 1, gt_logits) == 0);
-    for (int i = 0; i < 3; i++) CHECK(lfm_forward(s_pp, &gt_toks[5 + i], 1, gt_logits + (size_t)i * V) == 0);
+    for (int i = 0; i < 5; i++) CHECK(xellm_forward(s_pp, &gt_toks[i], 1, gt_logits) == 0);
+    for (int i = 0; i < 3; i++) CHECK(xellm_forward(s_pp, &gt_toks[5 + i], 1, gt_logits + (size_t)i * V) == 0);
 
     float rb_diff = max_abs_diff(rb_logits, gt_logits, 3 * V);
     CHECK_MSG(rb_diff < tol, "fp16=%d rollback max_diff=%g", fp16_mode, rb_diff);
 
     free(logits_pp); free(logits_tg); free(snaps); free(spec_logits); free(rb_logits); free(gt_logits);
-    lfm_session_free(s_pp); lfm_session_free(s_tg);
-    lfm_engine_free(e);
-    lfm_model_close(&m);
+    xellm_session_free(s_pp); xellm_session_free(s_tg);
+    xellm_engine_free(e);
+    xellm_model_close(&m);
     remove(path);
 }
 
@@ -112,26 +112,26 @@ static void test_qsa_sparse(void) {
     char err[256] = "";
     CHECK_MSG(synth_write_qwen4exp(path, 77, 8, err, sizeof err) == 0, "%s", err);
 
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
     CHECK(m.cfg.indexer_top_k == 8);
 
-    lfm_engine *e = lfm_engine_new(&m, 2, 16, 0);
+    xellm_engine *e = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e != NULL);
-    lfm_engine_set_gpu(e, 0);
-    lfm_engine_set_fp16(e, 1);
+    xellm_engine_set_gpu(e, 0);
+    xellm_engine_set_fp16(e, 1);
 
     const int V = m.cfg.n_vocab;
     int32_t toks[20];
     for (int i = 0; i < 20; i++) toks[i] = (i * 13 + 3) % (V - 2);
 
-    lfm_session *s_pp = lfm_session_new(e, 64);
-    lfm_session *s_tg = lfm_session_new(e, 64);
+    xellm_session *s_pp = xellm_session_new(e, 64);
+    xellm_session *s_tg = xellm_session_new(e, 64);
     float *l_pp = malloc(sizeof(float) * 20 * (size_t)V);
     float *l_tg = malloc(sizeof(float) * 20 * (size_t)V);
 
-    CHECK(lfm_forward_spec(s_pp, toks, 20, l_pp, NULL) == 0);
-    for (int i = 0; i < 20; i++) CHECK(lfm_forward(s_tg, &toks[i], 1, l_tg + (size_t)i * V) == 0);
+    CHECK(xellm_forward_spec(s_pp, toks, 20, l_pp, NULL) == 0);
+    for (int i = 0; i < 20; i++) CHECK(xellm_forward(s_tg, &toks[i], 1, l_tg + (size_t)i * V) == 0);
     CHECK(all_finite(l_pp, 20 * V));
     CHECK(all_finite(l_tg, 20 * V));
 
@@ -139,9 +139,9 @@ static void test_qsa_sparse(void) {
     CHECK_MSG(diff < 1e-3f, "QSA sparse pp vs tg max_diff=%g", diff);
 
     free(l_pp); free(l_tg);
-    lfm_session_free(s_pp); lfm_session_free(s_tg);
-    lfm_engine_free(e);
-    lfm_model_close(&m);
+    xellm_session_free(s_pp); xellm_session_free(s_tg);
+    xellm_engine_free(e);
+    xellm_model_close(&m);
     remove(path);
 }
 
@@ -150,85 +150,85 @@ static void test_nextn_mtp(void) {
     char err[256] = "";
     CHECK_MSG(synth_write_qwen4exp(path, 123, 2048, err, sizeof err) == 0, "%s", err);
 
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
     CHECK(m.cfg.nextn_layer == 4);
-    CHECK_MSG(lfm_model_load_mtp(&m, NULL, err, sizeof err) == 0, "%s", err);
-    CHECK(m.mtp.kind == LFM_MTP_QWEN4EXP_NEXTN);
-    CHECK(lfm_mtp_default_draft(&m) == 1);
+    CHECK_MSG(xellm_model_load_mtp(&m, NULL, err, sizeof err) == 0, "%s", err);
+    CHECK(m.mtp.kind == XELLM_MTP_QWEN4EXP_NEXTN);
+    CHECK(xellm_mtp_default_draft(&m) == 1);
 
-    lfm_engine *e = lfm_engine_new(&m, 2, 16, 0);
+    xellm_engine *e = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e != NULL);
-    lfm_engine_set_gpu(e, 0);
-    lfm_engine_set_fp16(e, 0);
+    xellm_engine_set_gpu(e, 0);
+    xellm_engine_set_fp16(e, 0);
 
     const int V = m.cfg.n_vocab;
-    lfm_session *s = lfm_session_new(e, 64);
-    lfm_session *s_ref = lfm_session_new(e, 64);
+    xellm_session *s = xellm_session_new(e, 64);
+    xellm_session *s_ref = xellm_session_new(e, 64);
     CHECK(s && s_ref);
-    lfm_session_set_mtp(s, 1);
-    lfm_session_set_mtp(s_ref, 1);
-    CHECK(lfm_session_has_mtp(s) == 1);
+    xellm_session_set_mtp(s, 1);
+    xellm_session_set_mtp(s_ref, 1);
+    CHECK(xellm_session_has_mtp(s) == 1);
 
     const int32_t prompt[4] = { 10, 25, 42, 7 };
     float *logits = malloc(sizeof(float) * (size_t)V);
     float *ref_logits = malloc(sizeof(float) * (size_t)V);
-    CHECK(lfm_forward(s, prompt, 4, logits) == 0);
+    CHECK(xellm_forward(s, prompt, 4, logits) == 0);
     CHECK(all_finite(logits, V));
 
     /* Draft 2 tokens with NextN */
     int32_t draft1[2] = { -1, -1 };
-    int nd1 = lfm_mtp_draft(s, prompt[3], 2, -1.0f, draft1);
+    int nd1 = xellm_mtp_draft(s, prompt[3], 2, -1.0f, draft1);
     CHECK(nd1 == 2);
     CHECK(draft1[0] >= 0 && draft1[0] < V);
     CHECK(draft1[1] >= 0 && draft1[1] < V);
 
     /* Save checkpoint before speculative verify */
-    lfm_ckpt *ck = lfm_ckpt_save(s);
+    xellm_ckpt *ck = xellm_ckpt_save(s);
     CHECK(ck != NULL);
 
     /* Speculative verify: [last_tok=99, draft1[0], draft1[1]] */
     int32_t cand[3] = { 99, draft1[0], draft1[1] };
-    size_t cbytes = lfm_session_conv_bytes(s);
+    size_t cbytes = xellm_session_conv_bytes(s);
     float *snaps = malloc(cbytes * 3);
     float *spec_logits = malloc(sizeof(float) * 3 * (size_t)V);
-    CHECK(lfm_forward_spec(s, cand, 3, spec_logits, snaps) == 0);
+    CHECK(xellm_forward_spec(s, cand, 3, spec_logits, snaps) == 0);
     CHECK(all_finite(spec_logits, 3 * V));
 
     /* Accept 2 tokens (99, draft1[0]), rollback token 2 (draft1[1]) */
-    lfm_session_rollback(s, 6, snaps + (cbytes / sizeof(float)));
-    lfm_mtp_on_accept(s, cand, 2);
-    CHECK(lfm_session_pos(s) == 6);
+    xellm_session_rollback(s, 6, snaps + (cbytes / sizeof(float)));
+    xellm_mtp_on_accept(s, cand, 2);
+    CHECK(xellm_session_pos(s) == 6);
 
     /* Draft again after accept + rollback */
     int32_t draft2[2] = { -1, -1 };
-    int nd2 = lfm_mtp_draft(s, cand[1], 2, -1.0f, draft2);
+    int nd2 = xellm_mtp_draft(s, cand[1], 2, -1.0f, draft2);
     CHECK(nd2 == 2);
     CHECK(draft2[0] >= 0 && draft2[0] < V);
 
     /* Compare against clean forward of [prompt[0..3], 99, draft1[0]] */
     const int32_t full_seq[6] = { 10, 25, 42, 7, 99, draft1[0] };
-    CHECK(lfm_forward(s_ref, full_seq, 6, ref_logits) == 0);
+    CHECK(xellm_forward(s_ref, full_seq, 6, ref_logits) == 0);
     int32_t draft_ref[2] = { -1, -1 };
-    CHECK(lfm_mtp_draft(s_ref, full_seq[5], 2, -1.0f, draft_ref) == 2);
+    CHECK(xellm_mtp_draft(s_ref, full_seq[5], 2, -1.0f, draft_ref) == 2);
     CHECK_MSG(draft2[0] == draft_ref[0] && draft2[1] == draft_ref[1],
               "MTP draft mismatch after accept+rollback: (%d,%d) vs (%d,%d)",
               draft2[0], draft2[1], draft_ref[0], draft_ref[1]);
 
     /* Verify checkpoint restore parity */
-    CHECK(lfm_ckpt_restore(s, ck) == 0);
-    CHECK(lfm_session_pos(s) == 4);
+    CHECK(xellm_ckpt_restore(s, ck) == 0);
+    CHECK(xellm_session_pos(s) == 4);
     int32_t draft_ck[2] = { -1, -1 };
-    CHECK(lfm_mtp_draft(s, prompt[3], 2, -1.0f, draft_ck) == 2);
+    CHECK(xellm_mtp_draft(s, prompt[3], 2, -1.0f, draft_ck) == 2);
     CHECK_MSG(draft_ck[0] == draft1[0] && draft_ck[1] == draft1[1],
               "MTP draft mismatch after ckpt restore: (%d,%d) vs (%d,%d)",
               draft_ck[0], draft_ck[1], draft1[0], draft1[1]);
 
-    lfm_ckpt_free(ck);
+    xellm_ckpt_free(ck);
     free(logits); free(ref_logits); free(snaps); free(spec_logits);
-    lfm_session_free(s); lfm_session_free(s_ref);
-    lfm_engine_free(e);
-    lfm_model_close(&m);
+    xellm_session_free(s); xellm_session_free(s_ref);
+    xellm_engine_free(e);
+    xellm_model_close(&m);
     remove(path);
 }
 
@@ -236,13 +236,13 @@ static void test_shared_expert_fusion(void) {
     const char *path = "/tmp/test_qwen4_shared_fusion.gguf";
     char err[256] = "";
     CHECK_MSG(synth_write_qwen4exp(path, 98, 2048, err, sizeof err) == 0, "%s", err);
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
-    lfm_engine *e = lfm_engine_new(&m, 2, 16, 0);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    xellm_engine *e = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e);
-    lfm_engine_set_gpu(e, 0);
-    lfm_engine_set_fp16(e, 0);
-    lfm_session *base = lfm_session_new(e, 16), *fused = lfm_session_new(e, 16);
+    xellm_engine_set_gpu(e, 0);
+    xellm_engine_set_fp16(e, 0);
+    xellm_session *base = xellm_session_new(e, 16), *fused = xellm_session_new(e, 16);
     CHECK(base && fused);
     const int vocab = m.cfg.n_vocab;
     float *want = malloc((size_t)vocab * sizeof(float));
@@ -250,25 +250,25 @@ static void test_shared_expert_fusion(void) {
     CHECK(want && got);
     const int32_t tokens[] = { 10, 25, 510, 42 };
     for (int i = 0; i < 4; i++) {
-        CHECK(unsetenv("LFMX_QWEN4_SHARED_FUSION") == 0);
-        CHECK(lfm_forward(base, &tokens[i], 1, want) == 0);
-        CHECK(setenv("LFMX_QWEN4_SHARED_FUSION", "1", 1) == 0);
-        CHECK(lfm_forward(fused, &tokens[i], 1, got) == 0);
+        CHECK(unsetenv("XELLM_QWEN4_SHARED_FUSION") == 0);
+        CHECK(xellm_forward(base, &tokens[i], 1, want) == 0);
+        CHECK(setenv("XELLM_QWEN4_SHARED_FUSION", "1", 1) == 0);
+        CHECK(xellm_forward(fused, &tokens[i], 1, got) == 0);
         CHECK_MSG(memcmp(want, got, (size_t)vocab * sizeof(float)) == 0,
                   "shared expert fusion step %d max_diff=%g", i, max_abs_diff(want, got, vocab));
     }
-    CHECK(unsetenv("LFMX_QWEN4_SHARED_FUSION") == 0);
+    CHECK(unsetenv("XELLM_QWEN4_SHARED_FUSION") == 0);
     free(want);
     free(got);
-    lfm_session_free(base);
-    lfm_session_free(fused);
-    lfm_engine_free(e);
-    lfm_model_close(&m);
+    xellm_session_free(base);
+    xellm_session_free(fused);
+    xellm_engine_free(e);
+    xellm_model_close(&m);
     remove(path);
 }
 
 static void test_gpu_parity(void) {
-    if (!lfm_gpu_available()) {
+    if (!xellm_gpu_available()) {
         printf("  [skip] test_gpu_parity (no Level Zero GPU)\n");
         return;
     }
@@ -276,17 +276,17 @@ static void test_gpu_parity(void) {
     char err[256] = "";
     CHECK_MSG(synth_write_qwen4exp(path, 99, 2048, err, sizeof err) == 0, "%s", err);
 
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
 
-    lfm_engine *e_cpu = lfm_engine_new(&m, 2, 16, 0);
-    lfm_engine *e_gpu = lfm_engine_new(&m, 2, 16, 0);
+    xellm_engine *e_cpu = xellm_engine_new(&m, 2, 16, 0);
+    xellm_engine *e_gpu = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e_cpu && e_gpu);
-    lfm_engine_set_gpu(e_cpu, 0);
-    lfm_engine_set_fp16(e_cpu, 0);
-    lfm_engine_set_gpu(e_gpu, 1);
-    lfm_engine_set_gpu_min_n(e_gpu, 48);
-    lfm_engine_set_fp16(e_gpu, 0);
+    xellm_engine_set_gpu(e_cpu, 0);
+    xellm_engine_set_fp16(e_cpu, 0);
+    xellm_engine_set_gpu(e_gpu, 1);
+    xellm_engine_set_gpu_min_n(e_gpu, 48);
+    xellm_engine_set_fp16(e_gpu, 0);
 
     const int V = m.cfg.n_vocab;
     const int32_t toks[8] = { 10, 25, 510, 42, 7, 99, 123, 5 };
@@ -295,20 +295,20 @@ static void test_gpu_parity(void) {
      * output must also match, so a silent CPU fallback fails this test. */
     const char *variants[] = { "packed", "compact", "two-rows" };
     for (int variant = 0; variant < 3; variant++) {
-        CHECK(setenv("LFMX_QWEN4_HEAD_VARIANT", variants[variant], 1) == 0);
-        lfm_engine *head_engine = lfm_engine_new(&m, 2, 16, 0);
+        CHECK(setenv("XELLM_QWEN4_HEAD_VARIANT", variants[variant], 1) == 0);
+        xellm_engine *head_engine = xellm_engine_new(&m, 2, 16, 0);
         CHECK(head_engine);
-        lfm_engine_set_gpu(head_engine, 1);
-        lfm_engine_set_gpu_min_n(head_engine, 48);
-        lfm_engine_set_fp16(head_engine, 0);
-        lfm_engine_set_gpu_head(head_engine, 1);
-        lfm_session *sc_head = lfm_session_new(e_cpu, 64);
-        lfm_session *sg_head = lfm_session_new(head_engine, 64);
+        xellm_engine_set_gpu(head_engine, 1);
+        xellm_engine_set_gpu_min_n(head_engine, 48);
+        xellm_engine_set_fp16(head_engine, 0);
+        xellm_engine_set_gpu_head(head_engine, 1);
+        xellm_session *sc_head = xellm_session_new(e_cpu, 64);
+        xellm_session *sg_head = xellm_session_new(head_engine, 64);
         float *lc_head = malloc((size_t)V * sizeof(float));
         float *lg_head = malloc((size_t)V * sizeof(float));
         for (int i = 0; i < 4; i++) {
-            CHECK(lfm_forward(sc_head, &toks[i], 1, lc_head) == 0);
-            CHECK(lfm_forward(sg_head, &toks[i], 1, lg_head) == 0);
+            CHECK(xellm_forward(sc_head, &toks[i], 1, lc_head) == 0);
+            CHECK(xellm_forward(sg_head, &toks[i], 1, lg_head) == 0);
             CHECK(head_engine->head_logits_is_gpu && head_engine->head_logits_cap == (size_t)V &&
                   memcmp(head_engine->head_logits, lg_head, (size_t)V * sizeof(float)) == 0);
             CHECK_MSG(max_abs_diff(lc_head, lg_head, V) < 1e-6f,
@@ -317,28 +317,28 @@ static void test_gpu_parity(void) {
         }
         free(lc_head);
         free(lg_head);
-        lfm_session_free(sc_head);
-        lfm_session_free(sg_head);
-        lfm_engine_free(head_engine);
+        xellm_session_free(sc_head);
+        xellm_session_free(sg_head);
+        xellm_engine_free(head_engine);
     }
-    CHECK(unsetenv("LFMX_QWEN4_HEAD_VARIANT") == 0);
+    CHECK(unsetenv("XELLM_QWEN4_HEAD_VARIANT") == 0);
 
     /* 0b. GPU TG n=1 MoE GEMV parity against CPU */
     {
-        lfm_engine *tg_engine = lfm_engine_new(&m, 2, 16, 0);
+        xellm_engine *tg_engine = xellm_engine_new(&m, 2, 16, 0);
         CHECK(tg_engine);
-        lfm_engine_set_gpu(tg_engine, 1);
-        lfm_engine_set_gpu_min_n(tg_engine, 48);
-        lfm_engine_set_fp16(tg_engine, 0);
-        lfm_engine_set_gpu_tg(tg_engine, 1);
-        lfm_session *sc_tg0 = lfm_session_new(e_cpu, 64);
-        lfm_session *sg_tg0 = lfm_session_new(tg_engine, 64);
+        xellm_engine_set_gpu(tg_engine, 1);
+        xellm_engine_set_gpu_min_n(tg_engine, 48);
+        xellm_engine_set_fp16(tg_engine, 0);
+        xellm_engine_set_gpu_tg(tg_engine, 1);
+        xellm_session *sc_tg0 = xellm_session_new(e_cpu, 64);
+        xellm_session *sg_tg0 = xellm_session_new(tg_engine, 64);
         float *lc_tg0 = malloc((size_t)V * sizeof(float));
         float *lg_tg0 = malloc((size_t)V * sizeof(float));
         CHECK(sc_tg0 && sg_tg0 && lc_tg0 && lg_tg0);
         for (int i = 0; i < 4; i++) {
-            CHECK(lfm_forward(sc_tg0, &toks[i], 1, lc_tg0) == 0);
-            CHECK(lfm_forward(sg_tg0, &toks[i], 1, lg_tg0) == 0);
+            CHECK(xellm_forward(sc_tg0, &toks[i], 1, lc_tg0) == 0);
+            CHECK(xellm_forward(sg_tg0, &toks[i], 1, lg_tg0) == 0);
             float dmax = max_abs_diff(lc_tg0, lg_tg0, V);
             double num = 0.0, den = 0.0;
             int arg_c = 0, arg_g = 0;
@@ -356,21 +356,21 @@ static void test_gpu_parity(void) {
         }
         printf("  GPU TG n=1 MoE GEMV parity (4 steps): OK\n");
         free(lc_tg0); free(lg_tg0);
-        lfm_session_free(sc_tg0); lfm_session_free(sg_tg0);
-        lfm_engine_free(tg_engine);
+        xellm_session_free(sc_tg0); xellm_session_free(sg_tg0);
+        xellm_engine_free(tg_engine);
     }
 
-    lfm_engine_set_gpu_head(e_gpu, 0);
-    lfm_engine_set_gpu(e_gpu, 2);
-    lfm_engine_set_gpu_min_n(e_gpu, 1);
+    xellm_engine_set_gpu_head(e_gpu, 0);
+    xellm_engine_set_gpu(e_gpu, 2);
+    xellm_engine_set_gpu_min_n(e_gpu, 1);
 
     /* 1. n=8 prefill parity */
-    lfm_session *sc_pp = lfm_session_new(e_cpu, 64);
-    lfm_session *sg_pp = lfm_session_new(e_gpu, 64);
+    xellm_session *sc_pp = xellm_session_new(e_cpu, 64);
+    xellm_session *sg_pp = xellm_session_new(e_gpu, 64);
     float *lc_pp = malloc(sizeof(float) * 8 * (size_t)V);
     float *lg_pp = malloc(sizeof(float) * 8 * (size_t)V);
-    CHECK(lfm_forward_spec(sc_pp, toks, 8, lc_pp, NULL) == 0);
-    CHECK(lfm_forward_spec(sg_pp, toks, 8, lg_pp, NULL) == 0);
+    CHECK(xellm_forward_spec(sc_pp, toks, 8, lc_pp, NULL) == 0);
+    CHECK(xellm_forward_spec(sg_pp, toks, 8, lg_pp, NULL) == 0);
     CHECK(all_finite(lc_pp, 8 * V));
     CHECK(all_finite(lg_pp, 8 * V));
     float diff_pp = max_abs_diff(lc_pp, lg_pp, 8 * V);
@@ -385,13 +385,13 @@ static void test_gpu_parity(void) {
     CHECK_MSG(rel_pp < 5e-2 && diff_pp < 0.25f, "GPU vs CPU n=8 pp max_diff=%g rel_rms=%g", diff_pp, rel_pp);
 
     /* 2. n=1 decode parity */
-    lfm_session *sc_tg = lfm_session_new(e_cpu, 64);
-    lfm_session *sg_tg = lfm_session_new(e_gpu, 64);
+    xellm_session *sc_tg = xellm_session_new(e_cpu, 64);
+    xellm_session *sg_tg = xellm_session_new(e_gpu, 64);
     float *lc_tg = malloc(sizeof(float) * 4 * (size_t)V);
     float *lg_tg = malloc(sizeof(float) * 4 * (size_t)V);
     for (int i = 0; i < 4; i++) {
-        CHECK(lfm_forward(sc_tg, &toks[i], 1, lc_tg + (size_t)i * V) == 0);
-        CHECK(lfm_forward(sg_tg, &toks[i], 1, lg_tg + (size_t)i * V) == 0);
+        CHECK(xellm_forward(sc_tg, &toks[i], 1, lc_tg + (size_t)i * V) == 0);
+        CHECK(xellm_forward(sg_tg, &toks[i], 1, lg_tg + (size_t)i * V) == 0);
     }
     CHECK(all_finite(lc_tg, 4 * V));
     CHECK(all_finite(lg_tg, 4 * V));
@@ -407,13 +407,13 @@ static void test_gpu_parity(void) {
     CHECK_MSG(rel_tg < 5e-2 && diff_tg < 0.25f, "GPU vs CPU n=1 tg max_diff=%g rel_rms=%g", diff_tg, rel_tg);
 
     /* 3. n=16 prefill parity */
-    lfm_session_reset(sc_pp);
-    lfm_session_reset(sg_pp);
+    xellm_session_reset(sc_pp);
+    xellm_session_reset(sg_pp);
     const int32_t toks16[16] = { 10, 25, 510, 42, 7, 99, 123, 5, 11, 26, 43, 8, 100, 124, 6, 33 };
     float *lc_16 = malloc(sizeof(float) * 16 * (size_t)V);
     float *lg_16 = malloc(sizeof(float) * 16 * (size_t)V);
-    CHECK(lfm_forward_spec(sc_pp, toks16, 16, lc_16, NULL) == 0);
-    CHECK(lfm_forward_spec(sg_pp, toks16, 16, lg_16, NULL) == 0);
+    CHECK(xellm_forward_spec(sc_pp, toks16, 16, lc_16, NULL) == 0);
+    CHECK(xellm_forward_spec(sg_pp, toks16, 16, lg_16, NULL) == 0);
     CHECK(all_finite(lc_16, 16 * V));
     CHECK(all_finite(lg_16, 16 * V));
     float diff_16 = max_abs_diff(lc_16, lg_16, 16 * V);
@@ -428,11 +428,11 @@ static void test_gpu_parity(void) {
     CHECK_MSG(rel_16 < 5e-2 && diff_16 < 0.25f, "GPU vs CPU n=16 pp max_diff=%g rel_rms=%g", diff_16, rel_16);
 
     /* 4. --act-q8 (act_f16=0) GPU vs CPU n=16 prefill parity */
-    lfm_engine_set_act_f16(e_gpu, 0);
-    lfm_session_reset(sc_pp);
-    lfm_session_reset(sg_pp);
-    CHECK(lfm_forward_spec(sc_pp, toks16, 16, lc_16, NULL) == 0);
-    CHECK(lfm_forward_spec(sg_pp, toks16, 16, lg_16, NULL) == 0);
+    xellm_engine_set_act_f16(e_gpu, 0);
+    xellm_session_reset(sc_pp);
+    xellm_session_reset(sg_pp);
+    CHECK(xellm_forward_spec(sc_pp, toks16, 16, lc_16, NULL) == 0);
+    CHECK(xellm_forward_spec(sg_pp, toks16, 16, lg_16, NULL) == 0);
     CHECK(all_finite(lc_16, 16 * V));
     CHECK(all_finite(lg_16, 16 * V));
     float diff_q8 = max_abs_diff(lc_16, lg_16, 16 * V);
@@ -445,19 +445,19 @@ static void test_gpu_parity(void) {
     double rel_q8 = sqrt(num_q8 / (den_q8 + 1e-12));
     printf("  GPU (--act-q8) vs CPU n=16 pp: max_diff=%g rel_rms=%.6f\n", diff_q8, rel_q8);
     CHECK_MSG(rel_q8 < 5e-2 && diff_q8 < 0.25f, "GPU (--act-q8) vs CPU n=16 pp max_diff=%g rel_rms=%g", diff_q8, rel_q8);
-    lfm_engine_set_act_f16(e_gpu, 1);
+    xellm_engine_set_act_f16(e_gpu, 1);
 
     free(lc_16); free(lg_16);
     free(lc_pp); free(lg_pp); free(lc_tg); free(lg_tg);
-    lfm_session_free(sc_pp); lfm_session_free(sg_pp);
-    lfm_session_free(sc_tg); lfm_session_free(sg_tg);
-    lfm_engine_free(e_cpu); lfm_engine_free(e_gpu);
-    lfm_model_close(&m);
+    xellm_session_free(sc_pp); xellm_session_free(sg_pp);
+    xellm_session_free(sc_tg); xellm_session_free(sg_tg);
+    xellm_engine_free(e_cpu); xellm_engine_free(e_gpu);
+    xellm_model_close(&m);
     remove(path);
 }
 
 static void test_gpu_dense_to_sparse_qsa(void) {
-    if (!lfm_gpu_available()) {
+    if (!xellm_gpu_available()) {
         printf("  [skip] test_gpu_dense_to_sparse_qsa (no Level Zero GPU)\n");
         return;
     }
@@ -465,34 +465,34 @@ static void test_gpu_dense_to_sparse_qsa(void) {
     char err[256] = "";
     CHECK_MSG(synth_write_qwen4exp(path, 101, 8, err, sizeof err) == 0, "%s", err);
 
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
     CHECK(m.cfg.indexer_top_k == 8);
 
-    lfm_engine *e_cpu = lfm_engine_new(&m, 2, 16, 0);
-    lfm_engine *e_gpu = lfm_engine_new(&m, 2, 16, 0);
+    xellm_engine *e_cpu = xellm_engine_new(&m, 2, 16, 0);
+    xellm_engine *e_gpu = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e_cpu && e_gpu);
-    lfm_engine_set_gpu(e_cpu, 0);
-    lfm_engine_set_fp16(e_cpu, 0);
-    lfm_engine_set_gpu(e_gpu, 2);
-    lfm_engine_set_gpu_min_n(e_gpu, 1);
-    lfm_engine_set_fp16(e_gpu, 0);
+    xellm_engine_set_gpu(e_cpu, 0);
+    xellm_engine_set_fp16(e_cpu, 0);
+    xellm_engine_set_gpu(e_gpu, 2);
+    xellm_engine_set_gpu_min_n(e_gpu, 1);
+    xellm_engine_set_fp16(e_gpu, 0);
 
     const int V = m.cfg.n_vocab;
     int32_t toks[16];
     for (int i = 0; i < 16; i++) toks[i] = (i * 19 + 5) % (V - 2);
 
-    lfm_session *sc = lfm_session_new(e_cpu, 64);
-    lfm_session *sg = lfm_session_new(e_gpu, 64);
+    xellm_session *sc = xellm_session_new(e_cpu, 64);
+    xellm_session *sg = xellm_session_new(e_gpu, 64);
     float *lc = malloc(sizeof(float) * 16 * (size_t)V);
     float *lg = malloc(sizeof(float) * 16 * (size_t)V);
 
     /* Dense phase: pos0=0, n=8 <= indexer_top_k(8) -> runs GPU dense QSA + populates k_pool */
-    CHECK(lfm_forward_spec(sc, toks, 8, lc, NULL) == 0);
-    CHECK(lfm_forward_spec(sg, toks, 8, lg, NULL) == 0);
+    CHECK(xellm_forward_spec(sc, toks, 8, lc, NULL) == 0);
+    CHECK(xellm_forward_spec(sg, toks, 8, lg, NULL) == 0);
     /* Sparse phase: pos0=8, n=8 -> crosses indexer_top_k(8) -> CPU sparse QSA using k_pool */
-    CHECK(lfm_forward_spec(sc, toks + 8, 8, lc + 8 * (size_t)V, NULL) == 0);
-    CHECK(lfm_forward_spec(sg, toks + 8, 8, lg + 8 * (size_t)V, NULL) == 0);
+    CHECK(xellm_forward_spec(sc, toks + 8, 8, lc + 8 * (size_t)V, NULL) == 0);
+    CHECK(xellm_forward_spec(sg, toks + 8, 8, lg + 8 * (size_t)V, NULL) == 0);
     CHECK(all_finite(lc, 16 * V));
     CHECK(all_finite(lg, 16 * V));
 
@@ -508,37 +508,37 @@ static void test_gpu_dense_to_sparse_qsa(void) {
     CHECK_MSG(rel < 5e-2 && diff < 0.25f, "QSA dense->sparse max_diff=%g rel_rms=%g", diff, rel);
 
     free(lc); free(lg);
-    lfm_session_free(sc); lfm_session_free(sg);
-    lfm_engine_free(e_cpu); lfm_engine_free(e_gpu);
-    lfm_model_close(&m);
+    xellm_session_free(sc); xellm_session_free(sg);
+    xellm_engine_free(e_cpu); xellm_engine_free(e_gpu);
+    xellm_model_close(&m);
     remove(path);
 }
 
 static void test_arch_profiles(void) {
-    lfm_model m;
+    xellm_model m;
     memset(&m, 0, sizeof m);
 
     m.cfg.arch = ARCH_LFM2;
-    const lfm_arch_profile *p = lfm_arch_profile_for(&m);
+    const xellm_arch_profile *p = xellm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "lfm2") == 0);
-    CHECK(p->chat_style == LFM_CHAT_CHATML);
+    CHECK(p->chat_style == XELLM_CHAT_CHATML);
     CHECK(p->gpu_batch_cap == 1024);
     CHECK(p->gpu_min_n == 0);
     CHECK(p->default_act_f16 == 1);
-    CHECK(p->repack_exps_auto == LFM_REPACK_EXPS_OFF);
+    CHECK(p->repack_exps_auto == XELLM_REPACK_EXPS_OFF);
     CHECK(p->has_embedded_nextn == 0);
     CHECK(p->mtp_default_draft == 0);
 
     m.cfg.arch = ARCH_QWEN35;
-    p = lfm_arch_profile_for(&m);
+    p = xellm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "qwen35") == 0);
-    CHECK(p->chat_style == LFM_CHAT_QWEN35);
+    CHECK(p->chat_style == XELLM_CHAT_QWEN35);
     CHECK(p->gpu_batch_cap == 1024);
     CHECK(p->has_embedded_nextn == 1);
     CHECK(p->mtp_default_draft == 1);
 
     m.had_block = 128;
-    p = lfm_arch_profile_for(&m);
+    p = xellm_arch_profile_for(&m);
     CHECK(p->gpu_batch_cap == 512);
     CHECK(p->gpu_min_n == 20);
     CHECK(p->default_act_f16 == 0);
@@ -546,39 +546,39 @@ static void test_arch_profiles(void) {
     m.had_block = 0;
 
     m.cfg.arch = ARCH_GEMMA4;
-    p = lfm_arch_profile_for(&m);
+    p = xellm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "gemma4") == 0);
-    CHECK(p->chat_style == LFM_CHAT_GEMMA4);
+    CHECK(p->chat_style == XELLM_CHAT_GEMMA4);
     CHECK(p->mtp_default_draft == 4);
 
     m.cfg.arch = ARCH_INKLING2;
-    p = lfm_arch_profile_for(&m);
+    p = xellm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "inkling2") == 0);
-    CHECK(p->chat_style == LFM_CHAT_INKLING2);
+    CHECK(p->chat_style == XELLM_CHAT_INKLING2);
     CHECK(p->gpu_batch_cap == 512);
     CHECK(p->gpu_min_n == 48);
     CHECK(p->gpu_min_n_repacked == 32);
-    CHECK(p->repack_exps_auto == LFM_REPACK_EXPS_ALL);
+    CHECK(p->repack_exps_auto == XELLM_REPACK_EXPS_ALL);
 
     m.cfg.arch = ARCH_INKLING2_LOOP;
-    p = lfm_arch_profile_for(&m);
+    p = xellm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "inkling2_loop") == 0);
-    CHECK(p->repack_exps_auto == LFM_REPACK_EXPS_CORE);
+    CHECK(p->repack_exps_auto == XELLM_REPACK_EXPS_CORE);
 
     m.cfg.arch = ARCH_QWEN4EXP;
-    p = lfm_arch_profile_for(&m);
+    p = xellm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "qwen4exp") == 0);
-    CHECK(p->chat_style == LFM_CHAT_QWEN4);
+    CHECK(p->chat_style == XELLM_CHAT_QWEN4);
     CHECK(p->gpu_batch_cap == 1024);
     CHECK(p->gpu_min_n == 48);
     CHECK(p->default_act_f16 == 1);
-    CHECK(p->repack_exps_auto == LFM_REPACK_EXPS_OFF);
+    CHECK(p->repack_exps_auto == XELLM_REPACK_EXPS_OFF);
     CHECK(p->has_embedded_nextn == 1);
     CHECK(p->mtp_default_draft == 1);
 
-    CHECK(lfm_mtp_auto_p_min(0) == 0.0f);
-    CHECK(lfm_mtp_auto_p_min(1) == 0.0f);
-    CHECK(lfm_mtp_auto_p_min(3) == 0.5f);
+    CHECK(xellm_mtp_auto_p_min(0) == 0.0f);
+    CHECK(xellm_mtp_auto_p_min(1) == 0.0f);
+    CHECK(xellm_mtp_auto_p_min(3) == 0.5f);
 }
 
 static void test_qwen4_ckpt_ple_conv(void) {
@@ -586,20 +586,20 @@ static void test_qwen4_ckpt_ple_conv(void) {
     char err[256] = "";
     CHECK_MSG(synth_write_qwen4exp(path, 42, 2048, err, sizeof err) == 0, "%s", err);
 
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
-    lfm_engine *e = lfm_engine_new(&m, 2, 16, 0);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    xellm_engine *e = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e != NULL);
-    lfm_engine_set_gpu(e, 0);
-    lfm_engine_set_fp16(e, 1);
+    xellm_engine_set_gpu(e, 0);
+    xellm_engine_set_fp16(e, 1);
 
     const int V = m.cfg.n_vocab;
     const int32_t prefix[6] = { 10, 25, 510, 42, 7, 99 };
     const int32_t diverge[6] = { 123, 5, 88, 17, 200, 33 };
     const int32_t tail[4] = { 11, 22, 33, 44 };
 
-    lfm_session *s_ref = lfm_session_new(e, 64);
-    lfm_session *s_ck  = lfm_session_new(e, 64);
+    xellm_session *s_ref = xellm_session_new(e, 64);
+    xellm_session *s_ck  = xellm_session_new(e, 64);
     CHECK(s_ref && s_ck);
 
     float *l_ref = malloc(sizeof(float) * 4 * (size_t)V);
@@ -607,37 +607,37 @@ static void test_qwen4_ckpt_ple_conv(void) {
     CHECK(l_ref && l_ck);
 
     for (int i = 0; i < 6; i++) {
-        CHECK(lfm_forward(s_ref, &prefix[i], 1, l_ref) == 0);
-        CHECK(lfm_forward(s_ck,  &prefix[i], 1, l_ck) == 0);
+        CHECK(xellm_forward(s_ref, &prefix[i], 1, l_ref) == 0);
+        CHECK(xellm_forward(s_ck,  &prefix[i], 1, l_ck) == 0);
     }
-    CHECK(lfm_session_pos(s_ck) == 6);
+    CHECK(xellm_session_pos(s_ck) == 6);
 
-    lfm_ckpt *ck = lfm_ckpt_save(s_ck);
+    xellm_ckpt *ck = xellm_ckpt_save(s_ck);
     CHECK(ck != NULL);
 
     /* Advance s_ck further to pos=12, mutating s_ck->ple_conv and other state */
     for (int i = 0; i < 6; i++) {
-        CHECK(lfm_forward(s_ck, &diverge[i], 1, l_ck) == 0);
+        CHECK(xellm_forward(s_ck, &diverge[i], 1, l_ck) == 0);
     }
-    CHECK(lfm_session_pos(s_ck) == 12);
+    CHECK(xellm_session_pos(s_ck) == 12);
 
     /* Restore checkpoint at pos=6 */
-    CHECK(lfm_ckpt_restore(s_ck, ck) == 0);
-    CHECK(lfm_session_pos(s_ck) == 6);
+    CHECK(xellm_ckpt_restore(s_ck, ck) == 0);
+    CHECK(xellm_session_pos(s_ck) == 6);
 
     /* Subsequent tokens must match untouched s_ref bit-for-bit */
     for (int i = 0; i < 4; i++) {
-        CHECK(lfm_forward(s_ref, &tail[i], 1, l_ref + (size_t)i * V) == 0);
-        CHECK(lfm_forward(s_ck,  &tail[i], 1, l_ck  + (size_t)i * V) == 0);
+        CHECK(xellm_forward(s_ref, &tail[i], 1, l_ref + (size_t)i * V) == 0);
+        CHECK(xellm_forward(s_ck,  &tail[i], 1, l_ck  + (size_t)i * V) == 0);
     }
     CHECK_MSG(memcmp(l_ref, l_ck, sizeof(float) * 4 * (size_t)V) == 0,
               "ckpt restore mismatch (max_diff=%g)", max_abs_diff(l_ref, l_ck, 4 * V));
 
-    lfm_ckpt_free(ck);
+    xellm_ckpt_free(ck);
     free(l_ref); free(l_ck);
-    lfm_session_free(s_ref); lfm_session_free(s_ck);
-    lfm_engine_free(e);
-    lfm_model_close(&m);
+    xellm_session_free(s_ref); xellm_session_free(s_ck);
+    xellm_engine_free(e);
+    xellm_model_close(&m);
     remove(path);
 }
 

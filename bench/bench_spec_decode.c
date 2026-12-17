@@ -105,7 +105,7 @@ static void head_bench_job(void *c, int tid, int nth) {
     }
 }
 
-static void bench_head_scaling(lfm_model *m) {
+static void bench_head_scaling(xellm_model *m) {
     printf("\n=================================================================\n");
     printf(" 2. LM Head Multi-Token Scaling (m=1..5 tokens across V=%d)\n", m->cfg.n_vocab);
     printf("=================================================================\n");
@@ -140,9 +140,9 @@ static void bench_head_scaling(lfm_model *m) {
 }
 
 static void bench_engine_scaling(const char *model_path) {
-    lfm_model m;
+    xellm_model m;
     char err[256];
-    if (lfm_model_open(&m, model_path, err, sizeof(err)) != 0) {
+    if (xellm_model_open(&m, model_path, err, sizeof(err)) != 0) {
         printf("  [SKIP] Could not open model at %s: %s\n", model_path, err);
         return;
     }
@@ -152,12 +152,12 @@ static void bench_engine_scaling(const char *model_path) {
     printf("\n=================================================================\n");
     printf(" 3. Full Engine Forward Pass Cost vs Single Token (n=1..5)\n");
     printf("=================================================================\n");
-    lfm_engine *e = lfm_engine_new(&m, 0, 512, 1);
-    lfm_session *s = lfm_session_new(e, 4096);
+    xellm_engine *e = xellm_engine_new(&m, 0, 512, 1);
+    xellm_session *s = xellm_session_new(e, 4096);
     float *lg = malloc(sizeof(float) * (size_t)m.cfg.n_vocab);
 
     /* Warm up context with 512 tokens */
-    lfm_session_fake_fill(s, 512, 12345);
+    xellm_session_fake_fill(s, 512, 12345);
 
     int32_t tok_batch[8] = { 10, 25, 42, 88, 102, 150, 200, 300 };
 
@@ -165,13 +165,13 @@ static void bench_engine_scaling(const char *model_path) {
         const int reps = 10;
         double best_t = 1e9;
         for (int r = 0; r < reps; r++) {
-            lfm_ckpt *ckpt = lfm_ckpt_save(s);
+            xellm_ckpt *ckpt = xellm_ckpt_save(s);
             double t0 = now_sec();
-            lfm_forward(s, tok_batch, k, lg);
+            xellm_forward(s, tok_batch, k, lg);
             double dt = now_sec() - t0;
             if (dt < best_t) best_t = dt;
-            lfm_ckpt_restore(s, ckpt);
-            lfm_ckpt_free(ckpt);
+            xellm_ckpt_restore(s, ckpt);
+            xellm_ckpt_free(ckpt);
         }
         double ms = best_t * 1e3;
         printf("  Forward n=%d tokens: %6.2f ms  (%5.1f ms/token)\n", k, ms, ms / k);
@@ -185,24 +185,24 @@ static void bench_engine_scaling(const char *model_path) {
     const int c_reps = 1000;
     for (int r = 0; r < c_reps; r++) {
         double t0 = now_sec();
-        lfm_ckpt *ckpt = lfm_ckpt_save(s);
+        xellm_ckpt *ckpt = xellm_ckpt_save(s);
         double dt0 = now_sec() - t0;
         if (dt0 < best_save) best_save = dt0;
 
         double t1 = now_sec();
-        lfm_ckpt_restore(s, ckpt);
+        xellm_ckpt_restore(s, ckpt);
         double dt1 = now_sec() - t1;
         if (dt1 < best_rest) best_rest = dt1;
 
-        lfm_ckpt_free(ckpt);
+        xellm_ckpt_free(ckpt);
     }
-    printf("  lfm_ckpt_save():    %6.2f µs\n", best_save * 1e6);
-    printf("  lfm_ckpt_restore(): %6.2f µs\n", best_rest * 1e6);
+    printf("  xellm_ckpt_save():    %6.2f µs\n", best_save * 1e6);
+    printf("  xellm_ckpt_restore(): %6.2f µs\n", best_rest * 1e6);
 
     free(lg);
-    lfm_session_free(s);
-    lfm_engine_free(e);
-    lfm_model_close(&m);
+    xellm_session_free(s);
+    xellm_engine_free(e);
+    xellm_model_close(&m);
 }
 
 int main(int argc, char **argv) {

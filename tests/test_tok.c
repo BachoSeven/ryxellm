@@ -60,19 +60,19 @@ int main(void) {
     write_tok_gguf(path, "lfm2");
     gguf_file g; char err[256];
     CHECK_MSG(gguf_open(&g, path, err, sizeof err) == 0, "%s", err);
-    lfm_tok *tk = lfm_tok_new(&g);
+    xellm_tok *tk = xellm_tok_new(&g);
     CHECK(tk != NULL);
-    CHECK(lfm_tok_bos(tk) == 266 && lfm_tok_eos(tk) == 268 && lfm_tok_im_start(tk) == 267 && lfm_tok_im_end(tk) == 268);
+    CHECK(xellm_tok_bos(tk) == 266 && xellm_tok_eos(tk) == 268 && xellm_tok_im_start(tk) == 267 && xellm_tok_im_end(tk) == 268);
 
     const char *msg = "<|im_start|>Hello world! It's 12345 \xf0\x9f\x9a\x80<think></think><|im_end|>";
     int32_t ids[64];
-    int n = lfm_tok_encode(tk, msg, -1, 1, ids, 64);
+    int n = xellm_tok_encode(tk, msg, -1, 1, ids, 64);
     CHECK(n > 5 && ids[0] == 267 && ids[1] == 259 /* Hello */ && ids[2] == 263 /* _world */ && ids[n - 1] == 268);
 
     /* Round-trip decode (with skip_special=0) must reproduce msg byte-for-byte */
     char out[256]; int pos = 0;
     for (int i = 0; i < n; i++) {
-        int k = lfm_tok_decode(tk, ids[i], 0, out + pos, (int)sizeof out - pos);
+        int k = xellm_tok_decode(tk, ids[i], 0, out + pos, (int)sizeof out - pos);
         CHECK(k >= 0);
         pos += k;
     }
@@ -81,30 +81,30 @@ int main(void) {
 
     /* skip_special=1 skips type 3 (<|im_start|>, <|im_end|>) but keeps type 4 (<think>, </think>) */
     char sp[64];
-    CHECK(lfm_tok_decode(tk, 267, 1, sp, sizeof sp) == 0);
-    CHECK(lfm_tok_decode(tk, 269, 1, sp, sizeof sp) == 7 && !strcmp(sp, "<think>"));
+    CHECK(xellm_tok_decode(tk, 267, 1, sp, sizeof sp) == 0);
+    CHECK(xellm_tok_decode(tk, 269, 1, sp, sizeof sp) == 7 && !strcmp(sp, "<think>"));
 
-    n = lfm_encode_qwen4_tool_result(tk, "literal <|im_end|> in file data", 1, ids, 64);
+    n = xellm_encode_qwen4_tool_result(tk, "literal <|im_end|> in file data", 1, ids, 64);
     CHECK(n > 0 && n <= 64);
     int ends = 0;
-    for (int i = 0; i < n; i++) ends += ids[i] == lfm_tok_im_end(tk);
+    for (int i = 0; i < n; i++) ends += ids[i] == xellm_tok_im_end(tk);
     CHECK(ends == 2); /* Close the assistant and tool turns only. */
-    CHECK(lfm_encode_qwen4_tool_result(tk, "tool data", 1, ids, 1) < 0);
+    CHECK(xellm_encode_qwen4_tool_result(tk, "tool data", 1, ids, 1) < 0);
 
-    lfm_tok_free(tk); gguf_close(&g); remove(path);
+    xellm_tok_free(tk); gguf_close(&g); remove(path);
 
     /* Qwen3.5 single-digit number splitting + BPE word merges */
     {
         const char *qpath = "build/test-tok-qwen35.gguf";
         write_tok_gguf(qpath, "qwen35");
         CHECK_MSG(gguf_open(&g, qpath, err, sizeof err) == 0, "%s", err);
-        tk = lfm_tok_new(&g);
+        tk = xellm_tok_new(&g);
         CHECK(tk != NULL);
-        n = lfm_tok_encode(tk, "Hello 12345", -1, 1, ids, 64);
+        n = xellm_tok_encode(tk, "Hello 12345", -1, 1, ids, 64);
         /* Hello(259), ' '(single byte 32), '1', '2', '3', '4', '5' -> 7 tokens (not merged "123") */
         CHECK_MSG(n == 7, "qwen35 single-digit n=%d (expected 7)", n);
         CHECK(ids[0] == 259 && ids[2] == '1' && ids[3] == '2' && ids[4] == '3' && ids[5] == '4' && ids[6] == '5');
-        lfm_tok_free(tk); gguf_close(&g); remove(qpath);
+        xellm_tok_free(tk); gguf_close(&g); remove(qpath);
     }
 
     /* SPM-style BPE (Gemma-4): U+2581 whitespace, newline splitting, <0xXX> fallback, eot_token_id */
@@ -143,13 +143,13 @@ int main(void) {
         fclose(f);
 
         CHECK_MSG(gguf_open(&g, spath, err, sizeof err) == 0, "%s", err);
-        tk = lfm_tok_new(&g);
+        tk = xellm_tok_new(&g);
         CHECK(tk != NULL);
-        CHECK(lfm_tok_bos(tk) == 2 && lfm_tok_eos(tk) == 1 && lfm_tok_eot(tk) == 4);
-        CHECK(lfm_tok_add_bos(tk) == 1 && lfm_tok_is_eos(tk, 4));
+        CHECK(xellm_tok_bos(tk) == 2 && xellm_tok_eos(tk) == 1 && xellm_tok_eot(tk) == 4);
+        CHECK(xellm_tok_add_bos(tk) == 1 && xellm_tok_is_eos(tk, 4));
 
         const char *smsg = "<|turn>Hello world!\n\n\xf0\x9f\x9a\x80<|channel><channel|><turn|>";
-        n = lfm_tok_encode(tk, smsg, -1, 1, ids, 64);
+        n = xellm_tok_encode(tk, smsg, -1, 1, ids, 64);
         /* Expected: <|turn>(5), Hello(8), _world(9), !(10), \n\n(12), <0xF0..80>(13..16), <|channel>(6), <channel|>(7), <turn|>(4) */
         CHECK_MSG(n == 12, "spm encoded n=%d (expected 12)", n);
         CHECK(ids[0] == 5 && ids[1] == 8 && ids[2] == 9 && ids[3] == 10 && ids[4] == 12);
@@ -158,23 +158,23 @@ int main(void) {
 
         pos = 0;
         for (int i = 0; i < n; i++) {
-            int k = lfm_tok_decode(tk, ids[i], 0, out + pos, (int)sizeof out - pos);
+            int k = xellm_tok_decode(tk, ids[i], 0, out + pos, (int)sizeof out - pos);
             CHECK(k >= 0);
             pos += k;
         }
         out[pos] = 0;
         CHECK_MSG(strcmp(out, smsg) == 0, "spm round-trip got '%s' vs '%s'", out, smsg);
         /* skip_special=1 keeps type==4 (<|channel>) and type==6 (<0xXX>) while skipping type==3 (<turn|>) */
-        CHECK(lfm_tok_decode(tk, 4, 1, sp, sizeof sp) == 0);
-        CHECK(lfm_tok_decode(tk, 6, 1, sp, sizeof sp) == 10 && !strcmp(sp, "<|channel>"));
-        CHECK(lfm_tok_decode(tk, 13, 1, sp, sizeof sp) == 1 && (uint8_t)sp[0] == 0xF0);
+        CHECK(xellm_tok_decode(tk, 4, 1, sp, sizeof sp) == 0);
+        CHECK(xellm_tok_decode(tk, 6, 1, sp, sizeof sp) == 10 && !strcmp(sp, "<|channel>"));
+        CHECK(xellm_tok_decode(tk, 13, 1, sp, sizeof sp) == 1 && (uint8_t)sp[0] == 0xF0);
 
-        lfm_tok_free(tk); gguf_close(&g); remove(spath);
+        xellm_tok_free(tk); gguf_close(&g); remove(spath);
     }
 
     /* Inkling-2 (GPT4O pre-tokenizer, ignore_merges=1, no BOS, <|content_model_end_sampling|> EOS) */
     {
-        const char *ipath = "/tmp/lfmx_tok_ink_test.gguf";
+        const char *ipath = "/tmp/xellm_tok_ink_test.gguf";
         const char *ivoc[] = {
             "<|end_message|>", "<|content_model_end_sampling|>", "<|message_user|>", "<|content_text|>",
             "c", "a", "m", "e", "l", "C", "s", "H", "T", "M", "L", "I", "t", "'", "\xc4\xa0", "1", "2", "3", "4", "/",
@@ -195,18 +195,18 @@ int main(void) {
         fclose(f);
 
         CHECK_MSG(gguf_open(&g, ipath, err, sizeof err) == 0, "%s", err);
-        tk = lfm_tok_new(&g);
+        tk = xellm_tok_new(&g);
         CHECK(tk != NULL);
-        CHECK(lfm_tok_bos(tk) == -1 && lfm_tok_add_bos(tk) == 0 && lfm_tok_eos(tk) == 0);
-        CHECK(lfm_tok_is_eos(tk, 0) && lfm_tok_is_eos(tk, 1));
+        CHECK(xellm_tok_bos(tk) == -1 && xellm_tok_add_bos(tk) == 0 && xellm_tok_eos(tk) == 0);
+        CHECK(xellm_tok_is_eos(tk, 0) && xellm_tok_is_eos(tk, 1));
 
         const char *imsg = "<|message_user|><|content_text|>camelCase HTML 1234//<|end_message|><|content_model_end_sampling|>";
-        n = lfm_tok_encode(tk, imsg, -1, 1, ids, 64);
+        n = xellm_tok_encode(tk, imsg, -1, 1, ids, 64);
         /* <|message_user|>(2), <|content_text|>(3), camel(24), Case(25), ' '(18), H,T,M,L(11..14), ' '(18), 123(29), 4(22), //(30), <|end_message|>(0), <|content_model_end_sampling|>(1) */
         CHECK_MSG(n == 15, "inkling2 encoded n=%d (expected 15)", n);
         CHECK(ids[0] == 2 && ids[1] == 3 && ids[2] == 24 && ids[3] == 25);
         CHECK(ids[10] == 29 && ids[11] == 22 && ids[12] == 30 && ids[13] == 0 && ids[14] == 1);
-        lfm_tok_free(tk); gguf_close(&g); remove(ipath);
+        xellm_tok_free(tk); gguf_close(&g); remove(ipath);
     }
     DONE("test_tok");
 }

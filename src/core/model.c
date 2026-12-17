@@ -1,6 +1,6 @@
 #include "model_int.h"
 
-size_t lfm_mem_available_bytes(void) {
+size_t xellm_mem_available_bytes(void) {
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) return 0;
     char line[128];
@@ -14,7 +14,7 @@ size_t lfm_mem_available_bytes(void) {
 
 /* Orthogonal block transform: forward H(Sx), inverse S(Hx). */
 
-static int bonsai_bind(lfm_model *m, char *err, size_t cap) {
+static int bonsai_bind(xellm_model *m, char *err, size_t cap) {
     const gguf_file *g = &m->gguf;
     uint32_t version, block;
     if (!gguf_find_kv(g, "prism.hadamard.version")) {
@@ -51,7 +51,7 @@ static int bonsai_bind(lfm_model *m, char *err, size_t cap) {
     const gguf_kv *sv = gguf_find_kv(g, "prism.hadamard.sign_values");
     if (!sv || sv->type != GV_ARR || sv->arr_n != total || sv->arr_type != GV_I32) ERR("invalid Hadamard signs");
     int32_t *tmp = malloc(total * sizeof *tmp);
-    m->had_sign_data = (int8_t *)lfm_gpu_alloc_host(total, 64, &m->had_sign_is_gpu);
+    m->had_sign_data = (int8_t *)xellm_gpu_alloc_host(total, 64, &m->had_sign_is_gpu);
     if (!tmp || !m->had_sign_data) { free(tmp); ERR("out of memory loading signs"); }
     if (gguf_get_i32_arr(g, "prism.hadamard.sign_values", tmp, (int)total) != (int)total) { free(tmp); ERR("invalid Hadamard sign array"); }
     for (size_t i = 0; i < total; i++) {
@@ -84,7 +84,7 @@ static int bonsai_bind(lfm_model *m, char *err, size_t cap) {
             } else {
                 int found=0;
                 for (int l=0;l<m->cfg.n_layer;l++) {
-                    lfm_layer *y=&m->layer[l];
+                    xellm_layer *y=&m->layer[l];
                     qmat *mat[]={&y->q,&y->k,&y->v,&y->o,&y->gate,&y->in_proj,&y->out_proj,&y->ffn_gate,&y->ffn_up,&y->ffn_down};
                     for (unsigned k=0;k<sizeof mat/sizeof *mat;k++) if(mat[k]->w==t->data) {
                         mat[k]->had_sign=sign; mat[k]->had_block=block; found=1;
@@ -97,7 +97,7 @@ static int bonsai_bind(lfm_model *m, char *err, size_t cap) {
     }
     if (!m->embd_had_sign) ERR("missing inverse embedding transform");
     for (int l=0;l<m->cfg.n_layer;l++) {
-        lfm_layer *y=&m->layer[l];
+        xellm_layer *y=&m->layer[l];
         qmat *mat[]={&y->q,&y->k,&y->v,&y->o,&y->gate,&y->in_proj,&y->out_proj,&y->ffn_gate,&y->ffn_up,&y->ffn_down};
         for (unsigned k=0;k<sizeof mat/sizeof *mat;k++)
             if (mat[k]->w && mat[k]->type==GT_PTQ1_0 && !mat[k]->had_sign)
@@ -115,26 +115,26 @@ static int bonsai_bind(lfm_model *m, char *err, size_t cap) {
     return 0;
 }
 
-int lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap) {
-    return lfm_model_open_ex2(m, path, err, cap, NULL, NULL, LFM_REPACK_EXPS_AUTO);
+int xellm_model_open(xellm_model *m, const char *path, char *err, size_t cap) {
+    return xellm_model_open_ex2(m, path, err, cap, NULL, NULL, XELLM_REPACK_EXPS_AUTO);
 }
 
-int lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
-                      lfm_load_progress_fn progress_cb, void *progress_user) {
-    return lfm_model_open_ex2(m, path, err, cap, progress_cb, progress_user, LFM_REPACK_EXPS_AUTO);
+int xellm_model_open_ex(xellm_model *m, const char *path, char *err, size_t cap,
+                      xellm_load_progress_fn progress_cb, void *progress_user) {
+    return xellm_model_open_ex2(m, path, err, cap, progress_cb, progress_user, XELLM_REPACK_EXPS_AUTO);
 }
 
-int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
-                       lfm_load_progress_fn progress_cb, void *progress_user,
+int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap,
+                       xellm_load_progress_fn progress_cb, void *progress_user,
                        int repack_exps) {
     #define LOAD_PROG(st, c, t) do { if (progress_cb) progress_cb(progress_user, (st), (size_t)(c), (size_t)(t)); } while (0)
     memset(m, 0, sizeof *m);
     LOAD_PROG("gguf", 0, 1);
     if (gguf_open(&m->gguf, path, err, cap)) return 1;
     m->owns_gguf = 1;
-    if (lfm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
-    lfm_config_apply_metadata(&m->cfg, &m->gguf);
-    size_t avail = lfm_mem_available_bytes();
+    if (xellm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
+    xellm_config_apply_metadata(&m->cfg, &m->gguf);
+    size_t avail = xellm_mem_available_bytes();
     const size_t headroom = (size_t)2u << 30;
     size_t budget = (avail == 0) ? (size_t)-1 : (avail > headroom ? avail - headroom : 0);
     if (budget > 0) {
@@ -156,7 +156,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     size_t total_qs_bytes = 0, total_d_u16 = 0, total_f16_gb = 0;
     size_t conv_floats = 0;
     for (int l = 0; l < n_phys; l++) {
-        lfm_layer *y = &m->layer[l];
+        xellm_layer *y = &m->layer[l];
         if (is_ink) {
             y->q = mk(g, l, "attn_q.weight");
             y->k = mk(g, l, "attn_k.weight");
@@ -199,15 +199,15 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                     y->loop_ctrl_forget[k] = vec(g, l, fg_nm[k]);
                 }
             }
-            lfm_qmat_accum_bytes(&y->q,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->k,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->v,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->o,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->gate,        &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->sink_proj,   &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->attn_rel,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->k_conv_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->v_conv_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->q,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->k,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->v,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->o,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->gate,        &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->sink_proj,   &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->attn_rel,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->k_conv_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->v_conv_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
             continue;
         }
         if (is_q4) {
@@ -225,14 +225,14 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 y->hc_ffn_down   = mk(g, l, "hc_ffn_down.weight");
                 y->hc_ffn_inject = mk(g, l, "hc_ffn_inject.weight");
             }
-            lfm_qmat_accum_bytes(&y->hc_attn_up,          &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->hc_ffn_up,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->hc_attn_down_inject, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->hc_attn_down,        &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->hc_attn_inject,      &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->hc_ffn_down_inject,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->hc_ffn_down,         &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->hc_ffn_inject,       &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->hc_attn_up,          &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->hc_ffn_up,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->hc_attn_down_inject, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->hc_attn_down,        &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->hc_attn_inject,      &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->hc_ffn_down_inject,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->hc_ffn_down,         &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->hc_ffn_inject,       &total_qs_bytes, &total_d_u16, &total_f16_gb);
             if (m->cfg.kind[l] == L_GDN) {
                 y->attn_qkv_gate = mk(g, l, "attn_qkv_gate.weight");
                 if (!y->attn_qkv_gate.w) {
@@ -249,11 +249,11 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 y->ssm_dt   = vec(g, l, "ssm_dt.bias");
                 y->ssm_a    = vec(g, l, "ssm_a");
                 y->ssm_norm = vec(g, l, "ssm_norm.weight");
-                lfm_qmat_accum_bytes(&y->attn_qkv_gate,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->in_proj,        &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->gate,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->ssm_beta_alpha, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->out_proj,       &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->attn_qkv_gate,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->in_proj,        &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->gate,           &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->ssm_beta_alpha, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->out_proj,       &total_qs_bytes, &total_d_u16, &total_f16_gb);
                 conv_floats += (size_t)m->cfg.conv_k * m->cfg.ssm_conv_channels;
             } else {
                 y->q = mk(g, l, "attn_q.weight");
@@ -266,12 +266,12 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 y->index_k_proj = mk(g, l, "indexer.k_proj.weight");
                 y->index_q_norm = vec(g, l, "indexer.q_norm.weight");
                 y->index_k_norm = vec(g, l, "indexer.k_norm.weight");
-                lfm_qmat_accum_bytes(&y->q, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->k, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->v, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->o, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->index_q_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->index_k_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->q, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->k, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->v, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->o, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->index_q_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->index_k_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
             }
             if (l == m->cfg.ple_layer) {
                 y->ple_key        = mk(g, l, "ple_key.weight");
@@ -279,8 +279,8 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 y->ple_norm_key   = vec(g, l, "ple_norm_key.weight");
                 y->ple_norm_query = vec(g, l, "ple_norm_query.weight");
                 y->ple_norm_conv  = vec(g, l, "ple_norm_conv.weight");
-                lfm_qmat_accum_bytes(&y->ple_key, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-                lfm_qmat_accum_bytes(&y->ple_val, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->ple_key, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+                xellm_qmat_accum_bytes(&y->ple_val, &total_qs_bytes, &total_d_u16, &total_f16_gb);
             }
             y->ffn_gate_inp       = vec(g, l, "ffn_gate_inp.weight");
             y->ffn_gate_exps      = mk_exps(g, l, "ffn_gate_exps.weight");
@@ -290,9 +290,9 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
             y->ffn_gate_shexp     = mk(g, l, "ffn_gate_shexp.weight");
             y->ffn_up_shexp       = mk(g, l, "ffn_up_shexp.weight");
             y->ffn_down_shexp     = mk(g, l, "ffn_down_shexp.weight");
-            lfm_qmat_accum_bytes(&y->ffn_gate_shexp, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->ffn_up_shexp,   &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->ffn_down_shexp, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->ffn_gate_shexp, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->ffn_up_shexp,   &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->ffn_down_shexp, &total_qs_bytes, &total_d_u16, &total_f16_gb);
             continue;
         }
         y->attn_norm = vec(g, l, "attn_norm.weight");
@@ -301,14 +301,14 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         y->post_ffn_norm = vec(g, l, "post_ffw_norm.weight");
         y->out_scale = vec(g, l, "layer_output_scale.weight");
         y->ffn_gate = mk(g, l, "ffn_gate.weight"); y->ffn_up = mk(g, l, "ffn_up.weight"); y->ffn_down = mk(g, l, "ffn_down.weight");
-        lfm_qmat_accum_bytes(&y->ffn_gate, &total_qs_bytes, &total_d_u16, &total_f16_gb);
-        lfm_qmat_accum_bytes(&y->ffn_up,   &total_qs_bytes, &total_d_u16, &total_f16_gb);
-        lfm_qmat_accum_bytes(&y->ffn_down, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+        xellm_qmat_accum_bytes(&y->ffn_gate, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+        xellm_qmat_accum_bytes(&y->ffn_up,   &total_qs_bytes, &total_d_u16, &total_f16_gb);
+        xellm_qmat_accum_bytes(&y->ffn_down, &total_qs_bytes, &total_d_u16, &total_f16_gb);
         if (m->cfg.kind[l] == L_CONV) {
             y->in_proj = mk(g, l, "shortconv.in_proj.weight"); y->out_proj = mk(g, l, "shortconv.out_proj.weight");
             y->conv = vec(g, l, "shortconv.conv.weight");
-            lfm_qmat_accum_bytes(&y->in_proj,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->out_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->in_proj,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->out_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
             conv_floats += (size_t)m->cfg.conv_k * m->cfg.n_embd;
         } else if (m->cfg.kind[l] == L_GDN) {
             y->in_proj  = mk(g, l, "attn_qkv.weight");
@@ -324,7 +324,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 if (gate->type == GT_Q8_0) {
                     const int count = m->cfg.n_embd * m->cfg.ssm_dt_rank;
                     float *data = malloc((size_t)count * sizeof(float));
-                    if (!data) { lfm_model_close(m); ERR("out of memory loading %s", name); }
+                    if (!data) { xellm_model_close(m); ERR("out of memory loading %s", name); }
                     dequant_row_q8_0(gate->data, data, count);
                     m->gdn_gate_buf[l][k] = data;
                     *gate_weights[k] = data;
@@ -335,19 +335,19 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
             y->ssm_dt    = vec(g, l, "ssm_dt.bias");
             y->ssm_a     = vec(g, l, "ssm_a");
             y->ssm_norm  = vec(g, l, "ssm_norm.weight");
-            lfm_qmat_accum_bytes(&y->in_proj,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->gate,     &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->out_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->in_proj,  &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->gate,     &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->out_proj, &total_qs_bytes, &total_d_u16, &total_f16_gb);
             conv_floats += (size_t)m->cfg.conv_k * m->cfg.ssm_conv_channels;
         } else {
             y->q = mk(g, l, "attn_q.weight"); y->k = mk(g, l, "attn_k.weight"); y->v = mk(g, l, "attn_v.weight");
             y->o = mk(g, l, "attn_output.weight"); y->gate = mk(g, l, "attn_gate.weight");
             y->q_norm = vec(g, l, "attn_q_norm.weight"); y->k_norm = vec(g, l, "attn_k_norm.weight");
-            lfm_qmat_accum_bytes(&y->q,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->k,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->v,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->o,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
-            lfm_qmat_accum_bytes(&y->gate, &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->q,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->k,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->v,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->o,    &total_qs_bytes, &total_d_u16, &total_f16_gb);
+            xellm_qmat_accum_bytes(&y->gate, &total_qs_bytes, &total_d_u16, &total_f16_gb);
         }
     }
     LOAD_PROG("alloc", 0, 1);
@@ -359,59 +359,59 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         int l1 = l0;
         while (l1 < n_phys) {
             size_t l_qs = 0, l_d = 0;
-            lfm_layer *y = &m->layer[l1];
+            xellm_layer *y = &m->layer[l1];
             if (is_q4) {
-                lfm_qmat_accum_bytes(&y->hc_attn_up,          &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->hc_ffn_up,           &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->hc_attn_down_inject, &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->hc_attn_down,        &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->hc_attn_inject,      &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->hc_ffn_down_inject,  &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->hc_ffn_down,         &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->hc_ffn_inject,       &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->hc_attn_up,          &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->hc_ffn_up,           &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->hc_attn_down_inject, &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->hc_attn_down,        &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->hc_attn_inject,      &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->hc_ffn_down_inject,  &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->hc_ffn_down,         &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->hc_ffn_inject,       &l_qs, &l_d, &dummy_f16);
                 if (m->cfg.kind[l1] == L_GDN) {
-                    lfm_qmat_accum_bytes(&y->attn_qkv_gate,  &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->in_proj,        &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->gate,           &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->ssm_beta_alpha, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->out_proj,       &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->attn_qkv_gate,  &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->in_proj,        &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->gate,           &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->ssm_beta_alpha, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->out_proj,       &l_qs, &l_d, &dummy_f16);
                 } else {
-                    lfm_qmat_accum_bytes(&y->q, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->k, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->v, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->o, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->index_q_proj, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->index_k_proj, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->q, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->k, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->v, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->o, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->index_q_proj, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->index_k_proj, &l_qs, &l_d, &dummy_f16);
                 }
                 if (l1 == m->cfg.ple_layer) {
-                    lfm_qmat_accum_bytes(&y->ple_key, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->ple_val, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->ple_key, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->ple_val, &l_qs, &l_d, &dummy_f16);
                 }
-                lfm_qmat_accum_bytes(&y->ffn_gate_shexp, &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->ffn_up_shexp,   &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->ffn_down_shexp, &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->ffn_gate_shexp, &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->ffn_up_shexp,   &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->ffn_down_shexp, &l_qs, &l_d, &dummy_f16);
             } else {
-                lfm_qmat_accum_bytes(&y->ffn_gate, &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->ffn_up,   &l_qs, &l_d, &dummy_f16);
-                lfm_qmat_accum_bytes(&y->ffn_down, &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->ffn_gate, &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->ffn_up,   &l_qs, &l_d, &dummy_f16);
+                xellm_qmat_accum_bytes(&y->ffn_down, &l_qs, &l_d, &dummy_f16);
                 if (m->cfg.kind[l1] == L_CONV) {
-                    lfm_qmat_accum_bytes(&y->in_proj,  &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->out_proj, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->in_proj,  &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->out_proj, &l_qs, &l_d, &dummy_f16);
                 } else if (m->cfg.kind[l1] == L_GDN) {
-                    lfm_qmat_accum_bytes(&y->in_proj,  &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->gate,     &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->out_proj, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->in_proj,  &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->gate,     &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->out_proj, &l_qs, &l_d, &dummy_f16);
                 } else {
-                    lfm_qmat_accum_bytes(&y->q, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->k, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->v, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->o, &l_qs, &l_d, &dummy_f16);
-                    lfm_qmat_accum_bytes(&y->gate, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->q, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->k, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->v, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->o, &l_qs, &l_d, &dummy_f16);
+                    xellm_qmat_accum_bytes(&y->gate, &l_qs, &l_d, &dummy_f16);
                     if (is_ink) {
-                        lfm_qmat_accum_bytes(&y->sink_proj,   &l_qs, &l_d, &dummy_f16);
-                        lfm_qmat_accum_bytes(&y->attn_rel,    &l_qs, &l_d, &dummy_f16);
-                        lfm_qmat_accum_bytes(&y->k_conv_proj, &l_qs, &l_d, &dummy_f16);
-                        lfm_qmat_accum_bytes(&y->v_conv_proj, &l_qs, &l_d, &dummy_f16);
+                        xellm_qmat_accum_bytes(&y->sink_proj,   &l_qs, &l_d, &dummy_f16);
+                        xellm_qmat_accum_bytes(&y->attn_rel,    &l_qs, &l_d, &dummy_f16);
+                        xellm_qmat_accum_bytes(&y->k_conv_proj, &l_qs, &l_d, &dummy_f16);
+                        xellm_qmat_accum_bytes(&y->v_conv_proj, &l_qs, &l_d, &dummy_f16);
                     }
                 }
             }
@@ -427,8 +427,8 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         size_t align = raw_b >= (1u << 21) ? (1u << 21) : 64;
         size_t alloc_b = align == (1u << 21) ? ((raw_b + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_b;
         int is_gpu = 0;
-        void *slab = lfm_gpu_alloc_host(alloc_b, align, &is_gpu);
-        if (!slab) { lfm_model_close(m); ERR("out of memory repacking weights"); }
+        void *slab = xellm_gpu_alloc_host(alloc_b, align, &is_gpu);
+        if (!slab) { xellm_model_close(m); ERR("out of memory repacking weights"); }
         m->repack_slabs[n_slabs] = slab;
         m->repack_slab_gpu[n_slabs] = is_gpu;
         m->n_repack_slabs = n_slabs + 1;
@@ -443,10 +443,10 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     size_t f16_bytes = ((total_f16_gb ? total_f16_gb * 128 * sizeof(uint32_t) : 64) + 4095) & ~(size_t)4095;
     size_t f16_align = f16_bytes >= (1u << 21) ? (1u << 21) : 64;
     size_t f16_alloc = f16_align == (1u << 21) ? ((f16_bytes + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : f16_bytes;
-    const char *gpu_f16_env = getenv("LFMX_GPU_F16");
+    const char *gpu_f16_env = getenv("XELLM_GPU_F16");
     int is_q4_0 = (n_phys > 0), has_ptq1_0 = (gguf_find_kv(g, "prism.hadamard.version") != NULL);
     for (int l = 0; l < n_phys; l++) {
-        const lfm_layer *y = &m->layer[l];
+        const xellm_layer *y = &m->layer[l];
         if ((y->ffn_gate.w && y->ffn_gate.type != GT_Q4_0) ||
             (y->ffn_up.w   && y->ffn_up.type   != GT_Q4_0) ||
             (y->ffn_down.w && y->ffn_down.type != GT_Q4_0)) {
@@ -456,8 +456,8 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         for (unsigned k = 0; k < sizeof chk / sizeof *chk; k++)
             if (chk[k].w && chk[k].type == GT_PTQ1_0) has_ptq1_0 = 1;
     }
-    const char *act_q8_env = getenv("LFMX_ACT_Q8");
-    const char *act_f16_env = getenv("LFMX_ACT_F16");
+    const char *act_q8_env = getenv("XELLM_ACT_Q8");
+    const char *act_f16_env = getenv("XELLM_ACT_F16");
     const int use_q8_default = (act_q8_env && *act_q8_env && *act_q8_env != '0') ||
                                (act_f16_env && *act_f16_env == '0');
     int f16_enabled = (gpu_f16_env && *gpu_f16_env == '1') ||
@@ -465,16 +465,16 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     int allow_f16 = !has_ptq1_0 && m->repack_is_gpu && f16_enabled &&
                     (avail == 0 || (f16_alloc + tot_alloc <= (avail * 3u) / 4u));
     if (allow_f16) {
-        m->fp16_b_buf = (uint32_t *)lfm_gpu_alloc_host(f16_alloc, f16_align, &m->fp16_b_is_gpu);
+        m->fp16_b_buf = (uint32_t *)xellm_gpu_alloc_host(f16_alloc, f16_align, &m->fp16_b_is_gpu);
         m->fp16_b_bytes = m->fp16_b_buf ? f16_alloc : 0;
         if (m->fp16_b_buf) memset(m->fp16_b_buf, 0, f16_alloc);
     }
 
     if (conv_floats > 0) {
         const int E = m->cfg.n_embd, K = m->cfg.conv_k;
-        float *cb = (float *)lfm_gpu_alloc_host(conv_floats * sizeof(float), 64, &m->conv_is_gpu);
+        float *cb = (float *)xellm_gpu_alloc_host(conv_floats * sizeof(float), 64, &m->conv_is_gpu);
         if (!cb) {
-            lfm_model_close(m); ERR("out of memory transposing conv weights");
+            xellm_model_close(m); ERR("out of memory transposing conv weights");
         }
         m->conv_buf = cb;
         float *cur_cb = cb;
@@ -532,7 +532,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
             if (pc_t) {
                 size_t n_el = (size_t)pc_t->ne[0] * (size_t)pc_t->ne[1];
                 m->ple_conv_buf = malloc(n_el * sizeof(float));
-                if (!m->ple_conv_buf) { lfm_model_close(m); ERR("out of memory loading ple_conv1d"); }
+                if (!m->ple_conv_buf) { xellm_model_close(m); ERR("out of memory loading ple_conv1d"); }
                 if (pc_t->type == GT_F16) {
                     const uint16_t *src = (const uint16_t *)pc_t->data;
                     for (size_t i = 0; i < n_el; i++) m->ple_conv_buf[i] = lf_f16_to_f32(src[i]);
@@ -550,11 +550,11 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         m->output_type == GT_Q5_K || m->output_type == GT_Q6_K ||
         m->output_type == GT_Q8_0 || m->output_type == GT_PTQ1_0) {
         m->output_qm = (qmat){ m->output_w, NULL, NULL, NULL, m->cfg.n_embd, m->cfg.n_vocab, m->output_type, NULL, 0 };
-        lfm_qmat_accum_bytes(&m->output_qm, &o_qs, &o_d, &o_f16);
+        xellm_qmat_accum_bytes(&m->output_qm, &o_qs, &o_d, &o_f16);
     }
     if (is_q4) {
-        lfm_qmat_accum_bytes(&m->hc_head_down, &o_qs, &o_d, &o_f16);
-        lfm_qmat_accum_bytes(&m->hc_head_up,   &o_qs, &o_d, &o_f16);
+        xellm_qmat_accum_bytes(&m->hc_head_down, &o_qs, &o_d, &o_f16);
+        xellm_qmat_accum_bytes(&m->hc_head_up,   &o_qs, &o_d, &o_f16);
     }
     if (o_qs > 0 || o_d > 0) {
         size_t qs_b = ((o_qs ? o_qs : 64) + 4095) & ~(size_t)4095;
@@ -563,8 +563,8 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         size_t align = raw_b >= (1u << 21) ? (1u << 21) : 64;
         size_t alloc_b = align == (1u << 21) ? ((raw_b + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_b;
         int is_gpu = 0;
-        void *slab = lfm_gpu_alloc_host(alloc_b, align, &is_gpu);
-        if (!slab) { lfm_model_close(m); ERR("out of memory repacking weights"); }
+        void *slab = xellm_gpu_alloc_host(alloc_b, align, &is_gpu);
+        if (!slab) { xellm_model_close(m); ERR("out of memory repacking weights"); }
         m->repack_slabs[n_slabs] = slab;
         m->repack_slab_gpu[n_slabs] = is_gpu;
         m->n_repack_slabs = n_slabs + 1;
@@ -573,7 +573,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     }
 
     repack_entry *ent = malloc(sizeof(repack_entry) * (size_t)(n_phys * 16 + 8));
-    if (!ent) { lfm_model_close(m); ERR("out of memory"); }
+    if (!ent) { xellm_model_close(m); ERR("out of memory"); }
     int n_ent = 0, tot_grp = 0;
     uint32_t *f16_cur = m->fp16_b_buf;
     int l_start = 0;
@@ -582,59 +582,59 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         uint8_t *qs_cur = (uint8_t *)m->repack_slabs[s];
         uint16_t *d_cur = (uint16_t *)((uint8_t *)m->repack_slabs[s] + qs_b);
         for (int l = l_start; l < slab_end[s]; l++) {
-            lfm_layer *y = &m->layer[l];
+            xellm_layer *y = &m->layer[l];
             if (is_q4) {
-                lfm_qmat_plan_repack(&y->hc_attn_up,          &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->hc_ffn_up,           &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->hc_attn_down_inject, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->hc_attn_down,        &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->hc_attn_inject,      &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->hc_ffn_down_inject,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->hc_ffn_down,         &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->hc_ffn_inject,       &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->hc_attn_up,          &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->hc_ffn_up,           &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->hc_attn_down_inject, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->hc_attn_down,        &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->hc_attn_inject,      &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->hc_ffn_down_inject,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->hc_ffn_down,         &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->hc_ffn_inject,       &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                 if (m->cfg.kind[l] == L_GDN) {
-                    lfm_qmat_plan_repack(&y->attn_qkv_gate,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->in_proj,        &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->gate,           &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->ssm_beta_alpha, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->out_proj,       &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->attn_qkv_gate,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->in_proj,        &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->gate,           &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->ssm_beta_alpha, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->out_proj,       &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                 } else {
-                    lfm_qmat_plan_repack(&y->q, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->k, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->v, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->o, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->index_q_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->index_k_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->q, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->k, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->v, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->o, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->index_q_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->index_k_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                 }
                 if (l == m->cfg.ple_layer) {
-                    lfm_qmat_plan_repack(&y->ple_key, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->ple_val, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->ple_key, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->ple_val, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                 }
-                lfm_qmat_plan_repack(&y->ffn_gate_shexp, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->ffn_up_shexp,   &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->ffn_down_shexp, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->ffn_gate_shexp, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->ffn_up_shexp,   &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->ffn_down_shexp, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
             } else {
-                lfm_qmat_plan_repack(&y->ffn_gate, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->ffn_up,   &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                lfm_qmat_plan_repack(&y->ffn_down, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->ffn_gate, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->ffn_up,   &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                xellm_qmat_plan_repack(&y->ffn_down, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                 if (m->cfg.kind[l] == L_CONV) {
-                    lfm_qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                 } else if (m->cfg.kind[l] == L_GDN) {
-                    lfm_qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->gate,     &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->in_proj,  &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->gate,     &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->out_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                 } else {
-                    lfm_qmat_plan_repack(&y->q,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->k,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->v,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->o,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                    lfm_qmat_plan_repack(&y->gate, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->q,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->k,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->v,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->o,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                    xellm_qmat_plan_repack(&y->gate, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                     if (is_ink) {
-                        lfm_qmat_plan_repack(&y->sink_proj,   &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                        lfm_qmat_plan_repack(&y->attn_rel,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                        lfm_qmat_plan_repack(&y->k_conv_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
-                        lfm_qmat_plan_repack(&y->v_conv_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                        xellm_qmat_plan_repack(&y->sink_proj,   &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                        xellm_qmat_plan_repack(&y->attn_rel,    &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                        xellm_qmat_plan_repack(&y->k_conv_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
+                        xellm_qmat_plan_repack(&y->v_conv_proj, &qs_cur, &d_cur, &f16_cur, ent, &n_ent, &tot_grp);
                     }
                 }
             }
@@ -645,10 +645,10 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
         size_t qs_b = ((o_qs ? o_qs : 64) + 4095) & ~(size_t)4095;
         uint8_t *qs_cur = (uint8_t *)m->repack_slabs[n_layer_slabs];
         uint16_t *d_cur = (uint16_t *)((uint8_t *)m->repack_slabs[n_layer_slabs] + qs_b);
-        if (m->output_qm.w) lfm_qmat_plan_repack(&m->output_qm, &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
+        if (m->output_qm.w) xellm_qmat_plan_repack(&m->output_qm, &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
         if (is_q4) {
-            lfm_qmat_plan_repack(&m->hc_head_down, &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
-            lfm_qmat_plan_repack(&m->hc_head_up,   &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
+            xellm_qmat_plan_repack(&m->hc_head_down, &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
+            xellm_qmat_plan_repack(&m->hc_head_up,   &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
         }
     }
     int rth = tot_grp >= 65536 ? pool_default_threads() : 1;
@@ -657,18 +657,18 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     pool *rp = pool_create(rth, 0);
     if (rp) {
         repack_ctx rc = { ent, n_ent, tot_grp, rp, 0, 0, progress_cb, progress_user };
-        pool_run(rp, lfm_repack_job, &rc);
+        pool_run(rp, xellm_repack_job, &rc);
         pool_destroy(rp);
     } else {
         size_t done = 0;
         for (int i = 0; i < n_ent; i++) {
-            lfm_repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
+            xellm_repack_qmat_slice(ent[i].qm, 0, ent[i].qm->out, ent[i].qs, ent[i].d, ent[i].fp16_b);
             done += (size_t)ent[i].groups;
             LOAD_PROG("repack", done, tot_grp > 0 ? tot_grp : 1);
         }
     }
     LOAD_PROG("repack", tot_grp > 0 ? tot_grp : 1, tot_grp > 0 ? tot_grp : 1);
-    for (int i = 0; i < n_ent; i++) lfm_evict_repacked_qmat(g, ent[i].qm, m->embd);
+    for (int i = 0; i < n_ent; i++) xellm_evict_repacked_qmat(g, ent[i].qm, m->embd);
     free(ent);
 
     if (is_q4) {
@@ -681,16 +681,16 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
             }
         }
         int resolved = repack_exps;
-        if (resolved == LFM_REPACK_EXPS_AUTO) {
-            const lfm_arch_profile *prof = lfm_arch_profile_for(m);
-            size_t cur_avail = lfm_mem_available_bytes();
+        if (resolved == XELLM_REPACK_EXPS_AUTO) {
+            const xellm_arch_profile *prof = xellm_arch_profile_for(m);
+            size_t cur_avail = xellm_mem_available_bytes();
             const size_t headroom = (size_t)4ULL << 30;
             (void)headroom;
             (void)cur_avail;
             (void)all_bytes;
             resolved = prof->repack_exps_auto;
         } else {
-            resolved = LFM_REPACK_EXPS_OFF;
+            resolved = XELLM_REPACK_EXPS_OFF;
         }
         m->repack_exps_mode = resolved;
     }
@@ -701,40 +701,40 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
             int in_core = (m->cfg.arch == ARCH_INKLING2_LOOP && l >= m->cfg.loop_start && l < m->cfg.loop_end);
             qexps *qes[2] = { &m->layer[l].ffn_gate_up_exps, &m->layer[l].ffn_down_exps };
             for (int q = 0; q < 2; q++) {
-                if (!qes[q]->w || !lfm_qexps_rp_supported(qes[q]->type)) continue;
+                if (!qes[q]->w || !xellm_qexps_rp_supported(qes[q]->type)) continue;
                 size_t qs_s, d_s;
-                lfm_qexps_rp_strides(qes[q], &qs_s, &d_s);
+                xellm_qexps_rp_strides(qes[q], &qs_s, &d_s);
                 size_t lb = (size_t)qes[q]->n_exp * (qs_s + d_s * sizeof(uint16_t));
                 all_bytes += lb;
                 if (in_core) core_bytes += lb;
             }
         }
         int resolved = repack_exps;
-        if (resolved == LFM_REPACK_EXPS_AUTO) {
-            const lfm_arch_profile *prof = lfm_arch_profile_for(m);
-            size_t cur_avail = lfm_mem_available_bytes();
+        if (resolved == XELLM_REPACK_EXPS_AUTO) {
+            const xellm_arch_profile *prof = xellm_arch_profile_for(m);
+            size_t cur_avail = xellm_mem_available_bytes();
             const size_t headroom = (size_t)4ULL << 30;
-            size_t need = (prof->repack_exps_auto == LFM_REPACK_EXPS_CORE) ? core_bytes : all_bytes;
+            size_t need = (prof->repack_exps_auto == XELLM_REPACK_EXPS_CORE) ? core_bytes : all_bytes;
             resolved = (need > 0 && cur_avail >= need + headroom)
-                ? prof->repack_exps_auto : LFM_REPACK_EXPS_OFF;
+                ? prof->repack_exps_auto : XELLM_REPACK_EXPS_OFF;
         }
         m->repack_exps_mode = resolved;
-        if (resolved == LFM_REPACK_EXPS_CORE || resolved == LFM_REPACK_EXPS_ALL) {
+        if (resolved == XELLM_REPACK_EXPS_CORE || resolved == XELLM_REPACK_EXPS_ALL) {
             int exp_slab_end[32], n_eslabs = 0;
             size_t exp_slab_qs[32];
             for (int l0 = 0; l0 < n_phys;) {
                 size_t s_qs = 0, s_d = 0;
                 int l1 = l0;
                 while (l1 < n_phys) {
-                    int want_l = (resolved == LFM_REPACK_EXPS_ALL) ||
+                    int want_l = (resolved == XELLM_REPACK_EXPS_ALL) ||
                                  (m->cfg.arch == ARCH_INKLING2_LOOP && l1 >= m->cfg.loop_start && l1 < m->cfg.loop_end);
                     size_t l_qs = 0, l_d = 0;
                     if (want_l) {
                         qexps *qes[2] = { &m->layer[l1].ffn_gate_up_exps, &m->layer[l1].ffn_down_exps };
                         for (int q = 0; q < 2; q++) {
-                            if (!qes[q]->w || !lfm_qexps_rp_supported(qes[q]->type)) continue;
+                            if (!qes[q]->w || !xellm_qexps_rp_supported(qes[q]->type)) continue;
                             size_t qs_s, d_s;
-                            lfm_qexps_rp_strides(qes[q], &qs_s, &d_s);
+                            xellm_qexps_rp_strides(qes[q], &qs_s, &d_s);
                             l_qs += (size_t)qes[q]->n_exp * qs_s;
                             l_d  += (size_t)qes[q]->n_exp * d_s;
                         }
@@ -752,8 +752,8 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                     size_t align = raw_b >= (1u << 21) ? (1u << 21) : 64;
                     size_t alloc_b = align == (1u << 21) ? ((raw_b + (1u << 21) - 1) & ~((size_t)(1u << 21) - 1)) : raw_b;
                     int is_gpu = 0;
-                    void *slab = lfm_gpu_alloc_host(alloc_b, align, &is_gpu);
-                    if (!slab) { lfm_model_close(m); ERR("out of memory repacking expert weights"); }
+                    void *slab = xellm_gpu_alloc_host(alloc_b, align, &is_gpu);
+                    if (!slab) { xellm_model_close(m); ERR("out of memory repacking expert weights"); }
                     m->exp_rp_slabs[n_eslabs] = slab;
                     m->exp_rp_slab_gpu[n_eslabs] = is_gpu;
                     m->n_exp_rp_slabs = n_eslabs + 1;
@@ -769,7 +769,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 }
             }
             repack_expert_entry *eent = malloc(sizeof(repack_expert_entry) * (size_t)(n_phys * 2 + 1));
-            if (!eent) { lfm_model_close(m); ERR("out of memory"); }
+            if (!eent) { xellm_model_close(m); ERR("out of memory"); }
             int n_eent = 0, tot_exps = 0;
             int el_start = 0;
             for (int s = 0; s < n_eslabs; s++) {
@@ -778,14 +778,14 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                     uint8_t *qs_cur = (uint8_t *)m->exp_rp_slabs[s];
                     uint16_t *d_cur = (uint16_t *)((uint8_t *)m->exp_rp_slabs[s] + qs_b);
                     for (int l = el_start; l < exp_slab_end[s]; l++) {
-                        int want_l = (resolved == LFM_REPACK_EXPS_ALL) ||
+                        int want_l = (resolved == XELLM_REPACK_EXPS_ALL) ||
                                      (m->cfg.arch == ARCH_INKLING2_LOOP && l >= m->cfg.loop_start && l < m->cfg.loop_end);
                         if (!want_l) continue;
                         qexps *qes[2] = { &m->layer[l].ffn_gate_up_exps, &m->layer[l].ffn_down_exps };
                         for (int q = 0; q < 2; q++) {
-                            if (!qes[q]->w || !lfm_qexps_rp_supported(qes[q]->type)) continue;
+                            if (!qes[q]->w || !xellm_qexps_rp_supported(qes[q]->type)) continue;
                             size_t qs_s, d_s;
-                            lfm_qexps_rp_strides(qes[q], &qs_s, &d_s);
+                            xellm_qexps_rp_strides(qes[q], &qs_s, &d_s);
                             qes[q]->rp_qs = qs_cur;
                             qes[q]->rp_d  = d_cur;
                             qes[q]->rp_qs_stride = qs_s;
@@ -804,16 +804,16 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 pool *erp = pool_create(pool_default_threads(), 0);
                 if (erp) {
                     repack_expert_ctx erc = { eent, n_eent, tot_exps, erp, 0, 0, progress_cb, progress_user };
-                    pool_run(erp, lfm_repack_exp_job, &erc);
+                    pool_run(erp, xellm_repack_exp_job, &erc);
                     pool_destroy(erp);
                 } else {
                     for (int i = 0; i < n_eent; i++) {
                         for (int e_id = 0; e_id < eent[i].qe->n_exp; e_id++)
-                            lfm_repack_exp_one(eent[i].qe, e_id);
+                            xellm_repack_exp_one(eent[i].qe, e_id);
                     }
                 }
                 LOAD_PROG("repack_exps", tot_exps, tot_exps);
-                for (int i = 0; i < n_eent; i++) lfm_evict_repacked_qexps(g, eent[i].qe);
+                for (int i = 0; i < n_eent; i++) xellm_evict_repacked_qexps(g, eent[i].qe);
             }
             free(eent);
         }
@@ -829,8 +829,8 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
             const int H = m->cfg.n_head, R = m->cfg.n_rel, NE = m->cfg.n_expert, rank = m->cfg.loop_gate_rank;
             n_floats += 2 * (size_t)E; /* tok_embd_norm, output_res_query */
             for (int l = 0; l < n_phys; l++) {
-                const int D = lfm_layer_head_dim(&m->cfg, l);
-                const int KV = lfm_layer_kv_head(&m->cfg, l);
+                const int D = xellm_layer_head_dim(&m->cfg, l);
+                const int KV = xellm_layer_kv_head(&m->cfg, l);
                 const int ext = m->cfg.window[l] > 0 ? m->cfg.window[l] : m->cfg.n_rel_extent;
                 n_floats += (m->cfg.window[l] > 0 ? 1 : 3) * (size_t)E; /* norms */
                 n_floats += (size_t)D * H + (size_t)R * ext + (size_t)R * H; /* clips & rel_bias */
@@ -853,7 +853,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                     n_floats += (size_t)K * CC + 2 * (size_t)Hv + (size_t)S;
                     if (m->layer[l].ssm_alpha) n_floats += 2 * (size_t)Hv * E;
                 } else {
-                    n_floats += 2 * (size_t)lfm_layer_head_dim(&m->cfg, l);
+                    n_floats += 2 * (size_t)xellm_layer_head_dim(&m->cfg, l);
                     if (m->cfg.indexer_head_dim > 0) n_floats += 2 * (size_t)m->cfg.indexer_head_dim;
                 }
                 if (l == m->cfg.ple_layer) n_floats += 3 * (size_t)hc_dim;
@@ -864,10 +864,10 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 n_floats += 4 * (size_t)E;
                 if (m->cfg.kind[l] == L_CONV) n_floats += (size_t)K * E;
                 else if (m->cfg.kind[l] == L_GDN) n_floats += (size_t)K * CC + 2 * (size_t)Hv * E + 2 * (size_t)Hv + (size_t)S;
-                else n_floats += 2 * (size_t)lfm_layer_head_dim(&m->cfg, l);
+                else n_floats += 2 * (size_t)xellm_layer_head_dim(&m->cfg, l);
             }
         }
-        float *vb = (float *)lfm_gpu_alloc_host(n_floats * sizeof(float), 4096, &m->vec_is_gpu);
+        float *vb = (float *)xellm_gpu_alloc_host(n_floats * sizeof(float), 4096, &m->vec_is_gpu);
         if (vb) {
             m->vec_buf = vb;
             float *cur = vb;
@@ -884,9 +884,9 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 COPY_VEC(m->tok_embd_norm, E);
                 COPY_VEC(m->output_res_query, E);
                 for (int l = 0; l < n_phys; l++) {
-                    lfm_layer *y = &m->layer[l];
-                    const int D = lfm_layer_head_dim(&m->cfg, l);
-                    const int KV = lfm_layer_kv_head(&m->cfg, l);
+                    xellm_layer *y = &m->layer[l];
+                    const int D = xellm_layer_head_dim(&m->cfg, l);
+                    const int KV = xellm_layer_kv_head(&m->cfg, l);
                     const int ext = m->cfg.window[l] > 0 ? m->cfg.window[l] : m->cfg.n_rel_extent;
                     COPY_VEC(y->attn_norm, E);
                     COPY_VEC(y->q_inp_norm, E);
@@ -920,7 +920,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 const int NE = m->cfg.n_expert;
                 COPY_VEC(m->hc_head_norm, hc_dim);
                 for (int l = 0; l < n_phys; l++) {
-                    lfm_layer *y = &m->layer[l];
+                    xellm_layer *y = &m->layer[l];
                     COPY_VEC(y->hc_attn_norm, hc_dim);
                     COPY_VEC(y->hc_ffn_norm,  hc_dim);
                     if (m->cfg.kind[l] == L_GDN) {
@@ -931,7 +931,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                         COPY_VEC(y->ssm_a,     Hv);
                         COPY_VEC(y->ssm_norm,  S);
                     } else {
-                        int dl = lfm_layer_head_dim(&m->cfg, l);
+                        int dl = xellm_layer_head_dim(&m->cfg, l);
                         COPY_VEC(y->q_norm, dl);
                         COPY_VEC(y->k_norm, dl);
                         if (m->cfg.indexer_head_dim > 0) {
@@ -949,7 +949,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                 }
             } else {
                 for (int l = 0; l < n_phys; l++) {
-                    lfm_layer *y = &m->layer[l];
+                    xellm_layer *y = &m->layer[l];
                     COPY_VEC(y->attn_norm, E);
                     COPY_VEC(y->post_attn_norm, E);
                     COPY_VEC(y->ffn_norm, E);
@@ -964,7 +964,7 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
                         COPY_VEC(y->ssm_a,     Hv);
                         COPY_VEC(y->ssm_norm,  S);
                     } else {
-                        int dl = lfm_layer_head_dim(&m->cfg, l);
+                        int dl = xellm_layer_head_dim(&m->cfg, l);
                         COPY_VEC(y->q_norm, dl);
                         COPY_VEC(y->k_norm, dl);
                     }
@@ -975,24 +975,24 @@ int lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
     }
     LOAD_PROG("vectors", 1, 1);
     for (int il = n_phys; il < m->cfg.n_layer; il++) {
-        m->layer[il] = m->layer[lfm_layer_phys(&m->cfg, il)];
+        m->layer[il] = m->layer[xellm_layer_phys(&m->cfg, il)];
     }
-    if (bonsai_bind(m, err, cap)) { lfm_model_close(m); return 1; }
+    if (bonsai_bind(m, err, cap)) { xellm_model_close(m); return 1; }
     #undef LOAD_PROG
     return 0;
 }
 
 
-void lfm_model_close(lfm_model *m) {
-    lfm_mtp_close(&m->mtp);
-    lfm_gpu_free_host(m->had_sign_data, m->had_sign_is_gpu);
+void xellm_model_close(xellm_model *m) {
+    xellm_mtp_close(&m->mtp);
+    xellm_gpu_free_host(m->had_sign_data, m->had_sign_is_gpu);
     for (int s = 0; s < m->n_repack_slabs; s++)
-        lfm_gpu_free_host(m->repack_slabs[s], m->repack_slab_gpu[s]);
+        xellm_gpu_free_host(m->repack_slabs[s], m->repack_slab_gpu[s]);
     for (int s = 0; s < m->n_exp_rp_slabs; s++)
-        lfm_gpu_free_host(m->exp_rp_slabs[s], m->exp_rp_slab_gpu[s]);
-    if (m->fp16_b_buf) lfm_gpu_free_host(m->fp16_b_buf, m->fp16_b_is_gpu);
-    if (m->vec_buf) lfm_gpu_free_host(m->vec_buf, m->vec_is_gpu);
-    if (m->conv_buf) lfm_gpu_free_host(m->conv_buf, m->conv_is_gpu);
+        xellm_gpu_free_host(m->exp_rp_slabs[s], m->exp_rp_slab_gpu[s]);
+    if (m->fp16_b_buf) xellm_gpu_free_host(m->fp16_b_buf, m->fp16_b_is_gpu);
+    if (m->vec_buf) xellm_gpu_free_host(m->vec_buf, m->vec_is_gpu);
+    if (m->conv_buf) xellm_gpu_free_host(m->conv_buf, m->conv_is_gpu);
     free(m->ple_conv_buf);
     for (int l = 0; l < m->cfg.n_layer; l++)
         for (int k = 0; k < 2; k++) free(m->gdn_gate_buf[l][k]);
@@ -1000,15 +1000,15 @@ void lfm_model_close(lfm_model *m) {
     memset(m, 0, sizeof *m);
 }
 
-size_t lfm_model_weight_bytes(const lfm_model *m) {
+size_t xellm_model_weight_bytes(const xellm_model *m) {
     size_t s = 0;
     for (uint64_t i = 0; i < m->gguf.n_tensors; i++) s += m->gguf.tensors[i].nbytes;
     return s;
 }
 
-void lfm_model_describe(const lfm_model *m, FILE *out) {
-    const lfm_config *c = &m->cfg;
-    const char *aname = lfm_arch_profile_for(m)->name;
+void xellm_model_describe(const xellm_model *m, FILE *out) {
+    const xellm_config *c = &m->cfg;
+    const char *aname = xellm_arch_profile_for(m)->name;
     int nc = 0, ngd = 0, ns = 0, ng = 0;
     for (int l = 0; l < c->n_layer; l++) {
         if (c->kind[l] == L_CONV) nc++; else if (c->kind[l] == L_GDN) ngd++; else if (c->window[l]) ns++; else ng++;
@@ -1043,10 +1043,10 @@ void lfm_model_describe(const lfm_model *m, FILE *out) {
         }
     }
     fprintf(out, "weights: %.1f MiB (repacked: %.1f MiB",
-            (double)lfm_model_weight_bytes(m) / 1048576.0, (double)m->repack_bytes / 1048576.0);
+            (double)xellm_model_weight_bytes(m) / 1048576.0, (double)m->repack_bytes / 1048576.0);
     if (m->exp_rp_bytes > 0) {
-        const char *rm = m->repack_exps_mode == LFM_REPACK_EXPS_CORE ? "core" :
-                         m->repack_exps_mode == LFM_REPACK_EXPS_ALL  ? "all"  : "on";
+        const char *rm = m->repack_exps_mode == XELLM_REPACK_EXPS_CORE ? "core" :
+                         m->repack_exps_mode == XELLM_REPACK_EXPS_ALL  ? "all"  : "on";
         fprintf(out, ", exps %s: %.1f MiB", rm, (double)m->exp_rp_bytes / 1048576.0);
     }
     fprintf(out, ")\n");

@@ -135,7 +135,7 @@ void streamer_flush_post_think_ws(chat_streamer *st) {
 
 static void streamer_flush_pending_text(chat_streamer *st) {
     if (st->parser.pending_len > 0 && !st->in_think) {
-        lfm_stream_parser_flush(&st->parser);
+        xellm_stream_parser_flush(&st->parser);
     }
     if (st->n_pending <= 0) return;
     md_emit_on_text(st, st->pending, st->pending_src, st->n_pending);
@@ -254,7 +254,7 @@ void streamer_finish(chat_streamer *st) {
         } else {
             fputs("\033[0m\r\033[2K\033[J", st->out);
         }
-        fprintf(stderr, "\033]0;%s\007", st->title ? st->title : "lfmolith chat");
+        fprintf(stderr, "\033]0;%s\007", st->title ? st->title : "xellm chat");
         fflush(st->out);
     } else {
         if (st->col > 0 || st->at_line_start == 0) {
@@ -277,10 +277,10 @@ static void streamer_emit_raw_tag(chat_streamer *st, const char *tag, const uint
     else fwrite(tag, 1, (size_t)len, st->out);
 }
 
-static void streamer_parse_sink(void *ctx, const lfm_parse_event *ev) {
+static void streamer_parse_sink(void *ctx, const xellm_parse_event *ev) {
     chat_streamer *st = (chat_streamer *)ctx;
     switch (ev->kind) {
-    case LFM_PEV_THINK_START: {
+    case XELLM_PEV_THINK_START: {
         st->in_think = 1;
         st->just_finished_think = 0;
         st->n_post_think_ws = 0;
@@ -310,11 +310,11 @@ static void streamer_parse_sink(void *ctx, const lfm_parse_event *ev) {
         }
         break;
     }
-    case LFM_PEV_THINK_TEXT:
+    case XELLM_PEV_THINK_TEXT:
         if (!st->raw && st->tty) streamer_append_think_src(st, ev->text, ev->src, ev->len);
         else streamer_render_text_chunk(st, ev->text, ev->src, ev->len);
         break;
-    case LFM_PEV_THINK_END:
+    case XELLM_PEV_THINK_END:
         if (st->in_think) {
             if (st->raw || !st->tty) {
                 streamer_emit_raw_tag(st, ev->text, ev->src, ev->len);
@@ -327,13 +327,13 @@ static void streamer_parse_sink(void *ctx, const lfm_parse_event *ev) {
             st->in_think = 0;
         }
         break;
-    case LFM_PEV_TEXT:
+    case XELLM_PEV_TEXT:
         streamer_render_text_chunk(st, ev->text, ev->src, ev->len);
         break;
-    case LFM_PEV_TOOL_START:
-    case LFM_PEV_TOOL_TEXT:
-    case LFM_PEV_TOOL_END:
-    case LFM_PEV_RAW:
+    case XELLM_PEV_TOOL_START:
+    case XELLM_PEV_TOOL_TEXT:
+    case XELLM_PEV_TOOL_END:
+    case XELLM_PEV_RAW:
         break;
     }
 }
@@ -368,7 +368,7 @@ void streamer_write_ex(chat_streamer *st, const char *raw_buf, int raw_len, spec
         int chunk = raw_len - off;
         if (chunk > (int)sizeof(src_buf)) chunk = (int)sizeof(src_buf);
         memset(src_buf, (uint8_t)src, (size_t)chunk);
-        lfm_stream_parser_feed(&st->parser, raw_buf + off, src_buf, chunk);
+        xellm_stream_parser_feed(&st->parser, raw_buf + off, src_buf, chunk);
         off += chunk;
     }
     if (st->in_think && !st->raw) streamer_render_think(st);

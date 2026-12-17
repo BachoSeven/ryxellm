@@ -162,7 +162,7 @@ int main(void) {
         free(w); free(a); free(qa); free(wqs); free(wd); free(y);
     }
 
-    puts("\n# lfm_hadamard (block=1024) + quantize_q8 (single-threaded)");
+    puts("\n# xellm_hadamard (block=1024) + quantize_q8 (single-threaded)");
     puts("width,hadamard_ns,quant_q8_ns,had_plus_quant_ns");
     for (unsigned s = 0; s < sizeof widths / sizeof *widths; s++) {
         int n = widths[s], nb32 = n / QK;
@@ -189,7 +189,7 @@ int main(void) {
                 for (int rep = 0; rep < nreps; rep++) {
                     if (mode == 0 || mode == 2) {
                         memcpy(dst, src, (size_t)n * sizeof(float));
-                        lfm_hadamard(dst, n, 1024, sign, 0);
+                        xellm_hadamard(dst, n, 1024, sign, 0);
                         acc += dst[rep % n];
                     }
                     if (mode == 1 || mode == 2) {

@@ -1,5 +1,5 @@
-#ifndef LFM_OCR_OUTPUT_H
-#define LFM_OCR_OUTPUT_H
+#ifndef XELLM_OCR_OUTPUT_H
+#define XELLM_OCR_OUTPUT_H
 
 #include "vision.h"
 #include "streamer.h"
@@ -7,15 +7,15 @@
 /* Write grounded Markdown with inline PNGs, or with relative links in a new folder. */
 typedef struct {
     chat_streamer renderer;
-    const lfm_image *image;
+    const xellm_image *image;
     char marker[128];
     size_t marker_len, marker_shown;
     int decoding_line, skip_space;
-} lfm_ocr_stream;
+} xellm_ocr_stream;
 
-int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len);
-void lfm_ocr_stream_finish(lfm_ocr_stream *stream);
-int lfm_ocr_write(const char *markdown, const lfm_image *image, const char *directory_stem);
-int lfm_ocr_write_file(const char *markdown, const lfm_image *image, const char *path);
+int xellm_ocr_stream_write(xellm_ocr_stream *stream, const char *text, int len);
+void xellm_ocr_stream_finish(xellm_ocr_stream *stream);
+int xellm_ocr_write(const char *markdown, const xellm_image *image, const char *directory_stem);
+int xellm_ocr_write_file(const char *markdown, const xellm_image *image, const char *path);
 
 #endif

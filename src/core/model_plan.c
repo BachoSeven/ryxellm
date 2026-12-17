@@ -43,7 +43,7 @@ static const gguf_tensor *want3d(const gguf_tensor *t, int n, int l, const char 
     return x;
 }
 
-static int plan_infer_attn_layer(const gguf_tensor *t, int n, int l, lfm_config *c,
+static int plan_infer_attn_layer(const gguf_tensor *t, int n, int l, xellm_config *c,
                                  int *max_d, int *min_d, int *max_kv, char *err, size_t cap) {
     char nm[96];
     snprintf(nm, sizeof nm, "blk.%d.attn_q_norm.weight", l);
@@ -56,7 +56,7 @@ static int plan_infer_attn_layer(const gguf_tensor *t, int n, int l, lfm_config 
     const gguf_tensor *wo = find(t, n, nm);
     if (!qn || !q || !k || !wo) ERR("missing attention tensors on layer %d", l);
     int dl = (int)qn->ne[0];
-    if (dl <= 0 || dl > LFM_MAX_HEAD_DIM || (dl % 2) || q->ne[1] % dl || k->ne[1] % dl)
+    if (dl <= 0 || dl > XELLM_MAX_HEAD_DIM || (dl % 2) || q->ne[1] % dl || k->ne[1] % dl)
         ERR("bad attention shapes on layer %d", l);
     if (q->ne[1] == 2 * wo->ne[0]) c->q_gate[l] = 1;
     else if (q->ne[1] != wo->ne[0]) ERR("bad attn_q/attn_output shape on layer %d", l);
@@ -73,7 +73,7 @@ static int plan_infer_attn_layer(const gguf_tensor *t, int n, int l, lfm_config 
     return 0;
 }
 
-static int plan_infer_gdn_layer(const gguf_tensor *t, int n, int l, lfm_config *c, char *err, size_t cap) {
+static int plan_infer_gdn_layer(const gguf_tensor *t, int n, int l, xellm_config *c, char *err, size_t cap) {
     char nm[96];
     const gguf_tensor *cv = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", l), nm));
     const gguf_tensor *sa = find(t, n, (snprintf(nm, sizeof nm, "blk.%d.ssm_a", l), nm));
@@ -91,7 +91,7 @@ static int plan_infer_gdn_layer(const gguf_tensor *t, int n, int l, lfm_config *
     return 0;
 }
 
-static int plan_inkling2_layer(const gguf_tensor *t, int n, int l, lfm_config *c, char *err, size_t cap) {
+static int plan_inkling2_layer(const gguf_tensor *t, int n, int l, xellm_config *c, char *err, size_t cap) {
     char nm[96];
     const int E = c->n_embd, K = c->conv_k, R = c->n_rel;
     c->kind[l] = L_ATTN;
@@ -109,7 +109,7 @@ static int plan_inkling2_layer(const gguf_tensor *t, int n, int l, lfm_config *c
         ERR("missing inkling2 attention tensors on layer %d", l);
     int D = (int)qc->ne[0], H = (int)qc->ne[1];
     int KV = D > 0 ? (int)(kt->ne[1] / D) : 0;
-    if (D <= 0 || D > LFM_MAX_HEAD_DIM || (D % 2) || H <= 0 || KV <= 0 || (H % KV))
+    if (D <= 0 || D > XELLM_MAX_HEAD_DIM || (D % 2) || H <= 0 || KV <= 0 || (H % KV))
         ERR("bad inkling2 attention dims on layer %d", l);
     if (c->n_head == 0) c->n_head = H;
     else if (c->n_head != H) ERR("layer %d: inhomogeneous n_head (%d vs %d)", l, H, c->n_head);
@@ -190,7 +190,7 @@ static int plan_inkling2_layer(const gguf_tensor *t, int n, int l, lfm_config *c
     return 0;
 }
 
-static int plan_inkling2(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+static int plan_inkling2(const gguf_tensor *t, int n, xellm_config *c, char *err, size_t cap) {
     char nm[96];
     const int E = c->n_embd;
     int L = 0;
@@ -198,7 +198,7 @@ static int plan_inkling2(const gguf_tensor *t, int n, lfm_config *c, char *err, 
         snprintf(nm, sizeof nm, "blk.%d.ffn_norm.weight", L);
         if (!find(t, n, nm)) break;
     }
-    if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
+    if (L == 0 || L > XELLM_MAX_LAYERS) ERR("layer count %d out of range", L);
     c->n_phys_layer = L;
     c->n_layer = L;
 
@@ -221,7 +221,7 @@ static int plan_inkling2(const gguf_tensor *t, int n, lfm_config *c, char *err, 
     } else {
         c->arch = ARCH_INKLING2;
     }
-    c->ffn_act = LFM_ACT_SITU;
+    c->ffn_act = XELLM_ACT_SITU;
     c->embd_scale = 1.0f;
     c->eps = 1e-6f;
     c->n_ctx = 1048576;
@@ -261,7 +261,7 @@ static int plan_inkling2(const gguf_tensor *t, int n, lfm_config *c, char *err, 
     return 0;
 }
 
-static int plan_qwen4exp_layer(const gguf_tensor *t, int n, int l, lfm_config *c, int hc, char *err, size_t cap) {
+static int plan_qwen4exp_layer(const gguf_tensor *t, int n, int l, xellm_config *c, int hc, char *err, size_t cap) {
     char nm[96];
     const int E = c->n_embd, hc_dim = hc * E;
     const int H = c->n_head, K = c->conv_k, FF_exp = c->n_ff_exp, FF_sh = c->n_ff_shared, NE = c->n_expert;
@@ -407,7 +407,7 @@ static int plan_qwen4exp_layer(const gguf_tensor *t, int n, int l, lfm_config *c
     return 0;
 }
 
-static int plan_qwen4exp(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+static int plan_qwen4exp(const gguf_tensor *t, int n, xellm_config *c, char *err, size_t cap) {
     char nm[96];
     const int E = c->n_embd;
     int L = 0;
@@ -417,11 +417,11 @@ static int plan_qwen4exp(const gguf_tensor *t, int n, lfm_config *c, char *err, 
         snprintf(nm, sizeof nm, "blk.%d.hc_attn_norm.weight", L);
         if (!find(t, n, nm)) break;
     }
-    if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
+    if (L == 0 || L > XELLM_MAX_LAYERS) ERR("layer count %d out of range", L);
     c->n_layer = L;
     c->n_phys_layer = L;
     c->arch = ARCH_QWEN4EXP;
-    c->ffn_act = LFM_ACT_SILU;
+    c->ffn_act = XELLM_ACT_SILU;
     c->attn_scale = 0.0f;
     c->embd_scale = 1.0f;
     c->gdn_sigmoid_gate = 1;
@@ -504,7 +504,7 @@ static int plan_qwen4exp(const gguf_tensor *t, int n, lfm_config *c, char *err, 
     return 0;
 }
 
-static int plan_standard_layer(const gguf_tensor *t, int n, int l, lfm_config *c,
+static int plan_standard_layer(const gguf_tensor *t, int n, int l, xellm_config *c,
                                int is_qwen35, int is_gemma4, char *err, size_t cap) {
     char nm[96];
     const int E = c->n_embd, FF = c->n_ff, H = c->n_head, K = c->conv_k;
@@ -577,7 +577,7 @@ static int plan_standard_layer(const gguf_tensor *t, int n, int l, lfm_config *c
     return 0;
 }
 
-static int plan_standard(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+static int plan_standard(const gguf_tensor *t, int n, xellm_config *c, char *err, size_t cap) {
     char nm[96];
     int L = 0;
     for (;; L++) {
@@ -586,7 +586,7 @@ static int plan_standard(const gguf_tensor *t, int n, lfm_config *c, char *err, 
         snprintf(nm, sizeof nm, "blk.%d.attn_norm.weight", L);
         if (!find(t, n, nm)) break;
     }
-    if (L == 0 || L > LFM_MAX_LAYERS) ERR("layer count %d out of range", L);
+    if (L == 0 || L > XELLM_MAX_LAYERS) ERR("layer count %d out of range", L);
     c->n_layer = L;
 
     const gguf_tensor *fg = find(t, n, "blk.0.ffn_gate.weight");
@@ -620,13 +620,13 @@ static int plan_standard(const gguf_tensor *t, int n, lfm_config *c, char *err, 
                            find(t, n, (snprintf(nm, sizeof nm, "blk.%d.attn_gate.weight", first_attn), nm)) == NULL);
     if (is_qwen35) {
         c->arch = ARCH_QWEN35;
-        c->ffn_act = LFM_ACT_SILU;
+        c->ffn_act = XELLM_ACT_SILU;
         c->attn_scale = 0.0f;
         c->embd_scale = 1.0f;
         c->rope_dim = 64;
     } else if (is_gemma4) {
         c->arch = ARCH_GEMMA4;
-        c->ffn_act = LFM_ACT_GELU_TANH;
+        c->ffn_act = XELLM_ACT_GELU_TANH;
         c->attn_scale = 1.0f;
         c->embd_scale = sqrtf((float)E);
         c->v_norm = 1;
@@ -684,7 +684,7 @@ static int plan_standard(const gguf_tensor *t, int n, lfm_config *c, char *err, 
     return 0;
 }
 
-int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err, size_t cap) {
+int xellm_plan_from_tensors(const gguf_tensor *t, int n, xellm_config *c, char *err, size_t cap) {
     memset(c, 0, sizeof *c);
     const gguf_tensor *emb = find(t, n, "token_embd.weight");
     if (!emb) ERR("missing tensor token_embd.weight");
@@ -710,31 +710,31 @@ int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *c, char *err,
     return plan_standard(t, n, c, err, cap);
 }
 
-void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
+void xellm_config_apply_metadata(xellm_config *c, const gguf_file *g) {
     char arch[64] = "";
     if (!gguf_get_str(g, "general.architecture", arch, sizeof arch)) return;
     if (!strcmp(arch, "gemma4")) {
         c->arch = ARCH_GEMMA4;
-        c->ffn_act = LFM_ACT_GELU_TANH;
+        c->ffn_act = XELLM_ACT_GELU_TANH;
         c->attn_scale = 1.0f;
         c->embd_scale = sqrtf((float)c->n_embd);
         c->v_norm = 1;
     } else if (!strcmp(arch, "qwen35")) {
         c->arch = ARCH_QWEN35;
-        c->ffn_act = LFM_ACT_SILU;
+        c->ffn_act = XELLM_ACT_SILU;
         c->attn_scale = 0.0f;
         c->embd_scale = 1.0f;
         c->v_norm = 0;
     } else if (!strcmp(arch, "qwen4exp")) {
         c->arch = ARCH_QWEN4EXP;
-        c->ffn_act = LFM_ACT_SILU;
+        c->ffn_act = XELLM_ACT_SILU;
         c->attn_scale = 0.0f;
         c->embd_scale = 1.0f;
         c->v_norm = 0;
         c->gdn_sigmoid_gate = 1;
     } else if (!strcmp(arch, "inkling2") || !strcmp(arch, "inkling2_loop")) {
         c->arch = !strcmp(arch, "inkling2_loop") ? ARCH_INKLING2_LOOP : ARCH_INKLING2;
-        c->ffn_act = LFM_ACT_SITU;
+        c->ffn_act = XELLM_ACT_SITU;
         c->attn_scale = 0.0f;
         c->embd_scale = 1.0f;
         c->v_norm = 0;
@@ -749,17 +749,17 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
     snprintf(key, sizeof key, "%s.rope.freq_base_swa", arch);
     if (gguf_get_f32(g, key, &f) && f > 1.0f) { c->rope_base_swa = f; c->base_swa_from_meta = 1; }
     snprintf(key, sizeof key, "%s.attention.key_length", arch);
-    if (gguf_get_u32(g, key, &u) && u > 0 && u <= LFM_MAX_HEAD_DIM) c->head_dim = (int)u;
+    if (gguf_get_u32(g, key, &u) && u > 0 && u <= XELLM_MAX_HEAD_DIM) c->head_dim = (int)u;
     snprintf(key, sizeof key, "%s.attention.key_length_swa", arch);
-    if (gguf_get_u32(g, key, &u) && u > 0 && u <= LFM_MAX_HEAD_DIM) c->head_dim_swa = (int)u;
+    if (gguf_get_u32(g, key, &u) && u > 0 && u <= XELLM_MAX_HEAD_DIM) c->head_dim_swa = (int)u;
     snprintf(key, sizeof key, "%s.rope.dimension_count", arch);
-    if (gguf_get_u32(g, key, &u) && u > 0 && u <= LFM_MAX_HEAD_DIM) c->rope_dim = (int)u;
+    if (gguf_get_u32(g, key, &u) && u > 0 && u <= XELLM_MAX_HEAD_DIM) c->rope_dim = (int)u;
     if (c->arch == ARCH_QWEN35) {
         snprintf(key, sizeof key, "%s.rope.dimension_sections", arch);
         gguf_get_i32_arr(g, key, c->mrope_sections, 4);
     }
     snprintf(key, sizeof key, "%s.rope.dimension_count_swa", arch);
-    if (gguf_get_u32(g, key, &u) && u > 0 && u <= LFM_MAX_HEAD_DIM) c->rope_dim_swa = (int)u;
+    if (gguf_get_u32(g, key, &u) && u > 0 && u <= XELLM_MAX_HEAD_DIM) c->rope_dim_swa = (int)u;
     snprintf(key, sizeof key, "%s.final_logit_softcapping", arch);
     if (gguf_get_f32(g, key, &f) && f >= 0.0f) c->final_logit_softcap = f;
 
@@ -778,7 +778,7 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
                 c->window[l] = (c->kind[l] == L_ATTN && pat->val[l]) ? (int)win : 0;
             c->swa_pattern_from_meta = 1;
         } else {
-            int32_t tmp_pat[LFM_MAX_LAYERS];
+            int32_t tmp_pat[XELLM_MAX_LAYERS];
             if (gguf_get_i32_arr(g, key, tmp_pat, c->n_layer) == c->n_layer) {
                 for (int l = 0; l < c->n_layer; l++)
                     c->window[l] = (c->kind[l] == L_ATTN && tmp_pat[l]) ? (int)win : 0;
@@ -787,7 +787,7 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
         }
     }
     snprintf(key, sizeof key, "%s.attention.head_count_kv", arch);
-    int32_t tmp_kv[LFM_MAX_LAYERS];
+    int32_t tmp_kv[XELLM_MAX_LAYERS];
     if (gguf_get_i32_arr(g, key, tmp_kv, c->n_layer) == c->n_layer) {
         for (int l = 0; l < c->n_layer; l++)
             if (tmp_kv[l] > 0) c->kv_head[l] = tmp_kv[l];
@@ -823,7 +823,7 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
         snprintf(key, sizeof key, "%s.attention.indexer.top_k", arch);
         if (gguf_get_u32(g, key, &u) && u > 0) c->indexer_top_k = (int)u;
         snprintf(key, sizeof key, "%s.attention.compress_ratios", arch);
-        int32_t cr[LFM_MAX_LAYERS];
+        int32_t cr[XELLM_MAX_LAYERS];
         int ncr = gguf_get_i32_arr(g, key, cr, c->n_layer);
         for (int l = 0; l < ncr && l < c->n_layer; l++) {
             if (cr[l] > 0) { c->indexer_kpool = cr[l]; break; }
@@ -832,7 +832,7 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
         snprintf(key, sizeof key, "%s.ple.layers", arch);
         if (gguf_get_i32_arr(g, key, pl, 4) >= 1) c->ple_layer = pl[0];
         snprintf(key, sizeof key, "%s.ple.ngram_size", arch);
-        if (gguf_get_u32(g, key, &u) && u >= 2 && u <= LFM_MAX_PLE_NGRAM) c->ple_ngram_size = (int)u;
+        if (gguf_get_u32(g, key, &u) && u >= 2 && u <= XELLM_MAX_PLE_NGRAM) c->ple_ngram_size = (int)u;
         snprintf(key, sizeof key, "%s.ple.heads_per_ngram", arch);
         if (gguf_get_u32(g, key, &u) && u > 0) c->ple_heads_per_ngram = (int)u;
         snprintf(key, sizeof key, "%s.ple.conv_kernel", arch);
@@ -846,14 +846,14 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
         if (c->ple_ngram_size >= 2 && c->ple_heads_per_ngram > 0)
             c->ple_n_heads = (c->ple_ngram_size - 1) * c->ple_heads_per_ngram;
         snprintf(key, sizeof key, "%s.ple.layer_multipliers", arch);
-        gguf_get_u64_arr(g, key, c->ple_multipliers, LFM_MAX_PLE_NGRAM);
-        uint64_t u64tmp[LFM_MAX_PLE_HEADS];
+        gguf_get_u64_arr(g, key, c->ple_multipliers, XELLM_MAX_PLE_NGRAM);
+        uint64_t u64tmp[XELLM_MAX_PLE_HEADS];
         snprintf(key, sizeof key, "%s.ple.head_offsets", arch);
-        int nho = gguf_get_u64_arr(g, key, u64tmp, LFM_MAX_PLE_HEADS);
-        for (int h = 0; h < nho && h < LFM_MAX_PLE_HEADS; h++) c->ple_head_offsets[h] = (uint32_t)u64tmp[h];
+        int nho = gguf_get_u64_arr(g, key, u64tmp, XELLM_MAX_PLE_HEADS);
+        for (int h = 0; h < nho && h < XELLM_MAX_PLE_HEADS; h++) c->ple_head_offsets[h] = (uint32_t)u64tmp[h];
         snprintf(key, sizeof key, "%s.ple.head_vocab_sizes", arch);
-        int nhv = gguf_get_u64_arr(g, key, u64tmp, LFM_MAX_PLE_HEADS);
-        for (int h = 0; h < nhv && h < LFM_MAX_PLE_HEADS; h++) c->ple_head_vocab_sizes[h] = (uint32_t)u64tmp[h];
+        int nhv = gguf_get_u64_arr(g, key, u64tmp, XELLM_MAX_PLE_HEADS);
+        for (int h = 0; h < nhv && h < XELLM_MAX_PLE_HEADS; h++) c->ple_head_vocab_sizes[h] = (uint32_t)u64tmp[h];
     }
     if (c->arch == ARCH_INKLING2 || c->arch == ARCH_INKLING2_LOOP) {
         snprintf(key, sizeof key, "%s.vocab_size", arch);
@@ -907,11 +907,11 @@ void lfm_config_apply_metadata(lfm_config *c, const gguf_file *g) {
             int n_phys = c->n_phys_layer > 0 ? c->n_phys_layer : c->n_layer;
             if (c->loop_count > 1 && c->loop_end > c->loop_start && c->loop_end <= n_phys) {
                 int n_slot = n_phys + (c->loop_count - 1) * (c->loop_end - c->loop_start);
-                if (n_slot <= LFM_MAX_LAYERS) {
+                if (n_slot <= XELLM_MAX_LAYERS) {
                     c->n_phys_layer = n_phys;
                     c->n_layer = n_slot;
                     for (int il = n_phys; il < n_slot; il++) {
-                        int p = lfm_layer_phys(c, il);
+                        int p = xellm_layer_phys(c, il);
                         c->kind[il] = c->kind[p];
                         c->window[il] = c->window[p];
                         c->kv_head[il] = c->kv_head[p];

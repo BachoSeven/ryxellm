@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Generate !LFMX_HAVE_GPU stub implementations from src/gpu/gpu.h."""
+"""Generate !XELLM_HAVE_GPU stub implementations from src/gpu/gpu.h."""
 import re
 import sys
 from pathlib import Path
 
 SKIP = {
-    "lfm_gpu_available",
-    "lfm_gpu_alloc_host",
-    "lfm_gpu_free_host",
-    "lfm_gpu_env_mode",
-    "lfm_gpu_min_n",
+    "xellm_gpu_available",
+    "xellm_gpu_alloc_host",
+    "xellm_gpu_free_host",
+    "xellm_gpu_env_mode",
+    "xellm_gpu_min_n",
 }
 
 RETURN_ZERO = {
-    "lfm_gpu_gu_2d_enabled",
-    "lfm_gpu_completed_layers",
+    "xellm_gpu_gu_2d_enabled",
+    "xellm_gpu_completed_layers",
 }
 
 
@@ -33,7 +33,7 @@ def generate_stubs(header_text: str) -> str:
         "",
     ]
     decl_re = re.compile(
-        r"^\s*(?P<ret>[A-Za-z_][A-Za-z0-9_\s\*]*?)\s*\b(?P<name>lfm_gpu_[A-Za-z0-9_]+)\s*\((?P<params>.*)\)\s*$",
+        r"^\s*(?P<ret>[A-Za-z_][A-Za-z0-9_\s\*]*?)\s*\b(?P<name>xellm_gpu_[A-Za-z0-9_]+)\s*\((?P<params>.*)\)\s*$",
         re.S,
     )
     for raw in cleaned.split(";"):

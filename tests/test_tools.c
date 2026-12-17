@@ -176,7 +176,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "empty range") != NULL);
 
     /* File without trailing newline with negative indices */
-    const char *tmp_notrail = "build/test_lfmolith_notrail.txt";
+    const char *tmp_notrail = "build/test_xellm_notrail.txt";
     FILE *f_nt = fopen(tmp_notrail, "wb");
     if (f_nt) {
         fputs("one\ntwo\nthree\nfour\nfive\nsix\nseven\nalpha\n\tbeta\n\n gamma", f_nt);
@@ -191,7 +191,7 @@ static void test_exec_read_file(void) {
     }
 
     /* Binary file: ELF binary */
-    make_tc3(&tc, "read", "path", "bin/lfmolith", NULL, NULL, NULL, NULL);
+    make_tc3(&tc, "read", "path", "bin/xellm", NULL, NULL, NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "binary file") != NULL);
@@ -200,7 +200,7 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "ELF") != NULL);
 
     /* Synthetic PNG file */
-    const char *tmp_png = "build/test_lfmolith_sample.png";
+    const char *tmp_png = "build/test_xellm_sample.png";
     FILE *f_png = fopen(tmp_png, "wb");
     if (f_png) {
         const unsigned char png_hdr[] = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
@@ -268,7 +268,7 @@ static void test_exec_grep(void) {
     make_tc3(&tc, "grep_files", "pattern", "^#+", "path", "docs/NOTES.md", NULL, NULL);
     memset(out, 0, sizeof out);
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
-    CHECK(strstr(out, "docs/NOTES.md:1: # lfmx notes") != NULL);
+    CHECK(strstr(out, "docs/NOTES.md:1: # xellm notes") != NULL);
     CHECK(strstr(out, "## Verified") != NULL);
 
     /* Limit test with hint message */
@@ -301,9 +301,9 @@ static void test_exec_grep(void) {
 }
 
 static void test_gemma4_tools_and_fmt(void) {
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(LFM_CHAT_GEMMA4, &fmt);
-    CHECK(fmt.style == LFM_CHAT_GEMMA4);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(XELLM_CHAT_GEMMA4, &fmt);
+    CHECK(fmt.style == XELLM_CHAT_GEMMA4);
     CHECK(!strcmp(fmt.asst_role, "model"));
     CHECK(!strcmp(fmt.think_open, "<|channel>thought\n"));
     CHECK(!strcmp(fmt.think_close, "<channel|>"));
@@ -311,7 +311,7 @@ static void test_gemma4_tools_and_fmt(void) {
     CHECK(!strcmp(fmt.tool_close, "<tool_call|>"));
     CHECK(!strcmp(fmt.tool_resp_yield, "<|tool_response>"));
 
-    const char *schema = tools_read_schema_for_style(LFM_CHAT_GEMMA4);
+    const char *schema = tools_read_schema_for_style(XELLM_CHAT_GEMMA4);
     CHECK(strstr(schema, "<|tool>declaration:read{") != NULL);
     CHECK(strstr(schema, "declaration:glob_files{") != NULL);
     CHECK(strstr(schema, "declaration:grep_files{") != NULL);
@@ -356,9 +356,9 @@ static void test_gemma4_tools_and_fmt(void) {
 }
 
 static void test_qwen35_tools_and_fmt(void) {
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(LFM_CHAT_QWEN35, &fmt);
-    CHECK(fmt.style == LFM_CHAT_QWEN35);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(XELLM_CHAT_QWEN35, &fmt);
+    CHECK(fmt.style == XELLM_CHAT_QWEN35);
     CHECK(!strcmp(fmt.asst_role, "assistant"));
     CHECK(!strcmp(fmt.think_open, "<think>"));
     CHECK(!strcmp(fmt.think_close, "</think>"));
@@ -366,7 +366,7 @@ static void test_qwen35_tools_and_fmt(void) {
     CHECK(!strcmp(fmt.tool_close, "</tool_call>"));
     CHECK(fmt.tool_resp_yield == NULL);
 
-    const char *schema = tools_read_schema_for_style(LFM_CHAT_QWEN35);
+    const char *schema = tools_read_schema_for_style(XELLM_CHAT_QWEN35);
     CHECK(strstr(schema, "# Tools") != NULL);
     CHECK(strstr(schema, "<tools>") != NULL);
     CHECK(strstr(schema, "<function=example_function>") != NULL);
@@ -392,9 +392,9 @@ static void test_qwen35_tools_and_fmt(void) {
 }
 
 static void test_qwen4_tools_and_fmt(void) {
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
-    CHECK(fmt.style == LFM_CHAT_QWEN4);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(XELLM_CHAT_QWEN4, &fmt);
+    CHECK(fmt.style == XELLM_CHAT_QWEN4);
     CHECK(!strcmp(fmt.asst_role, "assistant"));
     CHECK(!strcmp(fmt.think_sys_marker, "Reasoning effort is set to high."));
     CHECK(!strcmp(fmt.think_open, "<think>"));
@@ -403,28 +403,28 @@ static void test_qwen4_tools_and_fmt(void) {
     CHECK(!strcmp(fmt.tool_close, "</tool_call>"));
     CHECK(fmt.tool_resp_yield == NULL);
 
-    const char *schema = tools_read_schema_for_style(LFM_CHAT_QWEN4);
+    const char *schema = tools_read_schema_for_style(XELLM_CHAT_QWEN4);
     CHECK(strstr(schema, "# Tools") != NULL);
     CHECK(strstr(schema, "within <tools></tools> XML tags") != NULL);
     CHECK(strstr(schema, "<function={function-name}>") != NULL);
     CHECK(strstr(schema, "<IMPORTANT>") == NULL);
 
-    lfm_sbuf out;
-    lfm_sbuf_init(&out);
-    lfm_format_tool_response(&out, &fmt, "read", "1: # lfmolith\n", 0, 1);
+    xellm_sbuf out;
+    xellm_sbuf_init(&out);
+    xellm_format_tool_response(&out, &fmt, "read", "1: # xellm\n", 0, 1);
     CHECK(out.data != NULL);
-    CHECK(!strcmp(out.data, "<|im_end|>\n<|im_start|>tool\n1: # lfmolith\n<|im_end|>\n"));
+    CHECK(!strcmp(out.data, "<|im_end|>\n<|im_start|>tool\n1: # xellm\n<|im_end|>\n"));
     CHECK(strstr(out.data, "<tool_response>") == NULL);
     CHECK(strstr(out.data, "<|im_start|>user") == NULL);
-    lfm_sbuf_free(&out);
+    xellm_sbuf_free(&out);
 
-    lfm_sbuf_init(&out);
-    lfm_format_tool_response(&out, &fmt, "read", "hello", 0, 2);
-    lfm_format_tool_response(&out, &fmt, "glob_files", "a.c", 1, 2);
+    xellm_sbuf_init(&out);
+    xellm_format_tool_response(&out, &fmt, "read", "hello", 0, 2);
+    xellm_format_tool_response(&out, &fmt, "glob_files", "a.c", 1, 2);
     CHECK(!strcmp(out.data,
                   "<|im_end|>\n<|im_start|>tool\nhello\n<|im_end|>\n"
                   "<|im_start|>tool\na.c\n<|im_end|>\n"));
-    lfm_sbuf_free(&out);
+    xellm_sbuf_free(&out);
 }
 
 static void test_streaming_partial_tags_and_abort(void) {
@@ -506,20 +506,20 @@ static void test_dynamic_tool_params(void) {
 }
 
 static void test_inkling2_chat_fmt(void) {
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(LFM_CHAT_INKLING2, &fmt);
-    CHECK(fmt.style == LFM_CHAT_INKLING2);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(XELLM_CHAT_INKLING2, &fmt);
+    CHECK(fmt.style == XELLM_CHAT_INKLING2);
     CHECK(!strcmp(fmt.asst_role, "model"));
     CHECK(!strcmp(fmt.think_open, "<|content_thinking|>"));
     CHECK(!strcmp(fmt.think_close, "<|end_message|>"));
     CHECK(!strcmp(fmt.tool_open, "<|content_invoke_tool_json|>"));
     CHECK(!strcmp(fmt.tool_close, "<|end_message|>"));
 
-    const char *schema = tools_read_schema_for_style(LFM_CHAT_INKLING2);
+    const char *schema = tools_read_schema_for_style(XELLM_CHAT_INKLING2);
     CHECK(schema && schema[0] == '[');
     CHECK(strstr(schema, "\"name\":\"read\"") != NULL);
 
-    schema = tools_schema_for_style(LFM_CHAT_INKLING2, LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    schema = tools_schema_for_style(XELLM_CHAT_INKLING2, XELLM_TOOLS_READ | XELLM_TOOLS_WRITE);
     struct json_value_s *parsed = json_parse(schema, strlen(schema));
     CHECK(parsed != NULL);
     free(parsed);
@@ -540,133 +540,133 @@ static void test_inkling2_chat_fmt(void) {
 }
 
 static void test_think_cfg_and_utf8(void) {
-    lfm_think_cfg cfg;
+    xellm_think_cfg cfg;
     char msg[256], sbuf[64];
 
     /* Inkling-2 default + llama.cpp effort_map aliases & floats */
-    lfm_think_init(&cfg, LFM_CHAT_INKLING2, 1, NULL, -1);
+    xellm_think_init(&cfg, XELLM_CHAT_INKLING2, 1, NULL, -1);
     CHECK(cfg.enabled == 1 && cfg.budget == -1);
     CHECK(!strcmp(cfg.effort_name, "high"));
     CHECK(!strcmp(cfg.effort_val, "0.9"));
-    lfm_think_format_short(&cfg, LFM_CHAT_INKLING2, sbuf, sizeof sbuf);
+    xellm_think_format_short(&cfg, XELLM_CHAT_INKLING2, sbuf, sizeof sbuf);
     CHECK(!strcmp(sbuf, "high (0.9)"));
-    lfm_think_format_status(&cfg, LFM_CHAT_INKLING2, msg, sizeof msg);
+    xellm_think_format_status(&cfg, XELLM_CHAT_INKLING2, msg, sizeof msg);
     CHECK(strstr(msg, "high (0.9)") != NULL && strstr(msg, "minimal") != NULL && strstr(msg, "xhigh") != NULL);
 
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "off", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "off", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 0 && !strcmp(cfg.effort_val, "0"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "none", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "none", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 0 && !strcmp(cfg.effort_val, "0"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "minimal", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "minimal", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.1"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "low", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "low", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.2"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "medium", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "medium", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.7"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "on", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "on", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.9"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "xhigh", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "xhigh", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.99"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "max", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "max", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "0.99"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0%", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "0%", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 0 && cfg.budget == 0 && !strcmp(cfg.effort_val, "0"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "25%", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "25%", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.25"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "50%", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "50%", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.5"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "90%", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "90%", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.9"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "100%", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "100%", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.99"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "105%", msg, sizeof msg) != 0);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "-5%", msg, sizeof msg) != 0);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.50", msg, sizeof msg) != 0);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "1.2", msg, sizeof msg) != 0);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "-0.1", msg, sizeof msg) != 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "105%", msg, sizeof msg) != 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "-5%", msg, sizeof msg) != 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "0.50", msg, sizeof msg) != 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "1.2", msg, sizeof msg) != 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "-0.1", msg, sizeof msg) != 0);
 
     /* Qwen4 effort levels: off | low | high (default) | xhigh + optional token budget */
-    lfm_think_init(&cfg, LFM_CHAT_QWEN4, 1, NULL, -1);
+    xellm_think_init(&cfg, XELLM_CHAT_QWEN4, 1, NULL, -1);
     CHECK(cfg.enabled == 1 && cfg.budget == -1);
     CHECK(!strcmp(cfg.effort_name, "high") && !strcmp(cfg.effort_val, "high"));
-    CHECK(!strcmp(lfm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to high."));
-    lfm_think_format_short(&cfg, LFM_CHAT_QWEN4, sbuf, sizeof sbuf);
+    CHECK(!strcmp(xellm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to high."));
+    xellm_think_format_short(&cfg, XELLM_CHAT_QWEN4, sbuf, sizeof sbuf);
     CHECK(!strcmp(sbuf, "high"));
-    lfm_think_format_status(&cfg, LFM_CHAT_QWEN4, msg, sizeof msg);
+    xellm_think_format_status(&cfg, XELLM_CHAT_QWEN4, msg, sizeof msg);
     CHECK(strstr(msg, "off|low|high|xhigh") != NULL);
 
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "off", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_QWEN4, "off", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 0 && !strcmp(cfg.effort_val, "off"));
-    CHECK(!strcmp(lfm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to off."));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "low", msg, sizeof msg) == 0);
+    CHECK(!strcmp(xellm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to off."));
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_QWEN4, "low", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "low"));
-    CHECK(!strcmp(lfm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to low."));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "xhigh", msg, sizeof msg) == 0);
+    CHECK(!strcmp(xellm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to low."));
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_QWEN4, "xhigh", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "xhigh"));
-    CHECK(!strcmp(lfm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to xhigh."));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "on", msg, sizeof msg) == 0);
+    CHECK(!strcmp(xellm_qwen4_effort_marker(cfg.effort_val), "Reasoning effort is set to xhigh."));
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_QWEN4, "on", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && !strcmp(cfg.effort_val, "high"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "256", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_QWEN4, "256", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 256 && !strcmp(cfg.effort_val, "high"));
-    lfm_think_format_short(&cfg, LFM_CHAT_QWEN4, sbuf, sizeof sbuf);
+    xellm_think_format_short(&cfg, XELLM_CHAT_QWEN4, sbuf, sizeof sbuf);
     CHECK(!strcmp(sbuf, "high (max 256 tok)"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "medium", msg, sizeof msg) != 0);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "minimal", msg, sizeof msg) != 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_QWEN4, "medium", msg, sizeof msg) != 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_QWEN4, "minimal", msg, sizeof msg) != 0);
 
     /* Binary models: token budget + helpful rejection on effort names */
-    lfm_think_init(&cfg, LFM_CHAT_CHATML, 1, NULL, -1);
+    xellm_think_init(&cfg, XELLM_CHAT_CHATML, 1, NULL, -1);
     CHECK(cfg.enabled == 1 && cfg.budget == -1);
-    lfm_think_format_short(&cfg, LFM_CHAT_CHATML, sbuf, sizeof sbuf);
+    xellm_think_format_short(&cfg, XELLM_CHAT_CHATML, sbuf, sizeof sbuf);
     CHECK(!strcmp(sbuf, "on"));
-    lfm_think_format_status(&cfg, LFM_CHAT_CHATML, msg, sizeof msg);
+    xellm_think_format_status(&cfg, XELLM_CHAT_CHATML, msg, sizeof msg);
     CHECK(strstr(msg, "max token count") != NULL);
 
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "low", msg, sizeof msg) != 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_CHATML, "low", msg, sizeof msg) != 0);
     CHECK(strstr(msg, "max token count") != NULL);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "256", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_CHATML, "256", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 256);
-    lfm_think_format_short(&cfg, LFM_CHAT_CHATML, sbuf, sizeof sbuf);
+    xellm_think_format_short(&cfg, XELLM_CHAT_CHATML, sbuf, sizeof sbuf);
     CHECK(!strcmp(sbuf, "max 256 tok"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "off", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_CHATML, "off", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 0 && cfg.budget == 0);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "unlimited", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_CHATML, "unlimited", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == -1);
 
     /* Token budget k/K suffix helper */
     int tok_out = -1;
-    CHECK(lfm_parse_tok_budget("1k", &tok_out) == 0 && tok_out == 1024);
-    CHECK(lfm_parse_tok_budget("2K", &tok_out) == 0 && tok_out == 2048);
-    CHECK(lfm_parse_tok_budget("1.5k", &tok_out) == 0 && tok_out == 1536);
-    CHECK(lfm_parse_tok_budget("0.5k", &tok_out) == 0 && tok_out == 512);
-    CHECK(lfm_parse_tok_budget("512", &tok_out) == 0 && tok_out == 512);
-    CHECK(lfm_parse_tok_budget("0", &tok_out) == 0 && tok_out == 0);
-    CHECK(lfm_parse_tok_budget("-1k", &tok_out) != 0);
-    CHECK(lfm_parse_tok_budget("1km", &tok_out) != 0);
-    CHECK(lfm_parse_tok_budget("abc", &tok_out) != 0);
-    CHECK(lfm_parse_tok_budget("", &tok_out) != 0);
+    CHECK(xellm_parse_tok_budget("1k", &tok_out) == 0 && tok_out == 1024);
+    CHECK(xellm_parse_tok_budget("2K", &tok_out) == 0 && tok_out == 2048);
+    CHECK(xellm_parse_tok_budget("1.5k", &tok_out) == 0 && tok_out == 1536);
+    CHECK(xellm_parse_tok_budget("0.5k", &tok_out) == 0 && tok_out == 512);
+    CHECK(xellm_parse_tok_budget("512", &tok_out) == 0 && tok_out == 512);
+    CHECK(xellm_parse_tok_budget("0", &tok_out) == 0 && tok_out == 0);
+    CHECK(xellm_parse_tok_budget("-1k", &tok_out) != 0);
+    CHECK(xellm_parse_tok_budget("1km", &tok_out) != 0);
+    CHECK(xellm_parse_tok_budget("abc", &tok_out) != 0);
+    CHECK(xellm_parse_tok_budget("", &tok_out) != 0);
 
     /* k/K suffix across all model styles + Inkling2 50% vs 512 / 1k disambiguation */
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_QWEN4, "1.5k", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_QWEN4, "1.5k", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 1536);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_CHATML, "2K", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_CHATML, "2K", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 2048);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "50%", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "50%", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == -1 && !strcmp(cfg.effort_val, "0.5"));
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "512", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "512", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 512);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "0.5k", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "0.5k", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 512);
-    CHECK(lfm_think_parse_arg(&cfg, LFM_CHAT_INKLING2, "1k", msg, sizeof msg) == 0);
+    CHECK(xellm_think_parse_arg(&cfg, XELLM_CHAT_INKLING2, "1k", msg, sizeof msg) == 0);
     CHECK(cfg.enabled == 1 && cfg.budget == 1024);
 
     /* UTF-8 completeness check */
-    CHECK(lfm_utf8_complete("hello", 5) == 1);
-    CHECK(lfm_utf8_complete("café", (int)strlen("café")) == 1);
-    CHECK(lfm_utf8_complete("—", 3) == 1);
-    CHECK(lfm_utf8_complete("—", 2) == 0);
-    CHECK(lfm_utf8_complete("é", 1) == 0);
-    CHECK(lfm_utf8_complete("😊", 4) == 1);
-    CHECK(lfm_utf8_complete("😊", 3) == 0);
+    CHECK(xellm_utf8_complete("hello", 5) == 1);
+    CHECK(xellm_utf8_complete("café", (int)strlen("café")) == 1);
+    CHECK(xellm_utf8_complete("—", 3) == 1);
+    CHECK(xellm_utf8_complete("—", 2) == 0);
+    CHECK(xellm_utf8_complete("é", 1) == 0);
+    CHECK(xellm_utf8_complete("😊", 4) == 1);
+    CHECK(xellm_utf8_complete("😊", 3) == 0);
 }
 
 static void exec_mock_xml(const char *xml, char *out, size_t cap) {
@@ -686,21 +686,21 @@ static int exec_mock_xml_rc(const char *xml, char *out, size_t cap) {
 
 static void test_schema_flags_and_gating(void) {
     /* Verify read-only vs read+write across all 5 styles */
-    lfm_chat_style styles[] = {
-        LFM_CHAT_CHATML, LFM_CHAT_GEMMA4, LFM_CHAT_QWEN35, LFM_CHAT_INKLING2, LFM_CHAT_QWEN4
+    xellm_chat_style styles[] = {
+        XELLM_CHAT_CHATML, XELLM_CHAT_GEMMA4, XELLM_CHAT_QWEN35, XELLM_CHAT_INKLING2, XELLM_CHAT_QWEN4
     };
     for (int i = 0; i < 5; i++) {
-        const char *sr = tools_schema_for_style(styles[i], LFM_TOOLS_READ);
+        const char *sr = tools_schema_for_style(styles[i], XELLM_TOOLS_READ);
         CHECK(sr != NULL && strstr(sr, "read") != NULL);
         CHECK(strstr(sr, "write_file") == NULL);
         CHECK(strstr(sr, "edit") == NULL);
 
-        const char *sw = tools_schema_for_style(styles[i], LFM_TOOLS_WRITE);
+        const char *sw = tools_schema_for_style(styles[i], XELLM_TOOLS_WRITE);
         CHECK(sw != NULL && strstr(sw, "read") == NULL);
         CHECK(strstr(sw, "write_file") != NULL);
         CHECK(strstr(sw, "edit") != NULL);
 
-        const char *srw = tools_schema_for_style(styles[i], LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+        const char *srw = tools_schema_for_style(styles[i], XELLM_TOOLS_READ | XELLM_TOOLS_WRITE);
         CHECK(srw != NULL && strstr(srw, "read") != NULL);
         CHECK(strstr(srw, "glob_files") != NULL);
         CHECK(strstr(srw, "grep_files") != NULL);
@@ -709,10 +709,10 @@ static void test_schema_flags_and_gating(void) {
         CHECK(!strstr(srw, "/approve") && !strstr(srw, "buffered") && !strstr(srw, "staged"));
     }
 
-    /* Gating: write_file / edit fail when LFM_TOOLS_WRITE is off */
+    /* Gating: write_file / edit fail when XELLM_TOOLS_WRITE is off */
     char out[1024];
-    tools_set_flags(LFM_TOOLS_READ);
-    CHECK(tools_get_flags() == LFM_TOOLS_READ);
+    tools_set_flags(XELLM_TOOLS_READ);
+    CHECK(tools_get_flags() == XELLM_TOOLS_READ);
     tool_call tc = {0};
     make_tc3(&tc, "write_file", "path", "foo.txt", "content", "hi", NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
@@ -721,26 +721,26 @@ static void test_schema_flags_and_gating(void) {
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "disabled") != NULL);
 
-    /* Gating: read fails when LFM_TOOLS_READ is off */
-    tools_set_flags(LFM_TOOLS_WRITE);
+    /* Gating: read fails when XELLM_TOOLS_READ is off */
+    tools_set_flags(XELLM_TOOLS_WRITE);
     make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", NULL, NULL, NULL, NULL);
     CHECK(tools_execute(&tc, out, sizeof out) != 0);
     CHECK(strstr(out, "disabled") != NULL);
 
-    tools_set_flags(LFM_TOOLS_READ);
+    tools_set_flags(XELLM_TOOLS_READ);
     tool_call_free(&tc);
 }
 
 static void test_mock_workflow_write_and_approve(void) {
     char orig_cwd[1024];
     CHECK(getcwd(orig_cwd, sizeof orig_cwd) != NULL);
-    char tmpl[] = "/tmp/lfmolith_vfs_t1_XXXXXX";
+    char tmpl[] = "/tmp/xellm_vfs_t1_XXXXXX";
     char *tmp = mkdtemp(tmpl);
     CHECK(tmp != NULL);
     CHECK(chdir(tmp) == 0);
 
     tools_vfs_discard();
-    tools_set_flags(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    tools_set_flags(XELLM_TOOLS_READ | XELLM_TOOLS_WRITE);
     char out[8192];
 
     /* Step 1: model calls write_file to create a new virtual file in a subdir */
@@ -829,14 +829,14 @@ static void test_mock_workflow_write_and_approve(void) {
     rmdir("sub");
     CHECK(chdir(orig_cwd) == 0);
     rmdir(tmp);
-    tools_set_flags(LFM_TOOLS_READ);
+    tools_set_flags(XELLM_TOOLS_READ);
 }
 
 static void test_edit_creates_nested_file(void) {
-    char cwd[1024], tmpl[] = "/tmp/lfmolith_edit_create_XXXXXX", out[2048];
+    char cwd[1024], tmpl[] = "/tmp/xellm_edit_create_XXXXXX", out[2048];
     CHECK(getcwd(cwd, sizeof cwd) != NULL);
     CHECK(mkdtemp(tmpl) != NULL && chdir(tmpl) == 0);
-    tools_set_flags(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    tools_set_flags(XELLM_TOOLS_READ | XELLM_TOOLS_WRITE);
     const char *create =
         "<tool_call><function=edit><parameter=path>new/nested/file.txt</parameter>"
         "<parameter=oldString></parameter><parameter=newString>first line</parameter>"
@@ -867,13 +867,13 @@ static void test_edit_creates_nested_file(void) {
     CHECK(unlink("new/nested/file.txt") == 0);
     CHECK(rmdir("new/nested") == 0 && rmdir("new") == 0);
     CHECK(chdir(cwd) == 0 && rmdir(tmpl) == 0);
-    tools_set_flags(LFM_TOOLS_READ);
+    tools_set_flags(XELLM_TOOLS_READ);
 }
 
 static void test_mock_workflow_edit_and_discard(void) {
     char orig_cwd[1024];
     CHECK(getcwd(orig_cwd, sizeof orig_cwd) != NULL);
-    char tmpl[] = "/tmp/lfmolith_vfs_t2_XXXXXX";
+    char tmpl[] = "/tmp/xellm_vfs_t2_XXXXXX";
     char *tmp = mkdtemp(tmpl);
     CHECK(tmp != NULL);
     CHECK(chdir(tmp) == 0);
@@ -885,7 +885,7 @@ static void test_mock_workflow_edit_and_discard(void) {
     fclose(f);
 
     tools_vfs_discard();
-    tools_set_flags(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    tools_set_flags(XELLM_TOOLS_READ | XELLM_TOOLS_WRITE);
     char out[8192];
 
     /* 0-match old_text -> explicit error */
@@ -999,7 +999,7 @@ static void test_mock_workflow_edit_and_discard(void) {
     unlink("app.c");
     CHECK(chdir(orig_cwd) == 0);
     rmdir(tmp);
-    tools_set_flags(LFM_TOOLS_READ);
+    tools_set_flags(XELLM_TOOLS_READ);
 }
 
 static void test_pretty_diff_formatter(void) {
@@ -1051,7 +1051,7 @@ static void test_pretty_diff_formatter(void) {
     CHECK(strstr(out, "+2 more lines") != NULL);
 
     /* edit schema puts oldString before newString */
-    const char *sch = tools_schema_for(LFM_TOOLS_READ | LFM_TOOLS_WRITE);
+    const char *sch = tools_schema_for(XELLM_TOOLS_READ | XELLM_TOOLS_WRITE);
     const char *p_old = strstr(sch, "\"oldString\"");
     const char *p_new = strstr(sch, "\"newString\"");
     CHECK(p_old != NULL && p_new != NULL && p_old < p_new);

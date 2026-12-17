@@ -1,12 +1,12 @@
 /* Shared quantized matmul / MoE dot-product dispatch helpers. */
-#ifndef LFMX_OPS_MM_DISPATCH_H
-#define LFMX_OPS_MM_DISPATCH_H
+#ifndef XELLM_OPS_MM_DISPATCH_H
+#define XELLM_OPS_MM_DISPATCH_H
 
 #include "engine_int.h"
 
-static inline int q4_gpu_f16_active(const lfm_fwd_ctx *f) {
+static inline int q4_gpu_f16_active(const xellm_fwd_ctx *f) {
     return f->cfg->arch == ARCH_QWEN4EXP && !fw_had_block(f) &&
-           lfm_engine_gpu_active(f->engine) && f->engine->act_f16 && !f->engine->fp16 &&
+           xellm_engine_gpu_active(f->engine) && f->engine->act_f16 && !f->engine->fp16 &&
            (f->engine->gpu_mode == 2 || f->n_tok >= f->engine->gpu_min_n);
 }
 
@@ -26,7 +26,7 @@ static inline void mm_repack_steps(int type, int nb, size_t *qs_step, size_t *d_
     }
 }
 
-static inline void mm_dot8(const lfm_engine *e, int type, int nb, const uint8_t *wqs, const uint16_t *wd,
+static inline void mm_dot8(const xellm_engine *e, int type, int nb, const uint8_t *wqs, const uint16_t *wd,
                            const block_q8 *qa, float out[8]) {
     switch (type) {
     case GT_Q8_0:   dot8_q8_0(nb, wqs, wd, qa, out);   break;
@@ -43,7 +43,7 @@ static inline void mm_dot8(const lfm_engine *e, int type, int nb, const uint8_t 
     }
 }
 
-static inline void mm_dot16(const lfm_engine *e, int type, int nb, const uint8_t *wqs0, const uint16_t *wd0,
+static inline void mm_dot16(const xellm_engine *e, int type, int nb, const uint8_t *wqs0, const uint16_t *wd0,
                             const uint8_t *wqs1, const uint16_t *wd1, const block_q8 *qa, float out[16]) {
     switch (type) {
     case GT_Q8_0:   dot16_q8_0(nb, wqs0, wd0, wqs1, wd1, qa, out);   break;
@@ -60,7 +60,7 @@ static inline void mm_dot16(const lfm_engine *e, int type, int nb, const uint8_t
     }
 }
 
-static inline void mm_gemm8(const lfm_engine *e, int type, int nb, const uint8_t *wqs, const uint16_t *wd,
+static inline void mm_gemm8(const xellm_engine *e, int type, int nb, const uint8_t *wqs, const uint16_t *wd,
                             const block_q8 *qa, int qstride, int nbt, float *yt, int ld, int r_off, int take) {
     switch (type) {
     case GT_Q8_0:   gemm8_q8_0(nb, wqs, wd, qa, qstride, nbt, yt, ld, r_off, take);   break;
@@ -77,7 +77,7 @@ static inline void mm_gemm8(const lfm_engine *e, int type, int nb, const uint8_t
     }
 }
 
-static inline void mm_gemm16(const lfm_engine *e, int type, int nb, const uint8_t *wqs0, const uint16_t *wd0,
+static inline void mm_gemm16(const xellm_engine *e, int type, int nb, const uint8_t *wqs0, const uint16_t *wd0,
                              const uint8_t *wqs1, const uint16_t *wd1,
                              const block_q8 *qa, int qstride, int nbt, float *yt, int ld) {
     switch (type) {
@@ -100,7 +100,7 @@ static inline int moe_dot2xN_supported(int type) {
            type == GT_NVFP4  || type == GT_Q8_0   || type == GT_Q4_0;
 }
 
-static inline void moe_dot2xN_q8(const lfm_engine *e, int type, int nb, const void *w_row,
+static inline void moe_dot2xN_q8(const xellm_engine *e, int type, int nb, const void *w_row,
                                  const block_q8 *aq, int astride, int ntok, float out[][2]) {
     if (type == GT_IQ4_NL) {
         dot2xN_iq4_nl_q8(nb, (const block_iq4_nl *)w_row, nb, aq, astride, ntok, out);

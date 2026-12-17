@@ -10,7 +10,7 @@
 #define INK_MAX_STATES 64
 
 typedef struct {
-    lfm_fwd_ctx *fwd;
+    xellm_fwd_ctx *fwd;
     const float *const *blocks;
     int n_blocks;
     const float *cur;
@@ -22,7 +22,7 @@ typedef struct {
 static void ink_mix_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_mix_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int E = f->cfg->n_embd, n = f->n_tok, S = j->n_blocks + 1;
     const float qscale = 1.0f / sqrtf((float)E);
     int lo, hi;
@@ -73,7 +73,7 @@ static void ink_mix_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_ink_mix(lfm_fwd_ctx *f, const float *const *blocks, int n_blocks, const float *cur,
+void ops_ink_mix(xellm_fwd_ctx *f, const float *const *blocks, int n_blocks, const float *cur,
                  const float *query, int n_q, float *out) {
     if (n_blocks + 1 > INK_MAX_STATES) return;
     inkling_mix_job j = { f, blocks, n_blocks, cur, query, n_q, out };
@@ -124,7 +124,7 @@ void ops_ink_mix(lfm_fwd_ctx *f, const float *const *blocks, int n_blocks, const
 }
 
 typedef struct {
-    lfm_fwd_ctx *fwd;
+    xellm_fwd_ctx *fwd;
     const float *cur;
     const float *msg;
     int ctrl;
@@ -136,7 +136,7 @@ typedef struct {
 static void ink_ctrl_down_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_ctrl_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int E = f->cfg->n_embd, rank = f->cfg->loop_gate_rank, n = f->n_tok;
     const float *w_down = f->layer_w->loop_ctrl_down[j->ctrl];
     int lo, hi;
@@ -152,7 +152,7 @@ static void ink_ctrl_down_job(void *c, int tid, int nth) {
 static void ink_ctrl_apply_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_ctrl_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int E = f->cfg->n_embd, rank = f->cfg->loop_gate_rank, n = f->n_tok;
     const float *w_gain = f->layer_w->loop_ctrl_gain[j->ctrl];
     const float *w_fgt  = f->layer_w->loop_ctrl_forget[j->ctrl];
@@ -169,7 +169,7 @@ static void ink_ctrl_apply_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_ink_control(lfm_fwd_ctx *f, const float *cur, const float *msg, int ctrl, float *out,
+void ops_ink_control(xellm_fwd_ctx *f, const float *cur, const float *msg, int ctrl, float *out,
                      float *gate_tmp, float *gf_tmp) {
     const int E = f->cfg->n_embd, n = f->n_tok;
     for (int t = 0; t < n; t++) {
@@ -182,7 +182,7 @@ void ops_ink_control(lfm_fwd_ctx *f, const float *cur, const float *msg, int ctr
 }
 
 typedef struct {
-    lfm_fwd_ctx *fwd;
+    xellm_fwd_ctx *fwd;
     float *cur;
     int channels;
     const float *weight;
@@ -193,7 +193,7 @@ typedef struct {
     int ch_off;
 } inkling_conv_job;
 
-static void ink_conv_range(lfm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
+static void ink_conv_range(xellm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
                            int n_heads, float *state, int sconv_stride, int ch_off, int lo, int hi) {
     const int K = f->cfg->conv_k, n = f->n_tok;
     const int hd = n_heads > 0 ? C / n_heads : C;
@@ -238,7 +238,7 @@ static void ink_conv_job(void *c, int tid, int nth) {
                        j->state, j->sconv_stride, j->ch_off, lo, hi);
 }
 
-void ops_ink_convolve(lfm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
+void ops_ink_convolve(xellm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
                       int n_heads, float *state, int sconv_stride, int ch_off) {
     if (f->n_tok <= 2 || pool_size(f->engine->pool) == 1) {
         ink_conv_range(f, cur, C, weight, dynamic, n_heads, state, sconv_stride, ch_off, 0, C);
@@ -248,7 +248,7 @@ void ops_ink_convolve(lfm_fwd_ctx *f, float *cur, int C, const float *weight, co
     pool_run(f->engine->pool, ink_conv_job, &j);
 }
 
-void ops_ink_clip_tau(lfm_fwd_ctx *f, float *cur, int dim, int n_heads, const float *scale,
+void ops_ink_clip_tau(xellm_fwd_ctx *f, float *cur, int dim, int n_heads, const float *scale,
                       float threshold, int apply_tau) {
     const int n = f->n_tok;
     const float alpha = f->cfg->log_scale_alpha;
@@ -276,9 +276,9 @@ void ops_ink_clip_tau(lfm_fwd_ctx *f, float *cur, int dim, int n_heads, const fl
     }
 }
 
-void ops_ink_kv_store(lfm_fwd_ctx *f, const float *k, float *v) {
-    const int KV = lfm_layer_kv_head(f->cfg, f->layer);
-    const int D  = lfm_layer_head_dim(f->cfg, f->layer);
+void ops_ink_kv_store(xellm_fwd_ctx *f, const float *k, float *v) {
+    const int KV = xellm_layer_kv_head(f->cfg, f->layer);
+    const int D  = xellm_layer_head_dim(f->cfg, f->layer);
     const int kvd = KV * D;
     const int a = f->session->attn_idx[f->layer];
     const int win = f->session->win_a[a], cap_a = f->session->cap_a[a], kv_eb = f->session->kv_eb;
@@ -291,12 +291,12 @@ void ops_ink_kv_store(lfm_fwd_ctx *f, const float *k, float *v) {
         int slot = win ? (pos % cap_a) : pos;
         const float *kt = k + (size_t)t * kvd;
         if (kv_eb == 1) {
-            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+            const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
             uint8_t *kd = (uint8_t *)f->session->k_cache[a] + (size_t)slot * KV * hb;
             uint8_t *vd = (uint8_t *)f->session->v_cache[a] + (size_t)slot * KV * hb;
             for (int h = 0; h < KV; h++) {
-                lfm_tq4_pack_head(kt + (size_t)h * D, kd + (size_t)h * hb, f->layer, h, D);
-                lfm_tq4_pack_head(vt + (size_t)h * D, vd + (size_t)h * hb, f->layer, h, D);
+                xellm_tq4_pack_head(kt + (size_t)h * D, kd + (size_t)h * hb, f->layer, h, D);
+                xellm_tq4_pack_head(vt + (size_t)h * D, vd + (size_t)h * hb, f->layer, h, D);
             }
         } else if (kv_eb == 2) {
             uint16_t *kd = (uint16_t *)f->session->k_cache[a] + (size_t)slot * kvd;
@@ -313,7 +313,7 @@ void ops_ink_kv_store(lfm_fwd_ctx *f, const float *k, float *v) {
 }
 
 typedef struct {
-    lfm_fwd_ctx *fwd;
+    xellm_fwd_ctx *fwd;
     const float *query, *rel, *sinks, *gate;
     float *out, *table_tmp;
     int n_extent;
@@ -322,7 +322,7 @@ typedef struct {
 static void ink_attn_table_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_attn_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int H = f->cfg->n_head, n_rel = f->cfg->n_rel, n = f->n_tok, n_ext = j->n_extent;
     const float *rb = f->layer_w->rel_bias;
     int lo, hi;
@@ -343,9 +343,9 @@ static void ink_attn_table_job(void *c, int tid, int nth) {
 static void ink_attn_head_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_attn_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
-    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer);
-    const int D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
+    xellm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = xellm_layer_kv_head(f->cfg, f->layer);
+    const int D = xellm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
     const int n = f->n_tok, a = f->session->attn_idx[f->layer];
     const int win = f->session->win_a[a], cap_a = f->session->cap_a[a], kv_eb = f->session->kv_eb;
     const int n_ext = j->n_extent;
@@ -353,8 +353,8 @@ static void ink_attn_head_job(void *c, int tid, int nth) {
     const void *kc = f->session->k_cache[a], *vc = f->session->v_cache[a];
     int lo, hi;
     while (pool_next(f->engine->pool, n * H, 1, &lo, &hi)) {
-        float kf[LFM_MAX_HEAD_DIM], vf[LFM_MAX_HEAD_DIM];
-        float acc[LFM_MAX_HEAD_DIM];
+        float kf[XELLM_MAX_HEAD_DIM], vf[XELLM_MAX_HEAD_DIM];
+        float acc[XELLM_MAX_HEAD_DIM];
         for (int idx = lo; idx < hi; idx++) {
             int t = idx / H, h = idx % H, kvh = h / grp;
             int qpos = f->pos0 + t;
@@ -369,11 +369,11 @@ static void ink_attn_head_job(void *c, int tid, int nth) {
                 int slot = win ? (p % cap_a) : p;
                 const float *kp, *vp;
                 if (kv_eb == 1) {
-                    const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+                    const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
                     const uint8_t *k_tq = (const uint8_t *)kc + ((size_t)slot * KV + kvh) * hb;
                     const uint8_t *v_tq = (const uint8_t *)vc + ((size_t)slot * KV + kvh) * hb;
-                    lfm_tq4_unpack_head(k_tq, kf, f->layer, kvh, D);
-                    lfm_tq4_unpack_head(v_tq, vf, f->layer, kvh, D);
+                    xellm_tq4_unpack_head(k_tq, kf, f->layer, kvh, D);
+                    xellm_tq4_unpack_head(v_tq, vf, f->layer, kvh, D);
                     kp = kf; vp = vf;
                 } else if (kv_eb == 2) {
                     const uint16_t *k16 = (const uint16_t *)kc + ((size_t)slot * KV + kvh) * D;
@@ -432,7 +432,7 @@ static void ink_attn_head_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_ink_attn(lfm_fwd_ctx *f, const float *q, const float *r, const float *sinks, const float *gate,
+void ops_ink_attn(xellm_fwd_ctx *f, const float *q, const float *r, const float *sinks, const float *gate,
                   float *out, float *table_tmp) {
     const int win = f->cfg->window[f->layer];
     const int n_ext = win > 0 ? win : f->cfg->n_rel_extent;
@@ -448,7 +448,7 @@ static inline float situ_act(float g, float u, float beta, float lb) {
 }
 
 typedef struct {
-    lfm_fwd_ctx *fwd;
+    xellm_fwd_ctx *fwd;
     const float *x_norm;
     float *out;
     float *logits_tmp;
@@ -463,7 +463,7 @@ typedef struct {
 static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_moe_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int E = f->cfg->n_embd, FF = f->cfg->n_ff_exp, K = f->cfg->n_expert_used;
     const int nb_e = E / QK, nb_ff = FF / QK;
     const qexps *gu = &f->layer_w->ffn_gate_up_exps;
@@ -528,7 +528,7 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
 static void ink_moe_tg_down_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_moe_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int E = f->cfg->n_embd, FF = f->cfg->n_ff_exp, K = f->cfg->n_expert_used;
     const int nb_ff = FF / QK;
     const qexps *dn = &f->layer_w->ffn_down_exps;
@@ -618,7 +618,7 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
 static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_moe_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int E = f->cfg->n_embd, FF = f->cfg->n_ff_exp, K = f->cfg->n_expert_used;
     const int nb_e = E / QK, nb_ff = FF / QK;
     const qexps *gu = &f->layer_w->ffn_gate_up_exps;
@@ -720,7 +720,7 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
 static void ink_moe_pp_down_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_moe_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int E = f->cfg->n_embd, FF = f->cfg->n_ff_exp, K = f->cfg->n_expert_used, n = f->n_tok;
     const int nb_ff = FF / QK;
     const qexps *dn = &f->layer_w->ffn_down_exps;
@@ -819,7 +819,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
 }
 
 typedef struct {
-    lfm_fwd_ctx *fwd;
+    xellm_fwd_ctx *fwd;
     const float *x_norm;
     float *logits_tmp;
     int32_t *ids_tmp;
@@ -830,7 +830,7 @@ typedef struct {
 static void ink_moe_route_proj_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_moe_route_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int E = f->cfg->n_embd, n_exp = f->cfg->n_expert, n = f->n_tok, e_blocks = j->e_blocks;
     const float *gate_w = f->layer_w->ffn_gate_inp;
     const int total = n * e_blocks;
@@ -881,7 +881,7 @@ static inline void ink_moe_route_topk_tok(int n_exp, int K, const float *probs, 
 static void ink_moe_route_topk_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
     inkling_moe_route_job *j = c;
-    lfm_fwd_ctx *f = j->fwd;
+    xellm_fwd_ctx *f = j->fwd;
     const int n_exp = f->cfg->n_expert, K = f->cfg->n_expert_used, n = f->n_tok;
     const float *exp_b = f->layer_w->exp_probs_b;
     const float w_scale = f->cfg->expert_weights_scale;
@@ -894,7 +894,7 @@ static void ink_moe_route_topk_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_ink_moe_route(lfm_fwd_ctx *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp) {
+void ops_ink_moe_route(xellm_fwd_ctx *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp) {
     const int n_exp = f->cfg->n_expert, K = f->cfg->n_expert_used, n = f->n_tok;
     const float *exp_b = f->layer_w->exp_probs_b;
     const float w_scale = f->cfg->expert_weights_scale;
@@ -909,7 +909,7 @@ void ops_ink_moe_route(lfm_fwd_ctx *f, const float *x_norm, float *logits_tmp, i
     }
 }
 
-void ops_ink_moe(lfm_fwd_ctx *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
+void ops_ink_moe(xellm_fwd_ctx *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
                  float *weights_tmp, float *h_tmp, block_q8 *hq_tmp) {
     const int E = f->cfg->n_embd, n_exp = f->cfg->n_expert, K = f->cfg->n_expert_used, n = f->n_tok;
     ops_ink_moe_route(f, x_norm, logits_tmp, ids_tmp, weights_tmp);

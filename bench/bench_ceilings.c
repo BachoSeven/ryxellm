@@ -107,13 +107,13 @@ static double bench_cpu_read_bw(int nthreads, size_t nbytes, int runs) {
 }
 
 static double bench_gpu_q8_f16_xmx(int M, int N, int K, int runs) {
-    if (!lfm_gpu_available()) {
+    if (!xellm_gpu_available()) {
         fprintf(stderr, "GPU not available\n");
         return 0.0;
     }
-    lfm_gpu *g = lfm_gpu_new();
+    xellm_gpu *g = xellm_gpu_new();
     if (!g) {
-        fprintf(stderr, "lfm_gpu_new failed\n");
+        fprintf(stderr, "xellm_gpu_new failed\n");
         return 0.0;
     }
 
@@ -123,12 +123,12 @@ static double bench_gpu_q8_f16_xmx(int M, int N, int K, int runs) {
     size_t ha_bytes = (size_t)M * (size_t)K * sizeof(uint16_t);
     size_t y_bytes  = (size_t)M * (size_t)N * sizeof(float);
 
-    uint8_t  *qs = lfm_gpu_alloc_host(qs_bytes, 64, &ig_qs);
-    uint16_t *d  = lfm_gpu_alloc_host(d_bytes,  64, &ig_d);
-    uint16_t *ha = lfm_gpu_alloc_host(ha_bytes, 64, &ig_ha);
-    float    *y  = lfm_gpu_alloc_host(y_bytes,  64, &ig_y);
+    uint8_t  *qs = xellm_gpu_alloc_host(qs_bytes, 64, &ig_qs);
+    uint16_t *d  = xellm_gpu_alloc_host(d_bytes,  64, &ig_d);
+    uint16_t *ha = xellm_gpu_alloc_host(ha_bytes, 64, &ig_ha);
+    float    *y  = xellm_gpu_alloc_host(y_bytes,  64, &ig_y);
     if (!qs || !d || !ha || !y) {
-        fprintf(stderr, "lfm_gpu_alloc_host failed\n");
+        fprintf(stderr, "xellm_gpu_alloc_host failed\n");
         exit(1);
     }
     memset(qs, 1, qs_bytes);
@@ -141,8 +141,8 @@ static double bench_gpu_q8_f16_xmx(int M, int N, int K, int runs) {
 
     /* Warmup */
     for (int w = 0; w < 2; w++) {
-        if (lfm_gpu_mm_q_f16(g, &task, 1, ha, K, M) != 0) {
-            fprintf(stderr, "lfm_gpu_mm_q_f16 warmup failed\n");
+        if (xellm_gpu_mm_q_f16(g, &task, 1, ha, K, M) != 0) {
+            fprintf(stderr, "xellm_gpu_mm_q_f16 warmup failed\n");
             exit(1);
         }
     }
@@ -151,8 +151,8 @@ static double bench_gpu_q8_f16_xmx(int M, int N, int K, int runs) {
     double *tflops = malloc((size_t)runs * sizeof(double));
     for (int r = 0; r < runs; r++) {
         double t0 = now_sec();
-        if (lfm_gpu_mm_q_f16(g, &task, 1, ha, K, M) != 0) {
-            fprintf(stderr, "lfm_gpu_mm_q_f16 failed\n");
+        if (xellm_gpu_mm_q_f16(g, &task, 1, ha, K, M) != 0) {
+            fprintf(stderr, "xellm_gpu_mm_q_f16 failed\n");
             exit(1);
         }
         double dt = now_sec() - t0;
@@ -165,11 +165,11 @@ static double bench_gpu_q8_f16_xmx(int M, int N, int K, int runs) {
     printf(" | median = %.2f TFLOPS\n", med);
 
     free(tflops);
-    lfm_gpu_free_host(qs, ig_qs);
-    lfm_gpu_free_host(d, ig_d);
-    lfm_gpu_free_host(ha, ig_ha);
-    lfm_gpu_free_host(y, ig_y);
-    lfm_gpu_free(g);
+    xellm_gpu_free_host(qs, ig_qs);
+    xellm_gpu_free_host(d, ig_d);
+    xellm_gpu_free_host(ha, ig_ha);
+    xellm_gpu_free_host(y, ig_y);
+    xellm_gpu_free(g);
     return med;
 }
 

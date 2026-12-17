@@ -1,5 +1,5 @@
-#ifndef LFM_QUANT_INT_H
-#define LFM_QUANT_INT_H
+#ifndef XELLM_QUANT_INT_H
+#define XELLM_QUANT_INT_H
 
 #define RP_PF_BLK 12   /* 12 * 128 = 1536 B (~125 ns ahead at P-core streaming rate) */
 
@@ -295,4 +295,4 @@ static inline void transpose8x4_u32_store(const __m128i q[8], uint8_t *dst) {
 #endif
 
 
-#endif /* LFM_QUANT_INT_H */
+#endif /* XELLM_QUANT_INT_H */

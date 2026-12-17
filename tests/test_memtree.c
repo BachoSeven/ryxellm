@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 static void test_path_ids_and_branching(void) {
-    lfm_memtree *mt = memtree_new();
+    xellm_memtree *mt = memtree_new();
     CHECK(mt != NULL);
     CHECK(memtree_cur_node(mt) == 0);
     CHECK(strcmp(memtree_get_node(mt, 0)->path_id, "0") == 0);
@@ -68,7 +68,7 @@ static void test_path_ids_and_branching(void) {
 }
 
 static void test_real_ckpt_branching_and_eviction(void) {
-    char tmpl[] = "/tmp/lfmolith_memtree_XXXXXX.gguf";
+    char tmpl[] = "/tmp/xellm_memtree_XXXXXX.gguf";
     /* mkstemps for .gguf suffix */
     int fd = mkstemps(tmpl, 5);
     CHECK(fd >= 0);
@@ -78,18 +78,18 @@ static void test_real_ckpt_branching_and_eviction(void) {
     synth_spec sp = synth_spec_tiny();
     CHECK(synth_write(tmpl, &sp, err, sizeof(err)) == 0);
 
-    lfm_model m;
-    CHECK(lfm_model_open(&m, tmpl, err, sizeof(err)) == 0);
-    lfm_engine *e = lfm_engine_new(&m, 2, 32, 0);
+    xellm_model m;
+    CHECK(xellm_model_open(&m, tmpl, err, sizeof(err)) == 0);
+    xellm_engine *e = xellm_engine_new(&m, 2, 32, 0);
     CHECK(e != NULL);
-    lfm_session *s = lfm_session_new(e, 256);
+    xellm_session *s = xellm_session_new(e, 256);
     CHECK(s != NULL);
 
-    lfm_memtree *mt = memtree_new();
+    xellm_memtree *mt = memtree_new();
     CHECK(mt != NULL);
 
-    lfm_sampler samp;
-    lfm_sampler_init(&samp, 0.0f, 1, 1.0f, 0.0f, 1.0f, 64, 42);
+    xellm_sampler samp;
+    xellm_sampler_init(&samp, 0.0f, 1, 1.0f, 0.0f, 1.0f, 64, 42);
 
     /* Feed 10 trunk turns (2 tokens each) and attach checkpoints */
     int32_t tok_seq[2] = {1, 2};
@@ -97,20 +97,20 @@ static void test_real_ckpt_branching_and_eviction(void) {
     float *logits_cur = (float *)malloc((size_t)sp.n_vocab * sizeof(float));
     CHECK(logits_ref && logits_cur);
 
-    memtree_attach_ckpt(mt, 0, lfm_ckpt_save(s), &samp, 0, lfm_session_pos(s), 1);
+    memtree_attach_ckpt(mt, 0, xellm_ckpt_save(s), &samp, 0, xellm_session_pos(s), 1);
 
     for (int i = 1; i <= 10; i++) {
         int nidx = memtree_push_child(mt);
         CHECK(nidx == i);
         tok_seq[0] = (i * 3) % sp.n_vocab;
         tok_seq[1] = (i * 5 + 1) % sp.n_vocab;
-        CHECK(lfm_forward(s, tok_seq, 2, (i == 10) ? logits_ref : NULL) == 0);
-        lfm_sampler_accept_many(&samp, tok_seq, 2);
+        CHECK(xellm_forward(s, tok_seq, 2, (i == 10) ? logits_ref : NULL) == 0);
+        xellm_sampler_accept_many(&samp, tok_seq, 2);
         char user_buf[64];
         snprintf(user_buf, sizeof(user_buf), "trunk turn %d", i);
         memtree_set_user(mt, nidx, user_buf);
         memtree_append_answer(mt, nidx, "trunk answer", 12);
-        memtree_attach_ckpt(mt, nidx, lfm_ckpt_save(s), &samp, i * 2, lfm_session_pos(s), 0);
+        memtree_attach_ckpt(mt, nidx, xellm_ckpt_save(s), &samp, i * 2, xellm_session_pos(s), 0);
     }
 
     /* Checkpoint node 10 */
@@ -126,15 +126,15 @@ static void test_real_ckpt_branching_and_eviction(void) {
     memtree_append_think(mt, n_10_1_1, "trying approach A with ALPHA_KEY", 32);
     memtree_append_answer(mt, n_10_1_1, "answer A failed", 15);
     int32_t t_a[2] = {10, 11};
-    CHECK(lfm_forward(s, t_a, 2, NULL) == 0);
-    memtree_attach_ckpt(mt, n_10_1_1, lfm_ckpt_save(s), &samp, 22, lfm_session_pos(s), 0);
+    CHECK(xellm_forward(s, t_a, 2, NULL) == 0);
+    memtree_attach_ckpt(mt, n_10_1_1, xellm_ckpt_save(s), &samp, 22, xellm_session_pos(s), 0);
 
     int n_10_1_2 = memtree_push_child(mt);
     CHECK(strcmp(memtree_get_node(mt, n_10_1_2)->path_id, "10-1.2") == 0);
     memtree_append_answer(mt, n_10_1_2, "answer A2", 9);
     int32_t t_a2[2] = {12, 13};
-    CHECK(lfm_forward(s, t_a2, 2, NULL) == 0);
-    memtree_attach_ckpt(mt, n_10_1_2, lfm_ckpt_save(s), &samp, 24, lfm_session_pos(s), 0);
+    CHECK(xellm_forward(s, t_a2, 2, NULL) == 0);
+    memtree_attach_ckpt(mt, n_10_1_2, xellm_ckpt_save(s), &samp, 24, xellm_session_pos(s), 0);
 
     size_t bytes_before_rewind = mt->ckpt_bytes_total;
     CHECK(bytes_before_rewind > 0);
@@ -144,8 +144,8 @@ static void test_real_ckpt_branching_and_eviction(void) {
     CHECK(memtree_validate_rewind(mt, "solve/tries", &tidx, err, sizeof(err)) == 0);
     CHECK(tidx == node10);
 
-    lfm_ckpt *ck_rest = NULL;
-    lfm_sampler sp_rest;
+    xellm_ckpt *ck_rest = NULL;
+    xellm_sampler sp_rest;
     int hist_len = 0;
     char from_path[64];
     CHECK(memtree_apply_rewind(mt, tidx, "approach A\nfailed", &ck_rest, &sp_rest, &hist_len, from_path, sizeof(from_path)) == 0);
@@ -159,11 +159,11 @@ static void test_real_ckpt_branching_and_eviction(void) {
     CHECK(strstr(memtree_get_node(mt, n_10_1_1)->think_text, "ALPHA_KEY") != NULL);
 
     /* Restore session and verify bit-for-bit identical logits on next token */
-    CHECK(lfm_ckpt_restore(s, ck_rest) == 0);
-    CHECK(lfm_session_pos(s) == 20);
+    CHECK(xellm_ckpt_restore(s, ck_rest) == 0);
+    CHECK(xellm_session_pos(s) == 20);
     int32_t probe_tok = 77;
     /* Wait: logits_ref was after tok_seq at node 10. Let's check probe_tok from restored state vs a second restore */
-    CHECK(lfm_forward(s, &probe_tok, 1, logits_ref) == 0);
+    CHECK(xellm_forward(s, &probe_tok, 1, logits_ref) == 0);
 
     int n_10_2_1 = memtree_push_child(mt);
     CHECK(strcmp(memtree_get_node(mt, n_10_2_1)->path_id, "10-2.1") == 0);
@@ -172,23 +172,23 @@ static void test_real_ckpt_branching_and_eviction(void) {
     memtree_format_marker(mt, n_10_2_1, r_from, r_note, marker, sizeof(marker));
     CHECK(strcmp(marker, "[memtree] REWOUND to 'solve/tries' (node 10). Now on node=10-2.1 (branch #2, after 10-1.2). Do NOT repeat prior branches. Note: approach A failed") == 0);
 
-    memtree_attach_ckpt(mt, n_10_2_1, lfm_ckpt_save(s), &samp, 21, lfm_session_pos(s), 0);
+    memtree_attach_ckpt(mt, n_10_2_1, xellm_ckpt_save(s), &samp, 21, xellm_session_pos(s), 0);
 
     /* Rewind again to "10" -> creates 10-3.1, and verify bit-for-bit identical logits for probe_tok */
     CHECK(memtree_validate_rewind(mt, "10", &tidx, err, sizeof(err)) == 0);
     CHECK(memtree_apply_rewind(mt, tidx, NULL, &ck_rest, &sp_rest, &hist_len, NULL, 0) == 0);
-    CHECK(lfm_ckpt_restore(s, ck_rest) == 0);
-    CHECK(lfm_forward(s, &probe_tok, 1, logits_cur) == 0);
+    CHECK(xellm_ckpt_restore(s, ck_rest) == 0);
+    CHECK(xellm_forward(s, &probe_tok, 1, logits_cur) == 0);
     CHECK(memcmp(logits_ref, logits_cur, (size_t)sp.n_vocab * sizeof(float)) == 0);
 
     int n_10_3_1 = memtree_push_child(mt);
     CHECK(strcmp(memtree_get_node(mt, n_10_3_1)->path_id, "10-3.1") == 0);
-    memtree_attach_ckpt(mt, n_10_3_1, lfm_ckpt_save(s), &samp, 21, lfm_session_pos(s), 0);
+    memtree_attach_ckpt(mt, n_10_3_1, xellm_ckpt_save(s), &samp, 21, xellm_session_pos(s), 0);
 
     /* Linear continuation -> 10-3.2, then nested branch -> 10-3.2-1.1 */
     int n_10_3_2 = memtree_push_child(mt);
     CHECK(strcmp(memtree_get_node(mt, n_10_3_2)->path_id, "10-3.2") == 0);
-    memtree_attach_ckpt(mt, n_10_3_2, lfm_ckpt_save(s), &samp, 21, lfm_session_pos(s), 0);
+    memtree_attach_ckpt(mt, n_10_3_2, xellm_ckpt_save(s), &samp, 21, xellm_session_pos(s), 0);
     CHECK(memtree_exec_checkpoint(mt, "nested/sub", NULL, out, sizeof(out)) == 0);
     int n_nested = memtree_push_child(mt);
     CHECK(strcmp(memtree_get_node(mt, n_nested)->path_id, "10-3.2-1.1") == 0);
@@ -209,8 +209,8 @@ static void test_real_ckpt_branching_and_eviction(void) {
     CHECK(one_ck > 0);
     memtree_set_ckpt_budget(mt, one_ck * 2);
     /* Attach a new ckpt to trigger eviction of oldest non-pinned, non-tip, non-parent-of-tip */
-    CHECK(lfm_ckpt_restore(s, memtree_get_node(mt, 7)->ck) == 0);
-    memtree_attach_ckpt(mt, n_7_2_1, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    CHECK(xellm_ckpt_restore(s, memtree_get_node(mt, 7)->ck) == 0);
+    memtree_attach_ckpt(mt, n_7_2_1, xellm_ckpt_save(s), &samp, 14, xellm_session_pos(s), 0);
     /* Root (0) is pinned so it MUST still have ck */
     CHECK(memtree_get_node(mt, 0)->ck != NULL);
     /* Node 1 (oldest prior user turn) should have been evicted, while its text remains */
@@ -221,15 +221,15 @@ static void test_real_ckpt_branching_and_eviction(void) {
     memtree_set_ckpt_budget(mt, one_ck * 4);
     int u_cur = memtree_push_child(mt);
     memtree_set_user(mt, u_cur, "compact me");
-    memtree_attach_ckpt(mt, u_cur, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    memtree_attach_ckpt(mt, u_cur, xellm_ckpt_save(s), &samp, 14, xellm_session_pos(s), 0);
     int t1 = memtree_push_child(mt);
-    memtree_attach_ckpt(mt, t1, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    memtree_attach_ckpt(mt, t1, xellm_ckpt_save(s), &samp, 14, xellm_session_pos(s), 0);
     int t2 = memtree_push_child(mt);
-    memtree_attach_ckpt(mt, t2, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    memtree_attach_ckpt(mt, t2, xellm_ckpt_save(s), &samp, 14, xellm_session_pos(s), 0);
     int t3 = memtree_push_child(mt);
-    memtree_attach_ckpt(mt, t3, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    memtree_attach_ckpt(mt, t3, xellm_ckpt_save(s), &samp, 14, xellm_session_pos(s), 0);
     int t4 = memtree_push_child(mt);
-    memtree_attach_ckpt(mt, t4, lfm_ckpt_save(s), &samp, 14, lfm_session_pos(s), 0);
+    memtree_attach_ckpt(mt, t4, xellm_ckpt_save(s), &samp, 14, xellm_session_pos(s), 0);
     CHECK(memtree_get_node(mt, u_cur)->ck != NULL);
     CHECK(memtree_get_node(mt, t1)->ck == NULL);
     CHECK(memtree_validate_rewind(mt, memtree_get_node(mt, u_cur)->path_id, &tidx, err, sizeof(err)) == 0);
@@ -251,14 +251,14 @@ static void test_real_ckpt_branching_and_eviction(void) {
     free(logits_ref);
     free(logits_cur);
     memtree_free(mt);
-    lfm_session_free(s);
-    lfm_engine_free(e);
-    lfm_model_close(&m);
+    xellm_session_free(s);
+    xellm_engine_free(e);
+    xellm_model_close(&m);
     unlink(tmpl);
 }
 
 static void test_read_and_grep(void) {
-    lfm_memtree *mt = memtree_new();
+    xellm_memtree *mt = memtree_new();
     CHECK(mt != NULL);
 
     int n1 = memtree_push_child(mt);
@@ -315,19 +315,19 @@ static void test_read_and_grep(void) {
 }
 
 static void test_schemas_and_tools_dispatch(void) {
-    lfm_chat_style styles[] = {
-        LFM_CHAT_CHATML, LFM_CHAT_GEMMA4, LFM_CHAT_QWEN35, LFM_CHAT_INKLING2, LFM_CHAT_QWEN4
+    xellm_chat_style styles[] = {
+        XELLM_CHAT_CHATML, XELLM_CHAT_GEMMA4, XELLM_CHAT_QWEN35, XELLM_CHAT_INKLING2, XELLM_CHAT_QWEN4
     };
     const char *names[] = {"mem_checkpoint", "rewind", "mem_read", "mem_grep"};
 
     for (int i = 0; i < 5; i++) {
-        const char *sm = tools_schema_for_style(styles[i], LFM_TOOLS_MEMTREE);
+        const char *sm = tools_schema_for_style(styles[i], XELLM_TOOLS_MEMTREE);
         CHECK(sm != NULL && *sm != '\0');
         for (int j = 0; j < 4; j++) {
             CHECK(strstr(sm, names[j]) != NULL);
         }
 
-        const char *sall = tools_schema_for_style(styles[i], LFM_TOOLS_READ | LFM_TOOLS_WRITE | LFM_TOOLS_MEMTREE);
+        const char *sall = tools_schema_for_style(styles[i], XELLM_TOOLS_READ | XELLM_TOOLS_WRITE | XELLM_TOOLS_MEMTREE);
         CHECK(sall != NULL && *sall != '\0');
         CHECK(strstr(sall, "read") != NULL);
         CHECK(strstr(sall, "write_file") != NULL);
@@ -335,13 +335,13 @@ static void test_schemas_and_tools_dispatch(void) {
             CHECK(strstr(sall, names[j]) != NULL);
         }
 
-        if (styles[i] == LFM_CHAT_CHATML || styles[i] == LFM_CHAT_QWEN35 || styles[i] == LFM_CHAT_QWEN4) {
+        if (styles[i] == XELLM_CHAT_CHATML || styles[i] == XELLM_CHAT_QWEN35 || styles[i] == XELLM_CHAT_QWEN4) {
             CHECK(strstr(sall, "<tools>") != NULL);
             CHECK(strstr(sall, "</tools>") != NULL);
-        } else if (styles[i] == LFM_CHAT_INKLING2) {
+        } else if (styles[i] == XELLM_CHAT_INKLING2) {
             size_t len = strlen(sall);
             CHECK(sall[0] == '[' && sall[len - 1] == ']');
-        } else if (styles[i] == LFM_CHAT_GEMMA4) {
+        } else if (styles[i] == XELLM_CHAT_GEMMA4) {
             CHECK(strstr(sall, "<|tool>declaration:mem_grep") != NULL);
             size_t len = strlen(sall);
             CHECK(len >= 7 && strcmp(sall + len - 7, "<tool|>") == 0);
@@ -351,11 +351,11 @@ static void test_schemas_and_tools_dispatch(void) {
     CHECK(tools_memtree_sys_guide() != NULL && strstr(tools_memtree_sys_guide(), "mem_checkpoint") != NULL);
 
     /* Dispatch via tools_execute */
-    lfm_memtree *mt = memtree_new();
+    xellm_memtree *mt = memtree_new();
     int n1 = memtree_push_child(mt);
     memtree_set_user(mt, n1, "hello memtree");
     tools_set_memtree(mt);
-    tools_set_flags(LFM_TOOLS_MEMTREE);
+    tools_set_flags(XELLM_TOOLS_MEMTREE);
 
     char out[2048];
     tool_call tc = {0};
@@ -387,38 +387,38 @@ static void test_schemas_and_tools_dispatch(void) {
     tool_call_free(&tc);
 
     tools_set_memtree(NULL);
-    tools_set_flags(LFM_TOOLS_READ);
+    tools_set_flags(XELLM_TOOLS_READ);
     memtree_free(mt);
 }
 
 static void test_modes_and_long_rewind_note(void) {
     /* 1. memtree_mode_parse and memtree_mode_name */
-    lfm_memtree_mode mm = LFM_MEMTREE_MODE_EXPLORE;
-    CHECK(memtree_mode_parse("normal", &mm) == 0 && mm == LFM_MEMTREE_MODE_NORMAL);
-    CHECK(memtree_mode_parse("NORMAL", &mm) == 0 && mm == LFM_MEMTREE_MODE_NORMAL);
-    CHECK(memtree_mode_parse("task", &mm) == 0 && mm == LFM_MEMTREE_MODE_TASK);
-    CHECK(memtree_mode_parse("TaSk", &mm) == 0 && mm == LFM_MEMTREE_MODE_TASK);
-    CHECK(memtree_mode_parse("compact", &mm) == 0 && mm == LFM_MEMTREE_MODE_COMPACT);
-    CHECK(memtree_mode_parse("COMPACT", &mm) == 0 && mm == LFM_MEMTREE_MODE_COMPACT);
-    CHECK(memtree_mode_parse("explore", &mm) == 0 && mm == LFM_MEMTREE_MODE_EXPLORE);
-    CHECK(memtree_mode_parse("Explore", &mm) == 0 && mm == LFM_MEMTREE_MODE_EXPLORE);
+    xellm_memtree_mode mm = XELLM_MEMTREE_MODE_EXPLORE;
+    CHECK(memtree_mode_parse("normal", &mm) == 0 && mm == XELLM_MEMTREE_MODE_NORMAL);
+    CHECK(memtree_mode_parse("NORMAL", &mm) == 0 && mm == XELLM_MEMTREE_MODE_NORMAL);
+    CHECK(memtree_mode_parse("task", &mm) == 0 && mm == XELLM_MEMTREE_MODE_TASK);
+    CHECK(memtree_mode_parse("TaSk", &mm) == 0 && mm == XELLM_MEMTREE_MODE_TASK);
+    CHECK(memtree_mode_parse("compact", &mm) == 0 && mm == XELLM_MEMTREE_MODE_COMPACT);
+    CHECK(memtree_mode_parse("COMPACT", &mm) == 0 && mm == XELLM_MEMTREE_MODE_COMPACT);
+    CHECK(memtree_mode_parse("explore", &mm) == 0 && mm == XELLM_MEMTREE_MODE_EXPLORE);
+    CHECK(memtree_mode_parse("Explore", &mm) == 0 && mm == XELLM_MEMTREE_MODE_EXPLORE);
 
     CHECK(memtree_mode_parse(NULL, &mm) == -1);
     CHECK(memtree_mode_parse("", &mm) == -1);
     CHECK(memtree_mode_parse("bogus", &mm) == -1);
     CHECK(memtree_mode_parse("normal", NULL) == -1);
 
-    CHECK(strcmp(memtree_mode_name(LFM_MEMTREE_MODE_NORMAL), "normal") == 0);
-    CHECK(strcmp(memtree_mode_name(LFM_MEMTREE_MODE_TASK), "task") == 0);
-    CHECK(strcmp(memtree_mode_name(LFM_MEMTREE_MODE_COMPACT), "compact") == 0);
-    CHECK(strcmp(memtree_mode_name(LFM_MEMTREE_MODE_EXPLORE), "explore") == 0);
-    CHECK(strcmp(memtree_mode_name((lfm_memtree_mode)99), "normal") == 0);
+    CHECK(strcmp(memtree_mode_name(XELLM_MEMTREE_MODE_NORMAL), "normal") == 0);
+    CHECK(strcmp(memtree_mode_name(XELLM_MEMTREE_MODE_TASK), "task") == 0);
+    CHECK(strcmp(memtree_mode_name(XELLM_MEMTREE_MODE_COMPACT), "compact") == 0);
+    CHECK(strcmp(memtree_mode_name(XELLM_MEMTREE_MODE_EXPLORE), "explore") == 0);
+    CHECK(strcmp(memtree_mode_name((xellm_memtree_mode)99), "normal") == 0);
 
     /* 2. Mode-aware system prompt guides */
-    const char *g_norm = tools_memtree_sys_guide_for(LFM_MEMTREE_MODE_NORMAL);
-    const char *g_task = tools_memtree_sys_guide_for(LFM_MEMTREE_MODE_TASK);
-    const char *g_comp = tools_memtree_sys_guide_for(LFM_MEMTREE_MODE_COMPACT);
-    const char *g_expl = tools_memtree_sys_guide_for(LFM_MEMTREE_MODE_EXPLORE);
+    const char *g_norm = tools_memtree_sys_guide_for(XELLM_MEMTREE_MODE_NORMAL);
+    const char *g_task = tools_memtree_sys_guide_for(XELLM_MEMTREE_MODE_TASK);
+    const char *g_comp = tools_memtree_sys_guide_for(XELLM_MEMTREE_MODE_COMPACT);
+    const char *g_expl = tools_memtree_sys_guide_for(XELLM_MEMTREE_MODE_EXPLORE);
 
     CHECK(g_norm && strcmp(g_norm, tools_memtree_sys_guide()) == 0);
     CHECK(strstr(g_norm, "[memtree] node=<id>") != NULL);
@@ -444,7 +444,7 @@ static void test_modes_and_long_rewind_note(void) {
     CHECK(strcmp(tools_memtree_sys_guide_for(99), g_norm) == 0);
 
     /* 3. 350+ char compaction rewind note survives memtree_apply_rewind -> memtree_format_marker */
-    char tmpl[] = "/tmp/lfmolith_memtree_note_XXXXXX.gguf";
+    char tmpl[] = "/tmp/xellm_memtree_note_XXXXXX.gguf";
     int fd = mkstemps(tmpl, 5);
     CHECK(fd >= 0);
     close(fd);
@@ -453,28 +453,28 @@ static void test_modes_and_long_rewind_note(void) {
     synth_spec sp = synth_spec_tiny();
     CHECK(synth_write(tmpl, &sp, err, sizeof(err)) == 0);
 
-    lfm_model m;
-    CHECK(lfm_model_open(&m, tmpl, err, sizeof(err)) == 0);
-    lfm_engine *e = lfm_engine_new(&m, 2, 32, 0);
+    xellm_model m;
+    CHECK(xellm_model_open(&m, tmpl, err, sizeof(err)) == 0);
+    xellm_engine *e = xellm_engine_new(&m, 2, 32, 0);
     CHECK(e != NULL);
-    lfm_session *s = lfm_session_new(e, 128);
+    xellm_session *s = xellm_session_new(e, 128);
     CHECK(s != NULL);
 
-    lfm_memtree *mt = memtree_new();
+    xellm_memtree *mt = memtree_new();
     CHECK(mt != NULL);
-    lfm_sampler samp;
-    lfm_sampler_init(&samp, 0.0f, 1, 1.0f, 0.0f, 1.0f, 64, 1);
+    xellm_sampler samp;
+    xellm_sampler_init(&samp, 0.0f, 1, 1.0f, 0.0f, 1.0f, 64, 1);
 
     int32_t tok = 1;
-    CHECK(lfm_forward(s, &tok, 1, NULL) == 0);
+    CHECK(xellm_forward(s, &tok, 1, NULL) == 0);
     int n1 = memtree_push_child(mt);
     CHECK(n1 == 1);
-    memtree_attach_ckpt(mt, n1, lfm_ckpt_save(s), &samp, 1, lfm_session_pos(s), 1);
+    memtree_attach_ckpt(mt, n1, xellm_ckpt_save(s), &samp, 1, xellm_session_pos(s), 1);
 
     int n2 = memtree_push_child(mt);
     CHECK(n2 == 2);
-    CHECK(lfm_forward(s, &tok, 1, NULL) == 0);
-    memtree_attach_ckpt(mt, n2, lfm_ckpt_save(s), &samp, 2, lfm_session_pos(s), 0);
+    CHECK(xellm_forward(s, &tok, 1, NULL) == 0);
+    memtree_attach_ckpt(mt, n2, xellm_ckpt_save(s), &samp, 2, xellm_session_pos(s), 0);
 
     const char *long_note =
         "Inspected src/memtree.h:88 (last_rewind_note=512), src/memtree.c:454 (cap=500), "
@@ -485,8 +485,8 @@ static void test_modes_and_long_rewind_note(void) {
     size_t long_len = strlen(long_note);
     CHECK(long_len > 350 && long_len < 500);
 
-    lfm_ckpt *ck_rest = NULL;
-    lfm_sampler sp_rest;
+    xellm_ckpt *ck_rest = NULL;
+    xellm_sampler sp_rest;
     int hist_len = 0;
     char from_path[64] = {0};
     CHECK(memtree_apply_rewind(mt, n1, long_note, &ck_rest, &sp_rest, &hist_len, from_path, sizeof(from_path)) == 0);
@@ -505,12 +505,12 @@ static void test_modes_and_long_rewind_note(void) {
     /* 4. >600-char (~800-char) note survives memtree_apply_rewind -> memtree_format_marker intact */
     int n3 = memtree_push_child(mt);
     CHECK(n3 > 0);
-    CHECK(lfm_forward(s, &tok, 1, NULL) == 0);
-    memtree_attach_ckpt(mt, n3, lfm_ckpt_save(s), &samp, 3, lfm_session_pos(s), 0);
+    CHECK(xellm_forward(s, &tok, 1, NULL) == 0);
+    memtree_attach_ckpt(mt, n3, xellm_ckpt_save(s), &samp, 3, xellm_session_pos(s), 0);
 
     const char *very_long_note =
         "Detailed findings across multiple files before rewinding: "
-        "1) src/memtree.h defines lfm_memtree with last_rewind_note[2048] so compaction notes "
+        "1) src/memtree.h defines xellm_memtree with last_rewind_note[2048] so compaction notes "
         "are no longer truncated mid-sentence at 500 bytes; "
         "2) src/memtree.c sanitizes and caps at 2000 characters in memtree_apply_rewind; "
         "3) src/chat_ui.c and src/cmd_bench.c allocate rw_note_buf[2048] and marker[2560] so "
@@ -541,8 +541,8 @@ static void test_modes_and_long_rewind_note(void) {
     /* 5. ~5000-char rewind note survives memtree_apply_rewind -> memtree_consume_rewind_info_alloc -> memtree_format_marker_alloc with zero truncation */
     int n4 = memtree_push_child(mt);
     CHECK(n4 > 0);
-    CHECK(lfm_forward(s, &tok, 1, NULL) == 0);
-    memtree_attach_ckpt(mt, n4, lfm_ckpt_save(s), &samp, 4, lfm_session_pos(s), 0);
+    CHECK(xellm_forward(s, &tok, 1, NULL) == 0);
+    memtree_attach_ckpt(mt, n4, xellm_ckpt_save(s), &samp, 4, xellm_session_pos(s), 0);
 
     size_t huge_len = 5000;
     char *huge_note = (char *)malloc(huge_len + 1);
@@ -575,15 +575,15 @@ static void test_modes_and_long_rewind_note(void) {
     free(huge_note);
 
     memtree_free(mt);
-    lfm_session_free(s);
-    lfm_engine_free(e);
-    lfm_model_close(&m);
+    xellm_session_free(s);
+    xellm_engine_free(e);
+    xellm_model_close(&m);
     unlink(tmpl);
 }
 
 static void test_full_compaction_and_max_ctx(void) {
     /* 1. Root full compaction marker format */
-    lfm_memtree *mt = memtree_new();
+    xellm_memtree *mt = memtree_new();
     CHECK(mt != NULL);
     int n1 = memtree_push_child(mt);
     CHECK(n1 == 1);
@@ -605,28 +605,28 @@ static void test_full_compaction_and_max_ctx(void) {
     CHECK(strstr(alloc_no_note, "Summary:") == NULL);
     free(alloc_no_note);
 
-    /* 2. lfm_parse_tok_budget */
+    /* 2. xellm_parse_tok_budget */
     int tb = -1;
-    CHECK(lfm_parse_tok_budget("32k", &tb) == 0 && tb == 32768);
-    CHECK(lfm_parse_tok_budget("1.5k", &tb) == 0 && tb == 1536);
-    CHECK(lfm_parse_tok_budget("4096", &tb) == 0 && tb == 4096);
-    CHECK(lfm_parse_tok_budget("0", &tb) == 0 && tb == 0);
-    CHECK(lfm_parse_tok_budget("-1", &tb) == -1);
-    CHECK(lfm_parse_tok_budget("abc", &tb) == -1);
-    CHECK(lfm_parse_tok_budget("", &tb) == -1);
-    CHECK(lfm_parse_tok_budget(NULL, &tb) == -1);
+    CHECK(xellm_parse_tok_budget("32k", &tb) == 0 && tb == 32768);
+    CHECK(xellm_parse_tok_budget("1.5k", &tb) == 0 && tb == 1536);
+    CHECK(xellm_parse_tok_budget("4096", &tb) == 0 && tb == 4096);
+    CHECK(xellm_parse_tok_budget("0", &tb) == 0 && tb == 0);
+    CHECK(xellm_parse_tok_budget("-1", &tb) == -1);
+    CHECK(xellm_parse_tok_budget("abc", &tb) == -1);
+    CHECK(xellm_parse_tok_budget("", &tb) == -1);
+    CHECK(xellm_parse_tok_budget(NULL, &tb) == -1);
 
     /* 3. memtree_forced_rewind_call_prefix across all 5 chat styles */
-    const lfm_chat_style styles[5] = {
-        LFM_CHAT_CHATML, LFM_CHAT_QWEN35, LFM_CHAT_QWEN4, LFM_CHAT_GEMMA4, LFM_CHAT_INKLING2
+    const xellm_chat_style styles[5] = {
+        XELLM_CHAT_CHATML, XELLM_CHAT_QWEN35, XELLM_CHAT_QWEN4, XELLM_CHAT_GEMMA4, XELLM_CHAT_INKLING2
     };
     for (int i = 0; i < 5; i++) {
         const char *pfx = memtree_forced_rewind_call_prefix(styles[i]);
         CHECK(pfx != NULL);
         const char *tail = NULL;
-        if (styles[i] == LFM_CHAT_GEMMA4) {
+        if (styles[i] == XELLM_CHAT_GEMMA4) {
             tail = "target:<|\"|>0<|\"|>,note:<|\"|>summary<|\"|>}<tool_call|>";
-        } else if (styles[i] == LFM_CHAT_INKLING2) {
+        } else if (styles[i] == XELLM_CHAT_INKLING2) {
             tail = "\"target\":\"0\",\"note\":\"summary\"}}<|end_message|>";
         } else {
             tail = "<parameter=target>\n0\n</parameter>\n<parameter=note>\nsummary\n</parameter>\n</function>\n</tool_call>";

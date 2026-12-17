@@ -1,15 +1,15 @@
 /* Tools for LFM3 chat: file, search, edit, and memtree tools. */
-#ifndef LFMX_TOOLS_H
-#define LFMX_TOOLS_H
+#ifndef XELLM_TOOLS_H
+#define XELLM_TOOLS_H
 #include <stddef.h>
 #include <signal.h>
 #include "chat_fmt.h"
 
-#define LFM_TOOLS_READ    1
-#define LFM_TOOLS_WRITE   2
-#define LFM_TOOLS_MEMTREE 4
-typedef struct lfm_memtree lfm_memtree;
-typedef struct lfm_vfs lfm_vfs;
+#define XELLM_TOOLS_READ    1
+#define XELLM_TOOLS_WRITE   2
+#define XELLM_TOOLS_MEMTREE 4
+typedef struct xellm_memtree xellm_memtree;
+typedef struct xellm_vfs xellm_vfs;
 typedef struct { char *name; char *value; } tool_param;
 typedef struct {
     char *func_name;
@@ -26,10 +26,10 @@ int tool_call_add_param(tool_call *call, const char *name, size_t name_len,
 /* Returns schema definitions wrapped in <tools>...</tools> for system prompt */
 const char *tools_read_schema(void);
 const char *tools_schema_for(int flags);
-const char *tools_read_schema_for_style(lfm_chat_style style);
-const char *tools_schema_for_style(lfm_chat_style style, int flags);
+const char *tools_read_schema_for_style(xellm_chat_style style);
+const char *tools_schema_for_style(xellm_chat_style style, int flags);
 const char *tools_file_path_guide(int flags);
-const char *memtree_forced_rewind_call_prefix(lfm_chat_style style);
+const char *memtree_forced_rewind_call_prefix(xellm_chat_style style);
 
 /* Convert a Gemma-4 tool-call DSL snippet ("call:fn{...}" optionally wrapped in
  * <|tool_call>...<tool_call|>) into function name and JSON object arguments string.
@@ -38,13 +38,13 @@ int tools_gemma4_call_to_json(const char *body, size_t body_len,
                               char *name_out, size_t name_cap,
                               char *json_out, size_t json_cap);
 
-/* Enabled tool bitmask (LFM_TOOLS_READ | LFM_TOOLS_WRITE | LFM_TOOLS_MEMTREE). */
+/* Enabled tool bitmask (XELLM_TOOLS_READ | XELLM_TOOLS_WRITE | XELLM_TOOLS_MEMTREE). */
 void tools_set_flags(int flags);
 int  tools_get_flags(void);
 
-/* Memory tree for LFM_TOOLS_MEMTREE tools. */
-void         tools_set_memtree(lfm_memtree *mt);
-lfm_memtree *tools_get_memtree(void);
+/* Memory tree for XELLM_TOOLS_MEMTREE tools. */
+void         tools_set_memtree(xellm_memtree *mt);
+xellm_memtree *tools_get_memtree(void);
 const char  *tools_memtree_sys_guide(void);
 const char  *tools_memtree_sys_guide_for(int mode);
 /* Parse <tool_call>...</tool_call>; returns 1 on success. */
@@ -60,18 +60,18 @@ const char *tool_get_param(const tool_call *call, const char *param_name, const 
 void tools_set_abort(const volatile sig_atomic_t *flag);
 
 /* Explicit tool execution context (flags + optional memtree + optional VFS). */
-typedef struct lfm_tools_ctx {
+typedef struct xellm_tools_ctx {
     int flags;
-    lfm_memtree *memtree;
-    lfm_vfs *vfs;
-} lfm_tools_ctx;
+    xellm_memtree *memtree;
+    xellm_vfs *vfs;
+} xellm_tools_ctx;
 
-lfm_vfs *tools_vfs_new(void);
-void     tools_vfs_free(lfm_vfs *v);
-lfm_vfs *tools_vfs_default(void);
+xellm_vfs *tools_vfs_new(void);
+void     tools_vfs_free(xellm_vfs *v);
+xellm_vfs *tools_vfs_default(void);
 
 /* Execute a tool call. Returns 0 on success, fills out (capped to cap). */
-int tools_execute_ctx(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap);
+int tools_execute_ctx(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap);
 int tools_execute(const tool_call *call, char *out, size_t cap);
 /* In-memory VFS overlay lifecycle APIs for buffered write_file / edit. */
 int  tools_vfs_count(void);

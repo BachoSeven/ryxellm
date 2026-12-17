@@ -151,13 +151,13 @@ static const float *load_dspark_f32(const gguf_file *g, const char *name, int64_
     return (const float *)t->data;
 }
 
-lfm_dspark_model *lfm_dspark_load(const char *path, char *err, size_t errcap) {
+xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap) {
     char local_err[256];
     if (!err || errcap == 0) { err = local_err; errcap = sizeof(local_err); }
     err[0] = '\0';
     if (!path) { snprintf(err, errcap, "dspark: NULL path"); return NULL; }
 
-    lfm_dspark_model *dm = calloc(1, sizeof(*dm));
+    xellm_dspark_model *dm = calloc(1, sizeof(*dm));
     if (!dm) { snprintf(err, errcap, "dspark: OOM"); return NULL; }
 
     if (gguf_open(&dm->gf, path, err, errcap) != 0) {
@@ -175,7 +175,7 @@ lfm_dspark_model *lfm_dspark_load(const char *path, char *err, size_t errcap) {
     uint32_t u = 0;
     float fv = 0.0f;
     int bv = 0;
-    if (!gguf_get_u32(g, "dflash.block_count", &u) || u == 0 || u > LFM_DSPARK_MAX_LAYERS) {
+    if (!gguf_get_u32(g, "dflash.block_count", &u) || u == 0 || u > XELLM_DSPARK_MAX_LAYERS) {
         snprintf(err, errcap, "dspark: invalid dflash.block_count");
         goto fail;
     }
@@ -210,8 +210,8 @@ lfm_dspark_model *lfm_dspark_load(const char *path, char *err, size_t errcap) {
     } else {
         dm->head_dim = (int)u;
     }
-    if (dm->head_dim > LFM_MAX_HEAD_DIM) {
-        snprintf(err, errcap, "dspark: head_dim %d > %d", dm->head_dim, LFM_MAX_HEAD_DIM);
+    if (dm->head_dim > XELLM_MAX_HEAD_DIM) {
+        snprintf(err, errcap, "dspark: head_dim %d > %d", dm->head_dim, XELLM_MAX_HEAD_DIM);
         goto fail;
     }
 
@@ -231,8 +231,8 @@ lfm_dspark_model *lfm_dspark_load(const char *path, char *err, size_t errcap) {
     dm->has_confidence_head = gguf_get_bool(g, "dflash.has_confidence_head", &bv) ? bv : 0;
     dm->has_markov_context = gguf_get_bool(g, "dflash.has_markov_context", &bv) ? bv : 0;
 
-    int32_t swa_pat[LFM_DSPARK_MAX_LAYERS] = { 0 };
-    int n_swa_pat = gguf_get_i32_arr(g, "dflash.attention.sliding_window_pattern", swa_pat, LFM_DSPARK_MAX_LAYERS);
+    int32_t swa_pat[XELLM_DSPARK_MAX_LAYERS] = { 0 };
+    int n_swa_pat = gguf_get_i32_arr(g, "dflash.attention.sliding_window_pattern", swa_pat, XELLM_DSPARK_MAX_LAYERS);
     for (int l = 0; l < dm->n_layer; l++) {
         if (dm->swa_window > 0 && n_swa_pat > 0)
             dm->is_swa[l] = swa_pat[l % n_swa_pat] ? 1 : 0;
@@ -240,9 +240,9 @@ lfm_dspark_model *lfm_dspark_load(const char *path, char *err, size_t errcap) {
             dm->is_swa[l] = (dm->swa_window > 0) ? 1 : 0;
     }
 
-    int32_t tl[LFM_DSPARK_MAX_TAPS] = { 0 };
-    int n_tl = gguf_get_i32_arr(g, "dflash.target_layers", tl, LFM_DSPARK_MAX_TAPS);
-    if (n_tl <= 0 || n_tl > LFM_DSPARK_MAX_TAPS) {
+    int32_t tl[XELLM_DSPARK_MAX_TAPS] = { 0 };
+    int n_tl = gguf_get_i32_arr(g, "dflash.target_layers", tl, XELLM_DSPARK_MAX_TAPS);
+    if (n_tl <= 0 || n_tl > XELLM_DSPARK_MAX_TAPS) {
         snprintf(err, errcap, "dspark: invalid dflash.target_layers (count=%d)", n_tl);
         goto fail;
     }
@@ -362,7 +362,7 @@ lfm_dspark_model *lfm_dspark_load(const char *path, char *err, size_t errcap) {
     return dm;
 
 fail:
-    lfm_dspark_free(dm);
+    xellm_dspark_free(dm);
     return NULL;
 }
 
@@ -373,7 +373,7 @@ static void free_dspark_mat(dspark_mat *m) {
     m->d = NULL;
 }
 
-void lfm_dspark_free(lfm_dspark_model *dm) {
+void xellm_dspark_free(xellm_dspark_model *dm) {
     if (!dm) return;
     for (int l = 0; l < dm->n_layer; l++) {
         dspark_layer *L = &dm->layers[l];
@@ -393,9 +393,9 @@ void lfm_dspark_free(lfm_dspark_model *dm) {
 
 /* ---------- Per-session state ---------- */
 
-lfm_dspark_state *lfm_dspark_state_new(const lfm_dspark_model *dm, int ctx) {
+xellm_dspark_state *xellm_dspark_state_new(const xellm_dspark_model *dm, int ctx) {
     if (!dm || ctx <= 0) return NULL;
-    lfm_dspark_state *ds = calloc(1, sizeof(*ds));
+    xellm_dspark_state *ds = calloc(1, sizeof(*ds));
     if (!ds) return NULL;
     ds->model = dm;
     ds->ctx = ctx;
@@ -447,13 +447,13 @@ lfm_dspark_state *lfm_dspark_state_new(const lfm_dspark_model *dm, int ctx) {
     return ds;
 
 fail:
-    lfm_dspark_state_free(ds);
+    xellm_dspark_state_free(ds);
     return NULL;
 }
 
-void lfm_dspark_state_free(lfm_dspark_state *ds) {
+void xellm_dspark_state_free(xellm_dspark_state *ds) {
     if (!ds) return;
-    for (int l = 0; l < LFM_DSPARK_MAX_LAYERS; l++) {
+    for (int l = 0; l < XELLM_DSPARK_MAX_LAYERS; l++) {
         free(ds->k_cache[l]);
         free(ds->v_cache[l]);
     }
@@ -474,13 +474,13 @@ void lfm_dspark_state_free(lfm_dspark_state *ds) {
     free(ds);
 }
 
-void lfm_dspark_state_reset(lfm_dspark_state *ds) {
+void xellm_dspark_state_reset(xellm_dspark_state *ds) {
     if (!ds) return;
     ds->pos = 0;
     for (int i = 0; i < ds->ctx_rows; i++) ds->ctx_pos[i] = -1;
 }
 
-void lfm_dspark_state_rollback(lfm_dspark_state *ds, int target_pos) {
+void xellm_dspark_state_rollback(xellm_dspark_state *ds, int target_pos) {
     if (!ds) return;
     if (target_pos < 0) target_pos = 0;
     if (target_pos < ds->pos) ds->pos = target_pos;
@@ -489,7 +489,7 @@ void lfm_dspark_state_rollback(lfm_dspark_state *ds, int target_pos) {
     }
 }
 
-int lfm_dspark_ensure_tap(lfm_dspark_state *ds, int n_tok) {
+int xellm_dspark_ensure_tap(xellm_dspark_state *ds, int n_tok) {
     if (!ds || n_tok <= 0) return 0;
     if (n_tok <= ds->tap_cap) return 0;
     int ncap = n_tok < 16 ? 16 : n_tok;
@@ -582,11 +582,11 @@ static void dspark_mix_feats(const float *feats, const float *mix, const float *
     dspark_rmsnorm(out, norm_w, out, E, eps);
 }
 
-int lfm_dspark_ingest_hidden(lfm_session *s, const float *feats, int n_tok, int pos0) {
+int xellm_dspark_ingest_hidden(xellm_session *s, const float *feats, int n_tok, int pos0) {
     if (!s || !s->dspark || !feats || n_tok <= 0) return -1;
     double t0 = s->engine->prof_on ? dsp_now() : 0.0;
-    lfm_dspark_state *ds = s->dspark;
-    const lfm_dspark_model *dm = ds->model;
+    xellm_dspark_state *ds = s->dspark;
+    const xellm_dspark_model *dm = ds->model;
     pool *p = s->engine->pool;
     const int E = dm->n_embd, n_taps = dm->n_target_layers;
     const int KV = dm->n_kv_head, D = dm->head_dim, KVD = KV * D;
@@ -647,7 +647,7 @@ int lfm_dspark_ingest_hidden(lfm_session *s, const float *feats, int n_tok, int 
 /* ---------- Joint attention (context KV + bidirectional block KV) ---------- */
 
 typedef struct {
-    const lfm_dspark_state *state;
+    const xellm_dspark_state *state;
     int layer, pos0, n_tok;
     const float *query;
     float *out;
@@ -655,8 +655,8 @@ typedef struct {
 
 static void dsp_attn_job(void *arg, int tid, int nth) {
     const dspark_attn_job *j = arg;
-    const lfm_dspark_state *ds = j->state;
-    const lfm_dspark_model *dm = ds->model;
+    const xellm_dspark_state *ds = j->state;
+    const xellm_dspark_model *dm = ds->model;
     const int H = dm->n_head, KV = dm->n_kv_head, D = dm->head_dim;
     const int gqa = H / KV;
     const int HD = H * D, KVD = KV * D;
@@ -682,7 +682,7 @@ static void dsp_attn_job(void *arg, int tid, int nth) {
         const float *qh = j->query + (size_t)t * HD + (size_t)h * D;
         float *oh = j->out + (size_t)t * HD + (size_t)h * D;
 
-        float acc[LFM_MAX_HEAD_DIM];
+        float acc[XELLM_MAX_HEAD_DIM];
         for (int d = 0; d < D; d++) acc[d] = 0.0f;
         float m_max = -INFINITY, l_sum = 0.0f;
 
@@ -723,8 +723,8 @@ static void dsp_attn_job(void *arg, int tid, int nth) {
 /* ---------- Target LM head matmul (no extra rmsnorm, no softcap) ---------- */
 
 typedef struct {
-    const lfm_model *model;
-    const lfm_engine *engine;
+    const xellm_model *model;
+    const xellm_engine *engine;
     const float *input;
     const block_q8 *input_q8;
     const block_q8K *input_q8k;
@@ -734,8 +734,8 @@ typedef struct {
 
 static void dsp_head_job(void *arg, int tid, int nth) {
     const dspark_head_job *j = arg;
-    const lfm_model *m = j->model;
-    const lfm_engine *e = j->engine;
+    const xellm_model *m = j->model;
+    const xellm_engine *e = j->engine;
     const qmat *qm = &m->output_qm;
     const int E = j->n_embd, V = j->n_vocab, n = j->n_tok;
     const int etype = m->output_w ? m->output_type : m->embd_type;
@@ -813,14 +813,14 @@ static void dsp_head_job(void *arg, int tid, int nth) {
     }
 }
 
-static void dspark_target_head(lfm_session *s, const float *hidden, int n_tok, int V_out, float *y) {
-    lfm_engine *e = s->engine;
-    const lfm_model *m = e->model;
+static void dspark_target_head(xellm_session *s, const float *hidden, int n_tok, int V_out, float *y) {
+    xellm_engine *e = s->engine;
+    const xellm_model *m = e->model;
     const int E = m->cfg.n_embd, nb = E / QK, nbk = E / 256;
     const int etype = m->output_w ? m->output_type : m->embd_type;
     const qmat *qm = &m->output_qm;
 
-    if (lfm_engine_gpu_active(e) && e->act_f16 && !e->fp16 && !qm->had_block &&
+    if (xellm_engine_gpu_active(e) && e->act_f16 && !e->fp16 && !qm->had_block &&
         e->ha_is_gpu && m->repack_is_gpu && qm->qs && qm->d &&
         qm->in == E && qm->out >= V_out &&
         n_tok <= e->max_batch && E <= e->maxk &&
@@ -829,13 +829,13 @@ static void dspark_target_head(lfm_session *s, const float *hidden, int n_tok, i
         const size_t count = (size_t)n_tok * qm->out;
         if (count <= SIZE_MAX / sizeof(float) && count > e->head_logits_cap) {
             int is_gpu = 0;
-            float *buf = lfm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
+            float *buf = xellm_gpu_alloc_host(count * sizeof(float), 4096, &is_gpu);
             if (buf && is_gpu) {
-                lfm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
+                xellm_gpu_free_host(e->head_logits, e->head_logits_is_gpu);
                 e->head_logits = buf; e->head_logits_is_gpu = is_gpu;
                 e->head_logits_cap = count;
             } else {
-                lfm_gpu_free_host(buf, is_gpu);
+                xellm_gpu_free_host(buf, is_gpu);
             }
         }
         if (count <= e->head_logits_cap) {
@@ -843,8 +843,8 @@ static void dspark_target_head(lfm_session *s, const float *hidden, int n_tok, i
             const size_t n_elem = (size_t)n_tok * E;
             for (size_t i = 0; i < n_elem; i++) ha[i] = lf_f32_to_f16(hidden[i]);
             mm_task task = { qm, e->head_logits, qm->out };
-            if (lfm_gpu_mm_q_f16_async(e->gpu, &task, 1, e->act_f16_buf, E, n_tok) == 0 &&
-                lfm_gpu_sync(e->gpu) == 0) {
+            if (xellm_gpu_mm_q_f16_async(e->gpu, &task, 1, e->act_f16_buf, E, n_tok) == 0 &&
+                xellm_gpu_sync(e->gpu) == 0) {
                 if (V_out == qm->out) {
                     memcpy(y, e->head_logits, (size_t)n_tok * V_out * sizeof(float));
                 } else {
@@ -909,11 +909,11 @@ static void dsp_bf16_job(void *arg, int tid, int nth) {
 
 /* ---------- DSpark draft forward ---------- */
 
-int lfm_dspark_draft(lfm_session *s, int32_t last_tok, int max_draft, int32_t *draft_out) {
+int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_t *draft_out) {
     if (!s || !s->dspark || !draft_out || max_draft <= 0) return 0;
-    lfm_dspark_state *ds = s->dspark;
-    const lfm_dspark_model *dm = ds->model;
-    const lfm_model *m = s->engine->model;
+    xellm_dspark_state *ds = s->dspark;
+    const xellm_dspark_model *dm = ds->model;
+    const xellm_model *m = s->engine->model;
     pool *p = s->engine->pool;
 
     if (ds->pos != s->pos || s->pos <= 0) return 0;
@@ -1097,7 +1097,7 @@ static int has_ci_q8(const char *s, size_t len) {
     return 0;
 }
 
-int lfm_find_spec_gguf(const char *model_path, const char *prefix, char *out, size_t cap) {
+int xellm_find_spec_gguf(const char *model_path, const char *prefix, char *out, size_t cap) {
     if (!model_path || !*model_path || !prefix || !*prefix || !out || cap == 0) return -1;
     const char *sl = strrchr(model_path, '/');
     char dir[1024];
@@ -1164,35 +1164,35 @@ int lfm_find_spec_gguf(const char *model_path, const char *prefix, char *out, si
     return 0;
 }
 
-int lfm_session_attach_dspark(lfm_session *s, const lfm_dspark_model *dm) {
+int xellm_session_attach_dspark(xellm_session *s, const xellm_dspark_model *dm) {
     if (!s || !s->engine || !s->engine->model) return -1;
-    lfm_dspark_state_free(s->dspark);
+    xellm_dspark_state_free(s->dspark);
     s->dspark = NULL;
     s->dspark_tap_pos0 = 0;
     s->dspark_tap_n = 0;
     if (!dm) return 0;
-    const lfm_config *c = &s->engine->model->cfg;
+    const xellm_config *c = &s->engine->model->cfg;
     if (dm->n_embd != c->n_embd) return -1;
     for (int k = 0; k < dm->n_target_layers; k++) {
         if (dm->target_layers[k] < 0 || dm->target_layers[k] > c->n_layer) return -1;
     }
-    s->dspark = lfm_dspark_state_new(dm, s->ctx);
+    s->dspark = xellm_dspark_state_new(dm, s->ctx);
     return s->dspark ? 0 : -1;
 }
 
-int lfm_session_has_dspark(const lfm_session *s) {
+int xellm_session_has_dspark(const xellm_session *s) {
     return (s && s->dspark) ? 1 : 0;
 }
 
-int lfm_dspark_default_draft(const lfm_session *s) {
+int xellm_dspark_default_draft(const xellm_session *s) {
     if (!s || !s->dspark || !s->dspark->model) return 0;
     int d = s->dspark->model->block_size - 1;
     return d > 3 ? 3 : d;
 }
 
-void lfm_dspark_on_accept(lfm_session *s, int n_accept) {
+void xellm_dspark_on_accept(xellm_session *s, int n_accept) {
     if (!s || !s->dspark || s->dspark_tap_n <= 0 || n_accept <= 0) return;
     int keep = n_accept < s->dspark_tap_n ? n_accept : s->dspark_tap_n;
-    lfm_dspark_ingest_hidden(s, s->dspark->tap_buf, keep, s->dspark_tap_pos0);
+    xellm_dspark_ingest_hidden(s, s->dspark->tap_buf, keep, s->dspark_tap_pos0);
     s->dspark_tap_n = 0;
 }

@@ -1,27 +1,27 @@
 /* LFM3 text model: configuration derived from tensor shapes, weight binding. */
-#ifndef LFMX_MODEL_H
-#define LFMX_MODEL_H
+#ifndef XELLM_MODEL_H
+#define XELLM_MODEL_H
 #include <stdio.h>
 #include "gguf.h"
 #include "quant.h"
 
-#define LFM_MAX_LAYERS 64
-#define LFM_MAX_HEAD_DIM 512
-#define LFM_MAX_PLE_NGRAM 8
-#define LFM_MAX_PLE_HEADS 32
+#define XELLM_MAX_LAYERS 64
+#define XELLM_MAX_HEAD_DIM 512
+#define XELLM_MAX_PLE_NGRAM 8
+#define XELLM_MAX_PLE_HEADS 32
 
-typedef enum { L_CONV = 0, L_ATTN = 1, L_GDN = 2 } lfm_kind;
-typedef enum { LFM_ACT_SILU = 0, LFM_ACT_GELU_TANH = 1, LFM_ACT_SITU = 2 } lfm_act;
-typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2, ARCH_INKLING2 = 3, ARCH_INKLING2_LOOP = 4, ARCH_QWEN4EXP = 5 } lfm_arch;
+typedef enum { L_CONV = 0, L_ATTN = 1, L_GDN = 2 } xellm_kind;
+typedef enum { XELLM_ACT_SILU = 0, XELLM_ACT_GELU_TANH = 1, XELLM_ACT_SITU = 2 } xellm_act;
+typedef enum { ARCH_LFM2 = 0, ARCH_GEMMA4 = 1, ARCH_QWEN35 = 2, ARCH_INKLING2 = 3, ARCH_INKLING2_LOOP = 4, ARCH_QWEN4EXP = 5 } xellm_arch;
 typedef enum {
-    LFM_REPACK_EXPS_AUTO = 0,
-    LFM_REPACK_EXPS_OFF  = 1,
-    LFM_REPACK_EXPS_CORE = 2,
-    LFM_REPACK_EXPS_ALL  = 3
-} lfm_repack_exps_mode;
+    XELLM_REPACK_EXPS_AUTO = 0,
+    XELLM_REPACK_EXPS_OFF  = 1,
+    XELLM_REPACK_EXPS_CORE = 2,
+    XELLM_REPACK_EXPS_ALL  = 3
+} xellm_repack_exps_mode;
 
 typedef struct {
-    lfm_arch arch;
+    xellm_arch arch;
     int n_embd, n_vocab, n_vocab_padded, n_ff, n_layer, n_phys_layer, n_ctx;
     int n_head, n_kv_head, head_dim;
     int head_dim_swa;                 /* SWA head_dim when different from global (0 -> head_dim) */
@@ -29,7 +29,7 @@ typedef struct {
     int rope_dim, rope_dim_swa;       /* rotary dims (0 -> layer head_dim) */
     int conv_k;                       /* short-conv kernel size (7) */
     int n_rope_freqs;                 /* length of rope_freqs.weight (head_dim/2) */
-    lfm_act ffn_act;                  /* gated FFN activation (LFM_ACT_SILU, LFM_ACT_GELU_TANH, or LFM_ACT_SITU) */
+    xellm_act ffn_act;                  /* gated FFN activation (XELLM_ACT_SILU, XELLM_ACT_GELU_TANH, or XELLM_ACT_SITU) */
     float attn_scale;                 /* attention QK scale (0 -> default 1/sqrt(D)) */
     float embd_scale;                 /* token embedding multiplier (0 -> 1.0f) */
     float final_logit_softcap;        /* 0 -> disabled, >0 -> cap*tanh(x/cap) */
@@ -43,9 +43,9 @@ typedef struct {
     int indexer_n_head, indexer_head_dim, indexer_top_k, indexer_kpool;
     int ple_layer, ple_ngram_size, ple_heads_per_ngram, ple_n_heads, ple_conv_k, ple_dim;
     int32_t ple_eos_id, ple_image_id;
-    uint64_t ple_multipliers[LFM_MAX_PLE_NGRAM];
-    uint32_t ple_head_offsets[LFM_MAX_PLE_HEADS];
-    uint32_t ple_head_vocab_sizes[LFM_MAX_PLE_HEADS];
+    uint64_t ple_multipliers[XELLM_MAX_PLE_NGRAM];
+    uint32_t ple_head_offsets[XELLM_MAX_PLE_HEADS];
+    uint32_t ple_head_vocab_sizes[XELLM_MAX_PLE_HEADS];
     /* Inkling2 / Inkling2-Loop parameters */
     int n_expert, n_expert_used, n_ff_exp;
     float expert_weights_scale;
@@ -54,11 +54,11 @@ typedef struct {
     int n_rel, n_rel_extent, log_scale_floor;
     float qk_clip, rel_clip, log_scale_alpha;
     int loop_start, loop_end, loop_count, loop_gate_rank, loop_varying;
-    lfm_kind kind[LFM_MAX_LAYERS];
-    int window[LFM_MAX_LAYERS];       /* attention layers: 0 = global, else sliding window length */
-    int kv_head[LFM_MAX_LAYERS];      /* per-layer KV head count (0 -> n_kv_head) */
-    int head_dim_l[LFM_MAX_LAYERS];   /* per-layer head_dim (0 -> head_dim) */
-    int q_gate[LFM_MAX_LAYERS];       /* 1 -> attn_q has [H, 2*D] interleaved [Q, sigmoid-gate] */
+    xellm_kind kind[XELLM_MAX_LAYERS];
+    int window[XELLM_MAX_LAYERS];       /* attention layers: 0 = global, else sliding window length */
+    int kv_head[XELLM_MAX_LAYERS];      /* per-layer KV head count (0 -> n_kv_head) */
+    int head_dim_l[XELLM_MAX_LAYERS];   /* per-layer head_dim (0 -> head_dim) */
+    int q_gate[XELLM_MAX_LAYERS];       /* 1 -> attn_q has [H, 2*D] interleaved [Q, sigmoid-gate] */
     float eps;                        /* RMSNorm epsilon           [ASSUMED unless metadata present] */
     float rope_base;                  /* RoPE base frequency       [ASSUMED unless metadata present] */
     float rope_base_swa;              /* RoPE base for SWA layers  [ASSUMED unless metadata present] */
@@ -68,15 +68,15 @@ typedef struct {
     float def_temp, def_topp, def_minp, def_repeat_penalty;
     int   def_topk, def_penalty_last_n;
     int   has_def_temp, has_def_topk, has_def_topp, has_def_minp, has_def_repeat_penalty, has_def_penalty_last_n;
-} lfm_config;
+} xellm_config;
 
-static inline int lfm_layer_kv_head(const lfm_config *c, int l) {
+static inline int xellm_layer_kv_head(const xellm_config *c, int l) {
     return c->kv_head[l] > 0 ? c->kv_head[l] : c->n_kv_head;
 }
-static inline int lfm_layer_head_dim(const lfm_config *c, int l) {
+static inline int xellm_layer_head_dim(const xellm_config *c, int l) {
     return c->head_dim_l[l] > 0 ? c->head_dim_l[l] : c->head_dim;
 }
-static inline int lfm_layer_phys(const lfm_config *c, int il) {
+static inline int xellm_layer_phys(const xellm_config *c, int il) {
     int np = c->n_phys_layer > 0 ? c->n_phys_layer : c->n_layer;
     if (il < np || c->loop_end <= c->loop_start) return il;
     return c->loop_start + (il - np) % (c->loop_end - c->loop_start);
@@ -123,31 +123,31 @@ typedef struct {
     qexps ffn_gate_exps, ffn_up_exps;
     const float *ffn_gate_inp_shexp;
     qmat ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
-} lfm_layer;
+} xellm_layer;
 
 typedef enum {
-    LFM_MTP_NONE = 0,
-    LFM_MTP_QWEN35_NEXTN = 1,
-    LFM_MTP_GEMMA4_AST   = 2,
-    LFM_MTP_QWEN4EXP_NEXTN = 3
-} lfm_mtp_kind;
+    XELLM_MTP_NONE = 0,
+    XELLM_MTP_QWEN35_NEXTN = 1,
+    XELLM_MTP_GEMMA4_AST   = 2,
+    XELLM_MTP_QWEN4EXP_NEXTN = 3
+} xellm_mtp_kind;
 
-#define LFM_MTP_MAX_LAYERS 8
+#define XELLM_MTP_MAX_LAYERS 8
 
 typedef struct {
-    lfm_mtp_kind kind;
+    xellm_mtp_kind kind;
     int    n_layers;         /* 1 for Qwen3.5 NextN, 4 for Gemma-4 Assistant */
     int    predict_layers;   /* GGUF nextn_predict_layers */
     int    n_embd, n_embd_out, n_ff, n_head;
-    int    kv_head[LFM_MTP_MAX_LAYERS];
-    int    head_dim[LFM_MTP_MAX_LAYERS];
-    int    window[LFM_MTP_MAX_LAYERS];
-    int    rope_dim[LFM_MTP_MAX_LAYERS];
-    float  rope_base[LFM_MTP_MAX_LAYERS];
+    int    kv_head[XELLM_MTP_MAX_LAYERS];
+    int    head_dim[XELLM_MTP_MAX_LAYERS];
+    int    window[XELLM_MTP_MAX_LAYERS];
+    int    rope_dim[XELLM_MTP_MAX_LAYERS];
+    float  rope_base[XELLM_MTP_MAX_LAYERS];
     float  eps, embd_scale;
-    float  attn_scale[LFM_MTP_MAX_LAYERS];
-    int    q_gate[LFM_MTP_MAX_LAYERS];
-    lfm_act ffn_act;
+    float  attn_scale[XELLM_MTP_MAX_LAYERS];
+    int    q_gate[XELLM_MTP_MAX_LAYERS];
+    xellm_act ffn_act;
 
     /* Qwen3.5 & Qwen4exp NextN */
     const float *enorm, *hnorm, *shared_head_norm;
@@ -162,17 +162,17 @@ typedef struct {
     int    output_type;
     qmat   output_qm;
 
-    lfm_layer layer[LFM_MTP_MAX_LAYERS];
+    xellm_layer layer[XELLM_MTP_MAX_LAYERS];
     gguf_file gguf;
     int    owns_gguf;
     void  *repack_slab;
     size_t repack_bytes;
     int    repack_is_gpu;
-} lfm_mtp;
+} xellm_mtp;
 
 typedef struct {
-    lfm_config cfg;
-    lfm_layer layer[LFM_MAX_LAYERS];
+    xellm_config cfg;
+    xellm_layer layer[XELLM_MAX_LAYERS];
     const void *embd;                 /* input embedding: Q4_0, Q6_K, or Q8_0 */
     int embd_type;                    /* GT_Q4_0, GT_Q6_K, or GT_Q8_0 */
     const void *output_w;             /* untied output head, or == embd when tied */
@@ -205,36 +205,36 @@ typedef struct {
     float *conv_buf;
     int conv_is_gpu;
     float *vec_buf;
-    float *gdn_gate_buf[LFM_MAX_LAYERS][2];
+    float *gdn_gate_buf[XELLM_MAX_LAYERS][2];
     int vec_is_gpu;
     const int8_t *embd_had_sign;
     int had_block;
     int8_t *had_sign_data;
     int had_sign_is_gpu;
-    lfm_mtp mtp;
-} lfm_model;
+    xellm_mtp mtp;
+} xellm_model;
 
 /* Derive config from a tensor list and validate every expected tensor, shape and type.
  * Does not touch file contents. Returns 0 or fills err. */
-int lfm_plan_from_tensors(const gguf_tensor *t, int n, lfm_config *cfg, char *err, size_t cap);
+int xellm_plan_from_tensors(const gguf_tensor *t, int n, xellm_config *cfg, char *err, size_t cap);
 /* Optional metadata overrides (eps, rope base, window length). Which attention layers are
  * sliding-window vs global is NOT stored in tensor shapes; see model.c for the guess. */
-void lfm_config_apply_metadata(lfm_config *cfg, const gguf_file *g);
+void xellm_config_apply_metadata(xellm_config *cfg, const gguf_file *g);
 
-typedef void (*lfm_load_progress_fn)(void *user, const char *stage, size_t cur, size_t total);
+typedef void (*xellm_load_progress_fn)(void *user, const char *stage, size_t cur, size_t total);
 
-void lfm_hadamard(float *x, int n, int block, const int8_t *sign, int inverse);
+void xellm_hadamard(float *x, int n, int block, const int8_t *sign, int inverse);
 
-int  lfm_model_open(lfm_model *m, const char *path, char *err, size_t cap);
-int  lfm_model_open_ex(lfm_model *m, const char *path, char *err, size_t cap,
-                       lfm_load_progress_fn progress_cb, void *progress_user);
-int  lfm_model_open_ex2(lfm_model *m, const char *path, char *err, size_t cap,
-                        lfm_load_progress_fn progress_cb, void *progress_user,
+int  xellm_model_open(xellm_model *m, const char *path, char *err, size_t cap);
+int  xellm_model_open_ex(xellm_model *m, const char *path, char *err, size_t cap,
+                       xellm_load_progress_fn progress_cb, void *progress_user);
+int  xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap,
+                        xellm_load_progress_fn progress_cb, void *progress_user,
                         int repack_exps);
-int  lfm_model_load_mtp(lfm_model *m, const char *mtp_path, char *err, size_t cap);
-void lfm_model_close(lfm_model *m);
-void lfm_model_describe(const lfm_model *m, FILE *out);
-size_t lfm_model_weight_bytes(const lfm_model *m);
-size_t lfm_mem_available_bytes(void);
+int  xellm_model_load_mtp(xellm_model *m, const char *mtp_path, char *err, size_t cap);
+void xellm_model_close(xellm_model *m);
+void xellm_model_describe(const xellm_model *m, FILE *out);
+size_t xellm_model_weight_bytes(const xellm_model *m);
+size_t xellm_mem_available_bytes(void);
 
 #endif

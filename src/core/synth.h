@@ -1,7 +1,7 @@
 /* Synthetic GGUF writer: random weights with the exact LFM3-1.7B-QAD-Q4_0 tensor layout
  * (names, shapes, types). For tests and benchmarks only; output quality is meaningless. */
-#ifndef LFMX_SYNTH_H
-#define LFMX_SYNTH_H
+#ifndef XELLM_SYNTH_H
+#define XELLM_SYNTH_H
 #include <stddef.h>
 #include <stdint.h>
 

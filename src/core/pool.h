@@ -1,6 +1,6 @@
 /* Fork-join thread pool: caller is worker 0; others wait via WAITPKG/pause then park on futex. */
-#ifndef LFMX_POOL_H
-#define LFMX_POOL_H
+#ifndef XELLM_POOL_H
+#define XELLM_POOL_H
 
 typedef void (*pool_fn)(void *ctx, int tid, int nt);
 typedef struct pool pool;

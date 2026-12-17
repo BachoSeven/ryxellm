@@ -50,15 +50,15 @@ static int check_stop_seqs(const char *buf, size_t len, const stop_list *sl,
 
 /* ---------- prefix cache lookup & prefill ---------- */
 
-int lfm_serve_tokenize_prompt(const lfm_tok *tk, const char *text, size_t text_len,
+int xellm_serve_tokenize_prompt(const xellm_tok *tk, const char *text, size_t text_len,
                            int add_bos, int32_t **ids_out) {
     int cap = (int)text_len + 32;
     int32_t *ids = malloc(sizeof(int32_t) * (size_t)cap);
     if (!ids) return -1;
     int off = 0;
-    int32_t bos = add_bos ? lfm_tok_bos(tk) : -1;
+    int32_t bos = add_bos ? xellm_tok_bos(tk) : -1;
     if (bos >= 0) ids[off++] = bos;
-    int n = lfm_tok_encode(tk, text, (int)text_len, 1, ids + off, cap - off);
+    int n = xellm_tok_encode(tk, text, (int)text_len, 1, ids + off, cap - off);
     if (n < 0) { free(ids); return -1; }
     if (bos >= 0 && n > 0 && ids[off] == bos) {
         memmove(ids, ids + 1, sizeof(int32_t) * (size_t)n);
@@ -68,32 +68,32 @@ int lfm_serve_tokenize_prompt(const lfm_tok *tk, const char *text, size_t text_l
     return off + n;
 }
 
-static int forward_range_chunked(lfm_server *srv, const int32_t *ids, int from, int to,
+static int forward_range_chunked(xellm_server *srv, const int32_t *ids, int from, int to,
                                  float *final_logits, const char *req_id, double t0,
                                  int total_prompt, int start_off) {
     if (from >= to) return 0;
-    int chunk_size = lfm_session_batch(srv->session);
+    int chunk_size = xellm_session_batch(srv->session);
     if (chunk_size <= 0) chunk_size = 256;
     for (int off = from; off < to; off += chunk_size) {
         int cn = (to - off < chunk_size) ? (to - off) : chunk_size;
         float *cur_lg = (off + cn == to) ? final_logits : NULL;
-        int rc = lfm_forward(srv->session, ids + off, cn, cur_lg);
+        int rc = xellm_forward(srv->session, ids + off, cn, cur_lg);
         if (rc != 0) return rc;
         if (srv->cfg.verbose && (total_prompt - start_off) > chunk_size) {
             int done = off + cn - start_off;
             int total = total_prompt - start_off;
-            double now_t = lfm_serve_now();
+            double now_t = xellm_serve_now();
             double speed = (now_t > t0 && done > 0) ? done / (now_t - t0) : 0.0;
             fprintf(stderr, "[serve] %s prefill: %d/%d tokens (%.1f%%) @ %.1f tok/s [pos %d/%d]\n",
                     req_id, done, total, (100.0 * done) / total, speed,
-                    lfm_session_pos(srv->session), srv->ctx);
+                    xellm_session_pos(srv->session), srv->ctx);
         }
     }
     return 0;
 }
 
-static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
-                              int prefix_tok_len, lfm_sampler *sp, int *reused_out,
+static int prefill_with_cache(xellm_server *srv, const int32_t *ids, int n_ids,
+                              int prefix_tok_len, xellm_sampler *sp, int *reused_out,
                               const char *req_id, double t0) {
     int best_slot = -1;
     int best_match = 0;
@@ -112,31 +112,31 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
     int start_off = 0;
     if (best_slot >= 0) {
         const cached_prefix *cp = &srv->cache[best_slot];
-        if (lfm_ckpt_restore(srv->session, cp->ckpt) == 0) {
+        if (xellm_ckpt_restore(srv->session, cp->ckpt) == 0) {
             start_off = cp->n_ids;
         }
     }
     if (srv->disk_cache && n_ids > 1) {
-        int disk_pos = lfm_kv_cache_restore(srv->disk_cache, srv->session, ids, n_ids - 1);
+        int disk_pos = xellm_kv_cache_restore(srv->disk_cache, srv->session, ids, n_ids - 1);
         if (disk_pos > start_off) {
             start_off = disk_pos;
         } else if (disk_pos >= 0 && start_off > 0 && disk_pos < start_off) {
             /* In-RAM checkpoint was deeper; restore it again */
-            lfm_ckpt_restore(srv->session, srv->cache[best_slot].ckpt);
+            xellm_ckpt_restore(srv->session, srv->cache[best_slot].ckpt);
         }
     }
     if (start_off == 0) {
-        lfm_session_reset(srv->session);
+        xellm_session_reset(srv->session);
     }
 
-    lfm_sampler_accept_many(sp, ids, n_ids);
+    xellm_sampler_accept_many(sp, ids, n_ids);
 
     if (srv->disk_cache && start_off < n_ids - 1) {
-        int split = lfm_kv_cache_split_hint(srv->disk_cache, srv->session, ids, n_ids - 1, start_off);
+        int split = xellm_kv_cache_split_hint(srv->disk_cache, srv->session, ids, n_ids - 1, start_off);
         if (split > start_off && split < n_ids - 1 && split != prefix_tok_len) {
             int rcs = forward_range_chunked(srv, ids, start_off, split, NULL, req_id, t0, n_ids, start_off);
             if (rcs != 0) return rcs;
-            lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, split);
+            xellm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, split);
             start_off = split;
         }
     }
@@ -146,18 +146,18 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
                                         req_id, t0, n_ids, start_off);
         if (rc0 != 0) return rc0;
         int target_slot = (srv->cache[0].ckpt == NULL) ? 0 : 1;
-        lfm_serve_cache_slot_save(&srv->cache[target_slot], srv->session, ids, prefix_tok_len, sp);
-        if (srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, prefix_tok_len);
+        xellm_serve_cache_slot_save(&srv->cache[target_slot], srv->session, ids, prefix_tok_len, sp);
+        if (srv->disk_cache) xellm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, prefix_tok_len);
         int rc1 = forward_range_chunked(srv, ids, prefix_tok_len, n_ids, srv->logits,
                                         req_id, t0, n_ids, start_off);
-        if (rc1 == 0 && srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
+        if (rc1 == 0 && srv->disk_cache) xellm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
         if (reused_out) *reused_out = start_off;
         return rc1;
     }
 
     int rc = forward_range_chunked(srv, ids, start_off, n_ids, srv->logits,
                                    req_id, t0, n_ids, start_off);
-    if (rc == 0 && srv->disk_cache) lfm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
+    if (rc == 0 && srv->disk_cache) xellm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
     if (reused_out) *reused_out = start_off;
     return rc;
 }
@@ -165,8 +165,8 @@ static int prefill_with_cache(lfm_server *srv, const int32_t *ids, int n_ids,
 /* ---------- SSE chunk emitters ---------- */
 
 
-static void parse_sampling_params(const lfm_server *srv, const json_val *root,
-                                  lfm_sampler *sp, int *max_tokens_out, int *think_out,
+static void parse_sampling_params(const xellm_server *srv, const json_val *root,
+                                  xellm_sampler *sp, int *max_tokens_out, int *think_out,
                                   int *stream_out, int *include_usage_out) {
     float temp = (float)j_num(j_get(root, "temperature"), srv->cfg.temp);
     if (temp < 0.0f) temp = 0.0f;
@@ -178,7 +178,7 @@ static void parse_sampling_params(const lfm_server *srv, const json_val *root,
     const json_val *seed_v = j_get(root, "seed");
     uint64_t seed = (seed_v && seed_v->type == json_type_number) ? (uint64_t)j_num(seed_v, 0.0) : srv->cfg.seed;
 
-    lfm_sampler_init(sp, temp, top_k, top_p, min_p, repeat_pen, pen_last_n, seed);
+    xellm_sampler_init(sp, temp, top_k, top_p, min_p, repeat_pen, pen_last_n, seed);
 
     int max_toks = srv->cfg.max_tokens;
     const json_val *mt = j_get(root, "max_completion_tokens");
@@ -206,7 +206,7 @@ static void parse_sampling_params(const lfm_server *srv, const json_val *root,
 }
 
 typedef struct {
-    lfm_server        *srv;
+    xellm_server        *srv;
     int                fd;
     const char        *req_id;
     long               created;
@@ -216,10 +216,10 @@ typedef struct {
     int                parse_tags;
     int                limit;
     const json_val        *root;
-    lfm_chat_fmt       fmt;
+    xellm_chat_fmt       fmt;
     size_t             tool_yield_len;
     const stop_list   *stops;
-    lfm_sampler       *sampler;
+    xellm_sampler       *sampler;
     int32_t           *all_ids;
     int                n_all;
     double             gen_start;
@@ -244,7 +244,7 @@ typedef struct {
     sbuf               content_buf;
     sbuf               tool_buf;
     sbuf               stop_buf;
-    lfm_stream_parser  parser;
+    xellm_stream_parser  parser;
 } serve_gen_state;
 
 static void serve_emit_content_slice(serve_gen_state *gs, const char *p, size_t len) {
@@ -252,14 +252,14 @@ static void serve_emit_content_slice(serve_gen_state *gs, const char *p, size_t 
     sbuf_append(&gs->content_buf, p, len);
     if (gs->stream) {
         int rc = gs->is_chat
-            ? lfm_serve_send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, gs->srv->model_id, NULL, NULL, 0, p, len, NULL)
-            : lfm_serve_send_text_sse_chunk(gs->fd, gs->req_id, gs->created, gs->srv->model_id, p, len, NULL);
+            ? xellm_serve_send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, gs->srv->model_id, NULL, NULL, 0, p, len, NULL)
+            : xellm_serve_send_text_sse_chunk(gs->fd, gs->req_id, gs->created, gs->srv->model_id, p, len, NULL);
         if (rc != 0) gs->client_closed = 1;
     }
 }
 
 static void serve_finalize_tool_buf(serve_gen_state *gs) {
-    lfm_server *srv = gs->srv;
+    xellm_server *srv = gs->srv;
     parsed_tool_call ptc_tmp;
     if (parse_one_tool_call(gs->tool_buf.data ? gs->tool_buf.data : "", gs->tool_buf.len,
                             gs->root, srv->cfg.system_prompt, gs->cur_seq, gs->n_tool_calls, &ptc_tmp)) {
@@ -267,16 +267,16 @@ static void serve_finalize_tool_buf(serve_gen_state *gs) {
         parsed_tool_call *ptc = &gs->tool_calls[gs->n_tool_calls];
         if (gs->stream && !gs->client_closed) {
             if (!gs->tc_st.announced) {
-                if (lfm_serve_send_chat_tool_call_start_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
+                if (xellm_serve_send_chat_tool_call_start_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
                                                         gs->n_tool_calls, ptc->id,
                                                         ptc->name.data, ptc->name.len) != 0 ||
-                    lfm_serve_send_chat_tool_call_arg_delta_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
+                    xellm_serve_send_chat_tool_call_arg_delta_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
                                                             gs->n_tool_calls, ptc->arguments.data,
                                                             ptc->arguments.len) != 0) {
                     gs->client_closed = 1;
                 }
             } else if (!gs->tc_st.args_closed && gs->tc_st.args_opened) {
-                if (lfm_serve_send_chat_tool_call_arg_delta_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
+                if (xellm_serve_send_chat_tool_call_arg_delta_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id,
                                                             gs->n_tool_calls, "}", 1) != 0) {
                     gs->client_closed = 1;
                 }
@@ -288,29 +288,29 @@ static void serve_finalize_tool_buf(serve_gen_state *gs) {
     if (gs->tool_buf.data) gs->tool_buf.data[0] = '\0';
 }
 
-static void serve_parse_sink(void *ctx, const lfm_parse_event *ev) {
+static void serve_parse_sink(void *ctx, const xellm_parse_event *ev) {
     serve_gen_state *gs = (serve_gen_state *)ctx;
-    lfm_server *srv = gs->srv;
+    xellm_server *srv = gs->srv;
     if (gs->client_closed || gs->hit_stop_seq) return;
 
     switch (ev->kind) {
-    case LFM_PEV_THINK_START:
+    case XELLM_PEV_THINK_START:
         gs->in_think = 1;
         break;
-    case LFM_PEV_THINK_TEXT:
+    case XELLM_PEV_THINK_TEXT:
         if (ev->len > 0) {
             sbuf_append(&gs->think_buf, ev->text, (size_t)ev->len);
-            if (gs->stream && lfm_serve_send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
+            if (gs->stream && xellm_serve_send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
                                                   ev->text, (size_t)ev->len, NULL, 0, NULL) != 0) {
                 gs->client_closed = 1;
             }
         }
         break;
-    case LFM_PEV_THINK_END:
+    case XELLM_PEV_THINK_END:
         gs->in_think = 0;
         gs->strip_post_think_ws = 1;
         break;
-    case LFM_PEV_TOOL_START:
+    case XELLM_PEV_TOOL_START:
         while (gs->content_buf.len > 0 &&
                (gs->content_buf.data[gs->content_buf.len - 1] == '\n' ||
                 gs->content_buf.data[gs->content_buf.len - 1] == '\r' ||
@@ -325,23 +325,23 @@ static void serve_parse_sink(void *ctx, const lfm_parse_event *ev) {
         snprintf(gs->tc_st.id, sizeof gs->tc_st.id, "call_%llu_%d",
                  (unsigned long long)gs->cur_seq, gs->n_tool_calls);
         break;
-    case LFM_PEV_TOOL_TEXT:
+    case XELLM_PEV_TOOL_TEXT:
         if (ev->len > 0) {
             sbuf_append(&gs->tool_buf, ev->text, (size_t)ev->len);
             if (gs->stream) {
-                lfm_serve_stream_tool_call_progress(srv, gs->fd, gs->req_id, gs->created, gs->root,
+                xellm_serve_stream_tool_call_progress(srv, gs->fd, gs->req_id, gs->created, gs->root,
                                           gs->cur_seq, gs->n_tool_calls,
                                           gs->tool_buf.data, gs->tool_buf.len,
                                           &gs->tc_st, &gs->client_closed);
             }
         }
         break;
-    case LFM_PEV_TOOL_END:
+    case XELLM_PEV_TOOL_END:
         serve_finalize_tool_buf(gs);
         gs->in_tool_call = 0;
         gs->strip_post_think_ws = 1;
         break;
-    case LFM_PEV_RAW:
+    case XELLM_PEV_RAW:
         if (gs->fmt.tool_resp_yield && gs->n_tool_calls > 0 &&
             ev->len == (int)gs->tool_yield_len &&
             memcmp(ev->text, gs->fmt.tool_resp_yield, (size_t)ev->len) == 0) {
@@ -349,7 +349,7 @@ static void serve_parse_sink(void *ctx, const lfm_parse_event *ev) {
             gs->hit_stop_seq = 1;
         }
         break;
-    case LFM_PEV_TEXT: {
+    case XELLM_PEV_TEXT: {
         const char *txt = ev->text;
         size_t len = (size_t)ev->len;
         if (gs->strip_post_think_ws) {
@@ -384,87 +384,87 @@ static void serve_parse_sink(void *ctx, const lfm_parse_event *ev) {
     }
 }
 
-static int serve_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
+static int serve_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
     serve_gen_state *gs = (serve_gen_state *)ctx;
-    lfm_server *srv = gs->srv;
-    if (ev->kind != LFM_GEN_EV_TOKEN) return LFM_GEN_CONT;
-    if (g_lfm_serve_stop) return LFM_GEN_STOP_NOW;
+    xellm_server *srv = gs->srv;
+    if (ev->kind != XELLM_GEN_EV_TOKEN) return XELLM_GEN_CONT;
+    if (g_xellm_serve_stop) return XELLM_GEN_STOP_NOW;
 
     int32_t tok = ev->u.tok.id;
-    if (gs->t_first_tok == 0.0) gs->t_first_tok = lfm_serve_now();
+    if (gs->t_first_tok == 0.0) gs->t_first_tok = xellm_serve_now();
     if (gs->in_think) gs->think_toks++;
     else if (gs->in_tool_call) gs->tool_call_toks++;
     else gs->content_toks++;
 
-    if (lfm_tok_is_eos(srv->tok, tok)) {
+    if (xellm_tok_is_eos(srv->tok, tok)) {
         gs->finish_reason = "stop";
         gs->hit_eos = 1;
-        return LFM_GEN_STOP_EOS_ACT;
+        return XELLM_GEN_STOP_EOS_ACT;
     }
-    lfm_sampler_accept(gs->sampler, tok);
+    xellm_sampler_accept(gs->sampler, tok);
     if (gs->all_ids) gs->all_ids[gs->n_all++] = tok;
 
     if (ev->u.tok.piece_len > 0) {
-        lfm_stream_parser_feed(&gs->parser, ev->u.tok.piece, NULL, ev->u.tok.piece_len);
+        xellm_stream_parser_feed(&gs->parser, ev->u.tok.piece, NULL, ev->u.tok.piece_len);
     }
 
     if (srv->cfg.verbose) {
-        double now_t = lfm_serve_now();
+        double now_t = xellm_serve_now();
         int cur_gen = ev->u.tok.gen_idx + 1;
         if ((cur_gen - gs->last_prog_gen >= 32) || (now_t - gs->last_prog_t >= 2.0 && cur_gen - gs->last_prog_gen >= 16)) {
             double cur_tg_dt = now_t - gs->gen_start;
             double cur_tps = (cur_tg_dt > 0.0) ? cur_gen / cur_tg_dt : 0.0;
             const char *phase = gs->in_think ? "think" : (gs->in_tool_call ? "tool" : "content");
             fprintf(stderr, "[serve] %s decode: %d tokens (%.1f tok/s, phase: %s, ctx %d/%d)\n",
-                    gs->req_id, cur_gen, cur_tps, phase, lfm_session_pos(srv->session), srv->ctx);
+                    gs->req_id, cur_gen, cur_tps, phase, xellm_session_pos(srv->session), srv->ctx);
             gs->last_prog_t = now_t;
             gs->last_prog_gen = cur_gen;
         }
     }
 
-    if (gs->client_closed || gs->hit_stop_seq) return LFM_GEN_STOP_NOW;
+    if (gs->client_closed || gs->hit_stop_seq) return XELLM_GEN_STOP_NOW;
     if (ev->u.tok.gen_idx + 1 >= gs->limit) {
         gs->finish_reason = "length";
-        return LFM_GEN_STOP_NOW;
+        return XELLM_GEN_STOP_NOW;
     }
-    return LFM_GEN_CONT;
+    return XELLM_GEN_CONT;
 }
 
-int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val *root, int is_chat) {
-    lfm_sampler sp;
+int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_val *root, int is_chat) {
+    xellm_sampler sp;
     int max_tokens = 0, think = srv->cfg.think, stream = 0, include_usage = 0;
     parse_sampling_params(srv, root, &sp, &max_tokens, &think, &stream, &include_usage);
 
     stop_list stops;
-    lfm_serve_parse_stop_list(root, &stops);
+    xellm_serve_parse_stop_list(root, &stops);
 
     sbuf prompt;
     sbuf_init(&prompt);
-    int add_bos = lfm_tok_add_bos(srv->tok);
+    int add_bos = xellm_tok_add_bos(srv->tok);
     size_t prefix_chars = 0;
 
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(lfm_model_chat_style(srv->model), &fmt);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(xellm_model_chat_style(srv->model), &fmt);
     int gen_in_think = think;
 
     serve_images imgs = { .n = 0 };
     if (is_chat) {
         const json_val *messages = j_get(root, "messages");
-        if (build_chatml_prompt_ex(srv->cfg.system_prompt, lfm_model_chat_style(srv->model), root, messages, think, &prompt, &prefix_chars, &imgs, &gen_in_think) != 0) {
+        if (build_chatml_prompt_ex(srv->cfg.system_prompt, xellm_model_chat_style(srv->model), root, messages, think, &prompt, &prefix_chars, &imgs, &gen_in_think) != 0) {
             sbuf_free(&prompt);
-            return lfm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+            return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Missing or invalid 'messages' array");
         }
         if (imgs.n > 0 && !srv->vision) {
             sbuf_free(&prompt);
-            return lfm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+            return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Image input requires --mmproj vision encoder");
         }
     } else {
         const json_val *p_val = j_get(root, "prompt");
         if (!p_val || p_val->type != json_type_string) {
             sbuf_free(&prompt);
-            return lfm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+            return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Missing or invalid 'prompt' string");
         }
         sbuf_append(&prompt, j_str(p_val, ""), j_slen(p_val));
@@ -473,23 +473,23 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
     int prefix_tok_len = 0;
     if (prefix_chars > 0 && prefix_chars < prompt.len) {
         int32_t *pids = NULL;
-        int np = lfm_serve_tokenize_prompt(srv->tok, prompt.data, prefix_chars, add_bos, &pids);
+        int np = xellm_serve_tokenize_prompt(srv->tok, prompt.data, prefix_chars, add_bos, &pids);
         if (np > 0) prefix_tok_len = np;
         free(pids);
     }
 
     int32_t *prompt_ids = NULL;
-    int n_prompt = lfm_serve_tokenize_prompt(srv->tok, prompt.data, prompt.len, add_bos, &prompt_ids);
+    int n_prompt = xellm_serve_tokenize_prompt(srv->tok, prompt.data, prompt.len, add_bos, &prompt_ids);
     sbuf_free(&prompt);
     if (n_prompt < 1) {
         free(prompt_ids);
-        return lfm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+        return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                "Prompt tokenization produced zero tokens");
     }
 
     if (n_prompt >= srv->ctx) {
         free(prompt_ids);
-        return lfm_serve_send_http_error(fd, 400, "Bad Request", "context_length_exceeded",
+        return xellm_serve_send_http_error(fd, 400, "Bad Request", "context_length_exceeded",
                                "Prompt length exceeds maximum context length");
     }
 
@@ -529,54 +529,54 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
         }
     }
 
-    double t0 = lfm_serve_now();
+    double t0 = xellm_serve_now();
     int reused_toks = 0;
     int rc = 0;
     if (imgs.n > 0) {
-        lfm_session_reset(srv->session);
+        xellm_session_reset(srv->session);
         int32_t img_tok = -1;
-        lfm_tok_encode(srv->tok, "<|image|>", 9, 1, &img_tok, 1);
+        xellm_tok_encode(srv->tok, "<|image|>", 9, 1, &img_tok, 1);
         float *embds[16] = { 0 };
         int n_vis[16] = { 0 };
         for (int ii = 0; ii < imgs.n; ii++) {
-            lfm_image im;
-            if (lfm_image_load_data_url(imgs.urls[ii], &im) != 0 ||
-                lfm_vision_encode(srv->vision, &im, &embds[ii], &n_vis[ii], NULL, NULL) != 0) {
-                lfm_image_free(&im);
+            xellm_image im;
+            if (xellm_image_load_data_url(imgs.urls[ii], &im) != 0 ||
+                xellm_vision_encode(srv->vision, &im, &embds[ii], &n_vis[ii], NULL, NULL) != 0) {
+                xellm_image_free(&im);
                 rc = -1;
                 break;
             }
-            lfm_image_free(&im);
+            xellm_image_free(&im);
         }
         if (rc == 0) {
             int seg_start = 0, img_i = 0;
             for (int k = 0; k < n_prompt && rc == 0; k++) {
                 if (prompt_ids[k] == img_tok && img_i < imgs.n) {
                     if (k > seg_start) {
-                        lfm_sampler_accept_many(&sp, prompt_ids + seg_start, k - seg_start);
-                        rc = lfm_forward(srv->session, prompt_ids + seg_start, k - seg_start, NULL);
+                        xellm_sampler_accept_many(&sp, prompt_ids + seg_start, k - seg_start);
+                        rc = xellm_forward(srv->session, prompt_ids + seg_start, k - seg_start, NULL);
                     }
-                    if (rc == 0) rc = lfm_forward_embd(srv->session, embds[img_i], n_vis[img_i], NULL);
+                    if (rc == 0) rc = xellm_forward_embd(srv->session, embds[img_i], n_vis[img_i], NULL);
                     img_i++;
                     seg_start = k + 1;
                 }
             }
             if (rc == 0 && seg_start < n_prompt) {
-                lfm_sampler_accept_many(&sp, prompt_ids + seg_start, n_prompt - seg_start);
-                rc = lfm_forward(srv->session, prompt_ids + seg_start, n_prompt - seg_start, srv->logits);
+                xellm_sampler_accept_many(&sp, prompt_ids + seg_start, n_prompt - seg_start);
+                rc = xellm_forward(srv->session, prompt_ids + seg_start, n_prompt - seg_start, srv->logits);
             }
         }
         for (int ii = 0; ii < imgs.n; ii++) free(embds[ii]);
     } else {
         rc = prefill_with_cache(srv, prompt_ids, n_prompt, prefix_tok_len, &sp, &reused_toks, req_id, t0);
     }
-    double t1 = lfm_serve_now();
-    lfm_engine_reset_profile(srv->engine);
-    lfm_engine_set_profile(srv->engine, srv->cfg.profile);
+    double t1 = xellm_serve_now();
+    xellm_engine_reset_profile(srv->engine);
+    xellm_engine_set_profile(srv->engine, srv->cfg.profile);
 
     if (rc != 0) {
         free(prompt_ids);
-        return lfm_serve_send_http_error(fd, 500, "Internal Server Error", "server_error",
+        return xellm_serve_send_http_error(fd, 500, "Internal Server Error", "server_error",
                                "Engine forward pass failed during prompt prefill");
     }
 
@@ -588,9 +588,9 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
     }
 
     if (stream) {
-        if (lfm_serve_send_sse_headers(fd) != 0) { free(prompt_ids); return -1; }
+        if (xellm_serve_send_sse_headers(fd) != 0) { free(prompt_ids); return -1; }
         if (is_chat) {
-            if (lfm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, "assistant", NULL, 0, NULL, 0, NULL) != 0) {
+            if (xellm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, "assistant", NULL, 0, NULL, 0, NULL) != 0) {
                 free(prompt_ids);
                 return -1;
             }
@@ -628,19 +628,19 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
     sbuf_init(&gs.stop_buf);
     sbuf_puts(&gs.think_buf, "");
     sbuf_puts(&gs.content_buf, "");
-    lfm_stream_parser_init(&gs.parser, &fmt, gs.in_think, serve_parse_sink, &gs);
+    xellm_stream_parser_init(&gs.parser, &fmt, gs.in_think, serve_parse_sink, &gs);
     gs.parser.parse_think = parse_tags;
     gs.parser.parse_tools = parse_tags;
     gs.parser.strip_inkling_tags = 0;
 
-    const int use_dspark = (srv->dspark_on && lfm_session_has_dspark(srv->session) &&
+    const int use_dspark = (srv->dspark_on && xellm_session_has_dspark(srv->session) &&
                             srv->spec_logits && srv->conv_snaps && srv->max_mtp > 0);
-    const int use_mtp = use_dspark || (srv->mtp_on && lfm_session_has_mtp(srv->session) &&
+    const int use_mtp = use_dspark || (srv->mtp_on && xellm_session_has_mtp(srv->session) &&
                                        srv->spec_logits && srv->conv_snaps && srv->max_mtp > 0);
     const float mtp_p_min = srv->cfg.mtp_p_min >= 0.0f
-        ? srv->cfg.mtp_p_min : lfm_mtp_auto_p_min(srv->max_mtp);
+        ? srv->cfg.mtp_p_min : xellm_mtp_auto_p_min(srv->max_mtp);
 
-    lfm_gen_cfg gcfg = {
+    xellm_gen_cfg gcfg = {
         .session = srv->session,
         .tok = srv->tok,
         .sampler = &sp,
@@ -658,9 +658,9 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
         .on_ev = serve_gen_ev_cb,
         .ctx = &gs,
     };
-    lfm_gen_runner runner;
-    lfm_gen_runner_init(&runner, &gcfg);
-    lfm_gen_runner_run(&runner);
+    xellm_gen_runner runner;
+    xellm_gen_runner_init(&runner, &gcfg);
+    xellm_gen_runner_run(&runner);
     gs.gen = runner.gen;
     int mtp_drafted = runner.mtp_draft, mtp_accepted = runner.mtp_accept;
     int cycles = runner.cycles, full_cycles = runner.full_cycles;
@@ -668,10 +668,10 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
     double full_ms = 0, reject_ms = 0, fallback_ms = 0, sampling_ms = 0, emit_ms = 0;
     int accepted_hist[17];
     memcpy(accepted_hist, runner.accepted_hist, sizeof accepted_hist);
-    lfm_gen_runner_free(&runner);
+    xellm_gen_runner_free(&runner);
 
     if (!gs.client_closed && !gs.hit_stop_seq) {
-        lfm_stream_parser_flush(&gs.parser);
+        xellm_stream_parser_flush(&gs.parser);
         if (gs.in_tool_call && gs.tool_buf.len > 0) {
             serve_finalize_tool_buf(&gs);
         }
@@ -710,17 +710,17 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
     /* Save post-turn checkpoint in slot 2 so multi-turn follow-ups can reuse KV + Conv state */
     if (!client_closed && all_ids && !strcmp(finish_reason, "stop") && think_buf.len == 0) {
         int32_t end_ids[8];
-        int n_end = lfm_tok_encode(srv->tok, fmt.turn_close, (int)strlen(fmt.turn_close), 1, end_ids, 8);
-        if (n_end > 0 && lfm_session_pos(srv->session) + n_end < srv->ctx) {
-            if (lfm_forward(srv->session, end_ids, n_end, NULL) == 0) {
+        int n_end = xellm_tok_encode(srv->tok, fmt.turn_close, (int)strlen(fmt.turn_close), 1, end_ids, 8);
+        if (n_end > 0 && xellm_session_pos(srv->session) + n_end < srv->ctx) {
+            if (xellm_forward(srv->session, end_ids, n_end, NULL) == 0) {
                 for (int i = 0; i < n_end; i++) all_ids[n_all++] = end_ids[i];
-                lfm_sampler_accept_many(&sp, end_ids, n_end);
-                lfm_serve_cache_slot_save(&srv->cache[2], srv->session, all_ids, n_all, &sp);
+                xellm_sampler_accept_many(&sp, end_ids, n_end);
+                xellm_serve_cache_slot_save(&srv->cache[2], srv->session, all_ids, n_all, &sp);
             }
         }
     }
 
-    double t2 = lfm_serve_now();
+    double t2 = xellm_serve_now();
     if (srv->cfg.profile) {
         fprintf(stderr, "  decode window: wall_ms=%.3f emitted=%d cycles=%d full=%d partial=%d\n",
                 (t2-t1)*1000, gs.gen, cycles, full_cycles, reject_cycles);
@@ -728,9 +728,9 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
         for (int i=0;i<=16;i++) if (accepted_hist[i]) fprintf(stderr," %d:%d",i,accepted_hist[i]);
         fprintf(stderr,"\n");
         fprintf(stderr,"  client phases ms: sampling=%.3f emit=%.3f\n",sampling_ms,emit_ms);
-        lfm_engine_print_profile(srv->engine, stderr);
+        xellm_engine_print_profile(srv->engine, stderr);
     }
-    lfm_engine_set_profile(srv->engine, 0);
+    xellm_engine_set_profile(srv->engine, 0);
     double pp_dt = t1 - t0;
     double tg_dt = t2 - t1;
     double total_dt = t2 - t0;
@@ -766,21 +766,21 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
             is_chat ? "/v1/chat/completions" : "/v1/completions",
             stream ? "stream" : "json",
             pp_toks, reused_toks, pp_tps, gen, tg_tps,
-            lfm_session_pos(srv->session), srv->ctx, mtp_log);
+            xellm_session_pos(srv->session), srv->ctx, mtp_log);
 
     int out_rc = 0;
     if (stream && !client_closed) {
         if (is_chat) {
-            lfm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL, NULL, 0, NULL, 0, finish_reason);
+            xellm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL, NULL, 0, NULL, 0, finish_reason);
         } else {
-            lfm_serve_send_text_sse_chunk(fd, req_id, created, srv->model_id, "", 0, finish_reason);
+            xellm_serve_send_text_sse_chunk(fd, req_id, created, srv->model_id, "", 0, finish_reason);
         }
         if (include_usage) {
-            lfm_serve_send_usage_sse_chunk(fd, req_id, created, srv->model_id, is_chat,
+            xellm_serve_send_usage_sse_chunk(fd, req_id, created, srv->model_id, is_chat,
                                  n_prompt, gen, reused_toks, think_toks,
                                  pp_tps, tg_tps, pp_dt, tg_dt);
         }
-        out_rc = lfm_serve_send_all(fd, "data: [DONE]\n\n", 14);
+        out_rc = xellm_serve_send_all(fd, "data: [DONE]\n\n", 14);
     } else if (!stream) {
         sbuf resp;
         sbuf_init(&resp);
@@ -829,7 +829,7 @@ int lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val 
                     ",\"completion_tokens_details\":{\"reasoning_tokens\":%d}}}\n",
                     n_prompt, gen, n_prompt + gen,
                     reused_toks, think_toks);
-        out_rc = lfm_serve_send_http_json(fd, 200, "OK", resp.data, resp.len);
+        out_rc = xellm_serve_send_http_json(fd, 200, "OK", resp.data, resp.len);
         sbuf_free(&resp);
     }
 

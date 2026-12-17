@@ -876,7 +876,7 @@ static void test_thinking_multi_turn_tool_flow(void) {
     CHECK(st.in_think == 0);
 
     /* 5. Final markdown answer */
-    const char *ans = "## lfmx\n\nA self-contained C inference engine.\n";
+    const char *ans = "## xellm\n\nA self-contained C inference engine.\n";
     streamer_write(&st, ans, (int)strlen(ans));
     CHECK(st.in_think == 0);
 
@@ -948,7 +948,7 @@ static void test_markdown_line_width_and_code_block_comments(void) {
         "```sh\n"
         "# Download the GGUF model (~1 GB)\n"
         "hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf --local-dir ./model\n\n"
-        "make                       # ./bin/lfmolith, ./tools/mkgguf\n"
+        "make                       # ./bin/xellm, ./tools/mkgguf\n"
         "make check                 # 6 test suites (needs no model)\n"
         "```\n"
         "After building, run `#1` or `make check`.\n";
@@ -976,7 +976,7 @@ static void test_markdown_line_width_and_code_block_comments(void) {
 
     /* 3. Code content must be present */
     CHECK(strstr(buf, "make check") != NULL);
-    CHECK(strstr(buf, "# ./bin/lfmolith") != NULL);
+    CHECK(strstr(buf, "# ./bin/xellm") != NULL);
 
     fclose(mem);
     free(buf);
@@ -1787,7 +1787,7 @@ static void test_themed_tool_rerender_and_refresh(void) {
     tool_call_free(&tc);
 
     /* edit preview on existing file includes +-1 surrounding context line */
-    const char *tmp_path = "build/lfmolith_test_edit_ctx.txt";
+    const char *tmp_path = "build/xellm_test_edit_ctx.txt";
     FILE *tf = fopen(tmp_path, "w");
     CHECK(tf != NULL);
     fputs("ctx_far_before\nctx_before\ntarget_old\nctx_after\nctx_far_after\n", tf);
@@ -2368,8 +2368,8 @@ static void test_fenced_code_block_header_and_padding(void) {
 }
 
 static void test_tool_renderer_orig_cache(void) {
-    char p1[] = "build/lfmolith_tr_cache_1_XXXXXX";
-    char p2[] = "build/lfmolith_tr_cache_2_XXXXXX";
+    char p1[] = "build/xellm_tr_cache_1_XXXXXX";
+    char p2[] = "build/xellm_tr_cache_2_XXXXXX";
     int fd1 = mkstemp(p1);
     int fd2 = mkstemp(p2);
     CHECK(fd1 >= 0 && fd2 >= 0);
@@ -2488,8 +2488,8 @@ static void test_qwen4_tool_response_and_think_transition(void) {
     FILE *mem = open_memstream(&buf, &sz);
     CHECK(mem != NULL);
 
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(XELLM_CHAT_QWEN4, &fmt);
 
     chat_streamer st;
     streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
@@ -2535,15 +2535,15 @@ static void test_think_close_no_newline_before_heading(void) {
     FILE *mem = open_memstream(&buf, &sz);
     CHECK(mem != NULL);
 
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(XELLM_CHAT_QWEN4, &fmt);
 
     chat_streamer st;
     streamer_init(&st, mem, 1, 1, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
     streamer_set_think_tags(&st, fmt.think_open, fmt.think_close);
     CHECK(st.in_think == 1);
 
-    const char *s = "the project.</think># Project Overview: lfmolith\n";
+    const char *s = "the project.</think># Project Overview: xellm\n";
     streamer_write(&st, s, (int)strlen(s));
     CHECK(st.in_think == 0);
 
@@ -2551,7 +2551,7 @@ static void test_think_close_no_newline_before_heading(void) {
     fflush(mem);
 
     CHECK(strstr(buf, "</think>") == NULL);
-    const char *hd = strstr(buf, HEADING_STYLE " # Project Overview: lfmolith " HEADING_RESET);
+    const char *hd = strstr(buf, HEADING_STYLE " # Project Overview: xellm " HEADING_RESET);
     CHECK(hd != NULL);
     /* Dimmed styling must not leak into or after the heading */
     CHECK(strstr(hd, "\033[2m") == NULL);
@@ -2570,7 +2570,7 @@ static void test_think_close_no_newline_before_heading(void) {
     streamer_finish(&st);
     fflush(mem);
     const char *tc = strstr(buf, "</think>\033[0m");
-    const char *hd_raw = strstr(buf, "# Project Overview: lfmolith");
+    const char *hd_raw = strstr(buf, "# Project Overview: xellm");
     CHECK(tc != NULL && hd_raw != NULL && hd_raw > tc);
     const char *nl = strchr(tc, '\n');
     CHECK(nl == NULL || nl > hd_raw);
@@ -2584,8 +2584,8 @@ static void test_nontty_think_no_ansi_escapes(void) {
     FILE *mem = open_memstream(&buf, &sz);
     CHECK(mem != NULL);
 
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(LFM_CHAT_QWEN4, &fmt);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(XELLM_CHAT_QWEN4, &fmt);
 
     chat_streamer st;
     streamer_init(&st, mem, 0, 0, 0, 10, 100.0, 500, mock_session_pos, NULL, 0.0);
@@ -2958,10 +2958,10 @@ static void test_raw_overlay_verbatim_fidelity(void) {
 }
 
 static void test_raw_think_tags_all_styles(void) {
-    int fmts[3] = { LFM_CHAT_QWEN4, LFM_CHAT_GEMMA4, LFM_CHAT_INKLING2 };
+    int fmts[3] = { XELLM_CHAT_QWEN4, XELLM_CHAT_GEMMA4, XELLM_CHAT_INKLING2 };
     for (int fi = 0; fi < 3; fi++) {
-        lfm_chat_fmt fmt;
-        lfm_get_chat_fmt(fmts[fi], &fmt);
+        xellm_chat_fmt fmt;
+        xellm_get_chat_fmt(fmts[fi], &fmt);
 
         char *buf = NULL;
         size_t sz = 0;

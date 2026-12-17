@@ -1,10 +1,10 @@
 /* Unified 2-slot double-buffered async MoE GPU pipeline (Inkling2 & Qwen4). */
-#ifndef LFMX_MOE_GPU_H
-#define LFMX_MOE_GPU_H
+#ifndef XELLM_MOE_GPU_H
+#define XELLM_MOE_GPU_H
 
 #include "engine_int.h"
 
-#define LFM_MOE_STAGE_BYTES (256u << 20)
+#define XELLM_MOE_STAGE_BYTES (256u << 20)
 
 typedef struct {
     const qexps *gate_up;      /* fused gate_up_exps (when fused_gu == 1) */
@@ -25,11 +25,11 @@ typedef struct {
     int first_batch_exp_cap;   /* 0 = none, 16 = cap first batch when n_active > 32 */
     float situ_beta;
     float situ_linear_beta;
-} lfm_moe_gpu_cfg;
+} xellm_moe_gpu_cfg;
 
-int lfm_moe_gpu_ensure_stage(lfm_engine *e);
-void lfm_moe_exp_rp_sizes(int type, int in_dim, int out_dim, size_t *qs_b, size_t *d_b);
-void lfm_moe_repack_expert(int type, const uint8_t *src, int in_dim, int out_dim, uint8_t *qs, uint16_t *d);
-int lfm_moe_gpu_run(lfm_fwd_ctx *f, const float *x_in, float *out, const lfm_moe_gpu_cfg *cfg);
+int xellm_moe_gpu_ensure_stage(xellm_engine *e);
+void xellm_moe_exp_rp_sizes(int type, int in_dim, int out_dim, size_t *qs_b, size_t *d_b);
+void xellm_moe_repack_expert(int type, const uint8_t *src, int in_dim, int out_dim, uint8_t *qs, uint16_t *d);
+int xellm_moe_gpu_run(xellm_fwd_ctx *f, const float *x_in, float *out, const xellm_moe_gpu_cfg *cfg);
 
 #endif

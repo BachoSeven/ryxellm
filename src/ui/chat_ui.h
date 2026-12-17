@@ -1,5 +1,5 @@
-#ifndef LFM_CHAT_UI_H
-#define LFM_CHAT_UI_H
+#ifndef XELLM_CHAT_UI_H
+#define XELLM_CHAT_UI_H
 
 #include "model.h"
 #include "streamer.h"
@@ -24,8 +24,8 @@ void chat_load_bar_update(chat_load_bar *lb, int pct, const char *label);
 void chat_load_bar_clear(chat_load_bar *lb);
 void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total);
 
-struct lfm_cli_opts;
-int cmd_chat(lfm_model *m, const struct lfm_cli_opts *o, chat_load_bar *lb);
+struct xellm_cli_opts;
+int cmd_chat(xellm_model *m, const struct xellm_cli_opts *o, chat_load_bar *lb);
 int cmd_debug_markdown_renderer(double tps, int theme_override);
 int cmd_debug_tool_renderer(display_mode mode, double tps, int theme_override);
 int cmd_debug_edits(display_mode mode, double tps, int theme_override);

@@ -58,16 +58,16 @@ static void make_repacked_q8(qmat *qm, int in, int out, uint32_t seed) {
         }
     }
     int is_gpu = 0;
-    uint8_t *qs = lfm_gpu_alloc_host(qs_b, 4096, &is_gpu);
-    uint16_t *d = lfm_gpu_alloc_host(d_b, 4096, &is_gpu);
+    uint8_t *qs = xellm_gpu_alloc_host(qs_b, 4096, &is_gpu);
+    uint16_t *d = xellm_gpu_alloc_host(d_b, 4096, &is_gpu);
     repack_q8_0(raw, nb, out, qs, d);
     free(raw);
     *qm = (qmat){ qs, qs, d, NULL, in, out, GT_Q8_0, NULL, 0 };
 }
 
 static void free_repacked(qmat *qm, int is_gpu) {
-    lfm_gpu_free_host((void *)qm->qs, is_gpu);
-    lfm_gpu_free_host((void *)qm->d, is_gpu);
+    xellm_gpu_free_host((void *)qm->qs, is_gpu);
+    xellm_gpu_free_host((void *)qm->d, is_gpu);
     memset(qm, 0, sizeof *qm);
 }
 
@@ -82,8 +82,8 @@ int main(void) {
     const int ple_rows = ple_nh * 64;
     const int ctx_len = 4096;
 
-    lfm_model *m = calloc(1, sizeof *m);
-    lfm_config *c = &m->cfg;
+    xellm_model *m = calloc(1, sizeof *m);
+    xellm_config *c = &m->cfg;
     c->arch = ARCH_QWEN4EXP;
     c->n_layer = 2;
     c->n_embd = E;
@@ -134,18 +134,18 @@ int main(void) {
         c->ple_head_vocab_sizes[h] = 64u;
     }
 
-    int is_gpu = lfm_gpu_available();
+    int is_gpu = xellm_gpu_available();
     m->repack_is_gpu = is_gpu;
-    lfm_layer *L = &m->layer[0];
-    lfm_layer *Lg = &m->layer[1];
+    xellm_layer *L = &m->layer[0];
+    xellm_layer *Lg = &m->layer[1];
 
     int hc_w_gpu = 0;
-    float *hc_norm = lfm_gpu_alloc_host((size_t)hc_dim * sizeof(float), 4096, &hc_w_gpu);
+    float *hc_norm = xellm_gpu_alloc_host((size_t)hc_dim * sizeof(float), 4096, &hc_w_gpu);
     float *ple_norm = aligned_alloc(64, (size_t)hc_dim * sizeof(float));
     float *ple_conv = aligned_alloc(64, (size_t)hc_dim * ple_ck * sizeof(float));
     float *idx_norm = aligned_alloc(64, (size_t)idx_d * sizeof(float));
     float *gate_inp = aligned_alloc(64, (size_t)n_exp * E * sizeof(float));
-    float *shexp_inp = lfm_gpu_alloc_host((size_t)E * sizeof(float), 4096, &hc_w_gpu);
+    float *shexp_inp = xellm_gpu_alloc_host((size_t)E * sizeof(float), 4096, &hc_w_gpu);
     fill_f32(hc_norm, hc_dim, 1);
     fill_f32(ple_norm, hc_dim, 2);
     fill_f32(ple_conv, (size_t)hc_dim * ple_ck, 3);
@@ -183,7 +183,7 @@ int main(void) {
     make_repacked_q8(&L->v, E, kvd, 21);
     make_repacked_q8(&L->o, H * D, E, 22);
     int qn_gpu = 0;
-    float *qk_norm = lfm_gpu_alloc_host((size_t)D * sizeof(float), 4096, &qn_gpu);
+    float *qk_norm = xellm_gpu_alloc_host((size_t)D * sizeof(float), 4096, &qn_gpu);
     for (int i = 0; i < D; i++) qk_norm[i] = 1.0f;
     L->q_norm = qk_norm;
     L->k_norm = qk_norm;
@@ -193,10 +193,10 @@ int main(void) {
     make_repacked_q8(&Lg->ssm_beta_alpha, E, 2 * ssm_dt, 24);
     make_repacked_q8(&Lg->out_proj, ssm_di, E, 25);
     int gdn_w_gpu = 0;
-    float *gdn_conv_t = lfm_gpu_alloc_host((size_t)ssm_ck * ssm_cc * sizeof(float), 4096, &gdn_w_gpu);
-    float *gdn_dt     = lfm_gpu_alloc_host((size_t)ssm_dt * sizeof(float), 4096, &gdn_w_gpu);
-    float *gdn_a      = lfm_gpu_alloc_host((size_t)ssm_dt * sizeof(float), 4096, &gdn_w_gpu);
-    float *gdn_norm   = lfm_gpu_alloc_host((size_t)ssm_s * sizeof(float), 4096, &gdn_w_gpu);
+    float *gdn_conv_t = xellm_gpu_alloc_host((size_t)ssm_ck * ssm_cc * sizeof(float), 4096, &gdn_w_gpu);
+    float *gdn_dt     = xellm_gpu_alloc_host((size_t)ssm_dt * sizeof(float), 4096, &gdn_w_gpu);
+    float *gdn_a      = xellm_gpu_alloc_host((size_t)ssm_dt * sizeof(float), 4096, &gdn_w_gpu);
+    float *gdn_norm   = xellm_gpu_alloc_host((size_t)ssm_s * sizeof(float), 4096, &gdn_w_gpu);
     fill_f32(gdn_conv_t, (size_t)ssm_ck * ssm_cc, 26);
     fill_f32(gdn_dt, ssm_dt, 27);
     for (int i = 0; i < ssm_dt; i++) gdn_a[i] = -0.5f;
@@ -224,9 +224,9 @@ int main(void) {
     L->ffn_up_exps   = (qexps){ .w = ue_w, .n_exp = n_exp, .in = E,  .out = FF, .type = GT_IQ4_XS, .expert_bytes = gu_eb };
     L->ffn_down_exps = (qexps){ .w = de_w, .n_exp = n_exp, .in = FF, .out = E,  .type = GT_Q4_K,   .expert_bytes = dn_eb };
 
-    lfm_engine *e = lfm_engine_new(m, 0, 512, 0);
+    xellm_engine *e = xellm_engine_new(m, 0, 512, 0);
     if (!e) { fprintf(stderr, "engine_new failed\n"); return 1; }
-    lfm_session *s = lfm_session_new(e, ctx_len + 64);
+    xellm_session *s = xellm_session_new(e, ctx_len + 64);
     if (!s) { fprintf(stderr, "session_new failed\n"); return 1; }
 
     /* Allocate q4_buf (USM when GPU available) */
@@ -234,7 +234,7 @@ int main(void) {
     size_t ws_bytes = (size_t)max_n * (size_t)(2 * hc_dim + hc_lr + hc + ple_in + 4 * hc_dim + E + n_exp + K * 2 + 2 * FF_sh + E) * sizeof(float)
                     + (size_t)(ctx_len + max_n + 64) * 3 * sizeof(float) + (size_t)FF * sizeof(float) + 4096;
     int q4_is_gpu = 0;
-    float *q4_buf = lfm_gpu_alloc_host((size_t)max_n * (hc_dim + E + E + hc) * sizeof(float) + ws_bytes, 4096, &q4_is_gpu);
+    float *q4_buf = xellm_gpu_alloc_host((size_t)max_n * (hc_dim + E + E + hc) * sizeof(float) + ws_bytes, 4096, &q4_is_gpu);
     e->q4_buf = q4_buf;
     e->q4_buf_bytes = (size_t)max_n * (hc_dim + E + E + hc) * sizeof(float) + ws_bytes;
     e->q4_buf_is_gpu = q4_is_gpu;
@@ -254,8 +254,8 @@ int main(void) {
     s->cap_a[0] = ctx_len + 64;
     s->kvd_a[0] = kvd;
     int kc_gpu = 0, vc_gpu = 0;
-    s->k_cache[0] = lfm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &kc_gpu);
-    s->v_cache[0] = lfm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &vc_gpu);
+    s->k_cache[0] = xellm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &kc_gpu);
+    s->v_cache[0] = xellm_gpu_alloc_host((size_t)s->cap_a[0] * kvd * 2, 4096, &vc_gpu);
     if (s->kc_is_gpu) s->kc_is_gpu[0] = kc_gpu;
     if (s->vc_is_gpu) s->vc_is_gpu[0] = vc_gpu;
     memset(s->k_cache[0], 0x3C, (size_t)s->cap_a[0] * kvd * 2);
@@ -273,11 +273,11 @@ int main(void) {
     printf("Qwen4-35B-A3B Layer Micro-Benchmarks (median of %d runs)\n", N_RUNS);
     printf("Ceilings: CPU BW = %.2f GB/s | GPU XMX = %.2f TFLOPS\n\n", CPU_BW_CEIL_GBS, GPU_XMX_CEIL_TF);
 
-    lfm_fwd_ctx f = { 0 };
+    xellm_fwd_ctx f = { 0 };
     f.engine = e; f.session = s; f.model = m; f.cfg = c; f.layer_w = L; f.layer = 0;
 
     /* 1. HC mix + combine (B=1, B=64, B=512 CPU vs GPU) */
-    lfm_engine_set_gpu(e, 0);
+    xellm_engine_set_gpu(e, 0);
     {
         int bs[3] = { 1, 64, 512 };
         for (int bi = 0; bi < 3; bi++) {
@@ -299,9 +299,9 @@ int main(void) {
         }
     }
     if (is_gpu) {
-        lfm_engine_set_gpu(e, 2);
-        lfm_engine_set_gpu_min_n(e, 1);
-        lfm_engine_set_act_f16(e, 1);
+        xellm_engine_set_gpu(e, 2);
+        xellm_engine_set_gpu_min_n(e, 1);
+        xellm_engine_set_act_f16(e, 1);
         int bs[2] = { 64, 512 };
         for (int bi = 0; bi < 2; bi++) {
             int B = bs[bi];
@@ -310,8 +310,8 @@ int main(void) {
             for (int r = 0; r < N_RUNS + 1; r++) {
                 double t0 = now_sec();
                 int rc = run_q4_hc_mix_gpu(&f, res_hc, L->hc_attn_norm, &L->hc_attn_down_inject, NULL, NULL, &L->hc_attn_up, cur, e->act_f16_buf, inject, ws);
-                if (rc == 0) rc = lfm_gpu_q4_hc_combine(e->gpu, res_hc, block_out, inject, B, E, hc);
-                if (rc == 0) rc = lfm_gpu_sync(e->gpu);
+                if (rc == 0) rc = xellm_gpu_q4_hc_combine(e->gpu, res_hc, block_out, inject, B, E, hc);
+                if (rc == 0) rc = xellm_gpu_sync(e->gpu);
                 if (rc != 0 && r == 0) fprintf(stderr, "hc_mix_gpu rc=%d\n", rc);
                 double dt = now_sec() - t0;
                 if (r > 0) ts[r - 1] = dt;
@@ -319,7 +319,7 @@ int main(void) {
             double med = median_of(ts, N_RUNS);
             printf("  HC mix+combine    B=%-3d GPU : %7.3f ms\n", B, med * 1e3);
         }
-        lfm_engine_set_gpu(e, 0);
+        xellm_engine_set_gpu(e, 0);
     }
 
     /* 2. PLE hash + gather + dilated-conv (B=1, B=64 CPU) */
@@ -365,7 +365,7 @@ int main(void) {
     /* 4. 1 MoE layer (IQ4_XS gate/up + Q4_K down + Q8_0 shexp) */
     {
         f.n_tok = 1;
-        lfm_engine_set_gpu(e, 0);
+        xellm_engine_set_gpu(e, 0);
         double ts[N_RUNS];
         ops_q4_moe(&f, cur, block_out, ws);
         for (int r = 0; r < N_RUNS; r++) {
@@ -380,9 +380,9 @@ int main(void) {
     }
 
     if (is_gpu) {
-        lfm_engine_set_gpu(e, 2);
-        lfm_engine_set_gpu_min_n(e, 1);
-        lfm_engine_set_act_f16(e, 1);
+        xellm_engine_set_gpu(e, 2);
+        xellm_engine_set_gpu_min_n(e, 1);
+        xellm_engine_set_act_f16(e, 1);
         int bs[2] = { 64, 512 };
         for (int bi = 0; bi < 2; bi++) {
             int B = bs[bi];
@@ -406,8 +406,8 @@ int main(void) {
     {
         int bs[2] = { 64, 512 };
         for (int mode = 0; mode < (is_gpu ? 2 : 1); mode++) {
-            lfm_engine_set_gpu(e, mode ? 2 : 0);
-            if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
+            xellm_engine_set_gpu(e, mode ? 2 : 0);
+            if (mode) { xellm_engine_set_gpu_min_n(e, 1); xellm_engine_set_act_f16(e, 1); }
             for (int bi = 0; bi < 2; bi++) {
                 int B = bs[bi];
                 f.n_tok = B; f.pos0 = 0; f.layer = 1; f.layer_w = Lg;
@@ -449,8 +449,8 @@ int main(void) {
     {
         int bs[2] = { 64, 512 };
         for (int mode = 0; mode < (is_gpu ? 2 : 1); mode++) {
-            lfm_engine_set_gpu(e, mode ? 2 : 0);
-            if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
+            xellm_engine_set_gpu(e, mode ? 2 : 0);
+            if (mode) { xellm_engine_set_gpu_min_n(e, 1); xellm_engine_set_act_f16(e, 1); }
             for (int bi = 0; bi < 2; bi++) {
                 int B = bs[bi];
                 f.n_tok = B; f.pos0 = 0; f.layer = 0; f.layer_w = L;
@@ -484,8 +484,8 @@ int main(void) {
     {
         int bs[2] = { 64, 512 };
         for (int mode = 0; mode < (is_gpu ? 2 : 1); mode++) {
-            lfm_engine_set_gpu(e, mode ? 2 : 0);
-            if (mode) { lfm_engine_set_gpu_min_n(e, 1); lfm_engine_set_act_f16(e, 1); }
+            xellm_engine_set_gpu(e, mode ? 2 : 0);
+            if (mode) { xellm_engine_set_gpu_min_n(e, 1); xellm_engine_set_act_f16(e, 1); }
             for (int bi = 0; bi < 2; bi++) {
                 int B = bs[bi];
                 f.n_tok = B; f.pos0 = 0; f.layer = 0; f.layer_w = L;
@@ -502,7 +502,7 @@ int main(void) {
                         ops_quant(&f, cur, E, E);
                         mm_task ts1[] = { { &L->ffn_gate_shexp, sh_g, FF_sh }, { &L->ffn_up_shexp, sh_u, FF_sh } };
                         ops_mm(&f, ts1, 2);
-                        ops_act_mul_quant(&f, sh_g, sh_u, FF_sh, LFM_ACT_SILU);
+                        ops_act_mul_quant(&f, sh_g, sh_u, FF_sh, XELLM_ACT_SILU);
                         mm_task ts2[] = { { &L->ffn_down_shexp, sh_out, E } };
                         ops_mm(&f, ts2, 1);
                         for (int t = 0; t < B; t++) {
@@ -525,12 +525,12 @@ int main(void) {
     }
 
     free(q_buf); free(g_buf); free(o_buf); free(toks);
-    lfm_gpu_free_host(s->k_cache[0], kc_gpu);
-    lfm_gpu_free_host(s->v_cache[0], vc_gpu);
+    xellm_gpu_free_host(s->k_cache[0], kc_gpu);
+    xellm_gpu_free_host(s->v_cache[0], vc_gpu);
     free(s->idx_k_raw[0]); free(s->idx_k_pool[0]);
     s->k_cache[0] = NULL; s->v_cache[0] = NULL; s->idx_k_raw[0] = NULL; s->idx_k_pool[0] = NULL;
-    lfm_session_free(s);
-    lfm_engine_free(e);
+    xellm_session_free(s);
+    xellm_engine_free(e);
     free_repacked(&L->hc_attn_down_inject, is_gpu);
     free_repacked(&L->hc_attn_up, is_gpu);
     free_repacked(&L->ple_key, is_gpu);
@@ -547,14 +547,14 @@ int main(void) {
     free_repacked(&Lg->attn_qkv_gate, is_gpu);
     free_repacked(&Lg->ssm_beta_alpha, is_gpu);
     free_repacked(&Lg->out_proj, is_gpu);
-    lfm_gpu_free_host(qk_norm, qn_gpu);
-    lfm_gpu_free_host(gdn_conv_t, gdn_w_gpu);
-    lfm_gpu_free_host(gdn_dt, gdn_w_gpu);
-    lfm_gpu_free_host(gdn_a, gdn_w_gpu);
-    lfm_gpu_free_host(gdn_norm, gdn_w_gpu);
-    lfm_gpu_free_host(hc_norm, hc_w_gpu);
+    xellm_gpu_free_host(qk_norm, qn_gpu);
+    xellm_gpu_free_host(gdn_conv_t, gdn_w_gpu);
+    xellm_gpu_free_host(gdn_dt, gdn_w_gpu);
+    xellm_gpu_free_host(gdn_a, gdn_w_gpu);
+    xellm_gpu_free_host(gdn_norm, gdn_w_gpu);
+    xellm_gpu_free_host(hc_norm, hc_w_gpu);
     free(ple_norm); free(ple_conv); free(idx_norm); free(gate_inp);
-    lfm_gpu_free_host(shexp_inp, hc_w_gpu);
+    xellm_gpu_free_host(shexp_inp, hc_w_gpu);
     free(ple_tok); free(ge_w); free(ue_w); free(de_w);
     free(m);
     return 0;

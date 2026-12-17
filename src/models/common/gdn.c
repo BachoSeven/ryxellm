@@ -76,15 +76,15 @@ void ops_gdn_project(const float *xn, const float *aw, const float *bw, int E,
     gdn_project_strided(xn, aw, bw, E, n, dt, a, dec, bet, stride, batched, E);
 }
 
-static void job_gdn_prep_xn(lfm_fwd_ctx *f, int t) {
+static void job_gdn_prep_xn(xellm_fwd_ctx *f, int t) {
     const int E = f->cfg->n_embd;
     rmsnorm(f->engine->act_x + (size_t)t * E, f->layer_w->attn_norm, f->dst + (size_t)t * E, E, f->cfg->eps);
 }
-typedef struct { lfm_fwd_ctx *fwd; const float *xn; float *dec, *bet; int xn_stride; } gdn_prep_job;
+typedef struct { xellm_fwd_ctx *fwd; const float *xn; float *dec, *bet; int xn_stride; } gdn_prep_job;
 static void gdn_prep_worker(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    gdn_prep_job *j = ctx; lfm_fwd_ctx *f = j->fwd;
-    const lfm_config *c = f->cfg; const lfm_layer *L = f->layer_w;
+    gdn_prep_job *j = ctx; xellm_fwd_ctx *f = j->fwd;
+    const xellm_config *c = f->cfg; const xellm_layer *L = f->layer_w;
     const int E = c->n_embd, Hv = c->ssm_dt_rank, n = f->n_tok;
     int lo, hi;
     while (pool_next_guided(f->engine->pool, Hv, 2, 1, &lo, &hi)) {
@@ -97,7 +97,7 @@ static void gdn_prep_worker(void *ctx, int tid, int nth) {
         }
     }
 }
-void ops_gdn_prep_alpha_beta(lfm_fwd_ctx *f, float *dec, float *bet) {
+void ops_gdn_prep_alpha_beta(xellm_fwd_ctx *f, float *dec, float *bet) {
     const int n = f->n_tok, Hv = f->cfg->ssm_dt_rank, E = f->cfg->n_embd;
     if (n <= 0 || Hv <= 0) return;
     float *xn_buf = f->engine->scratch_b[2];
@@ -113,15 +113,15 @@ void ops_gdn_prep_alpha_beta(lfm_fwd_ctx *f, float *dec, float *bet) {
 }
 
 /* Caller supplies the unrotated RMS-normalized input, with explicit row stride. */
-void ops_gdn_prep_from_norm(lfm_fwd_ctx *f, const float *xn, int xn_stride, float *dec, float *bet) {
+void ops_gdn_prep_from_norm(xellm_fwd_ctx *f, const float *xn, int xn_stride, float *dec, float *bet) {
     if (f->n_tok <= 0 || f->cfg->ssm_dt_rank <= 0) return;
     gdn_prep_job j = { f, xn, dec, bet, xn_stride };
     pool_run(f->engine->pool, gdn_prep_worker, &j);
 }
 
-typedef struct { lfm_fwd_ctx *fwd; float *qkv, *state; } gdn_conv_job;
-static void gdn_conv_range(lfm_fwd_ctx *f, float *qkv, float *st, int lo, int hi) {
-    const lfm_config *c = f->cfg;
+typedef struct { xellm_fwd_ctx *fwd; float *qkv, *state; } gdn_conv_job;
+static void gdn_conv_range(xellm_fwd_ctx *f, float *qkv, float *st, int lo, int hi) {
+    const xellm_config *c = f->cfg;
     const int n = f->n_tok, K = c->conv_k, C = c->ssm_conv_channels;
     const size_t conv_floats = f->conv_bytes / sizeof(float);
     const size_t layer_off = (size_t)f->session->n_conv * (K - 1) * c->n_embd +
@@ -191,23 +191,23 @@ static void gdn_l2_qk_vec(float *row, int Hk, int S, float qsc, float eps, int l
         for (; i < S; i++) vec[i] *= inv;
     }
 }
-static void job_gdn_l2_qk(lfm_fwd_ctx *f, int t) {
-    const lfm_config *c = f->cfg;
+static void job_gdn_l2_qk(xellm_fwd_ctx *f, int t) {
+    const xellm_config *c = f->cfg;
     const int Hk = c->ssm_n_group, S = c->ssm_d_state, C = c->ssm_conv_channels;
     const float qsc = 1.0f / sqrtf((float)S), eps = c->eps;
     gdn_l2_qk_vec(f->dst + (size_t)t * C, Hk, S, qsc, eps, 0, 2 * Hk);
 }
 static void gdn_l2_qk_hk_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    lfm_fwd_ctx *f = ctx;
-    const lfm_config *c = f->cfg;
+    xellm_fwd_ctx *f = ctx;
+    const xellm_config *c = f->cfg;
     const int Hk = c->ssm_n_group, S = c->ssm_d_state;
     const float qsc = 1.0f / sqrtf((float)S), eps = c->eps;
     int lo, hi;
     while (pool_next(f->engine->pool, 2 * Hk, 4, &lo, &hi))
         gdn_l2_qk_vec(f->dst, Hk, S, qsc, eps, lo, hi);
 }
-void ops_gdn_conv_silu_qk(lfm_fwd_ctx *f, float *qkv, float *conv_state) {
+void ops_gdn_conv_silu_qk(xellm_fwd_ctx *f, float *qkv, float *conv_state) {
     if (pool_size(f->engine->pool) == 1) {
         gdn_conv_range(f, qkv, conv_state, 0, f->cfg->ssm_conv_channels);
     } else {
@@ -222,10 +222,10 @@ void ops_gdn_conv_silu_qk(lfm_fwd_ctx *f, float *qkv, float *conv_state) {
     }
 }
 
-typedef struct { lfm_fwd_ctx *fwd; const float *qkv, *dec, *bet; float *state, *out; } gdn_step_job;
+typedef struct { xellm_fwd_ctx *fwd; const float *qkv, *dec, *bet; float *state, *out; } gdn_step_job;
 static void gdn_step_worker(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    gdn_step_job *j = ctx; lfm_fwd_ctx *f = j->fwd; const lfm_config *c = f->cfg;
+    gdn_step_job *j = ctx; xellm_fwd_ctx *f = j->fwd; const xellm_config *c = f->cfg;
     const int Hk = c->ssm_n_group, Hv = c->ssm_dt_rank, S = c->ssm_d_state, C = c->ssm_conv_channels;
     const int n = f->n_tok, qk_off = Hk * S, v_off = 2 * Hk * S;
     const size_t gi_off = (f->gdn_in_state || f->gdn_verify)
@@ -299,9 +299,9 @@ static void gdn_step_worker(void *ctx, int tid, int nth) {
         }
     }
 }
-void ops_gdn_step(lfm_fwd_ctx *f, const float *qkv, const float *dec, const float *bet, float *state, float *out) {
+void ops_gdn_step(xellm_fwd_ctx *f, const float *qkv, const float *dec, const float *bet, float *state, float *out) {
     if (f->gdn_log && f->n_tok > 0) {
-        const lfm_config *c = f->cfg;
+        const xellm_config *c = f->cfg;
         const int C = c->ssm_conv_channels, Hv = c->ssm_dt_rank;
         const int gi = f->session->gdn_idx[f->layer];
         const int cap = f->gdn_log_cap;
@@ -318,7 +318,7 @@ void ops_gdn_step(lfm_fwd_ctx *f, const float *qkv, const float *dec, const floa
     pool_run(f->engine->pool, gdn_step_worker, &j);
 }
 
-static void gdn_norm_gate_hv(const lfm_config *c, const lfm_layer *L,
+static void gdn_norm_gate_hv(const xellm_config *c, const xellm_layer *L,
                              const float *op, const float *zp, float *dp, int lo, int hi) {
     const int S = c->ssm_d_state;
     const float *nw = L->ssm_norm;
@@ -350,21 +350,21 @@ static void gdn_norm_gate_hv(const lfm_config *c, const lfm_layer *L,
         }
     }
 }
-static void job_gdn_norm_gate(lfm_fwd_ctx *f, int t) {
-    const lfm_config *c = f->cfg;
+static void job_gdn_norm_gate(xellm_fwd_ctx *f, int t) {
+    const xellm_config *c = f->cfg;
     const int Hv = c->ssm_dt_rank, DI = c->ssm_d_inner;
     gdn_norm_gate_hv(c, f->layer_w, f->src + (size_t)t * DI, f->src2 + (size_t)t * DI,
                      f->dst + (size_t)t * DI, 0, Hv);
 }
 static void gdn_norm_gate_hv_job(void *ctx, int tid, int nth) {
     (void)tid; (void)nth;
-    lfm_fwd_ctx *f = ctx;
+    xellm_fwd_ctx *f = ctx;
     const int Hv = f->cfg->ssm_dt_rank;
     int lo, hi;
     while (pool_next(f->engine->pool, Hv, 4, &lo, &hi))
         gdn_norm_gate_hv(f->cfg, f->layer_w, f->src, f->src2, f->dst, lo, hi);
 }
-void ops_gdn_norm_gate(lfm_fwd_ctx *f, const float *o, const float *z, float *dst) {
+void ops_gdn_norm_gate(xellm_fwd_ctx *f, const float *o, const float *z, float *dst) {
     f->src = o; f->src2 = z; f->dst = dst;
     if (f->n_tok == 1 && pool_size(f->engine->pool) > 1) {
         pool_run(f->engine->pool, gdn_norm_gate_hv_job, f);
@@ -373,9 +373,9 @@ void ops_gdn_norm_gate(lfm_fwd_ctx *f, const float *o, const float *z, float *ds
     }
 }
 
-void ops_gdn_prep_beta_alpha_proj(lfm_fwd_ctx *f, const float *ba, float *dec, float *bet) {
-    const lfm_config *c = f->cfg;
-    const lfm_layer *L = f->layer_w;
+void ops_gdn_prep_beta_alpha_proj(xellm_fwd_ctx *f, const float *ba, float *dec, float *bet) {
+    const xellm_config *c = f->cfg;
+    const xellm_layer *L = f->layer_w;
     const int n = f->n_tok, Hv = c->ssm_dt_rank;
     for (int t = 0; t < n; t++) {
         const float *row = ba + (size_t)t * (2 * Hv);
@@ -390,36 +390,36 @@ void ops_gdn_prep_beta_alpha_proj(lfm_fwd_ctx *f, const float *ba, float *dec, f
     }
 }
 
-void lfm_gdn_verify_commit(lfm_session *s) {
+void xellm_gdn_verify_commit(xellm_session *s) {
     if (!s || !s->gdn_verify_pending) return;
-    lfm_engine *e = s->engine;
-    double commit_start = e && e->prof_on ? lfm_prof_now() : 0;
+    xellm_engine *e = s->engine;
+    double commit_start = e && e->prof_on ? xellm_prof_now() : 0;
     if (e && e->gdn_verify && e->gdn_verify_owner == s) {
         float *tmp = s->gdn; s->gdn = e->gdn_verify; e->gdn_verify = tmp;
         int tg = s->gdn_is_gpu; s->gdn_is_gpu = e->gdn_verify_is_gpu; e->gdn_verify_is_gpu = tg;
         e->gdn_verify_owner = NULL;
     }
     s->gdn_verify_pending = 0;
-    if (e && e->prof_on) e->mtp_prof.commit += lfm_prof_now() - commit_start;
+    if (e && e->prof_on) e->mtp_prof.commit += xellm_prof_now() - commit_start;
 }
 
-int lfm_gdn_verify_ensure(lfm_session *s, int n) {
+int xellm_gdn_verify_ensure(xellm_session *s, int n) {
     if (!s || s->n_gdn <= 0) return 0;
-    lfm_engine *e = s->engine;
+    xellm_engine *e = s->engine;
     if (e->gdn_verify_owner && e->gdn_verify_owner != s && e->gdn_verify_owner->gdn_verify_pending)
-        lfm_gdn_verify_commit(e->gdn_verify_owner);
-    const size_t gm = lfm_gdn_mat_bytes(s);
+        xellm_gdn_verify_commit(e->gdn_verify_owner);
+    const size_t gm = xellm_gdn_mat_bytes(s);
     if (gm > e->gdn_verify_bytes) {
         int is_gpu = 0;
-        float *nb = lfm_gpu_alloc_host(gm, 4096, &is_gpu);
+        float *nb = xellm_gpu_alloc_host(gm, 4096, &is_gpu);
         if (!nb) return -1;
-        lfm_gpu_free_host(e->gdn_verify, e->gdn_verify_is_gpu);
+        xellm_gpu_free_host(e->gdn_verify, e->gdn_verify_is_gpu);
         e->gdn_verify = nb;
         e->gdn_verify_is_gpu = is_gpu;
         e->gdn_verify_bytes = gm;
     }
     if (n > e->gdn_log_cap) {
-        const lfm_config *c = &e->model->cfg;
+        const xellm_config *c = &e->model->cfg;
         int ncap = n < 16 ? 16 : n;
         size_t per_tok = (size_t)c->ssm_conv_channels + 2 * (size_t)c->ssm_dt_rank;
         float *nl = realloc(e->gdn_log, (size_t)s->n_gdn * (size_t)ncap * per_tok * sizeof(float));

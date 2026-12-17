@@ -127,7 +127,7 @@ int streamer_detect_sync_output(void) {
     static int cached = -1;
     if (cached != -1) return cached;
 
-    const char *env = getenv("LFM_SYNC_OUTPUT");
+    const char *env = getenv("XELLM_SYNC_OUTPUT");
     if (env && *env) {
         if (!strcmp(env, "0") || !strcasecmp(env, "false") || !strcasecmp(env, "off") || !strcasecmp(env, "no")) return (cached = 0);
         if (!strcmp(env, "1") || !strcasecmp(env, "true")  || !strcasecmp(env, "on")  || !strcasecmp(env, "yes")) return (cached = 1);
@@ -339,7 +339,7 @@ void streamer_format_footer(char *buf, size_t cap, int pp_toks, double pp_speed,
 }
 
 int utf8_char_len(unsigned char c) {
-    return lfm_utf8_char_len(c);
+    return xellm_utf8_char_len(c);
 }
 
 int utf8_skip_chars(const char *p, int len, int n_chars) {

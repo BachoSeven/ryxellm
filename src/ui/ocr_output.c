@@ -36,21 +36,21 @@ static int grounding_url(const char *line, size_t len, int box[4], size_t *url_s
     return 1;
 }
 
-static void crop_rect(const lfm_image *image, const int box[4], int rect[4]) {
+static void crop_rect(const xellm_image *image, const int box[4], int rect[4]) {
     for (int i = 0; i < 4; i++) {
         int dim = i % 2 ? image->height : image->width;
         rect[i] = (int)(((int64_t)box[i] * dim + (i >= 2 ? 999 : 0)) / 1000);
     }
 }
 
-static int write_crop(FILE *out, const lfm_image *image, const int box[4]) {
+static int write_crop(FILE *out, const xellm_image *image, const int box[4]) {
     int rect[4];
     crop_rect(image, box, rect);
     const uint8_t *pixels = image->rgb + ((size_t)rect[1] * image->width + rect[0]) * 3;
-    return lfm_png_write(out, pixels, rect[2] - rect[0], rect[3] - rect[1], image->width * 3);
+    return xellm_png_write(out, pixels, rect[2] - rect[0], rect[3] - rect[1], image->width * 3);
 }
 
-static int crop_png(const lfm_image *image, const int box[4], char **data, size_t *size) {
+static int crop_png(const xellm_image *image, const int box[4], char **data, size_t *size) {
     FILE *png = open_memstream(data, size);
     if (!png) return -1;
     int rc = write_crop(png, image, box);
@@ -58,16 +58,16 @@ static int crop_png(const lfm_image *image, const int box[4], char **data, size_
     return rc;
 }
 
-static int write_inline_crop(FILE *out, const lfm_image *image, const int box[4]) {
+static int write_inline_crop(FILE *out, const xellm_image *image, const int box[4]) {
     char *data = NULL;
     size_t size = 0;
     int rc = crop_png(image, box, &data, &size);
-    if (!rc && (fputs("data:image/png;base64,", out) < 0 || lfm_base64_write(out, data, size))) rc = -1;
+    if (!rc && (fputs("data:image/png;base64,", out) < 0 || xellm_base64_write(out, data, size))) rc = -1;
     free(data);
     return rc;
 }
 
-static void show_ocr_marker(lfm_ocr_stream *stream) {
+static void show_ocr_marker(xellm_ocr_stream *stream) {
     size_t n = stream->marker_len - stream->marker_shown;
     if (stream->marker_len < 2 || stream->marker[1] != '[' || !n) return;
     chat_streamer *renderer = &stream->renderer;
@@ -80,7 +80,7 @@ static void show_ocr_marker(lfm_ocr_stream *stream) {
     stream->marker_shown = stream->marker_len;
 }
 
-static int emit_ocr_marker(lfm_ocr_stream *stream) {
+static int emit_ocr_marker(xellm_ocr_stream *stream) {
     show_ocr_marker(stream);
     const size_t len = stream->marker_len, shown = stream->marker_shown;
     stream->marker[len] = '\0';
@@ -96,12 +96,12 @@ static int emit_ocr_marker(lfm_ocr_stream *stream) {
     if (!visual) return 0;
     stream->skip_space = 1;
     streamer_write(renderer, "\n", 1);
-    const lfm_image *image = stream->image;
+    const xellm_image *image = stream->image;
     int rect[4];
     crop_rect(image, box, rect);
     const uint8_t *pixels = image->rgb + ((size_t)rect[1] * image->width + rect[0]) * 3;
     streamer_clear_footer(renderer);
-    const int rows = lfm_terminal_image(renderer->out, pixels, rect[2] - rect[0], rect[3] - rect[1],
+    const int rows = xellm_terminal_image(renderer->out, pixels, rect[2] - rect[0], rect[3] - rect[1],
                                         image->width * 3, 16, 2);
     if (rows < 0) return -1;
     renderer->total_lines += rows;
@@ -111,7 +111,7 @@ static int emit_ocr_marker(lfm_ocr_stream *stream) {
     return 0;
 }
 
-int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len) {
+int xellm_ocr_stream_write(xellm_ocr_stream *stream, const char *text, int len) {
     while (len > 0) {
         const char *newline = memchr(text, '\n', (size_t)len);
         int n = newline ? (int)(newline - text) : len;
@@ -166,7 +166,7 @@ int lfm_ocr_stream_write(lfm_ocr_stream *stream, const char *text, int len) {
     return fflush(stream->renderer.out);
 }
 
-void lfm_ocr_stream_finish(lfm_ocr_stream *stream) {
+void xellm_ocr_stream_finish(xellm_ocr_stream *stream) {
     show_ocr_marker(stream);
     if (stream->marker_len > stream->marker_shown)
         streamer_write(&stream->renderer, stream->marker + stream->marker_shown,
@@ -187,7 +187,7 @@ static FILE *create_file(int dir, const char *name) {
     return out;
 }
 
-static int write_markdown(FILE *out, int dir, unsigned *figures, const char *markdown, const lfm_image *image) {
+static int write_markdown(FILE *out, int dir, unsigned *figures, const char *markdown, const xellm_image *image) {
     for (const char *line = markdown; *line;) {
         const char *nl = strchr(line, '\n');
         size_t len = nl ? (size_t)(nl - line) + 1 : strlen(line);
@@ -216,7 +216,7 @@ static int write_markdown(FILE *out, int dir, unsigned *figures, const char *mar
     return 0;
 }
 
-int lfm_ocr_write_file(const char *markdown, const lfm_image *image, const char *path) {
+int xellm_ocr_write_file(const char *markdown, const xellm_image *image, const char *path) {
     FILE *out = create_file(AT_FDCWD, path);
     if (!out) return -1;
     errno = 0;
@@ -233,7 +233,7 @@ int lfm_ocr_write_file(const char *markdown, const lfm_image *image, const char 
     return rc;
 }
 
-int lfm_ocr_write(const char *markdown, const lfm_image *image, const char *stem) {
+int xellm_ocr_write(const char *markdown, const xellm_image *image, const char *stem) {
     unsigned figures = 0;
     if (!stem)
         return write_markdown(stdout, -1, &figures, markdown, image) || fflush(stdout) ? -1 : 0;

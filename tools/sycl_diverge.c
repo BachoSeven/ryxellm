@@ -1,6 +1,6 @@
 /*
  * Single-process divergence finder: runs llama.cpp SYCL (via public llama.h API)
- * and lfmolith in lockstep chunk-by-chunk on identical token IDs, halting at
+ * and xellm in lockstep chunk-by-chunk on identical token IDs, halting at
  * the first position whose KL / cosine / top-1 diverges beyond threshold.
  */
 #define _GNU_SOURCE
@@ -21,7 +21,7 @@ struct gguf_context;
 static void usage(FILE *f) {
     fprintf(f,
         "Usage: sycl_diverge [options] MODEL.gguf\n\n"
-        "Run llama.cpp SYCL and lfmolith in lockstep and stop at the first logit divergence.\n\n"
+        "Run llama.cpp SYCL and xellm in lockstep and stop at the first logit divergence.\n\n"
         "Options:\n"
         "  -h, --help                Show this help message\n"
         "      --backend-dir DIR     Directory containing libggml-sycl.so (optional if in LD_LIBRARY_PATH)\n"
@@ -30,13 +30,13 @@ static void usage(FILE *f) {
         "      --ids-file FILE       Read whitespace/comma-separated token IDs from FILE\n"
         "      --suite short|medium  Built-in conversation prompt for model arch (default: medium)\n"
         "      --chunk N             Lockstep chunk size for both engines; 1 = step token-by-token (default: 64)\n"
-        "      --lfm-chunk N         Override lfmolith batch size (0 = auto, default: same as --chunk)\n"
+        "      --lfm-chunk N         Override xellm batch size (0 = auto, default: same as --chunk)\n"
         "      --gen N               Greedy decode steps after prefill (default: 16)\n"
         "      --ctx N               Context length (default: 4096)\n"
         "  -t N                      CPU thread count (default: 14)\n"
         "      --ngl N               llama.cpp n_gpu_layers (default: 999; 0 = CPU)\n"
-        "      --gpu | --no-gpu      Enable or disable lfmolith XMX GPU (default: on)\n"
-        "      --fp16 | --no-fp16    Enable or disable lfmolith FP16 reference mode (default: off)\n"
+        "      --gpu | --no-gpu      Enable or disable xellm XMX GPU (default: on)\n"
+        "      --fp16 | --no-fp16    Enable or disable xellm FP16 reference mode (default: off)\n"
         "      --act-f16 | --no-act-f16 Enable or disable GPU XMX FP16 activation path (default: env/on)\n"
         "      --act-q8 | --no-act-q8   Use quantized INT8 Q8_0 GPU XMX DPAS activations instead of FP16 (default: off)\n"
         "      --act-f32 | --no-act-f32 Enable or disable GPU XMX F32 split-FP16 path (default: env/off)\n"
@@ -87,7 +87,7 @@ static int parse_ids_flex(const char *s, int32_t **out) {
     return n;
 }
 
-static const char *default_prompt_for_arch(lfm_arch arch, const char *suite) {
+static const char *default_prompt_for_arch(xellm_arch arch, const char *suite) {
     const int is_short = suite && !strcmp(suite, "short");
     if (arch == ARCH_GEMMA4) {
         if (is_short) {
@@ -113,17 +113,17 @@ static const char *default_prompt_for_arch(lfm_arch arch, const char *suite) {
                "parameters:{properties:{path:{description:<|\"|>Target path<|\"|>,type:<|\"|>STRING<|\"|>},"
                "pattern:{description:<|\"|>Regex pattern<|\"|>,type:<|\"|>STRING<|\"|>}},"
                "required:[<|\"|>pattern<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n"
-               "<|turn>user\nInspect src/engine.h around lfm_forward and check what batch size lfmolith uses.<turn|>\n"
+               "<|turn>user\nInspect src/engine.h around xellm_forward and check what batch size xellm uses.<turn|>\n"
                "<|turn>model\n<|channel>thought\nI should read src/engine.h first using read_file.<channel|>"
                "<|tool_call>call:read_file{end_line:60,path:<|\"|>src/engine.h<|\"|>,start_line:30}<tool_call|>"
                "<|tool_response>response:read_file{value:<|\"|>35: /* Feeds n >= 1 tokens at current position. */\n"
-               "42: int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);\n"
-               "49: int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);<|\"|>}<tool_response|>"
+               "42: int xellm_forward(xellm_session *s, const int32_t *tokens, int n, float *logits);\n"
+               "49: int xellm_forward_spec(xellm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);<|\"|>}<tool_response|>"
                "<|channel>thought\nLet me also grep for engine_max_pow2_batch in src/engine.c to explain dynamic chunk sizing.<channel|>"
                "<|tool_call>call:grep_files{path:<|\"|>src/engine.c<|\"|>,pattern:<|\"|>engine_max_pow2_batch<|\"|>}<tool_call|>"
                "<|tool_response>response:grep_files{value:<|\"|>src/engine.c:105: static int engine_max_pow2_batch(void)<|\"|>}<tool_response|>"
                "<|channel>thought\nNow I have both APIs.<channel|>"
-               "In `src/engine.h`, `lfm_forward` feeds `n` tokens, and `lfm_forward_spec` outputs logits for every token.<turn|>\n"
+               "In `src/engine.h`, `xellm_forward` feeds `n` tokens, and `xellm_forward_spec` outputs logits for every token.<turn|>\n"
                "<|turn>user\nNow summarize why checking SWA windows, RoPE frequencies, GDN decay rates, and FP16 KV caches across prefill chunk boundaries prevents subtle drift.<turn|>\n"
                "<|turn>model\n<|channel>thought\n";
     }
@@ -134,15 +134,15 @@ static const char *default_prompt_for_arch(lfm_arch arch, const char *suite) {
                    "<|im_start|>assistant\n<think>\n";
         }
         return "<|im_start|>system\nYou have access to: read_file(path, start_line, end_line), glob_files(pattern), grep_files(pattern, path).<|im_end|>\n"
-               "<|im_start|>user\nInspect src/engine.h around lfm_forward and check multi-position logits.<|im_end|>\n"
+               "<|im_start|>user\nInspect src/engine.h around xellm_forward and check multi-position logits.<|im_end|>\n"
                "<|im_start|>assistant\n<think>\nLet me read src/engine.h.\n</think>\n"
                "<tool_call>\n<function=read_file>\n<parameter=path>src/engine.h</parameter>\n"
                "<parameter=start_line>30</parameter>\n<parameter=end_line>60</parameter>\n</function>\n</tool_call><|im_end|>\n"
-               "<|im_start|>user\n<tool_response>\n42: int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);\n"
-               "49: int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);\n"
+               "<|im_start|>user\n<tool_response>\n42: int xellm_forward(xellm_session *s, const int32_t *tokens, int n, float *logits);\n"
+               "49: int xellm_forward_spec(xellm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);\n"
                "</tool_response><|im_end|>\n"
                "<|im_start|>assistant\n<think>\nLet me check GDN recurrence and verify scaling across sequence positions.\n</think>\n"
-               "`lfm_forward_spec` returns logits for all tokens when `logits != NULL`.<|im_end|>\n"
+               "`xellm_forward_spec` returns logits for all tokens when `logits != NULL`.<|im_end|>\n"
                "<|im_start|>user\nAdditional context note: verify that SWA windows, RoPE frequencies, GDN decay rates, and FP16 KV caches stay numerically aligned across prefill chunk boundaries and single-token decode steps. "
                "Additional context note: verify that SWA windows, RoPE frequencies, GDN decay rates, and FP16 KV caches stay numerically aligned across prefill chunk boundaries and single-token decode steps. "
                "Additional context note: verify that SWA windows, RoPE frequencies, GDN decay rates, and FP16 KV caches stay numerically aligned across prefill chunk boundaries and single-token decode steps. "
@@ -151,7 +151,7 @@ static const char *default_prompt_for_arch(lfm_arch arch, const char *suite) {
                "<|im_start|>assistant\n<think>\n";
     }
     return "<|im_start|>system\nYou have tools: read_file, glob_files, grep_files.<|im_end|>\n"
-           "<|im_start|>user\nInspect src/engine.h around lfm_forward and summarize KL divergence.<|im_end|>\n"
+           "<|im_start|>user\nInspect src/engine.h around xellm_forward and summarize KL divergence.<|im_end|>\n"
            "<|im_start|>assistant\n";
 }
 
@@ -208,7 +208,7 @@ static cmp_res_t compare_vec(const float *a, const float *b, int V) {
     return r;
 }
 
-static void print_top5(const char *tag, const lfm_tok *tk, const float *v, int V) {
+static void print_top5(const char *tag, const xellm_tok *tk, const float *v, int V) {
     int32_t idx[5] = { -1, -1, -1, -1, -1 };
     float val[5] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY };
     for (int i = 0; i < V; i++) {
@@ -227,7 +227,7 @@ static void print_top5(const char *tag, const lfm_tok *tk, const float *v, int V
     for (int k = 0; k < 5 && idx[k] >= 0; k++) {
         char piece[64] = "?";
         if (tk) {
-            int pl = lfm_tok_decode(tk, idx[k], 0, piece, sizeof piece);
+            int pl = xellm_tok_decode(tk, idx[k], 0, piece, sizeof piece);
             if (pl >= 0 && pl < (int)sizeof piece) piece[pl] = 0;
             for (char *p = piece; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
         }
@@ -309,7 +309,7 @@ int main(int argc, char **argv) {
     const char *prompt_file = NULL;
     const char *ids_file = NULL;
     const char *suite = "medium";
-    int chunk = 64, lfm_chunk = -1, gen = 16, ctx_len = 4096, threads = 14, ngl = 999;
+    int chunk = 64, xellm_chunk = -1, gen = 16, ctx_len = 4096, threads = 14, ngl = 999;
     int use_gpu = 1, fp16 = 0, act_f16 = -1, act_f32 = -1, stop_on_top1 = 0, stop_on_div = 1;
     int trace_pos = -1, trace_ref_fp16 = -1;
     double kl_thresh = 0.50, cos_thresh = 0.95;
@@ -337,7 +337,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--ids-file") && i + 1 < argc) { ids_file = argv[++i]; continue; }
         if (!strcmp(a, "--suite") && i + 1 < argc) { suite = argv[++i]; continue; }
         if (!strcmp(a, "--chunk") && i + 1 < argc) { chunk = atoi(argv[++i]); continue; }
-        if (!strcmp(a, "--lfm-chunk") && i + 1 < argc) { lfm_chunk = atoi(argv[++i]); continue; }
+        if (!strcmp(a, "--lfm-chunk") && i + 1 < argc) { xellm_chunk = atoi(argv[++i]); continue; }
         if (!strcmp(a, "--gen") && i + 1 < argc) { gen = atoi(argv[++i]); continue; }
         if (!strcmp(a, "--ctx") && i + 1 < argc) { ctx_len = atoi(argv[++i]); continue; }
         if (!strcmp(a, "-t") && i + 1 < argc) { threads = atoi(argv[++i]); continue; }
@@ -362,17 +362,17 @@ int main(int argc, char **argv) {
         usage(stderr);
         return 2;
     }
-    if (lfm_chunk < 0) lfm_chunk = chunk;
-    if (!use_gpu) setenv("LFMX_GPU", "0", 1);
+    if (xellm_chunk < 0) xellm_chunk = chunk;
+    if (!use_gpu) setenv("XELLM_GPU", "0", 1);
 
-    /* 1. Open lfmolith model & optional tokenizer */
-    lfm_model m;
+    /* 1. Open xellm model & optional tokenizer */
+    xellm_model m;
     char err[512];
-    if (lfm_model_open(&m, model_path, err, sizeof err) != 0) {
-        fprintf(stderr, "error: lfm_model_open: %s\n", err);
+    if (xellm_model_open(&m, model_path, err, sizeof err) != 0) {
+        fprintf(stderr, "error: xellm_model_open: %s\n", err);
         return 1;
     }
-    lfm_tok *tk = lfm_tok_new(&m.gguf);
+    xellm_tok *tk = xellm_tok_new(&m.gguf);
 
     /* 2. Init llama.cpp SYCL backend + model */
     llama_log_set(quiet_llama_log, NULL);
@@ -386,7 +386,7 @@ int main(int argc, char **argv) {
     struct llama_model *lm = llama_model_load_from_file(model_path, mp);
     if (!lm) {
         fprintf(stderr, "error: llama_model_load_from_file failed\n");
-        lfm_tok_free(tk); lfm_model_close(&m); llama_backend_free();
+        xellm_tok_free(tk); xellm_model_close(&m); llama_backend_free();
         return 1;
     }
     const struct llama_vocab *vocab = llama_model_get_vocab(lm);
@@ -439,25 +439,25 @@ int main(int argc, char **argv) {
             return 2;
         }
         int ref_fp16 = (trace_ref_fp16 >= 0) ? trace_ref_fp16 : (use_gpu ? 0 : 1);
-        lfm_engine *eng_ref = lfm_engine_new(&m, threads, lfm_chunk, 1);
-        lfm_engine *eng_tgt = lfm_engine_new(&m, threads, lfm_chunk, 1);
-        if (eng_ref) { lfm_engine_set_gpu(eng_ref, 0); lfm_engine_set_fp16(eng_ref, ref_fp16); }
-        if (eng_tgt) { lfm_engine_set_gpu(eng_tgt, use_gpu ? 1 : 0); lfm_engine_set_fp16(eng_tgt, fp16); }
-        lfm_session *ls_ref = eng_ref ? lfm_session_new(eng_ref, ctx_len) : NULL;
-        lfm_session *ls_tgt = eng_tgt ? lfm_session_new(eng_tgt, ctx_len) : NULL;
+        xellm_engine *eng_ref = xellm_engine_new(&m, threads, xellm_chunk, 1);
+        xellm_engine *eng_tgt = xellm_engine_new(&m, threads, xellm_chunk, 1);
+        if (eng_ref) { xellm_engine_set_gpu(eng_ref, 0); xellm_engine_set_fp16(eng_ref, ref_fp16); }
+        if (eng_tgt) { xellm_engine_set_gpu(eng_tgt, use_gpu ? 1 : 0); xellm_engine_set_fp16(eng_tgt, fp16); }
+        xellm_session *ls_ref = eng_ref ? xellm_session_new(eng_ref, ctx_len) : NULL;
+        xellm_session *ls_tgt = eng_tgt ? xellm_session_new(eng_tgt, ctx_len) : NULL;
         if (!ls_ref || !ls_tgt) { fprintf(stderr, "error: trace session init failed\n"); return 1; }
 
         char piece[64] = "?";
         if (tk) {
-            int pl = lfm_tok_decode(tk, ids[trace_pos], 0, piece, sizeof piece);
+            int pl = xellm_tok_decode(tk, ids[trace_pos], 0, piece, sizeof piece);
             if (pl >= 0 && pl < (int)sizeof piece) piece[pl] = 0;
         }
         fprintf(stderr, "[sycl_diverge --trace-pos] pos=%d tok=%d ('%s') chunk=%d target=%s ref=%s\n",
-                trace_pos, ids[trace_pos], piece, chunk, lfm_engine_kernel(eng_tgt), lfm_engine_kernel(eng_ref));
+                trace_pos, ids[trace_pos], piece, chunk, xellm_engine_kernel(eng_tgt), xellm_engine_kernel(eng_ref));
 
         trace_buf_t tb = { 0 };
-        lfm_session_set_trace(ls_ref, trace_pos, trace_rec_cb, &tb);
-        lfm_session_set_trace(ls_tgt, trace_pos, trace_cmp_cb, &tb);
+        xellm_session_set_trace(ls_ref, trace_pos, trace_rec_cb, &tb);
+        xellm_session_set_trace(ls_tgt, trace_pos, trace_cmp_cb, &tb);
 
         float *lg_ref = malloc(sizeof(float) * (size_t)chunk * (size_t)V);
         float *lg_tgt = malloc(sizeof(float) * (size_t)chunk * (size_t)V);
@@ -465,8 +465,8 @@ int main(int argc, char **argv) {
             int cn = (n_prompt - off < chunk) ? (n_prompt - off) : chunk;
             int need_lg = (trace_pos >= off && trace_pos < off + cn);
             if (need_lg) {
-                lfm_forward_spec(ls_ref, ids + off, cn, lg_ref, NULL);
-                lfm_forward_spec(ls_tgt, ids + off, cn, lg_tgt, NULL);
+                xellm_forward_spec(ls_ref, ids + off, cn, lg_ref, NULL);
+                xellm_forward_spec(ls_tgt, ids + off, cn, lg_tgt, NULL);
                 int ti = trace_pos - off;
                 cmp_res_t r = compare_vec(lg_ref + (size_t)ti * V, lg_tgt + (size_t)ti * V, V);
                 fprintf(stderr, "  [logits pos=%d] KL=%.5f cos=%.5f max_abs=%.3f top1=%d vs %d\n",
@@ -475,16 +475,16 @@ int main(int argc, char **argv) {
                 print_top5("trace_tgt", tk, lg_tgt + (size_t)ti * V, V);
                 break;
             }
-            lfm_forward(ls_ref, ids + off, cn, NULL);
-            lfm_forward(ls_tgt, ids + off, cn, NULL);
+            xellm_forward(ls_ref, ids + off, cn, NULL);
+            xellm_forward(ls_tgt, ids + off, cn, NULL);
         }
         for (int i = 0; i < tb.n; i++) free(tb.recs[i].vec);
         free(tb.recs);
         free(lg_ref); free(lg_tgt);
         free(ids);
-        lfm_session_free(ls_ref); lfm_session_free(ls_tgt);
-        lfm_engine_free(eng_ref); lfm_engine_free(eng_tgt);
-        lfm_tok_free(tk); lfm_model_close(&m);
+        xellm_session_free(ls_ref); xellm_session_free(ls_tgt);
+        xellm_engine_free(eng_ref); xellm_engine_free(eng_tgt);
+        xellm_tok_free(tk); xellm_model_close(&m);
         llama_model_free(lm); llama_backend_free();
         return 0;
     }
@@ -499,25 +499,25 @@ int main(int argc, char **argv) {
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     struct llama_context *lctx = llama_init_from_model(lm, cp);
 
-    lfm_engine *eng = lfm_engine_new(&m, threads, lfm_chunk, 1);
+    xellm_engine *eng = xellm_engine_new(&m, threads, xellm_chunk, 1);
     if (eng) {
-        lfm_engine_set_fp16(eng, fp16);
-        lfm_engine_set_act_f16(eng, act_f16);
-        lfm_engine_set_act_f32(eng, act_f32);
-        lfm_engine_set_gpu(eng, use_gpu ? 1 : 0);
+        xellm_engine_set_fp16(eng, fp16);
+        xellm_engine_set_act_f16(eng, act_f16);
+        xellm_engine_set_act_f32(eng, act_f32);
+        xellm_engine_set_gpu(eng, use_gpu ? 1 : 0);
     }
-    lfm_session *ls = eng ? lfm_session_new(eng, ctx_len) : NULL;
+    xellm_session *ls = eng ? xellm_session_new(eng, ctx_len) : NULL;
     if (!lctx || !ls) {
         fprintf(stderr, "error: failed to initialize engine contexts\n");
         return 1;
     }
 
-    fprintf(stderr, "[sycl_diverge] model=%s n_prompt=%d gen=%d chunk=%d lfm_chunk=%d kernel=%s ngl=%d\n",
-            model_path, n_prompt, gen, chunk, lfm_engine_batch(eng), lfm_engine_kernel(eng), ngl);
+    fprintf(stderr, "[sycl_diverge] model=%s n_prompt=%d gen=%d chunk=%d xellm_chunk=%d kernel=%s ngl=%d\n",
+            model_path, n_prompt, gen, chunk, xellm_engine_batch(eng), xellm_engine_kernel(eng), ngl);
 
-    float *lfm_lg = malloc(sizeof(float) * (size_t)chunk * (size_t)V);
+    float *xellm_lg = malloc(sizeof(float) * (size_t)chunk * (size_t)V);
     struct llama_batch batch = llama_batch_init(chunk, 0, 1);
-    if (!lfm_lg) { fprintf(stderr, "error: OOM\n"); return 1; }
+    if (!xellm_lg) { fprintf(stderr, "error: OOM\n"); return 1; }
 
     int diverged = 0;
     double worst_kl = 0.0, worst_cos = 1.0, worst_abs = 0.0, sum_kl = 0.0;
@@ -539,14 +539,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: llama_decode failed at off=%d\n", off);
             return 1;
         }
-        if (lfm_forward_spec(ls, ids + off, cn, lfm_lg, NULL) != 0) {
-            fprintf(stderr, "error: lfm_forward_spec failed at off=%d\n", off);
+        if (xellm_forward_spec(ls, ids + off, cn, xellm_lg, NULL) != 0) {
+            fprintf(stderr, "error: xellm_forward_spec failed at off=%d\n", off);
             return 1;
         }
         for (int i = 0; i < cn; i++) {
             int pos = off + i;
             const float *olg = llama_get_logits_ith(lctx, i);
-            const float *flg = lfm_lg + (size_t)i * (size_t)V;
+            const float *flg = xellm_lg + (size_t)i * (size_t)V;
             cmp_res_t r = compare_vec(olg, flg, V);
             sum_kl += r.kl;
             total_checked++;
@@ -560,14 +560,14 @@ int main(int argc, char **argv) {
             if (bad) {
                 char piece[64] = "?";
                 if (tk) {
-                    int pl = lfm_tok_decode(tk, ids[pos], 0, piece, sizeof piece);
+                    int pl = xellm_tok_decode(tk, ids[pos], 0, piece, sizeof piece);
                     if (pl >= 0 && pl < (int)sizeof piece) piece[pl] = 0;
                 }
                 fprintf(stderr,
                         "DIVERGENCE at pos=%d (prefill) tok=%d ('%s'): KL=%.5f cos=%.5f max_abs=%.3f top1=%d vs %d\n",
                         pos, ids[pos], piece, r.kl, r.cos, r.max_abs, r.top1_a, r.top1_b);
                 print_top5("sycl_oracle", tk, olg, V);
-                print_top5("lfmolith   ", tk, flg, V);
+                print_top5("xellm   ", tk, flg, V);
                 diverged = 1;
                 if (stop_on_div) break;
             }
@@ -585,12 +585,12 @@ int main(int argc, char **argv) {
         batch.n_seq_id[0] = 1;
         batch.seq_id[0][0] = 0;
         batch.logits[0] = 1;
-        if (llama_decode(lctx, batch) != 0 || lfm_forward(ls, &cur_tok, 1, lfm_lg) != 0) {
+        if (llama_decode(lctx, batch) != 0 || xellm_forward(ls, &cur_tok, 1, xellm_lg) != 0) {
             fprintf(stderr, "error: decode step failed at pos=%d\n", pos);
             return 1;
         }
         const float *olg = llama_get_logits_ith(lctx, 0);
-        cmp_res_t r = compare_vec(olg, lfm_lg, V);
+        cmp_res_t r = compare_vec(olg, xellm_lg, V);
         sum_kl += r.kl;
         total_checked++;
         if (r.top1_a == r.top1_b) top1_matches++;
@@ -603,14 +603,14 @@ int main(int argc, char **argv) {
         if (bad) {
             char piece[64] = "?";
             if (tk) {
-                int pl = lfm_tok_decode(tk, cur_tok, 0, piece, sizeof piece);
+                int pl = xellm_tok_decode(tk, cur_tok, 0, piece, sizeof piece);
                 if (pl >= 0 && pl < (int)sizeof piece) piece[pl] = 0;
             }
             fprintf(stderr,
                     "DIVERGENCE at pos=%d (decode) tok=%d ('%s'): KL=%.5f cos=%.5f max_abs=%.3f top1=%d vs %d\n",
                     pos, cur_tok, piece, r.kl, r.cos, r.max_abs, r.top1_a, r.top1_b);
             print_top5("sycl_oracle", tk, olg, V);
-            print_top5("lfmolith   ", tk, lfm_lg, V);
+            print_top5("xellm   ", tk, xellm_lg, V);
             diverged = 1;
             if (stop_on_div) break;
         }
@@ -623,12 +623,12 @@ int main(int argc, char **argv) {
            diverged ? "FAIL" : "PASS");
 
     llama_batch_free(batch);
-    free(lfm_lg);
+    free(xellm_lg);
     free(ids);
-    lfm_session_free(ls);
-    lfm_engine_free(eng);
-    lfm_tok_free(tk);
-    lfm_model_close(&m);
+    xellm_session_free(ls);
+    xellm_engine_free(eng);
+    xellm_tok_free(tk);
+    xellm_model_close(&m);
     llama_free(lctx);
     llama_model_free(lm);
     llama_backend_free();

@@ -1,13 +1,13 @@
 /* DSpark (DFlash + Markov context head) speculative drafter. */
-#ifndef LFMX_DSPARK_H
-#define LFMX_DSPARK_H
+#ifndef XELLM_DSPARK_H
+#define XELLM_DSPARK_H
 #include "gguf.h"
 #include "model.h"
 #include <stddef.h>
 #include <stdint.h>
 
-#define LFM_DSPARK_MAX_LAYERS 16
-#define LFM_DSPARK_MAX_TAPS   16
+#define XELLM_DSPARK_MAX_LAYERS 16
+#define XELLM_DSPARK_MAX_TAPS   16
 
 typedef struct {
     int type;           /* GT_Q8_0 or GT_F32 */
@@ -31,7 +31,7 @@ typedef struct {
     dspark_mat ffn_gate, ffn_up, ffn_down;
 } dspark_layer;
 
-typedef struct lfm_dspark_model {
+typedef struct xellm_dspark_model {
     gguf_file gf;
     int n_layer;
     int n_embd;
@@ -43,11 +43,11 @@ typedef struct lfm_dspark_model {
     float rope_base;
     float eps;
     int swa_window;
-    int is_swa[LFM_DSPARK_MAX_LAYERS];
+    int is_swa[XELLM_DSPARK_MAX_LAYERS];
     float final_logit_softcap;
     int block_size;
     int n_target_layers;
-    int target_layers[LFM_DSPARK_MAX_TAPS];
+    int target_layers[XELLM_DSPARK_MAX_TAPS];
     int sample_from_anchor;
     int has_confidence_head;
     int has_markov_context;
@@ -68,16 +68,16 @@ typedef struct lfm_dspark_model {
     int          markov_w2_type;
     const float *markov_w2_b;      /* [n_vocab] (optional) */
 
-    dspark_layer layers[LFM_DSPARK_MAX_LAYERS];
-} lfm_dspark_model;
+    dspark_layer layers[XELLM_DSPARK_MAX_LAYERS];
+} xellm_dspark_model;
 
-typedef struct lfm_dspark_state {
-    const lfm_dspark_model *model;
+typedef struct xellm_dspark_state {
+    const xellm_dspark_model *model;
     int ctx;
     int pos;                                 /* number of committed target tokens ingested */
-    int cap_l[LFM_DSPARK_MAX_LAYERS];        /* KV capacity per layer (swa_window or ctx) */
-    uint16_t *k_cache[LFM_DSPARK_MAX_LAYERS]; /* [cap_l[l]][n_kv_head * head_dim] FP16 */
-    uint16_t *v_cache[LFM_DSPARK_MAX_LAYERS]; /* [cap_l[l]][n_kv_head * head_dim] FP16 */
+    int cap_l[XELLM_DSPARK_MAX_LAYERS];        /* KV capacity per layer (swa_window or ctx) */
+    uint16_t *k_cache[XELLM_DSPARK_MAX_LAYERS]; /* [cap_l[l]][n_kv_head * head_dim] FP16 */
+    uint16_t *v_cache[XELLM_DSPARK_MAX_LAYERS]; /* [cap_l[l]][n_kv_head * head_dim] FP16 */
 
     /* Ring buffer for Markov context f_rnn vectors (indexed by pos % ctx_rows) */
     int ctx_rows;
@@ -103,15 +103,15 @@ typedef struct lfm_dspark_state {
     float *markov_state;                /* [markov_rank] */
     float *markov_joint_in;             /* [n_joint] */
     float *markov_joint_out;            /* [3 * markov_rank] */
-} lfm_dspark_state;
+} xellm_dspark_state;
 
-lfm_dspark_model *lfm_dspark_load(const char *path, char *err, size_t errcap);
-void              lfm_dspark_free(lfm_dspark_model *dm);
+xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap);
+void              xellm_dspark_free(xellm_dspark_model *dm);
 
-lfm_dspark_state *lfm_dspark_state_new(const lfm_dspark_model *dm, int ctx);
-void              lfm_dspark_state_free(lfm_dspark_state *ds);
-void              lfm_dspark_state_reset(lfm_dspark_state *ds);
-void              lfm_dspark_state_rollback(lfm_dspark_state *ds, int target_pos);
-int               lfm_dspark_ensure_tap(lfm_dspark_state *ds, int n_tok);
+xellm_dspark_state *xellm_dspark_state_new(const xellm_dspark_model *dm, int ctx);
+void              xellm_dspark_state_free(xellm_dspark_state *ds);
+void              xellm_dspark_state_reset(xellm_dspark_state *ds);
+void              xellm_dspark_state_rollback(xellm_dspark_state *ds, int target_pos);
+int               xellm_dspark_ensure_tap(xellm_dspark_state *ds, int n_tok);
 
 #endif

@@ -6,7 +6,7 @@ intermediate messages, tool calls, and throughput telemetry.
 Supports parsing:
   1. Standard chat logs / transcripts with ANSI escapes and live footers
   2. Raw token streams (ChatML tags, <think>, <tool_call>, <tool_response>)
-  3. Interactive execution via `./bin/lfmolith chat` or `./bin/lfmolith debug`
+  3. Interactive execution via `./bin/xellm chat` or `./bin/xellm debug`
 """
 
 from __future__ import annotations
@@ -372,7 +372,7 @@ def main() -> None:
     parser.add_argument("--no-json", dest="json_mode", action="store_false", help="Disable JSON output mode (default)")
     parser.add_argument("--color", dest="color", action="store_true", default=sys.stdout.isatty(), help="Force ANSI color rendering")
     parser.add_argument("--no-color", dest="color", action="store_false", help="Disable ANSI color rendering")
-    parser.add_argument("--run", type=str, metavar="PROMPT", help="Run `./bin/lfmolith chat` with PROMPT and review output")
+    parser.add_argument("--run", type=str, metavar="PROMPT", help="Run `./bin/xellm chat` with PROMPT and review output")
     parser.add_argument("--model", type=str, default="build/synth-full.gguf", help="Model path for --run (default: build/synth-full.gguf)")
     parser.set_defaults(json_mode=False)
 
@@ -380,7 +380,7 @@ def main() -> None:
 
     content = ""
     if args.run:
-        cmd = ["./bin/lfmolith", "chat", args.model, "-t", "4", "--max-tokens", "256"]
+        cmd = ["./bin/xellm", "chat", args.model, "-t", "4", "--max-tokens", "256"]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         out, _ = proc.communicate(input=args.run + "\n/quit\n")
         content = out

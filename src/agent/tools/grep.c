@@ -12,7 +12,7 @@ typedef struct {
     int         count, max_matches;
     char       *out;
     size_t      pos, cap;
-    lfm_vfs    *vfs;
+    xellm_vfs    *vfs;
 } grep_ctx;
 
 static void grep_file(const char *path, grep_ctx *gc) {
@@ -80,7 +80,7 @@ static void grep_walk(const char *path, grep_ctx *gc, int include_ignored) {
     }
 }
 
-int exec_grep_files(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int exec_grep_files(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     (void)ctx;
     const char *pattern = tool_get_param(call, "pattern", "");
     if (!pattern || !*pattern) {

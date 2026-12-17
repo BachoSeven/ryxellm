@@ -134,7 +134,7 @@ static void run_cpu_bench(pool *p, int type, const char *name, int out, int in) 
     free(raw); free(rqs); free(rd); free(qa); free(y);
 }
 
-static void run_gpu_bench(lfm_gpu *g, int type, const char *name, int out, int in) {
+static void run_gpu_bench(xellm_gpu *g, int type, const char *name, int out, int in) {
     const int nb = in / QK, nb_k = in / 256;
     const int n_tasks = 4; /* 4-task batch keeps all Xe cores busy while measuring per-matrix shape */
     const size_t blk_b = (type == GT_IQ4_XS) ? sizeof(block_iq4_xs) : sizeof(block_q4_K);
@@ -148,27 +148,27 @@ static void run_gpu_bench(lfm_gpu *g, int type, const char *name, int out, int i
     uint8_t *rqs[4]; uint16_t *rd[4]; float *yg[4];
     qmat qm[4]; mm_task tasks[4];
     for (int k = 0; k < n_tasks; k++) {
-        rqs[k] = lfm_gpu_alloc_host(qs_bytes, 64, &ig_qs[k]);
-        rd[k]  = lfm_gpu_alloc_host(d_u16 * sizeof(uint16_t), 64, &ig_d[k]);
-        yg[k]  = lfm_gpu_alloc_host((size_t)512 * out * sizeof(float), 64, &ig_y[k]);
+        rqs[k] = xellm_gpu_alloc_host(qs_bytes, 64, &ig_qs[k]);
+        rd[k]  = xellm_gpu_alloc_host(d_u16 * sizeof(uint16_t), 64, &ig_d[k]);
+        yg[k]  = xellm_gpu_alloc_host((size_t)512 * out * sizeof(float), 64, &ig_y[k]);
         if (type == GT_IQ4_XS) repack_iq4_xs((const block_iq4_xs *)raw, nb, out, rqs[k], rd[k]);
         else                   repack_q4_K((const block_q4_K *)raw, nb, out, rqs[k], rd[k]);
         qm[k] = (qmat){ .w = raw, .qs = rqs[k], .d = rd[k], .in = in, .out = out, .type = type };
         tasks[k] = (mm_task){ .m = &qm[k], .y = yg[k], .ld = out };
     }
-    uint16_t *ha = lfm_gpu_alloc_host((size_t)512 * in * sizeof(uint16_t), 64, &ig_a);
+    uint16_t *ha = xellm_gpu_alloc_host((size_t)512 * in * sizeof(uint16_t), 64, &ig_a);
     for (size_t i = 0; i < (size_t)512 * in; i++) ha[i] = lf_f32_to_f16(0.05f);
 
     const int ms[] = { 8, 16, 64, 512 };
     for (unsigned mi = 0; mi < sizeof ms / sizeof *ms; mi++) {
         int m = ms[mi];
-        lfm_gpu_mm_q_f16(g, tasks, n_tasks, ha, in, m); /* warmup */
+        xellm_gpu_mm_q_f16(g, tasks, n_tasks, ha, in, m); /* warmup */
         double times[N_RUNS];
         int iters = (m <= 16) ? 20 : 10;
         for (int r = 0; r < N_RUNS; r++) {
             double t0 = now_sec();
             for (int it = 0; it < iters; it++)
-                lfm_gpu_mm_q_f16(g, tasks, n_tasks, ha, in, m);
+                xellm_gpu_mm_q_f16(g, tasks, n_tasks, ha, in, m);
             times[r] = (now_sec() - t0) / iters;
         }
         double dt = median_of(times, N_RUNS);
@@ -181,11 +181,11 @@ static void run_gpu_bench(lfm_gpu *g, int type, const char *name, int out, int i
                tflops, 100.0 * tflops / GPU_XMX_CEIL_TF, GPU_XMX_CEIL_TF);
     }
 
-    lfm_gpu_free_host(ha, ig_a);
+    xellm_gpu_free_host(ha, ig_a);
     for (int k = 0; k < n_tasks; k++) {
-        lfm_gpu_free_host(rqs[k], ig_qs[k]);
-        lfm_gpu_free_host(rd[k], ig_d[k]);
-        lfm_gpu_free_host(yg[k], ig_y[k]);
+        xellm_gpu_free_host(rqs[k], ig_qs[k]);
+        xellm_gpu_free_host(rd[k], ig_d[k]);
+        xellm_gpu_free_host(yg[k], ig_y[k]);
     }
     free(raw);
 }
@@ -198,12 +198,12 @@ int main(void) {
     run_cpu_bench(p, GT_Q4_K,   "Q4_K",   2048, 512);
     pool_destroy(p);
 
-    if (lfm_gpu_available()) {
-        lfm_gpu *g = lfm_gpu_new();
+    if (xellm_gpu_available()) {
+        xellm_gpu *g = xellm_gpu_new();
         if (g) {
             run_gpu_bench(g, GT_IQ4_XS, "IQ4_XS", 512, 2048);
             run_gpu_bench(g, GT_Q4_K,   "Q4_K",   2048, 512);
-            lfm_gpu_free(g);
+            xellm_gpu_free(g);
         }
     } else {
         printf("GPU not available; skipped GPU XMX benchmarks.\n");

@@ -76,14 +76,14 @@ static void test_hadamard_metadata(const char *path, const uint8_t *base, size_t
             CHECK(found);
         }
         spit(path, data, size + extra); free(data);
-        char err[256] = ""; lfm_model m;
-        int rc = lfm_model_open(&m, path, err, sizeof err);
+        char err[256] = ""; xellm_model m;
+        int rc = xellm_model_open(&m, path, err, sizeof err);
         if (mode == 0) {
             CHECK_MSG(rc == 0, "valid Hadamard fixture: %s", err);
-            if (!rc) { CHECK(m.had_block == 128 && m.embd_had_sign && m.layer[0].in_proj.had_sign); lfm_model_close(&m); }
+            if (!rc) { CHECK(m.had_block == 128 && m.embd_had_sign && m.layer[0].in_proj.had_sign); xellm_model_close(&m); }
         } else {
             CHECK_MSG(rc != 0, "malformed Hadamard mode %d accepted", mode);
-            if (!rc) lfm_model_close(&m);
+            if (!rc) xellm_model_close(&m);
             if (errors[mode]) CHECK_MSG(strstr(err, errors[mode]) != NULL, "mode %d unexpected error: %s", mode, err);
         }
     }
@@ -201,21 +201,21 @@ static void write_grouped_gdn_bonsai_gguf(const char *path, uint32_t dt_rank) {
 
 static void test_grouped_gdn_out_proj_div(const char *path) {
     char err[256] = "";
-    lfm_model m;
+    xellm_model m;
     /* Baseline valid grouped GDN Bonsai GGUF (out_proj.in=256, dt_rank=8 -> 256 % 8 == 0) */
     write_grouped_gdn_bonsai_gguf(path, 8);
-    CHECK_MSG(lfm_model_open(&m, path, err, sizeof err) == 0, "valid grouped GDN Bonsai failed: %s", err);
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "valid grouped GDN Bonsai failed: %s", err);
     if (m.owns_gguf) {
         CHECK(m.cfg.gdn_v_grouped == 1 && m.cfg.ssm_dt_rank == 8 && m.layer[0].out_proj.in == 256);
-        lfm_model_close(&m);
+        xellm_model_close(&m);
     }
 
     /* Negative case: out_proj.in (256) % ssm_dt_rank (6) != 0 must be rejected cleanly */
     err[0] = 0;
     write_grouped_gdn_bonsai_gguf(path, 6);
-    int rc = lfm_model_open(&m, path, err, sizeof err);
+    int rc = xellm_model_open(&m, path, err, sizeof err);
     CHECK_MSG(rc != 0, "grouped GDN Bonsai with out_proj.in %% ssm_dt_rank != 0 was accepted");
-    if (rc == 0) lfm_model_close(&m);
+    if (rc == 0) xellm_model_close(&m);
     CHECK_MSG(strstr(err, "invalid grouped GDN geometry") != NULL, "unexpected error: %s", err);
 }
 
@@ -307,11 +307,11 @@ int main(void) {
     CHECK(cv && cv->type == GT_F32 && cv->ne[0] == 7 && cv->ne[1] == 256);
     gguf_close(&g);
 
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, good, err, sizeof err) == 0, "%s", err);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, good, err, sizeof err) == 0, "%s", err);
     CHECK(m.cfg.n_layer == 6 && m.cfg.n_embd == 256 && m.cfg.eps_from_meta && m.cfg.base_from_meta);
     CHECK(m.layer[0].in_proj.w && m.layer[2].q.w && m.layer[2].gate.out == 4 && m.embd && m.rope_freqs);
-    lfm_model_close(&m);
+    xellm_model_close(&m);
 
     size_t n; uint8_t *buf = slurp(good, &n);
     CHECK(buf != NULL);

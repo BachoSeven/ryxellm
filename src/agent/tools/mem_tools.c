@@ -3,12 +3,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-int exec_mem_checkpoint(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int exec_mem_checkpoint(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     return memtree_exec_checkpoint(ctx->memtree, tool_get_param(call, "name", ""),
                                    tool_get_param(call, "note", ""), out, cap);
 }
 
-int exec_mem_read(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int exec_mem_read(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     return memtree_exec_read(ctx->memtree,
                              tool_get_param(call, "path", "tree"),
                              atoi(tool_get_param(call, "start", "1")),
@@ -19,7 +19,7 @@ int exec_mem_read(const lfm_tools_ctx *ctx, const tool_call *call, char *out, si
                              out, cap);
 }
 
-int exec_mem_grep(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int exec_mem_grep(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     return memtree_exec_grep(ctx->memtree,
                              tool_get_param(call, "pattern", ""),
                              tool_get_param(call, "scope", "all"),
@@ -30,7 +30,7 @@ int exec_mem_grep(const lfm_tools_ctx *ctx, const tool_call *call, char *out, si
                              out, cap);
 }
 
-int exec_rewind(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int exec_rewind(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     (void)ctx; (void)call;
     snprintf(out, cap, "error: rewind must be handled by the chat loop");
     return 1;

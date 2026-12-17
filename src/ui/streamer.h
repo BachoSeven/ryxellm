@@ -1,6 +1,6 @@
-/* Minimal streaming markdown renderer and live status line for lfmolith chat */
-#ifndef LFMX_STREAMER_H
-#define LFMX_STREAMER_H
+/* Minimal streaming markdown renderer and live status line for xellm chat */
+#ifndef XELLM_STREAMER_H
+#define XELLM_STREAMER_H
 
 #define _GNU_SOURCE
 #include "gen_stream.h"
@@ -178,7 +178,7 @@ typedef struct {
     int md_cur_rows;         /* visual rows emitted on active md_tail[1] so far */
     int md_replay;           /* 1 during temporary tail replay */
     raw_tool_state raw_tool; /* streaming overlay state for --raw tool calls */
-    lfm_stream_parser parser; /* pure tag/UTF-8 stream parser */
+    xellm_stream_parser parser; /* pure tag/UTF-8 stream parser */
 } chat_streamer;
 
 const char *streamer_think_open(const chat_streamer *st);

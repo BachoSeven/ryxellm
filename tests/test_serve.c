@@ -89,7 +89,7 @@ static void write_tool_tok_gguf(const char *path) {
     fclose(f);
 }
 
-static char *roundtrip_http(lfm_server *srv, const char *req_str) {
+static char *roundtrip_http(xellm_server *srv, const char *req_str) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return NULL;
     size_t req_len = strlen(req_str);
@@ -97,7 +97,7 @@ static char *roundtrip_http(lfm_server *srv, const char *req_str) {
     CHECK(nw == (ssize_t)req_len);
     shutdown(sv[0], SHUT_WR);
 
-    lfm_server_handle_fd(srv, sv[1]);
+    xellm_server_handle_fd(srv, sv[1]);
     close(sv[1]);
 
     size_t cap = 8192, len = 0;
@@ -125,18 +125,18 @@ int main(void) {
     CHECK_MSG(synth_write(mpath, &sp, err, sizeof err) == 0, "synth_write: %s", err);
     write_tok_gguf(tpath);
 
-    lfm_model m;
-    CHECK_MSG(lfm_model_open(&m, mpath, err, sizeof err) == 0, "open model: %s", err);
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, mpath, err, sizeof err) == 0, "open model: %s", err);
 
     gguf_file tg;
     CHECK_MSG(gguf_open(&tg, tpath, err, sizeof err) == 0, "open tok gguf: %s", err);
-    lfm_tok *tk = lfm_tok_new(&tg);
+    xellm_tok *tk = xellm_tok_new(&tg);
     CHECK(tk != NULL);
 
-    lfm_engine *e = lfm_engine_new(&m, 2, 64, 0);
+    xellm_engine *e = xellm_engine_new(&m, 2, 64, 0);
     CHECK(e != NULL);
 
-    lfm_serve_cfg cfg = {
+    xellm_serve_cfg cfg = {
         .host = "127.0.0.1",
         .port = 8080,
         .model_name = "lfm3-test-model",
@@ -153,7 +153,7 @@ int main(void) {
         .seed = 1
     };
 
-    lfm_server *srv = lfm_server_new(e, &m, tk, 256, &cfg);
+    xellm_server *srv = xellm_server_new(e, &m, tk, 256, &cfg);
     CHECK(srv != NULL);
 
     /* 1. GET /v1/models */
@@ -274,13 +274,13 @@ int main(void) {
         write_tool_tok_gguf(ttpath);
         gguf_file ttg;
         CHECK_MSG(gguf_open(&ttg, ttpath, err, sizeof err) == 0, "open tool tok gguf: %s", err);
-        lfm_tok *ttk = lfm_tok_new(&ttg);
+        xellm_tok *ttk = xellm_tok_new(&ttg);
         CHECK(ttk != NULL);
 
-        lfm_serve_cfg tcfg = cfg;
+        xellm_serve_cfg tcfg = cfg;
         tcfg.think = 1;
         tcfg.max_tokens = 1;
-        lfm_server *tsrv = lfm_server_new(e, &m, ttk, 256, &tcfg);
+        xellm_server *tsrv = xellm_server_new(e, &m, ttk, 256, &tcfg);
         CHECK(tsrv != NULL);
 
         const char *body_json =
@@ -363,18 +363,18 @@ int main(void) {
         CHECK(strstr(accumulated_args, "{\"path\":\"src\",\"max_results\":5}") != NULL);
         free(rs);
 
-        lfm_server_free(tsrv);
-        lfm_tok_free(ttk);
+        xellm_server_free(tsrv);
+        xellm_tok_free(ttk);
         gguf_close(&ttg);
     }
 
     /* 9. Verbose option (-v / verbose=1) prints conversation sizes & speeds for chat and completion */
     {
-        lfm_serve_cfg vcfg = cfg;
+        xellm_serve_cfg vcfg = cfg;
         vcfg.verbose = 1;
         vcfg.think = 1;
         vcfg.max_tokens = 4;
-        lfm_server *vsrv = lfm_server_new(e, &m, tk, 256, &vcfg);
+        xellm_server *vsrv = xellm_server_new(e, &m, tk, 256, &vcfg);
         CHECK(vsrv != NULL);
 
         const char *chat_body =
@@ -411,7 +411,7 @@ int main(void) {
         CHECK(strstr(r_compl, "\"choices\"") != NULL);
         free(r_compl);
 
-        lfm_server_free(vsrv);
+        xellm_server_free(vsrv);
     }
 
     /* 10. Standard token count info: stream_options.include_usage, usage details, /responses/input_tokens, /tokenize, /count_tokens */
@@ -509,12 +509,12 @@ int main(void) {
 
     /* 11. cfg.mtp = 1 graceful fallback on synthetic model without MTP */
     {
-        lfm_serve_cfg mtp_cfg = cfg;
+        xellm_serve_cfg mtp_cfg = cfg;
         mtp_cfg.mtp = 1;
         mtp_cfg.mtp_explicit = 0;
         mtp_cfg.mtp_draft = 0;
         mtp_cfg.mtp_p_min = -1.0f;
-        lfm_server *srv_mtp = lfm_server_new(e, &m, tk, 256, &mtp_cfg);
+        xellm_server *srv_mtp = xellm_server_new(e, &m, tk, 256, &mtp_cfg);
         CHECK(srv_mtp != NULL);
 
         const char *body =
@@ -548,7 +548,7 @@ int main(void) {
         CHECK(strstr(r_smtp, "data: [DONE]") != NULL);
         free(r_smtp);
 
-        lfm_server_free(srv_mtp);
+        xellm_server_free(srv_mtp);
     }
 
     /* 12. Qwen4 reasoning_effort prompt formatting (off | low | high | xhigh) */
@@ -579,7 +579,7 @@ int main(void) {
             sbuf p;
             sbuf_init(&p);
             int gen_in_think = -1;
-            CHECK(build_chatml_prompt_ex(NULL, LFM_CHAT_QWEN4, root, msgs, 1, &p, NULL, NULL, &gen_in_think) == 0);
+            CHECK(build_chatml_prompt_ex(NULL, XELLM_CHAT_QWEN4, root, msgs, 1, &p, NULL, NULL, &gen_in_think) == 0);
             CHECK(gen_in_think == q4_cases[i].expect_in_think);
             CHECK(strstr(p.data, q4_cases[i].sys_marker) != NULL);
             size_t sfx_len = strlen(q4_cases[i].suffix);
@@ -589,10 +589,10 @@ int main(void) {
         }
     }
 
-    lfm_server_free(srv);
-    lfm_engine_free(e);
-    lfm_tok_free(tk);
+    xellm_server_free(srv);
+    xellm_engine_free(e);
+    xellm_tok_free(tk);
     gguf_close(&tg);
-    lfm_model_close(&m);
+    xellm_model_close(&m);
     DONE("test_serve");
 }

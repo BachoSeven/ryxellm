@@ -1,6 +1,6 @@
 /* Terminal probe, theme detection, line tracking, progress bars & UTF-8 helpers. */
-#ifndef LFMX_TERM_H
-#define LFMX_TERM_H
+#ifndef XELLM_TERM_H
+#define XELLM_TERM_H
 
 #include "streamer.h"
 #include "chat_ui.h"

@@ -1,6 +1,6 @@
 /* Internal declarations shared across src/ui/ modules. */
-#ifndef LFMX_UI_INT_H
-#define LFMX_UI_INT_H
+#ifndef XELLM_UI_INT_H
+#define XELLM_UI_INT_H
 
 #include "term.h"
 #include "cli_opts.h"
@@ -16,8 +16,8 @@
 #include <pthread.h>
 #include <signal.h>
 
-#ifndef LFM_DA_RESERVE
-#define LFM_DA_RESERVE(ptr, cap, need) do { \
+#ifndef XELLM_DA_RESERVE
+#define XELLM_DA_RESERVE(ptr, cap, need) do { \
     if ((need) > (cap)) { \
         int _ncap = (cap) ? (cap) * 2 : 16; \
         while (_ncap < (need)) _ncap *= 2; \
@@ -96,14 +96,14 @@ typedef struct {
 typedef struct {
     display_mode mode;
     int is_light, theme_override, sync_output, cols, tty, raw, display_spec, think, has_tools;
-    lfm_tools_ctx tools_ctx;
+    xellm_tools_ctx tools_ctx;
     int memtree_mode, memtree_max_ctx, has_mtp_avail, has_dspark_avail, has_vision;
     int conv_lines, scrolled_viewport, extra_up, show_mode_msg, show_theme_msg;
     term_line_tracker lines;
-    lfm_think_cfg think_cfg;
+    xellm_think_cfg think_cfg;
     int ngram, mtp, dspark, ngram_n, ngram_draft, mtp_draft;
     float mtp_p_min;
-    const lfm_chat_fmt *fmt;
+    const xellm_chat_fmt *fmt;
     chat_streamer streamer;
 } chat_renderer;
 
@@ -114,16 +114,16 @@ typedef struct {
     float mtp_p_min;
     int32_t *tok_hist;
     int tok_hist_len, tok_hist_cap;
-    const lfm_model *model;
-    const lfm_engine *engine;
-    lfm_kv_cache *kv_cache;
+    const xellm_model *model;
+    const xellm_engine *engine;
+    xellm_kv_cache *kv_cache;
     double pp_speed_scale;
     char active_ink_effort_val[16];
 } chat_state;
 
 typedef struct {
     chat_state *state;
-    const lfm_chat_fmt *fmt;
+    const xellm_chat_fmt *fmt;
     int tty, raw, think, ctx;
     live_footer footer;
     int in_gen_phase, in_tool_call, turn_block0, n_pending_tools;
@@ -176,29 +176,29 @@ typedef struct {
 } staged_image;
 
 typedef struct {
-    const lfm_model *model;
-    lfm_session *session;
-    const lfm_tok *tok;
-    lfm_vision *vision;
-    lfm_sampler *sampler;
+    const xellm_model *model;
+    xellm_session *session;
+    const xellm_tok *tok;
+    xellm_vision *vision;
+    xellm_sampler *sampler;
     float *logits, *spec_logits, *conv_snaps;
     size_t conv_bytes;
     chat_state *state;
-    const lfm_chat_fmt *fmt;
+    const xellm_chat_fmt *fmt;
     int ctx, think, think_budget;
     char ink_effort_update[96], ink_effort_before[16], ink_effort_target[16];
     int tty, has_tools;
-    lfm_tools_ctx tools_ctx;
+    xellm_tools_ctx tools_ctx;
     int32_t tc_start_tok, tc_end_tok, tc_yield_tok;
     int ngram_on, mtp_on, dspark_on, ngram, max_draft, max_mtp;
     float mtp_p_min;
     char *line;
     staged_image *staged_imgs;
     int *n_staged;
-    lfm_ckpt *turn_ckpt;
-    lfm_sampler pre_turn_sampler;
+    xellm_ckpt *turn_ckpt;
+    xellm_sampler pre_turn_sampler;
     int pre_turn_hist_len;
-    lfm_memtree *memtree;
+    xellm_memtree *memtree;
     int pre_turn_mt_node, memtree_max_ctx, forced_rewind_active, deferred_user_prompt;
     const volatile sig_atomic_t *abort_flag;
     chat_event_queue *ev_queue;
@@ -209,7 +209,7 @@ typedef struct {
 } chat_turn_worker_args;
 
 typedef struct {
-    lfm_ckpt *ck;
+    xellm_ckpt *ck;
     int tok_hist_len, mt_node;
     char ink_effort_val[16];
 } chat_ckpt_entry;
@@ -238,36 +238,36 @@ typedef struct {
 } slash_command;
 
 struct chat_repl_ctx {
-    lfm_model *model;
-    lfm_session *session;
-    const lfm_cli_opts *opts;
-    lfm_tok *tok;
-    lfm_chat_fmt *fmt;
-    lfm_sampler *sampler;
-    lfm_ckpt **base_ckpt;
-    lfm_sampler *base_sampler;
+    xellm_model *model;
+    xellm_session *session;
+    const xellm_cli_opts *opts;
+    xellm_tok *tok;
+    xellm_chat_fmt *fmt;
+    xellm_sampler *sampler;
+    xellm_ckpt **base_ckpt;
+    xellm_sampler *base_sampler;
     int *base_hist_len;
-    lfm_ckpt *pre_effort_ckpt;
-    lfm_sampler *pre_effort_sampler;
+    xellm_ckpt *pre_effort_ckpt;
+    xellm_sampler *pre_effort_sampler;
     int pre_effort_hist_len;
     char *base_effort_val;
     size_t base_effort_cap;
     char *active_qwen4_effort;
     size_t active_qwen4_cap;
-    lfm_think_cfg *think_cfg;
+    xellm_think_cfg *think_cfg;
     int *think, *raw;
     int32_t bos;
     int has_tools, tools_flags;
-    lfm_dspark_model **dspark_model;
+    xellm_dspark_model **dspark_model;
     int has_dspark_avail, has_mtp_avail;
     int *max_mtp, *ngram, *max_draft, *max_verify, vocab_size;
     float **spec_logits, **conv_snaps;
     size_t *conv_bytes;
     int *spec_alloc_slots;
-    lfm_vision *vision;
+    xellm_vision *vision;
     staged_image *staged_imgs;
     int *n_staged;
-    lfm_memtree *memtree;
+    xellm_memtree *memtree;
     chat_state *state;
     active_turn **pending_turn;
     chat_ckpt_entry **history;
@@ -291,7 +291,7 @@ void log_add_diff(chat_log *log, tools_vfs_diff_item *items, int n_items);
 void chat_update_pp_calibration(chat_state *cs, int toks, int ctx_pos, double dt);
 void chat_push_tokens(chat_state *cs, const int32_t *toks, int n);
 void chat_push_token(chat_state *cs, int32_t tok);
-void chat_print_startup_card(const lfm_model *m, const lfm_engine *e, const chat_renderer *r,
+void chat_print_startup_card(const xellm_model *m, const xellm_engine *e, const chat_renderer *r,
                              const char *model_path, int ctx, float temp, float topp,
                              int topk, float repeat_penalty, int cols);
 void chat_emit_notice(chat_state *cs, const char *msg, int dim, int record_in_log);
@@ -305,7 +305,7 @@ int  slash_vis_ok(slash_visibility v, int is_ink, int has_dspark, int has_mtp, i
 void cmd_print_row(const char *sig, const char *desc, const char *shortcut);
 const slash_command *chat_slash_cmds(size_t *n_out);
 const slash_command *match_slash_cmd(const char *line, const char **arg_out);
-void chat_sync_spec_windows(const lfm_model *m, const lfm_session *s, const lfm_cli_opts *o,
+void chat_sync_spec_windows(const xellm_model *m, const xellm_session *s, const xellm_cli_opts *o,
                             chat_state *cs, int *max_mtp_out, int *ngram_out,
                             int *max_draft_out, int *max_verify_out);
 
@@ -314,14 +314,14 @@ void chat_ev_node_free(chat_event_node *n);
 void chat_ev_q_init(chat_event_queue *q, int wake_fd);
 void chat_ev_q_destroy(chat_event_queue *q);
 chat_event_node *chat_ev_q_pop_all(chat_event_queue *q);
-int  feed_text(lfm_session *s, const lfm_tok *tk, const char *str, float *lg, lfm_sampler *sp,
+int  feed_text(xellm_session *s, const xellm_tok *tk, const char *str, float *lg, xellm_sampler *sp,
                chat_state *cs);
-int  append_encoded_text(const lfm_tok *tk, const char *str, int32_t **ids, int *len, int *cap);
+int  append_encoded_text(const xellm_tok *tk, const char *str, int32_t **ids, int *len, int *cap);
 void clear_staged_images(staged_image *staged, int *n_staged);
-int  stage_image_file(const lfm_vision *vis, const char *path, staged_image *staged, int *n_staged,
-                      char *err, size_t err_cap, lfm_image *out_im);
-int  stage_image_clipboard(const lfm_vision *vis, staged_image *staged, int *n_staged,
-                           char *err, size_t err_cap, lfm_image *out_im);
+int  stage_image_file(const xellm_vision *vis, const char *path, staged_image *staged, int *n_staged,
+                      char *err, size_t err_cap, xellm_image *out_im);
+int  stage_image_clipboard(const xellm_vision *vis, staged_image *staged, int *n_staged,
+                           char *err, size_t err_cap, xellm_image *out_im);
 void *chat_worker_fn(void *arg);
 
 /* chat.c */
@@ -329,13 +329,13 @@ extern volatile sig_atomic_t g_chat_sigint;
 int  chat_check_sigint(void);
 void chat_term_restore(void);
 void chat_term_enter_raw(void);
-void qwen4_rebuild_effort_kv(lfm_session *s, const lfm_tok *tk, const lfm_chat_fmt *fmt,
-                             chat_state *cs, lfm_sampler *sp, lfm_ckpt **base_ckpt,
-                             lfm_sampler *base_sp, int *base_hist_len, lfm_memtree *mt,
+void qwen4_rebuild_effort_kv(xellm_session *s, const xellm_tok *tk, const xellm_chat_fmt *fmt,
+                             chat_state *cs, xellm_sampler *sp, xellm_ckpt **base_ckpt,
+                             xellm_sampler *base_sp, int *base_hist_len, xellm_memtree *mt,
                              const char *new_effort_val, int32_t bos,
                              int has_tools, int tools_flags, int memtree_mode,
                              const char *sys_prompt);
-void join_pending_turn(active_turn **pt, lfm_session *s, chat_state *cs,
+void join_pending_turn(active_turn **pt, xellm_session *s, chat_state *cs,
                        int *n_staged, chat_ckpt_entry **history, int *n_hist,
                        int *cap_hist, int keep_turn);
 

@@ -15,26 +15,26 @@
 #include <time.h>
 #include <unistd.h>
 
-#define LFM_KV_INDEX_MAGIC   0x31584449564B464Cull /* "LFKVIDX1" */
-#define LFM_KV_NODE_MAGIC    0x31444E564B464C31ull /* "1LFKVND1" */
-#define LFM_KV_CACHE_VERSION 3u
+#define XELLM_KV_INDEX_MAGIC   0x31584449564B4558ull /* "XEKVIDX1" */
+#define XELLM_KV_NODE_MAGIC    0x31444E564B455831ull /* "1XEKVND1" */
+#define XELLM_KV_CACHE_VERSION 3u
 
-#ifndef LFMX_KV_CODE_HASH
-#define LFMX_KV_CODE_HASH 0ULL
+#ifndef XELLM_KV_CODE_HASH
+#define XELLM_KV_CODE_HASH 0ULL
 #endif
 
-uint64_t lfm_kv_cache_code_hash(void) {
-    return (uint64_t)LFMX_KV_CODE_HASH;
+uint64_t xellm_kv_cache_code_hash(void) {
+    return (uint64_t)XELLM_KV_CODE_HASH;
 }
 
-struct lfm_kv_cache {
+struct xellm_kv_cache {
     char *root_dir;
     char *nodes_dir;
     char *index_path;
     char *lock_path;
     uint64_t max_bytes;
     uint64_t model_fingerprint;
-    lfm_kv_fmt kv_format;
+    xellm_kv_fmt kv_format;
     char model_name[64];
 };
 
@@ -44,9 +44,9 @@ typedef struct {
     uint32_t entry_count;
     uint64_t total_bytes;
     uint64_t kv_code_hash;
-} lfm_kv_index_header;
+} xellm_kv_index_header;
 
-typedef lfm_kv_cache_entry_info lfm_kv_index_entry;
+typedef xellm_kv_cache_entry_info xellm_kv_index_entry;
 
 static void drop_file_page_cache(FILE *fp) {
     if (!fp) return;
@@ -85,14 +85,14 @@ typedef struct {
     int32_t  image_start;
     int32_t  image_width;
     int32_t  image_height;
-} lfm_kv_node_header;
+} xellm_kv_node_header;
 
 typedef struct {
-    lfm_kv_index_entry *entries;
+    xellm_kv_index_entry *entries;
     uint32_t count;
     uint32_t capacity;
     uint64_t total_bytes;
-} lfm_kv_manifest;
+} xellm_kv_manifest;
 
 static uint64_t now_monotonic_ns(void) {
     struct timespec ts;
@@ -110,7 +110,7 @@ static uint64_t fnv1a_mix(uint64_t hash, const void *data, size_t len) {
 }
 
 /* Canonical prefix hash over tokens[0..pos_end): invariant under radix splits of pos_start. */
-static uint64_t compute_node_hash(uint64_t model_fp, lfm_kv_fmt fmt,
+static uint64_t compute_node_hash(uint64_t model_fp, xellm_kv_fmt fmt,
                                   uint32_t pos_end, const int32_t *all_tokens) {
     uint64_t hash = 0xcbf29ce484222325ull;
     uint32_t fmt_u32 = (uint32_t)fmt;
@@ -140,7 +140,7 @@ static int mkdir_recursive(const char *path) {
     return 0;
 }
 
-int lfm_kv_cache_parse_size(const char *str, uint64_t *bytes_out) {
+int xellm_kv_cache_parse_size(const char *str, uint64_t *bytes_out) {
     if (!str || !*str || !bytes_out) return -1;
     char *end = NULL;
     double val = strtod(str, &end);
@@ -165,25 +165,25 @@ int lfm_kv_cache_parse_size(const char *str, uint64_t *bytes_out) {
     return 0;
 }
 
-int lfm_kv_cache_default_dir(char *out, size_t cap) {
+int xellm_kv_cache_default_dir(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     const char *xdg = getenv("XDG_CACHE_HOME");
     if (xdg && *xdg) {
-        int n = snprintf(out, cap, "%s/lfmolith/kv", xdg);
+        int n = snprintf(out, cap, "%s/xellm/kv", xdg);
         return (n > 0 && (size_t)n < cap) ? 0 : -1;
     }
     const char *home = getenv("HOME");
     if (home && *home) {
-        int n = snprintf(out, cap, "%s/.cache/lfmolith/kv", home);
+        int n = snprintf(out, cap, "%s/.cache/xellm/kv", home);
         return (n > 0 && (size_t)n < cap) ? 0 : -1;
     }
-    int n = snprintf(out, cap, "/tmp/lfmolith-kv");
+    int n = snprintf(out, cap, "/tmp/xellm-kv");
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
-uint64_t lfm_kv_cache_model_fingerprint(const lfm_model *model) {
+uint64_t xellm_kv_cache_model_fingerprint(const xellm_model *model) {
     if (!model) return 0;
-    const lfm_config *cfg = &model->cfg;
+    const xellm_config *cfg = &model->cfg;
     uint64_t hash = 0xcbf29ce484222325ull;
     hash = fnv1a_mix(hash, &cfg->arch, sizeof(cfg->arch));
     hash = fnv1a_mix(hash, &cfg->n_embd, sizeof(cfg->n_embd));
@@ -217,11 +217,11 @@ uint64_t lfm_kv_cache_model_fingerprint(const lfm_model *model) {
     return hash;
 }
 
-static void node_file_path(const lfm_kv_cache *cache, uint64_t node_hash, char *out, size_t cap) {
+static void node_file_path(const xellm_kv_cache *cache, uint64_t node_hash, char *out, size_t cap) {
     snprintf(out, cap, "%s/%016llx.kvnode", cache->nodes_dir, (unsigned long long)node_hash);
 }
 
-static int acquire_lock(const lfm_kv_cache *cache) {
+static int acquire_lock(const xellm_kv_cache *cache) {
     int fd = open(cache->lock_path, O_CREAT | O_RDWR, 0644);
     if (fd < 0) return -1;
     while (flock(fd, LOCK_EX) != 0) {
@@ -237,7 +237,7 @@ static void release_lock(int fd) {
     }
 }
 
-static void purge_stale_nodes_unlocked(const lfm_kv_cache *cache) {
+static void purge_stale_nodes_unlocked(const xellm_kv_cache *cache) {
     DIR *dp = opendir(cache->nodes_dir);
     if (!dp) return;
     struct dirent *de;
@@ -250,17 +250,17 @@ static void purge_stale_nodes_unlocked(const lfm_kv_cache *cache) {
     closedir(dp);
 }
 
-static int manifest_save_atomic(const lfm_kv_cache *cache, const lfm_kv_manifest *manifest);
+static int manifest_save_atomic(const xellm_kv_cache *cache, const xellm_kv_manifest *manifest);
 
-static int manifest_load(const lfm_kv_cache *cache, lfm_kv_manifest *manifest) {
+static int manifest_load(const xellm_kv_cache *cache, xellm_kv_manifest *manifest) {
     memset(manifest, 0, sizeof(*manifest));
     FILE *fp = fopen(cache->index_path, "rb");
     if (!fp) return 0; /* empty manifest on first run */
-    lfm_kv_index_header hdr;
+    xellm_kv_index_header hdr;
     int valid = (fread(&hdr, sizeof(hdr), 1, fp) == 1 &&
-                 hdr.magic == LFM_KV_INDEX_MAGIC &&
-                 hdr.version == LFM_KV_CACHE_VERSION &&
-                 hdr.kv_code_hash == (uint64_t)LFMX_KV_CODE_HASH);
+                 hdr.magic == XELLM_KV_INDEX_MAGIC &&
+                 hdr.version == XELLM_KV_CACHE_VERSION &&
+                 hdr.kv_code_hash == (uint64_t)XELLM_KV_CODE_HASH);
     if (!valid) {
         fclose(fp);
         /* Auto-invalidate stale cache from an older version or modified KV/TQ4 code. */
@@ -269,9 +269,9 @@ static int manifest_load(const lfm_kv_cache *cache, lfm_kv_manifest *manifest) {
         return 0;
     }
     if (hdr.entry_count > 0) {
-        manifest->entries = malloc((size_t)hdr.entry_count * sizeof(lfm_kv_index_entry));
+        manifest->entries = malloc((size_t)hdr.entry_count * sizeof(xellm_kv_index_entry));
         if (!manifest->entries) { fclose(fp); return -1; }
-        size_t got = fread(manifest->entries, sizeof(lfm_kv_index_entry), hdr.entry_count, fp);
+        size_t got = fread(manifest->entries, sizeof(xellm_kv_index_entry), hdr.entry_count, fp);
         manifest->count = (uint32_t)got;
         manifest->capacity = hdr.entry_count;
         for (uint32_t i = 0; i < manifest->count; i++) {
@@ -282,26 +282,26 @@ static int manifest_load(const lfm_kv_cache *cache, lfm_kv_manifest *manifest) {
     return 0;
 }
 
-static void manifest_free(lfm_kv_manifest *manifest) {
+static void manifest_free(xellm_kv_manifest *manifest) {
     free(manifest->entries);
     memset(manifest, 0, sizeof(*manifest));
 }
 
-static int manifest_save_atomic(const lfm_kv_cache *cache, const lfm_kv_manifest *manifest) {
+static int manifest_save_atomic(const xellm_kv_cache *cache, const xellm_kv_manifest *manifest) {
     char tmp_path[4128];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", cache->index_path, (long)getpid());
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) return -1;
-    lfm_kv_index_header hdr = {
-        .magic = LFM_KV_INDEX_MAGIC,
-        .version = LFM_KV_CACHE_VERSION,
+    xellm_kv_index_header hdr = {
+        .magic = XELLM_KV_INDEX_MAGIC,
+        .version = XELLM_KV_CACHE_VERSION,
         .entry_count = manifest->count,
         .total_bytes = manifest->total_bytes,
-        .kv_code_hash = (uint64_t)LFMX_KV_CODE_HASH
+        .kv_code_hash = (uint64_t)XELLM_KV_CODE_HASH
     };
     int ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
     if (ok && manifest->count > 0) {
-        ok = (fwrite(manifest->entries, sizeof(lfm_kv_index_entry), manifest->count, fp) == manifest->count);
+        ok = (fwrite(manifest->entries, sizeof(xellm_kv_index_entry), manifest->count, fp) == manifest->count);
     }
     if (ok) ok = (fflush(fp) == 0);
     fclose(fp);
@@ -312,7 +312,7 @@ static int manifest_save_atomic(const lfm_kv_cache *cache, const lfm_kv_manifest
     return 0;
 }
 
-static void manifest_evict_lru_leaves(const lfm_kv_cache *cache, lfm_kv_manifest *manifest, uint64_t max_bytes) {
+static void manifest_evict_lru_leaves(const xellm_kv_cache *cache, xellm_kv_manifest *manifest, uint64_t max_bytes) {
     while (manifest->total_bytes > max_bytes && manifest->count > 0) {
         uint32_t victim_idx = UINT32_MAX;
         uint64_t oldest_ns = UINT64_MAX;
@@ -340,24 +340,24 @@ static void manifest_evict_lru_leaves(const lfm_kv_cache *cache, lfm_kv_manifest
     }
 }
 
-static int manifest_find_entry(const lfm_kv_manifest *manifest, uint64_t node_hash) {
+static int manifest_find_entry(const xellm_kv_manifest *manifest, uint64_t node_hash) {
     for (uint32_t i = 0; i < manifest->count; i++) {
         if (manifest->entries[i].node_hash == node_hash) return (int)i;
     }
     return -1;
 }
 
-static int verify_node_tokens(const lfm_kv_cache *cache, const lfm_kv_index_entry *entry,
-                              const int32_t *tokens, lfm_kv_node_header *hdr_out) {
+static int verify_node_tokens(const xellm_kv_cache *cache, const xellm_kv_index_entry *entry,
+                              const int32_t *tokens, xellm_kv_node_header *hdr_out) {
     char path[4096];
     node_file_path(cache, entry->node_hash, path, sizeof(path));
     FILE *fp = fopen(path, "rb");
     if (!fp) return 0;
-    lfm_kv_node_header hdr;
+    xellm_kv_node_header hdr;
     if (fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
-        hdr.magic != LFM_KV_NODE_MAGIC ||
-        hdr.version != LFM_KV_CACHE_VERSION ||
-        hdr.kv_code_hash != (uint64_t)LFMX_KV_CODE_HASH ||
+        hdr.magic != XELLM_KV_NODE_MAGIC ||
+        hdr.version != XELLM_KV_CACHE_VERSION ||
+        hdr.kv_code_hash != (uint64_t)XELLM_KV_CODE_HASH ||
         hdr.node_hash != entry->node_hash ||
         hdr.model_fingerprint != cache->model_fingerprint ||
         hdr.kv_format != (uint32_t)cache->kv_format ||
@@ -378,7 +378,7 @@ static int verify_node_tokens(const lfm_kv_cache *cache, const lfm_kv_index_entr
     return match;
 }
 
-static void extract_model_name(const lfm_model *model, char *out, size_t cap) {
+static void extract_model_name(const xellm_model *model, char *out, size_t cap) {
     out[0] = '\0';
     if (!model) return;
     if (gguf_get_str(&model->gguf, "general.name", out, cap) && out[0]) return;
@@ -390,7 +390,7 @@ static void extract_model_name(const lfm_model *model, char *out, size_t cap) {
     snprintf(out, cap, "%s-%dL", an, model->cfg.n_layer);
 }
 
-static void make_segment_preview(const lfm_tok *tok, const int32_t *tokens, uint32_t seg_len,
+static void make_segment_preview(const xellm_tok *tok, const int32_t *tokens, uint32_t seg_len,
                                  char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -403,7 +403,7 @@ static void make_segment_preview(const lfm_tok *tok, const int32_t *tokens, uint
     if (seg_len > limit) truncated = 1;
     for (uint32_t i = 0; i < limit; i++) {
         char piece[256];
-        int plen_i = lfm_tok_decode(tok, tokens[i], 0, piece, sizeof(piece));
+        int plen_i = xellm_tok_decode(tok, tokens[i], 0, piece, sizeof(piece));
         if (plen_i <= 0) continue;
         size_t plen = (size_t)plen_i;
         if (plen >= sizeof(piece)) plen = sizeof(piece) - 1;
@@ -451,17 +451,17 @@ done:
     out[pos] = '\0';
 }
 
-lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
+xellm_kv_cache *xellm_kv_cache_open(const xellm_model *model, xellm_kv_fmt kv_format,
                                 uint32_t precision_flags,
                                 const char *dir_override, uint64_t max_bytes) {
     if (!model || max_bytes == 0) return NULL;
     char dir_buf[4096];
     const char *dir = dir_override;
     if (!dir || !*dir) {
-        if (lfm_kv_cache_default_dir(dir_buf, sizeof(dir_buf)) != 0) return NULL;
+        if (xellm_kv_cache_default_dir(dir_buf, sizeof(dir_buf)) != 0) return NULL;
         dir = dir_buf;
     }
-    lfm_kv_cache *cache = calloc(1, sizeof(*cache));
+    xellm_kv_cache *cache = calloc(1, sizeof(*cache));
     if (!cache) return NULL;
     size_t dlen = strlen(dir);
     cache->root_dir   = malloc(dlen + 1);
@@ -469,7 +469,7 @@ lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
     cache->index_path = malloc(dlen + 32);
     cache->lock_path  = malloc(dlen + 32);
     if (!cache->root_dir || !cache->nodes_dir || !cache->index_path || !cache->lock_path) {
-        lfm_kv_cache_close(cache);
+        xellm_kv_cache_close(cache);
         return NULL;
     }
     memcpy(cache->root_dir, dir, dlen + 1);
@@ -477,11 +477,11 @@ lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
     snprintf(cache->index_path, dlen + 32, "%s/index.bin", dir);
     snprintf(cache->lock_path, dlen + 32, "%s/index.lock", dir);
     if (mkdir_recursive(cache->nodes_dir) != 0) {
-        lfm_kv_cache_close(cache);
+        xellm_kv_cache_close(cache);
         return NULL;
     }
     cache->max_bytes = max_bytes;
-    uint64_t fp = lfm_kv_cache_model_fingerprint(model);
+    uint64_t fp = xellm_kv_cache_model_fingerprint(model);
     if (precision_flags != 0u) {
         fp = fnv1a_mix(fp, &precision_flags, sizeof(precision_flags));
     }
@@ -491,7 +491,7 @@ lfm_kv_cache *lfm_kv_cache_open(const lfm_model *model, lfm_kv_fmt kv_format,
     return cache;
 }
 
-void lfm_kv_cache_close(lfm_kv_cache *cache) {
+void xellm_kv_cache_close(xellm_kv_cache *cache) {
     if (!cache) return;
     free(cache->root_dir);
     free(cache->nodes_dir);
@@ -500,7 +500,7 @@ void lfm_kv_cache_close(lfm_kv_cache *cache) {
     free(cache);
 }
 
-static void find_deepest_chain(const lfm_kv_cache *cache, const lfm_kv_manifest *manifest,
+static void find_deepest_chain(const xellm_kv_cache *cache, const xellm_kv_manifest *manifest,
                                const int32_t *tokens, int n_tokens,
                                int *chain_indices, int max_chain, int *chain_len_out) {
     uint64_t parent_hash = 0;
@@ -510,7 +510,7 @@ static void find_deepest_chain(const lfm_kv_cache *cache, const lfm_kv_manifest 
         int best_idx = -1;
         uint32_t best_end = cur_pos;
         for (uint32_t i = 0; i < manifest->count; i++) {
-            const lfm_kv_index_entry *e = &manifest->entries[i];
+            const xellm_kv_index_entry *e = &manifest->entries[i];
             if (e->model_fingerprint == cache->model_fingerprint &&
                 e->kv_format == (uint32_t)cache->kv_format &&
                 e->parent_hash == parent_hash &&
@@ -531,7 +531,7 @@ static void find_deepest_chain(const lfm_kv_cache *cache, const lfm_kv_manifest 
     *chain_len_out = depth;
 }
 
-static size_t compute_global_kv_slice_bytes(const lfm_session *s, uint32_t pos_start, uint32_t pos_end) {
+static size_t compute_global_kv_slice_bytes(const xellm_session *s, uint32_t pos_start, uint32_t pos_end) {
     size_t len = (size_t)(pos_end - pos_start);
     size_t total = 0;
     for (int a = 0; a < s->n_attn; a++) {
@@ -540,7 +540,7 @@ static size_t compute_global_kv_slice_bytes(const lfm_session *s, uint32_t pos_s
     return total;
 }
 
-static size_t compute_swa_snap_bytes(const lfm_session *s, uint32_t pos_end) {
+static size_t compute_swa_snap_bytes(const xellm_session *s, uint32_t pos_end) {
     size_t total = 0;
     for (int a = 0; a < s->n_attn; a++) {
         if (s->win_a[a] > 0) {
@@ -551,8 +551,8 @@ static size_t compute_swa_snap_bytes(const lfm_session *s, uint32_t pos_end) {
     return total;
 }
 
-static size_t compute_qsa_slice_bytes(const lfm_session *s, uint32_t pos_start, uint32_t pos_end) {
-    const lfm_config *c = &s->engine->model->cfg;
+static size_t compute_qsa_slice_bytes(const xellm_session *s, uint32_t pos_start, uint32_t pos_end) {
+    const xellm_config *c = &s->engine->model->cfg;
     if (c->arch != ARCH_QWEN4EXP || c->indexer_kpool <= 0 || !s->idx_k_raw || !s->idx_k_pool) return 0;
     size_t hd = (size_t)c->indexer_head_dim * sizeof(float);
     size_t raw_cnt = (size_t)(pos_end - pos_start);
@@ -573,19 +573,19 @@ static int copy_stream_bytes(FILE *src, FILE *dst, size_t nbytes) {
     return 0;
 }
 
-static uint32_t node_common_prefix_len(const lfm_kv_cache *cache, const lfm_kv_index_entry *entry,
+static uint32_t node_common_prefix_len(const xellm_kv_cache *cache, const xellm_kv_index_entry *entry,
                                        const int32_t *tokens, uint32_t n_tokens,
-                                       lfm_kv_node_header *hdr_out) {
+                                       xellm_kv_node_header *hdr_out) {
     if (n_tokens <= entry->pos_start || entry->pos_end <= entry->pos_start) return 0;
     char path[4096];
     node_file_path(cache, entry->node_hash, path, sizeof(path));
     FILE *fp = fopen(path, "rb");
     if (!fp) return 0;
-    lfm_kv_node_header hdr;
+    xellm_kv_node_header hdr;
     if (fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
-        hdr.magic != LFM_KV_NODE_MAGIC ||
-        hdr.version != LFM_KV_CACHE_VERSION ||
-        hdr.kv_code_hash != (uint64_t)LFMX_KV_CODE_HASH ||
+        hdr.magic != XELLM_KV_NODE_MAGIC ||
+        hdr.version != XELLM_KV_CACHE_VERSION ||
+        hdr.kv_code_hash != (uint64_t)XELLM_KV_CODE_HASH ||
         hdr.node_hash != entry->node_hash ||
         hdr.model_fingerprint != cache->model_fingerprint ||
         hdr.kv_format != (uint32_t)cache->kv_format ||
@@ -612,11 +612,11 @@ static uint32_t node_common_prefix_len(const lfm_kv_cache *cache, const lfm_kv_i
 
 /* Rewrite an existing trie node E ([old_start..pos_end)) in-place into trimmed child [split_pos..pos_end)
  * under new_parent_hash, keeping E's canonical node_hash so all descendants remain valid untouched. */
-static int trim_existing_node_in_place(const lfm_kv_cache *cache, const lfm_session *session,
-                                       lfm_kv_manifest *manifest, int entry_idx,
+static int trim_existing_node_in_place(const xellm_kv_cache *cache, const xellm_session *session,
+                                       xellm_kv_manifest *manifest, int entry_idx,
                                        uint64_t new_parent_hash, uint32_t split_pos,
-                                       const lfm_tok *tok) {
-    lfm_kv_index_entry *entry = &manifest->entries[entry_idx];
+                                       const xellm_tok *tok) {
+    xellm_kv_index_entry *entry = &manifest->entries[entry_idx];
     if (split_pos <= entry->pos_start || split_pos >= entry->pos_end) return -1;
 
     char path[4096], tmp_path[4128];
@@ -624,10 +624,10 @@ static int trim_existing_node_in_place(const lfm_kv_cache *cache, const lfm_sess
     snprintf(tmp_path, sizeof(tmp_path), "%s.trim.%ld", path, (long)getpid());
     FILE *in = fopen(path, "rb");
     if (!in) return -1;
-    lfm_kv_node_header hdr;
+    xellm_kv_node_header hdr;
     if (fread(&hdr, sizeof(hdr), 1, in) != 1 ||
-        hdr.magic != LFM_KV_NODE_MAGIC || hdr.version != LFM_KV_CACHE_VERSION ||
-        hdr.kv_code_hash != (uint64_t)LFMX_KV_CODE_HASH ||
+        hdr.magic != XELLM_KV_NODE_MAGIC || hdr.version != XELLM_KV_CACHE_VERSION ||
+        hdr.kv_code_hash != (uint64_t)XELLM_KV_CODE_HASH ||
         hdr.n_attn != (uint32_t)session->n_attn ||
         hdr.pos_start != entry->pos_start || hdr.pos_end != entry->pos_end) {
         fclose(in);
@@ -646,8 +646,8 @@ static int trim_existing_node_in_place(const lfm_kv_cache *cache, const lfm_sess
         return -1;
     }
 
-    const lfm_config *c = &session->engine->model->cfg;
-    lfm_kv_node_header new_hdr = hdr;
+    const xellm_config *c = &session->engine->model->cfg;
+    xellm_kv_node_header new_hdr = hdr;
     new_hdr.parent_hash = new_parent_hash;
     new_hdr.pos_start = split_pos;
     new_hdr.global_kv_bytes = compute_global_kv_slice_bytes(session, split_pos, pos_end);
@@ -722,19 +722,19 @@ static int trim_existing_node_in_place(const lfm_kv_cache *cache, const lfm_sess
 }
 
 /* Zero-recompute radix split on restore for pure-attention models (0 recurrent state & SWA covers split). */
-static int try_pure_attn_radix_split(const lfm_kv_cache *cache, const lfm_session *session,
-                                     lfm_kv_manifest *manifest, uint64_t parent_hash,
+static int try_pure_attn_radix_split(const xellm_kv_cache *cache, const xellm_session *session,
+                                     xellm_kv_manifest *manifest, uint64_t parent_hash,
                                      uint32_t cur_pos, const int32_t *tokens, int n_tokens) {
-    if (lfm_conv_state_bytes(session) > 0 || lfm_gdn_conv_bytes(session) > 0 ||
-        lfm_gdn_mat_bytes(session) > 0 || lfm_ple_conv_bytes(session) > 0)
+    if (xellm_conv_state_bytes(session) > 0 || xellm_gdn_conv_bytes(session) > 0 ||
+        xellm_gdn_mat_bytes(session) > 0 || xellm_ple_conv_bytes(session) > 0)
         return -1;
     if (session->engine->model->cfg.arch == ARCH_QWEN4EXP) return -1;
 
     int best_idx = -1;
     uint32_t best_lcp = 0;
-    lfm_kv_node_header best_hdr;
+    xellm_kv_node_header best_hdr;
     for (uint32_t i = 0; i < manifest->count; i++) {
-        const lfm_kv_index_entry *e = &manifest->entries[i];
+        const xellm_kv_index_entry *e = &manifest->entries[i];
         if (e->model_fingerprint != cache->model_fingerprint ||
             e->kv_format != (uint32_t)cache->kv_format ||
             e->parent_hash != parent_hash ||
@@ -746,7 +746,7 @@ static int try_pure_attn_radix_split(const lfm_kv_cache *cache, const lfm_sessio
             if (session->win_a[a] > 0 && e->pos_end > (uint32_t)session->win_a[a]) { swa_ok = 0; break; }
         }
         if (!swa_ok) continue;
-        lfm_kv_node_header h;
+        xellm_kv_node_header h;
         uint32_t lcp = node_common_prefix_len(cache, e, tokens, (uint32_t)n_tokens, &h);
         if (lcp > best_lcp && lcp < (e->pos_end - e->pos_start)) {
             best_lcp = lcp;
@@ -768,12 +768,12 @@ static int try_pure_attn_radix_split(const lfm_kv_cache *cache, const lfm_sessio
     FILE *in = fopen(src_path, "rb");
     if (!in) return -1;
     uint32_t old_len = best_hdr.pos_end - cur_pos;
-    if (fseek(in, (long)(sizeof(lfm_kv_node_header) + (size_t)old_len * sizeof(int32_t)), SEEK_SET) != 0) {
+    if (fseek(in, (long)(sizeof(xellm_kv_node_header) + (size_t)old_len * sizeof(int32_t)), SEEK_SET) != 0) {
         fclose(in);
         return -1;
     }
 
-    lfm_kv_node_header p_hdr = best_hdr;
+    xellm_kv_node_header p_hdr = best_hdr;
     p_hdr.parent_hash = parent_hash;
     p_hdr.node_hash = new_hash;
     p_hdr.pos_start = cur_pos;
@@ -830,13 +830,13 @@ static int try_pure_attn_radix_split(const lfm_kv_cache *cache, const lfm_sessio
 
     if (manifest->count == manifest->capacity) {
         uint32_t ncap = manifest->capacity ? manifest->capacity * 2u : 64u;
-        lfm_kv_index_entry *ne = realloc(manifest->entries, (size_t)ncap * sizeof(lfm_kv_index_entry));
+        xellm_kv_index_entry *ne = realloc(manifest->entries, (size_t)ncap * sizeof(xellm_kv_index_entry));
         if (!ne) return -1;
         manifest->entries = ne;
         manifest->capacity = ncap;
     }
     int new_idx = (int)manifest->count++;
-    lfm_kv_index_entry ent;
+    xellm_kv_index_entry ent;
     memset(&ent, 0, sizeof(ent));
     ent.node_hash = new_hash;
     ent.parent_hash = parent_hash;
@@ -853,18 +853,18 @@ static int try_pure_attn_radix_split(const lfm_kv_cache *cache, const lfm_sessio
     return new_idx;
 }
 
-int lfm_kv_cache_split_hint(lfm_kv_cache *cache, const lfm_session *session,
+int xellm_kv_cache_split_hint(xellm_kv_cache *cache, const xellm_session *session,
                             const int32_t *tokens, int n_tokens, int matched_pos) {
     if (!cache || !session || !tokens || n_tokens <= 0 || matched_pos < 0 || matched_pos >= n_tokens) return 0;
     if (session->kv_fmt != cache->kv_format) return 0;
 
-    size_t rec_bytes = lfm_conv_state_bytes(session) + lfm_gdn_conv_bytes(session) +
-                       lfm_gdn_mat_bytes(session) + lfm_ple_conv_bytes(session);
+    size_t rec_bytes = xellm_conv_state_bytes(session) + xellm_gdn_conv_bytes(session) +
+                       xellm_gdn_mat_bytes(session) + xellm_ple_conv_bytes(session);
     uint32_t min_split = (rec_bytes == 0) ? 1u : (rec_bytes <= 4u * 1024u * 1024u ? 32u : 128u);
 
     int lock_fd = acquire_lock(cache);
     if (lock_fd < 0) return 0;
-    lfm_kv_manifest manifest;
+    xellm_kv_manifest manifest;
     if (manifest_load(cache, &manifest) != 0) { release_lock(lock_fd); return 0; }
 
     int chain[256];
@@ -876,7 +876,7 @@ int lfm_kv_cache_split_hint(lfm_kv_cache *cache, const lfm_session *session,
     uint32_t best_split = 0;
     if ((int)cur_pos == matched_pos) {
         for (uint32_t i = 0; i < manifest.count; i++) {
-            const lfm_kv_index_entry *e = &manifest.entries[i];
+            const xellm_kv_index_entry *e = &manifest.entries[i];
             if (e->model_fingerprint != cache->model_fingerprint ||
                 e->kv_format != (uint32_t)cache->kv_format ||
                 e->parent_hash != parent_hash ||
@@ -894,7 +894,7 @@ int lfm_kv_cache_split_hint(lfm_kv_cache *cache, const lfm_session *session,
     return (int)best_split;
 }
 
-int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
+int xellm_kv_cache_restore(xellm_kv_cache *cache, xellm_session *session,
                          const int32_t *tokens, int n_tokens) {
     if (!cache || !session || !tokens || n_tokens <= 0) return 0;
     if (session->kv_fmt != cache->kv_format) return 0;
@@ -903,7 +903,7 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
     int lock_fd = acquire_lock(cache);
     if (lock_fd < 0) return -1;
 
-    lfm_kv_manifest manifest;
+    xellm_kv_manifest manifest;
     if (manifest_load(cache, &manifest) != 0) {
         release_lock(lock_fd);
         return -1;
@@ -930,34 +930,34 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
     }
 
     uint32_t matched_pos = manifest.entries[chain[depth - 1]].pos_end;
-    if (lfm_session_reserve(session, (int)matched_pos) != 0) {
+    if (xellm_session_reserve(session, (int)matched_pos) != 0) {
         manifest_free(&manifest);
         release_lock(lock_fd);
         return -1;
     }
-    lfm_session_reset(session);
-    if (session->engine && session->engine->gpu) lfm_gpu_sync(session->engine->gpu);
+    xellm_session_reset(session);
+    if (session->engine && session->engine->gpu) xellm_gpu_sync(session->engine->gpu);
 
-    const lfm_config *c = &session->engine->model->cfg;
-    const size_t conv_bytes = lfm_conv_state_bytes(session);
-    const size_t gc_bytes = lfm_gdn_conv_bytes(session);
-    const size_t gm_bytes = lfm_gdn_mat_bytes(session);
-    const size_t pc_bytes = lfm_ple_conv_bytes(session);
+    const xellm_config *c = &session->engine->model->cfg;
+    const size_t conv_bytes = xellm_conv_state_bytes(session);
+    const size_t gc_bytes = xellm_gdn_conv_bytes(session);
+    const size_t gm_bytes = xellm_gdn_mat_bytes(session);
+    const size_t pc_bytes = xellm_ple_conv_bytes(session);
 
     for (int ci = 0; ci < depth; ci++) {
-        const lfm_kv_index_entry *entry = &manifest.entries[chain[ci]];
+        const xellm_kv_index_entry *entry = &manifest.entries[chain[ci]];
         char path[4096];
         node_file_path(cache, entry->node_hash, path, sizeof(path));
         FILE *fp = fopen(path, "rb");
-        if (!fp) { manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1; }
+        if (!fp) { manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1; }
 
-        lfm_kv_node_header hdr;
-        if (fread(&hdr, sizeof(hdr), 1, fp) != 1 || hdr.magic != LFM_KV_NODE_MAGIC || hdr.n_attn != (uint32_t)session->n_attn) {
-            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+        xellm_kv_node_header hdr;
+        if (fread(&hdr, sizeof(hdr), 1, fp) != 1 || hdr.magic != XELLM_KV_NODE_MAGIC || hdr.n_attn != (uint32_t)session->n_attn) {
+            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
         }
         uint32_t seg_len = hdr.pos_end - hdr.pos_start;
         if (fseek(fp, (long)((size_t)seg_len * sizeof(int32_t)), SEEK_CUR) != 0) {
-            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
         }
         for (uint32_t p = hdr.pos_start; p < hdr.pos_end; p++) {
             session->prefix_hash[p + 1] = (session->prefix_hash[p] ^ (uint64_t)(tokens[p] + 1)) * FNV_PRIME;
@@ -972,7 +972,7 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
                 uint8_t *kd = (uint8_t *)session->k_cache[a] + (size_t)hdr.pos_start * row_b;
                 uint8_t *vd = (uint8_t *)session->v_cache[a] + (size_t)hdr.pos_start * row_b;
                 if (fread(kd, 1, slice_b, fp) != slice_b || fread(vd, 1, slice_b, fp) != slice_b) {
-                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                 }
             }
         }
@@ -990,14 +990,14 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
                     for (uint32_t q = q0; q < hdr.pos_end; q++) {
                         size_t off = (size_t)(q % (uint32_t)cap_a) * row_b;
                         if (fread(kc + off, 1, row_b, fp) != row_b || fread(vc + off, 1, row_b, fp) != row_b) {
-                            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                         }
                     }
                 }
             }
         } else if (hdr.swa_bytes > 0) {
             if (fseek(fp, (long)hdr.swa_bytes, SEEK_CUR) != 0) {
-                fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
             }
         }
 
@@ -1012,12 +1012,12 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
                 uint8_t *kr = (uint8_t *)session->idx_k_raw[a] + (size_t)hdr.pos_start * hd;
                 uint8_t *kp = (uint8_t *)session->idx_k_pool[a] + (size_t)p0 * hd;
                 if (fread(kr, 1, raw_b, fp) != raw_b || fread(kp, 1, pool_b, fp) != pool_b) {
-                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                 }
             }
         } else if (hdr.qsa_bytes > 0) {
             if (fseek(fp, (long)hdr.qsa_bytes, SEEK_CUR) != 0) {
-                fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
             }
         }
 
@@ -1025,41 +1025,41 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
         if (ci == depth - 1) {
             if (conv_bytes > 0 && hdr.conv_bytes == conv_bytes && session->conv) {
                 if (fread(session->conv, 1, conv_bytes, fp) != conv_bytes) {
-                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                 }
             }
             if (gc_bytes > 0 && hdr.gdn_conv_bytes == gc_bytes && session->gdn_conv) {
                 if (fread(session->gdn_conv, 1, gc_bytes, fp) != gc_bytes) {
-                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                 }
             }
             if (gm_bytes > 0 && hdr.gdn_mat_bytes == gm_bytes && session->gdn) {
                 if (fread(session->gdn, 1, gm_bytes, fp) != gm_bytes) {
-                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                 }
             }
             if (pc_bytes > 0 && hdr.ple_conv_bytes == pc_bytes && session->ple_conv) {
                 if (fread(session->ple_conv, 1, pc_bytes, fp) != pc_bytes) {
-                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                 }
             }
             if (hdr.mtp_h_bytes > 0 && session->mtp_on && session->mtp_pending_h &&
-                hdr.mtp_h_bytes == (size_t)lfm_mtp_h_dim(session->engine->model) * sizeof(float)) {
+                hdr.mtp_h_bytes == (size_t)xellm_mtp_h_dim(session->engine->model) * sizeof(float)) {
                 if (fread(session->mtp_pending_h, 1, hdr.mtp_h_bytes, fp) != hdr.mtp_h_bytes) {
-                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                 }
-                if (hdr.mtp_kv_bytes > 0 && lfm_mtp_is_nextn(session->engine->model)) {
-                    const lfm_mtp *mtp = &session->engine->model->mtp;
+                if (hdr.mtp_kv_bytes > 0 && xellm_mtp_is_nextn(session->engine->model)) {
+                    const xellm_mtp *mtp = &session->engine->model->mtp;
                     int meb = hdr.mtp_kv_eb == 4 ? 4 : 2;
                     size_t m_kvd = (size_t)mtp->kv_head[0] * (size_t)mtp->head_dim[0];
                     size_t expect_kv = 2u * (size_t)hdr.mtp_pos * m_kvd * (size_t)meb;
-                    if (hdr.mtp_pos > 0 && lfm_mtp_reserve_kv(session, hdr.mtp_pos) == 0 &&
+                    if (hdr.mtp_pos > 0 && xellm_mtp_reserve_kv(session, hdr.mtp_pos) == 0 &&
                         session->mtp_kc && session->mtp_vc && session->mtp_kv_eb == meb &&
                         hdr.mtp_kv_bytes == expect_kv) {
                         size_t half_kv = expect_kv / 2u;
                         if (fread(session->mtp_kc, 1, half_kv, fp) != half_kv ||
                             fread(session->mtp_vc, 1, half_kv, fp) != half_kv) {
-                            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                            fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                         }
                         if (hdr.mtp_qsa_bytes > 0 && session->mtp_idx_k_raw && session->mtp_idx_k_pool && c->indexer_kpool > 0) {
                             size_t ihd = (size_t)c->indexer_head_dim * sizeof(float);
@@ -1068,7 +1068,7 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
                             if (hdr.mtp_qsa_bytes == r_b + p_b) {
                                 if (fread(session->mtp_idx_k_raw, 1, r_b, fp) != r_b ||
                                     fread(session->mtp_idx_k_pool, 1, p_b, fp) != p_b) {
-                                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); lfm_session_reset(session); return -1;
+                                    fclose(fp); manifest_free(&manifest); release_lock(lock_fd); xellm_session_reset(session); return -1;
                                 }
                             }
                         }
@@ -1078,7 +1078,7 @@ int lfm_kv_cache_restore(lfm_kv_cache *cache, lfm_session *session,
                         session->mtp_has_pending = 0;
                         session->mtp_pos = 0;
                     }
-                } else if (!lfm_mtp_is_nextn(session->engine->model)) {
+                } else if (!xellm_mtp_is_nextn(session->engine->model)) {
                     session->mtp_has_pending = hdr.mtp_has_pending;
                     session->mtp_pos = hdr.mtp_pos;
                 } else {
@@ -1125,20 +1125,20 @@ static int has_nonfinite_f16(const uint16_t *p, size_t n) {
     return 0;
 }
 
-static int kv_slice_has_nonfinite(const void *data, size_t n_bytes, lfm_kv_fmt fmt) {
+static int kv_slice_has_nonfinite(const void *data, size_t n_bytes, xellm_kv_fmt fmt) {
     if (!data || n_bytes == 0) return 0;
-    if (fmt == LFM_KV_FMT_F32) return has_nonfinite_f32((const float *)data, n_bytes / sizeof(float));
-    if (fmt == LFM_KV_FMT_F16) return has_nonfinite_f16((const uint16_t *)data, n_bytes / sizeof(uint16_t));
+    if (fmt == XELLM_KV_FMT_F32) return has_nonfinite_f32((const float *)data, n_bytes / sizeof(float));
+    if (fmt == XELLM_KV_FMT_F16) return has_nonfinite_f16((const uint16_t *)data, n_bytes / sizeof(uint16_t));
     return 0;
 }
 
-static int session_state_has_nonfinite(const lfm_session *session, uint32_t pos_start, uint32_t pos_end,
+static int session_state_has_nonfinite(const xellm_session *session, uint32_t pos_start, uint32_t pos_end,
                                        size_t conv_bytes, size_t gc_bytes, size_t gm_bytes, size_t pc_bytes,
                                        size_t qsa_bytes, size_t mtp_h_bytes, size_t mtp_kv_bytes,
                                        size_t mtp_qsa_bytes, int mtp_kv_eb) {
-    const lfm_config *c = &session->engine->model->cfg;
+    const xellm_config *c = &session->engine->model->cfg;
     uint32_t seg_len = pos_end - pos_start;
-    lfm_kv_fmt fmt = session->kv_fmt;
+    xellm_kv_fmt fmt = session->kv_fmt;
 
     for (int a = 0; a < session->n_attn; a++) {
         size_t row_b = session->kv_row_bytes_a[a];
@@ -1190,7 +1190,7 @@ static int session_state_has_nonfinite(const lfm_session *session, uint32_t pos_
         return 1;
     if (mtp_kv_bytes > 0) {
         size_t half_kv = mtp_kv_bytes / 2u;
-        lfm_kv_fmt mfmt = (mtp_kv_eb == 4) ? LFM_KV_FMT_F32 : LFM_KV_FMT_F16;
+        xellm_kv_fmt mfmt = (mtp_kv_eb == 4) ? XELLM_KV_FMT_F32 : XELLM_KV_FMT_F16;
         if (kv_slice_has_nonfinite(session->mtp_kc, half_kv, mfmt) ||
             kv_slice_has_nonfinite(session->mtp_vc, half_kv, mfmt))
             return 1;
@@ -1206,17 +1206,17 @@ static int session_state_has_nonfinite(const lfm_session *session, uint32_t pos_
     return 0;
 }
 
-int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const lfm_tok *tok,
+int xellm_kv_cache_save_tok(xellm_kv_cache *cache, const xellm_session *session, const xellm_tok *tok,
                           const int32_t *tokens, int n_tokens) {
     if (!cache || !session || !tokens || n_tokens <= 0) return -1;
     if (n_tokens != session->pos || session->kv_fmt != cache->kv_format) return -1;
 
-    if (session->engine && session->engine->gpu) lfm_gpu_sync(session->engine->gpu);
+    if (session->engine && session->engine->gpu) xellm_gpu_sync(session->engine->gpu);
 
     int lock_fd = acquire_lock(cache);
     if (lock_fd < 0) return -1;
 
-    lfm_kv_manifest manifest;
+    xellm_kv_manifest manifest;
     if (manifest_load(cache, &manifest) != 0) {
         release_lock(lock_fd);
         return -1;
@@ -1243,21 +1243,21 @@ int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const
     uint64_t node_hash = compute_node_hash(cache->model_fingerprint, cache->kv_format,
                                            pos_end, tokens);
 
-    const lfm_config *c = &session->engine->model->cfg;
-    const size_t conv_bytes = lfm_conv_state_bytes(session);
-    const size_t gc_bytes = lfm_gdn_conv_bytes(session);
-    const size_t gm_bytes = lfm_gdn_mat_bytes(session);
-    const size_t pc_bytes = lfm_ple_conv_bytes(session);
+    const xellm_config *c = &session->engine->model->cfg;
+    const size_t conv_bytes = xellm_conv_state_bytes(session);
+    const size_t gc_bytes = xellm_gdn_conv_bytes(session);
+    const size_t gm_bytes = xellm_gdn_mat_bytes(session);
+    const size_t pc_bytes = xellm_ple_conv_bytes(session);
     const size_t swa_bytes = compute_swa_snap_bytes(session, pos_end);
     const size_t global_kv_bytes = compute_global_kv_slice_bytes(session, pos_start, pos_end);
     const size_t qsa_bytes = compute_qsa_slice_bytes(session, pos_start, pos_end);
     const size_t mtp_h_bytes = (session->mtp_on && session->mtp_has_pending && session->mtp_pending_h)
-                                   ? (size_t)lfm_mtp_h_dim(session->engine->model) * sizeof(float) : 0;
+                                   ? (size_t)xellm_mtp_h_dim(session->engine->model) * sizeof(float) : 0;
     size_t mtp_kv_bytes = 0, mtp_qsa_bytes = 0;
     int mtp_kv_eb = session->mtp_kv_eb == 4 ? 4 : 2;
-    if (mtp_h_bytes > 0 && lfm_mtp_is_nextn(session->engine->model) &&
+    if (mtp_h_bytes > 0 && xellm_mtp_is_nextn(session->engine->model) &&
         session->mtp_pos > 0 && session->mtp_kc && session->mtp_vc && session->mtp_pend_n == 0) {
-        const lfm_mtp *mtp = &session->engine->model->mtp;
+        const xellm_mtp *mtp = &session->engine->model->mtp;
         size_t m_kvd = (size_t)mtp->kv_head[0] * (size_t)mtp->head_dim[0];
         mtp_kv_bytes = 2u * (size_t)session->mtp_pos * m_kvd * (size_t)mtp_kv_eb;
         if (session->mtp_idx_k_raw && session->mtp_idx_k_pool && c->indexer_kpool > 0) {
@@ -1275,11 +1275,11 @@ int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const
         return -1;
     }
 
-    lfm_kv_node_header hdr = {
-        .magic = LFM_KV_NODE_MAGIC,
-        .version = LFM_KV_CACHE_VERSION,
+    xellm_kv_node_header hdr = {
+        .magic = XELLM_KV_NODE_MAGIC,
+        .version = XELLM_KV_CACHE_VERSION,
         .kv_format = (uint32_t)cache->kv_format,
-        .kv_code_hash = (uint64_t)LFMX_KV_CODE_HASH,
+        .kv_code_hash = (uint64_t)XELLM_KV_CODE_HASH,
         .model_fingerprint = cache->model_fingerprint,
         .parent_hash = parent_hash,
         .node_hash = node_hash,
@@ -1406,12 +1406,12 @@ int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const
     } else {
         if (manifest.count == manifest.capacity) {
             uint32_t ncap = manifest.capacity ? manifest.capacity * 2u : 64u;
-            lfm_kv_index_entry *ne = realloc(manifest.entries, (size_t)ncap * sizeof(lfm_kv_index_entry));
+            xellm_kv_index_entry *ne = realloc(manifest.entries, (size_t)ncap * sizeof(xellm_kv_index_entry));
             if (!ne) { manifest_free(&manifest); release_lock(lock_fd); return -1; }
             manifest.entries = ne;
             manifest.capacity = ncap;
         }
-        lfm_kv_index_entry ent;
+        xellm_kv_index_entry ent;
         memset(&ent, 0, sizeof(ent));
         ent.node_hash = node_hash;
         ent.parent_hash = parent_hash;
@@ -1430,7 +1430,7 @@ int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const
 
     /* Radix-trim any longer sibling under parent_hash that starts with tokens[pos_start..pos_end) */
     for (uint32_t i = 0; i < manifest.count; i++) {
-        const lfm_kv_index_entry *sib = &manifest.entries[i];
+        const xellm_kv_index_entry *sib = &manifest.entries[i];
         if (sib->node_hash == node_hash ||
             sib->model_fingerprint != cache->model_fingerprint ||
             sib->kv_format != (uint32_t)cache->kv_format ||
@@ -1450,19 +1450,19 @@ int lfm_kv_cache_save_tok(lfm_kv_cache *cache, const lfm_session *session, const
     return rc;
 }
 
-int lfm_kv_cache_save(lfm_kv_cache *cache, const lfm_session *session,
+int xellm_kv_cache_save(xellm_kv_cache *cache, const xellm_session *session,
                       const int32_t *tokens, int n_tokens) {
-    return lfm_kv_cache_save_tok(cache, session, NULL, tokens, n_tokens);
+    return xellm_kv_cache_save_tok(cache, session, NULL, tokens, n_tokens);
 }
 
-static lfm_kv_cache *kv_cache_open_dir_only(const char *dir_override) {
+static xellm_kv_cache *kv_cache_open_dir_only(const char *dir_override) {
     char dir_buf[4096];
     const char *dir = dir_override;
     if (!dir || !*dir) {
-        if (lfm_kv_cache_default_dir(dir_buf, sizeof(dir_buf)) != 0) return NULL;
+        if (xellm_kv_cache_default_dir(dir_buf, sizeof(dir_buf)) != 0) return NULL;
         dir = dir_buf;
     }
-    lfm_kv_cache *cache = calloc(1, sizeof(*cache));
+    xellm_kv_cache *cache = calloc(1, sizeof(*cache));
     if (!cache) return NULL;
     size_t dlen = strlen(dir);
     cache->root_dir   = malloc(dlen + 1);
@@ -1470,7 +1470,7 @@ static lfm_kv_cache *kv_cache_open_dir_only(const char *dir_override) {
     cache->index_path = malloc(dlen + 32);
     cache->lock_path  = malloc(dlen + 32);
     if (!cache->root_dir || !cache->nodes_dir || !cache->index_path || !cache->lock_path) {
-        lfm_kv_cache_close(cache);
+        xellm_kv_cache_close(cache);
         return NULL;
     }
     memcpy(cache->root_dir, dir, dlen + 1);
@@ -1480,24 +1480,24 @@ static lfm_kv_cache *kv_cache_open_dir_only(const char *dir_override) {
     return cache;
 }
 
-int lfm_kv_cache_list(const char *dir_override, lfm_kv_cache_entry_info **entries_out,
+int xellm_kv_cache_list(const char *dir_override, xellm_kv_cache_entry_info **entries_out,
                       uint32_t *count_out, uint64_t *total_bytes_out) {
     if (entries_out) *entries_out = NULL;
     if (count_out) *count_out = 0;
     if (total_bytes_out) *total_bytes_out = 0;
-    lfm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
+    xellm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
     if (!cache) return -1;
     struct stat st;
     if (stat(cache->root_dir, &st) != 0) {
-        lfm_kv_cache_close(cache);
+        xellm_kv_cache_close(cache);
         return 0; /* non-existent dir simply means empty cache */
     }
     int lock_fd = acquire_lock(cache);
-    if (lock_fd < 0) { lfm_kv_cache_close(cache); return 0; }
-    lfm_kv_manifest manifest;
+    if (lock_fd < 0) { xellm_kv_cache_close(cache); return 0; }
+    xellm_kv_manifest manifest;
     int rc = manifest_load(cache, &manifest);
     release_lock(lock_fd);
-    lfm_kv_cache_close(cache);
+    xellm_kv_cache_close(cache);
     if (rc != 0) return -1;
     if (entries_out) {
         *entries_out = manifest.entries;
@@ -1509,19 +1509,19 @@ int lfm_kv_cache_list(const char *dir_override, lfm_kv_cache_entry_info **entrie
     return 0;
 }
 
-int lfm_kv_cache_clear(const char *dir_override, uint32_t *removed_nodes_out,
+int xellm_kv_cache_clear(const char *dir_override, uint32_t *removed_nodes_out,
                        uint64_t *freed_bytes_out) {
     if (removed_nodes_out) *removed_nodes_out = 0;
     if (freed_bytes_out) *freed_bytes_out = 0;
-    lfm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
+    xellm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
     if (!cache) return -1;
     struct stat st;
     if (stat(cache->root_dir, &st) != 0) {
-        lfm_kv_cache_close(cache);
+        xellm_kv_cache_close(cache);
         return 0;
     }
     int lock_fd = acquire_lock(cache);
-    if (lock_fd < 0) { lfm_kv_cache_close(cache); return -1; }
+    if (lock_fd < 0) { xellm_kv_cache_close(cache); return -1; }
     uint32_t removed = 0;
     uint64_t freed = 0;
     DIR *dp = opendir(cache->nodes_dir);
@@ -1538,21 +1538,21 @@ int lfm_kv_cache_clear(const char *dir_override, uint32_t *removed_nodes_out,
         }
         closedir(dp);
     }
-    lfm_kv_manifest empty;
+    xellm_kv_manifest empty;
     memset(&empty, 0, sizeof(empty));
     int rc = manifest_save_atomic(cache, &empty);
     release_lock(lock_fd);
-    lfm_kv_cache_close(cache);
+    xellm_kv_cache_close(cache);
     if (removed_nodes_out) *removed_nodes_out = removed;
     if (freed_bytes_out) *freed_bytes_out = freed;
     return rc;
 }
 
-int lfm_kv_cache_stats(lfm_kv_cache *cache, uint32_t *n_nodes_out, uint64_t *total_bytes_out) {
+int xellm_kv_cache_stats(xellm_kv_cache *cache, uint32_t *n_nodes_out, uint64_t *total_bytes_out) {
     if (!cache) return -1;
     int lock_fd = acquire_lock(cache);
     if (lock_fd < 0) return -1;
-    lfm_kv_manifest manifest;
+    xellm_kv_manifest manifest;
     if (manifest_load(cache, &manifest) != 0) {
         release_lock(lock_fd);
         return -1;

@@ -4,17 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline lfm_kv_fmt fwd_kv_fmt(const lfm_fwd_ctx *f) {
+static inline xellm_kv_fmt fwd_kv_fmt(const xellm_fwd_ctx *f) {
     return f->kv_override_fmt_set ? f->kv_override_fmt : f->session->kv_fmt;
 }
-static inline int fwd_kv_eb(lfm_kv_fmt fmt) {
-    return (fmt == LFM_KV_FMT_F32) ? 4 : (fmt == LFM_KV_FMT_F16 ? 2 : 1);
+static inline int fwd_kv_eb(xellm_kv_fmt fmt) {
+    return (fmt == XELLM_KV_FMT_F32) ? 4 : (fmt == XELLM_KV_FMT_F16 ? 2 : 1);
 }
 
 /* ---------- attention ---------- */
-static void job_qk(lfm_fwd_ctx *f, int t) {
-    const lfm_config *c = f->cfg; const lfm_layer *L = f->layer_w;
-    const int H = c->n_head, KV = lfm_layer_kv_head(c, f->layer), D = lfm_layer_head_dim(c, f->layer), p = f->pos0 + t;
+static void job_qk(xellm_fwd_ctx *f, int t) {
+    const xellm_config *c = f->cfg; const xellm_layer *L = f->layer_w;
+    const int H = c->n_head, KV = xellm_layer_kv_head(c, f->layer), D = xellm_layer_head_dim(c, f->layer), p = f->pos0 + t;
     const int rd = c->window[f->layer] ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : D) : (c->rope_dim > 0 ? c->rope_dim : D);
     const int r2 = rd / 2;
     float *q = (float *)f->src + (size_t)t * H * D;
@@ -31,22 +31,22 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         vc_buf = f->vc_override ? (void *)f->vc_override : f->session->v_cache[a];
         slot = win ? (p % cap_a) : p;
         /* Write V to vc BEFORE mutating k in-place (supports k_eq_v where v == k). */
-        const lfm_kv_fmt kv_fmt = fwd_kv_fmt(f);
+        const xellm_kv_fmt kv_fmt = fwd_kv_fmt(f);
         const int kv_eb = fwd_kv_eb(kv_fmt);
-        if (kv_fmt == LFM_KV_FMT_TQ4) {
-            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+        if (kv_fmt == XELLM_KV_FMT_TQ4) {
+            const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
             uint8_t *vd = (uint8_t *)vc_buf + (size_t)slot * KV * hb;
-            float vn_buf[LFM_MAX_HEAD_DIM];
+            float vn_buf[XELLM_MAX_HEAD_DIM];
             for (int kvh = 0; kvh < KV; kvh++) {
                 const float *vp = v + (size_t)kvh * D;
                 if (c->v_norm) {
                     rmsnorm(vp, NULL, vn_buf, D, c->eps);
                     vp = vn_buf;
                 }
-                lfm_tq4_pack_head(vp, vd + (size_t)kvh * hb, f->layer, kvh, D);
+                xellm_tq4_pack_head(vp, vd + (size_t)kvh * hb, f->layer, kvh, D);
             }
         } else if (c->v_norm) {
-            float vn_buf[LFM_MAX_HEAD_DIM];
+            float vn_buf[XELLM_MAX_HEAD_DIM];
             if (kv_eb == 2) {
                 uint16_t *vd = (uint16_t *)vc_buf + (size_t)slot * kvd;
                 for (int kvh = 0; kvh < KV; kvh++) {
@@ -72,7 +72,7 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
     }
 
     const double *ifreq = f->ifreq_override ? f->ifreq_override : (c->window[f->layer] ? f->engine->inv_freq_swa : f->engine->inv_freq);
-    float cs[LFM_MAX_HEAD_DIM / 2], sn[LFM_MAX_HEAD_DIM / 2];
+    float cs[XELLM_MAX_HEAD_DIM / 2], sn[XELLM_MAX_HEAD_DIM / 2];
     int rope_base = p, image_row = 0, image_col = 0;
     if (f->session && f->session->image_width && p >= f->session->image_start) {
         const int start = f->session->image_start, width = f->session->image_width, height = f->session->image_height;
@@ -114,13 +114,13 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         }
     }
     if (!f->kv_readonly) {
-        const lfm_kv_fmt kv_fmt = fwd_kv_fmt(f);
+        const xellm_kv_fmt kv_fmt = fwd_kv_fmt(f);
         const int kv_eb = fwd_kv_eb(kv_fmt);
-        if (kv_fmt == LFM_KV_FMT_TQ4) {
-            const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+        if (kv_fmt == XELLM_KV_FMT_TQ4) {
+            const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
             uint8_t *kd = (uint8_t *)kc_buf + (size_t)slot * KV * hb;
             for (int kvh = 0; kvh < KV; kvh++)
-                lfm_tq4_pack_head(k + (size_t)kvh * D, kd + (size_t)kvh * hb, f->layer, kvh, D);
+                xellm_tq4_pack_head(k + (size_t)kvh * D, kd + (size_t)kvh * hb, f->layer, kvh, D);
         } else if (kv_eb == 2) {
             uint16_t *kd = (uint16_t *)kc_buf + (size_t)slot * kvd;
             size_t i = 0;
@@ -134,7 +134,7 @@ static void job_qk(lfm_fwd_ctx *f, int t) {
         }
     }
 }
-void ops_qk_prep(lfm_fwd_ctx *f, float *q, float *k, const float *v) {
+void ops_qk_prep(xellm_fwd_ctx *f, float *q, float *k, const float *v) {
     f->src = q; f->dst = k; f->src2 = v;
     run_tokens(f, job_qk);
 }
@@ -174,11 +174,11 @@ static inline float exp_fast1(float x) {
 }
 
 /* Computes 256-key L1-tiled FlashAttention-2 chunk [kp_lo, kp_hi) for bt tokens (1..ATTN_BT) and nh heads (1..4). */
-static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
+static void attn_chunk_tile(const xellm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                             int tb, int bt, int kp_lo, int kp_hi, const float *q_all, float scale,
-                            float m_out[][4], float l_out[][4], float acc_out[][4][LFM_MAX_HEAD_DIM], int has_out[]) {
-    const lfm_kv_fmt kv_fmt = fwd_kv_fmt(f);
-    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = fwd_kv_eb(kv_fmt);
+                            float m_out[][4], float l_out[][4], float acc_out[][4][XELLM_MAX_HEAD_DIM], int has_out[]) {
+    const xellm_kv_fmt kv_fmt = fwd_kv_fmt(f);
+    const int H = f->cfg->n_head, KV = xellm_layer_kv_head(f->cfg, f->layer), D = xellm_layer_head_dim(f->cfg, f->layer), kv_eb = fwd_kv_eb(kv_fmt);
     const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
     const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
     const int clen = kp_hi - kp_lo;
@@ -196,19 +196,19 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
     }
 
     /* 1. Q @ K^T -> sc[u][r][0..clen-1], reading & unpacking each K row once across all bt * nh queries */
-    _Alignas(32) float sc[ATTN_BT][4][LFM_KV_CHUNK];
-    float kf_buf[LFM_MAX_HEAD_DIM];
+    _Alignas(32) float sc[ATTN_BT][4][XELLM_KV_CHUNK];
+    float kf_buf[XELLM_MAX_HEAD_DIM];
     const __m128 vscale = _mm_set1_ps(scale);
 
     int i = 0;
-    if (kv_fmt == LFM_KV_FMT_TQ4) {
-        const size_t hb = LFM_TQ4_HEAD_BYTES(D);
-        float q_had[ATTN_BT][4][LFM_MAX_HEAD_DIM];
+    if (kv_fmt == XELLM_KV_FMT_TQ4) {
+        const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
+        float q_had[ATTN_BT][4][XELLM_MAX_HEAD_DIM];
         for (int u = 0; u < bt; u++) {
             if (!has_out[u]) continue;
             for (int r = 0; r < nh; r++) {
                 memcpy(q_had[u][r], qp[u][r], sizeof(float) * (size_t)D);
-                lfm_tq4_transform_q(q_had[u][r], f->layer, kvh, D);
+                xellm_tq4_transform_q(q_had[u][r], f->layer, kvh, D);
             }
         }
         for (int k = 0; k < clen; k++) {
@@ -217,7 +217,7 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
             for (int u = 0; u < bt; u++) {
                 if (k >= vlen[u]) continue;
                 float tmp[4] = {0, 0, 0, 0};
-                lfm_tq4_dot_k_1q(q_had[u][0], q_had[u][1], q_had[u][2], q_had[u][3], nh, kp_tq4, D, scale, tmp);
+                xellm_tq4_dot_k_1q(q_had[u][0], q_had[u][1], q_had[u][2], q_had[u][3], nh, kp_tq4, D, scale, tmp);
                 for (int r = 0; r < nh; r++) sc[u][r][k] = tmp[r];
             }
         }
@@ -353,8 +353,8 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
     }
 
     /* 3. Register-resident P @ V */
-    if (kv_fmt == LFM_KV_FMT_TQ4) {
-        const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+    if (kv_fmt == XELLM_KV_FMT_TQ4) {
+        const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
         for (int u = 0; u < bt; u++)
             if (has_out[u])
                 for (int r = 0; r < nh; r++)
@@ -365,17 +365,17 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
             for (int u = 0; u < bt; u++) {
                 if (k >= vlen[u]) continue;
                 for (int r = 0; r < nh; r++)
-                    lfm_tq4_accum_v(vp_tq4, sc[u][r][k], acc_out[u][r], D);
+                    xellm_tq4_accum_v(vp_tq4, sc[u][r][k], acc_out[u][r], D);
             }
         }
         for (int u = 0; u < bt; u++)
             if (has_out[u])
                 for (int r = 0; r < nh; r++)
-                    lfm_tq4_untransform_o(acc_out[u][r], f->layer, kvh, D);
+                    xellm_tq4_untransform_o(acc_out[u][r], f->layer, kvh, D);
         return;
     }
 #if defined(__AVX2__)
-    float vf_tile[64][LFM_MAX_HEAD_DIM];
+    float vf_tile[64][XELLM_MAX_HEAD_DIM];
     for (int u = 0; u < bt; u++)
         if (has_out[u])
             for (int r = 0; r < nh; r++)
@@ -453,7 +453,7 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
         }
     }
 #else
-    float vf_buf[LFM_MAX_HEAD_DIM];
+    float vf_buf[XELLM_MAX_HEAD_DIM];
     for (int u = 0; u < bt; u++)
         if (has_out[u])
             for (int r = 0; r < nh; r++)
@@ -473,8 +473,8 @@ static void attn_chunk_tile(const lfm_fwd_ctx *f, int a, int win, int cap_a, int
 #endif
 }
 
-static inline void attn_merge_4h(int nh, int D, float *m_tot, float *l_tot, float acc_tot[][LFM_MAX_HEAD_DIM],
-                                 const float *m_c, const float *l_c, float acc_c[][LFM_MAX_HEAD_DIM], int *init) {
+static inline void attn_merge_4h(int nh, int D, float *m_tot, float *l_tot, float acc_tot[][XELLM_MAX_HEAD_DIM],
+                                 const float *m_c, const float *l_c, float acc_c[][XELLM_MAX_HEAD_DIM], int *init) {
     if (!*init) {
         *init = 1;
         for (int r = 0; r < nh; r++) {
@@ -501,7 +501,7 @@ static inline void attn_merge_4h(int nh, int D, float *m_tot, float *l_tot, floa
 }
 
 static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const float *gate, int ld_gate,
-                                     const float *l_tot, float acc_tot[][LFM_MAX_HEAD_DIM], float *out) {
+                                     const float *l_tot, float acc_tot[][XELLM_MAX_HEAD_DIM], float *out) {
     const int elem_gate = (gate && ld_gate > H);
     for (int r = 0; r < nh; r++) {
         float *o = out + ((size_t)t * H + h0 + r) * D;
@@ -525,17 +525,17 @@ static inline void attn_write_out_4h(int H, int D, int t, int h0, int nh, const 
 }
 
 typedef struct {
-    lfm_fwd_ctx *fwd; const float *query, *gate; float *out;
+    xellm_fwd_ctx *fwd; const float *query, *gate; float *out;
     int attn_idx, win, cap_a, gpk, n_groups, n_chunks, n_tb, ld_gate, kv_start, chunk_sz;
     float scale;
 } attn_job_ctx;
 
 /* Single-token (bt == 1) 256-key FlashAttention-2 chunk: 4 KiB stack (no vf_tile[64][512]). */
-static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
+static void attn_chunk_tile_tg1(const xellm_fwd_ctx *f, int a, int win, int cap_a, int kvh, int h0, int nh,
                                 int kp_lo, int kp_hi, const float *q_all, float scale,
-                                float m_out[4], float l_out[4], float acc_out[4][LFM_MAX_HEAD_DIM], int *has_out) {
-    const lfm_kv_fmt kv_fmt = fwd_kv_fmt(f);
-    const int KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), kv_eb = fwd_kv_eb(kv_fmt);
+                                float m_out[4], float l_out[4], float acc_out[4][XELLM_MAX_HEAD_DIM], int *has_out) {
+    const xellm_kv_fmt kv_fmt = fwd_kv_fmt(f);
+    const int KV = xellm_layer_kv_head(f->cfg, f->layer), D = xellm_layer_head_dim(f->cfg, f->layer), kv_eb = fwd_kv_eb(kv_fmt);
     const void *kc = f->kc_override ? f->kc_override : f->session->k_cache[a];
     const void *vc = f->vc_override ? f->vc_override : f->session->v_cache[a];
     const int clen = kp_hi - kp_lo;
@@ -551,14 +551,14 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
         qp[r] = q_all + (size_t)(h0 + hr) * D;
     }
 
-    _Alignas(32) float sc[4][LFM_KV_CHUNK];
+    _Alignas(32) float sc[4][XELLM_KV_CHUNK];
     int i = 0;
-    if (kv_fmt == LFM_KV_FMT_TQ4) {
-        const size_t hb = LFM_TQ4_HEAD_BYTES(D);
-        float q_had[4][LFM_MAX_HEAD_DIM];
+    if (kv_fmt == XELLM_KV_FMT_TQ4) {
+        const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
+        float q_had[4][XELLM_MAX_HEAD_DIM];
         for (int r = 0; r < nh; r++) {
             memcpy(q_had[r], qp[r], sizeof(float) * (size_t)D);
-            lfm_tq4_transform_q(q_had[r], f->layer, kvh, D);
+            xellm_tq4_transform_q(q_had[r], f->layer, kvh, D);
         }
         for (; i + 2 <= vl; i += 2) {
             const int kp0 = kp_lo + i, slot0 = win ? (kp0 % cap_a) : kp0;
@@ -566,14 +566,14 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
             const uint8_t *k0_ptr = (const uint8_t *)kc + ((size_t)slot0 * KV + kvh) * hb;
             const uint8_t *k1_ptr = (const uint8_t *)kc + ((size_t)slot1 * KV + kvh) * hb;
             float t0[4] = {0, 0, 0, 0}, t1[4] = {0, 0, 0, 0};
-            lfm_tq4_dot_k_4q(q_had[0], q_had[1], q_had[2], q_had[3], nh, k0_ptr, k1_ptr, D, scale, t0, t1);
+            xellm_tq4_dot_k_4q(q_had[0], q_had[1], q_had[2], q_had[3], nh, k0_ptr, k1_ptr, D, scale, t0, t1);
             for (int r = 0; r < nh; r++) { sc[r][i] = t0[r]; sc[r][i + 1] = t1[r]; }
         }
         if (i < vl) {
             const int kp = kp_lo + i, slot = win ? (kp % cap_a) : kp;
             const uint8_t *k_ptr = (const uint8_t *)kc + ((size_t)slot * KV + kvh) * hb;
             float t[4] = {0, 0, 0, 0};
-            lfm_tq4_dot_k_1q(q_had[0], q_had[1], q_had[2], q_had[3], nh, k_ptr, D, scale, t);
+            xellm_tq4_dot_k_1q(q_had[0], q_had[1], q_had[2], q_had[3], nh, k_ptr, D, scale, t);
             for (int r = 0; r < nh; r++) sc[r][i] = t[r];
             i++;
         }
@@ -636,7 +636,7 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
     for (; i < vl; i++) {
         const int kp = kp_lo + i, slot = win ? (kp % cap_a) : kp;
         const size_t off = ((size_t)slot * KV + kvh) * D;
-        float kf_buf[LFM_MAX_HEAD_DIM];
+        float kf_buf[XELLM_MAX_HEAD_DIM];
         const float *kf;
         if (kv_eb == 4) kf = (const float *)kc + off;
         else { unpack_kv_f32(kc, off, D, kv_eb, kf_buf); kf = kf_buf; }
@@ -690,16 +690,16 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
     }
 
     for (int r = 0; r < nh; r++) memset(acc_out[r], 0, sizeof(float) * (size_t)D);
-    if (kv_fmt == LFM_KV_FMT_TQ4) {
-        const size_t hb = LFM_TQ4_HEAD_BYTES(D);
+    if (kv_fmt == XELLM_KV_FMT_TQ4) {
+        const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
         for (int k = 0; k < vl; k++) {
             const int kp = kp_lo + k, slot = win ? (kp % cap_a) : kp;
             const uint8_t *vp = (const uint8_t *)vc + ((size_t)slot * KV + kvh) * hb;
             for (int r = 0; r < nh; r++)
-                lfm_tq4_accum_v(vp, sc[r][k], acc_out[r], D);
+                xellm_tq4_accum_v(vp, sc[r][k], acc_out[r], D);
         }
         for (int r = 0; r < nh; r++)
-            lfm_tq4_untransform_o(acc_out[r], f->layer, kvh, D);
+            xellm_tq4_untransform_o(acc_out[r], f->layer, kvh, D);
         return;
     }
 #if defined(__AVX2__) && defined(__F16C__)
@@ -729,7 +729,7 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
     for (int k = 0; k < vl; k++) {
         const int kp = kp_lo + k, slot = win ? (kp % cap_a) : kp;
         const size_t off = ((size_t)slot * KV + kvh) * D;
-        float vf_buf[LFM_MAX_HEAD_DIM];
+        float vf_buf[XELLM_MAX_HEAD_DIM];
         const float *vp;
         if (kv_eb == 4) vp = (const float *)vc + off;
         else { unpack_kv_f32(vc, off, D, kv_eb, vf_buf); vp = vf_buf; }
@@ -744,8 +744,8 @@ static void attn_chunk_tile_tg1(const lfm_fwd_ctx *f, int a, int win, int cap_a,
 /* Mode 1: TG long-context Flash-Decoding across (hg, chunk) on all fast cores */
 static void attn_tg_decode_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd;
-    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
+    attn_job_ctx *j = c; xellm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = xellm_layer_kv_head(f->cfg, f->layer), D = xellm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
     const int stride_p = D + 2, total = j->n_groups * j->n_chunks;
     int lo, hi;
@@ -757,7 +757,7 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
             const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
             const int kp_lo = j->kv_start + ch * j->chunk_sz;
             const int kp_hi = kp_lo + j->chunk_sz < kv_end ? kp_lo + j->chunk_sz : kv_end;
-            float mc[4], lc[4], acc_c[4][LFM_MAX_HEAD_DIM]; int has = 0;
+            float mc[4], lc[4], acc_c[4][XELLM_MAX_HEAD_DIM]; int has = 0;
             attn_chunk_tile_tg1(f, j->attn_idx, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->query, j->scale, mc, lc, acc_c, &has);
             for (int r = 0; r < nh; r++) {
                 float *dst = f->session->attn_part + ((size_t)ch * H + h0 + r) * stride_p;
@@ -771,8 +771,8 @@ static void attn_tg_decode_job(void *c, int tid, int nth) {
 /* Mode 2: PP global attention tiled across [ATTN_BT tokens x 4 GQA heads] per KV pass */
 static void attn_pp_global_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd;
-    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV, n = f->n_tok;
+    attn_job_ctx *j = c; xellm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = xellm_layer_kv_head(f->cfg, f->layer), D = xellm_layer_head_dim(f->cfg, f->layer), grp = H / KV, n = f->n_tok;
     const int total = j->n_tb * j->n_groups;
     int lo, hi;
     while (pool_next(f->engine->pool, total, 1, &lo, &hi)) {
@@ -783,13 +783,13 @@ static void attn_pp_global_job(void *c, int tid, int nth) {
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
             const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
             const int p_max = f->pos0 + tb + bt - 1;
-            const int nch = (p_max + 1 + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
-            float m_tot[ATTN_BT][4], l_tot[ATTN_BT][4], acc_tot[ATTN_BT][4][LFM_MAX_HEAD_DIM];
-            float m_c[ATTN_BT][4], l_c[ATTN_BT][4], acc_c[ATTN_BT][4][LFM_MAX_HEAD_DIM];
+            const int nch = (p_max + 1 + XELLM_KV_CHUNK - 1) / XELLM_KV_CHUNK;
+            float m_tot[ATTN_BT][4], l_tot[ATTN_BT][4], acc_tot[ATTN_BT][4][XELLM_MAX_HEAD_DIM];
+            float m_c[ATTN_BT][4], l_c[ATTN_BT][4], acc_c[ATTN_BT][4][XELLM_MAX_HEAD_DIM];
             int init[ATTN_BT] = { 0 }, has[ATTN_BT];
             for (int ch = 0; ch < nch; ch++) {
-                const int kp_lo = ch * LFM_KV_CHUNK;
-                const int kp_hi = kp_lo + LFM_KV_CHUNK < p_max + 1 ? kp_lo + LFM_KV_CHUNK : p_max + 1;
+                const int kp_lo = ch * XELLM_KV_CHUNK;
+                const int kp_hi = kp_lo + XELLM_KV_CHUNK < p_max + 1 ? kp_lo + XELLM_KV_CHUNK : p_max + 1;
                 attn_chunk_tile(f, j->attn_idx, 0, j->cap_a, kvh, h0, nh, tb, bt, kp_lo, kp_hi, j->query, j->scale, m_c, l_c, acc_c, has);
                 for (int u = 0; u < bt; u++)
                     if (has[u]) attn_merge_4h(nh, D, m_tot[u], l_tot[u], acc_tot[u], m_c[u], l_c[u], acc_c[u], &init[u]);
@@ -803,8 +803,8 @@ static void attn_pp_global_job(void *c, int tid, int nth) {
 /* Mode 3: SWA layers (all n) & short global TG (n == 1, n_chunks == 1), ordered hg-outer for L1/L2 reuse */
 static void attn_local_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd;
-    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV, n = f->n_tok;
+    attn_job_ctx *j = c; xellm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = xellm_layer_kv_head(f->cfg, f->layer), D = xellm_layer_head_dim(f->cfg, f->layer), grp = H / KV, n = f->n_tok;
     const int total = j->n_groups * n, grain = n > 1 ? 8 : 1;
     int lo, hi;
     while (pool_next(f->engine->pool, total, grain, &lo, &hi)) {
@@ -815,24 +815,24 @@ static void attn_local_job(void *c, int tid, int nth) {
             const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
             const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + t + 1);
             const int start = (j->win && kv_end > j->win) ? kv_end - j->win : 0;
-            const int len = kv_end - start, nch = (len + LFM_KV_CHUNK - 1) / LFM_KV_CHUNK;
-            float m_tot[4], l_tot[4], acc_tot[4][LFM_MAX_HEAD_DIM];
+            const int len = kv_end - start, nch = (len + XELLM_KV_CHUNK - 1) / XELLM_KV_CHUNK;
+            float m_tot[4], l_tot[4], acc_tot[4][XELLM_MAX_HEAD_DIM];
             int init = 0;
             if (n == 1) {
-                float mc[4], lc[4], acc_c[4][LFM_MAX_HEAD_DIM];
+                float mc[4], lc[4], acc_c[4][XELLM_MAX_HEAD_DIM];
                 int has = 0;
                 for (int ch = 0; ch < nch; ch++) {
-                    const int kp_lo = start + ch * LFM_KV_CHUNK;
-                    const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
+                    const int kp_lo = start + ch * XELLM_KV_CHUNK;
+                    const int kp_hi = kp_lo + XELLM_KV_CHUNK < kv_end ? kp_lo + XELLM_KV_CHUNK : kv_end;
                     attn_chunk_tile_tg1(f, j->attn_idx, j->win, j->cap_a, kvh, h0, nh, kp_lo, kp_hi, j->query, j->scale, mc, lc, acc_c, &has);
                     if (has) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, mc, lc, acc_c, &init);
                 }
             } else {
-                float m_c[1][4], l_c[1][4], acc_c[1][4][LFM_MAX_HEAD_DIM];
+                float m_c[1][4], l_c[1][4], acc_c[1][4][XELLM_MAX_HEAD_DIM];
                 int has[1];
                 for (int ch = 0; ch < nch; ch++) {
-                    const int kp_lo = start + ch * LFM_KV_CHUNK;
-                    const int kp_hi = kp_lo + LFM_KV_CHUNK < kv_end ? kp_lo + LFM_KV_CHUNK : kv_end;
+                    const int kp_lo = start + ch * XELLM_KV_CHUNK;
+                    const int kp_hi = kp_lo + XELLM_KV_CHUNK < kv_end ? kp_lo + XELLM_KV_CHUNK : kv_end;
                     attn_chunk_tile(f, j->attn_idx, j->win, j->cap_a, kvh, h0, nh, t, 1, kp_lo, kp_hi, j->query, j->scale, m_c, l_c, acc_c, has);
                     if (has[0]) attn_merge_4h(nh, D, m_tot, l_tot, acc_tot, m_c[0], l_c[0], acc_c[0], &init);
                 }
@@ -844,15 +844,15 @@ static void attn_local_job(void *c, int tid, int nth) {
 
 static void attn_tg_reduce_job(void *c, int tid, int nth) {
     (void)tid; (void)nth;
-    attn_job_ctx *j = c; lfm_fwd_ctx *f = j->fwd;
-    const int H = f->cfg->n_head, KV = lfm_layer_kv_head(f->cfg, f->layer), D = lfm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
+    attn_job_ctx *j = c; xellm_fwd_ctx *f = j->fwd;
+    const int H = f->cfg->n_head, KV = xellm_layer_kv_head(f->cfg, f->layer), D = xellm_layer_head_dim(f->cfg, f->layer), grp = H / KV;
     const int stride_p = D + 2;
     int lo, hi;
     while (pool_next(f->engine->pool, j->n_groups, 1, &lo, &hi)) {
         for (int hg = lo; hg < hi; hg++) {
             const int kvh = hg / j->gpk, g0 = (hg % j->gpk) * 4;
             const int h0 = kvh * grp + g0, nh = grp - g0 < 4 ? grp - g0 : 4;
-            float m_tot[4], l_tot[4], acc_tot[4][LFM_MAX_HEAD_DIM], m_c[4], l_c[4], acc_c[4][LFM_MAX_HEAD_DIM];
+            float m_tot[4], l_tot[4], acc_tot[4][XELLM_MAX_HEAD_DIM], m_c[4], l_c[4], acc_c[4][XELLM_MAX_HEAD_DIM];
             int init = 0;
             for (int ch = 0; ch < j->n_chunks; ch++) {
                 for (int r = 0; r < nh; r++) {
@@ -867,26 +867,26 @@ static void attn_tg_reduce_job(void *c, int tid, int nth) {
     }
 }
 
-void ops_attention_ex(lfm_fwd_ctx *f, const float *q, const float *gate, int ld_gate, float *out) {
-    const lfm_config *cf = f->cfg;
-    const int H = cf->n_head, KV = lfm_layer_kv_head(cf, f->layer), D = lfm_layer_head_dim(cf, f->layer), grp = H / KV;
+void ops_attention_ex(xellm_fwd_ctx *f, const float *q, const float *gate, int ld_gate, float *out) {
+    const xellm_config *cf = f->cfg;
+    const int H = cf->n_head, KV = xellm_layer_kv_head(cf, f->layer), D = xellm_layer_head_dim(cf, f->layer), grp = H / KV;
     const int a = f->kc_override ? 0 : f->session->attn_idx[f->layer], win = cf->window[f->layer];
     const int cap_a = f->kc_override ? f->kv_cap_override : f->session->cap_a[a];
     const int gpk = (grp + 3) / 4, NG = KV * gpk;
     const float scale = cf->attn_scale > 0.0f ? cf->attn_scale : 1.0f / sqrtf((float)D);
     const int kv_end = f->kv_limit > 0 ? f->kv_limit : (f->pos0 + 1);
     const int kv_start = (win && kv_end > win) ? kv_end - win : 0;
-    attn_job_ctx j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, LFM_KV_CHUNK, scale };
+    attn_job_ctx j = { f, q, gate, out, a, win, cap_a, gpk, NG, 0, 0, ld_gate, kv_start, XELLM_KV_CHUNK, scale };
     if (f->kv_limit > 0 && kv_end <= 0) {
         memset(out, 0, sizeof(float) * (size_t)f->n_tok * H * D);
         return;
     }
     if (f->n_tok == 1) {
         const int kv_len = kv_end - kv_start;
-        int chunk_sz = (NG < pool_size(f->engine->pool) && D >= 256) ? LFM_KV_MIN_CHUNK : LFM_KV_CHUNK;
+        int chunk_sz = (NG < pool_size(f->engine->pool) && D >= 256) ? XELLM_KV_MIN_CHUNK : XELLM_KV_CHUNK;
         int nch = (kv_len + chunk_sz - 1) / chunk_sz;
         if (nch > f->session->max_chunks) {
-            chunk_sz = LFM_KV_CHUNK;
+            chunk_sz = XELLM_KV_CHUNK;
             nch = (kv_len + chunk_sz - 1) / chunk_sz;
         }
         j.chunk_sz = chunk_sz;
@@ -905,6 +905,6 @@ void ops_attention_ex(lfm_fwd_ctx *f, const float *q, const float *gate, int ld_
     pool_run(f->engine->pool, attn_local_job, &j);
 }
 
-void ops_attention(lfm_fwd_ctx *f, const float *q, const float *gate, float *out) {
+void ops_attention(xellm_fwd_ctx *f, const float *q, const float *gate, float *out) {
     ops_attention_ex(f, q, gate, f->cfg->n_head, out);
 }

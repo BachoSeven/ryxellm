@@ -79,7 +79,7 @@ static int line_number(const char *text, int *value) {
     return 0;
 }
 
-int exec_read_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int exec_read_file(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     (void)ctx;
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {

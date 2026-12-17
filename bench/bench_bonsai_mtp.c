@@ -24,13 +24,13 @@ static int bench_norm_reuse(void) {
     for (int i = 0; i < E * 8; i++) x[i] = cosf(i * 0.03f);
     for (int i = 0; i < E; i++) norm[i] = 1.0f;
     for (int h = 0; h < H; h++) { dt[h] = 0.1f; a[h] = -0.5f; }
-    lfm_config c = { .n_embd = E, .ssm_dt_rank = H, .eps = 1e-6f };
-    lfm_layer layer = { .attn_norm = norm, .ssm_alpha = w, .ssm_beta = w + E * H, .ssm_dt = dt, .ssm_a = a };
+    xellm_config c = { .n_embd = E, .ssm_dt_rank = H, .eps = 1e-6f };
+    xellm_layer layer = { .attn_norm = norm, .ssm_alpha = w, .ssm_beta = w + E * H, .ssm_dt = dt, .ssm_a = a };
     puts("threads,n,sequence,arm,sample,ns_per_stage");
     for (int threads = 1; threads <= 10; threads += 9) {
-        lfm_engine e = { .pool = pool_create(threads, 1), .act_x = x }; e.scratch_b[2] = scratch;
+        xellm_engine e = { .pool = pool_create(threads, 1), .act_x = x }; e.scratch_b[2] = scratch;
         if (!e.pool) return 1;
-        lfm_fwd_ctx f = { .engine = &e, .cfg = &c, .layer_w = &layer };
+        xellm_fwd_ctx f = { .engine = &e, .cfg = &c, .layer_w = &layer };
         for (int n = 1; n <= 4; n++) {
             f.n_tok = n;
             for (int t = 0; t < n; t++) ops_rmsnorm(x + t * E, norm, xn + t * LD, E, c.eps);
@@ -161,10 +161,10 @@ static int check_ptq_exactness(int nt) {
     const int in = 5120, had_block = 128;
     const int test_outs[] = { 19, 25, 5120, 17408 };
     const int test_ns[] = { 1, 3, 4, 5, 8 };
-    lfm_model m1, mn;
+    xellm_model m1, mn;
     memset(&m1, 0, sizeof m1); memset(&mn, 0, sizeof mn);
     m1.had_block = had_block; mn.had_block = had_block;
-    lfm_engine e1, en;
+    xellm_engine e1, en;
     memset(&e1, 0, sizeof e1); memset(&en, 0, sizeof en);
     e1.pool = pool_create(1, 1);
     en.pool = pool_create(nt, 1);
@@ -210,8 +210,8 @@ static int check_ptq_exactness(int nt) {
             mm_task t1[2] = { { &qm0, y1_a, ld }, { &qm1, y1_b, ld } };
             mm_task tn[2] = { { &qm0, yn_a, ld }, { &qm1, yn_b, ld } };
             mm_task tn_iso[2] = { { &qm0, yn_iso_a, ld }, { &qm1, yn_iso_b, ld } };
-            lfm_fwd_ctx f1 = { .engine = &e1, .model = &m1, .n_tok = n, .qstride = in / QK };
-            lfm_fwd_ctx fn = { .engine = &en, .model = &mn, .n_tok = n, .qstride = in / QK };
+            xellm_fwd_ctx f1 = { .engine = &e1, .model = &m1, .n_tok = n, .qstride = in / QK };
+            xellm_fwd_ctx fn = { .engine = &en, .model = &mn, .n_tok = n, .qstride = in / QK };
             ops_mm(&f1, t1, 2);
             ops_mm(&fn, tn, 2);
             if (memcmp(y1_a, yn_a, (size_t)n * ld * sizeof(float)) ||
@@ -219,7 +219,7 @@ static int check_ptq_exactness(int nt) {
                 fprintf(stderr, "EXACTNESS FAIL (prep+gemm nt=1 vs nt=%d) out=%d n=%d\n", nt, out, n);
                 return 1;
             }
-            lfm_fwd_ctx fn_iso = { .engine = &en, .model = &mn, .n_tok = n, .qstride = in / QK, .no_had = 1 };
+            xellm_fwd_ctx fn_iso = { .engine = &en, .model = &mn, .n_tok = n, .qstride = in / QK, .no_had = 1 };
             ops_mm(&fn_iso, tn_iso, 2);
             if (memcmp(yn_a, yn_iso_a, (size_t)n * ld * sizeof(float)) ||
                 memcmp(yn_b, yn_iso_b, (size_t)n * ld * sizeof(float))) {
@@ -333,11 +333,11 @@ static int bench_grouped_ffn(int argc, char **argv) {
         { "down_n4_pad", 1, 17408, 5120, 5120 + 64, 4, 32 },
     };
 
-    lfm_model model;
+    xellm_model model;
     memset(&model, 0, sizeof model);
     model.had_block = 128;
 
-    lfm_engine eng;
+    xellm_engine eng;
     memset(&eng, 0, sizeof eng);
     eng.pool = pool_create(nt, 1);
     if (!eng.pool) return 1;
@@ -406,7 +406,7 @@ static int bench_grouped_ffn(int argc, char **argv) {
         for (int t = 0; t < sh->n; t++) {
             float *dst = eng.had + (size_t)t * eng.maxk;
             memcpy(dst, eng.act_f32_buf + (size_t)t * eng.maxk, (size_t)sh->in * sizeof(float));
-            lfm_hadamard(dst, sh->in, 128, had_sign, 0);
+            xellm_hadamard(dst, sh->in, 128, had_sign, 0);
             quantize_q8(dst, eng.act_q8 + (size_t)t * eng.qstride, sh->in);
         }
 
@@ -415,7 +415,7 @@ static int bench_grouped_ffn(int argc, char **argv) {
             double total_mib = (double)((size_t)eff_ring * slot_bytes) / (1024.0 * 1024.0);
             double llc_mult = (double)((size_t)eff_ring * slot_bytes) / (double)llc_bytes;
             for (int stage = 0; stage < 2; stage++) {
-                lfm_fwd_ctx fw = { .engine = &eng, .model = &model, .n_tok = sh->n, .qstride = sh->in / QK, .no_had = stage };
+                xellm_fwd_ctx fw = { .engine = &eng, .model = &model, .n_tok = sh->n, .qstride = sh->in / QK, .no_had = stage };
                 double times[32];
                 for (int sample = -1; sample < samples; sample++) {
                     int nreps = (sample < 0) ? 4 : sh->reps;
@@ -933,7 +933,7 @@ static int bench_sweep_sched_pf(int mode, int nt) {
     /* mode 1: workers (6,8,10,12 vs 10); mode 2: grain; mode 3: prefetch */
     const int samples = 6;
     size_t llc_bytes = read_llc_bytes();
-    lfm_model model;
+    xellm_model model;
     memset(&model, 0, sizeof model);
     model.had_block = 128;
 
@@ -1003,16 +1003,16 @@ static int bench_sweep_sched_pf(int mode, int nt) {
             print_pool_affinity(p_cand);
             for (int si = 0; si < 2; si++) {
                 const ffn_shape_t *sh = &shapes[si];
-                lfm_engine e = { .pool = NULL, .maxk = 17408, .qstride = sh->in / QK, .act_f32_buf = fa, .had = had, .act_q8 = qa };
+                xellm_engine e = { .pool = NULL, .maxk = 17408, .qstride = sh->in / QK, .act_f32_buf = fa, .had = had, .act_q8 = qa };
                 for (int t = 0; t < sh->n; t++) {
                     memcpy(had + (size_t)t * 17408, fa + (size_t)t * 17408, (size_t)sh->in * sizeof(float));
-                    lfm_hadamard(had + (size_t)t * 17408, sh->in, 128, had_sign, 0);
+                    xellm_hadamard(had + (size_t)t * 17408, sh->in, 128, had_sign, 0);
                     quantize_q8(had + (size_t)t * 17408, qa + (size_t)t * e.qstride, sh->in);
                 }
                 double arm_med[3];
                 for (int arm = 0; arm < 3; arm++) {
                     e.pool = (arm == 1) ? p_cand : p_ctrl;
-                    lfm_fwd_ctx fw = { .engine = &e, .model = &model, .n_tok = sh->n, .qstride = e.qstride, .no_had = 1 };
+                    xellm_fwd_ctx fw = { .engine = &e, .model = &model, .n_tok = sh->n, .qstride = e.qstride, .no_had = 1 };
                     double times[6];
                     for (int sample = -1; sample < samples; sample++) {
                         int nreps = (sample < 0) ? 4 : sh->reps;
@@ -1056,10 +1056,10 @@ static int bench_sweep_sched_pf(int mode, int nt) {
             int pf_blk = (mode == 3) ? pfs[ci] : -1;
             for (int si = 0; si < 2; si++) {
                 const ffn_shape_t *sh = &shapes[si];
-                lfm_engine e = { .pool = p, .maxk = 17408, .qstride = sh->in / QK, .act_f32_buf = fa, .had = had, .act_q8 = qa };
+                xellm_engine e = { .pool = p, .maxk = 17408, .qstride = sh->in / QK, .act_f32_buf = fa, .had = had, .act_q8 = qa };
                 for (int t = 0; t < sh->n; t++) {
                     memcpy(had + (size_t)t * 17408, fa + (size_t)t * 17408, (size_t)sh->in * sizeof(float));
-                    lfm_hadamard(had + (size_t)t * 17408, sh->in, 128, had_sign, 0);
+                    xellm_hadamard(had + (size_t)t * 17408, sh->in, 128, had_sign, 0);
                     quantize_q8(had + (size_t)t * 17408, qa + (size_t)t * e.qstride, sh->in);
                 }
                 /* Bitwise exactness check vs ops_mm */
@@ -1067,7 +1067,7 @@ static int bench_sweep_sched_pf(int mode, int nt) {
                     { &qms[si][0], ref0, sh->ld },
                     { &qms[si][sh->n_mats > 1 ? 1 : 0], ref1, sh->ld }
                 };
-                lfm_fwd_ctx fw = { .engine = &e, .model = &model, .n_tok = sh->n, .qstride = e.qstride, .no_had = 1 };
+                xellm_fwd_ctx fw = { .engine = &e, .model = &model, .n_tok = sh->n, .qstride = e.qstride, .no_had = 1 };
                 ops_mm(&fw, rtasks, sh->n_mats);
                 mm_task ctasks[2] = {
                     { &qms[si][0], y0, sh->ld },
@@ -1141,7 +1141,7 @@ static int bench_3a(int argc, char **argv) {
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
     }
     size_t llc_bytes = read_llc_bytes();
-    lfm_model model;
+    xellm_model model;
     memset(&model, 0, sizeof model);
     model.had_block = 128;
 
@@ -1170,7 +1170,7 @@ static int bench_3a(int argc, char **argv) {
     for (int i = 0; i < 8 * maxk; i++) fa[i] = sinf(i * 0.017f) * 1.3f + cosf(i * 0.005f) * 0.7f;
     for (int i = 0; i < maxk; i++) had_sign[i] = (i * 7 + 3) & 1 ? 1 : -1;
 
-    lfm_engine e;
+    xellm_engine e;
     memset(&e, 0, sizeof e);
     e.maxk = maxk; e.qstride = maxk / QK;
     e.act_f32_buf = fa; e.had = had; e.act_q8 = qa;
@@ -1223,7 +1223,7 @@ static int bench_3a(int argc, char **argv) {
         for (size_t k = 0; k < nd; k++) { rng = rng * 1664525u + 1013904223u; td[k] = (uint16_t)(0x3000u + (rng & 0x0bffu)); }
         qmat tm = { .type = GT_PTQ1_0, .in = tin, .out = tout, .qs = tqs, .d = td, .had_sign = had_sign, .had_block = 128 };
         mm_task rtk = { &tm, tref, tld }, ctk = { &tm, tcand, tld };
-        lfm_fwd_ctx fw = { .engine = &e, .model = &model, .n_tok = tn, .qstride = e.qstride, .no_had = 1 };
+        xellm_fwd_ctx fw = { .engine = &e, .model = &model, .n_tok = tn, .qstride = e.qstride, .no_had = 1 };
         memset(tref, 0, tn * tld * sizeof(float));
         ops_mm(&fw, &rtk, 1);
         for (int c = 1; c <= 3; c++) {
@@ -1249,7 +1249,7 @@ static int bench_3a(int argc, char **argv) {
                 { &qms[si][0], ref0, sh->ld },
                 { &qms[si][sh->n_mats > 1 ? 1 : 0], ref1, sh->ld }
             };
-            lfm_fwd_ctx fw = { .engine = &e, .model = &model, .n_tok = sh->n, .qstride = e.qstride, .no_had = 1 };
+            xellm_fwd_ctx fw = { .engine = &e, .model = &model, .n_tok = sh->n, .qstride = e.qstride, .no_had = 1 };
             memset(ref0, 0, (size_t)sh->n * sh->ld * sizeof(float));
             memset(ref1, 0, (size_t)sh->n * sh->ld * sizeof(float));
             memset(y0, 0, (size_t)sh->n * sh->ld * sizeof(float));

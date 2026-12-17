@@ -90,14 +90,14 @@ static void fmt_age(uint64_t now_ns, uint64_t ts_ns, char *out, size_t cap) {
 }
 
 static const char *fmt_kv_label(uint32_t fmt) {
-    if (fmt == LFM_KV_FMT_TQ4) return "TQ4";
-    if (fmt == LFM_KV_FMT_F16) return "F16";
+    if (fmt == XELLM_KV_FMT_TQ4) return "TQ4";
+    if (fmt == XELLM_KV_FMT_F16) return "F16";
     return "F32";
 }
 
 static const char *fmt_kv_color(const cache_palette *pal, uint32_t fmt) {
-    if (fmt == LFM_KV_FMT_TQ4) return pal->badge_tq4;
-    if (fmt == LFM_KV_FMT_F16) return pal->badge_f16;
+    if (fmt == XELLM_KV_FMT_TQ4) return pal->badge_tq4;
+    if (fmt == XELLM_KV_FMT_F16) return pal->badge_f16;
     return pal->badge_f32;
 }
 
@@ -134,7 +134,7 @@ static void print_truncated_utf8(const char *s, int max_cols) {
 }
 
 typedef struct {
-    const lfm_kv_cache_entry_info *entries;
+    const xellm_kv_cache_entry_info *entries;
     uint32_t count;
     uint8_t *visited;
     uint64_t now_ns;
@@ -142,7 +142,7 @@ typedef struct {
     cache_palette pal;
 } cache_tree_printer;
 
-static int cmp_child_idx(const lfm_kv_cache_entry_info *entries, uint32_t a, uint32_t b) {
+static int cmp_child_idx(const xellm_kv_cache_entry_info *entries, uint32_t a, uint32_t b) {
     if (entries[a].pos_start != entries[b].pos_start)
         return entries[a].pos_start < entries[b].pos_start ? -1 : 1;
     if (entries[a].pos_end != entries[b].pos_end)
@@ -157,7 +157,7 @@ static void print_trie_children(cache_tree_printer *tp, uint64_t model_fp, uint3
     uint32_t children[256];
     uint32_t n_child = 0;
     for (uint32_t i = 0; i < tp->count; i++) {
-        const lfm_kv_cache_entry_info *e = &tp->entries[i];
+        const xellm_kv_cache_entry_info *e = &tp->entries[i];
         if (!tp->visited[i] && e->model_fingerprint == model_fp &&
             e->kv_format == kv_fmt && e->parent_hash == parent_hash) {
             if (n_child < 256) children[n_child++] = i;
@@ -176,7 +176,7 @@ static void print_trie_children(cache_tree_printer *tp, uint64_t model_fp, uint3
     for (uint32_t ci = 0; ci < n_child; ci++) {
         uint32_t idx = children[ci];
         tp->visited[idx] = 1;
-        const lfm_kv_cache_entry_info *e = &tp->entries[idx];
+        const xellm_kv_cache_entry_info *e = &tp->entries[idx];
         int is_last = (ci + 1 == n_child);
         const char *branch = is_last ? "\xE2\x94\x94\xE2\x94\x80 " : "\xE2\x94\x9C\xE2\x94\x80 "; /* └─ / ├─ */
 
@@ -218,13 +218,13 @@ static void print_trie_children(cache_tree_printer *tp, uint64_t model_fp, uint3
 
 static void usage_cache(FILE *f) {
     fprintf(f,
-        "Usage: lfmolith cache [list|ls|clear] [options]\n\n"
+        "Usage: xellm cache [list|ls|clear] [options]\n\n"
         "Inspect or clear the global on-disk Prefix-Trie LRU KV cache.\n\n"
         "Subcommands:\n"
         "  list, ls              Show cached models, trie branches, sizes, and previews (default)\n"
         "  clear                 Delete all cached KV nodes and reset the manifest\n\n"
         "Options:\n"
-        "      --kv-cache-dir PATH   Override KV cache directory (default ~/.cache/lfmolith/kv)\n"
+        "      --kv-cache-dir PATH   Override KV cache directory (default ~/.cache/xellm/kv)\n"
         "      --kv-cache-max SIZE   Budget used for usage bar display (default 1G)\n"
         "      --theme MODE          Terminal theme: auto, light, dark (default auto)\n");
 }
@@ -232,7 +232,7 @@ static void usage_cache(FILE *f) {
 int cmd_cache(int argc, char **argv) {
     const char *sub = "list";
     const char *dir_override = NULL;
-    uint64_t max_bytes = LFM_KV_CACHE_DEFAULT_MAX_BYTES;
+    uint64_t max_bytes = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
     int theme_override = -1;
 
     for (int i = 2; i < argc; i++) {
@@ -247,12 +247,12 @@ int cmd_cache(int argc, char **argv) {
         } else if (!strncmp(a, "--kv-cache-dir=", 15)) {
             dir_override = a + 15;
         } else if (!strcmp(a, "--kv-cache-max") && i + 1 < argc) {
-            if (lfm_kv_cache_parse_size(argv[++i], &max_bytes) != 0) {
+            if (xellm_kv_cache_parse_size(argv[++i], &max_bytes) != 0) {
                 fprintf(stderr, "error: invalid --kv-cache-max value\n");
                 return 2;
             }
         } else if (!strncmp(a, "--kv-cache-max=", 15)) {
-            if (lfm_kv_cache_parse_size(a + 15, &max_bytes) != 0) {
+            if (xellm_kv_cache_parse_size(a + 15, &max_bytes) != 0) {
                 fprintf(stderr, "error: invalid --kv-cache-max value\n");
                 return 2;
             }
@@ -282,7 +282,7 @@ int cmd_cache(int argc, char **argv) {
     char dir_buf[4096];
     const char *dir = dir_override;
     if (!dir || !*dir) {
-        if (lfm_kv_cache_default_dir(dir_buf, sizeof(dir_buf)) != 0) {
+        if (xellm_kv_cache_default_dir(dir_buf, sizeof(dir_buf)) != 0) {
             fprintf(stderr, "error: failed to resolve default KV cache directory\n");
             return 1;
         }
@@ -295,7 +295,7 @@ int cmd_cache(int argc, char **argv) {
     if (!strcmp(sub, "clear")) {
         uint32_t removed = 0;
         uint64_t freed = 0;
-        if (lfm_kv_cache_clear(dir, &removed, &freed) != 0) {
+        if (xellm_kv_cache_clear(dir, &removed, &freed) != 0) {
             fprintf(stderr, "error: failed to clear KV cache at %s\n", pretty_dir);
             return 1;
         }
@@ -306,10 +306,10 @@ int cmd_cache(int argc, char **argv) {
         return 0;
     }
 
-    lfm_kv_cache_entry_info *entries = NULL;
+    xellm_kv_cache_entry_info *entries = NULL;
     uint32_t count = 0;
     uint64_t total_bytes = 0;
-    if (lfm_kv_cache_list(dir, &entries, &count, &total_bytes) != 0) {
+    if (xellm_kv_cache_list(dir, &entries, &count, &total_bytes) != 0) {
         fprintf(stderr, "error: failed to read KV cache at %s\n", pretty_dir);
         return 1;
     }
@@ -369,7 +369,7 @@ int cmd_cache(int argc, char **argv) {
     if (filled > bar_w) filled = bar_w;
 
     printf("%sKV Cache%s  %s%s  (code:%08llx)%s\n", pal.accent, pal.reset, pal.dim, pretty_dir,
-           (unsigned long long)(lfm_kv_cache_code_hash() & 0xffffffffULL), pal.reset);
+           (unsigned long long)(xellm_kv_cache_code_hash() & 0xffffffffULL), pal.reset);
     printf("  %s", pal.bar_fill);
     for (int i = 0; i < filled; i++) fputs("\xE2\x96\x88", stdout); /* █ */
     printf("%s", pal.bar_empty);
@@ -380,7 +380,7 @@ int cmd_cache(int argc, char **argv) {
            n_groups, n_groups == 1 ? "bucket" : "buckets", pal.reset);
 
     if (count == 0) {
-        printf("\n  %s(empty — run `lfmolith chat` or `lfmolith serve` to populate)%s\n",
+        printf("\n  %s(empty — run `xellm chat` or `xellm serve` to populate)%s\n",
                pal.dim, pal.reset);
         free(entries);
         return 0;

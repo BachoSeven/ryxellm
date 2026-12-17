@@ -1,6 +1,6 @@
 /* Quantized block formats and kernels (Q4_0, Q4_1, Q5_K, Q8_0, Q6_K, Q8 activations). */
-#ifndef LFMX_QUANT_H
-#define LFMX_QUANT_H
+#ifndef XELLM_QUANT_H
+#define XELLM_QUANT_H
 #include <stddef.h>
 #include <stdint.h>
 
@@ -77,7 +77,7 @@ float dot_q4_0_avx2(int nb, const block_q4_0 *w, const block_q8 *a);
 float dot_q4_0_vnni(int nb, const block_q4_0 *w, const block_q8 *a);
 int   quant_have_avx2(void);
 int   quant_have_vnni(void);
-/* best available kernel unless overridden by LFMX_KERNEL=ref|avx2|vnni */
+/* best available kernel unless overridden by XELLM_KERNEL=ref|avx2|vnni */
 dot_q4_fn quant_pick_q4_kernel(const char **name);
 
 /* Four weight rows at once (rows are `stride` blocks apart) against one activation row. Gives each
@@ -86,7 +86,7 @@ typedef void (*dot4_q4_fn)(int nb, const block_q4_0 *w, int stride, const block_
 void dot4_q4_0_ref(int nb, const block_q4_0 *w, int stride, const block_q8 *a, float out[4]);
 void dot4_q4_0_avx2(int nb, const block_q4_0 *w, int stride, const block_q8 *a, float out[4]);
 void dot4_q4_0_vnni(int nb, const block_q4_0 *w, int stride, const block_q8 *a, float out[4]);
-dot4_q4_fn quant_pick_q4_kernel4(void);          /* same selection (and LFMX_KERNEL override) as above */
+dot4_q4_fn quant_pick_q4_kernel4(void);          /* same selection (and XELLM_KERNEL override) as above */
 
 /* Two weight rows x four activation tokens at once for prefill: unpacks each Q4_0 block once for 4 tokens. */
 typedef void (*dot2x4_q4_fn)(int nb, const block_q4_0 *w, int wstride, const block_q8 *a, int astride, float out[4][2]);

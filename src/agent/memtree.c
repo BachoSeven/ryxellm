@@ -8,21 +8,21 @@
 #include <string.h>
 #include <strings.h>
 
-int memtree_mode_parse(const char *s, lfm_memtree_mode *out) {
+int memtree_mode_parse(const char *s, xellm_memtree_mode *out) {
     if (!s || !*s || !out) return -1;
-    if (!strcasecmp(s, "normal"))  { *out = LFM_MEMTREE_MODE_NORMAL;  return 0; }
-    if (!strcasecmp(s, "task"))    { *out = LFM_MEMTREE_MODE_TASK;    return 0; }
-    if (!strcasecmp(s, "compact")) { *out = LFM_MEMTREE_MODE_COMPACT; return 0; }
-    if (!strcasecmp(s, "explore")) { *out = LFM_MEMTREE_MODE_EXPLORE; return 0; }
+    if (!strcasecmp(s, "normal"))  { *out = XELLM_MEMTREE_MODE_NORMAL;  return 0; }
+    if (!strcasecmp(s, "task"))    { *out = XELLM_MEMTREE_MODE_TASK;    return 0; }
+    if (!strcasecmp(s, "compact")) { *out = XELLM_MEMTREE_MODE_COMPACT; return 0; }
+    if (!strcasecmp(s, "explore")) { *out = XELLM_MEMTREE_MODE_EXPLORE; return 0; }
     return -1;
 }
 
-const char *memtree_mode_name(lfm_memtree_mode mode) {
+const char *memtree_mode_name(xellm_memtree_mode mode) {
     switch (mode) {
-    case LFM_MEMTREE_MODE_TASK:    return "task";
-    case LFM_MEMTREE_MODE_COMPACT: return "compact";
-    case LFM_MEMTREE_MODE_EXPLORE: return "explore";
-    case LFM_MEMTREE_MODE_NORMAL:
+    case XELLM_MEMTREE_MODE_TASK:    return "task";
+    case XELLM_MEMTREE_MODE_COMPACT: return "compact";
+    case XELLM_MEMTREE_MODE_EXPLORE: return "explore";
+    case XELLM_MEMTREE_MODE_NORMAL:
     default:                       return "normal";
     }
 }
@@ -53,7 +53,7 @@ static int mt_append_str(char **dst, size_t *len, size_t *cap, const char *src, 
     return 0;
 }
 
-static void mt_free_node_contents(lfm_memtree_node *n) {
+static void mt_free_node_contents(xellm_memtree_node *n) {
     if (!n) return;
     free(n->children);
     free(n->ckpt_name);
@@ -72,20 +72,20 @@ static void mt_free_node_contents(lfm_memtree_node *n) {
     }
     free(n->tool_results);
     if (n->ck) {
-        lfm_ckpt_free(n->ck);
+        xellm_ckpt_free(n->ck);
         n->ck = NULL;
     }
     memset(n, 0, sizeof(*n));
 }
 
-static int mt_init_root(lfm_memtree *mt) {
+static int mt_init_root(xellm_memtree *mt) {
     if (mt->cap_nodes < 1) {
-        lfm_memtree_node *nn = (lfm_memtree_node *)calloc(16, sizeof(lfm_memtree_node));
+        xellm_memtree_node *nn = (xellm_memtree_node *)calloc(16, sizeof(xellm_memtree_node));
         if (!nn) return -1;
         mt->nodes = nn;
         mt->cap_nodes = 16;
     }
-    lfm_memtree_node *root = &mt->nodes[0];
+    xellm_memtree_node *root = &mt->nodes[0];
     memset(root, 0, sizeof(*root));
     root->id = 0;
     root->parent_idx = -1;
@@ -102,11 +102,11 @@ static int mt_init_root(lfm_memtree *mt) {
     return 0;
 }
 
-lfm_memtree *memtree_new(void) {
-    lfm_memtree *mt = (lfm_memtree *)calloc(1, sizeof(lfm_memtree));
+xellm_memtree *memtree_new(void) {
+    xellm_memtree *mt = (xellm_memtree *)calloc(1, sizeof(xellm_memtree));
     if (!mt) return NULL;
-    mt->max_rewinds_per_turn = LFM_MEMTREE_DEFAULT_MAX_REWINDS;
-    mt->ckpt_budget_bytes = LFM_MEMTREE_DEFAULT_CKPT_BUDGET;
+    mt->max_rewinds_per_turn = XELLM_MEMTREE_DEFAULT_MAX_REWINDS;
+    mt->ckpt_budget_bytes = XELLM_MEMTREE_DEFAULT_CKPT_BUDGET;
     if (mt_init_root(mt) != 0) {
         free(mt);
         return NULL;
@@ -114,7 +114,7 @@ lfm_memtree *memtree_new(void) {
     return mt;
 }
 
-void memtree_free(lfm_memtree *mt) {
+void memtree_free(xellm_memtree *mt) {
     if (!mt) return;
     for (int i = 0; i < mt->n_nodes; i++) {
         mt_free_node_contents(&mt->nodes[i]);
@@ -124,7 +124,7 @@ void memtree_free(lfm_memtree *mt) {
     free(mt);
 }
 
-void memtree_reset(lfm_memtree *mt) {
+void memtree_reset(xellm_memtree *mt) {
     if (!mt) return;
     for (int i = 0; i < mt->n_nodes; i++) {
         mt_free_node_contents(&mt->nodes[i]);
@@ -135,39 +135,39 @@ void memtree_reset(lfm_memtree *mt) {
     mt_init_root(mt);
 }
 
-void memtree_set_ckpt_budget(lfm_memtree *mt, size_t bytes) {
+void memtree_set_ckpt_budget(xellm_memtree *mt, size_t bytes) {
     if (mt) mt->ckpt_budget_bytes = bytes;
 }
 
-void memtree_set_max_rewinds(lfm_memtree *mt, int max_rewinds) {
+void memtree_set_max_rewinds(xellm_memtree *mt, int max_rewinds) {
     if (mt) mt->max_rewinds_per_turn = max_rewinds > 0 ? max_rewinds : 1;
 }
 
-void memtree_begin_user_turn(lfm_memtree *mt) {
+void memtree_begin_user_turn(xellm_memtree *mt) {
     if (mt) mt->rewinds_this_turn = 0;
 }
 
-int memtree_cur_node(const lfm_memtree *mt) {
+int memtree_cur_node(const xellm_memtree *mt) {
     return mt ? mt->cur_node : -1;
 }
 
-const lfm_memtree_node *memtree_get_node(const lfm_memtree *mt, int idx) {
+const xellm_memtree_node *memtree_get_node(const xellm_memtree *mt, int idx) {
     if (!mt || idx < 0 || idx >= mt->n_nodes) return NULL;
     return &mt->nodes[idx];
 }
 
-int memtree_push_child(lfm_memtree *mt) {
+int memtree_push_child(xellm_memtree *mt) {
     if (!mt || mt->cur_node < 0 || mt->cur_node >= mt->n_nodes) return -1;
     if (mt->n_nodes >= mt->cap_nodes) {
         int ncap = mt->cap_nodes * 2;
-        lfm_memtree_node *nn = (lfm_memtree_node *)realloc(mt->nodes, (size_t)ncap * sizeof(lfm_memtree_node));
+        xellm_memtree_node *nn = (xellm_memtree_node *)realloc(mt->nodes, (size_t)ncap * sizeof(xellm_memtree_node));
         if (!nn) return -1;
         mt->nodes = nn;
         mt->cap_nodes = ncap;
     }
     int p_idx = mt->cur_node;
     int c_idx = mt->n_nodes;
-    lfm_memtree_node *p = &mt->nodes[p_idx];
+    xellm_memtree_node *p = &mt->nodes[p_idx];
     if (p->n_children >= p->cap_children) {
         int ncap = p->cap_children ? p->cap_children * 2 : 4;
         int *nc = (int *)realloc(p->children, (size_t)ncap * sizeof(int));
@@ -176,7 +176,7 @@ int memtree_push_child(lfm_memtree *mt) {
         p->cap_children = ncap;
     }
 
-    lfm_memtree_node *c = &mt->nodes[c_idx];
+    xellm_memtree_node *c = &mt->nodes[c_idx];
     memset(c, 0, sizeof(*c));
     c->id = c_idx;
     c->parent_idx = p_idx;
@@ -217,7 +217,7 @@ int memtree_push_child(lfm_memtree *mt) {
     return c_idx;
 }
 
-int memtree_find_node(const lfm_memtree *mt, const char *target) {
+int memtree_find_node(const xellm_memtree *mt, const char *target) {
     if (!mt || !target || !*target) return -1;
     if (strcmp(target, "0") == 0 || strcmp(target, "root") == 0) return 0;
 
@@ -229,7 +229,7 @@ int memtree_find_node(const lfm_memtree *mt, const char *target) {
     /* 2. Checkpoint name match (prefer active, newest first) */
     for (int pass = 0; pass < 2; pass++) {
         for (int i = mt->n_nodes - 1; i >= 0; i--) {
-            const lfm_memtree_node *n = &mt->nodes[i];
+            const xellm_memtree_node *n = &mt->nodes[i];
             if (pass == 0 && !n->is_active) continue;
             if (n->ckpt_name && strcmp(n->ckpt_name, target) == 0) return i;
         }
@@ -247,9 +247,9 @@ int memtree_find_node(const lfm_memtree *mt, const char *target) {
     return -1;
 }
 
-int memtree_set_user(lfm_memtree *mt, int node_idx, const char *text) {
+int memtree_set_user(xellm_memtree *mt, int node_idx, const char *text) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return -1;
-    lfm_memtree_node *n = &mt->nodes[node_idx];
+    xellm_memtree_node *n = &mt->nodes[node_idx];
     free(n->user_text);
     n->user_text = mt_strdup(text ? text : "");
     if (!n->user_text) {
@@ -261,64 +261,64 @@ int memtree_set_user(lfm_memtree *mt, int node_idx, const char *text) {
     return 0;
 }
 
-int memtree_append_think(lfm_memtree *mt, int node_idx, const char *text, size_t len) {
+int memtree_append_think(xellm_memtree *mt, int node_idx, const char *text, size_t len) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return -1;
-    lfm_memtree_node *n = &mt->nodes[node_idx];
+    xellm_memtree_node *n = &mt->nodes[node_idx];
     return mt_append_str(&n->think_text, &n->think_len, &n->think_cap, text, len);
 }
 
-int memtree_append_answer(lfm_memtree *mt, int node_idx, const char *text, size_t len) {
+int memtree_append_answer(xellm_memtree *mt, int node_idx, const char *text, size_t len) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return -1;
-    lfm_memtree_node *n = &mt->nodes[node_idx];
+    xellm_memtree_node *n = &mt->nodes[node_idx];
     return mt_append_str(&n->answer_text, &n->answer_len, &n->answer_cap, text, len);
 }
 
-int memtree_add_tool_call(lfm_memtree *mt, int node_idx, const char *func_name, const char *summary) {
+int memtree_add_tool_call(xellm_memtree *mt, int node_idx, const char *func_name, const char *summary) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return -1;
-    lfm_memtree_node *n = &mt->nodes[node_idx];
+    xellm_memtree_node *n = &mt->nodes[node_idx];
     if (n->n_tool_calls >= n->cap_tool_calls) {
         int ncap = n->cap_tool_calls ? n->cap_tool_calls * 2 : 4;
-        lfm_memtree_tool_call *nc = (lfm_memtree_tool_call *)realloc(
-            n->tool_calls, (size_t)ncap * sizeof(lfm_memtree_tool_call));
+        xellm_memtree_tool_call *nc = (xellm_memtree_tool_call *)realloc(
+            n->tool_calls, (size_t)ncap * sizeof(xellm_memtree_tool_call));
         if (!nc) return -1;
         n->tool_calls = nc;
         n->cap_tool_calls = ncap;
     }
-    lfm_memtree_tool_call *tc = &n->tool_calls[n->n_tool_calls++];
+    xellm_memtree_tool_call *tc = &n->tool_calls[n->n_tool_calls++];
     tc->func_name = mt_strdup(func_name ? func_name : "");
     tc->summary = mt_strdup(summary ? summary : "");
     return 0;
 }
 
-int memtree_add_tool_result(lfm_memtree *mt, int node_idx, const char *func_name, const char *text) {
+int memtree_add_tool_result(xellm_memtree *mt, int node_idx, const char *func_name, const char *text) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return -1;
-    lfm_memtree_node *n = &mt->nodes[node_idx];
+    xellm_memtree_node *n = &mt->nodes[node_idx];
     if (n->n_tool_results >= n->cap_tool_results) {
         int ncap = n->cap_tool_results ? n->cap_tool_results * 2 : 4;
-        lfm_memtree_tool_result *nr = (lfm_memtree_tool_result *)realloc(
-            n->tool_results, (size_t)ncap * sizeof(lfm_memtree_tool_result));
+        xellm_memtree_tool_result *nr = (xellm_memtree_tool_result *)realloc(
+            n->tool_results, (size_t)ncap * sizeof(xellm_memtree_tool_result));
         if (!nr) return -1;
         n->tool_results = nr;
         n->cap_tool_results = ncap;
     }
-    lfm_memtree_tool_result *tr = &n->tool_results[n->n_tool_results++];
+    xellm_memtree_tool_result *tr = &n->tool_results[n->n_tool_results++];
     tr->func_name = mt_strdup(func_name ? func_name : "");
     tr->text = mt_strdup(text ? text : "");
     return 0;
 }
 
-void memtree_attach_ckpt(lfm_memtree *mt, int node_idx, lfm_ckpt *ck,
-                         const lfm_sampler *sp, int tok_hist_len, int ctx_pos, int pinned) {
+void memtree_attach_ckpt(xellm_memtree *mt, int node_idx, xellm_ckpt *ck,
+                         const xellm_sampler *sp, int tok_hist_len, int ctx_pos, int pinned) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return;
-    lfm_memtree_node *n = &mt->nodes[node_idx];
+    xellm_memtree_node *n = &mt->nodes[node_idx];
     if (n->ck && n->ck != ck) {
-        lfm_ckpt_free(n->ck);
+        xellm_ckpt_free(n->ck);
         mt->ckpt_bytes_total -= n->ck_bytes;
         n->ck = NULL;
         n->ck_bytes = 0;
     }
     n->ck = ck;
-    n->ck_bytes = ck ? lfm_ckpt_bytes(ck) : 0;
+    n->ck_bytes = ck ? xellm_ckpt_bytes(ck) : 0;
     mt->ckpt_bytes_total += n->ck_bytes;
     if (sp) {
         n->sp = *sp;
@@ -347,7 +347,7 @@ void memtree_attach_ckpt(lfm_memtree *mt, int node_idx, lfm_ckpt *ck,
          * Pass 1: only if still over budget, evict oldest prior user-turn node (never active_user_node). */
         for (int pass = 0; pass < 2 && victim < 0; pass++) {
             for (int i = 0; i < mt->n_nodes; i++) {
-                lfm_memtree_node *cand = &mt->nodes[i];
+                xellm_memtree_node *cand = &mt->nodes[i];
                 if (!cand->ck) continue;
                 if (cand->pinned) continue;
                 if (i == tip || i == parent_of_tip || i == node_idx || i == active_user_node) continue;
@@ -361,14 +361,14 @@ void memtree_attach_ckpt(lfm_memtree *mt, int node_idx, lfm_ckpt *ck,
             }
         }
         if (victim < 0) break;
-        lfm_ckpt_free(mt->nodes[victim].ck);
+        xellm_ckpt_free(mt->nodes[victim].ck);
         mt->nodes[victim].ck = NULL;
         mt->ckpt_bytes_total -= mt->nodes[victim].ck_bytes;
         mt->nodes[victim].ck_bytes = 0;
     }
 }
 
-static int mt_is_strict_ancestor(const lfm_memtree *mt, int cand_idx, int node_idx) {
+static int mt_is_strict_ancestor(const xellm_memtree *mt, int cand_idx, int node_idx) {
     if (cand_idx < 0 || node_idx < 0 || cand_idx == node_idx) return 0;
     int cur = mt->nodes[node_idx].parent_idx;
     while (cur >= 0) {
@@ -378,23 +378,23 @@ static int mt_is_strict_ancestor(const lfm_memtree *mt, int cand_idx, int node_i
     return 0;
 }
 
-static void mt_format_valid_ancestors(const lfm_memtree *mt, lfm_sbuf *sb) {
+static void mt_format_valid_ancestors(const xellm_memtree *mt, xellm_sbuf *sb) {
     int count = 0;
     int cur = mt->nodes[mt->cur_node].parent_idx;
     while (cur >= 0 && count < 8) {
-        const lfm_memtree_node *n = &mt->nodes[cur];
+        const xellm_memtree_node *n = &mt->nodes[cur];
         if (n->ck) {
-            if (count > 0) lfm_sbuf_puts(sb, ", ");
-            lfm_sbuf_puts(sb, n->path_id);
-            if (n->ckpt_name) lfm_sbuf_printf(sb, " ('%s')", n->ckpt_name);
+            if (count > 0) xellm_sbuf_puts(sb, ", ");
+            xellm_sbuf_puts(sb, n->path_id);
+            if (n->ckpt_name) xellm_sbuf_printf(sb, " ('%s')", n->ckpt_name);
             count++;
         }
         cur = n->parent_idx;
     }
-    if (count == 0) lfm_sbuf_puts(sb, "(none)");
+    if (count == 0) xellm_sbuf_puts(sb, "(none)");
 }
 
-int memtree_validate_rewind(const lfm_memtree *mt, const char *target,
+int memtree_validate_rewind(const xellm_memtree *mt, const char *target,
                             int *out_target_idx, char *err, size_t err_cap) {
     if (!mt) {
         if (err && err_cap) snprintf(err, err_cap, "error: memtree is not initialized");
@@ -410,43 +410,43 @@ int memtree_validate_rewind(const lfm_memtree *mt, const char *target,
 
     int tidx = memtree_find_node(mt, target);
     if (tidx < 0) {
-        lfm_sbuf sb;
-        lfm_sbuf_init(&sb);
-        lfm_sbuf_printf(&sb, "error: rewind target '%s' not found. Valid ancestors: ",
+        xellm_sbuf sb;
+        xellm_sbuf_init(&sb);
+        xellm_sbuf_printf(&sb, "error: rewind target '%s' not found. Valid ancestors: ",
                         target ? target : "");
         mt_format_valid_ancestors(mt, &sb);
-        lfm_sbuf_puts(&sb, ". Use mem_read/mem_grep to inspect non-ancestor branches.");
+        xellm_sbuf_puts(&sb, ". Use mem_read/mem_grep to inspect non-ancestor branches.");
         if (err && err_cap) snprintf(err, err_cap, "%s", sb.data ? sb.data : "error: invalid target");
-        lfm_sbuf_free(&sb);
+        xellm_sbuf_free(&sb);
         return -1;
     }
 
-    const lfm_memtree_node *cur = &mt->nodes[mt->cur_node];
+    const xellm_memtree_node *cur = &mt->nodes[mt->cur_node];
     int is_strict_anc = mt_is_strict_ancestor(mt, tidx, mt->cur_node);
     int is_ckpt_self = (tidx == mt->cur_node && cur->ckpt_name && cur->ck &&
                         (cur->think_len > 0 || cur->answer_len > 0 || cur->n_tool_calls > 0));
     if (!is_strict_anc && !is_ckpt_self) {
-        lfm_sbuf sb;
-        lfm_sbuf_init(&sb);
-        lfm_sbuf_printf(&sb, "error: target '%s' (node %s) is not an ancestor of current node %s. "
+        xellm_sbuf sb;
+        xellm_sbuf_init(&sb);
+        xellm_sbuf_printf(&sb, "error: target '%s' (node %s) is not an ancestor of current node %s. "
                              "Rewind only supports ancestors on the active path. Valid ancestors: ",
                         target, mt->nodes[tidx].path_id, cur->path_id);
         mt_format_valid_ancestors(mt, &sb);
-        lfm_sbuf_puts(&sb, ". Use mem_read/mem_grep for non-ancestor branches.");
+        xellm_sbuf_puts(&sb, ". Use mem_read/mem_grep for non-ancestor branches.");
         if (err && err_cap) snprintf(err, err_cap, "%s", sb.data ? sb.data : "error: not an ancestor");
-        lfm_sbuf_free(&sb);
+        xellm_sbuf_free(&sb);
         return -1;
     }
 
     if (!mt->nodes[tidx].ck) {
-        lfm_sbuf sb;
-        lfm_sbuf_init(&sb);
-        lfm_sbuf_printf(&sb, "error: checkpoint at node %s is unavailable (evicted or invalidated). "
+        xellm_sbuf sb;
+        xellm_sbuf_init(&sb);
+        xellm_sbuf_printf(&sb, "error: checkpoint at node %s is unavailable (evicted or invalidated). "
                              "Nearest rewindable ancestors: ",
                         mt->nodes[tidx].path_id);
         mt_format_valid_ancestors(mt, &sb);
         if (err && err_cap) snprintf(err, err_cap, "%s", sb.data ? sb.data : "error: checkpoint unavailable");
-        lfm_sbuf_free(&sb);
+        xellm_sbuf_free(&sb);
         return -1;
     }
 
@@ -476,11 +476,11 @@ static void mt_sanitize_note(const char *note, char *out, size_t cap) {
     out[j] = '\0';
 }
 
-int memtree_apply_rewind(lfm_memtree *mt, int target_idx, const char *note,
-                         lfm_ckpt **out_ck, lfm_sampler *out_sp, int *out_tok_hist_len,
+int memtree_apply_rewind(xellm_memtree *mt, int target_idx, const char *note,
+                         xellm_ckpt **out_ck, xellm_sampler *out_sp, int *out_tok_hist_len,
                          char *out_from_path, size_t out_from_cap) {
     if (!mt || target_idx < 0 || target_idx >= mt->n_nodes) return -1;
-    lfm_memtree_node *target = &mt->nodes[target_idx];
+    xellm_memtree_node *target = &mt->nodes[target_idx];
     if (!target->ck) return -1;
 
     int old_cur = mt->cur_node;
@@ -507,10 +507,10 @@ int memtree_apply_rewind(lfm_memtree *mt, int target_idx, const char *note,
     /* Walk abandoned subtree from old_cur up to (not including) target_idx */
     int idx = old_cur;
     while (idx >= 0 && idx != target_idx) {
-        lfm_memtree_node *n = &mt->nodes[idx];
+        xellm_memtree_node *n = &mt->nodes[idx];
         n->is_active = 0;
         if (n->ck) {
-            lfm_ckpt_free(n->ck);
+            xellm_ckpt_free(n->ck);
             n->ck = NULL;
             mt->ckpt_bytes_total -= n->ck_bytes;
             n->ck_bytes = 0;
@@ -527,11 +527,11 @@ int memtree_apply_rewind(lfm_memtree *mt, int target_idx, const char *note,
     return 0;
 }
 
-void memtree_invalidate_all_ckpts(lfm_memtree *mt) {
+void memtree_invalidate_all_ckpts(xellm_memtree *mt) {
     if (!mt) return;
     for (int i = 0; i < mt->n_nodes; i++) {
         if (mt->nodes[i].ck) {
-            lfm_ckpt_free(mt->nodes[i].ck);
+            xellm_ckpt_free(mt->nodes[i].ck);
             mt->nodes[i].ck = NULL;
             mt->nodes[i].ck_bytes = 0;
         }
@@ -539,17 +539,17 @@ void memtree_invalidate_all_ckpts(lfm_memtree *mt) {
     mt->ckpt_bytes_total = 0;
 }
 
-int memtree_undo_to_node(lfm_memtree *mt, int node_idx) {
+int memtree_undo_to_node(xellm_memtree *mt, int node_idx) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return -1;
     if (node_idx != mt->cur_node && !mt_is_strict_ancestor(mt, node_idx, mt->cur_node)) {
         return -1;
     }
     int idx = mt->cur_node;
     while (idx >= 0 && idx != node_idx) {
-        lfm_memtree_node *n = &mt->nodes[idx];
+        xellm_memtree_node *n = &mt->nodes[idx];
         n->is_active = 0;
         if (n->ck) {
-            lfm_ckpt_free(n->ck);
+            xellm_ckpt_free(n->ck);
             n->ck = NULL;
             mt->ckpt_bytes_total -= n->ck_bytes;
             n->ck_bytes = 0;
@@ -563,16 +563,16 @@ int memtree_undo_to_node(lfm_memtree *mt, int node_idx) {
     return 0;
 }
 
-int memtree_truncate_after(lfm_memtree *mt, int node_idx) {
+int memtree_truncate_after(xellm_memtree *mt, int node_idx) {
     return memtree_undo_to_node(mt, node_idx);
 }
 
-static int mt_format_marker_impl(const lfm_memtree *mt, int node_idx,
+static int mt_format_marker_impl(const xellm_memtree *mt, int node_idx,
                                  const char *rewound_from, const char *rewind_note,
                                  char *out, size_t cap) {
     if (!mt || node_idx < 0 || node_idx >= mt->n_nodes) return -1;
-    const lfm_memtree_node *n = &mt->nodes[node_idx];
-    const lfm_memtree_node *parent = (n->parent_idx >= 0) ? &mt->nodes[n->parent_idx] : NULL;
+    const xellm_memtree_node *n = &mt->nodes[node_idx];
+    const xellm_memtree_node *parent = (n->parent_idx >= 0) ? &mt->nodes[n->parent_idx] : NULL;
     const char *parent_ckpt = (parent && parent->ckpt_name && parent->ckpt_name[0]) ? parent->ckpt_name : NULL;
 
     if (rewound_from && *rewound_from) {
@@ -635,14 +635,14 @@ static int mt_format_marker_impl(const lfm_memtree *mt, int node_idx,
     return snprintf(out, cap, "[memtree] node=%s", n->path_id);
 }
 
-int memtree_format_marker(const lfm_memtree *mt, int node_idx,
+int memtree_format_marker(const xellm_memtree *mt, int node_idx,
                           const char *rewound_from, const char *rewind_note,
                           char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     return mt_format_marker_impl(mt, node_idx, rewound_from, rewind_note, out, cap);
 }
 
-char *memtree_format_marker_alloc(const lfm_memtree *mt, int node_idx,
+char *memtree_format_marker_alloc(const xellm_memtree *mt, int node_idx,
                                   const char *rewound_from, const char *rewind_note) {
     int len = mt_format_marker_impl(mt, node_idx, rewound_from, rewind_note, NULL, 0);
     if (len < 0) return NULL;
@@ -655,7 +655,7 @@ char *memtree_format_marker_alloc(const lfm_memtree *mt, int node_idx,
     return buf;
 }
 
-void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_cap,
+void memtree_consume_rewind_info(xellm_memtree *mt, char *from_out, size_t from_cap,
                                  char *note_out, size_t note_cap) {
     if (!mt) return;
     if (from_out && from_cap > 0) snprintf(from_out, from_cap, "%s", mt->last_rewound_from);
@@ -667,7 +667,7 @@ void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_ca
     mt->last_rewind_note = NULL;
 }
 
-char *memtree_consume_rewind_info_alloc(lfm_memtree *mt, char *from_out, size_t from_cap) {
+char *memtree_consume_rewind_info_alloc(xellm_memtree *mt, char *from_out, size_t from_cap) {
     if (!mt) return NULL;
     if (from_out && from_cap > 0) snprintf(from_out, from_cap, "%s", mt->last_rewound_from);
     char *note = NULL;
@@ -682,11 +682,11 @@ char *memtree_consume_rewind_info_alloc(lfm_memtree *mt, char *from_out, size_t 
     return note;
 }
 
-int memtree_format_forced_rewind_prompt(const lfm_memtree *mt, int cur_pos, int max_ctx,
+int memtree_format_forced_rewind_prompt(const xellm_memtree *mt, int cur_pos, int max_ctx,
                                       char *out, size_t cap) {
     if (!out || cap == 0) return -1;
-    lfm_sbuf anc;
-    lfm_sbuf_init(&anc);
+    xellm_sbuf anc;
+    xellm_sbuf_init(&anc);
     if (mt && mt->cur_node >= 0 && mt->cur_node < mt->n_nodes) {
         mt_format_valid_ancestors(mt, &anc);
     }
@@ -695,7 +695,7 @@ int memtree_format_forced_rewind_prompt(const lfm_memtree *mt, int cur_pos, int 
                      "[memtree] Context reached %d/%d tokens. Compact now by completing the rewind tool call "
                      "(target='0' for full compaction, or an ancestor node like %s) with a concise, complete summary note.",
                      cur_pos, max_ctx, anc_str);
-    lfm_sbuf_free(&anc);
+    xellm_sbuf_free(&anc);
     return n;
 }
 
@@ -712,7 +712,7 @@ static int mt_valid_ckpt_name(const char *name) {
     return 1;
 }
 
-int memtree_exec_checkpoint(lfm_memtree *mt, const char *name, const char *note,
+int memtree_exec_checkpoint(xellm_memtree *mt, const char *name, const char *note,
                             char *out, size_t cap) {
     if (!mt || !out || cap == 0) return 1;
     if (!mt_valid_ckpt_name(name)) {
@@ -732,7 +732,7 @@ int memtree_exec_checkpoint(lfm_memtree *mt, const char *name, const char *note,
         }
     }
 
-    lfm_memtree_node *cur = &mt->nodes[mt->cur_node];
+    xellm_memtree_node *cur = &mt->nodes[mt->cur_node];
     free(cur->ckpt_name);
     cur->ckpt_name = mt_strdup(name);
     free(cur->ckpt_note);
@@ -786,9 +786,9 @@ static int mt_parse_parts(const char *parts, int default_mask) {
     return mask ? mask : default_mask;
 }
 
-static void mt_append_preview(lfm_sbuf *sb, const char *text, size_t max_len) {
+static void mt_append_preview(xellm_sbuf *sb, const char *text, size_t max_len) {
     if (!text || !*text) {
-        lfm_sbuf_puts(sb, "(empty)");
+        xellm_sbuf_puts(sb, "(empty)");
         return;
     }
     size_t n = 0;
@@ -797,17 +797,17 @@ static void mt_append_preview(lfm_sbuf *sb, const char *text, size_t max_len) {
         unsigned char c = (unsigned char)text[i];
         if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
             if (!prev_sp) {
-                lfm_sbuf_putc(sb, ' ');
+                xellm_sbuf_putc(sb, ' ');
                 n++;
                 prev_sp = 1;
             }
         } else if (c >= 0x20 && c != 0x7f) {
-            lfm_sbuf_putc(sb, (char)c);
+            xellm_sbuf_putc(sb, (char)c);
             n++;
             prev_sp = 0;
         }
     }
-    if (n >= max_len) lfm_sbuf_puts(sb, "...");
+    if (n >= max_len) xellm_sbuf_puts(sb, "...");
 }
 
 static void mt_apply_pagination(const char *full, size_t total_len,
@@ -839,7 +839,7 @@ static void mt_apply_pagination(const char *full, size_t total_len,
     out[take + footer_len] = '\0';
 }
 
-int memtree_exec_read(const lfm_memtree *mt, const char *path, int start, int count,
+int memtree_exec_read(const xellm_memtree *mt, const char *path, int start, int count,
                       const char *parts, int max_chars, int char_offset,
                       char *out, size_t cap) {
     if (!mt || !out || cap == 0) return 1;
@@ -848,48 +848,48 @@ int memtree_exec_read(const lfm_memtree *mt, const char *path, int start, int co
     if (max_chars > 4000) max_chars = 4000;
     if (char_offset < 0) char_offset = 0;
 
-    lfm_sbuf sb;
-    lfm_sbuf_init(&sb);
+    xellm_sbuf sb;
+    xellm_sbuf_init(&sb);
 
     if (!path || !*path || strcmp(path, "tree") == 0 || strcmp(path, "overview") == 0) {
-        lfm_sbuf_printf(&sb, "Tree (%d nodes, cur=%s):\n",
+        xellm_sbuf_printf(&sb, "Tree (%d nodes, cur=%s):\n",
                         mt->n_nodes, mt->nodes[mt->cur_node].path_id);
         for (int i = 0; i < mt->n_nodes; i++) {
-            const lfm_memtree_node *n = &mt->nodes[i];
-            lfm_sbuf_printf(&sb, "- %s [%s]", n->path_id,
+            const xellm_memtree_node *n = &mt->nodes[i];
+            xellm_sbuf_printf(&sb, "- %s [%s]", n->path_id,
                             n->is_active ? "active" : "abandoned");
-            if (i == mt->cur_node) lfm_sbuf_puts(&sb, " *cur");
-            if (n->ckpt_name) lfm_sbuf_printf(&sb, " ckpt='%s'", n->ckpt_name);
-            if (n->n_children > 1) lfm_sbuf_printf(&sb, " children=%d", n->n_children);
+            if (i == mt->cur_node) xellm_sbuf_puts(&sb, " *cur");
+            if (n->ckpt_name) xellm_sbuf_printf(&sb, " ckpt='%s'", n->ckpt_name);
+            if (n->n_children > 1) xellm_sbuf_printf(&sb, " children=%d", n->n_children);
             size_t total_ch = n->user_len + n->think_len + n->answer_len;
-            lfm_sbuf_printf(&sb, " (%zu ch): ", total_ch);
+            xellm_sbuf_printf(&sb, " (%zu ch): ", total_ch);
             const char *prev = (n->answer_text && *n->answer_text) ? n->answer_text : n->user_text;
             mt_append_preview(&sb, prev, 64);
-            lfm_sbuf_putc(&sb, '\n');
+            xellm_sbuf_putc(&sb, '\n');
         }
         mt_apply_pagination(sb.data ? sb.data : "", sb.len, max_chars, char_offset, out, cap);
-        lfm_sbuf_free(&sb);
+        xellm_sbuf_free(&sb);
         return 0;
     }
 
     int start_node = memtree_find_node(mt, path);
     if (start_node < 0) {
         snprintf(out, cap, "error: path '%s' not found in memory tree", path);
-        lfm_sbuf_free(&sb);
+        xellm_sbuf_free(&sb);
         return 1;
     }
 
     /* Collect linear chain starting at start_node */
     int *chain = (int *)malloc((size_t)mt->n_nodes * sizeof(int));
     if (!chain) {
-        lfm_sbuf_free(&sb);
+        xellm_sbuf_free(&sb);
         return 1;
     }
     int chain_len = 0;
     int cur = start_node;
     while (cur >= 0 && chain_len < mt->n_nodes) {
         chain[chain_len++] = cur;
-        const lfm_memtree_node *n = &mt->nodes[cur];
+        const xellm_memtree_node *n = &mt->nodes[cur];
         int next = -1;
         for (int i = 0; i < n->n_children; i++) {
             int cid = n->children[i];
@@ -914,7 +914,7 @@ int memtree_exec_read(const lfm_memtree *mt, const char *path, int start, int co
     }
     if (s_idx >= chain_len) {
         free(chain);
-        lfm_sbuf_free(&sb);
+        xellm_sbuf_free(&sb);
         snprintf(out, cap, "(no turns at start=%d; branch has %d turn(s))", start, chain_len);
         return 0;
     }
@@ -924,44 +924,44 @@ int memtree_exec_read(const lfm_memtree *mt, const char *path, int start, int co
     int part_mask = mt_parse_parts(parts, MT_PART_USER | MT_PART_ANSWER);
 
     for (int k = s_idx; k < e_idx; k++) {
-        const lfm_memtree_node *n = &mt->nodes[chain[k]];
-        lfm_sbuf_printf(&sb, "=== node %s [%s]%s",
+        const xellm_memtree_node *n = &mt->nodes[chain[k]];
+        xellm_sbuf_printf(&sb, "=== node %s [%s]%s",
                         n->path_id,
                         n->is_active ? "active" : "abandoned",
                         n->ckpt_name ? " ckpt='" : "");
-        if (n->ckpt_name) lfm_sbuf_printf(&sb, "%s'", n->ckpt_name);
-        lfm_sbuf_puts(&sb, " ===\n");
+        if (n->ckpt_name) xellm_sbuf_printf(&sb, "%s'", n->ckpt_name);
+        xellm_sbuf_puts(&sb, " ===\n");
 
         if ((part_mask & MT_PART_USER) && n->user_text && *n->user_text) {
-            lfm_sbuf_printf(&sb, "[user]\n%s\n", n->user_text);
+            xellm_sbuf_printf(&sb, "[user]\n%s\n", n->user_text);
         }
         if ((part_mask & MT_PART_THINK) && n->think_text && *n->think_text) {
-            lfm_sbuf_printf(&sb, "[think]\n%s\n", n->think_text);
+            xellm_sbuf_printf(&sb, "[think]\n%s\n", n->think_text);
         }
         if ((part_mask & MT_PART_TOOLS) && n->n_tool_calls > 0) {
-            lfm_sbuf_puts(&sb, "[tools]\n");
+            xellm_sbuf_puts(&sb, "[tools]\n");
             for (int t = 0; t < n->n_tool_calls; t++) {
-                lfm_sbuf_printf(&sb, "- %s(%s)\n", n->tool_calls[t].func_name, n->tool_calls[t].summary);
+                xellm_sbuf_printf(&sb, "- %s(%s)\n", n->tool_calls[t].func_name, n->tool_calls[t].summary);
             }
         }
         if ((part_mask & MT_PART_TOOL_RESULTS) && n->n_tool_results > 0) {
-            lfm_sbuf_puts(&sb, "[tool_results]\n");
+            xellm_sbuf_puts(&sb, "[tool_results]\n");
             for (int t = 0; t < n->n_tool_results; t++) {
-                lfm_sbuf_printf(&sb, "- %s -> %s\n", n->tool_results[t].func_name, n->tool_results[t].text);
+                xellm_sbuf_printf(&sb, "- %s -> %s\n", n->tool_results[t].func_name, n->tool_results[t].text);
             }
         }
         if ((part_mask & MT_PART_ANSWER) && n->answer_text && *n->answer_text) {
-            lfm_sbuf_printf(&sb, "[answer]\n%s\n", n->answer_text);
+            xellm_sbuf_printf(&sb, "[answer]\n%s\n", n->answer_text);
         }
     }
 
     free(chain);
     mt_apply_pagination(sb.data ? sb.data : "", sb.len, max_chars, char_offset, out, cap);
-    lfm_sbuf_free(&sb);
+    xellm_sbuf_free(&sb);
     return 0;
 }
 
-static int mt_in_subtree(const lfm_memtree *mt, int node_idx, int root_idx) {
+static int mt_in_subtree(const xellm_memtree *mt, int node_idx, int root_idx) {
     int cur = node_idx;
     while (cur >= 0) {
         if (cur == root_idx) return 1;
@@ -972,7 +972,7 @@ static int mt_in_subtree(const lfm_memtree *mt, int node_idx, int root_idx) {
 
 static void mt_grep_field(const char *path_id, const char *part_name, const char *text,
                           const regex_t *re, int context_chars,
-                          int *matches, int limit, lfm_sbuf *sb) {
+                          int *matches, int limit, xellm_sbuf *sb) {
     if (!text || !*text || *matches >= limit) return;
     regmatch_t m;
     if (regexec(re, text, 1, &m, 0) != 0) return;
@@ -984,19 +984,19 @@ static void mt_grep_field(const char *path_id, const char *part_name, const char
     size_t snip_end = snip_start + (size_t)context_chars;
     if (snip_end > len) snip_end = len;
 
-    lfm_sbuf_printf(sb, "[%s | %s | @%zu] ", path_id, part_name, match_pos);
-    if (snip_start > 0) lfm_sbuf_puts(sb, "...");
+    xellm_sbuf_printf(sb, "[%s | %s | @%zu] ", path_id, part_name, match_pos);
+    if (snip_start > 0) xellm_sbuf_puts(sb, "...");
     for (size_t i = snip_start; i < snip_end; i++) {
         unsigned char c = (unsigned char)text[i];
-        if (c == '\r' || c == '\n' || c == '\t') lfm_sbuf_putc(sb, ' ');
-        else lfm_sbuf_putc(sb, (char)c);
+        if (c == '\r' || c == '\n' || c == '\t') xellm_sbuf_putc(sb, ' ');
+        else xellm_sbuf_putc(sb, (char)c);
     }
-    if (snip_end < len) lfm_sbuf_puts(sb, "...");
-    lfm_sbuf_putc(sb, '\n');
+    if (snip_end < len) xellm_sbuf_puts(sb, "...");
+    xellm_sbuf_putc(sb, '\n');
     (*matches)++;
 }
 
-int memtree_exec_grep(const lfm_memtree *mt, const char *pattern, const char *scope,
+int memtree_exec_grep(const xellm_memtree *mt, const char *pattern, const char *scope,
                       const char *parts, int limit, int context_chars, int ignore_case,
                       char *out, size_t cap) {
     if (!mt || !out || cap == 0) return 1;
@@ -1041,12 +1041,12 @@ int memtree_exec_grep(const lfm_memtree *mt, const char *pattern, const char *sc
 
     int part_mask = mt_parse_parts(parts, MT_PART_USER | MT_PART_ANSWER | MT_PART_THINK);
 
-    lfm_sbuf sb;
-    lfm_sbuf_init(&sb);
+    xellm_sbuf sb;
+    xellm_sbuf_init(&sb);
     int matches = 0;
 
     for (int i = 0; i < mt->n_nodes && matches < limit; i++) {
-        const lfm_memtree_node *n = &mt->nodes[i];
+        const xellm_memtree_node *n = &mt->nodes[i];
         if (scope_mode == 1 && !n->is_active) continue;
         if (scope_mode == 2 && n->is_active) continue;
         if (scope_mode == 3 && !mt_in_subtree(mt, i, scope_root)) continue;
@@ -1078,45 +1078,45 @@ int memtree_exec_grep(const lfm_memtree *mt, const char *pattern, const char *sc
     if (matches == 0) {
         snprintf(out, cap, "no matches for '%s'", pattern);
     } else {
-        if (matches >= limit) lfm_sbuf_printf(&sb, "(limit %d reached)\n", limit);
+        if (matches >= limit) xellm_sbuf_printf(&sb, "(limit %d reached)\n", limit);
         snprintf(out, cap, "%s", sb.data ? sb.data : "");
     }
-    lfm_sbuf_free(&sb);
+    xellm_sbuf_free(&sb);
     return 0;
 }
 
-static void mt_render_node_rec(const lfm_memtree *mt, int idx, int depth, int use_color, lfm_sbuf *sb) {
-    const lfm_memtree_node *n = &mt->nodes[idx];
-    for (int d = 0; d < depth; d++) lfm_sbuf_puts(sb, "  ");
+static void mt_render_node_rec(const xellm_memtree *mt, int idx, int depth, int use_color, xellm_sbuf *sb) {
+    const xellm_memtree_node *n = &mt->nodes[idx];
+    for (int d = 0; d < depth; d++) xellm_sbuf_puts(sb, "  ");
 
     const char *c_reset = use_color ? "\033[0m" : "";
     const char *c_node  = use_color ? (n->is_active ? "\033[1;32m" : "\033[90m") : "";
     const char *c_ckpt  = use_color ? "\033[33m" : "";
 
-    lfm_sbuf_printf(sb, "%s%s%s", c_node, n->path_id, c_reset);
-    if (idx == mt->cur_node) lfm_sbuf_puts(sb, " *");
-    if (n->ckpt_name) lfm_sbuf_printf(sb, " %s[%s]%s", c_ckpt, n->ckpt_name, c_reset);
-    if (n->ck) lfm_sbuf_puts(sb, " (kv)");
-    if (!n->is_active) lfm_sbuf_puts(sb, " [abandoned]");
+    xellm_sbuf_printf(sb, "%s%s%s", c_node, n->path_id, c_reset);
+    if (idx == mt->cur_node) xellm_sbuf_puts(sb, " *");
+    if (n->ckpt_name) xellm_sbuf_printf(sb, " %s[%s]%s", c_ckpt, n->ckpt_name, c_reset);
+    if (n->ck) xellm_sbuf_puts(sb, " (kv)");
+    if (!n->is_active) xellm_sbuf_puts(sb, " [abandoned]");
 
     const char *prev = (n->answer_text && *n->answer_text) ? n->answer_text : n->user_text;
     if (prev && *prev) {
-        lfm_sbuf_puts(sb, " - ");
+        xellm_sbuf_puts(sb, " - ");
         mt_append_preview(sb, prev, 48);
     }
-    lfm_sbuf_putc(sb, '\n');
+    xellm_sbuf_putc(sb, '\n');
 
     for (int i = 0; i < n->n_children; i++) {
         mt_render_node_rec(mt, n->children[i], depth + 1, use_color, sb);
     }
 }
 
-int memtree_render_tree_pretty(const lfm_memtree *mt, int use_color, char *out, size_t cap) {
+int memtree_render_tree_pretty(const xellm_memtree *mt, int use_color, char *out, size_t cap) {
     if (!mt || !out || cap == 0) return -1;
-    lfm_sbuf sb;
-    lfm_sbuf_init(&sb);
+    xellm_sbuf sb;
+    xellm_sbuf_init(&sb);
     mt_render_node_rec(mt, 0, 0, use_color, &sb);
     int n = snprintf(out, cap, "%s", sb.data ? sb.data : "");
-    lfm_sbuf_free(&sb);
+    xellm_sbuf_free(&sb);
     return n;
 }

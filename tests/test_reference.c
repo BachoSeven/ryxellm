@@ -26,13 +26,13 @@ static void rms(const double *x, const float *w, double *y, int n, double eps) {
 
 typedef struct { int ignore_window; double rope_base_scale; int rope_interleaved; } variant;
 
-static void reference_logits(const lfm_model *m, const int32_t *tok, int T, variant var, double *logits) {
-    const lfm_config *c = &m->cfg;
+static void reference_logits(const xellm_model *m, const int32_t *tok, int T, variant var, double *logits) {
+    const xellm_config *c = &m->cfg;
     const int E = c->n_embd, FF = c->n_ff, H = c->n_head, KV = c->n_kv_head, D = c->head_dim, K = c->conv_k, L = c->n_layer;
     const int HD = H * D, KVD = KV * D;
     fmat *g = calloc((size_t)L * 8, sizeof(fmat));   /* per layer: 0 gate 1 up 2 down 3 inproj/q 4 outproj/k 5 v 6 o 7 attn_gate */
     for (int l = 0; l < L; l++) {
-        const lfm_layer *y = &m->layer[l];
+        const xellm_layer *y = &m->layer[l];
         g[l * 8 + 0] = deq(&y->ffn_gate); g[l * 8 + 1] = deq(&y->ffn_up); g[l * 8 + 2] = deq(&y->ffn_down);
         if (c->kind[l] == L_CONV) { g[l * 8 + 3] = deq(&y->in_proj); g[l * 8 + 4] = deq(&y->out_proj); }
         else { g[l * 8 + 3] = deq(&y->q); g[l * 8 + 4] = deq(&y->k); g[l * 8 + 5] = deq(&y->v); g[l * 8 + 6] = deq(&y->o); g[l * 8 + 7] = deq(&y->gate); }
@@ -46,7 +46,7 @@ static void reference_logits(const lfm_model *m, const int32_t *tok, int T, vari
         dequant_row_q6_K((const block_q6_K *)m->embd + (size_t)tok[t] * (E / 256), rowf, E);
         for (int i = 0; i < E; i++) x[i] = rowf[i];
         for (int l = 0; l < L; l++) {
-            const lfm_layer *y = &m->layer[l]; fmat *w = &g[l * 8];
+            const xellm_layer *y = &m->layer[l]; fmat *w = &g[l * 8];
             rms(x, y->attn_norm, h, E, eps);
             double *o = t3;                                       /* operator output, length E */
             if (c->kind[l] == L_CONV) {
@@ -129,14 +129,14 @@ int main(void) {
     mkdir("build", 0777);
     const char *path = "build/test-reference.gguf"; char err[256];
     synth_spec sp = synth_spec_tiny();
-    lfm_model M;
-    if (synth_write(path, &sp, err, sizeof err) || lfm_model_open(&M, path, err, sizeof err)) { fprintf(stderr, "setup: %s\n", err); return 1; }
+    xellm_model M;
+    if (synth_write(path, &sp, err, sizeof err) || xellm_model_open(&M, path, err, sizeof err)) { fprintf(stderr, "setup: %s\n", err); return 1; }
     for (int l = 0; l < M.cfg.n_layer; l++) if (M.cfg.kind[l] == L_ATTN && M.cfg.window[l]) M.cfg.window[l] = 8;   /* make masking matter */
 
     enum { T = 40, V = 512 };
     int32_t tok[T]; for (int i = 0; i < T; i++) tok[i] = (int32_t)((i * 104729u + 7u) % V);
-    lfm_engine *e = lfm_engine_new(&M, 2, 16, 0); lfm_session *s = lfm_session_new(e, 64);
-    float lg[V]; CHECK(lfm_forward(s, tok, T, lg) == 0);
+    xellm_engine *e = xellm_engine_new(&M, 2, 16, 0); xellm_session *s = xellm_session_new(e, 64);
+    float lg[V]; CHECK(xellm_forward(s, tok, T, lg) == 0);
 
     double ref[V], rel, cs; int top;
     reference_logits(&M, tok, T, (variant){ 0, 1.0, 0 }, ref);
@@ -144,14 +144,14 @@ int main(void) {
     printf("engine vs reference:      rel-RMS %.4f  cosine %.5f  argmax-match %d\n", rel, cs, top);
     CHECK_MSG(rel < 0.05 && cs > 0.998, "rel=%g cos=%g", rel, cs);   /* int8 activation quantization noise only */
 
-    lfm_session_reset(s);
-    lfm_engine_set_fp16(e, 1);
+    xellm_session_reset(s);
+    xellm_engine_set_fp16(e, 1);
     float lg_fp[V]; double rel_fp, cs_fp; int top_fp;
-    CHECK(lfm_forward(s, tok, T, lg_fp) == 0);
+    CHECK(xellm_forward(s, tok, T, lg_fp) == 0);
     compare(lg_fp, ref, V, &rel_fp, &cs_fp, &top_fp);
     printf("engine(--fp16) vs ref:    rel-RMS %.6f  cosine %.7f  argmax-match %d\n", rel_fp, cs_fp, top_fp);
     CHECK_MSG(rel_fp < 1e-4 && cs_fp > 0.999999 && top_fp, "fp16 rel=%g cos=%g", rel_fp, cs_fp);
-    lfm_engine_set_fp16(e, 0);
+    xellm_engine_set_fp16(e, 0);
 
     /* negative controls: the comparison must be able to see the mistakes it exists to catch */
     double r2, c2, r3, c3; int t2, t3; double ref2[V], ref3[V];
@@ -162,6 +162,6 @@ int main(void) {
     CHECK_MSG(r2 > 2.0 * rel, "window mask not detectable (%g vs %g)", r2, rel);
     CHECK_MSG(r3 > 2.0 * rel, "RoPE pairing mistake not detectable (%g vs %g)", r3, rel);
 
-    lfm_session_free(s); lfm_engine_free(e); lfm_model_close(&M); remove(path);
+    xellm_session_free(s); xellm_engine_free(e); xellm_model_close(&M); remove(path);
     DONE("test_reference");
 }

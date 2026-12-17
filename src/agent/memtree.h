@@ -1,6 +1,6 @@
 /* Conversation memory tree with ancestor-only KV checkpointing and rewind. */
-#ifndef LFMX_MEMTREE_H
-#define LFMX_MEMTREE_H
+#ifndef XELLM_MEMTREE_H
+#define XELLM_MEMTREE_H
 
 #include "engine.h"
 #include <stddef.h>
@@ -10,28 +10,28 @@
 extern "C" {
 #endif
 
-#define LFM_MEMTREE_DEFAULT_CKPT_BUDGET (512ULL * 1024ULL * 1024ULL)
-#define LFM_MEMTREE_DEFAULT_MAX_REWINDS 16
+#define XELLM_MEMTREE_DEFAULT_CKPT_BUDGET (512ULL * 1024ULL * 1024ULL)
+#define XELLM_MEMTREE_DEFAULT_MAX_REWINDS 16
 
 typedef enum {
-    LFM_MEMTREE_MODE_NORMAL  = 0,
-    LFM_MEMTREE_MODE_TASK    = 1,
-    LFM_MEMTREE_MODE_COMPACT = 2,
-    LFM_MEMTREE_MODE_EXPLORE = 3
-} lfm_memtree_mode;
+    XELLM_MEMTREE_MODE_NORMAL  = 0,
+    XELLM_MEMTREE_MODE_TASK    = 1,
+    XELLM_MEMTREE_MODE_COMPACT = 2,
+    XELLM_MEMTREE_MODE_EXPLORE = 3
+} xellm_memtree_mode;
 
-int memtree_mode_parse(const char *s, lfm_memtree_mode *out);
-const char *memtree_mode_name(lfm_memtree_mode mode);
+int memtree_mode_parse(const char *s, xellm_memtree_mode *out);
+const char *memtree_mode_name(xellm_memtree_mode mode);
 
 typedef struct {
     char *func_name;
     char *summary;
-} lfm_memtree_tool_call;
+} xellm_memtree_tool_call;
 
 typedef struct {
     char *func_name;
     char *text;
-} lfm_memtree_tool_result;
+} xellm_memtree_tool_result;
 
 typedef struct {
     int id;
@@ -63,26 +63,26 @@ typedef struct {
     size_t answer_len;
     size_t answer_cap;
 
-    lfm_memtree_tool_call *tool_calls;
+    xellm_memtree_tool_call *tool_calls;
     int n_tool_calls;
     int cap_tool_calls;
 
-    lfm_memtree_tool_result *tool_results;
+    xellm_memtree_tool_result *tool_results;
     int n_tool_results;
     int cap_tool_results;
 
-    lfm_ckpt *ck;
+    xellm_ckpt *ck;
     size_t ck_bytes;
-    lfm_sampler sp;
+    xellm_sampler sp;
     int has_sp;
     int tok_hist_len;
     int ctx_pos;
     int pinned;
     uint64_t ckpt_seq;
-} lfm_memtree_node;
+} xellm_memtree_node;
 
-typedef struct lfm_memtree {
-    lfm_memtree_node *nodes;
+typedef struct xellm_memtree {
+    xellm_memtree_node *nodes;
     int n_nodes;
     int cap_nodes;
     int cur_node;
@@ -96,68 +96,68 @@ typedef struct lfm_memtree {
 
     char last_rewound_from[64];
     char *last_rewind_note;
-} lfm_memtree;
+} xellm_memtree;
 
 /* Lifecycle */
-lfm_memtree *memtree_new(void);
-void memtree_free(lfm_memtree *mt);
-void memtree_reset(lfm_memtree *mt);
-void memtree_set_ckpt_budget(lfm_memtree *mt, size_t bytes);
-void memtree_set_max_rewinds(lfm_memtree *mt, int max_rewinds);
-void memtree_begin_user_turn(lfm_memtree *mt);
+xellm_memtree *memtree_new(void);
+void memtree_free(xellm_memtree *mt);
+void memtree_reset(xellm_memtree *mt);
+void memtree_set_ckpt_budget(xellm_memtree *mt, size_t bytes);
+void memtree_set_max_rewinds(xellm_memtree *mt, int max_rewinds);
+void memtree_begin_user_turn(xellm_memtree *mt);
 
 /* Node creation & lookup */
-int memtree_push_child(lfm_memtree *mt);
-int memtree_cur_node(const lfm_memtree *mt);
-const lfm_memtree_node *memtree_get_node(const lfm_memtree *mt, int idx);
-int memtree_find_node(const lfm_memtree *mt, const char *target);
+int memtree_push_child(xellm_memtree *mt);
+int memtree_cur_node(const xellm_memtree *mt);
+const xellm_memtree_node *memtree_get_node(const xellm_memtree *mt, int idx);
+int memtree_find_node(const xellm_memtree *mt, const char *target);
 
 /* Per-node structured content */
-int memtree_set_user(lfm_memtree *mt, int node_idx, const char *text);
-int memtree_append_think(lfm_memtree *mt, int node_idx, const char *text, size_t len);
-int memtree_append_answer(lfm_memtree *mt, int node_idx, const char *text, size_t len);
-int memtree_add_tool_call(lfm_memtree *mt, int node_idx, const char *func_name, const char *summary);
-int memtree_add_tool_result(lfm_memtree *mt, int node_idx, const char *func_name, const char *text);
+int memtree_set_user(xellm_memtree *mt, int node_idx, const char *text);
+int memtree_append_think(xellm_memtree *mt, int node_idx, const char *text, size_t len);
+int memtree_append_answer(xellm_memtree *mt, int node_idx, const char *text, size_t len);
+int memtree_add_tool_call(xellm_memtree *mt, int node_idx, const char *func_name, const char *summary);
+int memtree_add_tool_result(xellm_memtree *mt, int node_idx, const char *func_name, const char *text);
 
-/* Ancestor-only lfm_ckpt lifecycle & rewind */
-void memtree_attach_ckpt(lfm_memtree *mt, int node_idx, lfm_ckpt *ck,
-                         const lfm_sampler *sp, int tok_hist_len, int ctx_pos, int pinned);
-int memtree_validate_rewind(const lfm_memtree *mt, const char *target,
+/* Ancestor-only xellm_ckpt lifecycle & rewind */
+void memtree_attach_ckpt(xellm_memtree *mt, int node_idx, xellm_ckpt *ck,
+                         const xellm_sampler *sp, int tok_hist_len, int ctx_pos, int pinned);
+int memtree_validate_rewind(const xellm_memtree *mt, const char *target,
                             int *out_target_idx, char *err, size_t err_cap);
-int memtree_apply_rewind(lfm_memtree *mt, int target_idx, const char *note,
-                         lfm_ckpt **out_ck, lfm_sampler *out_sp, int *out_tok_hist_len,
+int memtree_apply_rewind(xellm_memtree *mt, int target_idx, const char *note,
+                         xellm_ckpt **out_ck, xellm_sampler *out_sp, int *out_tok_hist_len,
                          char *out_from_path, size_t out_from_cap);
-void memtree_invalidate_all_ckpts(lfm_memtree *mt);
-int memtree_undo_to_node(lfm_memtree *mt, int node_idx);
-int memtree_truncate_after(lfm_memtree *mt, int node_idx);
+void memtree_invalidate_all_ckpts(xellm_memtree *mt);
+int memtree_undo_to_node(xellm_memtree *mt, int node_idx);
+int memtree_truncate_after(xellm_memtree *mt, int node_idx);
 
 /* Injected system marker formatting */
-int memtree_format_marker(const lfm_memtree *mt, int node_idx,
+int memtree_format_marker(const xellm_memtree *mt, int node_idx,
                           const char *rewound_from, const char *rewind_note,
                           char *out, size_t cap);
-char *memtree_format_marker_alloc(const lfm_memtree *mt, int node_idx,
+char *memtree_format_marker_alloc(const xellm_memtree *mt, int node_idx,
                                   const char *rewound_from, const char *rewind_note);
-void memtree_consume_rewind_info(lfm_memtree *mt, char *from_out, size_t from_cap,
+void memtree_consume_rewind_info(xellm_memtree *mt, char *from_out, size_t from_cap,
                                  char *note_out, size_t note_cap);
-char *memtree_consume_rewind_info_alloc(lfm_memtree *mt, char *from_out, size_t from_cap);
-int memtree_format_forced_rewind_prompt(const lfm_memtree *mt, int cur_pos, int max_ctx,
+char *memtree_consume_rewind_info_alloc(xellm_memtree *mt, char *from_out, size_t from_cap);
+int memtree_format_forced_rewind_prompt(const xellm_memtree *mt, int cur_pos, int max_ctx,
                                       char *out, size_t cap);
 
 /* Tool execution */
-int memtree_exec_checkpoint(lfm_memtree *mt, const char *name, const char *note,
+int memtree_exec_checkpoint(xellm_memtree *mt, const char *name, const char *note,
                             char *out, size_t cap);
-int memtree_exec_read(const lfm_memtree *mt, const char *path, int start, int count,
+int memtree_exec_read(const xellm_memtree *mt, const char *path, int start, int count,
                       const char *parts, int max_chars, int char_offset,
                       char *out, size_t cap);
-int memtree_exec_grep(const lfm_memtree *mt, const char *pattern, const char *scope,
+int memtree_exec_grep(const xellm_memtree *mt, const char *pattern, const char *scope,
                       const char *parts, int limit, int context_chars, int ignore_case,
                       char *out, size_t cap);
 
 /* Human-readable tree rendering for /tree */
-int memtree_render_tree_pretty(const lfm_memtree *mt, int use_color, char *out, size_t cap);
+int memtree_render_tree_pretty(const xellm_memtree *mt, int use_color, char *out, size_t cap);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* LFMX_MEMTREE_H */
+#endif /* XELLM_MEMTREE_H */

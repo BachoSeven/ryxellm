@@ -74,27 +74,27 @@ static void cpu_attn_reference(
 }
 
 int main(void) {
-    if (!lfm_gpu_available()) {
+    if (!xellm_gpu_available()) {
         fprintf(stderr, "GPU unavailable\n");
         return 1;
     }
-    lfm_gpu *g = lfm_gpu_new();
+    xellm_gpu *g = xellm_gpu_new();
     if (!g) {
-        fprintf(stderr, "lfm_gpu_new failed\n");
+        fprintf(stderr, "xellm_gpu_new failed\n");
         return 1;
     }
 
     printf("=================================================================================\n");
-    printf("   Intel Arc Level Zero FlashAttention Microbenchmark (lfm_gpu_attn_flash)       \n");
+    printf("   Intel Arc Level Zero FlashAttention Microbenchmark (xellm_gpu_attn_flash)       \n");
     printf("=================================================================================\n");
 
     enum { MAX_TOK = 1024, MAX_POS = 2048, MAX_H = 16, MAX_KV = 8, MAX_D = 512 };
     int ig_q = 0, ig_g = 0, ig_kc = 0, ig_vc = 0, ig_out = 0;
-    float *q      = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * MAX_D * sizeof(float), 64, &ig_q);
-    float *gate   = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * sizeof(float), 64, &ig_g);
-    uint16_t *kc  = lfm_gpu_alloc_host((size_t)MAX_POS * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_kc);
-    uint16_t *vc  = lfm_gpu_alloc_host((size_t)MAX_POS * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_vc);
-    float *out    = lfm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * MAX_D * sizeof(float), 64, &ig_out);
+    float *q      = xellm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * MAX_D * sizeof(float), 64, &ig_q);
+    float *gate   = xellm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * sizeof(float), 64, &ig_g);
+    uint16_t *kc  = xellm_gpu_alloc_host((size_t)MAX_POS * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_kc);
+    uint16_t *vc  = xellm_gpu_alloc_host((size_t)MAX_POS * MAX_KV * MAX_D * sizeof(uint16_t), 64, &ig_vc);
+    float *out    = xellm_gpu_alloc_host((size_t)MAX_TOK * MAX_H * MAX_D * sizeof(float), 64, &ig_out);
     float *out_ref = malloc((size_t)64 * MAX_H * MAX_D * sizeof(float));
 
     uint64_t rnd = 123456789ull;
@@ -154,9 +154,9 @@ int main(void) {
                 }
 
                 for (int w = 0; w < 2; w++) {
-                    lfm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
+                    xellm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
                                        pos0, win, MAX_POS, scale, n_tok, H, KV, D);
-                    lfm_gpu_sync(g);
+                    xellm_gpu_sync(g);
                 }
 
                 float max_err = 0.0f;
@@ -168,9 +168,9 @@ int main(void) {
                 double best_s = 1e9;
                 for (int r = 0; r < 3; r++) {
                     double t0 = get_time_sec();
-                    lfm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
+                    xellm_gpu_attn_flash(g, q, ld_q, kc, vc, gate, H, out, ld_out, NULL,
                                        pos0, win, MAX_POS, scale, n_tok, H, KV, D);
-                    lfm_gpu_sync(g);
+                    xellm_gpu_sync(g);
                     double dt = get_time_sec() - t0;
                     if (dt < best_s) best_s = dt;
                 }
@@ -182,11 +182,11 @@ int main(void) {
     }
 
     free(out_ref);
-    lfm_gpu_free_host(out, ig_out);
-    lfm_gpu_free_host(vc, ig_vc);
-    lfm_gpu_free_host(kc, ig_kc);
-    lfm_gpu_free_host(gate, ig_g);
-    lfm_gpu_free_host(q, ig_q);
-    lfm_gpu_free(g);
+    xellm_gpu_free_host(out, ig_out);
+    xellm_gpu_free_host(vc, ig_vc);
+    xellm_gpu_free_host(kc, ig_kc);
+    xellm_gpu_free_host(gate, ig_g);
+    xellm_gpu_free_host(q, ig_q);
+    xellm_gpu_free(g);
     return 0;
 }

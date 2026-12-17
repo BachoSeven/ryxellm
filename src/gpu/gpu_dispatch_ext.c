@@ -1,9 +1,9 @@
 #include "gpu_int.h"
 
-#if defined(LFMX_HAVE_GPU)
+#if defined(XELLM_HAVE_GPU)
 
 
-int lfm_gpu_copy_f32(lfm_gpu *g, float *dst, const float *src, size_t count) {
+int xellm_gpu_copy_f32(xellm_gpu *g, float *dst, const float *src, size_t count) {
     if (!g || !g->krn_ink_copy) return -1;
     if (count == 0) return 0;
     uint32_t cnt = (uint32_t)count;
@@ -13,7 +13,7 @@ int lfm_gpu_copy_f32(lfm_gpu *g, float *dst, const float *src, size_t count) {
     ZE_LAUNCH_B(g, g->krn_ink_copy, (cnt + 63u) / 64u, 1, 1);
 }
 
-int lfm_gpu_add_f32(lfm_gpu *g, float *dst, const float *a, const float *b, size_t count) {
+int xellm_gpu_add_f32(xellm_gpu *g, float *dst, const float *a, const float *b, size_t count) {
     if (!g || !g->krn_ink_add) return -1;
     if (count == 0) return 0;
     uint32_t cnt = (uint32_t)count;
@@ -24,7 +24,7 @@ int lfm_gpu_add_f32(lfm_gpu *g, float *dst, const float *a, const float *b, size
     ZE_LAUNCH_B(g, g->krn_ink_add, (cnt + 63u) / 64u, 1, 1);
 }
 
-int lfm_gpu_ink_mix(lfm_gpu *g, const float *blocks_base, int n_blocks, const float *cur,
+int xellm_gpu_ink_mix(xellm_gpu *g, const float *blocks_base, int n_blocks, const float *cur,
                     const float *query, int n_q, float *out, int n_tok, int E) {
     if (!g || !g->krn_ink_mix || n_tok < 1 || n_q < 1 || n_q > 4 || n_blocks + 1 > 64) return -1;
     int32_t nb = n_blocks, nq = n_q, nt = n_tok, e = E;
@@ -39,7 +39,7 @@ int lfm_gpu_ink_mix(lfm_gpu *g, const float *blocks_base, int n_blocks, const fl
     ZE_LAUNCH_B(g, g->krn_ink_mix, (uint32_t)n_tok, 1, 1);
 }
 
-int lfm_gpu_ink_control(lfm_gpu *g, const float *cur, const float *msg,
+int xellm_gpu_ink_control(xellm_gpu *g, const float *cur, const float *msg,
                         const float *w_down, const float *w_gain, const float *w_fgt,
                         float *out, float *gate_tmp, float *gf_tmp,
                         int n_tok, int E, int rank) {
@@ -54,7 +54,7 @@ int lfm_gpu_ink_control(lfm_gpu *g, const float *cur, const float *msg,
     ze_group_count_t gc0 = { (uint32_t)n_tok, 1, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_ink_ctrl_norm, &gc0, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
-    if (lfm_gpu_barrier(g) != 0) return -1;
+    if (xellm_gpu_barrier(g) != 0) return -1;
 
     ZE_PTR(g->krn_ink_ctrl_down, 0, gf_tmp);
     ZE_PTR(g->krn_ink_ctrl_down, 1, w_down);
@@ -65,7 +65,7 @@ int lfm_gpu_ink_control(lfm_gpu *g, const float *cur, const float *msg,
     ze_group_count_t gc1 = { (uint32_t)rank, (uint32_t)n_tok, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_ink_ctrl_down, &gc1, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
-    if (lfm_gpu_barrier(g) != 0) return -1;
+    if (xellm_gpu_barrier(g) != 0) return -1;
 
     ZE_PTR(g->krn_ink_ctrl_apply, 0, cur);
     ZE_PTR(g->krn_ink_ctrl_apply, 1, msg);
@@ -79,10 +79,10 @@ int lfm_gpu_ink_control(lfm_gpu *g, const float *cur, const float *msg,
     ze_group_count_t gc2 = { (uint32_t)((E + 63) / 64), (uint32_t)n_tok, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, g->krn_ink_ctrl_apply, &gc2, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
-    return lfm_gpu_barrier(g);
+    return xellm_gpu_barrier(g);
 }
 
-int lfm_gpu_ink_convolve(lfm_gpu *g, float *cur, int C, const float *weight, const float *dynamic,
+int xellm_gpu_ink_convolve(xellm_gpu *g, float *cur, int C, const float *weight, const float *dynamic,
                          int n_heads, float *state, int sconv_stride, int ch_off, int n_tok, int K,
                          float *snaps, size_t snap_stride, size_t snap_layer_off) {
     if (!g || !g->krn_ink_conv1d || n_tok < 1 || K < 2 || K > 16) return -1;
@@ -104,7 +104,7 @@ int lfm_gpu_ink_convolve(lfm_gpu *g, float *cur, int C, const float *weight, con
     ZE_LAUNCH_B(g, g->krn_ink_conv1d, (uint32_t)((C + 63) / 64), 1, 1);
 }
 
-int lfm_gpu_ink_clip_tau(lfm_gpu *g, float *cur, int dim, int n_heads, const float *scale,
+int xellm_gpu_ink_clip_tau(xellm_gpu *g, float *cur, int dim, int n_heads, const float *scale,
                          float threshold, int apply_tau, int pos0, float alpha, float inv_floor, int n_tok) {
     if (!g || !g->krn_ink_clip_tau || n_tok < 1) return -1;
     int32_t d = dim, nh = n_heads, at = apply_tau, p0 = pos0, nt = n_tok;
@@ -121,7 +121,7 @@ int lfm_gpu_ink_clip_tau(lfm_gpu *g, float *cur, int dim, int n_heads, const flo
     ZE_LAUNCH_B(g, g->krn_ink_clip_tau, (uint32_t)n_heads, (uint32_t)n_tok, 1);
 }
 
-int lfm_gpu_ink_kv_store_f16(lfm_gpu *g, const float *k, float *v, void *kc, void *vc,
+int xellm_gpu_ink_kv_store_f16(xellm_gpu *g, const float *k, float *v, void *kc, void *vc,
                              int pos0, int win, int cap_a, float eps, int n_tok, int KV, int D) {
     if (!g || !g->krn_ink_kv_store || n_tok < 1) return -1;
     int32_t p0 = pos0, w = win, ca = cap_a, nt = n_tok, kv = KV, d = D;
@@ -139,7 +139,7 @@ int lfm_gpu_ink_kv_store_f16(lfm_gpu *g, const float *k, float *v, void *kc, voi
     ZE_LAUNCH_B(g, g->krn_ink_kv_store, (uint32_t)KV, (uint32_t)n_tok, 1);
 }
 
-int lfm_gpu_ink_rel_table(lfm_gpu *g, const float *r, const float *rel_bias, const float *sinks,
+int xellm_gpu_ink_rel_table(xellm_gpu *g, const float *r, const float *rel_bias, const float *sinks,
                           float *table_tmp, int pos0, int n_tok, int H, int n_rel, int n_ext) {
     if (!g || !g->krn_ink_rel_table || n_tok < 1 || n_rel > 32) return -1;
     int32_t p0 = pos0, nt = n_tok, h = H, nr = n_rel, ne = n_ext;
@@ -155,7 +155,7 @@ int lfm_gpu_ink_rel_table(lfm_gpu *g, const float *r, const float *rel_bias, con
     ZE_LAUNCH_B(g, g->krn_ink_rel_table, (uint32_t)H, (uint32_t)n_tok, 1);
 }
 
-int lfm_gpu_ink_attn_flash(lfm_gpu *g, const float *q, int ld_q, const void *kc, const void *vc,
+int xellm_gpu_ink_attn_flash(xellm_gpu *g, const float *q, int ld_q, const void *kc, const void *vc,
                            const float *table_tmp, int n_ext, const float *sinks,
                            const float *gate, int ld_gate, float *out, int ld_out, void *out_f16,
                            int pos0, int win, int cap_a, float scale,
@@ -188,7 +188,7 @@ int lfm_gpu_ink_attn_flash(lfm_gpu *g, const float *q, int ld_q, const void *kc,
     ZE_LAUNCH_B(g, g->krn_ink_attn, (uint32_t)(KV * grp_chunks), (uint32_t)((n_tok + 15) / 16), 1);
 }
 
-int lfm_gpu_ink_situ_f16(lfm_gpu *g, const float *gu, void *dst_f16,
+int xellm_gpu_ink_situ_f16(xellm_gpu *g, const float *gu, void *dst_f16,
                          const float *pair_scales, int n_pairs, int FF,
                          float beta, float linear_beta) {
     if (!g || !g->krn_ink_situ || n_pairs < 1) return -1;
@@ -203,7 +203,7 @@ int lfm_gpu_ink_situ_f16(lfm_gpu *g, const float *gu, void *dst_f16,
     ZE_LAUNCH_B(g, g->krn_ink_situ, (uint32_t)((FF + 63) / 64), (uint32_t)n_pairs, 1);
 }
 
-int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
+int xellm_gpu_ink_moe_scatter_add(xellm_gpu *g, float *moe_out, const float *dn_out,
                                 const int32_t *tok_batch_slot, const float *weights,
                                 int n_tok, int K, int E, int zero_init) {
     if (!g || !g->krn_ink_scatter || n_tok < 1) return -1;
@@ -219,7 +219,7 @@ int lfm_gpu_ink_moe_scatter_add(lfm_gpu *g, float *moe_out, const float *dn_out,
     ZE_LAUNCH_B(g, g->krn_ink_scatter, (uint32_t)((E + 63) / 64), (uint32_t)n_tok, 1);
 }
 
-int lfm_gpu_ink_moe_route_top8(lfm_gpu *g, const float *x_norm, const float *gate_w,
+int xellm_gpu_ink_moe_route_top8(xellm_gpu *g, const float *x_norm, const float *gate_w,
                                const float *exp_b, const float *dn_scale,
                                int32_t *moe_ids, float *scaled_weights,
                                int n_tok, int E, int n_exp, int K, float w_scale) {
@@ -238,7 +238,7 @@ int lfm_gpu_ink_moe_route_top8(lfm_gpu *g, const float *x_norm, const float *gat
     ZE_LAUNCH_B(g, g->krn_ink_moe_route, (uint32_t)n_tok, 1, 1);
 }
 
-int lfm_gpu_ink_moe_bucket_plan(lfm_gpu *g, const int32_t *moe_ids, const float *gu_scale,
+int xellm_gpu_ink_moe_bucket_plan(xellm_gpu *g, const int32_t *moe_ids, const float *gu_scale,
                                 int32_t *tok_batch_slot, int32_t *pair_src_tok,
                                 float *pair_scales, int32_t *tiles, int32_t *n_tiles_out,
                                 int n_pairs, int K, int n_exp, int tile_m) {
@@ -258,7 +258,7 @@ int lfm_gpu_ink_moe_bucket_plan(lfm_gpu *g, const int32_t *moe_ids, const float 
     ZE_LAUNCH_B(g, g->krn_ink_moe_plan, 1, 1, 1);
 }
 
-int lfm_gpu_ink_moe_scatter_in_f16(lfm_gpu *g, const float *x_norm, const int32_t *pair_src_tok,
+int xellm_gpu_ink_moe_scatter_in_f16(xellm_gpu *g, const float *x_norm, const int32_t *pair_src_tok,
                                    void *moe_in_f16, int E, int n_pairs) {
     if (!g || !g->krn_ink_moe_scatter_in || n_pairs < 1) return -1;
     int32_t ev = E, np = n_pairs;
@@ -270,7 +270,7 @@ int lfm_gpu_ink_moe_scatter_in_f16(lfm_gpu *g, const float *x_norm, const int32_
     ZE_LAUNCH_B(g, g->krn_ink_moe_scatter_in, (uint32_t)((E + 63) / 64), (uint32_t)n_pairs, 1);
 }
 
-int lfm_gpu_ink_moe_scatter_in_f16_h(lfm_gpu *g, const void *x_f16, const int32_t *pair_src_tok,
+int xellm_gpu_ink_moe_scatter_in_f16_h(xellm_gpu *g, const void *x_f16, const int32_t *pair_src_tok,
                                      void *moe_in_f16, int E, int n_pairs) {
     if (!g || !g->krn_ink_moe_scatter_in_h || n_pairs < 1) return -1;
     int32_t ev = E, np = n_pairs;
@@ -289,7 +289,7 @@ typedef struct {
     int wg_rows;
 } gpu_mm_grouped_entry;
 
-#define MM_GRP(qt, tm, fld, wr) { (qt), (tm), offsetof(struct lfm_gpu, fld), (wr) }
+#define MM_GRP(qt, tm, fld, wr) { (qt), (tm), offsetof(struct xellm_gpu, fld), (wr) }
 
 static const gpu_mm_grouped_entry g_mm_grouped_f16_tbl[] = {
     MM_GRP(GT_Q4_1,   64, krn_q4_1_f16_grouped_64,   256),
@@ -319,7 +319,7 @@ static const gpu_mm_grouped_entry g_mm_grouped_gu_silu_tbl[] = {
     MM_GRP(0, 8,  krn_iq4_nl_f16_grouped_gu_silu_8,  64),
 };
 
-static ze_kernel_handle_t gpu_mm_grouped_lookup(const lfm_gpu *g, const gpu_mm_grouped_entry *tbl,
+static ze_kernel_handle_t gpu_mm_grouped_lookup(const xellm_gpu *g, const gpu_mm_grouped_entry *tbl,
                                                 size_t n, int qtype, int tile_m, int *wg_rows) {
     for (size_t i = 0; i < n; i++) {
         if (tbl[i].qtype == qtype && tbl[i].tile_m == tile_m) {
@@ -330,7 +330,7 @@ static ze_kernel_handle_t gpu_mm_grouped_lookup(const lfm_gpu *g, const gpu_mm_g
     return NULL;
 }
 
-int lfm_gpu_mm_q_f16_grouped_async(lfm_gpu *g, int qtype, const void *wqs_base, const void *wd_base,
+int xellm_gpu_mm_q_f16_grouped_async(xellm_gpu *g, int qtype, const void *wqs_base, const void *wd_base,
                                    uint64_t wqs_stride, uint64_t wd_stride, float *y, const void *A,
                                    const int32_t *tiles, const int32_t *n_tiles_ptr, int max_tiles,
                                    int out_rows, int ldy, int in_dim, int tile_m) {
@@ -357,17 +357,17 @@ int lfm_gpu_mm_q_f16_grouped_async(lfm_gpu *g, int qtype, const void *wqs_base, 
     return 0;
 }
 
-int lfm_gpu_mm_q_f16_grouped(lfm_gpu *g, int qtype, const void *wqs_base, const void *wd_base,
+int xellm_gpu_mm_q_f16_grouped(xellm_gpu *g, int qtype, const void *wqs_base, const void *wd_base,
                              uint64_t wqs_stride, uint64_t wd_stride, float *y, const void *A,
                              const int32_t *tiles, const int32_t *n_tiles_ptr, int max_tiles,
                              int out_rows, int ldy, int in_dim, int tile_m) {
-    if (lfm_gpu_mm_q_f16_grouped_async(g, qtype, wqs_base, wd_base, wqs_stride, wd_stride,
+    if (xellm_gpu_mm_q_f16_grouped_async(g, qtype, wqs_base, wd_base, wqs_stride, wd_stride,
                                        y, A, tiles, n_tiles_ptr, max_tiles, out_rows, ldy, in_dim, tile_m) != 0)
         return -1;
-    return lfm_gpu_barrier(g);
+    return xellm_gpu_barrier(g);
 }
 
-int lfm_gpu_mm_iq4_nl_f16_grouped_gu_silu_async(lfm_gpu *g,
+int xellm_gpu_mm_iq4_nl_f16_grouped_gu_silu_async(xellm_gpu *g,
                                                 const void *g_wqs, const void *g_wd,
                                                 const void *u_wqs, const void *u_wd,
                                                 uint64_t wqs_stride, uint64_t wd_stride,
@@ -399,21 +399,21 @@ int lfm_gpu_mm_iq4_nl_f16_grouped_gu_silu_async(lfm_gpu *g,
     return 0;
 }
 
-int lfm_gpu_mm_iq4_nl_f16_grouped_gu_silu(lfm_gpu *g,
+int xellm_gpu_mm_iq4_nl_f16_grouped_gu_silu(xellm_gpu *g,
                                           const void *g_wqs, const void *g_wd,
                                           const void *u_wqs, const void *u_wd,
                                           uint64_t wqs_stride, uint64_t wd_stride,
                                           void *h_out, const void *A,
                                           const int32_t *tiles, const int32_t *n_tiles_ptr, int max_tiles,
                                           int out_rows, int ldy, int in_dim, int tile_m) {
-    if (lfm_gpu_mm_iq4_nl_f16_grouped_gu_silu_async(g, g_wqs, g_wd, u_wqs, u_wd, wqs_stride, wd_stride,
+    if (xellm_gpu_mm_iq4_nl_f16_grouped_gu_silu_async(g, g_wqs, g_wd, u_wqs, u_wd, wqs_stride, wd_stride,
                                                     h_out, A, tiles, n_tiles_ptr, max_tiles,
                                                     out_rows, ldy, in_dim, tile_m) != 0)
         return -1;
-    return lfm_gpu_barrier(g);
+    return xellm_gpu_barrier(g);
 }
 
-static int gpu_launch_hadamard(lfm_gpu *g, ze_kernel_handle_t krn, const void *src, int ld_src,
+static int gpu_launch_hadamard(xellm_gpu *g, ze_kernel_handle_t krn, const void *src, int ld_src,
                                void *dst, int ld_dst, const int8_t *sign,
                                int width, int block_size, int nk, int rep, int hd, int n_tok) {
     if (!g || !krn || !src || !dst || n_tok < 1 || block_size < 2 || block_size > 4096 ||
@@ -432,14 +432,14 @@ static int gpu_launch_hadamard(lfm_gpu *g, ze_kernel_handle_t krn, const void *s
     ZE_LAUNCH_B(g, krn, (uint32_t)(width / block_size), (uint32_t)n_tok, 1);
 }
 
-int lfm_gpu_hadamard_f16(lfm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
+int xellm_gpu_hadamard_f16(xellm_gpu *g, const void *src, int ld_src, void *dst, int ld_dst,
                          const int8_t *sign, int width, int block_size,
                          int nk, int rep, int hd, int n_tok) {
     return gpu_launch_hadamard(g, g ? g->krn_hadamard_f16 : NULL, src, ld_src, dst, ld_dst,
                                sign, width, block_size, nk, rep, hd, n_tok);
 }
 
-int lfm_gpu_hadamard_f16_q8(lfm_gpu *g, const void *src, int ld_src,
+int xellm_gpu_hadamard_f16_q8(xellm_gpu *g, const void *src, int ld_src,
                             block_q8 *dst_qa, int qstride,
                             const int8_t *sign, int width, int block_size,
                             int nk, int rep, int hd, int n_tok) {
@@ -463,14 +463,14 @@ int lfm_gpu_hadamard_f16_q8(lfm_gpu *g, const void *src, int ld_src,
                                sign, width, block_size, nk, rep, hd, n_tok);
 }
 
-int lfm_gpu_hadamard_f32(lfm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
+int xellm_gpu_hadamard_f32(xellm_gpu *g, const float *src, int ld_src, float *dst, int ld_dst,
                          const int8_t *sign, int width, int block_size,
                          int nk, int rep, int hd, int n_tok) {
     return gpu_launch_hadamard(g, g ? g->krn_hadamard_f32 : NULL, src, ld_src, dst, ld_dst,
                                sign, width, block_size, nk, rep, hd, n_tok);
 }
 
-int lfm_gpu_rmsnorm_f16_had128_q8(lfm_gpu *g, const float *x, int ldx,
+int xellm_gpu_rmsnorm_f16_had128_q8(xellm_gpu *g, const float *x, int ldx,
                                   const float *w, void *ha, int ld_ha,
                                   block_q8 *dst_qa, int qstride, const int8_t *sign,
                                   int n_tok, int E, float eps) {
@@ -491,7 +491,7 @@ int lfm_gpu_rmsnorm_f16_had128_q8(lfm_gpu *g, const float *x, int ldx,
     ZE_LAUNCH_B(g, krn, (uint32_t)n_tok, 1, 1);
 }
 
-int lfm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(lfm_gpu *g, float *x, int ldx,
+int xellm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(xellm_gpu *g, float *x, int ldx,
                                                   const float *res, int ld_res,
                                                   const float *post_w, const float *next_w,
                                                   void *ha, int ld_ha,
@@ -519,7 +519,7 @@ int lfm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(lfm_gpu *g, float *x, int ldx,
     ZE_LAUNCH_B(g, krn, (uint32_t)n_tok, 1, 1);
 }
 
-int lfm_gpu_gdn_norm_gate_had128_q8(lfm_gpu *g, const float *o, int ld_o,
+int xellm_gpu_gdn_norm_gate_had128_q8(xellm_gpu *g, const float *o, int ld_o,
                                     const float *z, int ld_z, const float *nw,
                                     block_q8 *dst_qa, int qstride, const int8_t *sign,
                                     int n_tok, int H_v, int nk, int rep, float eps) {
@@ -544,7 +544,7 @@ int lfm_gpu_gdn_norm_gate_had128_q8(lfm_gpu *g, const float *o, int ld_o,
     ZE_LAUNCH_B(g, krn, (uint32_t)((n_tok * H_v + 7) / 8), 1, 1);
 }
 
-int lfm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(lfm_gpu *g, const qmat *gate, const qmat *up,
+int xellm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(xellm_gpu *g, const qmat *gate, const qmat *up,
                                                    const block_q8 *qa, int qstride_in,
                                                    block_q8 *dst_qa, int qstride_out,
                                                    const int8_t *sign, int n_tok, int act_type) {
@@ -573,7 +573,7 @@ int lfm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(lfm_gpu *g, const qmat *gate,
     ZE_LAUNCH_B(g, krn, (uint32_t)((n_tok + 63) / 64), (uint32_t)((ff + 127) / 128), 1);
 }
 
-int lfm_gpu_q4_hc_norm_f16(lfm_gpu *g, const float *res_hc, const float *w_norm,
+int xellm_gpu_q4_hc_norm_f16(xellm_gpu *g, const float *res_hc, const float *w_norm,
                            float *xn, void *ha, int n_tok, int E, int hc, float eps) {
     if (!g || !g->krn_q4_hc_norm_f16 || !res_hc || !w_norm || !xn || !ha || n_tok < 1 || E < 1 || hc < 1)
         return -1;
@@ -590,7 +590,7 @@ int lfm_gpu_q4_hc_norm_f16(lfm_gpu *g, const float *res_hc, const float *w_norm,
     ZE_LAUNCH_B(g, krn, (uint32_t)(n_tok * hc), 1, 1);
 }
 
-int lfm_gpu_q4_hc_silu_split_f16(lfm_gpu *g, const float *lo_ij, int ld_lo,
+int xellm_gpu_q4_hc_silu_split_f16(xellm_gpu *g, const float *lo_ij, int ld_lo,
                                  void *ha, float *inject_out,
                                  int n_tok, int lr, int hc, float inv_hc) {
     if (!g || !g->krn_q4_hc_silu_split_f16 || !lo_ij || !ha || n_tok < 1 || lr < 1)
@@ -608,7 +608,7 @@ int lfm_gpu_q4_hc_silu_split_f16(lfm_gpu *g, const float *lo_ij, int ld_lo,
     ZE_LAUNCH_B(g, krn, (uint32_t)n_tok, 1, 1);
 }
 
-int lfm_gpu_q4_hc_mix_out(lfm_gpu *g, const float *xn, const float *gate,
+int xellm_gpu_q4_hc_mix_out(xellm_gpu *g, const float *xn, const float *gate,
                           float *mixed_out, void *ha_out,
                           int n_tok, int E, int hc, float inv_hc) {
     if (!g || !g->krn_q4_hc_mix_out || !xn || !gate || !mixed_out || n_tok < 1 || E < 1 || hc < 1)
@@ -626,7 +626,7 @@ int lfm_gpu_q4_hc_mix_out(lfm_gpu *g, const float *xn, const float *gate,
     ZE_LAUNCH_B(g, krn, (uint32_t)((n_tok * E + 63) / 64), 1, 1);
 }
 
-int lfm_gpu_q4_hc_combine(lfm_gpu *g, float *res_hc, const float *block_out,
+int xellm_gpu_q4_hc_combine(xellm_gpu *g, float *res_hc, const float *block_out,
                           const float *inject, int n_tok, int E, int hc) {
     if (!g || !g->krn_q4_hc_combine || !res_hc || !block_out || !inject || n_tok < 1 || E < 1 || hc < 1)
         return -1;
@@ -641,7 +641,7 @@ int lfm_gpu_q4_hc_combine(lfm_gpu *g, float *res_hc, const float *block_out,
     ZE_LAUNCH_B(g, krn, (uint32_t)((n_tok * E + 63) / 64), 1, 1);
 }
 
-int lfm_gpu_q4_shexp_gate_add(lfm_gpu *g, float *out, const float *cur,
+int xellm_gpu_q4_shexp_gate_add(xellm_gpu *g, float *out, const float *cur,
                               const float *gate_inp, const float *sh_out,
                               int n_tok, int E) {
     if (!g || !g->krn_q4_shexp_gate_add || !out || !cur || !gate_inp || !sh_out || n_tok < 1 || E < 1)
@@ -657,7 +657,7 @@ int lfm_gpu_q4_shexp_gate_add(lfm_gpu *g, float *out, const float *cur,
     ZE_LAUNCH_B(g, krn, (uint32_t)n_tok, 1, 1);
 }
 
-int lfm_gpu_q4_qsa_update_kpool(lfm_gpu *g, const float *idx_k,
+int xellm_gpu_q4_qsa_update_kpool(xellm_gpu *g, const float *idx_k,
                                 float *k_raw, float *k_pool,
                                 const float *w_norm, const float *inv_freq,
                                 int pos0, int n_tok, int KP, int ID, int r_dim, float eps) {
@@ -676,7 +676,7 @@ int lfm_gpu_q4_qsa_update_kpool(lfm_gpu *g, const float *idx_k,
     ze_group_count_t gc_cp = { (uint32_t)((n_tok * ID + 63) / 64), 1, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, kcp, &gc_cp, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
-    if (lfm_gpu_barrier(g) != 0) return -1;
+    if (xellm_gpu_barrier(g) != 0) return -1;
 
     const int b0 = pos0 / KP;
     const int n_pools = (pos0 + n_tok) / KP - b0;
@@ -697,10 +697,10 @@ int lfm_gpu_q4_qsa_update_kpool(lfm_gpu *g, const float *idx_k,
     ze_group_count_t gc_kp = { (uint32_t)n_pools, 1, 1 };
     if (g_ze.CommandListAppendLaunchKernel(g->cl, kp_krn, &gc_kp, NULL, 0, NULL) != ZE_RESULT_SUCCESS)
         return -1;
-    return lfm_gpu_barrier(g);
+    return xellm_gpu_barrier(g);
 }
 
-int lfm_gpu_vis_layernorm_f16(lfm_gpu *g, const float *x, const float *w, const float *b,
+int xellm_gpu_vis_layernorm_f16(xellm_gpu *g, const float *x, const float *w, const float *b,
                               void *dst_f16, int n_tok, int E, float eps) {
     if (!g || !g->krn_vis_layernorm_f16 || !x || !w || !b || !dst_f16 || n_tok < 1 || E < 1) return -1;
     ze_kernel_handle_t k = g->krn_vis_layernorm_f16;
@@ -715,7 +715,7 @@ int lfm_gpu_vis_layernorm_f16(lfm_gpu *g, const float *x, const float *w, const 
     ZE_LAUNCH_B(g, k, (uint32_t)n_tok, 1, 1);
 }
 
-int lfm_gpu_vis_bias_gelu_f16(lfm_gpu *g, const float *src, const float *bias,
+int xellm_gpu_vis_bias_gelu_f16(xellm_gpu *g, const float *src, const float *bias,
                               void *dst_f16, int n_tok, int D, int use_erf) {
     if (!g || !g->krn_vis_bias_gelu_f16 || !src || !dst_f16 || n_tok < 1 || D < 1) return -1;
     ze_kernel_handle_t k = g->krn_vis_bias_gelu_f16;
@@ -729,7 +729,7 @@ int lfm_gpu_vis_bias_gelu_f16(lfm_gpu *g, const float *src, const float *bias,
     ZE_LAUNCH_B(g, k, (uint32_t)(((size_t)n_tok * D + 63) / 64), 1, 1);
 }
 
-int lfm_gpu_vis_bias_add_res(lfm_gpu *g, float *x, const float *src, const float *bias,
+int xellm_gpu_vis_bias_add_res(xellm_gpu *g, float *x, const float *src, const float *bias,
                              int n_tok, int E) {
     if (!g || !g->krn_vis_bias_add_res || !x || !src || n_tok < 1 || E < 1) return -1;
     ze_kernel_handle_t k = g->krn_vis_bias_add_res;
@@ -742,7 +742,7 @@ int lfm_gpu_vis_bias_add_res(lfm_gpu *g, float *x, const float *src, const float
     ZE_LAUNCH_B(g, k, (uint32_t)(((size_t)n_tok * E + 63) / 64), 1, 1);
 }
 
-int lfm_gpu_vis_add_bias_f32(lfm_gpu *g, float *dst, const float *bias, int n_tok, int D) {
+int xellm_gpu_vis_add_bias_f32(xellm_gpu *g, float *dst, const float *bias, int n_tok, int D) {
     if (!g || !g->krn_vis_add_bias_f32 || !dst || !bias || n_tok < 1 || D < 1) return -1;
     ze_kernel_handle_t k = g->krn_vis_add_bias_f32;
     int32_t nt = n_tok, d = D;
@@ -753,7 +753,7 @@ int lfm_gpu_vis_add_bias_f32(lfm_gpu *g, float *dst, const float *bias, int n_to
     ZE_LAUNCH_B(g, k, (uint32_t)(((size_t)n_tok * D + 63) / 64), 1, 1);
 }
 
-int lfm_gpu_vis_qkv_prep_rope(lfm_gpu *g, const float *qkv_in, const float *qkv_b,
+int xellm_gpu_vis_qkv_prep_rope(xellm_gpu *g, const float *qkv_in, const float *qkv_b,
                               float *q, float *k, float *v,
                               const float *q_norm, const float *k_norm,
                               int np, int wp, int H, int KV, int D, float eps, int is_fused) {
@@ -778,7 +778,7 @@ int lfm_gpu_vis_qkv_prep_rope(lfm_gpu *g, const float *qkv_in, const float *qkv_
     ZE_LAUNCH_B(g, krn, (uint32_t)np, (uint32_t)H, 1);
 }
 
-int lfm_gpu_vis_attn_bidir_f16(lfm_gpu *g, const float *q, const float *k, const float *v,
+int xellm_gpu_vis_attn_bidir_f16(xellm_gpu *g, const float *q, const float *k, const float *v,
                                void *out_f16, int np, int H, int KV, int D, float scale) {
     if (!g || !g->krn_vis_attn_bidir_f16 || !q || !k || !v || !out_f16 ||
         np < 1 || H < 1 || KV < 1 || (H % KV) != 0 || D < 1 || D > 128)
@@ -798,7 +798,7 @@ int lfm_gpu_vis_attn_bidir_f16(lfm_gpu *g, const float *q, const float *k, const
     ZE_LAUNCH_B(g, krn, (uint32_t)(use_xmx ? (np + 63) / 64 : (np + 7) / 8), (uint32_t)H, 1);
 }
 
-int lfm_gpu_vis_conv2d_spatial_f16(lfm_gpu *g, const float *in, const float *w,
+int xellm_gpu_vis_conv2d_spatial_f16(xellm_gpu *g, const float *in, const float *w,
                                    void *out_f16, int hp, int wp, int E) {
     if (!g || !g->krn_vis_conv2d_spatial_f16 || !in || !w || !out_f16 || hp < 1 || wp < 1 || E < 1)
         return -1;
@@ -813,7 +813,7 @@ int lfm_gpu_vis_conv2d_spatial_f16(lfm_gpu *g, const float *in, const float *w,
     ZE_LAUNCH_B(g, krn, (uint32_t)(((size_t)hp * wp * E + 63) / 64), 1, 1);
 }
 
-int lfm_gpu_vis_merge_norm_f16(lfm_gpu *g, const float *x, const float *norm_w, const float *norm_b,
+int xellm_gpu_vis_merge_norm_f16(xellm_gpu *g, const float *x, const float *norm_w, const float *norm_b,
                                void *out_f16, int hp, int wp, int E, int ms, float eps) {
     if (!g || !g->krn_vis_merge_norm_f16 || !x || !norm_w || !norm_b || !out_f16 ||
         hp < 1 || wp < 1 || E < 1 || ms < 1)
@@ -840,7 +840,7 @@ static inline int gemv_is_q4_1(int qtype) {
     return qtype == GT_Q4_1 || qtype == GT_Q4_K;
 }
 
-int lfm_gpu_gemv_grouped_gu_silu_async(lfm_gpu *g, int qtype,
+int xellm_gpu_gemv_grouped_gu_silu_async(xellm_gpu *g, int qtype,
                                        const void *g_wqs, const void *g_wd,
                                        const void *u_wqs, const void *u_wd,
                                        uint64_t wqs_stride, uint64_t wd_stride,
@@ -866,7 +866,7 @@ int lfm_gpu_gemv_grouped_gu_silu_async(lfm_gpu *g, int qtype,
     return 0;
 }
 
-int lfm_gpu_gemv_grouped_down_acc_async(lfm_gpu *g, int qtype,
+int xellm_gpu_gemv_grouped_down_acc_async(xellm_gpu *g, int qtype,
                                         const void *d_wqs, const void *d_wd,
                                         uint64_t wqs_stride, uint64_t wd_stride,
                                         float *out, const void *h_in, const float *weights,
@@ -891,7 +891,7 @@ int lfm_gpu_gemv_grouped_down_acc_async(lfm_gpu *g, int qtype,
     return 0;
 }
 
-int lfm_gpu_gemv_q_f16_async(lfm_gpu *g, int qtype,
+int xellm_gpu_gemv_q_f16_async(xellm_gpu *g, int qtype,
                              const void *wqs, const void *wd,
                              float *out, const void *x_f16,
                              int out_rows, int in_dim) {
@@ -911,7 +911,7 @@ int lfm_gpu_gemv_q_f16_async(lfm_gpu *g, int qtype,
     return 0;
 }
 
-int lfm_gpu_gemv_q8_0_f16_gu_silu_async(lfm_gpu *g,
+int xellm_gpu_gemv_q8_0_f16_gu_silu_async(xellm_gpu *g,
                                         const void *g_wqs, const void *g_wd,
                                         const void *u_wqs, const void *u_wd,
                                         void *h_out, const void *x_f16,
@@ -932,4 +932,4 @@ int lfm_gpu_gemv_q8_0_f16_gu_silu_async(lfm_gpu *g,
     return 0;
 }
 
-#endif /* LFMX_HAVE_GPU */
+#endif /* XELLM_HAVE_GPU */

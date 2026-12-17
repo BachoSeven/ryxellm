@@ -1,24 +1,24 @@
-#ifndef LFMX_ENGINE_INT_H
-#define LFMX_ENGINE_INT_H
+#ifndef XELLM_ENGINE_INT_H
+#define XELLM_ENGINE_INT_H
 #include "engine.h"
 #include "gpu.h"
 #include "pool.h"
 
-struct lfm_engine {
-    const lfm_model *model;
+struct xellm_engine {
+    const xellm_model *model;
     pool *pool;
-    lfm_gpu *gpu;
+    xellm_gpu *gpu;
     int n_threads, max_batch, B_auto, B_cap; /* threads, active batch, auto dynamic flag, max power-of-2 batch */
     size_t hq_row;
     int mtp_fused_ffn;         /* experimental CPU assistant fusion, opt-in */
     int gpu_mode, gpu_min_n;   /* 0=off, 1=auto (>=gpu_min_n), 2=force */
     int gpu_head;             /* opt-in GPU output head */
     int gpu_tg;               /* opt-in GPU n=1 MoE GEMV */
-    int gpu_f16_ok;           /* single-init from LFMX_GPU_F16 & model types */
-    int gpu_events;           /* single-init from LFMX_GPU_EVENTS */
-    int qwen4_shared_fusion;  /* single-init from LFMX_QWEN4_SHARED_FUSION */
-    int qwen4_head_timing;    /* single-init from LFMX_QWEN4_HEAD_TIMING */
-    int gdn_gpu;              /* single-init from LFMX_GDN_GPU */
+    int gpu_f16_ok;           /* single-init from XELLM_GPU_F16 & model types */
+    int gpu_events;           /* single-init from XELLM_GPU_EVENTS */
+    int qwen4_shared_fusion;  /* single-init from XELLM_QWEN4_SHARED_FUSION */
+    int qwen4_head_timing;    /* single-init from XELLM_QWEN4_HEAD_TIMING */
+    int gdn_gpu;              /* single-init from XELLM_GDN_GPU */
     dot_q4_fn dot;
     dot4_q4_fn dot4;
     dot2x4_q4_fn dot2x4;
@@ -68,7 +68,7 @@ struct lfm_engine {
     float *gdn_verify;
     int gdn_verify_is_gpu;
     size_t gdn_verify_bytes;
-    lfm_session *gdn_verify_owner;
+    xellm_session *gdn_verify_owner;
     float *gdn_log;
     int gdn_log_cap;
     float *q4_buf;             /* Qwen4exp scratch */
@@ -95,15 +95,15 @@ struct lfm_engine {
     } ink_moe_prof;
 };
 
-#define LFM_KV_CHUNK 256
-#define LFM_KV_MIN_CHUNK 64
+#define XELLM_KV_CHUNK 256
+#define XELLM_KV_MIN_CHUNK 64
 
-struct lfm_session {
-    lfm_engine *engine;
+struct xellm_session {
+    xellm_engine *engine;
     int image_start, image_width, image_height;
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
     int kv_eb;                 /* bytes per KV element: 2 (FP16), 4 (FP32), or 1 (TQ4) */
-    lfm_kv_fmt kv_fmt;         /* active attention KV cache format */
+    xellm_kv_fmt kv_fmt;         /* active attention KV cache format */
     int n_conv, n_gdn, n_attn, conv_is_gpu, gdn_is_gpu;
     int gdn_verify_pending, gdn_verify_pos0, gdn_verify_n;
     float *conv;               /* [n_conv][(K-1)*E] */
@@ -127,15 +127,15 @@ struct lfm_session {
     int trace_pos;
     void (*trace_cb)(void *user, int layer, const char *tag, const float *vec, int len);
     void *trace_user;
-    lfm_moe_trace_fn moe_trace_cb;
+    xellm_moe_trace_fn moe_trace_cb;
     void *moe_trace_user;
     /* Speculative MTP runtime state */
     int mtp_on;
     int mtp_cap, mtp_pos, mtp_kv_eb;
     int mtp_has_pending;
     int mtp_trunk_swa_l, mtp_trunk_glob_l;
-    double mtp_inv_freq[LFM_MAX_HEAD_DIM / 2];
-    double mtp_inv_freq_swa[LFM_MAX_HEAD_DIM / 2];
+    double mtp_inv_freq[XELLM_MAX_HEAD_DIM / 2];
+    double mtp_inv_freq_swa[XELLM_MAX_HEAD_DIM / 2];
     int32_t mtp_draft0_tok;    /* tokens[0] cached at mtp_draft0_pos in NextN KV, or -1 */
     int mtp_draft0_pos;
     void *mtp_kc, *mtp_vc;
@@ -150,7 +150,7 @@ struct lfm_session {
     int mtp_pend_n, mtp_pend_cap;
     float *mtp_logits;         /* [n_vocab] reusable draft logits buffer */
     /* Speculative DSpark runtime state */
-    struct lfm_dspark_state *dspark;
+    struct xellm_dspark_state *dspark;
     int dspark_tap_pos0;       /* pos0 of the most recent tapped chunk/verify */
     int dspark_tap_n;          /* number of tapped tokens in dspark->tap_buf */
     /* Qwen4exp runtime state */
@@ -162,9 +162,9 @@ struct lfm_session {
     int *idx_k_pool_is_gpu;    /* [n_attn] */
 };
 
-struct lfm_ckpt {
+struct xellm_ckpt {
     int pos, kv_eb;
-    lfm_kv_fmt kv_fmt;
+    xellm_kv_fmt kv_fmt;
     int image_start, image_width, image_height;
     uint64_t hash;
     size_t conv_bytes, gdn_bytes, swa_bytes, ple_conv_bytes;
@@ -174,10 +174,10 @@ struct lfm_ckpt {
 };
 
 /* one forward chunk (<= max_batch tokens) */
-typedef struct lfm_fwd_ctx {
-    lfm_engine *engine; lfm_session *session; const lfm_model *model; const lfm_config *cfg;
+typedef struct xellm_fwd_ctx {
+    xellm_engine *engine; xellm_session *session; const xellm_model *model; const xellm_config *cfg;
     int n_tok, pos0;
-    const lfm_layer *layer_w; int layer;
+    const xellm_layer *layer_w; int layer;
     /* generic job parameters */
     const float *src; int ld_src; const float *weights; float *dst; int ld_dst; int k_dim, qstride;
     const float *src2;
@@ -192,7 +192,7 @@ typedef struct lfm_fwd_ctx {
     /* MTP overrides (NULL / 0 for normal trunk forward) */
     const void *kc_override, *vc_override;
     int kv_override_fmt_set;
-    lfm_kv_fmt kv_override_fmt;
+    xellm_kv_fmt kv_override_fmt;
     int kv_cap_override;
     int kv_limit, kv_readonly;
     const double *ifreq_override;
@@ -208,95 +208,95 @@ typedef struct lfm_fwd_ctx {
     float *dspark_tap;
     const int *dspark_target_layers;
     int dspark_n_taps;
-} lfm_fwd_ctx;
+} xellm_fwd_ctx;
 
-int lfm_dspark_ingest_hidden(lfm_session *s, const float *feats, int n_tok, int pos0);
+int xellm_dspark_ingest_hidden(xellm_session *s, const float *feats, int n_tok, int pos0);
 
-static inline int fw_had_block(const lfm_fwd_ctx *f) {
+static inline int fw_had_block(const xellm_fwd_ctx *f) {
     return (f->model && !f->no_had) ? f->model->had_block : 0;
 }
 
-void ops_run_tokens(lfm_fwd_ctx *f, void (*fn)(lfm_fwd_ctx *, int));
-void ops_embed_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
-void ops_embed_raw_to(const lfm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
+void ops_run_tokens(xellm_fwd_ctx *f, void (*fn)(xellm_fwd_ctx *, int));
+void ops_embed_to(const xellm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
+void ops_embed_raw_to(const xellm_model *m, const int32_t *tok, int n, float scale, float *dst, int ld);
 void ops_rmsnorm(const float *x, const float *w, float *y, int n, float eps);
-void ops_embed(lfm_fwd_ctx *f, const int32_t *tok);
-void ops_norm_quant(lfm_fwd_ctx *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */
-void ops_quant(lfm_fwd_ctx *f, const float *src, int ld, int k);                       /* qa <- q8(src) */
-void ops_postnorm_res_scale(lfm_fwd_ctx *f, const float *src, int ld, const float *w, float scale);
-void ops_postnorm_res(lfm_fwd_ctx *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
-void ops_mm(lfm_fwd_ctx *f, const mm_task *t, int nt);
-int ops_ffn_gate_up_quant(lfm_fwd_ctx *f, const qmat *gate, const qmat *up, lfm_act act, block_q8 *out);
-void ops_conv(lfm_fwd_ctx *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
-void ops_split_q_gate(lfm_fwd_ctx *f, const float *src, float *dst, int ld_dst);
+void ops_embed(xellm_fwd_ctx *f, const int32_t *tok);
+void ops_norm_quant(xellm_fwd_ctx *f, const float *src, int ld, const float *w);          /* qa <- q8(rmsnorm(src)) */
+void ops_quant(xellm_fwd_ctx *f, const float *src, int ld, int k);                       /* qa <- q8(src) */
+void ops_postnorm_res_scale(xellm_fwd_ctx *f, const float *src, int ld, const float *w, float scale);
+void ops_postnorm_res(xellm_fwd_ctx *f, const float *src, int ld, const float *w);       /* x += rmsnorm(src)*w */
+void ops_mm(xellm_fwd_ctx *f, const mm_task *t, int nt);
+int ops_ffn_gate_up_quant(xellm_fwd_ctx *f, const qmat *gate, const qmat *up, xellm_act act, block_q8 *out);
+void ops_conv(xellm_fwd_ctx *f, const float *in, float *out);                            /* in: [n][3E], out: [n][E] */
+void ops_split_q_gate(xellm_fwd_ctx *f, const float *src, float *dst, int ld_dst);
 void ops_gdn_project(const float *xn, const float *aw, const float *bw, int E, int n,
                      float dt, float a, float *dec, float *bet, int stride, int batched);
-void ops_gdn_prep_from_norm(lfm_fwd_ctx *f, const float *xn, int xn_stride, float *dec, float *bet);
-void ops_gdn_prep_alpha_beta(lfm_fwd_ctx *f, float *dec, float *bet);
-void ops_gdn_conv_silu_qk(lfm_fwd_ctx *f, float *qkv, float *conv_state);
-void ops_gdn_step(lfm_fwd_ctx *f, const float *qkv, const float *dec, const float *bet, float *state, float *out);
-void ops_gdn_norm_gate(lfm_fwd_ctx *f, const float *o, const float *z, float *dst);
-void ops_qk_prep(lfm_fwd_ctx *f, float *q, float *k, const float *v);                  /* norm+rope, write cache */
-void ops_attention(lfm_fwd_ctx *f, const float *q, const float *gate, float *out);
-void ops_attention_ex(lfm_fwd_ctx *f, const float *q, const float *gate, int ld_gate, float *out);
-void ops_act_mul_quant(lfm_fwd_ctx *f, const float *g, const float *u, int ld, lfm_act act);
-void ops_silu_mul_quant(lfm_fwd_ctx *f, const float *g, const float *u, int ld);
-void ops_head(lfm_fwd_ctx *f, float *logits);                                          /* last token of chunk */
+void ops_gdn_prep_from_norm(xellm_fwd_ctx *f, const float *xn, int xn_stride, float *dec, float *bet);
+void ops_gdn_prep_alpha_beta(xellm_fwd_ctx *f, float *dec, float *bet);
+void ops_gdn_conv_silu_qk(xellm_fwd_ctx *f, float *qkv, float *conv_state);
+void ops_gdn_step(xellm_fwd_ctx *f, const float *qkv, const float *dec, const float *bet, float *state, float *out);
+void ops_gdn_norm_gate(xellm_fwd_ctx *f, const float *o, const float *z, float *dst);
+void ops_qk_prep(xellm_fwd_ctx *f, float *q, float *k, const float *v);                  /* norm+rope, write cache */
+void ops_attention(xellm_fwd_ctx *f, const float *q, const float *gate, float *out);
+void ops_attention_ex(xellm_fwd_ctx *f, const float *q, const float *gate, int ld_gate, float *out);
+void ops_act_mul_quant(xellm_fwd_ctx *f, const float *g, const float *u, int ld, xellm_act act);
+void ops_silu_mul_quant(xellm_fwd_ctx *f, const float *g, const float *u, int ld);
+void ops_head(xellm_fwd_ctx *f, float *logits);                                          /* last token of chunk */
 
 /* Inkling2 / Inkling2-Loop operators */
-void ops_ink_mix(lfm_fwd_ctx *f, const float *const *blocks, int n_blocks, const float *cur,
+void ops_ink_mix(xellm_fwd_ctx *f, const float *const *blocks, int n_blocks, const float *cur,
                  const float *query, int n_q, float *out);
-void ops_ink_control(lfm_fwd_ctx *f, const float *cur, const float *msg, int ctrl, float *out,
+void ops_ink_control(xellm_fwd_ctx *f, const float *cur, const float *msg, int ctrl, float *out,
                      float *gate_tmp, float *gf_tmp);
-void ops_ink_convolve(lfm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
+void ops_ink_convolve(xellm_fwd_ctx *f, float *cur, int C, const float *weight, const float *dynamic,
                       int n_heads, float *state, int sconv_stride, int ch_off);
-void ops_ink_clip_tau(lfm_fwd_ctx *f, float *cur, int dim, int n_heads, const float *scale,
+void ops_ink_clip_tau(xellm_fwd_ctx *f, float *cur, int dim, int n_heads, const float *scale,
                       float threshold, int apply_tau);
-void ops_ink_kv_store(lfm_fwd_ctx *f, const float *k, float *v);
-void ops_ink_attn(lfm_fwd_ctx *f, const float *q, const float *r, const float *sinks, const float *gate,
+void ops_ink_kv_store(xellm_fwd_ctx *f, const float *k, float *v);
+void ops_ink_attn(xellm_fwd_ctx *f, const float *q, const float *r, const float *sinks, const float *gate,
                   float *out, float *table_tmp);
-void ops_ink_moe_route(lfm_fwd_ctx *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp);
-void ops_ink_moe(lfm_fwd_ctx *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
+void ops_ink_moe_route(xellm_fwd_ctx *f, const float *x_norm, float *logits_tmp, int32_t *ids_tmp, float *weights_tmp);
+void ops_ink_moe(xellm_fwd_ctx *f, const float *x_norm, float *out, float *logits_tmp, int32_t *ids_tmp,
                  float *weights_tmp, float *h_tmp, block_q8 *hq_tmp);
 
 /* Qwen4exp operators */
-void ops_gdn_prep_beta_alpha_proj(lfm_fwd_ctx *f, const float *ba, float *dec, float *bet);
-void ops_q4_hc_mix(lfm_fwd_ctx *f, const float *res_hc, const float *w_norm,
+void ops_gdn_prep_beta_alpha_proj(xellm_fwd_ctx *f, const float *ba, float *dec, float *bet);
+void ops_q4_hc_mix(xellm_fwd_ctx *f, const float *res_hc, const float *w_norm,
                    const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
                    float *mixed_out, float *inject_out, float *ws);
-void ops_q4_hc_combine(lfm_fwd_ctx *f, float *res_hc, const float *block_out, const float *inject);
-int  run_q4_hc_mix_gpu(lfm_fwd_ctx *f, const float *res_hc, const float *w_norm,
+void ops_q4_hc_combine(xellm_fwd_ctx *f, float *res_hc, const float *block_out, const float *inject);
+int  run_q4_hc_mix_gpu(xellm_fwd_ctx *f, const float *res_hc, const float *w_norm,
                        const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,
                        float *mixed_out, void *ha_out, float *inject_out, float *ws);
-void ops_q4_ple(lfm_fwd_ctx *f, const int32_t *tok, float *res_hc, float *ws);
-int run_q4_gdn_gpu(lfm_fwd_ctx *f, const float *cur, float *block_out);
-int run_q4_attn_dense_gpu(lfm_fwd_ctx *f, const float *cur, float *block_out, float *ws);
-void ops_q4_qsa_update_kpool(lfm_fwd_ctx *f, int a, const float *idx_k);
-void ops_q4_qsa_attention(lfm_fwd_ctx *f, const float *cur, const float *q, const float *gate,
+void ops_q4_ple(xellm_fwd_ctx *f, const int32_t *tok, float *res_hc, float *ws);
+int run_q4_gdn_gpu(xellm_fwd_ctx *f, const float *cur, float *block_out);
+int run_q4_attn_dense_gpu(xellm_fwd_ctx *f, const float *cur, float *block_out, float *ws);
+void ops_q4_qsa_update_kpool(xellm_fwd_ctx *f, int a, const float *idx_k);
+void ops_q4_qsa_attention(xellm_fwd_ctx *f, const float *cur, const float *q, const float *gate,
                           float *out, float *ws);
-void ops_q4_moe(lfm_fwd_ctx *f, const float *cur, float *out, float *ws);
-int  ops_q4_moe_ex(lfm_fwd_ctx *f, const float *cur, float *out, float *ws, int ha_ready, int sync_out);
-int  qwen4_moe_gpu(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
-int  qwen4_moe_gpu_tg(lfm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
+void ops_q4_moe(xellm_fwd_ctx *f, const float *cur, float *out, float *ws);
+int  ops_q4_moe_ex(xellm_fwd_ctx *f, const float *cur, float *out, float *ws, int ha_ready, int sync_out);
+int  qwen4_moe_gpu(xellm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
+int  qwen4_moe_gpu_tg(xellm_fwd_ctx *f, const float *cur, float *out, const int32_t *ids, const float *weights, int ha_ready);
 
 #define FNV_BASIS 0xcbf29ce484222325ull
 #define FNV_PRIME 0x100000001b3ull
-#define LFM_MAXK  32768
+#define XELLM_MAXK  32768
 
-void   lfm_engine_ensure_batch(lfm_engine *e, int need);
+void   xellm_engine_ensure_batch(xellm_engine *e, int need);
 
-size_t lfm_ink_buf_per_tok(const lfm_config *c);
-int    lfm_ink_sconv_stride(const lfm_config *c);
-size_t lfm_q4_buf_per_tok(const lfm_engine *e);
-int        lfm_engine_want_kv_eb(const lfm_engine *e);
-lfm_kv_fmt lfm_engine_want_kv_fmt(const lfm_engine *e);
-size_t     lfm_session_kv_row_bytes(const lfm_session *s, int attn_idx, lfm_kv_fmt fmt);
-int    lfm_session_reserve(lfm_session *s, int need);
-void   lfm_gdn_verify_commit(lfm_session *s);
-int    lfm_gdn_verify_ensure(lfm_session *s, int n);
-size_t lfm_conv_state_bytes(const lfm_session *s);
-size_t lfm_gdn_conv_bytes(const lfm_session *s);
-size_t lfm_gdn_mat_bytes(const lfm_session *s);
-size_t lfm_ple_conv_bytes(const lfm_session *s);
+size_t xellm_ink_buf_per_tok(const xellm_config *c);
+int    xellm_ink_sconv_stride(const xellm_config *c);
+size_t xellm_q4_buf_per_tok(const xellm_engine *e);
+int        xellm_engine_want_kv_eb(const xellm_engine *e);
+xellm_kv_fmt xellm_engine_want_kv_fmt(const xellm_engine *e);
+size_t     xellm_session_kv_row_bytes(const xellm_session *s, int attn_idx, xellm_kv_fmt fmt);
+int    xellm_session_reserve(xellm_session *s, int need);
+void   xellm_gdn_verify_commit(xellm_session *s);
+int    xellm_gdn_verify_ensure(xellm_session *s, int n);
+size_t xellm_conv_state_bytes(const xellm_session *s);
+size_t xellm_gdn_conv_bytes(const xellm_session *s);
+size_t xellm_gdn_mat_bytes(const xellm_session *s);
+size_t xellm_ple_conv_bytes(const xellm_session *s);
 
 #endif

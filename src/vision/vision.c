@@ -18,7 +18,7 @@
 
 /* ---------- Image Decoding (PPM/PGM, PNG, JPEG, Base64 Data URL) ---------- */
 
-void lfm_image_free(lfm_image *img) {
+void xellm_image_free(xellm_image *img) {
     if (!img) return;
     free(img->rgb);
     img->rgb = NULL;
@@ -52,7 +52,7 @@ static int read_pnm_int(const uint8_t *p, size_t len, size_t *pos, int *val) {
     return 0;
 }
 
-static int decode_pnm(const uint8_t *p, size_t len, lfm_image *out) {
+static int decode_pnm(const uint8_t *p, size_t len, xellm_image *out) {
     if (len < 3 || p[0] != 'P') return -1;
     char kind = (char)p[1];
     if (kind != '2' && kind != '3' && kind != '5' && kind != '6') return -1;
@@ -104,7 +104,7 @@ static int decode_pnm(const uint8_t *p, size_t len, lfm_image *out) {
 }
 
 
-int lfm_image_load_mem(const void *data, size_t len, lfm_image *out) {
+int xellm_image_load_mem(const void *data, size_t len, xellm_image *out) {
     if (!data || !len || !out) return -1;
     memset(out, 0, sizeof *out);
     const uint8_t *p = (const uint8_t *)data;
@@ -123,7 +123,7 @@ int lfm_image_load_mem(const void *data, size_t len, lfm_image *out) {
     return 0;
 }
 
-int lfm_image_load_file(const char *path, lfm_image *out) {
+int xellm_image_load_file(const char *path, xellm_image *out) {
     if (!path || !out) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
@@ -135,7 +135,7 @@ int lfm_image_load_file(const char *path, lfm_image *out) {
     if (!buf) { fclose(f); return -1; }
     if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return -1; }
     fclose(f);
-    int rc = lfm_image_load_mem(buf, (size_t)sz, out);
+    int rc = xellm_image_load_mem(buf, (size_t)sz, out);
     free(buf);
     return rc;
 }
@@ -149,9 +149,9 @@ static int b64_val(unsigned char c) {
     return -1;
 }
 
-int lfm_image_load_data_url(const char *url, lfm_image *out) {
+int xellm_image_load_data_url(const char *url, xellm_image *out) {
     if (!url || !out) return -1;
-    if (strncmp(url, "data:", 5) != 0) return lfm_image_load_file(url, out);
+    if (strncmp(url, "data:", 5) != 0) return xellm_image_load_file(url, out);
     const char *b64 = strstr(url, ";base64,");
     if (!b64) return -1;
     b64 += 8;
@@ -172,12 +172,12 @@ int lfm_image_load_data_url(const char *url, lfm_image *out) {
             raw[out_len++] = (uint8_t)((acc >> bits) & 0xff);
         }
     }
-    int rc = lfm_image_load_mem(raw, out_len, out);
+    int rc = xellm_image_load_mem(raw, out_len, out);
     free(raw);
     return rc;
 }
 
-int lfm_image_resize(const lfm_image *src, int dst_w, int dst_h, lfm_image *out) {
+int xellm_image_resize(const xellm_image *src, int dst_w, int dst_h, xellm_image *out) {
     if (!src || !src->rgb || src->width <= 0 || src->height <= 0 || dst_w <= 0 || dst_h <= 0 || !out)
         return -1;
     uint8_t *rgb = malloc((size_t)dst_w * (size_t)dst_h * 3);
@@ -216,7 +216,7 @@ int lfm_image_resize(const lfm_image *src, int dst_w, int dst_h, lfm_image *out)
     return 0;
 }
 
-int lfm_image_write_ppm(const lfm_image *img, const char *path) {
+int xellm_image_write_ppm(const xellm_image *img, const char *path) {
     if (!img || !img->rgb || img->width <= 0 || img->height <= 0 || !path) return -1;
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
@@ -252,7 +252,7 @@ static int run_pipe_read(const char *cmd, uint8_t **out_buf, size_t *out_len) {
     return 0;
 }
 
-static int try_clipboard_path_text(const uint8_t *buf, size_t len, lfm_image *out) {
+static int try_clipboard_path_text(const uint8_t *buf, size_t len, xellm_image *out) {
     if (!buf || len == 0 || len > 4096) return -1;
     char tmp[4098];
     size_t n = len;
@@ -283,10 +283,10 @@ static int try_clipboard_path_text(const uint8_t *buf, size_t len, lfm_image *ou
         *dst = 0;
         p = tmp;
     }
-    return lfm_image_load_file(p, out);
+    return xellm_image_load_file(p, out);
 }
 
-int lfm_image_load_clipboard(lfm_image *out, char *err, size_t err_cap) {
+int xellm_image_load_clipboard(xellm_image *out, char *err, size_t err_cap) {
     if (!out) return -1;
     memset(out, 0, sizeof *out);
     int tried_tool = 0;
@@ -307,7 +307,7 @@ int lfm_image_load_clipboard(lfm_image *out, char *err, size_t err_cap) {
                         snprintf(cmd, sizeof cmd, "wl-paste --no-newline --type %s 2>/dev/null", mimes[i]);
                         uint8_t *ibuf = NULL; size_t ilen = 0;
                         if (run_pipe_read(cmd, &ibuf, &ilen) == 0) {
-                            int rc = lfm_image_load_mem(ibuf, ilen, out);
+                            int rc = xellm_image_load_mem(ibuf, ilen, out);
                             free(ibuf);
                             if (rc == 0) { free(tstr); free(types); return 0; }
                         }
@@ -339,7 +339,7 @@ int lfm_image_load_clipboard(lfm_image *out, char *err, size_t err_cap) {
                         snprintf(cmd, sizeof cmd, "xclip -selection clipboard -t %s -o 2>/dev/null", mimes[i]);
                         uint8_t *ibuf = NULL; size_t ilen = 0;
                         if (run_pipe_read(cmd, &ibuf, &ilen) == 0) {
-                            int rc = lfm_image_load_mem(ibuf, ilen, out);
+                            int rc = xellm_image_load_mem(ibuf, ilen, out);
                             free(ibuf);
                             if (rc == 0) { free(tstr); free(targets); return 0; }
                         }
@@ -404,9 +404,9 @@ static float kv_f32(const gguf_file *gf, const char *k, float def) {
 }
 
 
-static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) {
+static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) {
     if (!mmproj_path) return NULL;
-    lfm_vision *v = calloc(1, sizeof *v);
+    xellm_vision *v = calloc(1, sizeof *v);
     if (!v) return NULL;
     char err[256] = { 0 };
     if (gguf_open(&v->gguf, mmproj_path, err, sizeof err) != 0) {
@@ -417,7 +417,7 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
     char projector[64];
     v->qwen = gguf_get_str(gf, "clip.projector_type", projector, sizeof projector) &&
               !strcmp(projector, "qwen3vl_merger");
-    if (qwen != v->qwen) { lfm_vision_close(v); return NULL; }
+    if (qwen != v->qwen) { xellm_vision_close(v); return NULL; }
     v->patch_size = kv_i32(gf, "clip.vision.patch_size", 16);
     v->merge_size = kv_i32(gf, "clip.vision.spatial_merge_size", 2);
     v->n_embd     = kv_i32(gf, "clip.vision.embedding_length", 1024);
@@ -443,13 +443,13 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
 
     if (v->n_head <= 0 || v->n_embd % v->n_head != 0 || v->n_layer <= 0 || v->patch_size <= 0 || v->patch_size > 32 ||
         v->merge_size <= 0 || v->merge_size > 4 || (v->qwen && v->merge_size != 2)) {
-        lfm_vision_close(v); return NULL;
+        xellm_vision_close(v); return NULL;
     }
     v->head_dim = v->n_embd / v->n_head;
     if (v->head_dim < 1 || v->head_dim > 128 || v->n_ff <= 0 ||
         v->n_kv_head <= 0 || v->n_head % v->n_kv_head ||
         v->min_pixels <= 0 || v->max_pixels < v->min_pixels) {
-        lfm_vision_close(v); return NULL;
+        xellm_vision_close(v); return NULL;
     }
 
     /* Dual patch embedding [16, 16, 3, E] */
@@ -458,15 +458,15 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
     if (!pe0 || (pe0->type != GT_F16 && (!v->qwen || pe0->type != GT_F32)) || pe0->n_dims != 4 ||
         (int)pe0->ne[0] != v->patch_size || (int)pe0->ne[1] != v->patch_size ||
         (int)pe0->ne[2] != 3 || (int)pe0->ne[3] != v->n_embd) {
-        lfm_vision_close(v); return NULL;
+        xellm_vision_close(v); return NULL;
     }
     size_t pdim = (size_t)3 * v->patch_size * v->patch_size;
     size_t pe_elems = (size_t)v->n_embd * pdim;
     v->patch_w = malloc(pe_elems * sizeof(float));
-    if (!v->patch_w) { lfm_vision_close(v); return NULL; }
+    if (!v->patch_w) { xellm_vision_close(v); return NULL; }
     const int dual = pe1 && pe1->type == pe0->type && pe1->n_dims == pe0->n_dims &&
                      !memcmp(pe1->ne, pe0->ne, 4 * sizeof pe0->ne[0]) && pe1->nbytes == pe0->nbytes;
-    if (v->qwen && !dual) { lfm_vision_close(v); return NULL; }
+    if (v->qwen && !dual) { xellm_vision_close(v); return NULL; }
     for (size_t i = 0; i < pe_elems; i++) {
         if (pe0->type == GT_F32)
             v->patch_w[i] = ((const float *)pe0->data)[i] + ((const float *)pe1->data)[i];
@@ -480,19 +480,19 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
         v->patch_bias = bind_f32_vec(gf, "v.patch_embd.bias", v->n_embd);
         if (!v->patch_bias || !pos || pos->type != GT_F32 || pos->n_dims != 2 ||
             pos->ne[0] != v->n_embd || pos->ne[1] <= 0 || pos->ne[1] > INT_MAX ||
-            v->head_dim % 4) { lfm_vision_close(v); return NULL; }
+            v->head_dim % 4) { xellm_vision_close(v); return NULL; }
         v->position_side = (int)sqrt((double)pos->ne[1]);
         if ((int64_t)v->position_side * v->position_side != pos->ne[1]) {
-            lfm_vision_close(v); return NULL;
+            xellm_vision_close(v); return NULL;
         }
         v->positions = pos->data;
     } else {
         v->embd_norm = bind_f32_vec(gf, "v.embedding_norm.weight", v->n_embd);
-        if (!v->embd_norm) { lfm_vision_close(v); return NULL; }
+        if (!v->embd_norm) { xellm_vision_close(v); return NULL; }
     }
 
     v->layers = calloc((size_t)v->n_layer, sizeof(vis_layer));
-    if (!v->layers) { lfm_vision_close(v); return NULL; }
+    if (!v->layers) { xellm_vision_close(v); return NULL; }
 
     const int E = v->n_embd, FF = v->n_ff, KVD = v->n_kv_head * v->head_dim;
     for (int l = 0; l < v->n_layer; l++) {
@@ -502,7 +502,7 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
         L->ln1 = bind_f32_vec(gf, nm, E);
         snprintf(nm, sizeof nm, "v.blk.%d.ln2.weight", l);
         L->ln2 = bind_f32_vec(gf, nm, E);
-        if (!L->ln1 || !L->ln2) { lfm_vision_close(v); return NULL; }
+        if (!L->ln1 || !L->ln2) { xellm_vision_close(v); return NULL; }
 
         if (v->qwen) {
             const char *weights[] = { "attn_qkv", "attn_out", "ffn_up", "ffn_down" };
@@ -512,55 +512,55 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
             for (int i = 0; i < 4; i++) {
                 snprintf(nm, sizeof nm, "v.blk.%d.%s.weight", l, weights[i]);
                 if (bind_vis_mat(gf, nm, in[i], out[i], matrices[i])) {
-                    lfm_vision_close(v); return NULL;
+                    xellm_vision_close(v); return NULL;
                 }
                 snprintf(nm, sizeof nm, "v.blk.%d.%s.bias", l, weights[i]);
                 *biases[i] = bind_f32_vec(gf, nm, out[i]);
-                if (!*biases[i]) { lfm_vision_close(v); return NULL; }
+                if (!*biases[i]) { xellm_vision_close(v); return NULL; }
             }
             snprintf(nm, sizeof nm, "v.blk.%d.ln1.bias", l);
             L->ln1_b = bind_f32_vec(gf, nm, E);
             snprintf(nm, sizeof nm, "v.blk.%d.ln2.bias", l);
             L->ln2_b = bind_f32_vec(gf, nm, E);
-            if (!L->ln1_b || !L->ln2_b) { lfm_vision_close(v); return NULL; }
+            if (!L->ln1_b || !L->ln2_b) { xellm_vision_close(v); return NULL; }
             continue;
         }
 
         snprintf(nm, sizeof nm, "v.blk.%d.conv2d_in_proj.weight", l);
         if (gguf_find_tensor(gf, nm)) {
             L->is_conv = 1;
-            if (bind_vis_mat(gf, nm, E, 3 * E, &L->conv_in)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, 3 * E, &L->conv_in)) { xellm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.conv2d_out_proj.weight", l);
-            if (bind_vis_mat(gf, nm, E, E, &L->conv_out)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, E, &L->conv_out)) { xellm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.conv2d_spatial.weight", l);
             const gguf_tensor *cs = gguf_find_tensor(gf, nm);
             if (!cs || cs->type != GT_F32 || cs->n_dims != 4 ||
                 cs->ne[0] != 3 || cs->ne[1] != 3 || cs->ne[2] != 1 || (int)cs->ne[3] != E) {
-                lfm_vision_close(v); return NULL;
+                xellm_vision_close(v); return NULL;
             }
             L->conv_spatial = (const float *)cs->data;
         } else {
             L->is_conv = 0;
             snprintf(nm, sizeof nm, "v.blk.%d.attn_q.weight", l);
-            if (bind_vis_mat(gf, nm, E, E, &L->wq)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, E, &L->wq)) { xellm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_k.weight", l);
-            if (bind_vis_mat(gf, nm, E, KVD, &L->wk)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, KVD, &L->wk)) { xellm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_v.weight", l);
-            if (bind_vis_mat(gf, nm, E, KVD, &L->wv)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, KVD, &L->wv)) { xellm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l);
-            if (bind_vis_mat(gf, nm, E, E, &L->wo)) { lfm_vision_close(v); return NULL; }
+            if (bind_vis_mat(gf, nm, E, E, &L->wo)) { xellm_vision_close(v); return NULL; }
             snprintf(nm, sizeof nm, "v.blk.%d.attn_q_norm.weight", l);
             L->q_norm = bind_f32_vec(gf, nm, v->head_dim);
             snprintf(nm, sizeof nm, "v.blk.%d.attn_k_norm.weight", l);
             L->k_norm = bind_f32_vec(gf, nm, v->head_dim);
-            if (!L->q_norm || !L->k_norm) { lfm_vision_close(v); return NULL; }
+            if (!L->q_norm || !L->k_norm) { xellm_vision_close(v); return NULL; }
         }
         snprintf(nm, sizeof nm, "v.blk.%d.ffn_gate.weight", l);
-        if (bind_vis_mat(gf, nm, E, FF, &L->ffn_gate)) { lfm_vision_close(v); return NULL; }
+        if (bind_vis_mat(gf, nm, E, FF, &L->ffn_gate)) { xellm_vision_close(v); return NULL; }
         snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);
-        if (bind_vis_mat(gf, nm, E, FF, &L->ffn_up)) { lfm_vision_close(v); return NULL; }
+        if (bind_vis_mat(gf, nm, E, FF, &L->ffn_up)) { xellm_vision_close(v); return NULL; }
         snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l);
-        if (bind_vis_mat(gf, nm, FF, E, &L->ffn_down)) { lfm_vision_close(v); return NULL; }
+        if (bind_vis_mat(gf, nm, FF, E, &L->ffn_down)) { xellm_vision_close(v); return NULL; }
     }
 
     int merged_dim = E * v->merge_size * v->merge_size;
@@ -569,22 +569,22 @@ static lfm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) 
     if (!v->mm_in_norm_w || !v->mm_in_norm_b ||
         bind_vis_mat(gf, "mm.0.weight", merged_dim, merged_dim, &v->mm0) ||
         bind_vis_mat(gf, "mm.2.weight", merged_dim, v->proj_dim, &v->mm2)) {
-        lfm_vision_close(v); return NULL;
+        xellm_vision_close(v); return NULL;
     }
     v->mm0_b = bind_f32_vec(gf, "mm.0.bias", merged_dim);
     v->mm2_b = bind_f32_vec(gf, "mm.2.bias", v->proj_dim);
-    if (!v->mm0_b || !v->mm2_b) { lfm_vision_close(v); return NULL; }
+    if (!v->mm0_b || !v->mm2_b) { xellm_vision_close(v); return NULL; }
 
     int nt = nthreads <= 0 ? pool_default_threads() : nthreads;
     v->pool = pool_create(nt, 0);
-    if (!v->pool) { lfm_vision_close(v); return NULL; }
-    lfm_vision_gpu_init(v);
+    if (!v->pool) { xellm_vision_close(v); return NULL; }
+    xellm_vision_gpu_init(v);
     return v;
 }
 
-void lfm_vision_close(lfm_vision *v) {
+void xellm_vision_close(xellm_vision *v) {
     if (!v) return;
-    lfm_vision_gpu_free(v);
+    xellm_vision_gpu_free(v);
     if (v->pool) pool_destroy(v->pool);
     free(v->layers);
     free(v->patch_w);
@@ -593,31 +593,31 @@ void lfm_vision_close(lfm_vision *v) {
 }
 
 
-void lfm_vision_set_max_size(lfm_vision *v, int max_dim) {
+void xellm_vision_set_max_size(xellm_vision *v, int max_dim) {
     if (v) v->max_dim = max_dim;
 }
 
-void lfm_vision_set_progress(lfm_vision *v, void (*cb)(void *user, int step, int total), void *user) {
+void xellm_vision_set_progress(xellm_vision *v, void (*cb)(void *user, int step, int total), void *user) {
     if (!v) return;
     v->prog_cb = cb;
     v->prog_user = user;
 }
 
-void lfm_vision_set_abort(lfm_vision *v, const volatile sig_atomic_t *abort_flag) {
+void xellm_vision_set_abort(xellm_vision *v, const volatile sig_atomic_t *abort_flag) {
     if (v) v->abort_flag = abort_flag;
 }
 
-lfm_vision *lfm_vision_open(const char *mmproj_path, int nthreads) {
+xellm_vision *xellm_vision_open(const char *mmproj_path, int nthreads) {
     return vision_open(mmproj_path, nthreads, 0);
 }
 
-lfm_vision *lfm_vision_open_qwen(const char *mmproj_path, int nthreads) {
+xellm_vision *xellm_vision_open_qwen(const char *mmproj_path, int nthreads) {
     return vision_open(mmproj_path, nthreads, 1);
 }
 
-int lfm_vision_proj_dim(const lfm_vision *v) { return v ? v->proj_dim : 0; }
+int xellm_vision_proj_dim(const xellm_vision *v) { return v ? v->proj_dim : 0; }
 
-void lfm_vision_target_size(const lfm_vision *v, int src_w, int src_h,
+void xellm_vision_target_size(const xellm_vision *v, int src_w, int src_h,
                             int *dst_w, int *dst_h, int *n_vis_tokens) {
     int ps = v ? v->patch_size : 16;
     int ms = v ? v->merge_size : 2;
@@ -715,7 +715,7 @@ static int resize_qwen_axis(const uint8_t *src, uint8_t *dst, int width, int hei
     return 0;
 }
 
-int lfm_image_resize_bicubic(const lfm_image *src, int dw, int dh, lfm_image *out) {
+int xellm_image_resize_bicubic(const xellm_image *src, int dw, int dh, xellm_image *out) {
     if (!src || !src->rgb || src->width <= 0 || src->height <= 0 || dw <= 0 || dh <= 0 || !out)
         return -1;
     const int sw = src->width, sh = src->height;
@@ -734,7 +734,7 @@ int lfm_image_resize_bicubic(const lfm_image *src, int dw, int dh, lfm_image *ou
         memcpy(rgb, src->rgb, (size_t)dw * dh * 3);
     }
     if (tmp != rgb) free(tmp);
-    *out = (lfm_image){ .width = dw, .height = dh, .rgb = rgb };
+    *out = (xellm_image){ .width = dw, .height = dh, .rgb = rgb };
     return 0;
 
 failed:
@@ -743,9 +743,9 @@ failed:
     return -1;
 }
 
-static float *preprocess_qwen(const lfm_vision *v, const lfm_image *img, int dw, int dh) {
-    lfm_image resized = {0};
-    if (lfm_image_resize_bicubic(img, dw, dh, &resized)) return NULL;
+static float *preprocess_qwen(const xellm_vision *v, const xellm_image *img, int dw, int dh) {
+    xellm_image resized = {0};
+    if (xellm_image_resize_bicubic(img, dw, dh, &resized)) return NULL;
     const size_t n = (size_t)dw * dh * 3;
     float *rgb = malloc(n * sizeof(*rgb));
     if (rgb) {
@@ -754,7 +754,7 @@ static float *preprocess_qwen(const lfm_vision *v, const lfm_image *img, int dw,
             rgb[i] = ((float)resized.rgb[i] * (1.0f / 255.0f) - v->mean[c]) / v->std[c];
         }
     }
-    lfm_image_free(&resized);
+    xellm_image_free(&resized);
     return rgb;
 }
 
@@ -766,7 +766,7 @@ static float bicubic_w(float x) {
     return 0.0f;
 }
 
-static float *preprocess_bicubic(const lfm_vision *v, const lfm_image *img, int dw, int dh) {
+static float *preprocess_bicubic(const xellm_vision *v, const xellm_image *img, int dw, int dh) {
     const int sw = img->width, sh = img->height;
     float *tmp = malloc((size_t)sh * dw * 3 * sizeof(float));
     float *dst = malloc((size_t)dh * dw * 3 * sizeof(float));
@@ -846,7 +846,7 @@ static void vis_layernorm(const float *x, const float *w, const float *b, float 
 }
 
 typedef struct {
-    const lfm_vision *vision;
+    const xellm_vision *vision;
     const float *rgb;
     int disp_w, grid_w, grid_h;
     float *out;
@@ -855,7 +855,7 @@ typedef struct {
 static void patch_embd_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
     vis_patch_job *j = c;
-    const lfm_vision *v = j->vision;
+    const xellm_vision *v = j->vision;
     const int ps = v->patch_size, E = v->n_embd, pdim = 3 * ps * ps;
     const int np = j->grid_w * j->grid_h;
     float patch[3 * 32 * 32]; /* ps <= 32 */
@@ -1095,7 +1095,7 @@ static void conv2d_spatial_job(void *c, int tid, int nt) {
 }
 
 typedef struct {
-    const lfm_vision *vision;
+    const xellm_vision *vision;
     const vis_layer *layer;
     float *q, *k, *v_buf, *out;
     int n_patches, grid_w;
@@ -1121,7 +1121,7 @@ static void apply_rope_2d(float *vec, int hd, int y, int x) {
 static void vis_qk_prep_job(void *c, int tid, int nt) {
     (void)tid; (void)nt;
     vis_attn_job *j = c;
-    const lfm_vision *v = j->vision;
+    const xellm_vision *v = j->vision;
     const int H = v->n_head, KV = v->n_kv_head, D = v->head_dim;
     int lo, hi;
     while (pool_next(v->pool, j->n_patches, 1, &lo, &hi)) {
@@ -1144,7 +1144,7 @@ static void vis_qk_prep_job(void *c, int tid, int nt) {
 static void vis_attn_job_fn(void *c, int tid, int nt) {
     (void)tid; (void)nt;
     vis_attn_job *j = c;
-    const lfm_vision *v = j->vision;
+    const xellm_vision *v = j->vision;
     const int H = v->n_head, KV = v->n_kv_head, D = v->head_dim, grp = H / KV;
     const int np = j->n_patches;
     const float sc = 1.0f / sqrtf((float)D);
@@ -1178,12 +1178,12 @@ static void vis_attn_job_fn(void *c, int tid, int nt) {
 }
 
 
-int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
+int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
                       float **embd_out, int *n_tokens_out,
                       int *grid_w_out, int *grid_h_out) {
     if (!v || !img || !img->rgb || !embd_out) return -1;
     int dw = 0, dh = 0, n_vis = 0;
-    lfm_vision_target_size(v, img->width, img->height, &dw, &dh, &n_vis);
+    xellm_vision_target_size(v, img->width, img->height, &dw, &dh, &n_vis);
     const int wp = dw / v->patch_size, hp = dh / v->patch_size, np = wp * hp;
     const int E = v->n_embd, FF = v->n_ff, KVD = v->n_kv_head * v->head_dim;
     const int merged_dim = E * v->merge_size * v->merge_size;
@@ -1194,7 +1194,7 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
     if (v->gpu && (v->gpu_force || np >= 16)) {
         float *out_gpu = malloc((size_t)n_vis * (size_t)v->proj_dim * sizeof(float));
         if (out_gpu) {
-            int grc = lfm_vision_encode_gpu(v, rgb, dw, wp, hp, n_vis, out_gpu);
+            int grc = xellm_vision_encode_gpu(v, rgb, dw, wp, hp, n_vis, out_gpu);
             if (grc == 0) {
                 free(rgb);
                 *embd_out = out_gpu;
@@ -1335,7 +1335,7 @@ int lfm_vision_encode(lfm_vision *v, const lfm_image *img,
     return 0;
 }
 
-int lfm_vision_find_mmproj(const char *model_path, char *out, size_t cap) {
+int xellm_vision_find_mmproj(const char *model_path, char *out, size_t cap) {
     if (!model_path || !out || cap == 0) return -1;
     const char *sl = strrchr(model_path, '/');
     char dir[1024];
@@ -1382,7 +1382,7 @@ int lfm_vision_find_mmproj(const char *model_path, char *out, size_t cap) {
     return n >= 0 && (size_t)n < cap ? 0 : -1;
 }
 
-void lfm_vis_patch_embd(const lfm_vision *v, const float *rgb, int dw, int wp, int hp, float *out) {
+void xellm_vis_patch_embd(const xellm_vision *v, const float *rgb, int dw, int wp, int hp, float *out) {
     vis_patch_job pj = { v, rgb, dw, wp, hp, out };
     pool_enter(v->pool);
     pool_run(v->pool, patch_embd_job, &pj);

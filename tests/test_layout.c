@@ -46,8 +46,8 @@ int main(int argc, char **argv) {
     int n = load_fixture(path);
     CHECK_MSG(n >= 280, "fixture parsed %d tensors", n);
     char err[256] = "";
-    lfm_config c;
-    int rc = lfm_plan_from_tensors(T, n, &c, err, sizeof err);
+    xellm_config c;
+    int rc = xellm_plan_from_tensors(T, n, &c, err, sizeof err);
     CHECK_MSG(rc == 0, "plan failed: %s", err);
     if (rc) DONE("test_layout");
 
@@ -77,18 +77,18 @@ int main(int argc, char **argv) {
     int idx = -1;
     for (int i = 0; i < n; i++) if (!strcmp(T[i].name, "blk.5.ffn_down.weight")) idx = i;
     save = T[idx]; T[idx].ne[1] = 2047;
-    CHECK(lfm_plan_from_tensors(T, n, &c, err, sizeof err) != 0);
+    CHECK(xellm_plan_from_tensors(T, n, &c, err, sizeof err) != 0);
     CHECK(strstr(err, "blk.5.ffn_down.weight") != NULL);
     T[idx] = save;
     int j = -1;
     for (int i = 0; i < n; i++) if (!strcmp(T[i].name, "blk.4.attn_gate.weight")) j = i;
     save = T[j]; snprintf(T[j].name, sizeof T[j].name, "blk.4.attn_gate.weightX");
-    CHECK(lfm_plan_from_tensors(T, n, &c, err, sizeof err) != 0);
+    CHECK(xellm_plan_from_tensors(T, n, &c, err, sizeof err) != 0);
     CHECK(strstr(err, "attn_gate") != NULL);
     T[j] = save;
     save = T[0]; T[0].type = GT_F32;                         /* wrong embedding type */
-    CHECK(lfm_plan_from_tensors(T, n, &c, err, sizeof err) != 0);
+    CHECK(xellm_plan_from_tensors(T, n, &c, err, sizeof err) != 0);
     T[0] = save;
-    CHECK(lfm_plan_from_tensors(T, n, &c, err, sizeof err) == 0);
+    CHECK(xellm_plan_from_tensors(T, n, &c, err, sizeof err) == 0);
     DONE("test_layout");
 }

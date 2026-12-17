@@ -1,5 +1,5 @@
-#ifndef LFMX_CHECK_H
-#define LFMX_CHECK_H
+#ifndef XELLM_CHECK_H
+#define XELLM_CHECK_H
 #include <stdio.h>
 #include <stdlib.h>
 static int g_fail = 0, g_pass = 0;

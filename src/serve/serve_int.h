@@ -1,5 +1,5 @@
-#ifndef LFM_SERVE_INT_H
-#define LFM_SERVE_INT_H
+#ifndef XELLM_SERVE_INT_H
+#define XELLM_SERVE_INT_H
 
 #define _GNU_SOURCE
 #include "serve.h"
@@ -30,15 +30,15 @@
 
 /* ---------- growable byte buffer (from sbuf.h) ---------- */
 
-typedef lfm_sbuf sbuf;
-#define sbuf_init            lfm_sbuf_init
-#define sbuf_free            lfm_sbuf_free
-#define sbuf_reserve         lfm_sbuf_reserve
-#define sbuf_append          lfm_sbuf_append
-#define sbuf_puts            lfm_sbuf_puts
-#define sbuf_printf          lfm_sbuf_printf
-#define sbuf_append_json_str lfm_sbuf_append_json_str
-#define sbuf_puts_json_str   lfm_sbuf_puts_json_str
+typedef xellm_sbuf sbuf;
+#define sbuf_init            xellm_sbuf_init
+#define sbuf_free            xellm_sbuf_free
+#define sbuf_reserve         xellm_sbuf_reserve
+#define sbuf_append          xellm_sbuf_append
+#define sbuf_puts            xellm_sbuf_puts
+#define sbuf_printf          xellm_sbuf_printf
+#define sbuf_append_json_str xellm_sbuf_append_json_str
+#define sbuf_puts_json_str   xellm_sbuf_puts_json_str
 
 
 typedef struct json_value_s json_val;
@@ -113,30 +113,30 @@ static inline const json_val *j_arr_get(const json_val *arr, int idx) {
 #define MAX_STOP_SEQS    8
 
 typedef struct {
-    lfm_ckpt   *ckpt;
+    xellm_ckpt   *ckpt;
     int32_t    *ids;
     int         n_ids;
-    lfm_sampler sp;
+    xellm_sampler sp;
 } cached_prefix;
 
-struct lfm_server {
-    lfm_engine      *engine;
-    const lfm_model *model;
-    lfm_tok         *tok;
-    lfm_vision      *vision;
-    lfm_session     *session;
+struct xellm_server {
+    xellm_engine      *engine;
+    const xellm_model *model;
+    xellm_tok         *tok;
+    xellm_vision      *vision;
+    xellm_session     *session;
     float           *logits;
     int              ctx;
-    lfm_serve_cfg    cfg;
+    xellm_serve_cfg    cfg;
     char             model_id[256];
     uint64_t         req_seq;
     int32_t          think_end_ids[8];
     int              n_think_end;
     cached_prefix    cache[MAX_CACHED_CKPTS];
-    lfm_kv_cache    *disk_cache;
+    xellm_kv_cache    *disk_cache;
     int              mtp_on;
     int              dspark_on;
-    lfm_dspark_model *dspark_model;
+    xellm_dspark_model *dspark_model;
     int              max_mtp;
     float           *spec_logits;
     float           *conv_snaps;
@@ -166,34 +166,34 @@ typedef struct {
     char name[128];
 } tool_stream_state;
 
-extern volatile sig_atomic_t g_lfm_serve_stop;
+extern volatile sig_atomic_t g_xellm_serve_stop;
 
-double lfm_serve_now(void);
-void lfm_serve_cache_slot_clear(cached_prefix *cp);
-void lfm_serve_cache_slot_save(cached_prefix *cp, const lfm_session *s, const int32_t *ids, int n_ids, const lfm_sampler *sp);
-int  lfm_serve_send_all(int fd, const void *buf, size_t len);
-int  lfm_serve_send_http_json(int fd, int status, const char *status_text, const char *body, size_t body_len);
-int  lfm_serve_send_http_error(int fd, int status, const char *status_text, const char *err_type, const char *msg);
-int  lfm_serve_send_sse_headers(int fd);
-void lfm_serve_parse_stop_list(const json_val *root, stop_list *sl);
-int  lfm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+double xellm_serve_now(void);
+void xellm_serve_cache_slot_clear(cached_prefix *cp);
+void xellm_serve_cache_slot_save(cached_prefix *cp, const xellm_session *s, const int32_t *ids, int n_ids, const xellm_sampler *sp);
+int  xellm_serve_send_all(int fd, const void *buf, size_t len);
+int  xellm_serve_send_http_json(int fd, int status, const char *status_text, const char *body, size_t body_len);
+int  xellm_serve_send_http_error(int fd, int status, const char *status_text, const char *err_type, const char *msg);
+int  xellm_serve_send_sse_headers(int fd);
+void xellm_serve_parse_stop_list(const json_val *root, stop_list *sl);
+int  xellm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                    const char *role, const char *reasoning, size_t reasoning_len,
                                    const char *content, size_t content_len, const char *finish_reason);
-int  lfm_serve_send_chat_tool_call_start_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+int  xellm_serve_send_chat_tool_call_start_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                                    int tc_index, const char *id, const char *name, size_t name_len);
-int  lfm_serve_send_chat_tool_call_arg_delta_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+int  xellm_serve_send_chat_tool_call_arg_delta_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                                        int tc_index, const char *arg_delta, size_t delta_len);
-void lfm_serve_stream_tool_call_progress(lfm_server *srv, int fd, const char *req_id, long created,
+void xellm_serve_stream_tool_call_progress(xellm_server *srv, int fd, const char *req_id, long created,
                                          const json_val *root, uint64_t cur_seq, int n_tool_calls,
                                          const char *body, size_t body_len,
                                          tool_stream_state *st, int *client_closed);
-int  lfm_serve_send_text_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+int  xellm_serve_send_text_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                    const char *text, size_t text_len, const char *finish_reason);
-int  lfm_serve_send_usage_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+int  xellm_serve_send_usage_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                     int is_chat, int prompt_tokens, int completion_tokens,
                                     int cached_tokens, int reasoning_tokens,
                                     double pp_tps, double tg_tps, double pp_dt, double tg_dt);
-int  lfm_serve_tokenize_prompt(const lfm_tok *tk, const char *text, size_t text_len, int add_bos, int32_t **out_ids);
-int  lfm_serve_handle_completions_common(lfm_server *srv, int fd, const json_val *root, int is_chat);
+int  xellm_serve_tokenize_prompt(const xellm_tok *tk, const char *text, size_t text_len, int add_bos, int32_t **out_ids);
+int  xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_val *root, int is_chat);
 
-#endif /* LFM_SERVE_INT_H */
+#endif /* XELLM_SERVE_INT_H */

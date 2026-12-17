@@ -23,7 +23,7 @@ static void sum_job(void *v, int tid, int nt) {
 static void test_modes_and_barriers(void) {
     const char *modes[] = { "pause", "umwait-c01", "umwait-c02" };
     for (int m = 0; m < 3; m++) {
-        setenv("LFMX_WAIT", modes[m], 1);
+        setenv("XELLM_WAIT", modes[m], 1);
         for (int nt = 1; nt <= 6; nt += (nt < 4 ? 1 : 2)) {
             pool *p = pool_create(nt, 0);
             CHECK(p != NULL);
@@ -59,7 +59,7 @@ static void test_modes_and_barriers(void) {
             pool_destroy(p);
         }
     }
-    unsetenv("LFMX_WAIT");
+    unsetenv("XELLM_WAIT");
 }
 
 struct async_ctx {

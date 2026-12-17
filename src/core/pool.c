@@ -90,7 +90,7 @@ int pool_has_waitpkg(void) {
 
 static int resolve_wait_mode(void) {
     const int hw = pool_has_waitpkg();
-    const char *env = getenv("LFMX_WAIT");
+    const char *env = getenv("XELLM_WAIT");
     if (env && *env) {
         if (!strcmp(env, "pause") || !strcmp(env, "spin") || !strcmp(env, "0"))
             return WAIT_PAUSE;
@@ -387,7 +387,7 @@ int pool_default_threads(void) {
 #define WORKER_GPU_SPIN_ITERS 2500
 
 static int worker_cpu_spin_iters(void) {
-    const char *env = getenv("LFMX_SPIN_ITERS");
+    const char *env = getenv("XELLM_SPIN_ITERS");
     if (!env || !*env || env[strspn(env, "0123456789")] != '\0')
         return WORKER_SPIN_ITERS;
     errno = 0;

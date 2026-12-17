@@ -3,7 +3,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-int exec_write_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
+int exec_write_file(const xellm_tools_ctx *ctx, const tool_call *call, char *out, size_t cap) {
     (void)ctx;
     const char *path = tool_get_param(call, "path", "");
     if (!path || !*path) {
@@ -21,7 +21,7 @@ int exec_write_file(const lfm_tools_ctx *ctx, const tool_call *call, char *out, 
         return 1;
     }
 
-    lfm_vfs *vfs = tools_ctx_vfs(ctx);
+    xellm_vfs *vfs = tools_ctx_vfs(ctx);
     vfs_entry *existing = vfs_find(vfs, norm);
     int existed = 0;
     if (existing) {

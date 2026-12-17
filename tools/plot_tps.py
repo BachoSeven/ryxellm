@@ -7,10 +7,10 @@
 # ]
 # ///
 """
-Generate an Altair throughput (tg & pp tok/s) plot from `lfmolith debug tps` traces.
+Generate an Altair throughput (tg & pp tok/s) plot from `xellm debug tps` traces.
 
 Supports either plotting existing CSV traces or running the built-in long-running
-example workloads directly via `./bin/lfmolith debug tps`:
+example workloads directly via `./bin/xellm debug tps`:
   1. `think`   — ~16K-token `<think>` reasoning trace (--min-think 8000)
   2. `agentic` — ~16K-context multi-turn `--tools read` agentic exploration
 """
@@ -456,7 +456,7 @@ def parse_label_csv(arg: str) -> tuple[str, Path]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Run or load `lfmolith debug tps` traces and render an Altair throughput plot."
+        description="Run or load `xellm debug tps` traces and render an Altair throughput plot."
     )
     p.add_argument(
         "csv_inputs",
@@ -477,8 +477,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--bin",
         dest="binary",
         type=Path,
-        default=Path("bin/lfmolith"),
-        help="Path to lfmolith binary (default: bin/lfmolith)",
+        default=Path("bin/xellm"),
+        help="Path to xellm binary (default: bin/xellm)",
     )
     p.add_argument(
         "--example",
@@ -535,14 +535,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--title",
-        default="lfmolith Long-Running Throughput",
+        default="xellm Long-Running Throughput",
         help="Plot title prefix",
     )
     p.add_argument(
         "--engine-arg",
         action="append",
         default=[],
-        help="Extra flag forwarded to `lfmolith debug tps` (repeatable, e.g. --engine-arg=--no-gpu)",
+        help="Extra flag forwarded to `xellm debug tps` (repeatable, e.g. --engine-arg=--no-gpu)",
     )
     return p
 

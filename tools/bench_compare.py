@@ -8,13 +8,13 @@
 # ]
 # ///
 """
-Benchmark lfmolith against llama.cpp (Vulkan & SYCL) across supported GGUF models.
+Benchmark xellm against llama.cpp (Vulkan & SYCL) across supported GGUF models.
 
 Runs strictly sequentially (one backend + one model at a time):
   1. Prefill (pp) throughput grid across pp sizes (e.g. 128..1024) and KV depths
-     (e.g. 0..1024) via `lfmolith bench` and `llama-bench -o json`.
+     (e.g. 0..1024) via `xellm bench` and `llama-bench -o json`.
   2. Continuous token generation (tg) decode trace up to ~4K context tokens via
-     spawned `lfmolith serve` and `llama-server` HTTP SSE streaming + timings.
+     spawned `xellm serve` and `llama-server` HTTP SSE streaming + timings.
 
 Stores per-backend CSV files suffixed with each codebase's git commit hash in
 `<repo>/docs/bench/` by default and renders minimal Altair PNG comparison plots
@@ -65,9 +65,9 @@ FONT_SANS = "Inter, -apple-system, BlinkMacSystemFont, sans-serif"
 FONT_MONO = "Iosevka, ui-monospace, SFMono-Regular, Menlo, monospace"
 
 BACKEND_ORDER = (
-    "lfmolith-dspark",
-    "lfmolith-mtp",
-    "lfmolith",
+    "xellm-dspark",
+    "xellm-mtp",
+    "xellm",
     "llama-vulkan-dspark",
     "llama-vulkan-mtp",
     "llama-vulkan",
@@ -76,9 +76,9 @@ BACKEND_ORDER = (
     "llama-sycl",
 )
 BACKEND_LABELS = {
-    "lfmolith-dspark": "lfmolith (DSpark)",
-    "lfmolith-mtp": "lfmolith (MTP)",
-    "lfmolith": "lfmolith",
+    "xellm-dspark": "xellm (DSpark)",
+    "xellm-mtp": "xellm (MTP)",
+    "xellm": "xellm",
     "llama-vulkan-dspark": "llama.cpp (Vulkan, DSpark)",
     "llama-vulkan-mtp": "llama.cpp (Vulkan, MTP)",
     "llama-vulkan": "llama.cpp (Vulkan)",
@@ -87,9 +87,9 @@ BACKEND_LABELS = {
     "llama-sycl": "llama.cpp (SYCL)",
 }
 BACKEND_COLORS = {
-    "lfmolith-dspark": "#7c3aed",
-    "lfmolith-mtp": "#7c3aed",
-    "lfmolith": "#2563eb",
+    "xellm-dspark": "#7c3aed",
+    "xellm-mtp": "#7c3aed",
+    "xellm": "#2563eb",
     "llama-vulkan-dspark": "#dc2626",
     "llama-vulkan-mtp": "#dc2626",
     "llama-vulkan": "#ea580c",
@@ -362,45 +362,45 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
     base_env = dict(os.environ)
     llama_env: dict[str, str] | None = None
 
-    if args.lfmolith is not None:
-        lfm_bin = Path(args.lfmolith).expanduser().resolve()
-        if not (lfm_bin.is_file() and os.access(lfm_bin, os.X_OK)):
-            raise SystemExit(f"error: lfmolith binary not executable: {lfm_bin}")
-        commit = find_git_commit(lfm_bin) or find_git_commit(REPO_ROOT) or "unknown"
-        if getattr(args, "lfmolith_dspark", False):
+    if args.xellm is not None:
+        xellm_bin = Path(args.xellm).expanduser().resolve()
+        if not (xellm_bin.is_file() and os.access(xellm_bin, os.X_OK)):
+            raise SystemExit(f"error: xellm binary not executable: {xellm_bin}")
+        commit = find_git_commit(xellm_bin) or find_git_commit(REPO_ROOT) or "unknown"
+        if getattr(args, "xellm_dspark", False):
             backends.append(
                 BackendSpec(
-                    key="lfmolith-dspark",
-                    display_name=BACKEND_LABELS["lfmolith-dspark"],
-                    bench_bin=lfm_bin,
-                    server_bin=lfm_bin,
+                    key="xellm-dspark",
+                    display_name=BACKEND_LABELS["xellm-dspark"],
+                    bench_bin=xellm_bin,
+                    server_bin=xellm_bin,
                     commit=commit,
                     env=dict(base_env),
-                    extra_args=tuple(args.lfmolith_arg),
+                    extra_args=tuple(args.xellm_arg),
                 )
             )
-        if args.lfmolith_mtp:
+        if args.xellm_mtp:
             backends.append(
                 BackendSpec(
-                    key="lfmolith-mtp",
-                    display_name=BACKEND_LABELS["lfmolith-mtp"],
-                    bench_bin=lfm_bin,
-                    server_bin=lfm_bin,
+                    key="xellm-mtp",
+                    display_name=BACKEND_LABELS["xellm-mtp"],
+                    bench_bin=xellm_bin,
+                    server_bin=xellm_bin,
                     commit=commit,
                     env=dict(base_env),
-                    extra_args=tuple(args.lfmolith_arg),
+                    extra_args=tuple(args.xellm_arg),
                 )
             )
-        if getattr(args, "enable_lfmolith", True):
+        if getattr(args, "enable_xellm", True):
             backends.append(
                 BackendSpec(
-                    key="lfmolith",
-                    display_name=BACKEND_LABELS["lfmolith"],
-                    bench_bin=lfm_bin,
-                    server_bin=lfm_bin,
+                    key="xellm",
+                    display_name=BACKEND_LABELS["xellm"],
+                    bench_bin=xellm_bin,
+                    server_bin=xellm_bin,
                     commit=commit,
                     env=dict(base_env),
-                    extra_args=tuple(args.lfmolith_arg),
+                    extra_args=tuple(args.xellm_arg),
                 )
             )
 
@@ -463,7 +463,7 @@ def resolve_backends(args: argparse.Namespace) -> list[BackendSpec]:
             )
 
     if not backends:
-        raise SystemExit("error: enable at least one backend (--lfmolith, --vulkan, or --sycl)")
+        raise SystemExit("error: enable at least one backend (--xellm, --vulkan, or --sycl)")
     return backends
 
 
@@ -473,7 +473,7 @@ _LFM_BENCH_RE = re.compile(
 )
 
 
-def parse_lfmolith_bench_line(line: str) -> tuple[int, int, float, int, float] | None:
+def parse_xellm_bench_line(line: str) -> tuple[int, int, float, int, float] | None:
     m = _LFM_BENCH_RE.search(line)
     if not m:
         return None
@@ -546,7 +546,7 @@ def parse_llama_bench_json(raw_json: str, backend: BackendSpec, model: ModelSpec
     return rows
 
 
-def run_pp_lfmolith(
+def run_pp_xellm(
     backend: BackendSpec,
     model: ModelSpec,
     missing_pairs: list[tuple[int, int]],
@@ -604,7 +604,7 @@ def run_pp_lfmolith(
                 collected.append(sline)
                 log_f.write(sline + "\n")
                 LOG.debug("[%s] %s", backend.key, sline)
-                parsed = parse_lfmolith_bench_line(line)
+                parsed = parse_xellm_bench_line(line)
                 if parsed is not None:
                     depth_v, pp_v, pp_tps, _, _ = parsed
                     rows.append(
@@ -635,7 +635,7 @@ def run_pp_lfmolith(
             rc = proc.wait()
             if rc != 0:
                 tail = "\n".join(collected[-20:])
-                raise RuntimeError(f"lfmolith bench failed (rc={rc}):\n{tail}")
+                raise RuntimeError(f"xellm bench failed (rc={rc}):\n{tail}")
     return rows
 
 
@@ -765,7 +765,7 @@ def spawn_server(
     log_path: Path,
 ) -> tuple[subprocess.Popen[str], object]:
     assert backend.server_bin is not None
-    if backend.key in ("lfmolith", "lfmolith-mtp", "lfmolith-dspark"):
+    if backend.key in ("xellm", "xellm-mtp", "xellm-dspark"):
         cmd = [
             str(backend.server_bin),
             "serve",
@@ -778,9 +778,9 @@ def spawn_server(
             str(ctx_size),
             "--think" if think else "--no-think",
         ]
-        if backend.key == "lfmolith-mtp":
+        if backend.key == "xellm-mtp":
             cmd.append("--mtp")
-        elif backend.key == "lfmolith-dspark":
+        elif backend.key == "xellm-dspark":
             cmd.append("--dspark")
         if threads > 0:
             cmd.extend(["-t", str(threads)])
@@ -942,7 +942,7 @@ def run_tg_server_stream(
         wait_for_server_health(host, port, proc, log_path, timeout_s=600.0)
         LOG.info("%s server ready on port %d", backend.key, port)
 
-        if backend.key == "lfmolith-mtp":
+        if backend.key == "xellm-mtp":
             srv_log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
             if "mtp: on" not in srv_log:
                 LOG.info(
@@ -1428,14 +1428,14 @@ def _resolve_plot_snap_tag(
     logs_dir = out_dir / "logs"
     if not commit_by_backend and logs_dir.is_dir():
         for log_file in sorted(logs_dir.glob("*.log")):
-            m = re.match(r"^(?:pp|server)_(lfmolith-dspark|lfmolith-mtp|lfmolith|llama-vulkan-dspark|llama-vulkan-mtp|llama-vulkan|llama-sycl-dspark|llama-sycl-mtp|llama-sycl)_([^_]+)_", log_file.name)
+            m = re.match(r"^(?:pp|server)_(xellm-dspark|xellm-mtp|xellm|llama-vulkan-dspark|llama-vulkan-mtp|llama-vulkan|llama-sycl-dspark|llama-sycl-mtp|llama-sycl)_([^_]+)_", log_file.name)
             if m and m.group(2) != "unknown" and m.group(1) not in commit_by_backend:
                 commit_by_backend[m.group(1)] = m.group(2)
 
     if not commit_by_backend:
         return find_git_commit_timestamp(None), "snapshot"
 
-    ts_commit = commit_by_backend.get("lfmolith") or next(iter(commit_by_backend.values()))
+    ts_commit = commit_by_backend.get("xellm") or next(iter(commit_by_backend.values()))
     ordered = [b for b in BACKEND_ORDER if b in commit_by_backend] + [
         b for b in commit_by_backend if b not in BACKEND_ORDER
     ]
@@ -1444,9 +1444,9 @@ def _resolve_plot_snap_tag(
 
 def _short_engine_label(backend: str) -> str:
     short_map = {
-        "lfmolith": "lfmolith",
-        "lfmolith-dspark": "lfmolith (DSpark)",
-        "lfmolith-mtp": "lfmolith (MTP)",
+        "xellm": "xellm",
+        "xellm-dspark": "xellm (DSpark)",
+        "xellm-mtp": "xellm (MTP)",
         "llama-vulkan": "Vulkan",
         "llama-sycl": "SYCL",
         "llama-vulkan-dspark": "Vulkan (DSpark)",
@@ -1694,7 +1694,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         for r in m_rows:
             if r.depth == depth_v:
                 by_backend.setdefault(r.backend, {})[r.pp_size] = r.tps_median
-        lf_map = by_backend.get("lfmolith")
+        lf_map = by_backend.get("xellm")
         if not lf_map:
             return None
 
@@ -1702,7 +1702,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         end_targets_log2: dict[str, float] = {}
         end_meta: dict[str, tuple[str, str]] = {}
         for b_key, b_map in by_backend.items():
-            if b_key == "lfmolith":
+            if b_key == "xellm":
                 continue
             s_lbl = _backend_legend_label(b_key)
             for pp_str in pp_order:
@@ -1743,7 +1743,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             if show_y_axis
             else alt.Axis(values=ratio_ticks, labels=False, ticks=False, domain=False)
         )
-        y_title = "Ratio (vs lfmolith)" if show_y_title else None
+        y_title = "Ratio (vs xellm)" if show_y_title else None
         x_axis = alt.Axis(labelAngle=0, title="Prompt Size (tokens)" if show_x_title else None)
 
         ref_rule = (
@@ -1765,15 +1765,15 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             tooltip=[
                 alt.Tooltip("series:N", title="Engine"),
                 alt.Tooltip("pp_num:Q", title="PP Size"),
-                alt.Tooltip("ratio:Q", title="engine / lfmolith", format=".2f"),
+                alt.Tooltip("ratio:Q", title="engine / xellm", format=".2f"),
             ],
         )
         r_layers: list[alt.Chart | alt.LayerChart] = [ref_rule, r_lines, r_pts]
 
         if end_targets_log2:
-            lf_lbl = _backend_legend_label("lfmolith")
+            lf_lbl = _backend_legend_label("xellm")
             end_targets_log2[lf_lbl] = 0.0
-            end_meta[lf_lbl] = ("lfmolith · 1.0×", lf_lbl)
+            end_meta[lf_lbl] = ("xellm · 1.0×", lf_lbl)
             log_lo = math.log2(ratio_domain[0])
             log_hi = math.log2(ratio_domain[1])
             min_sep_log = max(0.35, (log_hi - log_lo) * 0.16)
@@ -1929,15 +1929,15 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
 
     if single_depth:
         title = (
-            f"Prefill Throughput Comparison (depth = {depths_present[0]}) — lfmolith vs llama.cpp"
+            f"Prefill Throughput Comparison (depth = {depths_present[0]}) — xellm vs llama.cpp"
             if depths_present[0] != 0
-            else "Prefill Throughput Comparison — lfmolith vs llama.cpp"
+            else "Prefill Throughput Comparison — xellm vs llama.cpp"
         )
         h_spacing = 120 if len(model_rows) > 1 else 18
         combined = alt.hconcat(*model_rows, spacing=h_spacing).properties(title=title)
     else:
         combined = alt.vconcat(*model_rows, spacing=18).properties(
-            title="Prefill Throughput Comparison — lfmolith vs llama.cpp"
+            title="Prefill Throughput Comparison — xellm vs llama.cpp"
         )
     return _minimal_config(combined)
 
@@ -2357,7 +2357,7 @@ def build_tg_chart(
         panels.append(panel)
 
     combined = alt.vconcat(*panels, spacing=18, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared"))).properties(
-        title="Token Generation Speed vs Context (~4K tokens) — lfmolith vs llama.cpp"
+        title="Token Generation Speed vs Context (~4K tokens) — xellm vs llama.cpp"
     )
     return _minimal_config(combined)
 
@@ -2439,7 +2439,7 @@ def print_summary_table(pp_rows: list[PpRow], tg_summaries: list[TgSummaryRow]) 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bench_compare.py",
-        description="Benchmark lfmolith against llama.cpp (Vulkan & SYCL) and plot minimal comparisons.",
+        description="Benchmark xellm against llama.cpp (Vulkan & SYCL) and plot minimal comparisons.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
@@ -2460,28 +2460,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to a GGUF model (or Label=PATH). Repeatable; required unless --plot-only.",
     )
     p.add_argument(
-        "--lfmolith",
-        default=str(REPO_ROOT / "bin" / "lfmolith"),
-        help="Path to lfmolith executable (default: ./bin/lfmolith)",
+        "--xellm",
+        default=str(REPO_ROOT / "bin" / "xellm"),
+        help="Path to xellm executable (default: ./bin/xellm)",
     )
     p.add_argument(
-        "--no-lfmolith",
-        dest="enable_lfmolith",
+        "--no-xellm",
+        dest="enable_xellm",
         action="store_false",
         default=True,
-        help="Skip benchmarking lfmolith",
+        help="Skip benchmarking xellm",
     )
     p.add_argument(
-        "--lfmolith-mtp",
+        "--xellm-mtp",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Also benchmark lfmolith serve --mtp as 'lfmolith (MTP)' (default: --no-lfmolith-mtp)",
+        help="Also benchmark xellm serve --mtp as 'xellm (MTP)' (default: --no-xellm-mtp)",
     )
     p.add_argument(
-        "--lfmolith-dspark",
+        "--xellm-dspark",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Also benchmark lfmolith serve --dspark as 'lfmolith (DSpark)' (default: --no-lfmolith-dspark)",
+        help="Also benchmark xellm serve --dspark as 'xellm (DSpark)' (default: --no-xellm-dspark)",
     )
     p.add_argument(
         "--vulkan",
@@ -2581,7 +2581,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--think",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable <think> mode for lfmolith serve during TG benchmark (default: --think)",
+        help="Enable <think> mode for xellm serve during TG benchmark (default: --think)",
     )
     p.add_argument(
         "--window",
@@ -2633,10 +2633,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override YYYYMMDD_HHMM timestamp prefix for --plot-only output filenames",
     )
     p.add_argument(
-        "--lfmolith-arg",
+        "--xellm-arg",
         action="append",
         default=[],
-        help="Extra CLI flag forwarded to lfmolith (repeatable)",
+        help="Extra CLI flag forwarded to xellm (repeatable)",
     )
     p.add_argument(
         "--vulkan-arg",
@@ -2699,8 +2699,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     setup_logging(args.verbose)
 
-    if not args.enable_lfmolith and not args.lfmolith_mtp and not args.lfmolith_dspark:
-        args.lfmolith = None
+    if not args.enable_xellm and not args.xellm_mtp and not args.xellm_dspark:
+        args.xellm = None
 
     out_dir: Path = args.out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2860,8 +2860,8 @@ def main(argv: list[str] | None = None) -> int:
                             progress.advance(overall_task, cached_pp_cnt)
 
                         if missing_pairs:
-                            if b.key == "lfmolith":
-                                new_pp = run_pp_lfmolith(
+                            if b.key == "xellm":
+                                new_pp = run_pp_xellm(
                                     b, m, missing_pairs, args.reps, args.threads, out_dir, progress, stage_task, overall_task
                                 )
                             else:
@@ -2972,7 +2972,7 @@ def main(argv: list[str] | None = None) -> int:
                     and (s.tg_target in (0, args.tg_tokens))
                 )
 
-        ts_commit = next((b.commit for b in backends if b.key == "lfmolith"), backends[0].commit if backends else None)
+        ts_commit = next((b.commit for b in backends if b.key == "xellm"), backends[0].commit if backends else None)
         ts_prefix = find_git_commit_timestamp(ts_commit)
         snap_tag = "_".join(f"{b.key}-{b.commit}" for b in backends)
 

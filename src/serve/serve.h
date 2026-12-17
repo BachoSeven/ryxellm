@@ -1,6 +1,6 @@
-/* Minimal OpenAI-compatible HTTP server for lfmolith. */
-#ifndef LFMX_SERVE_H
-#define LFMX_SERVE_H
+/* Minimal OpenAI-compatible HTTP server for xellm. */
+#ifndef XELLM_SERVE_H
+#define XELLM_SERVE_H
 
 #include "engine.h"
 #include "tok.h"
@@ -37,17 +37,17 @@ typedef struct {
     int         kv_cache;       /* -1/1 = enabled (default), 0 = disabled */
     const char *kv_cache_dir;
     const char *kv_cache_max;
-} lfm_serve_cfg;
+} xellm_serve_cfg;
 
-typedef struct lfm_server lfm_server;
+typedef struct xellm_server xellm_server;
 
-lfm_server *lfm_server_new(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const lfm_serve_cfg *cfg);
-void        lfm_server_free(lfm_server *srv);
+xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok *tk, int ctx, const xellm_serve_cfg *cfg);
+void        xellm_server_free(xellm_server *srv);
 
 /* Handle a single connected HTTP client file descriptor (used by serve loop and unit tests). */
-int         lfm_server_handle_fd(lfm_server *srv, int client_fd);
+int         xellm_server_handle_fd(xellm_server *srv, int client_fd);
 
 /* Bind, listen, and serve HTTP requests until SIGINT/SIGTERM. */
-int         lfm_serve_run(lfm_engine *e, const lfm_model *m, lfm_tok *tk, int ctx, const lfm_serve_cfg *cfg);
+int         xellm_serve_run(xellm_engine *e, const xellm_model *m, xellm_tok *tk, int ctx, const xellm_serve_cfg *cfg);
 
 #endif

@@ -183,67 +183,67 @@ int main(void) {
         uint8_t ppm[16 + 2 * 2 * 3];
         memcpy(ppm, "P6\n2 2\n255\n", 11);
         for (int i = 0; i < 12; i++) ppm[11 + i] = (uint8_t)(i * 20);
-        lfm_image im = { 0 };
-        CHECK(lfm_image_load_mem(ppm, 11 + 12, &im) == 0);
+        xellm_image im = { 0 };
+        CHECK(xellm_image_load_mem(ppm, 11 + 12, &im) == 0);
         CHECK(im.width == 2 && im.height == 2);
         CHECK(im.rgb[0] == 0 && im.rgb[11] == 220);
-        lfm_image_free(&im);
+        xellm_image_free(&im);
 
         uint8_t pgm[16 + 4];
         memcpy(pgm, "P5\n2 2\n255\n", 11);
         pgm[11] = 10; pgm[12] = 20; pgm[13] = 30; pgm[14] = 40;
-        CHECK(lfm_image_load_mem(pgm, 15, &im) == 0);
+        CHECK(xellm_image_load_mem(pgm, 15, &im) == 0);
         CHECK(im.width == 2 && im.height == 2);
         CHECK(im.rgb[0] == 10 && im.rgb[1] == 10 && im.rgb[2] == 10 && im.rgb[9] == 40);
-        lfm_image_free(&im);
+        xellm_image_free(&im);
 
         /* "P6\n1 1\n255\n\x01\x02\x03" -> base64 "UDYKMSAxCjI1NQoBAgM=" */
-        CHECK(lfm_image_load_data_url("data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQoBAgM=", &im) == 0);
+        CHECK(xellm_image_load_data_url("data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQoBAgM=", &im) == 0);
         CHECK(im.width == 1 && im.height == 1);
         CHECK(im.rgb[0] == 1 && im.rgb[1] == 2 && im.rgb[2] == 3);
-        lfm_image_free(&im);
+        xellm_image_free(&im);
     }
 
     /* 2. Dynamic resolution & 32-px alignment */
     {
         int dw = 0, dh = 0, nv = 0;
-        lfm_vision_target_size(NULL, 512, 512, &dw, &dh, &nv);
+        xellm_vision_target_size(NULL, 512, 512, &dw, &dh, &nv);
         CHECK(dw == 512 && dh == 512 && nv == 256);
 
-        lfm_vision_target_size(NULL, 64, 64, &dw, &dh, &nv);
+        xellm_vision_target_size(NULL, 64, 64, &dw, &dh, &nv);
         CHECK(dw == 256 && dh == 256 && nv == 64); /* upscaled to min_pixels = 65536 */
 
-        lfm_vision_target_size(NULL, 1000, 500, &dw, &dh, &nv);
+        xellm_vision_target_size(NULL, 1000, 500, &dw, &dh, &nv);
         CHECK((dw % 32) == 0 && (dh % 32) == 0 && nv == (dw / 32) * (dh / 32));
     }
 
-    /* 3. lfm_forward_embd parity with lfm_forward + checkpoint rewind */
+    /* 3. xellm_forward_embd parity with xellm_forward + checkpoint rewind */
     {
         const char *spath = "build/test-vision-synth.gguf";
         synth_spec sp = synth_spec_tiny();
-        lfm_model m; char err[128] = { 0 };
+        xellm_model m; char err[128] = { 0 };
         CHECK(synth_write(spath, &sp, err, sizeof err) == 0);
-        CHECK(lfm_model_open(&m, spath, err, sizeof err) == 0);
-        lfm_engine *e = lfm_engine_new(&m, 2, 32, 0);
-        lfm_engine_set_gpu(e, 0);
-        lfm_session *s1 = lfm_session_new(e, 64);
-        lfm_session *s2 = lfm_session_new(e, 64);
+        CHECK(xellm_model_open(&m, spath, err, sizeof err) == 0);
+        xellm_engine *e = xellm_engine_new(&m, 2, 32, 0);
+        xellm_engine_set_gpu(e, 0);
+        xellm_session *s1 = xellm_session_new(e, 64);
+        xellm_session *s2 = xellm_session_new(e, 64);
         const int E = m.cfg.n_embd, V = m.cfg.n_vocab;
         float *lg1 = malloc((size_t)V * sizeof(float));
         float *lg2 = malloc((size_t)V * sizeof(float));
         int32_t toks[4] = { 1, 5, 10, 20 };
 
-        CHECK(lfm_forward(s1, toks, 4, lg1) == 0);
+        CHECK(xellm_forward(s1, toks, 4, lg1) == 0);
 
         float *embd = malloc(2 * (size_t)E * sizeof(float));
         for (int i = 0; i < 2; i++)
             dequant_row_q6_K((const block_q6_K *)m.embd + (size_t)toks[1 + i] * (E / 256), embd + (size_t)i * E, E);
 
-        CHECK(lfm_forward(s2, toks, 1, NULL) == 0);
-        lfm_ckpt *ck = lfm_ckpt_save(s2);
+        CHECK(xellm_forward(s2, toks, 1, NULL) == 0);
+        xellm_ckpt *ck = xellm_ckpt_save(s2);
         CHECK(ck != NULL);
-        CHECK(lfm_forward_embd(s2, embd, 2, NULL) == 0);
-        CHECK(lfm_forward(s2, toks + 3, 1, lg2) == 0);
+        CHECK(xellm_forward_embd(s2, embd, 2, NULL) == 0);
+        CHECK(xellm_forward(s2, toks + 3, 1, lg2) == 0);
 
         float max_diff = 0.0f;
         for (int i = 0; i < V; i++) {
@@ -253,28 +253,28 @@ int main(void) {
         CHECK_MSG(max_diff < 1e-3f, "max_diff=%g", max_diff);
 
         /* Verify checkpoint restore across multimodal forward */
-        CHECK(lfm_ckpt_restore(s2, ck) == 0);
-        CHECK(lfm_session_pos(s2) == 1);
-        lfm_ckpt_free(ck);
+        CHECK(xellm_ckpt_restore(s2, ck) == 0);
+        CHECK(xellm_session_pos(s2) == 1);
+        xellm_ckpt_free(ck);
 
         free(embd); free(lg1); free(lg2);
-        lfm_session_free(s1); lfm_session_free(s2);
-        lfm_engine_free(e); lfm_model_close(&m);
+        xellm_session_free(s1); xellm_session_free(s2);
+        xellm_engine_free(e); xellm_model_close(&m);
         remove(spath);
     }
 
     /* 4. Real mmproj GGUF smoke test if present */
     {
         char mm_path[1024] = { 0 };
-        if (lfm_vision_find_mmproj("models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf", mm_path, sizeof mm_path) == 0) {
-            lfm_vision *vis = lfm_vision_open(mm_path, 4);
+        if (xellm_vision_find_mmproj("models/liquidai-lfm3-vl-2b-gguf/LFM3-VL-2B-QAD-Q4_0.gguf", mm_path, sizeof mm_path) == 0) {
+            xellm_vision *vis = xellm_vision_open(mm_path, 4);
             CHECK(vis != NULL);
             if (vis) {
-                CHECK(lfm_vision_proj_dim(vis) == 2048);
-                lfm_image im = { .width = 128, .height = 128, .rgb = calloc(128 * 128 * 3, 1) };
+                CHECK(xellm_vision_proj_dim(vis) == 2048);
+                xellm_image im = { .width = 128, .height = 128, .rgb = calloc(128 * 128 * 3, 1) };
                 for (int i = 0; i < 128 * 128 * 3; i++) im.rgb[i] = (uint8_t)(i & 255);
                 float *embd = NULL; int nv = 0, gw = 0, gh = 0;
-                CHECK(lfm_vision_encode(vis, &im, &embd, &nv, &gw, &gh) == 0);
+                CHECK(xellm_vision_encode(vis, &im, &embd, &nv, &gw, &gh) == 0);
                 CHECK(nv == 64 && gw == 8 && gh == 8 && embd != NULL);
                 double sum_sq = 0.0;
                 for (int i = 0; i < nv * 2048; i++) {
@@ -283,7 +283,7 @@ int main(void) {
                 }
                 CHECK(sum_sq > 1.0);
                 free(embd); free(im.rgb);
-                lfm_vision_close(vis);
+                xellm_vision_close(vis);
             }
         }
     }
@@ -301,11 +301,11 @@ int main(void) {
             0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
             0xae, 0x42, 0x60, 0x82
         };
-        lfm_image pim = { 0 };
-        CHECK(lfm_image_load_mem(png1x1, sizeof png1x1, &pim) == 0);
+        xellm_image pim = { 0 };
+        CHECK(xellm_image_load_mem(png1x1, sizeof png1x1, &pim) == 0);
         CHECK(pim.width == 1 && pim.height == 1 && pim.rgb != NULL);
         CHECK(pim.rgb[0] == 255 && pim.rgb[1] == 0 && pim.rgb[2] == 0);
-        lfm_image_free(&pim);
+        xellm_image_free(&pim);
     }
 
     /* Pillow RGB bicubic fixtures for two-pass and single-axis resizing. */
@@ -326,21 +326,21 @@ int main(void) {
         uint8_t pixels[7 * 5 * 3];
         for (size_t i = 0; i < sizeof pixels; i++)
             pixels[i] = (uint8_t)(i * 37 + i / 7 * 19);
-        const lfm_image src = { .width = 7, .height = 5, .rgb = pixels };
-        lfm_image resized = {0};
-        CHECK(lfm_image_resize_bicubic(&src, 4, 3, &resized) == 0);
+        const xellm_image src = { .width = 7, .height = 5, .rgb = pixels };
+        xellm_image resized = {0};
+        CHECK(xellm_image_resize_bicubic(&src, 4, 3, &resized) == 0);
         CHECK(resized.rgb && resized.width == 4 && resized.height == 3 &&
               !memcmp(resized.rgb, down, sizeof down));
-        lfm_image_free(&resized);
-        CHECK(lfm_image_resize_bicubic(&src, 7, 3, &resized) == 0);
+        xellm_image_free(&resized);
+        CHECK(xellm_image_resize_bicubic(&src, 7, 3, &resized) == 0);
         CHECK(resized.rgb && resized.width == 7 && resized.height == 3 &&
               !memcmp(resized.rgb, vertical, sizeof vertical));
-        lfm_image_free(&resized);
+        xellm_image_free(&resized);
     }
 
     /* 5. Synthetic GPU vs CPU parity tests (LFM3-VL conv+attn+SwiGLU & Qwen LN+QKV+GELU) */
-    if (lfm_gpu_available()) {
-        lfm_image im = { .width = 256, .height = 256, .rgb = malloc(256 * 256 * 3) };
+    if (xellm_gpu_available()) {
+        xellm_image im = { .width = 256, .height = 256, .rgb = malloc(256 * 256 * 3) };
         CHECK(im.rgb != NULL);
         for (int y = 0; y < 256; y++) {
             for (int x = 0; x < 256; x++) {
@@ -354,21 +354,21 @@ int main(void) {
             const char *mpath = qwen ? "build/test-vis-qwen.gguf" : "build/test-vis-lfm.gguf";
             CHECK(write_synth_mmproj(mpath, qwen) == 0);
 
-            setenv("LFMX_VISION_GPU", "0", 1);
-            lfm_vision *vc = qwen ? lfm_vision_open_qwen(mpath, 2) : lfm_vision_open(mpath, 2);
+            setenv("XELLM_VISION_GPU", "0", 1);
+            xellm_vision *vc = qwen ? xellm_vision_open_qwen(mpath, 2) : xellm_vision_open(mpath, 2);
             CHECK(vc != NULL);
-            lfm_vision_set_max_size(vc, 256);
+            xellm_vision_set_max_size(vc, 256);
             float *ec = NULL; int nvc = 0, gwc = 0, ghc = 0;
-            CHECK(lfm_vision_encode(vc, &im, &ec, &nvc, &gwc, &ghc) == 0);
-            lfm_vision_close(vc);
+            CHECK(xellm_vision_encode(vc, &im, &ec, &nvc, &gwc, &ghc) == 0);
+            xellm_vision_close(vc);
 
-            setenv("LFMX_VISION_GPU", "1", 1);
-            lfm_vision *vg = qwen ? lfm_vision_open_qwen(mpath, 2) : lfm_vision_open(mpath, 2);
+            setenv("XELLM_VISION_GPU", "1", 1);
+            xellm_vision *vg = qwen ? xellm_vision_open_qwen(mpath, 2) : xellm_vision_open(mpath, 2);
             CHECK(vg != NULL);
-            lfm_vision_set_max_size(vg, 256);
+            xellm_vision_set_max_size(vg, 256);
             float *eg = NULL; int nvg = 0, gwg = 0, ghg = 0;
-            CHECK(lfm_vision_encode(vg, &im, &eg, &nvg, &gwg, &ghg) == 0);
-            lfm_vision_close(vg);
+            CHECK(xellm_vision_encode(vg, &im, &eg, &nvg, &gwg, &ghg) == 0);
+            xellm_vision_close(vg);
 
             CHECK(nvc == 64 && nvg == 64 && gwc == 8 && ghc == 8 && gwg == 8 && ghg == 8);
             double dot = 0.0, nc = 0.0, ng = 0.0, ds = 0.0, md = 0.0;
@@ -388,7 +388,7 @@ int main(void) {
             free(ec); free(eg);
             remove(mpath);
         }
-        unsetenv("LFMX_VISION_GPU");
+        unsetenv("XELLM_VISION_GPU");
         free(im.rgb);
     }
 

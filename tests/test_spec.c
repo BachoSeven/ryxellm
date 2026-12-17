@@ -1,6 +1,6 @@
 /* Unit test for speculative decoding:
  * 1. Prompt-lookup (n-gram) drafter invariants
- * 2. lfm_forward_spec multi-token logits bit-exactness vs sequential lfm_forward
+ * 2. xellm_forward_spec multi-token logits bit-exactness vs sequential xellm_forward
  * 3. Exact session rollback bit-exactness vs clean forward
  * 4. Full greedy speculative decode bit-exactness vs sequential generation */
 #include "engine.h"
@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static lfm_model M;
+static xellm_model M;
 static const char *PATH = "build/test-spec.gguf";
 #define V 512
 
@@ -27,7 +27,7 @@ static void test_prompt_lookup(void) {
      * - at index 1: followed by [30, 40, 50, ...]
      * - at index 5: followed by [40, 60, ...]
      * Backward search finds index 5 first -> drafts [40, 60, ...] */
-    int k = lfm_prompt_lookup_draft(seq, n, 2, 4, draft);
+    int k = xellm_prompt_lookup_draft(seq, n, 2, 4, draft);
     CHECK(k == 4);
     CHECK(draft[0] == 40);
     CHECK(draft[1] == 60);
@@ -35,49 +35,49 @@ static void test_prompt_lookup(void) {
     CHECK(draft[3] == 30);
 
     /* 3-gram: suffix [60, 20, 30] not seen earlier */
-    k = lfm_prompt_lookup_draft(seq, n, 3, 4, draft);
+    k = xellm_prompt_lookup_draft(seq, n, 3, 4, draft);
     CHECK(k == 0);
 
     /* Suffix [20, 30, 40] in earlier sequence */
     int32_t seq2[] = { 10, 20, 30, 40, 77, 88, 99, 20, 30, 40 };
-    k = lfm_prompt_lookup_draft(seq2, 10, 3, 3, draft);
+    k = xellm_prompt_lookup_draft(seq2, 10, 3, 3, draft);
     CHECK(k == 3);
     CHECK(draft[0] == 77);
     CHECK(draft[1] == 88);
     CHECK(draft[2] == 99);
 
     /* Edge cases: n < ngram + 1, negative ngram, null pointers */
-    CHECK(lfm_prompt_lookup_draft(seq, 2, 2, 4, draft) == 0);
-    CHECK(lfm_prompt_lookup_draft(seq, 0, 2, 4, draft) == 0);
-    CHECK(lfm_prompt_lookup_draft(NULL, 10, 2, 4, draft) == 0);
-    CHECK(lfm_prompt_lookup_draft(seq, 10, 0, 4, draft) == 0);
+    CHECK(xellm_prompt_lookup_draft(seq, 2, 2, 4, draft) == 0);
+    CHECK(xellm_prompt_lookup_draft(seq, 0, 2, 4, draft) == 0);
+    CHECK(xellm_prompt_lookup_draft(NULL, 10, 2, 4, draft) == 0);
+    CHECK(xellm_prompt_lookup_draft(seq, 10, 0, 4, draft) == 0);
 
     /* Default 5-gram + 6-token draft window */
     int32_t seq5[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 1, 2, 3, 4, 5 };
-    k = lfm_prompt_lookup_draft(seq5, 17, 5, 6, draft);
+    k = xellm_prompt_lookup_draft(seq5, 17, 5, 6, draft);
     CHECK(k == 6);
     CHECK(draft[0] == 6 && draft[1] == 7 && draft[2] == 8 && draft[3] == 9 && draft[4] == 10 && draft[5] == 11);
 }
 
 static void test_mtp_api_defaults(void) {
-    CHECK(lfm_mtp_default_draft(&M) == 0);
-    CHECK(lfm_mtp_default_draft(NULL) == 0);
-    lfm_engine *e = lfm_engine_new(&M, 1, 64, 0);
-    lfm_session *s = lfm_session_new(e, 64);
+    CHECK(xellm_mtp_default_draft(&M) == 0);
+    CHECK(xellm_mtp_default_draft(NULL) == 0);
+    xellm_engine *e = xellm_engine_new(&M, 1, 64, 0);
+    xellm_session *s = xellm_session_new(e, 64);
     CHECK(e != NULL && s != NULL);
-    lfm_session_set_mtp(s, 1);
-    CHECK(lfm_session_has_mtp(s) == 0);
+    xellm_session_set_mtp(s, 1);
+    CHECK(xellm_session_has_mtp(s) == 0);
     int32_t draft[4] = { 0 };
-    CHECK(lfm_mtp_draft(s, 1, 2, 0.5f, draft) == 0);
-    lfm_mtp_on_accept(s, draft, 1);
-    lfm_session_free(s);
-    lfm_engine_free(e);
+    CHECK(xellm_mtp_draft(s, 1, 2, 0.5f, draft) == 0);
+    xellm_mtp_on_accept(s, draft, 1);
+    xellm_session_free(s);
+    xellm_engine_free(e);
 }
 
 static void test_forward_spec_logits(void) {
-    lfm_engine *e = lfm_engine_new(&M, 1, 64, 0);
-    lfm_session *s_seq = lfm_session_new(e, 128);
-    lfm_session *s_spec = lfm_session_new(e, 128);
+    xellm_engine *e = xellm_engine_new(&M, 1, 64, 0);
+    xellm_session *s_seq = xellm_session_new(e, 128);
+    xellm_session *s_spec = xellm_session_new(e, 128);
 
     int32_t prompt[] = { 15, 27, 42, 88, 105, 120 };
     int n_prompt = sizeof(prompt) / sizeof(prompt[0]);
@@ -87,11 +87,11 @@ static void test_forward_spec_logits(void) {
 
     /* Sequential execution: 1 token at a time */
     for (int t = 0; t < n_prompt; t++) {
-        CHECK(lfm_forward(s_seq, &prompt[t], 1, lg_seq[t]) == 0);
+        CHECK(xellm_forward(s_seq, &prompt[t], 1, lg_seq[t]) == 0);
     }
 
-    /* Batched execution with lfm_forward_spec */
-    CHECK(lfm_forward_spec(s_spec, prompt, n_prompt, (float *)lg_spec, NULL) == 0);
+    /* Batched execution with xellm_forward_spec */
+    CHECK(xellm_forward_spec(s_spec, prompt, n_prompt, (float *)lg_spec, NULL) == 0);
 
     /* Verify bit-exact equivalence for all tokens */
     for (int t = 0; t < n_prompt; t++) {
@@ -99,54 +99,54 @@ static void test_forward_spec_logits(void) {
         CHECK_MSG(diff == 0, "token %d logits differ between sequential and batched forward", t);
     }
 
-    lfm_session_free(s_seq);
-    lfm_session_free(s_spec);
-    lfm_engine_free(e);
+    xellm_session_free(s_seq);
+    xellm_session_free(s_spec);
+    xellm_engine_free(e);
 }
 
 static void test_rollback_conv_exactness(void) {
-    lfm_engine *e = lfm_engine_new(&M, 1, 64, 0);
-    lfm_session *s_clean = lfm_session_new(e, 128);
-    lfm_session *s_rolled = lfm_session_new(e, 128);
+    xellm_engine *e = xellm_engine_new(&M, 1, 64, 0);
+    xellm_session *s_clean = xellm_session_new(e, 128);
+    xellm_session *s_rolled = xellm_session_new(e, 128);
 
     int32_t prefix[] = { 10, 20, 30 };
     int32_t draft[] = { 40, 50, 60 };
-    size_t conv_bytes = lfm_session_conv_bytes(s_clean);
+    size_t conv_bytes = xellm_session_conv_bytes(s_clean);
     float *conv_snaps = malloc(conv_bytes * 3);
 
     /* Clean session: feeds prefix + only draft[0] (20 -> 40) */
-    CHECK(lfm_forward(s_clean, prefix, 3, NULL) == 0);
-    CHECK(lfm_forward(s_clean, &draft[0], 1, NULL) == 0);
+    CHECK(xellm_forward(s_clean, prefix, 3, NULL) == 0);
+    CHECK(xellm_forward(s_clean, &draft[0], 1, NULL) == 0);
 
     /* Rolled session: feeds prefix, then drafts all 3 [40, 50, 60] with snapshots */
-    CHECK(lfm_forward(s_rolled, prefix, 3, NULL) == 0);
-    CHECK(lfm_forward_spec(s_rolled, draft, 3, NULL, conv_snaps) == 0);
+    CHECK(xellm_forward(s_rolled, prefix, 3, NULL) == 0);
+    CHECK(xellm_forward_spec(s_rolled, draft, 3, NULL, conv_snaps) == 0);
 
     /* Now rollback s_rolled to prefix + draft[0] (target_pos = 4) */
-    lfm_session_rollback(s_rolled, 4, conv_snaps + 0 * (conv_bytes / sizeof(float)));
+    xellm_session_rollback(s_rolled, 4, conv_snaps + 0 * (conv_bytes / sizeof(float)));
 
     /* Verify session positions match */
-    CHECK(lfm_session_pos(s_clean) == lfm_session_pos(s_rolled));
+    CHECK(xellm_session_pos(s_clean) == xellm_session_pos(s_rolled));
 
     /* Next token forward on both must produce bit-exact identical logits */
     int32_t next_tok = 99;
     float lg_clean[V], lg_rolled[V];
-    CHECK(lfm_forward(s_clean, &next_tok, 1, lg_clean) == 0);
-    CHECK(lfm_forward(s_rolled, &next_tok, 1, lg_rolled) == 0);
+    CHECK(xellm_forward(s_clean, &next_tok, 1, lg_clean) == 0);
+    CHECK(xellm_forward(s_rolled, &next_tok, 1, lg_rolled) == 0);
 
     int diff = memcmp(lg_clean, lg_rolled, sizeof(float) * V);
     CHECK_MSG(diff == 0, "logits differ after session rollback vs clean forward");
 
     free(conv_snaps);
-    lfm_session_free(s_clean);
-    lfm_session_free(s_rolled);
-    lfm_engine_free(e);
+    xellm_session_free(s_clean);
+    xellm_session_free(s_rolled);
+    xellm_engine_free(e);
 }
 
 static void test_spec_greedy_generation(void) {
-    lfm_engine *e = lfm_engine_new(&M, 1, 64, 0);
-    lfm_session *s_ref = lfm_session_new(e, 128);
-    lfm_session *s_spec = lfm_session_new(e, 128);
+    xellm_engine *e = xellm_engine_new(&M, 1, 64, 0);
+    xellm_session *s_ref = xellm_session_new(e, 128);
+    xellm_session *s_spec = xellm_session_new(e, 128);
 
     /* Repetitive prompt so prompt lookup will trigger drafts */
     int32_t prompt[] = { 10, 20, 30, 40, 50, 10, 20, 30, 40, 50 };
@@ -156,14 +156,14 @@ static void test_spec_greedy_generation(void) {
     /* 1. Sequential reference greedy generation */
     int32_t ref_tokens[32];
     float lg[V];
-    CHECK(lfm_forward(s_ref, prompt, n_prompt, lg) == 0);
-    lfm_sampler sp_ref;
-    lfm_sampler_init(&sp_ref, 0.0f, 0, 0.0f, 0.0f, 1.0f, 0, 0);
+    CHECK(xellm_forward(s_ref, prompt, n_prompt, lg) == 0);
+    xellm_sampler sp_ref;
+    xellm_sampler_init(&sp_ref, 0.0f, 0, 0.0f, 0.0f, 1.0f, 0, 0);
 
     for (int g = 0; g < gen_len; g++) {
-        ref_tokens[g] = lfm_sample(&sp_ref, lg, V);
+        ref_tokens[g] = xellm_sample(&sp_ref, lg, V);
         if (g + 1 < gen_len) {
-            CHECK(lfm_forward(s_ref, &ref_tokens[g], 1, lg) == 0);
+            CHECK(xellm_forward(s_ref, &ref_tokens[g], 1, lg) == 0);
         }
     }
 
@@ -173,26 +173,26 @@ static void test_spec_greedy_generation(void) {
     memcpy(history, prompt, sizeof(prompt));
     int hist_len = n_prompt;
 
-    CHECK(lfm_forward(s_spec, prompt, n_prompt, lg) == 0);
-    lfm_sampler sp_spec;
-    lfm_sampler_init(&sp_spec, 0.0f, 0, 0.0f, 0.0f, 1.0f, 0, 0);
+    CHECK(xellm_forward(s_spec, prompt, n_prompt, lg) == 0);
+    xellm_sampler sp_spec;
+    xellm_sampler_init(&sp_spec, 0.0f, 0, 0.0f, 0.0f, 1.0f, 0, 0);
 
-    size_t conv_bytes = lfm_session_conv_bytes(s_spec);
+    size_t conv_bytes = xellm_session_conv_bytes(s_spec);
     const int max_draft = 3;
     float *spec_lg = malloc(sizeof(float) * (size_t)V * (max_draft + 1));
     float *conv_snaps = malloc(conv_bytes * (max_draft + 1));
 
     int g = 0;
     while (g < gen_len) {
-        int32_t x0 = lfm_sample(&sp_spec, lg, V);
+        int32_t x0 = xellm_sample(&sp_spec, lg, V);
         spec_tokens[g++] = x0;
         history[hist_len++] = x0;
         if (g >= gen_len) break;
 
         int32_t drafts[8];
-        int K = lfm_prompt_lookup_draft(history, hist_len, 2, max_draft, drafts);
+        int K = xellm_prompt_lookup_draft(history, hist_len, 2, max_draft, drafts);
         if (K == 0) {
-            CHECK(lfm_forward(s_spec, &x0, 1, lg) == 0);
+            CHECK(xellm_forward(s_spec, &x0, 1, lg) == 0);
             continue;
         }
 
@@ -201,14 +201,14 @@ static void test_spec_greedy_generation(void) {
         batch[0] = x0;
         for (int k = 0; k < K; k++) batch[k + 1] = drafts[k];
         int batch_n = K + 1;
-        int pos_before = lfm_session_pos(s_spec);
+        int pos_before = xellm_session_pos(s_spec);
 
-        CHECK(lfm_forward_spec(s_spec, batch, batch_n, spec_lg, conv_snaps) == 0);
+        CHECK(xellm_forward_spec(s_spec, batch, batch_n, spec_lg, conv_snaps) == 0);
 
         int accepted = 0;
         for (int i = 0; i < K; i++) {
             float *cur_lg = spec_lg + (size_t)i * V;
-            int32_t pred = lfm_sample(&sp_spec, cur_lg, V);
+            int32_t pred = xellm_sample(&sp_spec, cur_lg, V);
             if (pred == drafts[i]) {
                 accepted++;
                 spec_tokens[g++] = pred;
@@ -217,7 +217,7 @@ static void test_spec_greedy_generation(void) {
             } else {
                 /* Rollback to after accepted tokens */
                 int last_idx = accepted; /* index in batch */
-                lfm_session_rollback(s_spec, pos_before + last_idx + 1,
+                xellm_session_rollback(s_spec, pos_before + last_idx + 1,
                                      conv_snaps + (size_t)last_idx * (conv_bytes / sizeof(float)));
                 memcpy(lg, cur_lg, sizeof(float) * V);
                 break;
@@ -236,9 +236,9 @@ static void test_spec_greedy_generation(void) {
 
     free(spec_lg);
     free(conv_snaps);
-    lfm_session_free(s_ref);
-    lfm_session_free(s_spec);
-    lfm_engine_free(e);
+    xellm_session_free(s_ref);
+    xellm_session_free(s_spec);
+    xellm_engine_free(e);
 }
 
 /* ---------- DSpark synthetic GGUF writer + tests ---------- */
@@ -386,14 +386,14 @@ static int write_synth_dspark_gguf_tl(const char *path, int E, int FF, int H, in
 
 static void test_dspark_real_gguf_load(void) {
     char err[256] = { 0 };
-    CHECK(lfm_dspark_load("build/nonexistent-dspark.gguf", err, sizeof err) == NULL);
+    CHECK(xellm_dspark_load("build/nonexistent-dspark.gguf", err, sizeof err) == NULL);
     CHECK(err[0] != '\0');
 
     const char *real_path = "/home/aziis98/.cache/huggingface/hub/models--unsloth--Inkling-2-Mini-GGUF/snapshots/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0.gguf";
     struct stat st;
     if (stat(real_path, &st) != 0) return;
 
-    lfm_dspark_model *dm = lfm_dspark_load(real_path, err, sizeof err);
+    xellm_dspark_model *dm = xellm_dspark_load(real_path, err, sizeof err);
     CHECK_MSG(dm != NULL, "failed to load real DSpark GGUF: %s", err);
     if (!dm) return;
     CHECK(dm->n_layer == 3);
@@ -410,10 +410,10 @@ static void test_dspark_real_gguf_load(void) {
     CHECK(dm->n_vocab == 200058);
     CHECK(dm->markov_rank == 256);
 
-    lfm_dspark_state *ds = lfm_dspark_state_new(dm, 128);
+    xellm_dspark_state *ds = xellm_dspark_state_new(dm, 128);
     CHECK(ds != NULL);
-    lfm_dspark_state_free(ds);
-    lfm_dspark_free(dm);
+    xellm_dspark_state_free(ds);
+    xellm_dspark_free(dm);
 }
 
 static void test_dspark_synthetic_draft_and_rollback(void) {
@@ -422,51 +422,51 @@ static void test_dspark_synthetic_draft_and_rollback(void) {
     CHECK(write_synth_dspark_gguf_tl(dpath, E, E * 2, 4, 2, E / 4, 2, 4, V, 16, 0, 1) == 0);
 
     char err[256] = { 0 };
-    lfm_dspark_model *dm = lfm_dspark_load(dpath, err, sizeof err);
+    xellm_dspark_model *dm = xellm_dspark_load(dpath, err, sizeof err);
     CHECK_MSG(dm != NULL, "synth dspark load failed: %s", err);
     if (!dm) { remove(dpath); return; }
 
-    lfm_engine *e = lfm_engine_new(&M, 2, 64, 0);
-    lfm_session *s = lfm_session_new(e, 128);
-    CHECK(lfm_session_attach_dspark(s, dm) == 0);
-    CHECK(lfm_session_has_dspark(s) == 1);
-    CHECK(lfm_dspark_default_draft(s) == 3);
+    xellm_engine *e = xellm_engine_new(&M, 2, 64, 0);
+    xellm_session *s = xellm_session_new(e, 128);
+    CHECK(xellm_session_attach_dspark(s, dm) == 0);
+    CHECK(xellm_session_has_dspark(s) == 1);
+    CHECK(xellm_dspark_default_draft(s) == 3);
 
     int32_t prefix[] = { 10, 20, 30 };
     float lg[V];
-    CHECK(lfm_forward(s, prefix, 3, lg) == 0);
+    CHECK(xellm_forward(s, prefix, 3, lg) == 0);
 
     /* Inject synthetic target hidden states for 3 committed tokens */
     float *feats = malloc((size_t)3 * 2 * (size_t)E * sizeof(float));
     for (int i = 0; i < 3 * 2 * E; i++) feats[i] = 0.01f * (float)((i % 17) - 8);
-    CHECK(lfm_dspark_ingest_hidden(s, feats, 3, 0) == 0);
+    CHECK(xellm_dspark_ingest_hidden(s, feats, 3, 0) == 0);
 
     int32_t drafts1[4] = { -1, -1, -1, -1 };
     int32_t drafts2[4] = { -1, -1, -1, -1 };
-    int K1 = lfm_dspark_draft(s, 30, 3, drafts1);
+    int K1 = xellm_dspark_draft(s, 30, 3, drafts1);
     CHECK(K1 == 3);
     for (int i = 0; i < K1; i++) CHECK(drafts1[i] >= 0 && drafts1[i] < V);
 
     /* Determinism check */
-    int K2 = lfm_dspark_draft(s, 30, 3, drafts2);
+    int K2 = xellm_dspark_draft(s, 30, 3, drafts2);
     CHECK(K2 == 3);
     CHECK(memcmp(drafts1, drafts2, sizeof(int32_t) * 3) == 0);
 
     /* Advance + rollback must restore identical draft tokens */
     int32_t extra[] = { 40, 50 };
-    CHECK(lfm_forward(s, extra, 2, lg) == 0);
-    CHECK(lfm_dspark_ingest_hidden(s, feats, 2, 3) == 0);
-    lfm_session_rollback(s, 3, NULL);
+    CHECK(xellm_forward(s, extra, 2, lg) == 0);
+    CHECK(xellm_dspark_ingest_hidden(s, feats, 2, 3) == 0);
+    xellm_session_rollback(s, 3, NULL);
 
     memset(drafts2, -1, sizeof(drafts2));
-    K2 = lfm_dspark_draft(s, 30, 3, drafts2);
+    K2 = xellm_dspark_draft(s, 30, 3, drafts2);
     CHECK(K2 == 3);
     CHECK(memcmp(drafts1, drafts2, sizeof(int32_t) * 3) == 0);
 
     free(feats);
-    lfm_session_free(s);
-    lfm_engine_free(e);
-    lfm_dspark_free(dm);
+    xellm_session_free(s);
+    xellm_engine_free(e);
+    xellm_dspark_free(dm);
     remove(dpath);
 }
 
@@ -475,44 +475,44 @@ static void test_dspark_inkling2_loop_tapping(void) {
     const char *dpath = "build/test-dspark-ink.gguf";
     char err[256] = { 0 };
     CHECK(synth_write_inkling2(ipath, 42, 1, err, sizeof err) == 0);
-    lfm_model mi;
-    CHECK_MSG(lfm_model_open(&mi, ipath, err, sizeof err) == 0, "open inkling2_loop: %s", err);
+    xellm_model mi;
+    CHECK_MSG(xellm_model_open(&mi, ipath, err, sizeof err) == 0, "open inkling2_loop: %s", err);
     CHECK(mi.cfg.arch == ARCH_INKLING2_LOOP);
 
     const int E = mi.cfg.n_embd, V_ink = mi.cfg.n_vocab, NL = mi.cfg.n_layer;
     CHECK(write_synth_dspark_gguf_tl(dpath, E, E * 2, 4, 2, E / 4, 2, 4, V_ink, 16, 1, NL) == 0);
-    lfm_dspark_model *dm = lfm_dspark_load(dpath, err, sizeof err);
+    xellm_dspark_model *dm = xellm_dspark_load(dpath, err, sizeof err);
     CHECK_MSG(dm != NULL, "dspark ink load: %s", err);
 
-    lfm_engine *e = lfm_engine_new(&mi, 2, 64, 0);
-    lfm_session *s = lfm_session_new(e, 128);
-    CHECK(lfm_session_attach_dspark(s, dm) == 0);
+    xellm_engine *e = xellm_engine_new(&mi, 2, 64, 0);
+    xellm_session *s = xellm_session_new(e, 128);
+    CHECK(xellm_session_attach_dspark(s, dm) == 0);
 
     int32_t prefix[] = { 3, 7, 11 };
     float *lg = malloc((size_t)V_ink * sizeof(float));
     float *spec_lg = malloc((size_t)4 * V_ink * sizeof(float));
-    CHECK(lfm_forward(s, prefix, 3, lg) == 0);
+    CHECK(xellm_forward(s, prefix, 3, lg) == 0);
     CHECK(s->dspark->pos == 3);
 
     int32_t drafts[4] = { 0 };
-    int K = lfm_dspark_draft(s, 11, 3, drafts);
+    int K = xellm_dspark_draft(s, 11, 3, drafts);
     CHECK(K == 3);
 
     int32_t batch[4] = { 11, drafts[0], drafts[1], drafts[2] };
-    CHECK(lfm_forward_spec(s, batch, 4, spec_lg, NULL) == 0);
-    lfm_session_rollback(s, 5, NULL);
-    lfm_dspark_on_accept(s, 2);
+    CHECK(xellm_forward_spec(s, batch, 4, spec_lg, NULL) == 0);
+    xellm_session_rollback(s, 5, NULL);
+    xellm_dspark_on_accept(s, 2);
     CHECK(s->dspark->pos == 5);
 
     int32_t drafts2[4] = { 0 };
-    CHECK(lfm_dspark_draft(s, drafts[0], 3, drafts2) == 3);
+    CHECK(xellm_dspark_draft(s, drafts[0], 3, drafts2) == 3);
 
     free(lg);
     free(spec_lg);
-    lfm_session_free(s);
-    lfm_engine_free(e);
-    lfm_dspark_free(dm);
-    lfm_model_close(&mi);
+    xellm_session_free(s);
+    xellm_engine_free(e);
+    xellm_dspark_free(dm);
+    xellm_model_close(&mi);
     remove(dpath);
     remove(ipath);
 }
@@ -522,20 +522,20 @@ static void test_dspark_anchor_no_double_norm(void) {
     const char *dpath = "build/test-dspark-ink-dn.gguf";
     char err[256] = { 0 };
     CHECK(synth_write_inkling2(ipath, 42, 1, err, sizeof err) == 0);
-    lfm_model mi;
-    CHECK_MSG(lfm_model_open(&mi, ipath, err, sizeof err) == 0, "open inkling2_loop: %s", err);
+    xellm_model mi;
+    CHECK_MSG(xellm_model_open(&mi, ipath, err, sizeof err) == 0, "open inkling2_loop: %s", err);
     const int E = mi.cfg.n_embd, V_ink = mi.cfg.n_vocab, NL = mi.cfg.n_layer;
     CHECK(write_synth_dspark_gguf_tl(dpath, E, E * 2, 4, 2, E / 4, 2, 4, V_ink, 16, 1, NL) == 0);
-    lfm_dspark_model *dm = lfm_dspark_load(dpath, err, sizeof err);
+    xellm_dspark_model *dm = xellm_dspark_load(dpath, err, sizeof err);
     CHECK_MSG(dm != NULL, "dspark ink load: %s", err);
 
-    lfm_engine *e = lfm_engine_new(&mi, 2, 64, 0);
-    lfm_session *s = lfm_session_new(e, 128);
-    CHECK(lfm_session_attach_dspark(s, dm) == 0);
+    xellm_engine *e = xellm_engine_new(&mi, 2, 64, 0);
+    xellm_session *s = xellm_session_new(e, 128);
+    CHECK(xellm_session_attach_dspark(s, dm) == 0);
 
     int32_t prefix[] = { 3, 7, 11 };
     float *lg = malloc((size_t)V_ink * sizeof(float));
-    CHECK(lfm_forward(s, prefix, 3, lg) == 0);
+    CHECK(xellm_forward(s, prefix, 3, lg) == 0);
 
     float *non_unit_norm = malloc((size_t)E * sizeof(float));
     for (int i = 0; i < E; i++) non_unit_norm[i] = (i % 2 == 0) ? 3.5f : 0.25f;
@@ -543,13 +543,13 @@ static void test_dspark_anchor_no_double_norm(void) {
 
     mi.tok_embd_norm = non_unit_norm;
     int32_t drafts_with_tgt_norm[4] = { 0 };
-    CHECK(lfm_dspark_draft(s, 11, 3, drafts_with_tgt_norm) == 3);
+    CHECK(xellm_dspark_draft(s, 11, 3, drafts_with_tgt_norm) == 3);
     float *logits_with_tgt_norm = malloc((size_t)3 * V_ink * sizeof(float));
     memcpy(logits_with_tgt_norm, s->dspark->base_logits, (size_t)3 * V_ink * sizeof(float));
 
     mi.tok_embd_norm = NULL;
     int32_t drafts_no_tgt_norm[4] = { 0 };
-    CHECK(lfm_dspark_draft(s, 11, 3, drafts_no_tgt_norm) == 3);
+    CHECK(xellm_dspark_draft(s, 11, 3, drafts_no_tgt_norm) == 3);
     for (int i = 0; i < 3; i++)
         CHECK(drafts_with_tgt_norm[i] == drafts_no_tgt_norm[i]);
     for (int i = 0; i < 3 * V_ink; i++)
@@ -559,10 +559,10 @@ static void test_dspark_anchor_no_double_norm(void) {
     free(logits_with_tgt_norm);
     free(non_unit_norm);
     free(lg);
-    lfm_session_free(s);
-    lfm_engine_free(e);
-    lfm_dspark_free(dm);
-    lfm_model_close(&mi);
+    xellm_session_free(s);
+    xellm_engine_free(e);
+    xellm_dspark_free(dm);
+    xellm_model_close(&mi);
     remove(dpath);
     remove(ipath);
 }
@@ -594,25 +594,25 @@ static void test_find_spec_gguf(void) {
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) touch_file(files[i]);
 
     char out[512] = { 0 };
-    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+    CHECK(xellm_find_spec_gguf("build/test_spec_autodisc/Inkling-2-Mini-UD-Q4_K_XL.gguf",
                              "dspark-", out, sizeof out) == 0);
     CHECK(strcmp(out, "build/test_spec_autodisc/dspark-Inkling-2-Mini-Q8_0.gguf") == 0);
 
-    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/Gemma4-E2B-Q4.gguf",
+    CHECK(xellm_find_spec_gguf("build/test_spec_autodisc/Gemma4-E2B-Q4.gguf",
                              "mtp-", out, sizeof out) == 0);
     CHECK(strcmp(out, "build/test_spec_autodisc/mtp-Gemma4-E2B-Q8_0.gguf") == 0);
 
-    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/CaseTest-Q4.gguf",
+    CHECK(xellm_find_spec_gguf("build/test_spec_autodisc/CaseTest-Q4.gguf",
                              "dspark-", out, sizeof out) == 0);
     CHECK(strcmp(out, "build/test_spec_autodisc/DSPARK-CaseTest-Q8_0.GGUF") == 0);
 
-    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/LexTie-Q4.gguf",
+    CHECK(xellm_find_spec_gguf("build/test_spec_autodisc/LexTie-Q4.gguf",
                              "dspark-", out, sizeof out) == 0);
     CHECK(strcmp(out, "build/test_spec_autodisc/dspark-LexTie-A.gguf") == 0);
 
-    CHECK(lfm_find_spec_gguf("build/test_spec_autodisc/LexTie-Q4.gguf",
+    CHECK(xellm_find_spec_gguf("build/test_spec_autodisc/LexTie-Q4.gguf",
                              "nonexistent-", out, sizeof out) == -1);
-    CHECK(lfm_find_spec_gguf("build/no_such_dir_xyz/Model.gguf",
+    CHECK(xellm_find_spec_gguf("build/no_such_dir_xyz/Model.gguf",
                              "dspark-", out, sizeof out) == -1);
 
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) remove(files[i]);
@@ -620,7 +620,7 @@ static void test_find_spec_gguf(void) {
 
     const char *real_model = "models/unsloth-inkling-2-mini-gguf/Inkling-2-Mini-UD-Q4_K_XL.gguf";
     if (access(real_model, R_OK) == 0) {
-        CHECK(lfm_find_spec_gguf(real_model, "dspark-", out, sizeof out) == 0);
+        CHECK(xellm_find_spec_gguf(real_model, "dspark-", out, sizeof out) == 0);
         CHECK(strcmp(out, "models/unsloth-inkling-2-mini-gguf/dspark-Inkling-2-Mini-Q8_0.gguf") == 0);
     }
 }
@@ -628,31 +628,31 @@ static void test_find_spec_gguf(void) {
 static void test_resolve_spec_windows(void) {
     int n = 0, d = 0;
 
-    lfm_resolve_spec_windows(0, 0, 0, &n, &d);
+    xellm_resolve_spec_windows(0, 0, 0, &n, &d);
     CHECK(n == 4 && d == 4);
 
-    lfm_resolve_spec_windows(1, 0, 0, &n, &d);
+    xellm_resolve_spec_windows(1, 0, 0, &n, &d);
     CHECK(n == 4 && d == 4);
 
-    lfm_resolve_spec_windows(2, 0, 0, &n, &d);
+    xellm_resolve_spec_windows(2, 0, 0, &n, &d);
     CHECK(n == 4 && d == 4);
 
-    lfm_resolve_spec_windows(3, 0, 0, &n, &d);
+    xellm_resolve_spec_windows(3, 0, 0, &n, &d);
     CHECK(n == 6 && d == 4);
 
-    lfm_resolve_spec_windows(4, 0, 0, &n, &d);
+    xellm_resolve_spec_windows(4, 0, 0, &n, &d);
     CHECK(n == 8 && d == 6);
 
-    lfm_resolve_spec_windows(7, 0, 0, &n, &d);
+    xellm_resolve_spec_windows(7, 0, 0, &n, &d);
     CHECK(n == 14 && d == 10);
 
-    lfm_resolve_spec_windows(7, 3, 8, &n, &d);
+    xellm_resolve_spec_windows(7, 3, 8, &n, &d);
     CHECK(n == 3 && d == 8);
 
-    lfm_resolve_spec_windows(12, 0, 0, &n, &d);
+    xellm_resolve_spec_windows(12, 0, 0, &n, &d);
     CHECK(n == 24 && d == 15);
 
-    lfm_resolve_spec_windows(0, 1, 20, &n, &d);
+    xellm_resolve_spec_windows(0, 1, 20, &n, &d);
     CHECK(n == 2 && d == 15);
 }
 
@@ -666,45 +666,45 @@ static void test_gpu_act_f16_conv_snaps_rollback(void) {
     sp.n_head = 2;
     sp.n_kv_head = 2; /* head_dim = 128 */
     char err[256];
-    lfm_model m128;
+    xellm_model m128;
     CHECK(synth_write(p128, &sp, err, sizeof err) == 0);
-    CHECK(lfm_model_open(&m128, p128, err, sizeof err) == 0);
+    CHECK(xellm_model_open(&m128, p128, err, sizeof err) == 0);
 
-    lfm_engine *e = lfm_engine_new(&m128, 2, 16, 0);
+    xellm_engine *e = xellm_engine_new(&m128, 2, 16, 0);
     CHECK(e != NULL);
-    lfm_engine_set_act_f16(e, 1);
-    lfm_engine_set_gpu_min_n(e, 4);
+    xellm_engine_set_act_f16(e, 1);
+    xellm_engine_set_gpu_min_n(e, 4);
 
     const int nv = m128.cfg.n_vocab;
     const int32_t pref[3] = { 1, 17, 42 };
     const int32_t spec5[5] = { 9, 23, 55, 77, 99 };
     const int32_t next_tok = 111;
 
-    lfm_session *s_ref = lfm_session_new(e, 64);
-    lfm_session *s_spec = lfm_session_new(e, 64);
+    xellm_session *s_ref = xellm_session_new(e, 64);
+    xellm_session *s_spec = xellm_session_new(e, 64);
     float *lg_ref = malloc(sizeof(float) * (size_t)nv);
     float *lg_spec = malloc(sizeof(float) * (size_t)nv * 5);
-    size_t cb = lfm_session_conv_bytes(s_spec);
+    size_t cb = xellm_session_conv_bytes(s_spec);
     CHECK(cb > 0);
     float *snaps = calloc(5, cb);
     CHECK(snaps != NULL);
 
     /* Reference: pref(3) + spec5[0..1] + next_tok */
-    CHECK(lfm_forward(s_ref, pref, 3, NULL) == 0);
-    CHECK(lfm_forward(s_ref, spec5, 2, NULL) == 0);
-    CHECK(lfm_forward(s_ref, &next_tok, 1, lg_ref) == 0);
+    CHECK(xellm_forward(s_ref, pref, 3, NULL) == 0);
+    CHECK(xellm_forward(s_ref, spec5, 2, NULL) == 0);
+    CHECK(xellm_forward(s_ref, &next_tok, 1, lg_ref) == 0);
 
-    /* Spec: pref(3) + lfm_forward_spec(spec5, 5, snaps) -> rollback to pos 5 (keep 2) -> next_tok */
-    CHECK(lfm_forward(s_spec, pref, 3, NULL) == 0);
-    CHECK(lfm_forward_spec(s_spec, spec5, 5, lg_spec, snaps) == 0);
+    /* Spec: pref(3) + xellm_forward_spec(spec5, 5, snaps) -> rollback to pos 5 (keep 2) -> next_tok */
+    CHECK(xellm_forward(s_spec, pref, 3, NULL) == 0);
+    CHECK(xellm_forward_spec(s_spec, spec5, 5, lg_spec, snaps) == 0);
     /* Verify conv_snaps[1] is non-zero (was actually populated, not skipped by GPU short_conv) */
     const float *snap1 = (const float *)((const char *)snaps + cb);
     float snap_norm = 0.0f;
     for (size_t i = 0; i < cb / sizeof(float); i++) snap_norm += snap1[i] * snap1[i];
     CHECK(snap_norm > 0.0f);
 
-    lfm_session_rollback(s_spec, 5, snap1);
-    CHECK(lfm_forward(s_spec, &next_tok, 1, lg_spec) == 0);
+    xellm_session_rollback(s_spec, 5, snap1);
+    CHECK(xellm_forward(s_spec, &next_tok, 1, lg_spec) == 0);
 
     double max_diff = 0.0;
     for (int i = 0; i < nv; i++) {
@@ -716,17 +716,17 @@ static void test_gpu_act_f16_conv_snaps_rollback(void) {
     free(snaps);
     free(lg_spec);
     free(lg_ref);
-    lfm_session_free(s_spec);
-    lfm_session_free(s_ref);
-    lfm_engine_free(e);
-    lfm_model_close(&m128);
+    xellm_session_free(s_spec);
+    xellm_session_free(s_ref);
+    xellm_engine_free(e);
+    xellm_model_close(&m128);
     remove(p128);
 }
 
 int main(void) {
     mkdir("build", 0777);
     char err[256]; synth_spec sp = synth_spec_tiny();
-    if (synth_write(PATH, &sp, err, sizeof err) || lfm_model_open(&M, PATH, err, sizeof err)) {
+    if (synth_write(PATH, &sp, err, sizeof err) || xellm_model_open(&M, PATH, err, sizeof err)) {
         fprintf(stderr, "setup: %s\n", err);
         return 1;
     }
@@ -742,7 +742,7 @@ int main(void) {
     test_find_spec_gguf();
     test_resolve_spec_windows();
     test_gpu_act_f16_conv_snaps_rollback();
-    lfm_model_close(&M);
+    xellm_model_close(&M);
     remove(PATH);
     DONE("test_spec");
 }

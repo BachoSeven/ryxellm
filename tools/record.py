@@ -308,8 +308,8 @@ def main():
     if not cmd:
         parser.error("No command specified to run. Usage: tools/record.py [options] -- <command> [args...]")
 
-    # Forward theme to lfmolith debug if not explicitly provided
-    if len(cmd) >= 2 and os.path.basename(cmd[0]) == "lfmolith" and cmd[1] == "debug":
+    # Forward theme to xellm debug if not explicitly provided
+    if len(cmd) >= 2 and os.path.basename(cmd[0]) == "xellm" and cmd[1] == "debug":
         if not any(arg.startswith("--theme") or arg in ("--light", "--dark", "--no-light") for arg in cmd):
             cmd = list(cmd) + [f"--theme={args.theme}"]
 

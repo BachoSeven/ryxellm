@@ -13,7 +13,7 @@ typedef enum { GRAPHICS_NONE, GRAPHICS_KITTY, GRAPHICS_ITERM, GRAPHICS_SIXEL } g
 static graphics_protocol terminal_graphics(void) {
     const char *term = getenv("TERM");
     const char *program = getenv("TERM_PROGRAM");
-    const char *choice = getenv("LFMX_IMAGE_PROTOCOL");
+    const char *choice = getenv("XELLM_IMAGE_PROTOCOL");
     if (choice) {
         if (!strcmp(choice, "none")) return GRAPHICS_NONE;
         if (!strcmp(choice, "kitty")) return GRAPHICS_KITTY;
@@ -35,7 +35,7 @@ static graphics_protocol terminal_graphics(void) {
     return GRAPHICS_NONE;
 }
 
-int lfm_png_write(FILE *out, const uint8_t *rgb, int width, int height, int stride) {
+int xellm_png_write(FILE *out, const uint8_t *rgb, int width, int height, int stride) {
     png_image image = { .version = PNG_IMAGE_VERSION, .width = width, .height = height,
                         .format = PNG_FORMAT_RGB };
     int ok = png_image_write_to_stdio(&image, out, 0, rgb, stride, NULL);
@@ -43,7 +43,7 @@ int lfm_png_write(FILE *out, const uint8_t *rgb, int width, int height, int stri
     return ok ? 0 : -1;
 }
 
-int lfm_base64_write(FILE *out, const char *data, size_t size) {
+int xellm_base64_write(FILE *out, const char *data, size_t size) {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for (size_t i = 0; i < size; i += 3) {
         const size_t left = size - i;
@@ -62,7 +62,7 @@ static int write_graphics_png(FILE *out, graphics_protocol protocol, const char 
                               int cols, int rows) {
     if (protocol == GRAPHICS_ITERM) {
         fprintf(out, "\033]1337;File=inline=1;width=%d;height=%d;preserveAspectRatio=1:", cols, rows);
-        int rc = lfm_base64_write(out, data, size);
+        int rc = xellm_base64_write(out, data, size);
         fputc('\007', out);
         return rc;
     }
@@ -71,7 +71,7 @@ static int write_graphics_png(FILE *out, graphics_protocol protocol, const char 
         int more = i + count < size;
         if (i == 0) fprintf(out, "\033_Ga=T,f=100,q=2,C=1,c=%d,r=%d,m=%d;", cols, rows, more);
         else fprintf(out, "\033_Gm=%d;", more);
-        int rc = lfm_base64_write(out, data + i, count);
+        int rc = xellm_base64_write(out, data + i, count);
         fputs("\033\\", out);
         if (rc) return rc;
     }
@@ -118,7 +118,7 @@ static void write_sixel(FILE *out, const uint8_t *rgb, int width, int height, in
     fputs("\033\\", out);
 }
 
-int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int stride, int max_rows, int magnification) {
+int xellm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int stride, int max_rows, int magnification) {
     if (!rgb || width <= 0 || height <= 0 || max_rows <= 0 || magnification <= 0 || !isatty(fileno(out))) return 0;
     const graphics_protocol protocol = terminal_graphics();
     if (protocol == GRAPHICS_NONE) return 0;
@@ -161,7 +161,7 @@ int lfm_terminal_image(FILE *out, const uint8_t *rgb, int width, int height, int
     int rc = 0;
     if (protocol != GRAPHICS_SIXEL) {
         FILE *buffer = open_memstream(&png, &size);
-        rc = buffer ? lfm_png_write(buffer, rgb, w, h, stride) : -1;
+        rc = buffer ? xellm_png_write(buffer, rgb, w, h, stride) : -1;
         if (buffer && fclose(buffer)) rc = -1;
     }
 

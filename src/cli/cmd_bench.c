@@ -37,8 +37,8 @@ static double now(void) {
 }
 #include "cmd_bench.h"
 
-int cmd_bench(lfm_model *m, const lfm_cli_opts *o) {
-    lfm_engine *e = opts_create_engine(m, o);
+int cmd_bench(xellm_model *m, const xellm_cli_opts *o) {
+    xellm_engine *e = opts_create_engine(m, o);
     if (!e) { fprintf(stderr, "engine init failed\n"); return 1; }
     const int V = m->cfg.n_vocab;
     float *lg = malloc(sizeof(float) * (size_t)V);
@@ -46,35 +46,35 @@ int cmd_bench(lfm_model *m, const lfm_cli_opts *o) {
     for (int i = 0; i < o->pp; i++) tok[i] = (int32_t)((i * 2654435761u) % (unsigned)V);
     if (o->batch > 0)
         printf("kernel=%s threads=%d batch=%d  (synthetic/real weights; throughput only)\n",
-               lfm_engine_kernel(e), lfm_engine_threads(e), lfm_engine_batch(e));
+               xellm_engine_kernel(e), xellm_engine_threads(e), xellm_engine_batch(e));
     else
         printf("kernel=%s threads=%d batch=auto(<=%d)  (synthetic/real weights; throughput only)\n",
-               lfm_engine_kernel(e), lfm_engine_threads(e), lfm_engine_max_batch(e));
+               xellm_engine_kernel(e), xellm_engine_threads(e), xellm_engine_max_batch(e));
     for (const char *p = o->depth; *p;) {
         char *end; int depth = (int)strtol(p, &end, 10);
         if (end == p) break;
         p = *end == ',' ? end + 1 : end;
         int ctx = depth + o->pp + o->tg + 8;
-        lfm_session *s = lfm_session_new(e, ctx);
+        xellm_session *s = xellm_session_new(e, ctx);
         if (!s) { fprintf(stderr, "session alloc failed for ctx %d\n", ctx); break; }
-        lfm_engine_reset_profile(e);
+        xellm_engine_reset_profile(e);
         double pp[16], tg[16]; int reps = o->reps > 16 ? 16 : o->reps < 1 ? 1 : o->reps;
         for (int r = 0; r < reps; r++) {
-            lfm_session_reset(s); lfm_session_fake_fill(s, depth, 7);
+            xellm_session_reset(s); xellm_session_fake_fill(s, depth, 7);
             double t0 = now();
-            if (o->pp > 0) lfm_forward(s, tok, o->pp, lg);
+            if (o->pp > 0) xellm_forward(s, tok, o->pp, lg);
             double t1 = now();
             int32_t nt = 1;
-            for (int i = 0; i < o->tg; i++) { lfm_forward(s, &nt, 1, lg); nt = (nt * 1103515245 + 12345) & 0x7fffffff; nt %= V; }
+            for (int i = 0; i < o->tg; i++) { xellm_forward(s, &nt, 1, lg); nt = (nt * 1103515245 + 12345) & 0x7fffffff; nt %= V; }
             double t2 = now();
             pp[r] = o->pp > 0 ? o->pp / (t1 - t0) : 0.0;
             tg[r] = o->tg > 0 ? o->tg / (t2 - t1) : 0.0;
         }
         printf("depth %6d: pp%-4d %8.2f tok/s   tg%-3d %7.2f tok/s   (median of %d)\n", depth, o->pp, median(pp, reps), o->tg, median(tg, reps), reps);
-        if (o->profile) lfm_engine_print_profile(e, stdout);
-        lfm_session_free(s);
+        if (o->profile) xellm_engine_print_profile(e, stdout);
+        xellm_session_free(s);
     }
-    free(lg); free(tok); lfm_engine_free(e);
+    free(lg); free(tok); xellm_engine_free(e);
     return 0;
 }
 
@@ -108,18 +108,18 @@ static void emit_tps_csv(const char *event, int turn_step, int gen_tok, int ctx_
     fflush(stdout);
 }
 
-static int feed_ids_tps(lfm_session *s, const int32_t *all_ids, int total_toks,
-                        float *lg, lfm_sampler *sp, tps_tracker *trk,
+static int feed_ids_tps(xellm_session *s, const int32_t *all_ids, int total_toks,
+                        float *lg, xellm_sampler *sp, tps_tracker *trk,
                         int turn_step, int gen_tok, const char *phase, const char *detail) {
-    int pos0 = lfm_session_pos(s);
+    int pos0 = xellm_session_pos(s);
     if (trk->max_pos > 0) {
         int rem = trk->max_pos - pos0;
         if (rem <= 0) return 0;
         if (total_toks > rem) total_toks = rem;
     }
     if (total_toks <= 0) return 0;
-    if (sp) lfm_sampler_accept_many(sp, all_ids, total_toks);
-    int chunk_size = lfm_session_batch(s);
+    if (sp) xellm_sampler_accept_many(sp, all_ids, total_toks);
+    int chunk_size = xellm_session_batch(s);
     if (chunk_size < 1) chunk_size = 256;
     double t0 = now();
     int rc = 0;
@@ -127,24 +127,24 @@ static int feed_ids_tps(lfm_session *s, const int32_t *all_ids, int total_toks,
         if (g_stop) { rc = -1; break; }
         int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
         float *cur_lg = (off + cn == total_toks) ? lg : NULL;
-        rc = lfm_forward(s, all_ids + off, cn, cur_lg);
+        rc = xellm_forward(s, all_ids + off, cn, cur_lg);
         if (rc) break;
     }
     double t1 = now();
-    int pp_toks = lfm_session_pos(s) - pos0;
+    int pp_toks = xellm_session_pos(s) - pos0;
     if (pp_toks > 0) {
         double dt = t1 - t0;
         trk->total_pp_toks += pp_toks;
         trk->total_pp_s += dt;
         double avg_pp = (trk->total_pp_s > 0.0) ? ((double)trk->total_pp_toks / trk->total_pp_s) : 0.0;
-        emit_tps_csv("pp", turn_step, gen_tok, lfm_session_pos(s),
+        emit_tps_csv("pp", turn_step, gen_tok, xellm_session_pos(s),
                      pp_toks, dt, avg_pp, t1 - trk->t_run0, phase, detail);
     }
     return rc;
 }
 
-static int feed_texts_tps(lfm_session *s, const lfm_tok *tk, int32_t prepend_bos,
-                          const char **texts, int n_texts, float *lg, lfm_sampler *sp,
+static int feed_texts_tps(xellm_session *s, const xellm_tok *tk, int32_t prepend_bos,
+                          const char **texts, int n_texts, float *lg, xellm_sampler *sp,
                           tps_tracker *trk, int turn_step, int gen_tok,
                           const char *phase, const char *detail) {
     size_t total_chars = 0;
@@ -160,7 +160,7 @@ static int feed_texts_tps(lfm_session *s, const lfm_tok *tk, int32_t prepend_bos
     }
     for (int i = 0; i < n_texts; i++) {
         if (!texts[i] || !*texts[i]) continue;
-        int n = lfm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, cap - total_toks);
+        int n = xellm_tok_encode(tk, texts[i], -1, 1, all_ids + total_toks, cap - total_toks);
         if (n > 0) total_toks += n;
     }
     int rc = feed_ids_tps(s, all_ids, total_toks, lg, sp, trk, turn_step, gen_tok, phase, detail);
@@ -168,11 +168,11 @@ static int feed_texts_tps(lfm_session *s, const lfm_tok *tk, int32_t prepend_bos
     return rc;
 }
 
-static int feed_tool_tps(lfm_session *s, const lfm_tok *tk, const lfm_chat_fmt *fmt,
+static int feed_tool_tps(xellm_session *s, const xellm_tok *tk, const xellm_chat_fmt *fmt,
                          const char *formatted, const char *result, const char *continuation,
-                         float *lg, lfm_sampler *sp, tps_tracker *trk,
+                         float *lg, xellm_sampler *sp, tps_tracker *trk,
                          int turn_step, int gen_tok, const char *name) {
-    if (fmt->style != LFM_CHAT_QWEN4) {
+    if (fmt->style != XELLM_CHAT_QWEN4) {
         const char *texts[] = { formatted, continuation };
         return feed_texts_tps(s, tk, -1, texts, 2, lg, sp, trk, turn_step, gen_tok, "tool", name);
     }
@@ -180,9 +180,9 @@ static int feed_tool_tps(lfm_session *s, const lfm_tok *tk, const lfm_chat_fmt *
     if (cap > INT_MAX) return -1;
     int32_t *ids = malloc(cap * sizeof(*ids));
     if (!ids) return -1;
-    int n = lfm_encode_qwen4_tool_result(tk, result, 1, ids, (int)cap);
+    int n = xellm_encode_qwen4_tool_result(tk, result, 1, ids, (int)cap);
     if (n >= 0 && continuation) {
-        int more = lfm_tok_encode(tk, continuation, -1, 1, ids + n, (int)cap - n);
+        int more = xellm_tok_encode(tk, continuation, -1, 1, ids + n, (int)cap - n);
         n = (more < 0 || more > (int)cap - n) ? -1 : n + more;
     }
     int rc = n < 0 ? -1 : feed_ids_tps(s, ids, n, lg, sp, trk, turn_step, gen_tok, "tool", name);
@@ -194,24 +194,24 @@ static void mask_logit_id(float *lg, int V, int32_t id) {
     if (id >= 0 && id < V) lg[id] = -1e30f;
 }
 
-static int bench_feed_mt_node(lfm_session *s, const lfm_tok *tk, const lfm_chat_fmt *fmt,
+static int bench_feed_mt_node(xellm_session *s, const xellm_tok *tk, const xellm_chat_fmt *fmt,
                               int think, const char *marker, int after_tool_resp,
-                              float *lg, lfm_sampler *sp, tps_tracker *trk,
+                              float *lg, xellm_sampler *sp, tps_tracker *trk,
                               int turn_step, int gen, const char *phase, const char *tag) {
-    lfm_sbuf pfx;
-    lfm_sbuf_init(&pfx);
-    lfm_format_memtree_turn_prefix(fmt, think, marker, after_tool_resp,
+    xellm_sbuf pfx;
+    xellm_sbuf_init(&pfx);
+    xellm_format_memtree_turn_prefix(fmt, think, marker, after_tool_resp,
                                    chat_asst_continue(fmt, think), &pfx);
     const char *seg = pfx.data ? pfx.data : "";
     int rc = feed_texts_tps(s, tk, -1, &seg, 1, lg, sp, trk, turn_step, gen, phase, tag);
-    lfm_sbuf_free(&pfx);
+    xellm_sbuf_free(&pfx);
     return rc;
 }
 
 typedef struct {
-    const lfm_tok *tok;
-    lfm_memtree   *memtree;
-    lfm_chat_fmt   fmt;
+    const xellm_tok *tok;
+    xellm_memtree   *memtree;
+    xellm_chat_fmt   fmt;
     int            vocab_size;
     int            has_tools;
     int            min_think;
@@ -223,8 +223,8 @@ typedef struct {
     int            in_think;
     int            think_toks;
     int            in_tool_call;
-    lfm_sbuf       tc_buf;
-    lfm_think_tail_state tracker;
+    xellm_sbuf       tc_buf;
+    xellm_think_tail_state tracker;
     const char    *phase;
     int            hit_eos;
     int            tool_ended;
@@ -233,9 +233,9 @@ typedef struct {
 static void tps_pre_sample_cb(void *ctx, float *lg, int V) {
     tps_gen_ctx *tc = (tps_gen_ctx *)ctx;
     if (tc->tok && tc->min_think > 0 && tc->in_think && !tc->in_tool_call && tc->think_toks < tc->min_think) {
-        mask_logit_id(lg, V, lfm_tok_eos(tc->tok));
-        mask_logit_id(lg, V, lfm_tok_im_end(tc->tok));
-        mask_logit_id(lg, V, lfm_tok_eot(tc->tok));
+        mask_logit_id(lg, V, xellm_tok_eos(tc->tok));
+        mask_logit_id(lg, V, xellm_tok_im_end(tc->tok));
+        mask_logit_id(lg, V, xellm_tok_eot(tc->tok));
         if (tc->tc_start_tok >= 0) mask_logit_id(lg, V, tc->tc_start_tok);
         if (tc->tc_yield_tok >= 0) mask_logit_id(lg, V, tc->tc_yield_tok);
         if (tc->n_think_end == 1) {
@@ -246,15 +246,15 @@ static void tps_pre_sample_cb(void *ctx, float *lg, int V) {
     }
 }
 
-static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
-    if (ev->kind != LFM_GEN_EV_TOKEN) return LFM_GEN_CONT;
+static int tps_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
+    if (ev->kind != XELLM_GEN_EV_TOKEN) return XELLM_GEN_CONT;
     tps_gen_ctx *tc = (tps_gen_ctx *)ctx;
     int32_t tok = ev->u.tok.id;
-    int is_eos = tc->tok ? lfm_tok_is_eos(tc->tok, tok) : 0;
+    int is_eos = tc->tok ? xellm_tok_is_eos(tc->tok, tok) : 0;
     int is_tool_yield = (tc->tok && tc->has_tools && !tc->in_tool_call && tc->tc_yield_tok >= 0 && tok == tc->tc_yield_tok);
     if ((is_eos || is_tool_yield) && !tc->in_tool_call) {
         tc->hit_eos = 1;
-        return LFM_GEN_STOP_EOS_ACT;
+        return XELLM_GEN_STOP_EOS_ACT;
     }
 
     const char *raw_str = ev->u.tok.piece ? ev->u.tok.piece : "";
@@ -262,7 +262,7 @@ static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
     char buf[256] = { 0 };
     int bl = 0;
     if (tc->tok && !is_eos) {
-        bl = lfm_tok_decode(tc->tok, tok, 1, buf, sizeof buf);
+        bl = xellm_tok_decode(tc->tok, tok, 1, buf, sizeof buf);
         if (bl < 0) bl = 0;
         buf[bl] = 0;
     }
@@ -279,15 +279,15 @@ static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
             const char *tc_in_src = strstr(src, tc->fmt.tool_open);
             if (tc_in_src) {
                 size_t offset = (size_t)(tc_in_src - src);
-                if (src_len > (int)offset) lfm_sbuf_append(&tc->tc_buf, tc_in_src, (size_t)(src_len - (int)offset));
+                if (src_len > (int)offset) xellm_sbuf_append(&tc->tc_buf, tc_in_src, (size_t)(src_len - (int)offset));
             } else {
-                lfm_sbuf_puts(&tc->tc_buf, tc->fmt.tool_open);
+                xellm_sbuf_puts(&tc->tc_buf, tc->fmt.tool_open);
             }
         }
     } else if (tc->in_tool_call && !is_eos) {
         const char *chunk = (bl > 0) ? buf : raw_str;
         int clen = (bl > 0) ? bl : raw_len;
-        if (clen > 0) lfm_sbuf_append(&tc->tc_buf, chunk, (size_t)clen);
+        if (clen > 0) xellm_sbuf_append(&tc->tc_buf, chunk, (size_t)clen);
     }
 
     tc->phase = tc->in_tool_call ? "tool_call" : (tc->in_think ? "think" : "text");
@@ -295,13 +295,13 @@ static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
     if (tc->tok && !tc->in_tool_call && raw_len > 0) {
         if (tc->in_think) tc->think_toks++;
         tc->tracker.in_think = tc->in_think;
-        lfm_think_tail_update(&tc->tracker, raw_str, raw_len, &tc->fmt);
+        xellm_think_tail_update(&tc->tracker, raw_str, raw_len, &tc->fmt);
         if (tc->in_think && ((tc->n_think_end == 1 && tok == tc->think_end_ids[0]) || !tc->tracker.in_think)) {
             tc->in_think = 0;
-            lfm_think_tail_init(&tc->tracker, 0);
+            xellm_think_tail_init(&tc->tracker, 0);
         } else if (!tc->in_think && tc->tracker.in_think) {
             tc->in_think = 1;
-            lfm_think_tail_init(&tc->tracker, 1);
+            xellm_think_tail_init(&tc->tracker, 1);
         }
     } else if (tc->in_think) {
         tc->think_toks++;
@@ -317,13 +317,13 @@ static int tps_gen_ev_cb(void *ctx, const lfm_gen_ev *ev) {
         (is_eos || (tc->tc_end_tok >= 0 && tok == tc->tc_end_tok) ||
          (tc->tc_buf.data && strstr(tc->tc_buf.data, tc->fmt.tool_close) != NULL));
     if (tc->tool_ended && is_eos) tc->hit_eos = 1;
-    return LFM_GEN_CONT;
+    return XELLM_GEN_CONT;
 }
 
-static int tps_prefill_initial(const lfm_cli_opts *o, lfm_session *s, lfm_tok *tk,
-                               const lfm_chat_fmt *fmt, const lfm_think_cfg *think_cfg,
-                               lfm_memtree *mt, int has_tools, float *lg,
-                               lfm_sampler *sp, tps_tracker *trk) {
+static int tps_prefill_initial(const xellm_cli_opts *o, xellm_session *s, xellm_tok *tk,
+                               const xellm_chat_fmt *fmt, const xellm_think_cfg *think_cfg,
+                               xellm_memtree *mt, int has_tools, float *lg,
+                               xellm_sampler *sp, tps_tracker *trk) {
     int think = think_cfg->enabled;
     if (o->ids) {
         int32_t *ids = NULL;
@@ -339,41 +339,41 @@ static int tps_prefill_initial(const lfm_cli_opts *o, lfm_session *s, lfm_tok *t
     }
 
     int rc = 0;
-    int32_t bos = lfm_tok_add_bos(tk) ? lfm_tok_bos(tk) : -1;
-    if ((fmt->think_sys_marker && (think || fmt->style == LFM_CHAT_QWEN4)) || has_tools || (o->system && *o->system)) {
+    int32_t bos = xellm_tok_add_bos(tk) ? xellm_tok_bos(tk) : -1;
+    if ((fmt->think_sys_marker && (think || fmt->style == XELLM_CHAT_QWEN4)) || has_tools || (o->system && *o->system)) {
         char sys_open[32];
         snprintf(sys_open, sizeof sys_open, fmt->turn_open_fmt, "system");
         const char *sys_texts[14];
         int ns = 0;
         sys_texts[ns++] = sys_open;
-        if (fmt->style == LFM_CHAT_QWEN4) {
-            sys_texts[ns++] = lfm_qwen4_effort_marker(think_cfg->effort_val);
+        if (fmt->style == XELLM_CHAT_QWEN4) {
+            sys_texts[ns++] = xellm_qwen4_effort_marker(think_cfg->effort_val);
             if (has_tools || (o->system && *o->system)) sys_texts[ns++] = "\n\n";
         } else if (fmt->think_sys_marker && think) {
             sys_texts[ns++] = fmt->think_sys_marker;
         }
-        if (o->system && *o->system && fmt->style == LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
+        if (o->system && *o->system && fmt->style == XELLM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
         if (has_tools) {
             sys_texts[ns++] = tools_schema_for_style(fmt->style, o->tools_flags);
             const char *path_guide = tools_file_path_guide(o->tools_flags);
             if (path_guide) { sys_texts[ns++] = "\n\n"; sys_texts[ns++] = path_guide; }
-            if (o->tools_flags & LFM_TOOLS_MEMTREE) {
+            if (o->tools_flags & XELLM_TOOLS_MEMTREE) {
                 sys_texts[ns++] = "\n";
                 sys_texts[ns++] = tools_memtree_sys_guide_for(o->memtree_mode);
             }
-            if (fmt->style == LFM_CHAT_QWEN4) {
+            if (fmt->style == XELLM_CHAT_QWEN4) {
                 if (o->system && *o->system) sys_texts[ns++] = "\n\n";
-            } else if (fmt->style != LFM_CHAT_GEMMA4) {
+            } else if (fmt->style != XELLM_CHAT_GEMMA4) {
                 sys_texts[ns++] = "\n";
             }
         }
-        if (o->system && *o->system && fmt->style != LFM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
+        if (o->system && *o->system && fmt->style != XELLM_CHAT_GEMMA4) sys_texts[ns++] = o->system;
         sys_texts[ns++] = fmt->turn_close;
         rc = feed_texts_tps(s, tk, bos, sys_texts, ns, NULL, sp, trk, 0, 0, "system", "init");
         bos = -1;
     }
     if (!rc && mt)
-        memtree_attach_ckpt(mt, 0, lfm_ckpt_save(s), sp, 0, lfm_session_pos(s), 1);
+        memtree_attach_ckpt(mt, 0, xellm_ckpt_save(s), sp, 0, xellm_session_pos(s), 1);
     if (!rc && mt) {
         memtree_begin_user_turn(mt);
         const char *p_texts[3] = { chat_user_open(fmt), o->prompts[0], fmt->turn_close };
@@ -381,7 +381,7 @@ static int tps_prefill_initial(const lfm_cli_opts *o, lfm_session *s, lfm_tok *t
         if (!rc) {
             int u = memtree_push_child(mt);
             memtree_set_user(mt, u, o->prompts[0]);
-            memtree_attach_ckpt(mt, u, lfm_ckpt_save(s), sp, 0, lfm_session_pos(s), 0);
+            memtree_attach_ckpt(mt, u, xellm_ckpt_save(s), sp, 0, xellm_session_pos(s), 0);
             int a = memtree_push_child(mt);
             char marker[256];
             memtree_format_marker(mt, a, NULL, NULL, marker, sizeof marker);
@@ -394,25 +394,25 @@ static int tps_prefill_initial(const lfm_cli_opts *o, lfm_session *s, lfm_tok *t
     return rc ? 1 : 0;
 }
 
-static int tps_prefill_turn(const lfm_cli_opts *o, lfm_session *s, lfm_tok *tk,
-                            const lfm_chat_fmt *fmt, int think, lfm_memtree *mt,
-                            const char *prompt, float *lg, lfm_sampler *sp, tps_tracker *trk,
+static int tps_prefill_turn(const xellm_cli_opts *o, xellm_session *s, xellm_tok *tk,
+                            const xellm_chat_fmt *fmt, int think, xellm_memtree *mt,
+                            const char *prompt, float *lg, xellm_sampler *sp, tps_tracker *trk,
                             int turn_step, int gen, int *forced_compact_done,
                             int *deferred_user_prompt, int *start_in_tool_call) {
     char uopen_next[64];
     snprintf(uopen_next, sizeof uopen_next, "%s%s", fmt->turn_close, chat_user_open(fmt));
-    if (mt && o->memtree_max_ctx > 0 && lfm_session_pos(s) >= o->memtree_max_ctx && memtree_cur_node(mt) > 0) {
+    if (mt && o->memtree_max_ctx > 0 && xellm_session_pos(s) >= o->memtree_max_ctx && memtree_cur_node(mt) > 0) {
         memtree_begin_user_turn(mt);
         char notice[512];
-        memtree_format_forced_rewind_prompt(mt, lfm_session_pos(s), o->memtree_max_ctx, notice, sizeof notice);
-        lfm_sbuf pfx;
-        lfm_sbuf_init(&pfx);
-        lfm_sbuf_puts(&pfx, fmt->turn_close);
-        lfm_format_memtree_turn_prefix(fmt, 0, notice, 0, chat_asst_continue(fmt, 0), &pfx);
-        lfm_sbuf_puts(&pfx, memtree_forced_rewind_call_prefix(fmt->style));
+        memtree_format_forced_rewind_prompt(mt, xellm_session_pos(s), o->memtree_max_ctx, notice, sizeof notice);
+        xellm_sbuf pfx;
+        xellm_sbuf_init(&pfx);
+        xellm_sbuf_puts(&pfx, fmt->turn_close);
+        xellm_format_memtree_turn_prefix(fmt, 0, notice, 0, chat_asst_continue(fmt, 0), &pfx);
+        xellm_sbuf_puts(&pfx, memtree_forced_rewind_call_prefix(fmt->style));
         const char *seg = pfx.data ? pfx.data : "";
         int prc = feed_texts_tps(s, tk, -1, &seg, 1, lg, sp, trk, turn_step, gen, "system", "forced_rewind");
-        lfm_sbuf_free(&pfx);
+        xellm_sbuf_free(&pfx);
         if (prc != 0) return -1;
         *forced_compact_done = 1;
         *deferred_user_prompt = 1;
@@ -426,7 +426,7 @@ static int tps_prefill_turn(const lfm_cli_opts *o, lfm_session *s, lfm_tok *tk,
             return -1;
         int u = memtree_push_child(mt);
         memtree_set_user(mt, u, prompt);
-        memtree_attach_ckpt(mt, u, lfm_ckpt_save(s), sp, 0, lfm_session_pos(s), 0);
+        memtree_attach_ckpt(mt, u, xellm_ckpt_save(s), sp, 0, xellm_session_pos(s), 0);
         int a = memtree_push_child(mt);
         char marker[256];
         memtree_format_marker(mt, a, NULL, NULL, marker, sizeof marker);
@@ -436,10 +436,10 @@ static int tps_prefill_turn(const lfm_cli_opts *o, lfm_session *s, lfm_tok *tk,
     return feed_texts_tps(s, tk, -1, p_texts, 3, lg, sp, trk, turn_step, gen, "user", "prompt");
 }
 
-static int tps_handle_rewind(lfm_session *s, lfm_tok *tk,
-                             const lfm_chat_fmt *fmt, int think, lfm_memtree *mt,
+static int tps_handle_rewind(xellm_session *s, xellm_tok *tk,
+                             const xellm_chat_fmt *fmt, int think, xellm_memtree *mt,
                              const tool_call *tc, const char *prompt, float *lg,
-                             lfm_sampler *sp, tps_tracker *trk, int *turn_step, int gen,
+                             xellm_sampler *sp, tps_tracker *trk, int *turn_step, int gen,
                              int *deferred_user_prompt) {
     const char *rw_target = tool_get_param(tc, "target", "");
     const char *rw_note = tool_get_param(tc, "note", "");
@@ -448,26 +448,26 @@ static int tps_handle_rewind(lfm_session *s, lfm_tok *tk,
     int target_idx = -1;
     char rw_err[512] = { 0 };
     if (memtree_validate_rewind(mt, rw_target, &target_idx, rw_err, sizeof rw_err) == 0) {
-        lfm_ckpt *rw_ck = NULL;
-        lfm_sampler rw_sp;
+        xellm_ckpt *rw_ck = NULL;
+        xellm_sampler rw_sp;
         int rw_hist_len = 0;
         char from_path[64] = { 0 };
         int trc = -1;
         if (memtree_apply_rewind(mt, target_idx, rw_note, &rw_ck, &rw_sp,
                                  &rw_hist_len, from_path, sizeof from_path) == 0 &&
-            rw_ck && lfm_ckpt_restore(s, rw_ck) == 0) {
+            rw_ck && xellm_ckpt_restore(s, rw_ck) == 0) {
             *sp = rw_sp;
             int next_n = memtree_push_child(mt);
             if (next_n >= 0) {
                 char rw_from[64] = { 0 };
                 char *rw_note_alloc = memtree_consume_rewind_info_alloc(mt, rw_from, sizeof rw_from);
                 char *marker = memtree_format_marker_alloc(mt, next_n, rw_from, rw_note_alloc);
-                lfm_sbuf pfx;
-                lfm_sbuf_init(&pfx);
+                xellm_sbuf pfx;
+                xellm_sbuf_init(&pfx);
                 if (*deferred_user_prompt)
-                    lfm_format_memtree_turn_only(fmt, marker ? marker : "", 0, &pfx);
+                    xellm_format_memtree_turn_only(fmt, marker ? marker : "", 0, &pfx);
                 else
-                    lfm_format_memtree_turn_prefix(fmt, think, marker ? marker : "", 0,
+                    xellm_format_memtree_turn_prefix(fmt, think, marker ? marker : "", 0,
                                                    chat_asst_continue(fmt, think), &pfx);
                 free(marker);
                 free(rw_note_alloc);
@@ -475,14 +475,14 @@ static int tps_handle_rewind(lfm_session *s, lfm_tok *tk,
                 (*turn_step)++;
                 trc = feed_texts_tps(s, tk, -1, &seg, 1, *deferred_user_prompt ? NULL : lg,
                                      sp, trk, *turn_step, gen, "tool", "rewind");
-                lfm_sbuf_free(&pfx);
+                xellm_sbuf_free(&pfx);
                 if (trc == 0 && *deferred_user_prompt) {
                     const char *p_texts[3] = { chat_user_open(fmt), prompt, fmt->turn_close };
                     trc = feed_texts_tps(s, tk, -1, p_texts, 3, NULL, sp, trk, *turn_step, gen, "user", "prompt");
                     if (trc == 0) {
                         int u = memtree_push_child(mt);
                         memtree_set_user(mt, u, prompt);
-                        memtree_attach_ckpt(mt, u, lfm_ckpt_save(s), sp, 0, lfm_session_pos(s), 0);
+                        memtree_attach_ckpt(mt, u, xellm_ckpt_save(s), sp, 0, xellm_session_pos(s), 0);
                         int a = memtree_push_child(mt);
                         char m2[256];
                         memtree_format_marker(mt, a, NULL, NULL, m2, sizeof m2);
@@ -496,17 +496,17 @@ static int tps_handle_rewind(lfm_session *s, lfm_tok *tk,
         return trc;
     }
     (*turn_step)++;
-    lfm_sbuf tres;
-    lfm_sbuf_init(&tres);
-    lfm_format_tool_response(&tres, fmt, tc->func_name, rw_err, 0, 1);
+    xellm_sbuf tres;
+    xellm_sbuf_init(&tres);
+    xellm_format_tool_response(&tres, fmt, tc->func_name, rw_err, 0, 1);
     memtree_add_tool_result(mt, cur_n, tc->func_name, rw_err);
     int trc = feed_tool_tps(s, tk, fmt, tres.data, rw_err, NULL, NULL,
                             sp, trk, *turn_step, gen, tc->func_name);
-    lfm_sbuf_free(&tres);
+    xellm_sbuf_free(&tres);
     if (!trc) {
-        const lfm_memtree_node *cn = memtree_get_node(mt, cur_n);
-        memtree_attach_ckpt(mt, cur_n, lfm_ckpt_save(s), sp, 0,
-                            lfm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
+        const xellm_memtree_node *cn = memtree_get_node(mt, cur_n);
+        memtree_attach_ckpt(mt, cur_n, xellm_ckpt_save(s), sp, 0,
+                            xellm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
         int next_n = memtree_push_child(mt);
         char marker[256];
         memtree_format_marker(mt, next_n, NULL, NULL, marker, sizeof marker);
@@ -516,19 +516,19 @@ static int tps_handle_rewind(lfm_session *s, lfm_tok *tk,
     return trc;
 }
 
-static int tps_handle_tool_call(const lfm_cli_opts *o, lfm_session *s, lfm_tok *tk,
-                                const lfm_chat_fmt *fmt, int think, lfm_memtree *mt,
-                                const lfm_tools_ctx *tools_ctx, const tool_call *tc,
-                                float *lg, lfm_sampler *sp, tps_tracker *trk,
+static int tps_handle_tool_call(const xellm_cli_opts *o, xellm_session *s, xellm_tok *tk,
+                                const xellm_chat_fmt *fmt, int think, xellm_memtree *mt,
+                                const xellm_tools_ctx *tools_ctx, const tool_call *tc,
+                                float *lg, xellm_sampler *sp, tps_tracker *trk,
                                 int *turn_step, int gen, int *forced_compact_done,
                                 tps_gen_ctx *tctx) {
     char *res = malloc(65536);
     if (!res) return -1;
     tools_execute_ctx(tools_ctx, tc, res, 65536);
     (*turn_step)++;
-    lfm_sbuf tres;
-    lfm_sbuf_init(&tres);
-    lfm_format_tool_response(&tres, fmt, tc->func_name, res, 0, 1);
+    xellm_sbuf tres;
+    xellm_sbuf_init(&tres);
+    xellm_format_tool_response(&tres, fmt, tc->func_name, res, 0, 1);
     int trc = 0, triggered_mid_rewind = 0;
     if (mt) {
         int cur_n = memtree_cur_node(mt);
@@ -536,35 +536,35 @@ static int tps_handle_tool_call(const lfm_cli_opts *o, lfm_session *s, lfm_tok *
         memtree_add_tool_result(mt, cur_n, tc->func_name, res);
         trc = feed_tool_tps(s, tk, fmt, tres.data, res, NULL, NULL, sp, trk, *turn_step, gen, tc->func_name);
         if (!trc) {
-            const lfm_memtree_node *cn = memtree_get_node(mt, cur_n);
-            memtree_attach_ckpt(mt, cur_n, lfm_ckpt_save(s), sp, 0,
-                                lfm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
+            const xellm_memtree_node *cn = memtree_get_node(mt, cur_n);
+            memtree_attach_ckpt(mt, cur_n, xellm_ckpt_save(s), sp, 0,
+                                xellm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
             int next_n = memtree_push_child(mt);
-            lfm_sbuf pfx;
-            lfm_sbuf_init(&pfx);
-            if (o->memtree_max_ctx > 0 && !*forced_compact_done && lfm_session_pos(s) >= o->memtree_max_ctx) {
+            xellm_sbuf pfx;
+            xellm_sbuf_init(&pfx);
+            if (o->memtree_max_ctx > 0 && !*forced_compact_done && xellm_session_pos(s) >= o->memtree_max_ctx) {
                 *forced_compact_done = 1;
                 triggered_mid_rewind = 1;
                 char notice[512];
-                memtree_format_forced_rewind_prompt(mt, lfm_session_pos(s), o->memtree_max_ctx, notice, sizeof notice);
-                lfm_format_memtree_turn_prefix(fmt, 0, notice, 1, chat_asst_continue(fmt, 0), &pfx);
-                lfm_sbuf_puts(&pfx, memtree_forced_rewind_call_prefix(fmt->style));
+                memtree_format_forced_rewind_prompt(mt, xellm_session_pos(s), o->memtree_max_ctx, notice, sizeof notice);
+                xellm_format_memtree_turn_prefix(fmt, 0, notice, 1, chat_asst_continue(fmt, 0), &pfx);
+                xellm_sbuf_puts(&pfx, memtree_forced_rewind_call_prefix(fmt->style));
             } else {
                 char marker[256];
                 memtree_format_marker(mt, next_n, NULL, NULL, marker, sizeof marker);
-                lfm_format_memtree_turn_prefix(fmt, think, marker, 1, chat_asst_continue(fmt, think), &pfx);
+                xellm_format_memtree_turn_prefix(fmt, think, marker, 1, chat_asst_continue(fmt, think), &pfx);
             }
             const char *seg = pfx.data ? pfx.data : "";
             trc = feed_texts_tps(s, tk, -1, &seg, 1, lg, sp, trk, *turn_step, gen, "system",
                                  triggered_mid_rewind ? "forced_rewind" : "node");
-            lfm_sbuf_free(&pfx);
+            xellm_sbuf_free(&pfx);
         }
     } else {
-        const char *continuation = fmt->style == LFM_CHAT_GEMMA4
+        const char *continuation = fmt->style == XELLM_CHAT_GEMMA4
             ? (think ? fmt->think_open : NULL) : chat_asst_continue(fmt, think);
         trc = feed_tool_tps(s, tk, fmt, tres.data, res, continuation, lg, sp, trk, *turn_step, gen, tc->func_name);
     }
-    lfm_sbuf_free(&tres);
+    xellm_sbuf_free(&tres);
     free(res);
     if (trc) return trc;
     if (triggered_mid_rewind) {
@@ -572,20 +572,20 @@ static int tps_handle_tool_call(const lfm_cli_opts *o, lfm_session *s, lfm_tok *
         tctx->in_think = 0;
         tctx->tc_buf.len = 0;
         if (tctx->tc_buf.data) tctx->tc_buf.data[0] = 0;
-        lfm_sbuf_puts(&tctx->tc_buf, memtree_forced_rewind_call_prefix(fmt->style));
+        xellm_sbuf_puts(&tctx->tc_buf, memtree_forced_rewind_call_prefix(fmt->style));
     } else {
         tctx->in_think = think ? 1 : 0;
     }
-    lfm_think_tail_init(&tctx->tracker, tctx->in_think);
+    xellm_think_tail_init(&tctx->tracker, tctx->in_think);
     return 0;
 }
 
-int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
+int cmd_debug_tps(xellm_model *m, const xellm_cli_opts *o) {
     if (!o->prompt && !o->ids) {
         fprintf(stderr, "error: debug tps requires -p PROMPT or --ids ID,...\n");
         return 2;
     }
-    lfm_tok *tk = o->prompt ? lfm_tok_new(&m->gguf) : NULL;
+    xellm_tok *tk = o->prompt ? xellm_tok_new(&m->gguf) : NULL;
     if (o->prompt && !tk) {
         fprintf(stderr, "error: model has no BPE tokenizer in GGUF metadata (use --ids)\n");
         return 1;
@@ -596,29 +596,29 @@ int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
     opts_resolve_sampling(m, o, 0.1f, &ctx, &temp, &topk, &topp, &minp, &repeat_penalty, &penalty_last_n);
     int max_tokens = o->has_n ? o->n_predict : (o->ids ? 32 : 0);
     int has_tools = (tk && o->tools_flags != 0);
-    lfm_memtree *mt = (has_tools && (o->tools_flags & LFM_TOOLS_MEMTREE)) ? memtree_new() : NULL;
-    lfm_tools_ctx tools_ctx = { has_tools ? o->tools_flags : 0, mt, NULL };
+    xellm_memtree *mt = (has_tools && (o->tools_flags & XELLM_TOOLS_MEMTREE)) ? memtree_new() : NULL;
+    xellm_tools_ctx tools_ctx = { has_tools ? o->tools_flags : 0, mt, NULL };
     const int V = m->cfg.n_vocab;
 
-    lfm_engine *e = opts_create_engine(m, o);
-    if (!e) { if (mt) memtree_free(mt); lfm_tok_free(tk); fprintf(stderr, "error: engine init failed\n"); return 1; }
+    xellm_engine *e = opts_create_engine(m, o);
+    if (!e) { if (mt) memtree_free(mt); xellm_tok_free(tk); fprintf(stderr, "error: engine init failed\n"); return 1; }
 
-    lfm_session *s = lfm_session_new(e, ctx);
+    xellm_session *s = xellm_session_new(e, ctx);
     float *lg = malloc(sizeof(float) * (size_t)V);
     if (!s || !lg) {
         if (mt) memtree_free(mt);
-        free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+        free(lg); xellm_session_free(s); xellm_engine_free(e); xellm_tok_free(tk);
         fprintf(stderr, "error: out of memory allocating session (ctx=%d)\n", ctx);
         return 1;
     }
 
-    lfm_sampler sp;
-    lfm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, o->seed);
+    xellm_sampler sp;
+    xellm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, o->seed);
     struct sigaction sa = { 0 };
     sa.sa_handler = on_sigint;
     sigaction(SIGINT, &sa, NULL);
     g_stop = 0;
-    lfm_session_set_abort(s, &g_stop);
+    xellm_session_set_abort(s, &g_stop);
 
     if (o->header) {
         printf("event,turn_step,gen_tok,ctx_pos,tokens,dt_ms,tps,avg_tps,elapsed_s,phase,detail\n");
@@ -626,17 +626,17 @@ int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
     }
 
     tps_tracker trk = { .t_run0 = now(), .max_pos = o->max_pos };
-    lfm_chat_fmt fmt;
-    lfm_get_chat_fmt(lfm_model_chat_style(m), &fmt);
-    lfm_think_cfg think_cfg;
-    lfm_think_init(&think_cfg, fmt.style, o->think, o->think_effort, o->think_budget);
+    xellm_chat_fmt fmt;
+    xellm_get_chat_fmt(xellm_model_chat_style(m), &fmt);
+    xellm_think_cfg think_cfg;
+    xellm_think_init(&think_cfg, fmt.style, o->think, o->think_effort, o->think_budget);
     int think = think_cfg.enabled;
 
     int rc = tps_prefill_initial(o, s, tk, &fmt, &think_cfg, mt, has_tools, lg, &sp, &trk);
     if (rc) {
         if (rc == 1) fprintf(stderr, "error: prompt prefill failed (%d)\n", rc);
         if (mt) memtree_free(mt);
-        free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+        free(lg); xellm_session_free(s); xellm_engine_free(e); xellm_tok_free(tk);
         return rc;
     }
 
@@ -644,13 +644,13 @@ int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
     int n_think_end = 0;
     if (tk) {
         if (has_tools) {
-            if (lfm_tok_encode(tk, fmt.tool_open, (int)strlen(fmt.tool_open), 1, &tc_start_tok, 1) != 1) tc_start_tok = -1;
-            if (lfm_tok_encode(tk, fmt.tool_close, (int)strlen(fmt.tool_close), 1, &tc_end_tok, 1) != 1) tc_end_tok = -1;
+            if (xellm_tok_encode(tk, fmt.tool_open, (int)strlen(fmt.tool_open), 1, &tc_start_tok, 1) != 1) tc_start_tok = -1;
+            if (xellm_tok_encode(tk, fmt.tool_close, (int)strlen(fmt.tool_close), 1, &tc_end_tok, 1) != 1) tc_end_tok = -1;
             if (fmt.tool_resp_yield &&
-                lfm_tok_encode(tk, fmt.tool_resp_yield, (int)strlen(fmt.tool_resp_yield), 1, &tc_yield_tok, 1) != 1)
+                xellm_tok_encode(tk, fmt.tool_resp_yield, (int)strlen(fmt.tool_resp_yield), 1, &tc_yield_tok, 1) != 1)
                 tc_yield_tok = -1;
         }
-        n_think_end = lfm_tok_encode(tk, fmt.think_close, (int)strlen(fmt.think_close), 1, think_end_ids, 8);
+        n_think_end = xellm_tok_encode(tk, fmt.think_close, (int)strlen(fmt.think_close), 1, think_end_ids, 8);
     }
 
     int n_turns = o->ids ? 1 : (o->n_prompts > 0 ? o->n_prompts : 1);
@@ -661,7 +661,7 @@ int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
         if (p_idx > 0) {
             if (g_stop || !hit_eos) break;
             if (max_tokens > 0 && gen >= max_tokens) break;
-            if (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos) break;
+            if (o->max_pos > 0 && xellm_session_pos(s) >= o->max_pos) break;
             turn_step++;
             if (tps_prefill_turn(o, s, tk, &fmt, think, mt, o->prompts[p_idx], lg, &sp, &trk,
                                  turn_step, gen, &forced_compact_done, &deferred_user_prompt,
@@ -674,38 +674,38 @@ int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
             .has_tools = has_tools, .min_think = o->min_think,
             .tc_start_tok = tc_start_tok, .tc_end_tok = tc_end_tok, .tc_yield_tok = tc_yield_tok,
             .think_end_ids = think_end_ids, .n_think_end = n_think_end,
-            .in_think = (!start_in_tool_call && tk && think && fmt.style != LFM_CHAT_GEMMA4) ? 1 : 0,
+            .in_think = (!start_in_tool_call && tk && think && fmt.style != XELLM_CHAT_GEMMA4) ? 1 : 0,
             .in_tool_call = start_in_tool_call, .phase = "text",
         };
-        lfm_sbuf_init(&tctx.tc_buf);
-        lfm_sbuf_puts(&tctx.tc_buf, start_in_tool_call ? memtree_forced_rewind_call_prefix(fmt.style) : "");
-        lfm_think_tail_init(&tctx.tracker, tctx.in_think);
+        xellm_sbuf_init(&tctx.tc_buf);
+        xellm_sbuf_puts(&tctx.tc_buf, start_in_tool_call ? memtree_forced_rewind_call_prefix(fmt.style) : "");
+        xellm_think_tail_init(&tctx.tracker, tctx.in_think);
         hit_eos = 0;
 
-        lfm_gen_cfg gcfg = {
+        xellm_gen_cfg gcfg = {
             .session = s, .tok = tk, .sampler = &sp, .logits = lg, .vocab_size = V,
             .max_tokens = max_tokens > 0 ? max_tokens : 0, .stop_on_eos = 0,
             .pre_sample = tps_pre_sample_cb, .on_ev = tps_gen_ev_cb, .ctx = &tctx,
         };
-        lfm_gen_runner runner;
-        lfm_gen_runner_init(&runner, &gcfg);
+        xellm_gen_runner runner;
+        xellm_gen_runner_init(&runner, &gcfg);
 
         while (!g_stop && (max_tokens <= 0 || gen < max_tokens) &&
-               (o->max_pos <= 0 || lfm_session_pos(s) < o->max_pos)) {
+               (o->max_pos <= 0 || xellm_session_pos(s) < o->max_pos)) {
             double ts0 = now();
             tctx.tool_ended = 0; tctx.hit_eos = 0;
-            int step_done = lfm_gen_runner_step(&runner);
+            int step_done = xellm_gen_runner_step(&runner);
             if (tctx.hit_eos) { hit_eos = 1; break; }
-            if (step_done && runner.stop_reason == LFM_GEN_STOP_FORWARD_ERR) break;
+            if (step_done && runner.stop_reason == XELLM_GEN_STOP_FORWARD_ERR) break;
             double ts1 = now(), dt = ts1 - ts0;
             gen++;
             trk.total_tg_toks++; trk.total_tg_s += dt;
             double avg_tg = (trk.total_tg_s > 0.0) ? ((double)trk.total_tg_toks / trk.total_tg_s) : 0.0;
-            emit_tps_csv("tg", turn_step, gen, lfm_session_pos(s), 1, dt, avg_tg, ts1 - trk.t_run0, tctx.phase, "");
+            emit_tps_csv("tg", turn_step, gen, xellm_session_pos(s), 1, dt, avg_tg, ts1 - trk.t_run0, tctx.phase, "");
 
             if (tctx.in_tool_call && tctx.tool_ended) {
                 tctx.in_tool_call = 0;
-                if ((max_tokens > 0 && gen >= max_tokens) || (o->max_pos > 0 && lfm_session_pos(s) >= o->max_pos))
+                if ((max_tokens > 0 && gen >= max_tokens) || (o->max_pos > 0 && xellm_session_pos(s) >= o->max_pos))
                     break;
                 tool_call tc = { 0 };
                 const char *tcd = tctx.tc_buf.data ? tctx.tc_buf.data : "";
@@ -725,24 +725,24 @@ int cmd_debug_tps(lfm_model *m, const lfm_cli_opts *o) {
                                            lg, &sp, &trk, &turn_step, gen, &forced_compact_done, &tctx);
                 if (mt && !strcmp(tc.func_name, "rewind") && !trc) {
                     tctx.in_think = think ? 1 : 0;
-                    lfm_think_tail_init(&tctx.tracker, tctx.in_think);
+                    xellm_think_tail_init(&tctx.tracker, tctx.in_think);
                 }
                 tool_call_free(&tc);
                 if (trc) break;
             }
         }
-        lfm_gen_runner_free(&runner);
-        lfm_sbuf_free(&tctx.tc_buf);
+        xellm_gen_runner_free(&runner);
+        xellm_sbuf_free(&tctx.tc_buf);
         if (mt && hit_eos) {
             int cur_n = memtree_cur_node(mt);
-            const lfm_memtree_node *cn = memtree_get_node(mt, cur_n);
-            memtree_attach_ckpt(mt, cur_n, lfm_ckpt_save(s), &sp, 0,
-                                lfm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
+            const xellm_memtree_node *cn = memtree_get_node(mt, cur_n);
+            memtree_attach_ckpt(mt, cur_n, xellm_ckpt_save(s), &sp, 0,
+                                xellm_session_pos(s), (cn && cn->ckpt_name) ? 1 : 0);
         }
     }
 
     if (mt) memtree_free(mt);
-    free(lg); lfm_session_free(s); lfm_engine_free(e); lfm_tok_free(tk);
+    free(lg); xellm_session_free(s); xellm_engine_free(e); xellm_tok_free(tk);
     return 0;
 }
 

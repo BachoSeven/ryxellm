@@ -7,17 +7,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static lfm_vfs g_default_vfs = { NULL, 0, 0 };
+static xellm_vfs g_default_vfs = { NULL, 0, 0 };
 
-lfm_vfs *tools_vfs_default(void) {
+xellm_vfs *tools_vfs_default(void) {
     return &g_default_vfs;
 }
 
-lfm_vfs *tools_vfs_new(void) {
-    return calloc(1, sizeof(lfm_vfs));
+xellm_vfs *tools_vfs_new(void) {
+    return calloc(1, sizeof(xellm_vfs));
 }
 
-void tools_vfs_free(lfm_vfs *v) {
+void tools_vfs_free(xellm_vfs *v) {
     if (!v) return;
     for (int i = 0; i < v->count; i++) {
         free(v->entries[i].path);
@@ -27,7 +27,7 @@ void tools_vfs_free(lfm_vfs *v) {
     free(v);
 }
 
-vfs_entry *vfs_entries(lfm_vfs *v, int *out_count) {
+vfs_entry *vfs_entries(xellm_vfs *v, int *out_count) {
     if (!v) v = &g_default_vfs;
     if (out_count) *out_count = v->count;
     return v->entries;
@@ -146,7 +146,7 @@ DIR *workspace_opendir(const char *path) {
     return dir;
 }
 
-vfs_entry *vfs_find(lfm_vfs *v, const char *path) {
+vfs_entry *vfs_find(xellm_vfs *v, const char *path) {
     if (!v) v = &g_default_vfs;
     char norm[1024];
     if (vfs_norm_path(path, norm, sizeof norm) != 0) return NULL;
@@ -156,7 +156,7 @@ vfs_entry *vfs_find(lfm_vfs *v, const char *path) {
     return NULL;
 }
 
-int vfs_set(lfm_vfs *v, const char *path, const char *data, size_t len, int existed_on_disk, int create_only) {
+int vfs_set(xellm_vfs *v, const char *path, const char *data, size_t len, int existed_on_disk, int create_only) {
     if (!v) v = &g_default_vfs;
     char norm[1024];
     if (vfs_norm_path(path, norm, sizeof norm) != 0) return -1;

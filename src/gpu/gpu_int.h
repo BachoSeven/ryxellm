@@ -1,5 +1,5 @@
-#ifndef LFM_GPU_INT_H
-#define LFM_GPU_INT_H
+#ifndef XELLM_GPU_INT_H
+#define XELLM_GPU_INT_H
 
 #define _GNU_SOURCE
 #include "gpu.h"
@@ -12,7 +12,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 
-#if defined(LFMX_HAVE_GPU)
+#if defined(XELLM_HAVE_GPU)
 #include <dlfcn.h>
 #include <level_zero/ze_api.h>
 
@@ -82,13 +82,13 @@ typedef struct {
     pfn_zeEventQueryStatus EventQueryStatus;
     ze_result_t (*EventQueryKernelTimestamp)(ze_event_handle_t, ze_kernel_timestamp_result_t *);
     pfn_zeCommandListAppendSignalEvent CommandListAppendSignalEvent;
-} lfm_gpu_ze;
-extern lfm_gpu_ze g_ze;
+} xellm_gpu_ze;
+extern xellm_gpu_ze g_ze;
 
 
 enum { MOD_STD = 0, MOD_FAST = 1 };
 
-#define LFM_GPU_KERNELS(X) \
+#define XELLM_GPU_KERNELS(X) \
     X(krn8, "gemm_q4_xmx_slm8", 32, MOD_FAST, 1) \
     X(krn_q4_1_8, "gemm_q4_1_xmx_slm8", 32, MOD_FAST, 1) \
     X(krn_q5_k_8, "gemm_q5_k_xmx_slm8", 32, MOD_FAST, 1) \
@@ -238,10 +238,10 @@ enum { MOD_STD = 0, MOD_FAST = 1 };
     X(krn_gemv_q8_0_f16_gu_silu, "gemv_q8_0_f16_gu_silu", 64, MOD_STD, 0) \
     X(krn_gemv_q8_0_f16, "gemv_q8_0_f16", 64, MOD_STD, 0)
 
-struct lfm_gpu {
+struct xellm_gpu {
     ze_command_list_handle_t cl;
 #define X_FIELD(field, cl_name, gx, mk, xmx) ze_kernel_handle_t field;
-    LFM_GPU_KERNELS(X_FIELD)
+    XELLM_GPU_KERNELS(X_FIELD)
 #undef X_FIELD
     const void *compact_source;
     void *compact_weights;
@@ -254,7 +254,7 @@ struct lfm_gpu {
     int gu_2d_min;
     int gu_2d;
     ze_event_pool_handle_t ev_pool;
-    ze_event_handle_t ev[LFM_MAX_LAYERS];
+    ze_event_handle_t ev[XELLM_MAX_LAYERS];
     ze_event_handle_t moe_ev[2];
     int ev_count;
 };
@@ -276,9 +276,9 @@ struct lfm_gpu {
 
 #define ZE_LAUNCH_B(g, k, gx, gy, gz) do { \
     ZE_LAUNCH(g, k, gx, gy, gz); \
-    return lfm_gpu_barrier(g); \
+    return xellm_gpu_barrier(g); \
 } while (0)
 
-#endif /* LFMX_HAVE_GPU */
+#endif /* XELLM_HAVE_GPU */
 
-#endif /* LFM_GPU_INT_H */
+#endif /* XELLM_GPU_INT_H */

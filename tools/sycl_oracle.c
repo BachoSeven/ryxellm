@@ -1,6 +1,6 @@
 /*
  * Minimal standalone oracle runner that calls llama.cpp's public llama.h API
- * to tokenize prompts or dump full-vocabulary float32 logits in LFMXLOG1 format.
+ * to tokenize prompts or dump full-vocabulary float32 logits in XELLMLG1 format.
  * Built on demand against user-provided --sycl build/include directories.
  */
 #include "llama.h"
@@ -231,7 +231,7 @@ int main(int argc, char **argv) {
         if (!f) write_err = 1;
         else {
             int32_t hdr[4] = { n_pos, V, n_prompt_out, gen };
-            if (fwrite("LFMXLOG1", 1, 8, f) != 8 ||
+            if (fwrite("XELLMLG1", 1, 8, f) != 8 ||
                 fwrite(hdr, sizeof(int32_t), 4, f) != 4 ||
                 fwrite(out_ids, sizeof(int32_t), (size_t)n_pos, f) != (size_t)n_pos ||
                 fwrite(lg_all, sizeof(float), (size_t)n_pos * (size_t)V, f) != (size_t)n_pos * (size_t)V) {

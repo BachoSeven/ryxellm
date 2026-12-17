@@ -242,7 +242,7 @@ Q4_PICK_FN(gemm16_q4_fn, quant_pick_q4_gemm16,    gemm16_q4_0)
 #undef Q4_PICK_FN
 
 dot_q4_fn quant_pick_q4_kernel(const char **name) {
-    const char *env = getenv("LFMX_KERNEL");
+    const char *env = getenv("XELLM_KERNEL");
     const char *n = "ref"; dot_q4_fn f = dot_q4_0_ref;
     if (quant_have_avx2()) { n = "avx2"; f = dot_q4_0_avx2; }
     if (quant_have_vnni()) { n = "vnni"; f = dot_q4_0_vnni; }

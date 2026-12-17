@@ -9,10 +9,10 @@
 # ]
 # ///
 """
-llama.cpp SYCL oracle logits verification & gcov coverage harness for lfmolith.
+llama.cpp SYCL oracle logits verification & gcov coverage harness for xellm.
 
 Separates tokenization parity (--dump-tokens) from numerical logit parity
-(feeding identical token IDs to both lfmolith and llama.cpp SYCL across every
+(feeding identical token IDs to both xellm and llama.cpp SYCL across every
 prompt and greedy-decode position), computes KL, cosine, rel-RMS, max abs diff,
 teacher-forced NLL delta, Top-1/5/20 overlap, optionally calibrates SYCL-vs-CPU
 noise, collects gcov line/branch coverage, renders Altair PNG plots, and can
@@ -232,9 +232,9 @@ def gpu_lock(lock_path: Path):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
-def detect_model_arch(lfmolith_bin: Path, model_path: Path, env: dict[str, str]) -> str:
+def detect_model_arch(xellm_bin: Path, model_path: Path, env: dict[str, str]) -> str:
     res = subprocess.run(
-        [str(lfmolith_bin), "info", str(model_path)],
+        [str(xellm_bin), "info", str(model_path)],
         capture_output=True,
         text=True,
         env=env,
@@ -254,7 +254,7 @@ def discover_default_models() -> list[Path]:
     return [p for p in candidates if p.is_file()]
 
 
-def parse_model_args(raw_models: list[str], lfmolith_bin: Path, env: dict[str, str]) -> list[ModelSpec]:
+def parse_model_args(raw_models: list[str], xellm_bin: Path, env: dict[str, str]) -> list[ModelSpec]:
     specs: list[ModelSpec] = []
     if not raw_models:
         paths = discover_default_models()
@@ -273,7 +273,7 @@ def parse_model_args(raw_models: list[str], lfmolith_bin: Path, env: dict[str, s
     for lbl, p in items:
         if not p.is_file():
             raise SystemExit(f"error: model not found: {p}")
-        arch = detect_model_arch(lfmolith_bin, p, env)
+        arch = detect_model_arch(xellm_bin, p, env)
         specs.append(ModelSpec(label=lbl, path=p, arch=arch))
     return specs
 
@@ -317,17 +317,17 @@ def build_suite_prompts(arch: str, suite_filter: str) -> list[tuple[str, str, in
         med_p = (
             "<|turn>system\n<|think|>\n"
             f"{READ_TOOLS_GEMMA4}<turn|>\n"
-            "<|turn>user\nInspect src/engine.h around lfm_forward and check what batch size lfmolith uses.<turn|>\n"
+            "<|turn>user\nInspect src/engine.h around xellm_forward and check what batch size xellm uses.<turn|>\n"
             "<|turn>model\n<|channel>thought\nI should read src/engine.h first using read_file.<channel|>"
             '<|tool_call>call:read_file{end_line:60,path:<|"|>src/engine.h<|"|>,start_line:30}<tool_call|>'
             '<|tool_response>response:read_file{value:<|"|>35: /* Feeds n >= 1 tokens at current position. */\n'
-            "42: int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);\n"
-            '49: int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);<|"|>}<tool_response|>'
+            "42: int xellm_forward(xellm_session *s, const int32_t *tokens, int n, float *logits);\n"
+            '49: int xellm_forward_spec(xellm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);<|"|>}<tool_response|>'
             "<|channel>thought\nLet me also grep for engine_max_pow2_batch in src/engine.c to explain dynamic chunk sizing.<channel|>"
             '<|tool_call>call:grep_files{path:<|"|>src/engine.c<|"|>,pattern:<|"|>engine_max_pow2_batch<|"|>}<tool_call|>'
             '<|tool_response>response:grep_files{value:<|"|>src/engine.c:105: static int engine_max_pow2_batch(void)<|"|>}<tool_response|>'
             "<|channel>thought\nNow I have both the forward API and batch sizer. Let me summarize clearly.<channel|>"
-            "In `src/engine.h`, `lfm_forward` feeds `n` tokens, and `lfm_forward_spec` outputs logits for every token. "
+            "In `src/engine.h`, `xellm_forward` feeds `n` tokens, and `xellm_forward_spec` outputs logits for every token. "
             "Dynamic power-of-2 batching is handled by `engine_max_pow2_batch`.<turn|>\n"
             "<|turn>user\nGreat. Now write a two-sentence summary explaining why feeding identical token IDs separates tokenizer parity from numerical logit drift.<turn|>\n"
             "<|turn>model\n<|channel>thought\n"
@@ -342,20 +342,20 @@ def build_suite_prompts(arch: str, suite_filter: str) -> list[tuple[str, str, in
         med_p = (
             "<|im_start|>system\n"
             f"{READ_TOOLS_CHATML}<|im_end|>\n"
-            "<|im_start|>user\nInspect src/engine.h around lfm_forward and check how multi-position logits work.<|im_end|>\n"
+            "<|im_start|>user\nInspect src/engine.h around xellm_forward and check how multi-position logits work.<|im_end|>\n"
             "<|im_start|>assistant\n<think>\nLet me read src/engine.h lines 30-60.\n</think>\n"
             '<tool_call>\n<function=read_file>\n<parameter=path>src/engine.h</parameter>\n'
             '<parameter=start_line>30</parameter>\n<parameter=end_line>60</parameter>\n</function>\n</tool_call><|im_end|>\n'
             "<|im_start|>user\n<tool_response>\n"
             "35: /* Feeds n >= 1 tokens at current position. */\n"
-            "42: int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);\n"
-            "49: int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);\n"
+            "42: int xellm_forward(xellm_session *s, const int32_t *tokens, int n, float *logits);\n"
+            "49: int xellm_forward_spec(xellm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);\n"
             "</tool_response><|im_end|>\n"
             "<|im_start|>assistant\n<think>\nLet me grep for all_logits in src/engine.c to verify how multi-position logits are routed.\n</think>\n"
             '<tool_call>\n<function=grep_files>\n<parameter=path>src/engine.c</parameter>\n<parameter=pattern>all_logits</parameter>\n</function>\n</tool_call><|im_end|>\n'
             "<|im_start|>user\n<tool_response>\nsrc/engine.c:1029: f.all_logits = (logits != NULL);\n</tool_response><|im_end|>\n"
             "<|im_start|>assistant\n<think>\nNow summarize.\n</think>\n"
-            "`lfm_forward_spec` sets `f.all_logits = 1` when `logits != NULL`, writing all `n * n_vocab` floats.<|im_end|>\n"
+            "`xellm_forward_spec` sets `f.all_logits = 1` when `logits != NULL`, writing all `n * n_vocab` floats.<|im_end|>\n"
             "<|im_start|>user\nSummarize in two sentences why comparing logits across all positions is stronger than checking only greedy argmax.<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n"
         )
@@ -369,14 +369,14 @@ def build_suite_prompts(arch: str, suite_filter: str) -> list[tuple[str, str, in
         med_p = (
             "<|im_start|>system\n"
             f"{READ_TOOLS_CHATML}<|im_end|>\n"
-            "<|im_start|>user\nCheck src/engine.h around lfm_forward and summarize how multi-position logits work.<|im_end|>\n"
+            "<|im_start|>user\nCheck src/engine.h around xellm_forward and summarize how multi-position logits work.<|im_end|>\n"
             '<|im_start|>assistant\n<|tool_call_start|>[read_file(path="src/engine.h", start_line=30, end_line=60)]<|tool_call_end|><|im_end|>\n'
             "<|im_start|>tool\n"
             "35: /* Feeds n >= 1 tokens at current position. */\n"
-            "42: int lfm_forward(lfm_session *s, const int32_t *tokens, int n, float *logits);\n"
-            "49: int lfm_forward_spec(lfm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);\n"
+            "42: int xellm_forward(xellm_session *s, const int32_t *tokens, int n, float *logits);\n"
+            "49: int xellm_forward_spec(xellm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps);\n"
             "<|im_end|>\n"
-            "<|im_start|>assistant\n`lfm_forward_spec` computes logits for all `n` tokens in a chunk when `logits != NULL`.<|im_end|>\n"
+            "<|im_start|>assistant\n`xellm_forward_spec` computes logits for all `n` tokens in a chunk when `logits != NULL`.<|im_end|>\n"
             "<|im_start|>user\nNow give a concise explanation of KL divergence between oracle logits and engine logits, plus why ShortConv state checkpoints matter when rewinding.<|im_end|>\n"
             "<|im_start|>assistant\n"
         )
@@ -403,7 +403,7 @@ def build_suite_prompts(arch: str, suite_filter: str) -> list[tuple[str, str, in
 def read_logits_bin(path: Path) -> tuple[int, int, np.ndarray, np.ndarray]:
     with open(path, "rb") as f:
         magic = f.read(8)
-        if magic != b"LFMXLOG1":
+        if magic != b"XELLMLG1":
             raise ValueError(f"bad magic {magic!r} in {path}")
         n_pos, n_vocab, n_prompt_out, n_gen = struct.unpack("<4i", f.read(16))
         ids = np.frombuffer(f.read(n_pos * 4), dtype=np.int32).copy()
@@ -598,7 +598,7 @@ def collect_gcov_coverage(cov_dir: Path) -> list[dict]:
         return []
 
     src_stats: dict[str, dict[str, int]] = {}
-    with tempfile.TemporaryDirectory(prefix="lfmx_gcov_") as td:
+    with tempfile.TemporaryDirectory(prefix="xellm_gcov_") as td:
         cmd = ["gcov", "-b", "-j", "-o", str(cov_dir)] + [str(g) for g in gcdas]
         subprocess.run(cmd, cwd=td, capture_output=True, text=True, check=True)
         for jf in sorted(Path(td).glob("*.gcov.json.gz")):
@@ -665,7 +665,7 @@ def render_drift_plot(rows: list[dict], out_png: Path, commit: str) -> None:
         if r["phase"] == "prefill":
             boundaries[label] = max(boundaries.get(label, 0), r["pos"])
         for metric, val in (
-            ("KL(oracle || lfmolith) [nats]", r["kl_nats"]),
+            ("KL(oracle || xellm) [nats]", r["kl_nats"]),
             ("Max |Δlogit|", r["max_abs_diff"]),
             ("Top-20 Overlap", r["top20_overlap"]),
         ):
@@ -692,7 +692,7 @@ def render_drift_plot(rows: list[dict], out_png: Path, commit: str) -> None:
             row=alt.Row(
                 "metric:N",
                 sort=[
-                    "KL(oracle || lfmolith) [nats]",
+                    "KL(oracle || xellm) [nats]",
                     "Max |Δlogit|",
                     "Top-20 Overlap",
                 ],
@@ -702,7 +702,7 @@ def render_drift_plot(rows: list[dict], out_png: Path, commit: str) -> None:
         .resolve_scale(y="independent")
         .properties(
             title=alt.TitleParams(
-                text=f"lfmolith ({commit}) vs llama.cpp SYCL — Per-Position Logit Parity",
+                text=f"xellm ({commit}) vs llama.cpp SYCL — Per-Position Logit Parity",
                 subtitle="Matched input token IDs across prompt prefill & greedy decode",
                 font=FONT_SANS,
                 fontSize=15,
@@ -738,7 +738,7 @@ def render_coverage_plot(cov_rows: list[dict], out_png: Path, commit: str, scope
             width=620,
             height=max(260, len(cov_rows) * 26),
             title=alt.TitleParams(
-                text=f"lfmolith ({commit}) Code Coverage ({scope_label})",
+                text=f"xellm ({commit}) Code Coverage ({scope_label})",
                 subtitle="GCC gcov line & branch coverage under src/",
                 font=FONT_SANS,
                 fontSize=15,
@@ -754,7 +754,7 @@ def render_coverage_plot(cov_rows: list[dict], out_png: Path, commit: str, scope
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Verify lfmolith logits against llama.cpp SYCL oracle with gcov coverage & plots."
+        description="Verify xellm logits against llama.cpp SYCL oracle with gcov coverage & plots."
     )
     p.add_argument(
         "--sycl",
@@ -789,9 +789,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--check-chunking", action=argparse.BooleanOptionalAction, default=True, help="Check split-prefill (--chunk-size 64) vs default chunking")
     p.add_argument("--coverage", action=argparse.BooleanOptionalAction, default=True, help="Build & run with gcov coverage (default: on)")
     p.add_argument("--include-unit-tests", action=argparse.BooleanOptionalAction, default=False, help="Also run make check-cov inside coverage counters")
-    p.add_argument("--lfmolith", type=Path, default=None, help="Explicit lfmolith binary path")
+    p.add_argument("--xellm", type=Path, default=None, help="Explicit xellm binary path")
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "docs" / "verify", help="Output directory for CSVs and plots")
-    p.add_argument("--lock", type=Path, default=Path("/tmp/lfm_gpu_bench.lock"), help="GPU lock file path")
+    p.add_argument("--lock", type=Path, default=Path("/tmp/xellm_gpu_bench.lock"), help="GPU lock file path")
     p.add_argument("--min-top1", type=float, default=0.85, help="Minimum top-1 agreement rate gate (default: 0.85)")
     p.add_argument("--min-top20", type=float, default=0.85, help="Minimum top-20 overlap gate (default: 0.85)")
     p.add_argument("--max-kl", type=float, default=0.05, help="Maximum mean KL divergence gate in nats (default: 0.05)")
@@ -817,23 +817,23 @@ def main() -> int:
     _, sycl_bin_dir, llama_src_dir = resolve_sycl_paths(Path(args.sycl), args.llama_src)
     oracle_bin = build_sycl_oracle(sycl_bin_dir, llama_src_dir, out_dir / ".cache", env)
 
-    if args.lfmolith:
-        lfm_bin = args.lfmolith.expanduser().resolve()
+    if args.xellm:
+        xellm_bin = args.xellm.expanduser().resolve()
     elif args.coverage:
-        lfm_bin = REPO_ROOT / "bin" / "lfmolith-cov"
+        xellm_bin = REPO_ROOT / "bin" / "xellm-cov"
     else:
-        lfm_bin = REPO_ROOT / "bin" / "lfmolith"
+        xellm_bin = REPO_ROOT / "bin" / "xellm"
 
     # Discover models early using a lightweight info check once binary exists
-    if not lfm_bin.is_file() and not (args.coverage and not args.lfmolith):
+    if not xellm_bin.is_file() and not (args.coverage and not args.xellm):
         subprocess.run(["make"], cwd=REPO_ROOT, env=env, check=True)
-    elif args.coverage and not args.lfmolith and not lfm_bin.is_file():
+    elif args.coverage and not args.xellm and not xellm_bin.is_file():
         subprocess.run(["make", "coverage-bin"], cwd=REPO_ROOT, env=env, check=True)
 
-    models = parse_model_args(args.model, lfm_bin, env)
+    models = parse_model_args(args.model, xellm_bin, env)
 
     # Precompute weighted ETA plan across build, unit tests, all (model, suite) cases, and coverage
-    build_units = 6.0 if (args.coverage and not args.lfmolith) else 0.0
+    build_units = 6.0 if (args.coverage and not args.xellm) else 0.0
     unit_units = 18.0 if (args.coverage and args.include_unit_tests) else 0.0
     cov_units = 5.0 if args.coverage else 0.0
     case_plan: list[tuple[ModelSpec, str, str, int, float, float, float]] = []
@@ -875,12 +875,12 @@ def main() -> int:
         transient=False,
     )
 
-    with progress, tempfile.TemporaryDirectory(prefix="lfmx_verify_") as td_str:
+    with progress, tempfile.TemporaryDirectory(prefix="xellm_verify_") as td_str:
         overall_task = progress.add_task("Overall", total=max(total_units, 1.0))
         step_task = progress.add_task("Initializing", total=1.0)
         td = Path(td_str)
 
-        if args.coverage and not args.lfmolith:
+        if args.coverage and not args.xellm:
             dt = run_cmd_progress(
                 ["make", "coverage-bin"],
                 cwd=REPO_ROOT,
@@ -922,7 +922,7 @@ def main() -> int:
             # 1. Separate tokenizer check
             tok_lfm = json.loads(
                 subprocess.check_output(
-                    [str(lfm_bin), "logits", str(m.path), "--prompt-file", str(p_file), "--dump-tokens"],
+                    [str(xellm_bin), "logits", str(m.path), "--prompt-file", str(p_file), "--dump-tokens"],
                     env=env,
                     text=True,
                 )
@@ -944,7 +944,7 @@ def main() -> int:
             )["tokens"]
             tok_exact = tok_lfm == tok_orc
             CONSOLE.print(
-                f"  {tag} tokenizer: lfmolith={len(tok_lfm)} oracle={len(tok_orc)} exact={tok_exact}"
+                f"  {tag} tokenizer: xellm={len(tok_lfm)} oracle={len(tok_orc)} exact={tok_exact}"
             )
 
             # Always feed identical oracle token IDs into both engines
@@ -952,7 +952,7 @@ def main() -> int:
             ids_file.write_text(" ".join(str(x) for x in tok_orc), encoding="utf-8")
 
             orc_bin_out = td / f"{m.label}_{case_name}_orc.bin"
-            lfm_bin_out = td / f"{m.label}_{case_name}_lfm.bin"
+            xellm_bin_out = td / f"{m.label}_{case_name}_lfm.bin"
 
             with gpu_lock(args.lock):
                 dt_orc = run_cmd_progress(
@@ -988,7 +988,7 @@ def main() -> int:
                 phase_timings["sycl_oracle"] = phase_timings.get("sycl_oracle", 0.0) + dt_orc
                 dt_lfm = run_cmd_progress(
                     [
-                        str(lfm_bin),
+                        str(xellm_bin),
                         "logits",
                         str(m.path),
                         "--ids-file",
@@ -1001,11 +1001,11 @@ def main() -> int:
                         "-t",
                         str(args.threads),
                         "-o",
-                        str(lfm_bin_out),
+                        str(xellm_bin_out),
                     ],
                     cwd=REPO_ROOT,
                     env=env,
-                    desc=f"{tag} lfmolith logits",
+                    desc=f"{tag} xellm logits",
                     progress=progress,
                     overall_task=overall_task,
                     step_task=step_task,
@@ -1013,13 +1013,13 @@ def main() -> int:
                     est_sec=est_lfm,
                     eta_state=eta_state,
                 )
-                phase_timings["lfmolith"] = phase_timings.get("lfmolith", 0.0) + dt_lfm
+                phase_timings["xellm"] = phase_timings.get("xellm", 0.0) + dt_lfm
 
             t_cmp0 = time.monotonic()
             n_p_orc, _, o_ids, o_lg = read_logits_bin(orc_bin_out)
-            n_p_lfm, _, l_ids, l_lg = read_logits_bin(lfm_bin_out)
+            n_p_lfm, _, l_ids, l_lg = read_logits_bin(xellm_bin_out)
             orc_bin_out.unlink(missing_ok=True)
-            lfm_bin_out.unlink(missing_ok=True)
+            xellm_bin_out.unlink(missing_ok=True)
             assert n_p_orc == n_p_lfm
             progress.update(step_task, description=f"{tag} compare_logits", total=max(n_p_orc, 1), completed=0)
             cmp_adv = [0.0]
@@ -1138,7 +1138,7 @@ def main() -> int:
                 with gpu_lock(args.lock):
                     dt_chk = run_cmd_progress(
                         [
-                            str(lfm_bin),
+                            str(xellm_bin),
                             "logits",
                             str(m.path),
                             "--ids-file",
@@ -1195,7 +1195,7 @@ def main() -> int:
         CONSOLE.print(f"[cyan]Timings:[/] total={fmt_dur(total_wall)}  ({parts})")
 
     # Print summary table
-    tbl = Table(title=f"lfmolith ({commit}) vs llama.cpp SYCL Oracle Summary", expand=False)
+    tbl = Table(title=f"xellm ({commit}) vs llama.cpp SYCL Oracle Summary", expand=False)
     for col in ("Model", "Suite", "Tok(P+G)", "TokMatch", "Mean KL", "Max KL", "Cosine", "Max|Δ|", "ΔNLL", "Top1", "Top5", "Top20", "Gate"):
         tbl.add_column(col, no_wrap=True, justify="right" if col not in ("Model", "Suite", "TokMatch", "Gate") else "left")
     for s in summary_rows:
