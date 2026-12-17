@@ -5,7 +5,9 @@
 >
 > It started as a from-scratch exploration inspired by [Xenolith](https://github.com/simoneiacomino/xenolith), targeting LiquidAI's LFM3 on a laptop with an Intel Core Ultra 7 255H and an Intel Arc 140T iGPU. I wanted to see how far a bespoke C + Intel Level Zero engine could be pushed—and how well modern coding models could build an iGPU inference engine from the ground up. Early on, the codebase diverged from Xenolith and grew to support a wider family of models (formerly `lfmolith`).
 
-**xellm** is a standalone C inference engine built for **Intel Arc integrated GPUs and modern x86-64 laptops**. It runs quantized GGUF models directly—no `llama.cpp`, no SYCL runtime, and no Python stack required—supporting **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5** (and **LightOnOCR-3-4B**), **Ternary Bonsai 2.5 27B**, **Gemma-4 (dense)**, **Inkling-2 Mini**, and **Qwen4-35B-A3B**.
+**xellm** is a standalone C inference engine built for **Intel Arc integrated GPUs and modern x86-64 laptops**. It runs quantized GGUF models directly—no `llama.cpp`, no SYCL runtime, and no Python stack required—supporting **LiquidAI LFM3 / LFM3-VL**, **Qwen3.5 (dense)** (plus **LightOnOCR-3-4B**), **Ternary Bonsai 2.5 27B**, **Gemma-4 (dense)**, **Inkling-2 Mini**, and **Qwen4-35B-A3B**.
+
+Supported GGUF tensor types: `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `NVFP4`, `PTQ1_0`, and `BF16` for linear weights (plus `IQ4_NL` for MoE experts and Qwen4 PLE); `Q4_0`, `Q5_K`, `Q6_K`, `Q8_0`, and `PTQ1_0` for embeddings and output heads.
 
 ## Highlights
 
@@ -31,8 +33,8 @@ Hybrid short-convolution + attention backbone with LFM3-VL vision support and n-
 
 ![LFM3 benchmark placeholder](docs/placeholder.svg)
 
-### Qwen3.5 & LightOnOCR-3-4B
-Hybrid Gated DeltaNet + attention with NextN MTP speculative decoding and GPU-accelerated OCR vision encoding.
+### Qwen3.5 (Dense) & LightOnOCR-3-4B
+Dense hybrid Gated DeltaNet + attention models (up to 64 layers, e.g., `0.8B`–`27B`; MoE variants are not supported) with NextN MTP speculative decoding and GPU-accelerated OCR vision encoding.
 
 | Engine | `pp16` (tok/s) | `pp512` (tok/s) | `pp1024` (tok/s) | `tg` (tok/s) | `tg` MTP (tok/s) |
 |---|---:|---:|---:|---:|---:|
