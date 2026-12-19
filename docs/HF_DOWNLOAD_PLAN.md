@@ -64,16 +64,16 @@ Anonymous [rate limits](https://huggingface.co/docs/hub/rate-limits) are shared 
   Download   2/3   Qwen3.5 9B MTP · unsloth
 
   › Q4_0             Recommended
-    Q4_K_M           Unavailable · Q4_K token embedding
-    UD-Q4_K_XL       Unavailable · Q4_K token embedding
+    Q4_K_M           Unsupported
+    UD-Q4_K_XL       Unsupported
     …
 
   ↑↓ Move    Enter Choose    Esc Back
 ```
 
-Show every main variant in the selected revision, including unsupported ones. Add total size across shards and cached or partial progress from actual metadata. Group split files into one row. Start on the recommended compatible variant. Dim disabled rows and show a short text reason even without color. Allow focus for details, block Enter and offer another source if none work.
+Show every main variant in the selected revision, including unsupported ones. Add total size across shards and cached or partial progress from actual metadata. Group split files into one row. Start on the recommended compatible variant. Dim disabled rows and show only `Unsupported` as their status, even on focus. Block Enter on those rows and offer another source if none work.
 
-For the first release use **one hardcoded table keyed by repository and exact variant**, shared by the picker and CLI resolver. Seed it with the local passing picks, LFM3-VL Q4_K_M and Q8_0. Record known failures from the survey. Distinguish “unsupported” from “not verified” and dim both. Promote header-only passes after a real load and generation check. A generic Q4_K_M entry would incorrectly enable Qwen3.5 and OCR. A missing shard always disables that variant. As loader support expands, replace the table's compatibility decisions with preflight results and keep the table for recommendations.
+For the first release use **one hardcoded table keyed by repository and exact variant**, shared by the picker and CLI resolver. Seed it with the local passing picks, LFM3-VL Q4_K_M and Q8_0. Record known failures from the survey. Keep the distinction between unsupported and unverified variants internal to the resolver. Promote header-only passes after a real load and generation check. A generic Q4_K_M entry would incorrectly enable Qwen3.5 and OCR. A missing shard always disables that variant. As loader support expands, replace the table's compatibility decisions with preflight results and keep the table for recommendations.
 
 ### 3. Choose extras and confirm
 
