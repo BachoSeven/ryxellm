@@ -26,10 +26,10 @@ MODEL="$dir/LFM3-VL-2B-QAD-Q4_0.gguf"
 xellm chat "$MODEL"
 ```
 
-Here’s a short session with LFM3-VL-2B using a piped prompt.
+Chat caches reusable prompt prefixes on disk by default. Here’s a short session with LFM3-VL-2B using a piped prompt.
 
 ```console
-$ echo 'Write a haiku about running a language model offline. Give only the poem.' | xellm chat "$MODEL" --no-think --temp 0 --no-kv-cache
+$ echo 'Write a haiku about running a language model offline. Give only the poem.' | xellm chat "$MODEL" --no-think --temp 0
 No internet, no wait,
 tokens glide in quiet bits,
 model runs dark and fast.
@@ -37,9 +37,11 @@ model runs dark and fast.
 
 ## Supported models
 
-| Family | Image input | Speculative decoding |
+**Every supported model can use n-gram drafting for text generation in `chat` and `run`.** It needs no extra weights. The last column lists the additional predictors available with particular models.
+
+| Family | Image input | Additional predictor |
 |---|---|---|
-| LiquidAI LFM2 / LFM3 | LFM3-VL with matching projector | Prompt lookup |
+| LiquidAI LFM2 / LFM3 | LFM3-VL with matching projector | — |
 | Qwen3.5 dense, up to 64 layers | With a compatible vision projector | Embedded NextN when available |
 | LightOnOCR-3-4B | Page images | — |
 | Ternary Bonsai 2.5 27B | — | Embedded NextN |
@@ -47,7 +49,18 @@ model runs dark and fast.
 | Inkling-2 Mini | — | DSpark drafter |
 | Qwen4-35B-A3B | — | Embedded NextN |
 
-Speculative decoding lets a smaller predictor or a repeated part of the prompt propose several tokens for the main model to verify together. The available methods depend on the weights and any companion files.
+### Speculative decoding
+
+A drafter proposes several tokens for the main model to verify in one pass. **N-gram lookup** finds an earlier occurrence of the most recent sequence of tokens and proposes what followed it. It can reuse text from the prompt or from the answer so far. For example, when a function call repeats, the previous call’s arguments become candidates for verification.
+
+```sh
+xellm chat "$MODEL" --ngram                 # Use token history alone
+xellm chat "$MODEL" --spec --display-spec   # Combine available methods and highlight accepted tokens
+```
+
+Drafting is opt-in. In `chat` and `run`, `--spec` enables n-gram lookup alongside a compatible DSpark drafter or multi-token prediction (MTP) head. **Lookup gets the first try.** If it finds no match, the runner tries the enabled predictors in order, DSpark then MTP. The first method to propose tokens supplies that step’s draft. If none does, the model generates one token normally.
+
+Use `--ngram --mtp` or `--ngram --dspark` to choose the combination explicitly. In chat, `/ngram`, `/mtp` and `/dspark` toggle individual methods during a session. N-gram lookup is specific to `chat` and text `run` requests. The HTTP server supports DSpark or MTP, and the dedicated OCR command uses its own generation path.
 
 <details>
 <summary>Supported GGUF tensor types</summary>
@@ -58,7 +71,72 @@ Speculative decoding lets a smaller predictor or a repeated part of the prompt p
 
 ## Benchmarks
 
-Updated comparisons with llama.cpp on the Core Ultra 7 255H and Arc 140T are pending. [Historical measurements](docs/bench/) include the revision and hardware context where available. To measure prompt processing and token generation on your own machine, run the benchmark with a warm page cache.
+These **historical runs** use the former project name, `lfmolith`. Each row links to its recorded generation rate in tokens per second. The models, output lengths and revisions differ across rows. Updated comparisons on the Core Ultra 7 255H and Arc 140T are pending.
+
+| Model | Weights | Output tokens | Standard (tok/s) | With predictor (tok/s) |
+|---|---|---:|---:|---:|
+| LFM3-1.7B | QAD-Q4_0 | 1,024 | [79.93](docs/bench/20261120_0026_tg1024_summary_lfmolith_c3193e0.csv) | — |
+| Qwen3.5-9B | Q4_0 | 1,024 | [17.80](docs/bench/20261120_0026_tg1024_summary_lfmolith_c3193e0.csv) | [21.67 MTP](docs/bench/20261120_0026_tg1024_summary_lfmolith-mtp_c3193e0.csv) |
+| Gemma-4-12B | QAT UD-Q4_K_XL | 1,024 | — | [23.84 MTP](docs/bench/20261123_1340_tg1024_summary_lfmolith-mtp_0c54e14.csv) |
+| Bonsai-2.5-27B | PTQ1_0 | 1,024 | — | [24.73 MTP](docs/bench/20261128_2145_tg1024_summary_lfmolith-mtp_ee4ea33.csv) |
+| Inkling-2 Mini | UD-Q4_K_XL | 256 | [14.29](docs/bench/20261202_0241_tg256_summary_lfmolith_7749f94.csv) | [7.74 DSpark](docs/bench/20261202_0241_tg256_summary_lfmolith-dspark_7749f94.csv) |
+| Qwen4-35B-A3B | UD-IQ4_XS | 256 | [23.09](docs/bench/20261208_0028_tg256_summary_lfmolith_9ca8639.csv) | [22.71 MTP](docs/bench/20261208_0028_tg256_summary_lfmolith-mtp_9ca8639.csv) |
+
+Paired results use the same engine revision. A dash means no matching measurement is shown. Drafting helped Qwen3.5 on this workload, while Inkling-2 Mini and Qwen4 were faster with standard decoding.
+
+### Generation speed over time
+
+<details open>
+<summary><strong>LFM3-1.7B</strong> · Standard decoding against llama.cpp Vulkan and SYCL</summary>
+
+![LFM3 generation rates over 1,024 tokens for lfmolith, Vulkan and SYCL](docs/bench/20261120_0026_tg1024_compare_LFM3-1.7B_Q4_0_lfmolith-c3193e0_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
+
+</details>
+
+<details>
+<summary><strong>Qwen3.5-9B</strong> · MTP across three backends</summary>
+
+![Qwen3.5 generation with MTP over 1,024 tokens](docs/bench/20261120_0026_tg1024_compare_Qwen3.5-9B-Q4_0_lfmolith-mtp-c3193e0_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+
+</details>
+
+<details>
+<summary><strong>Gemma-4-12B</strong> · Assistant drafting across three backends</summary>
+
+![Gemma-4 generation with an assistant model over 1,024 tokens](docs/bench/20261123_1340_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-0c54e14_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+
+</details>
+
+<details>
+<summary><strong>Bonsai-2.5-27B</strong> · Embedded NextN</summary>
+
+![Bonsai generation with NextN over 1,024 tokens](docs/bench/20261128_2145_tg1024_compare_Bonsai-2.5-27B_lfmolith-mtp-ee4ea33.png)
+
+[Prompt processing by input length](docs/bench/20261128_2145_pp_compare_Bonsai-2.5-27B_lfmolith-ee4ea33.png)
+
+</details>
+
+<details>
+<summary><strong>Inkling-2 Mini</strong> · Standard decoding and DSpark</summary>
+
+![Inkling-2 Mini with and without DSpark over 256 tokens](docs/bench/inkling2_mini_q4kxl_compare_tg_dspark.png)
+
+[Prompt processing by input length](docs/bench/inkling2_mini_q4kxl_compare_pp.png)
+
+</details>
+
+<details>
+<summary><strong>Qwen4-35B-A3B</strong> · Standard decoding and MTP</summary>
+
+![Qwen4 with and without MTP over 256 tokens](docs/bench/qwen4_35b_a3b_compare_tg_mtp.png)
+
+[Prompt processing by input length](docs/bench/qwen4_35b_a3b_compare_pp.png)
+
+</details>
+
+[Compare prompt processing for LFM3, Qwen3.5 and Gemma-4](docs/bench/20261119_1923_pp_compare_lfmolith-2b2a473_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png) · [All plots and CSVs](docs/bench/)
+
+To measure prompt processing and standard generation on your machine, run three repetitions and report the median.
 
 ```sh
 flock /tmp/xellm-bench.lock xellm bench "$MODEL" --pp 512 --tg 128 --reps 3

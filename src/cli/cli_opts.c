@@ -465,8 +465,8 @@ static const cli_opt_def g_cli_opts[] = {
     { "act-f32",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_ENGINE, SEC_ENGINE, offsetof(xellm_cli_opts, act_f32), 0, NULL, "Use GPU XMX F32 (split-FP16) activations (default: --no-act-f32)" },
 
     /* Speculative Decoding Options */
-    { "spec",             NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_SPEC, NULL, "Enable all speculative decoding (dspark -> mtp -> ngram)" },
-    { "ngram",            NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram), 0, NULL, "Enable prompt-lookup n-gram speculative decoding (default: --no-ngram)" },
+    { "spec",             NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_SPEC, NULL, "Enable available speculative decoding methods" },
+    { "ngram",            NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram), 0, NULL, "Try token-history lookup before DSpark or MTP on any model (default: off)" },
     { "ngram-n",          NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram_n), 0, "INT", "N-gram length for prompt-lookup matching (default: max(4, 2*spec-draft))" },
     { "ngram-draft",      NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram_draft), 0, "INT", "Max prompt-lookup draft tokens per step (default: max(4, 3*spec-draft/2))" },
     { "mtp",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP, NULL, "Enable Multi-Token Prediction speculative decoding (default: --no-mtp)" },

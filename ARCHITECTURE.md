@@ -58,7 +58,7 @@ The Makefile tracks header dependencies with compiler-generated dependency files
                          │
                          ▼
          xellm_gen_runner (core/gen_stream.c)
-         • DSpark -> MTP -> n-gram draft, verify & rollback
+         • n-gram -> DSpark -> MTP, verify & rollback
          • emits tagged-union ADT: xellm_gen_ev (TOKEN / SPEC_ACCEPT / STOP)
                          │
                          ▼
@@ -70,6 +70,8 @@ The Makefile tracks header dependencies with compiler-generated dependency files
     ui/streamer.c                serve/serve.c
     (Markdown or raw)            (JSON or OpenAI SSE)
 ```
+
+The runner takes the first nonempty draft from the enabled methods. Text generation in `run` and `chat` supports n-gram lookup for every architecture. The server configures one learned drafter and leaves lookup disabled.
 
 The chat worker handles tool calls separately in `chat_tools.c` and publishes UI events via `chat_events.c`. The `run` and `debug tps` commands consume generation events directly. The `bench` command times forward calls on synthetic token IDs.
 
