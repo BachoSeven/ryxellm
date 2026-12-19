@@ -51,6 +51,10 @@ typedef struct {
 
 /* Returns 0 on success; on failure fills err and returns nonzero. */
 int  gguf_open(gguf_file *g, const char *path, char *err, size_t errcap);
+/* Opens available metadata from ordered shard prefixes. All tensor data pointers
+ * are NULL. Bounds are checked against full_sizes, one declared size per path. */
+int gguf_open_prefixes(gguf_file *g, const char *const *paths, const uint64_t *full_sizes,
+                       int count, char *err, size_t errcap);
 void gguf_close(gguf_file *g);
 
 const gguf_kv *gguf_find_kv(const gguf_file *g, const char *key);

@@ -59,7 +59,9 @@ static size_t type_bytes(int t) {
 size_t gguf_row_bytes(int t, int64_t n) {
     int b = gguf_type_block(t);
     if (!b || n < 0 || n % b) return 0;
-    return (size_t)(n / b) * type_bytes(t);
+    size_t bytes = type_bytes(t);
+    if ((uint64_t)(n / b) > SIZE_MAX / bytes) return 0;
+    return (size_t)(n / b) * bytes;
 }
 const char *gguf_type_name(int t) {
     switch (t) {
@@ -95,7 +97,7 @@ void gguf_close(gguf_file *g) {
 /* reads a length-prefixed string, returns pointer into the map */
 static const char *rd_str(gguf_cursor *c, uint32_t *len) {
     uint64_t n = rd64(c);
-    if (!need(c, n)) { *len = 0; return NULL; }
+    if (!need(c, n) || n > UINT32_MAX) { *len = 0; return NULL; }
     const char *s = (const char *)c->p; c->p += n; *len = (uint32_t)n;
     return s;
 }
@@ -126,16 +128,34 @@ static int parse_split_path(const char *path, size_t *prefix_len, int *shard_no,
     return 1;
 }
 
-static int mmap_shard(const char *path, gguf_shard *sh, char *err, size_t errcap) {
+/* Preflight reads bounded metadata even when a resumed file holds more bytes. */
+enum {
+    PREFIX_MAX_BYTES = 32 * 1024 * 1024,
+    PREFIX_MAX_ENTRIES = 65536,
+    PREFIX_MAX_SHARDS = 128,
+};
+
+static int mmap_shard(const char *path, gguf_shard *sh, uint64_t full_size,
+                      char *err, size_t errcap) {
     sh->map = NULL; sh->size = 0; sh->fd = -1; sh->data_off = 0;
-    sh->fd = open(path, O_RDONLY);
+    sh->fd = open(path, O_RDONLY | (full_size ? O_NONBLOCK : 0));
     if (sh->fd < 0) { snprintf(err, errcap, "open %s failed", path); return 1; }
     struct stat st;
-    if (fstat(sh->fd, &st) || st.st_size < 24) {
+    if (fstat(sh->fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 24) {
         snprintf(err, errcap, "file %s too small or unreadable", path);
         return 1;
     }
-    sh->size = (size_t)st.st_size;
+    uint64_t size = (uint64_t)st.st_size;
+    if (full_size && size > full_size) {
+        snprintf(err, errcap, "prefix %s exceeds declared shard size", path);
+        return 1;
+    }
+    if (full_size && size > PREFIX_MAX_BYTES) size = PREFIX_MAX_BYTES;
+    if (size > PTRDIFF_MAX) {
+        snprintf(err, errcap, "file %s too large to map", path);
+        return 1;
+    }
+    sh->size = (size_t)size;
     void *m = mmap(NULL, sh->size, PROT_READ, MAP_PRIVATE, sh->fd, 0);
     if (m == MAP_FAILED) {
         sh->size = 0;
@@ -148,7 +168,7 @@ static int mmap_shard(const char *path, gguf_shard *sh, char *err, size_t errcap
 
 static int parse_tensors_section(gguf_cursor *c, gguf_tensor *tensors, uint64_t n_tensors,
                                  const gguf_shard *sh, uint16_t shard_idx,
-                                 uint32_t alignment, size_t *out_data_off,
+                                 uint32_t alignment, uint64_t full_size, size_t *out_data_off,
                                  char *err, size_t errcap) {
     for (uint64_t i = 0; i < n_tensors; i++) {
         gguf_tensor *t = &tensors[i];
@@ -176,7 +196,8 @@ static int parse_tensors_section(gguf_cursor *c, gguf_tensor *tensors, uint64_t 
     }
     size_t hdr = (size_t)(c->p - sh->map);
     size_t data_off = (hdr + alignment - 1) / alignment * alignment;
-    if (data_off > sh->size) { snprintf(err, errcap, "data section beyond EOF"); return 1; }
+    uint64_t size = full_size ? full_size : sh->size;
+    if (data_off > size) { snprintf(err, errcap, "data section beyond EOF"); return 1; }
     *out_data_off = data_off;
 
     for (uint64_t i = 0; i < n_tensors; i++) {
@@ -187,31 +208,61 @@ static int parse_tensors_section(gguf_cursor *c, gguf_tensor *tensors, uint64_t 
                      t->name, t->type, (long long)t->ne[0]);
             return 1;
         }
-        unsigned __int128 total = (unsigned __int128)rb * (unsigned __int128)t->ne[1];
-        total *= (unsigned __int128)t->ne[2];
-        if (total > sh->size) { snprintf(err, errcap, "tensor %s larger than file", t->name); return 1; }
-        total *= (unsigned __int128)t->ne[3];
-        if (total > sh->size) { snprintf(err, errcap, "tensor %s larger than file", t->name); return 1; }
-        t->nbytes = (size_t)total;
+        uint64_t bytes = rb;
+        for (uint32_t d = 1; d < (uint32_t)t->n_dims; d++) {
+            if (bytes > size / (uint64_t)t->ne[d]) {
+                bytes = 0;
+                break;
+            }
+            bytes *= (uint64_t)t->ne[d];
+        }
+        if (!bytes || bytes > size || bytes > SIZE_MAX) {
+            snprintf(err, errcap, "tensor %s larger than file", t->name);
+            return 1;
+        }
+        t->nbytes = (size_t)bytes;
         if (t->offset % alignment) { snprintf(err, errcap, "tensor %s misaligned", t->name); return 1; }
-        if (t->offset > sh->size - data_off || t->nbytes > sh->size - data_off - t->offset) {
+        if (t->offset > size - data_off || bytes > size - data_off - t->offset) {
             snprintf(err, errcap, "tensor %s extends past EOF", t->name);
             return 1;
         }
-        t->data = sh->map + data_off + t->offset;
+        t->data = full_size ? NULL : sh->map + data_off + t->offset;
     }
     return 0;
 }
 
-int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
+static int valid_split_metadata(const gguf_kv *kv, int count, int index) {
+    uint64_t expected, value = 0;
+    if (kv->key_len == 11 && !memcmp(kv->key, "split.count", 11))
+        expected = (uint64_t)count;
+    else if (kv->key_len == 8 && !memcmp(kv->key, "split.no", 8))
+        expected = (uint64_t)index;
+    else
+        return 1;
+
+    /* GGUF v3 uses U16 for split fields. Accept older integer encodings too. */
+    switch (kv->type) {
+    case GV_U16: case GV_U32: case GV_I32: case GV_U64: case GV_I64:
+        memcpy(&value, kv->val, (size_t)scalar_size(kv->type));
+        return value == expected;
+    default:
+        return 0;
+    }
+}
+
+static int open_shards(gguf_file *g, const char *path, const char *const *paths,
+                       const uint64_t *full_sizes, int split_cnt, char *err, size_t errcap) {
     memset(g, 0, sizeof *g); g->fd = -1;
 
     size_t prefix_len = 0;
-    int split_no = 1, split_cnt = 1;
-    int is_split_name = parse_split_path(path, &prefix_len, &split_no, &split_cnt);
+    int split_no = 1;
+    int is_split_name = path && parse_split_path(path, &prefix_len, &split_no, &split_cnt);
+    if (paths && (split_cnt < 1 || split_cnt > PREFIX_MAX_SHARDS))
+        FAIL("invalid prefix shard count %d", split_cnt);
 
     char *shard_path = NULL;
-    const char *path0 = path;
+    const char *path0 = paths ? paths[0] : path;
+    uint64_t full_size = full_sizes ? full_sizes[0] : 0;
     if (is_split_name && split_cnt > 1) {
         shard_path = malloc(prefix_len + 32);
         if (!shard_path) FAIL("out of memory");
@@ -225,7 +276,8 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
     for (int i = 0; i < split_cnt; i++) g->shards[i].fd = -1;
     g->n_shards = split_cnt;
 
-    if (mmap_shard(path0, &g->shards[0], err, errcap) != 0) {
+    if (paths && (!path0 || full_size < 24)) FAIL("invalid prefix specification for shard 1");
+    if (mmap_shard(path0, &g->shards[0], full_size, err, errcap) != 0) {
         free(shard_path); gguf_close(g); return 1;
     }
     g->map = g->shards[0].map;
@@ -240,7 +292,8 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
     g->n_tensors = rd64(&c);
     g->n_kv = rd64(&c);
     /* each kv needs >= 12 bytes, each tensor >= 24 */
-    if (g->n_kv > g->shards[0].size / 12 || g->n_tensors > g->shards[0].size / 24) {
+    if (g->n_kv > g->shards[0].size / 12 || g->n_tensors > g->shards[0].size / 24 ||
+        (paths && (g->n_kv > PREFIX_MAX_ENTRIES || g->n_tensors > PREFIX_MAX_ENTRIES))) {
         free(shard_path); FAIL("implausible counts");
     }
 
@@ -271,6 +324,8 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
             skip_value(&c, kv->type);
         }
         if (c.bad) { free(shard_path); FAIL("truncated metadata value at kv %llu", (unsigned long long)i); }
+        if (paths && !valid_split_metadata(kv, split_cnt, 0))
+            FAIL("split metadata differs from supplied shard list in shard 1");
     }
     const gguf_kv *al = gguf_find_kv(g, "general.alignment");
     if (al && al->type == GV_U32) {
@@ -281,13 +336,13 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
     }
 
     if (parse_tensors_section(&c, g->tensors, g->n_tensors, &g->shards[0], 0,
-                              g->alignment, &g->shards[0].data_off, err, errcap) != 0) {
+                              g->alignment, full_size, &g->shards[0].data_off, err, errcap) != 0) {
         free(shard_path); gguf_close(g); return 1;
     }
     g->data_off = g->shards[0].data_off;
 
     uint32_t meta_split_cnt = 0;
-    if (gguf_get_u32(g, "split.count", &meta_split_cnt) && meta_split_cnt > 1) {
+    if (!paths && gguf_get_u32(g, "split.count", &meta_split_cnt) && meta_split_cnt > 1) {
         if (!is_split_name || split_cnt <= 1) {
             free(shard_path);
             FAIL("split GGUF (split.count=%u) requires -IIIII-of-NNNNN.gguf filename", meta_split_cnt);
@@ -299,10 +354,18 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
     }
 
     for (int s = 1; s < split_cnt; s++) {
-        snprintf(shard_path, prefix_len + 32, "%.*s-%05d-of-%05d.gguf",
-                 (int)prefix_len, path, s + 1, split_cnt);
+        const char *current_path = shard_path;
+        full_size = full_sizes ? full_sizes[s] : 0;
+        if (paths) {
+            current_path = paths[s];
+            if (!current_path || full_size < 24)
+                FAIL("invalid prefix specification for shard %d", s + 1);
+        } else {
+            snprintf(shard_path, prefix_len + 32, "%.*s-%05d-of-%05d.gguf",
+                     (int)prefix_len, path, s + 1, split_cnt);
+        }
         gguf_shard *sh = &g->shards[s];
-        if (mmap_shard(shard_path, sh, err, errcap) != 0) {
+        if (mmap_shard(current_path, sh, full_size, err, errcap) != 0) {
             free(shard_path); gguf_close(g); return 1;
         }
         gguf_cursor sc = { sh->map, sh->map + sh->size, 0 };
@@ -312,7 +375,9 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
         if (s_ver != 3) { free(shard_path); FAIL("unsupported GGUF version %u in shard %d", s_ver, s + 1); }
         uint64_t s_nt = rd64(&sc);
         uint64_t s_nkv = rd64(&sc);
-        if (s_nkv > sh->size / 12 || s_nt > sh->size / 24) {
+        if (s_nkv > sh->size / 12 || s_nt > sh->size / 24 ||
+            s_nt > SIZE_MAX / sizeof(gguf_tensor) - g->n_tensors ||
+            (paths && (s_nkv > PREFIX_MAX_ENTRIES || s_nt > PREFIX_MAX_ENTRIES - g->n_tensors))) {
             free(shard_path); FAIL("implausible counts in shard %d", s + 1);
         }
         uint32_t s_align = 32;
@@ -320,6 +385,7 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
             uint32_t kl = 0;
             const char *k = rd_str(&sc, &kl);
             int vt = (int)rd32(&sc);
+            const uint8_t *val = sc.p;
             if (sc.bad || !k) { free(shard_path); FAIL("truncated metadata in shard %d", s + 1); }
             if (vt == GV_ARR) {
                 int at = (int)rd32(&sc);
@@ -346,26 +412,42 @@ int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
                 }
             }
             if (sc.bad) { free(shard_path); FAIL("truncated metadata value in shard %d", s + 1); }
+            gguf_kv kv = { .key = k, .key_len = kl, .type = vt, .val = val };
+            if (paths && !valid_split_metadata(&kv, split_cnt, s))
+                FAIL("split metadata differs from supplied shard list in shard %d", s + 1);
         }
         if (s_nt > 0) {
             gguf_tensor *grown = realloc(g->tensors, (g->n_tensors + s_nt) * sizeof(gguf_tensor));
             if (!grown) { free(shard_path); FAIL("out of memory"); }
             g->tensors = grown;
             if (parse_tensors_section(&sc, g->tensors + g->n_tensors, s_nt, sh, (uint16_t)s,
-                                      s_align, &sh->data_off, err, errcap) != 0) {
+                                      s_align, full_size, &sh->data_off, err, errcap) != 0) {
                 free(shard_path); gguf_close(g); return 1;
             }
             g->n_tensors += s_nt;
         } else {
             size_t hdr = (size_t)(sc.p - sh->map);
             sh->data_off = (hdr + s_align - 1) / s_align * s_align;
-            if (sh->data_off > sh->size) { free(shard_path); FAIL("data section beyond EOF in shard %d", s + 1); }
+            if (sh->data_off > (full_size ? full_size : sh->size)) { free(shard_path); FAIL("data section beyond EOF in shard %d", s + 1); }
         }
         g->size += sh->size;
     }
 
     free(shard_path);
     return 0;
+}
+
+int gguf_open(gguf_file *g, const char *path, char *err, size_t errcap) {
+    return open_shards(g, path, NULL, NULL, 1, err, errcap);
+}
+
+int gguf_open_prefixes(gguf_file *g, const char *const *paths, const uint64_t *full_sizes,
+                       int count, char *err, size_t errcap) {
+    if (!paths || !full_sizes) {
+        memset(g, 0, sizeof *g); g->fd = -1;
+        FAIL("missing GGUF prefix paths or sizes");
+    }
+    return open_shards(g, NULL, paths, full_sizes, count, err, errcap);
 }
 
 const gguf_kv *gguf_find_kv(const gguf_file *g, const char *key) {
