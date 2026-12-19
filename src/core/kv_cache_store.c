@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define XELLM_KV_INDEX_VERSION 4u
 #define XELLM_KV_INDEX_MAGIC 0x31584449564B4558ull /* "XEKVIDX1" */
 
 typedef struct {
@@ -21,6 +22,7 @@ typedef struct {
     uint32_t entry_count;
     uint64_t total_bytes;
     uint64_t kv_code_hash;
+    uint64_t max_bytes;
 } xellm_kv_index_header;
 
 static int mkdir_recursive(const char *path) {
@@ -162,19 +164,20 @@ static void purge_stale_nodes_unlocked(const xellm_kv_cache *cache) {
 
 int xellm_kv_manifest_load(const xellm_kv_cache *cache, xellm_kv_manifest *manifest) {
     memset(manifest, 0, sizeof(*manifest));
+    manifest->max_bytes = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
     FILE *fp = fopen(cache->index_path, "rb");
-    if (!fp) return 0; /* empty manifest on first run */
+    if (!fp) return errno == ENOENT ? 0 : -1;
     xellm_kv_index_header hdr;
     int valid = (fread(&hdr, sizeof(hdr), 1, fp) == 1 &&
                  hdr.magic == XELLM_KV_INDEX_MAGIC &&
-                 hdr.version == XELLM_KV_CACHE_VERSION &&
-                 hdr.kv_code_hash == xellm_kv_cache_code_hash());
-    if (!valid) {
+                 hdr.version == XELLM_KV_INDEX_VERSION);
+    /* A code change invalidates node data, but the directory budget is independent. */
+    if (valid && hdr.max_bytes) manifest->max_bytes = hdr.max_bytes;
+    if (!valid || hdr.kv_code_hash != xellm_kv_cache_code_hash()) {
         fclose(fp);
         /* Auto-invalidate stale cache from an older version or modified KV/TQ4 code. */
         purge_stale_nodes_unlocked(cache);
-        xellm_kv_manifest_save(cache, manifest);
-        return 0;
+        return xellm_kv_manifest_save(cache, manifest);
     }
     if (hdr.entry_count > 0) {
         manifest->entries = malloc((size_t)hdr.entry_count * sizeof(xellm_kv_index_entry));
@@ -202,17 +205,17 @@ int xellm_kv_manifest_save(const xellm_kv_cache *cache, const xellm_kv_manifest 
     if (!fp) return -1;
     xellm_kv_index_header hdr = {
         .magic = XELLM_KV_INDEX_MAGIC,
-        .version = XELLM_KV_CACHE_VERSION,
+        .version = XELLM_KV_INDEX_VERSION,
         .entry_count = manifest->count,
         .total_bytes = manifest->total_bytes,
-        .kv_code_hash = xellm_kv_cache_code_hash()
+        .kv_code_hash = xellm_kv_cache_code_hash(),
+        .max_bytes = manifest->max_bytes
     };
     int ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
     if (ok && manifest->count > 0) {
         ok = (fwrite(manifest->entries, sizeof(xellm_kv_index_entry), manifest->count, fp) == manifest->count);
     }
-    if (ok) ok = (fflush(fp) == 0);
-    fclose(fp);
+    if (fclose(fp) != 0) ok = 0;
     if (!ok || rename(tmp_path, cache->index_path) != 0) {
         unlink(tmp_path);
         return -1;
@@ -257,17 +260,47 @@ static xellm_kv_cache *kv_cache_open_dir_only(const char *dir_override) {
     return cache;
 }
 
-xellm_kv_cache *xellm_kv_cache_open(const xellm_model *model, xellm_kv_fmt kv_format,
-                                uint32_t precision_flags,
-                                const char *dir_override, uint64_t max_bytes) {
-    if (!model || max_bytes == 0) return NULL;
+static int cache_budget(xellm_kv_cache *cache, uint64_t *bytes) {
+    int fd = xellm_kv_store_lock(cache);
+    if (fd < 0) return -1;
+    xellm_kv_manifest manifest;
+    int rc = xellm_kv_manifest_load(cache, &manifest);
+    if (rc == 0) {
+        if (*bytes && *bytes != manifest.max_bytes) {
+            manifest.max_bytes = *bytes;
+            rc = xellm_kv_manifest_save(cache, &manifest);
+        }
+        *bytes = manifest.max_bytes;
+        xellm_kv_manifest_free(&manifest);
+    }
+    xellm_kv_store_unlock(fd);
+    return rc;
+}
+
+int xellm_kv_cache_budget(const char *dir_override, uint64_t *bytes) {
+    if (!bytes) return -1;
+    xellm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
+    if (!cache) return -1;
+    int rc;
+    if (*bytes && mkdir_recursive(cache->root_dir) != 0) rc = -1;
+    else if (!*bytes && access(cache->root_dir, F_OK) != 0 && errno == ENOENT) {
+        *bytes = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
+        rc = 0;
+    } else rc = cache_budget(cache, bytes);
+    xellm_kv_cache_close(cache);
+    return rc;
+}
+
+static xellm_kv_cache *open_cache(const xellm_model *model, xellm_kv_fmt kv_format,
+                                  uint32_t precision_flags, const char *dir_override, uint64_t max_bytes) {
+    if (!model) return NULL;
     xellm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
     if (!cache) return NULL;
-    if (mkdir_recursive(cache->nodes_dir) != 0) {
+    if (mkdir_recursive(cache->nodes_dir) != 0 ||
+        (max_bytes && cache_budget(cache, &max_bytes) != 0)) {
         xellm_kv_cache_close(cache);
         return NULL;
     }
-    cache->max_bytes = max_bytes;
     uint64_t fp = xellm_kv_cache_model_fingerprint(model);
     if (precision_flags != 0u) {
         fp = xellm_kv_hash_mix(fp, &precision_flags, sizeof(precision_flags));
@@ -276,6 +309,19 @@ xellm_kv_cache *xellm_kv_cache_open(const xellm_model *model, xellm_kv_fmt kv_fo
     cache->kv_format = kv_format;
     extract_model_name(model, cache->model_name, sizeof(cache->model_name));
     return cache;
+}
+
+xellm_kv_cache *xellm_kv_cache_open(const xellm_model *model, xellm_kv_fmt kv_format,
+                                    uint32_t precision_flags, const char *dir_override, uint64_t max_bytes) {
+    return max_bytes ? open_cache(model, kv_format, precision_flags, dir_override, max_bytes) : NULL;
+}
+
+xellm_kv_cache *xellm_kv_cache_open_configured(const xellm_model *model, xellm_kv_fmt kv_format,
+                                              uint32_t precision_flags, const char *dir_override,
+                                              const char *size) {
+    uint64_t bytes = 0;
+    if (size && (xellm_kv_cache_parse_size(size, &bytes) != 0 || !bytes)) return NULL;
+    return open_cache(model, kv_format, precision_flags, dir_override, bytes);
 }
 
 void xellm_kv_cache_close(xellm_kv_cache *cache) {
@@ -329,6 +375,14 @@ int xellm_kv_cache_clear(const char *dir_override, uint32_t *removed_nodes_out,
     }
     int lock_fd = xellm_kv_store_lock(cache);
     if (lock_fd < 0) { xellm_kv_cache_close(cache); return -1; }
+    xellm_kv_manifest manifest;
+    if (xellm_kv_manifest_load(cache, &manifest) != 0) {
+        xellm_kv_store_unlock(lock_fd);
+        xellm_kv_cache_close(cache);
+        return -1;
+    }
+    xellm_kv_manifest empty = { .max_bytes = manifest.max_bytes };
+    xellm_kv_manifest_free(&manifest);
     uint32_t removed = 0;
     uint64_t freed = 0;
     DIR *dp = opendir(cache->nodes_dir);
@@ -345,8 +399,6 @@ int xellm_kv_cache_clear(const char *dir_override, uint32_t *removed_nodes_out,
         }
         closedir(dp);
     }
-    xellm_kv_manifest empty;
-    memset(&empty, 0, sizeof(empty));
     int rc = xellm_kv_manifest_save(cache, &empty);
     xellm_kv_store_unlock(lock_fd);
     xellm_kv_cache_close(cache);

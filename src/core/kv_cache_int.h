@@ -10,7 +10,6 @@ struct xellm_kv_cache {
     char *nodes_dir;
     char *index_path;
     char *lock_path;
-    uint64_t max_bytes;
     uint64_t model_fingerprint;
     xellm_kv_fmt kv_format;
     char model_name[64];
@@ -23,6 +22,7 @@ typedef struct {
     uint32_t count;
     uint32_t capacity;
     uint64_t total_bytes;
+    uint64_t max_bytes;
 } xellm_kv_manifest;
 
 static inline uint64_t xellm_kv_hash_mix(uint64_t hash, const void *data, size_t len) {

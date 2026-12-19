@@ -1,18 +1,15 @@
 # xellm
 
-**Run language and vision models on your Linux laptop.** Chat in the terminal, ask questions about an image, or turn a scanned document into Markdown. Once the model is downloaded, you can work offline.
+> [!NOTE]
+> I vibe-coded this project over several months. It now has an extensive suite of numerical tests that compare the engine’s output against reference implementations. Expect some rough edges and the occasional bug.
+>
+> Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith), I started from scratch with LiquidAI’s LFM3 on my Intel Core Ultra 7 255H laptop with Arc 140T graphics. I wanted to see how far I could push a custom C and Intel Level Zero engine, and how well coding models could build an iGPU inference engine from the ground up. The project diverged from Xenolith early on and grew beyond LFM3, so I renamed it from `lfmolith` to `xellm`.
 
-xellm runs on modern x86-64 CPUs and can use an Intel integrated GPU to read prompts and process images. It supports LiquidAI LFM2 and LFM3, dense Qwen3.5 and Gemma-4, LightOnOCR, Ternary Bonsai, Inkling-2 Mini and Qwen4.
+**xellm** is a standalone C inference engine for Intel Arc integrated GPUs and modern x86-64 Linux laptops. It runs quantized GGUF models directly, using the CPU for token generation and optionally the GPU for prompt processing and image encoding.
+
+The same binary provides streaming terminal chat, workspace file tools with edit approval, image input, document OCR and an OpenAI-compatible server. Supported families include LiquidAI LFM2 and LFM3, dense Qwen3.5 and Gemma-4, LightOnOCR, Ternary Bonsai, Inkling-2 Mini and Qwen4.
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Local server](#local-server) · [Memory and caching](#memory-and-caching) · [Speculative decoding](#speculative-decoding)
-
-## What you can do
-
-- **Explore a conversation.** Read streaming Markdown, collapse reasoning, undo a turn or follow a different branch.
-- **Work with local files.** Ask the model to search your project and review a diff before you approve any edits.
-- **Read images and documents.** Paste an image from the clipboard or extract text, layout and figures from a page with LightOnOCR.
-- **Connect other apps.** Point an OpenAI-compatible client at a server running on your machine.
-- **Keep longer conversations going.** Reuse earlier prompts across sessions and optionally compress the model’s working memory with TurboQuant.
 
 ## Quick start
 
@@ -45,14 +42,14 @@ model runs dark and fast.
 
 ### Working in the terminal
 
-Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave. With conversation memory enabled, `/tree` shows the branches you have explored.
+Chat streams Markdown, supports collapsible reasoning, and reuses prompt prefixes across sessions. Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave.
 
 ```sh
-xellm chat "$MODEL" --tools read,memtree
+xellm chat "$MODEL" --tools read
 xellm chat "$MODEL" --tools read,write
 ```
 
-The first command lets the model read files and navigate conversation history. The second lets it propose file changes. Preview pending changes with `/diff`, apply them with `/approve`, or drop them with `/discard`.
+Read tools let the model search the workspace and inspect files. With write tools enabled, edits stay pending until you review them. Use `/diff` to preview changes, `/approve` to apply them, or `/discard` to drop them.
 
 ### Images and scanned pages
 
@@ -69,13 +66,19 @@ For optical character recognition (OCR), use LightOnOCR with its own projector i
 xellm ocr models/prithivmlmods-lightonocr-3-4b-gguf/LightOnOCR-3-4B.Q8_0.gguf --image page.png > page.md
 ```
 
+The script [`tools/refine_ocr_layout.py`](tools/refine_ocr_layout.py) uses the original page and OCR Markdown to adjust bounding boxes without running the model again. The `edges` and `layout` methods are still a work in progress. To compare the original boxes with the adjusted ones side by side, run the script with a new output directory.
+
+```sh
+uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir page-refined
+```
+
 ## Benchmarks
 
-The table shows how quickly each model generated text. **Standard** uses one token per step. **With predictor** uses multi-token prediction (MTP) or a DSpark companion to propose several tokens at once.
+The table shows how quickly each model generated text. **Standard** uses one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once.
 
 These **historical runs** use the former project name, `lfmolith`. Each speed links to the recorded data. The models, output lengths and revisions differ across rows. Updated comparisons on the Core Ultra 7 255H and Arc 140T are pending.
 
-| Model | Weights | Output tokens | Standard (tok/s) | With predictor (tok/s) |
+| Model | Weights | Output tokens | Standard (tok/s) | With speculation (tok/s) |
 |---|---|---:|---:|---:|
 | LFM3-1.7B | QAD-Q4_0 | 1,024 | [79.93](docs/bench/20261120_0026_tg1024_summary_lfmolith_c3193e0.csv) | — |
 | Qwen3.5-9B | Q4_0 | 1,024 | [17.80](docs/bench/20261120_0026_tg1024_summary_lfmolith_c3193e0.csv) | [21.67 MTP](docs/bench/20261120_0026_tg1024_summary_lfmolith-mtp_c3193e0.csv) |
@@ -103,9 +106,9 @@ Paired results use the same engine revision. A dash means no matching measuremen
 </details>
 
 <details>
-<summary><strong>Gemma-4-12B</strong> · Assistant drafting across three backends</summary>
+<summary><strong>Gemma-4-12B</strong> · MTP across three backends</summary>
 
-![Gemma-4 generation with an assistant model over 1,024 tokens](docs/bench/20261123_1340_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-0c54e14_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+![Gemma-4 generation with MTP over 1,024 tokens](docs/bench/20261123_1340_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-0c54e14_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
 
 </details>
 
@@ -160,15 +163,32 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Memory and caching
 
-**Reuse earlier prompts.** Chat and the server save processed prompt prefixes on disk by default. When the start of a new request matches a saved prefix, xellm can skip that work. Use `xellm cache list` to inspect saved entries and `--kv-cache-max 2G` to set a 2 GiB disk budget. For a single completion, opt in with `xellm run "$MODEL" --kv-cache -p "The capital of Italy is"`.
+### Persistent prompt cache
 
-**Reduce memory use with TurboQuant.** During generation, attention keeps keys and values (KV) for earlier tokens. The optional `--kv-tq4` mode compresses those vectors to 4 bits per value plus a scale. For a 128-element vector, that takes **66 bytes instead of 256 bytes** in the usual 16-bit format. The saving applies to attention data only. Model weights and other session state still take space.
+Chat and the server save processed prompt prefixes on disk by default. When a new request starts with a saved prefix, xellm can skip that work. For single completions, enable caching with `xellm run "$MODEL" --kv-cache -p "The capital of Italy is"`.
+
+```sh
+xellm chat "$MODEL" --kv-cache-max 2G
+xellm cache list
+```
+
+Each cache directory starts with a **1 GiB** budget shared across models. The last positive `--kv-cache-max` value is saved in `index.bin`. In this example, later sessions keep the 2 GiB limit even when you omit the flag. You can also set it with `xellm cache list --kv-cache-max 2G`. A smaller limit takes effect on the next cache write.
+
+Use `--kv-cache-dir` for a separate cache. `xellm cache clear` removes cached prefixes and keeps the budget. To skip the disk cache for one session, use `--no-kv-cache` or `--kv-cache-max 0`.
+
+### TurboQuant
+
+During generation, attention keeps keys and values (KV) for earlier tokens. The optional `--kv-tq4` mode compresses those vectors to 4 bits per value plus a scale. For a 128-element vector, that takes **66 bytes instead of 256 bytes** in the usual 16-bit format. The saving applies to attention data only. Model weights and other session state still take space.
 
 ```sh
 xellm chat "$MODEL" --kv-tq4
 ```
 
 TurboQuant is lossy and can change the answer. Try it when memory limits your context length. Processing a long prompt can take more time with compression enabled.
+
+### Experimental conversation branching
+
+Start `xellm chat "$MODEL" --tools read,memtree` to let the model checkpoint a conversation, revisit an earlier turn and explore another branch. Use `/tree` to inspect the branches. Ordinary chat already supports `/undo` without enabling these tools.
 
 ## Speculative decoding
 
@@ -179,7 +199,7 @@ xellm chat "$MODEL" --ngram                 # Use token history alone
 xellm chat "$MODEL" --spec --display-spec   # Highlight accepted drafts
 ```
 
-Drafting is opt-in. `--spec` combines lookup with an available model-specific predictor. **Lookup gets the first try.** If it finds no match, xellm tries the enabled predictors in order, DSpark then MTP. The first method to propose tokens supplies the draft. If none does, generation advances one token normally.
+Drafting is opt-in. `--spec` combines lookup with an available model-specific drafter. **Lookup gets the first try.** If it finds no match, xellm tries the enabled drafters in order, DSpark then MTP. The first method to propose tokens supplies the draft. If none does, generation advances one token normally.
 
 Use `--ngram --mtp` or `--ngram --dspark` to choose a combination. In chat, `/ngram`, `/mtp` and `/dspark` toggle individual methods. The server supports DSpark or MTP. The dedicated OCR command uses its own generation path.
 
@@ -193,17 +213,17 @@ The model supplies the draft limit unless you set `--mtp-draft` or `--dspark-dra
 
 ### Supported models
 
-The last column lists predictors available in addition to n-gram lookup.
+The last column lists drafters available in addition to n-gram lookup. Gemma-4 uses MTP through a separate assistant GGUF. Place the matching `mtp-*.gguf` beside the model for automatic discovery with `--mtp`, or specify it with `--mtp-path`. NextN models carry their MTP weights in the main GGUF.
 
-| Family | Image input | Additional predictor |
+| Family | Image input | Additional drafter |
 |---|---|---|
 | LiquidAI LFM2 / LFM3 | LFM3-VL with matching projector | — |
-| Qwen3.5 dense, up to 64 layers | With a compatible vision projector | Embedded NextN when available |
+| Qwen3.5 dense, up to 64 layers | With a compatible vision projector | MTP (embedded NextN, when available) |
 | LightOnOCR-3-4B | Page images | — |
-| Ternary Bonsai 2.5 27B | — | Embedded NextN |
-| Gemma-4 dense | — | Companion assistant |
+| Ternary Bonsai 2.5 27B | — | MTP (embedded NextN) |
+| Gemma-4 dense | — | MTP (separate assistant GGUF) |
 | Inkling-2 Mini | — | DSpark drafter |
-| Qwen4-35B-A3B | — | Embedded NextN |
+| Qwen4-35B-A3B | — | MTP (embedded NextN) |
 
 <details>
 <summary>Supported GGUF tensor types</summary>
@@ -226,10 +246,6 @@ Inspect a model with `xellm info "$MODEL"`. Run `xellm <command> --help` for com
 - [Developer guides and measurements](docs/README.md) include an inference walkthrough and a guide to adding a model.
 - [Research log](RESEARCH.md) records hardware constraints, experiments, and decisions.
 - [Roadmap](TODO.md) tracks open work.
-
-## About
-
-xellm started as `lfmolith`, a from-scratch experiment inspired by [Xenolith](https://github.com/simoneiacomino/xenolith). I wanted to see how far I could push LFM3 on my Intel Core Ultra 7 255H laptop with Arc 140T graphics, and how much of an inference engine I could build with coding models. The project has since grown to support several model families. It remains experimental, with numerical checks against reference implementations.
 
 ## Contributing
 

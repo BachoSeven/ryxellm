@@ -224,7 +224,7 @@ void usage_cache(FILE *f) {
         "  clear                 Delete all cached KV nodes and reset the manifest\n\n"
         "Options:\n"
         "      --kv-cache-dir PATH   Override KV cache directory (default ~/.cache/xellm/kv)\n"
-        "      --kv-cache-max SIZE   Budget used for usage bar display (default 1G)\n"
+        "      --kv-cache-max SIZE   Remember disk budget for this directory (initially 1G)\n"
         "      --theme MODE          Terminal theme: auto, light, dark (default auto)\n\n"
         "Example: xellm cache list --kv-cache-dir ~/.cache/xellm/kv\n");
 }
@@ -232,7 +232,7 @@ void usage_cache(FILE *f) {
 int cmd_cache(int argc, char **argv) {
     const char *sub = "list";
     const char *dir_override = NULL;
-    uint64_t max_bytes = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
+    uint64_t max_bytes = 0;
     int theme_override = -1;
 
     for (int i = 2; i < argc; i++) {
@@ -291,6 +291,11 @@ int cmd_cache(int argc, char **argv) {
 
     char disp_dir[4096];
     const char *pretty_dir = term_shorten_home(dir, disp_dir, sizeof(disp_dir));
+
+    if (xellm_kv_cache_budget(dir, &max_bytes) != 0) {
+        fprintf(stderr, "error: failed to access KV cache budget at %s\n", pretty_dir);
+        return 1;
+    }
 
     if (!strcmp(sub, "clear")) {
         uint32_t removed = 0;

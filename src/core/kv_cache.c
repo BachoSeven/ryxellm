@@ -34,8 +34,8 @@ static uint64_t compute_node_hash(uint64_t model_fp, xellm_kv_fmt fmt,
     return hash;
 }
 
-static void manifest_evict_lru_leaves(const xellm_kv_cache *cache, xellm_kv_manifest *manifest, uint64_t max_bytes) {
-    while (manifest->total_bytes > max_bytes && manifest->count > 0) {
+static void manifest_evict_lru_leaves(const xellm_kv_cache *cache, xellm_kv_manifest *manifest) {
+    while (manifest->total_bytes > manifest->max_bytes && manifest->count > 0) {
         uint32_t victim_idx = UINT32_MAX;
         uint64_t oldest_ns = UINT64_MAX;
         for (uint32_t i = 0; i < manifest->count; i++) {
@@ -288,7 +288,7 @@ int xellm_kv_cache_restore(xellm_kv_cache *cache, xellm_session *session,
         manifest.entries[chain[ci]].last_used_ns = ts;
     }
     /* Eviction can move entries, so wait until the chain indices are no longer needed. */
-    if (split_idx >= 0) manifest_evict_lru_leaves(cache, &manifest, cache->max_bytes);
+    manifest_evict_lru_leaves(cache, &manifest);
     xellm_kv_manifest_save(cache, &manifest);
     xellm_kv_manifest_free(&manifest);
     xellm_kv_store_unlock(lock_fd);
@@ -322,6 +322,7 @@ int xellm_kv_cache_save_tok(xellm_kv_cache *cache, const xellm_session *session,
     }
 
     if (pos_start == (uint32_t)n_tokens) {
+        manifest_evict_lru_leaves(cache, &manifest);
         xellm_kv_manifest_save(cache, &manifest);
         xellm_kv_manifest_free(&manifest);
         xellm_kv_store_unlock(lock_fd);
@@ -382,7 +383,7 @@ int xellm_kv_cache_save_tok(xellm_kv_cache *cache, const xellm_session *session,
         }
     }
 
-    manifest_evict_lru_leaves(cache, &manifest, cache->max_bytes);
+    manifest_evict_lru_leaves(cache, &manifest);
     int rc = xellm_kv_manifest_save(cache, &manifest);
     xellm_kv_manifest_free(&manifest);
     xellm_kv_store_unlock(lock_fd);

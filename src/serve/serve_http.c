@@ -78,13 +78,8 @@ xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok 
         return NULL;
     }
     if (cfg->kv_cache != 0) {
-        uint64_t max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
-        if (cfg->kv_cache_max && *cfg->kv_cache_max) {
-            if (xellm_kv_cache_parse_size(cfg->kv_cache_max, &max_b) != 0) max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
-        }
-        if (max_b > 0) {
-            srv->disk_cache = xellm_kv_cache_open(m, xellm_session_kv_fmt(srv->session), xellm_engine_kv_cache_flags(srv->engine), cfg->kv_cache_dir, max_b);
-        }
+        srv->disk_cache = xellm_kv_cache_open_configured(m, xellm_session_kv_fmt(srv->session),
+            xellm_engine_kv_cache_flags(srv->engine), cfg->kv_cache_dir, cfg->kv_cache_max);
     }
     xellm_chat_fmt fmt;
     xellm_get_chat_fmt(xellm_model_chat_style(srv->model), &fmt);

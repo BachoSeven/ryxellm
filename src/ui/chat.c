@@ -789,11 +789,8 @@ int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
     cs.renderer.has_mtp_avail = has_mtp_avail; cs.renderer.has_dspark_avail = has_dspark_avail;
     cs.renderer.has_vision = (vis != NULL);
     if (cfg->kv_cache != 0) {
-        uint64_t max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
-        if (cfg->kv_cache_max && *cfg->kv_cache_max) {
-            if (xellm_kv_cache_parse_size(cfg->kv_cache_max, &max_b) != 0) max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
-        }
-        if (max_b > 0) cs.kv_cache = xellm_kv_cache_open(m, xellm_session_kv_fmt(s), xellm_engine_kv_cache_flags(e), cfg->kv_cache_dir, max_b);
+        cs.kv_cache = xellm_kv_cache_open_configured(m, xellm_session_kv_fmt(s),
+            xellm_engine_kv_cache_flags(e), cfg->kv_cache_dir, cfg->kv_cache_max);
     }
     g_chat_has_mtp = has_mtp_avail; g_chat_has_dspark = has_dspark_avail;
     g_chat_has_effort = (fmt.style == XELLM_CHAT_INKLING2) ? 1 : (fmt.style == XELLM_CHAT_QWEN4) ? 2 : 0;

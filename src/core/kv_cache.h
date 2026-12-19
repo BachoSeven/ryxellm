@@ -41,7 +41,16 @@ uint64_t xellm_kv_cache_model_fingerprint(const xellm_model *model);
 /* Compile-time 64-bit fingerprint of KV/attention/TQ4 code; mismatches auto-purge stale cache. */
 uint64_t xellm_kv_cache_code_hash(void);
 
-/* Open/attach to a global KV cache directory. Returns NULL if max_bytes == 0 or on error.
+/* Read the directory's budget when *bytes is zero, or persist a positive override.
+ * A smaller budget takes effect on the next cache write. */
+int xellm_kv_cache_budget(const char *dir_override, uint64_t *bytes);
+
+/* Open using the stored budget when size is NULL. "0" disables this invocation. */
+xellm_kv_cache *xellm_kv_cache_open_configured(const xellm_model *model, xellm_kv_fmt kv_format,
+                                              uint32_t precision_flags, const char *dir_override,
+                                              const char *size);
+
+/* Open/attach to a global KV cache directory and store the given budget. Returns NULL if max_bytes == 0 or on error.
  * precision_flags (from xellm_engine_kv_cache_flags) isolates buckets across numerical precision modes. */
 xellm_kv_cache *xellm_kv_cache_open(const xellm_model *model, xellm_kv_fmt kv_format,
                                 uint32_t precision_flags,

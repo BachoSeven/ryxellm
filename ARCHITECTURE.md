@@ -32,6 +32,10 @@ The [inference walkthrough](docs/INFERENCE.md) follows a request through these m
 
 The Makefile tracks header dependencies with compiler-generated dependency files. Changes to compiler flags, GPU mode, target device or revision update separate configuration files in `build/`. A mode switch recompiles the GPU sources and version display. The three generated OpenCL files share one grouped rule.
 
+### Persistent cache budget
+
+The version 4 `index.bin` header stores the directory-wide byte limit alongside the entry count and code hash. Node payloads still use version 3. Writers read the budget under the directory lock before eviction, so an older process cannot restore its previous setting. A missing budget defaults to 1 GiB. Clearing entries or invalidating a stale code hash preserves the limit from a valid version 4 header.
+
 ## 3. Module Dependency DAG
 
 ```

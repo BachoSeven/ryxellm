@@ -169,13 +169,10 @@ int cmd_run(xellm_model *m, const xellm_cli_opts *o) {
     } else {
         xellm_kv_cache *disk_cache = NULL;
         int start_off = 0;
-        if (o->kv_cache == 1 && n > 1) {
-            uint64_t max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
-            if (o->kv_cache_max && *o->kv_cache_max) {
-                if (xellm_kv_cache_parse_size(o->kv_cache_max, &max_b) != 0) max_b = XELLM_KV_CACHE_DEFAULT_MAX_BYTES;
-            }
-            disk_cache = xellm_kv_cache_open(m, xellm_session_kv_fmt(s), xellm_engine_kv_cache_flags(e), o->kv_cache_dir, max_b);
-            if (disk_cache) {
+        if (o->kv_cache == 1) {
+            disk_cache = xellm_kv_cache_open_configured(m, xellm_session_kv_fmt(s),
+                xellm_engine_kv_cache_flags(e), o->kv_cache_dir, o->kv_cache_max);
+            if (disk_cache && n > 1) {
                 int hit = xellm_kv_cache_restore(disk_cache, s, ids, n - 1);
                 if (hit > 0) start_off = hit;
             }
