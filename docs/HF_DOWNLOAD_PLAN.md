@@ -13,7 +13,7 @@ xellm chat -hf unsloth/Inkling-2-Mini-GGUF --dspark
 xellm download unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
 ```
 
-- `download` prints the local path of the first shard to stdout. Send progress, speed, resumed bytes, retry delays and diagnostic messages to stderr. Ctrl-C pauses the transfer and exits with status 130. Repeat the command to continue. No daemon or background queue.
+- `download` prints the local path of the first shard to stdout. Send progress, speed, resumed bytes, retry delays and diagnostic messages to stderr. Press `q` to pause and exit. Ctrl-C also preserves progress and exits with status 130. Both print the full command to resume. No daemon or background queue.
 - `--dry-run` lists the pinned revision, chosen files, reasons, total bytes, bytes already present and remaining bytes using metadata alone. Label unverified choices. Allow `--hf-file` for an exact repository path and `--revision` for a branch, tag or commit.
 - Add `-hf` as an alternative to a local model path and `-hfd` for a separate drafter repository. Reject conflicting local and remote inputs. Keep the local path flow unchanged. Use `--offline` for a strictly local lookup. Identify the first missing file.
 - Resolve explicit CLI inputs before model initialization. The server must never download a repository named by an incoming API request. Register flags in [cli_opts.c](../src/cli/cli_opts.c) with paired boolean forms.
@@ -99,20 +99,24 @@ After confirmation, reuse the picker’s space for a Windows-style transfer grap
 ```text
   Qwen4-35B-A3B  ·  UD-IQ4_XS                            12.07 / 18.00 GiB
   Downloading 67.1%                                   376 MiB/s  ETA 00:17
+
                ▗▄                  ▗▖      ▄▄
   ▟███▄▟█▖  ▄▖▟███▙    ▄▄▄█▖  ▄▄▄████▌    ▐██▙▄█▄▖
   ███████▙▄▟███████▙▟▖▐█████▙▄████████▟█▄█████████
   ███████████████████▙████████████████████████████
+  └────────┴────────┬────────┴────────┬───────┴────────┬────────┴────────┘
+  0%               25%               50%              75%             100%
 
   Shard 1  ███████████████████████████████▏░░░░░░░░░░     74.3%  191 MiB/s
   Shard 2  ████████████████████████▋░░░░░░░░░░░░░░░░░     58.8%  185 MiB/s
+  Press q to pause and exit
 ```
 
-Keep the terminal’s own background behind all labels, percentages and controls. Use xellm’s blue accent (`#1e64d2`) for the graph and filled bars. Use light gray (ANSI 254) for the bar tracks. Divide the entire plot background into eight equal vertical bands, alternating light grays (ANSI 254 and 255). Each band spans 12.5% of the total bytes. Keep the stripes fixed as the blue plot advances. Leave one blank line between the plot and the bars. Fill each download bar strictly from left to right using `▏▎▍▌▋▊▉█` for eighth-cell precision. Reserve the vertical fill animation for context prefill. Align the file bars so they keep the same width as speeds change.
+Keep the terminal’s own background behind all labels, percentages and controls. Use xellm’s blue accent (`#1e64d2`) for the graph and filled bars. Use a uniform light gray (ANSI 254) behind the plot and bar tracks. Leave a blank line above the plot. Draw ticks every 12.5% along its bottom edge and label each quarter from 0% to 100%. Leave one blank line between the axis labels and the file bars. Fill each download bar strictly from left to right using `▏▎▍▌▋▊▉█` for eighth-cell precision. Reserve the vertical fill animation for context prefill. Align the file bars so they keep the same width as speeds change.
 
 Plot aggregate throughput against bytes completed over three or four rows. Use Unicode quadrants for two horizontal samples per cell and two vertical levels per row. Leave any resumed prefix blank where speed samples are unavailable. The plot itself shows total progress, including verified cache hits and saved partial bytes. Show completed and total bytes in the header. Compute speed from newly received bytes alone. Divide remaining bytes by the smoothed aggregate rate for the ETA. Show a dash while estimating or stalled.
 
-Give each concurrent file its own progress and speed. Show queued, paused, verifying and complete states in place of speed. For a single file, show only the graph and its header. Keep the graph visible during pause. On completion leave a compact summary and print the resolved path to stdout.
+Give each concurrent file its own progress and speed. Show queued, paused, verifying and complete states in place of speed. For a single file, show only the graph and its header. On `q`, flush each partial file, restore the terminal and replace the hint with the saved percentage and a shell-quoted resume command on its own line. Include the resolved model, quant, revision and selected extras so a picker session resumes without prompting. Never include credentials or signed URLs. On completion leave a compact summary and print the resolved path to stdout.
 
 ### Implementation boundaries
 
