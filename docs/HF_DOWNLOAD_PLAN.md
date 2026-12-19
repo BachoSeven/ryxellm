@@ -92,6 +92,27 @@ For the first release use **one hardcoded table keyed by repository and exact va
 - Start optional downloads unchecked. Show each file's incremental size and update the footer with total size, bytes cached, remaining transfer and free disk space. Keep the final action visible even with no extras. Enter on a checkbox toggles it. Only Enter on **Download selected files** starts preflight and transfer. For a complete cache hit, offer **Use cached files**.
 - Esc returns one step with filter, selection and scroll position intact. Changing the repo or quant recomputes extras and drops incompatible choices. On confirmation replace the panel with the selection summary and transfer progress. Ctrl-C exits cleanly from any screen and preserves partial transfers.
 
+### Transfer progress
+
+After confirmation, reuse the picker’s space for a Windows-style transfer graph. This two-shard example uses simulated sizes and speeds.
+
+```text
+  Qwen4-35B-A3B  ·  UD-IQ4_XS
+
+  Downloading   67.1%                                376 MiB/s   ETA 00:17
+  ░░░░░░░░░░░░░▄▄░░░░░░░░░░░░░░░░░▄▄▄░░░░░░▄▄░░░░░┆       ┆       ┆
+  ████▄██░░░▄▄▄████░░░░▄▄▄█▄░░▄▄▄████▄░░░░▄███▄█▄░┆       ┆       ┆
+  ████████▄██████████░▄██████▄████████▄█▄█████████┆       ┆       ┆
+  ████████████████████████████████████████████████┆       ┆       ┆
+  Total                                                  12.07 / 18.00 GiB
+  Shard 1   9.60 GiB  ████████████████████████████████████████████    done
+  Shard 2   8.40 GiB  ████████████▉───────────────────────────────   29.5%
+```
+
+The graph doubles as the total progress bar. Its horizontal axis runs from zero to the total byte count. A pale green background advances with completed bytes. Draw the speed history in deeper green over it, leaving a faint grid ahead. Use three or four terminal rows with `▄` and `█` for six or eight vertical levels. In monochrome use `░` for the completed background. A resumed prefix without speed samples gets background only.
+
+For multiple files, keep one compact bar per file below the total. Label shards by number and extras by role. Show queued, active, verifying and complete states. For one file the graph alone suffices. Count verified cache hits and saved partial bytes toward progress, but calculate speed from newly transferred bytes only. Smooth the rate over several seconds and divide remaining bytes by that rate for the ETA. Show a dash while estimating or stalled. Keep the graph visible when paused and replace the ETA with the pause state. On completion leave a compact summary and print the resolved path to stdout.
+
 ### Implementation boundaries
 
 Keep a small picker state machine in `src/ui/download_picker.c`. Pass display rows and selection events across the UI boundary. The CLI owns the resolver and transfer job. Reuse [terminal helpers](../src/ui/term.c) where possible, measuring the actual output descriptor. Avoid a dependency on chat state or curses. Bound the viewport, sanitize remote text, handle resize and restore terminal mode, cursor and styling on success, cancellation and error. Provide a plain numbered fallback for interactive terminals without cursor control.
