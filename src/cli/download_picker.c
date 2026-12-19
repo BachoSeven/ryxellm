@@ -47,18 +47,13 @@ typedef struct {
     int visited;
 } review_position;
 
-static file_amount measure(const char *root, const hf_model_entry *model,
+static file_amount measure(const char *root, const char *repo, const char *commit,
                            const hf_file_spec *files, int count) {
     file_amount total = {0};
     for (int i = 0; i < count; i++) {
         hf_transfer transfer = {0};
-        transfer.size = files[i].size;
-        snprintf(transfer.repo, sizeof transfer.repo, "%s", model->repo);
-        snprintf(transfer.commit, sizeof transfer.commit, "%s", model->commit);
-        snprintf(transfer.path, sizeof transfer.path, "%s", files[i].path);
-        snprintf(transfer.sha256, sizeof transfer.sha256, "%s", files[i].sha256);
-        total.size += transfer.size;
-        if (hf_prepare(&transfer, root)) continue;
+        total.size += files[i].size;
+        if (hf_prepare_spec(&transfer, root, repo, commit, &files[i])) continue;
         uint64_t saved = atomic_load(&transfer.downloaded);
         if (atomic_load(&transfer.state) == HF_DONE) total.cached += saved;
         else if (saved <= transfer.size) total.partial += saved;
@@ -168,11 +163,12 @@ static int catalog_load(picker_catalog *catalog, const char *root, picker_mode m
             amounts->extras = calloc((size_t)model->n_extras, sizeof *amounts->extras);
         if (!amounts->variants || (model->n_extras && !amounts->extras)) return -1;
         for (int e = 0; e < model->n_extras; e++)
-            amounts->extras[e] = measure(root, model, &model->extras[e].file, 1);
+            amounts->extras[e] = measure(root, model->repo, model->commit, &model->extras[e].file, 1);
         for (int v = 0; v < model->n_variants; v++) {
             const hf_variant *variant = &model->variants[v];
             if (!variant->files) continue;
-            amounts->variants[v] = measure(root, model, variant->files, variant->count);
+            hf_variant_source source = hf_select_source(root, model, variant, NULL);
+            amounts->variants[v] = measure(root, model->repo, source.commit, source.files, variant->count);
             if (complete(required_amount(model, amounts, v, mode, 0))) amounts->downloaded++;
         }
         if (amounts->downloaded) add_source(catalog, i, mode);

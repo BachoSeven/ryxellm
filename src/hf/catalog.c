@@ -3,8 +3,8 @@
 #include <stddef.h>
 
 #define COUNT(array) ((int)(sizeof(array) / sizeof((array)[0])))
-#define VARIANT(name, files) {name, files, COUNT(files)}
-#define DISABLED(name) {name, NULL, 0}
+#define VARIANT(name, files) {name, files, COUNT(files), NULL, NULL}
+#define DISABLED(name) {name, NULL, 0, NULL, NULL}
 
 /* Revisions and LFS object SHA-256 digests come from the pinned Hub trees.
  * Downloadable variants follow the compatibility survey in docs/HF_DOWNLOAD_PLAN.md.
@@ -153,14 +153,21 @@ static const hf_extra ocr_extras[] = {
       "fd5acde1a7a7439b3f9a720d3cead67378beeaabbecc57fe4b30a7f9b301b102"}},
 };
 
+/* The first shard changed between revisions. Keep both complete sets identifiable. */
+#define QWEN4_IQ4_XS(first_sha) \
+    {"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", UINT64_C(20516282464), first_sha}, \
+    {"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", UINT64_C(11520258240), \
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"}
 static const hf_file_spec qwen4_ud_iq4_xs[] = {
-    {"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", UINT64_C(20516282464),
-     "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"},
-    {"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", UINT64_C(11520258240),
-     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"},
+    QWEN4_IQ4_XS("9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"),
 };
+static const hf_file_spec qwen4_previous[] = {
+    QWEN4_IQ4_XS("513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
+};
+#undef QWEN4_IQ4_XS
 static const hf_variant qwen4_variants[] = {
-    VARIANT("UD-IQ4_XS", qwen4_ud_iq4_xs),
+    {"UD-IQ4_XS", qwen4_ud_iq4_xs, COUNT(qwen4_ud_iq4_xs),
+     "85a51187d937d87d799be9a10fa30732ee31432c", qwen4_previous},
     DISABLED("BF16"),
     DISABLED("Q8_0"),
     DISABLED("UD-IQ1_M"),

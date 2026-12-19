@@ -206,21 +206,25 @@ static int fail(hf_plan *p, const char *format, ...) {
     return -1;
 }
 
+int hf_prepare_spec(hf_transfer *f, const char *root, const char *repo, const char *commit,
+                    const hf_file_spec *spec) {
+    if (strlen(spec->path) >= sizeof f->path || !hf_hex(spec->sha256, 64) ||
+        !hf_hex(commit, 40) || !hf_valid_repo(repo)) return -1;
+    strcpy(f->repo, repo);
+    strcpy(f->commit, commit);
+    strcpy(f->path, spec->path);
+    strcpy(f->sha256, spec->sha256);
+    f->size = spec->size;
+    return hf_prepare(f, root);
+}
+
 static int add(hf_plan *p, const char *repo, const char *sha, hf_file_spec spec, enum hf_role role) {
     for (int i = 0; i < p->count; ++i)
         if (!strcmp(repo, p->files[i].repo) && !strcmp(sha, p->files[i].commit) &&
             !strcmp(spec.path, p->files[i].path))
             return 0;
-    if (p->count >= HF_MAX_FILES || strlen(spec.path) >= HF_PATH_LEN || !hf_hex(spec.sha256, 64) ||
-        !hf_hex(sha, 40) || !hf_valid_repo(repo))
-        return fail(p, "invalid or missing GGUF metadata");
-    hf_transfer *f = &p->files[p->count];
-    strcpy(f->repo, repo);
-    strcpy(f->commit, sha);
-    strcpy(f->path, spec.path);
-    strcpy(f->sha256, spec.sha256);
-    f->size = spec.size;
-    if (hf_prepare(f, p->root)) return fail(p, "invalid path or size for %.180s", spec.path);
+    if (p->count >= HF_MAX_FILES || hf_prepare_spec(&p->files[p->count], p->root, repo, sha, &spec))
+        return fail(p, "invalid or missing GGUF metadata for %.180s", spec.path);
     p->roles[p->count++] = role;
     if (role == HF_MODEL) ++p->main_count;
     return 0;
@@ -235,7 +239,28 @@ static int wanted(const hf_plan *p, enum hf_role role) {
     return role == HF_VISION ? p->vision : role == HF_MTP ? p->mtp : p->dspark;
 }
 
-static int from_catalog(hf_plan *p, const hf_model_entry *m, const char *tag) {
+static int cached_set(const char *root, const char *repo, const char *commit,
+                      const hf_file_spec *files, int count) {
+    for (int i = 0; i < count; ++i) {
+        hf_transfer f = {0};
+        if (hf_prepare_spec(&f, root, repo, commit, &files[i]) || atomic_load(&f.state) != HF_DONE)
+            return 0;
+    }
+    return 1;
+}
+
+/* Select a whole revision before planning any transfers. Explicit pins always win. */
+hf_variant_source hf_select_source(const char *root, const hf_model_entry *model,
+                                   const hf_variant *v, const char *revision) {
+    hf_variant_source current = {model->commit, v->files};
+    if (!v->previous_commit) return current;
+    hf_variant_source previous = {v->previous_commit, v->previous_files};
+    if (revision) return !strcmp(revision, previous.commit) ? previous : current;
+    if (cached_set(root, model->repo, current.commit, current.files, v->count)) return current;
+    return cached_set(root, model->repo, previous.commit, previous.files, v->count) ? previous : current;
+}
+
+static int from_catalog(hf_plan *p, const hf_model_entry *m, const char *tag, const char *revision) {
     int i = 0;
     if (tag)
         while (i < m->n_variants && strcasecmp(m->variants[i].name, tag))
@@ -243,8 +268,9 @@ static int from_catalog(hf_plan *p, const hf_model_entry *m, const char *tag) {
     if (i == m->n_variants || !m->variants[i].files)
         return fail(p, "unsupported variant %.64s for %.128s", tag ? tag : "", m->repo);
     const hf_variant *v = &m->variants[i];
+    hf_variant_source source = hf_select_source(p->root, m, v, revision);
     for (int j = 0; j < v->count; ++j)
-        if (add(p, m->repo, m->commit, v->files[j], HF_MODEL)) return -1;
+        if (add(p, m->repo, source.commit, source.files[j], HF_MODEL)) return -1;
     int vision = 0;
     for (int j = 0; j < m->n_extras; ++j) {
         const hf_extra *e = &m->extras[j];
@@ -358,22 +384,26 @@ int hf_resolve(hf_plan *p, const char *repo_quant, const char *revision, const c
         const hf_model_entry *m = &hf_catalog[i];
         if (strcasecmp(m->repo, repo)) continue;
         known = m;
-        if (!revision || !strcmp(revision, m->commit)) {
-            if (!file && requested == HF_MODEL) return from_catalog(p, m, tag);
-            for (int j = 0; file && j < m->n_variants && requested == HF_MODEL; ++j) {
+        int current = !revision || !strcmp(revision, m->commit);
+        if (requested == HF_MODEL) {
+            if (current && !file) return from_catalog(p, m, tag, revision);
+            for (int j = 0; j < m->n_variants; ++j) {
                 const hf_variant *v = &m->variants[j];
-                if (v->count && !strcmp(v->files[0].path, file)) return from_catalog(p, m, v->name);
+                if (!current && (!v->previous_commit || strcmp(revision, v->previous_commit))) continue;
+                if (!file && (tag ? !strcasecmp(tag, v->name) : j == 0))
+                    return from_catalog(p, m, v->name, revision);
+                for (int k = 0; file && k < v->count; ++k)
+                    if (!strcmp(v->files[k].path, file)) return from_catalog(p, m, v->name, revision);
             }
-            if (requested != HF_MODEL) {
-                for (int j = 0; j < m->n_extras; ++j) {
-                    const hf_extra *e = &m->extras[j];
-                    enum hf_role role = extra_role(e);
-                    if ((requested == HF_VISION) != (role == HF_VISION)) continue;
-                    char q[64];
-                    if (file && strcmp(e->file.path, file)) continue;
-                    if (tag && (!quant_of(e->file.path, q) || strcasecmp(tag, q))) continue;
-                    return add(p, m->repo, m->commit, e->file, role);
-                }
+        } else if (current) {
+            for (int j = 0; j < m->n_extras; ++j) {
+                const hf_extra *e = &m->extras[j];
+                enum hf_role role = extra_role(e);
+                if ((requested == HF_VISION) != (role == HF_VISION)) continue;
+                char q[64];
+                if (file && strcmp(e->file.path, file)) continue;
+                if (tag && (!quant_of(e->file.path, q) || strcasecmp(tag, q))) continue;
+                return add(p, m->repo, m->commit, e->file, role);
             }
         }
         strcpy(repo, m->repo);
@@ -391,7 +421,7 @@ int hf_resolve(hf_plan *p, const char *repo_quant, const char *revision, const c
         for (int i = 0; i < known->n_variants; ++i) {
             if (known->variants[i].count && !strcasecmp(known->variants[i].name, tag)) {
                 free(root);
-                return from_catalog(p, known, tag);
+                return from_catalog(p, known, tag, known->commit);
             }
         }
     }

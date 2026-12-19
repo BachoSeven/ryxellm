@@ -1,8 +1,18 @@
 #ifndef XELLM_HF_RESOLVE_H
 #define XELLM_HF_RESOLVE_H
 #include "store.h"
+#include "catalog.h"
 #include <signal.h>
 
+typedef struct {
+    const char *commit;
+    const hf_file_spec *files;
+} hf_variant_source;
+
+int hf_prepare_spec(hf_transfer *f, const char *root, const char *repo, const char *commit,
+                    const hf_file_spec *spec);
+hf_variant_source hf_select_source(const char *root, const hf_model_entry *model,
+                                   const hf_variant *variant, const char *revision);
 int hf_search(const char *query, const char *token, atomic_int *cancel, int *retry_after,
               char repos[20][HF_REPO_LEN], char error[256]);
 int hf_list_quants(const char *repo, const char *token, volatile sig_atomic_t *stop,

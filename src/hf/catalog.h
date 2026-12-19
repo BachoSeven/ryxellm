@@ -13,6 +13,9 @@ typedef struct {
     const char *name;
     const hf_file_spec *files; /* NULL marks a disabled variant. */
     int count;
+    /* An older, compatible set with the same paths and shard count. */
+    const char *previous_commit;
+    const hf_file_spec *previous_files;
 } hf_variant;
 
 typedef struct {
