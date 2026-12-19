@@ -3,7 +3,7 @@
 #include "store.h"
 #include <signal.h>
 
-int hf_search(const char *query, const char *token, volatile sig_atomic_t *stop,
+int hf_search(const char *query, const char *token, atomic_int *cancel, int *retry_after,
               char repos[20][HF_REPO_LEN], char error[256]);
 int hf_list_quants(const char *repo, const char *token, volatile sig_atomic_t *stop,
                    char names[64][64], char error[256]);

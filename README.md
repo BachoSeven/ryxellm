@@ -20,9 +20,12 @@ sudo apt install build-essential python3 libreadline-dev libpng-dev libssl-dev c
 make -j GPU=0
 export PATH="$PWD/bin:$PATH"
 xellm doctor
+xellm chat
 ```
 
-Give `chat` a local GGUF path or a Hugging Face repository. The first run downloads the recommended weights for this model. Later runs reuse them from disk.
+In a terminal, `xellm chat` opens a model picker. Models and quantizations already downloaded in the Hugging Face cache appear first, marked **Downloaded**. Use `xellm chat --offline` to restrict selection to cached files.
+
+To skip the picker or pipe in a prompt, give `chat` a local GGUF path or a Hugging Face repository. The first run downloads the recommended weights for this model. Later runs reuse them from disk.
 
 ```sh
 MODEL=LiquidAI/LFM3-VL-2B-GGUF
@@ -40,7 +43,7 @@ model runs dark and fast.
 
 ### Pick a model
 
-Run `xellm download` to choose a model, quantization and optional files in the terminal. Type to filter the built-in catalog. Select **Search Hugging Face** to look beyond it. Press **q** during transfer to pause and exit. The command printed on exit resumes from the saved bytes.
+Use `xellm download` for the same picker without starting a chat. Choose a model, quantization and optional files. Typing filters the built-in catalog immediately. Pause after two or more characters to see matching Hugging Face repositories in the same list. Use `--offline` to keep searches local. Press **q** during transfer to pause and exit. The command printed on exit resumes from the saved bytes.
 
 ```sh
 xellm download

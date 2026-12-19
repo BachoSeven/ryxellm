@@ -35,7 +35,7 @@ The Makefile tracks header dependencies with compiler-generated dependency files
 
 ### Hub downloads
 
-The CLI owns the optional `cli → hf` dependency. Only CLI startup resolves remote inputs. The server accepts local model paths after resolution and never invokes the downloader on an API request. `download_picker.c` supplies choices to `ui/download_ui.c`. The same renderer supports the offline `bin/download-mock` tool.
+The CLI owns the optional `cli → hf` dependency. Only CLI startup resolves remote inputs. The server accepts local model paths after resolution and never invokes the downloader on an API request. Interactive `chat` and `download` share the picker when no model is given. Both prioritize cached variants and filter locally. After a typing pause, a single cancellable worker searches the Hub and the CLI appends unique results. `download_picker.c` supplies choices to `ui/download_ui.c`. The same renderer supports the offline `bin/download-mock` tool.
 
 `cmd_download.c` runs up to two file workers and renders their atomic progress counters on the main thread. Before fetching the payload, `gguf_open_prefixes` maps bounded shard prefixes. It validates offsets against the declared full sizes and returns descriptors with null data pointers to `xellm_plan_from_tensors`. Full loading still goes through `gguf_open`. A per-blob lock covers rehashing, range requests and verified publication. The model files live in the Hub cache, independent of the inference KV cache.
 

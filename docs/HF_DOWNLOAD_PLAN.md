@@ -19,29 +19,31 @@ xellm download unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
 - `--spec`, `--mtp` and `--dspark` infer the preferred draft weights from the model repository. Use `--hf-draft OWNER/REPO[:QUANT]` or a local `--mtp-path` or `--dspark-path` for an override. The projector follows `--image`, `ocr` or `--with-vision`. Override it with `--hf-mmproj OWNER/REPO[:QUANT]` or a local `--mmproj`. An exact remote source can also be spelled `OWNER/REPO@COMMIT/path/to/file.gguf`.
 - `--offline` requires cached inputs. Only CLI inputs can request a download.
 
-## Inline picker for `xellm download`
+## Inline picker for `xellm chat` and `xellm download`
+
+In both commands, list downloaded models and their downloaded quantizations first. Mark a variant **Downloaded** only when all shards and required files are cached. Confirm with **Start chat** or **Download and start chat** depending on the selected files. List resumable transfers between cached models and the remaining presets.
 
 Open a compact panel at the current prompt when no repository is supplied and stdin and stderr are interactive. Keep earlier terminal output visible. Redraw the same rows as the user progresses through **Model → Quantization → Extras**. Show prior choices in the title. Use stderr for the panel so `MODEL=$(xellm download)` still captures just the final path. With an explicit repo, never prompt. Without a usable terminal and without a repo, print one usage example and exit with a usage error.
 
 ### 1. Pick a model
 
 ```text
-  Download   1/3   Model
-  Find a model…                     Type to filter
+Download   1/3   Model
+Find a model…  Type to search the catalog and Hugging Face
 
-  › LFM3-VL 2B           LiquidAI       Vision
-    LFM3 1.7B            LiquidAI
-    Gemma 4 12B IT QAT   unsloth        MTP
-    Qwen3.5 9B MTP       unsloth        MTP included
-    Inkling 2 Mini       unsloth        DSpark
-    … more
+› LFM3-VL 2B             Downloaded · Q4_K_M · LiquidAI · Vision
+  LFM3 1.7B                                 Available · LiquidAI
+  Gemma 4 12B IT QAT                   Available · unsloth · MTP
+  Qwen3.5 9B MTP              Available · unsloth · MTP included
+  Inkling 2 Mini                    Available · unsloth · DSpark
+… more
 
-  ↑↓ Move    Enter Choose    Esc Cancel
+↑↓ Move  Enter Choose  Esc Cancel
 ```
 
-- Show a built-in catalog immediately, even on a slow connection. One row per model and size. Start with the working picks in the survey. Keep entries without a usable variant out of the recommended list. Show partial jobs first under **Resume** with the exact variant and saved progress. Selecting one restores its pinned choices and opens the final review.
+- Show a built-in catalog immediately, even on a slow connection. One row per model and size. Start with the working picks in the survey. Keep entries without a usable variant out of the recommended list. Show partial jobs under **Resume** with the exact variant and saved progress. Selecting one restores its pinned choices and opens the final review.
 - Filter locally by name, family, size or publisher. Show the recommended source beside the name. Prefer the original publisher when its GGUF works, then the project-tested conversion. For example, use LiquidAI for LFM3 and Unsloth for Gemma QAT. Expose alternate sources on the same step, including both Inkling repos. Keep their quants and extras separate.
-- Use the explicit **Search Hugging Face** action below local matches. Query the Hub models API for GGUF repos matching the text, restrict results to known families and deduplicate by repo ID. Keep curated sources first. Never infer compatibility from a name or download count. External search results are labeled unverified and get a header check after explicit selection. Search failure leaves the local catalog usable.
+- Append Hub matches to the same list after at least two characters and a 350 ms pause. Cancel obsolete searches and restore the presets on clearing the query. Query the Hub models API for GGUF repos matching the text, restrict results to known families and deduplicate by repo ID. Keep curated sources first. Never infer compatibility from a name or download count. External search results are labeled unverified and get a header check after explicit selection. Search failure leaves the local catalog usable.
 - Read curated metadata directly from the pinned C catalog. Fetch the file listing on Enter for an external repo. Show a cancellable loading row and inline retry on failure. Browsing the catalog sends no requests. Offline mode uses cached listings and complete files only.
 
 #### Anonymous Hub access
@@ -57,7 +59,7 @@ Public, ungated repositories work without login or an API key. On 2026-12-19 an 
 
 Keep `HF_TOKEN` optional. Private files require read access and [gated models](https://huggingface.co/docs/hub/models-gated) also require the account to have been granted access. Explain authorization failures in the picker and let the user return to other sources. A public listing alone does not guarantee access to the weights.
 
-Anonymous [rate limits](https://huggingface.co/docs/hub/rate-limits) are shared by IP. Cache listings by commit, filter locally on each keystroke and only send a search on explicit submission. On HTTP 429 honor `Retry-After` or the `RateLimit` reset interval, show the wait and keep local navigation available. Avoid hardcoding quotas.
+Anonymous [rate limits](https://huggingface.co/docs/hub/rate-limits) are shared by IP. Cache listings by commit, filter locally on each keystroke and space search requests at least two seconds apart. On HTTP 429 honor `Retry-After` or the `RateLimit` reset interval, show the wait and keep local navigation available. Avoid hardcoding quotas.
 
 ### 2. Pick a quantization
 
@@ -121,7 +123,7 @@ Give each concurrent file its own progress and speed. Show queued, paused, verif
 
 ### Implementation boundaries
 
-Keep a small picker state machine in `src/ui/download_picker.c`. Pass display rows and selection events across the UI boundary. The CLI owns the resolver and transfer job. Reuse [terminal helpers](../src/ui/term.c) where possible, measuring the actual output descriptor. Avoid a dependency on chat state or curses. Bound the viewport, sanitize remote text, handle resize and restore terminal mode, cursor and styling on success, cancellation and error. Provide a plain numbered fallback for interactive terminals without cursor control.
+Keep a small picker state machine in `src/cli/download_picker.c`. Pass display rows and selection events across the UI boundary. The CLI owns the resolver and transfer job. Reuse [terminal helpers](../src/ui/term.c) where possible, measuring the actual output descriptor. Avoid a dependency on chat state or curses. Bound the viewport, sanitize remote text, handle resize and restore terminal mode, cursor and styling on success, cancellation and error. Provide a plain numbered fallback for interactive terminals without cursor control.
 
 ## Which quantization should xellm choose?
 

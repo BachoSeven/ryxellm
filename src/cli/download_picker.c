@@ -4,6 +4,8 @@
 #include "hf/store.h"
 
 #include <limits.h>
+#include <pthread.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +23,7 @@ typedef struct {
 typedef struct {
     file_amount *variants;
     file_amount *extras;
+    int downloaded;
 } model_amounts;
 
 typedef struct {
@@ -67,15 +70,16 @@ static file_amount add_amount(file_amount a, file_amount b) {
     return (file_amount){a.size + b.size, a.cached + b.cached, a.partial + b.partial};
 }
 
-static int saved_extra(const hf_extra *extra, file_amount amount, int resume) {
-    return extra->required || (resume && amount.partial > 0);
+static int required_extra(const hf_extra *extra, picker_mode mode) {
+    return extra->required || (mode.image && !strcmp(extra->flag, "vision"));
 }
 
 static file_amount required_amount(const hf_model_entry *model, const model_amounts *amounts,
-                                   int variant, int resume) {
+                                   int variant, picker_mode mode, int resume) {
     file_amount total = amounts->variants[variant];
+    if (!total.size) return total;
     for (int i = 0; i < model->n_extras; i++) {
-        if (saved_extra(&model->extras[i], amounts->extras[i], resume))
+        if (required_extra(&model->extras[i], mode) || (resume && amounts->extras[i].partial))
             total = add_amount(total, amounts->extras[i]);
     }
     return total;
@@ -85,7 +89,7 @@ static double gib(uint64_t bytes) {
     return (double)bytes / 1073741824.0;
 }
 
-static void source_label(const hf_model_entry *model, char detail[DETAIL_SIZE]) {
+static void source_label(const hf_model_entry *model, char *detail, size_t size) {
     int owner = (int)(strchr(model->repo, '/') - model->repo);
     const char *feature = "";
     if (model->n_extras) {
@@ -96,7 +100,7 @@ static void source_label(const hf_model_entry *model, char detail[DETAIL_SIZE]) 
     }
     if (strstr(model->name, "MTP") || strstr(model->variants[0].name, "-mtp"))
         feature = " · MTP included";
-    snprintf(detail, DETAIL_SIZE, "%.*s%s", owner, model->repo, feature);
+    snprintf(detail, size, "%.*s%s", owner, model->repo, feature);
 }
 
 static void catalog_free(picker_catalog *catalog) {
@@ -116,11 +120,38 @@ static void model_row(picker_catalog *catalog, size_t at, const hf_model_entry *
                       int variant, int disabled) {
     catalog->choices[at] = (model_choice){model, model->repo, variant};
     catalog->rows[at] = (xellm_download_row){
-        .label = model->name, .detail = catalog->details[at], .disabled = disabled,
+        .label = model->name, .keywords = model->repo, .detail = catalog->details[at], .disabled = disabled,
     };
 }
 
-static int catalog_load(picker_catalog *catalog, const char *root, int offline) {
+static int complete(file_amount amount) {
+    return amount.size && amount.cached == amount.size;
+}
+
+static void add_source(picker_catalog *catalog, int index, picker_mode mode) {
+    const hf_model_entry *model = &hf_catalog[index];
+    const model_amounts *amounts = &catalog->amounts[index];
+    size_t at = catalog->local_count++;
+    int disabled = mode.offline && !amounts->downloaded;
+    model_row(catalog, at, model, -1, disabled);
+    char source[96];
+    source_label(model, source, sizeof source);
+    char *detail = catalog->details[at];
+    if (!amounts->downloaded) {
+        snprintf(detail, DETAIL_SIZE, "%s · %s", disabled ? "Unavailable offline" : "Available", source);
+        return;
+    }
+    size_t used = snprintf(detail, DETAIL_SIZE, "Downloaded · ");
+    int first = 1;
+    for (int v = 0; v < model->n_variants && used < DETAIL_SIZE; ++v) {
+        if (!complete(required_amount(model, amounts, v, mode, 0))) continue;
+        used += snprintf(detail + used, DETAIL_SIZE - used, "%s%s", first ? "" : ", ", model->variants[v].name);
+        first = 0;
+    }
+    if (used < DETAIL_SIZE) snprintf(detail + used, DETAIL_SIZE - used, " · %s", source);
+}
+
+static int catalog_load(picker_catalog *catalog, const char *root, picker_mode mode) {
     size_t capacity = (size_t)hf_catalog_count + SEARCH_LIMIT;
     for (int i = 0; i < hf_catalog_count; i++) capacity += hf_catalog[i].n_variants;
     catalog->rows = calloc(capacity, sizeof *catalog->rows);
@@ -142,31 +173,26 @@ static int catalog_load(picker_catalog *catalog, const char *root, int offline) 
             const hf_variant *variant = &model->variants[v];
             if (!variant->files) continue;
             amounts->variants[v] = measure(root, model, variant->files, variant->count);
-            file_amount total = required_amount(model, amounts, v, 1);
-            if (!offline && total.partial &&
-                (amounts->variants[v].cached || amounts->variants[v].partial)) {
+            if (complete(required_amount(model, amounts, v, mode, 0))) amounts->downloaded++;
+        }
+        if (amounts->downloaded) add_source(catalog, i, mode);
+    }
+    if (!mode.offline) {
+        for (int i = 0; i < hf_catalog_count; ++i) {
+            const hf_model_entry *model = &hf_catalog[i];
+            model_amounts *amounts = &catalog->amounts[i];
+            for (int v = 0; v < model->n_variants; ++v) {
+                file_amount total = required_amount(model, amounts, v, mode, 1);
+                if (!total.partial || !(amounts->variants[v].cached || amounts->variants[v].partial)) continue;
                 size_t at = catalog->local_count++;
                 model_row(catalog, at, model, v, 0);
                 snprintf(catalog->details[at], DETAIL_SIZE, "Resume · %s · %.1f%%",
-                         variant->name, 100.0 * (total.cached + total.partial) / total.size);
+                         model->variants[v].name, 100.0 * (total.cached + total.partial) / total.size);
             }
         }
     }
-    for (int i = 0; i < hf_catalog_count; i++) {
-        const hf_model_entry *model = &hf_catalog[i];
-        int usable = !offline;
-        for (int v = 0; offline && v < model->n_variants; v++) {
-            file_amount total = required_amount(model, &catalog->amounts[i], v, 0);
-            if (total.size && total.cached == total.size) usable = 1;
-        }
-        size_t at = catalog->local_count++;
-        model_row(catalog, at, model, -1, !usable);
-        source_label(model, catalog->details[at]);
-        if (!usable) {
-            size_t len = strlen(catalog->details[at]);
-            snprintf(catalog->details[at] + len, DETAIL_SIZE - len, " · Unavailable offline");
-        }
-    }
+    for (int i = 0; i < hf_catalog_count; ++i)
+        if (!catalog->amounts[i].downloaded) add_source(catalog, i, mode);
     return 0;
 }
 
@@ -201,73 +227,144 @@ static void loading(xellm_download_ui *ui, const char *message) {
     xellm_download_ui_message(ui, message, "Ctrl-C Cancel");
 }
 
-static void search(xellm_download_ui *ui, xellm_download_picker *picker,
-                   picker_catalog *catalog, const char *token, volatile sig_atomic_t *stop,
-                   char repos[SEARCH_LIMIT][HF_REPO_LEN], char notice[256]) {
-    loading(ui, "Download   1/3   Searching Hugging Face…");
-    notice[0] = '\0';
-    int hits = hf_search(picker->query, token, stop, repos, notice);
-    picker->count = catalog->local_count;
-    for (int i = 0; i < hits && i < SEARCH_LIMIT; i++) {
-        if (!known_family(repos[i]) || !hf_valid_repo(repos[i])) continue;
+typedef struct {
+    pthread_t thread;
+    atomic_int cancel, done;
+    int running, hits, retry_after;
+    double next_request;
+    const char *token;
+    char query[256], repos[SEARCH_LIMIT][HF_REPO_LEN], notice[256];
+} hub_search;
+
+static void *search_worker(void *arg) {
+    hub_search *job = arg;
+    job->hits = hf_search(job->query, job->token, &job->cancel, &job->retry_after,
+                          job->repos, job->notice);
+    atomic_store(&job->done, 1);
+    return NULL;
+}
+
+static double now_seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void append_results(xellm_download_picker *picker, picker_catalog *catalog, hub_search *job) {
+    for (int i = 0; i < job->hits; i++) {
+        const char *repo = job->repos[i];
+        if (!known_family(repo)) continue;
         int duplicate = 0;
         for (size_t j = 0; j < picker->count; j++)
-            duplicate |= !strcasecmp(repos[i], catalog->choices[j].repo);
+            duplicate |= !strcasecmp(repo, catalog->choices[j].repo);
         if (duplicate) continue;
         size_t at = picker->count++;
-        catalog->choices[at] = (model_choice){NULL, repos[i], -1};
+        catalog->choices[at] = (model_choice){NULL, repo, -1};
         catalog->rows[at] = (xellm_download_row){
-            .label = repos[i], .detail = "Hugging Face · Unverified",
+            .label = repo, .detail = "Hugging Face · Unverified", .keywords = job->query,
         };
     }
-    if (picker->count == catalog->local_count && !notice[0])
-        snprintf(notice, 256, "No additional results for supported families");
-    picker->footer = notice;
-    picker->selected = catalog->local_count;
-    picker->first = 0;
-    xellm_download_ui_clear(ui);
+    picker->footer = job->notice;
+    picker->refresh = 1;
+}
+
+/* Keep one request in flight. Only the UI thread touches the visible rows. */
+static int pick_model(xellm_download_ui *ui, xellm_download_picker *menu, picker_catalog *catalog,
+                      hub_search *job, volatile sig_atomic_t *stop) {
+    char previous[sizeof menu->query];
+    strcpy(previous, menu->query);
+    double due = strlen(previous) >= 2 && strcmp(previous, job->query) ? now_seconds() + 0.35 : 0;
+    int result;
+    for (;;) {
+        result = *stop ? XELLM_DOWNLOAD_INTERRUPT : xellm_download_ui_pick(ui, menu, 75);
+        if (result != XELLM_DOWNLOAD_AGAIN) break;
+        double now = now_seconds();
+        if (strcmp(previous, menu->query)) {
+            strcpy(previous, menu->query);
+            menu->count = catalog->local_count;
+            menu->footer = NULL;
+            menu->refresh = 1;
+            if (job->running) atomic_store(&job->cancel, 1);
+            size_t start = strspn(previous, " ");
+            due = strlen(previous + start) >= 2 ? now + 0.35 : 0;
+        }
+        if (job->running && atomic_load(&job->done)) {
+            pthread_join(job->thread, NULL);
+            job->running = 0;
+            if (job->retry_after) job->next_request = now + job->retry_after;
+            if (!atomic_load(&job->cancel)) append_results(menu, catalog, job);
+        }
+        if (!due || job->running || now < due || now < job->next_request) continue;
+        due = 0;
+        strcpy(job->query, previous);
+        job->notice[0] = 0;
+        atomic_store(&job->cancel, 0);
+        atomic_store(&job->done, 0);
+        job->running = !pthread_create(&job->thread, NULL, search_worker, job);
+        job->next_request = now + 2;
+        menu->footer = job->running ? "Searching Hugging Face…" : "Hub search unavailable";
+        menu->refresh = 1;
+    }
+    if (job->running) {
+        atomic_store(&job->cancel, 1);
+        pthread_join(job->thread, NULL);
+        job->running = 0;
+        job->query[0] = 0;
+        menu->footer = NULL;
+    }
+    return result;
 }
 
 static int quant_menu(xellm_download_ui *ui, const hf_model_entry *model,
-                      const model_amounts *amounts, int offline, int initial,
+                      const model_amounts *amounts, picker_mode mode, int initial,
                       size_t *first, volatile sig_atomic_t *stop) {
     char title[256], detail[QUANT_LIMIT][DETAIL_SIZE];
     xellm_download_row rows[QUANT_LIMIT] = {0};
-    snprintf(title, sizeof title, "Download   2/3   %s · %s", model->name, model->repo);
+    snprintf(title, sizeof title, "%s   2/3   %s · %s", mode.chat ? "Chat" : "Download", model->name, model->repo);
+    int order[QUANT_LIMIT], count = 0;
+    int cached_first = amounts->downloaded != 0;
+    for (int pass = cached_first; pass >= 0; --pass) {
+        for (int v = 0; v < model->n_variants && count < QUANT_LIMIT; ++v) {
+            if (cached_first && complete(required_amount(model, amounts, v, mode, 0)) != pass) continue;
+            order[count++] = v;
+        }
+    }
     size_t recommended = 0;
     int found = 0;
-    for (int i = 0; i < model->n_variants && i < QUANT_LIMIT; i++) {
-        const hf_variant *variant = &model->variants[i];
-        file_amount total = required_amount(model, amounts, i, 0);
-        int disabled = !variant->files || (offline && total.cached != total.size);
+    for (int i = 0; i < count; ++i) {
+        int v = order[i];
+        const hf_variant *variant = &model->variants[v];
+        file_amount total = required_amount(model, amounts, v, mode, 0);
+        if (initial == v) recommended = (size_t)i;
+        int disabled = !variant->files || (mode.offline && total.cached != total.size);
         if (!disabled && !found) {
-            recommended = (size_t)i;
+            if (initial < 0) recommended = (size_t)i;
             found = 1;
         }
         if (!variant->files) snprintf(detail[i], DETAIL_SIZE, "Unsupported");
         else if (disabled) snprintf(detail[i], DETAIL_SIZE, "Unavailable offline");
         else if (total.cached == total.size)
-            snprintf(detail[i], DETAIL_SIZE, "%.2f GiB · Cached", gib(total.size));
+            snprintf(detail[i], DETAIL_SIZE, "Downloaded · %.2f GiB", gib(total.size));
         else if (total.cached || total.partial)
             snprintf(detail[i], DETAIL_SIZE, "%.2f GiB · %.1f%% saved", gib(total.size),
                      100.0 * (total.cached + total.partial) / total.size);
         else
-            snprintf(detail[i], DETAIL_SIZE, "%.2f GiB%s", gib(total.size),
-                     i == 0 ? " · Recommended" : "");
+            snprintf(detail[i], DETAIL_SIZE, "Available · %.2f GiB%s", gib(total.size),
+                     v == 0 ? " · Recommended" : "");
         rows[i] = (xellm_download_row){
             .label = variant->name, .detail = detail[i], .disabled = disabled,
         };
     }
     xellm_download_picker menu = {
         .title = title, .rows = rows,
-        .count = model->n_variants < QUANT_LIMIT ? (size_t)model->n_variants : QUANT_LIMIT,
-        .selected = initial < 0 ? recommended : (size_t)initial,
+        .count = (size_t)count,
+        .selected = recommended,
         .first = *first,
         .footer = found ? NULL : "Choose another source",
     };
     int choice = pick(ui, &menu, stop);
     *first = menu.first;
-    return choice;
+    return choice < 0 ? choice : order[choice];
 }
 
 static double available_gib(const char *root) {
@@ -285,7 +382,7 @@ static double available_gib(const char *root) {
 }
 
 static int review(xellm_download_ui *ui, const char *root, const hf_model_entry *model,
-                  const model_amounts *amounts, int variant, int offline, int resume,
+                  const model_amounts *amounts, int variant, picker_mode mode, int resume,
                   const char *external_repo, const char *external_quant,
                   review_position *position, volatile sig_atomic_t *stop,
                   int *vision, int *mtp, int *dspark) {
@@ -295,10 +392,10 @@ static int review(xellm_download_ui *ui, const char *root, const hf_model_entry 
     if (extras > QUANT_LIMIT - 3) return XELLM_DOWNLOAD_BACK;
     const char *name = model ? model->name : external_repo;
     const char *quant = model ? model->variants[variant].name : external_quant;
-    snprintf(title, sizeof title, "Download   3/3   %s · %s", name, quant);
+    snprintf(title, sizeof title, "%s   3/3   %s · %s", mode.chat ? "Chat" : "Download", name, quant);
     file_amount weights = model ? amounts->variants[variant] : (file_amount){0};
     if (model)
-        snprintf(details[0], DETAIL_SIZE, "Required · %.2f GiB", gib(weights.size));
+        snprintf(details[0], DETAIL_SIZE, "%s · %.2f GiB", complete(weights) ? "Downloaded" : "Required", gib(weights.size));
     else
         snprintf(details[0], DETAIL_SIZE, "Unverified · metadata only");
     rows[0] = (xellm_download_row){
@@ -308,15 +405,16 @@ static int review(xellm_download_ui *ui, const char *root, const hf_model_entry 
     for (int i = 0; i < extras; i++) {
         const hf_extra *extra = &model->extras[i];
         file_amount amount = amounts->extras[i];
-        int disabled = extra->required || (offline && amount.cached != amount.size);
+        int required = required_extra(extra, mode);
+        int disabled = required || (mode.offline && !complete(amount));
         int implied = !strcmp(extra->flag,"vision") ? *vision : !strcmp(extra->flag,"mtp") ? *mtp : *dspark;
         snprintf(details[i + 1], DETAIL_SIZE, "%s · %.2f GiB",
-                 extra->required ? "Required" : disabled ? "Unavailable offline" : "Optional",
+                 complete(amount) ? "Downloaded" : required ? "Required" : disabled ? "Unavailable offline" : "Optional",
                  gib(amount.size));
         rows[i + 1] = (xellm_download_row){ .label = extra->label,
             .detail = details[i + 1], .checkbox = 1, .disabled = disabled,
             .checked = position->visited ? (int)((position->checked >> i) & 1) :
-                                           (saved_extra(extra, amount, resume) || (!disabled && implied)),
+                                           (required || (resume && amount.partial) || (!disabled && implied)),
         };
     }
     size_t action = 1 + (size_t)extras;
@@ -336,8 +434,10 @@ static int review(xellm_download_ui *ui, const char *root, const hf_model_entry 
         for (int i = 0; i < extras; i++) {
             if (rows[i + 1].checked) total = add_amount(total, amounts->extras[i]);
         }
-        rows[action].label = total.size && total.size == total.cached ?
-                             "Use cached files" : "Download selected files";
+        if (mode.chat)
+            rows[action].label = complete(total) ? "Start chat" : "Download and start chat";
+        else
+            rows[action].label = complete(total) ? "Use cached files" : "Download selected files";
         if (model) {
             int len = snprintf(footer, sizeof footer,
                 "%.2f GiB total · %.2f saved · %.2f left", gib(total.size),
@@ -358,13 +458,12 @@ static int review(xellm_download_ui *ui, const char *root, const hf_model_entry 
             for (int i = 0; i < extras; i++)
                 position->checked |= (uint64_t)rows[i + 1].checked << i;
             if (selection == (int)action) {
-                *vision = *mtp = *dspark = 0;
                 for (int i = 0; i < extras; i++) {
-                    if (!rows[i + 1].checked) continue;
+                    int checked = rows[i + 1].checked;
                     const char *flag = model->extras[i].flag;
-                    if (!strcmp(flag, "vision")) *vision = 1;
-                    else if (!strcmp(flag, "mtp")) *mtp = 1;
-                    else if (!strcmp(flag, "dspark")) *dspark = 1;
+                    if (!strcmp(flag, "vision")) *vision = checked;
+                    else if (!strcmp(flag, "mtp")) *mtp = checked;
+                    else if (!strcmp(flag, "dspark")) *dspark = checked;
                 }
             }
             return selection;
@@ -372,15 +471,15 @@ static int review(xellm_download_ui *ui, const char *root, const hf_model_entry 
     }
 }
 
-static int external_menu(xellm_download_ui *ui, const char *root, const char *repo,
+static int external_menu(xellm_download_ui *ui, const char *root, const char *repo, picker_mode mode,
                          const char *token, volatile sig_atomic_t *stop,
                          char repo_quant[256], int *vision, int *mtp, int *dspark) {
     char quants[QUANT_LIMIT][64], notice[256], title[256];
-    snprintf(title, sizeof title, "Download   2/3   %s", repo);
+    snprintf(title, sizeof title, "%s   2/3   %s", mode.chat ? "Chat" : "Download", repo);
     int count;
     for (;;) {
         notice[0] = '\0';
-        loading(ui, "Download   2/3   Loading pinned file listing…");
+        loading(ui, "Loading pinned file listing…");
         count = hf_list_quants(repo, token, stop, quants, notice);
         if (*stop) return 1;
         xellm_download_ui_clear(ui);
@@ -408,7 +507,7 @@ static int external_menu(xellm_download_ui *ui, const char *root, const char *re
         if (choice != previous) position = (review_position){0};
         previous = choice;
         xellm_download_ui_clear(ui);
-        int confirmed = review(ui, root, NULL, NULL, 0, 0, 0, repo, quants[choice],
+        int confirmed = review(ui, root, NULL, NULL, 0, mode, 0, repo, quants[choice],
                                &position, stop, vision, mtp, dspark);
         if (confirmed == XELLM_DOWNLOAD_INTERRUPT) return 1;
         if (confirmed >= 0) {
@@ -420,7 +519,7 @@ static int external_menu(xellm_download_ui *ui, const char *root, const char *re
 }
 
 static int curated_menu(xellm_download_ui *ui, const char *root, const model_choice *choice,
-                        const model_amounts *amounts, int offline, volatile sig_atomic_t *stop,
+                        const model_amounts *amounts, picker_mode mode, volatile sig_atomic_t *stop,
                         char repo_quant[256], int *vision, int *mtp, int *dspark) {
     int variant = choice->resume_variant;
     int resume = variant >= 0;
@@ -428,7 +527,7 @@ static int curated_menu(xellm_download_ui *ui, const char *root, const model_cho
     review_position position = {0};
     for (;;) {
         if (!resume) {
-            int selected = quant_menu(ui, choice->model, amounts, offline, variant,
+            int selected = quant_menu(ui, choice->model, amounts, mode, variant,
                                       &first, stop);
             if (selected == XELLM_DOWNLOAD_INTERRUPT) return 1;
             if (selected == XELLM_DOWNLOAD_BACK) return 2;
@@ -436,7 +535,7 @@ static int curated_menu(xellm_download_ui *ui, const char *root, const model_cho
             variant = selected;
         }
         xellm_download_ui_clear(ui);
-        int confirmed = review(ui, root, choice->model, amounts, variant, offline, resume,
+        int confirmed = review(ui, root, choice->model, amounts, variant, mode, resume,
                                NULL, NULL, &position, stop, vision, mtp, dspark);
         if (confirmed == XELLM_DOWNLOAD_INTERRUPT) return 1;
         if (confirmed >= 0) {
@@ -449,39 +548,36 @@ static int curated_menu(xellm_download_ui *ui, const char *root, const model_cho
     }
 }
 
-int cli_pick_download(xellm_download_ui *ui, const char *root, int offline,
+int cli_pick_download(xellm_download_ui *ui, const char *root, picker_mode mode,
                       const char *token, volatile sig_atomic_t *stop,
                       char repo_quant[256], int *vision, int *mtp, int *dspark) {
     picker_catalog catalog = {0};
-    int result = catalog_load(&catalog, root, offline);
+    int result = catalog_load(&catalog, root, mode);
     if (result < 0) {
         catalog_free(&catalog);
         return result;
     }
-    char repos[SEARCH_LIMIT][HF_REPO_LEN], notice[256];
+    hub_search job = {.token = token};
     xellm_download_picker menu = {
-        .title = "Download   1/3   Model", .hint = "Find a model…  Type to filter",
+        .title = mode.chat ? "Chat   1/3   Model" : "Download   1/3   Model",
+        .hint = mode.offline ? "Find a model…  Type to filter" : "Find a model…  Type to search the catalog and Hugging Face",
         .rows = catalog.rows, .count = catalog.local_count,
-        .allow_search = !offline, .back_label = "Cancel",
+        .back_label = "Cancel",
     };
     for (;;) {
-        int selection = pick(ui, &menu, stop);
+        int selection = mode.offline ? pick(ui, &menu, stop) : pick_model(ui, &menu, &catalog, &job, stop);
         if (selection == XELLM_DOWNLOAD_INTERRUPT || selection == XELLM_DOWNLOAD_BACK) {
             result = 1;
             break;
-        }
-        if (selection == XELLM_DOWNLOAD_SEARCH) {
-            search(ui, &menu, &catalog, token, stop, repos, notice);
-            continue;
         }
         const model_choice *choice = &catalog.choices[selection];
         xellm_download_ui_clear(ui);
         if (choice->model) {
             const model_amounts *amounts = &catalog.amounts[choice->model - hf_catalog];
-            result = curated_menu(ui, root, choice, amounts, offline, stop,
+            result = curated_menu(ui, root, choice, amounts, mode, stop,
                                   repo_quant, vision, mtp, dspark);
         } else {
-            result = external_menu(ui, root, choice->repo, token, stop,
+            result = external_menu(ui, root, choice->repo, mode, token, stop,
                                    repo_quant, vision, mtp, dspark);
         }
         if (result != 2) break;

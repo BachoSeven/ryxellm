@@ -30,7 +30,7 @@ struct xellm_download_ui {
     int raw;
     int color;
     int rows;
-    int plain_drawn;
+    int picker_drawn, picker_cols, picker_lines;
     int last_percent;
     int quadrants;
     int have_sample;
@@ -79,7 +79,7 @@ void xellm_download_ui_clear(xellm_download_ui *ui) {
         fflush(stderr);
         ui->rows = 0;
     }
-    ui->plain_drawn = 0;
+    ui->picker_drawn = 0;
 }
 
 void xellm_download_ui_close(xellm_download_ui *ui) {
@@ -104,7 +104,7 @@ static void style(const xellm_download_ui *ui, const char *code) {
 }
 
 static void line(xellm_download_ui *ui) {
-    fputs(ui->live ? "\r\n" : "\n", stderr);
+    fputs(!ui->live ? "\n" : ui->picker_drawn ? "\033[K\r\n" : "\r\n", stderr);
     if (ui->live) ui->rows++;
 }
 
@@ -216,11 +216,8 @@ static int contains(const char *text, const char *query) {
 }
 
 static int matches(const xellm_download_row *row, const char *query) {
-    return !*query || contains(row->label, query) || contains(row->detail, query);
-}
-
-static int search_available(const xellm_download_picker *picker) {
-    return picker->allow_search && picker->query[0];
+    return !*query || contains(row->label, query) || contains(row->detail, query) ||
+           contains(row->keywords, query);
 }
 
 static size_t visible_row(const xellm_download_picker *picker, size_t index) {
@@ -239,16 +236,17 @@ static size_t visible_index(const xellm_download_picker *picker, size_t row) {
 
 static void picker_row(xellm_download_ui *ui, const xellm_download_row *row,
                        size_t number, int selected, int width) {
-    if (ui->raw) fputs(selected ? "  › " : "    ", stderr);
-    else fprintf(stderr, "  %zu. ", number + 1);
+    if (ui->raw) fputs(selected ? "› " : "  ", stderr);
+    else fprintf(stderr, "%zu. ", number + 1);
     style(ui, row->disabled ? "2" : selected ? "1;38;2;30;100;210" : "0");
-    int used = 4;
+    int used = ui->raw ? 2 : number >= 9 ? 4 : 3;
     if (row->checkbox && width >= 9) {
         fputs(row->checked ? "✓ " : "□ ", stderr);
         used += 2;
     }
     const char *detail = row->detail;
-    int detail_width = safe_text(detail, (width - used) / 2, 0);
+    int reserve = safe_text(row->label, (width - used) / 2, 0);
+    int detail_width = safe_text(detail, width - used - reserve - 2, 0);
     int name_width = width - used - (detail_width ? detail_width + 2 : 0);
     int name_used = safe_text(row->label, name_width, 1);
     if (detail_width) {
@@ -261,40 +259,41 @@ static void picker_row(xellm_download_ui *ui, const xellm_download_row *row,
 
 static void picker_frame(xellm_download_ui *ui, xellm_download_picker *picker,
                          size_t count, size_t position) {
-    static const xellm_download_row search = { .label = "Search Hugging Face" };
-    int cols, screen;
-    dimensions(&cols, &screen);
+    int cols = ui->picker_cols, screen = ui->picker_lines;
     int width = cols - 1;
     if (width > MAX_WIDTH) width = MAX_WIDTH;
     int footer_rows = picker->footer && *picker->footer ? 1 : 0;
     int filter_rows = picker->hint ? 1 : 0;
     int viewport = screen - 8 - footer_rows - filter_rows;
     if (viewport > 9) viewport = 9;
-    xellm_download_ui_clear(ui);
+    if (ui->rows) {
+        fprintf(stderr, "\r\033[%dA", ui->rows);
+        ui->rows = 0;
+    }
+    ui->picker_drawn = 1;
     if (ui->raw && (width < 21 || viewport < 1)) {
         safe_text("Enlarge terminal · Esc to go back", width, 1);
         line(ui);
+        fputs("\033[J", stderr);
         fflush(stderr);
         return;
     }
     style(ui, "1;38;2;30;100;210");
-    fputs("  ", stderr);
-    safe_text(picker->title, width - 2, 1);
+    safe_text(picker->title, width, 1);
     style(ui, "0");
     line(ui);
     if (filter_rows) {
-        fputs("  ", stderr);
-        safe_text(picker->query[0] ? picker->query : picker->hint, width - 2, 1);
+        safe_text(picker->query[0] ? picker->query : picker->hint, width, 1);
         line(ui);
     }
     line(ui);
     if (!count) {
-        fputs("  No matching choices", stderr);
+        fputs("No matching choices", stderr);
         line(ui);
     } else if (!ui->raw) {
         for (size_t i = 0; i < count; i++) {
             size_t row = visible_row(picker, i);
-            picker_row(ui, row == picker->count ? &search : &picker->rows[row],
+            picker_row(ui, &picker->rows[row],
                        i, 0, width);
         }
     } else {
@@ -305,42 +304,38 @@ static void picker_frame(xellm_download_ui *ui, xellm_download_picker *picker,
         if (end > count) end = count;
         for (size_t i = picker->first; i < end; i++) {
             size_t row = visible_row(picker, i);
-            picker_row(ui, row == picker->count ? &search : &picker->rows[row],
+            picker_row(ui, &picker->rows[row],
                        i, i == position, width);
         }
         if (picker->first || end < count) {
-            fputs("    … more", stderr);
+            fputs("… more", stderr);
             line(ui);
         }
     }
     line(ui);
     if (footer_rows) {
-        fputs("  ", stderr);
-        safe_text(picker->footer, width - 2, 1);
+        safe_text(picker->footer, width, 1);
         line(ui);
     }
-    fputs("  ", stderr);
     style(ui, "2");
     if (ui->raw) {
         char controls[128];
         snprintf(controls, sizeof controls, "↑↓ Move  Enter Choose%s  Esc %s",
                  picker->hint ? "" : "  Space Toggle",
                  picker->back_label ? picker->back_label : "Back");
-        safe_text(controls, width - 2, 1);
+        safe_text(controls, width, 1);
     } else {
         safe_text("Number to choose, /text to filter, empty line to go back",
-                  width - 2, 1);
+                  width, 1);
     }
     style(ui, "0");
     line(ui);
+    if (ui->live) fputs("\033[J", stderr);
     fflush(stderr);
-    ui->plain_drawn = 1;
 }
 
 static int choose(xellm_download_picker *picker, size_t row, int toggle) {
-    if (row >= picker->count)
-        return !toggle && search_available(picker) ? XELLM_DOWNLOAD_SEARCH :
-                                                    XELLM_DOWNLOAD_AGAIN;
+    if (row >= picker->count) return XELLM_DOWNLOAD_AGAIN;
     picker->selected = row;
     if (picker->rows[row].disabled) return XELLM_DOWNLOAD_AGAIN;
     if (picker->rows[row].checkbox) return XELLM_DOWNLOAD_TOGGLE;
@@ -351,7 +346,7 @@ static int picker_number(xellm_download_ui *ui, xellm_download_picker *picker,
                          size_t count, int timeout_ms) {
     int key = read_byte(timeout_ms);
     if (key == KEY_WAIT) return XELLM_DOWNLOAD_AGAIN;
-    ui->plain_drawn = 0;
+    ui->picker_drawn = 0;
     if (key == KEY_INTERRUPT || key == 3) return XELLM_DOWNLOAD_INTERRUPT;
     if (key == KEY_EOF || key == '\n' || key == '\033') return XELLM_DOWNLOAD_BACK;
     char input[sizeof picker->query + 1];
@@ -378,17 +373,24 @@ static int picker_number(xellm_download_ui *ui, xellm_download_picker *picker,
 int xellm_download_ui_pick(xellm_download_ui *ui, xellm_download_picker *picker,
                            int timeout_ms) {
     if (!ui || !ui->input) return XELLM_DOWNLOAD_BACK;
-    size_t count = visible_index(picker, picker->count) + search_available(picker);
+    size_t count = visible_index(picker, picker->count);
     size_t position = visible_index(picker, picker->selected);
     if (count && position >= count) position = count - 1;
     picker->selected = visible_row(picker, position);
-    if (ui->raw || !ui->plain_drawn) {
+    int cols, lines;
+    dimensions(&cols, &lines);
+    if (!ui->picker_drawn || picker->refresh || cols != ui->picker_cols || lines != ui->picker_lines) {
+        ui->picker_cols = cols;
+        ui->picker_lines = lines;
+        picker->refresh = 0;
         locale_t old = ui->locale ? uselocale(ui->locale) : (locale_t)0;
         picker_frame(ui, picker, count, position);
         if (old) uselocale(old);
     }
     if (!ui->raw) return picker_number(ui, picker, count, timeout_ms);
     int key = read_key(timeout_ms);
+    if (key == KEY_WAIT) return XELLM_DOWNLOAD_AGAIN;
+    picker->refresh = 1;
     if (key == KEY_INTERRUPT || key == 3) return XELLM_DOWNLOAD_INTERRUPT;
     if (key == KEY_EOF || key == '\033' || key == KEY_LEFT) return XELLM_DOWNLOAD_BACK;
     if (key == '\n' || key == '\r' || key == KEY_RIGHT || key == ' ') {

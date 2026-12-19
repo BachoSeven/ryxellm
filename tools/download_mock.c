@@ -91,7 +91,7 @@ static int mock_picker(xellm_download_ui *ui) {
     };
     xellm_download_picker steps[] = {
         { .title = "Download   1/3   Model", .hint = "Find a model…  Type to filter",
-          .rows = models, .count = 2, .back_label = "Cancel", .allow_search = 1 },
+          .rows = models, .count = 2, .back_label = "Cancel" },
         { .title = "Download   2/3   Quantization", .rows = quants, .count = 2 },
         { .title = "Download   3/3   Extras", .rows = extras, .count = 3,
           .selected = 2 },
@@ -105,8 +105,6 @@ static int mock_picker(xellm_download_ui *ui) {
             if (!page) return -1;
             xellm_download_ui_clear(ui);
             page--;
-        } else if (choice == XELLM_DOWNLOAD_SEARCH) {
-            steps[page].footer = "This offline mock only includes fixture models";
         } else if (choice == XELLM_DOWNLOAD_TOGGLE) {
             extras[steps[page].selected].checked = !extras[steps[page].selected].checked;
         } else if (choice >= 0) {

@@ -9,6 +9,7 @@ typedef struct xellm_download_ui xellm_download_ui;
 typedef struct {
     const char *label;
     const char *detail;
+    const char *keywords;
     int disabled;
     int checkbox;
     int checked;
@@ -23,13 +24,12 @@ typedef struct {
     size_t selected;
     size_t first;
     char query[256];
-    int allow_search;
+    int refresh;
     const char *back_label;
 } xellm_download_picker;
 
 enum {
     XELLM_DOWNLOAD_BACK = -1,
-    XELLM_DOWNLOAD_SEARCH = -2,
     XELLM_DOWNLOAD_TOGGLE = -3,
     XELLM_DOWNLOAD_AGAIN = -4,
     XELLM_DOWNLOAD_INTERRUPT = -5

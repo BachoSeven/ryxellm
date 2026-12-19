@@ -59,9 +59,15 @@ static const cli_command g_commands[] = {
       .summary = "Extract Markdown, layout, and figures with LightOnOCR-3-4B",
       .example = "ocr LightOnOCR-3-4B.gguf --image page.png > page.md" },
     { .name = "chat", .mask = CMD_CHAT, .with_progress = cmd_chat_cli,
+#if XELLM_BUILD_HF
+      .usage = "chat [options] [MODEL.gguf | OWNER/REPO[:QUANT]] [MMPROJ.gguf]",
+      .summary = "Start a chat with a local model, a Hub model or the interactive picker",
+      .example = "chat unsloth/gemma-4-12B-it-qat-GGUF --spec",
+#else
       .usage = "chat [options] MODEL.gguf [MMPROJ.gguf]",
       .summary = "Start an interactive terminal chat with /undo, /think, and /help",
       .example = "chat MODEL.gguf --tools read",
+#endif
       .details =
           "\nREPL Slash Commands:\n"
           "  /reset, /clear       Clear conversation history back to system prompt\n"
@@ -121,6 +127,10 @@ static void usage_main(FILE *f) {
         if (!cmd->subcommand) fprintf(f, "  %-7s %s\n", cmd->name, cmd->summary);
     }
     fputs("\nExamples:\n"
+#if XELLM_BUILD_HF
+          "  xellm chat\n"
+          "  xellm chat LiquidAI/LFM3-1.7B-GGUF\n"
+#endif
           "  xellm chat MODEL.gguf\n"
           "  xellm run MODEL.gguf -p 'Hello' -n 128\n"
           "  xellm ocr LightOnOCR-3-4B.gguf --image page.png > page.md\n"
@@ -137,6 +147,20 @@ static void usage_command(const cli_command *cmd, FILE *f) {
         return;
     }
     fprintf(f, "Usage: xellm %s\n\n%s.\n", cmd->usage, cmd->summary);
+#if XELLM_BUILD_HF
+    if (cmd->mask == CMD_CHAT) {
+        fputs("\nChoosing a model:\n"
+              "  xellm chat                         Pick a model and quant, downloaded first\n"
+              "  xellm chat --offline               Pick from cached models without networking\n"
+              "  xellm chat ./model.gguf            Open a local file\n"
+              "  xellm chat LiquidAI/LFM3-VL-2B-GGUF:Q4_K_M --with-vision\n"
+              "\nExisting paths take priority. Missing .gguf paths stay local. For a Hub repo,\n"
+              "omit :QUANT to use its recommended variant. --hf and --hf-model force Hub lookup.\n"
+              "Use --spec for automatic drafting or --mtp / --dspark for one method.\n"
+              "--image or --with-vision selects the matching projector. Override these choices\n"
+              "with --hf-draft or --hf-mmproj. When piping input, specify a model.\n", f);
+    }
+#endif
     cli_print_help_options(f, cmd->mask);
     if (cmd->details) fputs(cmd->details, f);
     if (cmd->example) fprintf(f, "\nExample: xellm %s\n", cmd->example);
@@ -241,7 +265,7 @@ int main(int argc, char **argv) {
     }
 #if XELLM_BUILD_HF
     hf_local_paths paths;
-    if (cmd->mask == CMD_DOWNLOAD || o.hf_repo || o.hf_mmproj || o.hf_draft) {
+    if (cmd->mask == CMD_DOWNLOAD || !o.model_path || o.hf_mmproj || o.hf_draft) {
         int rc = cli_download(&o, cmd->mask, &paths, argv[0]);
         if (rc || cmd->mask == CMD_DOWNLOAD) return rc;
     }

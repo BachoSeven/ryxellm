@@ -5,7 +5,11 @@
 
 #include <signal.h>
 
-int cli_pick_download(xellm_download_ui *ui, const char *root, int offline,
+typedef struct {
+    int offline, chat, image;
+} picker_mode;
+
+int cli_pick_download(xellm_download_ui *ui, const char *root, picker_mode mode,
                       const char *token, volatile sig_atomic_t *stop,
                       char repo_quant[256], int *vision, int *mtp, int *dspark);
 

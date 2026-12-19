@@ -725,11 +725,16 @@ int cli_parse_model_opts(unsigned cmd_mask, int argc, char **argv, xellm_cli_opt
         fprintf(stderr, "error: choose one model path or --hf-model repository\n");
         return -1;
     }
-    if (cmd_mask != CMD_DOWNLOAD && !o->hf_repo && (o->hf_file || o->hf_revision || o->hf_vision)) {
+    if (cmd_mask != CMD_DOWNLOAD && !o->hf_repo &&
+        (o->hf_file || o->hf_revision || (o->hf_vision && o->model_path))) {
         fprintf(stderr, "error: remote model options require --hf-model\n");
         return -1;
     }
-    if (!o->model_path && !o->hf_repo && cmd_mask != CMD_DOWNLOAD) {
+    int can_pick = cmd_mask == CMD_DOWNLOAD;
+#if XELLM_BUILD_HF
+    can_pick |= cmd_mask == CMD_CHAT;
+#endif
+    if (!o->model_path && !o->hf_repo && !can_pick) {
         fprintf(stderr, "error: missing required MODEL.gguf argument\n");
         return -1;
     }

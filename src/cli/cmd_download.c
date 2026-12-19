@@ -232,8 +232,10 @@ int cli_download(xellm_cli_opts *o, unsigned cmd, hf_local_paths *paths, const c
         fprintf(stderr, "error: choose a local drafter or --hf-draft\n");
         return 2;
     }
-    if (!repo && !o->hf_draft && !o->hf_mmproj && !xellm_download_ui_interactive()) {
-        fprintf(stderr, "usage: xellm download LiquidAI/LFM3-1.7B-GGUF[:QUANT]\n");
+    int picker = !repo && !o->model_path && (cmd == CMD_CHAT || (!o->hf_draft && !o->hf_mmproj));
+    if (picker && !xellm_download_ui_interactive()) {
+        fprintf(stderr, "error: the picker needs a terminal. Specify a model, e.g. xellm %s LiquidAI/LFM3-1.7B-GGUF\n",
+                standalone ? "download" : "chat");
         return 2;
     }
     char root[PATH_MAX], choice[256];
@@ -256,9 +258,11 @@ int cli_download(xellm_cli_opts *o, unsigned cmd, hf_local_paths *paths, const c
     p->token = getenv("HF_TOKEN");
     p->offline = o->hf_offline;
     p->stop = &interrupted;
-    if (!repo && !o->hf_draft && !o->hf_mmproj) {
-        int selected =
-            cli_pick_download(ui, root, p->offline, p->token, p->stop, choice, &o->hf_vision, &o->mtp, &o->dspark);
+    if (picker) {
+        picker_mode mode = {.offline = p->offline, .chat = cmd == CMD_CHAT,
+                            .image = o->n_images && !o->mmproj && !o->hf_mmproj};
+        int selected = cli_pick_download(ui, root, mode, p->token, p->stop, choice,
+                                         &o->hf_vision, &o->mtp, &o->dspark);
         if (selected) {
             rc = selected > 0 ? 130 : 1;
             goto finish;

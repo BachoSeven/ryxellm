@@ -5,23 +5,25 @@
 #include "vendor/json.h"
 #include <ctype.h>
 #include <fcntl.h>
-#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #define META_LIMIT (8u << 20)
 typedef struct {
     volatile sig_atomic_t *stop;
+    atomic_int *cancel;
     size_t size;
     char *data;
     int cooldown;
 } metadata;
 
-static int stopped(void *ctx) { return *((metadata *)ctx)->stop; }
+static int stopped(void *ctx) {
+    metadata *m = ctx;
+    return m->cancel ? atomic_load(m->cancel) : *m->stop;
+}
 
 static int collect(void *ctx, const void *data, size_t size) {
     metadata *m = ctx;
@@ -68,29 +70,21 @@ static json_value_t *request(const char *url, const char *token, metadata *m, ch
     return v;
 }
 
-int hf_search(const char *query, const char *token, volatile sig_atomic_t *stop, char repos[20][HF_REPO_LEN],
+int hf_search(const char *query, const char *token, atomic_int *cancel, int *retry_after, char repos[20][HF_REPO_LEN],
               char error[256]) {
-    static struct timespec last;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    double elapsed = (now.tv_sec - last.tv_sec) + (now.tv_nsec - last.tv_nsec) * 1e-9;
-    if (last.tv_sec && elapsed < 2) {
-        snprintf(error, 256, "Wait %.0f s before another Hub search", ceil(2 - elapsed));
-        return -1;
-    }
+    *retry_after = 0;
     if (strlen(query) < 2 || strlen(query) > 255) {
         snprintf(error, 256, "Type at least two characters");
         return -1;
     }
-    last = now;
     char url[1024] = "/api/models?filter=gguf&limit=20&search=";
     char *dst = url + strlen(url);
     for (const unsigned char *p = (const unsigned char *)query; *p; ++p)
         dst += sprintf(dst, "%%%02X", *p);
-    metadata m = {.stop = stop, .data = malloc(META_LIMIT)};
+    metadata m = {.cancel = cancel, .data = malloc(META_LIMIT)};
     if (!m.data) return -1;
     json_value_t *root = request(url, token, &m, error);
-    if (m.cooldown > 2) last.tv_sec += m.cooldown - 2;
+    *retry_after = m.cooldown;
     free(m.data);
     if (!root) return -1;
     int n = 0;
