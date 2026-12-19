@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="260" viewBox="0 0 800 260" role="img" aria-label="Benchmark plot placeholder">
-  <rect x="1" y="1" width="798" height="258" rx="10" fill="#18181b" stroke="#3f3f46" stroke-width="1.5" stroke-dasharray="6 6"/>
-  <text x="400" y="126" text-anchor="middle" fill="#a1a1aa" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" font-weight="600">Benchmark Plot Placeholder</text>
-  <text x="400" y="152" text-anchor="middle" fill="#71717a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">Re-running xellm vs llama.cpp suite</text>
-</svg>
