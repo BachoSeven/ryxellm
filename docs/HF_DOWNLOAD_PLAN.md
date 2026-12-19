@@ -98,20 +98,21 @@ After confirmation, reuse the picker’s space for a Windows-style transfer grap
 
 ```text
   Qwen4-35B-A3B  ·  UD-IQ4_XS
-
-  Downloading   67.1%                                376 MiB/s   ETA 00:17
-  ░░░░░░░░░░░░░▄▄░░░░░░░░░░░░░░░░░▄▄▄░░░░░░▄▄░░░░░┆       ┆       ┆
-  ████▄██░░░▄▄▄████░░░░▄▄▄█▄░░▄▄▄████▄░░░░▄███▄█▄░┆       ┆       ┆
-  ████████▄██████████░▄██████▄████████▄█▄█████████┆       ┆       ┆
-  ████████████████████████████████████████████████┆       ┆       ┆
-  Total                                                  12.07 / 18.00 GiB
-  Shard 1   9.60 GiB  ████████████████████████████████████████████    done
-  Shard 2   8.40 GiB  ████████████▉───────────────────────────────   29.5%
+  Downloading 67.1%                                   376 MiB/s  ETA 00:17
+   ▁▂▁         ▃▄▁               ▁▂▃▃      ▄▅     ┆       ┆       ┆
+  ▇███▅▇█   ▅▃▅███▆    ▆▄▄█▄  ▄▄▄████▄ ▁  ▄██▇▆▇▄▂┆       ┆       ┆
+  ████████▄▇███████▇▇ ▄█████▆▄████████▆█▆█████████┆       ┆       ┆
+  ███████████████████▆████████████████████████████┆       ┆       ┆
+  Total    ████████████████████████████▁░░░░░░░░░░░░░    12.07 / 18.00 GiB
+  Shard 1  ███████████████████████████████▁░░░░░░░░░░     74.3%  191 MiB/s
+  Shard 2  ████████████████████████▅░░░░░░░░░░░░░░░░░     58.8%  185 MiB/s
 ```
 
-The graph doubles as the total progress bar. Its horizontal axis runs from zero to the total byte count. A pale green background advances with completed bytes. Draw the speed history in deeper green over it, leaving a faint grid ahead. Use three or four terminal rows with `▄` and `█` for six or eight vertical levels. In monochrome use `░` for the completed background. A resumed prefix without speed samples gets background only.
+Keep the terminal’s own background behind all labels, percentages and controls. Use xellm’s blue accent (`#1e64d2`) for the graph and filled bars. Only plot and bar tracks get the light gray background (ANSI 254). Reuse the [smooth bar renderer](../src/ui/term.c) for the fractional tip. Align the total and file bars so they keep the same width as speeds change.
 
-For multiple files, keep one compact bar per file below the total. Label shards by number and extras by role. Show queued, active, verifying and complete states. For one file the graph alone suffices. Count verified cache hits and saved partial bytes toward progress, but calculate speed from newly transferred bytes only. Smooth the rate over several seconds and divide remaining bytes by that rate for the ETA. Show a dash while estimating or stalled. Keep the graph visible when paused and replace the ETA with the pause state. On completion leave a compact summary and print the resolved path to stdout.
+Plot aggregate throughput against bytes completed over three or four rows. Use eight block heights per row and a faint grid ahead of the transfer. Leave any resumed prefix blank where speed samples are unavailable. The total bar includes verified hits and saved partial bytes. Compute speed from newly received bytes alone. Divide remaining bytes by the smoothed aggregate rate for the ETA. Show a dash while estimating or stalled.
+
+Give each concurrent file its own progress and speed. Show queued, paused, verifying and complete states in place of speed. For one file, keep the graph and a single bar. Keep the graph visible during pause. On completion leave a compact summary and print the resolved path to stdout.
 
 ### Implementation boundaries
 
@@ -160,6 +161,12 @@ A single header is appealing, but [cozyweb's https.h](https://github.com/aqilc/c
 3. Group split files by directory, stem and shard count. Require exactly shards 1 through N. Preserve subdirectories. Exclude projector, drafter, imatrix and legacy files from primary candidates. Handle dot-separated OCR names, Gemma's root `mtp-*.gguf`, Inkling's current `dspark-*.gguf` and Bonsai's **main** `-mtp.gguf`. Embedded NextN needs no separate download. Fetch auxiliaries only when required or requested and pass explicit paths to the existing loaders.
 4. Before committing to a large transfer, fetch a growing prefix of each missing shard into its actual partial file. Adapt [gguf.c](../src/core/gguf.c) to distinguish incomplete metadata from invalid input, with bounded allocations and offsets checked against the declared full sizes. Plan from the combined tensor descriptors without dereferencing missing weights. Reuse the downloaded bytes. Keep full-file validation on normal open. Report the first rejected tensor and compatible alternatives before fetching payloads.
 
+## Concurrent files
+
+The local llama.cpp checkout at `15dd330d` deduplicates tasks by local path in `common/arg.cpp` and launches one asynchronous transfer per unique file in `common_download_run_tasks` in `common/download.cpp`. The range request resumes a single file at its saved offset.
+
+Start xellm with **two concurrent files** per job. Deduplicate by content digest and queue remaining shards or extras. Each worker owns one sequential stream, lock, partial and retry state. A single renderer reads progress snapshots and handles input. When pausing or cancelling, signal all workers and save each offset independently. Keep completed files if another transfer fails. Verify every requested file before publishing the complete selection. Compare one and two workers on the same cold download before tuning the limit.
+
 ## Resume and publication
 
 Use the [Hub cache layout](https://huggingface.co/docs/huggingface_hub/guides/manage-cache) under `HF_HUB_CACHE`, then `HF_HOME/hub`, then the XDG or home default. Reuse completed blobs and snapshots. Keep xellm partials separate from other clients' incomplete files. Never modify the inference KV cache.
@@ -179,4 +186,4 @@ A live probe against LFM3-VL QAD-Q4_0 followed a 302 and returned 206 with `Cont
 3. **Inline picker.** Exercise the three steps with fixture listings and a pseudo-terminal. Check disabled rows, filtering, back navigation, required extras, changed sources, partial job recovery, narrow terminals, cancellation and redirected stdout. Assert no weights are requested before confirmation.
 4. **CLI integration.** Wire local and remote inputs into the same model-opening path. Update README and architecture docs only once usable. Run `make check`, CPU-only and HF-enabled builds, then a serialized real-model smoke run with stop/resume and a matching local baseline. Record network bytes, wall time, peak memory and prefix rehash cost before considering parallel ranges.
 
-Defer uploads, Git operations, Xet reconstruction, background workers, arbitrary endpoints and full Hub cache management. One sequential stream per file is the baseline.
+Defer uploads, Git operations, Xet reconstruction, detached background downloads, arbitrary endpoints and full Hub cache management. One sequential stream per file is the baseline.
