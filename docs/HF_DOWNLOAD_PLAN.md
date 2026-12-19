@@ -99,18 +99,19 @@ After confirmation, reuse the picker’s space for a Windows-style transfer grap
 ```text
   Qwen4-35B-A3B  ·  UD-IQ4_XS
   Downloading 67.1%                                   376 MiB/s  ETA 00:17
-   ▁▂▁         ▃▄▁               ▁▂▃▃      ▄▅     ┆       ┆       ┆
-  ▇███▅▇█   ▅▃▅███▆    ▆▄▄█▄  ▄▄▄████▄ ▁  ▄██▇▆▇▄▂┆       ┆       ┆
-  ████████▄▇███████▇▇ ▄█████▆▄████████▆█▆█████████┆       ┆       ┆
-  ███████████████████▆████████████████████████████┆       ┆       ┆
-  Total    ████████████████████████████▁░░░░░░░░░░░░░    12.07 / 18.00 GiB
-  Shard 1  ███████████████████████████████▁░░░░░░░░░░     74.3%  191 MiB/s
-  Shard 2  ████████████████████████▅░░░░░░░░░░░░░░░░░     58.8%  185 MiB/s
+               ▗▄                  ▗▖      ▄▄     ┆       ┆       ┆
+  ▟███▄▟█▖  ▄▖▟███▙    ▄▄▄█▖  ▄▄▄████▌    ▐██▙▄█▄▖┆       ┆       ┆
+  ███████▙▄▟███████▙▟▖▐█████▙▄████████▟█▄█████████┆       ┆       ┆
+  ███████████████████▙████████████████████████████┆       ┆       ┆
+
+  Total    ████████████████████████████▏░░░░░░░░░░░░░    12.07 / 18.00 GiB
+  Shard 1  ███████████████████████████████▏░░░░░░░░░░     74.3%  191 MiB/s
+  Shard 2  ████████████████████████▋░░░░░░░░░░░░░░░░░     58.8%  185 MiB/s
 ```
 
-Keep the terminal’s own background behind all labels, percentages and controls. Use xellm’s blue accent (`#1e64d2`) for the graph and filled bars. Only plot and bar tracks get the light gray background (ANSI 254). Reuse the [smooth bar renderer](../src/ui/term.c) for the fractional tip. Align the total and file bars so they keep the same width as speeds change.
+Keep the terminal’s own background behind all labels, percentages and controls. Use xellm’s blue accent (`#1e64d2`) for the graph and filled bars. Only plot and bar tracks get the light gray background (ANSI 254). Leave one blank line between the plot and the bars. Fill each download bar strictly from left to right using `▏▎▍▌▋▊▉█` for eighth-cell precision. Reserve the vertical fill animation for context prefill. Align the total and file bars so they keep the same width as speeds change.
 
-Plot aggregate throughput against bytes completed over three or four rows. Use eight block heights per row and a faint grid ahead of the transfer. Leave any resumed prefix blank where speed samples are unavailable. The total bar includes verified hits and saved partial bytes. Compute speed from newly received bytes alone. Divide remaining bytes by the smoothed aggregate rate for the ETA. Show a dash while estimating or stalled.
+Plot aggregate throughput against bytes completed over three or four rows. Use Unicode quadrants for two horizontal samples per cell and two vertical levels per row, with a faint grid ahead of the transfer. Leave any resumed prefix blank where speed samples are unavailable. The total bar includes verified hits and saved partial bytes. Compute speed from newly received bytes alone. Divide remaining bytes by the smoothed aggregate rate for the ETA. Show a dash while estimating or stalled.
 
 Give each concurrent file its own progress and speed. Show queued, paused, verifying and complete states in place of speed. For one file, keep the graph and a single bar. Keep the graph visible during pause. On completion leave a compact summary and print the resolved path to stdout.
 
