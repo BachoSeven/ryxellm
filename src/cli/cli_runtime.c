@@ -61,16 +61,6 @@ xellm_engine *opts_create_engine(const xellm_model *m, const xellm_cli_opts *o) 
     return xellm_engine_create(m, &cfg);
 }
 
-static int cmp_d(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
-}
-
-double median(double *v, int n) {
-    qsort(v, (size_t)n, sizeof *v, cmp_d);
-    return v[n / 2];
-}
-
 const char *resolve_mmproj(const xellm_cli_opts *o, char *buf, size_t cap) {
     if (o->mmproj && *o->mmproj) return o->mmproj;
     if (o->model_path && xellm_vision_find_mmproj(o->model_path, buf, cap) == 0) return buf;

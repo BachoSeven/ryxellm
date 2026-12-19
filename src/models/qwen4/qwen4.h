@@ -3,6 +3,9 @@
 #define XELLM_MODELS_QWEN4_H
 
 #include "engine_int.h"
+#include <math.h>
+
+static inline float q4_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 void ops_q4_hc_mix(xellm_fwd_ctx *f, const float *res_hc, const float *w_norm,
                    const qmat *w_di, const qmat *w_dn, const qmat *w_ij, const qmat *w_up,

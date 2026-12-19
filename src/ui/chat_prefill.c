@@ -1,0 +1,294 @@
+#include "chat_worker_int.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void push_ev_pp_prog(chat_event_queue *q, int cur, int total, int ctx_pos, double t0) {
+    push_ev_pp_prog_ex(q, cur, total, ctx_pos, t0, (double)cur, cur, 0, 0, 0, t0);
+}
+
+static void push_ev_pp_prog_chunk(chat_event_queue *q, int cur, int total, int ctx_pos, double t0,
+                                  int chunk_off, int chunk_n, double chunk_t0) {
+    push_ev_pp_prog_ex(q, cur, total, ctx_pos, t0, (double)cur, chunk_off, chunk_n, 0, 0, chunk_t0);
+}
+
+int feed_text(xellm_session *s, const xellm_tok *tk, const char *str, float *lg, xellm_sampler *sp, chat_state *cs) {
+    int cap = (int)strlen(str) + 16;
+    int32_t *ids = malloc(sizeof(int32_t) * (size_t)cap);
+    if (!ids) return -1;
+    int n = xellm_tok_encode(tk, str, -1, 1, ids, cap);
+    if (sp && n > 0) xellm_sampler_accept_many(sp, ids, n);
+    if (cs && n > 0) chat_push_tokens(cs, ids, n);
+    int rc = (n > 0) ? xellm_forward(s, ids, n, lg) : (n == 0 ? 0 : -1);
+    free(ids);
+    return rc;
+}
+
+int append_encoded_text(const xellm_tok *tk, const char *str, int32_t **ids, int *len, int *cap) {
+    if (!str || !*str) return 0;
+    int need = (int)strlen(str) + 16;
+    if (*len + need > *cap) {
+        int ncap = *cap ? *cap * 2 : 512;
+        while (ncap < *len + need) ncap *= 2;
+        int32_t *nb = realloc(*ids, sizeof(int32_t) * (size_t)ncap);
+        if (!nb) return -1;
+        *ids = nb;
+        *cap = ncap;
+    }
+    int n = xellm_tok_encode(tk, str, -1, 1, *ids + *len, *cap - *len);
+    if (n < 0) return -1;
+    *len += n;
+    return n;
+}
+
+typedef struct { chat_event_queue *q; int off, total, chunk_n; double t0, chunk_t0; } layer_prefill_ctx;
+
+static void on_layer_pp_w(void *user, int cur_layer, int n_layers) {
+    layer_prefill_ctx *lp = (layer_prefill_ctx *)user;
+    if (!lp || !lp->q || n_layers <= 0) return;
+    double exact = (double)lp->off + ((double)lp->chunk_n * (double)cur_layer) / (double)n_layers;
+    int cur_i = (int)(exact + 0.5);
+    if (cur_i > lp->total) cur_i = lp->total;
+    push_ev_pp_prog_ex(lp->q, cur_i, lp->total, 0, lp->t0, exact,
+                       lp->off, lp->chunk_n, cur_layer, n_layers, lp->chunk_t0);
+}
+
+int chat_prefill_ids(chat_turn_worker_args *w, const int32_t *all_ids, int total_toks,
+                     float *lg, int emit_pp) {
+    if (total_toks <= 0) return 0;
+    xellm_session *s = w->session;
+    chat_event_queue *q = w->ev_queue;
+    xellm_sampler_accept_many(w->sampler, all_ids, total_toks);
+    chat_push_tokens(w->state, all_ids, total_toks);
+
+    int chunk_size = xellm_session_batch(s), pos_start = xellm_session_pos(s);
+    double t0 = streamer_now();
+    if (emit_pp) push_ev_pp_prog(q, 0, total_toks, pos_start, t0);
+
+    int rc = 0;
+    for (int off = 0; off < total_toks; off += chunk_size) {
+        if (*w->abort_flag) { rc = -3; break; }
+        int cn = (total_toks - off < chunk_size) ? (total_toks - off) : chunk_size;
+        float *cur_lg = (off + cn == total_toks) ? lg : NULL;
+        double chunk_t0 = streamer_now();
+        layer_prefill_ctx lctx = { q, off, total_toks, cn, t0, chunk_t0 };
+        if (emit_pp && cn > 1) {
+            xellm_session_set_layer_cb(s, on_layer_pp_w, &lctx);
+            push_ev_pp_prog_chunk(q, off, total_toks, pos_start + off, t0, off, cn, chunk_t0);
+        }
+        rc = xellm_forward(s, all_ids + off, cn, cur_lg);
+        xellm_session_set_layer_cb(s, NULL, NULL);
+        if (rc) break;
+        if (emit_pp) push_ev_pp_prog(q, off + cn, total_toks, xellm_session_pos(s), t0);
+    }
+    if (rc == 0 && total_toks >= 4) chat_update_pp_calibration(w->state, total_toks, pos_start, streamer_now() - t0);
+    return rc;
+}
+
+int chat_prefill_texts(chat_turn_worker_args *w, const char **texts, int n_texts,
+                       float *lg, int emit_pp) {
+    int total_cap = 64;
+    for (int i = 0; i < n_texts; i++) {
+        if (texts[i]) total_cap += (int)strlen(texts[i]) + 16;
+    }
+    int32_t *all_ids = malloc(sizeof(int32_t) * (size_t)total_cap);
+    if (!all_ids) return -1;
+
+    int total_toks = 0;
+    for (int i = 0; i < n_texts; i++) {
+        if (!texts[i] || !*texts[i]) continue;
+        int n = xellm_tok_encode(w->tok, texts[i], -1, 1, all_ids + total_toks, total_cap - total_toks);
+        if (n > 0) total_toks += n;
+    }
+    int rc = chat_prefill_ids(w, all_ids, total_toks, lg, emit_pp);
+    free(all_ids);
+    return rc;
+}
+
+typedef struct { chat_event_queue *q; xellm_session *s; double t0; } vision_progress_ctx;
+
+static void on_vis_progress_w(void *user, int step, int total) {
+    vision_progress_ctx *vp = (vision_progress_ctx *)user;
+    if (vp && vp->q) push_ev_pp_prog(vp->q, step, total, xellm_session_pos(vp->s), vp->t0);
+}
+
+void clear_staged_images(staged_image *staged, int *n_staged) {
+    for (int i = 0; i < *n_staged; i++) {
+        if (staged[i].is_temp && staged[i].path[0]) unlink(staged[i].path);
+    }
+    *n_staged = 0;
+}
+
+static int stage_loaded_image(const xellm_vision *vis, const char *path, const char *label,
+                              int is_temp, const xellm_image *im, staged_image *staged,
+                              int *n_staged, char *msg, size_t cap) {
+    staged_image *si = &staged[*n_staged];
+    snprintf(si->path, sizeof si->path, "%s", path);
+    snprintf(si->label, sizeof si->label, "%.255s", label);
+    si->width = im->width; si->height = im->height; si->is_temp = is_temp;
+    xellm_vision_target_size(vis, im->width, im->height, &si->disp_w, &si->disp_h, &si->n_vis);
+    (*n_staged)++;
+    snprintf(msg, cap, "[image: %s (%dx%d -> %dx%d -> %d tokens)]",
+             si->label, si->width, si->height, si->disp_w, si->disp_h, si->n_vis);
+    return 0;
+}
+
+static const char *expand_tilde_path(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return path;
+    if (path[0] == '~' && (path[1] == '/' || path[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && *home) { snprintf(buf, cap, "%s%s", home, path + 1); return buf; }
+    }
+    return path;
+}
+
+int stage_image_file(const xellm_vision *vis, const char *path, staged_image *staged, int *n_staged,
+                     char *msg, size_t cap, xellm_image *out_im) {
+    if (!vis) { snprintf(msg, cap, "[this model does not support images (no mmproj loaded)]"); return -1; }
+    if (*n_staged >= 16) { snprintf(msg, cap, "[max 16 staged images reached; use /image clear]"); return -1; }
+    char exp[1024];
+    const char *rpath = expand_tilde_path(path, exp, sizeof exp);
+    xellm_image im = { 0 };
+    if (xellm_image_load_file(rpath, &im) != 0) { snprintf(msg, cap, "[failed to load image '%s']", path); return -1; }
+    const char *base = strrchr(rpath, '/');
+    base = base ? base + 1 : rpath;
+    stage_loaded_image(vis, rpath, base, 0, &im, staged, n_staged, msg, cap);
+    if (out_im) *out_im = im;
+    else xellm_image_free(&im);
+    return 0;
+}
+
+int stage_image_clipboard(const xellm_vision *vis, staged_image *staged, int *n_staged,
+                          char *msg, size_t cap, xellm_image *out_im) {
+    if (!vis) { snprintf(msg, cap, "[this model does not support images (no mmproj loaded)]"); return -1; }
+    if (*n_staged >= 16) { snprintf(msg, cap, "[max 16 staged images reached; use /image clear]"); return -1; }
+    xellm_image im = { 0 };
+    if (xellm_image_load_clipboard(&im, msg, cap) != 0) return -1;
+    static int clip_seq = 0;
+    char tpath[1024];
+    snprintf(tpath, sizeof tpath, "/tmp/xellm-clip-%ld-%d.ppm", (long)getpid(), ++clip_seq);
+    if (xellm_image_write_ppm(&im, tpath) != 0) {
+        xellm_image_free(&im);
+        snprintf(msg, cap, "[failed to stage clipboard image to '%s']", tpath);
+        return -1;
+    }
+    stage_loaded_image(vis, tpath, "clipboard", 1, &im, staged, n_staged, msg, cap);
+    if (out_im) *out_im = im;
+    else xellm_image_free(&im);
+    return 0;
+}
+
+void format_memtree_turn_prefix(const xellm_chat_fmt *fmt, int think, const char *marker,
+                                       int after_tool_resp, xellm_sbuf *out) {
+    xellm_format_memtree_turn_prefix(fmt, think, marker, after_tool_resp,
+                                   chat_asst_continue(fmt, think), out);
+}
+
+int worker_feed_user_prompt_and_open_asst(chat_turn_worker_args *w) {
+    const char *uopen = chat_user_open(w->fmt);
+    const char *asst_sfx = w->memtree ? w->fmt->turn_close : chat_user_to_asst_suffix(w->fmt, w->think);
+    float *tail_lg = w->memtree ? NULL : w->logits;
+    const int has_effort_msg = (w->ink_effort_update[0] != 0);
+    int rc = 0;
+    if (*w->n_staged > 0 && w->vision) {
+        if (has_effort_msg) rc = feed_text(w->session, w->tok, w->ink_effort_update, NULL, w->sampler, w->state);
+        if (rc == 0) rc = feed_text(w->session, w->tok, uopen, NULL, w->sampler, w->state);
+        int32_t vs_tok = -1, ve_tok = -1;
+        xellm_tok_encode(w->tok, "<|vision_start|>", 16, 1, &vs_tok, 1);
+        xellm_tok_encode(w->tok, "<|vision_end|>", 14, 1, &ve_tok, 1);
+        for (int ii = 0; ii < *w->n_staged && rc == 0; ii++) {
+            if (*w->abort_flag) { rc = -3; break; }
+            xellm_image im = { 0 };
+            float *embd = NULL;
+            int nv = 0;
+            vision_progress_ctx vp = { w->tty ? w->ev_queue : NULL, w->session, streamer_now() };
+            xellm_vision_set_progress(w->vision, w->tty ? on_vis_progress_w : NULL, &vp);
+            if (xellm_image_load_file(w->staged_imgs[ii].path, &im) != 0) rc = -1;
+            else {
+                int vrc = xellm_vision_encode(w->vision, &im, &embd, &nv, NULL, NULL);
+                if (vrc != 0) rc = (vrc == -3 || *w->abort_flag) ? -3 : -1;
+            }
+            xellm_vision_set_progress(w->vision, NULL, NULL);
+            xellm_image_free(&im);
+            if (rc != 0) { free(embd); break; }
+            if (vs_tok >= 0) {
+                xellm_sampler_accept(w->sampler, vs_tok); chat_push_token(w->state, vs_tok);
+                rc = xellm_forward(w->session, &vs_tok, 1, NULL);
+            }
+            if (rc == 0 && nv > 0) {
+                const int E = w->model->cfg.n_embd, chunk_size = xellm_session_batch(w->session);
+                double t_ep = streamer_now();
+                if (w->tty) push_ev_pp_prog(w->ev_queue, 0, nv, xellm_session_pos(w->session), t_ep);
+                for (int off = 0; off < nv; off += chunk_size) {
+                    if (*w->abort_flag) { rc = -3; break; }
+                    int cn = (nv - off < chunk_size) ? (nv - off) : chunk_size;
+                    rc = xellm_forward_embd(w->session, embd + (size_t)off * E, cn, NULL);
+                    if (rc) break;
+                    if (w->tty) push_ev_pp_prog(w->ev_queue, off + cn, nv, xellm_session_pos(w->session), t_ep);
+                }
+            }
+            if (rc == 0 && ve_tok >= 0) {
+                xellm_sampler_accept(w->sampler, ve_tok); chat_push_token(w->state, ve_tok);
+                rc = xellm_forward(w->session, &ve_tok, 1, NULL);
+            }
+            free(embd);
+        }
+        if (rc == 0) {
+            const char *tail_texts[2] = { w->line, asst_sfx };
+            rc = chat_prefill_texts(w, tail_texts, 2, tail_lg, w->tty);
+        }
+        clear_staged_images(w->staged_imgs, w->n_staged);
+    } else {
+        const char *texts[] = { w->ink_effort_update, uopen, w->line, asst_sfx };
+        rc = chat_prefill_texts(w, texts + !has_effort_msg, 3 + has_effort_msg, tail_lg, w->tty);
+    }
+    if (rc == 0 && w->memtree) {
+        int u = memtree_push_child(w->memtree);
+        if (u < 0) return -1;
+        memtree_set_user(w->memtree, u, w->line);
+        memtree_attach_ckpt(w->memtree, u, xellm_ckpt_save(w->session), w->sampler, w->state->tok_hist_len, xellm_session_pos(w->session), 0);
+        int a = memtree_push_child(w->memtree);
+        if (a < 0) return -1;
+        return chat_prefill_memtree_marker(w, a, 0);
+    }
+    return rc;
+}
+
+static int chat_prefill_memtree_turn(chat_turn_worker_args *w, const char *marker, int after_tool_resp,
+                                     int think, const char *tool_prefix) {
+    xellm_sbuf raw, prefix;
+    xellm_sbuf_init(&raw);
+    xellm_sbuf_init(&prefix);
+    xellm_format_memtree_turn_only(w->fmt, marker, after_tool_resp, &raw);
+    format_memtree_turn_prefix(w->fmt, think, marker, after_tool_resp, &prefix);
+    if (tool_prefix) xellm_sbuf_puts(&prefix, tool_prefix);
+    if (raw.len > 0) push_ev_memtree_marker(w->ev_queue, raw.data, (int)raw.len, after_tool_resp);
+    const char *text = prefix.data;
+    int rc = prefix.len > 0 ? chat_prefill_texts(w, &text, 1, w->logits, 0) : 0;
+    xellm_sbuf_free(&raw);
+    xellm_sbuf_free(&prefix);
+    return rc;
+}
+
+int chat_prefill_memtree_marker(chat_turn_worker_args *w, int node, int after_tool_resp) {
+    char marker[256];
+    memtree_format_marker(w->memtree, node, NULL, NULL, marker, sizeof marker);
+    return chat_prefill_memtree_turn(w, marker, after_tool_resp, w->think, NULL);
+}
+
+int worker_prefill_forced_rewind(chat_turn_worker_args *w, int after_tool_resp) {
+    char notice[512];
+    memtree_format_forced_rewind_prompt(w->memtree, xellm_session_pos(w->session), w->memtree_max_ctx, notice, sizeof notice);
+    return chat_prefill_memtree_turn(w, notice, after_tool_resp, 0, memtree_forced_rewind_call_prefix(w->fmt->style));
+}
+
+int worker_run_initial_prefill(chat_turn_worker_args *w) {
+    if (w->memtree) memtree_begin_user_turn(w->memtree);
+    if (w->memtree && w->memtree_max_ctx > 0 && xellm_session_pos(w->session) >= w->memtree_max_ctx && memtree_cur_node(w->memtree) > 0) {
+        w->forced_rewind_active = 1;
+        w->deferred_user_prompt = 1;
+        return worker_prefill_forced_rewind(w, 0);
+    }
+    return worker_feed_user_prompt_and_open_asst(w);
+}

@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
-#include "cmd_cache.h"
-#include "cli_opts.h"
+#include "cli_commands.h"
 #include "kv_cache.h"
 #include "streamer.h"
 #include "term.h"
@@ -216,7 +215,7 @@ static void print_trie_children(cache_tree_printer *tp, uint64_t model_fp, uint3
     }
 }
 
-static void usage_cache(FILE *f) {
+void usage_cache(FILE *f) {
     fprintf(f,
         "Usage: xellm cache [list|ls|clear] [options]\n\n"
         "Inspect or clear the global on-disk Prefix-Trie LRU KV cache.\n\n"
@@ -226,7 +225,8 @@ static void usage_cache(FILE *f) {
         "Options:\n"
         "      --kv-cache-dir PATH   Override KV cache directory (default ~/.cache/xellm/kv)\n"
         "      --kv-cache-max SIZE   Budget used for usage bar display (default 1G)\n"
-        "      --theme MODE          Terminal theme: auto, light, dark (default auto)\n");
+        "      --theme MODE          Terminal theme: auto, light, dark (default auto)\n\n"
+        "Example: xellm cache list --kv-cache-dir ~/.cache/xellm/kv\n");
 }
 
 int cmd_cache(int argc, char **argv) {

@@ -9,12 +9,31 @@
 #include <stdlib.h>
 
 typedef struct xellm_cli_opts {
-    int threads, ctx, n_predict, has_n, max_pos, min_think, header, batch, pp, tg, reps, topk, pin, gpu, think, think_budget, raw, verbose, fp16, act_f16, act_f32, kv_f16, kv_tq4, kv_cache, profile, has_temp, penalty_last_n, n_prompts, port;
-    int ngram, ngram_n, ngram_draft, mtp, mtp_explicit, mtp_draft, dspark, dspark_explicit, dspark_draft, display_spec, n_images, image_max_size, has_image_max_size, ocr_dir;
-    int ocr_output_md;
-    int dump_tokens, all_pos, gen, gpu_min_n, gpu_head, gpu_tg, repack_exps, tools_flags, memtree_mode, memtree_max_ctx;
-    float temp, topp, minp, repeat_penalty, mtp_p_min; uint64_t seed;
-    const char *ids, *ids_file, *prompt, *prompt_file, *out_path, *prompts[64], *system, *depth, *tools, *model_path, *display, *host, *model_name, *mmproj, *mtp_file, *dspark_file, *think_effort, *moe_trace, *cpu_list, *kv_cache_dir, *kv_cache_max, *images[16];
+    const char *model_path, *mmproj, *cpu_list, *moe_trace;
+    int threads, ctx, batch, pin, profile, repack_exps;
+    int gpu, gpu_min_n, gpu_head, gpu_tg, fp16, act_f16, act_f32;
+    int kv_f16, kv_tq4, kv_cache;
+    const char *kv_cache_dir, *kv_cache_max;
+
+    const char *prompt, *prompt_file, *prompts[64], *ids, *ids_file, *out_path;
+    int n_prompts, n_predict, has_n, dump_tokens, all_pos, gen;
+    int topk, has_temp, penalty_last_n;
+    float temp, topp, minp, repeat_penalty;
+    uint64_t seed;
+
+    int ngram, ngram_n, ngram_draft, display_spec;
+    int mtp, mtp_explicit, mtp_draft, dspark, dspark_explicit, dspark_draft;
+    float mtp_p_min;
+    const char *mtp_file, *dspark_file;
+
+    const char *system, *tools, *display, *think_effort, *images[16];
+    int think, think_budget, raw, tools_flags, memtree_mode, memtree_max_ctx;
+    int n_images, image_max_size, has_image_max_size, ocr_dir, ocr_output_md;
+    const char *host, *model_name;
+    int port, verbose;
+
+    const char *depth;
+    int pp, tg, reps, max_pos, min_think, header;
 } xellm_cli_opts;
 
 extern volatile sig_atomic_t g_stop;
@@ -25,9 +44,8 @@ struct xellm_chat_cfg;
 void on_sigint(int s);
 int make_nonblock_pipe(int fds[2]);
 void drain_pipe_fd(int fd);
-int parse_bool(const char *v);
+int cli_parse_ids(const char *s, int flexible, int32_t **out);
 int parse_ids(const char *s, int32_t **out);
-double median(double *a, int n);
 const char *resolve_dspark_file(const xellm_cli_opts *o, char *buf, size_t cap);
 int model_has_embedded_nextn(const xellm_model *m);
 const char *resolve_mtp_file(const xellm_model *m, const xellm_cli_opts *o, char *buf, size_t cap);
@@ -46,10 +64,21 @@ void opts_resolve_sampling(const xellm_model *m, const xellm_cli_opts *o, float 
 xellm_engine *opts_create_engine(const xellm_model *m, const xellm_cli_opts *o);
 void cli_build_chat_cfg(const xellm_cli_opts *o, struct xellm_chat_cfg *cfg);
 
-void usage_main(FILE *f);
-int  is_help(const char *s);
-int  usage_cmd(const char *cmd, FILE *f);
-int  parse_opts_from(int start_idx, int argc, char **argv, xellm_cli_opts *o);
-int  parse_opts(int argc, char **argv, xellm_cli_opts *o);
+enum {
+    CMD_OCR       = 1u << 0,
+    CMD_RUN       = 1u << 1,
+    CMD_CHAT      = 1u << 2,
+    CMD_SERVE     = 1u << 3,
+    CMD_BENCH     = 1u << 4,
+    CMD_LOGITS    = 1u << 5,
+    CMD_DEBUG_TPS = 1u << 6,
+    CMD_INFO      = 1u << 7,
+};
+
+int is_help(const char *s);
+void cli_print_help_options(FILE *f, unsigned cmd_mask);
+/* Returns 1 for help, 0 for parsed options, and -1 on invalid arguments. */
+int cli_parse_model_opts(unsigned cmd_mask, int argc, char **argv, xellm_cli_opts *o);
+int cli_parse_double(const char *v, double *out);
 
 #endif

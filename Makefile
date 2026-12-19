@@ -2,8 +2,8 @@ CC      ?= gcc
 INC_FLAGS = -Isrc -Isrc/core -Isrc/models -Isrc/models/common -Isrc/gpu -Isrc/vision -Isrc/agent -Isrc/agent/tools -Isrc/ui -Isrc/serve -Isrc/cli
 # -ffp-contract=off: fma only where written explicitly (fmaf / intrinsics), so results are reproducible
 CFLAGS  ?= -O3 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread
-CFLAGS  += $(INC_FLAGS)
-KV_HASH_DEPS = src/core/kv_tq4.h src/core/kv_tq4.c src/core/kv_cache.h src/core/kv_cache.c src/core/session.c src/core/ops_attn.c
+override CFLAGS += $(INC_FLAGS)
+KV_HASH_DEPS = src/core/kv_tq4.h src/core/kv_tq4.c $(sort $(wildcard src/core/kv_cache*.[ch])) src/core/session.c src/core/ops_attn.c
 KV_CODE_HASH := $(shell sha256sum $(KV_HASH_DEPS) 2>/dev/null | sha256sum | cut -c1-16)
 LDLIBS  = -lm -pthread -lreadline -ldl
 GPU        ?= auto
@@ -16,22 +16,12 @@ else ifeq ($(GPU),auto)
 else
   USE_GPU := 0
 endif
-SRC     = src/core/gguf.c src/core/quant.c src/core/quant_repack.c src/core/quant_gemm.c src/core/pool.c \
-          src/gpu/gpu_core.c src/gpu/gpu_dispatch.c src/gpu/gpu_dispatch_ext.c \
-          src/models/registry.c src/models/common/moe_gpu.c src/models/common/chat_base.c \
-          src/models/gemma4/gemma4.c src/models/qwen35/qwen35.c \
-          src/models/qwen4/qwen4_ops.c src/models/qwen4/qwen4_fwd.c src/models/qwen4/qwen4_fmt.c \
-          src/models/inkling2/inkling2_ops.c src/models/inkling2/inkling2_fwd.c src/models/inkling2/inkling2_fmt.c \
-          src/core/model.c src/core/model_plan.c src/core/model_repack.c src/core/ops_mm.c src/core/ops_attn.c src/core/ops_gdn.c src/core/ops_conv.c src/core/mtp.c src/core/kv_tq4.c src/core/kv_cache.c src/core/engine.c src/core/session.c \
-          src/core/dspark.c src/core/tok.c src/core/stb_impl.c src/agent/memtree.c \
-          src/agent/tools/tools.c src/agent/tools/parse.c src/agent/tools/vfs.c src/agent/tools/diff.c \
-          src/agent/tools/read.c src/agent/tools/write.c src/agent/tools/edit.c src/agent/tools/glob.c \
-          src/agent/tools/grep.c src/agent/tools/mem_tools.c src/agent/tools/gemma4_dsl.c \
-          src/serve/serve.c src/serve/serve_http.c src/serve/serve_openai.c src/vision/vision.c src/vision/vision_gpu.c src/core/gen_stream.c \
-          src/ui/term.c src/ui/md.c src/ui/tool_card.c src/ui/streamer.c
-CLI_SRC = src/ui/slash.c src/ui/live_tui.c src/ui/chat_worker.c src/ui/chat.c src/ui/debug_ui.c \
-          src/cli/cli_opts.c src/cli/cli_runtime.c src/cli/cmd_bench.c src/cli/cmd_cache.c src/ui/ocr_output.c src/ui/terminal_image.c
-ALL_HDRS := $(shell find src -name '*.h' -o -name '*.inc')
+# Keep the interactive UI and command handlers out of the standalone engine.
+UI_COMMON = src/ui/term.c src/ui/md.c src/ui/md_terminal.c src/ui/md_think.c src/ui/tool_card.c src/ui/streamer.c
+SRC = $(filter-out src/core/synth.c,$(wildcard src/core/*.c)) \
+      $(wildcard src/gpu/*.c src/models/*.c src/models/*/*.c src/vision/*.c) \
+      $(wildcard src/agent/*.c src/agent/tools/*.c src/serve/*.c) $(UI_COMMON)
+CLI_SRC = $(filter-out $(UI_COMMON),$(wildcard src/ui/*.c src/cli/*.c))
 CLI_LDLIBS = -lpng
 OBJ       = $(SRC:src/%.c=build/%.o)
 SYNTH_OBJ = build/core/synth.o
@@ -52,7 +42,7 @@ LDLIBS  += -lze_loader
 CL_SRCS = $(wildcard src/gpu/cl/*.cl)
 GEN_CL  = build/gen/gemm_q.cl build/gen/attn_xmx.cl build/gen/elementwise_norm.cl
 
-$(GEN_CL): tools/gen_cl.py $(wildcard src/gpu/cl/*.tmpl.cl)
+$(GEN_CL) &: tools/gen_cl.py $(wildcard src/gpu/cl/*.tmpl.cl)
 	@mkdir -p build/gen
 	python3 tools/gen_cl.py
 
@@ -60,35 +50,50 @@ build/gpu_base.spv: $(CL_SRCS) $(GEN_CL)
 	@mkdir -p build
 	ocloc compile -file src/gpu/cl/gpu_base.cl -device xe-lp -spv_only -options "-cl-std=CL2.0 -I build/gen -I src/gpu/cl" -out_dir build -output gpu_base -output_no_suffix >/dev/null
 
-build/gpu_xmx.spv: $(CL_SRCS) $(GEN_CL)
+build/gpu_xmx.spv: build/gpu.config $(CL_SRCS) $(GEN_CL)
 	@mkdir -p build
 	ocloc compile -file src/gpu/cl/gpu_xmx.cl -device $(GPU_DEVICE) -spv_only -options "-cl-std=CL2.0 -I build/gen -I src/gpu/cl" -out_dir build -output gpu_xmx -output_no_suffix >/dev/null
 
 build/gpu_spv.h: build/gpu_base.spv build/gpu_xmx.spv
 	python3 -c 'import sys; out=open(sys.argv[3],"w"); [out.write("static const unsigned char " + n + "[] = {" + ",".join(str(b) for b in open(p,"rb").read()) + "};\n") for n,p in [("xellm_gpu_base_spv",sys.argv[1]),("xellm_gpu_xmx_spv",sys.argv[2])]]' build/gpu_base.spv build/gpu_xmx.spv $@
 
-build/gpu/%.o: src/gpu/%.c build/gpu_spv.h $(ALL_HDRS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DXELLM_HAVE_GPU -Ibuild -c $< -o $@
+GPU_DEPS = build/gpu_spv.h
+GPU_FLAGS = -DXELLM_HAVE_GPU
 else
-build/gpu/%.o: src/gpu/%.c $(GEN_GPU_STUBS) $(ALL_HDRS)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Ibuild -c $< -o $@
+GPU_DEPS = $(GEN_GPU_STUBS)
 endif
 
-build/core/kv_cache.o: $(KV_HASH_DEPS)
-build/core/kv_cache.o: CFLAGS += -DXELLM_KV_CODE_HASH=0x$(if $(KV_CODE_HASH),$(KV_CODE_HASH),0)ULL
+# Re-evaluate on each invocation, preserving timestamps when settings match.
+VERSION ?= $(shell git describe --always --tags 2>/dev/null || echo unknown)
+.PHONY: FORCE
+FORCE:
+build/compiler.config: private SETTINGS := $(CC) $(CFLAGS)
+build/gpu.config: private SETTINGS := $(USE_GPU) $(GPU_DEVICE)
+build/version.config: private SETTINGS := $(VERSION) $(USE_GPU)
+build/compiler.config build/gpu.config build/version.config: FORCE
+	@mkdir -p build
+	@printf '%s\n' '$(subst ','"'"',$(SETTINGS))' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
-build/%.o: src/%.c $(ALL_HDRS)
+COV_DIR = build-cov
+build/cli/main.o $(COV_DIR)/cli/main.o: build/version.config
+build/cli/main.o $(COV_DIR)/cli/main.o: private EXTRA_FLAGS = -DXELLM_VERSION='"$(VERSION)"' -DXELLM_BUILD_GPU=$(USE_GPU)
+build/core/kv_cache.o $(COV_DIR)/core/kv_cache.o: $(KV_HASH_DEPS)
+build/core/kv_cache.o $(COV_DIR)/core/kv_cache.o: private EXTRA_FLAGS = -DXELLM_KV_CODE_HASH=0x$(KV_CODE_HASH)ULL
+build/gpu/%.o $(COV_DIR)/gpu/%.o: private EXTRA_FLAGS = $(GPU_FLAGS) -Ibuild
+GPU_OBJ = $(filter build/gpu/%,$(OBJ))
+$(GPU_OBJ) $(GPU_OBJ:build/%=$(COV_DIR)/%): build/gpu.config $(GPU_DEPS)
+
+build/%.o: src/%.c build/compiler.config
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(EXTRA_FLAGS) -MMD -MP -c $< -o $@
 
-bin/xellm: src/cli/main.c $(OBJ) $(CLI_OBJ)
+bin/xellm: $(OBJ) $(CLI_OBJ)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) $(CLI_LDLIBS)
 
 tools/mkgguf: tools/mkgguf.c $(OBJ) $(SYNTH_OBJ)
-	$(CC) $(CFLAGS) -Isrc -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -MMD -MP -MF build/mkgguf.d -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
 
 LLAMA_SYCL     ?=
 LLAMA_SRC      ?= $(shell test -f "$(LLAMA_SYCL)/CMakeCache.txt" && sed -n 's/^CMAKE_HOME_DIRECTORY:[^=]*=//p' "$(LLAMA_SYCL)/CMakeCache.txt" | head -n1)
@@ -110,10 +115,10 @@ tools/sycl_diverge: tools/sycl_diverge.c $(OBJ)
 	  exec $(CC) $(CFLAGS) -o $@ build/sycl_diverge_bundle.o $(LDLIBS) -L"$(SYCL_BIN)" $$RFLAGS -Wl,--allow-shlib-undefined -lllama -lggml -lggml-base'
 
 tests/%: tests/%.c tests/check.h $(OBJ) $(SYNTH_OBJ)
-	$(CC) $(CFLAGS) -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) -MMD -MP -MF build/$(@F).d -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
 
 bench/%: bench/%.c $(OBJ) $(SYNTH_OBJ)
-	$(CC) $(CFLAGS) -Isrc -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) -MMD -MP -MF build/$(@F).d -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
 
 check: all $(TESTS)
 	@set -e; for t in $(TESTS); do ./$$t; done
@@ -128,35 +133,27 @@ check-asan: $(GEN_GPU_STUBS)
 		./build-asan/$$t; done
 
 bench: $(BENCHES) bin/xellm tools/mkgguf
-	./bench/bench_kernels
+	flock /tmp/xellm-bench.lock ./bench/bench_kernels
 	@test -f build/synth-full.gguf || ./tools/mkgguf build/synth-full.gguf full
-	./bin/xellm bench build/synth-full.gguf --pp 128 --tg 32 --depth 0,1024,4096 -t 2 --batch 128
+	flock /tmp/xellm-bench.lock ./bin/xellm bench build/synth-full.gguf --pp 128 --tg 32 --depth 0,1024,4096 -t 2 --batch 128
 
 clean:
 	rm -rf build build-asan build-cov bin xellm tools/mkgguf tools/sycl_diverge $(TESTS) $(BENCHES)
 
-COV_DIR    = build-cov
 COV_CFLAGS = -O2 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread $(INC_FLAGS) --coverage -fprofile-abs-path
 COV_OBJ    = $(SRC:src/%.c=$(COV_DIR)/%.o)
 COV_CLIOBJ = $(CLI_SRC:src/%.c=$(COV_DIR)/%.o)
 
-ifeq ($(USE_GPU),1)
-$(COV_DIR)/gpu/%.o: src/gpu/%.c build/gpu_spv.h $(ALL_HDRS)
+$(COV_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(COV_CFLAGS) -DXELLM_HAVE_GPU -Ibuild -c $< -o $@
-else
-$(COV_DIR)/gpu/%.o: src/gpu/%.c $(GEN_GPU_STUBS) $(ALL_HDRS)
-	@mkdir -p $(dir $@)
-	$(CC) $(COV_CFLAGS) -Ibuild -c $< -o $@
-endif
+	$(CC) $(COV_CFLAGS) $(EXTRA_FLAGS) -MMD -MP -c $< -o $@
 
-$(COV_DIR)/%.o: src/%.c $(ALL_HDRS)
-	@mkdir -p $(dir $@)
-	$(CC) $(COV_CFLAGS) -c $< -o $@
-
-bin/xellm-cov: $(COV_DIR)/cli/main.o $(COV_OBJ) $(COV_CLIOBJ)
+bin/xellm-cov: $(COV_OBJ) $(COV_CLIOBJ)
 	@mkdir -p bin
 	$(CC) $(COV_CFLAGS) -o $@ $^ $(LDLIBS) $(CLI_LDLIBS)
+
+-include $(patsubst %.o,%.d,$(OBJ) $(CLI_OBJ) $(SYNTH_OBJ) $(COV_OBJ) $(COV_CLIOBJ))
+-include $(wildcard build/*.d)
 
 coverage-bin: bin/xellm-cov
 

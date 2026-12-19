@@ -66,7 +66,7 @@ struct xellm_vision {
     float *g_out; int g_out_is_gpu; size_t g_out_bytes;
 };
 
-
+float *xellm_vis_preprocess(const xellm_vision *v, const xellm_image *img, int dw, int dh);
 void xellm_vis_patch_embd(const xellm_vision *v, const float *rgb, int dw, int wp, int hp, float *out);
 void xellm_vision_gpu_init(xellm_vision *v);
 void xellm_vision_gpu_free(xellm_vision *v);

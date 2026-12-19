@@ -95,6 +95,10 @@ struct xellm_engine {
     } ink_moe_prof;
 };
 
+int xellm_engine_config_threads(const xellm_engine_cfg *cfg);
+void xellm_engine_apply_config(xellm_engine *e, const xellm_engine_cfg *cfg);
+void xellm_engine_refresh_kernel_desc(xellm_engine *e);
+
 #define XELLM_KV_CHUNK 256
 #define XELLM_KV_MIN_CHUNK 64
 

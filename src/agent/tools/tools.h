@@ -1,4 +1,4 @@
-/* Tools for LFM3 chat: file, search, edit, and memtree tools. */
+/* Workspace and conversation tools for interactive chat. */
 #ifndef XELLM_TOOLS_H
 #define XELLM_TOOLS_H
 #include <stddef.h>

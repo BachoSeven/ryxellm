@@ -1,4 +1,4 @@
-/* LFM3 text model: configuration derived from tensor shapes, weight binding. */
+/* Model configuration, tensor bindings and weight storage for supported GGUF architectures. */
 #ifndef XELLM_MODEL_H
 #define XELLM_MODEL_H
 #include <stdio.h>

@@ -16,7 +16,10 @@
 } while (0)
 #endif
 
-/* md.c internal helpers */
+int streamer_build_live_footer(const chat_streamer *st, int gen, double tn,
+                               char *fbuf, size_t fcap, double *out_tps, int *out_pos);
+
+/* Markdown and thinking renderers. */
 void md_tail_reset(chat_streamer *st);
 void md_tail_free(chat_streamer *st);
 void md_tail_record_step(chat_streamer *st, const char *start, const uint8_t *src, int len);

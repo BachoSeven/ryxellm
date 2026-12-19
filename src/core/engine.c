@@ -16,14 +16,6 @@ static void *xalloc(size_t n) {
 }
 static int imax(int a, int b) { return a > b ? a : b; }
 
-static void refresh_kernel_desc(xellm_engine *e) {
-    if (!e) return;
-    if (e->fp16) snprintf(e->kernel_desc, sizeof e->kernel_desc, "fp16");
-    else if (xellm_engine_gpu_active(e)) snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s+xmx%s",
-                                                e->kernel, e->act_f32 ? "-f32a" : (e->act_f16 ? "-f16a" : ""));
-    else snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s", e->kernel);
-}
-
 static void free_scratch_buffers(float *x, int x_gpu, block_q8 *qa, int qa_gpu,
                                  void *ha, int ha_gpu, void *hb, int hb_gpu,
                                  float *b[4], int b_gpu[4], float *fa, int fa_gpu, float *hlast, int hlast_gpu, void *hq, int hq_gpu) {
@@ -134,47 +126,6 @@ void xellm_engine_ensure_batch(xellm_engine *e, int need) {
     }
 }
 
-static int default_act_f16_for_model(const xellm_model *m) {
-    const char *q8_env = getenv("XELLM_ACT_Q8");
-    if (q8_env && *q8_env) return *q8_env == '0' ? 1 : 0;
-    const char *env = getenv("XELLM_ACT_F16");
-    if (env && *env) return *env != '0' ? 1 : 0;
-    return xellm_arch_profile_for(m)->default_act_f16;
-}
-
-static int default_gpu_min_n(const xellm_model *m) {
-    const char *s = getenv("XELLM_GPU_MIN_N");
-    if (s && *s) {
-        int v = atoi(s);
-        if (v >= 1) return v;
-    }
-    const xellm_arch_profile *prof = xellm_arch_profile_for(m);
-    if (m && prof->gpu_min_n_repacked > 0 &&
-        m->exp_rp_is_gpu && m->repack_exps_mode != XELLM_REPACK_EXPS_OFF) {
-        return prof->gpu_min_n_repacked;
-    }
-    return prof->gpu_min_n > 0 ? prof->gpu_min_n : xellm_gpu_min_n();
-}
-
-xellm_engine_cfg xellm_engine_cfg_default(void) {
-    return (xellm_engine_cfg){
-        .nthreads = 0,
-        .max_batch = 0,
-        .pin = 1,
-        .fp16 = 0,
-        .act_f16 = -1,
-        .act_f32 = -1,
-        .kv_f16 = -1,
-        .kv_tq4 = 0,
-        .gpu_mode = -1,
-        .gpu_min_n = 0,
-        .gpu_head = 0,
-        .gpu_tg = -1,
-        .profile = 0,
-        .cpu_list = NULL,
-    };
-}
-
 xellm_engine *xellm_engine_create(const xellm_model *m, const xellm_engine_cfg *cfg) {
     if (!m) return NULL;
     xellm_engine_cfg def;
@@ -187,63 +138,14 @@ xellm_engine *xellm_engine_create(const xellm_model *m, const xellm_engine_cfg *
     if (E > XELLM_MAXK || HD > XELLM_MAXK || FF > XELLM_MAXK || c->n_ff_exp > XELLM_MAXK || c->ssm_d_inner > XELLM_MAXK || c->head_dim > XELLM_MAX_HEAD_DIM || c->head_dim % QK ||
         (has_conv && (c->conv_k < 2 || c->conv_k > 64)) || HD % QK)
         return NULL;
-    int nthreads = cfg->nthreads;
-    if (cfg->cpu_list && cfg->cpu_list[0]) {
-        int list_n = pool_parse_cpu_list(cfg->cpu_list, NULL, 0);
-        if (list_n <= 0) return NULL;
-        if (nthreads <= 0) nthreads = list_n;
-    } else if (nthreads <= 0) {
-        nthreads = pool_default_threads();
-    }
-    if (nthreads < 1) nthreads = 1;
+
+    int nthreads = xellm_engine_config_threads(cfg);
+    if (nthreads < 0) return NULL;
     xellm_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
-    e->model = m; e->n_threads = nthreads;
-    const char *mtp_fused_env = getenv("XELLM_MTP_FUSED_FFN");
-    e->mtp_fused_ffn = !mtp_fused_env || strcmp(mtp_fused_env, "0") != 0;
-    e->fp16 = (cfg->fp16 != 0);
-    e->act_f16 = (cfg->act_f16 < 0) ? default_act_f16_for_model(m) : (cfg->act_f16 != 0);
-    if (cfg->act_f32 < 0) {
-        const char *act_f32_env = getenv("XELLM_ACT_F32");
-        e->act_f32 = (act_f32_env && *act_f32_env == '1') ? 1 : 0;
-    } else {
-        e->act_f32 = (cfg->act_f32 != 0);
-    }
-    if (cfg->kv_f16 < 0) { e->kv_f16 = 1; e->kv_f16_set = 0; }
-    else { e->kv_f16 = (cfg->kv_f16 != 0); e->kv_f16_set = 1; }
-    e->kv_tq4 = (cfg->kv_tq4 > 0);
-    e->gpu_mode = (cfg->gpu_mode < 0) ? xellm_gpu_env_mode() : cfg->gpu_mode;
-    e->gpu_min_n = (cfg->gpu_min_n > 0) ? cfg->gpu_min_n : default_gpu_min_n(m);
-    e->gpu_head = (cfg->gpu_head != 0);
-    if (cfg->gpu_tg < 0) {
-        const char *tg_env = getenv("XELLM_GPU_TG");
-        e->gpu_tg = (tg_env && (!strcmp(tg_env, "1") || !strcasecmp(tg_env, "on") || !strcasecmp(tg_env, "true"))) ? 1 : 0;
-    } else {
-        e->gpu_tg = (cfg->gpu_tg != 0);
-    }
-    e->prof_on = (cfg->profile != 0);
-    {
-        const char *gpu_f16_env = getenv("XELLM_GPU_F16");
-        int is_q4_0_model = (c->n_layer > 0);
-        for (int l = 0; l < c->n_layer && is_q4_0_model; l++) {
-            const xellm_layer *L0 = &m->layer[l];
-            if ((L0->ffn_gate.w && L0->ffn_gate.type != GT_Q4_0) ||
-                (L0->ffn_up.w   && L0->ffn_up.type   != GT_Q4_0) ||
-                (L0->ffn_down.w && L0->ffn_down.type != GT_Q4_0)) {
-                is_q4_0_model = 0;
-            }
-        }
-        e->gpu_f16_ok = is_q4_0_model ? (gpu_f16_env && *gpu_f16_env == '1')
-                                      : (!gpu_f16_env || *gpu_f16_env != '0');
-        const char *ev_env = getenv("XELLM_GPU_EVENTS");
-        e->gpu_events = (ev_env && *ev_env == '1') ? 1 : 0;
-        const char *q4_fuse_env = getenv("XELLM_QWEN4_SHARED_FUSION");
-        e->qwen4_shared_fusion = (q4_fuse_env && strcmp(q4_fuse_env, "1") == 0);
-        const char *q4_ht_env = getenv("XELLM_QWEN4_HEAD_TIMING");
-        e->qwen4_head_timing = (q4_ht_env && strcmp(q4_ht_env, "1") == 0);
-        const char *gdn_gpu_env = getenv("XELLM_GDN_GPU");
-        e->gdn_gpu = (!gdn_gpu_env || *gdn_gpu_env != '0');
-    }
+    e->model = m;
+    e->n_threads = nthreads;
+    xellm_engine_apply_config(e, cfg);
     if (m->repack_is_gpu && xellm_gpu_available() && (!m->had_block || (m->had_block <= 4096 && m->had_sign_is_gpu))) e->gpu = xellm_gpu_new();
     e->dot = quant_pick_q4_kernel(&e->kernel);
     e->dot4 = quant_pick_q4_kernel4();
@@ -299,7 +201,7 @@ xellm_engine *xellm_engine_create(const xellm_model *m, const xellm_engine_cfg *
     if (!e->tmp || !e->inv_freq || !e->inv_freq_swa) {
         xellm_engine_free(e); return NULL;
     }
-    refresh_kernel_desc(e);
+    xellm_engine_refresh_kernel_desc(e);
     const int rd_glob = c->rope_dim > 0 ? c->rope_dim : c->head_dim;
     const int d_swa = c->head_dim_swa > 0 ? c->head_dim_swa : c->head_dim;
     const int rd_swa = c->rope_dim_swa > 0 ? c->rope_dim_swa : d_swa;
@@ -345,178 +247,6 @@ void xellm_engine_free(xellm_engine *e) {
     free(e->gdn_log);
     xellm_gpu_free_host(e->had, e->had_is_gpu); free(e->tmp); free(e->inv_freq); free(e->inv_freq_swa); free(e);
 }
-int xellm_engine_gpu_active(const xellm_engine *e) {
-    return e && !e->fp16 && e->gpu && e->gpu_mode > 0 && e->model->repack_is_gpu && e->qa_is_gpu &&
-           e->b_is_gpu[0] && e->b_is_gpu[1] && e->b_is_gpu[2] && e->b_is_gpu[3];
-}
-const char *xellm_engine_kernel(const xellm_engine *e) { return e ? e->kernel_desc : ""; }
-int xellm_engine_threads(const xellm_engine *e) { return e->n_threads; }
-int xellm_engine_batch(const xellm_engine *e) { return e ? e->max_batch : 0; }
-int xellm_engine_max_batch(const xellm_engine *e) { return e ? e->B_cap : 0; }
-void xellm_engine_set_fp16(xellm_engine *e, int fp16) {
-    if (!e) return;
-    e->fp16 = (fp16 != 0);
-    refresh_kernel_desc(e);
-}
-void xellm_engine_set_act_f16(xellm_engine *e, int act_f16) {
-    if (!e) return;
-    if (act_f16 < 0) {
-        e->act_f16 = default_act_f16_for_model(e->model);
-    } else {
-        e->act_f16 = act_f16 != 0;
-    }
-    refresh_kernel_desc(e);
-}
-void xellm_engine_set_act_f32(xellm_engine *e, int act_f32) {
-    if (!e) return;
-    if (act_f32 < 0) {
-        const char *env = getenv("XELLM_ACT_F32");
-        e->act_f32 = (env && *env == '1') ? 1 : 0;
-    } else {
-        e->act_f32 = act_f32 != 0;
-    }
-    refresh_kernel_desc(e);
-}
-uint32_t xellm_engine_kv_cache_flags(const xellm_engine *e) {
-    if (!e) return 0u;
-    uint32_t flags = 0u;
-    if (e->fp16)    flags |= (1u << 0);
-    if (e->act_f16) flags |= (1u << 1);
-    if (e->act_f32) flags |= (1u << 2);
-    return flags;
-}
-void xellm_engine_set_gpu(xellm_engine *e, int mode) {
-    if (!e) return;
-    e->gpu_mode = mode < 0 ? xellm_gpu_env_mode() : mode;
-    refresh_kernel_desc(e);
-}
-void xellm_engine_set_gpu_min_n(xellm_engine *e, int n) {
-    if (e) e->gpu_min_n = n > 0 ? n : default_gpu_min_n(e->model);
-}
-void xellm_engine_set_gpu_head(xellm_engine *e, int enable) {
-    if (e) e->gpu_head = enable != 0;
-}
-void xellm_engine_set_gpu_tg(xellm_engine *e, int enable) {
-    if (!e) return;
-    if (enable < 0) {
-        const char *tg_env = getenv("XELLM_GPU_TG");
-        e->gpu_tg = (tg_env && (!strcmp(tg_env, "1") || !strcasecmp(tg_env, "on") || !strcasecmp(tg_env, "true"))) ? 1 : 0;
-    } else {
-        e->gpu_tg = enable != 0;
-    }
-}
-void xellm_engine_set_kv_f16(xellm_engine *e, int kv_f16) {
-    if (!e) return;
-    if (kv_f16 < 0) { e->kv_f16 = 1; e->kv_f16_set = 0; }
-    else { e->kv_f16 = kv_f16 != 0; e->kv_f16_set = 1; }
-}
-void xellm_engine_set_kv_tq4(xellm_engine *e, int kv_tq4) {
-    if (e) e->kv_tq4 = (kv_tq4 > 0);
-}
-void xellm_engine_set_profile(xellm_engine *e, int enable) { if (e) e->prof_on = enable != 0; }
-void xellm_engine_reset_profile(xellm_engine *e) { if (e) { memset(e->prof, 0, sizeof e->prof); memset(e->q4_prof, 0, sizeof e->q4_prof); memset(&e->mtp_prof, 0, sizeof e->mtp_prof); memset(e->ffn_prof, 0, sizeof e->ffn_prof); memset(&e->ink_moe_prof, 0, sizeof e->ink_moe_prof); } }
-static void print_batch_hist(FILE *out, const char *label, const int *hist) {
-    fprintf(out, "%s", label);
-    for (int i = 1; i <= 16; i++) if (hist[i]) fprintf(out, " %d:%d", i, hist[i]);
-    fprintf(out, "\n");
-}
-
-void xellm_engine_print_profile(const xellm_engine *e, FILE *out) {
-    if (!e || !out) return;
-    fprintf(out, "  mtp phases ms: draft=%.3f verify=%.3f rollback=%.3f accept=%.3f fallback=%.3f\n",
-            e->mtp_prof.draft_wall*1000, e->mtp_prof.verify_wall*1000, e->mtp_prof.rollback_wall*1000,
-            e->mtp_prof.accept_wall*1000, e->mtp_prof.forward_wall*1000);
-    fprintf(out, "  mtp nested ms: nextn_trunk=%.3f nextn_head=%.3f selection=%.3f replay=%.3f commit=%.3f replay_calls=%d replay_tokens=%d\n",
-            (e->mtp_prof.qwen_total-e->mtp_prof.qwen_head)*1000, e->mtp_prof.qwen_head*1000,
-            e->mtp_prof.selection*1000, e->mtp_prof.replay*1000, e->mtp_prof.commit*1000, e->mtp_prof.replay_calls, e->mtp_prof.replay_tokens);
-    print_batch_hist(out, "  nextn batch sizes:", e->mtp_prof.qwen_batch);
-    for (int role = 0; role < 2; role++) for (int n = 1; n <= 16; n++) {
-        if (!e->ffn_prof[role][n].calls) continue;
-        fprintf(out, "  ffn detail: role=%s n=%d calls=%d matrices=%d in=%d out=%d prep_ms=%.3f gemm_ms=%.3f weight_bytes=%llu\n",
-                role ? "down" : "gate_up", n, e->ffn_prof[role][n].calls,
-                e->ffn_prof[role][n].matrices, e->ffn_prof[role][n].in, e->ffn_prof[role][n].out,
-                e->ffn_prof[role][n].prep*1000, e->ffn_prof[role][n].gemm*1000,
-                e->ffn_prof[role][n].weight_bytes);
-    }
-    if (e->mtp_prof.drafts) {
-        fprintf(out, "  profile mtp: %d draft calls, %d drafted; %d accept calls, %d accepted (excluding input token)\n", e->mtp_prof.drafts, e->mtp_prof.draft_tokens, e->mtp_prof.accepts, e->mtp_prof.accepted_tokens);
-        fprintf(out, "    assistant=%.2f ms  assistant_head=%.2f ms  verify_trunk=%.2f ms  verify_head=%.2f ms (totals)\n", 1000 * e->mtp_prof.assistant, 1000 * e->mtp_prof.assistant_head, 1000 * (e->mtp_prof.verify - e->mtp_prof.verify_head), 1000 * e->mtp_prof.verify_head);
-        print_batch_hist(out, "    verify batch sizes:", e->mtp_prof.verify_batch);
-        fprintf(out, "    timings are wall time; assistant includes pre-projection and layers; verify trunk includes bookkeeping.\n");
-    }
-    if (e->mtp_prof.dspark_rounds > 0) {
-        double inv_r = 1000.0 / e->mtp_prof.dspark_rounds;
-        fprintf(out, "  dspark rounds=%d  ingest=%.2f ms (%.2f/rnd)  backbone=%.2f ms (%.2f/rnd)  head=%.2f ms (%.2f/rnd)  markov=%.2f ms (%.2f/rnd)\n",
-                e->mtp_prof.dspark_rounds,
-                e->mtp_prof.dspark_ingest * 1000.0, e->mtp_prof.dspark_ingest * inv_r,
-                e->mtp_prof.dspark_backbone * 1000.0, e->mtp_prof.dspark_backbone * inv_r,
-                e->mtp_prof.dspark_head * 1000.0, e->mtp_prof.dspark_head * inv_r,
-                e->mtp_prof.dspark_markov * 1000.0, e->mtp_prof.dspark_markov * inv_r);
-        print_batch_hist(out, "    verify batch sizes:", e->mtp_prof.verify_batch);
-    }
-        for (int m = 1; m >= 0; m--) {
-            if (!e->prof[m].calls) continue;
-            const double inv = 1000.0 / e->prof[m].calls;
-            const double tot = (e->prof[m].embed + e->prof[m].norm_q + e->prof[m].mm_conv + e->prof[m].conv +
-                                e->prof[m].mm_attn + e->prof[m].qk_prep + e->prof[m].attn_swa + e->prof[m].attn_glob +
-                                e->prof[m].mm_ffn + e->prof[m].silu_q + e->prof[m].postnorm + e->prof[m].head) * inv;
-            fprintf(out, "  profile %s (%d calls, %d toks, %.2f ms/call):\n"
-                         "    mm_ffn=%6.2f ms (%4.1f%%)  mm_conv=%5.2f ms (%4.1f%%)  mm_attn=%5.2f ms (%4.1f%%)  head=%5.2f ms (%4.1f%%)\n"
-                         "    attn_g=%6.2f ms (%4.1f%%)  attn_sw=%5.2f ms (%4.1f%%)  conv=%5.2f ms  qk=%5.2f ms  down=%5.2f ms  norm=%5.2f ms\n",
-                    m ? "pp" : "tg", e->prof[m].calls, e->prof[m].toks, tot,
-                    e->prof[m].mm_ffn * inv, 100.0 * e->prof[m].mm_ffn * inv / tot,
-                    e->prof[m].mm_conv * inv, 100.0 * e->prof[m].mm_conv * inv / tot,
-                    e->prof[m].mm_attn * inv, 100.0 * e->prof[m].mm_attn * inv / tot,
-                    e->prof[m].head * inv, 100.0 * e->prof[m].head * inv / tot,
-                    e->prof[m].attn_glob * inv, 100.0 * e->prof[m].attn_glob * inv / tot,
-                    e->prof[m].attn_swa * inv, 100.0 * e->prof[m].attn_swa * inv / tot,
-                    e->prof[m].conv * inv, e->prof[m].qk_prep * inv,
-                    e->prof[m].silu_q * inv, e->prof[m].postnorm * inv);
-        }
-        for (int m = 1; m >= 0; m--) {
-            if (!e->q4_prof[m].calls) continue;
-            const double inv = 1000.0 / e->q4_prof[m].calls;
-            const double tot = (e->q4_prof[m].hc + e->q4_prof[m].ple + e->q4_prof[m].gdn +
-                                e->q4_prof[m].qsa + e->q4_prof[m].moe_route + e->q4_prof[m].moe_exps +
-                                e->q4_prof[m].shexp + e->q4_prof[m].head) * inv;
-            fprintf(out, "  profile q4 %s (%d calls, %d toks, %.2f ms/call):\n"
-                         "    hc=%6.2f ms (%4.1f%%)  ple=%5.2f ms (%4.1f%%)  gdn=%5.2f ms (%4.1f%%)  qsa=%5.2f ms (%4.1f%%)\n"
-                         "    moe_route=%5.2f ms (%4.1f%%)  moe_exps=%6.2f ms (%4.1f%%)  shexp=%5.2f ms (%4.1f%%)  head=%5.2f ms (%4.1f%%)\n",
-                    m ? "pp" : "tg", e->q4_prof[m].calls, e->q4_prof[m].toks, tot,
-                    e->q4_prof[m].hc * inv, 100.0 * e->q4_prof[m].hc * inv / tot,
-                    e->q4_prof[m].ple * inv, 100.0 * e->q4_prof[m].ple * inv / tot,
-                    e->q4_prof[m].gdn * inv, 100.0 * e->q4_prof[m].gdn * inv / tot,
-                    e->q4_prof[m].qsa * inv, 100.0 * e->q4_prof[m].qsa * inv / tot,
-                    e->q4_prof[m].moe_route * inv, 100.0 * e->q4_prof[m].moe_route * inv / tot,
-                    e->q4_prof[m].moe_exps * inv, 100.0 * e->q4_prof[m].moe_exps * inv / tot,
-                    e->q4_prof[m].shexp * inv, 100.0 * e->q4_prof[m].shexp * inv / tot,
-                    e->q4_prof[m].head * inv, 100.0 * e->q4_prof[m].head * inv / tot);
-        }
-    if (e->ink_moe_prof.n_exps > 0) {
-        const double calls = e->ink_moe_prof.calls > 0 ? (double)e->ink_moe_prof.calls : 1.0;
-        fprintf(out, "  ink_moe_gpu: calls=%d n_batches=%d (%.1f/call) n_exps=%d (%.1f/call)  repack_ms=%.2f  act_pack_ms=%.2f  gpu_moe_ms=%.2f\n",
-                e->ink_moe_prof.calls,
-                e->ink_moe_prof.n_batches, e->ink_moe_prof.n_batches / calls,
-                e->ink_moe_prof.n_exps, e->ink_moe_prof.n_exps / calls,
-                e->ink_moe_prof.repack * 1000.0,
-                e->ink_moe_prof.act_pack * 1000.0,
-                e->ink_moe_prof.gpu_moe * 1000.0);
-    }
-}
-
-
-xellm_kv_fmt xellm_engine_want_kv_fmt(const xellm_engine *e) {
-    if (e && e->kv_tq4) return XELLM_KV_FMT_TQ4;
-    int f16 = e->kv_f16 && (!e->fp16 || e->kv_f16_set);
-    return f16 ? XELLM_KV_FMT_F16 : XELLM_KV_FMT_F32;
-}
-
-int xellm_engine_want_kv_eb(const xellm_engine *e) {
-    xellm_kv_fmt fmt = xellm_engine_want_kv_fmt(e);
-    if (fmt == XELLM_KV_FMT_TQ4) return 1;
-    return (fmt == XELLM_KV_FMT_F16) ? 2 : 4;
-}
-
 
 static void trace_emit_f32(xellm_fwd_ctx *f, int gpu_sync, int layer, const char *tag, const float *v, int len) {
     if (gpu_sync) xellm_gpu_sync(f->engine->gpu);
@@ -1529,4 +1259,3 @@ int xellm_forward_spec(xellm_session *s, const int32_t *tokens, int n, float *lo
     if (e && e->prof_on) e->mtp_prof.verify_wall += xellm_prof_now() - start;
     return rc;
 }
-

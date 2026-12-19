@@ -1,4 +1,4 @@
-/* Public engine API: CPU inference for the LFM3 text model. */
+/* Shared inference API for engines, sessions, generation and checkpoints. */
 #ifndef XELLM_ENGINE_H
 #define XELLM_ENGINE_H
 #include "model.h"
@@ -111,9 +111,8 @@ int  xellm_find_spec_gguf(const char *model_path, const char *prefix, char *out,
 void xellm_resolve_spec_windows(int spec_k, int opt_ngram_n, int opt_ngram_draft,
                               int *ngram_n_out, int *ngram_draft_out);
 
-/* Exact rewind support. Conv layers are recurrent, so truncating KV alone is not enough: a
- * checkpoint holds their state (13 layers x 6 x 2048 floats ~ 640 KiB) plus a hash of the token
- * prefix. Restore fails (-1) if the session's current prefix no longer matches. */
+/* Rewind a matching token prefix. Checkpoints save recurrent state, sliding-window
+ * rows and pending MTP data. Full-context KV rows stay in the session. */
 xellm_ckpt *xellm_ckpt_save(const xellm_session *s);
 int       xellm_ckpt_restore(xellm_session *s, const xellm_ckpt *c);
 int       xellm_ckpt_pos(const xellm_ckpt *c);

@@ -15,18 +15,22 @@ High-level architecture of `xellm`, a standalone C11 + Intel Level Zero XMX LLM 
 
 ## 2. Directory Tree (`src/`)
 
-More nesting ↔ more specialized code; shared primitives live in `core/`, `models/common/`, and `agent/tools/`, while per-model directories contain only architecture-specific extensions:
+The [inference walkthrough](docs/INFERENCE.md) follows a request through these modules and describes resource ownership. The [model guide](docs/ADDING_A_MODEL.md) covers extension points.
 
-| Directory | Files | Responsibility |
-|---|---|---|
-| `src/core/` | `gguf.{h,c}`, `model{,_plan,_repack}.c`, `model_spec.h`, `quant{,_gemm,_repack}.c`, `quant_*.tmpl.inc`, `pool.{h,c}`, `arena.h`, `engine.c`, `session.c`, `mtp.{h,c}`, `ops_{mm,attn,conv,gdn}.c`, `kv_tq4.{h,c}`, `kv_cache.{h,c}`, `dspark.{h,c}`, `tok.{h,c}`, `gen_stream.{h,c}`, `chat_fmt.h`, `sbuf.h`, `stb_impl.c`, `synth.{h,c}` *(tests/tools only)* | GGUF v3 mmap loader, weight repacking, `xellm_model_spec` dispatch interface, AVX2/VNNI quantized kernels, `WAITPKG` thread pool, `xellm_arena` scratch allocator, forward/session/MTP/checkpoint runtime, ShortConv/GDN/attn/MM ops, TurboQuant 4-bit KV (`--kv-tq4`), prefix-trie LRU on-disk KV cache (`--kv-cache`), DSpark, BPE tokenizer, composable `xellm_gen_runner`, and zero-ANSI `xellm_stream_parser`. |
-| `src/models/` | `registry.c` + `common/{chat_base,moe_gpu}.{h,c}` + `{gemma4,qwen35,inkling2,qwen4}/` | Declarative `g_model_specs[]` unifying architecture profiles & forward/MTP ops (`registry.c`); shared ChatML & async-MoE helpers in `common/`; per-model forward, ops, MTP, and format tweaks with local headers (`gemma4/gemma4.{h,c}`, `qwen35/qwen35.{h,c}`, `qwen4/qwen4{,_ops,_fwd,_fmt}.{h,c}`, `inkling2/inkling2{,_ops,_fwd,_fmt}.{h,c}`). |
-| `src/gpu/` | `gpu.h`, `gpu_core.c`, `gpu_dispatch{,_ext}.c`, `cl/*.cl`, `cl/*.tmpl.cl` (+ `tools/gen_cl.py`, `tools/gen_gpu_stubs.py`) | Level Zero lifecycle/USM/sync (`gpu_core.c`), `XELLM_GPU_KERNELS(X)` + `ZE_LAUNCH_B` dispatch (`gpu_dispatch*.c`), OpenCL C kernels & `.tmpl.cl` templates compiled into `build/gen/` (depends only on leaf `quant.h`/`gguf.h`). |
-| `src/vision/` | `vision.{h,c}`, `vision_gpu.c` | LFM3-VL and Qwen3.5/LightOnOCR encoders (CPU + Intel Arc XMX GPU bidirectional FlashAttention) & bicubic/Qwen preprocessing (100% UI-free). |
-| `src/agent/` | `memtree.{h,c}` + `tools/{tools,vfs,diff,parse,gemma4_dsl,read,write,edit,glob,grep,mem_tools}.c` | Branching conversation `memtree` (`rewind`/`mem_read`/`mem_grep`/`mem_checkpoint`), declarative `g_tool_schemas[]` & `g_tool_table[]`, Gemma-4 tool-call DSL parser, explicit `xellm_tools_ctx` + `xellm_vfs`, word-level diffs, one small `.c` per tool. |
-| `src/ui/` | `term.{h,c}`, `md.c`, `tool_card.c`, `streamer.{h,c}`, `streamer_int.h`, `chat_ui.h`, `chat_int.h`, `slash.c`, `live_tui.c`, `chat.c`, `chat_worker.c`, `debug_ui.c`, `terminal_image.{h,c}`, `ocr_output.{h,c}` | Isolated terminal primitives, Markdown renderer, tool/rewind cards, pretty & overlay-only `--raw` stream sinks, slash commands & readline completion, interactive REPL (`xellm_chat_cfg`), terminal image previews & OCR Markdown output (0 `cli` dependencies). |
-| `src/serve/` | `serve.{h,c}`, `serve_http.c`, `serve_openai.{h,c}` | OpenAI-compatible HTTP/SSE server, socket/routing layer, and JSON/prompt codec. |
-| `src/cli/` | `main.c`, `cli_opts.{h,c}`, `cli_runtime.c`, `cmd_bench.{h,c}`, `cmd_cache.{h,c}` | Declarative `g_cli_opts[]` option parser & per-subcommand help, shared CLI/session runtime helpers (`cli_runtime.c`), CLI entrypoints, `bench`, `cache` (`list`/`clear`), & `debug tps`. |
+| Directory | Entry points and responsibilities |
+|---|---|
+| `src/core/` | `gguf.c` maps files. `model.c`, `model_plan.c` and `model_repack.c` bind weights. `quant*.c`, `ops_*.c` and `pool.c` implement compute. `arena.h` shares scratch sizing and allocation. |
+| `src/core/` runtime | `engine.c` owns execution, `engine_config.c` resolves settings and `engine_profile.c` reports timings. `session.c` owns sequence state and checkpoints. `mtp.c`, `dspark.c` and `gen_stream.c` handle speculative decoding and generation. |
+| `src/core/` cache | `kv_cache.c` matches and splits prefixes and evicts least-recently-used leaves. `kv_cache_io.c` encodes node payloads. `kv_cache_store.c` owns locking, paths and manifest persistence. `kv_tq4.c` implements optional 4-bit key/value storage. |
+| `src/models/` | `registry.c` binds architecture profiles to forward and prediction hooks. `common/` shares chat formatting and GPU expert dispatch. `gemma4/`, `qwen35/`, `inkling2/` and `qwen4/` contain model code. Qwen4 separates residual mixing and embeddings (`qwen4_ops.c`), sparse attention (`qwen4_qsa.c`) and mixture of experts (`qwen4_moe.c`). |
+| `src/gpu/` | `gpu_core.c` manages Level Zero, shared memory and synchronization. `gpu_dispatch*.c` launch kernels from `cl/`. Generated OpenCL sources and CPU stubs go in `build/gen/`. |
+| `src/vision/` | `image.c` decodes input, `preprocess.c` resizes and normalizes it, and `vision.c` loads projectors. `vision_cpu.c` coordinates encoding and runs CPU operators. `vision_gpu.c` implements GPU encoding. |
+| `src/agent/` | `memtree.c` manages conversation branches and checkpoints. `tools/` contains the tool registry, parsers, virtual file system, diffs and individual operations. |
+| `src/ui/` | `chat.c` and `slash.c` drive the REPL. `chat_worker.c` coordinates generation with `chat_prefill.c`, `chat_tools.c` and `chat_events.c`. `streamer.c`, `md.c`, `md_terminal.c`, `md_think.c` and `tool_card.c` render output. `live_tui.c`, `term.c`, `terminal_image.c` and `ocr_output.c` handle the display. |
+| `src/serve/` | `serve.c` handles generation, `serve_http.c` handles sockets and routing, and `serve_openai.c` converts between JSON and model prompts. |
+| `src/cli/` | `main.c` holds the command descriptors, dispatch and diagnostics. `cli_opts.c` uses command masks for validation and help. `cli_runtime.c` shares setup. `cmd_*.c` implement run, OCR, serve, logits, benchmarks, cache and debug commands. |
+
+The Makefile tracks header dependencies with compiler-generated dependency files. Changes to compiler flags, GPU mode, target device or revision update separate configuration files in `build/`. A mode switch recompiles the GPU sources and version display. The three generated OpenCL files share one grouped rule.
 
 ## 3. Module Dependency DAG
 
@@ -61,11 +65,13 @@ More nesting ↔ more specialized code; shared primitives live in `core/`, `mode
          xellm_stream_parser (core/gen_stream.c)   [zero ANSI, zero I/O]
          • xellm_chat_fmt tag state machine (<think>, <|channel>, <tool_call>)
          • emits tagged-union ADT: xellm_parse_event -> xellm_parse_sink
-           ┌─────────────┼─────────────┬─────────────┐
-           ▼             ▼             ▼             ▼
-    ui/streamer.c    ui/streamer.c  serve/serve.c  cli/cmd_bench.c
-    (pretty md/card) (--raw SGR)    (OpenAI SSE)   (CSV / OCR)
+           ┌─────────────┴─────────────┐
+           ▼                           ▼
+    ui/streamer.c                serve/serve.c
+    (Markdown or raw)            (JSON or OpenAI SSE)
 ```
+
+The chat worker handles tool calls separately in `chat_tools.c` and publishes UI events via `chat_events.c`. The `run` and `debug tps` commands consume generation events directly. The `bench` command times forward calls on synthetic token IDs.
 
 ## 5. Supported Model Architectures
 

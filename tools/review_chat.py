@@ -380,7 +380,7 @@ def main() -> None:
 
     content = ""
     if args.run:
-        cmd = ["./bin/xellm", "chat", args.model, "-t", "4", "--max-tokens", "256"]
+        cmd = ["./bin/xellm", "chat", args.model, "-t", "4"]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         out, _ = proc.communicate(input=args.run + "\n/quit\n")
         content = out
