@@ -30,7 +30,7 @@ SRC = $(filter-out src/core/synth.c,$(wildcard src/core/*.c)) \
 CLI_SRC = $(filter-out $(UI_COMMON),$(wildcard src/ui/*.c src/cli/*.c))
 CLI_LDLIBS = -lpng
 ifeq ($(USE_HF),1)
-CLI_SRC += $(wildcard src/hf/*.c)
+CLI_SRC += $(wildcard src/hf/*.c) src/vendor/picohttpparser.c
 CLI_LDLIBS += -lssl -lcrypto
 else
 CLI_SRC := $(filter-out src/cli/cmd_download.c src/cli/download_picker.c src/ui/download_ui.c,$(CLI_SRC))

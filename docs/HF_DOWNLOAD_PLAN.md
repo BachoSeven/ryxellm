@@ -153,9 +153,11 @@ Investigate the LFM2 naming difference separately before advertising an automati
 
 ## Small C transport
 
-The CLI uses a focused HTTP/1.1 client in [http.c](../src/hf/http.c) with system OpenSSL for TLS and streaming SHA-256 via EVP. It uses no external HTTP client or Python runtime. The C catalog pins revision, filename, size and digest, so direct weight URLs can be built even if the metadata API is unavailable. The Hub file servers must still be reachable for uncached weights.
+The CLI uses [picohttpparser](https://github.com/h2o/picohttpparser/tree/dd573d8fa9264c646a400e96ce9f07dea6f156e4) to parse HTTP/1.1 responses and decode chunked bodies. The unmodified [C source](../src/vendor/picohttpparser.c) and [header](../src/vendor/picohttpparser.h) retain their MIT license notices. Only the Hub-enabled CLI links the parser. System OpenSSL handles TLS and streaming SHA-256 via EVP. [http.c](../src/hf/http.c) owns cancellation, deadlines, redirects and validation of response lengths and ranges.
 
-- Restrict requests to HTTPS GET, port 443, certificate chain verification with system roots, hostname verification and SNI. Use bounded connect and idle waits with cancellation. Request identity encoding. Bound headers, metadata bodies and redirects. Reject conflicting lengths, unsupported encodings, malformed chunks and unexpected bytes.
+The C catalog pins revision, filename, size and digest, so direct weight URLs can be built even if the metadata API is unavailable. The Hub file servers must still be reachable for uncached weights.
+
+- Restrict requests to HTTPS GET, port 443, certificate chain verification with system roots, hostname verification and SNI. Use bounded connect and idle waits with cancellation. Request identity encoding. Allow up to 256 fields per header or trailer block. Limit response headers to 32 KiB across informational and final responses and allow a separate 32 KiB for trailers. Bound metadata bodies and redirects. Let the decoder skip chunk extensions. Reject trailers that redefine framing or content encoding. Reject conflicting lengths, unsupported encodings, malformed chunks and unexpected bytes.
 - Start at `huggingface.co`. Follow relative and absolute HTTPS redirects, including signed CDN URLs, retaining the byte range. Send `HF_TOKEN` only to the original Hub origin. Never log credentials, signed query strings or raw redirect headers. Reject downgrade redirects and URLs containing user information.
 - Reuse [json.h](../src/vendor/json.h). Keep transport, Hub resolution and local storage in separate files under `src/hf/` with a small caller-owned configuration. Return ordinary file paths to the CLI. Keep networking out of the engine, GPU, UI and model loaders. Use llama.cpp as a behavioral reference.
 

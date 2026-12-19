@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "http.h"
+#include "vendor/picohttpparser.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -419,12 +420,6 @@ static int digit(unsigned char c)
     return c >= '0' && c <= '9';
 }
 
-static int token_char(unsigned char c)
-{
-    return digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-           (c && strchr("!#$%&'*+-.^_`|~", c));
-}
-
 static int visible_value(const char *value)
 {
     if (!value) return 1;
@@ -457,48 +452,6 @@ static int valid_range_request(const char *range)
     if (!*range) return 1;
     int64_t last = decimal(&range);
     return last >= first && !*range;
-}
-
-static int read_line(http_stream *s, size_t limit, int64_t until, char **line, size_t *size)
-{
-    size_t scanned = 0;
-    for (;;) {
-        size_t buffered = s->end - s->first;
-        char *start = s->buf + s->first;
-        char *end = memchr(start + scanned, '\n', buffered - scanned);
-        if (end) {
-            size_t length = (size_t)(end - start) + 1;
-            if (length > limit || length < 2 || end[-1] != '\r')
-                return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS response line");
-            *size = length;
-            for (const unsigned char *p = (const unsigned char *)start; p < (unsigned char *)end - 1; ++p)
-                if ((*p < 32 && *p != '\t') || *p == 127)
-                    return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS response character");
-            *line = s->buf + s->first;
-            end[-1] = 0;
-            s->first += length;
-            return XELLM_HF_HTTP_OK;
-        }
-        if (buffered >= limit || now_ms() >= until)
-            return fail(s, XELLM_HF_HTTP_INVALID, "HTTPS response line exceeds limits");
-        scanned = buffered;
-        int result = fill(s, until);
-        if (result) return result;
-        if (s->end - s->first == buffered)
-            return fail(s, XELLM_HF_HTTP_IO, "Hugging Face response ended before line was complete");
-    }
-}
-
-static char *field_value(char *line)
-{
-    char *split = line;
-    while (token_char((unsigned char)*split)) ++split;
-    if (split == line || *split != ':') return NULL;
-    *split++ = 0;
-    while (*split == ' ' || *split == '\t') ++split;
-    char *end = split + strlen(split);
-    while (end != split && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
-    return split;
 }
 
 static void init_response(xellm_hf_http_response *r)
@@ -603,30 +556,61 @@ static int response_header(http_headers *h, const char *name, const char *value,
     return 1;
 }
 
+/* A null destination parses trailers, which must not change body framing. */
 static int read_headers(http_stream *s, http_headers *h, size_t *limit, int64_t until)
 {
-    init_response(&h->response);
-    h->location[0] = 0;
-    h->chunked = 0;
-    char *line;
-    size_t size;
-    int rc = read_line(s, *limit, until, &line, &size);
-    if (rc) return rc;
-    *limit -= size;
-    if (size < 15 || (strncmp(line, "HTTP/1.1 ", 9) && strncmp(line, "HTTP/1.0 ", 9)) ||
-        line[9] < '1' || line[9] > '5' || !digit(line[10]) || !digit(line[11]) || line[12] != ' ')
-        return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS status line");
-    h->response.status = (line[9] - '0') * 100 + (line[10] - '0') * 10 + line[11] - '0';
-    int reset = -1;
+    struct phr_header fields[256];
+    size_t count, previous = 0;
+    int minor, status, parsed;
     for (;;) {
-        rc = read_line(s, *limit, until, &line, &size);
+        const char *buf = s->buf + s->first, *message;
+        size_t buffered = s->end - s->first, message_len;
+        count = sizeof(fields) / sizeof(fields[0]);
+        if (h)
+            parsed = phr_parse_response(buf, buffered, &minor, &status, &message, &message_len,
+                                        fields, &count, previous);
+        else
+            parsed = phr_parse_headers(buf, buffered, fields, &count, previous);
+        if (parsed != -2) break;
+        if (buffered >= *limit || now_ms() >= until)
+            return fail(s, XELLM_HF_HTTP_INVALID, "HTTPS response headers exceed limits");
+        /* The incremental scan seeks two CRLFs. Empty trailers have only one. */
+        previous = buffered < 2 ? 0 : buffered;
+        int rc = fill(s, until);
         if (rc) return rc;
-        *limit -= size;
-        if (!*line) break;
-        const char *value = field_value(line);
-        if (!value || !response_header(h, line, value, &reset))
-            return fail(s, XELLM_HF_HTTP_INVALID, "Invalid or unsupported HTTPS response header");
+        if (s->end - s->first == buffered)
+            return fail(s, XELLM_HF_HTTP_IO, "Hugging Face response ended before headers were complete");
     }
+    if (parsed < 0 || (size_t)parsed > *limit ||
+        (h && (minor > 1 || status < 100 || status > 599)))
+        return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS response headers");
+    for (size_t i = s->first; i < s->first + (size_t)parsed; ++i)
+        if (s->buf[i] == '\n' && (i == s->first || s->buf[i - 1] != '\r'))
+            return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS line ending");
+    *limit -= (size_t)parsed;
+    s->first += (size_t)parsed;
+    if (h) {
+        init_response(&h->response);
+        h->response.status = status;
+        h->location[0] = 0;
+        h->chunked = 0;
+    }
+    int reset = -1;
+    for (size_t i = 0; i < count; ++i) {
+        const struct phr_header *field = &fields[i];
+        if (!field->name) return fail(s, XELLM_HF_HTTP_INVALID, "Folded HTTPS header");
+        /* Both slices point into our writable buffer, before the consumed CRLF. */
+        const char *name = field->name;
+        ((char *)name)[field->name_len] = 0;
+        ((char *)field->value)[field->value_len] = 0;
+        if (h) {
+            if (!response_header(h, name, field->value, &reset))
+                return fail(s, XELLM_HF_HTTP_INVALID, "Invalid or unsupported HTTPS response header");
+        } else if (!strcasecmp(name, "Content-Length") || !strcasecmp(name, "Transfer-Encoding") ||
+                   !strcasecmp(name, "Content-Range") || !strcasecmp(name, "Content-Encoding"))
+            return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS chunk trailer");
+    }
+    if (!h) return XELLM_HF_HTTP_OK;
     xellm_hf_http_response *r = &h->response;
     if (r->status == 429 && r->retry_after < 0) r->retry_after = reset;
     if ((h->chunked && r->content_length >= 0) ||
@@ -665,79 +649,31 @@ static int stream_bytes(http_stream *s, int64_t count)
     return XELLM_HF_HTTP_OK;
 }
 
-static int64_t chunk_size(const char *line)
-{
-    int64_t size = 0;
-    const char *p = line;
-    while (*p) {
-        int d;
-        if (digit(*p)) d = *p - '0';
-        else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
-        else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
-        else break;
-        if (size > (INT64_MAX - d) / 16) return -1;
-        size = size * 16 + d;
-        ++p;
-    }
-    if (p == line) return -1;
-    /* Skip extensions after checking their token or quoted-string syntax. */
-    while (*p) {
-        while (*p == ' ' || *p == '\t') ++p;
-        if (*p++ != ';') return -1;
-        while (*p == ' ' || *p == '\t') ++p;
-        if (!token_char((unsigned char)*p++)) return -1;
-        while (token_char((unsigned char)*p)) ++p;
-        const char *after_name = p;
-        while (*p == ' ' || *p == '\t') ++p;
-        if (*p != '=') {
-            p = after_name;
-            continue;
-        }
-        do ++p; while (*p == ' ' || *p == '\t');
-        if (*p == '"') {
-            ++p;
-            while (*p && *p != '"') {
-                if (*p == '\\' && !*++p) return -1;
-                ++p;
-            }
-            if (*p++ != '"') return -1;
-        } else {
-            if (!token_char((unsigned char)*p++)) return -1;
-            while (token_char((unsigned char)*p)) ++p;
-        }
-    }
-    return size;
-}
-
 static int stream_chunks(http_stream *s, int64_t expected)
 {
-    char *line;
-    size_t size;
+    struct phr_chunked_decoder decoder = {0};
     for (;;) {
-        int rc = read_line(s, 4096, now_ms() + IDLE_TIMEOUT_MS, &line, &size);
-        if (rc) return rc;
-        int64_t count = chunk_size(line);
-        if (count < 0 || (expected >= 0 && (count > expected || (!count && expected))))
+        if (s->first == s->end) {
+            int rc = fill(s, now_ms() + IDLE_TIMEOUT_MS);
+            if (rc) return rc;
+            if (!s->end) return fail(s, XELLM_HF_HTTP_IO, "Hugging Face response ended before chunks were complete");
+        }
+        size_t decoded = s->end - s->first;
+        ssize_t remaining = phr_decode_chunked(&decoder, s->buf + s->first, &decoded);
+        if (remaining == -1 || (expected >= 0 && decoded > (uint64_t)expected))
             return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS chunk size");
-        if (!count) break;
-        if (expected >= 0) expected -= count;
-        rc = stream_bytes(s, count);
+        int rc = decoded ? write_body(s, decoded) : XELLM_HF_HTTP_OK;
         if (rc) return rc;
-        rc = read_line(s, 2, now_ms() + IDLE_TIMEOUT_MS, &line, &size);
-        if (rc) return rc;
+        if (expected >= 0) expected -= (int64_t)decoded;
+        if (remaining >= 0) {
+            if (expected > 0) return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS chunk size");
+            s->end = s->first + (size_t)remaining;
+            break;
+        }
+        s->first = s->end = 0;
     }
     size_t limit = HEADER_LIMIT;
-    int64_t until = now_ms() + IDLE_TIMEOUT_MS;
-    for (;;) {
-        int rc = read_line(s, limit, until, &line, &size);
-        if (rc) return rc;
-        limit -= size;
-        if (!*line) return XELLM_HF_HTTP_OK;
-        if (!field_value(line) || !strcasecmp(line, "Content-Length") ||
-            !strcasecmp(line, "Transfer-Encoding") || !strcasecmp(line, "Content-Range") ||
-            !strcasecmp(line, "Content-Encoding"))
-            return fail(s, XELLM_HF_HTTP_INVALID, "Invalid HTTPS chunk trailer");
-    }
+    return read_headers(s, NULL, &limit, now_ms() + IDLE_TIMEOUT_MS);
 }
 
 static int complete_body(http_stream *s, const http_headers *h)
