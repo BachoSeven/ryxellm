@@ -321,11 +321,14 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
                 char name[96];
                 snprintf(name, sizeof name, "blk.%d.%s", l, gate_names[k]);
                 const gguf_tensor *gate = gguf_find_tensor(g, name);
-                if (gate->type == GT_Q8_0) {
-                    const int count = m->cfg.n_embd * m->cfg.ssm_dt_rank;
-                    float *data = malloc((size_t)count * sizeof(float));
+                if (gate->type != GT_F32) {
+                    const int E = m->cfg.n_embd, Hv = m->cfg.ssm_dt_rank;
+                    const size_t row_b = gguf_row_bytes(gate->type, E);
+                    float *data = malloc((size_t)E * (size_t)Hv * sizeof(float));
                     if (!data) { xellm_model_close(m); ERR("out of memory loading %s", name); }
-                    dequant_row_q8_0(gate->data, data, count);
+                    for (int r = 0; r < Hv; r++)
+                        quant_dequant_row(gate->type, (const uint8_t *)gate->data + (size_t)r * row_b,
+                                          data + (size_t)r * E, E);
                     m->gdn_gate_buf[l][k] = data;
                     *gate_weights[k] = data;
                 } else {
@@ -547,8 +550,10 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
     int n_layer_slabs = n_slabs;
     size_t o_qs = 0, o_d = 0, o_f16 = 0;
     if (m->output_type == GT_Q4_0 || m->output_type == GT_Q4_1 ||
-        m->output_type == GT_Q5_K || m->output_type == GT_Q6_K ||
-        m->output_type == GT_Q8_0 || m->output_type == GT_PTQ1_0) {
+        m->output_type == GT_Q4_K || m->output_type == GT_Q5_K ||
+        m->output_type == GT_Q6_K || m->output_type == GT_Q8_0 ||
+        m->output_type == GT_IQ4_NL || m->output_type == GT_IQ4_XS ||
+        m->output_type == GT_PTQ1_0) {
         m->output_qm = (qmat){ m->output_w, NULL, NULL, NULL, m->cfg.n_embd, m->cfg.n_vocab, m->output_type, NULL, 0 };
         xellm_qmat_accum_bytes(&m->output_qm, &o_qs, &o_d, &o_f16);
     }

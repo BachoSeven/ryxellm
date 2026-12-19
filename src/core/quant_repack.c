@@ -135,6 +135,19 @@ void dequant_row_q4_1(const block_q4_1 *x, float *y, int n) {
         }
     }
 }
+void dequant_row_q5_1(const block_q5_1 *x, float *y, int n) {
+    for (int b = 0; b < n / QK; b++) {
+        float d = lf_f16_to_f32(x[b].d), m = lf_f16_to_f32(x[b].m);
+        uint32_t qh;
+        memcpy(&qh, x[b].qh, sizeof qh);
+        for (int j = 0; j < 16; j++) {
+            int q0 = (int)(x[b].qs[j] & 15) | (int)(((qh >> j) & 1u) << 4);
+            int q1 = (int)(x[b].qs[j] >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4);
+            y[b * QK + j]      = (float)q0 * d + m;
+            y[b * QK + j + 16] = (float)q1 * d + m;
+        }
+    }
+}
 
 /* ---------- Q4_K / Q5_K ---------- */
 void dequant_row_q4_K(const block_q4_K *x, float *y, int n) {
@@ -267,6 +280,7 @@ void quant_dequant_row(int type, const void *x, float *y, int n) {
     case GT_BF16:   for (int i = 0; i < n; i++) { uint32_t u = (uint32_t)((const uint16_t *)x)[i] << 16; float v; memcpy(&v, &u, 4); y[i] = v; } break;
     case GT_Q4_0:   dequant_row_q4_0((const block_q4_0 *)x, y, n); break;
     case GT_Q4_1:   dequant_row_q4_1((const block_q4_1 *)x, y, n); break;
+    case GT_Q5_1:   dequant_row_q5_1((const block_q5_1 *)x, y, n); break;
     case GT_Q8_0:   dequant_row_q8_0((const block_q8_0 *)x, y, n); break;
     case GT_Q4_K:   dequant_row_q4_K((const block_q4_K *)x, y, n); break;
     case GT_Q5_K:   dequant_row_q5_K((const block_q5_K *)x, y, n); break;

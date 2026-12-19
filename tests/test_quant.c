@@ -3186,10 +3186,45 @@ static void test_gpu_gemv_kernels(void) {
 #endif
 }
 
+static void test_q5_1_dequant(void) {
+    CHECK(gguf_type_block(GT_Q5_1) == 32);
+    CHECK(gguf_row_bytes(GT_Q5_1, 64) == 48);
+    CHECK(gguf_row_bytes(GT_Q5_1, 33) == 0);
+    CHECK(strcmp(gguf_type_name(GT_Q5_1), "Q5_1") == 0);
+
+    block_q5_1 blks[2];
+    for (int b = 0; b < 2; b++) {
+        blks[b].d = lf_f32_to_f16(b == 0 ? 0.25f : 0.125f);
+        blks[b].m = lf_f32_to_f16(b == 0 ? -1.5f : 0.75f);
+        uint32_t qh = b == 0 ? 0xA55A3C69u : 0x5AA5C396u;
+        memcpy(blks[b].qh, &qh, 4);
+        for (int j = 0; j < 16; j++)
+            blks[b].qs[j] = (uint8_t)(((j + b * 3) & 15) | ((((15 - j) + b * 5) & 15) << 4));
+    }
+    float out_a[64], out_b[64];
+    dequant_row_q5_1(blks, out_a, 64);
+    quant_dequant_row(GT_Q5_1, blks, out_b, 64);
+    for (int b = 0; b < 2; b++) {
+        float d = lf_f16_to_f32(blks[b].d), m = lf_f16_to_f32(blks[b].m);
+        uint32_t qh;
+        memcpy(&qh, blks[b].qh, 4);
+        for (int j = 0; j < 16; j++) {
+            int q0 = (int)(blks[b].qs[j] & 15) | (int)(((qh >> j) & 1u) << 4);
+            int q1 = (int)(blks[b].qs[j] >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4);
+            float e0 = (float)q0 * d + m;
+            float e1 = (float)q1 * d + m;
+            CHECK(fabsf(out_a[b * 32 + j] - e0) == 0.0f);
+            CHECK(fabsf(out_a[b * 32 + j + 16] - e1) == 0.0f);
+            CHECK(fabsf(out_b[b * 32 + j] - e0) == 0.0f);
+            CHECK(fabsf(out_b[b * 32 + j + 16] - e1) == 0.0f);
+        }
+    }
+}
+
 int main(void) {
     test_ffn_fused(); test_f16(); test_q8(); test_q4_roundtrip(); test_dot_kernels(); test_dot4(); test_dot8_repack();
     test_small_batch_q4();
-    test_q8_0_kernels(); test_q4_1_kernels(); test_q5_K_kernels(); test_gpu_quant_parity();
+    test_q8_0_kernels(); test_q4_1_kernels(); test_q5_1_dequant(); test_q5_K_kernels(); test_gpu_quant_parity();
     test_iq4_nl_kernels(); test_dot2xN_q8_0_q8();
     test_nvfp4_kernels();
     test_bf16_kernels();

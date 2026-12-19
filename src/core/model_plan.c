@@ -24,7 +24,18 @@ static const gguf_tensor *want(const gguf_tensor *t, int n, int l, const char *s
 }
 
 static int is_supported_linear_type(int type) {
-    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q4_K || type == GT_Q5_K || type == GT_Q6_K || type == GT_Q8_0 || type == GT_IQ4_XS || type == GT_NVFP4 || type == GT_BF16;
+    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q4_K || type == GT_Q5_K || type == GT_Q6_K || type == GT_Q8_0 || type == GT_IQ4_NL || type == GT_IQ4_XS || type == GT_NVFP4 || type == GT_BF16;
+}
+
+static int is_supported_embd_type(int type) {
+    return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q4_K ||
+           type == GT_Q5_K || type == GT_Q6_K || type == GT_Q8_0 ||
+           type == GT_IQ4_NL || type == GT_IQ4_XS;
+}
+
+static int is_supported_ple_embd_type(int type) {
+    return type == GT_IQ4_NL || type == GT_Q8_0 || type == GT_Q5_1 ||
+           type == GT_Q4_0 || type == GT_Q4_1;
 }
 
 static const gguf_tensor *want3d(const gguf_tensor *t, int n, int l, const char *suffix, int type,
@@ -162,12 +173,12 @@ static int plan_inkling2_layer(const gguf_tensor *t, int n, int l, xellm_config 
 
     snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.weight", l);
     const gguf_tensor *gu = find(t, n, nm);
-    int gu_ty = (gu && (gu->type == GT_IQ4_NL || is_supported_linear_type(gu->type))) ? gu->type : GT_IQ4_NL;
+    int gu_ty = (gu && is_supported_linear_type(gu->type)) ? gu->type : GT_IQ4_NL;
     if (!want3d(t, n, l, "ffn_gate_up_exps.weight", gu_ty, E, 2LL * c->n_ff_exp, c->n_expert, err, cap)) return 1;
 
     snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.weight", l);
     const gguf_tensor *dn = find(t, n, nm);
-    int dn_ty = (dn && (dn->type == GT_IQ4_NL || is_supported_linear_type(dn->type))) ? dn->type : GT_IQ4_NL;
+    int dn_ty = (dn && is_supported_linear_type(dn->type)) ? dn->type : GT_IQ4_NL;
     if (!want3d(t, n, l, "ffn_down_exps.weight", dn_ty, c->n_ff_exp, E, c->n_expert, err, cap)) return 1;
 
     snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.scale", l);
@@ -380,7 +391,9 @@ static int plan_qwen4exp_layer(const gguf_tensor *t, int n, int l, xellm_config 
             !want(t, n, l, "ple_norm_conv.weight",  GT_F32, hc_dim, 0, err, cap) ||
             !want(t, n, l, "ple_conv1d.weight",     tyc, c->ple_conv_k, hc_dim, err, cap)) return 1;
         const gguf_tensor *pte = find(t, n, "per_layer_token_embd.weight");
-        if (!pte || pte->n_dims != 2 || pte->type != GT_IQ4_NL || pte->ne[0] <= 0 || (ple_in % pte->ne[0]) != 0)
+        if (!pte || pte->n_dims != 2 || !is_supported_ple_embd_type(pte->type) ||
+            pte->ne[0] <= 0 || (pte->ne[0] % gguf_type_block(pte->type)) != 0 ||
+            (ple_in % pte->ne[0]) != 0)
             ERR("bad per_layer_token_embd.weight");
         c->ple_dim = (int)pte->ne[0];
         c->ple_n_heads = ple_in / c->ple_dim;
@@ -393,7 +406,7 @@ static int plan_qwen4exp_layer(const gguf_tensor *t, int n, int l, xellm_config 
     for (int k = 0; k < 3; k++) {
         snprintf(nm, sizeof nm, "blk.%d.%s", l, en[k]);
         const gguf_tensor *wt = find(t, n, nm);
-        int ty = (wt && (wt->type == GT_IQ4_NL || is_supported_linear_type(wt->type))) ? wt->type : GT_IQ4_XS;
+        int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_IQ4_XS;
         if (!want3d(t, n, l, en[k], ty, ene0[k], ene1[k], NE, err, cap)) return 1;
     }
     const char *sn[3] = { "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };
@@ -537,7 +550,8 @@ static int plan_standard_layer(const gguf_tensor *t, int n, int l, xellm_config 
         for (int k = 0; k < 2; k++) {
             snprintf(nm, sizeof nm, "blk.%d.%s", l, gate_names[k]);
             const gguf_tensor *gate = find(t, n, nm);
-            const int type = gate && is_qwen35 && gate->type == GT_Q8_0 ? GT_Q8_0 : GT_F32;
+            const int type = (gate && is_qwen35 && is_supported_linear_type(gate->type) &&
+                              (E % gguf_type_block(gate->type)) == 0) ? gate->type : GT_F32;
             if (!want(t, n, l, gate_names[k], type, E, Hv, err, cap)) return 1;
         }
         if (!want(t, n, l, "ssm_conv1d.weight", GT_F32, K, CC, err, cap) ||
@@ -688,18 +702,24 @@ int xellm_plan_from_tensors(const gguf_tensor *t, int n, xellm_config *c, char *
     memset(c, 0, sizeof *c);
     const gguf_tensor *emb = find(t, n, "token_embd.weight");
     if (!emb) ERR("missing tensor token_embd.weight");
-    if (emb->type != GT_PTQ1_0 && emb->type != GT_Q4_0 && emb->type != GT_Q5_K && emb->type != GT_Q6_K && emb->type != GT_Q8_0)
-        ERR("token_embd.weight must be PTQ1_0, Q4_0, Q5_K, Q6_K or Q8_0 (got %s)", gguf_type_name(emb->type));
+    if (!is_supported_embd_type(emb->type))
+        ERR("token_embd.weight must be PTQ1_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL or IQ4_XS (got %s)", gguf_type_name(emb->type));
     if (emb->n_dims != 2) ERR("token_embd.weight must be 2-D");
+    if (emb->ne[0] % gguf_type_block(emb->type) != 0)
+        ERR("token_embd.weight ne[0]=%lld not aligned to %s block size %d",
+            (long long)emb->ne[0], gguf_type_name(emb->type), gguf_type_block(emb->type));
     c->n_embd = (int)emb->ne[0]; c->n_vocab = (int)emb->ne[1]; c->n_vocab_padded = c->n_vocab;
     if (c->n_embd % QK || c->n_embd <= 0 || c->n_vocab <= 0) ERR("bad embedding shape");
 
     const gguf_tensor *out_t = find(t, n, "output.weight");
     if (out_t) {
-        if (out_t->type != GT_PTQ1_0 && out_t->type != GT_Q4_0 && out_t->type != GT_Q5_K && out_t->type != GT_Q6_K && out_t->type != GT_Q8_0)
-            ERR("output.weight must be PTQ1_0, Q4_0, Q5_K, Q6_K or Q8_0 (got %s)", gguf_type_name(out_t->type));
+        if (!is_supported_embd_type(out_t->type))
+            ERR("output.weight must be PTQ1_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL or IQ4_XS (got %s)", gguf_type_name(out_t->type));
         if (out_t->n_dims != 2 || out_t->ne[0] != c->n_embd || out_t->ne[1] != c->n_vocab)
             ERR("bad output.weight shape");
+        if (out_t->ne[0] % gguf_type_block(out_t->type) != 0)
+            ERR("output.weight ne[0]=%lld not aligned to %s block size %d",
+                (long long)out_t->ne[0], gguf_type_name(out_t->type), gguf_type_block(out_t->type));
     }
 
     c->nextn_layer = -1;

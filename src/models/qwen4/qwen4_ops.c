@@ -259,13 +259,13 @@ static void q4_ple_embed_tok(const qwen4_ple_job *j, int t) {
                 _mm_prefetch((const char *)src, _MM_HINT_T0);
 #endif
             } else {
-                dequant_row_iq4_nl((const block_iq4_nl *)src, ep + (size_t)h_i * pdim, pdim);
+                quant_dequant_row(m->ple_tok_embd_type, src, ep + (size_t)h_i * pdim, pdim);
             }
         }
     }
     if (can_prefetch) {
         for (int h_i = 0; h_i < n_heads; h_i++)
-            dequant_row_iq4_nl((const block_iq4_nl *)srcs[h_i], ep + (size_t)h_i * pdim, pdim);
+            quant_dequant_row(m->ple_tok_embd_type, srcs[h_i], ep + (size_t)h_i * pdim, pdim);
     }
 }
 

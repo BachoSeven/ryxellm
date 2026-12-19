@@ -337,6 +337,7 @@ static inline void mm_dot_f32_4(const qmat *m, int row, int nb, const float *a, 
         }
         break;
     }
+    case GT_IQ4_NL: dot4_iq4_nl_f32(nb, (const block_iq4_nl *)m->w + (size_t)row * nb, nb, a, o); break;
     case GT_IQ4_XS: dot4_iq4_xs_f32(nb, (const block_iq4_xs *)m->w + (size_t)row * (nb / 8), nb, a, o); break;
     case GT_NVFP4:  dot4_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), nb / 2, a, o); break;
     default:        dot4_q4_0_f32(nb, (const block_q4_0 *)m->w + (size_t)row * nb, nb, a, o); break;
@@ -358,6 +359,7 @@ static inline float mm_dot_f32_1(const qmat *m, int row, int nb, const float *a)
         for (int i = 0; i < nb * QK; i++) s += tmp[i] * a[i];
         return s;
     }
+    case GT_IQ4_NL: return dot_iq4_nl_f32(nb, (const block_iq4_nl *)m->w + (size_t)row * nb, a);
     case GT_IQ4_XS: return dot_iq4_xs_f32(nb, (const block_iq4_xs *)m->w + (size_t)row * (nb / 8), a);
     case GT_NVFP4:  return dot_nvfp4_f32(nb / 2, (const block_nvfp4 *)m->w + (size_t)row * (nb / 2), a);
     default:        return dot_q4_0_f32(nb, (const block_q4_0 *)m->w + (size_t)row * nb, a);
@@ -882,7 +884,8 @@ static void head_job(void *c, int tid, int nth) {
 }
 static inline void head_quantize_row(int etype, int use_qm, const float *src, void *hq, int t, int nb, int nbk, int E) {
     if (etype == GT_PTQ1_0 || etype == GT_Q8_0 || etype == GT_Q4_0 ||
-        etype == GT_Q4_1 || etype == GT_Q5_K || etype == GT_IQ4_NL || etype == GT_NVFP4 ||
+        etype == GT_Q4_1 || etype == GT_Q4_K || etype == GT_Q5_K ||
+        etype == GT_IQ4_NL || etype == GT_IQ4_XS || etype == GT_NVFP4 ||
         (etype == GT_Q6_K && use_qm)) {
         quantize_q8(src, (block_q8 *)hq + (size_t)t * nb, E);
     } else if (etype == GT_Q6_K) {
@@ -954,7 +957,7 @@ void ops_head(xellm_fwd_ctx *f, float *logits) {
         xellm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n_tok >= e->gpu_min_n) &&
         e->x_is_gpu && e->hlast_is_gpu && e->hq_is_gpu && f->model->vec_is_gpu &&
         f->model->repack_is_gpu && qm->qs && qm->d && qm->in == E && qm->out == f->cfg->n_vocab &&
-        (etype == GT_Q4_0 || etype == GT_Q4_1 || etype == GT_Q5_K || etype == GT_Q8_0)) {
+        (etype == GT_Q4_0 || etype == GT_Q4_1 || etype == GT_Q4_K || etype == GT_Q5_K || etype == GT_Q8_0)) {
         const size_t count = (size_t)n_toks * f->cfg->n_vocab;
         if (reserve_gpu_head_logits(e, count)) {
             mm_task task = { qm, e->head_logits, f->cfg->n_vocab };

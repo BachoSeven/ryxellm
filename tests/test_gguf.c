@@ -284,6 +284,135 @@ static void test_split_gguf(void) {
     remove(p1); remove(p2);
 }
 
+static void add_t(gguf_tensor *arr, int *cnt, const char *name, int type, int nd, int64_t ne0, int64_t ne1, int64_t ne2) {
+    gguf_tensor *t = &arr[(*cnt)++];
+    memset(t, 0, sizeof *t);
+    snprintf(t->name, sizeof t->name, "%s", name);
+    t->type = type;
+    t->n_dims = nd;
+    t->ne[0] = ne0;
+    t->ne[1] = nd >= 2 ? ne1 : 1;
+    t->ne[2] = nd >= 3 ? ne2 : 1;
+    t->ne[3] = 1;
+}
+
+static void test_quant_plan_unlocks(void) {
+    gguf_tensor ts[64];
+    char err[256];
+    xellm_config cfg;
+
+    /* 1. token_embd/output: Q4_K, Q4_1, IQ4_NL, IQ4_XS accepted when aligned; Q4_K rejected when ne0=128 */
+    const int embd_types[] = { GT_Q4_K, GT_Q4_1, GT_IQ4_NL, GT_IQ4_XS };
+    for (unsigned i = 0; i < sizeof(embd_types) / sizeof(embd_types[0]); i++) {
+        int n = 0, et = embd_types[i], E = 256, V = 64;
+        add_t(ts, &n, "token_embd.weight", et, 2, E, V, 0);
+        add_t(ts, &n, "output.weight", et, 2, E, V, 0);
+        add_t(ts, &n, "output_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "rope_freqs.weight", GT_F32, 1, 32, 0, 0);
+        add_t(ts, &n, "blk.0.attn_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.0.post_attention_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.0.ffn_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.0.post_ffw_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.0.ffn_gate.weight", GT_IQ4_NL, 2, E, 256, 0);
+        add_t(ts, &n, "blk.0.ffn_up.weight", GT_IQ4_NL, 2, E, 256, 0);
+        add_t(ts, &n, "blk.0.ffn_down.weight", GT_IQ4_NL, 2, 256, E, 0);
+        add_t(ts, &n, "blk.0.attn_q.weight", GT_Q4_0, 2, E, 256, 0);
+        add_t(ts, &n, "blk.0.attn_k.weight", GT_Q4_0, 2, E, 128, 0);
+        add_t(ts, &n, "blk.0.attn_v.weight", GT_Q4_0, 2, E, 128, 0);
+        add_t(ts, &n, "blk.0.attn_output.weight", GT_Q4_0, 2, 256, E, 0);
+        add_t(ts, &n, "blk.0.attn_gate.weight", GT_Q4_0, 2, E, 4, 0);
+        add_t(ts, &n, "blk.0.attn_q_norm.weight", GT_F32, 1, 64, 0, 0);
+        add_t(ts, &n, "blk.0.attn_k_norm.weight", GT_F32, 1, 64, 0, 0);
+        CHECK_MSG(xellm_plan_from_tensors(ts, n, &cfg, err, sizeof err) == 0,
+                  "embd/head type %s failed: %s", gguf_type_name(et), err);
+    }
+    {
+        int n = 0;
+        add_t(ts, &n, "token_embd.weight", GT_Q4_K, 2, 128, 64, 0);
+        CHECK(xellm_plan_from_tensors(ts, n, &cfg, err, sizeof err) != 0);
+    }
+
+    /* 2. qwen35 ssm_alpha/ssm_beta in Q4_K, Q5_K, Q6_K */
+    const int gate_types[] = { GT_Q4_K, GT_Q5_K, GT_Q6_K };
+    for (unsigned i = 0; i < sizeof(gate_types) / sizeof(gate_types[0]); i++) {
+        int n = 0, gt = gate_types[i], E = 256, V = 64, Hv = 2, S = 32, DI = 64, CC = 192;
+        add_t(ts, &n, "token_embd.weight", GT_Q4_K, 2, E, V, 0);
+        add_t(ts, &n, "output_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.0.attn_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.0.post_attention_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.0.ffn_gate.weight", GT_Q4_K, 2, E, 256, 0);
+        add_t(ts, &n, "blk.0.ffn_up.weight", GT_Q4_K, 2, E, 256, 0);
+        add_t(ts, &n, "blk.0.ffn_down.weight", GT_Q4_K, 2, 256, E, 0);
+        add_t(ts, &n, "blk.0.ssm_alpha.weight", gt, 2, E, Hv, 0);
+        add_t(ts, &n, "blk.0.ssm_beta.weight", gt, 2, E, Hv, 0);
+        add_t(ts, &n, "blk.0.ssm_conv1d.weight", GT_F32, 2, 4, CC, 0);
+        add_t(ts, &n, "blk.0.ssm_dt.bias", GT_F32, 1, Hv, 0, 0);
+        add_t(ts, &n, "blk.0.ssm_a", GT_F32, 1, Hv, 0, 0);
+        add_t(ts, &n, "blk.0.ssm_norm.weight", GT_F32, 1, S, 0, 0);
+        add_t(ts, &n, "blk.0.attn_qkv.weight", GT_Q4_K, 2, E, CC, 0);
+        add_t(ts, &n, "blk.0.attn_gate.weight", GT_Q4_K, 2, E, DI, 0);
+        add_t(ts, &n, "blk.0.ssm_out.weight", GT_Q4_K, 2, DI, E, 0);
+        add_t(ts, &n, "blk.1.attn_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.1.post_attention_norm.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.1.ffn_gate.weight", GT_Q4_K, 2, E, 256, 0);
+        add_t(ts, &n, "blk.1.ffn_up.weight", GT_Q4_K, 2, E, 256, 0);
+        add_t(ts, &n, "blk.1.ffn_down.weight", GT_Q4_K, 2, 256, E, 0);
+        add_t(ts, &n, "blk.1.attn_q.weight", GT_Q4_K, 2, E, 256, 0);
+        add_t(ts, &n, "blk.1.attn_k.weight", GT_Q4_K, 2, E, 64, 0);
+        add_t(ts, &n, "blk.1.attn_v.weight", GT_Q4_K, 2, E, 64, 0);
+        add_t(ts, &n, "blk.1.attn_output.weight", GT_Q4_K, 2, 128, E, 0);
+        add_t(ts, &n, "blk.1.attn_q_norm.weight", GT_F32, 1, 64, 0, 0);
+        add_t(ts, &n, "blk.1.attn_k_norm.weight", GT_F32, 1, 64, 0, 0);
+        CHECK_MSG(xellm_plan_from_tensors(ts, n, &cfg, err, sizeof err) == 0,
+                  "qwen35 ssm_ab type %s failed: %s", gguf_type_name(gt), err);
+    }
+
+    /* 3. qwen4exp per_layer_token_embd in Q8_0 and Q5_1 */
+    const int ple_types[] = { GT_Q8_0, GT_Q5_1, GT_IQ4_NL };
+    for (unsigned i = 0; i < sizeof(ple_types) / sizeof(ple_types[0]); i++) {
+        int n = 0, pt = ple_types[i], E = 256, V = 64, hc = 4, hc_dim = hc * E;
+        int NE = 4, FF_exp = 64, FF_sh = 64, D = 64, H = 2, KV = 1, pdim = 32, ple_in = 128;
+        add_t(ts, &n, "token_embd.weight", GT_IQ4_NL, 2, E, V, 0);
+        add_t(ts, &n, "output.weight", GT_Q6_K, 2, E, V, 0);
+        add_t(ts, &n, "output_hc_norm.weight", GT_F32, 1, hc_dim, 0, 0);
+        add_t(ts, &n, "output_hc_down.weight", GT_Q8_0, 2, hc_dim, 64, 0);
+        add_t(ts, &n, "output_hc_up.weight", GT_Q8_0, 2, 64, hc_dim, 0);
+        add_t(ts, &n, "per_layer_token_embd.weight", pt, 2, pdim, 512, 0);
+        add_t(ts, &n, "blk.0.hc_attn_norm.weight", GT_F32, 1, hc_dim, 0, 0);
+        add_t(ts, &n, "blk.0.hc_ffn_norm.weight", GT_F32, 1, hc_dim, 0, 0);
+        add_t(ts, &n, "blk.0.hc_attn_down_inject.weight", GT_Q8_0, 2, hc_dim, hc + 64, 0);
+        add_t(ts, &n, "blk.0.hc_attn_up.weight", GT_Q8_0, 2, 64, hc_dim, 0);
+        add_t(ts, &n, "blk.0.hc_ffn_down_inject.weight", GT_Q8_0, 2, hc_dim, hc + 64, 0);
+        add_t(ts, &n, "blk.0.hc_ffn_up.weight", GT_Q8_0, 2, 64, hc_dim, 0);
+        add_t(ts, &n, "blk.0.attn_q.weight", GT_Q8_0, 2, E, H * D, 0);
+        add_t(ts, &n, "blk.0.attn_k.weight", GT_Q8_0, 2, E, KV * D, 0);
+        add_t(ts, &n, "blk.0.attn_v.weight", GT_Q8_0, 2, E, KV * D, 0);
+        add_t(ts, &n, "blk.0.attn_output.weight", GT_Q8_0, 2, H * D, E, 0);
+        add_t(ts, &n, "blk.0.attn_q_norm.weight", GT_F32, 1, D, 0, 0);
+        add_t(ts, &n, "blk.0.attn_k_norm.weight", GT_F32, 1, D, 0, 0);
+        add_t(ts, &n, "blk.0.index_q_proj.weight", GT_Q8_0, 2, E, 64, 0);
+        add_t(ts, &n, "blk.0.index_k_proj.weight", GT_Q8_0, 2, E, 32, 0);
+        add_t(ts, &n, "blk.0.index_q_norm.weight", GT_F32, 1, 32, 0, 0);
+        add_t(ts, &n, "blk.0.index_k_norm.weight", GT_F32, 1, 32, 0, 0);
+        add_t(ts, &n, "blk.0.ple_key.weight", GT_Q8_0, 2, ple_in, hc_dim, 0);
+        add_t(ts, &n, "blk.0.ple_value.weight", GT_Q8_0, 2, ple_in, E, 0);
+        add_t(ts, &n, "blk.0.ple_norm_key.weight", GT_F32, 1, hc_dim, 0, 0);
+        add_t(ts, &n, "blk.0.ple_norm_query.weight", GT_F32, 1, hc_dim, 0, 0);
+        add_t(ts, &n, "blk.0.ple_norm_conv.weight", GT_F32, 1, hc_dim, 0, 0);
+        add_t(ts, &n, "blk.0.ple_conv1d.weight", GT_F32, 2, 4, hc_dim, 0);
+        add_t(ts, &n, "blk.0.ffn_gate_inp.weight", GT_F32, 2, E, NE, 0);
+        add_t(ts, &n, "blk.0.ffn_gate_inp_shexp.weight", GT_F32, 1, E, 0, 0);
+        add_t(ts, &n, "blk.0.ffn_gate_exps.weight", GT_IQ4_XS, 3, E, FF_exp, NE);
+        add_t(ts, &n, "blk.0.ffn_up_exps.weight", GT_IQ4_XS, 3, E, FF_exp, NE);
+        add_t(ts, &n, "blk.0.ffn_down_exps.weight", GT_IQ4_XS, 3, FF_exp, E, NE);
+        add_t(ts, &n, "blk.0.ffn_gate_shexp.weight", GT_Q8_0, 2, E, FF_sh, 0);
+        add_t(ts, &n, "blk.0.ffn_up_shexp.weight", GT_Q8_0, 2, E, FF_sh, 0);
+        add_t(ts, &n, "blk.0.ffn_down_shexp.weight", GT_Q8_0, 2, FF_sh, E, 0);
+        CHECK_MSG(xellm_plan_from_tensors(ts, n, &cfg, err, sizeof err) == 0,
+                  "qwen4exp PLE type %s failed: %s", gguf_type_name(pt), err);
+    }
+}
+
 int main(void) {
     mkdir("build", 0777);
     const char *good = "build/test-gguf-good.gguf", *bad = "build/test-gguf-bad.gguf";
@@ -355,6 +484,7 @@ int main(void) {
     test_gguf_kv_extras(bad);
     test_grouped_gdn_out_proj_div(bad);
     test_split_gguf();
+    test_quant_plan_unlocks();
     remove(good); remove(bad);
     DONE("test_gguf");
 }

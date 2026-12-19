@@ -249,7 +249,7 @@ The last column lists drafters available in addition to n-gram lookup. Gemma-4 u
 <details>
 <summary>Supported GGUF tensor types</summary>
 
-`Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `NVFP4`, `PTQ1_0`, and `BF16` for linear weights (plus `IQ4_NL` for MoE experts and Qwen4 PLE); `Q4_0`, `Q5_K`, `Q6_K`, `Q8_0`, and `PTQ1_0` for embeddings and output heads.
+`Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `NVFP4`, `PTQ1_0`, and `BF16` for linear and MoE weights; `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, and `PTQ1_0` for embeddings and output heads; `IQ4_NL`, `Q8_0`, `Q5_1`, `Q4_0`, and `Q4_1` for Qwen4 per-layer embeddings (`per_layer_token_embd`). Full `BF16`/`F16` GGUFs and `<4-bit` quants (`Q2_K`, `Q3_K`, `IQ1`, `IQ2`, `IQ3`) are not supported.
 
 </details>
 

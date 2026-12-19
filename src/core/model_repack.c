@@ -55,6 +55,7 @@ static void qmat_rp_strides(const qmat *qm, size_t *qs_per_g, size_t *d_per_g, s
     case GT_Q6_K:   *qs_per_g = nb * 256; *d_per_g = (nb / 8) * 72; break;
     case GT_PTQ1_0: *qs_per_g = nb * 64;  *d_per_g = (nb / 4) * 8;  break;
     case GT_NVFP4:  *qs_per_g = nb * 128; *d_per_g = nb * 8;        break;
+    case GT_IQ4_NL:
     case GT_IQ4_XS: *qs_per_g = nb * 128; *d_per_g = nb * 8;        break;
     default:        *qs_per_g = nb * 128; *d_per_g = nb * 8;        break; /* GT_Q4_0 */
     }
@@ -98,6 +99,11 @@ void xellm_repack_qmat_slice(const qmat *qm, int row0, int rows, uint8_t *qs, ui
     case GT_Q4_K: {
         const block_q4_K *src = (const block_q4_K *)qm->w + (size_t)row0 * (nb / 8);
         repack_q4_K(src, nb, rows, qs, d);
+        break;
+    }
+    case GT_IQ4_NL: {
+        const block_q4_0 *src = (const block_q4_0 *)qm->w + (size_t)row0 * nb;
+        repack_q4_0(src, nb, rows, qs, d);
         break;
     }
     case GT_IQ4_XS: {
