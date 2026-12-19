@@ -5,8 +5,9 @@ Proposal for xellm on Linux. The first milestone is simple to demonstrate. Start
 ## Proposed interface
 
 ```sh
+xellm download
 xellm download LiquidAI/LFM3-VL-2B-GGUF --dry-run
-xellm download LiquidAI/LFM3-VL-2B-GGUF:QAD-Q4_0 --mmproj
+xellm download LiquidAI/LFM3-VL-2B-GGUF:QAD-Q4_0 --with-vision
 xellm chat -hf unsloth/gemma-4-12B-it-qat-GGUF --mtp
 xellm chat -hf unsloth/Inkling-2-Mini-GGUF --dspark
 xellm download unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
@@ -16,6 +17,69 @@ xellm download unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
 - `--dry-run` lists the pinned revision, chosen files, reasons, total bytes, bytes already present and remaining bytes using metadata alone. Label unverified choices. Allow `--hf-file` for an exact repository path and `--revision` for a branch, tag or commit.
 - Add `-hf` as an alternative to a local model path and `-hfd` for a separate drafter repository. Reject conflicting local and remote inputs. Keep the local path flow unchanged. Use `--offline` for a strictly local lookup. Identify the first missing file.
 - Resolve explicit CLI inputs before model initialization. The server must never download a repository named by an incoming API request. Register flags in [cli_opts.c](../src/cli/cli_opts.c) with paired boolean forms.
+
+## Inline picker for `xellm download`
+
+Open a compact panel at the current prompt when no repository is supplied and stdin and stderr are interactive. Keep earlier terminal output visible. Redraw the same rows as the user progresses through **Model → Quantization → Extras**. Show prior choices in the title. Use stderr for the panel so `MODEL=$(xellm download)` still captures just the final path. With an explicit repo, never prompt. Without a usable terminal and without a repo, print one usage example and exit with a usage error.
+
+### 1. Pick a model
+
+```text
+  Download   1/3   Model
+  Find a model…                     Type to filter
+
+  › LFM3-VL 2B           LiquidAI       Vision
+    LFM3 1.7B            LiquidAI
+    Gemma 4 12B IT QAT   unsloth        MTP
+    Qwen3.5 9B MTP       unsloth        MTP included
+    Inkling 2 Mini       unsloth        DSpark
+    … more
+
+  ↑↓ Move    Enter Choose    Esc Cancel
+```
+
+- Show a built-in catalog immediately, even on a slow connection. One row per model and size. Start with the working picks in the survey. Keep entries without a usable variant out of the recommended list. Show partial jobs first under **Resume** with the exact variant and saved progress. Selecting one restores its pinned choices and opens the final review.
+- Filter locally by name, family, size or publisher. Show the recommended source beside the name. Prefer the original publisher when its GGUF works, then the project-tested conversion. For example, use LiquidAI for LFM3 and Unsloth for Gemma QAT. Expose alternate sources on the same step, including both Inkling repos. Keep their quants and extras separate.
+- Later, add an explicit **Search Hugging Face** action below local matches. Query the Hub models API for GGUF repos matching the text, restrict results to known families and deduplicate by repo ID. Keep curated sources first. Never infer compatibility from a name or download count. Until header checks can replace the allowlist, label unfamiliar repos unverified and leave them out of automatic selection. Search failure leaves the local catalog usable.
+- Fetch the selected repo's pinned file listing on Enter. Show a cancellable loading row and inline retry on failure. Browsing the catalog sends no requests. Offline mode uses cached listings and complete files only.
+
+### 2. Pick a quantization
+
+```text
+  Download   2/3   Qwen3.5 9B MTP · unsloth
+
+  › Q4_0             Recommended
+    Q4_K_M           Unavailable · Q4_K token embedding
+    UD-Q4_K_XL       Unavailable · Q4_K token embedding
+    …
+
+  ↑↓ Move    Enter Choose    Esc Back
+```
+
+Show every main variant in the selected revision, including unsupported ones. Add total size across shards and cached or partial progress from actual metadata. Group split files into one row. Start on the recommended compatible variant. Dim disabled rows and show a short text reason even without color. Allow focus for details, block Enter and offer another source if none work.
+
+For the first release use **one hardcoded table keyed by repository and exact variant**, shared by the picker and CLI resolver. Seed it with the local passing picks, LFM3-VL Q4_K_M and Q8_0. Record known failures from the survey. Distinguish “unsupported” from “not verified” and dim both. Promote header-only passes after a real load and generation check. A generic Q4_K_M entry would incorrectly enable Qwen3.5 and OCR. A missing shard always disables that variant. As loader support expands, replace the table's compatibility decisions with preflight results and keep the table for recommendations.
+
+### 3. Choose extras and confirm
+
+```text
+  Download   3/3   Gemma 4 12B IT QAT · UD-Q4_K_XL
+
+    ✓ Model weights                    Required
+  › □ MTP drafter                      Optional
+
+    Download selected files
+  Space Toggle    Enter Select    Esc Back
+```
+
+- Describe each extra with a role, user-facing label, applicable model and variant, file matcher, required/optional/included state and supported formats. Render from these records so adding a new role requires no new picker screen. Resolve only files compatible with the selected weights and xellm feature set.
+- Offer **Vision projector (mmproj)** for LFM3-VL and supported Qwen vision combinations, **MTP drafter** for Gemma and **DSpark drafter** for Inkling where available. List the projector as required for OCR. Show embedded NextN as **MTP included · 0 extra bytes**. Hide unrelated artifacts even if the repo contains them. When multiple compatible files exist, show the recommended format and let the user change it inline.
+- Start optional downloads unchecked. Show each file's incremental size and update the footer with total size, bytes cached, remaining transfer and free disk space. Keep the final action visible even with no extras. Enter on a checkbox toggles it. Only Enter on **Download selected files** starts preflight and transfer. For a complete cache hit, offer **Use cached files**.
+- Esc returns one step with filter, selection and scroll position intact. Changing the repo or quant recomputes extras and drops incompatible choices. On confirmation replace the panel with the selection summary and transfer progress. Ctrl-C exits cleanly from any screen and preserves partial transfers.
+
+### Implementation boundaries
+
+Keep a small picker state machine in `src/ui/download_picker.c`. Pass display rows and selection events across the UI boundary. The CLI owns the resolver and transfer job. Reuse [terminal helpers](../src/ui/term.c) where possible, measuring the actual output descriptor. Avoid a dependency on chat state or curses. Bound the viewport, sanitize remote text, handle resize and restore terminal mode, cursor and styling on success, cancellation and error. Provide a plain numbered fallback for interactive terminals without cursor control.
 
 ## Which quantization should xellm choose?
 
@@ -56,7 +120,7 @@ A single header is appealing, but [cozyweb's https.h](https://github.com/aqilc/c
 ## Resolution before transfer
 
 1. Resolve the requested revision once via the [Hub API](https://huggingface.co/docs/hub/api). Record the full commit. Read the recursive model tree at that commit, following same-origin pagination. Record each exact path, byte length and LFS SHA-256. Use the LFS object identity, never the Git pointer blob ID or Xet storage hash. Initially require an authoritative SHA-256 for weights. Pin a separate draft repo independently.
-2. Prefer exact file, then explicit case-insensitive quantization, then a small repo-specific table based on the survey. For unknown repos offer Q4_K_M first, then Q4_K and Q8_0, subject to the header check. Show ambiguity or a missing explicit choice with available filenames. Never silently substitute a different requested quant or choose the first file. Distinguish QAD-Q4_0 from plain Q4_0 and UD from standard variants.
+2. Prefer exact file, then explicit case-insensitive quantization, then a small repo-specific table based on the survey. Once header-based selection is available, rank unknown repos by Q4_K_M, Q4_K and Q8_0 subject to preflight. Until then require an explicit path or variant for unlisted repos in noninteractive downloads. Show ambiguity or a missing explicit choice with available filenames. Never silently substitute a different requested quant or choose the first file. Distinguish QAD-Q4_0 from plain Q4_0 and UD from standard variants.
 3. Group split files by directory, stem and shard count. Require exactly shards 1 through N. Preserve subdirectories. Exclude projector, drafter, imatrix and legacy files from primary candidates. Handle dot-separated OCR names, Gemma's root `mtp-*.gguf`, Inkling's current `dspark-*.gguf` and Bonsai's **main** `-mtp.gguf`. Embedded NextN needs no separate download. Fetch auxiliaries only when required or requested and pass explicit paths to the existing loaders.
 4. Before committing to a large transfer, fetch a growing prefix of each missing shard into its actual partial file. Adapt [gguf.c](../src/core/gguf.c) to distinguish incomplete metadata from invalid input, with bounded allocations and offsets checked against the declared full sizes. Plan from the combined tensor descriptors without dereferencing missing weights. Reuse the downloaded bytes. Keep full-file validation on normal open. Report the first rejected tensor and compatible alternatives before fetching payloads.
 
@@ -76,6 +140,7 @@ A live probe against LFM3-VL QAD-Q4_0 followed a 302 and returned 206 with `Cont
 
 1. **One pinned file.** Build transport, persistent partials and verified publication. With a local fixture, interrupt at arbitrary offsets, kill the process, expire a redirect and drop connections. Count body bytes to prove no saved prefix was transferred again. Test over 4 GiB, short writes, 200 on resume, wrong ranges, 416, corrupt bytes, concurrent writers and low disk space. Verify no cross-origin token forwarding and reject untrusted certificates.
 2. **Model resolution.** Add the dry run, survey cases, preflight, shards, auxiliary pairing and offline reuse. Test a moving branch and interrupted second shard. Ensure a second offline invocation makes zero network requests. Keep normal CI independent of Hub availability.
-3. **CLI integration.** Wire local and remote inputs into the same model-opening path. Update README and architecture docs only once usable. Run `make check`, CPU-only and HF-enabled builds, then a serialized real-model smoke run with stop/resume and a matching local baseline. Record network bytes, wall time, peak memory and prefix rehash cost before considering parallel ranges.
+3. **Inline picker.** Exercise the three steps with fixture listings and a pseudo-terminal. Check disabled rows, filtering, back navigation, required extras, changed sources, partial job recovery, narrow terminals, cancellation and redirected stdout. Assert no weights are requested before confirmation.
+4. **CLI integration.** Wire local and remote inputs into the same model-opening path. Update README and architecture docs only once usable. Run `make check`, CPU-only and HF-enabled builds, then a serialized real-model smoke run with stop/resume and a matching local baseline. Record network bytes, wall time, peak memory and prefix rehash cost before considering parallel ranges.
 
 Defer uploads, Git operations, Xet reconstruction, background workers, arbitrary endpoints and full Hub cache management. One sequential stream per file is the baseline.
