@@ -10,6 +10,8 @@
 
 typedef struct xellm_cli_opts {
     const char *model_path, *mmproj, *cpu_list, *moe_trace;
+    const char *hf_repo, *hf_mmproj, *hf_draft, *hf_file, *hf_revision;
+    int hf_offline, hf_vision, hf_dry_run;
     int threads, ctx, batch, pin, profile, repack_exps;
     int gpu, gpu_min_n, gpu_head, gpu_tg, fp16, act_f16, act_f32;
     int kv_f16, kv_tq4, kv_cache;
@@ -73,6 +75,7 @@ enum {
     CMD_LOGITS    = 1u << 5,
     CMD_DEBUG_TPS = 1u << 6,
     CMD_INFO      = 1u << 7,
+    CMD_DOWNLOAD  = 1u << 8,
 };
 
 int is_help(const char *s);

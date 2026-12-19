@@ -3,6 +3,7 @@
 Start with the [architecture overview](../ARCHITECTURE.md) for module boundaries and the [roadmap](../TODO.md) for current priorities.
 
 - [Follow one inference request](INFERENCE.md) from model loading to streamed output, including ownership and teardown.
+- [Resumable Hugging Face downloads and GGUF compatibility survey](HF_DOWNLOAD_PLAN.md)
 - [Add a model family](ADDING_A_MODEL.md) using the architecture registry and existing operators.
 - [Research log](../RESEARCH.md) records hardware limits, measured trade-offs and decisions.
 
@@ -21,7 +22,6 @@ Read the model, hardware, revision and workload attached to each run before comp
 
 The plans below include open ideas and past experiments. Check the research log for subsequent decisions.
 
-- [Resumable Hugging Face downloads and GGUF compatibility survey](HF_DOWNLOAD_PLAN.md)
 - [Runtime performance](PERF_PLAN.md) and [multiple GPU generations](MULTI_DEVICE_PLAN.md)
 - [Qwen4 generation and thermals](QWEN4_TG_THERMAL_PERF_PLAN.md)
 - [Bonsai performance](BONSAI_PERF_PLAN.md), [exact speculative decoding](BONSAI_MTP_EXACT_PLAN.md) and [follow-up experiments](BONSAI_MTP_NEXT_PLAN.md)

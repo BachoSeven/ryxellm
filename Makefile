@@ -6,6 +6,12 @@ override CFLAGS += $(INC_FLAGS)
 KV_HASH_DEPS = src/core/kv_tq4.h src/core/kv_tq4.c $(sort $(wildcard src/core/kv_cache*.[ch])) src/core/session.c src/core/ops_attn.c
 KV_CODE_HASH := $(shell sha256sum $(KV_HASH_DEPS) 2>/dev/null | sha256sum | cut -c1-16)
 LDLIBS  = -lm -pthread -lreadline -ldl
+HF ?= auto
+ifeq ($(HF),auto)
+  USE_HF := $(shell printf '#include <openssl/ssl.h>\nint main(void){return !TLS_client_method();}' | $(CC) -x c - -lssl -lcrypto -o /dev/null 2>/dev/null && echo 1 || echo 0)
+else
+  USE_HF := $(HF)
+endif
 GPU        ?= auto
 GPU_DEVICE ?= 0x7d51
 HAVE_GPU_SDK := $(shell command -v ocloc >/dev/null 2>&1 && test -f /usr/include/level_zero/ze_api.h && echo 1 || echo 0)
@@ -23,6 +29,12 @@ SRC = $(filter-out src/core/synth.c,$(wildcard src/core/*.c)) \
       $(wildcard src/agent/*.c src/agent/tools/*.c src/serve/*.c) $(UI_COMMON)
 CLI_SRC = $(filter-out $(UI_COMMON),$(wildcard src/ui/*.c src/cli/*.c))
 CLI_LDLIBS = -lpng
+ifeq ($(USE_HF),1)
+CLI_SRC += $(wildcard src/hf/*.c)
+CLI_LDLIBS += -lssl -lcrypto
+else
+CLI_SRC := $(filter-out src/cli/cmd_download.c src/cli/download_picker.c src/ui/download_ui.c,$(CLI_SRC))
+endif
 OBJ       = $(SRC:src/%.c=build/%.o)
 SYNTH_OBJ = build/core/synth.o
 CLI_OBJ   = $(CLI_SRC:src/%.c=build/%.o)
@@ -69,15 +81,16 @@ VERSION ?= $(shell git describe --always --tags 2>/dev/null || echo unknown)
 FORCE:
 build/compiler.config: private SETTINGS := $(CC) $(CFLAGS)
 build/gpu.config: private SETTINGS := $(USE_GPU) $(GPU_DEVICE)
-build/version.config: private SETTINGS := $(VERSION) $(USE_GPU)
+build/version.config: private SETTINGS := $(VERSION) $(USE_GPU) $(USE_HF)
 build/compiler.config build/gpu.config build/version.config: FORCE
 	@mkdir -p build
 	@printf '%s\n' '$(subst ','"'"',$(SETTINGS))' > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 COV_DIR = build-cov
-build/cli/main.o $(COV_DIR)/cli/main.o: build/version.config
-build/cli/main.o $(COV_DIR)/cli/main.o: private EXTRA_FLAGS = -DXELLM_VERSION='"$(VERSION)"' -DXELLM_BUILD_GPU=$(USE_GPU)
+CLI_CONFIG_OBJ = $(foreach d,build $(COV_DIR),$(d)/cli/main.o $(d)/cli/cli_opts.o)
+$(CLI_CONFIG_OBJ): build/version.config
+$(CLI_CONFIG_OBJ): private EXTRA_FLAGS = -DXELLM_VERSION='"$(VERSION)"' -DXELLM_BUILD_GPU=$(USE_GPU) -DXELLM_BUILD_HF=$(USE_HF)
 build/core/kv_cache.o $(COV_DIR)/core/kv_cache.o: $(KV_HASH_DEPS)
 build/core/kv_cache.o $(COV_DIR)/core/kv_cache.o: private EXTRA_FLAGS = -DXELLM_KV_CODE_HASH=0x$(KV_CODE_HASH)ULL
 build/gpu/%.o $(COV_DIR)/gpu/%.o: private EXTRA_FLAGS = $(GPU_FLAGS) -Ibuild
@@ -91,6 +104,10 @@ build/%.o: src/%.c build/compiler.config
 bin/xellm: $(OBJ) $(CLI_OBJ)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) $(CLI_LDLIBS)
+
+bin/download-mock: tools/download_mock.c build/ui/download_ui.o
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $^ -lm
 
 tools/mkgguf: tools/mkgguf.c $(OBJ) $(SYNTH_OBJ)
 	$(CC) $(CFLAGS) -MMD -MP -MF build/mkgguf.d -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)

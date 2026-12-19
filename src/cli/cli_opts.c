@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 int is_help(const char *s) { return s && (!strcmp(s, "-h") || !strcmp(s, "--help")); }
 
@@ -176,6 +177,7 @@ typedef enum {
     SEC_SAMPLING,
     SEC_ENGINE,
     SEC_SPEC,
+    SEC_HF,
     SEC_COUNT
 } cli_section_t;
 
@@ -386,6 +388,17 @@ static int apply_custom_opt(xellm_cli_opts *o, int id, int neg, const char *v, i
 #define CMD_ENGINE (CMD_OCR | CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_BENCH | CMD_LOGITS | CMD_DEBUG_TPS)
 
 static const cli_opt_def g_cli_opts[] = {
+#if XELLM_BUILD_HF
+#define CMD_HUB (CMD_ENGINE | CMD_INFO | CMD_DOWNLOAD)
+    { "hf-model", NULL, {"hf", NULL}, OPT_STR, 0, CMD_HUB, SEC_HF, offsetof(xellm_cli_opts, hf_repo), 0, "REPO[:QUANT]", "Hub model and preferred extras for enabled features" },
+    { "hf-draft", NULL, {NULL, NULL}, OPT_STR, 0, CMD_CHAT | CMD_RUN | CMD_SERVE | CMD_DOWNLOAD, SEC_HF, offsetof(xellm_cli_opts, hf_draft), 0, "REPO[:QUANT]", "Override the model repo for MTP or DSpark (--spec implies discovery)" },
+    { "hf-mmproj", NULL, {NULL, NULL}, OPT_STR, 0, CMD_CHAT | CMD_RUN | CMD_SERVE | CMD_OCR | CMD_DOWNLOAD, SEC_HF, offsetof(xellm_cli_opts, hf_mmproj), 0, "REPO[:QUANT]", "Override the projector inferred from --image, OCR or --with-vision" },
+    { "hf-file", NULL, {NULL, NULL}, OPT_STR, 0, CMD_HUB, SEC_HF, offsetof(xellm_cli_opts, hf_file), 0, "PATH", "Exact GGUF path inside the repository" },
+    { "revision", NULL, {NULL, NULL}, OPT_STR, 0, CMD_HUB, SEC_HF, offsetof(xellm_cli_opts, hf_revision), 0, "REV", "Branch, tag or commit" },
+    { "offline", NULL, {NULL, NULL}, OPT_BOOL_PAIR, 0, CMD_HUB, SEC_HF, offsetof(xellm_cli_opts, hf_offline), 0, NULL, "Use cached files only" },
+    { "with-vision", NULL, {NULL, NULL}, OPT_BOOL_PAIR, 0, CMD_DOWNLOAD | CMD_CHAT | CMD_RUN | CMD_SERVE | CMD_OCR, SEC_HF, offsetof(xellm_cli_opts, hf_vision), 0, NULL, "Include the matching vision projector" },
+    { "dry-run", NULL, {NULL, NULL}, OPT_BOOL_PAIR, 0, CMD_DOWNLOAD, SEC_HF, offsetof(xellm_cli_opts, hf_dry_run), 0, NULL, "List files and sizes without transferring weights" },
+#endif
     /* OCR Options */
     { "dir",              "d", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR | CMD_RUN, SEC_OCR, offsetof(xellm_cli_opts, ocr_dir), 0, NULL, "Save Markdown and separate PNGs in image-stem directory" },
     { "output-md",        "O", {NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_OCR | CMD_RUN, SEC_OCR, offsetof(xellm_cli_opts, ocr_output_md), 0, NULL, "Also save Markdown with embedded PNGs beside the image" },
@@ -465,15 +478,15 @@ static const cli_opt_def g_cli_opts[] = {
     { "act-f32",          NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_ENGINE, SEC_ENGINE, offsetof(xellm_cli_opts, act_f32), 0, NULL, "Use GPU XMX F32 (split-FP16) activations (default: --no-act-f32)" },
 
     /* Speculative Decoding Options */
-    { "spec",             NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_SPEC, NULL, "Enable available speculative decoding methods" },
+    { "spec",             NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DOWNLOAD, SEC_SPEC, 0, CUST_SPEC, NULL, "Enable available speculative decoding methods" },
     { "ngram",            NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram), 0, NULL, "Try token-history lookup before DSpark or MTP on any model (default: off)" },
     { "ngram-n",          NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram_n), 0, "INT", "N-gram length for prompt-lookup matching (default: max(4, 2*spec-draft))" },
     { "ngram-draft",      NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram_draft), 0, "INT", "Max prompt-lookup draft tokens per step (default: max(4, 3*spec-draft/2))" },
-    { "mtp",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP, NULL, "Enable Multi-Token Prediction speculative decoding (default: --no-mtp)" },
+    { "mtp",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DOWNLOAD, SEC_SPEC, 0, CUST_MTP, NULL, "Enable Multi-Token Prediction speculative decoding (default: --no-mtp)" },
     { "mtp-path",         NULL,{"mtp-file", NULL},      OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP_PATH, "FILE", "Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)" },
     { "mtp-draft",        NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, mtp_draft), 0, "INT", "Max MTP draft tokens; 0 = model default (default: 0)" },
     { "mtp-p-min",        NULL,{NULL, NULL},            OPT_FLOAT,  OPT_F_INHERIT_NEG1 | OPT_F_PROBABILITY, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, mtp_p_min), 0, "FLOAT", "Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)" },
-    { "dspark",           NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_DSPARK, NULL, "Enable DSpark speculative decoding (auto-discovers dspark-*.gguf)" },
+    { "dspark",           NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DOWNLOAD, SEC_SPEC, 0, CUST_DSPARK, NULL, "Enable DSpark speculative decoding (auto-discovers dspark-*.gguf)" },
     { "dspark-path",      NULL,{"dspark-file", NULL},   OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_DSPARK_PATH, "FILE", "Companion DSpark DFlash GGUF drafter (auto-detected if omitted)" },
     { "dspark-draft",     NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, dspark_draft), 0, "INT", "Max DSpark draft tokens; 0 = model default (default: 0)" },
     { "display-spec",     NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, display_spec), 0, NULL, "Highlight accepted speculative tokens (default: --no-display-spec)" },
@@ -481,6 +494,7 @@ static const cli_opt_def g_cli_opts[] = {
 
 static const char *section_title(cli_section_t sec, uint32_t cmd_mask) {
     switch (sec) {
+    case SEC_HF:       return "Hugging Face Options";
     case SEC_OCR:      return (cmd_mask == CMD_OCR) ? "Options" : "OCR Options";
     case SEC_PROMPT:   return (cmd_mask == CMD_DEBUG_TPS) ? "Prompt & Task Options" : "Prompt Options";
     case SEC_CHAT:     return "Chat Options";
@@ -692,7 +706,30 @@ int cli_parse_model_opts(unsigned cmd_mask, int argc, char **argv, xellm_cli_opt
             return -1;
         }
     }
-    if (!o->model_path) {
+#if XELLM_BUILD_HF
+    if (o->hf_mmproj && o->mmproj) {
+        fprintf(stderr, "error: choose one projector path or --hf-mmproj\n");
+        return -1;
+    }
+    if (cmd_mask != CMD_DOWNLOAD && o->model_path && !o->hf_repo) {
+        size_t len = strlen(o->model_path);
+        struct stat st;
+        if ((len < 5 || strcasecmp(o->model_path + len - 5, ".gguf")) &&
+            stat(o->model_path, &st) && (errno == ENOENT || errno == ENOTDIR)) {
+            o->hf_repo = o->model_path;
+            o->model_path = NULL;
+        }
+    }
+#endif
+    if (o->model_path && o->hf_repo) {
+        fprintf(stderr, "error: choose one model path or --hf-model repository\n");
+        return -1;
+    }
+    if (cmd_mask != CMD_DOWNLOAD && !o->hf_repo && (o->hf_file || o->hf_revision || o->hf_vision)) {
+        fprintf(stderr, "error: remote model options require --hf-model\n");
+        return -1;
+    }
+    if (!o->model_path && !o->hf_repo && cmd_mask != CMD_DOWNLOAD) {
         fprintf(stderr, "error: missing required MODEL.gguf argument\n");
         return -1;
     }

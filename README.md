@@ -13,21 +13,19 @@ The same binary provides streaming terminal chat, workspace file tools with edit
 
 ## Quick start
 
-Install a C compiler, GNU Make, Python 3 for build-time code generation, and the readline and libpng development headers. On Debian or Ubuntu, start with a CPU build. You can [enable Intel GPU support](#cpu-and-intel-gpu-builds) later.
+Install a C compiler, GNU Make, Python 3 for build-time code generation, and the readline and libpng development headers. Include OpenSSL development headers and CA certificates for built-in Hugging Face downloads. On Debian or Ubuntu, start with a CPU build. You can [enable Intel GPU support](#cpu-and-intel-gpu-builds) later.
 
 ```sh
-sudo apt install build-essential python3 libreadline-dev libpng-dev
+sudo apt install build-essential python3 libreadline-dev libpng-dev libssl-dev ca-certificates
 make -j GPU=0
 export PATH="$PWD/bin:$PATH"
 xellm doctor
 ```
 
-Download the text weights with the Hugging Face CLI (`hf`), or set `MODEL` to a supported local GGUF file.
+Give `chat` a local GGUF path or a Hugging Face repository. The first run downloads the recommended weights for this model. Later runs reuse them from disk.
 
 ```sh
-dir=models/liquidai-lfm3-vl-2b-gguf
-hf download LiquidAI/LFM3-VL-2B-GGUF LFM3-VL-2B-QAD-Q4_0.gguf --local-dir "$dir"
-MODEL="$dir/LFM3-VL-2B-QAD-Q4_0.gguf"
+MODEL=LiquidAI/LFM3-VL-2B-GGUF
 xellm chat "$MODEL"
 ```
 
@@ -39,6 +37,27 @@ No internet, no wait,
 tokens glide in quiet bits,
 model runs dark and fast.
 ```
+
+### Pick a model
+
+Run `xellm download` to choose a model, quantization and optional files in the terminal. Type to filter the built-in catalog. Select **Search Hugging Face** to look beyond it. Press **q** during transfer to pause and exit. The command printed on exit resumes from the saved bytes.
+
+```sh
+xellm download
+xellm download "$MODEL" --with-vision --dry-run
+xellm chat unsloth/gemma-4-12B-it-qat-GGUF --spec
+```
+
+An existing path always wins. A missing path ending in `.gguf` stays a local file error. Use `--hf-model` (or `--hf`) to select a repo explicitly and append `:QUANT` to pick a particular variant. For example, `xellm chat --hf LiquidAI/LFM3-VL-2B-GGUF:Q4_K_M` selects Q4_K_M.
+
+| When you use | xellm selects |
+|---|---|
+| `--spec` | The model's available drafter alongside n-gram lookup |
+| `--mtp` or `--dspark` | The requested drafter from the same repo. Embedded MTP needs no extra download |
+| `--image`, `ocr` or `--with-vision` | The matching vision projector |
+| `--hf-draft` or `--hf-mmproj` | Your chosen drafter or projector source instead of automatic selection |
+
+Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories you can access. Use `--offline` to require cached files. The default cache is `~/.cache/huggingface/hub`, configurable with `HF_HUB_CACHE`. See the [download guide](docs/HF_DOWNLOAD_PLAN.md) for revisions, compatibility and cache details.
 
 ### Working in the terminal
 
@@ -56,14 +75,13 @@ Read tools let the model search the workspace and inspect files. With write tool
 For LFM3-VL, download the matching image projector alongside the text weights. In chat, use `/image photo.jpg` or `/image clipboard`, then ask a question.
 
 ```sh
-hf download LiquidAI/LFM3-VL-2B-GGUF mmproj-LFM3-VL-2B-Q8_0.gguf --local-dir "$dir"
-xellm chat "$MODEL" "$dir/mmproj-LFM3-VL-2B-Q8_0.gguf"
+xellm chat "$MODEL" --with-vision
 ```
 
 For optical character recognition (OCR), use LightOnOCR with its own projector in the same directory. This command writes a page of Markdown.
 
 ```sh
-xellm ocr models/prithivmlmods-lightonocr-3-4b-gguf/LightOnOCR-3-4B.Q8_0.gguf --image page.png > page.md
+xellm ocr prithivMLmods/LightOnOCR-3-4B-GGUF --image page.png > page.md
 ```
 
 The script [`tools/refine_ocr_layout.py`](tools/refine_ocr_layout.py) uses the original page and OCR Markdown to adjust bounding boxes without running the model again. The `edges` and `layout` methods are still a work in progress. To compare the original boxes with the adjusted ones side by side, run the script with a new output directory.
@@ -235,6 +253,8 @@ The last column lists drafters available in addition to n-gram lookup. Gemma-4 u
 ### CPU and Intel GPU builds
 
 The standalone C engine loads GGUF files directly. Python is only needed during the build. The runtime requires neither SYCL nor llama.cpp. The CPU generates tokens while a compatible GPU can handle prompt processing and vision encoding.
+
+The build detects OpenSSL automatically. Set `HF=0` to build for local files only or `HF=1` to require download support. Check `xellm doctor` to see which features were built.
 
 For Intel GPU support, install the Level Zero headers, loader and compute runtime, plus Intel's `ocloc` compiler. Run `make -j` with GNU Make 4.3 or newer. The build detects the SDK automatically. A GPU build needs the Level Zero loader at startup and can fall back to CPU execution when no compatible device is present. Use `xellm --version` to check the revision and build mode.
 

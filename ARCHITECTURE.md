@@ -28,9 +28,16 @@ The [inference walkthrough](docs/INFERENCE.md) follows a request through these m
 | `src/agent/` | `memtree.c` manages conversation branches and checkpoints. `tools/` contains the tool registry, parsers, virtual file system, diffs and individual operations. |
 | `src/ui/` | `chat.c` and `slash.c` drive the REPL. `chat_worker.c` coordinates generation with `chat_prefill.c`, `chat_tools.c` and `chat_events.c`. `streamer.c`, `md.c`, `md_terminal.c`, `md_think.c` and `tool_card.c` render output. `live_tui.c`, `term.c`, `terminal_image.c` and `ocr_output.c` handle the display. |
 | `src/serve/` | `serve.c` handles generation, `serve_http.c` handles sockets and routing, and `serve_openai.c` converts between JSON and model prompts. |
+| `src/hf/` | Optional download support. `catalog.c` pins compatible files. `resolve.c` queries the Hub. `http.c` handles verified HTTPS and `store.c` manages resumable files and snapshots. |
 | `src/cli/` | `main.c` holds the command descriptors, dispatch and diagnostics. `cli_opts.c` uses command masks for validation and help. `cli_runtime.c` shares setup. `cmd_*.c` implement run, OCR, serve, logits, benchmarks, cache and debug commands. |
 
 The Makefile tracks header dependencies with compiler-generated dependency files. Changes to compiler flags, GPU mode, target device or revision update separate configuration files in `build/`. A mode switch recompiles the GPU sources and version display. The three generated OpenCL files share one grouped rule.
+
+### Hub downloads
+
+The CLI owns the optional `cli → hf` dependency. Only CLI startup resolves remote inputs. The server accepts local model paths after resolution and never invokes the downloader on an API request. `download_picker.c` supplies choices to `ui/download_ui.c`. The same renderer supports the offline `bin/download-mock` tool.
+
+`cmd_download.c` runs up to two file workers and renders their atomic progress counters on the main thread. Before fetching the payload, `gguf_open_prefixes` maps bounded shard prefixes. It validates offsets against the declared full sizes and returns descriptors with null data pointers to `xellm_plan_from_tensors`. Full loading still goes through `gguf_open`. A per-blob lock covers rehashing, range requests and verified publication. The model files live in the Hub cache, independent of the inference KV cache.
 
 ### Persistent cache budget
 

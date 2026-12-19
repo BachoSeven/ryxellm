@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "cli_commands.h"
 #include "gpu.h"
+#if XELLM_BUILD_HF
+#include "cmd_download.h"
+#endif
 #include "pool.h"
 #include <locale.h>
 #include <stdio.h>
@@ -37,6 +40,12 @@ typedef struct {
 } cli_command;
 
 static const cli_command g_commands[] = {
+#if XELLM_BUILD_HF
+    { .name = "download", .mask = CMD_DOWNLOAD,
+      .usage = "download [options] [OWNER/REPO[:QUANT]]",
+      .summary = "Pick or resume a Hugging Face GGUF download",
+      .example = "download LiquidAI/LFM3-VL-2B-GGUF:QAD-Q4_0 --with-vision" },
+#endif
     { .name = "info", .mask = CMD_INFO, .model = cmd_info,
       .usage = "info [options] MODEL.gguf",
       .summary = "Inspect GGUF architecture, layer schedule, and tensors",
@@ -160,6 +169,7 @@ static int cmd_doctor(int argc, char **argv) {
     printf("xellm %s\nCPU kernel: %s\nCPU workers (auto): %d\nCPU WAITPKG: %s\n",
            XELLM_VERSION, kernel, pool_default_threads(), pool_has_waitpkg() ? "yes" : "no");
     printf("Intel Level Zero build: %s\n", XELLM_BUILD_GPU ? "enabled" : "disabled");
+    printf("Hugging Face downloads: %s\n", XELLM_BUILD_HF ? "enabled" : "disabled (rebuild with HF=1)");
     if (XELLM_BUILD_GPU) {
         const char *status = !xellm_gpu_env_mode() ? "disabled by configuration"
                            : xellm_gpu_available() ? "available" : "unavailable";
@@ -229,5 +239,12 @@ int main(int argc, char **argv) {
         usage_command(cmd, result > 0 ? stdout : stderr);
         return result > 0 ? 0 : 2;
     }
+#if XELLM_BUILD_HF
+    hf_local_paths paths;
+    if (cmd->mask == CMD_DOWNLOAD || o.hf_repo || o.hf_mmproj || o.hf_draft) {
+        int rc = cli_download(&o, cmd->mask, &paths, argv[0]);
+        if (rc || cmd->mask == CMD_DOWNLOAD) return rc;
+    }
+#endif
     return run_model_command(cmd, &o);
 }
