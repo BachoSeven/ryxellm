@@ -1,12 +1,22 @@
 # xellm
 
-**xellm** runs quantized GGUF language and vision models locally on modern x86-64 Linux laptops. It uses the CPU for low-latency token generation and can offload prompt processing and image encoding to an Intel integrated GPU. The standalone C engine needs no Python runtime, SYCL, or llama.cpp.
+**Run language and vision models on your Linux laptop.** Chat in the terminal, ask questions about an image, or turn a scanned document into Markdown. Once the model is downloaded, you can work offline.
 
-Chat in the terminal, transcribe a scanned page to Markdown, or connect an OpenAI-compatible client to a local server.
+xellm runs on modern x86-64 CPUs and can use an Intel integrated GPU to read prompts and process images. It supports LiquidAI LFM2 and LFM3, dense Qwen3.5 and Gemma-4, LightOnOCR, Ternary Bonsai, Inkling-2 Mini and Qwen4.
+
+[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Local server](#local-server) · [Memory and caching](#memory-and-caching) · [Speculative decoding](#speculative-decoding)
+
+## What you can do
+
+- **Explore a conversation.** Read streaming Markdown, collapse reasoning, undo a turn or follow a different branch.
+- **Work with local files.** Ask the model to search your project and review a diff before you approve any edits.
+- **Read images and documents.** Paste an image from the clipboard or extract text, layout and figures from a page with LightOnOCR.
+- **Connect other apps.** Point an OpenAI-compatible client at a server running on your machine.
+- **Keep longer conversations going.** Reuse earlier prompts across sessions and optionally compress the model’s working memory with TurboQuant.
 
 ## Quick start
 
-Install a C compiler, GNU Make, Python 3 for build-time code generation, and the readline and libpng development headers. On Debian or Ubuntu, start with a CPU build.
+Install a C compiler, GNU Make, Python 3 for build-time code generation, and the readline and libpng development headers. On Debian or Ubuntu, start with a CPU build. You can [enable Intel GPU support](#cpu-and-intel-gpu-builds) later.
 
 ```sh
 sudo apt install build-essential python3 libreadline-dev libpng-dev
@@ -14,8 +24,6 @@ make -j GPU=0
 export PATH="$PWD/bin:$PATH"
 xellm doctor
 ```
-
-For Intel GPU support, install the Level Zero headers, loader and compute runtime, plus Intel's `ocloc` compiler. Run `make -j` with GNU Make 4.3 or newer. The build detects the SDK automatically. A GPU build needs the Level Zero loader at startup and can fall back to CPU execution when no compatible device is present. Use `xellm --version` to check the revision and build mode.
 
 Download the text weights with the Hugging Face CLI (`hf`), or set `MODEL` to a supported local GGUF file.
 
@@ -26,7 +34,7 @@ MODEL="$dir/LFM3-VL-2B-QAD-Q4_0.gguf"
 xellm chat "$MODEL"
 ```
 
-Chat caches reusable prompt prefixes on disk by default. Here’s a short session with LFM3-VL-2B using a piped prompt.
+You can also pipe a question straight into chat.
 
 ```console
 $ echo 'Write a haiku about running a language model offline. Give only the poem.' | xellm chat "$MODEL" --no-think --temp 0
@@ -35,43 +43,37 @@ tokens glide in quiet bits,
 model runs dark and fast.
 ```
 
-## Supported models
+### Working in the terminal
 
-**Every supported model can use n-gram drafting for text generation in `chat` and `run`.** It needs no extra weights. The last column lists the additional predictors available with particular models.
-
-| Family | Image input | Additional predictor |
-|---|---|---|
-| LiquidAI LFM2 / LFM3 | LFM3-VL with matching projector | — |
-| Qwen3.5 dense, up to 64 layers | With a compatible vision projector | Embedded NextN when available |
-| LightOnOCR-3-4B | Page images | — |
-| Ternary Bonsai 2.5 27B | — | Embedded NextN |
-| Gemma-4 dense | — | Companion assistant |
-| Inkling-2 Mini | — | DSpark drafter |
-| Qwen4-35B-A3B | — | Embedded NextN |
-
-### Speculative decoding
-
-A drafter proposes several tokens for the main model to verify in one pass. **N-gram lookup** finds an earlier occurrence of the most recent sequence of tokens and proposes what followed it. It can reuse text from the prompt or from the answer so far. For example, when a function call repeats, the previous call’s arguments become candidates for verification.
+Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave. With conversation memory enabled, `/tree` shows the branches you have explored.
 
 ```sh
-xellm chat "$MODEL" --ngram                 # Use token history alone
-xellm chat "$MODEL" --spec --display-spec   # Combine available methods and highlight accepted tokens
+xellm chat "$MODEL" --tools read,memtree
+xellm chat "$MODEL" --tools read,write
 ```
 
-Drafting is opt-in. In `chat` and `run`, `--spec` enables n-gram lookup alongside a compatible DSpark drafter or multi-token prediction (MTP) head. **Lookup gets the first try.** If it finds no match, the runner tries the enabled predictors in order, DSpark then MTP. The first method to propose tokens supplies that step’s draft. If none does, the model generates one token normally.
+The first command lets the model read files and navigate conversation history. The second lets it propose file changes. Preview pending changes with `/diff`, apply them with `/approve`, or drop them with `/discard`.
 
-Use `--ngram --mtp` or `--ngram --dspark` to choose the combination explicitly. In chat, `/ngram`, `/mtp` and `/dspark` toggle individual methods during a session. N-gram lookup is specific to `chat` and text `run` requests. The HTTP server supports DSpark or MTP, and the dedicated OCR command uses its own generation path.
+### Images and scanned pages
 
-<details>
-<summary>Supported GGUF tensor types</summary>
+For LFM3-VL, download the matching image projector alongside the text weights. In chat, use `/image photo.jpg` or `/image clipboard`, then ask a question.
 
-`Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `NVFP4`, `PTQ1_0`, and `BF16` for linear weights (plus `IQ4_NL` for MoE experts and Qwen4 PLE); `Q4_0`, `Q5_K`, `Q6_K`, `Q8_0`, and `PTQ1_0` for embeddings and output heads.
+```sh
+hf download LiquidAI/LFM3-VL-2B-GGUF mmproj-LFM3-VL-2B-Q8_0.gguf --local-dir "$dir"
+xellm chat "$MODEL" "$dir/mmproj-LFM3-VL-2B-Q8_0.gguf"
+```
 
-</details>
+For optical character recognition (OCR), use LightOnOCR with its own projector in the same directory. This command writes a page of Markdown.
+
+```sh
+xellm ocr models/prithivmlmods-lightonocr-3-4b-gguf/LightOnOCR-3-4B.Q8_0.gguf --image page.png > page.md
+```
 
 ## Benchmarks
 
-These **historical runs** use the former project name, `lfmolith`. Each row links to its recorded generation rate in tokens per second. The models, output lengths and revisions differ across rows. Updated comparisons on the Core Ultra 7 255H and Arc 140T are pending.
+The table shows how quickly each model generated text. **Standard** uses one token per step. **With predictor** uses multi-token prediction (MTP) or a DSpark companion to propose several tokens at once.
+
+These **historical runs** use the former project name, `lfmolith`. Each speed links to the recorded data. The models, output lengths and revisions differ across rows. Updated comparisons on the Core Ultra 7 255H and Arc 140T are pending.
 
 | Model | Weights | Output tokens | Standard (tok/s) | With predictor (tok/s) |
 |---|---|---:|---:|---:|
@@ -142,27 +144,7 @@ To measure prompt processing and standard generation on your machine, run three 
 flock /tmp/xellm-bench.lock xellm bench "$MODEL" --pp 512 --tg 128 --reps 3
 ```
 
-## Everyday commands
-
-Interactive chat streams Markdown and supports collapsible reasoning, inline images, branching history (`/undo`, `/tree`), and persistent prompt caching. Enable read-only workspace tools with `--tools read`. With write tools enabled, use `/diff`, `/approve`, and `/discard` to review proposed edits.
-
-```sh
-xellm chat "$MODEL" --tools read
-xellm info "$MODEL"
-xellm run "$MODEL" -p "The first person to walk on the Moon was" -n 32
-```
-
-For image input, place the matching multimodal projector (`mmproj`) beside the model. LightOnOCR can extract Markdown and crop figures from a page image.
-
-```sh
-hf download LiquidAI/LFM3-VL-2B-GGUF mmproj-LFM3-VL-2B-Q8_0.gguf --local-dir "$dir"
-xellm chat "$MODEL" "$dir/mmproj-LFM3-VL-2B-Q8_0.gguf"
-xellm ocr models/prithivmlmods-lightonocr-3-4b-gguf/LightOnOCR-3-4B.Q8_0.gguf --image page.png > page.md
-```
-
-Run `xellm <command> --help` for command-specific options.
-
-### OpenAI-compatible server
+## Local server
 
 Start the server with `xellm serve "$MODEL" --port 8080`. It exposes `/v1/models`, `/v1/completions`, and `/v1/chat/completions` with streaming, reasoning output, vision inputs, and prefix caching. From another terminal, try the following request.
 
@@ -175,6 +157,68 @@ curl http://127.0.0.1:8080/v1/chat/completions \
     "stream": true
   }'
 ```
+
+## Memory and caching
+
+**Reuse earlier prompts.** Chat and the server save processed prompt prefixes on disk by default. When the start of a new request matches a saved prefix, xellm can skip that work. Use `xellm cache list` to inspect saved entries and `--kv-cache-max 2G` to set a 2 GiB disk budget. For a single completion, opt in with `xellm run "$MODEL" --kv-cache -p "The capital of Italy is"`.
+
+**Reduce memory use with TurboQuant.** During generation, attention keeps keys and values (KV) for earlier tokens. The optional `--kv-tq4` mode compresses those vectors to 4 bits per value plus a scale. For a 128-element vector, that takes **66 bytes instead of 256 bytes** in the usual 16-bit format. The saving applies to attention data only. Model weights and other session state still take space.
+
+```sh
+xellm chat "$MODEL" --kv-tq4
+```
+
+TurboQuant is lossy and can change the answer. Try it when memory limits your context length. Processing a long prompt can take more time with compression enabled.
+
+## Speculative decoding
+
+**Every supported model can use n-gram lookup in `chat` and text `run` requests.** It needs no extra weights. When the last few tokens repeat an earlier passage in the prompt or answer, xellm proposes the tokens that followed that passage. The main model verifies the draft in one pass.
+
+```sh
+xellm chat "$MODEL" --ngram                 # Use token history alone
+xellm chat "$MODEL" --spec --display-spec   # Highlight accepted drafts
+```
+
+Drafting is opt-in. `--spec` combines lookup with an available model-specific predictor. **Lookup gets the first try.** If it finds no match, xellm tries the enabled predictors in order, DSpark then MTP. The first method to propose tokens supplies the draft. If none does, generation advances one token normally.
+
+Use `--ngram --mtp` or `--ngram --dspark` to choose a combination. In chat, `/ngram`, `/mtp` and `/dspark` toggle individual methods. The server supports DSpark or MTP. The dedicated OCR command uses its own generation path.
+
+### How the lookup windows adapt
+
+With n-gram lookup alone, xellm matches the last **4 tokens** and proposes up to **4 more**. With an MTP or DSpark draft limit of 4, it looks for an **8-token match** and proposes up to **6 tokens**.
+
+The model supplies the draft limit unless you set `--mtp-draft` or `--dspark-draft`. Let `K` be the largest active limit, capped at 15. The match length defaults to `max(4, 2 × K)` and the proposal limit to `max(4, floor(1.5 × K))`, capped at 15 tokens. Use `--ngram-n` and `--ngram-draft` to override them independently.
+
+## Model and hardware reference
+
+### Supported models
+
+The last column lists predictors available in addition to n-gram lookup.
+
+| Family | Image input | Additional predictor |
+|---|---|---|
+| LiquidAI LFM2 / LFM3 | LFM3-VL with matching projector | — |
+| Qwen3.5 dense, up to 64 layers | With a compatible vision projector | Embedded NextN when available |
+| LightOnOCR-3-4B | Page images | — |
+| Ternary Bonsai 2.5 27B | — | Embedded NextN |
+| Gemma-4 dense | — | Companion assistant |
+| Inkling-2 Mini | — | DSpark drafter |
+| Qwen4-35B-A3B | — | Embedded NextN |
+
+<details>
+<summary>Supported GGUF tensor types</summary>
+
+`Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `NVFP4`, `PTQ1_0`, and `BF16` for linear weights (plus `IQ4_NL` for MoE experts and Qwen4 PLE); `Q4_0`, `Q5_K`, `Q6_K`, `Q8_0`, and `PTQ1_0` for embeddings and output heads.
+
+</details>
+
+### CPU and Intel GPU builds
+
+The standalone C engine loads GGUF files directly. Python is only needed during the build. The runtime requires neither SYCL nor llama.cpp. The CPU generates tokens while a compatible GPU can handle prompt processing and vision encoding.
+
+For Intel GPU support, install the Level Zero headers, loader and compute runtime, plus Intel's `ocloc` compiler. Run `make -j` with GNU Make 4.3 or newer. The build detects the SDK automatically. A GPU build needs the Level Zero loader at startup and can fall back to CPU execution when no compatible device is present. Use `xellm --version` to check the revision and build mode.
+
+Inspect a model with `xellm info "$MODEL"`. Run `xellm <command> --help` for command-specific options.
 
 ## Documentation
 
