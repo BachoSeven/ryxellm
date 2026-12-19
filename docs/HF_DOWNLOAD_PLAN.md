@@ -1,0 +1,81 @@
+# Resumable Hugging Face downloads
+
+Proposal for xellm on Linux. The first milestone is simple to demonstrate. Start a multi-gigabyte GGUF download, interrupt it twice, rerun the same command and see it continue from the saved byte count. The completed file must match the publisher's SHA-256 digest. Local inference must still build and run without network libraries.
+
+## Proposed interface
+
+```sh
+xellm download LiquidAI/LFM3-VL-2B-GGUF --dry-run
+xellm download LiquidAI/LFM3-VL-2B-GGUF:QAD-Q4_0 --mmproj
+xellm chat -hf unsloth/gemma-4-12B-it-qat-GGUF --mtp
+xellm chat -hf unsloth/Inkling-2-Mini-GGUF --dspark
+xellm download unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
+```
+
+- `download` prints the local path of the first shard to stdout. Send progress, speed, resumed bytes, retry delays and diagnostic messages to stderr. Ctrl-C pauses the transfer and exits with status 130. Repeat the command to continue. No daemon or background queue.
+- `--dry-run` lists the pinned revision, chosen files, reasons, total bytes, bytes already present and remaining bytes using metadata alone. Label unverified choices. Allow `--hf-file` for an exact repository path and `--revision` for a branch, tag or commit.
+- Add `-hf` as an alternative to a local model path and `-hfd` for a separate drafter repository. Reject conflicting local and remote inputs. Keep the local path flow unchanged. Use `--offline` for a strictly local lookup. Identify the first missing file.
+- Resolve explicit CLI inputs before model initialization. The server must never download a repository named by an incoming API request. Register flags in [cli_opts.c](../src/cli/cli_opts.c) with paired boolean forms.
+
+## Which quantization should xellm choose?
+
+There is no universal Hub GGUF default. [Hub downloads](https://huggingface.co/docs/huggingface_hub/guides/download) select files or snapshots. The model API responses below listed files without designating a preferred quantization. The local llama.cpp checkout at `15dd330d`, `common/download.cpp` function `find_best_model`, tries `Q4_K_M`, `Q4_K`, then `Q8_0` and finally the first eligible file. Its token matching can select `UD-Q4_K_M`. It gives `UD-Q4_K_XL` no special priority.
+
+Publishers also differ. LiquidAI's [LFM3 text example](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) uses Q4_K_M and its [vision example](https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF) uses NVFP4. Both offer a distinct Q4_0 checkpoint trained with quantization-aware distillation (QAD). [Unsloth's Qwen3.5 example](https://huggingface.co/unsloth/Qwen3.5-9B-MTP-GGUF) uses UD-Q4_K_XL. A publisher example alone cannot establish xellm compatibility.
+
+### Compatibility survey, 2026-12-19
+
+Compared Hub file listings with local models at xellm `6abfdd3`. For remote candidates, fetched the first 16 MiB per shard at the listed commit, used sparse temporary files for the missing payloads and ran `gguf_open` and [xellm_plan_from_tensors](../src/core/model_plan.c) on the tensor directories. Both Qwen4 shards were included. A pass covers the tensor plan only. It does not verify remote payloads, numerical output, tokenizer behavior or vision support. The last column gives proposed xellm picks from local files that passed planning.
+
+| Hub repository and revision | Remote candidate | Planner result | Proposed xellm pick |
+|---|---|---|---|
+| [LiquidAI/LFM2-1.2B-GGUF](https://huggingface.co/LiquidAI/LFM2-1.2B-GGUF) · 5399e76c6 | Q4_K_M, standard file | Missing `output_norm.weight` | No automatic pick |
+| [LiquidAI/LFM2.5-2.6B-GGUF](https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF) · e7caca5d8 | Q4_K_M | Missing `output_norm.weight` | No automatic pick |
+| [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) · cd0c74c57 | Q4_K_M | Pass | QAD-Q4_0 |
+| [LiquidAI/LFM3-VL-2B-GGUF](https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF) · 1add221a5 | Q4_K_M | Pass, also ran local CPU bench | QAD-Q4_0, optional Q8_0 projector |
+| [unsloth/Qwen3.5-9B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-MTP-GGUF) · 9716a636e | Q4_K_M | Q4_K token embedding rejected. Local UD-Q4_K_XL fails the same check | Q4_0 |
+| [prithivMLmods/LightOnOCR-3-4B-GGUF](https://huggingface.co/prithivMLmods/LightOnOCR-3-4B-GGUF) · 8a5f9c3f8 | Q4_K_M | Q4_K in `blk.0.ssm_alpha.weight` rejected | Q8_0 with Q8_0 projector |
+| [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) · 0bdc58063 | Q8_0 | Pass | IQ4_NL |
+| [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · 8078d1492 | UD-Q4_K_M | Pass | UD-Q4_K_XL, optional Q8_0 DSpark |
+| [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · 3260a77d6 | UD-Q4_K_M | Pass | UD-IQ4_XS, two shards |
+| [unsloth/gemma-4-12B-it-qat-GGUF](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF) · 980b060c4 | Only one main variant | Local file passed | UD-Q4_K_XL, optional root MTP file |
+| [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) · 28a7093cc | No matching K or Q8 candidate | Local file passed | PTQ1_0-mtp |
+
+Investigate the LFM2 naming difference separately before advertising an automatic choice. The two failures do not establish that all LFM2 exports fail. Keep kernel changes outside this work.
+
+## Small C transport
+
+Use a narrow blocking HTTP/1.1 client with [picohttpparser](https://github.com/h2o/picohttpparser) for response headers and chunk framing, and [system OpenSSL](https://docs.openssl.org/3.6/man7/ossl-guide-tls-client-block/) for TLS and streaming SHA-256 via EVP. Vendor the parser's C file and header with their license after review. Make this an optional `HF=1` build with an explicit dependency check. The default offline build retains its existing dependencies. This keeps the Hub logic in C11 without Python, a curl subprocess, a C++ runtime or an implementation of TLS inside xellm. It still requires libssl, libcrypto and system CA certificates for downloads.
+
+A single header is appealing, but [cozyweb's https.h](https://github.com/aqilc/cozyweb) currently targets WinHTTP. [coreHTTP](https://github.com/FreeRTOS/coreHTTP) still needs llhttp and a transport. The proposed parser leaves redirects, framing validation, socket deadlines and retries to xellm. Prototype these first. If that code grows unwieldy, compare an optional libcurl backend using the same transfer tests before expanding the HTTP implementation.
+
+- Restrict requests to HTTPS GET, port 443, certificate chain verification with system roots, hostname verification and SNI. Use bounded connect and idle waits with cancellation. Request identity encoding. Bound headers, metadata bodies and redirects. Reject conflicting lengths, unsupported encodings, malformed chunks and unexpected bytes.
+- Start at `huggingface.co`. Follow relative and absolute HTTPS redirects, including signed CDN URLs, retaining the byte range. Send `HF_TOKEN` only to the original Hub origin. Never log credentials, signed query strings or raw redirect headers. Reject downgrade redirects and URLs containing user information.
+- Reuse [json.h](../src/vendor/json.h). Keep transport, Hub resolution and local storage in separate files under `src/hf/` with a small caller-owned configuration. Return ordinary file paths to the CLI. Keep networking out of the engine, GPU, UI and model loaders. Use llama.cpp as a behavioral reference.
+
+## Resolution before transfer
+
+1. Resolve the requested revision once via the [Hub API](https://huggingface.co/docs/hub/api). Record the full commit. Read the recursive model tree at that commit, following same-origin pagination. Record each exact path, byte length and LFS SHA-256. Use the LFS object identity, never the Git pointer blob ID or Xet storage hash. Initially require an authoritative SHA-256 for weights. Pin a separate draft repo independently.
+2. Prefer exact file, then explicit case-insensitive quantization, then a small repo-specific table based on the survey. For unknown repos offer Q4_K_M first, then Q4_K and Q8_0, subject to the header check. Show ambiguity or a missing explicit choice with available filenames. Never silently substitute a different requested quant or choose the first file. Distinguish QAD-Q4_0 from plain Q4_0 and UD from standard variants.
+3. Group split files by directory, stem and shard count. Require exactly shards 1 through N. Preserve subdirectories. Exclude projector, drafter, imatrix and legacy files from primary candidates. Handle dot-separated OCR names, Gemma's root `mtp-*.gguf`, Inkling's current `dspark-*.gguf` and Bonsai's **main** `-mtp.gguf`. Embedded NextN needs no separate download. Fetch auxiliaries only when required or requested and pass explicit paths to the existing loaders.
+4. Before committing to a large transfer, fetch a growing prefix of each missing shard into its actual partial file. Adapt [gguf.c](../src/core/gguf.c) to distinguish incomplete metadata from invalid input, with bounded allocations and offsets checked against the declared full sizes. Plan from the combined tensor descriptors without dereferencing missing weights. Reuse the downloaded bytes. Keep full-file validation on normal open. Report the first rejected tensor and compatible alternatives before fetching payloads.
+
+## Resume and publication
+
+Use the [Hub cache layout](https://huggingface.co/docs/huggingface_hub/guides/manage-cache) under `HF_HUB_CACHE`, then `HF_HOME/hub`, then the XDG or home default. Reuse completed blobs and snapshots. Keep xellm partials separate from other clients' incomplete files. Never modify the inference KV cache.
+
+- Save a small atomic manifest keyed by repository, requested revision, quant and auxiliary choices before downloading. Include the immutable commit, paths, lengths and digests. An interrupted job resumes that manifest even if `main` moves. A fresh explicit refresh resolves again and can reuse matching digests. Never persist expiring URLs.
+- Lock by digest with a private advisory lock during transfer. Recheck completed files after locking. Use a private partial beside the blob on the same filesystem. Determine the offset from its actual length with 64-bit file I/O. Reject oversized partials. Rehash the saved prefix once per process restart with bounded memory and stream new bytes through the same digest context. This trades sequential disk reads for zero repeated network bytes. Keep the digest state across retries in one process.
+- Request `/owner/repo/resolve/<commit>/<encoded-path>` with `Range: bytes=N-` for offset N. Check headers **before writing**. For a nonzero offset require 206 and a [Content-Range](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4) starting at N with matching total and valid end. Enforce the response byte count. Only accept 200 for a fresh full transfer. On ignored ranges preserve the partial and explain the failure. On 416 verify an already complete file or refresh metadata and stop on a mismatch.
+- On disconnect retry from the last successfully written byte. Re-resolve expired CDN links from the pinned Hub URL. Bound retries with backoff and honor Retry-After for 429 and temporary server errors. Stop on Hub authorization errors, disk full or cancellation. Preserve progress on interruption, flush on orderly exit and expose stale or corrupt partials separately. A digest mismatch must never publish a file.
+- Check size and SHA-256 before publication. Acquire the Hub-compatible per-blob lock for finalization, recheck competing writers, sync the file and atomically publish. Create relative snapshot links under `models--owner--repo/snapshots/<commit>/`. Update the requested branch ref atomically only after the whole set succeeds. Avoid moving a newer ref backwards on resume. Validate paths and prevent traversal or symlink escapes on writes. Return the first shard only when every required file is ready.
+
+A live probe against LFM3-VL QAD-Q4_0 followed a 302 and returned 206 with `Content-Range: bytes 1048576-1048591/1049615648`. This establishes byte-range support on that route. Exercise failure paths independently.
+
+## Delivery order and acceptance
+
+1. **One pinned file.** Build transport, persistent partials and verified publication. With a local fixture, interrupt at arbitrary offsets, kill the process, expire a redirect and drop connections. Count body bytes to prove no saved prefix was transferred again. Test over 4 GiB, short writes, 200 on resume, wrong ranges, 416, corrupt bytes, concurrent writers and low disk space. Verify no cross-origin token forwarding and reject untrusted certificates.
+2. **Model resolution.** Add the dry run, survey cases, preflight, shards, auxiliary pairing and offline reuse. Test a moving branch and interrupted second shard. Ensure a second offline invocation makes zero network requests. Keep normal CI independent of Hub availability.
+3. **CLI integration.** Wire local and remote inputs into the same model-opening path. Update README and architecture docs only once usable. Run `make check`, CPU-only and HF-enabled builds, then a serialized real-model smoke run with stop/resume and a matching local baseline. Record network bytes, wall time, peak memory and prefix rehash cost before considering parallel ranges.
+
+Defer uploads, Git operations, Xet reconstruction, background workers, arbitrary endpoints and full Hub cache management. One sequential stream per file is the baseline.
