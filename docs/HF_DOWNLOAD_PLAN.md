@@ -43,6 +43,21 @@ Open a compact panel at the current prompt when no repository is supplied and st
 - Later, add an explicit **Search Hugging Face** action below local matches. Query the Hub models API for GGUF repos matching the text, restrict results to known families and deduplicate by repo ID. Keep curated sources first. Never infer compatibility from a name or download count. Until header checks can replace the allowlist, label unfamiliar repos unverified and leave them out of automatic selection. Search failure leaves the local catalog usable.
 - Fetch the selected repo's pinned file listing on Enter. Show a cancellable loading row and inline retry on failure. Browsing the catalog sends no requests. Offline mode uses cached listings and complete files only.
 
+#### Anonymous Hub access
+
+Public, ungated repositories work without login or an API key. On 2026-12-19 an anonymous probe of `LiquidAI/LFM3-VL-2B-GGUF` completed the following sequence with no cookies or Authorization header.
+
+| Request | Observed result |
+|---|---|
+| [Search GGUF repos](https://huggingface.co/api/models?search=LFM3-VL-2B&filter=gguf&limit=5) | 200, five matches including LiquidAI |
+| `GET /api/models/{repo}/revision/main` | 200, full commit SHA |
+| `GET /api/models/{repo}/tree/{commit}?recursive=true` | 200, 18 entries including file sizes and LFS object IDs |
+| `GET /{repo}/resolve/{commit}/{file}` with `Range: bytes=1048576-1048591` | 206, exactly 16 bytes from the QAD-Q4_0 weights |
+
+Keep `HF_TOKEN` optional. Private files require read access and [gated models](https://huggingface.co/docs/hub/models-gated) also require the account to have been granted access. Explain authorization failures in the picker and let the user return to other sources. A public listing alone does not guarantee access to the weights.
+
+Anonymous [rate limits](https://huggingface.co/docs/hub/rate-limits) are shared by IP. Cache listings by commit, filter locally on each keystroke and only send a search on explicit submission. On HTTP 429 honor `Retry-After` or the `RateLimit` reset interval, show the wait and keep local navigation available. Avoid hardcoding quotas.
+
 ### 2. Pick a quantization
 
 ```text
