@@ -545,16 +545,7 @@ static void card_print_memory_bar(const xellm_model *m, int inner_w, int is_ligh
         for (int k = 0; k < n_ram; k++) {
             const mem_bar_seg *s = ram_segs[k];
             const char *pfx = (k + 1 < n_ram) ? "├─ " : "└─ ";
-            char lbl[96];
-            if (s->kind == MEM_SEG_RAM_MOE && ms.moe_n_expert > 0 &&
-                ms.moe_n_active > 0 && ms.mmap_moe_bytes == 0) {
-                double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
-                snprintf(lbl, sizeof lbl, "MoE experts (repacked, %d/%d = %.1f%% active/tok)",
-                         ms.moe_n_active, ms.moe_n_expert, pct);
-            } else {
-                snprintf(lbl, sizeof lbl, "%s", s->label);
-            }
-            card_print_mem_tree_row(max_leg, pfx, s, use_color, 0, lbl, s->bytes);
+            card_print_mem_tree_row(max_leg, pfx, s, use_color, 0, s->label, s->bytes);
         }
     }
 
@@ -578,15 +569,7 @@ static void card_print_memory_bar(const xellm_model *m, int inner_w, int is_ligh
             int last_disk = (idx == n_disk);
             const char *br = last_disk ? "└─ " : "├─ ";
             if (seg_moe_act && seg_moe_cold) {
-                char moe_lbl[96];
-                if (ms.moe_n_expert > 0 && ms.moe_n_active > 0) {
-                    double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
-                    snprintf(moe_lbl, sizeof moe_lbl, "MoE experts (%d/%d = %.1f%% active/tok)",
-                             ms.moe_n_active, ms.moe_n_expert, pct);
-                } else {
-                    snprintf(moe_lbl, sizeof moe_lbl, "MoE experts");
-                }
-                card_print_mem_tree_row(max_leg, br, NULL, use_color, 0, moe_lbl, ms.mmap_moe_bytes);
+                card_print_mem_tree_row(max_leg, br, NULL, use_color, 0, "MoE experts", ms.mmap_moe_bytes);
                 card_print_mem_tree_row(max_leg, last_disk ? "   ├─ " : "│  ├─ ",
                                         seg_moe_act, use_color, 0, "active per token", seg_moe_act->bytes);
                 card_print_mem_tree_row(max_leg, last_disk ? "   └─ " : "│  └─ ",
@@ -604,6 +587,19 @@ static void card_print_memory_bar(const xellm_model *m, int inner_w, int is_ligh
             card_print_mem_tree_row(max_leg, "└─ ",
                                     seg_other, use_color, 0, seg_other->label, seg_other->bytes);
         }
+    }
+
+    if (ms.moe_n_expert > 0 && ms.moe_n_active > 0) {
+        double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
+        char note_raw[96], note[96];
+        snprintf(note_raw, sizeof note_raw, "MoE: %d/%d experts active per token (%.1f%%)",
+                 ms.moe_n_active, ms.moe_n_expert, pct);
+        utf8_trunc_cols(note_raw, max_leg, note, sizeof note);
+        int note_c = utf8_visible_cols(note, (int)strlen(note));
+        int npad = max_leg - note_c;
+        if (npad < 0) npad = 0;
+        fprintf(stdout, "\033[2m│\033[0m \033[2m%s\033[0m%*s \033[2m│\033[0m\n",
+                note, npad, "");
     }
 }
 
