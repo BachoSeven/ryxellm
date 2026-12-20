@@ -734,6 +734,37 @@ static int gpu_mm_q_f16_batch(xellm_gpu *g, const mm_task *tasks, int n_tasks,
             return do_barrier ? xellm_gpu_barrier(g) : 0;
         }
     }
+    ze_kernel_handle_t ngen_krn =
+        (type == GT_Q4_0) ? g->krn_q4_0_ngen_64 :
+        ((type == GT_Q4_1 || type == GT_Q4_K) ? g->krn_q4_1_ngen_64 : NULL);
+    if (ngen_krn && n_tok >= 256 && (n_tok % 64) == 0 && (tasks[0].m->in % 32) == 0) {
+        int all_ok = 1;
+        for (int i = 0; i < n_tasks; i++) {
+            const mm_task *t = &tasks[i];
+            if (!t->m->qs || !t->m->d || (t->m->out % 128) != 0 || t->m->in != tasks[0].m->in) {
+                all_ok = 0;
+                break;
+            }
+        }
+        if (all_ok) {
+            int32_t m32 = n_tok, k32 = tasks[0].m->in, ld_a32 = ld_ha;
+            for (int i = 0; i < n_tasks; i++) {
+                const mm_task *t = &tasks[i];
+                int32_t n32 = t->m->out, ld_c32 = t->ld;
+                ZE_PTR(ngen_krn, 0, ha);
+                ZE_PTR(ngen_krn, 1, t->m->qs);
+                ZE_PTR(ngen_krn, 2, t->m->d);
+                ZE_PTR(ngen_krn, 3, t->y);
+                ZE_ARG(ngen_krn, 4, m32);
+                ZE_ARG(ngen_krn, 5, n32);
+                ZE_ARG(ngen_krn, 6, k32);
+                ZE_ARG(ngen_krn, 7, ld_a32);
+                ZE_ARG(ngen_krn, 8, ld_c32);
+                ZE_LAUNCH(g, ngen_krn, (uint32_t)(n_tok / 64), (uint32_t)(t->m->out / 128), 1);
+            }
+            return do_barrier ? xellm_gpu_barrier(g) : 0;
+        }
+    }
     const gpu_mm_entry *e = gpu_mm_lookup(g_mm_f16_tbl, sizeof(g_mm_f16_tbl) / sizeof(g_mm_f16_tbl[0]), type, n_tok);
     return gpu_mm_launch_4(g, e, 1, tasks, n_tasks, ha, ld_ha, n_tok, do_barrier);
 }

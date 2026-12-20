@@ -52,6 +52,7 @@ typedef ze_result_t (*pfn_zeCommandListAppendSignalEvent)(ze_command_list_handle
 typedef struct {
     int ok;
     int has_xmx;
+    int use_ngen;
     void *lib;
     ze_driver_handle_t drv;
     ze_device_handle_t dev;
@@ -60,6 +61,8 @@ typedef struct {
     ze_module_handle_t mod_base_fast;
     ze_module_handle_t mod_xmx;
     ze_module_handle_t mod_xmx_fast;
+    ze_module_handle_t mod_ngen;
+    ze_module_handle_t mod_ngen_q4_0;
     pfn_zeInit Init;
     pfn_zeDriverGet DriverGet;
     pfn_zeDeviceGet DeviceGet;
@@ -248,6 +251,8 @@ struct xellm_gpu {
 #define X_FIELD(field, cl_name, gx, mk, xmx) ze_kernel_handle_t field;
     XELLM_GPU_KERNELS(X_FIELD)
 #undef X_FIELD
+    ze_kernel_handle_t krn_q4_1_ngen_64;
+    ze_kernel_handle_t krn_q4_0_ngen_64;
     const void *compact_source;
     void *compact_weights;
     int compact_in, compact_out;

@@ -63,3 +63,13 @@ llama-sycl,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-000
 llama-sycl,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,16,0,3,32.186,0.949
 llama-sycl,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,32,0,3,56.339,8.528
 llama-sycl,15dd330d,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,64,0,3,102.911,1.155
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,2,0,3,4.10,0.0087
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,4,0,3,3.66,0.0029
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,8,0,3,2.14,0.0344
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,16,0,3,7.48,0.0069
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,32,0,3,14.70,0.0189
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,64,0,3,28.14,0.0127
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,128,0,3,50.94,0.0050
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,256,0,3,84.20,0.0173
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,512,0,3,113.74,0.0417
+llama-sycl,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,1024,0,3,113.69,0.0577

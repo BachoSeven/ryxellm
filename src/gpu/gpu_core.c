@@ -2,6 +2,9 @@
 
 #if defined(XELLM_HAVE_GPU)
 #include "gpu_spv.h"
+#if defined(XELLM_HAVE_NGEN)
+#include "ngen_q4_1_elf.h"
+#endif
 
 xellm_gpu_ze g_ze;
 static pthread_once_t g_ze_once = PTHREAD_ONCE_INIT;
@@ -131,6 +134,40 @@ static void ze_global_init(void) {
     g_ze.mod_base_fast = mod_base_fast;
     g_ze.mod_xmx = mod_xmx;
     g_ze.mod_xmx_fast = mod_xmx_fast;
+    g_ze.mod_ngen = NULL;
+    g_ze.use_ngen = 0;
+#if defined(XELLM_HAVE_NGEN)
+    {
+        const char *en = getenv("XELLM_NGEN");
+        int want_ngen = en ? (atoi(en) != 0) : 1;
+        ze_device_properties_t dprop = { .stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES };
+        if (want_ngen && g_ze.DeviceGetProperties(picked_dev, &dprop) == ZE_RESULT_SUCCESS &&
+            dprop.deviceId == 0x7d51u) {
+            ze_module_desc_t mdesc_ngen = {
+                .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
+                .format = ZE_MODULE_FORMAT_NATIVE,
+                .inputSize = sizeof(xellm_ngen_q4_1_elf),
+                .pInputModule = xellm_ngen_q4_1_elf
+            };
+            ze_module_handle_t mod_ngen = NULL;
+            if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc_ngen, &mod_ngen, NULL) == ZE_RESULT_SUCCESS) {
+                g_ze.mod_ngen = mod_ngen;
+                g_ze.use_ngen = 1;
+            }
+            ze_module_desc_t mdesc_ngen0 = {
+                .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
+                .format = ZE_MODULE_FORMAT_NATIVE,
+                .inputSize = sizeof(xellm_ngen_q4_0_elf),
+                .pInputModule = xellm_ngen_q4_0_elf
+            };
+            ze_module_handle_t mod_ngen0 = NULL;
+            if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc_ngen0, &mod_ngen0, NULL) == ZE_RESULT_SUCCESS) {
+                g_ze.mod_ngen_q4_0 = mod_ngen0;
+                g_ze.use_ngen = 1;
+            }
+        }
+    }
+#endif
     g_ze.ok  = 1;
 }
 
@@ -204,6 +241,24 @@ xellm_gpu *xellm_gpu_new(void) {
             return NULL;
         }
     }
+    if (g_ze.use_ngen && g_ze.mod_ngen) {
+        ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "ngen_gemm_q4_1" };
+        if (g_ze.KernelCreate(g_ze.mod_ngen, &kd, &g->krn_q4_1_ngen_64) == ZE_RESULT_SUCCESS) {
+            if (g_ze.KernelSetGroupSize(g->krn_q4_1_ngen_64, 64, 1, 1) != ZE_RESULT_SUCCESS) {
+                g_ze.KernelDestroy(g->krn_q4_1_ngen_64);
+                g->krn_q4_1_ngen_64 = NULL;
+            }
+        }
+    }
+    if (g_ze.use_ngen && g_ze.mod_ngen_q4_0) {
+        ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "ngen_gemm_q4_0" };
+        if (g_ze.KernelCreate(g_ze.mod_ngen_q4_0, &kd, &g->krn_q4_0_ngen_64) == ZE_RESULT_SUCCESS) {
+            if (g_ze.KernelSetGroupSize(g->krn_q4_0_ngen_64, 64, 1, 1) != ZE_RESULT_SUCCESS) {
+                g_ze.KernelDestroy(g->krn_q4_0_ngen_64);
+                g->krn_q4_0_ngen_64 = NULL;
+            }
+        }
+    }
     if (g_ze.EventPoolCreate && g_ze.EventPoolDestroy && g_ze.EventCreate &&
         g_ze.EventDestroy && g_ze.EventHostReset && g_ze.EventQueryStatus &&
         g_ze.CommandListAppendSignalEvent) {
@@ -240,6 +295,8 @@ xellm_gpu *xellm_gpu_new(void) {
 
 void xellm_gpu_free(xellm_gpu *g) {
     if (!g) return;
+    if (g->krn_q4_1_ngen_64) g_ze.KernelDestroy(g->krn_q4_1_ngen_64);
+    if (g->krn_q4_0_ngen_64) g_ze.KernelDestroy(g->krn_q4_0_ngen_64);
     for (size_t i = 0; i < sizeof(g_krn_table) / sizeof(g_krn_table[0]); i++) {
         ze_kernel_handle_t k = *(ze_kernel_handle_t *)((char *)g + g_krn_table[i].off);
         if (k) g_ze.KernelDestroy(k);

@@ -1,0 +1,61 @@
+backend,commit,model,model_file,pp_size,depth,reps,tps_median,tps_std
+xellm,33f4b57,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,128,0,3,407.45,0.0
+xellm,ngen,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,256,0,3,470.51,0.0
+xellm,ngen,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,512,0,3,508.17,0.0
+xellm,ngen,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,1024,0,3,511.28,0.0
+xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,128,0,3,293.26,0.0
+xellm,ngen,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,256,0,3,329.56,0.0
+xellm,ngen,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,512,0,3,350.26,0.0
+xellm,ngen,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,1024,0,3,336.08,0.0
+xellm,33f4b57,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,128,0,3,1749.52,0.0
+xellm,ngen,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,256,0,3,2213.56,0.0
+xellm,ngen,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,512,0,3,2359.06,0.0
+xellm,ngen,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,1024,0,3,2461.77,0.0
+xellm,33f4b57,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,128,0,3,138.28,0.0
+xellm,33f4b57,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,256,0,3,153.25,0.0
+xellm,33f4b57,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,512,0,3,157.3,0.0
+xellm,33f4b57,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,1024,0,3,155.48,0.0
+xellm,33f4b57,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,128,0,3,83.47,0.0
+xellm,ngen,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,256,0,3,106.02,0.0
+xellm,ngen,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,512,0,3,121.74,0.0
+xellm,ngen,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,1024,0,3,119.20,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,128,0,3,153.15,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,256,0,3,183.42,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,512,0,3,354.95,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,1024,0,3,418.81,0.0
+xellm,33f4b57,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,64,0,3,1260.96,0.0
+xellm,33f4b57,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,64,0,3,376.02,0.0
+xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,64,0,3,269.46,0.0
+xellm,33f4b57,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,4,0,3,17.48,0.0
+xellm,33f4b57,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,8,0,3,20.64,0.0
+xellm,33f4b57,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,16,0,3,22.8,0.0
+xellm,33f4b57,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,32,0,3,39.73,0.0
+xellm,33f4b57,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,64,0,3,56.4,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,2,0,3,35.97,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,4,0,3,46.81,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,8,0,3,60.61,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,16,0,3,76.21,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,32,0,3,82.73,0.0
+xellm,33f4b57,Qwen4-35B-A3B-UD-IQ4_XS,Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf,64,0,3,106.34,0.0
+xellm,33f4b57,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,2,0,3,163.01,0.0
+xellm,33f4b57,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,4,0,3,291.9,0.0
+xellm,33f4b57,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,8,0,3,424.54,0.0
+xellm,33f4b57,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,16,0,3,629.04,0.0
+xellm,33f4b57,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,32,0,3,821.94,0.0
+xellm,33f4b57,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,4,0,3,62.41,0.0
+xellm,33f4b57,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,8,0,3,90.05,0.0
+xellm,33f4b57,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,32,0,3,240.79,0.0
+xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,16,0,3,102.53,0.0
+xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,32,0,3,175.84,0.0
+xellm,33f4b57,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,2,0,3,34.41,0.0
+xellm,33f4b57,Qwen3.5-9B-Q4_0,Qwen3.5-9B-Q4_0.gguf,16,0,3,139.25,0.0
+xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,2,0,3,27.48,0.0
+xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,4,0,3,50.84,0.0
+xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,8,0,3,66.9,0.0
+xellm,33f4b57,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,2,0,3,14.07,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,2,0,3,22.93,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,4,0,3,38.22,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,8,0,3,45.07,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,16,0,3,47.60,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,32,0,3,80.87,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,64,0,3,118.64,0.0
