@@ -119,6 +119,13 @@ int xellm_model_open(xellm_model *m, const char *path, char *err, size_t cap) {
     return xellm_model_open_ex2(m, path, err, cap, NULL, NULL, XELLM_REPACK_EXPS_AUTO);
 }
 
+static void advise_gguf_range(const void *ptr, size_t nbytes, int advice) {
+    if (!ptr || nbytes < 4096) return;
+    uintptr_t a = ((uintptr_t)ptr + 4095u) & ~(uintptr_t)4095u;
+    uintptr_t b = ((uintptr_t)ptr + nbytes) & ~(uintptr_t)4095u;
+    if (b > a) madvise((void *)a, (size_t)(b - a), advice);
+}
+
 int xellm_model_open_ex(xellm_model *m, const char *path, char *err, size_t cap,
                       xellm_load_progress_fn progress_cb, void *progress_user) {
     return xellm_model_open_ex2(m, path, err, cap, progress_cb, progress_user, XELLM_REPACK_EXPS_AUTO);
@@ -135,19 +142,6 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
     if (xellm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
     xellm_config_apply_metadata(&m->cfg, &m->gguf);
     size_t avail = xellm_mem_available_bytes();
-    const size_t headroom = (size_t)2u << 30;
-    size_t budget = (avail == 0) ? (size_t)-1 : (avail > headroom ? avail - headroom : 0);
-    if (budget > 0) {
-        int n_sh = m->gguf.n_shards > 0 ? m->gguf.n_shards : 1;
-        for (int si = 0; si < n_sh && budget > 0; si++) {
-            const uint8_t *smap = m->gguf.shards ? m->gguf.shards[si].map : m->gguf.map;
-            size_t ssz = m->gguf.shards ? m->gguf.shards[si].size : m->gguf.size;
-            if (!smap || ssz < (1u << 20)) continue;
-            size_t take = ssz < budget ? ssz : budget;
-            madvise((void *)smap, take, MADV_WILLNEED);
-            if (budget != (size_t)-1) budget -= take;
-        }
-    }
     LOAD_PROG("gguf", 1, 1);
     const gguf_file *g = &m->gguf;
     const int is_ink = (m->cfg.arch == ARCH_INKLING2 || m->cfg.arch == ARCH_INKLING2_LOOP);
@@ -499,6 +493,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
     const gguf_tensor *emb_t = gguf_find_tensor(g, "token_embd.weight");
     const gguf_tensor *out_t = gguf_find_tensor(g, "output.weight");
     const gguf_tensor *rf_t  = gguf_find_tensor(g, "rope_freqs.weight");
+    const gguf_tensor *ple_t = NULL;
     m->embd = emb_t->data;
     m->embd_type = emb_t->type;
     m->output_w = out_t ? out_t->data : emb_t->data;
@@ -518,17 +513,13 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
         const gguf_tensor *hhu_t = gguf_find_tensor(g, "output_hc_up.weight");
         if (hhd_t) m->hc_head_down = (qmat){ hhd_t->data, NULL, NULL, NULL, (int)hhd_t->ne[0], (int)hhd_t->ne[1], hhd_t->type, NULL, 0 };
         if (hhu_t) m->hc_head_up   = (qmat){ hhu_t->data, NULL, NULL, NULL, (int)hhu_t->ne[0], (int)hhu_t->ne[1], hhu_t->type, NULL, 0 };
-        const gguf_tensor *ple_t = gguf_find_tensor(g, "per_layer_token_embd.weight");
+        ple_t = gguf_find_tensor(g, "per_layer_token_embd.weight");
         if (ple_t) {
             m->ple_tok_embd = ple_t->data;
             m->ple_tok_embd_type = ple_t->type;
             m->ple_tok_embd_rows = ple_t->ne[1];
             /* Random 72 B row faults in ~11.5 GB PLE table: disable 128 KB kernel readahead */
-            if (ple_t->data && ple_t->nbytes >= 4096) {
-                uintptr_t a = ((uintptr_t)ple_t->data + 4095u) & ~(uintptr_t)4095u;
-                uintptr_t b = ((uintptr_t)ple_t->data + ple_t->nbytes) & ~(uintptr_t)4095u;
-                if (b > a) madvise((void *)a, (size_t)(b - a), MADV_RANDOM);
-            }
+            advise_gguf_range(ple_t->data, ple_t->nbytes, MADV_RANDOM);
         }
         if (m->cfg.ple_layer >= 0) {
             char nm[96];
@@ -660,6 +651,33 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
             xellm_qmat_plan_repack(&m->hc_head_up,   &qs_cur, &d_cur, NULL, ent, &n_ent, &tot_grp);
         }
     }
+    {
+        size_t total_gguf = 0;
+        int n_sh = g->n_shards > 0 ? g->n_shards : 1;
+        for (int si = 0; si < n_sh; si++)
+            total_gguf += g->shards ? g->shards[si].size : g->size;
+        size_t ple_bytes = ple_t ? ple_t->nbytes : 0;
+        size_t non_ple = total_gguf > ple_bytes ? (total_gguf - ple_bytes) : 0;
+        size_t cur_avail = xellm_mem_available_bytes();
+        const size_t headroom = (size_t)4ULL << 30;
+        if (cur_avail > headroom &&
+            non_ple + m->repack_bytes + m->fp16_b_bytes <= cur_avail - headroom) {
+            const uint8_t *ple_p = (ple_t && ple_t->data) ? (const uint8_t *)ple_t->data : NULL;
+            for (int si = 0; si < n_sh; si++) {
+                const uint8_t *smap = g->shards ? g->shards[si].map : g->map;
+                size_t ssz = g->shards ? g->shards[si].size : g->size;
+                if (!smap || ssz < (1u << 20)) continue;
+                if (ple_p && ple_p >= smap && ple_p < smap + ssz) {
+                    size_t pre = (size_t)(ple_p - smap);
+                    size_t end_off = pre + ple_bytes;
+                    advise_gguf_range(smap, pre, MADV_WILLNEED);
+                    if (end_off < ssz) advise_gguf_range(smap + end_off, ssz - end_off, MADV_WILLNEED);
+                } else {
+                    advise_gguf_range(smap, ssz, MADV_WILLNEED);
+                }
+            }
+        }
+    }
     int rth = tot_grp >= 65536 ? pool_default_threads() : 1;
     LOAD_PROG("alloc", 1, 1);
     LOAD_PROG("repack", 0, tot_grp > 0 ? tot_grp : 1);
@@ -678,6 +696,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
     }
     LOAD_PROG("repack", tot_grp > 0 ? tot_grp : 1, tot_grp > 0 ? tot_grp : 1);
     for (int i = 0; i < n_ent; i++) xellm_evict_repacked_qmat(g, ent[i].qm, m->embd);
+    if (emb_t && emb_t->data) advise_gguf_range(emb_t->data, emb_t->nbytes, MADV_RANDOM);
     free(ent);
 
     if (is_q4) {
