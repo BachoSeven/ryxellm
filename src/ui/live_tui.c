@@ -348,7 +348,20 @@ static void card_print_row(int inner_w, const char *k1, const char *v1, const ch
             k1, fv1, pad1, "", k2, fv2, pad2, "");
 }
 
+typedef enum {
+    MEM_SEG_RAM_TRUNK = 0,
+    MEM_SEG_RAM_HEAD,
+    MEM_SEG_RAM_MOE,
+    MEM_SEG_RAM_MTP,
+    MEM_SEG_MMAP_EMBD,
+    MEM_SEG_MMAP_PLE,
+    MEM_SEG_MMAP_MOE_ACT,
+    MEM_SEG_MMAP_MOE_COLD,
+    MEM_SEG_MMAP_OTHER
+} mem_seg_kind;
+
 typedef struct {
+    mem_seg_kind kind;
     const char *label;
     size_t bytes;
     uint8_t r, g, b;
@@ -368,17 +381,49 @@ static void fmt_mem_size(size_t bytes, char *buf, size_t cap) {
     }
 }
 
-static void mem_bar_add_seg(mem_bar_seg *segs, int *n_seg, const char *label, size_t bytes,
+static void mem_bar_add_seg(mem_bar_seg *segs, int *n_seg, mem_seg_kind kind,
+                            const char *label, size_t bytes,
                             int is_light, uint8_t lr, uint8_t lg, uint8_t lb,
                             uint8_t dr, uint8_t dg, uint8_t db, uint8_t is_ram) {
     if (bytes == 0 || *n_seg >= 9) return;
     mem_bar_seg *s = &segs[(*n_seg)++];
+    s->kind = kind;
     s->label = label;
     s->bytes = bytes;
     s->r = is_light ? lr : dr;
     s->g = is_light ? lg : dg;
     s->b = is_light ? lb : db;
     s->is_ram = is_ram;
+}
+
+static void card_print_mem_tree_row(int max_leg, const char *prefix,
+                                    const mem_bar_seg *swatch_seg, int use_color,
+                                    int is_group, const char *label, size_t bytes) {
+    char sz[24], lbl[128];
+    fmt_mem_size(bytes, sz, sizeof sz);
+    int pfx_c = prefix ? utf8_visible_cols(prefix, (int)strlen(prefix)) : 0;
+    int sw_c = swatch_seg ? 2 : 0;
+    int sz_c = utf8_visible_cols(sz, (int)strlen(sz));
+    int max_lbl = max_leg - pfx_c - sw_c - 1 - sz_c;
+    if (max_lbl < 4) max_lbl = 4;
+    utf8_trunc_cols(label, max_lbl, lbl, sizeof lbl);
+    int lbl_c = utf8_visible_cols(lbl, (int)strlen(lbl));
+    int pad = max_leg - pfx_c - sw_c - lbl_c - sz_c;
+    if (pad < 1) pad = 1;
+
+    fputs("\033[2m│\033[0m ", stdout);
+    if (pfx_c > 0) fprintf(stdout, "\033[2m%s\033[0m", prefix);
+    if (swatch_seg) {
+        if (use_color)
+            fprintf(stdout, "\033[38;2;%u;%u;%um■\033[0m ", swatch_seg->r, swatch_seg->g, swatch_seg->b);
+        else
+            fputs(swatch_seg->is_ram ? "█ " : "░ ", stdout);
+    }
+    if (is_group)
+        fprintf(stdout, "\033[1m%s\033[0m", lbl);
+    else
+        fputs(lbl, stdout);
+    fprintf(stdout, "%*s%s \033[2m│\033[0m\n", pad, "", sz);
 }
 
 static void card_print_memory_bar(const xellm_model *m, int inner_w, int is_light) {
@@ -391,32 +436,28 @@ static void card_print_memory_bar(const xellm_model *m, int inner_w, int is_ligh
     for (int i = 0; i < inner_w; i++) fputs("─", stdout);
     fputs("┤\033[0m\n", stdout);
 
-    char ram_s[24], mmap_s[24], tot_s[24], left[96], right[48];
-    fmt_mem_size(ms.ram_total_bytes, ram_s, sizeof ram_s);
-    fmt_mem_size(ms.mmap_total_bytes, mmap_s, sizeof mmap_s);
+    char tot_s[24], right[48];
     fmt_mem_size(tot, tot_s, sizeof tot_s);
-    snprintf(left, sizeof left, "RAM %s · Disk (mmap) %s", ram_s, mmap_s);
     snprintf(right, sizeof right, "total %s", tot_s);
-    int left_c = utf8_visible_cols(left, (int)strlen(left));
     int right_c = utf8_visible_cols(right, (int)strlen(right));
-    int gap = inner_w - 2 - 9 - left_c - right_c;
+    int gap = inner_w - 2 - 6 - right_c;
     if (gap < 1) gap = 1;
-    fprintf(stdout, "\033[2m│\033[0m \033[2m%-8s\033[0m %s%*s\033[2m%s\033[0m \033[2m│\033[0m\n",
-            "Memory", left, gap, "", right);
+    fprintf(stdout, "\033[2m│\033[0m \033[2mMemory\033[0m%*s\033[2m%s\033[0m \033[2m│\033[0m\n",
+            gap, "", right);
 
     mem_bar_seg segs[9];
     int n_seg = 0;
     size_t mmap_moe_cold = ms.mmap_moe_bytes > ms.mmap_moe_active_bytes
                                ? (ms.mmap_moe_bytes - ms.mmap_moe_active_bytes) : 0;
-    mem_bar_add_seg(segs, &n_seg, "Transformer layers",        ms.ram_trunk_bytes,       is_light,  46, 125, 232,  88, 166, 255, 1);
-    mem_bar_add_seg(segs, &n_seg, "Output projection",         ms.ram_head_bytes,        is_light,  99, 102, 241, 129, 140, 248, 1);
-    mem_bar_add_seg(segs, &n_seg, "MoE experts (repacked)",    ms.ram_moe_bytes,         is_light,  13, 148, 136,  45, 212, 191, 1);
-    mem_bar_add_seg(segs, &n_seg, "Speculative drafter (MTP)", ms.ram_mtp_bytes,         is_light, 147,  51, 234, 192, 132, 252, 1);
-    mem_bar_add_seg(segs, &n_seg, "Token embeddings",          ms.mmap_embd_bytes,       is_light, 217, 119,   6, 245, 158,  11, 0);
-    mem_bar_add_seg(segs, &n_seg, "Per-layer embeddings",      ms.mmap_ple_bytes,        is_light, 234,  88,  12, 251, 146,  60, 0);
-    mem_bar_add_seg(segs, &n_seg, "MoE experts · active/tok",  ms.mmap_moe_active_bytes, is_light,  16, 185, 129,  52, 211, 153, 0);
-    mem_bar_add_seg(segs, &n_seg, "MoE experts · cold on disk",mmap_moe_cold,            is_light, 148, 163, 184,  75,  85,  99, 0);
-    mem_bar_add_seg(segs, &n_seg, "Other weights",             ms.mmap_other_bytes,      is_light, 180, 180, 185, 100, 105, 115, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_TRUNK,     "Transformer layers",        ms.ram_trunk_bytes,       is_light,  59, 130, 214,  96, 165, 250, 1);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_HEAD,      "Output projection",         ms.ram_head_bytes,        is_light, 116, 178, 236, 147, 197, 253, 1);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_MOE,       "MoE experts (repacked)",    ms.ram_moe_bytes,         is_light,  42, 157, 143,  78, 205, 196, 1);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_MTP,       "Speculative drafter (MTP)", ms.ram_mtp_bytes,         is_light, 139, 108, 201, 179, 146, 240, 1);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_EMBD,     "Token embeddings",          ms.mmap_embd_bytes,       is_light, 214, 158,  62, 234, 179,  84, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_PLE,      "Per-layer embeddings",      ms.mmap_ple_bytes,        is_light, 212, 118, 106, 228, 138, 126, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_MOE_ACT,  "active per token",          ms.mmap_moe_active_bytes, is_light,  72, 168, 120,  92, 196, 142, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_MOE_COLD, "cold on disk",              mmap_moe_cold,            is_light, 203, 210, 219,  71,  78,  92, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_OTHER,    "Other weights",             ms.mmap_other_bytes,      is_light, 222, 226, 232,  92,  99, 112, 0);
 
     int bar_w = inner_w - 2;
     if (bar_w > 128) bar_w = 128;
@@ -478,39 +519,91 @@ static void card_print_memory_bar(const xellm_model *m, int inner_w, int is_ligh
     if (bar_pad < 0) bar_pad = 0;
     fprintf(stdout, "\033[0m%*s \033[2m│\033[0m\n", bar_pad, "");
 
-    /* One-item-per-line legend with aligned location column and right-aligned size */
+    /* Tree-grouped legend: RAM and Disk (mmap) with box-drawing connectors */
     int max_leg = inner_w - 2;
+    const mem_bar_seg *ram_segs[9];
+    int n_ram = 0;
+    const mem_bar_seg *seg_embd = NULL, *seg_ple = NULL;
+    const mem_bar_seg *seg_moe_act = NULL, *seg_moe_cold = NULL, *seg_other = NULL;
     for (int i = 0; i < n_seg; i++) {
-        const char *loc = segs[i].is_ram ? "RAM" : "Disk (mmap)";
-        char sz[24], desc_raw[96], desc[96];
-        fmt_mem_size(segs[i].bytes, sz, sizeof sz);
-        if (ms.moe_n_expert > 0 && ms.moe_n_active > 0 &&
-            !strcmp(segs[i].label, "MoE experts · active/tok")) {
-            double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
-            snprintf(desc_raw, sizeof desc_raw, "%s (%d/%d = %.1f%%)",
-                     segs[i].label, ms.moe_n_active, ms.moe_n_expert, pct);
-        } else if (ms.moe_n_expert > 0 && ms.moe_n_active > 0 &&
-                   !strcmp(segs[i].label, "MoE experts (repacked)") && ms.mmap_moe_bytes == 0) {
-            double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
-            snprintf(desc_raw, sizeof desc_raw, "MoE experts (repacked, %d/%d = %.1f%% active/tok)",
-                     ms.moe_n_active, ms.moe_n_expert, pct);
+        if (segs[i].is_ram) {
+            ram_segs[n_ram++] = &segs[i];
         } else {
-            snprintf(desc_raw, sizeof desc_raw, "%s", segs[i].label);
+            switch (segs[i].kind) {
+            case MEM_SEG_MMAP_EMBD:     seg_embd     = &segs[i]; break;
+            case MEM_SEG_MMAP_PLE:      seg_ple      = &segs[i]; break;
+            case MEM_SEG_MMAP_MOE_ACT:  seg_moe_act  = &segs[i]; break;
+            case MEM_SEG_MMAP_MOE_COLD: seg_moe_cold = &segs[i]; break;
+            case MEM_SEG_MMAP_OTHER:    seg_other    = &segs[i]; break;
+            default: break;
+            }
         }
-        int sz_c = utf8_visible_cols(sz, (int)strlen(sz));
-        int max_desc = max_leg - (1 + 1 + 11 + 1 + 1 + sz_c);
-        if (max_desc < 4) max_desc = 4;
-        utf8_trunc_cols(desc_raw, max_desc, desc, sizeof desc);
-        int desc_c = utf8_visible_cols(desc, (int)strlen(desc));
-        int pad = max_leg - (1 + 1 + 11 + 1 + desc_c + sz_c);
-        if (pad < 1) pad = 1;
-        fputs("\033[2m│\033[0m ", stdout);
-        if (use_color)
-            fprintf(stdout, "\033[38;2;%u;%u;%um■\033[0m", segs[i].r, segs[i].g, segs[i].b);
-        else
-            fputs(segs[i].is_ram ? "█" : "░", stdout);
-        fprintf(stdout, " \033[2m%-11s\033[0m %s%*s%s \033[2m│\033[0m\n",
-                loc, desc, pad, "", sz);
+    }
+
+    if (n_ram > 0) {
+        card_print_mem_tree_row(max_leg, "", NULL, use_color, 1, "RAM", ms.ram_total_bytes);
+        for (int k = 0; k < n_ram; k++) {
+            const mem_bar_seg *s = ram_segs[k];
+            const char *pfx = (k + 1 < n_ram) ? "├─ " : "└─ ";
+            char lbl[96];
+            if (s->kind == MEM_SEG_RAM_MOE && ms.moe_n_expert > 0 &&
+                ms.moe_n_active > 0 && ms.mmap_moe_bytes == 0) {
+                double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
+                snprintf(lbl, sizeof lbl, "MoE experts (repacked, %d/%d = %.1f%% active/tok)",
+                         ms.moe_n_active, ms.moe_n_expert, pct);
+            } else {
+                snprintf(lbl, sizeof lbl, "%s", s->label);
+            }
+            card_print_mem_tree_row(max_leg, pfx, s, use_color, 0, lbl, s->bytes);
+        }
+    }
+
+    int has_moe = (seg_moe_act != NULL || seg_moe_cold != NULL);
+    int n_disk = (seg_embd != NULL) + (seg_ple != NULL) + has_moe + (seg_other != NULL);
+    if (n_disk > 0) {
+        card_print_mem_tree_row(max_leg, "", NULL, use_color, 1, "Disk (mmap)", ms.mmap_total_bytes);
+        int idx = 0;
+        if (seg_embd) {
+            idx++;
+            card_print_mem_tree_row(max_leg, idx < n_disk ? "├─ " : "└─ ",
+                                    seg_embd, use_color, 0, seg_embd->label, seg_embd->bytes);
+        }
+        if (seg_ple) {
+            idx++;
+            card_print_mem_tree_row(max_leg, idx < n_disk ? "├─ " : "└─ ",
+                                    seg_ple, use_color, 0, seg_ple->label, seg_ple->bytes);
+        }
+        if (has_moe) {
+            idx++;
+            int last_disk = (idx == n_disk);
+            const char *br = last_disk ? "└─ " : "├─ ";
+            if (seg_moe_act && seg_moe_cold) {
+                char moe_lbl[96];
+                if (ms.moe_n_expert > 0 && ms.moe_n_active > 0) {
+                    double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
+                    snprintf(moe_lbl, sizeof moe_lbl, "MoE experts (%d/%d = %.1f%% active/tok)",
+                             ms.moe_n_active, ms.moe_n_expert, pct);
+                } else {
+                    snprintf(moe_lbl, sizeof moe_lbl, "MoE experts");
+                }
+                card_print_mem_tree_row(max_leg, br, NULL, use_color, 0, moe_lbl, ms.mmap_moe_bytes);
+                card_print_mem_tree_row(max_leg, last_disk ? "   ├─ " : "│  ├─ ",
+                                        seg_moe_act, use_color, 0, "active per token", seg_moe_act->bytes);
+                card_print_mem_tree_row(max_leg, last_disk ? "   └─ " : "│  └─ ",
+                                        seg_moe_cold, use_color, 0, "cold on disk", seg_moe_cold->bytes);
+            } else if (seg_moe_act) {
+                card_print_mem_tree_row(max_leg, br, seg_moe_act, use_color, 0,
+                                        "MoE experts (active/tok)", seg_moe_act->bytes);
+            } else {
+                card_print_mem_tree_row(max_leg, br, seg_moe_cold, use_color, 0,
+                                        "MoE experts (cold on disk)", seg_moe_cold->bytes);
+            }
+        }
+        if (seg_other) {
+            idx++;
+            card_print_mem_tree_row(max_leg, "└─ ",
+                                    seg_other, use_color, 0, seg_other->label, seg_other->bytes);
+        }
     }
 }
 
