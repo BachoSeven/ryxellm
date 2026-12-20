@@ -1644,24 +1644,27 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
     single_depth = len(depths_present) == 1
     color_scale = _backend_color_scale(backends_present)
 
-    def _log_ticks(lo: float, hi: float) -> list[float]:
-        candidates = [
-            1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000,
-        ]
-        ticks = [float(v) for v in candidates if lo <= v <= hi]
-        if len(ticks) < 3:
-            alt_cands = [
-                1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200, 300, 500,
-                700, 1000, 1500, 2000, 3000, 5000, 10000,
-            ]
-            ticks = [float(v) for v in alt_cands if lo <= v <= hi]
-        return ticks
+    def _log_minor_and_major_ticks(lo: float, hi: float) -> tuple[list[float], list[int]]:
+        all_ticks: list[float] = []
+        major_ticks: list[int] = []
+        exp_lo = max(0, math.floor(math.log10(max(lo, 1.0))))
+        exp_hi = math.ceil(math.log10(max(hi, 1.0)))
+        for exp in range(exp_lo, exp_hi + 1):
+            base = 10 ** exp
+            for m in range(1, 10):
+                val = m * base
+                if lo <= val <= hi:
+                    all_ticks.append(float(val))
+                    if m in (1, 2, 5):
+                        major_ticks.append(val)
+        return all_ticks, major_ticks
 
     def _build_panel(
         m_rows: list[PpRow],
         pp_order: list[str],
         y_domain: list[float],
         y_ticks: list[float],
+        y_major_ticks: list[int],
         depth_v: int,
         end_labels: list[dict[str, str | float]],
         label_align: str,
@@ -1684,38 +1687,72 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             for r in m_rows
             if r.depth == depth_v and r.tps_median > 0.0
         ]
+        by_series_pts: dict[str, list[dict[str, str | int | float]]] = {}
+        for row in d_data:
+            by_series_pts.setdefault(str(row["series"]), []).append(row)
+        solid_data: list[dict[str, str | int | float]] = []
+        dashed_data: list[dict[str, str | int | float]] = []
+        for s_pts in by_series_pts.values():
+            s_pts.sort(key=lambda d: int(d["pp_num"]))
+            peak_idx = max(range(len(s_pts)), key=lambda i: float(s_pts[i]["tps_median"]))
+            solid_data.extend(s_pts[: peak_idx + 1])
+            if peak_idx < len(s_pts) - 1:
+                dashed_data.extend(s_pts[peak_idx:])
+
         src = alt.InlineData(values=d_data)
         x_axis = (
             alt.Axis(labelAngle=0, title="Prompt Size (tokens)" if show_x_title else None)
             if show_x_axis
             else alt.Axis(labels=False, ticks=False, title=None)
         )
+        major_js = "[" + ",".join(str(v) for v in y_major_ticks) + "]"
+        y_label_expr = f"indexof({major_js}, datum.value) >= 0 ? format(datum.value, ',.0f') : ''"
         y_axis = (
-            alt.Axis(values=y_ticks, format=",.0f", grid=True)
+            alt.Axis(values=y_ticks, grid=True, tickSize=4, labelExpr=y_label_expr)
             if show_y_axis
             else alt.Axis(values=y_ticks, labels=False, ticks=False, domain=False, grid=True)
         )
         y_title = "Prefill (pp tok/s, log)" if show_y_title else None
         y_scale = alt.Scale(type="log", domain=y_domain)
 
-        base = alt.Chart(src)
-        lines = base.mark_line(strokeWidth=2.0).encode(
-            x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
-            y=alt.Y("tps_median:Q", title=y_title, axis=y_axis, scale=y_scale),
-            color=alt.Color("series:N", scale=color_scale, legend=None),
+        layers: list[alt.Chart | alt.LayerChart] = []
+        solid_lines = (
+            alt.Chart(alt.InlineData(values=solid_data))
+            .mark_line(strokeWidth=2.0)
+            .encode(
+                x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
+                y=alt.Y("tps_median:Q", title=y_title, axis=y_axis, scale=y_scale),
+                color=alt.Color("series:N", scale=color_scale, legend=None),
+            )
         )
-        pts = base.mark_circle(size=42, opacity=0.95).encode(
-            x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
-            y=alt.Y("tps_median:Q", scale=y_scale),
-            color=alt.Color("series:N", scale=color_scale, legend=None),
-            tooltip=[
-                alt.Tooltip("series:N", title="Backend"),
-                alt.Tooltip("depth:Q", title="KV Depth"),
-                alt.Tooltip("pp_num:Q", title="PP Size"),
-                alt.Tooltip("tps_median:Q", title="PP tok/s", format=".1f"),
-            ],
+        layers.append(solid_lines)
+        if dashed_data:
+            dashed_lines = (
+                alt.Chart(alt.InlineData(values=dashed_data))
+                .mark_line(strokeWidth=1.8, strokeDash=[5, 4], opacity=0.85)
+                .encode(
+                    x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
+                    y=alt.Y("tps_median:Q", scale=y_scale),
+                    color=alt.Color("series:N", scale=color_scale, legend=None),
+                )
+            )
+            layers.append(dashed_lines)
+        pts = (
+            alt.Chart(src)
+            .mark_circle(size=42, opacity=0.95)
+            .encode(
+                x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
+                y=alt.Y("tps_median:Q", scale=y_scale),
+                color=alt.Color("series:N", scale=color_scale, legend=None),
+                tooltip=[
+                    alt.Tooltip("series:N", title="Backend"),
+                    alt.Tooltip("depth:Q", title="KV Depth"),
+                    alt.Tooltip("pp_num:Q", title="PP Size"),
+                    alt.Tooltip("tps_median:Q", title="PP tok/s", format=".1f"),
+                ],
+            )
         )
-        layers: list[alt.Chart | alt.LayerChart] = [lines, pts]
+        layers.append(pts)
         if end_labels:
             lbl_src = alt.InlineData(values=end_labels)
             layers.append(
@@ -1741,7 +1778,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
         min_y = min((r.tps_median for r in m_rows), default=1.0)
         max_y = max((r.tps_median for r in m_rows), default=10.0)
         y_domain = [max(0.5, min_y * 0.8), max_y * 1.25]
-        y_ticks = _log_ticks(y_domain[0], y_domain[1])
+        y_ticks, y_major_ticks = _log_minor_and_major_ticks(y_domain[0], y_domain[1])
         log_lo = math.log10(y_domain[0])
         log_hi = math.log10(y_domain[1])
         min_sep_log = max(0.08, (log_hi - log_lo) * 0.095)
@@ -1782,6 +1819,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                 pp_order=pp_order,
                 y_domain=y_domain,
                 y_ticks=y_ticks,
+                y_major_ticks=y_major_ticks,
                 depth_v=depth_v,
                 end_labels=end_labels_by_depth.get(depth_v, []),
                 label_align="left",
@@ -1808,6 +1846,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                     pp_order=pp_order,
                     y_domain=y_domain,
                     y_ticks=y_ticks,
+                    y_major_ticks=y_major_ticks,
                     depth_v=depth_v,
                     end_labels=end_labels_by_depth.get(depth_v, []),
                     label_align=lbl_align,

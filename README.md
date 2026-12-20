@@ -170,7 +170,7 @@ MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was fa
 
 ### Verification and benchmarking methodology
 
-Correctness is verified with `make check` across unit tests, FP32 reference models, and GPU-vs-CPU parity checks (quantization kernels, vision encoders, and `xellm logits` full-vocabulary argmax/cosine comparisons across every supported architecture). Benchmarks are run sequentially under `flock /tmp/xellm-bench.lock` with warm page caches via [`tools/bench_compare.py`](tools/bench_compare.py), measuring `pp` medians over 3 repetitions (`xellm bench` vs `llama-bench`) and continuous `tg` SSE streams (`xellm serve` vs `llama-server`) with automatic cold-cache detection and per-commit CSV caching.
+Correctness is verified with `make check` across unit tests, synthetic scalar FP32 reference layers (`tests/test_reference.c`), and GPU-vs-CPU parity checks (quantization kernels, vision encoders, and `xellm logits` full-vocabulary argmax/cosine comparisons across every supported architecture). Benchmarks are run sequentially under `flock /tmp/xellm-bench.lock` with warm page caches via [`tools/bench_compare.py`](tools/bench_compare.py), measuring `pp` medians over 3 repetitions (`xellm bench` vs `llama-bench`) and continuous `tg` SSE streams (`xellm serve` vs `llama-server`) with automatic cold-cache detection and per-commit CSV caching.
 
 To measure prompt processing and standard generation on your machine, run three repetitions and report the median.
 
