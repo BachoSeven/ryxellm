@@ -449,15 +449,15 @@ static void card_print_memory_bar(const xellm_model *m, int inner_w, int is_ligh
     int n_seg = 0;
     size_t mmap_moe_cold = ms.mmap_moe_bytes > ms.mmap_moe_active_bytes
                                ? (ms.mmap_moe_bytes - ms.mmap_moe_active_bytes) : 0;
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_TRUNK,     "Transformer layers",        ms.ram_trunk_bytes,       is_light,  59, 130, 214,  96, 165, 250, 1);
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_HEAD,      "Output projection",         ms.ram_head_bytes,        is_light, 116, 178, 236, 147, 197, 253, 1);
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_MOE,       "MoE experts (repacked)",    ms.ram_moe_bytes,         is_light,  42, 157, 143,  78, 205, 196, 1);
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_MTP,       "Speculative drafter (MTP)", ms.ram_mtp_bytes,         is_light, 139, 108, 201, 179, 146, 240, 1);
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_EMBD,     "Token embeddings",          ms.mmap_embd_bytes,       is_light, 214, 158,  62, 234, 179,  84, 0);
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_PLE,      "Per-layer embeddings",      ms.mmap_ple_bytes,        is_light, 212, 118, 106, 228, 138, 126, 0);
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_MOE_ACT,  "active per token",          ms.mmap_moe_active_bytes, is_light,  72, 168, 120,  92, 196, 142, 0);
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_MOE_COLD, "cold on disk",              mmap_moe_cold,            is_light, 203, 210, 219,  71,  78,  92, 0);
-    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_OTHER,    "Other weights",             ms.mmap_other_bytes,      is_light, 222, 226, 232,  92,  99, 112, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_TRUNK,     "Transformer layers",        ms.ram_trunk_bytes,       is_light,  37, 118, 235,  77, 158, 255, 1);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_HEAD,      "Output projection",         ms.ram_head_bytes,        is_light, 105,  95, 238, 138, 130, 252, 1);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_MOE,       "MoE experts (repacked)",    ms.ram_moe_bytes,         is_light,  14, 165, 155,  45, 212, 196, 1);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_RAM_MTP,       "Speculative drafter (MTP)", ms.ram_mtp_bytes,         is_light, 158,  72, 228, 192, 125, 252, 1);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_EMBD,     "Token embeddings",          ms.mmap_embd_bytes,       is_light, 230, 148,  20, 248, 172,  38, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_PLE,      "Per-layer embeddings",      ms.mmap_ple_bytes,        is_light, 226,  86,  82, 245, 114, 108, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_MOE_ACT,  "active per token",          ms.mmap_moe_active_bytes, is_light,  22, 178, 114,  52, 211, 148, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_MOE_COLD, "cold on disk",              mmap_moe_cold,            is_light, 162, 176, 194,  80,  92, 108, 0);
+    mem_bar_add_seg(segs, &n_seg, MEM_SEG_MMAP_OTHER,    "Other weights",             ms.mmap_other_bytes,      is_light, 194, 202, 214, 104, 114, 128, 0);
 
     int bar_w = inner_w - 2;
     if (bar_w > 128) bar_w = 128;
