@@ -2488,6 +2488,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Sliding window in events for TG trace throughput smoothing (default: 32)",
     )
     p.add_argument(
+        "--pp-per-model-plots",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Render 1 separate PP PNG per model instead of a combined multi-panel PNG (default: --no-pp-per-model-plots)",
+    )
+    p.add_argument(
         "--tg-per-model-plots",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -2884,8 +2890,15 @@ def main(argv: list[str] | None = None) -> int:
             pp_suffix = f"_d{depths_present[0]}"
         else:
             pp_suffix = ""
-        pp_chart = build_pp_chart(pp_rows_all)
-        render_chart(pp_chart, out_dir / f"{ts_prefix}_pp_compare_{snap_tag}{pp_suffix}.png")
+        if args.pp_per_model_plots:
+            for model_name in dict.fromkeys(r.model for r in pp_rows_all):
+                m_rows = [r for r in pp_rows_all if r.model == model_name]
+                safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name)
+                m_chart = build_pp_chart(m_rows)
+                render_chart(m_chart, out_dir / f"{ts_prefix}_pp_compare_{safe_model}_{snap_tag}{pp_suffix}.png")
+        else:
+            pp_chart = build_pp_chart(pp_rows_all)
+            render_chart(pp_chart, out_dir / f"{ts_prefix}_pp_compare_{snap_tag}{pp_suffix}.png")
     if tg_rows_all:
         if args.tg_per_model_plots:
             for model_name in dict.fromkeys(r.model for r in tg_rows_all):

@@ -99,21 +99,23 @@ Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics 
 
 | Model | Weights | Output tokens | PP1024 (tok/s) | Standard TG (tok/s) | With speculation (tok/s) |
 |---|---|---:|---:|---:|---:|
-| LFM3-1.7B | QAD-Q4_0 | 1,024 | [2,178.18](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | — |
-| Qwen3.5-9B | Q4_0 | 1,024 | [450.97](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| Gemma-4-12B | QAT UD-Q4_K_XL | 1,024 | [276.82](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| Bonsai-2.5-27B | PTQ1_0 | 1,024 | [155.48](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| Inkling-2 Mini | UD-Q4_K_XL | 256 | [118.53](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
-| Qwen4-35B-A3B | UD-IQ4_XS | 256 | [418.81](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
+| LFM3-1.7B | QAD-Q4_0 | 1,024 | [2,178.18](docs/bench/20261220_1720_pp_xellm_33f4b57.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | — |
+| Qwen3.5-9B | Q4_0 | 1,024 | [450.97](docs/bench/20261220_1720_pp_xellm_33f4b57.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Gemma-4-12B | QAT UD-Q4_K_XL | 1,024 | [276.82](docs/bench/20261220_1720_pp_xellm_33f4b57.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Bonsai-2.5-27B | PTQ1_0 | 1,024 | [155.48](docs/bench/20261220_1720_pp_xellm_33f4b57.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Inkling-2 Mini | UD-Q4_K_XL | 256 | [118.53](docs/bench/20261220_1720_pp_xellm_33f4b57.csv) | [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
+| Qwen4-35B-A3B | UD-IQ4_XS | 256 | [418.81](docs/bench/20261220_1720_pp_xellm_33f4b57.csv) | [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
 
 MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was faster with standard decoding than DSpark.
 
-### Generation speed over time
+### Benchmark plots
 
 <details open>
 <summary><strong>LFM3-1.7B</strong> · Standard decoding against llama.cpp Vulkan and SYCL</summary>
 
 ![LFM3 generation rates over 1,024 tokens for xellm, Vulkan and SYCL](docs/bench/20261220_1502_tg1024_compare_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+
+![LFM3 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_LFM3-1.7B_Q4_0_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 [Prompt processing across KV depths](docs/bench/20261220_1502_pp_compare_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d_depths.png)
 
@@ -124,6 +126,8 @@ MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was fa
 
 ![Qwen3.5 generation with and without MTP over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
 
+![Qwen3.5 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Qwen3.5-9B-Q4_0_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+
 </details>
 
 <details>
@@ -131,7 +135,7 @@ MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was fa
 
 ![Gemma-4 generation with and without MTP over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
 
-[Prompt processing by input length](docs/bench/20261220_1502_pp_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
+![Gemma-4 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_gemma-4-12B_QAT_UD-Q4_K_XL_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
@@ -140,7 +144,7 @@ MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was fa
 
 ![Bonsai generation with and without NextN over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_Bonsai-2.5-27B_xellm-mtp-33f4b57_xellm-33f4b57.png)
 
-[Prompt processing by input length](docs/bench/20261220_1502_pp_compare_xellm-mtp-33f4b57_xellm-33f4b57.png)
+![Bonsai prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Bonsai-2.5-27B_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
@@ -149,7 +153,7 @@ MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was fa
 
 ![Inkling-2 Mini with and without DSpark over 256 tokens](docs/bench/20261220_1502_tg256_compare_Inkling-2-Mini-UD-Q4_K_XL_xellm-dspark-33f4b57_xellm-33f4b57_llama-vulkan-dspark-15dd330d_llama-vulkan-15dd330d_llama-sycl-dspark-15dd330d_llama-sycl-15dd330d.png)
 
-[Prompt processing by input length](docs/bench/20261220_1502_pp_compare_xellm-dspark-33f4b57_xellm-33f4b57_llama-vulkan-dspark-15dd330d_llama-vulkan-15dd330d_llama-sycl-dspark-15dd330d_llama-sycl-15dd330d.png)
+![Inkling-2 Mini prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Inkling-2-Mini-UD-Q4_K_XL_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
@@ -158,11 +162,11 @@ MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was fa
 
 ![Qwen4 with and without MTP over 256 tokens](docs/bench/20261220_1502_tg256_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
-[Prompt processing by input length](docs/bench/20261220_1502_pp_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Qwen4 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Qwen4-35B-A3B-UD-IQ4_XS_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
-[All plots and CSVs](docs/bench/)
+[All plots and CSVs](docs/bench/README.md)
 
 ### Verification and benchmarking methodology
 
