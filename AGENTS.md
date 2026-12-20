@@ -12,14 +12,15 @@ Working directives, project boundaries, and experimentation rules for agents col
 
 ## 2. Intent & Merge Bars
 
-- **Clean-Room & Dependency-Minimal**: Never copy code from external reference codebases (`llama.cpp`, `xenolith`, etc.). Keep the engine standalone C11 + OpenCL C (`libc`, `libm`, `pthreads`, `libdl`, `libreadline`, `libpng`, optional `libze_loader` + `ocloc`, stdlib `python3` for build-time codegen).
+- **Clean-Room & Dependency-Minimal**: Never copy code from external reference codebases (`llama.cpp`, `xenolith`, etc.). Keep the engine standalone C11 + OpenCL C (`libc`, `libm`, `pthreads`, `libdl`, `libreadline`, `libpng`, optional `libze_loader` + `ocloc`, optional `libssl` / `libcrypto` for Hub downloads, stdlib `python3` for build-time codegen).
+- **Keep `README.md` Up to Date**: Before merging to `main` or finishing any user-facing change (CLI commands or flags, supported models or quants, interactive UI features, build requirements, or verified benchmarks), review `README.md` and update it in the same branch so user-facing documentation never drifts behind `main`.
 - **Exactness First**: Defaults preserve numerical parity with reference FP32 / `llama.cpp`; lossy or unproven speedups stay opt-in. Validate new or refactored kernels against exact references (`test_quant`, `test_vision`, `test_qwen4`, or `xellm logits`) before benchmarking or merging.
 - **No Unmeasured Regressions**: A change that improves correctness, speed, or simplicity without hurting the others lands cleanly; any trade-off needs numbers and a Decisions Log entry in `RESEARCH.md`.
 - **Docs for a Fresh Reader**: Define terms on first use, state decisions as project rules, and never quote conversation history.
 
 ## 3. Git & Branching Workflow
 
-- **Separate Feature Branches**: Develop features, refactors, and performance experiments on dedicated branches. Merge into `main` only after `make check`, `make GPU=0 bin/xellm`, and relevant benchmarks pass.
+- **Separate Feature Branches**: Develop features, refactors, and performance experiments on dedicated branches. Merge into `main` only after `make check`, `make GPU=0 bin/xellm` (and `make HF=0 bin/xellm` when touching `src/hf/` or `Makefile`), relevant benchmarks, and a `README.md` review for user-facing changes pass.
 - **Automatic Milestone Commits**: Commit cleanly at completed milestones with concise, descriptive messages. Leave no uncommitted changes in the working tree.
 
 ## 4. Code Style & Engineering Principles

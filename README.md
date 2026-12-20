@@ -64,7 +64,7 @@ Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories
 
 ### Working in the terminal
 
-Chat streams Markdown, supports collapsible reasoning, and reuses prompt prefixes across sessions. Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave.
+Chat shows a RAM vs. disk-mmap weight breakdown on load, streams Markdown, supports collapsible reasoning, and reuses prompt prefixes across sessions. Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave.
 
 ```sh
 xellm chat "$MODEL" --tools read
@@ -75,7 +75,7 @@ Read tools let the model search the workspace and inspect files. With write tool
 
 ### Images and scanned pages
 
-For LFM3-VL, download the matching image projector alongside the text weights. In chat, use `/image photo.jpg` or `/image clipboard`, then ask a question.
+For vision models such as LFM3-VL or Qwen3.5, download the matching image projector alongside the text weights. In chat, use `/image photo.jpg` or `/image clipboard`, then ask a question.
 
 ```sh
 xellm chat "$MODEL" --with-vision
