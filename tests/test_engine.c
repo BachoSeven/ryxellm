@@ -878,6 +878,15 @@ int main(void) {
     test_model_open_progress();
     test_gpu_layer_cb();
     test_tq4_engine();
+    {
+        xellm_model_mem_stats ms;
+        xellm_model_mem_breakdown(&M, &ms);
+        CHECK(ms.ram_trunk_bytes > 0);
+        CHECK(ms.mmap_embd_bytes > 0);
+        CHECK(ms.ram_total_bytes == ms.ram_trunk_bytes + ms.ram_head_bytes + ms.ram_moe_bytes + ms.ram_mtp_bytes);
+        CHECK(ms.mmap_total_bytes == ms.mmap_embd_bytes + ms.mmap_ple_bytes + ms.mmap_moe_bytes + ms.mmap_other_bytes);
+        CHECK(ms.moe_n_expert == 0);
+    }
     xellm_model_close(&M); remove(PATH);
     test_inkling2(0);
     test_inkling2(1);

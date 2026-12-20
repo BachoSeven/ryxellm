@@ -330,6 +330,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
                         quant_dequant_row(gate->type, (const uint8_t *)gate->data + (size_t)r * row_b,
                                           data + (size_t)r * E, E);
                     m->gdn_gate_buf[l][k] = data;
+                    m->gdn_gate_bytes += (size_t)E * (size_t)Hv * sizeof(float);
                     *gate_weights[k] = data;
                 } else {
                     *gate_weights[k] = gate->data;
@@ -480,6 +481,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
             xellm_model_close(m); ERR("out of memory transposing conv weights");
         }
         m->conv_buf = cb;
+        m->conv_bytes = conv_floats * sizeof(float);
         float *cur_cb = cb;
         for (int l = 0; l < m->cfg.n_layer; l++) {
             if (m->cfg.kind[l] != L_CONV && m->cfg.kind[l] != L_GDN) continue;
@@ -536,6 +538,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
                 size_t n_el = (size_t)pc_t->ne[0] * (size_t)pc_t->ne[1];
                 m->ple_conv_buf = malloc(n_el * sizeof(float));
                 if (!m->ple_conv_buf) { xellm_model_close(m); ERR("out of memory loading ple_conv1d"); }
+                m->ple_conv_bytes = n_el * sizeof(float);
                 if (pc_t->type == GT_F16) {
                     const uint16_t *src = (const uint16_t *)pc_t->data;
                     for (size_t i = 0; i < n_el; i++) m->ple_conv_buf[i] = lf_f16_to_f32(src[i]);
@@ -574,6 +577,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
         m->repack_slab_gpu[n_slabs] = is_gpu;
         m->n_repack_slabs = n_slabs + 1;
         m->repack_bytes += alloc_b;
+        m->output_repack_bytes = alloc_b;
         if (!is_gpu) m->repack_is_gpu = 0;
     }
 
@@ -875,6 +879,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
         float *vb = (float *)xellm_gpu_alloc_host(n_floats * sizeof(float), 4096, &m->vec_is_gpu);
         if (vb) {
             m->vec_buf = vb;
+            m->vec_bytes = n_floats * sizeof(float);
             float *cur = vb;
             #define COPY_VEC(ptr, len) do { \
                 if (ptr) { \
@@ -1009,6 +1014,54 @@ size_t xellm_model_weight_bytes(const xellm_model *m) {
     size_t s = 0;
     for (uint64_t i = 0; i < m->gguf.n_tensors; i++) s += m->gguf.tensors[i].nbytes;
     return s;
+}
+
+static void mem_accum_qexps(const qexps *qe, size_t *total, size_t *mmap_bytes) {
+    if (!qe->w || qe->n_exp <= 0 || qe->expert_bytes == 0) return;
+    size_t raw = (size_t)qe->n_exp * qe->expert_bytes;
+    *total += raw;
+    if (!qe->rp_qs) *mmap_bytes += raw;
+}
+
+void xellm_model_mem_breakdown(const xellm_model *m, xellm_model_mem_stats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!m) return;
+
+    out->gguf_weight_bytes = xellm_model_weight_bytes(m);
+    size_t head_rp = m->output_repack_bytes <= m->repack_bytes ? m->output_repack_bytes : 0;
+    out->ram_head_bytes = head_rp;
+    out->ram_trunk_bytes = (m->repack_bytes - head_rp) + m->fp16_b_bytes +
+                           m->vec_bytes + m->conv_bytes + m->gdn_gate_bytes + m->ple_conv_bytes;
+    out->ram_moe_bytes = m->exp_rp_bytes;
+    out->ram_mtp_bytes = m->mtp.repack_bytes;
+
+    const gguf_tensor *emb_t = gguf_find_tensor(&m->gguf, "token_embd.weight");
+    if (emb_t) out->mmap_embd_bytes = emb_t->nbytes;
+    const gguf_tensor *ple_t = gguf_find_tensor(&m->gguf, "per_layer_token_embd.weight");
+    if (ple_t) out->mmap_ple_bytes = ple_t->nbytes;
+    const gguf_tensor *out_t = gguf_find_tensor(&m->gguf, "output.weight");
+    if (out_t && !m->output_qm.qs) out->mmap_other_bytes += out_t->nbytes;
+
+    int n_phys = m->cfg.n_phys_layer > 0 ? m->cfg.n_phys_layer : m->cfg.n_layer;
+    for (int l = 0; l < n_phys; l++) {
+        const xellm_layer *y = &m->layer[l];
+        mem_accum_qexps(&y->ffn_gate_up_exps, &out->moe_total_bytes, &out->mmap_moe_bytes);
+        mem_accum_qexps(&y->ffn_gate_exps,    &out->moe_total_bytes, &out->mmap_moe_bytes);
+        mem_accum_qexps(&y->ffn_up_exps,      &out->moe_total_bytes, &out->mmap_moe_bytes);
+        mem_accum_qexps(&y->ffn_down_exps,    &out->moe_total_bytes, &out->mmap_moe_bytes);
+    }
+    if (m->cfg.n_expert > 0 && m->cfg.n_expert_used > 0) {
+        out->moe_n_expert = m->cfg.n_expert;
+        out->moe_n_active = m->cfg.n_expert_used;
+        out->moe_active_bytes = (size_t)(((unsigned __int128)out->moe_total_bytes * (unsigned)m->cfg.n_expert_used) / (unsigned)m->cfg.n_expert);
+        out->mmap_moe_active_bytes = (size_t)(((unsigned __int128)out->mmap_moe_bytes * (unsigned)m->cfg.n_expert_used) / (unsigned)m->cfg.n_expert);
+    }
+
+    out->ram_total_bytes = out->ram_trunk_bytes + out->ram_head_bytes +
+                           out->ram_moe_bytes + out->ram_mtp_bytes;
+    out->mmap_total_bytes = out->mmap_embd_bytes + out->mmap_ple_bytes +
+                            out->mmap_moe_bytes + out->mmap_other_bytes;
 }
 
 void xellm_model_describe(const xellm_model *m, FILE *out) {

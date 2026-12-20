@@ -239,6 +239,17 @@ static void test_shared_expert_fusion(void) {
     CHECK_MSG(synth_write_qwen4exp(path, 98, 2048, err, sizeof err) == 0, "%s", err);
     xellm_model m;
     CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    {
+        xellm_model_mem_stats ms;
+        xellm_model_mem_breakdown(&m, &ms);
+        CHECK(ms.mmap_ple_bytes > 0);
+        CHECK(ms.mmap_moe_bytes > 0);
+        CHECK(ms.moe_n_expert > 0);
+        CHECK(ms.moe_n_active > 0);
+        CHECK(ms.mmap_moe_active_bytes > 0 && ms.mmap_moe_active_bytes < ms.mmap_moe_bytes);
+        CHECK(ms.ram_total_bytes == ms.ram_trunk_bytes + ms.ram_head_bytes + ms.ram_moe_bytes + ms.ram_mtp_bytes);
+        CHECK(ms.mmap_total_bytes == ms.mmap_embd_bytes + ms.mmap_ple_bytes + ms.mmap_moe_bytes + ms.mmap_other_bytes);
+    }
     xellm_engine *e = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e);
     xellm_engine_set_gpu(e, 0);
@@ -589,6 +600,17 @@ static void test_qwen4_ckpt_ple_conv(void) {
 
     xellm_model m;
     CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    {
+        xellm_model_mem_stats ms;
+        xellm_model_mem_breakdown(&m, &ms);
+        CHECK(ms.mmap_ple_bytes > 0);
+        CHECK(ms.mmap_moe_bytes > 0);
+        CHECK(ms.moe_n_expert > 0);
+        CHECK(ms.moe_n_active > 0);
+        CHECK(ms.mmap_moe_active_bytes > 0 && ms.mmap_moe_active_bytes < ms.mmap_moe_bytes);
+        CHECK(ms.ram_total_bytes == ms.ram_trunk_bytes + ms.ram_head_bytes + ms.ram_moe_bytes + ms.ram_mtp_bytes);
+        CHECK(ms.mmap_total_bytes == ms.mmap_embd_bytes + ms.mmap_ple_bytes + ms.mmap_moe_bytes + ms.mmap_other_bytes);
+    }
     xellm_engine *e = xellm_engine_new(&m, 2, 16, 0);
     CHECK(e != NULL);
     xellm_engine_set_gpu(e, 0);

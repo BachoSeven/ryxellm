@@ -348,6 +348,178 @@ static void card_print_row(int inner_w, const char *k1, const char *v1, const ch
             k1, fv1, pad1, "", k2, fv2, pad2, "");
 }
 
+typedef struct {
+    const char *label;
+    size_t bytes;
+    uint8_t r, g, b;
+    uint8_t is_ram;
+} mem_bar_seg;
+
+static void fmt_mem_size(size_t bytes, char *buf, size_t cap) {
+    if (bytes < 1024u * 1024u) {
+        double kib = (double)bytes / 1024.0;
+        snprintf(buf, cap, kib < 1.0 && bytes > 0 ? "<1 KiB" : "%.0f KiB", kib);
+    } else if (bytes < 1024u * 1024u * 1024u) {
+        double mib = (double)bytes / (1024.0 * 1024.0);
+        snprintf(buf, cap, mib >= 100.0 ? "%.0f MiB" : "%.1f MiB", mib);
+    } else {
+        double gib = (double)bytes / (1024.0 * 1024.0 * 1024.0);
+        snprintf(buf, cap, gib >= 10.0 ? "%.1f GiB" : "%.2f GiB", gib);
+    }
+}
+
+static void mem_bar_add_seg(mem_bar_seg *segs, int *n_seg, const char *label, size_t bytes,
+                            int is_light, uint8_t lr, uint8_t lg, uint8_t lb,
+                            uint8_t dr, uint8_t dg, uint8_t db, uint8_t is_ram) {
+    if (bytes == 0 || *n_seg >= 9) return;
+    mem_bar_seg *s = &segs[(*n_seg)++];
+    s->label = label;
+    s->bytes = bytes;
+    s->r = is_light ? lr : dr;
+    s->g = is_light ? lg : dg;
+    s->b = is_light ? lb : db;
+    s->is_ram = is_ram;
+}
+
+static void card_print_memory_bar(const xellm_model *m, int inner_w, int is_light) {
+    xellm_model_mem_stats ms;
+    xellm_model_mem_breakdown(m, &ms);
+    size_t tot = ms.ram_total_bytes + ms.mmap_total_bytes;
+    if (tot == 0 || inner_w < 12) return;
+
+    fputs("\033[2m├", stdout);
+    for (int i = 0; i < inner_w; i++) fputs("─", stdout);
+    fputs("┤\033[0m\n", stdout);
+
+    char ram_s[24], mmap_s[24], tot_s[24], left[96], right[48];
+    fmt_mem_size(ms.ram_total_bytes, ram_s, sizeof ram_s);
+    fmt_mem_size(ms.mmap_total_bytes, mmap_s, sizeof mmap_s);
+    fmt_mem_size(tot, tot_s, sizeof tot_s);
+    snprintf(left, sizeof left, "RAM %s · mmap %s", ram_s, mmap_s);
+    snprintf(right, sizeof right, "total %s", tot_s);
+    int left_c = utf8_visible_cols(left, (int)strlen(left));
+    int right_c = utf8_visible_cols(right, (int)strlen(right));
+    int gap = inner_w - 2 - 9 - left_c - right_c;
+    if (gap < 1) gap = 1;
+    fprintf(stdout, "\033[2m│\033[0m \033[2m%-8s\033[0m %s%*s\033[2m%s\033[0m \033[2m│\033[0m\n",
+            "Memory", left, gap, "", right);
+
+    mem_bar_seg segs[9];
+    int n_seg = 0;
+    size_t mmap_moe_cold = ms.mmap_moe_bytes > ms.mmap_moe_active_bytes
+                               ? (ms.mmap_moe_bytes - ms.mmap_moe_active_bytes) : 0;
+    mem_bar_add_seg(segs, &n_seg, "RAM trunk",       ms.ram_trunk_bytes,       is_light,  46, 125, 232,  88, 166, 255, 1);
+    mem_bar_add_seg(segs, &n_seg, "RAM head",        ms.ram_head_bytes,        is_light,  99, 102, 241, 129, 140, 248, 1);
+    mem_bar_add_seg(segs, &n_seg, "RAM MoE",         ms.ram_moe_bytes,         is_light,  13, 148, 136,  45, 212, 191, 1);
+    mem_bar_add_seg(segs, &n_seg, "RAM MTP",         ms.ram_mtp_bytes,         is_light, 147,  51, 234, 192, 132, 252, 1);
+    mem_bar_add_seg(segs, &n_seg, "mmap embd",       ms.mmap_embd_bytes,       is_light, 217, 119,   6, 245, 158,  11, 0);
+    mem_bar_add_seg(segs, &n_seg, "mmap PLE",        ms.mmap_ple_bytes,        is_light, 234,  88,  12, 251, 146,  60, 0);
+    mem_bar_add_seg(segs, &n_seg, "mmap MoE active", ms.mmap_moe_active_bytes, is_light,  16, 185, 129,  52, 211, 153, 0);
+    mem_bar_add_seg(segs, &n_seg, "mmap MoE cold",   mmap_moe_cold,            is_light, 148, 163, 184,  75,  85,  99, 0);
+    mem_bar_add_seg(segs, &n_seg, "mmap other",      ms.mmap_other_bytes,      is_light, 180, 180, 185, 100, 105, 115, 0);
+
+    int bar_w = inner_w - 2;
+    if (bar_w > 128) bar_w = 128;
+    int total_eighths = bar_w * 8;
+    int eighths[9] = {0};
+    int sum_e = 0, largest = 0;
+    for (int i = 0; i < n_seg; i++) {
+        int e = (int)((double)segs[i].bytes * (double)total_eighths / (double)tot + 0.5);
+        if (e < 2) e = 2; /* >= 1/4 cell so tiny slices stay visible */
+        eighths[i] = e;
+        sum_e += e;
+        if (segs[i].bytes > segs[largest].bytes) largest = i;
+    }
+    while (sum_e > total_eighths) {
+        int best = -1;
+        for (int i = 0; i < n_seg; i++) {
+            if (eighths[i] > 2 && (best < 0 || eighths[i] > eighths[best])) best = i;
+        }
+        if (best < 0) {
+            for (int i = 0; i < n_seg; i++) {
+                if (eighths[i] > 1 && (best < 0 || eighths[i] > eighths[best])) best = i;
+            }
+        }
+        if (best < 0) break;
+        eighths[best]--;
+        sum_e--;
+    }
+    if (sum_e < total_eighths) eighths[largest] += (total_eighths - sum_e);
+
+    uint8_t owner[128 * 8];
+    int pos = 0;
+    for (int i = 0; i < n_seg; i++) {
+        for (int k = 0; k < eighths[i] && pos < total_eighths; k++)
+            owner[pos++] = (uint8_t)i;
+    }
+    while (pos < total_eighths) owner[pos++] = (uint8_t)(n_seg - 1);
+
+    static const char *const EIGHTHS[8] = { "", "▏", "▎", "▍", "▌", "▋", "▊", "▉" };
+    int use_color = (getenv("NO_COLOR") == NULL);
+    fputs("\033[2m│\033[0m ", stdout);
+    for (int c = 0; c < bar_w; c++) {
+        int ls = owner[c * 8];
+        int k = 1;
+        while (k < 8 && owner[c * 8 + k] == ls) k++;
+        if (!use_color) {
+            fputs(segs[ls].is_ram ? "█" : "░", stdout);
+        } else if (k == 8) {
+            fprintf(stdout, "\033[0;38;2;%u;%u;%um█", segs[ls].r, segs[ls].g, segs[ls].b);
+        } else {
+            int rs = owner[c * 8 + 7];
+            if (rs == ls) rs = owner[c * 8 + k];
+            fprintf(stdout, "\033[38;2;%u;%u;%u;48;2;%u;%u;%um%s",
+                    segs[ls].r, segs[ls].g, segs[ls].b,
+                    segs[rs].r, segs[rs].g, segs[rs].b,
+                    EIGHTHS[k]);
+        }
+    }
+    int bar_pad = inner_w - 2 - bar_w;
+    if (bar_pad < 0) bar_pad = 0;
+    fprintf(stdout, "\033[0m%*s \033[2m│\033[0m\n", bar_pad, "");
+
+    /* Wrapped multi-line legend */
+    int max_leg = inner_w - 2;
+    int col = 0;
+    for (int i = 0; i < n_seg; i++) {
+        char sz[24], text[96];
+        fmt_mem_size(segs[i].bytes, sz, sizeof sz);
+        if (ms.moe_n_expert > 0 && ms.moe_n_active > 0 && !strcmp(segs[i].label, "mmap MoE active")) {
+            double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
+            snprintf(text, sizeof text, "%s %s (%d/%d = %.1f%%/tok)",
+                     segs[i].label, sz, ms.moe_n_active, ms.moe_n_expert, pct);
+        } else if (ms.moe_n_expert > 0 && ms.moe_n_active > 0 && !strcmp(segs[i].label, "RAM MoE") &&
+                   ms.mmap_moe_bytes == 0) {
+            char act_s[24];
+            fmt_mem_size(ms.moe_active_bytes, act_s, sizeof act_s);
+            double pct = 100.0 * (double)ms.moe_n_active / (double)ms.moe_n_expert;
+            snprintf(text, sizeof text, "%s %s (%d/%d = %.1f%%, %s/tok)",
+                     segs[i].label, sz, ms.moe_n_active, ms.moe_n_expert, pct, act_s);
+        } else {
+            snprintf(text, sizeof text, "%s %s", segs[i].label, sz);
+        }
+        int item_w = 2 + utf8_visible_cols(text, (int)strlen(text)); /* "■ " + text */
+        int sep_w = (col > 0) ? 2 : 0;
+        if (col > 0 && col + sep_w + item_w > max_leg) {
+            fprintf(stdout, "%*s \033[2m│\033[0m\n", max_leg - col, "");
+            col = 0;
+            sep_w = 0;
+        }
+        if (col == 0) fputs("\033[2m│\033[0m ", stdout);
+        else fputs("  ", stdout);
+        if (use_color)
+            fprintf(stdout, "\033[38;2;%u;%u;%um■\033[0m %s", segs[i].r, segs[i].g, segs[i].b, text);
+        else
+            fprintf(stdout, "%s %s", segs[i].is_ram ? "█" : "░", text);
+        col += sep_w + item_w;
+    }
+    if (col > 0) {
+        int pad = max_leg - col;
+        if (pad < 0) pad = 0;
+        fprintf(stdout, "%*s \033[2m│\033[0m\n", pad, "");
+    }
+}
+
 void chat_print_startup_card(const xellm_model *m, const xellm_engine *e, const chat_renderer *r,
                              const char *model_path, int ctx, float temp, float topp,
                              int topk, float repeat_penalty, int cols) {
@@ -434,6 +606,7 @@ void chat_print_startup_card(const xellm_model *m, const xellm_engine *e, const 
     card_print_row(inner_w, "Session", sess_buf, "Display", disp_buf);
     const char *spec_lbl = (r->dspark || (r->has_dspark_avail && !r->has_mtp_avail)) ? "DSpark" : "MTP";
     card_print_row(inner_w, spec_lbl, mtp_buf, "N-gram", ngram_buf);
+    card_print_memory_bar(m, inner_w, r->is_light);
 
     fputs("\033[2m╰", stdout);
     for (int i = 0; i < inner_w; i++) fputs("─", stdout);

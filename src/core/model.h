@@ -183,6 +183,7 @@ typedef struct {
     int repack_slab_gpu[18];
     int n_repack_slabs;
     size_t repack_bytes;
+    size_t output_repack_bytes;
     int repack_is_gpu;
     void *exp_rp_slabs[32];
     int exp_rp_slab_gpu[32];
@@ -194,9 +195,13 @@ typedef struct {
     size_t fp16_b_bytes;
     int fp16_b_is_gpu;
     float *conv_buf;
+    size_t conv_bytes;
     int conv_is_gpu;
     float *vec_buf;
+    size_t vec_bytes;
     float *gdn_gate_buf[XELLM_MAX_LAYERS][2];
+    size_t gdn_gate_bytes;
+    size_t ple_conv_bytes;
     int vec_is_gpu;
     const int8_t *embd_had_sign;
     int had_block;
@@ -225,6 +230,26 @@ int  xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t ca
 int  xellm_model_load_mtp(xellm_model *m, const char *mtp_path, char *err, size_t cap);
 void xellm_model_close(xellm_model *m);
 void xellm_model_describe(const xellm_model *m, FILE *out);
+typedef struct xellm_model_mem_stats {
+    size_t ram_trunk_bytes;       /* repacked trunk layers + fp16_b + vec/conv/gdn_gate/ple_conv */
+    size_t ram_head_bytes;        /* repacked output head (output_qm + hc_head) */
+    size_t ram_moe_bytes;         /* repacked MoE expert slabs (exp_rp_bytes) */
+    size_t ram_mtp_bytes;         /* repacked MTP weights (mtp.repack_bytes) */
+    size_t mmap_embd_bytes;       /* token_embd.weight kept mmap'd on disk */
+    size_t mmap_ple_bytes;        /* per_layer_token_embd.weight kept mmap'd on disk */
+    size_t mmap_moe_bytes;        /* un-repacked MoE experts kept mmap'd on disk */
+    size_t mmap_other_bytes;      /* other un-repacked mmap'd tensors (e.g. untied un-repacked head) */
+    size_t moe_total_bytes;       /* total MoE expert bytes (repacked + mmap) */
+    size_t moe_active_bytes;      /* per-token active MoE expert bytes (moe_total * n_active / n_exp) */
+    size_t mmap_moe_active_bytes; /* per-token active slice of mmap_moe_bytes */
+    int    moe_n_expert;          /* cfg.n_expert (0 for dense models) */
+    int    moe_n_active;          /* cfg.n_expert_used (0 for dense models) */
+    size_t ram_total_bytes;       /* sum of ram_* */
+    size_t mmap_total_bytes;      /* sum of mmap_* */
+    size_t gguf_weight_bytes;     /* raw GGUF tensor bytes on disk */
+} xellm_model_mem_stats;
+
+void xellm_model_mem_breakdown(const xellm_model *m, xellm_model_mem_stats *out);
 size_t xellm_model_weight_bytes(const xellm_model *m);
 size_t xellm_mem_available_bytes(void);
 
