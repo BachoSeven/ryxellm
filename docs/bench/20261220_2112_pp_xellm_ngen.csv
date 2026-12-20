@@ -53,3 +53,9 @@ xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,2,0,
 xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,4,0,3,50.84,0.0
 xellm,33f4b57,gemma-4-12B QAT UD-Q4_K_XL,gemma-4-12B-it-qat-UD-Q4_K_XL.gguf,8,0,3,66.9,0.0
 xellm,33f4b57,Inkling-2-Mini-UD-Q4_K_XL,Inkling-2-Mini-UD-Q4_K_XL.gguf,2,0,3,14.07,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,2,0,3,22.93,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,4,0,3,38.22,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,8,0,3,45.07,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,16,0,3,47.60,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,32,0,3,80.87,0.0
+xellm,ngen,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,64,0,3,118.64,0.0
