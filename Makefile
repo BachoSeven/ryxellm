@@ -71,6 +71,29 @@ build/gpu_spv.h: build/gpu_base.spv build/gpu_xmx.spv
 
 GPU_DEPS = build/gpu_spv.h
 GPU_FLAGS = -DXELLM_HAVE_GPU
+NGEN ?= auto
+NGEN_DIR ?= /tmp/onednn_ngen/third_party/ngen
+HAVE_NGEN := $(shell test -f $(NGEN_DIR)/ngen.hpp && command -v g++ >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(NGEN),1)
+  USE_NGEN := 1
+else ifeq ($(NGEN),auto)
+  USE_NGEN := $(HAVE_NGEN)
+else
+  USE_NGEN := 0
+endif
+ifeq ($(USE_NGEN),1)
+build/gen/ngen_q4_0.elf build/gen/ngen_q4_1.elf &: tools/gen_ngen_q4_1.cpp
+	@mkdir -p build/gen
+	g++ -O2 -std=c++17 -fno-operator-names -I$(NGEN_DIR) $< -o build/gen/gen_ngen_q4_1
+	./build/gen/gen_ngen_q4_1 q4_0 build/gen/ngen_q4_0.elf
+	./build/gen/gen_ngen_q4_1 q4_1 build/gen/ngen_q4_1.elf
+
+build/ngen_q4_1_elf.h: build/gen/ngen_q4_0.elf build/gen/ngen_q4_1.elf
+	python3 -c 'import sys; out=open(sys.argv[3],"w"); [out.write("static const unsigned char " + n + "[] = {" + ",".join(str(b) for b in open(p,"rb").read()) + "};\n") for n,p in [("xellm_ngen_q4_0_elf",sys.argv[1]),("xellm_ngen_q4_1_elf",sys.argv[2])]]' build/gen/ngen_q4_0.elf build/gen/ngen_q4_1.elf $@
+
+GPU_DEPS += build/ngen_q4_1_elf.h
+GPU_FLAGS += -DXELLM_HAVE_NGEN
+endif
 else
 GPU_DEPS = $(GEN_GPU_STUBS)
 endif

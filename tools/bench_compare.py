@@ -1692,12 +1692,21 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             by_series_pts.setdefault(str(row["series"]), []).append(row)
         solid_data: list[dict[str, str | int | float]] = []
         dashed_data: list[dict[str, str | int | float]] = []
-        for s_pts in by_series_pts.values():
+        for s_label, s_pts in by_series_pts.items():
             s_pts.sort(key=lambda d: int(d["pp_num"]))
+            is_xellm = s_label.lower().startswith("xellm")
+            if not is_xellm:
+                solid_data.extend(s_pts)
+                continue
             peak_idx = max(range(len(s_pts)), key=lambda i: float(s_pts[i]["tps_median"]))
-            solid_data.extend(s_pts[: peak_idx + 1])
             if peak_idx < len(s_pts) - 1:
+                peak_val = float(s_pts[peak_idx]["tps_median"])
+                solid_data.extend(s_pts[: peak_idx + 1])
+                for pt in s_pts[peak_idx + 1 :]:
+                    solid_data.append({**pt, "tps_median": peak_val})
                 dashed_data.extend(s_pts[peak_idx:])
+            else:
+                solid_data.extend(s_pts)
 
         src = alt.InlineData(values=d_data)
         x_axis = (

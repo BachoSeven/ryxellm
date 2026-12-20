@@ -326,8 +326,9 @@ def f16_load_q4_1(n_rows: int) -> str:
     for i in range(n_rows):
         lines.extend([
             f"                    uint4 pk{i} = intel_sub_group_block_read4(wp{i} + (size_t)b * 32);",
-            f"                    float ws{i} = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dp{i} + (size_t)b * 16)));",
-            f"                    float wm{i} = (float)as_half(intel_sub_group_block_read_us((__global const ushort *)(dp{i} + (size_t)b * 16 + 8)));",
+            f"                    ushort2 dsm{i} = intel_sub_group_block_read_us2((__global const ushort *)(dp{i} + (size_t)b * 16));",
+            f"                    float ws{i} = (float)as_half(dsm{i}.x);",
+            f"                    float wm{i} = (float)as_half(dsm{i}.y);",
             f"                    int8 bf{i}_lo = unpack_u8x16_to_f16_b(pk{i} & 0x0f0f0f0fu);",
             f"                    int8 bf{i}_hi = unpack_u8x16_to_f16_b((pk{i} >> 4) & 0x0f0f0f0fu);",
         ])
