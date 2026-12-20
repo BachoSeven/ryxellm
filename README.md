@@ -238,7 +238,7 @@ The last column lists drafters available in addition to n-gram lookup. Gemma-4 u
 
 | Family | Image input | Additional drafter |
 |---|---|---|
-| LiquidAI LFM2 / LFM3 | LFM3-VL with matching projector | — |
+| LiquidAI LFM2 / LFM3 | LFM3-VL and LFM3-Omni with matching projector | — |
 | Qwen3.5 dense, up to 64 layers | With a compatible vision projector | MTP (embedded NextN, when available) |
 | LightOnOCR-3-4B | Page images | — |
 | Ternary Bonsai 2.5 27B | — | MTP (embedded NextN) |
