@@ -596,12 +596,25 @@ def gen_act_f16() -> list[str]:
                 "    int nb, int ld_a, int n_tok\n"
             )
             early_ret = ""
-            task_setup = "    SELECT_TASK((int)get_group_id(0));\n" + ("    (void)wd;\n" if qkey == "bf16" else "")
-            tile_setup = (
-                f"    const int g0    = (local_wg * {nsg} + sg_id) * 2;\n"
-                f"    const int tb    = (int)get_group_id(1) * {nt};\n"
-                f"    const int nbt   = n_tok - tb < {nt} ? n_tok - tb : {nt};\n"
-            )
+            if nt == 64:
+                task_setup = (
+                    "    int _sw_r, _sw_t;\n"
+                    "    ADAPTIVE_SWIZZLE_WG_R_T(_sw_r, _sw_t, nb);\n"
+                    "    SELECT_TASK(_sw_r);\n"
+                    + ("    (void)wd;\n" if qkey == "bf16" else "")
+                )
+                tile_setup = (
+                    f"    const int g0    = (local_wg * {nsg} + sg_id) * 2;\n"
+                    f"    const int tb    = _sw_t * {nt};\n"
+                    f"    const int nbt   = n_tok - tb < {nt} ? n_tok - tb : {nt};\n"
+                )
+            else:
+                task_setup = "    SELECT_TASK((int)get_group_id(0));\n" + ("    (void)wd;\n" if qkey == "bf16" else "")
+                tile_setup = (
+                    f"    const int g0    = (local_wg * {nsg} + sg_id) * 2;\n"
+                    f"    const int tb    = (int)get_group_id(1) * {nt};\n"
+                    f"    const int nbt   = n_tok - tb < {nt} ? n_tok - tb : {nt};\n"
+                )
 
         if q["kb_loop"] == "q5_k":
             outer_begin = (
@@ -921,6 +934,26 @@ GEMM_SHARED_MACROS = """
     } else { \
         wg_t = _raw_t; \
         wg_r = _raw_r; \
+    }
+
+/* Same 2D L2 swizzle for ACT_F16 kernels where axis 0 = row WG, axis 1 = token WG. */
+#define ADAPTIVE_SWIZZLE_WG_R_T(wg_r, wg_t, nb_val) \
+    const int _raw_r  = (int)get_group_id(0); \
+    const int _raw_t  = (int)get_group_id(1); \
+    const int _n_wg_t = (int)get_num_groups(1); \
+    if (_n_wg_t >= 4) { \
+        const int _G         = ((nb_val) > 320) ? 4 : 8; \
+        const int _n_wg_r    = (int)get_num_groups(0); \
+        const int _lin       = _raw_t * _n_wg_r + _raw_r; \
+        const int _t_blk     = _lin / (_G * _n_wg_r); \
+        const int _rem       = _lin % (_G * _n_wg_r); \
+        const int _t_base_wg = _t_blk * _G; \
+        const int _g_cur     = (_t_base_wg + _G <= _n_wg_t) ? _G : (_n_wg_t - _t_base_wg); \
+        wg_r = _rem / _g_cur; \
+        wg_t = _t_base_wg + (_rem % _g_cur); \
+    } else { \
+        wg_r = _raw_r; \
+        wg_t = _raw_t; \
     }
 
 

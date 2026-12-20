@@ -95,72 +95,78 @@ uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir 
 
 ## Benchmarks
 
-The table shows how quickly each model generated text. **Standard** uses one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once.
+Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics (`xellm` `33f4b57` vs `llama.cpp` `15dd330d` Vulkan and SYCL). **Standard** decodes one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once. Each speed links to its recorded CSV.
 
-These **historical runs** use the former project name, `lfmolith`. Each speed links to the recorded data. The models, output lengths and revisions differ across rows. Updated comparisons on the Core Ultra 7 255H and Arc 140T are pending.
+| Model | Weights | Output tokens | PP1024 (tok/s) | Standard TG (tok/s) | With speculation (tok/s) |
+|---|---|---:|---:|---:|---:|
+| LFM3-1.7B | QAD-Q4_0 | 1,024 | [2,178.18](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | — |
+| Qwen3.5-9B | Q4_0 | 1,024 | [450.97](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Gemma-4-12B | QAT UD-Q4_K_XL | 1,024 | [276.82](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Bonsai-2.5-27B | PTQ1_0 | 1,024 | [155.48](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Inkling-2 Mini | UD-Q4_K_XL | 256 | [118.53](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
+| Qwen4-35B-A3B | UD-IQ4_XS | 256 | [418.81](docs/bench/20261220_1502_pp_xellm_33f4b57.csv) | [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
 
-| Model | Weights | Output tokens | Standard (tok/s) | With speculation (tok/s) |
-|---|---|---:|---:|---:|
-| LFM3-1.7B | QAD-Q4_0 | 1,024 | [79.93](docs/bench/20261120_0026_tg1024_summary_lfmolith_c3193e0.csv) | — |
-| Qwen3.5-9B | Q4_0 | 1,024 | [17.80](docs/bench/20261120_0026_tg1024_summary_lfmolith_c3193e0.csv) | [21.67 MTP](docs/bench/20261120_0026_tg1024_summary_lfmolith-mtp_c3193e0.csv) |
-| Gemma-4-12B | QAT UD-Q4_K_XL | 1,024 | — | [23.84 MTP](docs/bench/20261123_1340_tg1024_summary_lfmolith-mtp_0c54e14.csv) |
-| Bonsai-2.5-27B | PTQ1_0 | 1,024 | — | [24.73 MTP](docs/bench/20261128_2145_tg1024_summary_lfmolith-mtp_ee4ea33.csv) |
-| Inkling-2 Mini | UD-Q4_K_XL | 256 | [14.29](docs/bench/20261202_0241_tg256_summary_lfmolith_7749f94.csv) | [7.74 DSpark](docs/bench/20261202_0241_tg256_summary_lfmolith-dspark_7749f94.csv) |
-| Qwen4-35B-A3B | UD-IQ4_XS | 256 | [23.09](docs/bench/20261208_0028_tg256_summary_lfmolith_9ca8639.csv) | [22.71 MTP](docs/bench/20261208_0028_tg256_summary_lfmolith-mtp_9ca8639.csv) |
-
-Paired results use the same engine revision. A dash means no matching measurement is shown. Drafting helped Qwen3.5 on this workload, while Inkling-2 Mini and Qwen4 were faster with standard decoding.
+MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was faster with standard decoding than DSpark.
 
 ### Generation speed over time
 
 <details open>
 <summary><strong>LFM3-1.7B</strong> · Standard decoding against llama.cpp Vulkan and SYCL</summary>
 
-![LFM3 generation rates over 1,024 tokens for lfmolith, Vulkan and SYCL](docs/bench/20261120_0026_tg1024_compare_LFM3-1.7B_Q4_0_lfmolith-c3193e0_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png)
+![LFM3 generation rates over 1,024 tokens for xellm, Vulkan and SYCL](docs/bench/20261220_1502_tg1024_compare_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+
+[Prompt processing across KV depths](docs/bench/20261220_1502_pp_compare_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d_depths.png)
 
 </details>
 
 <details>
-<summary><strong>Qwen3.5-9B</strong> · MTP across three backends</summary>
+<summary><strong>Qwen3.5-9B</strong> · Standard and MTP across three backends</summary>
 
-![Qwen3.5 generation with MTP over 1,024 tokens](docs/bench/20261120_0026_tg1024_compare_Qwen3.5-9B-Q4_0_lfmolith-mtp-c3193e0_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
-
-</details>
-
-<details>
-<summary><strong>Gemma-4-12B</strong> · MTP across three backends</summary>
-
-![Gemma-4 generation with MTP over 1,024 tokens](docs/bench/20261123_1340_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_lfmolith-mtp-0c54e14_llama-vulkan-mtp-f2f85fb3_llama-sycl-mtp-f2f85fb3.png)
+![Qwen3.5 generation with and without MTP over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
 <details>
-<summary><strong>Bonsai-2.5-27B</strong> · Embedded NextN</summary>
+<summary><strong>Gemma-4-12B</strong> · Standard and MTP across three backends</summary>
 
-![Bonsai generation with NextN over 1,024 tokens](docs/bench/20261128_2145_tg1024_compare_Bonsai-2.5-27B_lfmolith-mtp-ee4ea33.png)
+![Gemma-4 generation with and without MTP over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
 
-[Prompt processing by input length](docs/bench/20261128_2145_pp_compare_Bonsai-2.5-27B_lfmolith-ee4ea33.png)
+[Prompt processing by input length](docs/bench/20261220_1502_pp_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
+
+</details>
+
+<details>
+<summary><strong>Bonsai-2.5-27B</strong> · Standard and embedded NextN</summary>
+
+![Bonsai generation with and without NextN over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_Bonsai-2.5-27B_xellm-mtp-33f4b57_xellm-33f4b57.png)
+
+[Prompt processing by input length](docs/bench/20261220_1502_pp_compare_xellm-mtp-33f4b57_xellm-33f4b57.png)
 
 </details>
 
 <details>
 <summary><strong>Inkling-2 Mini</strong> · Standard decoding and DSpark</summary>
 
-![Inkling-2 Mini with and without DSpark over 256 tokens](docs/bench/inkling2_mini_q4kxl_compare_tg_dspark.png)
+![Inkling-2 Mini with and without DSpark over 256 tokens](docs/bench/20261220_1502_tg256_compare_Inkling-2-Mini-UD-Q4_K_XL_xellm-dspark-33f4b57_xellm-33f4b57_llama-vulkan-dspark-15dd330d_llama-vulkan-15dd330d_llama-sycl-dspark-15dd330d_llama-sycl-15dd330d.png)
 
-[Prompt processing by input length](docs/bench/inkling2_mini_q4kxl_compare_pp.png)
+[Prompt processing by input length](docs/bench/20261220_1502_pp_compare_xellm-dspark-33f4b57_xellm-33f4b57_llama-vulkan-dspark-15dd330d_llama-vulkan-15dd330d_llama-sycl-dspark-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
 <details>
 <summary><strong>Qwen4-35B-A3B</strong> · Standard decoding and MTP</summary>
 
-![Qwen4 with and without MTP over 256 tokens](docs/bench/qwen4_35b_a3b_compare_tg_mtp.png)
+![Qwen4 with and without MTP over 256 tokens](docs/bench/20261220_1502_tg256_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
-[Prompt processing by input length](docs/bench/qwen4_35b_a3b_compare_pp.png)
+[Prompt processing by input length](docs/bench/20261220_1502_pp_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
-[Compare prompt processing for LFM3, Qwen3.5 and Gemma-4](docs/bench/20261119_1923_pp_compare_lfmolith-2b2a473_llama-vulkan-f2f85fb3_llama-sycl-f2f85fb3.png) · [All plots and CSVs](docs/bench/)
+[All plots and CSVs](docs/bench/)
+
+### Verification and benchmarking methodology
+
+Correctness is verified with `make check` across unit tests, FP32 reference models, and GPU-vs-CPU parity checks (quantization kernels, vision encoders, and `xellm logits` full-vocabulary argmax/cosine comparisons across every supported architecture). Benchmarks are run sequentially under `flock /tmp/xellm-bench.lock` with warm page caches via [`tools/bench_compare.py`](tools/bench_compare.py), measuring `pp` medians over 3 repetitions (`xellm bench` vs `llama-bench`) and continuous `tg` SSE streams (`xellm serve` vs `llama-server`) with automatic cold-cache detection and per-commit CSV caching.
 
 To measure prompt processing and standard generation on your machine, run three repetitions and report the median.
 

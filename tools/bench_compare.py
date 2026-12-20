@@ -965,137 +965,166 @@ def run_tg_server_stream(
                 progress.advance(overall_task, 1)
                 return [], None
 
-        messages: list[dict[str, str]] = [{"role": "user", "content": DEFAULT_TG_PROMPT}]
+        # Warm up kernels and page cache before timing TG
+        try:
+            stream_chat_turn(host, port, [{"role": "user", "content": "Say ok."}], max_tokens=16, think=False)
+        except Exception as exc:
+            LOG.warning("warmup turn failed for %s on %s: %s", backend.key, model.label, exc)
+
+        reported_progress = 0
+        w = max(1, window)
+        max_turns = 8
         total_gen = 0
         total_prompt = 0
         last_pp_tps = 0.0
         total_tg_ms = 0.0
         total_wall_s = 0.0
-        turn = 0
-        max_turns = 8
-        last_ctx_pos = 0
-        w = max(1, window)
-        reported_progress = 0
 
-        while total_gen < tg_target and turn < max_turns:
-            ctx_remaining = ctx_size - max(last_ctx_pos, total_gen) - 256
-            if ctx_remaining < 16:
-                break
-            turn_budget = min(tg_target - total_gen, ctx_remaining)
-            if turn_budget <= 0:
-                break
+        for attempt in range(2):
+            trace_rows = []
+            messages: list[dict[str, str]] = [{"role": "user", "content": DEFAULT_TG_PROMPT}]
+            total_gen = 0
+            total_prompt = 0
+            last_pp_tps = 0.0
+            total_tg_ms = 0.0
+            total_wall_s = 0.0
+            turn = 0
+            last_ctx_pos = 0
 
-            turn_base_gen = total_gen
-            last_update_t = 0.0
+            while total_gen < tg_target and turn < max_turns:
+                ctx_remaining = ctx_size - max(last_ctx_pos, total_gen) - 256
+                if ctx_remaining < 16:
+                    break
+                turn_budget = min(tg_target - total_gen, ctx_remaining)
+                if turn_budget <= 0:
+                    break
 
-            def on_tok(chunk_count: int, elapsed: float) -> None:
-                nonlocal last_update_t, reported_progress
-                if elapsed - last_update_t < 0.2:
-                    return
-                last_update_t = elapsed
-                approx_gen = min(tg_target, turn_base_gen + chunk_count)
-                delta_adv = max(0, approx_gen - reported_progress)
-                if delta_adv > 0:
-                    progress.advance(stage_task, delta_adv)
-                    reported_progress += delta_adv
-                inst_est = chunk_count / max(elapsed, 1e-6)
-                progress.update(
-                    stage_task,
-                    description=f"[cyan]{backend.key}[/cyan] tg {approx_gen}/{tg_target} (~{inst_est:.1f} tok/s)",
-                )
+                turn_base_gen = total_gen
+                last_update_t = 0.0
 
-            res = stream_chat_turn(host, port, messages, max_tokens=turn_budget, think=think, on_token=on_tok)
-            events: list[tuple[float, str, str]] = res["events"]  # type: ignore[assignment]
-            usage: dict[str, int] = res["usage"]  # type: ignore[assignment]
-            timings: dict[str, float] = res["timings"]  # type: ignore[assignment]
-            wall_s = float(res["wall_s"])  # type: ignore[arg-type]
-            assistant_text = str(res["assistant_text"])
-
-            turn_gen = usage.get("completion_tokens", len(events))
-            turn_prompt = usage.get("prompt_tokens", 0)
-            if turn_gen <= 0:
-                LOG.warning("%s returned 0 tokens on turn %d; stopping TG trace", backend.key, turn)
-                break
-
-            if turn == 0:
-                total_prompt = turn_prompt
-                last_pp_tps = float(timings.get("prompt_per_second", 0.0))
-
-            # Advance remaining exact token progress for this turn
-            exact_done = min(tg_target, total_gen + turn_gen)
-            if exact_done > reported_progress:
-                progress.advance(stage_task, exact_done - reported_progress)
-                reported_progress = exact_done
-
-            n_ev = max(1, len(events))
-            tok_per_ev = turn_gen / n_ev
-            prev_ts = events[0][0] if events else 0.0
-            turn_pred_ms = float(timings.get("predicted_ms", 0.0))
-            if turn_pred_ms <= 0.0 and len(events) > 1:
-                turn_pred_ms = (events[-1][0] - events[0][0]) * 1000.0
-            total_tg_ms += turn_pred_ms
-            total_wall_s += wall_s
-
-            # First token timestamp marks transition after prompt prefill; start per-token dt from index 1.
-            turn_start_ts = events[0][0] if events else 0.0
-            turn_ctx_base = turn_prompt if turn_prompt > 0 else max(total_prompt, last_ctx_pos)
-            turn_ev_history: list[tuple[float, int]] = []
-            turn_avg_fallback = (turn_gen / (turn_pred_ms / 1000.0)) if turn_pred_ms > 0 else 0.0
-            for idx, (ts, phase, _) in enumerate(events):
-                gen_tok = total_gen + max(1, round((idx + 1) * tok_per_ev))
-                ctx_pos = turn_ctx_base + max(1, round((idx + 1) * tok_per_ev))
-                if idx == 0:
-                    dt_ms = (turn_pred_ms / turn_gen) if turn_pred_ms > 0 else 0.0
-                else:
-                    dt_ms = max(0.05, (ts - prev_ts) * 1000.0)
-                prev_ts = ts
-                inst_tps = (1000.0 * tok_per_ev) / max(dt_ms, 0.05)
-                turn_ev_history.append((ts, gen_tok))
-                if idx < 2 or (idx < w and (ts - turn_start_ts) < 0.05):
-                    roll = turn_avg_fallback if turn_avg_fallback > 0 else inst_tps
-                elif idx < w:
-                    roll = (gen_tok - turn_base_gen) / max(ts - turn_start_ts, 1e-4)
-                else:
-                    prev_w_ts, prev_w_gen_tok = turn_ev_history[idx - w]
-                    roll = (gen_tok - prev_w_gen_tok) / max(ts - prev_w_ts, 1e-4)
-                turn_elapsed_s = max(ts - turn_start_ts, 1e-4)
-                avg_tps = (idx * tok_per_ev) / turn_elapsed_s if idx > 0 else inst_tps
-
-                trace_rows.append(
-                    TgTraceRow(
-                        backend=backend.key,
-                        commit=backend.commit,
-                        model=model.label,
-                        model_file=model.filename,
-                        turn=turn,
-                        gen_tok=gen_tok,
-                        ctx_pos=ctx_pos,
-                        dt_ms=round(dt_ms, 3),
-                        tps=round(inst_tps, 2),
-                        rolling_tps=round(roll, 2),
-                        avg_tps=round(avg_tps, 2),
-                        phase=phase,
+                def on_tok(chunk_count: int, elapsed: float) -> None:
+                    nonlocal last_update_t, reported_progress
+                    if elapsed - last_update_t < 0.2:
+                        return
+                    last_update_t = elapsed
+                    approx_gen = min(tg_target, turn_base_gen + chunk_count)
+                    delta_adv = max(0, approx_gen - reported_progress)
+                    if delta_adv > 0:
+                        progress.advance(stage_task, delta_adv)
+                        reported_progress += delta_adv
+                    inst_est = chunk_count / max(elapsed, 1e-6)
+                    progress.update(
+                        stage_task,
+                        description=f"[cyan]{backend.key}[/cyan] tg {approx_gen}/{tg_target} (~{inst_est:.1f} tok/s)",
                     )
+
+                res = stream_chat_turn(host, port, messages, max_tokens=turn_budget, think=think, on_token=on_tok)
+                events: list[tuple[float, str, str]] = res["events"]  # type: ignore[assignment]
+                usage: dict[str, int] = res["usage"]  # type: ignore[assignment]
+                timings: dict[str, float] = res["timings"]  # type: ignore[assignment]
+                wall_s = float(res["wall_s"])  # type: ignore[arg-type]
+                assistant_text = str(res["assistant_text"])
+
+                turn_gen = usage.get("completion_tokens", len(events))
+                turn_prompt = usage.get("prompt_tokens", 0)
+                if turn_gen <= 0:
+                    LOG.warning("%s returned 0 tokens on turn %d; stopping TG trace", backend.key, turn)
+                    break
+
+                if turn == 0:
+                    total_prompt = turn_prompt
+                    last_pp_tps = float(timings.get("prompt_per_second", 0.0))
+
+                # Advance remaining exact token progress for this turn
+                exact_done = min(tg_target, total_gen + turn_gen)
+                if exact_done > reported_progress:
+                    progress.advance(stage_task, exact_done - reported_progress)
+                    reported_progress = exact_done
+
+                n_ev = max(1, len(events))
+                tok_per_ev = turn_gen / n_ev
+                prev_ts = events[0][0] if events else 0.0
+                turn_pred_ms = float(timings.get("predicted_ms", 0.0))
+                if turn_pred_ms <= 0.0 and len(events) > 1:
+                    turn_pred_ms = (events[-1][0] - events[0][0]) * 1000.0
+                total_tg_ms += turn_pred_ms
+                total_wall_s += wall_s
+
+                # First token timestamp marks transition after prompt prefill; start per-token dt from index 1.
+                turn_start_ts = events[0][0] if events else 0.0
+                turn_ctx_base = turn_prompt if turn_prompt > 0 else max(total_prompt, last_ctx_pos)
+                turn_ev_history: list[tuple[float, int]] = []
+                turn_avg_fallback = (turn_gen / (turn_pred_ms / 1000.0)) if turn_pred_ms > 0 else 0.0
+                for idx, (ts, phase, _) in enumerate(events):
+                    gen_tok = total_gen + max(1, round((idx + 1) * tok_per_ev))
+                    ctx_pos = turn_ctx_base + max(1, round((idx + 1) * tok_per_ev))
+                    if idx == 0:
+                        dt_ms = (turn_pred_ms / turn_gen) if turn_pred_ms > 0 else 0.0
+                    else:
+                        dt_ms = max(0.05, (ts - prev_ts) * 1000.0)
+                    prev_ts = ts
+                    inst_tps = (1000.0 * tok_per_ev) / max(dt_ms, 0.05)
+                    turn_ev_history.append((ts, gen_tok))
+                    if idx < 2 or (idx < w and (ts - turn_start_ts) < 0.05):
+                        roll = turn_avg_fallback if turn_avg_fallback > 0 else inst_tps
+                    elif idx < w:
+                        roll = (gen_tok - turn_base_gen) / max(ts - turn_start_ts, 1e-4)
+                    else:
+                        prev_w_ts, prev_w_gen_tok = turn_ev_history[idx - w]
+                        roll = (gen_tok - prev_w_gen_tok) / max(ts - prev_w_ts, 1e-4)
+                    turn_elapsed_s = max(ts - turn_start_ts, 1e-4)
+                    avg_tps = (idx * tok_per_ev) / turn_elapsed_s if idx > 0 else inst_tps
+
+                    trace_rows.append(
+                        TgTraceRow(
+                            backend=backend.key,
+                            commit=backend.commit,
+                            model=model.label,
+                            model_file=model.filename,
+                            turn=turn,
+                            gen_tok=gen_tok,
+                            ctx_pos=ctx_pos,
+                            dt_ms=round(dt_ms, 3),
+                            tps=round(inst_tps, 2),
+                            rolling_tps=round(roll, 2),
+                            avg_tps=round(avg_tps, 2),
+                            phase=phase,
+                        )
+                    )
+
+                total_gen += turn_gen
+                last_ctx_pos = max(last_ctx_pos, max(total_prompt, turn_prompt) + turn_gen)
+                LOG.info(
+                    "  tg turn %d | %-12s | %-24s | +%d tok (total %d) | srv_tg=%.2f tok/s | ctx~%d",
+                    turn,
+                    backend.key,
+                    model.label,
+                    turn_gen,
+                    total_gen,
+                    float(timings.get("predicted_per_second", 0.0)),
+                    max(total_prompt, turn_prompt) + turn_gen,
                 )
 
-            total_gen += turn_gen
-            last_ctx_pos = max(last_ctx_pos, max(total_prompt, turn_prompt) + turn_gen)
-            LOG.info(
-                "  tg turn %d | %-12s | %-24s | +%d tok (total %d) | srv_tg=%.2f tok/s | ctx~%d",
-                turn,
-                backend.key,
-                model.label,
-                turn_gen,
-                total_gen,
-                float(timings.get("predicted_per_second", 0.0)),
-                max(total_prompt, turn_prompt) + turn_gen,
-            )
+                if not assistant_text.strip():
+                    assistant_text = "(continued)"
+                messages.append({"role": "assistant", "content": assistant_text})
+                messages.append({"role": "user", "content": CONTINUE_TG_PROMPT})
+                turn += 1
 
-            if not assistant_text.strip():
-                assistant_text = "(continued)"
-            messages.append({"role": "assistant", "content": assistant_text})
-            messages.append({"role": "user", "content": CONTINUE_TG_PROMPT})
-            turn += 1
+            if attempt == 0 and len(trace_rows) >= 32:
+                q = max(8, len(trace_rows) // 4)
+                early_tps = statistics.median(r.tps for r in trace_rows[:q])
+                late_tps = statistics.median(r.tps for r in trace_rows[-q:])
+                if early_tps > 0.0 and late_tps > 1.35 * early_tps:
+                    LOG.warning(
+                        "  cold cache ramp detected | %-12s | %-24s | early=%.2f vs late=%.2f tok/s -> rerunning warm",
+                        backend.key,
+                        model.label,
+                        early_tps,
+                        late_tps,
+                    )
+                    continue
+            break
 
         # Complete overall progress contribution cleanly even if generation stopped slightly shy
         if reported_progress < tg_target:
@@ -1601,16 +1630,38 @@ def _format_pp_end_label(series_label: str, val: float) -> str:
 
 def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
     alt.data_transformers.disable_max_rows()
+    # Deduplicate by (backend, model, depth, pp_size), preferring highest reps and latest row.
+    dedup: dict[tuple[str, str, int, int], PpRow] = {}
+    for r in pp_rows:
+        key = (r.backend, r.model, r.depth, r.pp_size)
+        prev = dedup.get(key)
+        if prev is None or r.reps >= prev.reps:
+            dedup[key] = r
+    pp_rows = list(dedup.values())
     backends_present = list(dict.fromkeys(r.backend for r in pp_rows))
     models_present = list(dict.fromkeys(r.model for r in pp_rows))
     depths_present = sorted({r.depth for r in pp_rows})
     single_depth = len(depths_present) == 1
     color_scale = _backend_color_scale(backends_present)
 
+    def _log_ticks(lo: float, hi: float) -> list[float]:
+        candidates = [
+            1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000,
+        ]
+        ticks = [float(v) for v in candidates if lo <= v <= hi]
+        if len(ticks) < 3:
+            alt_cands = [
+                1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200, 300, 500,
+                700, 1000, 1500, 2000, 3000, 5000, 10000,
+            ]
+            ticks = [float(v) for v in alt_cands if lo <= v <= hi]
+        return ticks
+
     def _build_panel(
         m_rows: list[PpRow],
         pp_order: list[str],
         y_domain: list[float],
+        y_ticks: list[float],
         depth_v: int,
         end_labels: list[dict[str, str | float]],
         label_align: str,
@@ -1631,7 +1682,7 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                 "tps_median": r.tps_median,
             }
             for r in m_rows
-            if r.depth == depth_v
+            if r.depth == depth_v and r.tps_median > 0.0
         ]
         src = alt.InlineData(values=d_data)
         x_axis = (
@@ -1639,9 +1690,13 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
             if show_x_axis
             else alt.Axis(labels=False, ticks=False, title=None)
         )
-        y_axis = alt.Axis() if show_y_axis else alt.Axis(labels=False, ticks=False, domain=False)
-        y_title = "Prefill (pp tok/s)" if show_y_title else None
-        y_scale = alt.Scale(domain=y_domain)
+        y_axis = (
+            alt.Axis(values=y_ticks, format=",.0f", grid=True)
+            if show_y_axis
+            else alt.Axis(values=y_ticks, labels=False, ticks=False, domain=False, grid=True)
+        )
+        y_title = "Prefill (pp tok/s, log)" if show_y_title else None
+        y_scale = alt.Scale(type="log", domain=y_domain)
 
         base = alt.Chart(src)
         lines = base.mark_line(strokeWidth=2.0).encode(
@@ -1675,206 +1730,70 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                     clip=False,
                 )
             )
-        panel_w = max(320, 44 * len(pp_order)) if single_depth else 220
-        return alt.layer(*layers).properties(width=panel_w, height=175, title=panel_title)
+        panel_w = max(360, 46 * len(pp_order)) if single_depth else 260
+        return alt.layer(*layers).properties(width=panel_w, height=230, title=panel_title)
 
-    def _build_ratio_strip(
-        m_rows: list[PpRow],
-        pp_order: list[str],
-        depth_v: int,
-        anchor_pp: int,
-        label_align: str,
-        label_dx: int,
-        label_font_size: float,
-        show_x_title: bool,
-        show_y_axis: bool,
-        show_y_title: bool,
-    ) -> alt.TopLevelMixin | None:
-        by_backend: dict[str, dict[int, float]] = {}
-        for r in m_rows:
-            if r.depth == depth_v:
-                by_backend.setdefault(r.backend, {})[r.pp_size] = r.tps_median
-        lf_map = by_backend.get("xellm")
-        if not lf_map:
-            return None
-
-        ratio_data: list[dict[str, str | int | float]] = []
-        end_targets_log2: dict[str, float] = {}
-        end_meta: dict[str, tuple[str, str]] = {}
-        for b_key, b_map in by_backend.items():
-            if b_key == "xellm":
-                continue
-            s_lbl = _backend_legend_label(b_key)
-            for pp_str in pp_order:
-                pp_num = int(pp_str)
-                lf_v = lf_map.get(pp_num)
-                b_v = b_map.get(pp_num)
-                if lf_v is not None and b_v is not None and lf_v > 0.0 and b_v > 0.0:
-                    ratio_v = b_v / lf_v
-                    ratio_data.append(
-                        {
-                            "series": s_lbl,
-                            "pp_size": pp_str,
-                            "pp_num": pp_num,
-                            "ratio": ratio_v,
-                        }
-                    )
-                    if pp_num == anchor_pp:
-                        end_targets_log2[s_lbl] = math.log2(ratio_v)
-                        end_meta[s_lbl] = (
-                            f"{_short_engine_label(b_key)} · {ratio_v:.2f}×",
-                            s_lbl,
-                        )
-        if not ratio_data:
-            return None
-
-        all_ratios = [float(d["ratio"]) for d in ratio_data]
-        min_r = min(all_ratios)
-        max_r = max(all_ratios)
-        all_pow2 = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
-        tick_lo = max([t for t in all_pow2 if t <= min(min_r, 0.5)], default=0.125)
-        tick_hi = min([t for t in all_pow2 if t >= max(max_r, 2.0)], default=16.0)
-        ratio_ticks = [t for t in all_pow2 if tick_lo <= t <= tick_hi]
-        ratio_domain = [tick_lo * 0.92, tick_hi * 1.08]
-        ratio_scale = alt.Scale(type="log", base=2, domain=ratio_domain)
-
-        y_axis = (
-            alt.Axis(values=ratio_ticks, labelExpr="datum.value == 1 ? '1.0×' : datum.value + '×'")
-            if show_y_axis
-            else alt.Axis(values=ratio_ticks, labels=False, ticks=False, domain=False)
-        )
-        y_title = "Ratio (vs xellm)" if show_y_title else None
-        x_axis = alt.Axis(labelAngle=0, title="Prompt Size (tokens)" if show_x_title else None)
-
-        ref_rule = (
-            alt.Chart(alt.InlineData(values=[{"ref": 1.0}]))
-            .mark_rule(strokeDash=[4, 4], strokeWidth=1.2, color="#6b7280", opacity=0.9)
-            .encode(y=alt.Y("ref:Q", scale=ratio_scale))
-        )
-        r_src = alt.InlineData(values=ratio_data)
-        r_base = alt.Chart(r_src)
-        r_lines = r_base.mark_line(strokeWidth=1.8).encode(
-            x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
-            y=alt.Y("ratio:Q", title=y_title, axis=y_axis, scale=ratio_scale),
-            color=alt.Color("series:N", scale=color_scale, legend=None),
-        )
-        r_pts = r_base.mark_circle(size=32, opacity=0.95).encode(
-            x=alt.X("pp_size:O", sort=pp_order, axis=x_axis),
-            y=alt.Y("ratio:Q", scale=ratio_scale),
-            color=alt.Color("series:N", scale=color_scale, legend=None),
-            tooltip=[
-                alt.Tooltip("series:N", title="Engine"),
-                alt.Tooltip("pp_num:Q", title="PP Size"),
-                alt.Tooltip("ratio:Q", title="engine / xellm", format=".2f"),
-            ],
-        )
-        r_layers: list[alt.Chart | alt.LayerChart] = [ref_rule, r_lines, r_pts]
-
-        if end_targets_log2:
-            lf_lbl = _backend_legend_label("xellm")
-            end_targets_log2[lf_lbl] = 0.0
-            end_meta[lf_lbl] = ("xellm · 1.0×", lf_lbl)
-            log_lo = math.log2(ratio_domain[0])
-            log_hi = math.log2(ratio_domain[1])
-            min_sep_log = max(0.35, (log_hi - log_lo) * 0.16)
-            spread_log = _deoverlap_label_ys(end_targets_log2, log_lo + 0.08, log_hi - 0.08, min_sep=min_sep_log)
-            lbl_rows = [
-                {
-                    "pp_size": str(anchor_pp),
-                    "label_y": 2.0 ** spread_log[s_lbl],
-                    "label": end_meta[s_lbl][0],
-                    "series": end_meta[s_lbl][1],
-                }
-                for s_lbl in spread_log
-            ]
-            r_layers.append(
-                _text_layer_with_halo(
-                    alt.InlineData(values=lbl_rows),
-                    alt.X("pp_size:O", sort=pp_order),
-                    color_scale,
-                    align=label_align,
-                    dx=label_dx,
-                    font_size=label_font_size,
-                    y_scale=ratio_scale,
-                    clip=False,
-                )
-            )
-        panel_w = max(320, 44 * len(pp_order)) if single_depth else 220
-        return alt.layer(*r_layers).properties(width=panel_w, height=96)
-
-    # Facet manually so each model keeps an independent Y scale.
+    # Facet manually so each model keeps an independent log Y scale.
     model_rows: list[alt.TopLevelMixin] = []
     for m_idx, model_name in enumerate(models_present):
-        m_rows = [r for r in pp_rows if r.model == model_name]
+        m_rows = [r for r in pp_rows if r.model == model_name and r.tps_median > 0.0]
         pp_order = [str(p) for p in sorted({r.pp_size for r in m_rows})]
-        max_y = max((r.tps_median for r in m_rows), default=1.0)
-        y_domain = [0.0, max_y * 1.12]
+        min_y = min((r.tps_median for r in m_rows), default=1.0)
+        max_y = max((r.tps_median for r in m_rows), default=10.0)
+        y_domain = [max(0.5, min_y * 0.8), max_y * 1.25]
+        y_ticks = _log_ticks(y_domain[0], y_domain[1])
+        log_lo = math.log10(y_domain[0])
+        log_hi = math.log10(y_domain[1])
+        min_sep_log = max(0.08, (log_hi - log_lo) * 0.095)
 
         anchor_pp = int(pp_order[-1])
         end_labels_by_depth: dict[int, list[dict[str, str | float]]] = {}
-        all_lbl_ys: list[float] = []
         for depth_v in depths_present:
             by_series: dict[str, dict[int, float]] = {}
             for r in m_rows:
                 if r.depth == depth_v:
                     lbl = _backend_legend_label(r.backend)
                     by_series.setdefault(lbl, {})[r.pp_size] = r.tps_median
-            targets = {
-                lbl: pts_map[anchor_pp]
+            targets_log = {
+                lbl: math.log10(pts_map[anchor_pp])
                 for lbl, pts_map in by_series.items()
-                if anchor_pp in pts_map
+                if anchor_pp in pts_map and pts_map[anchor_pp] > 0.0
             }
-            spread = _deoverlap_label_ys(targets, 0.0, max_y * 1.08, min_sep=max_y * 0.095)
+            spread_log = _deoverlap_label_ys(
+                targets_log,
+                log_lo + 0.03,
+                log_hi - 0.03,
+                min_sep=min_sep_log,
+            )
             end_labels_by_depth[depth_v] = [
                 {
                     "pp_size": str(anchor_pp),
-                    "label_y": spread[lbl],
-                    "label": _format_pp_end_label(lbl, targets[lbl]),
+                    "label_y": 10.0 ** spread_log[lbl],
+                    "label": _format_pp_end_label(lbl, by_series[lbl][anchor_pp]),
                     "series": lbl,
                 }
-                for lbl in spread
+                for lbl in spread_log
             ]
-            all_lbl_ys.extend(spread.values())
-
-        if all_lbl_ys:
-            y_domain[0] = min(0.0, min(all_lbl_ys) - max_y * 0.05)
-            y_domain[1] = max(y_domain[1], max(all_lbl_ys) + max_y * 0.06)
 
         if single_depth:
             depth_v = depths_present[0]
-            ratio_strip = _build_ratio_strip(
-                m_rows=m_rows,
-                pp_order=pp_order,
-                depth_v=depth_v,
-                anchor_pp=anchor_pp,
-                label_align="left",
-                label_dx=8,
-                label_font_size=9.5,
-                show_x_title=True,
-                show_y_axis=True,
-                show_y_title=(m_idx == 0),
-            )
             panel = _build_panel(
                 m_rows=m_rows,
                 pp_order=pp_order,
                 y_domain=y_domain,
+                y_ticks=y_ticks,
                 depth_v=depth_v,
                 end_labels=end_labels_by_depth.get(depth_v, []),
                 label_align="left",
                 label_dx=8,
                 label_font_size=9.5,
-                show_x_axis=(ratio_strip is None),
-                show_x_title=(ratio_strip is None),
+                show_x_axis=True,
+                show_x_title=True,
                 show_y_axis=True,
                 show_y_title=(m_idx == 0),
                 panel_title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6),
             )
-            if ratio_strip is not None:
-                model_rows.append(
-                    alt.vconcat(panel, ratio_strip, spacing=6, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared")))
-                )
-            else:
-                model_rows.append(panel)
+            model_rows.append(panel)
         else:
             show_x_title = m_idx == len(models_present) - 1
             col_charts: list[alt.TopLevelMixin] = []
@@ -1884,44 +1803,23 @@ def build_pp_chart(pp_rows: list[PpRow]) -> alt.TopLevelMixin:
                 lbl_dx = 8 if is_last_col else -4
                 lbl_fs = 9.0 if is_last_col else 8.0
                 col_title = f"depth = {depth_v}" if m_idx == 0 else ""
-                ratio_strip = _build_ratio_strip(
-                    m_rows=m_rows,
-                    pp_order=pp_order,
-                    depth_v=depth_v,
-                    anchor_pp=anchor_pp,
-                    label_align=lbl_align,
-                    label_dx=lbl_dx,
-                    label_font_size=lbl_fs,
-                    show_x_title=show_x_title,
-                    show_y_axis=(d_idx == 0),
-                    show_y_title=(d_idx == 0),
-                )
                 pp_panel = _build_panel(
                     m_rows=m_rows,
                     pp_order=pp_order,
                     y_domain=y_domain,
+                    y_ticks=y_ticks,
                     depth_v=depth_v,
                     end_labels=end_labels_by_depth.get(depth_v, []),
                     label_align=lbl_align,
                     label_dx=lbl_dx,
                     label_font_size=lbl_fs,
-                    show_x_axis=(ratio_strip is None),
-                    show_x_title=(ratio_strip is None and show_x_title),
+                    show_x_axis=True,
+                    show_x_title=show_x_title,
                     show_y_axis=(d_idx == 0),
                     show_y_title=(d_idx == 0),
                     panel_title=col_title,
                 )
-                if ratio_strip is not None:
-                    col_charts.append(
-                        alt.vconcat(
-                            pp_panel,
-                            ratio_strip,
-                            spacing=6,
-                            resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared")),
-                        )
-                    )
-                else:
-                    col_charts.append(pp_panel)
+                col_charts.append(pp_panel)
             row_chart = alt.hconcat(*col_charts, spacing=16).properties(
                 title=alt.TitleParams(text=model_name, fontSize=12.5, fontWeight=600, anchor="start", offset=6)
             )

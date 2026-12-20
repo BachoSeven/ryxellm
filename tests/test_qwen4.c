@@ -535,7 +535,7 @@ static void test_arch_profiles(void) {
     CHECK(strcmp(p->name, "lfm2") == 0);
     CHECK(p->chat_style == XELLM_CHAT_CHATML);
     CHECK(p->gpu_batch_cap == 1024);
-    CHECK(p->gpu_min_n == 0);
+    CHECK(p->gpu_min_n == 32);
     CHECK(p->default_act_f16 == 1);
     CHECK(p->repack_exps_auto == XELLM_REPACK_EXPS_OFF);
     CHECK(p->has_embedded_nextn == 0);
@@ -545,7 +545,7 @@ static void test_arch_profiles(void) {
     p = xellm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "qwen35") == 0);
     CHECK(p->chat_style == XELLM_CHAT_QWEN35);
-    CHECK(p->gpu_batch_cap == 1024);
+    CHECK(p->gpu_batch_cap == 512);
     CHECK(p->has_embedded_nextn == 1);
     CHECK(p->mtp_default_draft == 1);
 

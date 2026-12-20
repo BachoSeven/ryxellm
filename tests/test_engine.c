@@ -197,7 +197,7 @@ static void test_gpu_min_n(void) {
     char *saved = env ? strdup(env) : NULL;
     unsetenv("XELLM_GPU_MIN_N");
     xellm_engine *e = mk_engine(1, 64);
-    CHECK(e->gpu_min_n == 4);
+    CHECK(e->gpu_min_n == 32);
     CHECK(e->gpu_head == 0);
     xellm_engine_set_gpu_head(e, 1);
     CHECK(e->gpu_head == 1);
@@ -215,7 +215,7 @@ static void test_gpu_min_n(void) {
     CHECK(e->gpu_min_n == 7);
     setenv("XELLM_GPU_MIN_N", "0", 1);
     xellm_engine_set_gpu_min_n(e, 0);
-    CHECK(e->gpu_min_n == 4);
+    CHECK(e->gpu_min_n == 32);
     xellm_engine_set_gpu_min_n(NULL, 3);
     xellm_engine_free(e);
     if (saved) { setenv("XELLM_GPU_MIN_N", saved, 1); free(saved); }
