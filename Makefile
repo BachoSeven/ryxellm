@@ -72,7 +72,7 @@ build/gpu_spv.h: build/gpu_base.spv build/gpu_xmx.spv
 GPU_DEPS = build/gpu_spv.h
 GPU_FLAGS = -DXELLM_HAVE_GPU
 NGEN ?= auto
-NGEN_DIR ?= /tmp/onednn_ngen/third_party/ngen
+NGEN_DIR ?= src/vendor/ngen
 HAVE_NGEN := $(shell test -f $(NGEN_DIR)/ngen.hpp && command -v g++ >/dev/null 2>&1 && echo 1 || echo 0)
 ifeq ($(NGEN),1)
   USE_NGEN := 1
