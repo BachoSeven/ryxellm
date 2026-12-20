@@ -27,6 +27,10 @@ static int is_supported_linear_type(int type) {
     return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q4_K || type == GT_Q5_K || type == GT_Q6_K || type == GT_Q8_0 || type == GT_IQ4_NL || type == GT_IQ4_XS || type == GT_NVFP4 || type == GT_BF16;
 }
 
+static int is_supported_exp_type(int type) {
+    return is_supported_linear_type(type) || type == GT_Q5_0;
+}
+
 static int is_supported_embd_type(int type) {
     return type == GT_PTQ1_0 || type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q4_K ||
            type == GT_Q5_K || type == GT_Q6_K || type == GT_Q8_0 ||
@@ -173,12 +177,12 @@ static int plan_inkling2_layer(const gguf_tensor *t, int n, int l, xellm_config 
 
     snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.weight", l);
     const gguf_tensor *gu = find(t, n, nm);
-    int gu_ty = (gu && is_supported_linear_type(gu->type)) ? gu->type : GT_IQ4_NL;
+    int gu_ty = (gu && is_supported_exp_type(gu->type)) ? gu->type : GT_IQ4_NL;
     if (!want3d(t, n, l, "ffn_gate_up_exps.weight", gu_ty, E, 2LL * c->n_ff_exp, c->n_expert, err, cap)) return 1;
 
     snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.weight", l);
     const gguf_tensor *dn = find(t, n, nm);
-    int dn_ty = (dn && is_supported_linear_type(dn->type)) ? dn->type : GT_IQ4_NL;
+    int dn_ty = (dn && is_supported_exp_type(dn->type)) ? dn->type : GT_IQ4_NL;
     if (!want3d(t, n, l, "ffn_down_exps.weight", dn_ty, c->n_ff_exp, E, c->n_expert, err, cap)) return 1;
 
     snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_exps.scale", l);
@@ -406,7 +410,7 @@ static int plan_qwen4exp_layer(const gguf_tensor *t, int n, int l, xellm_config 
     for (int k = 0; k < 3; k++) {
         snprintf(nm, sizeof nm, "blk.%d.%s", l, en[k]);
         const gguf_tensor *wt = find(t, n, nm);
-        int ty = (wt && is_supported_linear_type(wt->type)) ? wt->type : GT_IQ4_XS;
+        int ty = (wt && is_supported_exp_type(wt->type)) ? wt->type : GT_IQ4_XS;
         if (!want3d(t, n, l, en[k], ty, ene0[k], ene1[k], NE, err, cap)) return 1;
     }
     const char *sn[3] = { "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };

@@ -21,6 +21,7 @@ typedef struct { uint16_t d; uint8_t qs[16]; } block_q4_0;                      
 typedef struct { uint16_t d; uint8_t qs[16]; } block_iq4_nl;                        /* 18 bytes */
 typedef struct { uint8_t d[4]; uint8_t qs[32]; } block_nvfp4;                        /* 36 bytes */
 typedef struct { uint16_t d, m; uint8_t qs[16]; } block_q4_1;                       /* 20 bytes */
+typedef struct { uint16_t d; uint8_t qh[4], qs[16]; } block_q5_0;                   /* 22 bytes */
 typedef struct { uint16_t d, m; uint8_t qh[4], qs[16]; } block_q5_1;                /* 24 bytes */
 typedef struct { uint16_t d; int8_t qs[QK]; } block_q8_0;                           /* 34 bytes, weights */
 typedef struct { float d; int16_t sigma; int8_t qs[QK]; } block_q8;                 /* 40 bytes, activations */
@@ -34,6 +35,7 @@ _Static_assert(sizeof(block_q4_0) == 18, "q4_0 size");
 _Static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl size");
 _Static_assert(sizeof(block_nvfp4) == 36, "nvfp4 size");
 _Static_assert(sizeof(block_q4_1) == 20, "q4_1 size");
+_Static_assert(sizeof(block_q5_0) == 22, "q5_0 size");
 _Static_assert(sizeof(block_q5_1) == 24, "q5_1 size");
 _Static_assert(sizeof(block_q8_0) == 34, "q8_0 size");
 _Static_assert(sizeof(block_q4_K) == 144, "q4_K size");
@@ -63,6 +65,7 @@ void quantize_row_q4_0(const float *x, block_q4_0 *y, int n);
 void dequant_row_q4_0(const block_q4_0 *x, float *y, int n);
 void quantize_row_q4_1(const float *x, block_q4_1 *y, int n);
 void dequant_row_q4_1(const block_q4_1 *x, float *y, int n);
+void dequant_row_q5_0(const block_q5_0 *x, float *y, int n);
 void dequant_row_q5_1(const block_q5_1 *x, float *y, int n);
 void dequant_row_q4_K(const block_q4_K *x, float *y, int n);
 void dequant_row_q5_K(const block_q5_K *x, float *y, int n);

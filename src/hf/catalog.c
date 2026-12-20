@@ -175,6 +175,10 @@ static const hf_file_spec inkling_unsloth_ud_q4_k_xl[] = {
     {"Inkling-2-Mini-UD-Q4_K_XL.gguf", UINT64_C(17629760736),
      "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"},
 };
+static const hf_file_spec inkling_unsloth_ud_iq4_xs[] = {
+    {"Inkling-2-Mini-UD-IQ4_XS.gguf", UINT64_C(15733756512),
+     "374970bf6f151fc50da49419751c3e77b82e373a3b9445ded617bd386cd12163"},
+};
 static const hf_file_spec inkling_unsloth_ud_q4_k_m[] = {
     {"Inkling-2-Mini-UD-Q4_K_M.gguf", UINT64_C(16610544608),
      "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"},
@@ -185,7 +189,7 @@ static const hf_variant inkling_unsloth_variants[] = {
     DISABLED("UD-IQ1_S"),
     DISABLED("UD-IQ2_XXS"),
     DISABLED("UD-IQ3_XXS"),
-    DISABLED("UD-IQ4_XS"),
+    VARIANT("UD-IQ4_XS", inkling_unsloth_ud_iq4_xs),
     DISABLED("UD-Q2_K_XL"),
     DISABLED("UD-Q3_K_XL"),
     VARIANT("UD-Q4_K_M", inkling_unsloth_ud_q4_k_m),
