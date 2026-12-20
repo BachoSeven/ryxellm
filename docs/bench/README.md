@@ -54,7 +54,7 @@ Gallery of all current benchmark plots (`xellm` commit `33f4b57` with tuned `gpu
 
 | Metric | Engine | File |
 |---|---|---|
-| Prompt processing (`pp=2..1024`) | `xellm` (`33f4b57`) | [20261220_1720_pp_xellm_33f4b57.csv](20261220_1720_pp_xellm_33f4b57.csv) |
+| Prompt processing (`pp=2..1024`) | `xellm` (`ngen`) | [20261220_2112_pp_xellm_ngen.csv](20261220_2112_pp_xellm_ngen.csv) |
 | Prompt processing (`pp=2..1024`) | `llama-vulkan` (`15dd330d`) | [20261205_0226_pp_llama-vulkan_15dd330d.csv](20261205_0226_pp_llama-vulkan_15dd330d.csv) |
 | Prompt processing (`pp=2..1024`) | `llama-sycl` (`15dd330d`) | [20261205_0226_pp_llama-sycl_15dd330d.csv](20261205_0226_pp_llama-sycl_15dd330d.csv) |
 | TG 1,024 summary / trace | `xellm` (`33f4b57`) | [summary](20261220_1502_tg1024_summary_xellm_33f4b57.csv) · [trace](20261220_1502_tg1024_xellm_33f4b57.csv) |
