@@ -65,8 +65,10 @@ static void mm_add_tensor(mm_builder_t *b, const char *name, int type, int nd,
             for (int j = 0; j < QK / 2; j++) {
                 int q0 = (int)lroundf(v[j] * inv);
                 int q1 = (int)lroundf(v[j + QK / 2] * inv);
-                if (q0 < -8) q0 = -8; if (q0 > 7) q0 = 7;
-                if (q1 < -8) q1 = -8; if (q1 > 7) q1 = 7;
+                if (q0 < -8) q0 = -8;
+                if (q0 > 7) q0 = 7;
+                if (q1 < -8) q1 = -8;
+                if (q1 > 7) q1 = 7;
                 blk[bi].qs[j] = (uint8_t)((q0 + 8) | ((q1 + 8) << 4));
             }
         }
