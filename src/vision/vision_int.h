@@ -12,9 +12,9 @@
 #include <string.h>
 
 typedef struct {
-    const void *w; /* block_q8_0*, uint16_t* (F16), or float* (F32) */
+    const void *w; /* block_q4_0*, block_q8_0*, uint16_t* (F16), or float* (F32) */
     int in, out, type;
-    qmat qm;       /* GPU repacked descriptor (Q8_0 qs/d or FP16 fp16_b in USM) */
+    qmat qm;       /* GPU repacked descriptor (Q4_0/Q8_0 qs/d or FP16 fp16_b in USM) */
 } vis_mat;
 
 typedef struct {

@@ -47,13 +47,38 @@ static void mm_add_tensor(mm_builder_t *b, const char *name, int type, int nd,
     t->n_dims = nd;
     t->ne[0] = d0; t->ne[1] = d1; t->ne[2] = d2; t->ne[3] = d3;
     size_t elems = (size_t)d0 * (nd > 1 ? (size_t)d1 : 1) * (nd > 2 ? (size_t)d2 : 1) * (nd > 3 ? (size_t)d3 : 1);
-    t->nbytes = elems * (type == GT_F16 ? sizeof(uint16_t) : sizeof(float));
-    t->data = malloc(t->nbytes);
-    if (type == GT_F16) {
+    if (type == GT_Q4_0) {
+        size_t nb = elems / QK;
+        t->nbytes = nb * sizeof(block_q4_0);
+        t->data = calloc(1, t->nbytes);
+        block_q4_0 *blk = (block_q4_0 *)(void *)t->data;
+        for (size_t bi = 0; bi < nb; bi++) {
+            float v[QK], amax = 0.0f;
+            for (int j = 0; j < QK; j++) {
+                v[j] = bias_val + mm_randf(&b->seed, scale);
+                float av = fabsf(v[j]);
+                if (av > amax) amax = av;
+            }
+            float d = amax / 7.0f;
+            float inv = d > 0.0f ? 1.0f / d : 0.0f;
+            blk[bi].d = lf_f32_to_f16(d);
+            for (int j = 0; j < QK / 2; j++) {
+                int q0 = (int)lroundf(v[j] * inv);
+                int q1 = (int)lroundf(v[j + QK / 2] * inv);
+                if (q0 < -8) q0 = -8; if (q0 > 7) q0 = 7;
+                if (q1 < -8) q1 = -8; if (q1 > 7) q1 = 7;
+                blk[bi].qs[j] = (uint8_t)((q0 + 8) | ((q1 + 8) << 4));
+            }
+        }
+    } else if (type == GT_F16) {
+        t->nbytes = elems * sizeof(uint16_t);
+        t->data = malloc(t->nbytes);
         uint16_t *p = (uint16_t *)(void *)t->data;
         for (size_t i = 0; i < elems; i++)
             p[i] = lf_f32_to_f16(bias_val + mm_randf(&b->seed, scale));
     } else {
+        t->nbytes = elems * sizeof(float);
+        t->data = malloc(t->nbytes);
         float *p = (float *)(void *)t->data;
         for (size_t i = 0; i < elems; i++)
             p[i] = bias_val + mm_randf(&b->seed, scale);
@@ -78,10 +103,10 @@ static void wf_kv_bool(FILE *f, const char *k, uint8_t v) {
     wf_str(f, k); wf_u32(f, GV_BOOL); fwrite(&v, 1, 1, f);
 }
 
-static int write_synth_mmproj(const char *path, int qwen) {
+static int write_synth_mmproj(const char *path, int qwen, int mat_type) {
     const int E = 64, FF = 128, H = 4, KV = qwen ? 4 : 2, D = 16;
     const int n_layer = qwen ? 1 : 2, ps = 16, ms = 2, merged = E * ms * ms, pd = 64;
-    mm_builder_t b = { .seed = qwen ? 12345u : 67890u };
+    mm_builder_t b = { .seed = qwen ? 12345u : (mat_type == GT_Q4_0 ? 54321u : 67890u) };
 
     mm_add_tensor(&b, "v.patch_embd.weight", GT_F16, 4, ps, ps, 3, E, 0.05f, 0.0f);
     if (qwen) {
@@ -99,38 +124,38 @@ static int write_synth_mmproj(const char *path, int qwen) {
         if (qwen) {
             snprintf(nm, sizeof nm, "v.blk.%d.ln1.bias", l); mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
             snprintf(nm, sizeof nm, "v.blk.%d.ln2.bias", l); mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
-            snprintf(nm, sizeof nm, "v.blk.%d.attn_qkv.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, E, 3 * E, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_qkv.weight", l); mm_add_tensor(&b, nm, mat_type, 2, E, 3 * E, 1, 1, 0.08f, 0.0f);
             snprintf(nm, sizeof nm, "v.blk.%d.attn_qkv.bias", l);   mm_add_tensor(&b, nm, GT_F32, 1, 3 * E, 1, 1, 1, 0.05f, 0.0f);
-            snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, E, E, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l); mm_add_tensor(&b, nm, mat_type, 2, E, E, 1, 1, 0.08f, 0.0f);
             snprintf(nm, sizeof nm, "v.blk.%d.attn_out.bias", l);   mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
-            snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);   mm_add_tensor(&b, nm, GT_F16, 2, E, FF, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);   mm_add_tensor(&b, nm, mat_type, 2, E, FF, 1, 1, 0.08f, 0.0f);
             snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.bias", l);     mm_add_tensor(&b, nm, GT_F32, 1, FF, 1, 1, 1, 0.05f, 0.0f);
-            snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, FF, E, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l); mm_add_tensor(&b, nm, mat_type, 2, FF, E, 1, 1, 0.08f, 0.0f);
             snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.bias", l);   mm_add_tensor(&b, nm, GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
         } else {
             if (l == 0) {
-                snprintf(nm, sizeof nm, "v.blk.%d.conv2d_in_proj.weight", l);  mm_add_tensor(&b, nm, GT_F16, 2, E, 3 * E, 1, 1, 0.08f, 0.0f);
-                snprintf(nm, sizeof nm, "v.blk.%d.conv2d_out_proj.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, E, E, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.conv2d_in_proj.weight", l);  mm_add_tensor(&b, nm, mat_type, 2, E, 3 * E, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.conv2d_out_proj.weight", l); mm_add_tensor(&b, nm, mat_type, 2, E, E, 1, 1, 0.08f, 0.0f);
                 snprintf(nm, sizeof nm, "v.blk.%d.conv2d_spatial.weight", l);  mm_add_tensor(&b, nm, GT_F32, 4, 3, 3, 1, E, 0.08f, 0.0f);
             } else {
-                snprintf(nm, sizeof nm, "v.blk.%d.attn_q.weight", l);      mm_add_tensor(&b, nm, GT_F16, 2, E, E, 1, 1, 0.08f, 0.0f);
-                snprintf(nm, sizeof nm, "v.blk.%d.attn_k.weight", l);      mm_add_tensor(&b, nm, GT_F16, 2, E, KV * D, 1, 1, 0.08f, 0.0f);
-                snprintf(nm, sizeof nm, "v.blk.%d.attn_v.weight", l);      mm_add_tensor(&b, nm, GT_F16, 2, E, KV * D, 1, 1, 0.08f, 0.0f);
-                snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l);    mm_add_tensor(&b, nm, GT_F16, 2, E, E, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_q.weight", l);      mm_add_tensor(&b, nm, mat_type, 2, E, E, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_k.weight", l);      mm_add_tensor(&b, nm, mat_type, 2, E, KV * D, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_v.weight", l);      mm_add_tensor(&b, nm, mat_type, 2, E, KV * D, 1, 1, 0.08f, 0.0f);
+                snprintf(nm, sizeof nm, "v.blk.%d.attn_out.weight", l);    mm_add_tensor(&b, nm, mat_type, 2, E, E, 1, 1, 0.08f, 0.0f);
                 snprintf(nm, sizeof nm, "v.blk.%d.attn_q_norm.weight", l); mm_add_tensor(&b, nm, GT_F32, 1, D, 1, 1, 1, 0.1f, 1.0f);
                 snprintf(nm, sizeof nm, "v.blk.%d.attn_k_norm.weight", l); mm_add_tensor(&b, nm, GT_F32, 1, D, 1, 1, 1, 0.1f, 1.0f);
             }
-            snprintf(nm, sizeof nm, "v.blk.%d.ffn_gate.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, E, FF, 1, 1, 0.08f, 0.0f);
-            snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);   mm_add_tensor(&b, nm, GT_F16, 2, E, FF, 1, 1, 0.08f, 0.0f);
-            snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l); mm_add_tensor(&b, nm, GT_F16, 2, FF, E, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_gate.weight", l); mm_add_tensor(&b, nm, mat_type, 2, E, FF, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_up.weight", l);   mm_add_tensor(&b, nm, mat_type, 2, E, FF, 1, 1, 0.08f, 0.0f);
+            snprintf(nm, sizeof nm, "v.blk.%d.ffn_down.weight", l); mm_add_tensor(&b, nm, mat_type, 2, FF, E, 1, 1, 0.08f, 0.0f);
         }
     }
 
     mm_add_tensor(&b, qwen ? "v.post_ln.weight" : "mm.input_norm.weight", GT_F32, 1, E, 1, 1, 1, 0.1f, 1.0f);
     mm_add_tensor(&b, qwen ? "v.post_ln.bias"   : "mm.input_norm.bias",   GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
-    mm_add_tensor(&b, "mm.0.weight", GT_F16, 2, merged, merged, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "mm.0.weight", mat_type, 2, merged, merged, 1, 1, 0.05f, 0.0f);
     mm_add_tensor(&b, "mm.0.bias",   GT_F32, 1, merged, 1, 1, 1, 0.05f, 0.0f);
-    mm_add_tensor(&b, "mm.2.weight", GT_F16, 2, merged, pd, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "mm.2.weight", mat_type, 2, merged, pd, 1, 1, 0.05f, 0.0f);
     mm_add_tensor(&b, "mm.2.bias",   GT_F32, 1, pd, 1, 1, 1, 0.05f, 0.0f);
 
     FILE *f = fopen(path, "wb");
@@ -140,7 +165,8 @@ static int write_synth_mmproj(const char *path, int qwen) {
     wf_u64(f, (uint64_t)b.n);
     wf_u64(f, 12);
 
-    wf_kv_str(f, "clip.projector_type", qwen ? "qwen3vl_merger" : "lfm3vl");
+    wf_kv_str(f, mat_type == GT_Q4_0 ? "clip.vision.projector_type" : "clip.projector_type",
+              qwen ? "qwen3vl_merger" : "lfm3vl");
     wf_kv_i32(f, "clip.vision.patch_size", ps);
     wf_kv_i32(f, "clip.vision.spatial_merge_size", ms);
     wf_kv_i32(f, "clip.vision.embedding_length", E);
@@ -338,8 +364,8 @@ int main(void) {
         xellm_image_free(&resized);
     }
 
-    /* 5. Synthetic GPU vs CPU parity tests (LFM3-VL conv+attn+SwiGLU & Qwen LN+QKV+GELU) */
-    if (xellm_gpu_available()) {
+    /* 5. Synthetic CPU Q4_0 encode test + GPU vs CPU parity tests */
+    {
         xellm_image im = { .width = 256, .height = 256, .rgb = malloc(256 * 256 * 3) };
         CHECK(im.rgb != NULL);
         for (int y = 0; y < 256; y++) {
@@ -350,45 +376,77 @@ int main(void) {
                 im.rgb[idx + 2] = (uint8_t)(((x ^ y) * 3) & 255);
             }
         }
-        for (int qwen = 0; qwen <= 1; qwen++) {
-            const char *mpath = qwen ? "build/test-vis-qwen.gguf" : "build/test-vis-lfm.gguf";
-            CHECK(write_synth_mmproj(mpath, qwen) == 0);
-
+        /* Always verify Q4_0 CPU load & encode (including clip.vision.projector_type fallback) */
+        {
+            const char *q4path = "build/test-vis-lfm-q4.gguf";
+            CHECK(write_synth_mmproj(q4path, 0, GT_Q4_0) == 0);
             setenv("XELLM_VISION_GPU", "0", 1);
-            xellm_vision *vc = qwen ? xellm_vision_open_qwen(mpath, 2) : xellm_vision_open(mpath, 2);
+            xellm_vision *vc = xellm_vision_open(q4path, 2);
             CHECK(vc != NULL);
-            xellm_vision_set_max_size(vc, 256);
-            float *ec = NULL; int nvc = 0, gwc = 0, ghc = 0;
-            CHECK(xellm_vision_encode(vc, &im, &ec, &nvc, &gwc, &ghc) == 0);
-            xellm_vision_close(vc);
-
-            setenv("XELLM_VISION_GPU", "1", 1);
-            xellm_vision *vg = qwen ? xellm_vision_open_qwen(mpath, 2) : xellm_vision_open(mpath, 2);
-            CHECK(vg != NULL);
-            xellm_vision_set_max_size(vg, 256);
-            float *eg = NULL; int nvg = 0, gwg = 0, ghg = 0;
-            CHECK(xellm_vision_encode(vg, &im, &eg, &nvg, &gwg, &ghg) == 0);
-            xellm_vision_close(vg);
-
-            CHECK(nvc == 64 && nvg == 64 && gwc == 8 && ghc == 8 && gwg == 8 && ghg == 8);
-            double dot = 0.0, nc = 0.0, ng = 0.0, ds = 0.0, md = 0.0;
-            for (int i = 0; i < nvc * 64; i++) {
-                CHECK(isfinite(ec[i]) && isfinite(eg[i]));
-                double a = ec[i], b = eg[i], d = fabs(a - b);
-                if (d > md) md = d;
-                dot += a * b; nc += a * a; ng += b * b; ds += (a - b) * (a - b);
+            if (vc) {
+                xellm_vision_set_max_size(vc, 256);
+                float *ec = NULL; int nvc = 0, gwc = 0, ghc = 0;
+                CHECK(xellm_vision_encode(vc, &im, &ec, &nvc, &gwc, &ghc) == 0);
+                CHECK(nvc == 64 && gwc == 8 && ghc == 8 && ec != NULL);
+                double sum_sq = 0.0;
+                for (int i = 0; i < nvc * 64; i++) {
+                    CHECK(isfinite(ec[i]));
+                    sum_sq += (double)ec[i] * ec[i];
+                }
+                CHECK(sum_sq > 1e-6);
+                free(ec);
+                xellm_vision_close(vc);
             }
-            double cosine = dot / sqrt(nc * ng);
-            double rel_rms = sqrt(ds / nc);
-            printf("  vis GPU vs CPU (%s): cosine=%.6f rel_rms=%.6f max_diff=%.6f\n",
-                   qwen ? "qwen" : "lfm", cosine, rel_rms, md);
-            CHECK_MSG(cosine > 0.9999 && rel_rms < 0.01 && md < 0.01,
-                      "%s cosine=%g rel_rms=%g max_diff=%g", qwen ? "qwen" : "lfm", cosine, rel_rms, md);
-
-            free(ec); free(eg);
-            remove(mpath);
+            unsetenv("XELLM_VISION_GPU");
+            remove(q4path);
         }
-        unsetenv("XELLM_VISION_GPU");
+        if (xellm_gpu_available()) {
+            const struct { const char *name; const char *path; int qwen; int mat_type; } cases[] = {
+                { "lfm",    "build/test-vis-lfm.gguf",    0, GT_F16  },
+                { "lfm-q4", "build/test-vis-lfm-q4.gguf", 0, GT_Q4_0 },
+                { "qwen",   "build/test-vis-qwen.gguf",   1, GT_F16  },
+            };
+            for (int ci = 0; ci < 3; ci++) {
+                const int qwen = cases[ci].qwen;
+                const char *mpath = cases[ci].path;
+                CHECK(write_synth_mmproj(mpath, qwen, cases[ci].mat_type) == 0);
+
+                setenv("XELLM_VISION_GPU", "0", 1);
+                xellm_vision *vc = qwen ? xellm_vision_open_qwen(mpath, 2) : xellm_vision_open(mpath, 2);
+                CHECK(vc != NULL);
+                xellm_vision_set_max_size(vc, 256);
+                float *ec = NULL; int nvc = 0, gwc = 0, ghc = 0;
+                CHECK(xellm_vision_encode(vc, &im, &ec, &nvc, &gwc, &ghc) == 0);
+                xellm_vision_close(vc);
+
+                setenv("XELLM_VISION_GPU", "1", 1);
+                xellm_vision *vg = qwen ? xellm_vision_open_qwen(mpath, 2) : xellm_vision_open(mpath, 2);
+                CHECK(vg != NULL);
+                xellm_vision_set_max_size(vg, 256);
+                float *eg = NULL; int nvg = 0, gwg = 0, ghg = 0;
+                CHECK(xellm_vision_encode(vg, &im, &eg, &nvg, &gwg, &ghg) == 0);
+                xellm_vision_close(vg);
+
+                CHECK(nvc == 64 && nvg == 64 && gwc == 8 && ghc == 8 && gwg == 8 && ghg == 8);
+                double dot = 0.0, nc = 0.0, ng = 0.0, ds = 0.0, md = 0.0;
+                for (int i = 0; i < nvc * 64; i++) {
+                    CHECK(isfinite(ec[i]) && isfinite(eg[i]));
+                    double a = ec[i], b = eg[i], d = fabs(a - b);
+                    if (d > md) md = d;
+                    dot += a * b; nc += a * a; ng += b * b; ds += (a - b) * (a - b);
+                }
+                double cosine = dot / sqrt(nc * ng);
+                double rel_rms = sqrt(ds / nc);
+                printf("  vis GPU vs CPU (%s): cosine=%.6f rel_rms=%.6f max_diff=%.6f\n",
+                       cases[ci].name, cosine, rel_rms, md);
+                CHECK_MSG(cosine > 0.9999 && rel_rms < 0.01 && md < 0.01,
+                          "%s cosine=%g rel_rms=%g max_diff=%g", cases[ci].name, cosine, rel_rms, md);
+
+                free(ec); free(eg);
+                remove(mpath);
+            }
+            unsetenv("XELLM_VISION_GPU");
+        }
         free(im.rgb);
     }
 

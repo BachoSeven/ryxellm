@@ -20,7 +20,12 @@ static void vis_stage_weights(xellm_arena *wa, vis_mat **mats, int nm) {
             memset(&m->qm, 0, sizeof m->qm);
             m->qm.w = m->w; m->qm.in = m->in; m->qm.out = m->out; m->qm.type = m->type;
         }
-        if (m->type == GT_Q8_0) {
+        if (m->type == GT_Q4_0) {
+            size_t ng = (size_t)((m->out + 7) / 8), nb = (size_t)(m->in / QK);
+            uint8_t  *qs = XELLM_ARENA_ALLOC_ALIGN(wa, ng * nb * 128u, uint8_t, 64);
+            uint16_t *d  = XELLM_ARENA_ALLOC_ALIGN(wa, ng * nb * 8u, uint16_t, 64);
+            if (wa->base) { m->qm.qs = qs; m->qm.d = d; }
+        } else if (m->type == GT_Q8_0) {
             size_t ng = (size_t)((m->out + 7) / 8), nb = (size_t)(m->in / QK);
             uint8_t  *qs = XELLM_ARENA_ALLOC_ALIGN(wa, ng * nb * 256u, uint8_t, 64);
             uint16_t *d  = XELLM_ARENA_ALLOC_ALIGN(wa, ng * nb * 8u, uint16_t, 64);
@@ -104,7 +109,10 @@ static void vis_repack_worker(void *arg, int tid, int nt) {
     while (pool_next(j->pool, j->n_mats, 1, &lo, &hi)) {
         for (int i = lo; i < hi; i++) {
             vis_mat *m = j->mats[i];
-            if (m->type == GT_Q8_0) {
+            if (m->type == GT_Q4_0) {
+                repack_q4_0((const block_q4_0 *)m->w, m->in / QK, m->out,
+                            (uint8_t *)(void *)m->qm.qs, (uint16_t *)(void *)m->qm.d);
+            } else if (m->type == GT_Q8_0) {
                 repack_q8_0((const block_q8_0 *)m->w, m->in / QK, m->out,
                             (uint8_t *)(void *)m->qm.qs, (uint16_t *)(void *)m->qm.d);
             } else {
@@ -210,7 +218,7 @@ static int ensure_usm(void **ptr, int *is_gpu, size_t *cap, size_t need) {
 }
 
 static int vis_gpu_mm_tasks(xellm_vision *v, const mm_task *tasks, int nt, const void *ha, int ld_ha, int n_tok) {
-    if (tasks[0].m->type == GT_Q8_0)
+    if (tasks[0].m->type == GT_Q4_0 || tasks[0].m->type == GT_Q8_0)
         return xellm_gpu_mm_q_f16_async(v->gpu, tasks, nt, ha, ld_ha, n_tok);
     return xellm_gpu_mm_f16_async(v->gpu, tasks, nt, ha, ld_ha, n_tok);
 }
@@ -310,7 +318,8 @@ int xellm_vision_encode_gpu(xellm_vision *v, const float *rgb, int dw, int wp, i
             if (xellm_gpu_rmsnorm_f16(g, v->g_x, E, L->ln2, v->g_ha, E, np, E, v->eps)) goto gpu_fail;
             void *ffn_in_f16 = v->g_ha;
             int fused_ok = 0;
-            if (L->ffn_gate.type == GT_Q8_0 && L->ffn_up.type == GT_Q8_0 && xellm_gpu_gu_2d_enabled(g) && np >= 16) {
+            if ((L->ffn_gate.type == GT_Q4_0 || L->ffn_gate.type == GT_Q8_0) &&
+                L->ffn_gate.type == L->ffn_up.type && xellm_gpu_gu_2d_enabled(g) && np >= 16) {
                 if (xellm_gpu_mm_q4_f16_gate_up_act_async(g, &L->ffn_gate.qm, &L->ffn_up.qm,
                                                         v->g_ha, E, (void *)v->g_b0, FF, np, XELLM_ACT_SILU) == 0) {
                     ffn_in_f16 = (void *)v->g_b0;

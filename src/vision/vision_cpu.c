@@ -154,7 +154,7 @@ static void f16_mm_job(void *c, int tid, int nt) {
     vis_f16_mm_job *j = c;
     const int total = j->n_tok * j->mat->out;
     const int in_dim = j->mat->in, out_dim = j->mat->out;
-    const int is_f32 = (j->mat->type == GT_F32);
+    const int type = j->mat->type, nb = in_dim / QK;
     int lo, hi;
     while (pool_next_guided(j->pool, total, 256, 16, &lo, &hi)) {
         for (int idx = lo; idx < hi;) {
@@ -163,9 +163,12 @@ static void f16_mm_job(void *c, int tid, int nt) {
             if (hi - idx < avail) avail = hi - idx;
             const float *a = j->act_x + (size_t)t * in_dim;
             float *yt = j->out + (size_t)t * out_dim + r;
-            if (!is_f32 && avail >= 4) {
+            if ((type == GT_F16 || type == GT_Q4_0) && avail >= 4) {
                 float o[4];
-                dot4_f16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, in_dim, a, o);
+                if (type == GT_Q4_0)
+                    dot4_q4_0_f32(nb, (const block_q4_0 *)j->mat->w + (size_t)r * nb, nb, a, o);
+                else
+                    dot4_f16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, in_dim, a, o);
                 if (j->bias) {
                     yt[0] = o[0] + j->bias[r + 0]; yt[1] = o[1] + j->bias[r + 1];
                     yt[2] = o[2] + j->bias[r + 2]; yt[3] = o[3] + j->bias[r + 3];
@@ -174,7 +177,9 @@ static void f16_mm_job(void *c, int tid, int nt) {
                 }
                 idx += 4;
             } else {
-                float val = is_f32
+                float val = (type == GT_Q4_0)
+                    ? dot_q4_0_f32(nb, (const block_q4_0 *)j->mat->w + (size_t)r * nb, a)
+                    : (type == GT_F32)
                     ? dot_f32((const float *)j->mat->w + (size_t)r * in_dim, a, in_dim)
                     : dot_f16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, a);
                 *yt = j->bias ? val + j->bias[r] : val;

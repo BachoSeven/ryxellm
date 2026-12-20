@@ -13,9 +13,9 @@ static int bind_vis_mat(const gguf_file *gf, const char *name, int in, int out, 
     const gguf_tensor *t = gguf_find_tensor(gf, name);
     if (!t || t->n_dims != 2 || (int)t->ne[0] != in || (int)t->ne[1] != out)
         return -1;
-    if (t->type != GT_Q8_0 && t->type != GT_F16 && t->type != GT_F32)
+    if (t->type != GT_Q4_0 && t->type != GT_Q8_0 && t->type != GT_F16 && t->type != GT_F32)
         return -1;
-    if (t->type == GT_Q8_0 && (in % QK) != 0)
+    if ((t->type == GT_Q4_0 || t->type == GT_Q8_0) && (in % QK) != 0)
         return -1;
     m->w = t->data; m->in = in; m->out = out; m->type = (int)t->type;
     return 0;
@@ -49,8 +49,9 @@ static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen
     v->gguf_open = 1;
     const gguf_file *gf = &v->gguf;
     char projector[64];
-    v->qwen = gguf_get_str(gf, "clip.projector_type", projector, sizeof projector) &&
-              !strcmp(projector, "qwen3vl_merger");
+    int has_proj = gguf_get_str(gf, "clip.projector_type", projector, sizeof projector) ||
+                   gguf_get_str(gf, "clip.vision.projector_type", projector, sizeof projector);
+    v->qwen = has_proj && !strcmp(projector, "qwen3vl_merger");
     if (qwen != v->qwen) { xellm_vision_close(v); return NULL; }
     v->patch_size = kv_i32(gf, "clip.vision.patch_size", 16);
     v->merge_size = kv_i32(gf, "clip.vision.spatial_merge_size", 2);
