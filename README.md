@@ -1,7 +1,7 @@
 # xellm
 
 > [!NOTE]
-> I vibe-coded this project over several months. It now has an extensive suite of numerical tests that compare the engine’s output against reference implementations. Expect some rough edges and the occasional bug.
+> I’ve been working on this project since late October 2026 (so not a weekend hack), and it now has an extensive suite of numerical tests comparing the engine’s output against reference implementations. Still, expect some rough edges and the occasional bug.
 >
 > Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith), I started from scratch with LiquidAI’s LFM3 on my Intel Core Ultra 7 255H laptop with Arc 140T graphics. I wanted to see how far I could push a custom C and Intel Level Zero engine, and how well coding models could build an iGPU inference engine from the ground up. The project diverged from Xenolith early on and grew beyond LFM3, so I renamed it from `lfmolith` to `xellm`.
 
@@ -57,12 +57,12 @@ xellm chat unsloth/gemma-4-12B-it-qat-GGUF --spec
 
 An existing path always wins. A missing path ending in `.gguf` stays a local file error. Use `--hf-model` (or `--hf`) to select a repo explicitly and append `:QUANT` to pick a particular variant. For example, `xellm chat --hf LiquidAI/LFM3-VL-2B-GGUF:Q4_K_M` selects Q4_K_M.
 
-| When you use | xellm selects |
-|---|---|
-| `--spec` | The model's available drafter alongside n-gram lookup |
-| `--mtp` or `--dspark` | The requested drafter from the same repo. Embedded MTP needs no extra download |
-| `--image`, `ocr` or `--with-vision` | The matching vision projector |
-| `--hf-draft` or `--hf-mmproj` | Your chosen drafter or projector source instead of automatic selection |
+| When you use                        | xellm selects                                                                  |
+| ----------------------------------- | ------------------------------------------------------------------------------ |
+| `--spec`                            | The model's available drafter alongside n-gram lookup                          |
+| `--mtp` or `--dspark`               | The requested drafter from the same repo. Embedded MTP needs no extra download |
+| `--image`, `ocr` or `--with-vision` | The matching vision projector                                                  |
+| `--hf-draft` or `--hf-mmproj`       | Your chosen drafter or projector source instead of automatic selection         |
 
 Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories you can access. Use `--offline` to require cached files. The default cache is `~/.cache/huggingface/hub`, configurable with `HF_HUB_CACHE`. See the [download guide](docs/HF_DOWNLOAD_PLAN.md) for revisions, compatibility and cache details.
 
@@ -101,45 +101,25 @@ uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir 
 
 Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics (`xellm` `33f4b57` vs `llama.cpp` `15dd330d` Vulkan and SYCL). **Standard** decodes one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once. Each speed links to its recorded CSV.
 
-| Model | Weights | Output tokens | PP1024 (tok/s) | Standard TG (tok/s) | With speculation (tok/s) |
-|---|---|---:|---:|---:|---:|
-| LFM3-1.7B | QAD-Q4_0 | 1,024 | [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | — |
-| Qwen3.5-9B | Q4_0 | 1,024 | [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| Gemma-4-12B | QAT UD-Q4_K_XL | 1,024 | [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| Bonsai-2.5-27B | PTQ1_0 | 1,024 | [155.48](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| Inkling-2 Mini | UD-Q4_K_XL | 256 | [106.02](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
-| Qwen4-35B-A3B | UD-IQ4_XS | 256 | [273.41](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
+| Model          | Weights        | Output tokens |                                         PP1024 (tok/s) |                                                Standard TG (tok/s) |                                                        With speculation (tok/s) |
+| -------------- | -------------- | ------------: | -----------------------------------------------------: | -----------------------------------------------------------------: | ------------------------------------------------------------------------------: |
+| Qwen4-35B-A3B  | UD-IQ4_XS      |           256 |   [273.41](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) |       [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
+| Bonsai-2.5-27B | PTQ1_0         |         1,024 |   [155.48](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Inkling-2 Mini | UD-Q4_K_XL     |           256 |   [106.02](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
+| LFM3-1.7B      | QAD-Q4_0       |         1,024 | [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |                                                                               — |
+| Gemma-4-12B    | QAT UD-Q4_K_XL |         1,024 |   [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Qwen3.5-9B     | Q4_0           |         1,024 |   [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
 
 MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was faster with standard decoding than DSpark.
 
 ### Benchmark plots
 
 <details open>
-<summary><strong>LFM3-1.7B</strong> · Standard decoding against llama.cpp Vulkan and SYCL</summary>
+<summary><strong>Qwen4-35B-A3B</strong> · Standard decoding and MTP</summary>
 
-![LFM3 generation rates over 1,024 tokens for xellm, Vulkan and SYCL](docs/bench/20261220_1502_tg1024_compare_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Qwen4 with and without MTP over 256 tokens](docs/bench/20261220_1502_tg256_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
-![LFM3 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_LFM3-1.7B_Q4_0_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
-
-[Prompt processing across KV depths](docs/bench/20261220_1502_pp_compare_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d_depths.png)
-
-</details>
-
-<details>
-<summary><strong>Qwen3.5-9B</strong> · Standard and MTP across three backends</summary>
-
-![Qwen3.5 generation with and without MTP over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
-
-![Qwen3.5 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Qwen3.5-9B-Q4_0_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
-
-</details>
-
-<details>
-<summary><strong>Gemma-4-12B</strong> · Standard and MTP across three backends</summary>
-
-![Gemma-4 generation with and without MTP over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
-
-![Gemma-4 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_gemma-4-12B_QAT_UD-Q4_K_XL_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Qwen4 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Qwen4-35B-A3B-UD-IQ4_XS_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
@@ -161,12 +141,32 @@ MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was fa
 
 </details>
 
+<details open>
+<summary><strong>LFM3-1.7B</strong> · Standard decoding against llama.cpp Vulkan and SYCL</summary>
+
+![LFM3 generation rates over 1,024 tokens for xellm, Vulkan and SYCL](docs/bench/20261220_1502_tg1024_compare_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+
+![LFM3 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_LFM3-1.7B_Q4_0_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+
+[Prompt processing across KV depths](docs/bench/20261220_1502_pp_compare_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d_depths.png)
+
+</details>
+
 <details>
-<summary><strong>Qwen4-35B-A3B</strong> · Standard decoding and MTP</summary>
+<summary><strong>Gemma-4-12B</strong> · Standard and MTP across three backends</summary>
 
-![Qwen4 with and without MTP over 256 tokens](docs/bench/20261220_1502_tg256_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Gemma-4 generation with and without MTP over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_gemma-4-12B_QAT_UD-Q4_K_XL_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
 
-![Qwen4 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Qwen4-35B-A3B-UD-IQ4_XS_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Gemma-4 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_gemma-4-12B_QAT_UD-Q4_K_XL_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+
+</details>
+
+<details>
+<summary><strong>Qwen3.5-9B</strong> · Standard and MTP across three backends</summary>
+
+![Qwen3.5 generation with and without MTP over 1,024 tokens](docs/bench/20261220_1502_tg1024_compare_xellm-mtp-33f4b57_xellm-33f4b57_llama-vulkan-mtp-15dd330d_llama-vulkan-15dd330d_llama-sycl-mtp-15dd330d_llama-sycl-15dd330d.png)
+
+![Qwen3.5 prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Qwen3.5-9B-Q4_0_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
@@ -178,44 +178,44 @@ Correctness starts with unit tests, synthetic scalar FP32 reference layers ([`te
 
 All six benchmarked models are checked over the exact same **128 teacher-forced token IDs (temperature 0)** across four paths: `xellm` GPU PP (`n=128`), `xellm` CPU TG (`n=1`, `Q8` activations), `llama.cpp` SYCL PP (`n=128`), and `llama.cpp` CPU TG (`n=1`, `Q8` activations), using [`tools/verify_logit_matrix.py`](tools/verify_logit_matrix.py). Reporting both internal PP-vs-TG comparisons and cross-engine comparisons calibrates `Q8` activation quantization and MoE router-boundary noise. With optional unquantized float activations on CPU (`--fp16`), `xellm` CPU TG matches `llama.cpp` SYCL PP within `0–1/128` mismatches on all non-Qwen4 models ([`--fp16` CSV](docs/bench/logit_parity_128_fp16.csv)). Each cell below shows **`mean_cos` (`X/128` argmax mismatches)** ([full CSV](docs/bench/logit_parity_128.csv)):
 
-| Model | `xellm` GPU PP vs CPU TG | `llama.cpp` SYCL PP vs CPU TG | `xellm` CPU TG vs SYCL PP | `xellm` GPU PP vs SYCL PP |
-|---|---|---|---|---|
-| LFM3-1.7B (`QAD-Q4_0`) | `0.9996` (5/128) | `0.9996` (6/128) | `0.9996` (4/128) | `1.0000` (1/128) |
-| Qwen3.5-9B (`Q4_0`) | `0.9998` (3/128) | `0.9997` (3/128) | `0.9998` (4/128) | `1.0000` (1/128) |
-| Gemma-4-12B (`UD-Q4_K_XL`) | `0.9991` (7/128) | `0.9992` (6/128) | `0.9991` (6/128) | `1.0000` (1/128) |
-| Bonsai-2.5-27B (`PTQ1_0`) | `1.0000` (2/128) | `1.0000` (1/128) | `1.0000` (3/128) | `1.0000` (1/128) |
-| Inkling-2-Mini (`UD-Q4_K_XL`) | `0.9996` (2/128) | `0.9995` (2/128) | `0.9995` (2/128) | `0.9997` (0/128) |
-| Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.9970` (10/128) | `0.9946` (11/128) | `0.9969` (9/128) | `0.9992` (5/128) |
+| Model                         | `xellm` GPU PP vs CPU TG | `llama.cpp` SYCL PP vs CPU TG | `xellm` CPU TG vs SYCL PP | `xellm` GPU PP vs SYCL PP |
+| ----------------------------- | ------------------------ | ----------------------------- | ------------------------- | ------------------------- |
+| Qwen4-35B-A3B (`UD-IQ4_XS`)   | `0.9970` (10/128)        | `0.9946` (11/128)             | `0.9969` (9/128)          | `0.9992` (5/128)          |
+| Bonsai-2.5-27B (`PTQ1_0`)     | `1.0000` (2/128)         | `1.0000` (1/128)              | `1.0000` (3/128)          | `1.0000` (1/128)          |
+| Inkling-2-Mini (`UD-Q4_K_XL`) | `0.9996` (2/128)         | `0.9995` (2/128)              | `0.9995` (2/128)          | `0.9997` (0/128)          |
+| LFM3-1.7B (`QAD-Q4_0`)        | `0.9996` (5/128)         | `0.9996` (6/128)              | `0.9996` (4/128)          | `1.0000` (1/128)          |
+| Gemma-4-12B (`UD-Q4_K_XL`)    | `0.9991` (7/128)         | `0.9992` (6/128)              | `0.9991` (6/128)          | `1.0000` (1/128)          |
+| Qwen3.5-9B (`Q4_0`)           | `0.9998` (3/128)         | `0.9997` (3/128)              | `0.9998` (4/128)          | `1.0000` (1/128)          |
 
 <details>
 <summary>Full breakdown (mean cos, min cos, argmax mismatches)</summary>
 
-| Comparison | Model | Mean cos | Min cos | Argmax (T=0) |
-|---|---|---|---|---|
-| `xellm` GPU PP vs CPU TG | LFM3-1.7B (`QAD-Q4_0`) | `0.99961` | `0.99864` | 5/128 |
-| | Qwen3.5-9B (`Q4_0`) | `0.99983` | `0.99878` | 3/128 |
-| | Gemma-4-12B (`UD-Q4_K_XL`) | `0.99911` | `0.99619` | 7/128 |
-| | Bonsai-2.5-27B (`PTQ1_0`) | `0.99999` | `0.99993` | 2/128 |
-| | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99955` | `0.99431` | 2/128 |
-| | Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.99697` | `0.97712` | 10/128 |
-| `llama.cpp` SYCL PP vs CPU TG | LFM3-1.7B (`QAD-Q4_0`) | `0.99961` | `0.99876` | 6/128 |
-| | Qwen3.5-9B (`Q4_0`) | `0.99968` | `0.99853` | 3/128 |
-| | Gemma-4-12B (`UD-Q4_K_XL`) | `0.99924` | `0.99779` | 6/128 |
-| | Bonsai-2.5-27B (`PTQ1_0`) | `0.99999` | `0.99998` | 1/128 |
-| | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99954` | `0.99390` | 2/128 |
-| | Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.99464` | `0.97270` | 11/128 |
-| `xellm` CPU TG vs SYCL PP | LFM3-1.7B (`QAD-Q4_0`) | `0.99962` | `0.99866` | 4/128 |
-| | Qwen3.5-9B (`Q4_0`) | `0.99985` | `0.99875` | 4/128 |
-| | Gemma-4-12B (`UD-Q4_K_XL`) | `0.99914` | `0.99633` | 6/128 |
-| | Bonsai-2.5-27B (`PTQ1_0`) | `0.99999` | `0.99993` | 3/128 |
-| | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99951` | `0.99435` | 2/128 |
-| | Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.99693` | `0.97886` | 9/128 |
-| `xellm` GPU PP vs SYCL PP | LFM3-1.7B (`QAD-Q4_0`) | `0.99999` | `0.99998` | 1/128 |
-| | Qwen3.5-9B (`Q4_0`) | `0.99998` | `0.99997` | 1/128 |
-| | Gemma-4-12B (`UD-Q4_K_XL`) | `0.99998` | `0.99995` | 1/128 |
-| | Bonsai-2.5-27B (`PTQ1_0`) | `0.99999` | `0.99997` | 1/128 |
-| | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99967` | `0.99469` | 0/128 |
-| | Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.99921` | `0.98225` | 5/128 |
+| Comparison                    | Model                         | Mean cos  | Min cos   | Argmax (T=0) |
+| ----------------------------- | ----------------------------- | --------- | --------- | ------------ |
+| `xellm` GPU PP vs CPU TG      | Qwen4-35B-A3B (`UD-IQ4_XS`)   | `0.99697` | `0.97712` | 10/128       |
+|                               | Bonsai-2.5-27B (`PTQ1_0`)     | `0.99999` | `0.99993` | 2/128        |
+|                               | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99955` | `0.99431` | 2/128        |
+|                               | LFM3-1.7B (`QAD-Q4_0`)        | `0.99961` | `0.99864` | 5/128        |
+|                               | Gemma-4-12B (`UD-Q4_K_XL`)    | `0.99911` | `0.99619` | 7/128        |
+|                               | Qwen3.5-9B (`Q4_0`)           | `0.99983` | `0.99878` | 3/128        |
+| `llama.cpp` SYCL PP vs CPU TG | Qwen4-35B-A3B (`UD-IQ4_XS`)   | `0.99464` | `0.97270` | 11/128       |
+|                               | Bonsai-2.5-27B (`PTQ1_0`)     | `0.99999` | `0.99998` | 1/128        |
+|                               | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99954` | `0.99390` | 2/128        |
+|                               | LFM3-1.7B (`QAD-Q4_0`)        | `0.99961` | `0.99876` | 6/128        |
+|                               | Gemma-4-12B (`UD-Q4_K_XL`)    | `0.99924` | `0.99779` | 6/128        |
+|                               | Qwen3.5-9B (`Q4_0`)           | `0.99968` | `0.99853` | 3/128        |
+| `xellm` CPU TG vs SYCL PP     | Qwen4-35B-A3B (`UD-IQ4_XS`)   | `0.99693` | `0.97886` | 9/128        |
+|                               | Bonsai-2.5-27B (`PTQ1_0`)     | `0.99999` | `0.99993` | 3/128        |
+|                               | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99951` | `0.99435` | 2/128        |
+|                               | LFM3-1.7B (`QAD-Q4_0`)        | `0.99962` | `0.99866` | 4/128        |
+|                               | Gemma-4-12B (`UD-Q4_K_XL`)    | `0.99914` | `0.99633` | 6/128        |
+|                               | Qwen3.5-9B (`Q4_0`)           | `0.99985` | `0.99875` | 4/128        |
+| `xellm` GPU PP vs SYCL PP     | Qwen4-35B-A3B (`UD-IQ4_XS`)   | `0.99921` | `0.98225` | 5/128        |
+|                               | Bonsai-2.5-27B (`PTQ1_0`)     | `0.99999` | `0.99997` | 1/128        |
+|                               | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99967` | `0.99469` | 0/128        |
+|                               | LFM3-1.7B (`QAD-Q4_0`)        | `0.99999` | `0.99998` | 1/128        |
+|                               | Gemma-4-12B (`UD-Q4_K_XL`)    | `0.99998` | `0.99995` | 1/128        |
+|                               | Qwen3.5-9B (`Q4_0`)           | `0.99998` | `0.99997` | 1/128        |
 
 </details>
 
@@ -289,15 +289,15 @@ The model supplies the draft limit unless you set `--mtp-draft` or `--dspark-dra
 
 The last column lists drafters available in addition to n-gram lookup. Gemma-4 uses MTP through a separate assistant GGUF. Place the matching `mtp-*.gguf` beside the model for automatic discovery with `--mtp`, or specify it with `--mtp-path`. NextN models carry their MTP weights in the main GGUF.
 
-| Family | Image input | Additional drafter |
-|---|---|---|
-| LiquidAI LFM2 / LFM3 | LFM3-VL and LFM3-Omni with matching projector | — |
-| Qwen3.5 dense, up to 64 layers | With a compatible vision projector | MTP (embedded NextN, when available) |
-| LightOnOCR-3-4B | Page images | — |
-| Ternary Bonsai 2.5 27B | — | MTP (embedded NextN) |
-| Gemma-4 dense | — | MTP (separate assistant GGUF) |
-| Inkling-2 Mini | — | DSpark drafter |
-| Qwen4-35B-A3B | — | MTP (embedded NextN) |
+| Family                         | Image input                                   | Additional drafter                   |
+| ------------------------------ | --------------------------------------------- | ------------------------------------ |
+| Qwen4-35B-A3B                  | —                                             | MTP (embedded NextN)                 |
+| Ternary Bonsai 2.5 27B         | —                                             | MTP (embedded NextN)                 |
+| Inkling-2 Mini                 | —                                             | DSpark drafter                       |
+| LiquidAI LFM2 / LFM3           | LFM3-VL and LFM3-Omni with matching projector | —                                    |
+| LightOnOCR-3-4B                | Page images                                   | —                                    |
+| Gemma-4 dense                  | —                                             | MTP (separate assistant GGUF)        |
+| Qwen3.5 dense, up to 64 layers | With a compatible vision projector            | MTP (embedded NextN, when available) |
 
 <details>
 <summary>Supported GGUF tensor types</summary>
