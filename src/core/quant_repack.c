@@ -686,6 +686,8 @@ void repack_iq4_xs(const block_iq4_xs *w, int nb, int out, uint8_t *qs_dst, uint
             const __m256i m0f  = _mm256_set1_epi32(0xF);
             const __m256i m3   = _mm256_set1_epi32(3);
             const __m256i c32  = _mm256_set1_epi32(32);
+            const int nt_qs = (((uintptr_t)g_qs & 31u) == 0);
+            const int nt_d  = (((uintptr_t)g_d  & 15u) == 0);
             for (int kb = 0; kb < nb_k; kb++) {
                 if (kb + 2 < nb_k) {
                     for (int r = 0; r < 8; r++) _mm_prefetch((const char *)(rows[r] + kb + 2), _MM_HINT_T0);
@@ -705,13 +707,19 @@ void repack_iq4_xs(const block_iq4_xs *w, int nb, int out, uint8_t *qs_dst, uint
                 __m128i d_cols[8];
                 transpose8x8_u16(d_rows, d_cols);
                 uint16_t *gd = g_d + (size_t)kb * 64;
-                for (int ib = 0; ib < 8; ib++) _mm_storeu_si128((__m128i *)(gd + ib * 8), d_cols[ib]);
+                if (nt_d) {
+                    for (int ib = 0; ib < 8; ib++) _mm_stream_si128((__m128i *)(gd + ib * 8), d_cols[ib]);
+                } else {
+                    for (int ib = 0; ib < 8; ib++) _mm_storeu_si128((__m128i *)(gd + ib * 8), d_cols[ib]);
+                }
                 for (int ib = 0; ib < 8; ib++) {
                     __m128i q[8];
                     for (int r = 0; r < 8; r++) q[r] = _mm_loadu_si128((const __m128i *)(rows[r][kb].qs + ib * 16));
-                    transpose8x4_u32_store(q, g_qs + (size_t)(kb * 8 + ib) * 128);
+                    if (nt_qs) transpose8x4_u32_stream(q, g_qs + (size_t)(kb * 8 + ib) * 128);
+                    else       transpose8x4_u32_store(q, g_qs + (size_t)(kb * 8 + ib) * 128);
                 }
             }
+            if (nt_qs || nt_d) _mm_sfence();
             continue;
         }
 #endif

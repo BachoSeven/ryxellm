@@ -201,7 +201,15 @@ static void moe_prepare_batch(xellm_engine *e, const xellm_moe_gpu_cfg *cfg,
             g_qs_b, g_d_b, u_qs_b, u_d_b, d_qs_b, d_d_b, exp_stride,
             qm_g, qm_u, qm_d, e->pool
         };
+        static int spin_init = 0, moe_spin = 1;
+        if (!spin_init) {
+            const char *es = getenv("XELLM_MOE_SPIN");
+            moe_spin = es ? atoi(es) : 1;
+            spin_init = 1;
+        }
+        if (moe_spin) pool_set_spin(e->pool, 1);
         pool_run(e->pool, moe_stage_worker, &sj);
+        if (moe_spin) pool_set_spin(e->pool, 0);
     }
     double t1 = pr ? xellm_prof_now() : 0.0;
 
@@ -338,15 +346,25 @@ int xellm_moe_gpu_run(xellm_fwd_ctx *f, const float *x_in, float *out, const xel
     const int use_pre_rp = cfg->allow_pre_rp && cfg->fused_gu &&
                            cfg->gate_up->rp_qs && cfg->gate_up->rp_d && cfg->down_exp->rp_qs && cfg->down_exp->rp_d && e->model->exp_rp_is_gpu;
     size_t exp_stride = (g_qs_b + g_d_b + u_qs_b + u_d_b + d_qs_b + d_d_b + 63u) & ~(size_t)63u;
+    static int cap_init = 0, env_first_cap = -1, env_max_cap = -1;
+    if (!cap_init) {
+        const char *ef = getenv("XELLM_MOE_FIRST_CAP");
+        const char *em = getenv("XELLM_MOE_MAX_CAP");
+        if (ef) env_first_cap = atoi(ef);
+        if (em) env_max_cap = atoi(em);
+        cap_init = 1;
+    }
     int max_exps_batch = use_pre_rp ? n_active : (int)(w_cap_half / exp_stride);
-    if (max_exps_batch > 256) max_exps_batch = 256;
+    int max_cap = env_max_cap >= 0 ? env_max_cap : (cfg->max_batch_exp_cap > 0 ? cfg->max_batch_exp_cap : 256);
+    if (max_exps_batch > max_cap) max_exps_batch = max_cap;
     if (max_exps_batch < 1) { free(pair_list); return -1; }
 
+    int first_cap_cfg = env_first_cap >= 0 ? env_first_cap : cfg->first_batch_exp_cap;
     int b_ai[512], b_end[512], b_pairs[512], n_batches = 0;
     for (int ai = 0; ai < n_active; ) {
         int ai_end = ai, batch_pairs = 0;
-        int cap_exps = (cfg->first_batch_exp_cap > 0 && n_batches == 0 && n_active > 32 && max_exps_batch > cfg->first_batch_exp_cap)
-                     ? cfg->first_batch_exp_cap : max_exps_batch;
+        int cap_exps = (first_cap_cfg > 0 && n_batches == 0 && n_active > 32 && max_exps_batch > first_cap_cfg)
+                     ? first_cap_cfg : max_exps_batch;
         while (ai_end < n_active && (ai_end - ai) < cap_exps) {
             int cnt = exp_cnt[active_exps[ai_end]];
             if (ai_end > ai && batch_pairs + cnt > max_batch_pairs) break;

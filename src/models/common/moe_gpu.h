@@ -23,6 +23,7 @@ typedef struct {
     int allow_pre_rp;          /* 1 = allow pre-repacked GPU expert weights */
     int max_batch_pairs_cap;   /* 1024 for Inkling2, 4096 for Qwen4 */
     int first_batch_exp_cap;   /* 0 = none, 16 = cap first batch when n_active > 32 */
+    int max_batch_exp_cap;     /* 0 = default (256) */
     float situ_beta;
     float situ_linear_beta;
 } xellm_moe_gpu_cfg;

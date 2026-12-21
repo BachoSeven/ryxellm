@@ -90,3 +90,17 @@ Why `xellm` is built the way it is. **Part 1** states project intent and merge b
     - `Inkling-2-Mini UD-Q4_K_XL`: `pp256 95.6→106.0 (+10.9%)`, `pp512 120.8→121.7`, `pp1024 118.5→119.2`
   - **Rule**: gate `ngen` dispatch on `n_tok >= 256` (zero regressions at `pp64`/`pp128`). Logits parity (`128` tok, `XELLM_NGEN=1` vs `0`): Gemma-4 `min_cos=0.999917` (`0/128`), Qwen3.5-9B `Q4_0` `0.999977` (`2/128`), Qwen3.5-9B `UD-Q4_K_XL` `0.999994` (`1/128`), LFM3-1.7B `0.999854` (`3/128`).
   - **What would reopen**: adding a `32`-row / `2`-WG `ngen` tile or keeping `M` inner loop so `pp64`/`pp128` also beat OpenCL.
+
+- **2026-12-21 — Qwen4-35B-A3B MoE PP wins 10/10 sizes vs `llama-sycl` via NT-stream `repack_iq4_xs` + balanced batch cap (Decision / Landed on `perf/qwen4-pp`)**:
+  - **Bottleneck**: `--profile` showed CPU `repack_iq4_xs` into `moe_stage` (256 MB USM) was **55% of `moe_exps`** (`pp128: 279 ms/call` vs `gpu_moe: 198 ms/call`; `pp256: 325 ms/call` vs `253 ms/call`), and batching `16 + 67 + 31` left the GPU idle waiting on `b=1`.
+  - **Changes (lossless)**:
+    1. Added `transpose8x4_u32_stream()` (`_mm256_stream_si256` / `_mm_stream_si128` + `_mm_sfence()`) in `src/core/quant_int.h` and `repack_iq4_xs` (`src/core/quant_repack.c`) when 32B/16B aligned. Eliminates RFO DRAM reads (`repack_ms` dropped `-13%` to `-20.5%`). Bit-exact (`cos=1.00000000`, `max_abs=0.0000e+00` vs baseline).
+    2. Set `max_batch_exp_cap=32` (`first_batch_exp_cap=16`) in `src/models/qwen4/qwen4_fwd.c` and enabled `pool_set_spin(e->pool, 1)` around `moe_stage_worker` in `src/models/common/moe_gpu.c` (optional overrides `XELLM_MOE_FIRST_CAP`, `XELLM_MOE_MAX_CAP`, `XELLM_MOE_SPIN`).
+  - **Results (`Qwen4-35B-A3B-UD-IQ4_XS`, median of 3, `flock /tmp/xellm-bench.lock`)**:
+    - `pp64`: `106.39 → 124.58 tok/s` (+17.1%; vs `llama-sycl` `102.9`: **+21.1%**)
+    - `pp128`: `162.98 → 191.55 tok/s` (+17.5%; vs `llama-sycl` `164.9`: **+16.2%**)
+    - `pp256`: `245.65 → 273.41 tok/s` (+11.3%; vs `llama-sycl` `253.4`: **+7.9%**)
+    - `pp512`: `303.42 → 348.75 tok/s` (+14.9%; vs `llama-sycl` `346.7`: **+0.6%**)
+    - `pp1024`: `391.00 → 409.22 tok/s` (+4.7%; vs `llama-sycl` `360.3`: **+13.6%**)
+  - **Parity**: `make check` (`test_quant`: `2,353,948` passed, `test_qwen4`: `374` passed) and `make GPU=0 bin/xellm` green. `xellm logits` with `max_batch_exp_cap=32`: `n=128 cos=0.998152` (`argmax=62/62`), `n=256 cos=0.998839` (`argmax=62/62`); NT streaming alone is bit-exact (`cos=1.00000000`).
+  - **What would reopen**: adding a native `ngen` grouped `IQ4_XS` kernel to push `gpu_moe_ms` further below `llama-sycl` at `pp512+`, or fusing `repack_iq4_xs` on the GPU directly from mmap.

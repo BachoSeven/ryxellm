@@ -99,6 +99,7 @@ int qwen4_moe_gpu(xellm_fwd_ctx *f, const float *cur, float *out, const int32_t 
         .use_grouped_gu_silu = use_grouped_gu_silu,
         .max_batch_pairs_cap = 4096,
         .first_batch_exp_cap = 16,
+        .max_batch_exp_cap   = 32,
     };
     return xellm_moe_gpu_run(f, cur, out, &cfg);
 }
