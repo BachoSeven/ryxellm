@@ -292,6 +292,21 @@ static inline void transpose8x4_u32_store(const __m128i q[8], uint8_t *dst) {
     _mm256_storeu_si256((__m256i *)(dst + 64), c2);
     _mm256_storeu_si256((__m256i *)(dst + 96), c3);
 }
+
+static inline void transpose8x4_u32_stream(const __m128i q[8], uint8_t *dst) {
+    __m128i t0 = _mm_unpacklo_epi32(q[0], q[1]), t1 = _mm_unpackhi_epi32(q[0], q[1]);
+    __m128i t2 = _mm_unpacklo_epi32(q[2], q[3]), t3 = _mm_unpackhi_epi32(q[2], q[3]);
+    __m128i t4 = _mm_unpacklo_epi32(q[4], q[5]), t5 = _mm_unpackhi_epi32(q[4], q[5]);
+    __m128i t6 = _mm_unpacklo_epi32(q[6], q[7]), t7 = _mm_unpackhi_epi32(q[6], q[7]);
+    __m256i c0 = _mm256_set_m128i(_mm_unpacklo_epi64(t4, t6), _mm_unpacklo_epi64(t0, t2));
+    __m256i c1 = _mm256_set_m128i(_mm_unpackhi_epi64(t4, t6), _mm_unpackhi_epi64(t0, t2));
+    __m256i c2 = _mm256_set_m128i(_mm_unpacklo_epi64(t5, t7), _mm_unpacklo_epi64(t1, t3));
+    __m256i c3 = _mm256_set_m128i(_mm_unpackhi_epi64(t5, t7), _mm_unpackhi_epi64(t1, t3));
+    _mm256_stream_si256((__m256i *)(dst +  0), c0);
+    _mm256_stream_si256((__m256i *)(dst + 32), c1);
+    _mm256_stream_si256((__m256i *)(dst + 64), c2);
+    _mm256_stream_si256((__m256i *)(dst + 96), c3);
+}
 #endif
 
 
