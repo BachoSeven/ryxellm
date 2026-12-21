@@ -174,13 +174,52 @@ MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was fa
 
 ### Verification and benchmarking methodology
 
-Correctness is verified with `make check` across unit tests, synthetic scalar FP32 reference layers (`tests/test_reference.c`), and GPU-vs-CPU parity checks (quantization kernels, vision encoders, and `xellm logits` full-vocabulary argmax/cosine comparisons across every supported architecture). Benchmarks are run sequentially under `flock /tmp/xellm-bench.lock` with warm page caches via [`tools/bench_compare.py`](tools/bench_compare.py), measuring `pp` medians over 3 repetitions (`xellm bench` vs `llama-bench`) and continuous `tg` SSE streams (`xellm serve` vs `llama-server`) with automatic cold-cache detection and per-commit CSV caching. In the prompt-processing plots, `xellm` splits after its peak when a larger batch regresses: the solid line holds at the capped peak batch throughput, while the dashed line shows the raw un-capped measurement (comparison backends are plotted as solid lines throughout).
+Correctness starts with unit tests, synthetic scalar FP32 reference layers ([`tests/test_reference.c`](tests/test_reference.c)), and GPU-vs-CPU parity checks covering quantization kernels and vision encoders.
 
-To measure prompt processing and standard generation on your machine, run three repetitions and report the median.
+All six benchmarked models are checked over the exact same **128 teacher-forced token IDs (temperature 0)** across four paths: `xellm` GPU PP (`n=128`), `xellm` CPU TG (`n=1`, `Q8` activations), `llama.cpp` SYCL PP (`n=128`), and `llama.cpp` CPU TG (`n=1`, `Q8` activations), using [`tools/verify_logit_matrix.py`](tools/verify_logit_matrix.py). Reporting both internal PP-vs-TG comparisons and cross-engine comparisons calibrates `Q8` activation quantization and MoE router-boundary noise. With optional unquantized float activations on CPU (`--fp16`), `xellm` CPU TG matches `llama.cpp` SYCL PP within `0–1/128` mismatches on all non-Qwen4 models ([`--fp16` CSV](docs/bench/logit_parity_128_fp16.csv)). Each cell below shows **`mean_cos` (`X/128` argmax mismatches)** ([full CSV](docs/bench/logit_parity_128.csv)):
 
-```sh
-flock /tmp/xellm-bench.lock xellm bench <model> --pp 512 --tg 128 --reps 3
-```
+| Model | `xellm` GPU PP vs CPU TG | `llama.cpp` SYCL PP vs CPU TG | `xellm` CPU TG vs SYCL PP | `xellm` GPU PP vs SYCL PP |
+|---|---|---|---|---|
+| LFM3-1.7B (`QAD-Q4_0`) | `0.9996` (5/128) | `0.9996` (6/128) | `0.9996` (4/128) | `1.0000` (1/128) |
+| Qwen3.5-9B (`Q4_0`) | `0.9998` (3/128) | `0.9997` (3/128) | `0.9998` (4/128) | `1.0000` (1/128) |
+| Gemma-4-12B (`UD-Q4_K_XL`) | `0.9991` (7/128) | `0.9992` (6/128) | `0.9991` (6/128) | `1.0000` (1/128) |
+| Bonsai-2.5-27B (`PTQ1_0`) | `1.0000` (2/128) | `1.0000` (1/128) | `1.0000` (3/128) | `1.0000` (1/128) |
+| Inkling-2-Mini (`UD-Q4_K_XL`) | `0.9996` (2/128) | `0.9995` (2/128) | `0.9995` (2/128) | `0.9997` (0/128) |
+| Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.9970` (10/128) | `0.9946` (11/128) | `0.9969` (9/128) | `0.9992` (5/128) |
+
+<details>
+<summary>Full breakdown (mean cos, min cos, argmax mismatches)</summary>
+
+| Comparison | Model | Mean cos | Min cos | Argmax (T=0) |
+|---|---|---|---|---|
+| `xellm` GPU PP vs CPU TG | LFM3-1.7B (`QAD-Q4_0`) | `0.99961` | `0.99864` | 5/128 |
+| | Qwen3.5-9B (`Q4_0`) | `0.99983` | `0.99878` | 3/128 |
+| | Gemma-4-12B (`UD-Q4_K_XL`) | `0.99911` | `0.99619` | 7/128 |
+| | Bonsai-2.5-27B (`PTQ1_0`) | `0.99999` | `0.99993` | 2/128 |
+| | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99955` | `0.99431` | 2/128 |
+| | Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.99697` | `0.97712` | 10/128 |
+| `llama.cpp` SYCL PP vs CPU TG | LFM3-1.7B (`QAD-Q4_0`) | `0.99961` | `0.99876` | 6/128 |
+| | Qwen3.5-9B (`Q4_0`) | `0.99968` | `0.99853` | 3/128 |
+| | Gemma-4-12B (`UD-Q4_K_XL`) | `0.99924` | `0.99779` | 6/128 |
+| | Bonsai-2.5-27B (`PTQ1_0`) | `0.99999` | `0.99998` | 1/128 |
+| | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99954` | `0.99390` | 2/128 |
+| | Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.99464` | `0.97270` | 11/128 |
+| `xellm` CPU TG vs SYCL PP | LFM3-1.7B (`QAD-Q4_0`) | `0.99962` | `0.99866` | 4/128 |
+| | Qwen3.5-9B (`Q4_0`) | `0.99985` | `0.99875` | 4/128 |
+| | Gemma-4-12B (`UD-Q4_K_XL`) | `0.99914` | `0.99633` | 6/128 |
+| | Bonsai-2.5-27B (`PTQ1_0`) | `0.99999` | `0.99993` | 3/128 |
+| | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99951` | `0.99435` | 2/128 |
+| | Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.99693` | `0.97886` | 9/128 |
+| `xellm` GPU PP vs SYCL PP | LFM3-1.7B (`QAD-Q4_0`) | `0.99999` | `0.99998` | 1/128 |
+| | Qwen3.5-9B (`Q4_0`) | `0.99998` | `0.99997` | 1/128 |
+| | Gemma-4-12B (`UD-Q4_K_XL`) | `0.99998` | `0.99995` | 1/128 |
+| | Bonsai-2.5-27B (`PTQ1_0`) | `0.99999` | `0.99997` | 1/128 |
+| | Inkling-2-Mini (`UD-Q4_K_XL`) | `0.99967` | `0.99469` | 0/128 |
+| | Qwen4-35B-A3B (`UD-IQ4_XS`) | `0.99921` | `0.98225` | 5/128 |
+
+</details>
+
+Benchmarks run sequentially with warm page caches and automatic cold-cache detection via [`tools/bench_compare.py`](tools/bench_compare.py), which saves per-commit CSV results. Prompt processing (`pp`) reports the median of three repetitions, while token generation (`tg`) measures continuous SSE-streamed throughput. In the prompt-processing plots, `xellm` splits after its peak when a larger batch regresses: the solid line holds at the capped peak batch throughput, while the dashed line shows the raw un-capped measurement (comparison backends are plotted as solid lines throughout).
 
 ## Local server
 
