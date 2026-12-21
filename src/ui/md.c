@@ -235,16 +235,19 @@ void streamer_render_markdown_slice_src(FILE *out, const char *p, const uint8_t 
     }
 
     while (p < end) {
-        if (*p == '`' && !in_heading) {
+        if (*p == '`') {
             if (!in_code && active_bg != SPEC_SRC_NONE) fputs("\033[49m", out);
             active_bg = SPEC_SRC_NONE;
             p++;
             in_code = !in_code;
-            fputs(in_code ? pal->code_style : pal->code_reset, out);
+            if (in_code) fputs(in_heading ? pal->heading_code_style : pal->code_style, out);
+            else if (in_heading) fputs(pal->heading_style, out);
+            else fputs(pal->code_reset, out);
             continue;
         }
         if (in_code) {
-            if (src) streamer_update_code_spec_bg(out, (spec_src_t)src[p - orig_p], &active_bg, is_light, pal->is_dim, pal->code_style);
+            if (src && !in_heading)
+                streamer_update_code_spec_bg(out, (spec_src_t)src[p - orig_p], &active_bg, is_light, pal->is_dim, pal->code_style);
             fputc(*p++, out);
             continue;
         }
@@ -497,11 +500,12 @@ static int md_try_inline_style(md_chunk_ctx *mc, const char *plain_start, const 
         if (!st->in_inline_code) md_close_active_bg(mc);
         else mc->active_bg = SPEC_SRC_NONE;
         st->in_inline_code = !st->in_inline_code;
+        const char *cstyle = st->is_heading ? mc->pal.heading_code_style : mc->pal.code_style;
         if (st->raw) {
-            if (st->in_inline_code) fputs(mc->pal.code_style, st->out);
-            if (st->display_spec)
+            if (st->in_inline_code) fputs(cstyle, st->out);
+            if (st->display_spec && !st->is_heading)
                 streamer_update_code_spec_bg(st->out, (spec_src_t)mc->combined_src[mc->p - mc->combined],
-                                             &mc->active_bg, st->is_light, st->in_think, mc->pal.code_style);
+                                             &mc->active_bg, st->is_light, st->in_think, cstyle);
             fputc('`', st->out);
             st->col++; st->at_line_start = 0;
             if (!st->in_inline_code) { mc->active_bg = SPEC_SRC_NONE; fputs(mc->pal.code_reset, st->out); streamer_reapply_styles(st); }
@@ -510,7 +514,7 @@ static int md_try_inline_style(md_chunk_ctx *mc, const char *plain_start, const 
             return 1;
         }
         mc->p++;
-        if (st->in_inline_code) fputs(mc->pal.code_style, st->out);
+        if (st->in_inline_code) fputs(cstyle, st->out);
         else { fputs(mc->pal.code_reset, st->out); streamer_reapply_styles(st); }
         md_step_done(mc, plain_start, plain_src);
         return 1;

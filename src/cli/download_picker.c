@@ -173,7 +173,7 @@ static int catalog_load(picker_catalog *catalog, const char *root, picker_mode m
         }
         if (amounts->downloaded) add_source(catalog, i, mode);
     }
-    if (!mode.offline) {
+    if (!mode.offline && !mode.chat) {
         for (int i = 0; i < hf_catalog_count; ++i) {
             const hf_model_entry *model = &hf_catalog[i];
             model_amounts *amounts = &catalog->amounts[i];
@@ -318,11 +318,12 @@ static int quant_menu(xellm_download_ui *ui, const hf_model_entry *model,
     xellm_download_row rows[QUANT_LIMIT] = {0};
     snprintf(title, sizeof title, "%s   2/3   %s · %s", mode.chat ? "Chat" : "Download", model->name, model->repo);
     int order[QUANT_LIMIT], count = 0;
-    int cached_first = amounts->downloaded != 0;
-    for (int pass = cached_first; pass >= 0; --pass) {
+    for (int bucket = 0; bucket < 3; ++bucket) {
         for (int v = 0; v < model->n_variants && count < QUANT_LIMIT; ++v) {
-            if (cached_first && complete(required_amount(model, amounts, v, mode, 0)) != pass) continue;
-            order[count++] = v;
+            int supported = model->variants[v].files != NULL;
+            int done = supported && complete(required_amount(model, amounts, v, mode, 0));
+            int b = !supported ? 2 : (done ? 0 : 1);
+            if (b == bucket) order[count++] = v;
         }
     }
     size_t recommended = 0;

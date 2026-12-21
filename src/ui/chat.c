@@ -3,6 +3,7 @@
 #include "chat_int.h"
 #include "model_spec.h"
 #include "vendor/stb_ds.h"
+#include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
 #include <readline/history.h>
@@ -398,6 +399,27 @@ static void chat_init_readline(int tty, xellm_vision *vis, char *hist_path, size
     }
     rl_initialize();
     rl_variable_bind("bind-tty-special-chars", "off");
+    static const struct { const char *seq; const char *fn; } g_rl_keys[] = {
+        { "\033[3~",     "delete-char"        }, /* Delete / Canc */
+        { "\x08",        "backward-kill-word" }, /* Ctrl+Backspace (legacy BS) */
+        { "\033[127;5u", "backward-kill-word" }, /* Ctrl+Backspace (CSI-u) */
+        { "\033[8;5u",   "backward-kill-word" }, /* Ctrl+Backspace (xterm/kitty alt) */
+        { "\033[3;5~",   "kill-word"          }, /* Ctrl+Delete / Ctrl+Canc */
+        { "\033[1;5D",   "backward-word"      }, /* Ctrl+Left */
+        { "\033[5D",     "backward-word"      }, /* Ctrl+Left (legacy) */
+        { "\033[1;5C",   "forward-word"       }, /* Ctrl+Right */
+        { "\033[5C",     "forward-word"       }, /* Ctrl+Right (legacy) */
+        { "\033[H",      "beginning-of-line"  }, /* Home */
+        { "\033[1~",     "beginning-of-line"  }, /* Home (VT) */
+        { "\033OH",      "beginning-of-line"  }, /* Home (app cursor) */
+        { "\033[F",      "end-of-line"        }, /* End */
+        { "\033[4~",     "end-of-line"        }, /* End (VT) */
+        { "\033OF",      "end-of-line"        }, /* End (app cursor) */
+    };
+    for (size_t i = 0; i < sizeof(g_rl_keys) / sizeof(g_rl_keys[0]); i++) {
+        rl_command_func_t *fn = rl_named_function(g_rl_keys[i].fn);
+        if (fn) rl_bind_keyseq(g_rl_keys[i].seq, fn);
+    }
     rl_attempted_completion_function = chat_completion;
     rl_event_hook = check_sigint;
     rl_bind_key(15, on_ctrl_o);
@@ -679,6 +701,37 @@ static int chat_finish_turn(const chat_turn_worker_args *wargs, chat_ui_turn_sta
     int term_rows = streamer_get_terminal_rows();
     if (term_rows > 1 && cs->renderer.conv_lines >= term_rows - 1) cs->renderer.scrolled_viewport = 1;
     return (g_chat_cfg && g_chat_cfg->stop_flag && *g_chat_cfg->stop_flag && !tty) ? -1 : 0;
+}
+
+static void print_shell_arg(FILE *f, const char *s) {
+    int safe = (*s != '\0');
+    for (const unsigned char *p = (const unsigned char *)s; *p && safe; p++) {
+        if (!isalnum(*p) && !strchr("/:._-+=@", (int)*p)) safe = 0;
+    }
+    if (safe) { fputs(s, f); return; }
+    fputc('\'', f);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') fputs("'\\''", f);
+        else fputc(*p, f);
+    }
+    fputc('\'', f);
+}
+
+static void chat_print_resume(const xellm_chat_cfg *cfg, const chat_state *cs) {
+    if (!cfg->resume_model || !*cfg->resume_model) return;
+    fputs("Start a new chat with this model:\nxellm chat", stdout);
+    if (cfg->resume_vision) fputs(" --with-vision", stdout);
+    if (cs->ngram && (cs->mtp || cs->dspark)) {
+        fputs(" --spec", stdout);
+    } else {
+        if (cs->mtp) fputs(" --mtp", stdout);
+        if (cs->dspark) fputs(" --dspark", stdout);
+        if (cs->ngram) fputs(" --ngram", stdout);
+    }
+    fputc(' ', stdout);
+    print_shell_arg(stdout, cfg->resume_model);
+    fputs("\n\n", stdout);
+    fflush(stdout);
 }
 
 int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
@@ -1018,7 +1071,10 @@ int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
     if (mt) memtree_free(mt);
     xellm_ckpt_free(pre_effort_ckpt);
     xellm_ckpt_free(base_ckpt);
-    if (tty) fprintf(stderr, "\033]0;\007");
+    if (tty) {
+        fprintf(stderr, "\033]0;\007");
+        chat_print_resume(cfg, &cs);
+    }
     clear_staged_images(staged_imgs, &n_staged);
     xellm_vision_close(vis);
     free(spec_lg); free(conv_snaps); free(cs.tok_hist);

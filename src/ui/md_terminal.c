@@ -22,13 +22,15 @@ int display_mode_parse(const char *str, display_mode *out) {
 markdown_palette streamer_get_palette(int is_light, int is_dim) {
     static const markdown_palette pal_tbl[2][2] = {
         {
-            { 0, "", HEADING_STYLE, HEADING_RESET, CODE_STYLE_DARK,  CODE_RESET, "\033[1m", "\033[22m", "\033[3m", "\033[23m" },
-            { 0, "", HEADING_STYLE, HEADING_RESET, CODE_STYLE_LIGHT, CODE_RESET, "\033[1m", "\033[22m", "\033[3m", "\033[23m" },
+            { 0, "", HEADING_STYLE, HEADING_RESET, HEADING_CODE_DARK, CODE_STYLE_DARK,  CODE_RESET, "\033[1m", "\033[22m", "\033[3m", "\033[23m" },
+            { 0, "", HEADING_STYLE, HEADING_RESET, HEADING_CODE_LIGHT, CODE_STYLE_LIGHT, CODE_RESET, "\033[1m", "\033[22m", "\033[3m", "\033[23m" },
         },
         {
             { 1, "\033[2m", "\033[2;1;38;2;230;230;230;48;2;45;75;130m", "\033[22;39;49;2m",
+              "\033[2;1;48;2;60;82;122;38;2;220;220;220m",
               "\033[2;48;2;40;44;52;38;2;190;190;190m", "\033[49;39;2m", "\033[1m", "\033[22;2m", "\033[3m", "\033[23;2m" },
             { 1, "\033[2m", "\033[2;1;38;2;230;230;230;48;2;45;75;130m", "\033[22;39;49;2m",
+              "\033[2;1;48;2;78;104;148;38;2;240;240;240m",
               "\033[2;48;2;230;230;230;38;2;60;60;60m", "\033[49;39;2m", "\033[1m", "\033[22;2m", "\033[3m", "\033[23;2m" },
         },
     };
@@ -74,7 +76,8 @@ void streamer_reapply_styles(chat_streamer *st) {
     if (st->is_bold) fputs(pal.bold_style, st->out);
     if (st->is_italic || st->italic_caption) fputs(pal.italic_style, st->out);
     if (st->dim_literal) fputs("\033[2m", st->out);
-    if (st->in_inline_code || st->in_code_block) fputs(pal.code_style, st->out);
+    if (st->in_inline_code || st->in_code_block)
+        fputs(st->is_heading ? pal.heading_code_style : pal.code_style, st->out);
 }
 
 void streamer_clear_footer(chat_streamer *st) {

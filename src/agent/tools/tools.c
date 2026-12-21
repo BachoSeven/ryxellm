@@ -78,18 +78,18 @@ typedef struct {
 static const tool_param_def PARAMS_READ[] = {
     { "path",   TPT_STRING,  "Path relative to the current working directory", 1 },
     { "offset", TPT_INTEGER, "First line to read, 1-based (default 1)", 0 },
-    { "limit",  TPT_INTEGER, "Maximum lines to return (default and maximum 2000, subject to a 50 KiB page limit)", 0 },
+    { "limit",  TPT_INTEGER, "Maximum lines to return; prefer a small limit (5-10 lines, max 2000)", 0 },
 };
 static const tool_param_def PARAMS_GLOB[] = {
     { "pattern",         TPT_STRING,  "Glob pattern to match file paths", 1 },
     { "path",            TPT_STRING,  "Relative base directory (default: .)", 0 },
-    { "limit",           TPT_INTEGER, "Maximum number of files to return (default 15)", 0 },
+    { "limit",           TPT_INTEGER, "Maximum files to return; prefer a small limit (5-10, default 15)", 0 },
     { "include_ignored", TPT_BOOLEAN, "If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.", 0 },
 };
 static const tool_param_def PARAMS_GREP[] = {
     { "pattern",         TPT_STRING,  "Search pattern or regular expression (e.g. '^#+' for markdown headers)", 1 },
     { "path",            TPT_STRING,  "Relative directory or file path (default: .)", 0 },
-    { "limit",           TPT_INTEGER, "Maximum matches to return (default 15)", 0 },
+    { "limit",           TPT_INTEGER, "Maximum matches to return; prefer a small limit (5-10, default 15)", 0 },
     { "include_ignored", TPT_BOOLEAN, "If true, includes VCS ignored files (.gitignore). Be careful when setting this to true as it may traverse large build or dependency directories.", 0 },
 };
 static const tool_param_def PARAMS_WRITE[] = {
@@ -128,9 +128,9 @@ static const tool_param_def PARAMS_MEM_GREP[] = {
 };
 
 static const tool_schema_def g_tool_schemas[] = {
-    { "read",           XELLM_TOOLS_READ,    "Read file lines as N: text, where N is the 1-based line number. Continue with the next offset shown in the result.", PARAMS_READ, sizeof(PARAMS_READ)/sizeof(PARAMS_READ[0]) },
-    { "glob_files",     XELLM_TOOLS_READ,    "Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Respects VCS ignored files by default.", PARAMS_GLOB, sizeof(PARAMS_GLOB)/sizeof(PARAMS_GLOB[0]) },
-    { "grep_files",     XELLM_TOOLS_READ,    "Search for text or line regex pattern across files in a directory or file. Supports line regular expressions (e.g. pattern '^#+' to quickly get a fast grasp of markdown files by matching headers). Respects VCS ignored files by default.", PARAMS_GREP, sizeof(PARAMS_GREP)/sizeof(PARAMS_GREP[0]) },
+    { "read",           XELLM_TOOLS_READ,    "Read file lines as N: text (1-based). Be token-efficient: avoid reading large chunks—prefer 5-10 lines at a time with offset and limit.", PARAMS_READ, sizeof(PARAMS_READ)/sizeof(PARAMS_READ[0]) },
+    { "glob_files",     XELLM_TOOLS_READ,    "Find files matching a glob pattern (e.g. \"*.c\", \"src/**/*.h\"). Keep patterns narrow and use a small limit (5-10). Respects .gitignore.", PARAMS_GLOB, sizeof(PARAMS_GLOB)/sizeof(PARAMS_GLOB[0]) },
+    { "grep_files",     XELLM_TOOLS_READ,    "Search text or line regex across files (e.g. '^#+' for markdown headers). Keep queries narrow and use a small limit (5-10) before reading 5-10 lines around hits. Respects .gitignore.", PARAMS_GREP, sizeof(PARAMS_GREP)/sizeof(PARAMS_GREP[0]) },
     { "write_file",     XELLM_TOOLS_WRITE,   "Create a file or replace its entire contents. Missing parent directories are created automatically.", PARAMS_WRITE, sizeof(PARAMS_WRITE)/sizeof(PARAMS_WRITE[0]) },
     { "edit",           XELLM_TOOLS_WRITE,   "Replace exact text or create a missing file with an empty oldString. Missing parent directories are created automatically. Omit line-number prefixes when copying text.", PARAMS_EDIT, sizeof(PARAMS_EDIT)/sizeof(PARAMS_EDIT[0]) },
     { "mem_checkpoint", XELLM_TOOLS_MEMTREE, "Save a named checkpoint at the current node (e.g. 'solve/tries').", PARAMS_MEM_CKPT, sizeof(PARAMS_MEM_CKPT)/sizeof(PARAMS_MEM_CKPT[0]) },
@@ -285,6 +285,11 @@ const char *tools_read_schema(void) {
 
 const char *tools_file_path_guide(int flags) {
     if (!(flags & (XELLM_TOOLS_READ | XELLM_TOOLS_WRITE))) return NULL;
+    if (flags & XELLM_TOOLS_READ) {
+        return "Use paths relative to the current working directory, such as foo/bar.txt. "
+               "Reuse the same relative path when reading or editing a file. "
+               "Be token-efficient: avoid reading, grepping, or listing large outputs—use limit and prefer 5-10 lines at a time.";
+    }
     return "Use paths relative to the current working directory, such as foo/bar.txt. "
            "Reuse the same relative path when reading or editing a file.";
 }

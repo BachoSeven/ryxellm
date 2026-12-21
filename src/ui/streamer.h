@@ -22,6 +22,8 @@
 
 #define HEADING_STYLE    "\033[1;38;2;255;255;255;48;2;30;100;210m"
 #define HEADING_RESET    "\033[22;39;49m"
+#define HEADING_CODE_LIGHT "\033[1;48;2;75;125;200;38;2;255;255;255m"
+#define HEADING_CODE_DARK  "\033[1;48;2;52;88;155;38;2;245;248;255m"
 
 /* DEC Private Mode 2026: Synchronized Output (BSU / ESU) for flicker-free terminal updates */
 #define SYNC_BEGIN_SEQ   "\033[?2026h"
@@ -59,6 +61,7 @@ typedef struct {
     const char *base_style;     /* e.g. "\033[2m" for dim, "" for normal */
     const char *heading_style;  /* e.g. muted blue for dim, bright blue for normal */
     const char *heading_reset;
+    const char *heading_code_style;
     const char *code_style;     /* e.g. dimmed code bg for dim, normal code bg for normal */
     const char *code_reset;
     const char *bold_style;     /* "\033[1m" */

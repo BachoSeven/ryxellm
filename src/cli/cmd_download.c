@@ -3,6 +3,7 @@
 #include "cli_commands.h"
 #include "download_picker.h"
 #include "hf/resolve.h"
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -177,6 +178,14 @@ static int download(hf_plan *p, xellm_download_ui *ui, const char *title, hf_loc
 }
 
 static void quote(const char *s) {
+    int safe = (*s != '\0');
+    for (const unsigned char *p = (const unsigned char *)s; *p && safe; p++) {
+        if (!isalnum(*p) && !strchr("/:._-+=@", (int)*p)) safe = 0;
+    }
+    if (safe) {
+        fputs(s, stderr);
+        return;
+    }
     fputc('\'', stderr);
     for (; *s; ++s) {
         if (*s == '\'')
@@ -196,14 +205,15 @@ static void resume(const hf_plan *p, const char *program) {
     fprintf(stderr, "Paused at %.1f%%. Resume with\n", 100. * done / total);
     quote(program);
     fputs(" download", stderr);
-    if (p->main_count) {
-        fprintf(stderr, " %s --revision %s --hf-file %s", p->files[0].repo, p->files[0].commit, p->files[0].path);
-    }
+    if (p->main_count)
+        fprintf(stderr, " --revision %s --hf-file %s", p->files[0].commit, p->files[0].path);
     for (int i = p->main_count; i < p->count; ++i) {
         const hf_transfer *f = &p->files[i];
         fprintf(stderr, " %s %s@%s/%s", p->roles[i] == HF_VISION ? "--hf-mmproj" : "--hf-draft", f->repo,
                 f->commit, f->path);
     }
+    if (p->main_count)
+        fprintf(stderr, " %s", p->files[0].repo);
     fputc('\n', stderr);
 }
 
@@ -268,6 +278,7 @@ int cli_download(xellm_cli_opts *o, unsigned cmd, hf_local_paths *paths, const c
             goto finish;
         }
         xellm_download_ui_clear(ui);
+        snprintf(paths->hf_spec, sizeof paths->hf_spec, "%s", choice);
         repo = choice;
     }
     p->explicit_vision = o->mmproj || o->hf_mmproj;
@@ -311,6 +322,10 @@ finish:
         if (*paths->dspark) {
             o->dspark_file = paths->dspark;
             o->dspark = 1;
+        }
+        if (picker && cmd == CMD_CHAT) {
+            o->resume_model = *paths->hf_spec ? paths->hf_spec : (*paths->model ? paths->model : NULL);
+            o->resume_vision = (*paths->vision != '\0');
         }
         if (standalone)
             puts(*paths->model    ? paths->model

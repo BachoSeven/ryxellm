@@ -7,6 +7,11 @@
 
 **xellm** is a standalone C inference engine for Intel Arc integrated GPUs and modern x86-64 Linux laptops. It runs quantized GGUF models directly, using the CPU for token generation and optionally the GPU for prompt processing and image encoding.
 
+It is built and tuned specifically for my **Intel Core Ultra 7 255H (Arrow Lake-H) + Arc 140T iGPU** laptop (`AVX2`/`AVX-VNNI` CPU + Intel Level Zero XMX GPU). It should also run decently on other x86-64 Linux machines:
+
+- **Intel Core Ultra laptops & Arc GPUs** (Meteor Lake, Arrow Lake, Lunar Lake, and discrete Arc) via Level Zero OpenCL kernels; optional native `ngen` kernels are currently enabled for Arc 140T.
+- **Any AVX2-capable x86-64 CPU** (Intel Core, AMD Ryzen) in CPU-only mode (`make GPU=0` or automatic fallback when no compatible Intel GPU is present).
+
 The same binary provides streaming terminal chat, workspace file tools with edit approval, image input, document OCR and an OpenAI-compatible server. Supported families include LiquidAI LFM2 and LFM3, dense Qwen3.5 and Gemma-4, LightOnOCR, Ternary Bonsai, Inkling-2 Mini and Qwen4.
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Local server](#local-server) · [Memory and caching](#memory-and-caching) · [Speculative decoding](#speculative-decoding)
@@ -28,14 +33,13 @@ In a terminal, `xellm chat` opens a model picker. Models and quantizations alrea
 To skip the picker or pipe in a prompt, give `chat` a local GGUF path or a Hugging Face repository. The first run downloads the recommended weights for this model. Later runs reuse them from disk.
 
 ```sh
-MODEL=LiquidAI/LFM3-VL-2B-GGUF
-xellm chat "$MODEL"
+xellm chat <model>   # e.g. LiquidAI/LFM3-VL-2B-GGUF or ./path/to/model.gguf
 ```
 
 You can also pipe a question straight into chat.
 
 ```console
-$ echo 'Write a haiku about running a language model offline. Give only the poem.' | xellm chat "$MODEL" --no-think --temp 0
+$ echo 'Write a haiku about running a language model offline. Give only the poem.' | xellm chat <model> --no-think --temp 0
 No internet, no wait,
 tokens glide in quiet bits,
 model runs dark and fast.
@@ -47,7 +51,7 @@ Use `xellm download` for the same picker without starting a chat. Choose a model
 
 ```sh
 xellm download
-xellm download "$MODEL" --with-vision --dry-run
+xellm download <model> --with-vision --dry-run
 xellm chat unsloth/gemma-4-12B-it-qat-GGUF --spec
 ```
 
@@ -67,8 +71,8 @@ Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories
 Chat shows a RAM vs. disk-mmap weight breakdown on load, streams Markdown, supports collapsible reasoning, and reuses prompt prefixes across sessions. Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave.
 
 ```sh
-xellm chat "$MODEL" --tools read
-xellm chat "$MODEL" --tools read,write
+xellm chat <model> --tools read
+xellm chat <model> --tools read,write
 ```
 
 Read tools let the model search the workspace and inspect files. With write tools enabled, edits stay pending until you review them. Use `/diff` to preview changes, `/approve` to apply them, or `/discard` to drop them.
@@ -78,7 +82,7 @@ Read tools let the model search the workspace and inspect files. With write tool
 For vision models such as LFM3-VL or Qwen3.5, download the matching image projector alongside the text weights. In chat, use `/image photo.jpg` or `/image clipboard`, then ask a question.
 
 ```sh
-xellm chat "$MODEL" --with-vision
+xellm chat <model> --with-vision
 ```
 
 For optical character recognition (OCR), use LightOnOCR with its own projector in the same directory. This command writes a page of Markdown.
@@ -175,12 +179,12 @@ Correctness is verified with `make check` across unit tests, synthetic scalar FP
 To measure prompt processing and standard generation on your machine, run three repetitions and report the median.
 
 ```sh
-flock /tmp/xellm-bench.lock xellm bench "$MODEL" --pp 512 --tg 128 --reps 3
+flock /tmp/xellm-bench.lock xellm bench <model> --pp 512 --tg 128 --reps 3
 ```
 
 ## Local server
 
-Start the server with `xellm serve "$MODEL" --port 8080`. It exposes `/v1/models`, `/v1/completions`, and `/v1/chat/completions` with streaming, reasoning output, vision inputs, and prefix caching. From another terminal, try the following request.
+Start the server with `xellm serve <model> --port 8080`. It exposes `/v1/models`, `/v1/completions`, and `/v1/chat/completions` with streaming, reasoning output, vision inputs, and prefix caching. From another terminal, try the following request.
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -196,10 +200,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ### Persistent prompt cache
 
-Chat and the server save processed prompt prefixes on disk by default. When a new request starts with a saved prefix, xellm can skip that work. For single completions, enable caching with `xellm run "$MODEL" --kv-cache -p "The capital of Italy is"`.
+Chat and the server save processed prompt prefixes on disk by default. When a new request starts with a saved prefix, xellm can skip that work. For single completions, enable caching with `xellm run <model> --kv-cache -p "The capital of Italy is"`.
 
 ```sh
-xellm chat "$MODEL" --kv-cache-max 2G
+xellm chat <model> --kv-cache-max 2G
 xellm cache list
 ```
 
@@ -212,22 +216,22 @@ Use `--kv-cache-dir` for a separate cache. `xellm cache clear` removes cached pr
 During generation, attention keeps keys and values (KV) for earlier tokens. The optional `--kv-tq4` mode compresses those vectors to 4 bits per value plus a scale. For a 128-element vector, that takes **66 bytes instead of 256 bytes** in the usual 16-bit format. The saving applies to attention data only. Model weights and other session state still take space.
 
 ```sh
-xellm chat "$MODEL" --kv-tq4
+xellm chat <model> --kv-tq4
 ```
 
 TurboQuant is lossy and can change the answer. Try it when memory limits your context length. Processing a long prompt can take more time with compression enabled.
 
 ### Experimental conversation branching
 
-Start `xellm chat "$MODEL" --tools read,memtree` to let the model checkpoint a conversation, revisit an earlier turn and explore another branch. Use `/tree` to inspect the branches. Ordinary chat already supports `/undo` without enabling these tools.
+Start `xellm chat <model> --tools read,memtree` to let the model checkpoint a conversation, revisit an earlier turn and explore another branch. Use `/tree` to inspect the branches. Ordinary chat already supports `/undo` without enabling these tools.
 
 ## Speculative decoding
 
 **Every supported model can use n-gram lookup in `chat` and text `run` requests.** It needs no extra weights. When the last few tokens repeat an earlier passage in the prompt or answer, xellm proposes the tokens that followed that passage. The main model verifies the draft in one pass.
 
 ```sh
-xellm chat "$MODEL" --ngram                 # Use token history alone
-xellm chat "$MODEL" --spec --display-spec   # Highlight accepted drafts
+xellm chat <model> --ngram                 # Use token history alone
+xellm chat <model> --spec --display-spec   # Highlight accepted drafts
 ```
 
 Drafting is opt-in. `--spec` combines lookup with an available model-specific drafter. **Lookup gets the first try.** If it finds no match, xellm tries the enabled drafters in order, DSpark then MTP. The first method to propose tokens supplies the draft. If none does, generation advances one token normally.
@@ -271,7 +275,7 @@ The build detects OpenSSL automatically. Set `HF=0` to build for local files onl
 
 For Intel GPU support, install the Level Zero headers, loader and compute runtime, plus Intel's `ocloc` compiler. Run `make -j` with GNU Make 4.3 or newer. The build detects the SDK automatically. A GPU build needs the Level Zero loader at startup and can fall back to CPU execution when no compatible device is present. Use `xellm --version` to check the revision and build mode.
 
-Inspect a model with `xellm info "$MODEL"`. Run `xellm <command> --help` for command-specific options.
+Inspect a model with `xellm info <model>`. Run `xellm <command> --help` for command-specific options.
 
 ## Documentation
 
@@ -282,7 +286,7 @@ Inspect a model with `xellm info "$MODEL"`. Run `xellm <command> --help` for com
 
 ## Contributing
 
-Pull requests are currently disabled, as I don't have enough time for reviews and prefer managing new features directly. For small fixes (~20 LoC), feel free to paste the suggested change in an Issue or Discussion—if I apply it, I'll reference the thread in the commit. Please use Issues or Discussions for bug reports, ideas, and feature proposals.
+Please open an Issue or start a Discussion before sending a pull request, and keep PRs short and focused. I prefer handling larger features and architectural changes directly, so discussing the approach first saves everyone time.
 
 Feel free to fork and experiment with the project! Just don't expect long-term stability: this is an experimental playground, and I have plenty of strange ideas left to try.
 

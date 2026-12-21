@@ -5,6 +5,7 @@
 
 typedef struct {
     char model[PATH_MAX], vision[PATH_MAX], mtp[PATH_MAX], dspark[PATH_MAX];
+    char hf_spec[256];
 } hf_local_paths;
 
 int cli_download(xellm_cli_opts *o, unsigned cmd, hf_local_paths *paths, const char *program);

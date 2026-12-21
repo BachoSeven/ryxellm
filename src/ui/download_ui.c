@@ -265,7 +265,8 @@ static void picker_frame(xellm_download_ui *ui, xellm_download_picker *picker,
     int footer_rows = picker->footer && *picker->footer ? 1 : 0;
     int filter_rows = picker->hint ? 1 : 0;
     int viewport = screen - 8 - footer_rows - filter_rows;
-    if (viewport > 9) viewport = 9;
+    if (viewport > 20) viewport = 20;
+    if (ui->live) fputs("\033[?2026h", stderr);
     if (ui->rows) {
         fprintf(stderr, "\r\033[%dA", ui->rows);
         ui->rows = 0;
@@ -275,6 +276,7 @@ static void picker_frame(xellm_download_ui *ui, xellm_download_picker *picker,
         safe_text("Enlarge terminal · Esc to go back", width, 1);
         line(ui);
         fputs("\033[J", stderr);
+        if (ui->live) fputs("\033[?2026l", stderr);
         fflush(stderr);
         return;
     }
@@ -330,7 +332,7 @@ static void picker_frame(xellm_download_ui *ui, xellm_download_picker *picker,
     }
     style(ui, "0");
     line(ui);
-    if (ui->live) fputs("\033[J", stderr);
+    if (ui->live) fputs("\033[J\033[?2026l", stderr);
     fflush(stderr);
 }
 
@@ -665,8 +667,14 @@ void xellm_download_ui_transfer(xellm_download_ui *ui,
         int cols, rows;
         dimensions(&cols, &rows);
         int width = cols - 4;
-        xellm_download_ui_clear(ui);
+        fputs("\033[?2026h", stderr);
+        if (ui->rows) {
+            fprintf(stderr, "\r\033[%dA", ui->rows);
+            ui->rows = 0;
+        }
+        ui->picker_drawn = 1;
         transfer_frame(ui, snapshot, totals, width > MAX_WIDTH ? MAX_WIDTH : width, rows);
+        fputs("\033[J\033[?2026l", stderr);
     } else {
         int percent = (int)(100 * fraction(totals.done, totals.total));
         if (ui->last_percent < 0 || percent - ui->last_percent >= 5 ||

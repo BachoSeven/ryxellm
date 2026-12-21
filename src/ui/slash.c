@@ -67,16 +67,17 @@ void chat_sync_spec_windows(const xellm_model *m, const xellm_session *s, const 
     *max_verify_out = max_verify;
 }
 
-static void chat_toggle_spec_cmd(const char *cmd, const char *line,
+static void chat_toggle_spec_cmd(const char *cmd, const char *arg,
                                  xellm_model *m, xellm_session *s, const xellm_chat_cfg *cfg,
                                  xellm_dspark_model **dspark_m, chat_state *cs,
                                  int has_dspark_avail, int has_mtp_avail,
                                  int *max_mtp, int *ngram, int *max_draft, int *max_verify,
                                  int V, float **spec_lg, float **conv_snaps,
                                  size_t *conv_bytes, int *spec_alloc_slots, int tty) {
-    const char *arg = NULL;
-    size_t clen = strlen(cmd);
-    if (strlen(line) > clen) arg = line + clen + 1;
+    if (arg) {
+        while (*arg == ' ') arg++;
+        if (!*arg) arg = NULL;
+    }
     char msg[128] = { 0 };
 
     if (!strcmp(cmd, "/spec")) {
@@ -107,6 +108,7 @@ static void chat_toggle_spec_cmd(const char *cmd, const char *line,
     } else if (!strcmp(cmd, "/ngram")) {
         int val = arg ? slash_parse_bool(arg) : !cs->ngram;
         cs->ngram = cs->renderer.ngram = val;
+        chat_sync_spec_windows(m, s, cfg, cs, max_mtp, ngram, max_draft, max_verify);
         if (cs->ngram && cfg->ensure_spec_bufs) cfg->ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
         snprintf(msg, sizeof msg, "[ngram speculative decoding %s]", cs->ngram ? "on" : "off");
     } else if (!strcmp(cmd, "/mtp")) {
@@ -142,7 +144,10 @@ static void chat_toggle_spec_cmd(const char *cmd, const char *line,
             snprintf(msg, sizeof msg, "[DSpark speculative decoding %s]", cs->dspark ? "on" : "off");
         }
     }
-    if (tty && msg[0]) chat_emit_notice(cs, msg, 0, 1);
+    if (tty) {
+        if (!cs->renderer.raw) chat_renderer_redraw(cs, NULL);
+        if (msg[0]) chat_emit_notice(cs, msg, 0, 1);
+    }
 }
 
 static int slash_quit(chat_repl_ctx *ctx, const char *arg, const char *raw_line) {
@@ -389,7 +394,6 @@ static int slash_raw(chat_repl_ctx *ctx, const char *arg, const char *raw_line) 
 }
 
 static int slash_spec_toggle(chat_repl_ctx *ctx, const char *arg, const char *raw_line) {
-    (void)arg;
     char cmd[16];
     const char *sp = strchr(raw_line, ' ');
     size_t clen = sp ? (size_t)(sp - raw_line) : strlen(raw_line);
@@ -397,7 +401,7 @@ static int slash_spec_toggle(chat_repl_ctx *ctx, const char *arg, const char *ra
     memcpy(cmd, raw_line, clen);
     cmd[clen] = '\0';
     join_pending_turn(ctx->pending_turn, ctx->session, ctx->state, ctx->n_staged, ctx->history, ctx->n_hist, ctx->cap_hist, 1);
-    chat_toggle_spec_cmd(cmd, raw_line, ctx->model, ctx->session, ctx->cfg, ctx->dspark_model, ctx->state,
+    chat_toggle_spec_cmd(cmd, (arg && *arg) ? arg : NULL, ctx->model, ctx->session, ctx->cfg, ctx->dspark_model, ctx->state,
                          ctx->has_dspark_avail, ctx->has_mtp_avail,
                          ctx->max_mtp, ctx->ngram, ctx->max_draft, ctx->max_verify,
                          ctx->vocab_size, ctx->spec_logits, ctx->conv_snaps, ctx->conv_bytes, ctx->spec_alloc_slots, ctx->tty);
