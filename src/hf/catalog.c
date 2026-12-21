@@ -171,35 +171,6 @@ static const hf_extra qwen35_extras[] = {
       "5a40d1f771686432172a4981018a0d30d03a5aaf5793a5badd5416573362a232"}},
 };
 
-static const hf_file_spec inkling_unsloth_ud_q4_k_xl[] = {
-    {"Inkling-2-Mini-UD-Q4_K_XL.gguf", UINT64_C(17629760736),
-     "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"},
-};
-static const hf_file_spec inkling_unsloth_ud_iq4_xs[] = {
-    {"Inkling-2-Mini-UD-IQ4_XS.gguf", UINT64_C(15733756512),
-     "374970bf6f151fc50da49419751c3e77b82e373a3b9445ded617bd386cd12163"},
-};
-static const hf_file_spec inkling_unsloth_ud_q4_k_m[] = {
-    {"Inkling-2-Mini-UD-Q4_K_M.gguf", UINT64_C(16610544608),
-     "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"},
-};
-static const hf_variant inkling_unsloth_variants[] = {
-    VARIANT("UD-Q4_K_XL", inkling_unsloth_ud_q4_k_xl),
-    DISABLED("UD-IQ1_M"),
-    DISABLED("UD-IQ1_S"),
-    DISABLED("UD-IQ2_XXS"),
-    DISABLED("UD-IQ3_XXS"),
-    VARIANT("UD-IQ4_XS", inkling_unsloth_ud_iq4_xs),
-    DISABLED("UD-Q2_K_XL"),
-    DISABLED("UD-Q3_K_XL"),
-    VARIANT("UD-Q4_K_M", inkling_unsloth_ud_q4_k_m),
-    DISABLED("UD-Q8_K_XL"),};
-static const hf_extra inkling_unsloth_extras[] = {
-    {"DSpark drafter", "dspark", 0,
-     {"dspark-Inkling-2-Mini-Q8_0.gguf", UINT64_C(503889952),
-      "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0"}},
-};
-
 static const hf_file_spec inkling_ggml_iq4_nl[] = {
     {"Inkling-2-Mini-IQ4_NL.gguf", UINT64_C(17627940768),
      "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4"},
@@ -391,9 +362,6 @@ const hf_model_entry hf_catalog[] = {
     {"Qwen3.5 9B MTP", "unsloth/Qwen3.5-9B-MTP-GGUF",
      "9716a636ee4bddc3fed678220b7a33dd2a4160ae",
      qwen35_variants, COUNT(qwen35_variants), qwen35_extras, COUNT(qwen35_extras)},
-    {"Inkling 2 Mini", "unsloth/Inkling-2-Mini-GGUF",
-     "8078d149286eec7193795413b9e0643da6d11fa1",
-     inkling_unsloth_variants, COUNT(inkling_unsloth_variants), inkling_unsloth_extras, COUNT(inkling_unsloth_extras)},
     {"Inkling 2 Mini", "ggml-org/Inkling-2-Mini-GGUF",
      "0bdc580634ceac4c4d921f452777bf44228de9af",
      inkling_ggml_variants, COUNT(inkling_ggml_variants), NULL, 0},

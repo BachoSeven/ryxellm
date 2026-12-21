@@ -78,7 +78,7 @@ typedef struct {
 static const tool_param_def PARAMS_READ[] = {
     { "path",   TPT_STRING,  "Path relative to the current working directory", 1 },
     { "offset", TPT_INTEGER, "First line to read, 1-based (default 1)", 0 },
-    { "limit",  TPT_INTEGER, "Maximum lines to return; prefer a small limit (5-10 lines, max 2000)", 0 },
+    { "limit",  TPT_INTEGER, "Maximum lines to return; prefer a small limit (5-10 lines, default 15, max 2000)", 0 },
 };
 static const tool_param_def PARAMS_GLOB[] = {
     { "pattern",         TPT_STRING,  "Glob pattern to match file paths", 1 },

@@ -12,6 +12,8 @@ typedef struct xellm_cli_opts {
     const char *model_path, *mmproj, *cpu_list, *moe_trace;
     const char *hf_repo, *hf_mmproj, *hf_draft, *hf_file, *hf_revision;
     const char *resume_model;
+    int resume_argc;
+    const char *const *resume_argv;
     int hf_offline, hf_vision, hf_dry_run, resume_vision;
     int threads, ctx, batch, pin, profile, repack_exps;
     int gpu, gpu_min_n, gpu_head, gpu_tg, fp16, act_f16, act_f32;

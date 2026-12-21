@@ -319,12 +319,12 @@ static void streamer_parse_sink(void *ctx, const xellm_parse_event *ev) {
             if (st->raw || !st->tty) {
                 streamer_emit_raw_tag(st, ev->text, ev->src, ev->len);
                 if (st->tty) fputs("\033[0m", st->out);
-                if (st->raw) { st->col += ev->len; st->at_line_start = 0; }
-                else streamer_newline(st);
+                st->in_think = 0;
+                streamer_newline(st);
             } else {
                 streamer_finish_think_impl(st, 0);
+                st->in_think = 0;
             }
-            st->in_think = 0;
         }
         break;
     case XELLM_PEV_TEXT:

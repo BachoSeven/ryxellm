@@ -177,7 +177,7 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     snprintf(suffix, sizeof suffix, "%s %s @ %s tok/s | ctx %d/%d%s]",
              time_part, tok_part, spd_part, ctx_pos, max_ctx, stop_part);
 
-    int bar_width = term_clamp_bar_width(st->cols, "[pp ", suffix, 20);
+    int bar_width = term_clamp_bar_width(st->cols, "[pp ", suffix, 30);
 
     double solid_toks = 0.0, chunk_end_toks = 0.0;
     int active_lv = 0;
@@ -270,6 +270,11 @@ void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
         int c = term_effective_col(st->col, st->cols);
         if (c > 0) fprintf(st->out, "\033[%dC", c);
     } else {
+        if (st->cols > 0 && st->col > 0 && (st->col % st->cols) == 0) {
+            fputs("\033[0m\r\n\033[2K", st->out);
+            st->col = 0;
+            st->at_line_start = 1;
+        }
         fprintf(st->out, "\033[0m\r\n\033[2K\033[2m%.*s\033[0m", flen, fbuf);
         term_move_back_up(st->out, st->col, st->cols);
     }

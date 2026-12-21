@@ -717,9 +717,27 @@ static void print_shell_arg(FILE *f, const char *s) {
     fputc('\'', f);
 }
 
+static int is_resume_managed_flag(const char *arg) {
+    static const char *const managed[] = {
+        "--spec", "--no-spec", "--mtp", "--no-mtp", "--dspark", "--no-dspark",
+        "--ngram", "--no-ngram", "--with-vision", "--no-with-vision",
+    };
+    for (size_t i = 0; i < sizeof(managed) / sizeof(managed[0]); i++) {
+        size_t len = strlen(managed[i]);
+        if (!strncmp(arg, managed[i], len) && (arg[len] == '\0' || arg[len] == '=')) return 1;
+    }
+    return 0;
+}
+
 static void chat_print_resume(const xellm_chat_cfg *cfg, const chat_state *cs) {
     if (!cfg->resume_model || !*cfg->resume_model) return;
     fputs("Start a new chat with this model:\nxellm chat", stdout);
+    for (int i = 0; i < cfg->resume_argc; i++) {
+        const char *arg = cfg->resume_argv[i];
+        if (!arg || is_resume_managed_flag(arg)) continue;
+        fputc(' ', stdout);
+        print_shell_arg(stdout, arg);
+    }
     if (cfg->resume_vision) fputs(" --with-vision", stdout);
     if (cs->ngram && (cs->mtp || cs->dspark)) {
         fputs(" --spec", stdout);

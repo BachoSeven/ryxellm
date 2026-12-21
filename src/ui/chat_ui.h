@@ -34,7 +34,8 @@ typedef struct xellm_chat_cfg {
     const char *model_path, *resume_model, *system, *display, *mmproj;
     const char *think_effort, *kv_cache_dir, *kv_cache_max;
     const char *images[16];
-    int resume_vision;
+    int resume_vision, resume_argc;
+    const char *const *resume_argv;
 
     void *host_ctx;
     volatile sig_atomic_t *stop_flag;

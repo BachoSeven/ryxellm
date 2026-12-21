@@ -268,6 +268,8 @@ void cli_build_chat_cfg(const xellm_cli_opts *o, xellm_chat_cfg *cfg) {
     cfg->model_path = o->model_path;
     cfg->resume_model = o->resume_model;
     cfg->resume_vision = o->resume_vision;
+    cfg->resume_argc = o->resume_argc;
+    cfg->resume_argv = o->resume_argv;
     cfg->system = o->system;
     cfg->display = o->display;
     cfg->mmproj = o->mmproj;

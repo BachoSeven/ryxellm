@@ -324,6 +324,7 @@ finish:
             o->dspark = 1;
         }
         if (picker && cmd == CMD_CHAT) {
+            if (o->mtp || o->dspark) o->ngram = 1;
             o->resume_model = *paths->hf_spec ? paths->hf_spec : (*paths->model ? paths->model : NULL);
             o->resume_vision = (*paths->vision != '\0');
         }

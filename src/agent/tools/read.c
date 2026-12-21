@@ -96,7 +96,7 @@ int exec_read_file(const xellm_tools_ctx *ctx, const tool_call *call, char *out,
     const char *limit = tool_get_param(call, "limit", NULL);
     const char *legacy_start = tool_get_param(call, "start_line", NULL);
     const char *legacy_end = tool_get_param(call, "end_line", NULL);
-    int raw_start = 1, raw_end = 0, page_limit = 2000;
+    int raw_start = 1, raw_end = 0, page_limit = 15;
     if ((offset && (line_number(offset, &raw_start) || raw_start < 1)) ||
         (limit && (line_number(limit, &page_limit) || page_limit < 1)) ||
         ((offset || limit) && (legacy_start || legacy_end)) ||

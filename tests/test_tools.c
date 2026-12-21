@@ -114,6 +114,16 @@ static void test_exec_read_file(void) {
     CHECK(strstr(out, "Use offset=22") != NULL);
     CHECK(strstr(out, "Showing lines 1-21") != NULL);
 
+    /* limit omitted defaults to 15 lines */
+    make_tc3(&tc, "read", "path", "src/agent/tools/tools.h", NULL, NULL, NULL, NULL);
+    memset(out, 0, sizeof out);
+    CHECK(tools_execute(&tc, out, sizeof out) == 0);
+    CHECK(strncmp(out, "1: ", 3) == 0);
+    CHECK(strstr(out, "\n15: ") != NULL);
+    CHECK(strstr(out, "\n16: ") == NULL);
+    CHECK(strstr(out, "Use offset=16") != NULL);
+    CHECK(strstr(out, "Showing lines 1-15") != NULL);
+
     make_tc3(&tc, "read", "path", "./src/agent/tools/tools.h", "offset", "4", "limit", "2");
     CHECK(tools_execute(&tc, out, sizeof out) == 0);
     CHECK(!strncmp(out, "4: ", 3) && strstr(out, "\n5: ") && !strstr(out, "\n6: "));

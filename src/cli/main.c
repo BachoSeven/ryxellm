@@ -263,6 +263,8 @@ int main(int argc, char **argv) {
         usage_command(cmd, result > 0 ? stdout : stderr);
         return result > 0 ? 0 : 2;
     }
+    o.resume_argc = argc - start;
+    o.resume_argv = (const char *const *)(argv + start);
 #if XELLM_BUILD_HF
     hf_local_paths paths;
     if (cmd->mask == CMD_DOWNLOAD || !o.model_path || o.hf_mmproj || o.hf_draft) {

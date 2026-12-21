@@ -1494,10 +1494,10 @@ static void test_pp_progress_two_tone_and_layers(void) {
         int n_solid = count_substr(bar_only, "\xe2\x96\x88");
         int n_active = count_substr(bar_only, "\xe2\x96\x84");
         int n_rem = count_substr(bar_only, " ");
-        CHECK(n_solid == 5);
-        CHECK(n_active == 5);
-        CHECK(n_rem == 10);
-        CHECK(n_solid + n_active + n_rem == 20);
+        CHECK(n_solid == 8);
+        CHECK(n_active == 7);
+        CHECK(n_rem == 15);
+        CHECK(n_solid + n_active + n_rem == 30);
     }
 
     /* 2. Fast batch (< 500ms): compact cur/total format, still renders vertical-fill active chunk */
@@ -1508,7 +1508,7 @@ static void test_pp_progress_two_tone_and_layers(void) {
     fflush(mem);
     CHECK(strstr(buf, "768/2048") != NULL);
     CHECK(strstr(buf, "\xc3\x97") == NULL);
-    CHECK(count_substr(buf, "\xe2\x96\x84") == 5);
+    CHECK(count_substr(buf, "\xe2\x96\x84") == 7);
 
     /* 3. Chunk completion (cur_layer == 0): no active vertical segment, solid fill + spaces */
     rewind(mem);
@@ -1530,10 +1530,10 @@ static void test_pp_progress_two_tone_and_layers(void) {
         CHECK(bl < sizeof bar_only);
         memcpy(bar_only, bs, bl);
         bar_only[bl] = 0;
-        CHECK(count_substr(bar_only, "\xe2\x96\x88") == 10);
+        CHECK(count_substr(bar_only, "\xe2\x96\x88") == 15);
         CHECK(count_substr(bar_only, "\xe2\x96\x84") == 0);
         CHECK(count_substr(bar_only, "\xe2\x96\x81") == 0);
-        CHECK(count_substr(bar_only, " ") == 10);
+        CHECK(count_substr(bar_only, " ") == 15);
     }
 
     /* 4. Terminal width clamping prevents wrapping on narrow terminals */
@@ -2559,7 +2559,7 @@ static void test_think_close_no_newline_before_heading(void) {
     fclose(mem);
     free(buf);
 
-    /* Also verify raw TTY mode clears dim (\033[0m) without inserting a synthetic newline before heading */
+    /* Also verify raw TTY mode clears dim (\033[0m) and inserts a newline after closing think tag */
     buf = NULL;
     sz = 0;
     mem = open_memstream(&buf, &sz);
@@ -2573,7 +2573,7 @@ static void test_think_close_no_newline_before_heading(void) {
     const char *hd_raw = strstr(buf, "# Project Overview: xellm");
     CHECK(tc != NULL && hd_raw != NULL && hd_raw > tc);
     const char *nl = strchr(tc, '\n');
-    CHECK(nl == NULL || nl > hd_raw);
+    CHECK(nl != NULL && nl < hd_raw);
     fclose(mem);
     free(buf);
 }
@@ -2985,7 +2985,7 @@ static void test_raw_think_tags_all_styles(void) {
         vt_screen_feed(&vt, buf, sz);
 
         char expected[512];
-        snprintf(expected, sizeof expected, "%s%s%sAnswer\n", fmt.think_open, body, fmt.think_close);
+        snprintf(expected, sizeof expected, "%s%s%s\nAnswer\n", fmt.think_open, body, fmt.think_close);
         char stripped[512];
         vt_extract_text(&vt, stripped, sizeof stripped);
         CHECK(strcmp(stripped, expected) == 0);
