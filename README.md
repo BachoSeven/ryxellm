@@ -142,14 +142,14 @@ uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir 
 
 Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics (`xellm` `33f4b57` vs `llama.cpp` `15dd330d` Vulkan and SYCL). **Standard** decodes one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once. Each speed links to its recorded CSV.
 
-| Model                                    | Output tokens |                                         PP1024 (tok/s) |                                                Standard TG (tok/s) |                                                        With speculation (tok/s) |
-| ---------------------------------------- | ------------: | -----------------------------------------------------: | -----------------------------------------------------------------: | ------------------------------------------------------------------------------: |
-| `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS`  |           256 |   [409.22](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) |       [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
-| `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PTQ1_0` |         1,024 |   [155.48](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| `ggml-org/Inkling-2-Mini-GGUF:UD-Q4_K_XL`    |           256 |   [119.20](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
-| `LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0`      |         1,024 | [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |                                                                               — |
-| `unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL` |         1,024 |   [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| `unsloth/Qwen3.5-9B-MTP-GGUF:Q4_0`      |         1,024 |   [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Model                                       | Output tokens |                                         PP1024 (tok/s) |                                                Standard TG (tok/s) |                                                        With speculation (tok/s) |
+| ------------------------------------------- | ------------: | -----------------------------------------------------: | -----------------------------------------------------------------: | ------------------------------------------------------------------------------: |
+| unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS       |           256 |   [409.22](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) |       [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
+| prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PTQ1_0 |         1,024 |   [155.48](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| ggml-org/Inkling-2-Mini-GGUF:UD-Q4_K_XL    |           256 |   [119.20](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
+| LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0           |         1,024 | [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |                                                                               — |
+| unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL |         1,024 |   [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| unsloth/Qwen3.5-9B-MTP-GGUF:Q4_0           |         1,024 |   [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
 
 MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was faster with standard decoding than DSpark.
 
@@ -193,7 +193,7 @@ The numerical version of the plots below. `xellm` PP is from [this CSV](docs/ben
 | Gemma-4-12B    |              18.60 |            17.25 |          15.87 | MTP     |
 | Qwen3.5-9B     |              23.54 |            17.92 |          19.15 | MTP     |
 
-[^bonsai]: Bonsai-2.5-27B llama.cpp numbers were recorded on llama.cpp commit `0d29824ee` rather than `15dd330d`.
+[^bonsai]: Bonsai-2.5-27B llama.cpp numbers were recorded on the Prism llama.cpp fork (commit `0d29824ee`) rather than `15dd330d`, since it needs that fork.
 [^nextn]: Bonsai-2.5-27B uses the model's embedded NextN heads; xellm exposes this as its MTP path.
 
 </details>
