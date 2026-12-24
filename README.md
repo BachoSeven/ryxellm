@@ -1,29 +1,68 @@
 # xellm
 
 > [!NOTE]
-> I’ve been working on this project since late October 2026 (so not a weekend hack), and it now has an extensive suite of numerical tests comparing the engine’s output against reference implementations. Still, expect some rough edges and the occasional bug.
+> I started this project as a personal experiment, I was inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) and wanted to see if I could use it as a base for a custom inference engine specialized for LiquidAI's LFM3 on my Intel Core Ultra 7 255H laptop with an iGPU (Arc 140T). I wanted to see how far I could push this custom C and Intel Level Zero engine, and how well coding models could build an iGPU inference engine from the ground up. This was a reasonable success as we now get from the ~40 tokens/sec of llama.cpp to ~75 tokens/sec on LFM3-1.7B.
 >
-> Inspired by [Xenolith](https://github.com/simoneiacomino/xenolith), I started from scratch with LiquidAI’s LFM3 on my Intel Core Ultra 7 255H laptop with Arc 140T graphics. I wanted to see how far I could push a custom C and Intel Level Zero engine, and how well coding models could build an iGPU inference engine from the ground up. The project diverged from Xenolith early on and grew beyond LFM3, so I renamed it from `lfmolith` to `xellm`.
+> The project has diverged from _Xenolith_ very early on and has now grew beyond LFM3, so I renamed it from `lfmolith` to `xellm`[^name]. By the way I've been working on this project since late October 2026 (so this isn't a weekend hack) and I've continued to polish and improve it since then. Now this supports a variety of models and quantizations and a nice and small integrated harness to test out models.
+>
+> This will mostly be a personal project and testbed for various ideas I have, but I welcome contributions and feedback. If you want to contribute, please open an issue or discussion first so we can discuss the changes before you send a PR.
+
+[^name]: Random lore: the old name `lfmolith` was inspired by `xenolith`, but I wanted a more general name not tied to a specific model. `xellm` was the nicest short name I could come up with (as this project will target running models on intel chips). I also appreciated this name as it is also similar enough to the [`xilem`](https://github.com/linebender/xilem) project I really liked a while back (even if sadly xellm isn't written in Rust)
 
 **xellm** is a standalone C inference engine for Intel Arc integrated GPUs and modern x86-64 Linux laptops. It runs quantized GGUF models directly, using the CPU for token generation and optionally the GPU for prompt processing and image encoding.
 
 It is built and tuned specifically for my **Intel Core Ultra 7 255H (Arrow Lake-H) + Arc 140T iGPU** laptop (`AVX2`/`AVX-VNNI` CPU + Intel Level Zero XMX GPU). It should also run decently on other x86-64 Linux machines:
 
 - **Intel Core Ultra laptops & Arc GPUs** (Meteor Lake, Arrow Lake, Lunar Lake, and discrete Arc) via Level Zero OpenCL kernels; optional native `ngen` kernels are currently enabled for Arc 140T.
+
 - **Any AVX2-capable x86-64 CPU** (Intel Core, AMD Ryzen) in CPU-only mode (`make GPU=0` or automatic fallback when no compatible Intel GPU is present).
 
 The same binary provides streaming terminal chat, workspace file tools with edit approval, image input, document OCR and an OpenAI-compatible server. Supported families include LiquidAI LFM2 and LFM3, dense Qwen3.5 and Gemma-4, LightOnOCR, Ternary Bonsai, Inkling-2 Mini and Qwen4.
+
+## Features
+
+- **Inference:** Load supported GGUF models directly. Run token generation on an AVX2 CPU, with optional Intel Arc acceleration for prompt processing and image encoding; the build can also run CPU-only. See [model and hardware support](#model-and-hardware-reference).
+- **Chat and model downloads:** Choose from the built-in model catalog or a Hugging Face repository, download model files, and use cached files offline. In chat, let the model inspect workspace files, then review and approve any proposed edits before they are applied. See [model selection](#pick-a-model) and [terminal chat](#working-in-the-terminal).
+- **Vision and OCR:** In chat with a supported vision model, press Ctrl+V to stage an image from the clipboard or provide an image file. Run LightOnOCR to turn scanned pages into Markdown. See [images and scanned pages](#images-and-scanned-pages).
+- **OpenAI-compatible server:** Serve chat and completion endpoints with streaming, reasoning output, vision inputs, and prompt-prefix caching. See [local server](#local-server).
+- **Memory and speculative decoding:** Reuse prompt prefixes from a persistent disk cache, reduce KV-cache memory with optional TurboQuant, or explore experimental conversation branches. Speculative decoding can use n-gram lookup and supported model-specific MTP or DSpark drafters. See [memory and caching](#memory-and-caching) and [speculative decoding](#speculative-decoding).
+- **Performance:** The following tok/s measurements were recorded on an Intel Core Ultra 7 255H with Arc 140T, comparing xellm with llama.cpp Vulkan and SYCL. Results depend on the model and workload; see the full [benchmarks](#benchmarks).
+    - **GPU prompt processing (1,024-token prompt):** xellm measures 106–2,462 tok/s across the tested models. It is about 1.4–6.1× llama.cpp Vulkan; llama.cpp SYCL is faster on Qwen4, while xellm is faster on the other five tested models.
+    - **Standard token generation (CPU):** On LFM3-1.7B, xellm reaches 80.4 tok/s versus 33.2–40.1 for llama.cpp. On Qwen3.5-9B it reaches 18.3 versus 10.4–11.2, and on Gemma-4-12B it reaches 13.4 versus 6.4–7.1.
+    - **Speculative token generation:** With MTP, xellm reaches 23.5 tok/s on Qwen3.5-9B versus 17.9–19.2 for llama.cpp, and 18.6 on Gemma-4-12B versus 15.9–17.3. With DSpark, Inkling-2 Mini reaches 10.0 tok/s versus 6.0–8.4 for llama.cpp. Qwen3.5 and Gemma rates are over 1,024 generated tokens; Inkling rates are over 256.
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Local server](#local-server) · [Memory and caching](#memory-and-caching) · [Speculative decoding](#speculative-decoding)
 
 ## Quick start
 
-Install a C compiler, GNU Make, Python 3 for build-time code generation, and the readline and libpng development headers. Include OpenSSL development headers and CA certificates for built-in Hugging Face downloads. On Debian or Ubuntu, start with a CPU build. You can [enable Intel GPU support](#cpu-and-intel-gpu-builds) later.
+Install a C compiler, GNU Make, Python 3 for build-time code generation, and the readline and libpng development headers. Include OpenSSL development headers and CA certificates for built-in Hugging Face downloads. Install the packages for your distribution:
 
 ```sh
+# Debian or Ubuntu
 sudo apt install build-essential python3 libreadline-dev libpng-dev libssl-dev ca-certificates
-make -j GPU=0
-export PATH="$PWD/bin:$PATH"
+```
+
+```sh
+# Arch Linux
+sudo pacman -S --needed base-devel python readline libpng openssl ca-certificates
+```
+
+```sh
+# Fedora
+sudo dnf install gcc make python3 readline-devel libpng-devel openssl-devel ca-certificates
+```
+
+```sh
+make -j"$(nproc)"
+```
+
+Link the executable into `~/.local/bin`:
+
+```sh
+mkdir -p ~/.local/bin
+ln -srf ./bin/xellm ~/.local/bin/
+# Add ~/.local/bin to your PATH if it isn't already.
+
 xellm doctor
 xellm chat
 ```
@@ -33,10 +72,10 @@ In a terminal, `xellm chat` opens a model picker. Models and quantizations alrea
 To skip the picker or pipe in a prompt, give `chat` a local GGUF path or a Hugging Face repository. The first run downloads the recommended weights for this model. Later runs reuse them from disk.
 
 ```sh
-xellm chat <model>   # e.g. LiquidAI/LFM3-VL-2B-GGUF or ./path/to/model.gguf
+xellm chat LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0 # or ./path/to/model.gguf
 ```
 
-You can also pipe a question straight into chat.
+You can also pipe a question straight into chat. There is a `--spec` option that enables the supported speculative decoding methods along with n-gram lookup.
 
 ```console
 $ echo 'Write a haiku about running a language model offline. Give only the poem.' | xellm chat <model> --no-think --temp 0
@@ -51,8 +90,8 @@ Use `xellm download` for the same picker without starting a chat. Choose a model
 
 ```sh
 xellm download
-xellm download <model> --with-vision --dry-run
-xellm chat unsloth/gemma-4-12B-it-qat-GGUF --spec
+xellm download --with-vision --dry-run <model>
+xellm chat --spec unsloth/gemma-4-12B-it-qat-GGUF
 ```
 
 An existing path always wins. A missing path ending in `.gguf` stays a local file error. Use `--hf-model` (or `--hf`) to select a repo explicitly and append `:QUANT` to pick a particular variant. For example, `xellm chat --hf LiquidAI/LFM3-VL-2B-GGUF:Q4_K_M` selects Q4_K_M.
@@ -75,11 +114,11 @@ xellm chat <model> --tools read
 xellm chat <model> --tools read,write
 ```
 
-Read tools let the model search the workspace and inspect files. With write tools enabled, edits stay pending until you review them. Use `/diff` to preview changes, `/approve` to apply them, or `/discard` to drop them.
+Read tools let the model search the workspace and inspect files. With write tools enabled, edits stay pending until you review them. Use `/diff` to preview changes, `/approve` to apply them, or `/discard` to drop them. This is useful to safely try out code edits even by smaller models that are not very smart.
 
 ### Images and scanned pages
 
-For vision models such as LFM3-VL or Qwen3.5, download the matching image projector alongside the text weights. In chat, use `/image photo.jpg` or `/image clipboard`, then ask a question.
+For vision models such as LFM3-VL or Qwen3.5, download the matching image projector alongside the text weights. In chat, press **Ctrl+V** to stage an image from the clipboard, or use `/image photo.jpg` or `/image clipboard`, then ask a question.
 
 ```sh
 xellm chat <model> --with-vision
@@ -91,7 +130,9 @@ For optical character recognition (OCR), use LightOnOCR with its own projector i
 xellm ocr prithivMLmods/LightOnOCR-3-4B-GGUF --image page.png > page.md
 ```
 
-The script [`tools/refine_ocr_layout.py`](tools/refine_ocr_layout.py) uses the original page and OCR Markdown to adjust bounding boxes without running the model again. The `edges` and `layout` methods are still a work in progress. To compare the original boxes with the adjusted ones side by side, run the script with a new output directory.
+The script [`tools/refine_ocr_layout.py`](tools/refine_ocr_layout.py) uses the original page and OCR Markdown to adjust bounding boxes without running the model again. The `edges` and `layout` methods are still a work in progress[^ocr-spec]. To compare the original boxes with the adjusted ones side by side, run the script with a new output directory.
+
+[^ocr-spec]: An advanced experiment would be speculative OCR decoding guided by the `(x, y)` coordinates suggested by the OpenCV-based step.
 
 ```sh
 uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir page-refined
