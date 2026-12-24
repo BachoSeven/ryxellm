@@ -153,6 +153,46 @@ Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics 
 
 MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was faster with standard decoding than DSpark.
 
+### Speed tables vs llama.cpp
+
+The numerical version of the plots below. `xellm` PP is from [this CSV](docs/bench/20261220_2112_pp_xellm_ngen.csv), llama.cpp PP from [Vulkan](docs/bench/20261205_0226_pp_llama-vulkan_15dd330d.csv) and [SYCL](docs/bench/20261205_0226_pp_llama-sycl_15dd330d.csv), and the TG numbers from the summary CSVs linked in [docs/bench](docs/bench/README.md).
+
+**Prompt processing at 1,024 tokens** (tok/s, median of three reps[^bonsai]):
+
+| Model          | Weights        |              xellm | llama.cpp Vulkan | llama.cpp SYCL |
+| -------------- | -------------- | -----------------: | ---------------: | -------------: |
+| Qwen4-35B-A3B  | UD-IQ4_XS      |             273.41 |            46.49 |         360.31 |
+| Bonsai-2.5-27B | PTQ1_0         |             155.48 |            25.52 |         113.69 |
+| Inkling-2 Mini | UD-Q4_K_XL     |             106.02 |            73.15 |          24.31 |
+| LFM3-1.7B      | QAD-Q4_0       |           2,461.77 |         1,232.63 |       1,966.17 |
+| Gemma-4-12B    | QAT UD-Q4_K_XL |             336.08 |           173.22 |         319.96 |
+| Qwen3.5-9B     | Q4_0           |             511.28 |           320.21 |         484.65 |
+
+**Standard token generation** (tok/s over the full generation target):
+
+| Model          |              xellm | llama.cpp Vulkan | llama.cpp SYCL |
+| -------------- | -----------------: | ---------------: | -------------: |
+| Qwen4-35B-A3B  |              23.59 |            10.90 |          12.53 |
+| Bonsai-2.5-27B |              12.43 |                — |              — |
+| Inkling-2 Mini |              14.60 |             8.55 |           5.33 |
+| LFM3-1.7B      |              80.40 |            33.16 |          40.12 |
+| Gemma-4-12B    |              13.43 |             7.13 |           6.36 |
+| Qwen3.5-9B     |              18.29 |            10.37 |          11.22 |
+
+**Speculative token generation** (tok/s; method in the last column):
+
+| Model          |              xellm | llama.cpp Vulkan | llama.cpp SYCL | Method  |
+| -------------- | -----------------: | ---------------: | -------------: | ------- |
+| Qwen4-35B-A3B  |              24.48 |                — |              — | MTP     |
+| Bonsai-2.5-27B |    22.89[^nextn]   |                — |              — | NextN   |
+| Inkling-2 Mini |              10.03 |             8.39 |           6.02 | DSpark  |
+| LFM3-1.7B      |                  — |                — |              — | —       |
+| Gemma-4-12B    |              18.60 |            17.25 |          15.87 | MTP     |
+| Qwen3.5-9B     |              23.54 |            17.92 |          19.15 | MTP     |
+
+[^bonsai]: Bonsai-2.5-27B llama.cpp numbers were recorded on llama.cpp commit `0d29824ee` rather than `15dd330d`.
+[^nextn]: Bonsai-2.5-27B uses the model's embedded NextN heads; xellm exposes this as its MTP path.
+
 ### Benchmark plots
 
 <details open>
