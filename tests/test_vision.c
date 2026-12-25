@@ -115,6 +115,60 @@ static void wf_kv_bool(FILE *f, const char *k, uint8_t v) {
     wf_str(f, k); wf_u32(f, GV_BOOL); fwrite(&v, 1, 1, f);
 }
 
+static int write_synth_gemma4uv(const char *path, int proj_type) {
+    const int ps = 16, mps = 48, pdim = 3 * mps * mps, E = 32, pd = 32, pos_len = 16;
+    mm_builder_t b = { .seed = 24680u };
+
+    mm_add_tensor(&b, "v.patch_norm.1.weight", GT_F32, 1, pdim, 1, 1, 1, 0.1f, 1.0f);
+    mm_add_tensor(&b, "v.patch_norm.1.bias",   GT_F32, 1, pdim, 1, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "v.patch_embd.weight",   GT_F32, 2, pdim, E, 1, 1, 0.02f, 0.0f);
+    mm_add_tensor(&b, "v.patch_embd.bias",     GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "v.patch_norm.2.weight", GT_F32, 1, E, 1, 1, 1, 0.1f, 1.0f);
+    mm_add_tensor(&b, "v.patch_norm.2.bias",   GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "v.position_embd.weight",GT_F32, 3, E, pos_len, 2, 1, 0.1f, 0.0f);
+    mm_add_tensor(&b, "v.patch_norm.3.weight", GT_F32, 1, E, 1, 1, 1, 0.1f, 1.0f);
+    mm_add_tensor(&b, "v.patch_norm.3.bias",   GT_F32, 1, E, 1, 1, 1, 0.05f, 0.0f);
+    mm_add_tensor(&b, "mm.input_projection.weight", proj_type, 2, E, pd, 1, 1, 0.1f, 0.0f);
+
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite("GGUF", 1, 4, f);
+    wf_u32(f, 3);
+    wf_u64(f, (uint64_t)b.n);
+    wf_u64(f, 7);
+
+    wf_kv_str(f, "clip.vision.projector_type", "gemma4uv");
+    wf_kv_i32(f, "clip.vision.patch_size", ps);
+    wf_kv_i32(f, "clip.vision.embedding_length", E);
+    wf_kv_i32(f, "clip.vision.projection_dim", pd);
+    wf_kv_i32(f, "clip.vision.block_count", 0);
+    wf_kv_i32(f, "clip.vision.attention.head_count", 1);
+    wf_kv_i32(f, "clip.vision.feed_forward_length", 0);
+
+    size_t off = 0;
+    for (int i = 0; i < b.n; i++) {
+        b.t[i].offset = off;
+        off = (off + b.t[i].nbytes + 31u) & ~(size_t)31u;
+        wf_str(f, b.t[i].name);
+        wf_u32(f, (uint32_t)b.t[i].n_dims);
+        for (int d = 0; d < b.t[i].n_dims; d++) wf_u64(f, (uint64_t)b.t[i].ne[d]);
+        wf_u32(f, (uint32_t)b.t[i].type);
+        wf_u64(f, b.t[i].offset);
+    }
+    long cur = ftell(f);
+    size_t pad = (32u - ((size_t)cur & 31u)) & 31u;
+    for (size_t i = 0; i < pad; i++) fputc(0, f);
+    for (int i = 0; i < b.n; i++) {
+        fwrite(b.t[i].data, 1, b.t[i].nbytes, f);
+        size_t tpad = (32u - (b.t[i].nbytes & 31u)) & 31u;
+        for (size_t j = 0; j < tpad; j++) fputc(0, f);
+        free(b.t[i].data);
+    }
+    free(b.t);
+    fclose(f);
+    return 0;
+}
+
 static int write_synth_mmproj(const char *path, int qwen, int mat_type) {
     const int E = 64, FF = 128, H = 4, KV = qwen ? 4 : 2, D = 16;
     const int n_layer = qwen ? 1 : 2, ps = 16, ms = 2, merged = E * ms * ms, pd = 64;
@@ -463,6 +517,42 @@ int main(void) {
             unsetenv("XELLM_VISION_GPU");
         }
         free(im.rgb);
+    }
+
+    /* 6. Gemma-4 unified encoder-free vision (gemma4uv) synthetic test */
+    {
+        const char *g4path = "build/test-vis-gemma4uv.gguf";
+        CHECK(write_synth_gemma4uv(g4path, GT_BF16) == 0);
+        xellm_vision *v = xellm_vision_open(g4path, 2);
+        CHECK(v != NULL);
+        if (v) {
+            CHECK(xellm_vision_proj_dim(v) == 32);
+            CHECK(xellm_vision_uses_mrope(v) == 0);
+            int dw = 0, dh = 0, nv = 0;
+            xellm_vision_target_size(v, 256, 256, &dw, &dh, &nv);
+            CHECK((dw % 48) == 0 && (dh % 48) == 0 && nv == (dw / 48) * (dh / 48));
+            xellm_image im = { .width = 240, .height = 192, .rgb = malloc(240 * 192 * 3) };
+            CHECK(im.rgb != NULL);
+            for (int y = 0; y < 192; y++)
+                for (int x = 0; x < 240; x++) {
+                    size_t idx = ((size_t)y * 240 + (size_t)x) * 3;
+                    im.rgb[idx + 0] = (uint8_t)x;
+                    im.rgb[idx + 1] = (uint8_t)y;
+                    im.rgb[idx + 2] = (uint8_t)((x + y) & 255);
+                }
+            float *embd = NULL; int gw = 0, gh = 0;
+            CHECK(xellm_vision_encode(v, &im, &embd, &nv, &gw, &gh) == 0);
+            CHECK(gw == 6 && gh == 5 && nv == 30 && embd != NULL);
+            double sum_sq = 0.0;
+            for (int i = 0; i < nv * 32; i++) {
+                CHECK(isfinite(embd[i]));
+                sum_sq += (double)embd[i] * embd[i];
+            }
+            CHECK(sum_sq > 1e-4);
+            free(embd); free(im.rgb);
+            xellm_vision_close(v);
+        }
+        remove(g4path);
     }
 
     DONE("test_vision");

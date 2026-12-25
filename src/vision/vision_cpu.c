@@ -361,10 +361,87 @@ static void vis_attn_job_fn(void *c, int tid, int nt) {
 }
 
 
+static int encode_gemma4uv(xellm_vision *v, const xellm_image *img,
+                           float **embd_out, int *n_tokens_out,
+                           int *grid_w_out, int *grid_h_out) {
+    int dw = 0, dh = 0, n_vis = 0;
+    xellm_vision_target_size(v, img->width, img->height, &dw, &dh, &n_vis);
+    const int mps = v->patch_size * v->merge_size;
+    const int gw = dw / mps, gh = dh / mps, pdim = 3 * mps * mps, E = v->n_embd;
+    if (gw <= 0 || gh <= 0 || gw > v->g4_pos_len || gh > v->g4_pos_len || n_vis != gw * gh)
+        return -1;
+    float *rgb = xellm_vis_preprocess(v, img, dw, dh);
+    if (!rgb) return -1;
+
+    float *patches = malloc((size_t)n_vis * (size_t)pdim * sizeof(float));
+    float *h       = malloc((size_t)n_vis * (size_t)E * sizeof(float));
+    float *out     = malloc((size_t)n_vis * (size_t)v->proj_dim * sizeof(float));
+    const int need_q8 = (v->g4_patch_embd.type == GT_Q8_0 || v->g4_proj.type == GT_Q8_0);
+    const int max_in = pdim > E ? pdim : E;
+    block_q8 *aq = need_q8 ? malloc((size_t)n_vis * (size_t)(max_in / QK) * sizeof(block_q8)) : NULL;
+    float *tmp   = need_q8 ? malloc((size_t)64 * (size_t)max_in * sizeof(float)) : NULL;
+    if (!patches || !h || !out || (need_q8 && (!aq || !tmp))) {
+        free(rgb); free(patches); free(h); free(out); free(aq); free(tmp);
+        return -1;
+    }
+
+    for (int p = 0; p < n_vis; p++) {
+        int pr = p / gw, pc = p % gw;
+        int y0 = pr * mps, x0 = pc * mps;
+        float *dst = patches + (size_t)p * pdim;
+        for (int ch = 0; ch < 3; ch++) {
+            for (int py = 0; py < mps; py++) {
+                const float *row = rgb + ((size_t)(y0 + py) * dw + x0) * 3;
+                float *drow = dst + (size_t)(ch * mps + py) * mps;
+                for (int px = 0; px < mps; px++)
+                    drow[px] = row[px * 3 + ch];
+            }
+        }
+        vis_layernorm(dst, v->g4_norm1_w, v->g4_norm1_b, dst, pdim, v->eps);
+    }
+    free(rgb);
+
+    if (v->prog_cb) v->prog_cb(v->prog_user, 0, 2);
+    pool_enter(v->pool);
+    vis_linear(v->pool, &v->g4_patch_embd, v->patch_bias, patches, NULL, v->eps, aq, tmp, n_vis, h);
+    if (v->abort_flag && *v->abort_flag) {
+        pool_leave(v->pool);
+        free(patches); free(h); free(out); free(aq); free(tmp);
+        return -3;
+    }
+    const float *pos_x = v->positions;
+    const float *pos_y = v->positions + (size_t)v->g4_pos_len * E;
+    for (int p = 0; p < n_vis; p++) {
+        int pr = p / gw, pc = p % gw;
+        float *hp = h + (size_t)p * E;
+        vis_layernorm(hp, v->g4_norm2_w, v->g4_norm2_b, hp, E, v->eps);
+        const float *px = pos_x + (size_t)pc * E;
+        const float *py = pos_y + (size_t)pr * E;
+        for (int d = 0; d < E; d++) hp[d] += px[d] + py[d];
+        vis_layernorm(hp, v->g4_norm3_w, v->g4_norm3_b, hp, E, v->eps);
+    }
+    if (v->prog_cb) v->prog_cb(v->prog_user, 1, 2);
+    vis_linear(v->pool, &v->g4_proj, NULL, h, NULL, v->eps, aq, tmp, n_vis, out);
+    pool_leave(v->pool);
+    if (v->prog_cb) v->prog_cb(v->prog_user, 2, 2);
+
+    free(patches);
+    free(h);
+    free(aq);
+    free(tmp);
+    *embd_out = out;
+    if (n_tokens_out) *n_tokens_out = n_vis;
+    if (grid_w_out) *grid_w_out = gw;
+    if (grid_h_out) *grid_h_out = gh;
+    return 0;
+}
+
 int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
                       float **embd_out, int *n_tokens_out,
                       int *grid_w_out, int *grid_h_out) {
     if (!v || !img || !img->rgb || !embd_out) return -1;
+    if (v->arch == VIS_ARCH_GEMMA4)
+        return encode_gemma4uv(v, img, embd_out, n_tokens_out, grid_w_out, grid_h_out);
     int dw = 0, dh = 0, n_vis = 0;
     xellm_vision_target_size(v, img->width, img->height, &dw, &dh, &n_vis);
     const int wp = dw / v->patch_size, hp = dh / v->patch_size, np = wp * hp;

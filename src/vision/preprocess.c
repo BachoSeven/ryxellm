@@ -210,5 +210,7 @@ static float *preprocess_bicubic(const xellm_vision *v, const xellm_image *img, 
 }
 
 float *xellm_vis_preprocess(const xellm_vision *v, const xellm_image *img, int dw, int dh) {
-    return v->arch == VIS_ARCH_QWEN3VL ? preprocess_qwen(v, img, dw, dh) : preprocess_bicubic(v, img, dw, dh);
+    return (v->arch == VIS_ARCH_QWEN3VL || v->arch == VIS_ARCH_GEMMA4)
+        ? preprocess_qwen(v, img, dw, dh)
+        : preprocess_bicubic(v, img, dw, dh);
 }

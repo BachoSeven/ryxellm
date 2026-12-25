@@ -14,6 +14,7 @@
 typedef enum {
     VIS_ARCH_LFM3 = 0,
     VIS_ARCH_QWEN3VL = 1,
+    VIS_ARCH_GEMMA4 = 2,
 } xellm_vis_arch;
 
 typedef struct {
@@ -54,6 +55,12 @@ struct xellm_vision {
     const float *mm_in_norm_w, *mm_in_norm_b;
     vis_mat mm0, mm2;
     const float *mm0_b, *mm2_b;
+    /* Gemma-4 unified encoder-free vision (gemma4uv) */
+    const float *g4_norm1_w, *g4_norm1_b;
+    const float *g4_norm2_w, *g4_norm2_b;
+    const float *g4_norm3_w, *g4_norm3_b;
+    vis_mat g4_patch_embd, g4_proj;
+    int g4_pos_len;
     void (*prog_cb)(void *user, int step, int total);
     void *prog_user;
     const volatile sig_atomic_t *abort_flag;
