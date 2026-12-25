@@ -1,0 +1,11 @@
+backend,commit,model,model_file,pp_size,depth,reps,tps_median,tps_std
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,2,0,3,18.67,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,4,0,3,19.8,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,8,0,3,29.38,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,16,0,3,33.42,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,32,0,3,37.86,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,64,0,3,57.07,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,128,0,3,78.98,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,256,0,3,106.85,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,512,0,3,131.55,0.0
+xellm,37d2845,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,1024,0,3,125.9,0.0

@@ -73,3 +73,13 @@ llama-vulkan,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,128
 llama-vulkan,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,256,0,3,18.06,0.0748
 llama-vulkan,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,512,0,3,25.46,0.0148
 llama-vulkan,0d29824ee,Bonsai-2.5-27B,Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf,1024,0,3,25.52,0.0047
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,2,0,3,12.829,0.439
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,4,0,3,16.67,0.475
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,8,0,3,19.691,0.565
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,16,0,3,8.239,0.512
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,32,0,3,12.975,0.391
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,64,0,3,28.21,1.048
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,128,0,3,40.361,1.597
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,256,0,3,59.475,0.81
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,512,0,3,71.66,0.516
+llama-vulkan,15dd330d,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,1024,0,3,71.781,0.513

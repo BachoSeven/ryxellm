@@ -145,7 +145,7 @@ Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics 
 | ------------------------------------------- | ------------: | -----------------------------------------------------: | -----------------------------------------------------------------: | ------------------------------------------------------------------------------: |
 | unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS       |           256 |   [409.22](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) |       [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
 | prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PTQ1_0 |         1,024 |   [155.48](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL      |           256 |   [119.20](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
+| ggml-org/Inkling-2-Mini-GGUF:IQ4_NL         |           256 |  [125.90](docs/bench/20261225_0419_pp_xellm_37d2845.csv) |  [14.99](docs/bench/20261225_0419_tg256_summary_xellm_37d2845.csv) |                                                                               — |
 | LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0           |         1,024 | [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |                                                                               — |
 | unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL |         1,024 |   [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
 | unsloth/Qwen3.5-9B-MTP-GGUF:Q4_0           |         1,024 |   [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
@@ -165,7 +165,7 @@ The numerical version of the plots below. `xellm` PP is from [this CSV](docs/ben
 | -------------- | -------------- | -----------------: | ---------------: | -------------: |
 | Qwen4-35B-A3B  | UD-IQ4_XS      |             409.22 |            46.49 |         360.31 |
 | Bonsai-2.5-27B | PTQ1_0         |             155.48 |            25.52 |         113.69 |
-| Inkling-2 Mini | UD-Q4_K_XL     |             119.20 |            73.15 |          24.31 |
+| Inkling-2 Mini | IQ4_NL         |             125.90 |            71.78 |          88.72 |
 | LFM3-1.7B      | QAD-Q4_0       |           2,461.77 |         1,232.63 |       1,966.17 |
 | Gemma-4-12B    | QAT UD-Q4_K_XL |             336.08 |           173.22 |         319.96 |
 | Qwen3.5-9B     | Q4_0           |             511.28 |           320.21 |         484.65 |
@@ -176,7 +176,7 @@ The numerical version of the plots below. `xellm` PP is from [this CSV](docs/ben
 | -------------- | -----------------: | ---------------: | -------------: |
 | Qwen4-35B-A3B  |              23.59 |            10.90 |          12.53 |
 | Bonsai-2.5-27B |              12.43 |                — |              — |
-| Inkling-2 Mini |              14.60 |             8.55 |           5.33 |
+| Inkling-2 Mini |              14.99 |             9.30 |           6.18 |
 | LFM3-1.7B      |              80.40 |            33.16 |          40.12 |
 | Gemma-4-12B    |              13.43 |             7.13 |           6.36 |
 | Qwen3.5-9B     |              18.29 |            10.37 |          11.22 |
@@ -218,11 +218,11 @@ The numerical version of the plots below. `xellm` PP is from [this CSV](docs/ben
 </details>
 
 <details>
-<summary><strong>Inkling-2 Mini</strong> · Standard decoding and DSpark</summary>
+<summary><strong>Inkling-2 Mini</strong> · Standard decoding (<code>IQ4_NL</code>)</summary>
 
-![Inkling-2 Mini with and without DSpark over 256 tokens](docs/bench/20261220_1502_tg256_compare_Inkling-2-Mini-UD-Q4_K_XL_xellm-dspark-33f4b57_xellm-33f4b57_llama-vulkan-dspark-15dd330d_llama-vulkan-15dd330d_llama-sycl-dspark-15dd330d_llama-sycl-15dd330d.png)
+![Inkling-2 Mini generation over 256 tokens](docs/bench/20261225_0419_tg256_compare_Inkling-2-Mini-IQ4_NL_xellm-37d2845_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
-![Inkling-2 Mini prompt processing throughput across prompt sizes (log scale)](docs/bench/20261220_1502_pp_compare_Inkling-2-Mini-UD-Q4_K_XL_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Inkling-2 Mini prompt processing throughput across prompt sizes (log scale)](docs/bench/20261225_0419_pp_compare_Inkling-2-Mini-IQ4_NL_xellm-37d2845_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 </details>
 
