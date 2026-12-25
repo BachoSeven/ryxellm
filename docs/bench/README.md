@@ -36,13 +36,13 @@ Gallery of all current benchmark plots (`xellm` commit `33f4b57` with tuned `gpu
 
 ![Bonsai generation with and without NextN over 1,024 tokens](20261220_1502_tg1024_compare_Bonsai-2.5-27B_xellm-mtp-33f4b57_xellm-33f4b57.png)
 
-![Bonsai prompt processing throughput across prompt sizes (log scale)](20261220_1502_pp_compare_Bonsai-2.5-27B_xellm-33f4b57_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Bonsai prompt processing throughput across prompt sizes (log scale)](20261225_1306_pp_compare_Bonsai-2.5-27B_xellm-bfe38ca_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 ### Inkling-2 Mini (`IQ4_NL`)
 
-![Inkling-2 Mini generation over 256 tokens](20261225_0419_tg256_compare_Inkling-2-Mini-IQ4_NL_xellm-37d2845_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Inkling-2 Mini generation over 256 tokens](20261225_1306_tg256_compare_Inkling-2-Mini-IQ4_NL_xellm-bfe38ca_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
-![Inkling-2 Mini prompt processing throughput across prompt sizes (log scale)](20261225_0419_pp_compare_Inkling-2-Mini-IQ4_NL_xellm-37d2845_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
+![Inkling-2 Mini prompt processing throughput across prompt sizes (log scale)](20261225_1306_pp_compare_Inkling-2-Mini-IQ4_NL_xellm-bfe38ca_llama-vulkan-15dd330d_llama-sycl-15dd330d.png)
 
 ### Qwen4-35B-A3B (`UD-IQ4_XS`)
 

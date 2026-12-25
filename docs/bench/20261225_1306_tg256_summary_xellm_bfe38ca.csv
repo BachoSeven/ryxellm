@@ -1,0 +1,2 @@
+backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
+xellm,bfe38ca,Inkling-2-Mini-IQ4_NL,Inkling-2-Mini-IQ4_NL.gguf,118,256,71.59,19.84,12.91,256,1024,1
