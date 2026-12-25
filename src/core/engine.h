@@ -77,8 +77,10 @@ double xellm_estimate_pp_tps(const xellm_model *m, const xellm_engine *e, int pp
 int xellm_forward(xellm_session *s, const int32_t *tokens, int n, float *logits);
 
 /* Feeds n >= 1 pre-computed embeddings [n x n_embd] at the current position. */
-/* Prefill one image embedding grid in row-major order with Qwen3.5 rotary positions. */
+/* Prefill one image embedding grid in row-major order with Qwen3.5/Qwen4 M-RoPE positions. */
 int xellm_forward_qwen_image(xellm_session *s, const float *embd, int width, int height);
+/* Unified image embedding forward: uses M-RoPE grid span on Qwen3.5/Qwen4, flat embd elsewhere. */
+int xellm_session_forward_image(xellm_session *s, const float *embd, int nv, int gw, int gh);
 int xellm_forward_embd(xellm_session *s, const float *embd, int n, float *logits);
 
 /* Speculative decoding support: computes logits for all n tokens if logits != NULL, and optionally

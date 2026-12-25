@@ -192,51 +192,44 @@ int worker_feed_user_prompt_and_open_asst(chat_turn_worker_args *w) {
     const int has_effort_msg = (w->ink_effort_update[0] != 0);
     int rc = 0;
     if (*w->n_staged > 0 && w->vision) {
+        const xellm_chat_img_fmt *img_fmt = xellm_get_chat_img_fmt(w->fmt->style);
         if (has_effort_msg) rc = feed_text(w->session, w->tok, w->ink_effort_update, NULL, w->sampler, w->state);
-        if (rc == 0) rc = feed_text(w->session, w->tok, uopen, NULL, w->sampler, w->state);
-        int32_t vs_tok = -1, ve_tok = -1;
-        xellm_tok_encode(w->tok, "<|vision_start|>", 16, 1, &vs_tok, 1);
-        xellm_tok_encode(w->tok, "<|vision_end|>", 14, 1, &ve_tok, 1);
+        if (rc == 0 && !img_fmt->user_img_open)
+            rc = feed_text(w->session, w->tok, uopen, NULL, w->sampler, w->state);
         for (int ii = 0; ii < *w->n_staged && rc == 0; ii++) {
             if (*w->abort_flag) { rc = -3; break; }
             xellm_image im = { 0 };
             float *embd = NULL;
-            int nv = 0;
+            int nv = 0, gw = 0, gh = 0;
             vision_progress_ctx vp = { w->tty ? w->ev_queue : NULL, w->session, streamer_now() };
             xellm_vision_set_progress(w->vision, w->tty ? on_vis_progress_w : NULL, &vp);
             if (xellm_image_load_file(w->staged_imgs[ii].path, &im) != 0) rc = -1;
             else {
-                int vrc = xellm_vision_encode(w->vision, &im, &embd, &nv, NULL, NULL);
+                int vrc = xellm_vision_encode(w->vision, &im, &embd, &nv, &gw, &gh);
                 if (vrc != 0) rc = (vrc == -3 || *w->abort_flag) ? -3 : -1;
             }
             xellm_vision_set_progress(w->vision, NULL, NULL);
             xellm_image_free(&im);
             if (rc != 0) { free(embd); break; }
-            if (vs_tok >= 0) {
-                xellm_sampler_accept(w->sampler, vs_tok); chat_push_token(w->state, vs_tok);
-                rc = xellm_forward(w->session, &vs_tok, 1, NULL);
-            }
+            if (img_fmt->user_img_open)
+                rc = feed_text(w->session, w->tok, img_fmt->user_img_open, NULL, w->sampler, w->state);
+            if (rc == 0 && img_fmt->img_open)
+                rc = feed_text(w->session, w->tok, img_fmt->img_open, NULL, w->sampler, w->state);
             if (rc == 0 && nv > 0) {
-                const int E = w->model->cfg.n_embd, chunk_size = xellm_session_batch(w->session);
                 double t_ep = streamer_now();
                 if (w->tty) push_ev_pp_prog(w->ev_queue, 0, nv, xellm_session_pos(w->session), t_ep);
-                for (int off = 0; off < nv; off += chunk_size) {
-                    if (*w->abort_flag) { rc = -3; break; }
-                    int cn = (nv - off < chunk_size) ? (nv - off) : chunk_size;
-                    rc = xellm_forward_embd(w->session, embd + (size_t)off * E, cn, NULL);
-                    if (rc) break;
-                    if (w->tty) push_ev_pp_prog(w->ev_queue, off + cn, nv, xellm_session_pos(w->session), t_ep);
-                }
+                rc = xellm_session_forward_image(w->session, embd, nv, gw, gh);
+                if (rc == 0 && w->tty) push_ev_pp_prog(w->ev_queue, nv, nv, xellm_session_pos(w->session), t_ep);
             }
-            if (rc == 0 && ve_tok >= 0) {
-                xellm_sampler_accept(w->sampler, ve_tok); chat_push_token(w->state, ve_tok);
-                rc = xellm_forward(w->session, &ve_tok, 1, NULL);
-            }
+            if (rc == 0 && img_fmt->img_close)
+                rc = feed_text(w->session, w->tok, img_fmt->img_close, NULL, w->sampler, w->state);
             free(embd);
         }
         if (rc == 0) {
-            const char *tail_texts[2] = { w->line, asst_sfx };
-            rc = chat_prefill_texts(w, tail_texts, 2, tail_lg, w->tty);
+            const char *tail_texts[3] = { img_fmt->user_text_open, w->line, asst_sfx };
+            int n_tail = img_fmt->user_text_open ? 3 : 2;
+            const char **tp = img_fmt->user_text_open ? tail_texts : (tail_texts + 1);
+            rc = chat_prefill_texts(w, tp, n_tail, tail_lg, w->tty);
         }
         clear_staged_images(w->staged_imgs, w->n_staged);
     } else {

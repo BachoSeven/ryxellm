@@ -69,6 +69,12 @@ xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok 
     srv->logits = malloc(sizeof(float) * (size_t)m->cfg.n_vocab);
     if (cfg->mmproj_path && *cfg->mmproj_path) {
         srv->vision = xellm_vision_open(cfg->mmproj_path, xellm_engine_threads(e));
+        if (srv->vision && xellm_vision_proj_dim(srv->vision) != m->cfg.n_embd) {
+            fprintf(stderr, "warning: mmproj '%s' projection dim %d != model n_embd %d; disabling vision\n",
+                    cfg->mmproj_path, xellm_vision_proj_dim(srv->vision), m->cfg.n_embd);
+            xellm_vision_close(srv->vision);
+            srv->vision = NULL;
+        }
         if (srv->vision && cfg->image_max_size != 0) {
             xellm_vision_set_max_size(srv->vision, cfg->image_max_size);
         }

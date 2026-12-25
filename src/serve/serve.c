@@ -533,14 +533,15 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     int rc = 0;
     if (imgs.n > 0) {
         xellm_session_reset(srv->session);
+        const xellm_chat_img_fmt *img_fmt = xellm_get_chat_img_fmt(xellm_model_chat_style(srv->model));
         int32_t img_tok = -1;
-        xellm_tok_encode(srv->tok, "<|image|>", 9, 1, &img_tok, 1);
+        xellm_tok_encode(srv->tok, img_fmt->img_placeholder, -1, 1, &img_tok, 1);
         float *embds[16] = { 0 };
-        int n_vis[16] = { 0 };
+        int n_vis[16] = { 0 }, gw[16] = { 0 }, gh[16] = { 0 };
         for (int ii = 0; ii < imgs.n; ii++) {
             xellm_image im;
             if (xellm_image_load_data_url(imgs.urls[ii], &im) != 0 ||
-                xellm_vision_encode(srv->vision, &im, &embds[ii], &n_vis[ii], NULL, NULL) != 0) {
+                xellm_vision_encode(srv->vision, &im, &embds[ii], &n_vis[ii], &gw[ii], &gh[ii]) != 0) {
                 xellm_image_free(&im);
                 rc = -1;
                 break;
@@ -555,7 +556,7 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
                         xellm_sampler_accept_many(&sp, prompt_ids + seg_start, k - seg_start);
                         rc = xellm_forward(srv->session, prompt_ids + seg_start, k - seg_start, NULL);
                     }
-                    if (rc == 0) rc = xellm_forward_embd(srv->session, embds[img_i], n_vis[img_i], NULL);
+                    if (rc == 0) rc = xellm_session_forward_image(srv->session, embds[img_i], n_vis[img_i], gw[img_i], gh[img_i]);
                     img_i++;
                     seg_start = k + 1;
                 }

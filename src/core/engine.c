@@ -1221,6 +1221,16 @@ int xellm_forward_embd(xellm_session *s, const float *embd, int n, float *logits
     return rc;
 }
 
+int xellm_session_forward_image(xellm_session *s, const float *embd, int nv, int gw, int gh) {
+    if (!s || !embd || nv <= 0) return -1;
+    const xellm_config *c = &s->engine->model->cfg;
+    if ((c->arch == ARCH_QWEN35 || c->arch == ARCH_QWEN4EXP) && c->mrope_sections[0] > 0) {
+        if (gw <= 0 || gh <= 0 || gw * gh != nv) return -1;
+        return xellm_forward_qwen_image(s, embd, gw, gh);
+    }
+    return xellm_forward_embd(s, embd, nv, NULL);
+}
+
 
 static int xellm_forward_spec_impl(xellm_session *s, const int32_t *tokens, int n, float *logits, float *conv_snaps) {
     xellm_engine *e = s->engine; const xellm_model *m = e->model; const xellm_config *c = &m->cfg;

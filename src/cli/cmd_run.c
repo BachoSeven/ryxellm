@@ -3,6 +3,7 @@
 #include "tok.h"
 #include "gen_stream.h"
 #include "kv_cache.h"
+#include "model_spec.h"
 #include "streamer.h"
 #include "vision.h"
 #include <string.h>
@@ -138,34 +139,55 @@ int cmd_run(xellm_model *m, const xellm_cli_opts *o) {
             free(ids); free(lg); xellm_session_free(s); xellm_engine_free(e); xellm_tok_free(tk);
             return 1;
         }
+        if (xellm_vision_proj_dim(vis) != m->cfg.n_embd) {
+            fprintf(stderr, "error: mmproj '%s' projection dim %d != model n_embd %d\n",
+                    mm, xellm_vision_proj_dim(vis), m->cfg.n_embd);
+            xellm_vision_close(vis);
+            free(ids); free(lg); xellm_session_free(s); xellm_engine_free(e); xellm_tok_free(tk);
+            return 1;
+        }
         xellm_vision_set_max_size(vis, o->image_max_size);
         int pos = 0;
         if (tk && xellm_tok_bos(tk) >= 0 && ids[0] == xellm_tok_bos(tk)) {
             rc = xellm_forward(s, ids, 1, NULL);
             pos = 1;
         }
-        int32_t vs_tok = -1, ve_tok = -1;
-        if (tk) {
-            xellm_tok_encode(tk, "<|vision_start|>", 16, 1, &vs_tok, 1);
-            xellm_tok_encode(tk, "<|vision_end|>", 14, 1, &ve_tok, 1);
-        }
+        const xellm_chat_img_fmt *img_fmt = xellm_get_chat_img_fmt(xellm_model_chat_style(m));
+        int32_t tmp_ids[16];
         for (int ii = 0; ii < o->n_images && rc == 0; ii++) {
             xellm_image im;
-            float *embd = NULL; int nv = 0;
+            float *embd = NULL; int nv = 0, gw = 0, gh = 0;
             if (xellm_image_load_file(o->images[ii], &im) != 0 ||
-                xellm_vision_encode(vis, &im, &embd, &nv, NULL, NULL) != 0) {
+                xellm_vision_encode(vis, &im, &embd, &nv, &gw, &gh) != 0) {
                 fprintf(stderr, "error: failed to load/encode image '%s'\n", o->images[ii]);
                 xellm_image_free(&im); free(embd); rc = 1; break;
             }
             xellm_image_free(&im);
-            if (vs_tok >= 0) rc = xellm_forward(s, &vs_tok, 1, NULL);
-            if (rc == 0) rc = xellm_forward_embd(s, embd, nv, NULL);
-            if (rc == 0 && ve_tok >= 0) rc = xellm_forward(s, &ve_tok, 1, NULL);
+            if (tk && img_fmt->user_img_open) {
+                int k = xellm_tok_encode(tk, img_fmt->user_img_open, -1, 1, tmp_ids, 16);
+                if (k > 0) rc = xellm_forward(s, tmp_ids, k, NULL);
+            }
+            if (rc == 0 && tk && img_fmt->img_open) {
+                int k = xellm_tok_encode(tk, img_fmt->img_open, -1, 1, tmp_ids, 16);
+                if (k > 0) rc = xellm_forward(s, tmp_ids, k, NULL);
+            }
+            if (rc == 0) rc = xellm_session_forward_image(s, embd, nv, gw, gh);
+            if (rc == 0 && tk && img_fmt->img_close) {
+                int k = xellm_tok_encode(tk, img_fmt->img_close, -1, 1, tmp_ids, 16);
+                if (k > 0) rc = xellm_forward(s, tmp_ids, k, NULL);
+            }
             free(embd);
         }
         xellm_vision_close(vis);
-        if (rc == 0 && n > pos) rc = xellm_forward(s, ids + pos, n - pos, lg);
-        else if (rc == 0 && n == pos) { fprintf(stderr, "error: prompt cannot be empty after images\n"); rc = 1; }
+        if (rc == 0 && n > pos) {
+            if (tk && img_fmt->user_text_open) {
+                int k = xellm_tok_encode(tk, img_fmt->user_text_open, -1, 1, tmp_ids, 16);
+                if (k > 0) rc = xellm_forward(s, tmp_ids, k, NULL);
+            }
+            if (rc == 0) rc = xellm_forward(s, ids + pos, n - pos, lg);
+        } else if (rc == 0 && n == pos) {
+            fprintf(stderr, "error: prompt cannot be empty after images\n"); rc = 1;
+        }
     } else {
         xellm_kv_cache *disk_cache = NULL;
         int start_off = 0;

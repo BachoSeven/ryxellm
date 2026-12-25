@@ -800,6 +800,13 @@ int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
         if (lb && lb->enabled) { fputs("\r\033[2K", stdout); fflush(stdout); }
         char sp_mm[512];
         fprintf(stderr, "warning: failed to load mmproj '%s'\n", term_shorten_home(mm_path, sp_mm, sizeof sp_mm));
+    } else if (vis && xellm_vision_proj_dim(vis) != m->cfg.n_embd) {
+        if (lb && lb->enabled) { fputs("\r\033[2K", stdout); fflush(stdout); }
+        char sp_mm[512];
+        fprintf(stderr, "warning: mmproj '%s' projection dim %d != model n_embd %d; disabling vision\n",
+                term_shorten_home(mm_path, sp_mm, sizeof sp_mm), xellm_vision_proj_dim(vis), m->cfg.n_embd);
+        xellm_vision_close(vis);
+        vis = NULL;
     }
     if (vis) xellm_vision_set_max_size(vis, cfg->image_max_size);
     g_chat_has_vision = (vis != NULL);

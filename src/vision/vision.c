@@ -365,6 +365,65 @@ int xellm_vision_uses_mrope(const xellm_vision *v) {
 
 int xellm_vision_proj_dim(const xellm_vision *v) { return v ? v->proj_dim : 0; }
 
+static int is_quant_subdir_name(const char *name) {
+    if (!name || !*name || !strcmp(name, ".") || !strcmp(name, "..")) return 0;
+    if (!strncasecmp(name, "UD-", 3) || !strncasecmp(name, "BF16", 4) ||
+        !strncasecmp(name, "F16", 3) || !strncasecmp(name, "F32", 3) ||
+        !strncasecmp(name, "FP16", 4) || !strncasecmp(name, "FP8", 3) ||
+        !strncasecmp(name, "TQ", 2))
+        return 1;
+    if ((name[0] == 'Q' || name[0] == 'q') && name[1] >= '0' && name[1] <= '9') return 1;
+    if ((name[0] == 'I' || name[0] == 'i') && (name[1] == 'Q' || name[1] == 'q') &&
+        name[2] >= '0' && name[2] <= '9')
+        return 1;
+    return 0;
+}
+
+static int has_substr_ci(const char *hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        if (!strncasecmp(p, needle, nlen)) return 1;
+    }
+    return 0;
+}
+
+static int find_mmproj_in_dir(const char *dir, const char *mbase, char *out, size_t cap) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *de;
+    char best[512] = { 0 };
+    int best_score = -1;
+    while ((de = readdir(d)) != NULL) {
+        const char *projector = strstr(de->d_name, ".mmproj");
+        if (!strncmp(de->d_name, "mmproj", 6) || projector) {
+            size_t nl = strlen(de->d_name);
+            if (nl > 5 && strcmp(de->d_name + nl - 5, ".gguf") == 0) {
+                int score = 0;
+                if (projector && !strncmp(de->d_name, mbase, (size_t)(projector - de->d_name)))
+                    score += 16;
+                if (has_substr_ci(de->d_name, "Q8")) score += 3;
+                else if (has_substr_ci(de->d_name, "F16")) score += 2;
+                else if (has_substr_ci(de->d_name, "BF16")) score += 1;
+                /* Prefer mmproj sharing the model family prefix (e.g. LFM3-VL-2B) */
+                const char *dash = strchr(mbase, '-');
+                if (dash) {
+                    size_t plen = (size_t)(dash - mbase);
+                    if (plen >= 3 && nl >= 7 + plen && strncmp(de->d_name + 7, mbase, plen) == 0)
+                        score += 4;
+                }
+                if (score > best_score || (score == best_score && strcmp(de->d_name, best) < 0)) {
+                    best_score = score;
+                    snprintf(best, sizeof best, "%s", de->d_name);
+                }
+            }
+        }
+    }
+    closedir(d);
+    if (best_score < 0) return -1;
+    int n = snprintf(out, cap, "%s/%s", dir, best);
+    return n >= 0 && (size_t)n < cap ? 0 : -1;
+}
+
 int xellm_vision_find_mmproj(const char *model_path, char *out, size_t cap) {
     if (!model_path || !out || cap == 0) return -1;
     const char *sl = strrchr(model_path, '/');
@@ -378,36 +437,20 @@ int xellm_vision_find_mmproj(const char *model_path, char *out, size_t cap) {
     } else {
         strcpy(dir, ".");
     }
-    DIR *d = opendir(dir);
-    if (!d) return -1;
     const char *mbase = sl ? sl + 1 : model_path;
-    struct dirent *de;
-    char best[512] = { 0 };
-    int best_score = -1;
-    while ((de = readdir(d)) != NULL) {
-        const char *projector = strstr(de->d_name, ".mmproj");
-        if (!strncmp(de->d_name, "mmproj", 6) || projector) {
-            size_t nl = strlen(de->d_name);
-            if (nl > 5 && strcmp(de->d_name + nl - 5, ".gguf") == 0) {
-                int score = 0;
-                if (projector && !strncmp(de->d_name, mbase, (size_t)(projector - de->d_name)))
-                    score += 8;
-                if (strstr(de->d_name, "Q8") || strstr(de->d_name, "q8")) score += 4;
-                /* Prefer mmproj sharing the model family prefix (e.g. LFM3-VL-2B) */
-                const char *dash = strchr(mbase, '-');
-                if (dash) {
-                    size_t plen = (size_t)(dash - mbase);
-                    if (plen >= 3 && nl >= 7 + plen && strncmp(de->d_name + 7, mbase, plen) == 0) score += 2;
-                }
-                if (score > best_score || (score == best_score && strcmp(de->d_name, best) < 0)) {
-                    best_score = score;
-                    snprintf(best, sizeof best, "%s", de->d_name);
-                }
-            }
+    if (find_mmproj_in_dir(dir, mbase, out, cap) == 0) return 0;
+
+    /* HuggingFace repos often place split shards in a quant subdir (e.g. .../UD-IQ4_XS/shard-00001.gguf)
+     * while mmproj-*.gguf lives in the parent snapshot directory. */
+    const char *psl = strrchr(dir, '/');
+    if (psl && psl > dir && is_quant_subdir_name(psl + 1)) {
+        char parent[1024];
+        size_t plen = (size_t)(psl - dir);
+        if (plen < sizeof parent) {
+            memcpy(parent, dir, plen);
+            parent[plen] = '\0';
+            if (find_mmproj_in_dir(parent, mbase, out, cap) == 0) return 0;
         }
     }
-    closedir(d);
-    if (best_score < 0) return -1;
-    int n = snprintf(out, cap, "%s/%s", dir, best);
-    return n >= 0 && (size_t)n < cap ? 0 : -1;
+    return -1;
 }

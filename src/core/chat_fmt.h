@@ -41,7 +41,17 @@ void xellm_think_format_short(const xellm_think_cfg *cfg, xellm_chat_style style
 void xellm_think_format_status(const xellm_think_cfg *cfg, xellm_chat_style style, char *buf, size_t cap);
 const char *xellm_qwen4_effort_marker(const char *effort);
 
+typedef struct {
+    const char *img_open;        /* token(s) before image embeddings */
+    const char *img_close;       /* token(s) after image embeddings */
+    const char *img_placeholder; /* single placeholder token in OpenAI prompt templates */
+    const char *user_img_open;   /* per-image user turn prefix (NULL -> use chat_user_open once) */
+    const char *user_text_open;  /* prefix after images before user text (NULL -> none) */
+    int use_mrope;               /* 1 -> 2D M-RoPE image span (Qwen3.5 / Qwen4) */
+} xellm_chat_img_fmt;
+
 void xellm_get_chat_fmt(xellm_chat_style style, xellm_chat_fmt *fmt);
+const xellm_chat_img_fmt *xellm_get_chat_img_fmt(xellm_chat_style style);
 const char *chat_user_open(const xellm_chat_fmt *fmt);
 const char *chat_asst_continue(const xellm_chat_fmt *fmt, int think);
 const char *chat_user_to_asst_suffix(const xellm_chat_fmt *fmt, int think);

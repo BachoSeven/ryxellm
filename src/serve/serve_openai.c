@@ -314,13 +314,14 @@ static int append_assistant_tool_calls(sbuf *out, const json_val *tool_calls, xe
 }
 
 
-static int append_message_content_ex(sbuf *out, const json_val *content, serve_images *imgs) {
+static int append_message_content_ex(sbuf *out, const json_val *content, serve_images *imgs, xellm_chat_style style) {
     if (!content || content->type == json_type_null) return 0;
     if (content->type == json_type_string) {
         const struct json_string_s *s = (const struct json_string_s *)content->payload;
         return sbuf_append(out, s->string, s->string_size);
     }
     if (content->type == json_type_array) {
+        const xellm_chat_img_fmt *img_fmt = xellm_get_chat_img_fmt(style);
         const struct json_array_s *a = (const struct json_array_s *)content->payload;
         for (const struct json_array_element_s *e = a->start; e; e = e->next) {
             const json_val *part = e->value;
@@ -343,7 +344,8 @@ static int append_message_content_ex(sbuf *out, const json_val *content, serve_i
                     else if (iu && iu->type == json_type_string) url = j_str(iu, NULL);
                     if (url && imgs && imgs->n < 16) {
                         imgs->urls[imgs->n++] = url;
-                        if (sbuf_puts(out, "<|vision_start|><|image|><|vision_end|>") != 0) return -1;
+                        if (sbuf_printf(out, "%s%s%s", img_fmt->img_open, img_fmt->img_placeholder, img_fmt->img_close) != 0)
+                            return -1;
                     }
                 }
             }
@@ -354,7 +356,7 @@ static int append_message_content_ex(sbuf *out, const json_val *content, serve_i
 }
 
 static int append_message_content(sbuf *out, const json_val *content) {
-    return append_message_content_ex(out, content, NULL);
+    return append_message_content_ex(out, content, NULL, XELLM_CHAT_CHATML);
 }
 
 static const char *find_tool_name_for_msg(const json_val *messages, int tool_idx) {
@@ -404,7 +406,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, co
         sbuf_puts(prompt_out, "<|turn>system\n");
         if (think) sbuf_puts(prompt_out, "<|think|>\n");
         if (first_is_sys) {
-            if (append_message_content_ex(prompt_out, j_get(m0, "content"), imgs) != 0) return -1;
+            if (append_message_content_ex(prompt_out, j_get(m0, "content"), imgs, XELLM_CHAT_GEMMA4) != 0) return -1;
         } else if (sys_prompt && *sys_prompt) {
             sbuf_puts(prompt_out, sys_prompt);
         }
@@ -462,7 +464,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, co
                     sbuf_puts(prompt_out, "\n<channel|>");
                 }
             }
-            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
+            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs, XELLM_CHAT_GEMMA4) != 0) return -1;
             const json_val *tcs = j_get(msg, "tool_calls");
             int has_tcs = (j_arr_len(tcs) > 0);
             if (has_tcs) append_assistant_tool_calls(prompt_out, tcs, XELLM_CHAT_GEMMA4);
@@ -472,7 +474,7 @@ static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, co
         } else {
             const char *g4_role = (!strcmp(role, "developer")) ? "system" : role;
             sbuf_printf(prompt_out, "<|turn>%s\n", g4_role);
-            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
+            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs, XELLM_CHAT_GEMMA4) != 0) return -1;
             sbuf_puts(prompt_out, "<turn|>\n");
         }
         prev_role = role;
@@ -493,7 +495,6 @@ static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, co
 static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, const json_val *messages, int think,
                                  sbuf *prompt_out, size_t *prefix_chars_out, serve_images *imgs,
                                  int *gen_in_think_out) {
-    (void)imgs;
     int n_msgs = j_arr_len(messages);
     if (n_msgs == 0) return -1;
     if (prefix_chars_out) *prefix_chars_out = 0;
@@ -563,9 +564,46 @@ static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, 
             if (append_message_content(prompt_out, j_get(msg, "content")) != 0) return -1;
             sbuf_puts(prompt_out, "<|end_message|>");
         } else if (!strcmp(role, "user")) {
-            sbuf_puts(prompt_out, "<|message_user|><|content_text|>");
-            if (append_message_content(prompt_out, j_get(msg, "content")) != 0) return -1;
-            sbuf_puts(prompt_out, "<|end_message|>");
+            const json_val *content = j_get(msg, "content");
+            if (content && content->type == json_type_array) {
+                const xellm_chat_img_fmt *img_fmt = xellm_get_chat_img_fmt(XELLM_CHAT_INKLING2);
+                const struct json_array_s *a = (const struct json_array_s *)content->payload;
+                for (const struct json_array_element_s *e = a->start; e; e = e->next) {
+                    const json_val *part = e->value;
+                    if (!part) continue;
+                    if (part->type == json_type_string) {
+                        const struct json_string_s *s = (const struct json_string_s *)part->payload;
+                        sbuf_puts(prompt_out, "<|message_user|><|content_text|>");
+                        sbuf_append(prompt_out, s->string, s->string_size);
+                        sbuf_puts(prompt_out, "<|end_message|>");
+                    } else if (part->type == json_type_object) {
+                        const char *ptype = j_str(j_get(part, "type"), "text");
+                        if (!strcmp(ptype, "text") || !strcmp(ptype, "input_text")) {
+                            const json_val *txt = j_get(part, "text");
+                            if (txt && txt->type == json_type_string) {
+                                const struct json_string_s *s = (const struct json_string_s *)txt->payload;
+                                sbuf_puts(prompt_out, "<|message_user|><|content_text|>");
+                                sbuf_append(prompt_out, s->string, s->string_size);
+                                sbuf_puts(prompt_out, "<|end_message|>");
+                            }
+                        } else if (!strcmp(ptype, "image_url") || !strcmp(ptype, "input_image")) {
+                            const json_val *iu = j_get(part, "image_url");
+                            const char *url = NULL;
+                            if (iu && iu->type == json_type_object) url = j_str(j_get(iu, "url"), NULL);
+                            else if (iu && iu->type == json_type_string) url = j_str(iu, NULL);
+                            if (url && imgs && imgs->n < 16) {
+                                imgs->urls[imgs->n++] = url;
+                                sbuf_printf(prompt_out, "<|message_user|>%s%s%s",
+                                            img_fmt->img_open, img_fmt->img_placeholder, img_fmt->img_close);
+                            }
+                        }
+                    }
+                }
+            } else {
+                sbuf_puts(prompt_out, "<|message_user|><|content_text|>");
+                if (append_message_content(prompt_out, content) != 0) return -1;
+                sbuf_puts(prompt_out, "<|end_message|>");
+            }
         } else if (!strcmp(role, "tool")) {
             const char *tname = j_str(j_get(msg, "name"), "");
             sbuf_printf(prompt_out, "<|message_tool|>%s<|content_text|>", tname);
@@ -769,7 +807,7 @@ int build_chatml_prompt_ex(const char *sys_prompt, xellm_chat_style style, const
             }
             sbuf_free(&tc_c);
         } else {
-            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs) != 0) return -1;
+            if (append_message_content_ex(prompt_out, j_get(msg, "content"), imgs, style) != 0) return -1;
             if (!strcmp(role, "assistant")) {
                 append_assistant_tool_calls(prompt_out, j_get(msg, "tool_calls"), style);
             }

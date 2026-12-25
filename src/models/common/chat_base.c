@@ -71,12 +71,62 @@ static const xellm_chat_fmt g_chat_fmt_table[] = {
     },
 };
 
+static const xellm_chat_img_fmt g_chat_img_fmt_table[] = {
+    [XELLM_CHAT_CHATML] = {
+        .img_open        = "<|vision_start|>",
+        .img_close       = "<|vision_end|>",
+        .img_placeholder = "<|image|>",
+        .user_img_open   = NULL,
+        .user_text_open  = NULL,
+        .use_mrope       = 0,
+    },
+    [XELLM_CHAT_GEMMA4] = {
+        .img_open        = "<|image>",
+        .img_close       = "<image|>",
+        .img_placeholder = "<|image|>",
+        .user_img_open   = NULL,
+        .user_text_open  = NULL,
+        .use_mrope       = 0,
+    },
+    [XELLM_CHAT_QWEN35] = {
+        .img_open        = "<|vision_start|>",
+        .img_close       = "<|vision_end|>",
+        .img_placeholder = "<|image_pad|>",
+        .user_img_open   = NULL,
+        .user_text_open  = NULL,
+        .use_mrope       = 1,
+    },
+    [XELLM_CHAT_INKLING2] = {
+        .img_open        = "<|content_image|>",
+        .img_close       = "<|end_message|>",
+        .img_placeholder = "<|unused_200054|>",
+        .user_img_open   = "<|message_user|>",
+        .user_text_open  = "<|message_user|><|content_text|>",
+        .use_mrope       = 0,
+    },
+    [XELLM_CHAT_QWEN4] = {
+        .img_open        = "<|vision_start|>",
+        .img_close       = "<|vision_end|>",
+        .img_placeholder = "<|image_pad|>",
+        .user_img_open   = NULL,
+        .user_text_open  = NULL,
+        .use_mrope       = 1,
+    },
+};
+
 void xellm_get_chat_fmt(xellm_chat_style style, xellm_chat_fmt *fmt) {
     if (!fmt) return;
     int idx = (int)style;
     if (idx < 0 || idx >= (int)(sizeof(g_chat_fmt_table) / sizeof(g_chat_fmt_table[0])))
         idx = XELLM_CHAT_CHATML;
     *fmt = g_chat_fmt_table[idx];
+}
+
+const xellm_chat_img_fmt *xellm_get_chat_img_fmt(xellm_chat_style style) {
+    int idx = (int)style;
+    if (idx < 0 || idx >= (int)(sizeof(g_chat_img_fmt_table) / sizeof(g_chat_img_fmt_table[0])))
+        idx = XELLM_CHAT_CHATML;
+    return &g_chat_img_fmt_table[idx];
 }
 
 const char *chat_user_open(const xellm_chat_fmt *fmt) {
