@@ -99,7 +99,16 @@ build/gen/ngen_q4_0.elf build/gen/ngen_q4_1.elf &: tools/gen_ngen_q4_1.cpp
 build/ngen_q4_1_elf.h: build/gen/ngen_q4_0.elf build/gen/ngen_q4_1.elf
 	python3 -c 'import sys; out=open(sys.argv[3],"w"); [out.write("static const unsigned char " + n + "[] = {" + ",".join(str(b) for b in open(p,"rb").read()) + "};\n") for n,p in [("xellm_ngen_q4_0_elf",sys.argv[1]),("xellm_ngen_q4_1_elf",sys.argv[2])]]' build/gen/ngen_q4_0.elf build/gen/ngen_q4_1.elf $@
 
-GPU_DEPS += build/ngen_q4_1_elf.h
+build/gen/ngen_ptq1_0_64.elf build/gen/ngen_ptq1_0_32.elf &: tools/gen_ngen_ptq1_0.cpp
+	@mkdir -p build/gen
+	g++ -O2 -std=c++17 -fno-operator-names -I$(NGEN_DIR) $< -o build/gen/gen_ngen_ptq1_0
+	./build/gen/gen_ngen_ptq1_0 64 build/gen/ngen_ptq1_0_64.elf
+	./build/gen/gen_ngen_ptq1_0 32 build/gen/ngen_ptq1_0_32.elf
+
+build/ngen_ptq1_0_elf.h: build/gen/ngen_ptq1_0_64.elf build/gen/ngen_ptq1_0_32.elf
+	python3 -c 'import sys; out=open(sys.argv[3],"w"); [out.write("static const unsigned char " + n + "[] = {" + ",".join(str(b) for b in open(p,"rb").read()) + "};\n") for n,p in [("xellm_ngen_ptq1_0_64_elf",sys.argv[1]),("xellm_ngen_ptq1_0_32_elf",sys.argv[2])]]' build/gen/ngen_ptq1_0_64.elf build/gen/ngen_ptq1_0_32.elf $@
+
+GPU_DEPS += build/ngen_q4_1_elf.h build/ngen_ptq1_0_elf.h
 GPU_FLAGS += -DXELLM_HAVE_NGEN
 endif
 else

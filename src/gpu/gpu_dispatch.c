@@ -124,9 +124,56 @@ static int gpu_mm_dispatch_tasks(xellm_gpu *g, const mm_task *tasks, int n_tasks
     return 0;
 }
 
+int xellm_gpu_ptq1_0_ngen_ok(const xellm_gpu *g, int n_tok) {
+    if (!g) return 0;
+    if (g->krn_ptq1_0_ngen_64 && n_tok >= 64 && (n_tok % 64) == 0) return 1;
+    if (g->krn_ptq1_0_ngen_32 && n_tok >= 32 && (n_tok % 32) == 0) return 1;
+    return 0;
+}
+
 static int gpu_mm_same_type(xellm_gpu *g, const mm_task *tasks, int n_tasks,
                             const void *qa, int qstride, int n_tok, int do_barrier) {
     int mtype = tasks[0].m->type;
+    if (mtype == GT_PTQ1_0) {
+        int wg_m = 0;
+        ze_kernel_handle_t ngen_krn = NULL;
+        if (g->krn_ptq1_0_ngen_64 && n_tok >= 64 && (n_tok % 64) == 0) {
+            ngen_krn = g->krn_ptq1_0_ngen_64;
+            wg_m = 64;
+        } else if (g->krn_ptq1_0_ngen_32 && n_tok >= 32 && (n_tok % 32) == 0) {
+            ngen_krn = g->krn_ptq1_0_ngen_32;
+            wg_m = 32;
+        }
+        if (ngen_krn && (tasks[0].m->in % 128) == 0) {
+            int all_ok = 1;
+            for (int i = 0; i < n_tasks; i++) {
+                const mm_task *t = &tasks[i];
+                if (!t->m->qs || !t->m->d || (t->m->out % 128) != 0 || t->m->in != tasks[0].m->in) {
+                    all_ok = 0;
+                    break;
+                }
+            }
+            if (all_ok) {
+                int32_t m32 = n_tok, k32 = tasks[0].m->in;
+                int32_t qsb32 = qstride * (int32_t)sizeof(block_q8_128);
+                for (int i = 0; i < n_tasks; i++) {
+                    const mm_task *t = &tasks[i];
+                    int32_t n32 = t->m->out, ld_c32 = t->ld;
+                    ZE_PTR(ngen_krn, 0, qa);
+                    ZE_PTR(ngen_krn, 1, t->m->qs);
+                    ZE_PTR(ngen_krn, 2, t->m->d);
+                    ZE_PTR(ngen_krn, 3, t->y);
+                    ZE_ARG(ngen_krn, 4, m32);
+                    ZE_ARG(ngen_krn, 5, n32);
+                    ZE_ARG(ngen_krn, 6, k32);
+                    ZE_ARG(ngen_krn, 7, qsb32);
+                    ZE_ARG(ngen_krn, 8, ld_c32);
+                    ZE_LAUNCH(g, ngen_krn, (uint32_t)(n_tok / wg_m), (uint32_t)(t->m->out / 128), 1);
+                }
+                return do_barrier ? xellm_gpu_barrier(g) : 0;
+            }
+        }
+    }
     const gpu_mm_entry *e = gpu_mm_lookup(g_mm_q8_tbl, sizeof(g_mm_q8_tbl) / sizeof(g_mm_q8_tbl[0]), mtype, n_tok);
     int32_t qsb = qstride * (int32_t)(mtype == GT_PTQ1_0 ? sizeof(block_q8_128) : sizeof(block_q8));
     return gpu_mm_launch_4(g, e, 1, tasks, n_tasks, qa, qsb, n_tok, do_barrier);

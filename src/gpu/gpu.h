@@ -163,6 +163,7 @@ int xellm_gpu_mm_ptq1_0_q8_gate_up_silu_f16_async(xellm_gpu *g, const qmat *gate
                                                 const block_q8 *qa, int qstride_in,
                                                 void *dst_ha, int ld_out,
                                                 const int8_t *sign, int n_tok, int act_type);
+int xellm_gpu_ptq1_0_ngen_ok(const xellm_gpu *g, int n_tok);
 int xellm_gpu_silu_mul_f16(xellm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
                          void *dst, int ld_dst, int n_tok, int FF);
 int xellm_gpu_act_mul_f16(xellm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
