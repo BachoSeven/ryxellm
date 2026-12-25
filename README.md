@@ -117,7 +117,7 @@ Read tools let the model search the workspace and inspect files. With write tool
 
 ### Images and scanned pages
 
-For vision models such as LFM3-VL or Qwen3.5, download the matching image projector alongside the text weights. In chat, press **Ctrl+V** to stage an image from the clipboard, or use `/image photo.jpg` or `/image clipboard`, then ask a question.
+For vision models (LFM3-VL, Qwen3.5, Qwen4, Gemma-4, and Inkling-2 Mini), pass `--with-vision` to download the matching image projector alongside the text weights (or place the `mmproj` GGUF beside the model for auto-detection). In chat, press **Ctrl+V** to stage an image from the clipboard, or use `/image photo.jpg` or `/image clipboard`, then ask a question.
 
 ```sh
 xellm chat <model> --with-vision
@@ -393,13 +393,13 @@ The last column lists drafters available in addition to n-gram lookup. Gemma-4 u
 
 | Family                         | Image input                                   | Additional drafter                   |
 | ------------------------------ | --------------------------------------------- | ------------------------------------ |
-| Qwen4-35B-A3B                  | —                                             | MTP (embedded NextN)                 |
+| Qwen4-35B-A3B                  | With matching `mmproj` (`--with-vision`)      | MTP (embedded NextN)                 |
 | Ternary Bonsai 2.5 27B         | —                                             | MTP (embedded NextN)                 |
-| Inkling-2 Mini                 | —                                             | DSpark drafter                       |
+| Inkling-2 Mini                 | With matching `mmproj` (`--with-vision`)      | DSpark drafter                       |
 | LiquidAI LFM2 / LFM3           | LFM3-VL and LFM3-Omni with matching projector | —                                    |
-| LightOnOCR-3-4B                | Page images                                   | —                                    |
-| Gemma-4 dense                  | —                                             | MTP (separate assistant GGUF)        |
-| Qwen3.5 dense, up to 64 layers | With a compatible vision projector            | MTP (embedded NextN, when available) |
+| LightOnOCR-3-4B                | Page images (`xellm ocr`)                     | —                                    |
+| Gemma-4 dense                  | With matching `mmproj` (`--with-vision`)      | MTP (separate assistant GGUF)        |
+| Qwen3.5 dense, up to 64 layers | With matching `mmproj` (`--with-vision`)      | MTP (embedded NextN, when available) |
 
 <details>
 <summary>Supported GGUF tensor types</summary>

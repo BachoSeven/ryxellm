@@ -8,9 +8,10 @@ High-level architecture of `xellm`, a standalone C11 + Intel Level Zero XMX LLM 
 
 - **Decode (`tg`, small batch)**: runs on CPU (AVX2 / AVX-VNNI + F16C) via a fork-join thread pool (`src/core/pool.c`) with per-lane `_Alignas(64)` barriers, hybrid PMU core discovery (`--cpu-list`), token-scoped `pool_enter`/`pool_leave` parking, and 3-stage waits (64× `_mm_pause` → `WAITPKG` `_umonitor`/`_umwait` C0.2 → `futex_wait`).
 - **Prefill (`pp`, batch ≥ `gpu_min_n`) & Vision Encoding**: runs asynchronously on Intel Arc/Xe iGPUs via Level Zero immediate command lists + host-visible per-layer `ze_event_t` progress tracking.
-- **Two-Module SPIR-V Split**:
+- **Two-Module SPIR-V + Native `ngen` Split**:
   - `build/gpu_base.spv` (compiled with `-device xe-lp`): non-XMX elementwise, norms, FlashAttention, and vision kernels — runs on all Intel Xe iGPUs (Tiger/Rocket/Alder/Raptor Lake Xe-LP, Meteor Lake Xe-LPG, Arrow/Lunar/Panther/Nova Lake).
   - `build/gpu_xmx.spv` (compiled with `-device $(GPU_DEVICE)`, default `0x7d51`): systolic XMX DPAS GEMMs, grouped MoE, and XMX FlashAttention — loaded opportunistically (`g_ze.has_xmx`) with clean fallback when unavailable.
+  - Native `ngen` binaries (`tools/gen_ngen_*.cpp` → `Q4_0`/`Q4_1`/`Q4_K`, `PTQ1_0`, opt-in `Q8_0`): zero-SLM XeHPG DPAS kernels for Arc 140T (`0x7d51`), bypassing OpenCL register spills on compute-bound prefill.
   - Build without GPU SDK via `make GPU=0`.
 
 ## 2. Directory Tree (`src/`)
@@ -91,7 +92,7 @@ The chat worker handles tool calls separately in `chat_tools.c` and publishes UI
 | `xellm_arch` | Models | Layer Mix | Speculative / Multimodal |
 |---|---|---|---|
 | `ARCH_LFM2` | LFM2, LFM3-1.7B, LFM3-VL-2B | Short conv + GQA attention (SWA/global) | N-gram, LFM3-VL GPU vision |
-| `ARCH_GEMMA4` | Gemma-4 (dense, e.g. 12B) | SWA + global GQA attention, softcap | Gemma-4 Assistant MTP, n-gram |
-| `ARCH_QWEN35` | Qwen3.5 (dense, up to 64L), LightOnOCR-3-4B, Bonsai-2.5-27B (`PTQ1_0` + Hadamard) | Gated DeltaNet (GDN) + GQA | Qwen3.5 / Bonsai NextN MTP, n-gram, LightOnOCR GPU vision |
-| `ARCH_INKLING2` / `_LOOP` | Inkling-2 Mini | Residual-bank mixing, conv, relative attn, MoE | DSpark, n-gram |
-| `ARCH_QWEN4EXP` | Qwen4-35B-A3B | Hyper-Connections (HC), PLE, GDN + QSA sparse attn, 256-expert MoE + Q8_0 shared expert | Qwen4 NextN MTP, n-gram |
+| `ARCH_GEMMA4` | Gemma-4 (dense, e.g. 12B) | SWA + global GQA attention, softcap | Gemma-4 Assistant MTP, n-gram, `gemma4uv` vision |
+| `ARCH_QWEN35` | Qwen3.5 (dense, up to 64L), LightOnOCR-3-4B, Bonsai-2.5-27B (`PTQ1_0` + Hadamard) | Gated DeltaNet (GDN) + GQA | Qwen3.5 / Bonsai NextN MTP, n-gram, `qwen3vl_merger` GPU vision + M-RoPE (chat & OCR) |
+| `ARCH_INKLING2` / `_LOOP` | Inkling-2 Mini | Residual-bank mixing, conv, relative attn, MoE | DSpark, n-gram, `inkling2v` GPU vision |
+| `ARCH_QWEN4EXP` | Qwen4-35B-A3B | Hyper-Connections (HC), PLE, GDN + QSA sparse attn, 256-expert MoE + Q8_0 shared expert | Qwen4 NextN MTP, n-gram, `qwen3vl_merger` GPU vision + M-RoPE |
