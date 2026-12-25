@@ -1,8 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 374 108" width="374" height="108" role="img" aria-label="Xellm">
-  <g transform="translate(-58 -28) skewX(17)" fill="none" stroke="#2563eb" stroke-width="11" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="6">
-    <!-- X: short matching serifs on all 3 free endings, bottom-right extending into underline -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 364 108" width="364" height="108" role="img" aria-label="Xellm">
+  <defs>
+    <mask id="x-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="500" height="200">
+      <rect x="0" y="0" width="500" height="200" fill="white"/>
+      <path d="M 51 37.5 L 63 37.5 L 122 126 L 387.5 126" fill="none" stroke="black" stroke-width="21" stroke-linecap="butt" stroke-linejoin="miter"/>
+    </mask>
+  </defs>
+  <g transform="translate(-11 -28) skewX(-16)" fill="none" stroke="#2563eb" stroke-width="11" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="6">
+    <!-- X: / under \ with parallel mask gap; \ extends into underline -->
+    <path d="M 125 37.5 L 113 37.5 L 56 102.5 L 44 102.5" mask="url(#x-cut)"/>
     <path d="M 51 37.5 L 63 37.5 L 122 126 L 387.5 126"/>
-    <path d="M 125 37.5 L 113 37.5 L 56 102.5 L 44 102.5"/>
 
     <!-- e: boxy geometric lowercase e -->
     <path d="M 144 79 L 194 79 L 194 55 L 144 55 L 144 102.5 L 196 102.5"/>
