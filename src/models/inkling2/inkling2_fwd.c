@@ -493,8 +493,16 @@ int run_chunk_inkling2(xellm_fwd_ctx *f, const int32_t *tok, const float *embd, 
     ws.max_blocks         = max_blocks;
     ws.sconv_stride       = xellm_ink_sconv_stride(c);
 
-    if (embd) memcpy(e->act_x, embd, (size_t)n * E * sizeof(float));
-    else      ops_embed(f, tok);
+    if (embd) {
+        memcpy(e->act_x, embd, (size_t)n * E * sizeof(float));
+        if (f->model->tok_embd_norm) {
+            for (int t = 0; t < n; t++)
+                rmsnorm(e->act_x + (size_t)t * E, f->model->tok_embd_norm,
+                        e->act_x + (size_t)t * E, E, c->eps);
+        }
+    } else {
+        ops_embed(f, tok);
+    }
 
     float *cur = e->act_x;
     float *blocks[64];

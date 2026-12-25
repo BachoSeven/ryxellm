@@ -15,6 +15,7 @@ typedef enum {
     VIS_ARCH_LFM3 = 0,
     VIS_ARCH_QWEN3VL = 1,
     VIS_ARCH_GEMMA4 = 2,
+    VIS_ARCH_INKLING2 = 3,
 } xellm_vis_arch;
 
 typedef struct {
@@ -26,7 +27,8 @@ typedef struct {
 typedef struct {
     int is_conv;
     const float *ln1, *ln2, *ln1_b, *ln2_b;
-    const float *qkv_b, *o_b, *up_b, *down_b;
+    const float *qkv_b, *q_b, *k_b, *v_b, *o_b, *up_b, *down_b;
+    const float *ls1, *ls2;
     /* conv2d block */
     vis_mat conv_in, conv_out;
     const float *conv_spatial; /* [3 * 3 * E] (F32, ch-major: c*9 + ky*3 + kx) */
@@ -41,13 +43,14 @@ struct xellm_vision {
     gguf_file gguf;
     int gguf_open;
     pool *pool;
-    int patch_size, merge_size;
+    int patch_size, merge_size, image_size;
     int n_embd, n_ff, n_layer, n_head, n_kv_head, head_dim;
     int proj_dim, min_pixels, max_pixels, max_dim, use_silu;
     float eps, mean[3], std[3];
 
     float *patch_w; /* [n_embd][3 * patch_size * patch_size] = w0 + w1 */
     const float *embd_norm, *patch_bias, *positions;
+    const float *class_embd, *class_pos_embd, *pre_ln_w, *pre_ln_b;
     xellm_vis_arch arch;
     int position_side;
     vis_layer *layers;

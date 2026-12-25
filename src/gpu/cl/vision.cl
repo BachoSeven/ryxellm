@@ -79,6 +79,20 @@ __kernel void vis_bias_add_res(
     x[gid] += src[gid] + (bias ? bias[e] : 0.0f);
 }
 
+__kernel void vis_bias_ls_add_res(
+    __global float * restrict x,
+    __global const float * restrict src,
+    __global const float * restrict bias,
+    __global const float * restrict ls,
+    int n_tok, int E)
+{
+    const int gid = (int)get_global_id(0);
+    if (gid >= n_tok * E) return;
+    const int e = gid % E;
+    float v = src[gid] + (bias ? bias[e] : 0.0f);
+    x[gid] += ls ? (v * ls[e]) : v;
+}
+
 __kernel void vis_add_bias_f32(
     __global float * restrict dst,
     __global const float * restrict bias,
@@ -331,6 +345,16 @@ __kernel void vis_merge_norm_f16(
     const int lid   = sg_id * 8 + lane;
 
     __global const float *xp = x + (size_t)p * E;
+    const int pr = p / wp, pc = p - pr * wp;
+    const int mw = wp / ms;
+    const int mr = pr / ms, mc = pc / ms;
+    const int dr = pr - mr * ms, dc = pc - mc * ms;
+    const int merged_dim = E * ms * ms;
+    __global half *dp = out_f16 + (size_t)(mr * mw + mc) * merged_dim + (size_t)(dr * ms + dc) * E;
+    if (!norm_w) {
+        for (int i = lid; i < E; i += 64) dp[i] = convert_half(xp[i]);
+        return;
+    }
     float sum = 0.0f;
     for (int i = lid; i < E; i += 64) sum += xp[i];
     float sg_sum = sub_group_reduce_add(sum);
@@ -358,12 +382,6 @@ __kernel void vis_merge_norm_f16(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     const float inv_std = slm_q[0];
-    const int pr = p / wp, pc = p - pr * wp;
-    const int mw = wp / ms;
-    const int mr = pr / ms, mc = pc / ms;
-    const int dr = pr - mr * ms, dc = pc - mc * ms;
-    const int merged_dim = E * ms * ms;
-    __global half *dp = out_f16 + (size_t)(mr * mw + mc) * merged_dim + (size_t)(dr * ms + dc) * E;
     for (int i = lid; i < E; i += 64) {
         float v = (xp[i] - mean) * inv_std * norm_w[i] + norm_b[i];
         dp[i] = convert_half(v);

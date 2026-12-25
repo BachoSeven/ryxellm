@@ -394,6 +394,8 @@ int xellm_gpu_vis_bias_gelu_f16(xellm_gpu *g, const float *src, const float *bia
                               void *dst_f16, int n_tok, int D, int use_erf);
 int xellm_gpu_vis_bias_add_res(xellm_gpu *g, float *x, const float *src, const float *bias,
                              int n_tok, int E);
+int xellm_gpu_vis_bias_ls_add_res(xellm_gpu *g, float *x, const float *src, const float *bias,
+                                  const float *ls, int n_tok, int E);
 int xellm_gpu_vis_add_bias_f32(xellm_gpu *g, float *dst, const float *bias, int n_tok, int D);
 int xellm_gpu_vis_qkv_prep_rope(xellm_gpu *g, const float *qkv_in, const float *qkv_b,
                               float *q, float *k, float *v,

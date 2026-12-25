@@ -52,8 +52,9 @@ static void vis_stage_vecs(xellm_arena *va, xellm_vision *v) {
         vis_layer *L = &v->layers[l];
         VEC(L->ln1, E); VEC(L->ln2, E);
         VEC(L->ln1_b, E); VEC(L->ln2_b, E);
-        VEC(L->qkv_b, 3 * E); VEC(L->o_b, E);
-        VEC(L->up_b, FF); VEC(L->down_b, E);
+        VEC(L->qkv_b, 3 * E); VEC(L->q_b, E); VEC(L->k_b, E); VEC(L->v_b, E);
+        VEC(L->o_b, E); VEC(L->up_b, FF); VEC(L->down_b, E);
+        VEC(L->ls1, E); VEC(L->ls2, E);
         VEC(L->q_norm, D); VEC(L->k_norm, D);
         VEC(L->conv_spatial, 9 * E);
     }
@@ -171,7 +172,10 @@ void xellm_vision_gpu_init(xellm_vision *v) {
 } while (0)
     for (int l = 0; l < v->n_layer; l++) {
         vis_layer *L = &v->layers[l];
-        if (v->arch == VIS_ARCH_QWEN3VL) {
+        if (v->arch == VIS_ARCH_INKLING2) {
+            ADD_MAT(&L->wq); ADD_MAT(&L->wk); ADD_MAT(&L->wv); ADD_MAT(&L->wo);
+            ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
+        } else if (v->arch == VIS_ARCH_QWEN3VL) {
             ADD_MAT(&L->wq); ADD_MAT(&L->wo); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
         } else if (L->is_conv) {
             ADD_MAT(&L->conv_in); ADD_MAT(&L->conv_out);
@@ -257,21 +261,23 @@ static void vis_gpu_prog_cb(void *u, int cur_layer, int n_layers) {
 
 
 int xellm_vision_encode_gpu(xellm_vision *v, const float *rgb, int dw, int wp, int hp, int n_vis, float *out) {
+    const int is_ink = (v->arch == VIS_ARCH_INKLING2);
     const int np = wp * hp;
+    const int seq = np + (is_ink ? 1 : 0);
     const int E = v->n_embd, FF = v->n_ff, KVD = v->n_kv_head * v->head_dim;
     const int merged_dim = E * v->merge_size * v->merge_size;
     const int max_in = FF > E ? FF : E;
-    size_t ha_elems = (size_t)np * (size_t)max_in;
+    size_t ha_elems = (size_t)seq * (size_t)max_in;
     if ((size_t)n_vis * (size_t)merged_dim > ha_elems) ha_elems = (size_t)n_vis * (size_t)merged_dim;
-    size_t b0_elems = (size_t)np * (size_t)(3 * E > FF ? 3 * E : FF);
+    size_t b0_elems = (size_t)seq * (size_t)(3 * E > FF ? 3 * E : FF);
     if ((size_t)n_vis * (size_t)merged_dim > b0_elems) b0_elems = (size_t)n_vis * (size_t)merged_dim;
 
-    if (ensure_usm((void **)&v->g_x,   &v->g_x_is_gpu,   &v->g_x_bytes,   (size_t)np * E * sizeof(float)) ||
+    if (ensure_usm((void **)&v->g_x,   &v->g_x_is_gpu,   &v->g_x_bytes,   (size_t)seq * E * sizeof(float)) ||
         ensure_usm(&v->g_ha,           &v->g_ha_is_gpu,  &v->g_ha_bytes,  ha_elems * sizeof(uint16_t)) ||
         ensure_usm((void **)&v->g_b0,  &v->g_b0_is_gpu,  &v->g_b0_bytes,  b0_elems * sizeof(float)) ||
-        ensure_usm((void **)&v->g_b1,  &v->g_b1_is_gpu,  &v->g_b1_bytes,  (size_t)np * (FF > E ? FF : E) * sizeof(float)) ||
-        ensure_usm((void **)&v->g_b2,  &v->g_b2_is_gpu,  &v->g_b2_bytes,  (size_t)np * E * sizeof(float)) ||
-        ensure_usm((void **)&v->g_b3,  &v->g_b3_is_gpu,  &v->g_b3_bytes,  (size_t)np * KVD * sizeof(float)) ||
+        ensure_usm((void **)&v->g_b1,  &v->g_b1_is_gpu,  &v->g_b1_bytes,  (size_t)seq * (FF > E ? FF : E) * sizeof(float)) ||
+        ensure_usm((void **)&v->g_b2,  &v->g_b2_is_gpu,  &v->g_b2_bytes,  (size_t)seq * E * sizeof(float)) ||
+        ensure_usm((void **)&v->g_b3,  &v->g_b3_is_gpu,  &v->g_b3_bytes,  (size_t)seq * KVD * sizeof(float)) ||
         ensure_usm((void **)&v->g_out, &v->g_out_is_gpu, &v->g_out_bytes, (size_t)n_vis * v->proj_dim * sizeof(float)))
         return -1;
 
@@ -291,7 +297,29 @@ int xellm_vision_encode_gpu(xellm_vision *v, const float *rgb, int dw, int wp, i
             return -3;
         }
         const vis_layer *L = &v->layers[l];
-        if (v->arch == VIS_ARCH_QWEN3VL) {
+        if (is_ink) {
+            if (xellm_gpu_vis_layernorm_f16(g, v->g_x, L->ln1, L->ln1_b, v->g_ha, seq, E, v->eps)) goto gpu_fail;
+            mm_task tqkv[3] = {
+                { &L->wq.qm, v->g_b0, E },
+                { &L->wk.qm, v->g_b1, E },
+                { &L->wv.qm, v->g_b3, E }
+            };
+            if (vis_gpu_mm_tasks(v, tqkv, 3, v->g_ha, E, seq)) goto gpu_fail;
+            if (xellm_gpu_vis_add_bias_f32(g, v->g_b0, L->q_b, seq, E)) goto gpu_fail;
+            if (xellm_gpu_vis_add_bias_f32(g, v->g_b1, L->k_b, seq, E)) goto gpu_fail;
+            if (xellm_gpu_vis_add_bias_f32(g, v->g_b3, L->v_b, seq, E)) goto gpu_fail;
+            if (xellm_gpu_vis_attn_bidir_f16(g, v->g_b0, v->g_b1, v->g_b3, v->g_ha,
+                                              seq, v->n_head, v->n_kv_head, v->head_dim, attn_scale))
+                goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->wo, v->g_ha, E, seq, v->g_b2, E)) goto gpu_fail;
+            if (xellm_gpu_vis_bias_ls_add_res(g, v->g_x, v->g_b2, L->o_b, L->ls1, seq, E)) goto gpu_fail;
+
+            if (xellm_gpu_vis_layernorm_f16(g, v->g_x, L->ln2, L->ln2_b, v->g_ha, seq, E, v->eps)) goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->ffn_up, v->g_ha, E, seq, v->g_b0, FF)) goto gpu_fail;
+            if (xellm_gpu_vis_bias_gelu_f16(g, v->g_b0, L->up_b, v->g_ha, seq, FF, 1)) goto gpu_fail;
+            if (vis_gpu_mm1(v, &L->ffn_down, v->g_ha, FF, seq, v->g_b2, E)) goto gpu_fail;
+            if (xellm_gpu_vis_bias_ls_add_res(g, v->g_x, v->g_b2, L->down_b, L->ls2, seq, E)) goto gpu_fail;
+        } else if (v->arch == VIS_ARCH_QWEN3VL) {
             if (xellm_gpu_vis_layernorm_f16(g, v->g_x, L->ln1, L->ln1_b, v->g_ha, np, E, v->eps)) goto gpu_fail;
             if (vis_gpu_mm1(v, &L->wq, v->g_ha, E, np, v->g_b0, 3 * E)) goto gpu_fail;
             if (xellm_gpu_vis_qkv_prep_rope(g, v->g_b0, L->qkv_b, v->g_b1, v->g_b2, v->g_b3,
@@ -360,14 +388,14 @@ int xellm_vision_encode_gpu(xellm_vision *v, const float *rgb, int dw, int wp, i
         xellm_gpu_signal_layer(g, l);
     }
 
-    /* Projector: input LayerNorm + ms x ms merge -> mm0 + GELU(erf) -> mm2 + bias */
-    if (xellm_gpu_vis_merge_norm_f16(g, v->g_x, v->mm_in_norm_w, v->mm_in_norm_b, v->g_ha,
+    /* Projector: optional input LayerNorm + ms x ms merge -> mm0 + GELU(erf) -> mm2 (+ optional bias) */
+    if (xellm_gpu_vis_merge_norm_f16(g, is_ink ? (v->g_x + E) : v->g_x, v->mm_in_norm_w, v->mm_in_norm_b, v->g_ha,
                                    hp, wp, E, v->merge_size, v->arch == VIS_ARCH_QWEN3VL ? v->eps : 1e-6f))
         goto gpu_fail;
     if (vis_gpu_mm1(v, &v->mm0, v->g_ha, merged_dim, n_vis, v->g_b0, merged_dim)) goto gpu_fail;
     if (xellm_gpu_vis_bias_gelu_f16(g, v->g_b0, v->mm0_b, v->g_ha, n_vis, merged_dim, 1)) goto gpu_fail;
     if (vis_gpu_mm1(v, &v->mm2, v->g_ha, merged_dim, n_vis, v->g_out, v->proj_dim)) goto gpu_fail;
-    if (xellm_gpu_vis_add_bias_f32(g, v->g_out, v->mm2_b, n_vis, v->proj_dim)) goto gpu_fail;
+    if (v->mm2_b && xellm_gpu_vis_add_bias_f32(g, v->g_out, v->mm2_b, n_vis, v->proj_dim)) goto gpu_fail;
 
     vis_progress_wrap pw = { v->prog_cb, v->prog_user };
     int rc = xellm_gpu_sync_cb(g, v->prog_cb ? vis_gpu_prog_cb : NULL, &pw, v->abort_flag);

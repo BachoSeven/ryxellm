@@ -5,6 +5,14 @@ void xellm_vision_target_size(const xellm_vision *v, int src_w, int src_h,
     int ps = v ? v->patch_size : 16;
     int ms = v ? v->merge_size : 2;
     int align = ps * ms;
+    if (v && v->arch == VIS_ARCH_INKLING2 && v->image_size > 0) {
+        int s = (v->image_size / align) * align;
+        if (s < align) s = align;
+        if (dst_w) *dst_w = s;
+        if (dst_h) *dst_h = s;
+        if (n_vis_tokens) *n_vis_tokens = (s / align) * (s / align);
+        return;
+    }
     double min_px = v ? (double)v->min_pixels : 65536.0;
     double max_px = v ? (double)v->max_pixels : 16777216.0;
     int max_dim = (v && v->max_dim > 0) ? v->max_dim : 0;

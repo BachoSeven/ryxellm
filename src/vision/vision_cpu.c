@@ -32,6 +32,7 @@ static void patch_embd_job(void *c, int tid, int nt) {
     const xellm_vision *v = j->vision;
     const int ps = v->patch_size, E = v->n_embd, pdim = 3 * ps * ps;
     const int np = j->grid_w * j->grid_h;
+    const int is_ink = (v->arch == VIS_ARCH_INKLING2);
     float patch[3 * 32 * 32]; /* ps <= 32 */
     int lo, hi;
     while (pool_next(v->pool, np, 1, &lo, &hi)) {
@@ -46,10 +47,10 @@ static void patch_embd_job(void *c, int tid, int nt) {
                     }
                 }
             }
-            float *dst = j->out + (size_t)p * E;
+            float *dst = j->out + (size_t)(p + (is_ink ? 1 : 0)) * E;
             for (int oc = 0; oc < E; oc++)
                 dst[oc] = dot_f32(v->patch_w + (size_t)oc * pdim, patch, pdim);
-            if (v->arch == VIS_ARCH_QWEN3VL) {
+            if (v->arch == VIS_ARCH_QWEN3VL || is_ink) {
                 const int side = v->position_side;
                 const float y = j->grid_h > 1 ? (float)pr * (side - 1) / (j->grid_h - 1) : 0;
                 const float x = j->grid_w > 1 ? (float)pc * (side - 1) / (j->grid_w - 1) : 0;
@@ -58,11 +59,14 @@ static void patch_embd_job(void *c, int tid, int nt) {
                 const float fy = y - iy, fx = x - ix;
                 const float *top = v->positions + (size_t)iy * side * E;
                 const float *bottom = v->positions + (size_t)jy * side * E;
+                const float *bias = v->patch_bias;
                 for (int d = 0; d < E; d++) {
                     const float a = top[(size_t)ix * E + d] * (1 - fx) + top[(size_t)jx * E + d] * fx;
                     const float b = bottom[(size_t)ix * E + d] * (1 - fx) + bottom[(size_t)jx * E + d] * fx;
-                    dst[d] += v->patch_bias[d] + a * (1 - fy) + b * fy;
+                    dst[d] += (bias ? bias[d] : 0.0f) + a * (1 - fy) + b * fy;
                 }
+                if (is_ink)
+                    vis_layernorm(dst, v->pre_ln_w, v->pre_ln_b, dst, E, v->eps);
             } else {
                 vis_rmsnorm(dst, v->embd_norm, dst, E, v->eps);
             }
@@ -444,7 +448,9 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
         return encode_gemma4uv(v, img, embd_out, n_tokens_out, grid_w_out, grid_h_out);
     int dw = 0, dh = 0, n_vis = 0;
     xellm_vision_target_size(v, img->width, img->height, &dw, &dh, &n_vis);
+    const int is_ink = (v->arch == VIS_ARCH_INKLING2);
     const int wp = dw / v->patch_size, hp = dh / v->patch_size, np = wp * hp;
+    const int seq = np + (is_ink ? 1 : 0);
     const int E = v->n_embd, FF = v->n_ff, KVD = v->n_kv_head * v->head_dim;
     const int merged_dim = E * v->merge_size * v->merge_size;
 
@@ -471,15 +477,15 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
     int max_in = FF > merged_dim ? FF : merged_dim;
     if (E > max_in) max_in = E;
 
-    float *x      = malloc((size_t)np * E * sizeof(float));
-    float *b0     = malloc((size_t)np * (3 * E > FF ? 3 * E : FF) * sizeof(float));
-    float *b1     = malloc((size_t)np * (FF > E ? FF : E) * sizeof(float));
-    float *b2     = malloc((size_t)np * E * sizeof(float));
-    float *b3     = malloc((size_t)np * KVD * sizeof(float));
+    float *x      = malloc((size_t)seq * E * sizeof(float));
+    float *b0     = malloc((size_t)seq * (3 * E > FF ? 3 * E : FF) * sizeof(float));
+    float *b1     = malloc((size_t)seq * (FF > E ? FF : E) * sizeof(float));
+    float *b2     = malloc((size_t)seq * E * sizeof(float));
+    float *b3     = malloc((size_t)seq * KVD * sizeof(float));
     float *merged = malloc((size_t)n_vis * merged_dim * sizeof(float));
     float *mm_h   = malloc((size_t)n_vis * merged_dim * sizeof(float));
     float *out    = malloc((size_t)n_vis * v->proj_dim * sizeof(float));
-    size_t aq_bytes = (size_t)(np > n_vis ? np : n_vis) * (size_t)max_in * sizeof(float);
+    size_t aq_bytes = (size_t)(seq > n_vis ? seq : n_vis) * (size_t)max_in * sizeof(float);
     block_q8 *aq  = malloc(aq_bytes);
     float *tmp    = malloc((size_t)64 * max_in * sizeof(float));
 
@@ -493,6 +499,10 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
     const int prog_total = v->n_layer + 2;
     if (v->prog_cb) v->prog_cb(v->prog_user, 0, prog_total);
 
+    if (is_ink) {
+        for (int d = 0; d < E; d++) x[d] = v->class_embd[d] + v->class_pos_embd[d];
+        vis_layernorm(x, v->pre_ln_w, v->pre_ln_b, x, E, v->eps);
+    }
     vis_patch_job pj = { v, rgb, dw, wp, hp, x };
     pool_run(v->pool, patch_embd_job, &pj);
     free(rgb);
@@ -506,6 +516,35 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
             return -3;
         }
         const vis_layer *L = &v->layers[l];
+        if (is_ink) {
+            for (int p = 0; p < seq; p++)
+                vis_layernorm(x + (size_t)p * E, L->ln1, L->ln1_b, b2 + (size_t)p * E, E, v->eps);
+            vis_linear(v->pool, &L->wq, L->q_b, b2, NULL, v->eps, aq, tmp, seq, b0);
+            vis_linear(v->pool, &L->wk, L->k_b, b2, NULL, v->eps, aq, tmp, seq, b1);
+            vis_linear(v->pool, &L->wv, L->v_b, b2, NULL, v->eps, aq, tmp, seq, b3);
+            vis_attn_job aj = { v, L, b0, b1, b3, b2, seq, wp };
+            pool_run(v->pool, vis_attn_job_fn, &aj);
+            vis_linear(v->pool, &L->wo, L->o_b, b2, NULL, v->eps, aq, tmp, seq, b2);
+            for (int p = 0; p < seq; p++) {
+                float *xp = x + (size_t)p * E, *bp = b2 + (size_t)p * E;
+                for (int d = 0; d < E; d++) xp[d] += bp[d] * L->ls1[d];
+            }
+
+            for (int p = 0; p < seq; p++)
+                vis_layernorm(x + (size_t)p * E, L->ln2, L->ln2_b, b2 + (size_t)p * E, E, v->eps);
+            vis_linear(v->pool, &L->ffn_up, L->up_b, b2, NULL, v->eps, aq, tmp, seq, b0);
+            for (size_t i = 0; i < (size_t)seq * FF; i++) {
+                float g = b0[i];
+                b0[i] = 0.5f * g * (1.0f + erff(g * 0.7071067811865475f));
+            }
+            vis_linear(v->pool, &L->ffn_down, L->down_b, b0, NULL, v->eps, aq, tmp, seq, b2);
+            for (int p = 0; p < seq; p++) {
+                float *xp = x + (size_t)p * E, *bp = b2 + (size_t)p * E;
+                for (int d = 0; d < E; d++) xp[d] += bp[d] * L->ls2[d];
+            }
+            if (v->prog_cb) v->prog_cb(v->prog_user, l + 2, prog_total);
+            continue;
+        }
         if (v->arch == VIS_ARCH_QWEN3VL) {
             for (int p = 0; p < np; p++)
                 vis_layernorm(x + (size_t)p * E, L->ln1, L->ln1_b, b2 + (size_t)p * E, E, v->eps);
@@ -558,9 +597,12 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
         if (v->prog_cb) v->prog_cb(v->prog_user, l + 2, prog_total);
     }
 
-    /* Projector: input LayerNorm (eps=1e-6) + 2x2 spatial merge + 2-layer GELU MLP */
-    for (int p = 0; p < np; p++)
-        vis_layernorm(x + (size_t)p * E, v->mm_in_norm_w, v->mm_in_norm_b, x + (size_t)p * E, E, v->arch == VIS_ARCH_QWEN3VL ? v->eps : 1e-6f);
+    /* Projector: optional input LayerNorm + ms x ms spatial merge + 2-layer GELU MLP */
+    const float *patch_base = is_ink ? (x + E) : x;
+    if (!is_ink) {
+        for (int p = 0; p < np; p++)
+            vis_layernorm(x + (size_t)p * E, v->mm_in_norm_w, v->mm_in_norm_b, x + (size_t)p * E, E, v->arch == VIS_ARCH_QWEN3VL ? v->eps : 1e-6f);
+    }
 
     const int ms = v->merge_size, mh = hp / ms, mw = wp / ms;
     for (int mr = 0; mr < mh; mr++) {
@@ -570,7 +612,7 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
             for (int dr = 0; dr < ms; dr++) {
                 for (int dc = 0; dc < ms; dc++) {
                     int p = (mr * ms + dr) * wp + (mc * ms + dc);
-                    memcpy(dst + (size_t)idx * E, x + (size_t)p * E, (size_t)E * sizeof(float));
+                    memcpy(dst + (size_t)idx * E, patch_base + (size_t)p * E, (size_t)E * sizeof(float));
                     idx++;
                 }
             }
@@ -596,6 +638,11 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
 }
 
 void xellm_vis_patch_embd(const xellm_vision *v, const float *rgb, int dw, int wp, int hp, float *out) {
+    if (v->arch == VIS_ARCH_INKLING2) {
+        const int E = v->n_embd;
+        for (int d = 0; d < E; d++) out[d] = v->class_embd[d] + v->class_pos_embd[d];
+        vis_layernorm(out, v->pre_ln_w, v->pre_ln_b, out, E, v->eps);
+    }
     vis_patch_job pj = { v, rgb, dw, wp, hp, out };
     pool_enter(v->pool);
     pool_run(v->pool, patch_embd_job, &pj);

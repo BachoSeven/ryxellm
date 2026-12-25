@@ -875,6 +875,20 @@ int xellm_gpu_vis_bias_add_res(xellm_gpu *g, float *x, const float *src, const f
     ZE_LAUNCH_B(g, k, (uint32_t)(((size_t)n_tok * E + 63) / 64), 1, 1);
 }
 
+int xellm_gpu_vis_bias_ls_add_res(xellm_gpu *g, float *x, const float *src, const float *bias,
+                                  const float *ls, int n_tok, int E) {
+    if (!g || !g->krn_vis_bias_ls_add_res || !x || !src || n_tok < 1 || E < 1) return -1;
+    ze_kernel_handle_t k = g->krn_vis_bias_ls_add_res;
+    int32_t nt = n_tok, e = E;
+    ZE_PTR(k, 0, x);
+    ZE_PTR(k, 1, src);
+    ZE_PTR(k, 2, bias);
+    ZE_PTR(k, 3, ls);
+    ZE_ARG(k, 4, nt);
+    ZE_ARG(k, 5, e);
+    ZE_LAUNCH_B(g, k, (uint32_t)(((size_t)n_tok * E + 63) / 64), 1, 1);
+}
+
 int xellm_gpu_vis_add_bias_f32(xellm_gpu *g, float *dst, const float *bias, int n_tok, int D) {
     if (!g || !g->krn_vis_add_bias_f32 || !dst || !bias || n_tok < 1 || D < 1) return -1;
     ze_kernel_handle_t k = g->krn_vis_add_bias_f32;
@@ -948,7 +962,7 @@ int xellm_gpu_vis_conv2d_spatial_f16(xellm_gpu *g, const float *in, const float 
 
 int xellm_gpu_vis_merge_norm_f16(xellm_gpu *g, const float *x, const float *norm_w, const float *norm_b,
                                void *out_f16, int hp, int wp, int E, int ms, float eps) {
-    if (!g || !g->krn_vis_merge_norm_f16 || !x || !norm_w || !norm_b || !out_f16 ||
+    if (!g || !g->krn_vis_merge_norm_f16 || !x || (norm_w && !norm_b) || !out_f16 ||
         hp < 1 || wp < 1 || E < 1 || ms < 1)
         return -1;
     ze_kernel_handle_t krn = g->krn_vis_merge_norm_f16;

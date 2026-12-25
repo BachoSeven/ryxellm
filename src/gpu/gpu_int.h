@@ -244,6 +244,7 @@ enum { MOD_STD = 0, MOD_FAST = 1 };
     X(krn_vis_layernorm_f16, "vis_layernorm_f16", 64, MOD_STD, 0) \
     X(krn_vis_bias_gelu_f16, "vis_bias_gelu_f16", 64, MOD_STD, 0) \
     X(krn_vis_bias_add_res, "vis_bias_add_res", 64, MOD_STD, 0) \
+    X(krn_vis_bias_ls_add_res, "vis_bias_ls_add_res", 64, MOD_STD, 0) \
     X(krn_vis_add_bias_f32, "vis_add_bias_f32", 64, MOD_STD, 0) \
     X(krn_vis_qkv_prep_rope, "vis_qkv_prep_rope", 64, MOD_STD, 0) \
     X(krn_vis_attn_bidir_f16, "vis_attn_bidir_f16", 64, MOD_STD, 0) \
