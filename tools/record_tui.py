@@ -200,6 +200,15 @@ def main() -> int:
                                 waiting_to_type = True
                                 ready_since = now
                                 last_data_t = now
+                            elif line.upper().startswith("<WAIT "):
+                                try:
+                                    wsec = float(line[6:-1].strip())
+                                except ValueError:
+                                    wsec = 1.5
+                                after_key_wait = True
+                                waiting_to_type = True
+                                ready_since = now + wsec
+                                last_data_t = now
                             else:
                                 typing_queue.extend(line.encode("utf-8") + b"\r")
                                 next_type_t = now

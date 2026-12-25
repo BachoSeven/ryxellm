@@ -108,9 +108,9 @@ Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories
 
 Chat shows a RAM vs. disk-mmap weight breakdown on load, streams Markdown, supports collapsible reasoning (`Ctrl+O` cycles compact/standard/full views), and reuses prompt prefixes across sessions. Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave.
 
-[![xellm terminal chat demo preview](docs/demo_chat_preview.png)](docs/demo_chat.mp4)
+<video src="docs/demo_chat.mp4" controls muted playsinline width="100%"></video>
 
-*[Watch the full MP4 demo](docs/demo_chat.mp4) — procedurally rendered from a real `1.0×` PTY session (`tools/record_tui.py` + `tools/render_cast.py`) for reproducibility, backed by real `Qwen4-35B-A3B` (`UD-IQ4_XS`) with vision, MTP + n-gram speculation, and workspace tools.*
+*Procedurally rendered from a real `1.0×` PTY session (`tools/record_tui.py` + `tools/render_cast.py`) for reproducibility, backed by real `Qwen3.5-9B` (`Q4_0`) with vision, `--spec` (MTP + n-gram), and workspace tools.*
 
 ### Workspace tools
 
