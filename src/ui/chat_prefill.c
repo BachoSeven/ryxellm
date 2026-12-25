@@ -110,7 +110,9 @@ typedef struct { chat_event_queue *q; xellm_session *s; double t0; } vision_prog
 
 static void on_vis_progress_w(void *user, int step, int total) {
     vision_progress_ctx *vp = (vision_progress_ctx *)user;
-    if (vp && vp->q) push_ev_pp_prog(vp->q, step, total, xellm_session_pos(vp->s), vp->t0);
+    if (vp && vp->q)
+        push_ev_pp_prog_ex(vp->q, step, total, xellm_session_pos(vp->s), vp->t0,
+                           (double)step, step, 0, 0, -1, vp->t0);
 }
 
 void clear_staged_images(staged_image *staged, int *n_staged) {
@@ -217,8 +219,13 @@ int worker_feed_user_prompt_and_open_asst(chat_turn_worker_args *w) {
                 rc = feed_text(w->session, w->tok, img_fmt->img_open, NULL, w->sampler, w->state);
             if (rc == 0 && nv > 0) {
                 double t_ep = streamer_now();
-                if (w->tty) push_ev_pp_prog(w->ev_queue, 0, nv, xellm_session_pos(w->session), t_ep);
+                layer_prefill_ctx lctx = { w->ev_queue, 0, nv, nv, t_ep, t_ep };
+                if (w->tty) {
+                    xellm_session_set_layer_cb(w->session, on_layer_pp_w, &lctx);
+                    push_ev_pp_prog_chunk(w->ev_queue, 0, nv, xellm_session_pos(w->session), t_ep, 0, nv, t_ep);
+                }
                 rc = xellm_session_forward_image(w->session, embd, nv, gw, gh);
+                xellm_session_set_layer_cb(w->session, NULL, NULL);
                 if (rc == 0 && w->tty) push_ev_pp_prog(w->ev_queue, nv, nv, xellm_session_pos(w->session), t_ep);
             }
             if (rc == 0 && img_fmt->img_close)

@@ -169,11 +169,17 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
         snprintf(tok_part, sizeof tok_part, "%d/%d", cur, total);
     }
 
+    const int is_vis = (n_layers < 0);
+    const char *tag = is_vis ? "[vis " : "[pp ";
     char suffix[256];
-    snprintf(suffix, sizeof suffix, "%s %s @ %s tok/s | ctx %d/%d%s]",
-             time_part, tok_part, spd_part, ctx_pos, max_ctx, stop_part);
+    if (is_vis) {
+        snprintf(suffix, sizeof suffix, " %.1fs %d/%d]", dt, cur, total);
+    } else {
+        snprintf(suffix, sizeof suffix, "%s %s @ %s tok/s | ctx %d/%d%s]",
+                 time_part, tok_part, spd_part, ctx_pos, max_ctx, stop_part);
+    }
 
-    int bar_width = term_clamp_bar_width(st->cols, "[pp ", suffix, 30);
+    int bar_width = term_clamp_bar_width(st->cols, tag, suffix, 30);
 
     double solid_toks = 0.0, chunk_end_toks = 0.0;
     int active_lv = 0;
@@ -200,10 +206,11 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     streamer_format_vbar(bar, sizeof bar, bar_width, solid_frac, active_end_frac, active_lv);
 
     if (st->cols > 1) {
+        int tag_len = (int)strlen(tag);
         int max_total = st->cols - 1;
-        int cur_total = 4 + bar_width + utf8_visible_cols(suffix, (int)strlen(suffix));
+        int cur_total = tag_len + bar_width + utf8_visible_cols(suffix, (int)strlen(suffix));
         if (cur_total > max_total) {
-            int max_suf = max_total - 4 - bar_width;
+            int max_suf = max_total - tag_len - bar_width;
             if (max_suf < 0) max_suf = 0;
             int vis = 0, byte_i = 0, slen = (int)strlen(suffix);
             while (byte_i < slen) {
@@ -217,10 +224,13 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     }
 
     streamer_sync_begin(st);
-    fprintf(st->out, "\033[0m\r\n\033[2K\033[2m[pp %s%s\033[49m%s\033[0m", bar_bg, bar, suffix);
+    fprintf(st->out, "\033[0m\r\n\033[2K\033[2m%s%s%s\033[49m%s\033[0m", tag, bar_bg, bar, suffix);
     term_move_back_up(st->out, st->col, st->cols);
     streamer_reapply_styles(st);
-    fprintf(st->out, "\033]0;xellm chat [pp %d/%d%s | %s tok/s]\007", cur, total, time_part, spd_part);
+    if (is_vis)
+        fprintf(st->out, "\033]0;xellm chat [vis %d/%d %.1fs]\007", cur, total, dt);
+    else
+        fprintf(st->out, "\033]0;xellm chat [pp %d/%d%s | %s tok/s]\007", cur, total, time_part, spd_part);
     streamer_sync_end(st);
     st->t_last_stat = tn;
 }
