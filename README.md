@@ -1,4 +1,4 @@
-# xellm
+<img src="docs/logo.svg" alt="Xellm" width="210" align="right">
 
 > [!NOTE]
 > I started this project as a personal experiment, I was inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) and wanted to see if I could use it as a base for a custom inference engine specialized for LiquidAI's LFM3 on my Intel Core Ultra 7 255H laptop with an iGPU (Arc 140T). I wanted to see how far I could push this custom C and Intel Level Zero engine, and how well coding models could build an iGPU inference engine from the ground up. This was a reasonable success as we now get from the ~40 tokens/sec of llama.cpp to ~75 tokens/sec on LFM3-1.7B.

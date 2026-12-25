@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 374 108" width="374" height="108" role="img" aria-label="Xellm">
+  <g transform="translate(-52 -28) skewX(12)" fill="none" stroke="#2563eb" stroke-width="11" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="6">
+    <!-- X: short matching serifs on all 3 free endings, bottom-right extending into underline -->
+    <path d="M 51 37.5 L 63 37.5 L 122 126 L 392 126"/>
+    <path d="M 125 37.5 L 113 37.5 L 56 102.5 L 44 102.5"/>
+
+    <!-- e: boxy geometric lowercase e (+10px spacing from X) -->
+    <path d="M 144 79 L 194 79 L 194 55 L 144 55 L 144 102.5 L 196 102.5"/>
+
+    <!-- l l: short top-left serifs, fused directly into the underline -->
+    <path d="M 212 37.5 L 224 37.5 L 224 126"/>
+    <path d="M 244 37.5 L 256 37.5 L 256 126"/>
+
+    <!-- m: V-notch with matching top-left serif -->
+    <path d="M 276 55 L 322 55 L 335 68 L 348 55 L 382 55 L 382 108"/>
+    <path d="M 288 55 L 288 108"/>
+    <path d="M 335 68 L 335 108"/>
+  </g>
+</svg>
