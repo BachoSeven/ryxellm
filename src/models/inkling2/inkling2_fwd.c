@@ -213,14 +213,15 @@ static int ink_moe_gpu_grouped(xellm_fwd_ctx *f, const float *x_norm, float *out
 
     if (!gu->rp_qs || !gu->rp_d || !dn->rp_qs || !dn->rp_d || !e->model->exp_rp_is_gpu)
         return -1;
-    if ((gu->type != GT_NVFP4 && gu->type != GT_Q8_0) ||
-        (dn->type != GT_NVFP4 && dn->type != GT_Q8_0) ||
+    if ((gu->type != GT_NVFP4 && gu->type != GT_Q8_0 && gu->type != GT_IQ4_NL) ||
+        (dn->type != GT_NVFP4 && dn->type != GT_Q8_0 && dn->type != GT_IQ4_NL) ||
         n_exp > 256 || !L->ffn_gate_inp)
         return -1;
     if (xellm_moe_gpu_ensure_stage(e) != 0) return -1;
 
     const int total_pairs = n * K;
-    const int tile_m = (total_pairs >= 1024) ? 16 : 8;
+    const int allow_tm32 = (gu->type == GT_IQ4_NL && dn->type == GT_IQ4_NL);
+    const int tile_m = (allow_tm32 && total_pairs >= 2048) ? 32 : (total_pairs >= 1024) ? 16 : 8;
     const int a_max = n_exp < total_pairs ? n_exp : total_pairs;
     const int max_tiles = (total_pairs - a_max) / tile_m + a_max;
 

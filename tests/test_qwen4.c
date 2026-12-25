@@ -630,7 +630,7 @@ static void test_arch_profiles(void) {
     m.cfg.arch = ARCH_INKLING2_LOOP;
     p = xellm_arch_profile_for(&m);
     CHECK(strcmp(p->name, "inkling2_loop") == 0);
-    CHECK(p->repack_exps_auto == XELLM_REPACK_EXPS_CORE);
+    CHECK(p->repack_exps_auto == XELLM_REPACK_EXPS_ALL);
 
     m.cfg.arch = ARCH_QWEN4EXP;
     p = xellm_arch_profile_for(&m);

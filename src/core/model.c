@@ -742,9 +742,12 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
             const xellm_arch_profile *prof = xellm_arch_profile_for(m);
             size_t cur_avail = xellm_mem_available_bytes();
             const size_t headroom = (size_t)4ULL << 30;
-            size_t need = (prof->repack_exps_auto == XELLM_REPACK_EXPS_CORE) ? core_bytes : all_bytes;
-            resolved = (need > 0 && cur_avail >= need + headroom)
-                ? prof->repack_exps_auto : XELLM_REPACK_EXPS_OFF;
+            if (prof->repack_exps_auto == XELLM_REPACK_EXPS_ALL && all_bytes > 0 && cur_avail >= all_bytes + headroom)
+                resolved = XELLM_REPACK_EXPS_ALL;
+            else if (prof->repack_exps_auto != XELLM_REPACK_EXPS_OFF && core_bytes > 0 && cur_avail >= core_bytes + headroom)
+                resolved = XELLM_REPACK_EXPS_CORE;
+            else
+                resolved = XELLM_REPACK_EXPS_OFF;
         }
         m->repack_exps_mode = resolved;
         if (resolved == XELLM_REPACK_EXPS_CORE || resolved == XELLM_REPACK_EXPS_ALL) {

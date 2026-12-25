@@ -37,7 +37,6 @@ void xellm_evict_repacked_qmat(const gguf_file *g, const qmat *qm, const void *k
 
 void xellm_evict_repacked_qexps(const gguf_file *g, const qexps *qe) {
     if (!qe || !qe->w || !qe->rp_qs || !qe->rp_d) return;
-    if (qe->type == GT_IQ4_NL) return;
     size_t nbytes = (size_t)qe->n_exp * qe->expert_bytes;
     evict_gguf_range(g, qe->w, nbytes);
 }

@@ -88,7 +88,7 @@ void xellm_engine_print_profile(const xellm_engine *e, FILE *out) {
                     e->q4_prof[m].shexp * inv, 100.0 * e->q4_prof[m].shexp * inv / tot,
                     e->q4_prof[m].head * inv, 100.0 * e->q4_prof[m].head * inv / tot);
         }
-    if (e->ink_moe_prof.n_exps > 0) {
+    if (e->ink_moe_prof.calls > 0) {
         const double calls = e->ink_moe_prof.calls > 0 ? (double)e->ink_moe_prof.calls : 1.0;
         fprintf(out, "  ink_moe_gpu: calls=%d n_batches=%d (%.1f/call) n_exps=%d (%.1f/call)  repack_ms=%.2f  act_pack_ms=%.2f  gpu_moe_ms=%.2f\n",
                 e->ink_moe_prof.calls,

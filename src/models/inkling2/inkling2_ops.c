@@ -471,7 +471,7 @@ static void ink_moe_tg_gu_job(void *c, int tid, int nth) {
     const size_t rb = gguf_row_bytes(gu->type, E);
     const float beta = f->cfg->situ_beta, lb = f->cfg->situ_linear_beta;
     const block_q8 *aq = f->engine->act_q8;
-    const int use_rp = !f->engine->fp16 && gu->rp_qs && gu->rp_d && gu->type != GT_IQ4_NL;
+    const int use_rp = !f->engine->fp16 && gu->rp_qs && gu->rp_d;
     size_t qs_step = 0, d_step = 0;
     if (use_rp) mm_repack_steps(gu->type, nb_e, &qs_step, &d_step);
     int lo, hi;
@@ -534,7 +534,7 @@ static void ink_moe_tg_down_job(void *c, int tid, int nth) {
     const int nb_ff = FF / QK;
     const qexps *dn = &f->layer_w->ffn_down_exps;
     const size_t rb = gguf_row_bytes(dn->type, FF);
-    const int use_rp = !f->engine->fp16 && dn->rp_qs && dn->rp_d && dn->type != GT_IQ4_NL;
+    const int use_rp = !f->engine->fp16 && dn->rp_qs && dn->rp_d;
     size_t qs_step = 0, d_step = 0;
     if (use_rp) mm_repack_steps(dn->type, nb_ff, &qs_step, &d_step);
     int lo, hi;
@@ -625,7 +625,7 @@ static void ink_moe_pp_gu_job(void *c, int tid, int nth) {
     const qexps *gu = &f->layer_w->ffn_gate_up_exps;
     const size_t rb = gguf_row_bytes(gu->type, E);
     const float beta = f->cfg->situ_beta, lb = f->cfg->situ_linear_beta;
-    const int use_rp = !f->engine->fp16 && gu->rp_qs && gu->rp_d && gu->type != GT_IQ4_NL;
+    const int use_rp = !f->engine->fp16 && gu->rp_qs && gu->rp_d;
     size_t qs_step = 0, d_step = 0;
     if (use_rp) mm_repack_steps(gu->type, nb_e, &qs_step, &d_step);
     int lo, hi;
@@ -727,7 +727,7 @@ static void ink_moe_pp_down_job(void *c, int tid, int nth) {
     const qexps *dn = &f->layer_w->ffn_down_exps;
     const size_t rb = gguf_row_bytes(dn->type, FF);
     const int row_blocks = (E + 63) / 64;
-    const int use_rp = !f->engine->fp16 && dn->rp_qs && dn->rp_d && dn->type != GT_IQ4_NL;
+    const int use_rp = !f->engine->fp16 && dn->rp_qs && dn->rp_d;
     size_t qs_step = 0, d_step = 0;
     if (use_rp) mm_repack_steps(dn->type, nb_ff, &qs_step, &d_step);
     int lo, hi;

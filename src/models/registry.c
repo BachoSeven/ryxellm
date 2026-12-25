@@ -81,7 +81,7 @@ static const xellm_model_spec g_model_specs[] = {
             .gpu_min_n          = 48,
             .gpu_min_n_repacked = 32,
             .default_act_f16    = 1,
-            .repack_exps_auto   = XELLM_REPACK_EXPS_CORE,
+            .repack_exps_auto   = XELLM_REPACK_EXPS_ALL,
             .has_embedded_nextn = 0,
             .mtp_default_draft  = 0,
         },
