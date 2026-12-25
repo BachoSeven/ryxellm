@@ -21,7 +21,7 @@ The same binary provides streaming terminal chat, workspace file tools with edit
 ## Features
 
 - **Inference:** Load supported GGUF models directly. Run token generation on an AVX2 CPU, with optional Intel Arc acceleration for prompt processing and image encoding; the build can also run CPU-only. See [model and hardware support](#model-and-hardware-reference).
-- **Chat and model downloads:** Choose from the built-in model catalog or a Hugging Face repository, download model files, and use cached files offline. In chat, let the model inspect workspace files, then review and approve any proposed edits before they are applied. See [model selection](#pick-a-model) and [terminal chat](#working-in-the-terminal).
+- **Chat and model downloads:** Choose from the built-in model catalog or a Hugging Face repository, download model files, and use cached files offline. In chat, let the model inspect workspace files, then review and approve any proposed edits before they are applied. See [model selection](#pick-a-model) and [terminal chat](#terminal-chat--harness).
 - **Vision and OCR:** In chat with a supported vision model, press Ctrl+V to stage an image from the clipboard or provide an image file. Run LightOnOCR to turn scanned pages into Markdown. See [images and scanned pages](#images-and-scanned-pages).
 - **OpenAI-compatible server:** Serve chat and completion endpoints with streaming, reasoning output, vision inputs, and prompt-prefix caching. See [local server](#local-server).
 - **Memory and speculative decoding:** Reuse prompt prefixes from a persistent disk cache, reduce KV-cache memory with optional TurboQuant, or explore experimental conversation branches. Speculative decoding can use n-gram lookup and supported model-specific MTP or DSpark drafters. See [memory and caching](#memory-and-caching) and [speculative decoding](#speculative-decoding).
@@ -30,7 +30,7 @@ The same binary provides streaming terminal chat, workspace file tools with edit
   - **Standard token generation (CPU):** On LFM3-1.7B, xellm reaches 80.4 tok/s versus 33.2–40.1 for llama.cpp. On Inkling-2 Mini it reaches 19.8 versus 6.2–9.3, on Qwen3.5-9B 18.3 versus 10.4–11.2, and on Gemma-4-12B 13.4 versus 6.4–7.1.
   - **Speculative token generation:** With MTP, xellm reaches 23.5 tok/s on Qwen3.5-9B versus 17.9–19.2 for llama.cpp, 18.6 on Gemma-4-12B versus 15.9–17.3, 22.9 on Bonsai-2.5-27B, and 24.5 on Qwen4-35B-A3B. Qwen3.5, Gemma, and Bonsai rates are over 1,024 generated tokens; Qwen4 rates are over 256.
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Local server](#local-server) · [Memory and caching](#memory-and-caching) · [Speculative decoding](#speculative-decoding)
+[Quick start](#quick-start) · [Terminal harness](#terminal-chat--harness) · [Benchmarks](#benchmarks) · [Local server](#local-server) · [Memory and caching](#memory-and-caching) · [Speculative decoding](#speculative-decoding)
 
 ## Quick start
 
@@ -104,9 +104,15 @@ An existing path always wins. A missing path ending in `.gguf` stays a local fil
 
 Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories you can access. Use `--offline` to require cached files. The default cache is `~/.cache/huggingface/hub`, configurable with `HF_HUB_CACHE`. See the [download guide](docs/plan/HF_DOWNLOAD_PLAN.md) for revisions, compatibility and cache details.
 
-### Working in the terminal
+## Terminal chat & harness
 
-Chat shows a RAM vs. disk-mmap weight breakdown on load, streams Markdown, supports collapsible reasoning, and reuses prompt prefixes across sessions. Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave.
+Chat shows a RAM vs. disk-mmap weight breakdown on load, streams Markdown, supports collapsible reasoning (`Ctrl+O` cycles compact/standard/full views), and reuses prompt prefixes across sessions. Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave.
+
+[![xellm terminal chat demo preview](docs/demo_chat_preview.png)](docs/demo_chat.mp4)
+
+*[Watch the full MP4 demo](docs/demo_chat.mp4) — procedurally rendered from a real `1.0×` PTY session (`tools/record_tui.py` + `tools/render_cast.py`) for reproducibility, backed by real `Qwen4-35B-A3B` (`UD-IQ4_XS`) with vision, MTP + n-gram speculation, and workspace tools.*
+
+### Workspace tools
 
 ```sh
 xellm chat <model> --tools read
@@ -114,15 +120,6 @@ xellm chat <model> --tools read,write
 ```
 
 Read tools let the model search the workspace and inspect files. With write tools enabled, edits stay pending until you review them. Use `/diff` to preview changes, `/approve` to apply them, or `/discard` to drop them. This is useful to safely try out code edits even by smaller models that are not very smart.
-
-<details>
-<summary><strong>Terminal harness demo</strong> (vision, workspace tools, <code>Ctrl+O</code> compact view, <code>/diff</code> &amp; <code>/approve</code>)</summary>
-
-[![xellm terminal chat demo preview](docs/demo_chat_preview.png)](docs/demo_chat.mp4)
-
-*[Watch the full MP4 demo](docs/demo_chat.mp4) — procedurally rendered from a real `1.0×` PTY session (`tools/record_tui.py` + `tools/render_cast.py`) for reproducibility, backed by real `Qwen4-35B-A3B` (`UD-IQ4_XS`) with vision, MTP + n-gram speculation, and workspace tools.*
-
-</details>
 
 ### Images and scanned pages
 
@@ -145,6 +142,10 @@ The script [`tools/refine_ocr_layout.py`](tools/refine_ocr_layout.py) uses the o
 ```sh
 uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir page-refined
 ```
+
+### Experimental conversation branching
+
+Start `xellm chat <model> --tools read,memtree` to let the model checkpoint a conversation, revisit an earlier turn and explore another branch. Use `/tree` to inspect the branches. Ordinary chat already supports `/undo` without enabling these tools.
 
 ## Benchmarks
 
@@ -370,10 +371,6 @@ For a 256-dim head (`Qwen4-35B-A3B`, 10 QSA attention layers × 2 KV heads), `--
 ![Qwen4-35B-A3B long-context decode FP16 KV vs TQ4 KV](docs/bench/20261225_1358_qwen4_kv_tq4_depth.png)
 
 </details>
-
-### Experimental conversation branching
-
-Start `xellm chat <model> --tools read,memtree` to let the model checkpoint a conversation, revisit an earlier turn and explore another branch. Use `/tree` to inspect the branches. Ordinary chat already supports `/undo` without enabling these tools.
 
 ## Speculative decoding
 
