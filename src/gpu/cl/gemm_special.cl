@@ -1000,7 +1000,7 @@ __kernel void gemm_ptq1_0_q8_gate_up_silu_had128(
     __global uchar * restrict dst_qa,
     __global const char * restrict sign,
     int qstride_in_bytes, int qstride_out_bytes,
-    int n_tok, int nb, int FF, int act_type)
+    int n_tok, int nb, int FF, int act_type, int out_f16)
 {
     __local union {
         struct {
@@ -1123,6 +1123,35 @@ __kernel void gemm_ptq1_0_q8_gate_up_silu_had128(
     const int col = sg_id * 8 + lane;
     const int col_global = wg_r * 128 + col;
     const float sgn = (sign && col_global < FF) ? (float)sign[col_global] : 1.0f;
+
+    if (out_f16) {
+        if (!valid_g0) return;
+        const int row_base = g0 * 8 + lane;
+        if (row_base >= FF) return;
+        __global uchar *hb = dst_qa + (size_t)tb * qstride_out_bytes;
+#define STORE_F16_TILE(t_off, vg, vu) do { \
+    float8 _a = act_mul8((vg), (vu), act_type) * sgn; \
+    int _tlim = nbt - (t_off); \
+    if (_tlim > 0) *(__global half *)(hb + (size_t)((t_off) + 0) * qstride_out_bytes + (size_t)row_base * 2) = convert_half(_a.s0); \
+    if (_tlim > 1) *(__global half *)(hb + (size_t)((t_off) + 1) * qstride_out_bytes + (size_t)row_base * 2) = convert_half(_a.s1); \
+    if (_tlim > 2) *(__global half *)(hb + (size_t)((t_off) + 2) * qstride_out_bytes + (size_t)row_base * 2) = convert_half(_a.s2); \
+    if (_tlim > 3) *(__global half *)(hb + (size_t)((t_off) + 3) * qstride_out_bytes + (size_t)row_base * 2) = convert_half(_a.s3); \
+    if (_tlim > 4) *(__global half *)(hb + (size_t)((t_off) + 4) * qstride_out_bytes + (size_t)row_base * 2) = convert_half(_a.s4); \
+    if (_tlim > 5) *(__global half *)(hb + (size_t)((t_off) + 5) * qstride_out_bytes + (size_t)row_base * 2) = convert_half(_a.s5); \
+    if (_tlim > 6) *(__global half *)(hb + (size_t)((t_off) + 6) * qstride_out_bytes + (size_t)row_base * 2) = convert_half(_a.s6); \
+    if (_tlim > 7) *(__global half *)(hb + (size_t)((t_off) + 7) * qstride_out_bytes + (size_t)row_base * 2) = convert_half(_a.s7); \
+} while (0)
+        STORE_F16_TILE( 0, sg0, su0);
+        if (nt_tiles > 1) STORE_F16_TILE( 8, sg1, su1);
+        if (nt_tiles > 2) STORE_F16_TILE(16, sg2, su2);
+        if (nt_tiles > 3) STORE_F16_TILE(24, sg3, su3);
+        if (nt_tiles > 4) STORE_F16_TILE(32, sg4, su4);
+        if (nt_tiles > 5) STORE_F16_TILE(40, sg5, su5);
+        if (nt_tiles > 6) STORE_F16_TILE(48, sg6, su6);
+        if (nt_tiles > 7) STORE_F16_TILE(56, sg7, su7);
+#undef STORE_F16_TILE
+        return;
+    }
 
 #define STORE_ACT_TILE(t_off, vg, vu) do { \
     float8 _a = valid_g0 ? (act_mul8((vg), (vu), act_type) * sgn) : (float8)0.0f; \

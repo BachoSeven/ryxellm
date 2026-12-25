@@ -459,6 +459,19 @@ int xellm_gpu_hadamard_f16_q8(xellm_gpu *g, const void *src, int ld_src,
         ZE_ARG(krn, 8, hdv);
         ZE_LAUNCH_B(g, krn, (uint32_t)((n_blk + 7) / 8), (uint32_t)n_tok, 1);
     }
+    if (block_size == 1024 && g->krn_hadamard1024_f16_q8 && n_tok >= 1 && width > 0 && (width % 1024) == 0) {
+        int32_t lds = ld_src, nkv = nk, repv = rep, hdv = hd;
+        ze_kernel_handle_t krn = g->krn_hadamard1024_f16_q8;
+        ZE_PTR(krn, 0, src);
+        ZE_PTR(krn, 1, dst_qa);
+        ZE_PTR(krn, 2, sign);
+        ZE_ARG(krn, 3, lds);
+        ZE_ARG(krn, 4, qsb);
+        ZE_ARG(krn, 5, nkv);
+        ZE_ARG(krn, 6, repv);
+        ZE_ARG(krn, 7, hdv);
+        ZE_LAUNCH_B(g, krn, (uint32_t)(width >> 10), (uint32_t)n_tok, 1);
+    }
     return gpu_launch_hadamard(g, g->krn_hadamard_f16_q8, src, ld_src, dst_qa, qsb,
                                sign, width, block_size, nk, rep, hd, n_tok);
 }
@@ -470,13 +483,12 @@ int xellm_gpu_hadamard_f32(xellm_gpu *g, const float *src, int ld_src, float *ds
                                sign, width, block_size, nk, rep, hd, n_tok);
 }
 
-int xellm_gpu_rmsnorm_f16_had128_q8(xellm_gpu *g, const float *x, int ldx,
-                                  const float *w, void *ha, int ld_ha,
-                                  block_q8 *dst_qa, int qstride, const int8_t *sign,
-                                  int n_tok, int E, float eps) {
-    if (!g || !g->krn_rmsnorm_had128_q8 || !x || !w || !dst_qa || n_tok < 1 || (E & 127)) return -1;
+static int gpu_launch_rmsnorm_had_q8(xellm_gpu *g, ze_kernel_handle_t krn, const float *x, int ldx,
+                                     const float *w, void *ha, int ld_ha,
+                                     block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                     int n_tok, int E, float eps, int align_mask) {
+    if (!g || !krn || !x || !w || !dst_qa || n_tok < 1 || (E & align_mask)) return -1;
     int32_t lx = ldx, lh = ld_ha, qsb = qstride * (int32_t)sizeof(block_q8_128), nt = n_tok, e_dim = E;
-    ze_kernel_handle_t krn = g->krn_rmsnorm_had128_q8;
     ZE_PTR(krn, 0, x);
     ZE_ARG(krn, 1, lx);
     ZE_PTR(krn, 2, w);
@@ -491,16 +503,31 @@ int xellm_gpu_rmsnorm_f16_had128_q8(xellm_gpu *g, const float *x, int ldx,
     ZE_LAUNCH_B(g, krn, (uint32_t)n_tok, 1, 1);
 }
 
-int xellm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(xellm_gpu *g, float *x, int ldx,
-                                                  const float *res, int ld_res,
-                                                  const float *post_w, const float *next_w,
-                                                  void *ha, int ld_ha,
-                                                  block_q8 *dst_qa, int qstride, const int8_t *sign,
-                                                  int n_tok, int E, float eps, float out_scale) {
-    if (!g || !g->krn_fused_add_rmsnorm_had128_q8 || !x || !res || !next_w || !dst_qa || n_tok < 1 || (E & 127))
+int xellm_gpu_rmsnorm_f16_had128_q8(xellm_gpu *g, const float *x, int ldx,
+                                  const float *w, void *ha, int ld_ha,
+                                  block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                  int n_tok, int E, float eps) {
+    return gpu_launch_rmsnorm_had_q8(g, g ? g->krn_rmsnorm_had128_q8 : NULL, x, ldx, w, ha, ld_ha,
+                                     dst_qa, qstride, sign, n_tok, E, eps, 127);
+}
+
+int xellm_gpu_rmsnorm_f16_had1024_q8(xellm_gpu *g, const float *x, int ldx,
+                                   const float *w, void *ha, int ld_ha,
+                                   block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                   int n_tok, int E, float eps) {
+    return gpu_launch_rmsnorm_had_q8(g, g ? g->krn_rmsnorm_had1024_q8 : NULL, x, ldx, w, ha, ld_ha,
+                                     dst_qa, qstride, sign, n_tok, E, eps, 1023);
+}
+
+static int gpu_launch_fused_add_rmsnorm_had_q8(xellm_gpu *g, ze_kernel_handle_t krn, float *x, int ldx,
+                                               const float *res, int ld_res,
+                                               const float *post_w, const float *next_w,
+                                               void *ha, int ld_ha,
+                                               block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                               int n_tok, int E, float eps, float out_scale, int align_mask) {
+    if (!g || !krn || !x || !res || !next_w || !dst_qa || n_tok < 1 || (E & align_mask))
         return -1;
     int32_t lx = ldx, lr = ld_res, lh = ld_ha, qsb = qstride * (int32_t)sizeof(block_q8_128), nt = n_tok, e_dim = E;
-    ze_kernel_handle_t krn = g->krn_fused_add_rmsnorm_had128_q8;
     ZE_PTR(krn, 0, x);
     ZE_ARG(krn, 1, lx);
     ZE_PTR(krn, 2, res);
@@ -517,6 +544,28 @@ int xellm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(xellm_gpu *g, float *x, int 
     ZE_ARG(krn, 13, eps);
     ZE_ARG(krn, 14, out_scale);
     ZE_LAUNCH_B(g, krn, (uint32_t)n_tok, 1, 1);
+}
+
+int xellm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(xellm_gpu *g, float *x, int ldx,
+                                                  const float *res, int ld_res,
+                                                  const float *post_w, const float *next_w,
+                                                  void *ha, int ld_ha,
+                                                  block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                                  int n_tok, int E, float eps, float out_scale) {
+    return gpu_launch_fused_add_rmsnorm_had_q8(g, g ? g->krn_fused_add_rmsnorm_had128_q8 : NULL,
+                                               x, ldx, res, ld_res, post_w, next_w, ha, ld_ha,
+                                               dst_qa, qstride, sign, n_tok, E, eps, out_scale, 127);
+}
+
+int xellm_gpu_fused_add_rmsnorm_scale_f16_had1024_q8(xellm_gpu *g, float *x, int ldx,
+                                                   const float *res, int ld_res,
+                                                   const float *post_w, const float *next_w,
+                                                   void *ha, int ld_ha,
+                                                   block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                                   int n_tok, int E, float eps, float out_scale) {
+    return gpu_launch_fused_add_rmsnorm_had_q8(g, g ? g->krn_fused_add_rmsnorm_had1024_q8 : NULL,
+                                               x, ldx, res, ld_res, post_w, next_w, ha, ld_ha,
+                                               dst_qa, qstride, sign, n_tok, E, eps, out_scale, 1023);
 }
 
 int xellm_gpu_gdn_norm_gate_had128_q8(xellm_gpu *g, const float *o, int ld_o,
@@ -544,17 +593,41 @@ int xellm_gpu_gdn_norm_gate_had128_q8(xellm_gpu *g, const float *o, int ld_o,
     ZE_LAUNCH_B(g, krn, (uint32_t)((n_tok * H_v + 7) / 8), 1, 1);
 }
 
-int xellm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(xellm_gpu *g, const qmat *gate, const qmat *up,
-                                                   const block_q8 *qa, int qstride_in,
-                                                   block_q8 *dst_qa, int qstride_out,
-                                                   const int8_t *sign, int n_tok, int act_type) {
-    if (!g || !g->krn_ptq1_0_gate_up_had128 || !gate || !up || !qa || !dst_qa || n_tok < 1) return -1;
+int xellm_gpu_gdn_norm_gate_had1024_q8(xellm_gpu *g, const float *o, int ld_o,
+                                     const float *z, int ld_z, const float *nw,
+                                     block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                     int n_tok, int H_v, int nk, int rep, float eps) {
+    if (!g || !g->krn_gdn_norm_gate_had1024_q8 || !o || !z || !nw || !dst_qa || n_tok < 1 || H_v < 1 || (H_v & 7))
+        return -1;
+    int32_t lo = ld_o, lz = ld_z, qsb = qstride * (int32_t)sizeof(block_q8_128);
+    int32_t nt = n_tok, hv = H_v, nkv = nk, repv = rep;
+    ze_kernel_handle_t krn = g->krn_gdn_norm_gate_had1024_q8;
+    ZE_PTR(krn, 0, o);
+    ZE_ARG(krn, 1, lo);
+    ZE_PTR(krn, 2, z);
+    ZE_ARG(krn, 3, lz);
+    ZE_PTR(krn, 4, nw);
+    ZE_PTR(krn, 5, dst_qa);
+    ZE_ARG(krn, 6, qsb);
+    ZE_PTR(krn, 7, sign);
+    ZE_ARG(krn, 8, nt);
+    ZE_ARG(krn, 9, hv);
+    ZE_ARG(krn, 10, nkv);
+    ZE_ARG(krn, 11, repv);
+    ZE_ARG(krn, 12, eps);
+    ZE_LAUNCH_B(g, krn, (uint32_t)(H_v >> 3), (uint32_t)n_tok, 1);
+}
+
+static int gpu_launch_ptq1_0_gate_up_silu(xellm_gpu *g, const qmat *gate, const qmat *up,
+                                          const block_q8 *qa, int qstride_in,
+                                          void *dst, int32_t qs_out_bytes,
+                                          const int8_t *sign, int n_tok, int act_type, int32_t out_f16) {
+    if (!g || !g->krn_ptq1_0_gate_up_had128 || !gate || !up || !qa || !dst || n_tok < 1) return -1;
     if (gate->type != GT_PTQ1_0 || up->type != GT_PTQ1_0 || !gate->qs || !gate->d || !up->qs || !up->d)
         return -1;
     if (gate->in != up->in || gate->out != up->out || (gate->in & 127) || (gate->out & 127))
         return -1;
     int32_t qs_in = qstride_in * (int32_t)sizeof(block_q8_128);
-    int32_t qs_out = qstride_out * (int32_t)sizeof(block_q8_128);
     int32_t nt = n_tok, nb = gate->in / QK, ff = gate->out, at = act_type;
     ze_kernel_handle_t krn = g->krn_ptq1_0_gate_up_had128;
     g_ze.KernelSetArgumentValue(krn, 0, sizeof(void *), &gate->qs);
@@ -562,15 +635,34 @@ int xellm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(xellm_gpu *g, const qmat *g
     g_ze.KernelSetArgumentValue(krn, 2, sizeof(void *), &up->qs);
     g_ze.KernelSetArgumentValue(krn, 3, sizeof(void *), &up->d);
     ZE_PTR(krn, 4, qa);
-    ZE_PTR(krn, 5, dst_qa);
+    ZE_PTR(krn, 5, dst);
     ZE_PTR(krn, 6, sign);
     ZE_ARG(krn, 7, qs_in);
-    ZE_ARG(krn, 8, qs_out);
+    ZE_ARG(krn, 8, qs_out_bytes);
     ZE_ARG(krn, 9, nt);
     ZE_ARG(krn, 10, nb);
     ZE_ARG(krn, 11, ff);
     ZE_ARG(krn, 12, at);
+    ZE_ARG(krn, 13, out_f16);
     ZE_LAUNCH_B(g, krn, (uint32_t)((n_tok + 63) / 64), (uint32_t)((ff + 127) / 128), 1);
+}
+
+int xellm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(xellm_gpu *g, const qmat *gate, const qmat *up,
+                                                   const block_q8 *qa, int qstride_in,
+                                                   block_q8 *dst_qa, int qstride_out,
+                                                   const int8_t *sign, int n_tok, int act_type) {
+    return gpu_launch_ptq1_0_gate_up_silu(g, gate, up, qa, qstride_in,
+                                          dst_qa, qstride_out * (int32_t)sizeof(block_q8_128),
+                                          sign, n_tok, act_type, 0);
+}
+
+int xellm_gpu_mm_ptq1_0_q8_gate_up_silu_f16_async(xellm_gpu *g, const qmat *gate, const qmat *up,
+                                                const block_q8 *qa, int qstride_in,
+                                                void *dst_ha, int ld_out,
+                                                const int8_t *sign, int n_tok, int act_type) {
+    return gpu_launch_ptq1_0_gate_up_silu(g, gate, up, qa, qstride_in,
+                                          dst_ha, ld_out * (int32_t)sizeof(uint16_t),
+                                          sign, n_tok, act_type, 1);
 }
 
 int xellm_gpu_q4_hc_norm_f16(xellm_gpu *g, const float *res_hc, const float *w_norm,

@@ -306,6 +306,36 @@ __kernel void hadamard128_f16_q8_128(
     had128_sg16_q8_128(v, lane, dst_qa + (size_t)t * qstride_bytes + (size_t)blk_idx * 132);
 }
 
+/* Register-first subgroup-16 Walsh-Hadamard 1024 + Q8_128 quantization from FP16 activations.
+ * local_size = 128 (8 subgroups of 16), 1 block of 1024 cols per WG, 1 SLM barrier. */
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hadamard1024_f16_q8(
+    __global const half * restrict src,
+    __global uchar * restrict dst_qa,
+    __global const char * restrict sign,
+    int ld_src, int qstride_bytes,
+    int nk, int rep, int hd)
+{
+    __local float smem[1024];
+    const int blk_idx = (int)get_group_id(0);
+    const int t       = (int)get_group_id(1);
+    const int sg_id   = get_sub_group_id();
+    const int lane    = get_sub_group_local_id();
+    const int col     = blk_idx * 1024 + sg_id * 128 + lane * 8;
+    __global const half *sp = src + (size_t)t * ld_src;
+    float8 v;
+    if (rep > 1) {
+        int d = col % hd, kr = col / hd;
+        int r = kr % rep, k = kr / rep;
+        int src_col = (r * nk + k) * hd + d;
+        v = convert_float8(vload8(0, sp + src_col));
+    } else {
+        v = convert_float8(vload8(0, sp + col));
+    }
+    if (sign) v *= convert_float8(vload8(0, sign + col));
+    had1024_sg16_q8_128(v, smem, sg_id, lane, dst_qa + (size_t)t * qstride_bytes + (size_t)blk_idx * 1056);
+}
+
 /* General Walsh-Hadamard block transform on FP16 activations -> block_q8_128 output.
  * local_size = 128 (16 subgroups of 8), groupCountX = width / block_size, groupCountY = n_tok. */
 __attribute__((intel_reqd_sub_group_size(8)))

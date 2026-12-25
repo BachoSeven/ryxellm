@@ -185,9 +185,13 @@ enum { MOD_STD = 0, MOD_FAST = 1 };
     X(krn_hadamard_f16, "hadamard_f16", 256, MOD_STD, 0) \
     X(krn_hadamard_f16_q8, "hadamard_f16_q8", 128, MOD_STD, 0) \
     X(krn_hadamard128_f16_q8, "hadamard128_f16_q8_128", 128, MOD_FAST, 0) \
+    X(krn_hadamard1024_f16_q8, "hadamard1024_f16_q8", 128, MOD_FAST, 0) \
     X(krn_rmsnorm_had128_q8, "rmsnorm_f16_had128_q8", 128, MOD_FAST, 0) \
+    X(krn_rmsnorm_had1024_q8, "rmsnorm_f16_had1024_q8", 128, MOD_FAST, 0) \
     X(krn_fused_add_rmsnorm_had128_q8, "fused_add_rmsnorm_f16_had128_q8", 128, MOD_FAST, 0) \
+    X(krn_fused_add_rmsnorm_had1024_q8, "fused_add_rmsnorm_f16_had1024_q8", 128, MOD_FAST, 0) \
     X(krn_gdn_norm_gate_had128_q8, "gdn_norm_gate_had128_q8", 128, MOD_FAST, 0) \
+    X(krn_gdn_norm_gate_had1024_q8, "gdn_norm_gate_had1024_q8", 128, MOD_FAST, 0) \
     X(krn_hadamard_f32, "hadamard_f32", 256, MOD_STD, 0) \
     X(krn_ink_copy, "inkling_copy_f32", 64, MOD_STD, 0) \
     X(krn_ink_add, "inkling_add_f32", 64, MOD_STD, 0) \

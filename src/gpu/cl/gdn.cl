@@ -624,3 +624,37 @@ __kernel void gdn_norm_gate_had128_q8(
     if (sign) res *= convert_float8(vload8(0, sign + hv_out * 128 + off_lane));
     had128_sg16_q8_128(res, lane, dst_qa + (size_t)t * qstride_bytes + (size_t)hv_out * 132);
 }
+
+/* Fused GDN per-head RMSNorm * SiLU(gate) + grouped head permutation + Hadamard1024 + Q8_128.
+ * S must be 128, H_v % 8 == 0 (8 heads = 1024 elements per WG).
+ * local_size = 128 (8 subgroups of 16, 1 head per subgroup), 1 SLM barrier. */
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void gdn_norm_gate_had1024_q8(
+    __global const float * restrict o, int ld_o,
+    __global const float * restrict z, int ld_z,
+    __global const float * restrict nw,
+    __global uchar * restrict dst_qa, int qstride_bytes,
+    __global const char * restrict sign,
+    int n_tok, int H_v, int nk, int rep, float eps)
+{
+    __local float smem[1024];
+    const int blk_idx = (int)get_group_id(0);
+    const int t       = (int)get_group_id(1);
+    if (t >= n_tok) return;
+    const int sg_id   = get_sub_group_id();
+    const int lane    = get_sub_group_local_id();
+    const int hv_out  = blk_idx * 8 + sg_id;
+    int hv_in = hv_out;
+    if (rep > 1) {
+        int r = hv_out % rep, k = hv_out / rep;
+        hv_in = r * nk + k;
+    }
+    const int off_lane = lane * 8;
+    float8 ov = vload8(0, o + (size_t)t * ld_o + (size_t)hv_in * 128 + off_lane);
+    float8 zv = vload8(0, z + (size_t)t * ld_z + (size_t)hv_in * 128 + off_lane);
+    float sum = dot(ov.s0123, ov.s0123) + dot(ov.s4567, ov.s4567);
+    float inv = rsqrt(sub_group_reduce_add(sum) / 128.0f + eps);
+    float8 res = (ov * inv) * vload8(0, nw + off_lane) * (zv * native_recip(1.0f + native_exp(-zv)));
+    if (sign) res *= convert_float8(vload8(0, sign + hv_out * 128 + off_lane));
+    had1024_sg16_q8_128(res, smem, sg_id, lane, dst_qa + (size_t)t * qstride_bytes + (size_t)blk_idx * 1056);
+}

@@ -488,12 +488,13 @@ static const xellm_gpu_act_ops g_gpu_act_ops[] = {
     [GPU_ACT_HAD_Q8]  = { "had_q8",  1, 0, 0, 0, 1, gpu_mm_had_f16 },
 };
 
-static int gpu_tasks_match_had128(const xellm_fwd_ctx *f, const mm_task *tasks, int nt, const int8_t *qa_sign) {
+static int gpu_tasks_match_had_q8(const xellm_fwd_ctx *f, const mm_task *tasks, int nt, const int8_t *qa_sign, int qa_hb) {
+    if (qa_hb != 128 && qa_hb != 1024) return 0;
     for (int i = 0; i < nt; i++) {
         int hb = 0, nk = 0, rep = 0, hd = 0;
         const int8_t *sign = NULL;
         task_had_params(f, tasks[i].m, &hb, &sign, &nk, &rep, &hd);
-        if (hb != 128 || sign != qa_sign || rep > 1) return 0;
+        if (hb != qa_hb || sign != qa_sign || rep > 1) return 0;
     }
     return 1;
 }
@@ -584,6 +585,7 @@ typedef struct {
     void *act_a;
     int sync;
     int qa_ready;
+    int qa_hb;
     const int8_t *qa_sign;
     int gdn_on_gpu;
     int trace_on;
@@ -593,11 +595,12 @@ typedef struct {
 } gpu_act_state;
 
 static void gpu_act_mm_dispatch(xellm_fwd_ctx *f, gpu_act_state *st, const mm_task *tasks, int nt, int ld) {
-    if (st->ops->gpu_act && st->qa_ready && gpu_tasks_match_had128(f, tasks, nt, st->qa_sign))
+    if (st->ops->gpu_act && st->qa_ready && gpu_tasks_match_had_q8(f, tasks, nt, st->qa_sign, st->qa_hb))
         xellm_gpu_mm_async(f->engine->gpu, tasks, nt, f->engine->act_q8, ld / QK_PTQ1_0, f->n_tok);
     else
         st->ops->mm_had(f, st->mode, tasks, nt, st->act_a, ld);
     st->qa_ready = 0;
+    st->qa_hb = 0;
 }
 
 static void gpu_act_postnorm_res(xellm_fwd_ctx *f, gpu_act_state *st,
@@ -607,20 +610,32 @@ static void gpu_act_postnorm_res(xellm_fwd_ctx *f, gpu_act_state *st,
     const xellm_config *c = f->cfg;
     const int E = c->n_embd;
     st->qa_ready = 0;
+    st->qa_hb = 0;
     st->qa_sign = NULL;
     if (st->ops->is_f32) {
         xellm_gpu_fused_add_rmsnorm_scale_f32(e->gpu, e->act_x, E, res, E, post_op_w, next_w,
                                             e->act_f32_buf, E, f->n_tok, E, c->eps, out_scale);
         return;
     }
-    if (st->ops->is_had_q8 && next_had_m && next_had_m->had_block == 128 && (E % 128) == 0 &&
-        xellm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(e->gpu, e->act_x, E, res, E, post_op_w, next_w,
-                                                      next_is_gdn ? e->act_f16_buf : NULL, E,
-                                                      e->act_q8, E / QK_PTQ1_0, next_had_m->had_sign,
-                                                      f->n_tok, E, c->eps, out_scale) == 0) {
-        st->qa_ready = 1;
-        st->qa_sign = next_had_m->had_sign;
-        return;
+    if (st->ops->is_had_q8 && next_had_m) {
+        int nhb = next_had_m->had_block;
+        int rc = -1;
+        if (nhb == 128 && (E % 128) == 0)
+            rc = xellm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(e->gpu, e->act_x, E, res, E, post_op_w, next_w,
+                                                                 next_is_gdn ? e->act_f16_buf : NULL, E,
+                                                                 e->act_q8, E / QK_PTQ1_0, next_had_m->had_sign,
+                                                                 f->n_tok, E, c->eps, out_scale);
+        else if (nhb == 1024 && (E % 1024) == 0)
+            rc = xellm_gpu_fused_add_rmsnorm_scale_f16_had1024_q8(e->gpu, e->act_x, E, res, E, post_op_w, next_w,
+                                                                  next_is_gdn ? e->act_f16_buf : NULL, E,
+                                                                  e->act_q8, E / QK_PTQ1_0, next_had_m->had_sign,
+                                                                  f->n_tok, E, c->eps, out_scale);
+        if (rc == 0) {
+            st->qa_ready = 1;
+            st->qa_hb = nhb;
+            st->qa_sign = next_had_m->had_sign;
+            return;
+        }
     }
     xellm_gpu_fused_add_rmsnorm_scale_f16(e->gpu, e->act_x, E, res, E, post_op_w, next_w,
                                         e->act_f16_buf, E, f->n_tok, E, c->eps, out_scale);
@@ -718,12 +733,18 @@ static float *run_layer_gdn(xellm_fwd_ctx *f, gpu_act_state *st) {
         if (st->ops->is_f32) {
             xellm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, NULL, 0, e->act_f32_buf, DI, NULL, 0, f->n_tok, Hv, S, c->eps);
             gpu_mm_had_f32(f, t2, 1, e->act_f32_buf, DI);
-        } else if (st->ops->is_had_q8 && L->out_proj.had_block == 128 && S == 128 && (DI % 128) == 0) {
+        } else if (st->ops->is_had_q8 && S == 128 &&
+                   ((L->out_proj.had_block == 128 && (DI % 128) == 0) ||
+                    (L->out_proj.had_block == 1024 && (DI % 1024) == 0))) {
             int hb_tmp = 0, nk = 0, rep = 0, hd = 0;
             const int8_t *out_sign = NULL;
             task_had_params(f, &L->out_proj, &hb_tmp, &out_sign, &nk, &rep, &hd);
-            xellm_gpu_gdn_norm_gate_had128_q8(e->gpu, b2, DI, b1, DI, L->ssm_norm,
-                                            e->act_q8, DI / QK_PTQ1_0, out_sign, f->n_tok, Hv, nk, rep, c->eps);
+            if (L->out_proj.had_block == 128)
+                xellm_gpu_gdn_norm_gate_had128_q8(e->gpu, b2, DI, b1, DI, L->ssm_norm,
+                                                  e->act_q8, DI / QK_PTQ1_0, out_sign, f->n_tok, Hv, nk, rep, c->eps);
+            else
+                xellm_gpu_gdn_norm_gate_had1024_q8(e->gpu, b2, DI, b1, DI, L->ssm_norm,
+                                                   e->act_q8, DI / QK_PTQ1_0, out_sign, f->n_tok, Hv, nk, rep, c->eps);
             xellm_gpu_mm_async(e->gpu, t2, 1, e->act_q8, DI / QK_PTQ1_0, f->n_tok);
         } else {
             xellm_gpu_gdn_norm_gate(e->gpu, b2, DI, b1, DI, L->ssm_norm, e->act_f16_buf, DI, NULL, 0, NULL, 0, f->n_tok, Hv, S, c->eps);
@@ -870,9 +891,17 @@ static void run_layer_ffn(xellm_fwd_ctx *f, gpu_act_state *st, int ffn_fused_ptq
         } else if (is_q4_pair) {
             xellm_gpu_mm_q4_f16_gate_up_act_async(e->gpu, &L->ffn_gate, &L->ffn_up, e->act_f16_buf, E, e->act_f16_buf_b, FF, f->n_tok, c->ffn_act);
         } else if (ffn_fused_ptq) {
-            xellm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(e->gpu, &L->ffn_gate, &L->ffn_up,
-                                                           e->act_q8, E / QK_PTQ1_0, (block_q8 *)e->act_f16_buf_b, FF / QK_PTQ1_0,
-                                                           L->ffn_down.had_sign, f->n_tok, c->ffn_act);
+            if (L->ffn_down.had_block == 128) {
+                xellm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(e->gpu, &L->ffn_gate, &L->ffn_up,
+                                                                 e->act_q8, E / QK_PTQ1_0, (block_q8 *)e->act_f16_buf_b, FF / QK_PTQ1_0,
+                                                                 L->ffn_down.had_sign, f->n_tok, c->ffn_act);
+            } else {
+                xellm_gpu_mm_ptq1_0_q8_gate_up_silu_f16_async(e->gpu, &L->ffn_gate, &L->ffn_up,
+                                                              e->act_q8, E / QK_PTQ1_0, e->act_f16_buf_b, FF,
+                                                              NULL, f->n_tok, c->ffn_act);
+                xellm_gpu_hadamard_f16_q8(e->gpu, e->act_f16_buf_b, FF, e->act_q8, FF / QK_PTQ1_0,
+                                          L->ffn_down.had_sign, FF, L->ffn_down.had_block, 1, 1, FF, f->n_tok);
+            }
         } else {
             mm_task t3[] = { { &L->ffn_gate, b0, FF }, { &L->ffn_up, b1, FF } };
             gpu_mm_had_f16(f, st->mode, t3, 2, e->act_f16_buf, E);
@@ -880,7 +909,9 @@ static void run_layer_ffn(xellm_fwd_ctx *f, gpu_act_state *st, int ffn_fused_ptq
         }
         prof_tick(f, 1, &st->pt, &e->prof[st->pm].mm_ffn);
         if (ffn_fused_ptq)
-            xellm_gpu_mm_async(e->gpu, t4, 1, (const block_q8 *)e->act_f16_buf_b, FF / QK_PTQ1_0, f->n_tok);
+            xellm_gpu_mm_async(e->gpu, t4, 1,
+                               L->ffn_down.had_block == 128 ? (const block_q8 *)e->act_f16_buf_b : e->act_q8,
+                               FF / QK_PTQ1_0, f->n_tok);
         else
             gpu_mm_had_f16(f, st->mode, t4, 1, e->act_f16_buf_b, FF);
     } else if (st->ops->is_pipe && L->ffn_gate.type == GT_Q4_0 && L->ffn_up.type == GT_Q4_0 &&
@@ -947,15 +978,24 @@ int run_chunk_default(xellm_fwd_ctx *f, const int32_t *tok, const float *embd, f
         if (ops->is_f32) {
             xellm_gpu_rmsnorm_f32(e->gpu, e->act_x, E, f->model->layer[0].attn_norm, e->act_f32_buf, E, f->n_tok, E, c->eps);
         } else {
-            if (ops->is_had_q8 && f->model->had_block == 128 && c->n_layer > 0 && (E % 128) == 0) {
+            if (ops->is_had_q8 && (f->model->had_block == 128 || f->model->had_block == 1024) &&
+                c->n_layer > 0 && (E % f->model->had_block) == 0) {
                 const xellm_layer *L0 = &f->model->layer[0];
                 const qmat *m0 = (c->kind[0] == L_ATTN) ? &L0->q : &L0->in_proj;
-                if (m0->had_block == 128 &&
-                    xellm_gpu_rmsnorm_f16_had128_q8(e->gpu, e->act_x, E, L0->attn_norm,
-                                                  (c->kind[0] == L_GDN) ? e->act_f16_buf : NULL, E,
-                                                  e->act_q8, E / QK_PTQ1_0, m0->had_sign,
-                                                  f->n_tok, E, c->eps) == 0) {
+                int rc = -1;
+                if (m0->had_block == 128)
+                    rc = xellm_gpu_rmsnorm_f16_had128_q8(e->gpu, e->act_x, E, L0->attn_norm,
+                                                         (c->kind[0] == L_GDN) ? e->act_f16_buf : NULL, E,
+                                                         e->act_q8, E / QK_PTQ1_0, m0->had_sign,
+                                                         f->n_tok, E, c->eps);
+                else if (m0->had_block == 1024)
+                    rc = xellm_gpu_rmsnorm_f16_had1024_q8(e->gpu, e->act_x, E, L0->attn_norm,
+                                                          (c->kind[0] == L_GDN) ? e->act_f16_buf : NULL, E,
+                                                          e->act_q8, E / QK_PTQ1_0, m0->had_sign,
+                                                          f->n_tok, E, c->eps);
+                if (rc == 0) {
                     st.qa_ready = 1;
+                    st.qa_hb = m0->had_block;
                     st.qa_sign = m0->had_sign;
                 }
             }
@@ -989,18 +1029,20 @@ int run_chunk_default(xellm_fwd_ctx *f, const int32_t *tok, const float *embd, f
         else if (c->kind[l] == L_GDN) res = run_layer_gdn(f, &st);
         else                          res = run_layer_attn(f, &st);
 
+        const int ffn_hb = L->ffn_gate.had_block;
         const int ffn_fused_ptq = ops->is_had_q8 &&
                                   L->ffn_gate.type == GT_PTQ1_0 && L->ffn_up.type == GT_PTQ1_0 &&
                                   L->ffn_down.type == GT_PTQ1_0 &&
-                                  L->ffn_gate.had_block == 128 && L->ffn_up.had_block == 128 &&
-                                  L->ffn_down.had_block == 128 &&
+                                  (ffn_hb == 128 || ffn_hb == 1024) &&
+                                  L->ffn_up.had_block == ffn_hb &&
+                                  L->ffn_down.had_block == ffn_hb &&
                                   L->ffn_gate.had_sign == L->ffn_up.had_sign &&
-                                  (E % 128) == 0 && (FF % 128) == 0;
+                                  (E % ffn_hb) == 0 && (FF % ffn_hb) == 0;
         int ffn_nq_done = 0;
         if (ops->gpu_act) {
             gpu_act_postnorm_res(f, &st, res, post_op_w, ffn_in_w, 1.0f, 0,
                                  ffn_fused_ptq ? &L->ffn_gate : NULL);
-            st.qa_ready = 0; st.qa_sign = NULL;
+            st.qa_ready = 0; st.qa_hb = 0; st.qa_sign = NULL;
         } else {
             pipe_fused_postnorm(f, ops->is_pipe, has_trace, res, post_op_w, ffn_in_w, 1.0f, &ffn_nq_done);
         }

@@ -1076,6 +1076,32 @@ def gen_elementwise_norm() -> str:
                 "    }"
             ),
         },
+        {
+            "KERNEL_NAME": "rmsnorm_f16_had1024_q8",
+            "SG_SIZE": "16", "WG_VEC8_STEP": "1024", "REDUCE_FN": "reduce_wg_sum128",
+            "PARAMS": (
+                "    __global const float * restrict x, int ldx,\n"
+                "    __global const float * restrict w,\n"
+                "    __global half * restrict ha, int ld_ha,\n"
+                "    __global uchar * restrict dst_qa, int qstride_bytes,\n"
+                "    __global const char * restrict sign,\n"
+                "    int n_tok, int E, float eps"
+            ),
+            "EPILOGUE": (
+                "    __local float smem_had[1024];\n"
+                "    const int n_blk = E >> 10;\n"
+                "    __global half *ht = ha ? (ha + (size_t)tok * ld_ha) : 0;\n"
+                "    __global uchar *qt = dst_qa + (size_t)tok * qstride_bytes;\n"
+                "    for (int b1024 = 0; b1024 < n_blk; b1024++) {\n"
+                "        if (b1024 > 0) barrier(CLK_LOCAL_MEM_FENCE);\n"
+                "        const int col = b1024 * 1024 + sg_id * 128 + lane * 8;\n"
+                "        float8 norm = vload8(0, xt + col) * inv_rms * vload8(0, w + col);\n"
+                "        if (ht) vstore8(convert_half8(norm), 0, ht + col);\n"
+                "        if (sign) norm *= convert_float8(vload8(0, sign + col));\n"
+                "        had1024_sg16_q8_128(norm, smem_had, sg_id, lane, qt + (size_t)b1024 * 1056);\n"
+                "    }"
+            ),
+        },
     ]
     for s in rms_specs:
         out.append(render_str(secs["rmsnorm"], s))
@@ -1157,6 +1183,34 @@ def gen_elementwise_norm() -> str:
                 "        if (ht) vstore8(convert_half8(norm), 0, ht + col);\n"
                 "        if (sign) norm *= convert_float8(vload8(0, sign + col));\n"
                 "        had128_sg16_q8_128(norm, lane, qt + (size_t)blk * 132);\n"
+                "    }"
+            ),
+        },
+        {
+            "KERNEL_NAME": "fused_add_rmsnorm_f16_had1024_q8",
+            "SG_SIZE": "16", "WG_VEC8_STEP": "1024", "REDUCE_FN": "reduce_wg_sum128",
+            "PARAMS": (
+                "    __global float * restrict x, int ldx,\n"
+                "    __global const float * restrict res, int ld_res,\n"
+                "    __global const float * restrict post_w,\n"
+                "    __global const float * restrict next_w,\n"
+                "    __global half * restrict ha, int ld_ha,\n"
+                "    __global uchar * restrict dst_qa, int qstride_bytes,\n"
+                "    __global const char * restrict sign,\n"
+                "    int n_tok, int E, float eps, float out_scale"
+            ),
+            "EPILOGUE": (
+                "    __local float smem_had[1024];\n"
+                "    const int n_blk = E >> 10;\n"
+                "    __global half *ht = ha ? (ha + (size_t)tok * ld_ha) : 0;\n"
+                "    __global uchar *qt = dst_qa + (size_t)tok * qstride_bytes;\n"
+                "    for (int b1024 = 0; b1024 < n_blk; b1024++) {\n"
+                "        if (b1024 > 0) barrier(CLK_LOCAL_MEM_FENCE);\n"
+                "        const int col = b1024 * 1024 + sg_id * 128 + lane * 8;\n"
+                "        float8 norm = vload8(0, xt + col) * inv_rms_x * vload8(0, next_w + col);\n"
+                "        if (ht) vstore8(convert_half8(norm), 0, ht + col);\n"
+                "        if (sign) norm *= convert_float8(vload8(0, sign + col));\n"
+                "        had1024_sg16_q8_128(norm, smem_had, sg_id, lane, qt + (size_t)b1024 * 1056);\n"
                 "    }"
             ),
         },

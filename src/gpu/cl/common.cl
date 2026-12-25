@@ -224,3 +224,44 @@ inline void had128_sg8_q8_128(float8 v0, float8 v1, int lane, __global uchar * r
     if (lane == 0) *(__global float *)dp = d;
 }
 
+/* Register-first subgroup-16 (8 subgroups x 16 lanes x 8 elems = 1024)
+ * Walsh-Hadamard 1024 + Q8_128 quantization helper.
+ * Requires local_size = 128 (8 subgroups of 16) and __local float smem[1024].
+ * Writes 8 contiguous block_q8_128 (8 * 132 = 1056 bytes) at dst_blk. */
+inline void had1024_sg16_q8_128(float8 v, __local float *smem, int sg_id, int lane,
+                                __global uchar * restrict dst_blk) {
+    /* Intra-lane FWHT: span = 1, 2, 4 */
+    float8 p1 = (float8)(v.s0 + v.s1, v.s0 - v.s1, v.s2 + v.s3, v.s2 - v.s3,
+                         v.s4 + v.s5, v.s4 - v.s5, v.s6 + v.s7, v.s6 - v.s7);
+    float8 p2 = (float8)(p1.s0 + p1.s2, p1.s1 + p1.s3, p1.s0 - p1.s2, p1.s1 - p1.s3,
+                         p1.s4 + p1.s6, p1.s5 + p1.s7, p1.s4 - p1.s6, p1.s5 - p1.s7);
+    v = (float8)(p2.s0 + p2.s4, p2.s1 + p2.s5, p2.s2 + p2.s6, p2.s3 + p2.s7,
+                 p2.s0 - p2.s4, p2.s1 - p2.s5, p2.s2 - p2.s6, p2.s3 - p2.s7);
+    /* Intra-subgroup FWHT: span = 8, 16, 32, 64 */
+    for (int mask = 1; mask <= 8; mask <<= 1) {
+        float8 partner = intel_sub_group_shuffle_xor(v, mask);
+        v = (lane & mask) ? (partner - v) : (v + partner);
+    }
+    /* Single SLM exchange for cross-chunk FWHT: span = 128, 256, 512 */
+    const int lane_off = lane * 8;
+    vstore8(v, 0, smem + sg_id * 128 + lane_off);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float8 acc = (float8)0.0f;
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {
+        int m = sg_id & c;
+        int parity = (m ^ (m >> 1) ^ (m >> 2)) & 1;
+        float8 xc = vload8(0, smem + c * 128 + lane_off);
+        acc += parity ? -xc : xc;
+    }
+    acc *= 0.03125f; /* rsqrt(1024.0f) = 1.0f / 32.0f */
+    float lmax = fmax(fmax(fmax(fabs(acc.s0), fabs(acc.s1)), fmax(fabs(acc.s2), fabs(acc.s3))),
+                      fmax(fmax(fabs(acc.s4), fabs(acc.s5)), fmax(fabs(acc.s6), fabs(acc.s7))));
+    float d = sub_group_reduce_max(lmax) / 127.0f;
+    float id = d != 0.0f ? (1.0f / d) : 0.0f;
+    char8 cq = convert_char8_rte(acc * id);
+    __global uchar *dp = dst_blk + (size_t)sg_id * 132;
+    vstore2(as_uint2(cq), lane, (__global uint *)(dp + 4));
+    if (lane == 0) *(__global float *)dp = d;
+}
+

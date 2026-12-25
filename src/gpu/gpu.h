@@ -139,16 +139,30 @@ int xellm_gpu_rmsnorm_f16_had128_q8(xellm_gpu *g, const float *x, int ldx,
                                   const float *w, void *ha, int ld_ha,
                                   block_q8 *dst_qa, int qstride, const int8_t *sign,
                                   int n_tok, int E, float eps);
+int xellm_gpu_rmsnorm_f16_had1024_q8(xellm_gpu *g, const float *x, int ldx,
+                                   const float *w, void *ha, int ld_ha,
+                                   block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                   int n_tok, int E, float eps);
 int xellm_gpu_fused_add_rmsnorm_scale_f16_had128_q8(xellm_gpu *g, float *x, int ldx,
                                                   const float *res, int ld_res,
                                                   const float *post_w, const float *next_w,
                                                   void *ha, int ld_ha,
                                                   block_q8 *dst_qa, int qstride, const int8_t *sign,
                                                   int n_tok, int E, float eps, float out_scale);
+int xellm_gpu_fused_add_rmsnorm_scale_f16_had1024_q8(xellm_gpu *g, float *x, int ldx,
+                                                   const float *res, int ld_res,
+                                                   const float *post_w, const float *next_w,
+                                                   void *ha, int ld_ha,
+                                                   block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                                   int n_tok, int E, float eps, float out_scale);
 int xellm_gpu_mm_ptq1_0_q8_gate_up_silu_had128_async(xellm_gpu *g, const qmat *gate, const qmat *up,
                                                    const block_q8 *qa, int qstride_in,
                                                    block_q8 *dst_qa, int qstride_out,
                                                    const int8_t *sign, int n_tok, int act_type);
+int xellm_gpu_mm_ptq1_0_q8_gate_up_silu_f16_async(xellm_gpu *g, const qmat *gate, const qmat *up,
+                                                const block_q8 *qa, int qstride_in,
+                                                void *dst_ha, int ld_out,
+                                                const int8_t *sign, int n_tok, int act_type);
 int xellm_gpu_silu_mul_f16(xellm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
                          void *dst, int ld_dst, int n_tok, int FF);
 int xellm_gpu_act_mul_f16(xellm_gpu *g, const float *gate, int ld_gate, const float *up, int ld_up,
@@ -246,6 +260,10 @@ int xellm_gpu_gdn_norm_gate_had128_q8(xellm_gpu *g, const float *o, int ld_o,
                                     const float *z, int ld_z, const float *nw,
                                     block_q8 *dst_qa, int qstride, const int8_t *sign,
                                     int n_tok, int H_v, int nk, int rep, float eps);
+int xellm_gpu_gdn_norm_gate_had1024_q8(xellm_gpu *g, const float *o, int ld_o,
+                                     const float *z, int ld_z, const float *nw,
+                                     block_q8 *dst_qa, int qstride, const int8_t *sign,
+                                     int n_tok, int H_v, int nk, int rep, float eps);
 
 /* Inkling2 / Inkling2-Loop GPU kernels (async in command list + barrier): */
 int xellm_gpu_copy_f32(xellm_gpu *g, float *dst, const float *src, size_t count);
