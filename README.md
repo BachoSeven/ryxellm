@@ -26,9 +26,9 @@ The same binary provides streaming terminal chat, workspace file tools with edit
 - **OpenAI-compatible server:** Serve chat and completion endpoints with streaming, reasoning output, vision inputs, and prompt-prefix caching. See [local server](#local-server).
 - **Memory and speculative decoding:** Reuse prompt prefixes from a persistent disk cache, reduce KV-cache memory with optional TurboQuant, or explore experimental conversation branches. Speculative decoding can use n-gram lookup and supported model-specific MTP or DSpark drafters. See [memory and caching](#memory-and-caching) and [speculative decoding](#speculative-decoding).
 - **Performance:** The following tok/s measurements were recorded on an Intel Core Ultra 7 255H with Arc 140T, comparing xellm with llama.cpp Vulkan and SYCL. Results depend on the model and workload; see the full [benchmarks](#benchmarks).
-    - **GPU prompt processing (1,024-token prompt):** xellm measures 119–2,462 tok/s across the tested models. It is about 1.6–8.8× llama.cpp Vulkan and faster than llama.cpp SYCL on all six tested models.
-    - **Standard token generation (CPU):** On LFM3-1.7B, xellm reaches 80.4 tok/s versus 33.2–40.1 for llama.cpp. On Qwen3.5-9B it reaches 18.3 versus 10.4–11.2, and on Gemma-4-12B it reaches 13.4 versus 6.4–7.1.
-    - **Speculative token generation:** With MTP, xellm reaches 23.5 tok/s on Qwen3.5-9B versus 17.9–19.2 for llama.cpp, and 18.6 on Gemma-4-12B versus 15.9–17.3. With DSpark, Inkling-2 Mini reaches 10.0 tok/s versus 6.0–8.4 for llama.cpp. Qwen3.5 and Gemma rates are over 1,024 generated tokens; Inkling rates are over 256.
+    - **GPU prompt processing (1,024-token prompt):** xellm measures 149–2,462 tok/s across the tested models. It is about 1.7–9.5× llama.cpp Vulkan and faster than llama.cpp SYCL on all six tested models.
+    - **Standard token generation (CPU):** On LFM3-1.7B, xellm reaches 80.4 tok/s versus 33.2–40.1 for llama.cpp. On Inkling-2 Mini it reaches 19.8 versus 6.2–9.3, on Qwen3.5-9B 18.3 versus 10.4–11.2, and on Gemma-4-12B 13.4 versus 6.4–7.1.
+    - **Speculative token generation:** With MTP, xellm reaches 23.5 tok/s on Qwen3.5-9B versus 17.9–19.2 for llama.cpp, 18.6 on Gemma-4-12B versus 15.9–17.3, 22.9 on Bonsai-2.5-27B, and 24.5 on Qwen4-35B-A3B. Qwen3.5, Gemma, and Bonsai rates are over 1,024 generated tokens; Qwen4 rates are over 256.
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Local server](#local-server) · [Memory and caching](#memory-and-caching) · [Speculative decoding](#speculative-decoding)
 
@@ -344,6 +344,22 @@ xellm chat <model> --kv-tq4
 ```
 
 TurboQuant is lossy and can change the answer. Try it when memory limits your context length. Processing a long prompt can take more time with compression enabled.
+
+<details>
+<summary><strong>Qwen4-35B-A3B long-context decode & KV memory savings (0 → 128K)</strong></summary>
+
+For a 256-dim head (`Qwen4-35B-A3B`, 10 QSA attention layers × 2 KV heads), `--kv-tq4` stores **130 bytes** instead of **512 bytes** (**3.94× smaller**, **74.6% KV RAM saved**) while staying slightly faster than FP16 KV across 0–128K context ([CSV](docs/bench/20261225_1358_qwen4_kv_tq4_depth.csv)):
+
+| Context | FP16 KV | TQ4 KV (`--kv-tq4`) | Memory saved | Decode (FP16 → TQ4) |
+|---:|---:|---:|---:|---:|
+| 32K | 640 MiB | 162.5 MiB | **477.5 MiB** | 23.6 → **24.1 tok/s** |
+| 64K | 1.25 GiB | 325 MiB | **955 MiB** | 23.2 → **23.7 tok/s** |
+| 128K | 2.50 GiB | 650 MiB | **1.87 GiB** | 21.7 → **22.9 tok/s** |
+| 1M | 20.00 GiB | 5.08 GiB | **14.92 GiB** | — |
+
+![Qwen4-35B-A3B long-context decode FP16 KV vs TQ4 KV](docs/bench/20261225_1358_qwen4_kv_tq4_depth.png)
+
+</details>
 
 ### Experimental conversation branching
 
