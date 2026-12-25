@@ -429,13 +429,8 @@ static int slash_image(chat_repl_ctx *ctx, const char *arg, const char *raw_line
             show_preview = ctx->tty;
     }
     if (ctx->tty && *ibuf) {
-        chat_emit_notice(ctx->state, ibuf, 0, 1);
-        if (show_preview) {
-            int img_rows = xellm_terminal_image(stderr, preview.rgb, preview.width,
-                                              preview.height, preview.width * 3, 10, 1);
-            for (int r = 0; r < img_rows; r++) line_tracker_push(&ctx->state->renderer.lines, 1);
-        }
-        ctx->state->renderer.conv_lines = line_tracker_phys_rows(&ctx->state->renderer.lines, ctx->term_cols);
+        if (show_preview) chat_emit_image_notice(ctx->state, ibuf, &preview);
+        else chat_emit_notice(ctx->state, ibuf, 0, 1);
     }
     xellm_image_free(&preview);
     return 1;

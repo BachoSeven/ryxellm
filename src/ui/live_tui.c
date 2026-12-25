@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "chat_int.h"
+#include "terminal_image.h"
 #include "model_spec.h"
 #include "vendor/stb_ds.h"
 #include <ctype.h>
@@ -25,7 +26,10 @@ static void chat_block_free(chat_block *b) {
         free(b->u.text.text);
         free(b->u.text.src);
         break;
-    case BLK_NOTICE: free(b->u.notice.text); break;
+    case BLK_NOTICE:
+        free(b->u.notice.text);
+        free(b->u.notice.img_rgb);
+        break;
     case BLK_STATS:  break;
     case BLK_DIFF:   tools_vfs_diff_items_free(b->u.diff.items, b->u.diff.n_items); break;
     }
@@ -745,6 +749,35 @@ void chat_emit_notice(chat_state *cs, const char *msg, int dim, int record_in_lo
     }
 }
 
+void chat_emit_image_notice(chat_state *cs, const char *msg, const xellm_image *preview) {
+    if (!cs || !msg) return;
+    chat_block *b = chat_log_alloc_block(&cs->log, BLK_NOTICE);
+    if (b) {
+        b->u.notice.text = strdup(msg);
+        b->u.notice.dim = 0;
+        if (preview && preview->rgb && preview->width > 0 && preview->height > 0) {
+            size_t nb = (size_t)preview->width * (size_t)preview->height * 3u;
+            b->u.notice.img_rgb = malloc(nb);
+            if (b->u.notice.img_rgb) {
+                memcpy(b->u.notice.img_rgb, preview->rgb, nb);
+                b->u.notice.img_w = preview->width;
+                b->u.notice.img_h = preview->height;
+            }
+        }
+    }
+    if (cs->renderer.tty) {
+        fprintf(stderr, "%s\n", msg);
+        line_tracker_add_text(&cs->renderer.lines, msg, 0, cs->renderer.cols);
+        if (preview && preview->rgb && preview->width > 0 && preview->height > 0) {
+            int max_rows = (cs->renderer.mode == DISPLAY_MODE_COMPACT) ? 5 : 10;
+            int img_rows = xellm_terminal_image(stderr, preview->rgb, preview->width,
+                                                preview->height, preview->width * 3, max_rows, 1);
+            for (int r = 0; r < img_rows; r++) line_tracker_push(&cs->renderer.lines, 1);
+        }
+        cs->renderer.conv_lines = line_tracker_phys_rows(&cs->renderer.lines, cs->renderer.cols);
+    }
+}
+
 chat_block *chat_log_active_tool(chat_log *log) {
     if (!log || log->n_blocks <= 0) return NULL;
     chat_block *tail = &log->blocks[log->n_blocks - 1];
@@ -863,6 +896,12 @@ void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
                 else if (b->u.notice.dim) fprintf(stdout, "\033[2m%s\033[0m\n", b->u.notice.text);
                 else fprintf(stdout, "%s\n", b->u.notice.text);
                 line_tracker_add_text(&r->lines, b->u.notice.text, 0, cols);
+            }
+            if (b->u.notice.img_rgb && b->u.notice.img_w > 0 && b->u.notice.img_h > 0) {
+                int max_rows = (r->mode == DISPLAY_MODE_COMPACT) ? 5 : 10;
+                int img_rows = xellm_terminal_image(stdout, b->u.notice.img_rgb, b->u.notice.img_w,
+                                                    b->u.notice.img_h, b->u.notice.img_w * 3, max_rows, 1);
+                for (int ir = 0; ir < img_rows; ir++) line_tracker_push(&r->lines, 1);
             }
             break;
         case BLK_STATS: {

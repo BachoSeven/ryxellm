@@ -34,7 +34,7 @@ typedef struct {
         struct { char *text; uint8_t *src; int len, cap; double duration; } think;
         struct { tool_call tc; char *resp; int in_flight; tool_renderer tr; } tool;
         struct { char *text; uint8_t *src; int len, cap; } text;
-        struct { char *text; int dim; } notice;
+        struct { char *text; int dim; uint8_t *img_rgb; int img_w, img_h; } notice;
         struct {
             int pp_toks; double pp_speed; int gen_toks; double tg_speed;
             int spec_draft, spec_accept, mtp_draft, mtp_accept, ctx_pos, max_ctx;
@@ -269,6 +269,7 @@ void chat_print_startup_card(const xellm_model *m, const xellm_engine *e, const 
                              const char *model_path, int ctx, float temp, float topp,
                              int topk, float repeat_penalty, int cols);
 void chat_emit_notice(chat_state *cs, const char *msg, int dim, int record_in_log);
+void chat_emit_image_notice(chat_state *cs, const char *msg, const xellm_image *preview);
 void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui);
 int  chat_check_auto_theme(chat_state *cs);
 void ui_handle_event(chat_ui_turn_state *ui, const chat_event_node *ev);
