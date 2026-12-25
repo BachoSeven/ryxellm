@@ -110,7 +110,7 @@ Chat shows a RAM vs. disk-mmap weight breakdown on load, streams Markdown, suppo
 
 <video src="docs/demo_chat.mp4" controls muted playsinline width="100%"></video>
 
-*Procedurally rendered from a real `1.0×` PTY session (`tools/record_tui.py` + `tools/render_cast.py`) for reproducibility, backed by real `Qwen3.5-9B` (`Q4_0`) with vision, `--spec` (MTP + n-gram), and workspace tools.*
+*Procedurally rendered from a real `1.0×` PTY session (`tools/record_tui.py` + `tools/render_cast.py`) for reproducibility, backed by real `Qwen4-35B-A3B` (`UD-IQ4_XS`) with vision, `--spec` (MTP + n-gram), and workspace tools.*
 
 ### Workspace tools
 
