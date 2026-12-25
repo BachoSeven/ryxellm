@@ -207,7 +207,7 @@ static int run_model_command(const cli_command *cmd, const xellm_cli_opts *o) {
     int is_chat = cmd->mask == CMD_CHAT;
     int is_ocr = cmd->mask == CMD_OCR;
     chat_load_bar lb;
-    const int chat_tty = is_chat && !o->raw && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    const int chat_tty = is_chat && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
     chat_load_bar_init(&lb, o->model_path, is_ocr ? stderr : stdout,
                        is_ocr ? "xellm ocr" : "xellm chat",
                        chat_tty || (is_ocr && ocr_terminal(STDERR_FILENO, o)));

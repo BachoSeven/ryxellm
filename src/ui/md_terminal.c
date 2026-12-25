@@ -145,10 +145,6 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     double speed = (cur > 0 && measured_tps > 0.0) ? measured_tps : eff_tps;
 
     int bar_cur = cur;
-    if (bar_cur == 0 && dt > 0.0 && eff_tps > 0.0 && total > 1) {
-        bar_cur = (int)(dt * eff_tps);
-        if (bar_cur >= total) bar_cur = total - 1;
-    }
 
     char time_part[64] = { 0 };
     if (eff_tps > 0.0 && total > 0) {
