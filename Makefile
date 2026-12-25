@@ -36,6 +36,14 @@ else
 CLI_SRC := $(filter-out src/cli/cmd_download.c src/cli/download_picker.c src/ui/download_ui.c,$(CLI_SRC))
 endif
 OBJ       = $(SRC:src/%.c=build/%.o)
+CORE_OBJ  = $(filter build/core/%,$(OBJ))
+GPU_OBJ   = $(filter build/gpu/%,$(OBJ))
+MODELS_OBJ = $(filter build/models/%,$(OBJ))
+VISION_OBJ = $(filter build/vision/%,$(OBJ))
+AGENT_OBJ = $(filter build/agent/%,$(OBJ))
+SERVE_OBJ = $(filter build/serve/%,$(OBJ))
+UI_OBJ    = $(filter build/ui/%,$(OBJ))
+ENGINE_OBJ = $(CORE_OBJ) $(GPU_OBJ) $(MODELS_OBJ)
 SYNTH_OBJ = build/core/synth.o
 CLI_OBJ   = $(CLI_SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_pool tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_kv_cache tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
@@ -117,7 +125,6 @@ $(CLI_CONFIG_OBJ): private EXTRA_FLAGS = -DXELLM_VERSION='"$(VERSION)"' -DXELLM_
 build/core/kv_cache.o $(COV_DIR)/core/kv_cache.o: $(KV_HASH_DEPS)
 build/core/kv_cache.o $(COV_DIR)/core/kv_cache.o: private EXTRA_FLAGS = -DXELLM_KV_CODE_HASH=0x$(KV_CODE_HASH)ULL
 build/gpu/%.o $(COV_DIR)/gpu/%.o: private EXTRA_FLAGS = $(GPU_FLAGS) -Ibuild
-GPU_OBJ = $(filter build/gpu/%,$(OBJ))
 $(GPU_OBJ) $(GPU_OBJ:build/%=$(COV_DIR)/%): build/gpu.config $(GPU_DEPS)
 
 build/%.o: src/%.c build/compiler.config
@@ -154,15 +161,38 @@ tools/sycl_diverge: tools/sycl_diverge.c $(OBJ)
 	  for _d in "$${_dirs[@]}"; do [ -d "$$_d" ] && RFLAGS="$$RFLAGS -Wl,-rpath,$$_d -L$$_d"; done; \
 	  exec $(CC) $(CFLAGS) -o $@ build/sycl_diverge_bundle.o $(LDLIBS) -L"$(SYCL_BIN)" $$RFLAGS -Wl,--allow-shlib-undefined -lllama -lggml -lggml-base'
 
-tests/%: tests/%.c tests/check.h $(OBJ) $(SYNTH_OBJ)
-	$(CC) $(CFLAGS) -MMD -MP -MF build/$(@F).d -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
+# Per-test subsystem object lists so editing e.g. src/ui/ or src/agent/ only relinks & reruns affected tests
+tests/test_pool: build/core/pool.o
+tests/test_layout tests/test_quant tests/test_gguf tests/test_tok tests/test_engine \
+tests/test_kv_cache tests/test_reference tests/test_spec tests/test_qwen4: $(ENGINE_OBJ) $(SYNTH_OBJ)
+tests/test_vision: $(ENGINE_OBJ) $(VISION_OBJ) $(SYNTH_OBJ)
+tests/test_tools tests/test_memtree: $(ENGINE_OBJ) $(AGENT_OBJ) $(SYNTH_OBJ)
+tests/test_streamer: $(ENGINE_OBJ) $(AGENT_OBJ) $(UI_OBJ) $(SYNTH_OBJ)
+tests/test_serve: $(ENGINE_OBJ) $(VISION_OBJ) $(AGENT_OBJ) $(SERVE_OBJ) $(SYNTH_OBJ)
+
+tests/%: tests/%.c tests/check.h
+	$(CC) $(CFLAGS) -MMD -MP -MF build/$(@F).d -o $@ $< $(filter %.o,$^) $(LDLIBS)
 
 bench/%: bench/%.c $(OBJ) $(SYNTH_OBJ)
 	$(CC) $(CFLAGS) -MMD -MP -MF build/$(@F).d -o $@ $< $(OBJ) $(SYNTH_OBJ) $(LDLIBS)
 
-check: all $(TESTS)
-	@set -e; for t in $(TESTS); do ./$$t; done
+TEST_STAMPS = $(patsubst tests/%,build/test-stamps/%.passed,$(TESTS)) build/test-stamps/test_review_chat.passed
+
+build/test-stamps/%.passed: tests/%
+	@mkdir -p build/test-stamps
+	@./$<
+	@touch $@
+
+build/test-stamps/test_review_chat.passed: tests/test_review_chat.py tools/review_chat.py
+	@mkdir -p build/test-stamps
 	@python3 -m unittest tests/test_review_chat.py
+	@touch $@
+
+check: all $(TEST_STAMPS)
+
+check-all:
+	@rm -rf build/test-stamps
+	@$(MAKE) check
 
 # Same tests under ASan+UBSan (slower; uses the tiny synthetic model)
 check-asan: $(GEN_GPU_STUBS)
@@ -206,4 +236,4 @@ check-cov: bin/xellm-cov
 		$(CC) $(COV_CFLAGS) -o $(COV_DIR)/tests/$$t tests/$$t.c $(COV_OBJ) $(LDLIBS); \
 		./$(COV_DIR)/tests/$$t; done
 
-.PHONY: all check check-asan bench clean coverage-bin coverage-reset check-cov
+.PHONY: all check check-all check-asan bench clean coverage-bin coverage-reset check-cov
