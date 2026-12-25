@@ -86,16 +86,18 @@ static double gib(uint64_t bytes) {
 
 static void source_label(const hf_model_entry *model, char *detail, size_t size) {
     int owner = (int)(strchr(model->repo, '/') - model->repo);
-    const char *feature = "";
-    if (model->n_extras) {
-        const char *flag = model->extras[0].flag;
-        if (!strcmp(flag, "vision")) feature = " · Vision";
-        else if (!strcmp(flag, "mtp")) feature = " · MTP";
-        else if (!strcmp(flag, "dspark")) feature = " · DSpark";
+    int has_vision = 0, has_mtp = 0, has_dspark = 0;
+    for (int i = 0; i < model->n_extras; i++) {
+        const char *flag = model->extras[i].flag;
+        if (!strcmp(flag, "vision")) has_vision = 1;
+        else if (!strcmp(flag, "mtp")) has_mtp = 1;
+        else if (!strcmp(flag, "dspark")) has_dspark = 1;
     }
-    if (strstr(model->name, "MTP") || strstr(model->variants[0].name, "-mtp"))
-        feature = " · MTP included";
-    snprintf(detail, size, "%.*s%s", owner, model->repo, feature);
+    int mtp_included = strstr(model->name, "MTP") || strstr(model->variants[0].name, "-mtp");
+    snprintf(detail, size, "%.*s%s%s%s", owner, model->repo,
+             has_vision ? " · Vision" : "",
+             mtp_included ? " · MTP included" : has_mtp ? " · MTP" : "",
+             has_dspark ? " · DSpark" : "");
 }
 
 static void catalog_free(picker_catalog *catalog) {

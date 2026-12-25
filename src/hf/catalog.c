@@ -90,6 +90,9 @@ static const hf_file_spec gemma_ud_q4_k_xl[] = {
 static const hf_variant gemma_variants[] = {
     VARIANT("UD-Q4_K_XL", gemma_ud_q4_k_xl),};
 static const hf_extra gemma_extras[] = {
+    {"Vision projector", "vision", 0,
+     {"mmproj-BF16.gguf", UINT64_C(175115840),
+      "dcb8103adad042b1bf99df767aaf34eb37c5a73a4a2f0417e4d7ba557e91664f"}},
     {"MTP drafter", "mtp", 0,
      {"mtp-gemma-4-12B-it.gguf", UINT64_C(253708800),
       "fcb35dea42c71333db904cee11baac525c9ef872818ee3753f6cb156f3c6f4f6"}},
@@ -167,8 +170,8 @@ static const hf_variant qwen35_variants[] = {
     DISABLED("UD-Q8_K_XL"),};
 static const hf_extra qwen35_extras[] = {
     {"Vision projector", "vision", 0,
-     {"mmproj-F16.gguf", UINT64_C(918165984),
-      "5a40d1f771686432172a4981018a0d30d03a5aaf5793a5badd5416573362a232"}},
+     {"mmproj-BF16.gguf", UINT64_C(921704928),
+      "73c90471c349fec797f3969b59249259318ee3fa855a684da7ef35a46f063a9e"}},
 };
 
 static const hf_file_spec inkling_ggml_iq4_nl[] = {
@@ -188,6 +191,11 @@ static const hf_variant inkling_ggml_variants[] = {
     DISABLED("BF16"),
     VARIANT("NVFP4", inkling_ggml_nvfp4),
     VARIANT("Q8_0", inkling_ggml_q8_0),};
+static const hf_extra inkling_ggml_extras[] = {
+    {"Vision projector", "vision", 0,
+     {"mmproj-Inkling-2-Mini-Q8_0.gguf", UINT64_C(345910944),
+      "233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb"}},
+};
 
 static const hf_file_spec ocr_q8_0[] = {
     {"LightOnOCR-3-4B.Q8_0.gguf", UINT64_C(4482403264),
@@ -332,6 +340,11 @@ static const hf_variant qwen4_variants[] = {
     VARIANT("UD-Q6_K", qwen4_ud_q6_k),
     VARIANT("UD-Q6_K_XL", qwen4_ud_q6_k_xl),
     VARIANT("UD-Q8_K_XL", qwen4_ud_q8_k_xl),};
+static const hf_extra qwen4_extras[] = {
+    {"Vision projector", "vision", 0,
+     {"mmproj-BF16.gguf", UINT64_C(902822144),
+      "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"}},
+};
 
 static const hf_file_spec bonsai_ptq1_0_mtp[] = {
     {"Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf", UINT64_C(6232818944),
@@ -364,13 +377,13 @@ const hf_model_entry hf_catalog[] = {
      qwen35_variants, COUNT(qwen35_variants), qwen35_extras, COUNT(qwen35_extras)},
     {"Inkling 2 Mini", "ggml-org/Inkling-2-Mini-GGUF",
      "0bdc580634ceac4c4d921f452777bf44228de9af",
-     inkling_ggml_variants, COUNT(inkling_ggml_variants), NULL, 0},
+     inkling_ggml_variants, COUNT(inkling_ggml_variants), inkling_ggml_extras, COUNT(inkling_ggml_extras)},
     {"LightOnOCR 3 4B", "prithivMLmods/LightOnOCR-3-4B-GGUF",
      "8a5f9c3f8687860e052bf30efa043e33ea1ebcb7",
      ocr_variants, COUNT(ocr_variants), ocr_extras, COUNT(ocr_extras)},
     {"Qwen4 35B A3B", "unsloth/Qwen4-35B-A3B-GGUF",
      "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
-     qwen4_variants, COUNT(qwen4_variants), NULL, 0},
+     qwen4_variants, COUNT(qwen4_variants), qwen4_extras, COUNT(qwen4_extras)},
     {"Ternary Bonsai 2.5 27B", "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
      "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
      bonsai_variants, COUNT(bonsai_variants), NULL, 0},
