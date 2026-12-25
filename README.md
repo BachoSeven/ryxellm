@@ -1,16 +1,16 @@
 > [!NOTE]
 > <img src="docs/logo.svg" alt="Xellm" width="360" align="right">
-> I started this project as a personal experiment, I was inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) and wanted to see if I could use it as a base for a custom inference engine specialized for LiquidAI's LFM3 on my Intel Core Ultra 7 255H laptop with an iGPU (Arc 140T). I wanted to see how far I could push this custom C and Intel Level Zero engine, and how well coding models could build an iGPU inference engine from the ground up. This was a reasonable success as we now get from the ~40 tokens/sec of llama.cpp to ~75 tokens/sec on LFM3-1.7B.
+> I started this project as a personal experiment, I was inspired by [Xenolith](https://github.com/simoneiacomino/xenolith) and wanted to see if I could use it as a base for a custom inference engine specialized for LiquidAI's LFM3 on my Intel Core Ultra 7 255H laptop with an iGPU (Arc 140T). I wanted to see how far I could push this custom C and Intel Level Zero engine, and how far I could push it on my iGPU. This was a reasonable success as we now get from the ~33–40 tokens/sec of llama.cpp to ~80 tokens/sec on LFM3-1.7B, I also wanted to start from a decent small model to iterate faster.
 >
-> The project has diverged from _Xenolith_ very early on and has now grew beyond LFM3, so I renamed it from `lfmolith` to `xellm`[^name]. By the way I've been working on this project since late October 2026 (so this isn't a weekend hack) and I've continued to polish and improve it since then. Now this supports a variety of models and quantizations and a nice and small integrated harness to test out models.
+> The project has diverged from _Xenolith_ very early on and has now grew beyond LFM3, recently I renamed it from `lfmolith` to `xellm`[^name]. By the way I've been working on this since late October 2026 (so this isn't a weekend hack) and I've continued to polish and improve it since then. Now this supports a variety of models, quantizations and has a nice small integrated harness to safely test out models.
 >
-> This will mostly be a personal project and testbed for various ideas I have, but I welcome contributions and feedback. If you want to contribute, please open an issue or discussion first so we can discuss the changes before you send a PR.
+> This will mostly be a personal project and testbed for various ideas I want to try, but I welcome contributions and feedback. If you want to contribute, please open an issue or discussion first so we can discuss the changes before you send a PR.
 
-[^name]: Random lore: the old name `lfmolith` was inspired by `xenolith`, but I wanted a more general name not tied to a specific model. `xellm` was the nicest short name I could come up with (as this project will target running models on intel chips). I also appreciated this name as it is also similar enough to the [`xilem`](https://github.com/linebender/xilem) project I really liked a while back (even if sadly xellm isn't written in Rust)
+[^name]: This is just random lore, the old name of this project was `lfmolith`, inspired by `xenolith`. I recently changed it to `xellm` to accomodate for the support for more models. This was just the nicest short name I could come up with (as this project will target running models on intel chips). I also like this name as this sounds similar enough to [`xilem`](https://github.com/linebender/xilem), another random project I really liked from a while back (even if sadly _xellm_ isn't written in Rust but I wanted to keep this minimal and all intel libs are C anyway)
 
 **xellm** is a standalone C inference engine for Intel Arc integrated GPUs and modern x86-64 Linux laptops. It runs quantized GGUF models directly, using the CPU for token generation and optionally the GPU for prompt processing and image encoding.
 
-It is built and tuned specifically for my **Intel Core Ultra 7 255H (Arrow Lake-H) + Arc 140T iGPU** laptop (`AVX2`/`AVX-VNNI` CPU + Intel Level Zero XMX GPU). It should also run decently on other x86-64 Linux machines:
+It is built and tuned specifically for my **Intel Core Ultra 7 255H (Arrow Lake-H) + Arc 140T iGPU** laptop (`AVX2`/`AVX-VNNI` CPU + Intel Level Zero XMX GPU) but it should also run decently on other x86-64 Linux machines:
 
 - **Intel Core Ultra laptops & Arc GPUs** (Meteor Lake, Arrow Lake, Lunar Lake, and discrete Arc) via Level Zero OpenCL kernels; optional native `ngen` kernels are currently enabled for Arc 140T.
 
@@ -26,9 +26,9 @@ The same binary provides streaming terminal chat, workspace file tools with edit
 - **OpenAI-compatible server:** Serve chat and completion endpoints with streaming, reasoning output, vision inputs, and prompt-prefix caching. See [local server](#local-server).
 - **Memory and speculative decoding:** Reuse prompt prefixes from a persistent disk cache, reduce KV-cache memory with optional TurboQuant, or explore experimental conversation branches. Speculative decoding can use n-gram lookup and supported model-specific MTP or DSpark drafters. See [memory and caching](#memory-and-caching) and [speculative decoding](#speculative-decoding).
 - **Performance:** The following tok/s measurements were recorded on an Intel Core Ultra 7 255H with Arc 140T, comparing xellm with llama.cpp Vulkan and SYCL. Results depend on the model and workload; see the full [benchmarks](#benchmarks).
-    - **GPU prompt processing (1,024-token prompt):** xellm measures 149–2,462 tok/s across the tested models. It is about 1.7–9.5× llama.cpp Vulkan and faster than llama.cpp SYCL on all six tested models.
-    - **Standard token generation (CPU):** On LFM3-1.7B, xellm reaches 80.4 tok/s versus 33.2–40.1 for llama.cpp. On Inkling-2 Mini it reaches 19.8 versus 6.2–9.3, on Qwen3.5-9B 18.3 versus 10.4–11.2, and on Gemma-4-12B 13.4 versus 6.4–7.1.
-    - **Speculative token generation:** With MTP, xellm reaches 23.5 tok/s on Qwen3.5-9B versus 17.9–19.2 for llama.cpp, 18.6 on Gemma-4-12B versus 15.9–17.3, 22.9 on Bonsai-2.5-27B, and 24.5 on Qwen4-35B-A3B. Qwen3.5, Gemma, and Bonsai rates are over 1,024 generated tokens; Qwen4 rates are over 256.
+  - **GPU prompt processing (1,024-token prompt):** xellm measures 149–2,462 tok/s across the tested models. It is about 1.7–9.5× llama.cpp Vulkan and faster than llama.cpp SYCL on all six tested models.
+  - **Standard token generation (CPU):** On LFM3-1.7B, xellm reaches 80.4 tok/s versus 33.2–40.1 for llama.cpp. On Inkling-2 Mini it reaches 19.8 versus 6.2–9.3, on Qwen3.5-9B 18.3 versus 10.4–11.2, and on Gemma-4-12B 13.4 versus 6.4–7.1.
+  - **Speculative token generation:** With MTP, xellm reaches 23.5 tok/s on Qwen3.5-9B versus 17.9–19.2 for llama.cpp, 18.6 on Gemma-4-12B versus 15.9–17.3, 22.9 on Bonsai-2.5-27B, and 24.5 on Qwen4-35B-A3B. Qwen3.5, Gemma, and Bonsai rates are over 1,024 generated tokens; Qwen4 rates are over 256.
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Local server](#local-server) · [Memory and caching](#memory-and-caching) · [Speculative decoding](#speculative-decoding)
 
@@ -141,14 +141,14 @@ uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir 
 
 Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics (`xellm` TG at `33f4b57`, `xellm` PP from the latest `ngen`/`q4-pp` sweep, vs `llama.cpp` `15dd330d` Vulkan and SYCL). **Standard** decodes one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once. Each speed links to its recorded CSV.
 
-| Model                                       | Output tokens |                                         PP1024 (tok/s) |                                                Standard TG (tok/s) |                                                        With speculation (tok/s) |
-| ------------------------------------------- | ------------: | -----------------------------------------------------: | -----------------------------------------------------------------: | ------------------------------------------------------------------------------: |
-| unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS       |           256 |   [409.22](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) |       [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
-| prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PTQ1_0 |         1,024 |  [242.11](docs/bench/20261225_1306_pp_xellm_bfe38ca.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| ggml-org/Inkling-2-Mini-GGUF:IQ4_NL         |           256 |  [148.87](docs/bench/20261225_1306_pp_xellm_bfe38ca.csv) |  [19.84](docs/bench/20261225_1306_tg256_summary_xellm_bfe38ca.csv) |                                                                               — |
-| LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0           |         1,024 | [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |                                                                               — |
-| unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL |         1,024 |   [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| unsloth/Qwen3.5-9B-MTP-GGUF:Q4_0           |         1,024 |   [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| Model                                       | Output tokens |                                          PP1024 (tok/s) |                                                Standard TG (tok/s) |                                                   With speculation (tok/s) |
+| ------------------------------------------- | ------------: | ------------------------------------------------------: | -----------------------------------------------------------------: | -------------------------------------------------------------------------: |
+| unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS        |           256 |    [409.22](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) |  [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
+| prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PTQ1_0 |         1,024 | [242.11](docs/bench/20261225_1306_pp_xellm_bfe38ca.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| ggml-org/Inkling-2-Mini-GGUF:IQ4_NL         |           256 | [148.87](docs/bench/20261225_1306_pp_xellm_bfe38ca.csv) |  [19.84](docs/bench/20261225_1306_tg256_summary_xellm_bfe38ca.csv) |                                                                          — |
+| LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0            |         1,024 |  [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |                                                                          — |
+| unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL  |         1,024 |    [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
+| unsloth/Qwen3.5-9B-MTP-GGUF:Q4_0            |         1,024 |    [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
 
 MTP sped up Qwen3.5, Gemma-4, Bonsai-2.5, and Qwen4, while Inkling-2 Mini was faster with standard decoding than DSpark.
 
@@ -161,38 +161,39 @@ The numerical version of the plots below. `xellm` PP is from [this CSV](docs/ben
 
 **Prompt processing at 1,024 tokens** (tok/s, median of three reps[^bonsai]):
 
-| Model          | Weights        |              xellm | llama.cpp Vulkan | llama.cpp SYCL |
-| -------------- | -------------- | -----------------: | ---------------: | -------------: |
-| Qwen4-35B-A3B  | UD-IQ4_XS      |             409.22 |            46.49 |         360.31 |
-| Bonsai-2.5-27B | PTQ1_0         |             242.11 |            25.52 |         113.69 |
-| Inkling-2 Mini | IQ4_NL         |             148.87 |            71.78 |          88.72 |
-| LFM3-1.7B      | QAD-Q4_0       |           2,461.77 |         1,232.63 |       1,966.17 |
-| Gemma-4-12B    | QAT UD-Q4_K_XL |             336.08 |           173.22 |         319.96 |
-| Qwen3.5-9B     | Q4_0           |             511.28 |           320.21 |         484.65 |
+| Model          | Weights        |    xellm | llama.cpp Vulkan | llama.cpp SYCL |
+| -------------- | -------------- | -------: | ---------------: | -------------: |
+| Qwen4-35B-A3B  | UD-IQ4_XS      |   409.22 |            46.49 |         360.31 |
+| Bonsai-2.5-27B | PTQ1_0         |   242.11 |            25.52 |         113.69 |
+| Inkling-2 Mini | IQ4_NL         |   148.87 |            71.78 |          88.72 |
+| LFM3-1.7B      | QAD-Q4_0       | 2,461.77 |         1,232.63 |       1,966.17 |
+| Gemma-4-12B    | QAT UD-Q4_K_XL |   336.08 |           173.22 |         319.96 |
+| Qwen3.5-9B     | Q4_0           |   511.28 |           320.21 |         484.65 |
 
 **Standard token generation** (tok/s over the full generation target):
 
-| Model          |              xellm | llama.cpp Vulkan | llama.cpp SYCL |
-| -------------- | -----------------: | ---------------: | -------------: |
-| Qwen4-35B-A3B  |              23.59 |            10.90 |          12.53 |
-| Bonsai-2.5-27B |              12.43 |                — |              — |
-| Inkling-2 Mini |              19.84 |             9.30 |           6.18 |
-| LFM3-1.7B      |              80.40 |            33.16 |          40.12 |
-| Gemma-4-12B    |              13.43 |             7.13 |           6.36 |
-| Qwen3.5-9B     |              18.29 |            10.37 |          11.22 |
+| Model          | xellm | llama.cpp Vulkan | llama.cpp SYCL |
+| -------------- | ----: | ---------------: | -------------: |
+| Qwen4-35B-A3B  | 23.59 |            10.90 |          12.53 |
+| Bonsai-2.5-27B | 12.43 |                — |              — |
+| Inkling-2 Mini | 19.84 |             9.30 |           6.18 |
+| LFM3-1.7B      | 80.40 |            33.16 |          40.12 |
+| Gemma-4-12B    | 13.43 |             7.13 |           6.36 |
+| Qwen3.5-9B     | 18.29 |            10.37 |          11.22 |
 
 **Speculative token generation** (tok/s; method in the last column):
 
-| Model          |              xellm | llama.cpp Vulkan | llama.cpp SYCL | Method  |
-| -------------- | -----------------: | ---------------: | -------------: | ------- |
-| Qwen4-35B-A3B  |              24.48 |                — |              — | MTP     |
-| Bonsai-2.5-27B |    22.89[^nextn]   |                — |              — | NextN   |
-| Inkling-2 Mini |              10.03 |             8.39 |           6.02 | DSpark  |
-| LFM3-1.7B      |                  — |                — |              — | —       |
-| Gemma-4-12B    |              18.60 |            17.25 |          15.87 | MTP     |
-| Qwen3.5-9B     |              23.54 |            17.92 |          19.15 | MTP     |
+| Model          |         xellm | llama.cpp Vulkan | llama.cpp SYCL | Method |
+| -------------- | ------------: | ---------------: | -------------: | ------ |
+| Qwen4-35B-A3B  |         24.48 |                — |              — | MTP    |
+| Bonsai-2.5-27B | 22.89[^nextn] |                — |              — | NextN  |
+| Inkling-2 Mini |         10.03 |             8.39 |           6.02 | DSpark |
+| LFM3-1.7B      |             — |                — |              — | —      |
+| Gemma-4-12B    |         18.60 |            17.25 |          15.87 | MTP    |
+| Qwen3.5-9B     |         23.54 |            17.92 |          19.15 | MTP    |
 
 [^bonsai]: Bonsai-2.5-27B llama.cpp numbers were recorded on the Prism llama.cpp fork (commit `0d29824ee`) rather than `15dd330d`, since it needs that fork.
+
 [^nextn]: Bonsai-2.5-27B uses the model's embedded NextN heads; xellm exposes this as its MTP path.
 
 </details>
@@ -350,12 +351,12 @@ TurboQuant is lossy and can change the answer. Try it when memory limits your co
 
 For a 256-dim head (`Qwen4-35B-A3B`, 10 QSA attention layers × 2 KV heads), `--kv-tq4` stores **130 bytes** instead of **512 bytes** (**3.94× smaller**, **74.6% KV RAM saved**) while staying slightly faster than FP16 KV across 0–128K context ([CSV](docs/bench/20261225_1358_qwen4_kv_tq4_depth.csv)):
 
-| Context | FP16 KV | TQ4 KV (`--kv-tq4`) | Memory saved | Decode (FP16 → TQ4) |
-|---:|---:|---:|---:|---:|
-| 32K | 640 MiB | 162.5 MiB | **477.5 MiB** | 23.6 → **24.1 tok/s** |
-| 64K | 1.25 GiB | 325 MiB | **955 MiB** | 23.2 → **23.7 tok/s** |
-| 128K | 2.50 GiB | 650 MiB | **1.87 GiB** | 21.7 → **22.9 tok/s** |
-| 1M | 20.00 GiB | 5.08 GiB | **14.92 GiB** | — |
+| Context |   FP16 KV | TQ4 KV (`--kv-tq4`) |  Memory saved |   Decode (FP16 → TQ4) |
+| ------: | --------: | ------------------: | ------------: | --------------------: |
+|     32K |   640 MiB |           162.5 MiB | **477.5 MiB** | 23.6 → **24.1 tok/s** |
+|     64K |  1.25 GiB |             325 MiB |   **955 MiB** | 23.2 → **23.7 tok/s** |
+|    128K |  2.50 GiB |             650 MiB |  **1.87 GiB** | 21.7 → **22.9 tok/s** |
+|      1M | 20.00 GiB |            5.08 GiB | **14.92 GiB** |                     — |
 
 ![Qwen4-35B-A3B long-context decode FP16 KV vs TQ4 KV](docs/bench/20261225_1358_qwen4_kv_tq4_depth.png)
 
@@ -426,9 +427,9 @@ Inspect a model with `xellm info <model>`. Run `xellm <command> --help` for comm
 
 ## Contributing
 
-Please open an Issue or start a Discussion before sending a pull request, and keep PRs short and focused. I prefer handling larger features and architectural changes directly, so discussing the approach first saves everyone time.
+This is mostly a personal project and testbed for ideas I want to try, so I welcome feedback and small, focused PRs. Please open an Issue or start a Discussion first so we can talk through the change before sending a PR — I prefer handling larger features and architectural changes myself.
 
-Feel free to fork and experiment with the project! Just don't expect long-term stability: this is an experimental playground, and I have plenty of strange ideas left to try.
+Feel free to fork and experiment with it as well, just don't expect long-term stability.
 
 ## License
 
