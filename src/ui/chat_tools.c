@@ -160,7 +160,8 @@ static int chat_apply_tool_rewind(chat_turn_worker_args *w, const chat_tool_rewi
     int rc = 0;
     if (prefix.len > 0) {
         const char *text = prefix.data;
-        rc = chat_prefill_texts(w, &text, 1, w->deferred_user_prompt ? NULL : w->logits, w->tty);
+        rc = chat_prefill_texts(w, &text, 1, w->deferred_user_prompt ? NULL : w->logits,
+                                w->deferred_user_prompt ? 0 : w->tty);
     }
     xellm_sbuf_free(&prefix);
     if (rc == 0 && w->deferred_user_prompt) {

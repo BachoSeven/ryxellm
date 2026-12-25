@@ -265,12 +265,15 @@ void streamer_format_vbar(char *out, size_t cap, int bar_width, double solid_fra
     int solid_cols = (int)(solid_frac * (double)bar_width + 0.5);
     if (solid_cols > bar_width) solid_cols = bar_width;
     if (solid_cols < 0) solid_cols = 0;
+    if (solid_frac < 1.0 - 1e-9 && solid_cols >= bar_width && bar_width > 0)
+        solid_cols = bar_width - 1;
 
     int total_cols = solid_cols;
     if (active_end_frac > solid_frac) {
+        int max_cols = (active_end_frac < 1.0 - 1e-9 && bar_width > 0) ? (bar_width - 1) : bar_width;
         total_cols = (int)(active_end_frac * (double)bar_width + 0.5);
-        if (total_cols <= solid_cols && solid_cols < bar_width) total_cols = solid_cols + 1;
-        if (total_cols > bar_width) total_cols = bar_width;
+        if (total_cols <= solid_cols && solid_cols < max_cols) total_cols = solid_cols + 1;
+        if (total_cols > max_cols) total_cols = max_cols;
         if (total_cols < solid_cols) total_cols = solid_cols;
     }
     int active_cols = total_cols - solid_cols;
@@ -460,7 +463,7 @@ void chat_load_bar_update_ex(chat_load_bar *lb, double base_pct, double span_pct
     char bar[128];
     if (bar_width <= 0) {
         bar[0] = 0;
-    } else if (span_pct > 0.0 && total_steps > 0) {
+    } else if (span_pct > 0.0 && total_steps > 0 && (base_pct + span_pct * step_frac) / 100.0 >= lb->last_frac - 1e-9) {
         double active_end = base_pct + span_pct;
         if (active_end > 100.0) active_end = 100.0;
         int lv = (cur_step * 8) / total_steps;

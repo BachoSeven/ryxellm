@@ -272,34 +272,7 @@ static double chat_estimate_pp_tps(const chat_state *cs, int total_toks, int ctx
     return base * sc;
 }
 
-void chat_update_pp_calibration(chat_state *cs, int toks, int ctx_pos, double dt) {
-    if (!cs || !cs->model || toks < 4 || dt <= 0.002) return;
-    double measured = (double)toks / dt;
-    double pred = xellm_estimate_pp_tps(cs->model, cs->engine, toks, ctx_pos);
-    if (pred <= 0.0) return;
-    double ratio = measured / pred;
-    if (ratio < 0.05) ratio = 0.05;
-    if (ratio > 20.0) ratio = 20.0;
-    double w = (toks >= 64) ? 0.65 : ((double)toks / 100.0);
-    if (w < 0.2) w = 0.2;
-    if (cs->pp_speed_scale <= 0.0) cs->pp_speed_scale = 1.0;
-    cs->pp_speed_scale = (1.0 - w) * cs->pp_speed_scale + w * ratio;
-}
-
 static int ui_get_pos(const void *p) { return p ? *(const int *)p : 0; }
-
-void chat_push_tokens(chat_state *cs, const int32_t *toks, int n) {
-    if (!cs || !toks || n <= 0) return;
-    XELLM_DA_RESERVE(cs->tok_hist, cs->tok_hist_cap, cs->tok_hist_len + n);
-    if (cs->tok_hist && cs->tok_hist_len + n <= cs->tok_hist_cap) {
-        memcpy(cs->tok_hist + cs->tok_hist_len, toks, sizeof(int32_t) * (size_t)n);
-        cs->tok_hist_len += n;
-    }
-}
-
-void chat_push_token(chat_state *cs, int32_t tok) {
-    chat_push_tokens(cs, &tok, 1);
-}
 
 static void fmt_commas_long(long v, char *buf, size_t cap) {
     char raw[32];
@@ -980,7 +953,8 @@ void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             new_st.on_text_src_cb = r->streamer.on_text_src_cb;
             new_st.text_user = r->streamer.text_user;
             r->streamer = new_st;
-            live_footer_render(&ui->footer, &r->streamer);
+            if (ui->footer.type == FOOTER_NONE) streamer_clear_footer(&r->streamer);
+            else live_footer_render(&ui->footer, &r->streamer);
         }
     } else if (ui && ui->footer.type == FOOTER_PP && ui->footer.u.pp.drawn) {
         live_footer_render(&ui->footer, &r->streamer);
@@ -1108,7 +1082,8 @@ void ui_handle_event(chat_ui_turn_state *ui, const chat_event_node *ev) {
         ui->footer.u.pp.chunk_off = ev->chunk_off; ui->footer.u.pp.chunk_n = ev->chunk_n;
         ui->footer.u.pp.cur_layer = ev->cur_layer; ui->footer.u.pp.n_layers = ev->n_layers;
         ui->footer.u.pp.chunk_t0 = ev->chunk_t0;
-        ui->footer.u.pp.est_tps = chat_estimate_pp_tps(ui->state, ev->arg1, ui->ui_ctx_pos);
+        ui->footer.u.pp.est_tps = (ev->n_layers >= 0)
+            ? chat_estimate_pp_tps(ui->state, ev->arg1, ui->ui_ctx_pos) : 0.0;
         ui->footer.u.pp.ctx_pos = ui->ui_ctx_pos; ui->footer.u.pp.max_ctx = ui->ctx; ui->footer.u.pp.drawn = 1;
         live_footer_render(&ui->footer, &r->streamer);
         break;

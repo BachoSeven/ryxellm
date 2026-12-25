@@ -46,7 +46,7 @@ UI_OBJ    = $(filter build/ui/%,$(OBJ))
 ENGINE_OBJ = $(CORE_OBJ) $(GPU_OBJ) $(MODELS_OBJ)
 SYNTH_OBJ = build/core/synth.o
 CLI_OBJ   = $(CLI_SRC:src/%.c=build/%.o)
-TESTS   = tests/test_layout tests/test_pool tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_kv_cache tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
+TESTS   = tests/test_layout tests/test_pool tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_kv_cache tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_chat_prefill tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
 BENCHES = bench/bench_bonsai_mtp bench/bench_ptq bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx bench/bench_qwen4_quants bench/bench_qwen4_layers bench/bench_gate_up
 
 all: bin/xellm tools/mkgguf
@@ -188,6 +188,7 @@ tests/test_kv_cache tests/test_reference tests/test_spec tests/test_qwen4: $(ENG
 tests/test_vision: $(ENGINE_OBJ) $(VISION_OBJ) $(SYNTH_OBJ)
 tests/test_tools tests/test_memtree: $(ENGINE_OBJ) $(AGENT_OBJ) $(SYNTH_OBJ)
 tests/test_streamer: $(ENGINE_OBJ) $(AGENT_OBJ) $(UI_OBJ) $(SYNTH_OBJ)
+tests/test_chat_prefill: $(ENGINE_OBJ) $(VISION_OBJ) $(AGENT_OBJ) $(UI_OBJ) build/ui/chat_prefill.o build/ui/chat_events.o $(SYNTH_OBJ)
 tests/test_serve: $(ENGINE_OBJ) $(VISION_OBJ) $(AGENT_OBJ) $(SERVE_OBJ) $(SYNTH_OBJ)
 
 tests/%: tests/%.c tests/check.h
@@ -218,8 +219,9 @@ check-all:
 check-asan: $(GEN_GPU_STUBS)
 	@mkdir -p build-asan
 	@set -e; for t in $(notdir $(TESTS)); do \
+		extra=""; test "$$t" = "test_chat_prefill" && extra="src/ui/chat_prefill.c src/ui/chat_events.c"; \
 		$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -march=native -ffp-contract=off \
-		  -std=gnu11 -Wall -Wextra -pthread $(INC_FLAGS) -Ibuild -o build-asan/$$t tests/$$t.c $(SRC) src/core/synth.c -lm -ldl; \
+		  -std=gnu11 -Wall -Wextra -pthread $(INC_FLAGS) -Ibuild -o build-asan/$$t tests/$$t.c $(SRC) $$extra src/core/synth.c -lm -ldl; \
 		./build-asan/$$t; done
 
 bench: $(BENCHES) bin/xellm tools/mkgguf
@@ -253,7 +255,8 @@ coverage-reset:
 check-cov: bin/xellm-cov
 	@mkdir -p $(COV_DIR)/tests
 	@set -e; for t in $(notdir $(TESTS)); do \
-		$(CC) $(COV_CFLAGS) -o $(COV_DIR)/tests/$$t tests/$$t.c $(COV_OBJ) $(LDLIBS); \
+		extra=""; test "$$t" = "test_chat_prefill" && extra="$(COV_DIR)/ui/chat_prefill.o $(COV_DIR)/ui/chat_events.o"; \
+		$(CC) $(COV_CFLAGS) -o $(COV_DIR)/tests/$$t tests/$$t.c $(COV_OBJ) $$extra $(LDLIBS); \
 		./$(COV_DIR)/tests/$$t; done
 
 .PHONY: all check check-all check-asan bench clean coverage-bin coverage-reset check-cov

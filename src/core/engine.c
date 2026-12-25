@@ -308,8 +308,14 @@ double xellm_estimate_pp_tps(const xellm_model *m, const xellm_engine *e, int pp
     if (pp_toks < 1) pp_toks = 1;
     if (depth < 0) depth = 0;
 
-    double model_work = (double)c->n_layer * (double)c->n_embd * (2.0 * (double)c->n_embd + 3.0 * (double)c->n_ff);
+    double active_ff = (double)c->n_ff;
+    if (c->n_expert > 0 && c->n_ff_exp > 0) {
+        int n_act = c->n_expert_used > 0 ? c->n_expert_used : 1;
+        active_ff = (double)n_act * (double)c->n_ff_exp + (double)c->n_ff_shared;
+    }
+    double model_work = (double)c->n_layer * (double)c->n_embd * (2.0 * (double)c->n_embd + 3.0 * active_ff);
     if (model_work <= 0.0) model_work = 1.0;
+    const double moe_factor = (c->n_expert > 0) ? 0.30 : 1.0;
 
     int on_gpu = e ? xellm_engine_gpu_active(e) : 0;
     if (on_gpu) {
@@ -335,7 +341,7 @@ double xellm_estimate_pp_tps(const xellm_model *m, const xellm_engine *e, int pp
         double scale = ref_work / model_work;
         if (scale < 0.05) scale = 0.05;
         if (scale > 20.0) scale = 20.0;
-        return base_tps * scale * depth_scale;
+        return base_tps * scale * depth_scale * moe_factor;
     }
 
     /* CPU microbenchmark curve from RESEARCH.md (LFM3-1.7B, 14 fast cores: B=32..512 -> 143..229 tok/s) */
@@ -350,7 +356,7 @@ double xellm_estimate_pp_tps(const xellm_model *m, const xellm_engine *e, int pp
     if (nt_scale < 0.1) nt_scale = 0.1;
     if (nt_scale > 1.5) nt_scale = 1.5;
     double depth_scale = 1.0 / (1.0 + (double)depth / 12000.0);
-    return cpu_base * (ref_work / model_work) * nt_scale * depth_scale;
+    return cpu_base * (ref_work / model_work) * nt_scale * depth_scale * moe_factor;
 }
 
 /* ---------- Inkling2 / Inkling2-Loop forward ---------- */

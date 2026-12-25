@@ -58,6 +58,7 @@ void         xellm_session_reset(xellm_session *s);
 int          xellm_session_pos(const xellm_session *s);
 int          xellm_session_ctx(const xellm_session *s);
 int          xellm_session_batch(const xellm_session *s);
+int          xellm_session_ensure_batch(xellm_session *s, int need);
 xellm_kv_fmt   xellm_session_kv_fmt(const xellm_session *s);
 size_t       xellm_session_state_bytes(const xellm_session *s);   /* allocated KV + conv state */
 

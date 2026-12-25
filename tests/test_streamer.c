@@ -1,4 +1,5 @@
 #include "streamer.h"
+#include "chat_ui.h"
 #include "chat_fmt.h"
 #include "check.h"
 #include <string.h>
@@ -3245,6 +3246,169 @@ static void test_full_think_interrupt_footer_no_duplicate_line(void) {
     free(buf);
 }
 
+static int parse_progress_bar_eighths(const char *buf, const char *tag, int *out_cols) {
+    char needle[64];
+    snprintf(needle, sizeof needle, "[%s \033[48;5;", tag);
+    const char *bs = strstr(buf, needle);
+    if (!bs) return -1;
+    bs = strchr(bs, 'm');
+    if (!bs) return -1;
+    bs++;
+    const char *be = strstr(bs, "\033[49m");
+    if (!be) return -1;
+    int score = 0, cols = 0;
+    const unsigned char *p = (const unsigned char *)bs;
+    const unsigned char *end = (const unsigned char *)be;
+    while (p < end) {
+        if (*p == ' ') {
+            cols++; p++;
+        } else if (p + 2 < end && p[0] == 0xe2 && p[1] == 0x96 && p[2] >= 0x81 && p[2] <= 0x88) {
+            score += (int)(p[2] - 0x80);
+            cols++;
+            p += 3;
+        } else {
+            return -2;
+        }
+    }
+    if (out_cols) *out_cols = cols;
+    return score;
+}
+
+static void test_pp_progress_monotonicity_and_vis_separation(void) {
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+
+    chat_streamer st;
+    memset(&st, 0, sizeof st);
+    st.out = mem;
+    st.tty = 1;
+    st.cols = 120;
+    st.pp_est_tps = 3000.0;
+    double now = streamer_now();
+
+    /* 1. Zero timer-tick creep while [pp] is waiting on layer 0 (even with huge prior). */
+    double dts[5] = { 0.0, 0.1, 0.5, 1.5, 5.0 };
+    for (int i = 0; i < 5; i++) {
+        rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+        streamer_draw_pp_progress_ex(&st, 0, 3090, now - dts[i], 100, 8192, 0, 1024, 0, 0, now - dts[i]);
+        fflush(mem); buf[sz] = 0;
+        int cols = 0;
+        int sc = parse_progress_bar_eighths(buf, "pp", &cols);
+        CHECK(cols == 30 && sc == 0);
+        CHECK(strstr(buf, "[vis ") == NULL);
+    }
+
+    /* 2. Clean [vis] vs [pp] separation, zero step-0 timer creep, and full 100% reach. */
+    for (int i = 0; i < 4; i++) {
+        rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+        streamer_draw_pp_progress_ex(&st, 0, 29, now - dts[i], 100, 8192, 0, 0, 0, -1, now - dts[i]);
+        fflush(mem); buf[sz] = 0;
+        int cols = 0;
+        int sc = parse_progress_bar_eighths(buf, "vis", &cols);
+        CHECK(cols == 30 && sc == 0);
+        CHECK(strstr(buf, "[pp ") == NULL);
+    }
+    int prev_vis = -1;
+    for (int step = 0; step <= 29; step++) {
+        rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+        streamer_draw_pp_progress_ex(&st, step, 29, now - 0.5, 100, 8192, step, 0, 0, -1, now - 0.5);
+        fflush(mem); buf[sz] = 0;
+        int cols = 0;
+        int sc = parse_progress_bar_eighths(buf, "vis", &cols);
+        CHECK(cols == 30 && sc >= prev_vis);
+        if (step == 0) CHECK(sc == 0);
+        if (step == 29) CHECK(sc == 30 * 8);
+        prev_vis = sc;
+    }
+
+    /* 3. Multi-chunk [pp] with tiny tail (3090 = 1024+1024+1024+18): strictly monotonic, no premature 100%. */
+    const int chunks[4][2] = { { 0, 1024 }, { 1024, 1024 }, { 2048, 1024 }, { 3072, 18 } };
+    int prev_pp = -1;
+    for (int ci = 0; ci < 4; ci++) {
+        int off = chunks[ci][0], cn = chunks[ci][1];
+        if (ci == 0) {
+            rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+            streamer_draw_pp_progress_ex(&st, 0, 3090, now - 1.0, 100, 8192, 0, cn, 0, 0, now - 1.0);
+            fflush(mem); buf[sz] = 0;
+            int cols = 0, sc = parse_progress_bar_eighths(buf, "pp", &cols);
+            CHECK(cols == 30 && sc == 0);
+            prev_pp = sc;
+        }
+        for (int l = 1; l <= 40; l++) {
+            int cur_i = off + (int)(((double)cn * (double)l) / 40.0 + 0.5);
+            rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+            streamer_draw_pp_progress_ex(&st, cur_i, 3090, now - 2.0, 100 + off, 8192, off, cn, l, 40, now - 0.5);
+            fflush(mem); buf[sz] = 0;
+            int cols = 0, sc = parse_progress_bar_eighths(buf, "pp", &cols);
+            CHECK(cols == 30 && sc >= prev_pp);
+            if (ci == 0 && l == 1) CHECK(sc > 0);
+            if (ci == 2 && l == 40) CHECK(sc < 30 * 8); /* chunk 3 must not hit 100% before tail chunk 4 */
+            prev_pp = sc;
+        }
+        rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+        streamer_draw_pp_progress_ex(&st, off + cn, 3090, now - 2.0, 100 + off + cn, 8192, off + cn, 0, 0, 0, now - 2.0);
+        fflush(mem); buf[sz] = 0;
+        int cols = 0, sc = parse_progress_bar_eighths(buf, "pp", &cols);
+        CHECK(cols == 30 && sc >= prev_pp);
+        if (ci < 3) CHECK(sc < 30 * 8);
+        else CHECK(sc == 30 * 8);
+        prev_pp = sc;
+    }
+
+    /* 4. Unified multi-segment image+text prefill (both 3+112+18 and sub-column prefix 3+279+18). */
+    const int cases[2][3] = { { 3, 112, 18 }, { 3, 279, 18 } };
+    for (int tc = 0; tc < 2; tc++) {
+        int tot = cases[tc][0] + cases[tc][1] + cases[tc][2];
+        int off = 0, prev = -1;
+        rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+        streamer_draw_pp_progress_ex(&st, 0, tot, now - 0.1, 100, 8192, 0, cases[tc][0], 0, 0, now - 0.1);
+        fflush(mem); buf[sz] = 0;
+        int cols = 0;
+        prev = parse_progress_bar_eighths(buf, "pp", &cols);
+        CHECK(cols == 30 && prev == 0);
+        for (int si = 0; si < 3; si++) {
+            int cn = cases[tc][si];
+            for (int l = 1; l <= 40; l++) {
+                int cur_i = off + (int)(((double)cn * (double)l) / 40.0 + 0.5);
+                rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+                streamer_draw_pp_progress_ex(&st, cur_i, tot, now - 1.0, 100 + off, 8192, off, cn, l, 40, now - 0.4);
+                fflush(mem); buf[sz] = 0;
+                int sc = parse_progress_bar_eighths(buf, "pp", &cols);
+                CHECK_MSG(cols == 30 && sc >= prev, "tc=%d seg=%d l=%d sc=%d prev=%d", tc, si, l, sc, prev);
+                prev = sc;
+            }
+            off += cn;
+            rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+            streamer_draw_pp_progress_ex(&st, off, tot, now - 1.0, 100 + off, 8192, off, 0, 0, 0, now - 1.0);
+            fflush(mem); buf[sz] = 0;
+            int sc = parse_progress_bar_eighths(buf, "pp", &cols);
+            CHECK_MSG(cols == 30 && sc >= prev, "tc=%d seg_end=%d sc=%d prev=%d", tc, si, sc, prev);
+            prev = sc;
+        }
+        CHECK(prev == 30 * 8);
+    }
+
+    /* 5. chat_load_bar_update_ex never visually regresses when a later stage passes lower base_pct. */
+    rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+    chat_load_bar lb;
+    chat_load_bar_init(&lb, "synth.gguf", mem, "xellm chat", 1);
+    chat_load_bar_update(&lb, 95, "sys prompt (cached)");
+    fflush(mem); buf[sz] = 0;
+    int c1 = 0, sc1 = parse_progress_bar_eighths(buf, "loading synth.gguf", &c1);
+    CHECK(c1 > 0 && sc1 > 0);
+    rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+    lb.t_last = 0.0;
+    chat_load_bar_update_ex(&lb, 80.0, 20.0, 1, 20, "effort 1/20");
+    fflush(mem); buf[sz] = 0;
+    int c2 = 0, sc2 = parse_progress_bar_eighths(buf, "loading synth.gguf", &c2);
+    CHECK(c2 == c1 && sc2 >= sc1);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -3272,6 +3436,7 @@ int main(void) {
     test_utf8_full_think_wrapping();
     test_think_trim_and_post_think_ws();
     test_pp_progress_two_tone_and_layers();
+    test_pp_progress_monotonicity_and_vis_separation();
     test_streamer_format_vbar();
     test_live_edit_and_write_diff_preview();
     test_themed_tool_rerender_and_refresh();

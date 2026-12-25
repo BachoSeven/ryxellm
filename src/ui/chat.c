@@ -575,6 +575,14 @@ static void chat_poll_turn(active_turn *turn, chat_ui_turn_state *ui, chat_state
                         batch = nxt;
                         nxt = batch->next;
                     }
+                } else if (tty && batch->type == CEV_PP_PROGRESS) {
+                    while (nxt && nxt->type == CEV_PP_PROGRESS &&
+                           (batch->n_layers < 0) == (nxt->n_layers < 0)) {
+                        if (nxt->ctx_pos <= 0 && batch->ctx_pos > 0) nxt->ctx_pos = batch->ctx_pos;
+                        chat_ev_node_free(batch);
+                        batch = nxt;
+                        nxt = batch->next;
+                    }
                 }
                 ui_handle_event(ui, batch);
                 chat_ev_node_free(batch);

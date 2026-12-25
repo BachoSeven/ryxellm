@@ -626,6 +626,7 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
     }
     vis_linear(v->pool, &v->mm2, v->mm2_b, mm_h, NULL, v->eps, aq, tmp, n_vis, out);
     pool_leave(v->pool);
+    if (v->prog_cb) v->prog_cb(v->prog_user, prog_total, prog_total);
 
     free(x); free(b0); free(b1); free(b2); free(b3);
     free(merged); free(mm_h); free(aq); free(tmp);

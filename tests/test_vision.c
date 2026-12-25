@@ -115,6 +115,17 @@ static void wf_kv_bool(FILE *f, const char *k, uint8_t v) {
     wf_str(f, k); wf_u32(f, GV_BOOL); fwrite(&v, 1, 1, f);
 }
 
+typedef struct { int calls, first_step, last_step, last_total, non_mono; } vis_prog_rec;
+
+static void on_vis_prog_rec(void *user, int step, int total) {
+    vis_prog_rec *r = (vis_prog_rec *)user;
+    if (r->calls == 0) r->first_step = step;
+    else if (step < r->last_step || total != r->last_total) r->non_mono = 1;
+    r->last_step = step;
+    r->last_total = total;
+    r->calls++;
+}
+
 static int write_synth_inkling2(const char *path, int mat_type) {
     const int E = 64, FF = 128, H = 4, ps = 16, ms = 2, img_sz = 128;
     const int grid = img_sz / ps, pos_n = grid * grid, merged = E * ms * ms, pd = 64;
@@ -653,7 +664,14 @@ int main(void) {
         float *ec = NULL; int nvc = 0, gwc = 0, ghc = 0;
         if (vc) {
             CHECK(xellm_vision_proj_dim(vc) == 64);
+            vis_prog_rec pr = { 0 };
+            xellm_vision_set_progress(vc, on_vis_prog_rec, &pr);
             CHECK(xellm_vision_encode(vc, &im, &ec, &nvc, &gwc, &ghc) == 0);
+            xellm_vision_set_progress(vc, NULL, NULL);
+            CHECK_MSG(pr.calls >= 3 && pr.first_step == 0 && pr.non_mono == 0 &&
+                      pr.last_total > 0 && pr.last_step == pr.last_total,
+                      "cpu vis prog: calls=%d first=%d last=%d/%d non_mono=%d",
+                      pr.calls, pr.first_step, pr.last_step, pr.last_total, pr.non_mono);
             CHECK(nvc == 16 && gwc == 4 && ghc == 4 && ec != NULL);
             double sum_sq = 0.0;
             for (int i = 0; i < nvc * 64; i++) {
@@ -669,7 +687,14 @@ int main(void) {
             CHECK(vg != NULL);
             float *eg = NULL; int nvg = 0, gwg = 0, ghg = 0;
             if (vg) {
+                vis_prog_rec prg = { 0 };
+                xellm_vision_set_progress(vg, on_vis_prog_rec, &prg);
                 CHECK(xellm_vision_encode(vg, &im, &eg, &nvg, &gwg, &ghg) == 0);
+                xellm_vision_set_progress(vg, NULL, NULL);
+                CHECK_MSG(prg.calls >= 3 && prg.first_step == 0 && prg.non_mono == 0 &&
+                          prg.last_total > 0 && prg.last_step == prg.last_total,
+                          "gpu vis prog: calls=%d first=%d last=%d/%d non_mono=%d",
+                          prg.calls, prg.first_step, prg.last_step, prg.last_total, prg.non_mono);
                 CHECK(nvg == nvc && gwg == gwc && ghg == ghc);
                 double dot = 0.0, nc = 0.0, ng = 0.0, ds = 0.0, md = 0.0;
                 for (int i = 0; i < nvc * 64; i++) {

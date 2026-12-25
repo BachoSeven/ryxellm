@@ -321,6 +321,11 @@ int xellm_session_batch(const xellm_session *s) {
     if (!s || !s->engine) return 128;
     return s->engine->B_auto ? s->engine->B_cap : s->engine->max_batch;
 }
+int xellm_session_ensure_batch(xellm_session *s, int need) {
+    if (!s || !s->engine) return 128;
+    if (need > 0) xellm_engine_ensure_batch(s->engine, need);
+    return s->engine->max_batch > 0 ? s->engine->max_batch : 1;
+}
 xellm_kv_fmt xellm_session_kv_fmt(const xellm_session *s) {
     return s ? s->kv_fmt : XELLM_KV_FMT_F16;
 }

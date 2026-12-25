@@ -402,6 +402,7 @@ int xellm_vision_encode_gpu(xellm_vision *v, const float *rgb, int dw, int wp, i
     if (rc == -2) return -3;
     if (rc != 0) return -1;
     memcpy(out, v->g_out, (size_t)n_vis * (size_t)v->proj_dim * sizeof(float));
+    if (v->prog_cb) v->prog_cb(v->prog_user, prog_total, prog_total);
     return 0;
 
 gpu_fail:

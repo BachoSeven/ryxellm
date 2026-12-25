@@ -132,10 +132,11 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
     if (cur > 0 && measured_tps > 0.0) {
         if (prior_tps > 0.0 && total > 0) {
             double w = (double)cur / (double)total;
+            double wt = dt / (dt + 0.25);
+            if (wt > w) w = wt;
             if (w < 0.0) w = 0.0;
             if (w > 1.0) w = 1.0;
-            if (dt > 0.12 && w < 0.5) w = 0.5;
-            eff_tps = (1.0 - w) * prior_tps + w * measured_tps;
+            eff_tps = 1.0 / ((1.0 - w) / prior_tps + w / measured_tps);
         } else {
             eff_tps = measured_tps;
         }
@@ -187,7 +188,7 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
         solid_toks = (double)chunk_off;
         chunk_end_toks = (double)chunk_off + (double)chunk_n;
         active_lv = (cur_layer * 8) / n_layers;
-        if (active_lv < 0) active_lv = 0;
+        if (active_lv < 1) active_lv = 1;
         if (active_lv > 8) active_lv = 8;
     } else {
         solid_toks = (double)bar_cur;
@@ -200,6 +201,13 @@ void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double 
 
     double solid_frac = (total > 0) ? (solid_toks / (double)total) : 0.0;
     double active_end_frac = (total > 0) ? (chunk_end_toks / (double)total) : 0.0;
+    if (bar_width > 0 && active_end_frac > solid_frac && active_end_frac < 1.0 - 1e-9) {
+        int sc = (int)(solid_frac * (double)bar_width + 0.5);
+        int ec = (int)(active_end_frac * (double)bar_width + 0.5);
+        if (sc >= bar_width) sc = bar_width - 1;
+        if (ec >= bar_width) ec = bar_width - 1;
+        if (ec <= sc) active_end_frac = solid_frac;
+    }
 
     const char *bar_bg = streamer_vbar_bg(st->is_light);
     char bar[256];
