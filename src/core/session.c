@@ -301,7 +301,7 @@ void xellm_session_free(xellm_session *s) {
 void xellm_session_reset(xellm_session *s) {
     size_t cbytes = xellm_conv_state_bytes(s), gc = xellm_gdn_conv_bytes(s), gm = xellm_gdn_mat_bytes(s);
     s->pos = 0; s->prefix_hash[0] = FNV_BASIS;
-    s->image_width = s->image_height = s->image_start = 0;
+    s->n_images = 0;
     s->gdn_verify_pending = 0;
     if (s->engine && s->engine->gdn_verify_owner == s) s->engine->gdn_verify_owner = NULL;
     s->mtp_pos = 0; s->mtp_has_pending = 0; s->mtp_h_n = 0; s->mtp_pend_n = 0;
@@ -417,8 +417,8 @@ static void xellm_session_rollback_impl(xellm_session *s, int target_pos, const 
     if (s->mtp_pos > max_mtp) s->mtp_pos = max_mtp;
     if (s->mtp_draft0_pos + 1 != s->mtp_pos) { s->mtp_draft0_tok = -1; s->mtp_draft0_pos = -1; }
     xellm_dspark_state_rollback(s->dspark, target_pos);
-    if (s->image_width && target_pos <= s->image_start)
-        s->image_start = s->image_width = s->image_height = 0;
+    while (s->n_images > 0 && target_pos <= s->images[s->n_images - 1].start)
+        s->n_images--;
     s->pos = target_pos;
 }
 
@@ -451,9 +451,8 @@ xellm_ckpt *xellm_ckpt_save(const xellm_session *s) {
     xellm_ckpt *k = malloc(sizeof *k + conv_bytes + gdn_bytes + pc_bytes + swa_bytes + mtp_h_bytes);
     if (!k) return NULL;
     k->pos = s->pos; k->kv_eb = s->kv_eb; k->kv_fmt = s->kv_fmt; k->hash = s->prefix_hash[s->pos];
-    k->image_start = s->image_start;
-    k->image_width = s->image_width;
-    k->image_height = s->image_height;
+    k->n_images = s->n_images;
+    if (s->n_images > 0) memcpy(k->images, s->images, (size_t)s->n_images * sizeof(xellm_image_span));
     k->conv_bytes = conv_bytes; k->gdn_bytes = gdn_bytes; k->swa_bytes = swa_bytes;
     k->ple_conv_bytes = pc_bytes;
     k->mtp_pos = s->mtp_pos; k->mtp_has_pending = s->mtp_has_pending; k->mtp_h_bytes = mtp_h_bytes;
@@ -520,9 +519,8 @@ int xellm_ckpt_restore(xellm_session *s, const xellm_ckpt *k) {
     s->mtp_draft0_pos = -1;
     xellm_dspark_state_rollback(s->dspark, k->pos);
     s->dspark_tap_n = 0;
-    s->image_start = k->image_start;
-    s->image_width = k->image_width;
-    s->image_height = k->image_height;
+    s->n_images = k->n_images;
+    if (k->n_images > 0) memcpy(s->images, k->images, (size_t)k->n_images * sizeof(xellm_image_span));
     s->pos = k->pos;
     return 0;
 }

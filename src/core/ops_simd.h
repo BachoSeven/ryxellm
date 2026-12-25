@@ -160,7 +160,7 @@ static inline float gelu_tanh(float v) {
 }
 
 static inline int gpu_pipeline_active(xellm_fwd_ctx *f) {
-    if (f->session && f->session->image_width) return 0;
+    if (f->session && f->session->n_images > 0) return 0;
     xellm_engine *e = f->engine;
     const xellm_config *c = f->cfg;
     if (c->arch == ARCH_QWEN4EXP || c->arch == ARCH_INKLING2 || c->arch == ARCH_INKLING2_LOOP)

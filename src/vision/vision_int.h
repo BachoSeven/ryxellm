@@ -11,8 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum {
+    VIS_ARCH_LFM3 = 0,
+    VIS_ARCH_QWEN3VL = 1,
+} xellm_vis_arch;
+
 typedef struct {
-    const void *w; /* block_q4_0*, block_q8_0*, uint16_t* (F16), or float* (F32) */
+    const void *w; /* block_q4_0*, block_q8_0*, uint16_t* (F16/BF16), or float* (F32) */
     int in, out, type;
     qmat qm;       /* GPU repacked descriptor (Q4_0/Q8_0 qs/d or FP16 fp16_b in USM) */
 } vis_mat;
@@ -42,7 +47,8 @@ struct xellm_vision {
 
     float *patch_w; /* [n_embd][3 * patch_size * patch_size] = w0 + w1 */
     const float *embd_norm, *patch_bias, *positions;
-    int qwen, position_side;
+    xellm_vis_arch arch;
+    int position_side;
     vis_layer *layers;
 
     const float *mm_in_norm_w, *mm_in_norm_b;

@@ -101,10 +101,16 @@ void xellm_engine_refresh_kernel_desc(xellm_engine *e);
 
 #define XELLM_KV_CHUNK 256
 #define XELLM_KV_MIN_CHUNK 64
+#define XELLM_MAX_IMAGES 16
+
+typedef struct {
+    int start, width, height;
+} xellm_image_span;
 
 struct xellm_session {
     xellm_engine *engine;
-    int image_start, image_width, image_height;
+    int n_images;
+    xellm_image_span images[XELLM_MAX_IMAGES];
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
     int kv_eb;                 /* bytes per KV element: 2 (FP16), 4 (FP32), or 1 (TQ4) */
     xellm_kv_fmt kv_fmt;         /* active attention KV cache format */
@@ -169,7 +175,8 @@ struct xellm_session {
 struct xellm_ckpt {
     int pos, kv_eb;
     xellm_kv_fmt kv_fmt;
-    int image_start, image_width, image_height;
+    int n_images;
+    xellm_image_span images[XELLM_MAX_IMAGES];
     uint64_t hash;
     size_t conv_bytes, gdn_bytes, swa_bytes, ple_conv_bytes;
     int mtp_pos, mtp_has_pending;

@@ -56,23 +56,27 @@ __kernel void gemm_f16_systolic_64x128(
     float8 c30 = 0.0f, c31 = 0.0f, c32 = 0.0f, c33 = 0.0f;
 
     const int k_tiles = K >> 6;
+    const int k_rem = (K & 63) >> 4; /* 0..3 trailing 16-half blocks */
     const int tok_row = lid;
     const int m_idx = wg_m + tok_row;
+    const int tok_base = m_half * 32;
 
-    if (m_idx < n_tok) {
-        __global const uint *src_u = (__global const uint *)(A + (size_t)m_idx * ld_a + 0);
-        vstore8(vload8(0, src_u + 0),  0, &slm_a[0][tok_row][0]);
-        vstore8(vload8(0, src_u + 8),  0, &slm_a[0][tok_row][8]);
-        vstore8(vload8(0, src_u + 16), 0, &slm_a[0][tok_row][16]);
-        vstore8(vload8(0, src_u + 24), 0, &slm_a[0][tok_row][24]);
-    } else {
-        uint8 zero = 0u;
-        vstore8(zero, 0, &slm_a[0][tok_row][0]);
-        vstore8(zero, 0, &slm_a[0][tok_row][8]);
-        vstore8(zero, 0, &slm_a[0][tok_row][16]);
-        vstore8(zero, 0, &slm_a[0][tok_row][24]);
+    if (k_tiles > 0) {
+        if (m_idx < n_tok) {
+            __global const uint *src_u = (__global const uint *)(A + (size_t)m_idx * ld_a + 0);
+            vstore8(vload8(0, src_u + 0),  0, &slm_a[0][tok_row][0]);
+            vstore8(vload8(0, src_u + 8),  0, &slm_a[0][tok_row][8]);
+            vstore8(vload8(0, src_u + 16), 0, &slm_a[0][tok_row][16]);
+            vstore8(vload8(0, src_u + 24), 0, &slm_a[0][tok_row][24]);
+        } else {
+            uint8 zero = 0u;
+            vstore8(zero, 0, &slm_a[0][tok_row][0]);
+            vstore8(zero, 0, &slm_a[0][tok_row][8]);
+            vstore8(zero, 0, &slm_a[0][tok_row][16]);
+            vstore8(zero, 0, &slm_a[0][tok_row][24]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
 
     for (int kt = 0; kt < k_tiles; kt++) {
         const int buf_cur  = kt & 1;
@@ -93,8 +97,6 @@ __kernel void gemm_f16_systolic_64x128(
                 vstore8(zero, 0, &slm_a[buf_next][tok_row][24]);
             }
         }
-
-        const int tok_base = m_half * 32;
 
         #pragma unroll
         for (int step = 0; step < 4; step++) {
@@ -142,6 +144,62 @@ __kernel void gemm_f16_systolic_64x128(
         }
 
         barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (k_rem > 0) {
+        if (m_idx < n_tok) {
+            __global const uint *src_u = (__global const uint *)(A + (size_t)m_idx * ld_a + (k_tiles * 64));
+            for (int step = 0; step < k_rem; step++)
+                vstore8(vload8(0, src_u + step * 8), 0, &slm_a[0][tok_row][step * 8]);
+        } else {
+            uint8 zero = 0u;
+            for (int step = 0; step < k_rem; step++)
+                vstore8(zero, 0, &slm_a[0][tok_row][step * 8]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int step = 0; step < k_rem; step++) {
+            const int kb = (k_tiles * 4) + step;
+            const int k_off = step * 8 + lane;
+            __global const uint *cur_bp = b_block + (size_t)kb * 256;
+
+            int8 a0, a1, a2, a3;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                ((uint *)&a0)[r] = slm_a[0][tok_base + 0  + r][k_off];
+                ((uint *)&a1)[r] = slm_a[0][tok_base + 8  + r][k_off];
+                ((uint *)&a2)[r] = slm_a[0][tok_base + 16 + r][k_off];
+                ((uint *)&a3)[r] = slm_a[0][tok_base + 24 + r][k_off];
+            }
+
+            {
+                int8 cur_b0 = as_int8(intel_sub_group_block_read8(cur_bp + 0));
+                c00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, cur_b0, c00);
+                c10 = intel_sub_group_f16_f16_matrix_mad_k16(a1, cur_b0, c10);
+                c20 = intel_sub_group_f16_f16_matrix_mad_k16(a2, cur_b0, c20);
+                c30 = intel_sub_group_f16_f16_matrix_mad_k16(a3, cur_b0, c30);
+            }
+            {
+                int8 cur_b1 = as_int8(intel_sub_group_block_read8(cur_bp + 64));
+                c01 = intel_sub_group_f16_f16_matrix_mad_k16(a0, cur_b1, c01);
+                c11 = intel_sub_group_f16_f16_matrix_mad_k16(a1, cur_b1, c11);
+                c21 = intel_sub_group_f16_f16_matrix_mad_k16(a2, cur_b1, c21);
+                c31 = intel_sub_group_f16_f16_matrix_mad_k16(a3, cur_b1, c31);
+            }
+            {
+                int8 cur_b2 = as_int8(intel_sub_group_block_read8(cur_bp + 128));
+                c02 = intel_sub_group_f16_f16_matrix_mad_k16(a0, cur_b2, c02);
+                c12 = intel_sub_group_f16_f16_matrix_mad_k16(a1, cur_b2, c12);
+                c22 = intel_sub_group_f16_f16_matrix_mad_k16(a2, cur_b2, c22);
+                c32 = intel_sub_group_f16_f16_matrix_mad_k16(a3, cur_b2, c32);
+            }
+            {
+                int8 cur_b3 = as_int8(intel_sub_group_block_read8(cur_bp + 192));
+                c03 = intel_sub_group_f16_f16_matrix_mad_k16(a0, cur_b3, c03);
+                c13 = intel_sub_group_f16_f16_matrix_mad_k16(a1, cur_b3, c13);
+                c23 = intel_sub_group_f16_f16_matrix_mad_k16(a2, cur_b3, c23);
+                c33 = intel_sub_group_f16_f16_matrix_mad_k16(a3, cur_b3, c33);
+            }
+        }
     }
 
     const int tok_out_base = wg_m + m_half * 32;

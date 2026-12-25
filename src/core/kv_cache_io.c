@@ -511,9 +511,14 @@ int xellm_kv_node_restore(const xellm_kv_cache *cache, xellm_session *session,
         session->mtp_pend_n = 0;
         session->mtp_draft0_tok = -1;
         session->mtp_draft0_pos = -1;
-        session->image_start  = hdr.image_start;
-        session->image_width  = hdr.image_width;
-        session->image_height = hdr.image_height;
+        if (hdr.image_width > 0 && hdr.image_height > 0) {
+            session->n_images = 1;
+            session->images[0].start  = hdr.image_start;
+            session->images[0].width  = hdr.image_width;
+            session->images[0].height = hdr.image_height;
+        } else {
+            session->n_images = 0;
+        }
     }
     drop_file_page_cache(fp);
     fclose(fp);
@@ -676,9 +681,9 @@ long xellm_kv_node_save(const xellm_kv_cache *cache, const xellm_session *sessio
         .mtp_pos = session->mtp_pos,
         .mtp_has_pending = session->mtp_has_pending,
         .mtp_kv_eb = mtp_kv_eb,
-        .image_start = session->image_start,
-        .image_width = session->image_width,
-        .image_height = session->image_height
+        .image_start = session->n_images > 0 ? session->images[0].start : 0,
+        .image_width = session->n_images > 0 ? session->images[0].width : 0,
+        .image_height = session->n_images > 0 ? session->images[0].height : 0
     };
 
     char node_path[4096], tmp_path[4128];

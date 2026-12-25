@@ -13,12 +13,20 @@ static int bind_vis_mat(const gguf_file *gf, const char *name, int in, int out, 
     const gguf_tensor *t = gguf_find_tensor(gf, name);
     if (!t || t->n_dims != 2 || (int)t->ne[0] != in || (int)t->ne[1] != out)
         return -1;
-    if (t->type != GT_Q4_0 && t->type != GT_Q8_0 && t->type != GT_F16 && t->type != GT_F32)
+    if (t->type != GT_Q4_0 && t->type != GT_Q8_0 && t->type != GT_F16 &&
+        t->type != GT_BF16 && t->type != GT_F32)
         return -1;
     if ((t->type == GT_Q4_0 || t->type == GT_Q8_0) && (in % QK) != 0)
         return -1;
     m->w = t->data; m->in = in; m->out = out; m->type = (int)t->type;
     return 0;
+}
+
+static inline float vis_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
 }
 
 static const float *bind_f32_vec(const gguf_file *gf, const char *name, int len) {
@@ -38,7 +46,7 @@ static float kv_f32(const gguf_file *gf, const char *k, float def) {
 }
 
 
-static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen) {
+static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int expect_arch) {
     if (!mmproj_path) return NULL;
     xellm_vision *v = calloc(1, sizeof *v);
     if (!v) return NULL;
@@ -51,15 +59,19 @@ static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen
     char projector[64];
     int has_proj = gguf_get_str(gf, "clip.projector_type", projector, sizeof projector) ||
                    gguf_get_str(gf, "clip.vision.projector_type", projector, sizeof projector);
-    v->qwen = has_proj && !strcmp(projector, "qwen3vl_merger");
-    if (qwen != v->qwen) { xellm_vision_close(v); return NULL; }
+    if (has_proj && !strcmp(projector, "qwen3vl_merger"))
+        v->arch = VIS_ARCH_QWEN3VL;
+    else
+        v->arch = VIS_ARCH_LFM3;
+    if (expect_arch >= 0 && (int)v->arch != expect_arch) { xellm_vision_close(v); return NULL; }
+    const int is_qwen = (v->arch == VIS_ARCH_QWEN3VL);
     v->patch_size = kv_i32(gf, "clip.vision.patch_size", 16);
     v->merge_size = kv_i32(gf, "clip.vision.spatial_merge_size", 2);
     v->n_embd     = kv_i32(gf, "clip.vision.embedding_length", 1024);
     v->n_ff       = kv_i32(gf, "clip.vision.feed_forward_length", 2560);
     v->n_layer    = kv_i32(gf, "clip.vision.block_count", 14);
     v->n_head     = kv_i32(gf, "clip.vision.attention.head_count", 16);
-    v->n_kv_head  = v->qwen ? v->n_head : kv_i32(gf, "clip.vision.attention.head_count_kv", 8);
+    v->n_kv_head  = is_qwen ? v->n_head : kv_i32(gf, "clip.vision.attention.head_count_kv", 8);
     v->proj_dim   = kv_i32(gf, "clip.vision.projection_dim", 2048);
     v->min_pixels = kv_i32(gf, "clip.vision.image_min_pixels", 65536);
     v->max_pixels = kv_i32(gf, "clip.vision.image_max_pixels", 16777216);
@@ -77,7 +89,7 @@ static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen
         memcpy(v->std, kstd->val, 3 * sizeof(float));
 
     if (v->n_head <= 0 || v->n_embd % v->n_head != 0 || v->n_layer <= 0 || v->patch_size <= 0 || v->patch_size > 32 ||
-        v->merge_size <= 0 || v->merge_size > 4 || (v->qwen && v->merge_size != 2)) {
+        v->merge_size <= 0 || v->merge_size > 4 || (is_qwen && v->merge_size != 2)) {
         xellm_vision_close(v); return NULL;
     }
     v->head_dim = v->n_embd / v->n_head;
@@ -90,7 +102,7 @@ static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen
     /* Dual patch embedding [16, 16, 3, E] */
     const gguf_tensor *pe0 = gguf_find_tensor(gf, "v.patch_embd.weight");
     const gguf_tensor *pe1 = gguf_find_tensor(gf, "v.patch_embd.weight.1");
-    if (!pe0 || (pe0->type != GT_F16 && (!v->qwen || pe0->type != GT_F32)) || pe0->n_dims != 4 ||
+    if (!pe0 || (pe0->type != GT_F16 && pe0->type != GT_BF16 && (!is_qwen || pe0->type != GT_F32)) || pe0->n_dims != 4 ||
         (int)pe0->ne[0] != v->patch_size || (int)pe0->ne[1] != v->patch_size ||
         (int)pe0->ne[2] != 3 || (int)pe0->ne[3] != v->n_embd) {
         xellm_vision_close(v); return NULL;
@@ -101,16 +113,19 @@ static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen
     if (!v->patch_w) { xellm_vision_close(v); return NULL; }
     const int dual = pe1 && pe1->type == pe0->type && pe1->n_dims == pe0->n_dims &&
                      !memcmp(pe1->ne, pe0->ne, 4 * sizeof pe0->ne[0]) && pe1->nbytes == pe0->nbytes;
-    if (v->qwen && !dual) { xellm_vision_close(v); return NULL; }
+    if (is_qwen && !dual) { xellm_vision_close(v); return NULL; }
     for (size_t i = 0; i < pe_elems; i++) {
         if (pe0->type == GT_F32)
             v->patch_w[i] = ((const float *)pe0->data)[i] + ((const float *)pe1->data)[i];
+        else if (pe0->type == GT_BF16)
+            v->patch_w[i] = vis_bf16_to_f32(((const uint16_t *)pe0->data)[i]) +
+                           (dual ? vis_bf16_to_f32(((const uint16_t *)pe1->data)[i]) : 0.0f);
         else
             v->patch_w[i] = lf_f16_to_f32(((const uint16_t *)pe0->data)[i]) +
                            (dual ? lf_f16_to_f32(((const uint16_t *)pe1->data)[i]) : 0.0f);
     }
 
-    if (v->qwen) {
+    if (is_qwen) {
         const gguf_tensor *pos = gguf_find_tensor(gf, "v.position_embd.weight");
         v->patch_bias = bind_f32_vec(gf, "v.patch_embd.bias", v->n_embd);
         if (!v->patch_bias || !pos || pos->type != GT_F32 || pos->n_dims != 2 ||
@@ -139,7 +154,7 @@ static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen
         L->ln2 = bind_f32_vec(gf, nm, E);
         if (!L->ln1 || !L->ln2) { xellm_vision_close(v); return NULL; }
 
-        if (v->qwen) {
+        if (is_qwen) {
             const char *weights[] = { "attn_qkv", "attn_out", "ffn_up", "ffn_down" };
             vis_mat *matrices[] = { &L->wq, &L->wo, &L->ffn_up, &L->ffn_down };
             const int in[] = { E, E, E, FF }, out[] = { 3 * E, E, FF, E };
@@ -199,8 +214,8 @@ static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int qwen
     }
 
     int merged_dim = E * v->merge_size * v->merge_size;
-    v->mm_in_norm_w = bind_f32_vec(gf, v->qwen ? "v.post_ln.weight" : "mm.input_norm.weight", E);
-    v->mm_in_norm_b = bind_f32_vec(gf, v->qwen ? "v.post_ln.bias" : "mm.input_norm.bias", E);
+    v->mm_in_norm_w = bind_f32_vec(gf, is_qwen ? "v.post_ln.weight" : "mm.input_norm.weight", E);
+    v->mm_in_norm_b = bind_f32_vec(gf, is_qwen ? "v.post_ln.bias" : "mm.input_norm.bias", E);
     if (!v->mm_in_norm_w || !v->mm_in_norm_b ||
         bind_vis_mat(gf, "mm.0.weight", merged_dim, merged_dim, &v->mm0) ||
         bind_vis_mat(gf, "mm.2.weight", merged_dim, v->proj_dim, &v->mm2)) {
@@ -243,11 +258,15 @@ void xellm_vision_set_abort(xellm_vision *v, const volatile sig_atomic_t *abort_
 }
 
 xellm_vision *xellm_vision_open(const char *mmproj_path, int nthreads) {
-    return vision_open(mmproj_path, nthreads, 0);
+    return vision_open(mmproj_path, nthreads, -1);
 }
 
 xellm_vision *xellm_vision_open_qwen(const char *mmproj_path, int nthreads) {
-    return vision_open(mmproj_path, nthreads, 1);
+    return vision_open(mmproj_path, nthreads, VIS_ARCH_QWEN3VL);
+}
+
+int xellm_vision_uses_mrope(const xellm_vision *v) {
+    return v && v->arch == VIS_ARCH_QWEN3VL;
 }
 
 int xellm_vision_proj_dim(const xellm_vision *v) { return v ? v->proj_dim : 0; }

@@ -74,15 +74,19 @@ static void job_qk(xellm_fwd_ctx *f, int t) {
     const double *ifreq = f->ifreq_override ? f->ifreq_override : (c->window[f->layer] ? f->engine->inv_freq_swa : f->engine->inv_freq);
     float cs[XELLM_MAX_HEAD_DIM / 2], sn[XELLM_MAX_HEAD_DIM / 2];
     int rope_base = p, image_row = 0, image_col = 0;
-    if (f->session && f->session->image_width && p >= f->session->image_start) {
-        const int start = f->session->image_start, width = f->session->image_width, height = f->session->image_height;
-        const int i = p - start;
-        if (i < width * height) {
-            rope_base = start;
-            image_row = i / width;
-            image_col = i % width;
-        } else {
-            rope_base -= width * height - (width > height ? width : height);
+    if (f->session && f->session->n_images > 0) {
+        for (int ii = 0; ii < f->session->n_images; ii++) {
+            const xellm_image_span *sp = &f->session->images[ii];
+            if (p < sp->start) break;
+            const int n_img = sp->width * sp->height;
+            const int idx = p - sp->start;
+            if (idx < n_img) {
+                rope_base -= idx;
+                image_row = idx / sp->width;
+                image_col = idx % sp->width;
+                break;
+            }
+            rope_base -= n_img - (sp->width > sp->height ? sp->width : sp->height);
         }
     }
     for (int j = 0; j < r2; j++) {

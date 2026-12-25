@@ -78,6 +78,16 @@ static void mm_add_tensor(mm_builder_t *b, const char *name, int type, int nd,
         uint16_t *p = (uint16_t *)(void *)t->data;
         for (size_t i = 0; i < elems; i++)
             p[i] = lf_f32_to_f16(bias_val + mm_randf(&b->seed, scale));
+    } else if (type == GT_BF16) {
+        t->nbytes = elems * sizeof(uint16_t);
+        t->data = malloc(t->nbytes);
+        uint16_t *p = (uint16_t *)(void *)t->data;
+        for (size_t i = 0; i < elems; i++) {
+            float fv = bias_val + mm_randf(&b->seed, scale);
+            uint32_t u;
+            memcpy(&u, &fv, sizeof u);
+            p[i] = (uint16_t)(u >> 16);
+        }
     } else {
         t->nbytes = elems * sizeof(float);
         t->data = malloc(t->nbytes);
@@ -404,26 +414,29 @@ int main(void) {
         }
         if (xellm_gpu_available()) {
             const struct { const char *name; const char *path; int qwen; int mat_type; } cases[] = {
-                { "lfm",    "build/test-vis-lfm.gguf",    0, GT_F16  },
-                { "lfm-q4", "build/test-vis-lfm-q4.gguf", 0, GT_Q4_0 },
-                { "qwen",   "build/test-vis-qwen.gguf",   1, GT_F16  },
+                { "lfm",       "build/test-vis-lfm.gguf",       0, GT_F16  },
+                { "lfm-q4",    "build/test-vis-lfm-q4.gguf",    0, GT_Q4_0 },
+                { "qwen",      "build/test-vis-qwen.gguf",      1, GT_F16  },
+                { "qwen-bf16", "build/test-vis-qwen-bf16.gguf", 1, GT_BF16 },
             };
-            for (int ci = 0; ci < 3; ci++) {
+            for (int ci = 0; ci < 4; ci++) {
                 const int qwen = cases[ci].qwen;
                 const char *mpath = cases[ci].path;
                 CHECK(write_synth_mmproj(mpath, qwen, cases[ci].mat_type) == 0);
 
                 setenv("XELLM_VISION_GPU", "0", 1);
-                xellm_vision *vc = qwen ? xellm_vision_open_qwen(mpath, 2) : xellm_vision_open(mpath, 2);
+                xellm_vision *vc = xellm_vision_open(mpath, 2);
                 CHECK(vc != NULL);
+                CHECK(xellm_vision_uses_mrope(vc) == qwen);
                 xellm_vision_set_max_size(vc, 256);
                 float *ec = NULL; int nvc = 0, gwc = 0, ghc = 0;
                 CHECK(xellm_vision_encode(vc, &im, &ec, &nvc, &gwc, &ghc) == 0);
                 xellm_vision_close(vc);
 
                 setenv("XELLM_VISION_GPU", "1", 1);
-                xellm_vision *vg = qwen ? xellm_vision_open_qwen(mpath, 2) : xellm_vision_open(mpath, 2);
+                xellm_vision *vg = xellm_vision_open(mpath, 2);
                 CHECK(vg != NULL);
+                CHECK(xellm_vision_uses_mrope(vg) == qwen);
                 xellm_vision_set_max_size(vg, 256);
                 float *eg = NULL; int nvg = 0, gwg = 0, ghg = 0;
                 CHECK(xellm_vision_encode(vg, &im, &eg, &nvg, &gwg, &ghg) == 0);

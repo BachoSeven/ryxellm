@@ -49,7 +49,7 @@ static void patch_embd_job(void *c, int tid, int nt) {
             float *dst = j->out + (size_t)p * E;
             for (int oc = 0; oc < E; oc++)
                 dst[oc] = dot_f32(v->patch_w + (size_t)oc * pdim, patch, pdim);
-            if (v->qwen) {
+            if (v->arch == VIS_ARCH_QWEN3VL) {
                 const int side = v->position_side;
                 const float y = j->grid_h > 1 ? (float)pr * (side - 1) / (j->grid_h - 1) : 0;
                 const float x = j->grid_w > 1 ? (float)pc * (side - 1) / (j->grid_w - 1) : 0;
@@ -163,10 +163,12 @@ static void f16_mm_job(void *c, int tid, int nt) {
             if (hi - idx < avail) avail = hi - idx;
             const float *a = j->act_x + (size_t)t * in_dim;
             float *yt = j->out + (size_t)t * out_dim + r;
-            if ((type == GT_F16 || type == GT_Q4_0) && avail >= 4) {
+            if ((type == GT_F16 || type == GT_BF16 || type == GT_Q4_0) && avail >= 4) {
                 float o[4];
                 if (type == GT_Q4_0)
                     dot4_q4_0_f32(nb, (const block_q4_0 *)j->mat->w + (size_t)r * nb, nb, a, o);
+                else if (type == GT_BF16)
+                    dot4_bf16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, in_dim, a, o);
                 else
                     dot4_f16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, in_dim, a, o);
                 if (j->bias) {
@@ -179,6 +181,8 @@ static void f16_mm_job(void *c, int tid, int nt) {
             } else {
                 float val = (type == GT_Q4_0)
                     ? dot_q4_0_f32(nb, (const block_q4_0 *)j->mat->w + (size_t)r * nb, a)
+                    : (type == GT_BF16)
+                    ? dot_bf16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, a)
                     : (type == GT_F32)
                     ? dot_f32((const float *)j->mat->w + (size_t)r * in_dim, a, in_dim)
                     : dot_f16_f32(in_dim, (const uint16_t *)j->mat->w + (size_t)r * in_dim, a);
@@ -308,12 +312,12 @@ static void vis_qk_prep_job(void *c, int tid, int nt) {
             int y = p / j->grid_w, x = p % j->grid_w;
             for (int h = 0; h < H; h++) {
                 float *qh = j->q + ((size_t)p * H + h) * D;
-                if (!v->qwen) vis_rmsnorm(qh, j->layer->q_norm, qh, D, v->eps);
+                if (v->arch != VIS_ARCH_QWEN3VL) vis_rmsnorm(qh, j->layer->q_norm, qh, D, v->eps);
                 apply_rope_2d(qh, D, y, x);
             }
             for (int kvh = 0; kvh < KV; kvh++) {
                 float *kh = j->k + ((size_t)p * KV + kvh) * D;
-                if (!v->qwen) vis_rmsnorm(kh, j->layer->k_norm, kh, D, v->eps);
+                if (v->arch != VIS_ARCH_QWEN3VL) vis_rmsnorm(kh, j->layer->k_norm, kh, D, v->eps);
                 apply_rope_2d(kh, D, y, x);
             }
         }
@@ -425,7 +429,7 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
             return -3;
         }
         const vis_layer *L = &v->layers[l];
-        if (v->qwen) {
+        if (v->arch == VIS_ARCH_QWEN3VL) {
             for (int p = 0; p < np; p++)
                 vis_layernorm(x + (size_t)p * E, L->ln1, L->ln1_b, b2 + (size_t)p * E, E, v->eps);
             vis_linear(v->pool, &L->wq, L->qkv_b, b2, NULL, v->eps, aq, tmp, np, b0);
@@ -455,7 +459,7 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
         }
         for (size_t i = 0; i < (size_t)np * E; i++) x[i] += b2[i];
 
-        if (v->qwen) {
+        if (v->arch == VIS_ARCH_QWEN3VL) {
             for (int p = 0; p < np; p++)
                 vis_layernorm(x + (size_t)p * E, L->ln2, L->ln2_b, b2 + (size_t)p * E, E, v->eps);
             vis_linear(v->pool, &L->ffn_up, L->up_b, b2, NULL, v->eps, aq, tmp, np, b0);
@@ -479,7 +483,7 @@ int xellm_vision_encode(xellm_vision *v, const xellm_image *img,
 
     /* Projector: input LayerNorm (eps=1e-6) + 2x2 spatial merge + 2-layer GELU MLP */
     for (int p = 0; p < np; p++)
-        vis_layernorm(x + (size_t)p * E, v->mm_in_norm_w, v->mm_in_norm_b, x + (size_t)p * E, E, v->qwen ? v->eps : 1e-6f);
+        vis_layernorm(x + (size_t)p * E, v->mm_in_norm_w, v->mm_in_norm_b, x + (size_t)p * E, E, v->arch == VIS_ARCH_QWEN3VL ? v->eps : 1e-6f);
 
     const int ms = v->merge_size, mh = hp / ms, mw = wp / ms;
     for (int mr = 0; mr < mh; mr++) {

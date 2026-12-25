@@ -458,8 +458,9 @@ int run_chunk_qwen4exp(xellm_fwd_ctx *f, const int32_t *tok, const float *embd, 
     q4_scratch_alloc(e, c, n, f->pos0 + n + 64, e->q4_buf, &res_hc, &cur, &block_out, &inject, &ws);
     float *b0 = e->scratch_b[0], *b1 = e->scratch_b[1], *b2 = e->scratch_b[2], *b3 = e->scratch_b[3];
 
-    if (f->session->tok_hist && tok) {
-        for (int t = 0; t < n; t++) f->session->tok_hist[f->pos0 + t] = tok[t];
+    if (f->session->tok_hist) {
+        for (int t = 0; t < n; t++)
+            f->session->tok_hist[f->pos0 + t] = tok ? tok[t] : c->ple_image_id;
     }
     if (embd) memcpy(e->act_x, embd, (size_t)n * E * sizeof(float));
     else      ops_embed(f, tok);
@@ -547,6 +548,7 @@ int run_chunk_qwen4exp(xellm_fwd_ctx *f, const int32_t *tok, const float *embd, 
         } else {
             const int a = f->kc_override ? -1 : f->session->attn_idx[l];
             const int attn_gpu_ok = gpu_q4 && !f->conv_snaps && a >= 0 &&
+                                    !(f->session && f->session->n_images > 0) &&
                                     f->session->kc_is_gpu && f->session->vc_is_gpu &&
                                     f->session->kc_is_gpu[a] && f->session->vc_is_gpu[a] &&
                                     !f->kv_readonly && f->session->kv_eb == 2 &&

@@ -547,7 +547,7 @@ static gpu_act_mode select_gpu_act_mode(const xellm_fwd_ctx *f, int *gpu_chunk_o
     const xellm_engine *e = f->engine;
     const xellm_config *c = f->cfg;
     const int E = c->n_embd, FF = c->n_ff;
-    const int positioned_image = f->session->image_width > 0;
+    const int positioned_image = f->session->n_images > 0;
     const int has_trace = (f->session && f->session->trace_cb != NULL);
     const int gpu_active = xellm_engine_gpu_active(e);
     const int gpu_chunk = gpu_active && (e->gpu_mode == 2 || f->n_tok >= e->gpu_min_n);

@@ -81,6 +81,22 @@ static void repack_vis_f16_b(const vis_mat *m, uint32_t *dst_base) {
                 for (int i = 0; i < 8; i++)
                     d[i * 8] = (uint32_t)s[2 * i] | ((uint32_t)s[2 * i + 1] << 16);
             }
+        } else if (m->type == GT_BF16) {
+            const uint16_t *src = (const uint16_t *)m->w + (size_t)r * K;
+            for (int kb = 0; kb < k_blocks; kb++) {
+                uint32_t *d = dst + (size_t)kb * 256u;
+                const uint16_t *s = src + (size_t)kb * 16u;
+                for (int i = 0; i < 8; i++) {
+                    uint32_t u0 = (uint32_t)s[2 * i] << 16;
+                    uint32_t u1 = (uint32_t)s[2 * i + 1] << 16;
+                    float f0, f1;
+                    memcpy(&f0, &u0, sizeof f0);
+                    memcpy(&f1, &u1, sizeof f1);
+                    uint16_t h0 = lf_f32_to_f16(f0);
+                    uint16_t h1 = lf_f32_to_f16(f1);
+                    d[i * 8] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                }
+            }
         } else {
             const float *src = (const float *)m->w + (size_t)r * K;
             for (int kb = 0; kb < k_blocks; kb++) {
@@ -148,13 +164,14 @@ void xellm_vision_gpu_init(xellm_vision *v) {
 #define ADD_MAT(mp) do { \
     vis_mat *_m = (mp); \
     if (_m && _m->w) { \
-        if ((_m->in % 64) != 0 || (_m->out % 8) != 0) { free(mats); return; } \
+        const int in_align = (_m->type == GT_Q4_0 || _m->type == GT_Q8_0) ? 64 : 16; \
+        if ((_m->in % in_align) != 0 || (_m->out % 8) != 0) { free(mats); return; } \
         mats[nm++] = _m; \
     } \
 } while (0)
     for (int l = 0; l < v->n_layer; l++) {
         vis_layer *L = &v->layers[l];
-        if (v->qwen) {
+        if (v->arch == VIS_ARCH_QWEN3VL) {
             ADD_MAT(&L->wq); ADD_MAT(&L->wo); ADD_MAT(&L->ffn_up); ADD_MAT(&L->ffn_down);
         } else if (L->is_conv) {
             ADD_MAT(&L->conv_in); ADD_MAT(&L->conv_out);
@@ -274,7 +291,7 @@ int xellm_vision_encode_gpu(xellm_vision *v, const float *rgb, int dw, int wp, i
             return -3;
         }
         const vis_layer *L = &v->layers[l];
-        if (v->qwen) {
+        if (v->arch == VIS_ARCH_QWEN3VL) {
             if (xellm_gpu_vis_layernorm_f16(g, v->g_x, L->ln1, L->ln1_b, v->g_ha, np, E, v->eps)) goto gpu_fail;
             if (vis_gpu_mm1(v, &L->wq, v->g_ha, E, np, v->g_b0, 3 * E)) goto gpu_fail;
             if (xellm_gpu_vis_qkv_prep_rope(g, v->g_b0, L->qkv_b, v->g_b1, v->g_b2, v->g_b3,
@@ -345,7 +362,7 @@ int xellm_vision_encode_gpu(xellm_vision *v, const float *rgb, int dw, int wp, i
 
     /* Projector: input LayerNorm + ms x ms merge -> mm0 + GELU(erf) -> mm2 + bias */
     if (xellm_gpu_vis_merge_norm_f16(g, v->g_x, v->mm_in_norm_w, v->mm_in_norm_b, v->g_ha,
-                                   hp, wp, E, v->merge_size, v->qwen ? v->eps : 1e-6f))
+                                   hp, wp, E, v->merge_size, v->arch == VIS_ARCH_QWEN3VL ? v->eps : 1e-6f))
         goto gpu_fail;
     if (vis_gpu_mm1(v, &v->mm0, v->g_ha, merged_dim, n_vis, v->g_b0, merged_dim)) goto gpu_fail;
     if (xellm_gpu_vis_bias_gelu_f16(g, v->g_b0, v->mm0_b, v->g_ha, n_vis, merged_dim, 1)) goto gpu_fail;

@@ -25,6 +25,7 @@ void xellm_image_free(xellm_image *img);
 xellm_vision *xellm_vision_open(const char *mmproj_path, int nthreads);
 xellm_vision *xellm_vision_open_qwen(const char *mmproj_path, int nthreads);
 void        xellm_vision_close(xellm_vision *v);
+int         xellm_vision_uses_mrope(const xellm_vision *v);
 
 void xellm_vision_target_size(const xellm_vision *v, int src_w, int src_h,
                             int *dst_w, int *dst_h, int *n_vis_tokens);
