@@ -58,4 +58,7 @@ void xellm_tq4_dot_k_1q(const float *q0, const float *q1, const float *q2, const
 /* Accumulate weighted Hadamard-domain V vector into acc[dim]: acc += weight * V_had. */
 void xellm_tq4_accum_v(const void *v_tq4, float weight, float *acc, int dim);
 
+/* Accumulate weighted Hadamard-domain V vector into nh (1..4) accumulators, unpacking V once. */
+void xellm_tq4_accum_v_gqa(const void *v_tq4, const float *weights, float *const *accs, int nh, int dim);
+
 #endif

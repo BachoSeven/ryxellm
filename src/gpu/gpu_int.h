@@ -227,6 +227,9 @@ enum { MOD_STD = 0, MOD_FAST = 1 };
     X(krn_iq4_nl_f16_grouped_gu_silu_16, "gemm_iq4_nl_f16_xmx_grouped_gu_silu_slm16", 64, MOD_STD, 1) \
     X(krn_iq4_nl_f16_grouped_gu_silu_32, "gemm_iq4_nl_f16_xmx_grouped_gu_silu_slm32", 64, MOD_STD, 1) \
     X(krn_iq4_nl_f16_grouped_gu_silu_64, "gemm_iq4_nl_f16_xmx_grouped_gu_silu_slm64", 128, MOD_STD, 1) \
+    X(krn_iq4_nl_f16_grouped_gu_situ_8, "gemm_iq4_nl_f16_xmx_grouped_gu_situ_slm8", 32, MOD_STD, 1) \
+    X(krn_iq4_nl_f16_grouped_gu_situ_16, "gemm_iq4_nl_f16_xmx_grouped_gu_situ_slm16", 64, MOD_STD, 1) \
+    X(krn_iq4_nl_f16_grouped_gu_situ_32, "gemm_iq4_nl_f16_xmx_grouped_gu_situ_slm32", 64, MOD_STD, 1) \
     X(krn_q4_1_f16_grouped_8, "gemm_q4_1_f16_xmx_grouped_slm8", 32, MOD_STD, 1) \
     X(krn_q4_1_f16_grouped_16, "gemm_q4_1_f16_xmx_grouped_slm16", 64, MOD_STD, 1) \
     X(krn_q4_1_f16_grouped_32, "gemm_q4_1_f16_xmx_grouped_slm32", 64, MOD_STD, 1) \
@@ -279,6 +282,7 @@ struct xellm_gpu {
     ze_device_properties_t head_properties;
     int gu_2d_min;
     int gu_2d;
+    int ngen_q8;
     ze_event_pool_handle_t ev_pool;
     ze_event_handle_t ev[XELLM_MAX_LAYERS];
     ze_event_handle_t moe_ev[2];

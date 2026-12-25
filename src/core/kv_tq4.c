@@ -168,6 +168,37 @@ void xellm_tq4_pack_head(const float *src, void *dst, int layer, int kv_head, in
     }
 
     float inv_rms = 1.0f / scale_val;
+#if defined(__AVX2__)
+    if (dim >= 32) {
+        __m256 vinv = _mm256_set1_ps(inv_rms);
+        __m256 vb[15];
+        for (int k = 0; k < 15; k++) vb[k] = _mm256_set1_ps(xellm_tq4_bounds[k]);
+        for (int b = 0; b < dim; b += 32) {
+            __m256 z0 = _mm256_mul_ps(_mm256_loadu_ps(buf + b),      vinv);
+            __m256 z1 = _mm256_mul_ps(_mm256_loadu_ps(buf + b + 8),  vinv);
+            __m256 z2 = _mm256_mul_ps(_mm256_loadu_ps(buf + b + 16), vinv);
+            __m256 z3 = _mm256_mul_ps(_mm256_loadu_ps(buf + b + 24), vinv);
+            __m256i c0 = _mm256_setzero_si256();
+            __m256i c1 = _mm256_setzero_si256();
+            __m256i c2 = _mm256_setzero_si256();
+            __m256i c3 = _mm256_setzero_si256();
+            for (int k = 0; k < 15; k++) {
+                c0 = _mm256_sub_epi32(c0, _mm256_castps_si256(_mm256_cmp_ps(z0, vb[k], _CMP_GE_OQ)));
+                c1 = _mm256_sub_epi32(c1, _mm256_castps_si256(_mm256_cmp_ps(z1, vb[k], _CMP_GE_OQ)));
+                c2 = _mm256_sub_epi32(c2, _mm256_castps_si256(_mm256_cmp_ps(z2, vb[k], _CMP_GE_OQ)));
+                c3 = _mm256_sub_epi32(c3, _mm256_castps_si256(_mm256_cmp_ps(z3, vb[k], _CMP_GE_OQ)));
+            }
+            __m256i p02 = _mm256_or_si256(c0, _mm256_slli_epi32(c2, 4));
+            __m256i p13 = _mm256_or_si256(c1, _mm256_slli_epi32(c3, 4));
+            __m256i p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(p02, p13), 0xD8);
+            __m256i p8  = _mm256_packus_epi16(p16, _mm256_setzero_si256());
+            __m128i packed = _mm_unpacklo_epi64(_mm256_castsi256_si128(p8), _mm256_extracti128_si256(p8, 1));
+            _mm_storeu_si128((__m128i *)(out + (b >> 1)), packed);
+        }
+        memcpy(out + (dim >> 1), &scale_f16, sizeof(scale_f16));
+        return;
+    }
+#endif
     uint8_t q[512];
     for (int i = 0; i < dim; i++) {
         q[i] = quantize_scalar_lloyd_max(buf[i] * inv_rms);
@@ -418,5 +449,84 @@ void xellm_tq4_accum_v(const void *v_tq4, float weight, float *acc, int dim) {
     float buf[512];
     xellm_tq4_unpack_had(v_tq4, buf, dim);
     for (int d = 0; d < dim; d++) acc[d] += weight * buf[d];
+#endif
+}
+
+void xellm_tq4_accum_v_gqa(const void *v_tq4, const float *weights, float *const *accs, int nh, int dim) {
+    if (nh <= 0) return;
+    if (nh == 1) {
+        xellm_tq4_accum_v(v_tq4, weights[0], accs[0], dim);
+        return;
+    }
+    const uint8_t *p = (const uint8_t *)v_tq4;
+    uint16_t s_f16;
+    memcpy(&s_f16, p + (dim >> 1), sizeof(s_f16));
+    float sv = lf_f16_to_f32(s_f16);
+    if (sv == 0.0f) return;
+
+    float w[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    int any_nz = 0;
+    for (int r = 0; r < nh; r++) {
+        w[r] = weights[r] * sv;
+        if (w[r] != 0.0f) any_nz = 1;
+    }
+    if (!any_nz) return;
+
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m128i lut_lo = _mm_loadu_si128((const __m128i *)g_tq4_lut_lo);
+    const __m128i lut_hi = _mm_loadu_si128((const __m128i *)g_tq4_lut_hi);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256 vw0 = _mm256_set1_ps(w[0]);
+    const __m256 vw1 = _mm256_set1_ps(w[1]);
+    const __m256 vw2 = _mm256_set1_ps(w[2]);
+    const __m256 vw3 = _mm256_set1_ps(w[3]);
+
+    for (int b = 0; b < dim; b += 32) {
+        __m128i pk = _mm_loadu_si128((const __m128i *)(p + (b >> 1)));
+        __m128i l = _mm_and_si128(pk, mask0f), h = _mm_and_si128(_mm_srli_epi16(pk, 4), mask0f);
+        __m128i lo_b0 = _mm_shuffle_epi8(lut_lo, l), lo_b1 = _mm_shuffle_epi8(lut_hi, l);
+        __m128i hi_b0 = _mm_shuffle_epi8(lut_lo, h), hi_b1 = _mm_shuffle_epi8(lut_hi, h);
+
+        __m256 v0 = _mm256_cvtph_ps(_mm_unpacklo_epi8(lo_b0, lo_b1));
+        __m256 v1 = _mm256_cvtph_ps(_mm_unpackhi_epi8(lo_b0, lo_b1));
+        __m256 v2 = _mm256_cvtph_ps(_mm_unpacklo_epi8(hi_b0, hi_b1));
+        __m256 v3 = _mm256_cvtph_ps(_mm_unpackhi_epi8(hi_b0, hi_b1));
+
+        float *a0 = accs[0] + b;
+        _mm256_storeu_ps(a0,      _mm256_fmadd_ps(vw0, v0, _mm256_loadu_ps(a0)));
+        _mm256_storeu_ps(a0 + 8,  _mm256_fmadd_ps(vw0, v1, _mm256_loadu_ps(a0 + 8)));
+        _mm256_storeu_ps(a0 + 16, _mm256_fmadd_ps(vw0, v2, _mm256_loadu_ps(a0 + 16)));
+        _mm256_storeu_ps(a0 + 24, _mm256_fmadd_ps(vw0, v3, _mm256_loadu_ps(a0 + 24)));
+
+        float *a1 = accs[1] + b;
+        _mm256_storeu_ps(a1,      _mm256_fmadd_ps(vw1, v0, _mm256_loadu_ps(a1)));
+        _mm256_storeu_ps(a1 + 8,  _mm256_fmadd_ps(vw1, v1, _mm256_loadu_ps(a1 + 8)));
+        _mm256_storeu_ps(a1 + 16, _mm256_fmadd_ps(vw1, v2, _mm256_loadu_ps(a1 + 16)));
+        _mm256_storeu_ps(a1 + 24, _mm256_fmadd_ps(vw1, v3, _mm256_loadu_ps(a1 + 24)));
+
+        if (nh > 2) {
+            float *a2 = accs[2] + b;
+            _mm256_storeu_ps(a2,      _mm256_fmadd_ps(vw2, v0, _mm256_loadu_ps(a2)));
+            _mm256_storeu_ps(a2 + 8,  _mm256_fmadd_ps(vw2, v1, _mm256_loadu_ps(a2 + 8)));
+            _mm256_storeu_ps(a2 + 16, _mm256_fmadd_ps(vw2, v2, _mm256_loadu_ps(a2 + 16)));
+            _mm256_storeu_ps(a2 + 24, _mm256_fmadd_ps(vw2, v3, _mm256_loadu_ps(a2 + 24)));
+        }
+        if (nh > 3) {
+            float *a3 = accs[3] + b;
+            _mm256_storeu_ps(a3,      _mm256_fmadd_ps(vw3, v0, _mm256_loadu_ps(a3)));
+            _mm256_storeu_ps(a3 + 8,  _mm256_fmadd_ps(vw3, v1, _mm256_loadu_ps(a3 + 8)));
+            _mm256_storeu_ps(a3 + 16, _mm256_fmadd_ps(vw3, v2, _mm256_loadu_ps(a3 + 16)));
+            _mm256_storeu_ps(a3 + 24, _mm256_fmadd_ps(vw3, v3, _mm256_loadu_ps(a3 + 24)));
+        }
+    }
+#else
+    float buf[512];
+    xellm_tq4_unpack_had(v_tq4, buf, dim);
+    for (int r = 0; r < nh; r++) {
+        float wr = weights[r];
+        if (wr == 0.0f) continue;
+        float *ar = accs[r];
+        for (int d = 0; d < dim; d++) ar[d] += wr * buf[d];
+    }
 #endif
 }

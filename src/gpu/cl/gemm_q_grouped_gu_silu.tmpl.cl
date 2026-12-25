@@ -7,7 +7,7 @@ __kernel void @KERNEL_NAME@(
     __global const int4 * restrict tiles,
     __global const int * restrict n_tiles_ptr,
     ulong wqs_stride, ulong wd_stride,
-    int out_rows, int ldy, int nb, int ld_a)
+    int out_rows, int ldy, int nb, int ld_a@EXTRA_PARAMS@)
 {
     const int tile_idx = (int)get_group_id(1);
     if (tile_idx >= n_tiles_ptr[0]) return;
@@ -79,5 +79,5 @@ __kernel void @KERNEL_NAME@(
     }
     if (!valid_g0) return;
     const int row0 = g0 * 8 + lane, row1 = row0 + 8;
-@WRITE_TILES@
+@EXTRA_SETUP@@WRITE_TILES@
 }

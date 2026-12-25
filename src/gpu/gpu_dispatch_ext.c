@@ -319,6 +319,12 @@ static const gpu_mm_grouped_entry g_mm_grouped_gu_silu_tbl[] = {
     MM_GRP(0, 8,  krn_iq4_nl_f16_grouped_gu_silu_8,  64),
 };
 
+static const gpu_mm_grouped_entry g_mm_grouped_gu_situ_tbl[] = {
+    MM_GRP(0, 32, krn_iq4_nl_f16_grouped_gu_situ_32, 128),
+    MM_GRP(0, 16, krn_iq4_nl_f16_grouped_gu_situ_16, 128),
+    MM_GRP(0, 8,  krn_iq4_nl_f16_grouped_gu_situ_8,  64),
+};
+
 static ze_kernel_handle_t gpu_mm_grouped_lookup(const xellm_gpu *g, const gpu_mm_grouped_entry *tbl,
                                                 size_t n, int qtype, int tile_m, int *wg_rows) {
     for (size_t i = 0; i < n; i++) {
@@ -411,6 +417,41 @@ int xellm_gpu_mm_iq4_nl_f16_grouped_gu_silu(xellm_gpu *g,
                                                     out_rows, ldy, in_dim, tile_m) != 0)
         return -1;
     return xellm_gpu_barrier(g);
+}
+
+int xellm_gpu_mm_iq4_nl_f16_grouped_gu_situ(xellm_gpu *g,
+                                          const void *g_wqs, const void *g_wd,
+                                          const void *u_wqs, const void *u_wd,
+                                          uint64_t wqs_stride, uint64_t wd_stride,
+                                          void *h_out, const void *A,
+                                          const int32_t *tiles, const int32_t *n_tiles_ptr, int max_tiles,
+                                          int out_rows, int ldy, int in_dim, int tile_m,
+                                          const float *pair_scales, float beta, float linear_beta) {
+    if (!g || max_tiles < 1 || out_rows < 1 || (in_dim % QK) != 0) return -1;
+    int wg_rows = 64;
+    ze_kernel_handle_t krn = gpu_mm_grouped_lookup(g, g_mm_grouped_gu_situ_tbl,
+                                                   sizeof(g_mm_grouped_gu_situ_tbl) / sizeof(g_mm_grouped_gu_situ_tbl[0]),
+                                                   0, tile_m, &wg_rows);
+    if (!krn) return -1;
+    int32_t orow = out_rows, ldyv = ldy, nb = in_dim / QK, ldav = in_dim;
+    ZE_PTR(krn, 0, g_wqs);
+    ZE_PTR(krn, 1, g_wd);
+    ZE_PTR(krn, 2, u_wqs);
+    ZE_PTR(krn, 3, u_wd);
+    ZE_PTR(krn, 4, h_out);
+    ZE_PTR(krn, 5, A);
+    ZE_PTR(krn, 6, tiles);
+    ZE_PTR(krn, 7, n_tiles_ptr);
+    ZE_ARG(krn, 8, wqs_stride);
+    ZE_ARG(krn, 9, wd_stride);
+    ZE_ARG(krn, 10, orow);
+    ZE_ARG(krn, 11, ldyv);
+    ZE_ARG(krn, 12, nb);
+    ZE_ARG(krn, 13, ldav);
+    ZE_PTR(krn, 14, pair_scales);
+    ZE_ARG(krn, 15, beta);
+    ZE_ARG(krn, 16, linear_beta);
+    ZE_LAUNCH_B(g, krn, (uint32_t)((out_rows + wg_rows - 1) / wg_rows), (uint32_t)max_tiles, 1);
 }
 
 static int gpu_launch_hadamard(xellm_gpu *g, ze_kernel_handle_t krn, const void *src, int ld_src,

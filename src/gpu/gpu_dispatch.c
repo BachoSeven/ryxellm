@@ -784,11 +784,11 @@ static int gpu_mm_q_f16_batch(xellm_gpu *g, const mm_task *tasks, int n_tasks,
     ze_kernel_handle_t ngen_k64 =
         (type == GT_Q4_0) ? g->krn_q4_0_ngen_64 :
         ((type == GT_Q4_1 || type == GT_Q4_K) ? g->krn_q4_1_ngen_64 :
-        ((type == GT_Q8_0) ? g->krn_q8_0_ngen_64 : NULL));
+        ((type == GT_Q8_0 && g->ngen_q8) ? g->krn_q8_0_ngen_64 : NULL));
     ze_kernel_handle_t ngen_k32 =
         (type == GT_Q4_0) ? g->krn_q4_0_ngen_32 :
         ((type == GT_Q4_1 || type == GT_Q4_K) ? g->krn_q4_1_ngen_32 :
-        ((type == GT_Q8_0) ? g->krn_q8_0_ngen_32 : NULL));
+        ((type == GT_Q8_0 && g->ngen_q8) ? g->krn_q8_0_ngen_32 : NULL));
     int ngen_wg_m = 0;
     ze_kernel_handle_t ngen_krn = NULL;
     if (n_tok >= 256 && (n_tok % 64) == 0 && ngen_k64) {

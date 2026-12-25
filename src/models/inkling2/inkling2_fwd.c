@@ -247,14 +247,26 @@ static int ink_moe_gpu_grouped(xellm_fwd_ctx *f, const float *x_norm, float *out
         return -1;
     if (xellm_gpu_ink_moe_scatter_in_f16(e->gpu, x_norm, pair_src_tok, moe_in_f16, E, total_pairs) != 0)
         return -1;
-    if (xellm_gpu_mm_q_f16_grouped(e->gpu, gu->type, gu->rp_qs, gu->rp_d,
-                                 (uint64_t)gu->rp_qs_stride, (uint64_t)gu->rp_d_stride,
-                                 moe_gu_out, moe_in_f16, tiles, n_tiles_ptr, max_tiles,
-                                 2 * FF, 2 * FF, E, tile_m) != 0)
-        return -1;
-    if (xellm_gpu_ink_situ_f16(e->gpu, moe_gu_out, moe_h_f16, pair_scales, total_pairs, FF,
-                             c->situ_beta, c->situ_linear_beta) != 0)
-        return -1;
+    if (gu->type == GT_IQ4_NL && (FF & 7) == 0 && (E % QK) == 0) {
+        const size_t nb = (size_t)(E / QK);
+        const uint8_t *u_wqs = (const uint8_t *)gu->rp_qs + (size_t)(FF / 8) * nb * 128;
+        const uint16_t *u_wd = (const uint16_t *)gu->rp_d + (size_t)(FF / 8) * nb * 8;
+        if (xellm_gpu_mm_iq4_nl_f16_grouped_gu_situ(e->gpu, gu->rp_qs, gu->rp_d, u_wqs, u_wd,
+                                                   (uint64_t)gu->rp_qs_stride, (uint64_t)gu->rp_d_stride,
+                                                   moe_h_f16, moe_in_f16, tiles, n_tiles_ptr, max_tiles,
+                                                   FF, FF, E, tile_m,
+                                                   pair_scales, c->situ_beta, c->situ_linear_beta) != 0)
+            return -1;
+    } else {
+        if (xellm_gpu_mm_q_f16_grouped(e->gpu, gu->type, gu->rp_qs, gu->rp_d,
+                                     (uint64_t)gu->rp_qs_stride, (uint64_t)gu->rp_d_stride,
+                                     moe_gu_out, moe_in_f16, tiles, n_tiles_ptr, max_tiles,
+                                     2 * FF, 2 * FF, E, tile_m) != 0)
+            return -1;
+        if (xellm_gpu_ink_situ_f16(e->gpu, moe_gu_out, moe_h_f16, pair_scales, total_pairs, FF,
+                                 c->situ_beta, c->situ_linear_beta) != 0)
+            return -1;
+    }
     if (xellm_gpu_mm_q_f16_grouped(e->gpu, dn->type, dn->rp_qs, dn->rp_d,
                                  (uint64_t)dn->rp_qs_stride, (uint64_t)dn->rp_d_stride,
                                  moe_dn_out, moe_h_f16, tiles, n_tiles_ptr, max_tiles,

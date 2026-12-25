@@ -50,10 +50,10 @@ def write_tiles_std(nt_tiles: int) -> str:
     return "\n".join(lines)
 
 
-def write_tiles_gu_silu(nt_tiles: int) -> str:
-    lines = ["    WRITE_GU_SILU_TILE8(0, sg0, sg1_0, su0, su1_0);"]
+def write_tiles_gu_silu(nt_tiles: int, macro: str = "WRITE_GU_SILU_TILE8") -> str:
+    lines = [f"    {macro}(0, sg0, sg1_0, su0, su1_0);"]
     for t in range(1, nt_tiles):
-        lines.append(f"    if (nt_tiles > {t}) WRITE_GU_SILU_TILE8({t * 8}, sg{t}, sg1_{t}, su{t}, su1_{t});")
+        lines.append(f"    if (nt_tiles > {t}) {macro}({t * 8}, sg{t}, sg1_{t}, su{t}, su1_{t});")
     return "\n".join(lines)
 
 
@@ -840,8 +840,25 @@ def gen_grouped_gu_silu() -> list[str]:
             "ACC_DECLS": acc_decls,
             "DPAS_G0": gu_dpas(0),
             "DPAS_G1": gu_dpas(1),
+            "EXTRA_PARAMS": "",
+            "EXTRA_SETUP": "",
             "WRITE_TILES": write_tiles_gu_silu(nt_tiles),
         }))
+        if nt in (8, 16, 32):
+            out.append(render("gemm_q_grouped_gu_silu.tmpl.cl", {
+                "KERNEL_NAME": f"gemm_iq4_nl_f16_xmx_grouped_gu_situ_slm{nt}",
+                "NT_TOK": str(nt),
+                "NT_TILES": str(nt_tiles),
+                "NSG": str(cfg["nsg"]),
+                "IDX_LIM": str(4 * nt),
+                "WG_SIZE": str(cfg["wg_size"]),
+                "ACC_DECLS": acc_decls,
+                "DPAS_G0": gu_dpas(0),
+                "DPAS_G1": gu_dpas(1),
+                "EXTRA_PARAMS": ",\n    __global const float * restrict pair_scales,\n    float beta, float linear_beta",
+                "EXTRA_SETUP": "    const float inv_beta = 1.0f / beta;\n    const float inv_linear_beta = linear_beta > 0.0f ? 1.0f / linear_beta : 0.0f;\n",
+                "WRITE_TILES": write_tiles_gu_silu(nt_tiles, "WRITE_GU_SITU_TILE8"),
+            }))
     return out
 
 
@@ -1007,6 +1024,30 @@ GEMM_SHARED_MACROS = """
         __global half *yp = h_out + (size_t)(tb + (t_base) + m) * ldy; \
         if (row0 < out_rows) yp[row0] = (half)((ag0[m] / (1.0f + native_exp(-ag0[m]))) * au0[m]); \
         if (valid_g1 && row1 < out_rows) yp[row1] = (half)((ag1[m] / (1.0f + native_exp(-ag1[m]))) * au1[m]); \
+    } \
+} while (0)
+
+#define WRITE_GU_SITU_TILE8(t_base, vg0, vg1, vu0, vu1) do { \
+    float ag0[8] = { (vg0).s0, (vg0).s1, (vg0).s2, (vg0).s3, (vg0).s4, (vg0).s5, (vg0).s6, (vg0).s7 }; \
+    float ag1[8] = { (vg1).s0, (vg1).s1, (vg1).s2, (vg1).s3, (vg1).s4, (vg1).s5, (vg1).s6, (vg1).s7 }; \
+    float au0[8] = { (vu0).s0, (vu0).s1, (vu0).s2, (vu0).s3, (vu0).s4, (vu0).s5, (vu0).s6, (vu0).s7 }; \
+    float au1[8] = { (vu1).s0, (vu1).s1, (vu1).s2, (vu1).s3, (vu1).s4, (vu1).s5, (vu1).s6, (vu1).s7 }; \
+    for (int m = 0; m < 8 && (t_base) + m < nbt; m++) { \
+        const int p = tb + (t_base) + m; \
+        const float sc = pair_scales ? pair_scales[p] : 1.0f; \
+        __global half *yp = h_out + (size_t)p * ldy; \
+        if (row0 < out_rows) { \
+            float g = ag0[m] * sc, u = au0[m] * sc; \
+            float act = beta * tanh(g * inv_beta) * (1.0f / (1.0f + exp(-g))); \
+            if (linear_beta > 0.0f) u = linear_beta * tanh(u * inv_linear_beta); \
+            yp[row0] = (half)(act * u); \
+        } \
+        if (valid_g1 && row1 < out_rows) { \
+            float g = ag1[m] * sc, u = au1[m] * sc; \
+            float act = beta * tanh(g * inv_beta) * (1.0f / (1.0f + exp(-g))); \
+            if (linear_beta > 0.0f) u = linear_beta * tanh(u * inv_linear_beta); \
+            yp[row1] = (half)(act * u); \
+        } \
     } \
 } while (0)
 

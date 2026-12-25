@@ -692,11 +692,17 @@ static void attn_chunk_tile_tg1(const xellm_fwd_ctx *f, int a, int win, int cap_
     for (int r = 0; r < nh; r++) memset(acc_out[r], 0, sizeof(float) * (size_t)D);
     if (kv_fmt == XELLM_KV_FMT_TQ4) {
         const size_t hb = XELLM_TQ4_HEAD_BYTES(D);
+        float *acc_ptrs[4] = { acc_out[0], acc_out[1], acc_out[2], acc_out[3] };
         for (int k = 0; k < vl; k++) {
             const int kp = kp_lo + k, slot = win ? (kp % cap_a) : kp;
             const uint8_t *vp = (const uint8_t *)vc + ((size_t)slot * KV + kvh) * hb;
-            for (int r = 0; r < nh; r++)
-                xellm_tq4_accum_v(vp, sc[r][k], acc_out[r], D);
+            float w[4] = {
+                sc[0][k],
+                nh > 1 ? sc[1][k] : 0.0f,
+                nh > 2 ? sc[2][k] : 0.0f,
+                nh > 3 ? sc[3][k] : 0.0f
+            };
+            xellm_tq4_accum_v_gqa(vp, w, acc_ptrs, nh, D);
         }
         for (int r = 0; r < nh; r++)
             xellm_tq4_untransform_o(acc_out[r], f->layer, kvh, D);

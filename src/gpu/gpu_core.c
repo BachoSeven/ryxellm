@@ -287,6 +287,8 @@ xellm_gpu *xellm_gpu_new(void) {
         g->gu_2d = e2 ? atoi(e2) : 1;
         const char *em = getenv("XELLM_GPU_GU_2D_MIN");
         g->gu_2d_min = em ? atoi(em) : 1;
+        const char *nq8 = getenv("XELLM_NGEN_Q8");
+        g->ngen_q8 = nq8 ? (atoi(nq8) != 0) : 0;
     }
     ze_command_queue_desc_t qd = {
         .stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
