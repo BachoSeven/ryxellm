@@ -146,6 +146,61 @@ static void test_qsa_sparse(void) {
     remove(path);
 }
 
+static void test_qsa_sparse_tq4_multichunk(void) {
+    const char *path = "/tmp/test_qwen4_qsa_tq4.gguf";
+    char err[256] = "";
+    /* indexer_top_k=280 with seq_len=300 exercises:
+     * - O(N) min-heap top-K selection + ascending sort
+     * - Multi-chunk (n_chunks=2 > 1) Flash-Decoding qsa_mha_tg1_job + merge
+     * - Hadamard-domain TQ4 Q/K/V/O across GQA groups */
+    CHECK_MSG(synth_write_qwen4exp(path, 79, 280, err, sizeof err) == 0, "%s", err);
+
+    xellm_model m;
+    CHECK_MSG(xellm_model_open(&m, path, err, sizeof err) == 0, "%s", err);
+    CHECK(m.cfg.indexer_top_k == 280);
+
+    xellm_engine *e = xellm_engine_new(&m, 4, 32, 0);
+    CHECK(e != NULL);
+    xellm_engine_set_gpu(e, 0);
+    xellm_engine_set_fp16(e, 1);
+
+    const int V = m.cfg.n_vocab;
+    const int N = 300;
+    int32_t toks[300];
+    for (int i = 0; i < N; i++) toks[i] = (i * 17 + 5) % (V - 2);
+
+    const char *names[2] = { "F16", "TQ4" };
+    for (int fi = 0; fi < 2; fi++) {
+        xellm_engine_set_kv_f16(e, 1);
+        xellm_engine_set_kv_tq4(e, fi == 1);
+        xellm_session *s_pp = xellm_session_new(e, 320);
+        xellm_session *s_tg = xellm_session_new(e, 320);
+        CHECK(s_pp && s_tg);
+        float *l_pp = malloc(sizeof(float) * (size_t)N * (size_t)V);
+        float *l_tg = malloc(sizeof(float) * (size_t)N * (size_t)V);
+        CHECK(l_pp && l_tg);
+
+        CHECK(xellm_forward_spec(s_pp, toks, N, l_pp, NULL) == 0);
+        for (int i = 0; i < N; i++)
+            CHECK(xellm_forward(s_tg, &toks[i], 1, l_tg + (size_t)i * V) == 0);
+        CHECK(all_finite(l_pp, N * V));
+        CHECK(all_finite(l_tg, N * V));
+
+        float diff_dense = max_abs_diff(l_pp, l_tg, 280 * V);
+        float diff_sparse = max_abs_diff(l_pp + (size_t)280 * V, l_tg + (size_t)280 * V, (N - 280) * V);
+        printf("  QSA multichunk %s pp vs tg: dense_max=%g sparse_max=%g\n",
+               names[fi], diff_dense, diff_sparse);
+        CHECK_MSG(diff_sparse < 1e-4f, "QSA multichunk %s pp vs tg sparse max_diff=%g", names[fi], diff_sparse);
+
+        free(l_pp); free(l_tg);
+        xellm_session_free(s_pp); xellm_session_free(s_tg);
+    }
+
+    xellm_engine_free(e);
+    xellm_model_close(&m);
+    remove(path);
+}
+
 static void test_nextn_mtp(void) {
     const char *path = "/tmp/test_qwen4_mtp.gguf";
     char err[256] = "";
@@ -670,6 +725,7 @@ int main(void) {
     test_load_and_parity(1);
     test_load_and_parity(0);
     test_qsa_sparse();
+    test_qsa_sparse_tq4_multichunk();
     test_nextn_mtp();
     test_shared_expert_fusion();
     test_gpu_parity();
