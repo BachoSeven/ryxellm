@@ -4,6 +4,7 @@
 #include "gpu_spv.h"
 #if defined(XELLM_HAVE_NGEN)
 #include "ngen_q4_1_elf.h"
+#include "ngen_q8_0_elf.h"
 #include "ngen_ptq1_0_elf.h"
 #endif
 
@@ -155,6 +156,17 @@ static void ze_global_init(void) {
                 g_ze.mod_ngen = mod_ngen;
                 g_ze.use_ngen = 1;
             }
+            ze_module_desc_t mdesc_ngen32 = {
+                .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
+                .format = ZE_MODULE_FORMAT_NATIVE,
+                .inputSize = sizeof(xellm_ngen_q4_1_32_elf),
+                .pInputModule = xellm_ngen_q4_1_32_elf
+            };
+            ze_module_handle_t mod_ngen32 = NULL;
+            if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc_ngen32, &mod_ngen32, NULL) == ZE_RESULT_SUCCESS) {
+                g_ze.mod_ngen_q4_1_32 = mod_ngen32;
+                g_ze.use_ngen = 1;
+            }
             ze_module_desc_t mdesc_ngen0 = {
                 .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
                 .format = ZE_MODULE_FORMAT_NATIVE,
@@ -164,6 +176,39 @@ static void ze_global_init(void) {
             ze_module_handle_t mod_ngen0 = NULL;
             if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc_ngen0, &mod_ngen0, NULL) == ZE_RESULT_SUCCESS) {
                 g_ze.mod_ngen_q4_0 = mod_ngen0;
+                g_ze.use_ngen = 1;
+            }
+            ze_module_desc_t mdesc_ngen0_32 = {
+                .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
+                .format = ZE_MODULE_FORMAT_NATIVE,
+                .inputSize = sizeof(xellm_ngen_q4_0_32_elf),
+                .pInputModule = xellm_ngen_q4_0_32_elf
+            };
+            ze_module_handle_t mod_ngen0_32 = NULL;
+            if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc_ngen0_32, &mod_ngen0_32, NULL) == ZE_RESULT_SUCCESS) {
+                g_ze.mod_ngen_q4_0_32 = mod_ngen0_32;
+                g_ze.use_ngen = 1;
+            }
+            ze_module_desc_t mdesc_q8_64 = {
+                .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
+                .format = ZE_MODULE_FORMAT_NATIVE,
+                .inputSize = sizeof(xellm_ngen_q8_0_64_elf),
+                .pInputModule = xellm_ngen_q8_0_64_elf
+            };
+            ze_module_handle_t mod_q8_64 = NULL;
+            if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc_q8_64, &mod_q8_64, NULL) == ZE_RESULT_SUCCESS) {
+                g_ze.mod_ngen_q8_0_64 = mod_q8_64;
+                g_ze.use_ngen = 1;
+            }
+            ze_module_desc_t mdesc_q8_32 = {
+                .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
+                .format = ZE_MODULE_FORMAT_NATIVE,
+                .inputSize = sizeof(xellm_ngen_q8_0_32_elf),
+                .pInputModule = xellm_ngen_q8_0_32_elf
+            };
+            ze_module_handle_t mod_q8_32 = NULL;
+            if (g_ze.ModuleCreate(ctx, picked_dev, &mdesc_q8_32, &mod_q8_32, NULL) == ZE_RESULT_SUCCESS) {
+                g_ze.mod_ngen_q8_0_32 = mod_q8_32;
                 g_ze.use_ngen = 1;
             }
             ze_module_desc_t mdesc_ptq64 = {
@@ -273,12 +318,48 @@ xellm_gpu *xellm_gpu_new(void) {
             }
         }
     }
+    if (g_ze.use_ngen && g_ze.mod_ngen_q4_1_32) {
+        ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "ngen_gemm_q4_1_32" };
+        if (g_ze.KernelCreate(g_ze.mod_ngen_q4_1_32, &kd, &g->krn_q4_1_ngen_32) == ZE_RESULT_SUCCESS) {
+            if (g_ze.KernelSetGroupSize(g->krn_q4_1_ngen_32, 64, 1, 1) != ZE_RESULT_SUCCESS) {
+                g_ze.KernelDestroy(g->krn_q4_1_ngen_32);
+                g->krn_q4_1_ngen_32 = NULL;
+            }
+        }
+    }
     if (g_ze.use_ngen && g_ze.mod_ngen_q4_0) {
         ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "ngen_gemm_q4_0" };
         if (g_ze.KernelCreate(g_ze.mod_ngen_q4_0, &kd, &g->krn_q4_0_ngen_64) == ZE_RESULT_SUCCESS) {
             if (g_ze.KernelSetGroupSize(g->krn_q4_0_ngen_64, 64, 1, 1) != ZE_RESULT_SUCCESS) {
                 g_ze.KernelDestroy(g->krn_q4_0_ngen_64);
                 g->krn_q4_0_ngen_64 = NULL;
+            }
+        }
+    }
+    if (g_ze.use_ngen && g_ze.mod_ngen_q4_0_32) {
+        ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "ngen_gemm_q4_0_32" };
+        if (g_ze.KernelCreate(g_ze.mod_ngen_q4_0_32, &kd, &g->krn_q4_0_ngen_32) == ZE_RESULT_SUCCESS) {
+            if (g_ze.KernelSetGroupSize(g->krn_q4_0_ngen_32, 64, 1, 1) != ZE_RESULT_SUCCESS) {
+                g_ze.KernelDestroy(g->krn_q4_0_ngen_32);
+                g->krn_q4_0_ngen_32 = NULL;
+            }
+        }
+    }
+    if (g_ze.use_ngen && g_ze.mod_ngen_q8_0_64) {
+        ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "ngen_gemm_q8_0_64" };
+        if (g_ze.KernelCreate(g_ze.mod_ngen_q8_0_64, &kd, &g->krn_q8_0_ngen_64) == ZE_RESULT_SUCCESS) {
+            if (g_ze.KernelSetGroupSize(g->krn_q8_0_ngen_64, 128, 1, 1) != ZE_RESULT_SUCCESS) {
+                g_ze.KernelDestroy(g->krn_q8_0_ngen_64);
+                g->krn_q8_0_ngen_64 = NULL;
+            }
+        }
+    }
+    if (g_ze.use_ngen && g_ze.mod_ngen_q8_0_32) {
+        ze_kernel_desc_t kd = { .stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName = "ngen_gemm_q8_0_32" };
+        if (g_ze.KernelCreate(g_ze.mod_ngen_q8_0_32, &kd, &g->krn_q8_0_ngen_32) == ZE_RESULT_SUCCESS) {
+            if (g_ze.KernelSetGroupSize(g->krn_q8_0_ngen_32, 64, 1, 1) != ZE_RESULT_SUCCESS) {
+                g_ze.KernelDestroy(g->krn_q8_0_ngen_32);
+                g->krn_q8_0_ngen_32 = NULL;
             }
         }
     }
@@ -337,7 +418,11 @@ xellm_gpu *xellm_gpu_new(void) {
 void xellm_gpu_free(xellm_gpu *g) {
     if (!g) return;
     if (g->krn_q4_1_ngen_64) g_ze.KernelDestroy(g->krn_q4_1_ngen_64);
+    if (g->krn_q4_1_ngen_32) g_ze.KernelDestroy(g->krn_q4_1_ngen_32);
     if (g->krn_q4_0_ngen_64) g_ze.KernelDestroy(g->krn_q4_0_ngen_64);
+    if (g->krn_q4_0_ngen_32) g_ze.KernelDestroy(g->krn_q4_0_ngen_32);
+    if (g->krn_q8_0_ngen_64) g_ze.KernelDestroy(g->krn_q8_0_ngen_64);
+    if (g->krn_q8_0_ngen_32) g_ze.KernelDestroy(g->krn_q8_0_ngen_32);
     if (g->krn_ptq1_0_ngen_64) g_ze.KernelDestroy(g->krn_ptq1_0_ngen_64);
     if (g->krn_ptq1_0_ngen_32) g_ze.KernelDestroy(g->krn_ptq1_0_ngen_32);
     for (size_t i = 0; i < sizeof(g_krn_table) / sizeof(g_krn_table[0]); i++) {

@@ -104,3 +104,13 @@ Why `xellm` is built the way it is. **Part 1** states project intent and merge b
     - `pp1024`: `391.00 → 409.22 tok/s` (+4.7%; vs `llama-sycl` `360.3`: **+13.6%**)
   - **Parity**: `make check` (`test_quant`: `2,353,948` passed, `test_qwen4`: `374` passed) and `make GPU=0 bin/xellm` green. `xellm logits` with `max_batch_exp_cap=32`: `n=128 cos=0.998152` (`argmax=62/62`), `n=256 cos=0.998839` (`argmax=62/62`); NT streaming alone is bit-exact (`cos=1.00000000`).
   - **What would reopen**: adding a native `ngen` grouped `IQ4_XS` kernel to push `gpu_moe_ms` further below `llama-sycl` at `pp512+`, or fusing `repack_iq4_xs` on the GPU directly from mmap.
+
+- **2026-12-25 — `ngen` `32x128` tile for `Q4_0`/`Q4_1`/`Q4_K` + native `ngen` `Q8_0` dense GEMM (`64x128` & `32x128`) (Decision / Dead End at `n_tok < 256`)**:
+  - Added `32x128` (`local_size=64`, 2x4 SIMD8 subgroups) to `tools/gen_ngen_q4_1.cpp` and new `tools/gen_ngen_q8_0.cpp` (`ngen_gemm_q8_0_{64,32}`, exact FP32 post-scale matching `gemm_q8_f16_xmx_slm64` because FP16 pre-scale dropped `Inkling-2-Mini` `min_cos` to `0.995397`, whereas FP32 post-scale improved it to `0.999677` / `mean_cos=0.999973` / `pos0_cos=0.9999997`).
+  - **Crossover sweep (`XELLM_NGEN=0` vs `1`, `--tg 0 --reps 2`, `flock /tmp/xellm-bench.lock`)**:
+    - `LFM3-1.7B` (`Q4_0`): `pp32 813.15→584.91 (-28.1%)`, `pp64 1269.17→1080.82 (-14.8%)`, `pp128 1774.91→1552.80 (-12.5%)`, **`pp256 1994.24→2191.04 (+9.9%)`**
+    - `Inkling-2-Mini` (`IQ4_NL`+`Q8_0`): `pp64 71.04→71.00 (-0.1%)`, `pp128 102.91→100.88 (-2.0%)`, **`pp256 131.92→133.66 (+1.3%)`**, **`pp512 149.80→150.83 (+0.7%)`**
+    - `Qwen4-35B-A3B` (`UD-IQ4_XS`+`Q8_0`): `pp64 123.02→121.96 (-0.9%)`, `pp128 190.64→189.18 (-0.8%)`, `pp256 272.87→264.66 (-3.0%)`
+  - **Rule**: keep `ngen` dispatch threshold at **`n_tok >= 256`** (`64x128` for `n_tok % 64 == 0`, `32x128` for odd multiples of `32`). `32x128` does not beat OpenCL's SLM-sharing kernel below `pp256`.
+  - **Parity (`n_tok=64` with gate lowered for test)**: `LFM3-1.7B` `n_tok=32` `0` argmax mismatches / `min_cos=0.999931`, `n_tok=64` `1` near-tie / `min_cos=0.999664`; `Inkling-2-Mini` `n_tok=64` & `32` bit-identical (`pos0_cos=0.9999997`, `mean_cos=0.999973`, `min_cos=0.999677`, `1` near-tie `23.7396` vs `23.7391`); `Qwen4-35B-A3B` `n_tok=64` `pos0_cos=0.9999996` (`pos0_mad=0.0044`), `mean_cos=0.9988`, `min_cos=0.9733` (`3` flips over 40 MoE/GDN layers).
+  - **What would reopen**: SLM-sharing or multi-`M` inner loop inside `ngen` for `pp <= 128`, and a faster `Q8_0` FP32-scale schedule (or subgroup block-read prefetch) to beat OpenCL on `Qwen4-35B-A3B` `pp256`.

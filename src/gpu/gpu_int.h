@@ -62,7 +62,11 @@ typedef struct {
     ze_module_handle_t mod_xmx;
     ze_module_handle_t mod_xmx_fast;
     ze_module_handle_t mod_ngen;
+    ze_module_handle_t mod_ngen_q4_1_32;
     ze_module_handle_t mod_ngen_q4_0;
+    ze_module_handle_t mod_ngen_q4_0_32;
+    ze_module_handle_t mod_ngen_q8_0_64;
+    ze_module_handle_t mod_ngen_q8_0_32;
     ze_module_handle_t mod_ngen_ptq1_0_64;
     ze_module_handle_t mod_ngen_ptq1_0_32;
     pfn_zeInit Init;
@@ -258,7 +262,11 @@ struct xellm_gpu {
     XELLM_GPU_KERNELS(X_FIELD)
 #undef X_FIELD
     ze_kernel_handle_t krn_q4_1_ngen_64;
+    ze_kernel_handle_t krn_q4_1_ngen_32;
     ze_kernel_handle_t krn_q4_0_ngen_64;
+    ze_kernel_handle_t krn_q4_0_ngen_32;
+    ze_kernel_handle_t krn_q8_0_ngen_64;
+    ze_kernel_handle_t krn_q8_0_ngen_32;
     ze_kernel_handle_t krn_ptq1_0_ngen_64;
     ze_kernel_handle_t krn_ptq1_0_ngen_32;
     const void *compact_source;

@@ -97,9 +97,12 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
         }
     }
 
-    GemmQ41Ngen(bool is_q4_0)
+    GemmQ41Ngen(bool is_q4_0, int wg_m)
         : LevelZeroCodeGenerator<HW::XeHPG>(Product{ProductFamily::ARL, 0, PlatformType::Integrated}) {
-        externalName(is_q4_0 ? "ngen_gemm_q4_0" : "ngen_gemm_q4_1");
+        if (wg_m == 64)
+            externalName(is_q4_0 ? "ngen_gemm_q4_0" : "ngen_gemm_q4_1");
+        else
+            externalName(is_q4_0 ? "ngen_gemm_q4_0_32" : "ngen_gemm_q4_1_32");
         newArgument("A",    ExternalArgumentType::GlobalPtr, GlobalAccessType::Stateless);
         newArgument("WQS",  ExternalArgumentType::GlobalPtr, GlobalAccessType::Stateless);
         newArgument("WD",   ExternalArgumentType::GlobalPtr, GlobalAccessType::Stateless);
@@ -119,6 +122,8 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
         setDefaultNoMask(true);
         prologue();
 
+        const int m_tiles = (wg_m == 64) ? 4 : 2;  // per subgroup: 32x32 (64x128 WG) or 16x32 (32x128 WG)
+
         auto argA   = getArgument("A");
         auto argWQS = getArgument("WQS");
         auto argWD  = getArgument("WD");
@@ -127,7 +132,7 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
         auto argLdA = getArgument("ld_a");
         auto argLdC = getArgument("ld_c");
 
-        // Flipped grid: gid_x = tok WG (M/64), gid_y = col WG (N/128) -> tok WGs share B in L2.
+        // Flipped grid: gid_x = tok WG (M/wg_m), gid_y = col WG (N/128) -> tok WGs share B in L2.
         auto wg_m_idx = r11.d(0);
         auto wg_n_idx = r11.d(1);
         mov(1, wg_m_idx, r0.d(1));
@@ -145,15 +150,15 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
         shr(1, m_half, m_half, 2);
         and_(1, n_q, sg_id, 3);
 
-        shl(1, m_base, wg_m_idx, 6);
-        shl(1, r12.d(5), m_half, 5);
+        shl(1, m_base, wg_m_idx, (wg_m == 64) ? 6 : 5);
+        shl(1, r12.d(5), m_half, (wg_m == 64) ? 5 : 4);
         add(1, m_base, m_base, r12.d(5));
         shl(1, n_base, wg_n_idx, 7);
         shl(1, r12.d(5), n_q, 5);
         add(1, n_base, n_base, r12.d(5));
 
-        // Zero 16 accumulators c[4][4] in r32..r159
-        for (int g = 32; g < 160; g++) mov(8, GRF(g).f(), 0.0f);
+        // Zero accumulators c[m_tiles][4] in r32..
+        for (int g = 32; g < 32 + m_tiles * 4 * 8; g++) mov(8, GRF(g).f(), 0.0f);
 
         // strideA = ld_a * 2 bytes, strideA8 = ld_a * 16 bytes
         auto strideA  = r16.ud(0);
@@ -169,9 +174,8 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
 
         mul(1, r18.ud(0), strideA, m_base.uw());
         u64_add_u32_s(r240, argA, r18.ud(0));
-        u64_add_u32_s(r242, r240, strideA8);
-        u64_add_u32_s(r244, r242, strideA8);
-        u64_add_u32_s(r246, r244, strideA8);
+        for (int i = 1; i < m_tiles; i++)
+            u64_add_u32_s(GRF(240 + i * 2), GRF(240 + (i - 1) * 2), strideA8);
 
         auto g0 = r19.ud(0);
         shr(1, g0, n_base, 3);
@@ -215,15 +219,15 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
         mark(no_pref);
 
         for (int half = 0; half < 2; half++) {
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < m_tiles; i++) {
                 if (half == 0) mov(2, GRF(224 + i * 2).ud(0)(1), GRF(240 + i * 2).ud(0)(1));
                 else           u64_add_imm_s(GRF(224 + i * 2), GRF(240 + i * 2), 32);
             }
             for (int r = 0; r < 8; r++) {
-                for (int i = 0; i < 4; i++)
+                for (int i = 0; i < m_tiles; i++)
                     load(1, GRF(160 + i * 8 + r), D32T(8) | L1C_L3C, A64, GRF(224 + i * 2));
                 if (r < 7) {
-                    for (int i = 0; i < 4; i++) {
+                    for (int i = 0; i < m_tiles; i++) {
                         addc(1, GRF(224 + i * 2).ud(0), GRF(224 + i * 2).ud(0), strideA);
                         mov(1, tmp.ud(0), acc0.ud(0));
                         add(1, GRF(224 + i * 2).ud(1), GRF(224 + i * 2).ud(1), tmp.ud(0));
@@ -232,14 +236,14 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
             }
             for (int j = 0; j < 4; j++) {
                 unpack_q4_half(r192, GRF(200 + j * 4), GRF(216 + j), half * 4, r220, r221, is_q4_0);
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < m_tiles; i++) {
                     GRF c = GRF(32 + (i * 4 + j) * 8);
                     dpas(8, 8, 8, c.f(), c.f(), r192.hf(), GRF(160 + i * 8).hf());
                 }
             }
         }
 
-        for (int i = 0; i < 4; i++) u64_add_imm_s(GRF(240 + i * 2), 64);
+        for (int i = 0; i < m_tiles; i++) u64_add_imm_s(GRF(240 + i * 2), 64);
         u64_add_imm_s(r248, 128);
         u64_add_imm_s(r238, is_q4_0 ? 16 : 32);
         add(1, k_rem, k_rem, -1);
@@ -253,7 +257,7 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
         u64_add_u32_s(r240, argC, r18.ud(0));
         shl(1, r18.ud(1), n_base, 2);
         u64_add_u32_s(r240, r240, r18.ud(1));
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < m_tiles; i++) {
             for (int j = 0; j < 4; j++) {
                 u64_add_imm_s(r242, r240, (uint32_t)(j * 32));
                 GRF c = GRF(32 + (i * 4 + j) * 8);
@@ -262,7 +266,7 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
                     if (r < 7) u64_add_u32_s(r242, r242, strideC);
                 }
             }
-            if (i < 3) {
+            if (i < m_tiles - 1) {
                 shl(1, r18.ud(2), strideC, 3);
                 u64_add_u32_s(r240, r240, r18.ud(2));
             }
@@ -272,16 +276,22 @@ struct GemmQ41Ngen : public LevelZeroCodeGenerator<HW::XeHPG> {
 };
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s <q4_0|q4_1> <out.elf>\n", argv[0]);
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "usage: %s <q4_0|q4_1> [64|32] <out.elf>\n", argv[0]);
         return 1;
     }
     bool is_q4_0 = (argv[1][3] == '0');
-    GemmQ41Ngen gen(is_q4_0);
+    int wg_m = (argc == 4) ? atoi(argv[2]) : 64;
+    if (wg_m != 64 && wg_m != 32) {
+        fprintf(stderr, "wg_m must be 64 or 32\n");
+        return 1;
+    }
+    const char *out_path = (argc == 4) ? argv[3] : argv[2];
+    GemmQ41Ngen gen(is_q4_0, wg_m);
     auto bin = gen.getBinary();
-    std::ofstream out(argv[2], std::ios::binary);
+    std::ofstream out(out_path, std::ios::binary);
     if (!out) {
-        fprintf(stderr, "failed to open %s\n", argv[2]);
+        fprintf(stderr, "failed to open %s\n", out_path);
         return 1;
     }
     out.write(reinterpret_cast<const char *>(bin.data()), static_cast<std::streamsize>(bin.size()));
