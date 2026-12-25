@@ -115,6 +115,15 @@ xellm chat <model> --tools read,write
 
 Read tools let the model search the workspace and inspect files. With write tools enabled, edits stay pending until you review them. Use `/diff` to preview changes, `/approve` to apply them, or `/discard` to drop them. This is useful to safely try out code edits even by smaller models that are not very smart.
 
+<details>
+<summary><strong>Terminal harness demo</strong> (vision, workspace tools, <code>Ctrl+O</code> compact view, <code>/diff</code> &amp; <code>/approve</code>)</summary>
+
+[![xellm terminal chat demo preview](docs/demo_chat_preview.png)](docs/demo_chat.mp4)
+
+*[Watch the full MP4 demo](docs/demo_chat.mp4) — procedurally rendered from a real `1.0×` PTY session (`tools/record_tui.py` + `tools/render_cast.py`) for reproducibility, backed by real `Qwen4-35B-A3B` (`UD-IQ4_XS`) with vision, MTP + n-gram speculation, and workspace tools.*
+
+</details>
+
 ### Images and scanned pages
 
 For vision models (LFM3-VL, Qwen3.5, Qwen4, Gemma-4, and Inkling-2 Mini), pass `--with-vision` to download the matching image projector alongside the text weights (or place the `mmproj` GGUF beside the model for auto-detection). In chat, press **Ctrl+V** to stage an image from the clipboard, or use `/image photo.jpg` or `/image clipboard`, then ask a question.
