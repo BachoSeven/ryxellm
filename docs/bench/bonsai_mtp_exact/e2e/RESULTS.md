@@ -51,16 +51,16 @@ is retained for reproduction; the main working tree was never switched for runs.
 
 ## Reproduction
 
+Originally run via the retired `tools/bench_bonsai_e2e.py` wrapper around `tools/bench_compare.py`; equivalent current command:
+
 ```sh
-flock /tmp/lfmolith-perf.lock uv run --script tools/bench_bonsai_e2e.py \
+flock /tmp/xellm-bench.lock uv run --script tools/bench_compare.py \
   --model Bonsai-27B=models/prism-ml-ternary-bonsai-2.5-27b-gguf/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
-  --lfmolith bin/lfmolith --no-lfmolith --lfmolith-mtp --no-pp \
+  --xellm bin/xellm --no-xellm --xellm-mtp --no-pp \
   --tg-tokens 512 --ctx 2048 --threads 10 --no-cache \
   --out-dir docs/bench/bonsai_mtp_exact/e2e/optimized2 \
-  --lfmolith-arg=--no-gpu --lfmolith-arg=--mtp-draft --lfmolith-arg=3 \
-  --lfmolith-arg=--mtp-p-min --lfmolith-arg=0.5
-uv run --script tools/bench_bonsai_e2e.py \
-  --compare-dir docs/bench/bonsai_mtp_exact/e2e
+  --xellm-arg=--no-gpu --xellm-arg=--mtp-draft --xellm-arg=3 \
+  --xellm-arg=--mtp-p-min --xellm-arg=0.5
 ```
 
 Use the baseline binary and a distinct output directory for control runs.

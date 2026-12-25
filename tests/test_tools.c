@@ -547,6 +547,22 @@ static void test_inkling2_chat_fmt(void) {
     CHECK(tc.func_name && !strcmp(tc.func_name, "glob_files"));
     CHECK(!strcmp(tool_get_param(&tc, "pattern", ""), "*.c"));
     tool_call_free(&tc);
+
+    /* Flat top-level params (no "args" wrapper) and "arguments" alias */
+    const char *flat = "<|content_invoke_tool_json|>{\"name\":\"glob_files\",\"description\":\"List files\",\"limit\":50,\"pattern\":\"*\"}<|end_message|>";
+    CHECK(tools_parse_call(flat, &tc) == 1);
+    CHECK(tc.func_name && !strcmp(tc.func_name, "glob_files"));
+    CHECK(!strcmp(tool_get_param(&tc, "pattern", ""), "*"));
+    CHECK(!strcmp(tool_get_param(&tc, "limit", ""), "50"));
+    CHECK(tool_get_param(&tc, "description", NULL) == NULL);
+    tool_call_free(&tc);
+
+    const char *with_arguments = "<|content_invoke_tool_json|>{\"name\":\"read\",\"arguments\":{\"path\":\"README.md\",\"limit\":10}}<|end_message|>";
+    CHECK(tools_parse_call(with_arguments, &tc) == 1);
+    CHECK(tc.func_name && !strcmp(tc.func_name, "read"));
+    CHECK(!strcmp(tool_get_param(&tc, "path", ""), "README.md"));
+    CHECK(!strcmp(tool_get_param(&tc, "limit", ""), "10"));
+    tool_call_free(&tc);
 }
 
 static void test_think_cfg_and_utf8(void) {
@@ -833,7 +849,7 @@ static void test_mock_workflow_write_and_approve(void) {
     size_t nr = fread(disk, 1, sizeof disk - 1, f);
     fclose(f);
     CHECK(nr > 0);
-    CHECK(!strcmp(disk, "  line ONE\nmagic_token_42\nline three"));
+    CHECK(!strcmp(disk, "  line ONE\nmagic_token_42\nline three\n"));
 
     unlink("sub/hello.txt");
     rmdir("sub");

@@ -2302,8 +2302,16 @@ def build_tg_chart(
         )
         panels.append(panel)
 
+    tg_targets = sorted({s.tg_target for s in (tg_summaries or []) if s.tg_target > 0})
+    if len(tg_targets) == 1:
+        tok_label = f"~{tg_targets[0]:,} tokens"
+    elif tg_targets:
+        tok_label = f"~{tg_targets[0]:,}–{tg_targets[-1]:,} tokens"
+    else:
+        max_ctx = max((r.ctx_pos for r in tg_rows), default=0)
+        tok_label = f"~{max_ctx:,} tokens" if max_ctx > 0 else "context"
     combined = alt.vconcat(*panels, spacing=18, resolve=alt.Resolve(scale=alt.ScaleResolveMap(x="shared"))).properties(
-        title="Token Generation Speed vs Context (~4K tokens) — xellm vs llama.cpp"
+        title=f"Token Generation Speed vs Context ({tok_label}) — xellm vs llama.cpp"
     )
     return _minimal_config(combined)
 

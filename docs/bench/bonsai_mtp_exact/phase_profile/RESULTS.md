@@ -117,8 +117,8 @@ argument.
 
 ## Reproduction
 
-Use the same `tools/bench_bonsai_e2e.py` command documented in ../e2e/RESULTS.md
+Use the same `tools/bench_compare.py` command documented in ../e2e/RESULTS.md
 with the current binary, and distinct output directories control1/profiled/control2.
-For the middle run only, add `--lfmolith-arg=--profile`. Keep the lock and other
+For the middle run only, add `--xellm-arg=--profile`. Keep the lock and other
 settings identical. All runs must complete and servers stop before the next.
 Raw server diagnostics are copied to server.txt in each run directory.

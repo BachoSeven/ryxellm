@@ -132,7 +132,7 @@ The sustained comparison encoded the technical monograph prompt from `tools/benc
 | Candidate | 2,000 | 80.1 | 20.92 | 76.4 | 77 | 88 |
 | Control after | 250,000 | 90.0 | 22.99 | 69.5 | 76 | 92 |
 
-Prefill and decode throughput varied substantially between controls. The 2,000-iteration budget was 1 °C warmer in the final 20 seconds than both controls. The measurements support the existing eight-thread setting and default spin budget for this workload. In the faster sustained control, routed experts took 13.46 ms/token (31.0%), GDN took 11.07 ms/token (25.5%), and the head took 5.86 ms/token (13.5%). The shared expert accounted for 1.70 ms/token (3.9%). Use these observed shares to size the next experiments. [Per-run measurements](bench/20261209_qwen4_tg_thermal_38d1cec.csv)
+Prefill and decode throughput varied substantially between controls. The 2,000-iteration budget was 1 °C warmer in the final 20 seconds than both controls. The measurements support the existing eight-thread setting and default spin budget for this workload. In the faster sustained control, routed experts took 13.46 ms/token (31.0%), GDN took 11.07 ms/token (25.5%), and the head took 5.86 ms/token (13.5%). The shared expert accounted for 1.70 ms/token (3.9%). Use these observed shares to size the next experiments. [Per-run measurements](../bench/20261209_qwen4_tg_thermal_38d1cec.csv)
 
 ### Head-only GPU measurements (2026-12-09)
 
@@ -146,7 +146,7 @@ The sustained test used the same 118-token prompt as the spin comparison and mat
 | GPU packed dot | 21.02 | 8.62 | 77 | 88 |
 | CPU control after | 22.24 | 5.75 | 77 | 91 |
 
-The first CPU control had substantially slower prefill and routed-expert execution. The GPU head was slower in both comparisons, and all sustained runs reached the same late-window package temperature. The branch retains the prototype behind `--gpu-head`. [Per-run measurements](bench/20261209_qwen4_gpu_head.csv)
+The first CPU control had substantially slower prefill and routed-expert execution. The GPU head was slower in both comparisons, and all sustained runs reached the same late-window package temperature. The branch retains the prototype behind `--gpu-head`. [Per-run measurements](../bench/20261209_qwen4_gpu_head.csv)
 
 
 ### Follow-up head and shared-expert experiments (2026-12-09)
@@ -183,7 +183,7 @@ trials took 329.9–332.9 µs per layer and the fused trials took 328.2–329.3 
 This corresponds to roughly 0.1 ms saved across 40 layers at the median.
 Fused shared-expert compute moves into the routed-expert profile bucket.
 Package energy was unavailable through both powercap and perf.
-[Per-trial measurements](bench/20261209_qwen4_decode_experiments.csv)
+[Per-trial measurements](../bench/20261209_qwen4_decode_experiments.csv)
 
 The 64-token greedy runs matched all token IDs. The first CPU control was
 cold and spent 96.12 ms/token in routed experts. The warmed CPU control ran
@@ -212,7 +212,7 @@ of the closing CPU control's throughput. Routed experts and PLE varied
 between runs, contributing to the throughput spread. Shared-expert fusion
 fell between the CPU controls for throughput and temperature. These are
 single sustained runs per candidate, with the two CPU controls framing the
-observed variability. [Full-model measurements](bench/20261209_qwen4_decode_full_model.csv)
+observed variability. [Full-model measurements](../bench/20261209_qwen4_decode_full_model.csv)
 
 ---
 

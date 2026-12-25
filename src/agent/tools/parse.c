@@ -221,7 +221,7 @@ static int parse_inkling2_json(const char *text, int streaming, tool_call *call)
             if (!vp) break;
             if (flen > 0) tool_call_set_func(call, fn, flen);
             p = vp;
-        } else if (!strcmp(key, "args") && *p == '{') {
+        } else if ((!strcmp(key, "args") || !strcmp(key, "arguments")) && *p == '{') {
             p++;
             while (p < end) {
                 p = skip_ws(p, end);
@@ -249,6 +249,23 @@ static int parse_inkling2_json(const char *text, int streaming, tool_call *call)
                     if (vp > p) tool_call_add_param(call, pk, pklen, p, (size_t)(vp - p));
                     p = vp;
                 }
+            }
+        } else if (strcmp(key, "description") && strcmp(key, "id") &&
+                   strcmp(key, "call_id") && strcmp(key, "type")) {
+            /* Some Inkling-2 quants emit flat top-level parameters without an "args" wrapper */
+            if (*p == '"') {
+                char *vbuf = malloc((size_t)(end - p) + 1);
+                if (!vbuf) break;
+                size_t vlen = 0;
+                const char *vp = parse_json_str(p, end, vbuf, (size_t)(end - p) + 1, &vlen);
+                if (vp || streaming) tool_call_add_param(call, key, klen, vbuf, vlen);
+                free(vbuf);
+                if (!vp) break;
+                p = vp;
+            } else {
+                const char *vp = skip_json_val(p, end);
+                if (vp > p) tool_call_add_param(call, key, klen, p, (size_t)(vp - p));
+                p = vp;
             }
         } else {
             p = skip_json_val(p, end);

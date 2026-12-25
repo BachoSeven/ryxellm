@@ -277,6 +277,21 @@ static void streamer_emit_raw_tag(chat_streamer *st, const char *tag, const uint
     else fwrite(tag, 1, (size_t)len, st->out);
 }
 
+static void streamer_advance_raw_col(chat_streamer *st, int n) {
+    if (!st || n <= 0) return;
+    if (st->tty && st->cols > 0) {
+        int col = st->col;
+        for (int i = 0; i < n; i++) {
+            if (col >= st->cols) col = 0;
+            col++;
+        }
+        st->col = col;
+    } else {
+        st->col += n;
+    }
+    st->at_line_start = 0;
+}
+
 static void streamer_parse_sink(void *ctx, const xellm_parse_event *ev) {
     chat_streamer *st = (chat_streamer *)ctx;
     switch (ev->kind) {
@@ -291,18 +306,16 @@ static void streamer_parse_sink(void *ctx, const xellm_parse_event *ev) {
             if (nl) {
                 int pre_nl = (int)(nl - ev->text);
                 streamer_emit_raw_tag(st, ev->text, ev->src, pre_nl);
-                st->col += pre_nl;
+                streamer_advance_raw_col(st, pre_nl);
                 streamer_newline(st);
                 int post_nl = ev->len - pre_nl - 1;
                 if (post_nl > 0) {
                     streamer_emit_raw_tag(st, nl + 1, ev->src + pre_nl + 1, post_nl);
-                    st->col += post_nl;
-                    st->at_line_start = 0;
+                    streamer_advance_raw_col(st, post_nl);
                 }
             } else {
                 streamer_emit_raw_tag(st, ev->text, ev->src, ev->len);
-                st->col += ev->len;
-                st->at_line_start = 0;
+                streamer_advance_raw_col(st, ev->len);
             }
         } else {
             st->think_len = 0;

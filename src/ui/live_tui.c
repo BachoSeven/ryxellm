@@ -972,6 +972,7 @@ int chat_check_auto_theme(chat_state *cs) {
 static void ui_raw_account_and_emit(chat_streamer *st, const char *s, int len,
                                     int tty, const char *sgr_prefix, const char *sgr_suffix) {
     if (!s || len <= 0) return;
+    if (tty && st) streamer_update_cols(st);
     if (tty && sgr_prefix) fputs(sgr_prefix, stdout);
     for (int i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -985,8 +986,15 @@ static void ui_raw_account_and_emit(chat_streamer *st, const char *s, int len,
                 st->total_lines++; st->conv_lines++; st->col = 0; st->at_line_start = 1;
             }
         } else {
+            int is_lead = ((c & 0xc0) != 0x80);
+            int wrapped = 0;
+            if (tty && st && st->cols > 0 && st->col >= st->cols && is_lead) {
+                st->col = 0;
+                wrapped = 1;
+            }
             fputc(s[i], stdout);
-            if (st) { if ((c & 0xc0) != 0x80) st->col++; st->at_line_start = 0; }
+            if (wrapped && (c & 0x80) == 0) fputs("\033[K", stdout);
+            if (st) { if (is_lead) st->col++; st->at_line_start = 0; }
         }
     }
     if (tty && sgr_suffix) fputs(sgr_suffix, stdout);

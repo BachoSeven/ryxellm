@@ -123,7 +123,7 @@ Give each concurrent file its own progress and speed. Show queued, paused, verif
 
 ### Implementation boundaries
 
-Keep a small picker state machine in `src/cli/download_picker.c`. Pass display rows and selection events across the UI boundary. The CLI owns the resolver and transfer job. Reuse [terminal helpers](../src/ui/term.c) where possible, measuring the actual output descriptor. Avoid a dependency on chat state or curses. Bound the viewport, sanitize remote text, handle resize and restore terminal mode, cursor and styling on success, cancellation and error. Provide a plain numbered fallback for interactive terminals without cursor control.
+Keep a small picker state machine in `src/cli/download_picker.c`. Pass display rows and selection events across the UI boundary. The CLI owns the resolver and transfer job. Reuse [terminal helpers](../../src/ui/term.c) where possible, measuring the actual output descriptor. Avoid a dependency on chat state or curses. Bound the viewport, sanitize remote text, handle resize and restore terminal mode, cursor and styling on success, cancellation and error. Provide a plain numbered fallback for interactive terminals without cursor control.
 
 ## Which quantization should xellm choose?
 
@@ -133,7 +133,7 @@ Publishers also differ. LiquidAI's [LFM3 text example](https://huggingface.co/Li
 
 ### Compatibility survey, 2026-12-19
 
-Compared Hub file listings with local models at xellm `6abfdd3`. For remote candidates, fetched the first 16 MiB per shard at the listed commit, used sparse temporary files for the missing payloads and ran `gguf_open` and [xellm_plan_from_tensors](../src/core/model_plan.c) on the tensor directories. Both Qwen4 shards were included. A pass covers the tensor plan only. It does not verify remote payloads, numerical output, tokenizer behavior or vision support. The last column gives proposed xellm picks from local files that passed planning.
+Compared Hub file listings with local models at xellm `6abfdd3`. For remote candidates, fetched the first 16 MiB per shard at the listed commit, used sparse temporary files for the missing payloads and ran `gguf_open` and [xellm_plan_from_tensors](../../src/core/model_plan.c) on the tensor directories. Both Qwen4 shards were included. A pass covers the tensor plan only. It does not verify remote payloads, numerical output, tokenizer behavior or vision support. The last column gives proposed xellm picks from local files that passed planning.
 
 | Hub repository and revision | Remote candidate | Planner result | Proposed xellm pick |
 |---|---|---|---|
@@ -153,20 +153,20 @@ Investigate the LFM2 naming difference separately before advertising an automati
 
 ## Small C transport
 
-The CLI uses [picohttpparser](https://github.com/h2o/picohttpparser/tree/dd573d8fa9264c646a400e96ce9f07dea6f156e4) to parse HTTP/1.1 responses and decode chunked bodies. The unmodified [C source](../src/vendor/picohttpparser.c) and [header](../src/vendor/picohttpparser.h) retain their MIT license notices. Only the Hub-enabled CLI links the parser. System OpenSSL handles TLS and streaming SHA-256 via EVP. [http.c](../src/hf/http.c) owns cancellation, deadlines, redirects and validation of response lengths and ranges.
+The CLI uses [picohttpparser](https://github.com/h2o/picohttpparser/tree/dd573d8fa9264c646a400e96ce9f07dea6f156e4) to parse HTTP/1.1 responses and decode chunked bodies. The unmodified [C source](../../src/vendor/picohttpparser.c) and [header](../../src/vendor/picohttpparser.h) retain their MIT license notices. Only the Hub-enabled CLI links the parser. System OpenSSL handles TLS and streaming SHA-256 via EVP. [http.c](../../src/hf/http.c) owns cancellation, deadlines, redirects and validation of response lengths and ranges.
 
 The C catalog pins revision, filename, size and digest, so direct weight URLs can be built even if the metadata API is unavailable. The Hub file servers must still be reachable for uncached weights.
 
 - Restrict requests to HTTPS GET, port 443, certificate chain verification with system roots, hostname verification and SNI. Use bounded connect and idle waits with cancellation. Request identity encoding. Allow up to 256 fields per header or trailer block. Limit response headers to 32 KiB across informational and final responses and allow a separate 32 KiB for trailers. Bound metadata bodies and redirects. Let the decoder skip chunk extensions. Reject trailers that redefine framing or content encoding. Reject conflicting lengths, unsupported encodings, malformed chunks and unexpected bytes.
 - Start at `huggingface.co`. Follow relative and absolute HTTPS redirects, including signed CDN URLs, retaining the byte range. Send `HF_TOKEN` only to the original Hub origin. Never log credentials, signed query strings or raw redirect headers. Reject downgrade redirects and URLs containing user information.
-- Reuse [json.h](../src/vendor/json.h). Keep transport, Hub resolution and local storage in separate files under `src/hf/` with a small caller-owned configuration. Return ordinary file paths to the CLI. Keep networking out of the engine, GPU, UI and model loaders. Use llama.cpp as a behavioral reference.
+- Reuse [json.h](../../src/vendor/json.h). Keep transport, Hub resolution and local storage in separate files under `src/hf/` with a small caller-owned configuration. Return ordinary file paths to the CLI. Keep networking out of the engine, GPU, UI and model loaders. Use llama.cpp as a behavioral reference.
 
 ## Resolution before transfer
 
 1. Resolve the requested revision once via the [Hub API](https://huggingface.co/docs/hub/api). Record the full commit. Use the revision endpoint with `blobs=true` for the complete list of siblings and their LFS records in a single response. Record each exact path, byte length and LFS SHA-256. Use the LFS object identity, never the Git pointer blob ID or Xet storage hash. Initially require an authoritative SHA-256 for weights. Pin a separate draft repo independently.
 2. Prefer exact file, then explicit case-insensitive quantization, then a small repo-specific table based on the survey. For unlisted repos try Q4_K_M, Q4_K, Q8_0 and UD-Q4_K_M, subject to preflight. Reject ambiguous or missing choices. Never silently substitute a different requested quant or choose the first file. Distinguish QAD-Q4_0 from plain Q4_0 and UD from standard variants.
 3. Group split files by directory, stem and shard count. Require exactly shards 1 through N. For Qwen4 UD-IQ4_XS, prefer the pinned set at `3260a77d6`. Reuse a complete cached set at `85a51187d` when the pin is incomplete and no revision was requested. The first shard changed digest without changing size. Resolve either shard filename to the complete set. Preserve subdirectories. Exclude projector, drafter, imatrix and legacy files from primary candidates. Handle dot-separated OCR names, Gemma's root `mtp-*.gguf`, Inkling's current `dspark-*.gguf` and Bonsai's **main** `-mtp.gguf`. Embedded NextN needs no separate download. Fetch auxiliaries only when required or requested and pass explicit paths to the existing loaders.
-4. Before committing to a large transfer, fetch a growing prefix of each missing shard into its actual partial file. Start at 16 MiB and retry truncated metadata at 32 MiB. [gguf.c](../src/core/gguf.c) bounds allocations and checks offsets against the declared full sizes. Plan from the combined tensor descriptors without dereferencing missing weights. Reuse the downloaded bytes. Keep full-file validation on normal open. Report the first rejected tensor before fetching payloads.
+4. Before committing to a large transfer, fetch a growing prefix of each missing shard into its actual partial file. Start at 16 MiB and retry truncated metadata at 32 MiB. [gguf.c](../../src/core/gguf.c) bounds allocations and checks offsets against the declared full sizes. Plan from the combined tensor descriptors without dereferencing missing weights. Reuse the downloaded bytes. Keep full-file validation on normal open. Report the first rejected tensor before fetching payloads.
 
 ## Concurrent files
 

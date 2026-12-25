@@ -103,7 +103,7 @@ An existing path always wins. A missing path ending in `.gguf` stays a local fil
 | `--image`, `ocr` or `--with-vision` | The matching vision projector                                                  |
 | `--hf-draft` or `--hf-mmproj`       | Your chosen drafter or projector source instead of automatic selection         |
 
-Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories you can access. Use `--offline` to require cached files. The default cache is `~/.cache/huggingface/hub`, configurable with `HF_HUB_CACHE`. See the [download guide](docs/HF_DOWNLOAD_PLAN.md) for revisions, compatibility and cache details.
+Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories you can access. Use `--offline` to require cached files. The default cache is `~/.cache/huggingface/hub`, configurable with `HF_HUB_CACHE`. See the [download guide](docs/plan/HF_DOWNLOAD_PLAN.md) for revisions, compatibility and cache details.
 
 ### Working in the terminal
 
@@ -140,13 +140,13 @@ uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir 
 
 ## Benchmarks
 
-Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics (`xellm` `33f4b57` vs `llama.cpp` `15dd330d` Vulkan and SYCL). **Standard** decodes one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once. Each speed links to its recorded CSV.
+Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics (`xellm` TG at `33f4b57`, `xellm` PP from the latest `ngen`/`q4-pp` sweep, vs `llama.cpp` `15dd330d` Vulkan and SYCL). **Standard** decodes one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once. Each speed links to its recorded CSV.
 
 | Model                                       | Output tokens |                                         PP1024 (tok/s) |                                                Standard TG (tok/s) |                                                        With speculation (tok/s) |
 | ------------------------------------------- | ------------: | -----------------------------------------------------: | -----------------------------------------------------------------: | ------------------------------------------------------------------------------: |
 | unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS       |           256 |   [409.22](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) |       [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
 | prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PTQ1_0 |         1,024 |   [155.48](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
-| ggml-org/Inkling-2-Mini-GGUF:UD-Q4_K_XL    |           256 |   [119.20](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
+| unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL      |           256 |   [119.20](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [14.60](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) | [10.03 DSpark](docs/bench/20261220_1502_tg256_summary_xellm-dspark_33f4b57.csv) |
 | LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0           |         1,024 | [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |                                                                               — |
 | unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL |         1,024 |   [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
 | unsloth/Qwen3.5-9B-MTP-GGUF:Q4_0           |         1,024 |   [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |      [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |

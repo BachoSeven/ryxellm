@@ -160,10 +160,14 @@ int vfs_set(xellm_vfs *v, const char *path, const char *data, size_t len, int ex
     if (!v) v = &g_default_vfs;
     char norm[1024];
     if (vfs_norm_path(path, norm, sizeof norm) != 0) return -1;
-    char *copy = malloc(len + 1);
+    int add_nl = (len > 0 && data && data[len - 1] != '\n');
+    size_t final_len = len + (size_t)add_nl;
+    char *copy = malloc(final_len + 1);
     if (!copy) return -1;
     if (len > 0 && data) memcpy(copy, data, len);
-    copy[len] = '\0';
+    if (add_nl) copy[len] = '\n';
+    copy[final_len] = '\0';
+    len = final_len;
 
     vfs_entry *existing = vfs_find(v, norm);
     if (existing) {

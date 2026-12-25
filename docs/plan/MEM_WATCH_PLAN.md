@@ -1,6 +1,6 @@
 # MEM_WATCH_PLAN.md — Swap/Eviction Detection and Re-warmup
 
-Status: **plan only, not implemented.** Drafted 2027-01 after the Qwen4-35B-A3B
+Status: **plan only, not implemented.** Drafted 2026-12 after the Qwen4-35B-A3B
 swap incident (RESEARCH.md, 2026-12-20).
 
 ## Goal
@@ -17,7 +17,7 @@ weights before actual pp/tg resumes, and keep going.
   (`gguf.h`).
 - Repacked slabs live in anonymous memory allocated in `src/core/model.c`.
 - Qwen4 keeps MoE experts in the mmap (~17.45 GB per
-  `docs/QWEN4_TG_THERMAL_PERF_PLAN.md`) — the biggest eviction risk case.
+  `docs/plan/QWEN4_TG_THERMAL_PERF_PLAN.md`) — the biggest eviction risk case.
 
 ### Key nuance: file-backed eviction ≠ "swap" as the kernel counts it
 

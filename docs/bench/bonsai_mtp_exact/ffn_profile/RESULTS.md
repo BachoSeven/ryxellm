@@ -109,9 +109,9 @@ budget for evaluating a candidate, not a promised improvement.
 
 ## Reproduction
 
-Use tools/bench_bonsai_e2e.py with the same options as ../phase_profile/RESULTS.md
+Use `tools/bench_compare.py` with the same options as ../phase_profile/RESULTS.md
 and output directories control1/profiled/control2. Enable
-`--lfmolith-arg=--profile` only in the middle run. Preserve the sequential lock.
+`--xellm-arg=--profile` only in the middle run. Preserve the sequential lock.
 The `ffn detail:` records contain role, exact batch, grouped dimensions, calls,
 matrices, prep_ms, gemm_ms and weight_bytes. Timing and accounting are disabled
 by default. Separate samples by batch instead of averaging unrelated shapes.

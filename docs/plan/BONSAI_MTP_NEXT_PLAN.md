@@ -8,7 +8,7 @@ this plan; implementation and measurement are separate milestones.
 
 ## Evidence and available performance budget
 
-The [latest FFN profile](bench/bonsai_mtp_exact/ffn_profile/RESULTS.md) measured
+The [latest FFN profile](../bench/bonsai_mtp_exact/ffn_profile/RESULTS.md) measured
 24.89 / 24.87 / 24.88 tok/s for control/profile/control, with identical complete
 reasoning and answer text and 352/402 accepted draft tokens. This is one bracket
 on one prompt, not a workload-wide performance estimate.
@@ -21,7 +21,7 @@ on one prompt, not a workload-wide performance estimate.
 |Four-token down GEMM alone|11.62%|Immediate regression/transfer check|
 |Combined FFN preparation|1.39%|Low return for more transform fusion|
 
-The [earlier phase profile](bench/bonsai_mtp_exact/phase_profile/RESULTS.md)
+The [earlier phase profile](../bench/bonsai_mtp_exact/phase_profile/RESULTS.md)
 attributes 82.61% to verification, 13.84% to drafting and 0.66% to rollback.
 Nested costs include GDN projections (~16.5%), NextN full-vocabulary head
 (7.79%) and NextN trunk (5.83%). These are from a separate run and overlap
@@ -111,8 +111,8 @@ behavior from logical GB/s:
   following section B of the original plan. Do not retain two model-sized
   representations merely to simplify the benchmark.
 
-The previous [8x4](bench/bonsai_mtp_exact/8x4_candidate/RESULTS.md) and
-[K-tiled token-pair](bench/bonsai_mtp_exact/k_tiled_candidate/RESULTS.md)
+The previous [8x4](../bench/bonsai_mtp_exact/8x4_candidate/RESULTS.md) and
+[K-tiled token-pair](../bench/bonsai_mtp_exact/k_tiled_candidate/RESULTS.md)
 implementations remain rejected. Both passed exactness but failed streaming
 performance. Revisit only with a specific new mechanism and evidence; reducing
 register pressure without reducing total work is not sufficient motivation.
