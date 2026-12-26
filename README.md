@@ -154,7 +154,7 @@ Boolean flags support paired `--flag` / `--no-flag` (and `--flag=true|false`) fo
 
 #### Vision & images
 
-Passing `--image` or `--with-vision` automatically resolves the matching vision projector (`mmproj`) from the model's directory or Hugging Face repo (overridable with `--mmproj` or `--hf-mmproj`). Before encoding, `--image-max-size` scales larger images down to fit inside an `N×N` bounding box while preserving aspect ratio (never upscaling): the default is `512` in `chat`/`run`/`serve` to keep vision token count and encode latency low, and `2048` in `ocr` to preserve fine text; pass `none` or `0` to disable resizing.
+Larger images are downscaled (never upscaled) to fit `N×N` before encoding—`512` balances vision tokens and latency in chat, while `2048` preserves small text in OCR.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -165,7 +165,7 @@ Passing `--image` or `--with-vision` automatically resolves the matching vision 
 
 #### Chat, tools & reasoning
 
-`--tools` accepts a comma-separated list of `read`, `write` (staged edits reviewed via `/diff`, `/approve`, `/discard`), and `memtree` (branching checkpoints via `/tree`). `--display` sets the initial verbosity (also cycled live with `Ctrl+O`). `--think` is a unified shorthand that accepts `off`, `on`/`unlimited`, an effort level (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `0%`–`100%`), or a token budget (e.g. `512`, `2k`).
+Write edits stay staged until `/diff`, `/approve`, or `/discard`; `--display` can be cycled live with `Ctrl+O`. `--think` accepts `off`, `on`, an effort level (`minimal`..`max` or `0%`–`100%`), or a token budget (`512`, `2k`).
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -181,7 +181,7 @@ Passing `--image` or `--with-vision` automatically resolves the matching vision 
 
 #### Speculative decoding
 
-`--spec` is a convenience umbrella that implies `--ngram`, `--mtp`, and `--dspark` together and enables automatic companion-drafter discovery (local `mtp-*.gguf` / `dspark-*.gguf` or matching Hub extras). At runtime, n-gram prompt lookup tries first, followed by DSpark, then MTP. Passing `--mtp-path` or `--dspark-path` automatically enables `--mtp` or `--dspark`, respectively; `--no-spec` disables all three.
+`--spec` implies `--ngram`, `--mtp`, and `--dspark` with auto-discovery; at runtime xellm tries n-gram first, then DSpark, then MTP.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -200,7 +200,7 @@ Passing `--image` or `--with-vision` automatically resolves the matching vision 
 
 #### Sampling
 
-Sampling options default to `inherit`, which uses the model's GGUF metadata / recommended presets. Pass `off` to disable an individual cutoff (`--temp off` or `--temp 0` selects deterministic greedy argmax).
+`inherit` uses the model's GGUF presets; `off` disables that parameter.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -214,7 +214,7 @@ Sampling options default to `inherit`, which uses the model's GGUF metadata / re
 
 #### Engine, GPU & KV cache
 
-By default, xellm pins worker threads to the CPU's fast cores (`-t 0 --pin`) for token generation and dispatches prompt-processing batches of at least `--gpu-min-n` tokens to the Intel Arc GPU (`--gpu --act-f16`). MoE models automatically choose whether to pre-repack expert weights into RAM/USM (`--repack-exps auto`). Attention KV defaults to FP16 (`--kv-f16`) with persistent on-disk prefix caching enabled in `chat`/`serve`; switch to `--kv-tq4` for 4-bit TurboQuant compression (~3.9× smaller KV).
+CPU runs token generation; the GPU handles prompt processing once a batch reaches `--gpu-min-n` tokens. `--kv-tq4` trades slight quality loss for ~3.9× smaller attention KV.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -240,7 +240,7 @@ By default, xellm pins worker threads to the CPU's fast cores (`-t 0 --pin`) for
 
 #### Hugging Face Hub & offline mode
 
-Positional `OWNER/REPO[:QUANT]` arguments resolve against Hugging Face when no matching local path exists; `--hf-model` (`--hf`) forces Hub lookup. `--hf-draft` and `--hf-mmproj` override the companion repos otherwise inferred by `--spec`, `--mtp`, `--dspark`, `--image`, or `--with-vision`.
+Existing local paths win over `OWNER/REPO[:QUANT]` Hub lookup unless `--hf` is passed.
 
 | Option | Default | Description |
 | --- | --- | --- |
