@@ -224,6 +224,10 @@ void xellm_serve_parse_stop_list(const json_val *root, stop_list *sl);
 int  xellm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                    const char *role, const char *reasoning, size_t reasoning_len,
                                    const char *content, size_t content_len, const char *finish_reason);
+int  xellm_serve_send_chat_sse_chunk_ex(int fd, const char *req_id, long created, const char *model_id,
+                                      const char *role, const char *reasoning, size_t reasoning_len,
+                                      const char *content, size_t content_len, const char *finish_reason,
+                                      const char *xellm_spec);
 int  xellm_serve_send_chat_tool_call_start_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                                    int tc_index, const char *id, const char *name, size_t name_len);
 int  xellm_serve_send_chat_tool_call_arg_delta_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
@@ -234,6 +238,9 @@ void xellm_serve_stream_tool_call_progress(xellm_server *srv, int fd, const char
                                          tool_stream_state *st, int *client_closed);
 int  xellm_serve_send_text_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                    const char *text, size_t text_len, const char *finish_reason);
+int  xellm_serve_send_text_sse_chunk_ex(int fd, const char *req_id, long created, const char *model_id,
+                                      const char *text, size_t text_len, const char *finish_reason,
+                                      const char *xellm_spec);
 int  xellm_serve_send_usage_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
                                     int is_chat, int prompt_tokens, int completion_tokens,
                                     int cached_tokens, int reasoning_tokens,

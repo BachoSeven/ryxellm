@@ -521,9 +521,10 @@ void xellm_serve_parse_stop_list(const json_val *root, stop_list *sl) {
  * If matched, sets *matched_pos to the start offset of the stop sequence and returns 1.
  * Otherwise sets *safe_len to the prefix of `buf` guaranteed not to be part of a stop sequence. */
 
-int xellm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
-                               const char *role, const char *reasoning, size_t reasoning_len,
-                               const char *content, size_t content_len, const char *finish_reason) {
+int xellm_serve_send_chat_sse_chunk_ex(int fd, const char *req_id, long created, const char *model_id,
+                                  const char *role, const char *reasoning, size_t reasoning_len,
+                                  const char *content, size_t content_len, const char *finish_reason,
+                                  const char *xellm_spec) {
     sbuf b;
     sbuf_init(&b);
     sbuf_puts(&b, "data: {\"id\":");
@@ -549,6 +550,12 @@ int xellm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, co
         sbuf_append_json_str(&b, content, content_len);
         need_comma = 1;
     }
+    if (xellm_spec && *xellm_spec) {
+        if (need_comma) sbuf_puts(&b, ",");
+        sbuf_puts(&b, "\"xellm_spec\":");
+        sbuf_puts_json_str(&b, xellm_spec);
+        need_comma = 1;
+    }
     sbuf_puts(&b, "},\"finish_reason\":");
     if (finish_reason) sbuf_puts_json_str(&b, finish_reason);
     else sbuf_puts(&b, "null");
@@ -556,6 +563,14 @@ int xellm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, co
     int rc = xellm_serve_send_all(fd, b.data, b.len);
     sbuf_free(&b);
     return rc;
+}
+
+int xellm_serve_send_chat_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+                               const char *role, const char *reasoning, size_t reasoning_len,
+                               const char *content, size_t content_len, const char *finish_reason) {
+    return xellm_serve_send_chat_sse_chunk_ex(fd, req_id, created, model_id,
+                                              role, reasoning, reasoning_len,
+                                              content, content_len, finish_reason, NULL);
 }
 
 static void append_escaped_json_slice(sbuf *out, const char *data, size_t len) {
@@ -937,8 +952,9 @@ void xellm_serve_stream_tool_call_progress(xellm_server *srv, int fd, const char
     }
 }
 
-int xellm_serve_send_text_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
-                               const char *text, size_t text_len, const char *finish_reason) {
+int xellm_serve_send_text_sse_chunk_ex(int fd, const char *req_id, long created, const char *model_id,
+                                  const char *text, size_t text_len, const char *finish_reason,
+                                  const char *xellm_spec) {
     sbuf b;
     sbuf_init(&b);
     sbuf_puts(&b, "data: {\"id\":");
@@ -947,10 +963,97 @@ int xellm_serve_send_text_sse_chunk(int fd, const char *req_id, long created, co
     sbuf_puts_json_str(&b, model_id);
     sbuf_puts(&b, ",\"choices\":[{\"index\":0,\"text\":");
     sbuf_append_json_str(&b, text ? text : "", text_len);
+    if (xellm_spec && *xellm_spec) {
+        sbuf_puts(&b, ",\"xellm_spec\":");
+        sbuf_puts_json_str(&b, xellm_spec);
+    }
     sbuf_puts(&b, ",\"finish_reason\":");
     if (finish_reason) sbuf_puts_json_str(&b, finish_reason);
     else sbuf_puts(&b, "null");
     sbuf_puts(&b, "}]}\n\n");
+    int rc = xellm_serve_send_all(fd, b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+int xellm_serve_send_text_sse_chunk(int fd, const char *req_id, long created, const char *model_id,
+                               const char *text, size_t text_len, const char *finish_reason) {
+    return xellm_serve_send_text_sse_chunk_ex(fd, req_id, created, model_id,
+                                              text, text_len, finish_reason, NULL);
+}
+
+int xellm_serve_send_progress_warmup(int fd, size_t done_mb, size_t total_mb) {
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_printf(&b,
+                "event: xellm.progress\n"
+                "data: {\"phase\":\"warmup\",\"done_mb\":%zu,\"total_mb\":%zu}\n\n",
+                done_mb, total_mb);
+    int rc = xellm_serve_send_all(fd, b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+int xellm_serve_send_progress_vis(int fd, int img_idx, int orig_w, int orig_h,
+                                  int scaled_w, int scaled_h, int grid_w, int grid_h,
+                                  int tokens, int layer, int layers, int elapsed_ms) {
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_printf(&b,
+                "event: xellm.progress\n"
+                "data: {\"phase\":\"vis\",\"image_index\":%d,\"orig_w\":%d,\"orig_h\":%d"
+                ",\"scaled_w\":%d,\"scaled_h\":%d,\"grid_w\":%d,\"grid_h\":%d"
+                ",\"tokens\":%d,\"layer\":%d,\"layers\":%d,\"elapsed_ms\":%d}\n\n",
+                img_idx, orig_w, orig_h, scaled_w, scaled_h, grid_w, grid_h,
+                tokens, layer, layers, elapsed_ms);
+    int rc = xellm_serve_send_all(fd, b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+int xellm_serve_send_progress_pp(int fd, const char *reason, int done, int total,
+                                 double tok_s, const xellm_serve_pp_img_info *img_info) {
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_puts(&b, "event: xellm.progress\ndata: {\"phase\":\"pp\",\"reason\":");
+    sbuf_puts_json_str(&b, (reason && *reason) ? reason : "prompt");
+    sbuf_printf(&b, ",\"done\":%d,\"total\":%d,\"tok_s\":%.1f", done, total, tok_s);
+    if (img_info) {
+        sbuf_printf(&b,
+                    ",\"image\":{\"index\":%d,\"grid_w\":%d,\"grid_h\":%d"
+                    ",\"tiles_done\":%d,\"tiles_total\":%d}",
+                    img_info->index, img_info->grid_w, img_info->grid_h,
+                    img_info->tiles_done, img_info->tiles_total);
+    }
+    sbuf_puts(&b, "}\n\n");
+    int rc = xellm_serve_send_all(fd, b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+int xellm_serve_send_steered(int fd, const char *text, int tokens) {
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_puts(&b, "event: xellm.steered\ndata: {\"text\":");
+    sbuf_puts_json_str(&b, text ? text : "");
+    sbuf_printf(&b, ",\"tokens\":%d}\n\n", tokens);
+    int rc = xellm_serve_send_all(fd, b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+int xellm_serve_send_stats(int fd, const xellm_serve_turn_stats *stats) {
+    if (!stats) return -1;
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_printf(&b,
+                "event: xellm.stats\n"
+                "data: {\"pp_tok\":%d,\"pp_tps\":%.2f,\"tg_tok\":%d,\"tg_tps\":%.2f"
+                ",\"ngram_acc\":%d,\"ngram_att\":%d,\"mtp_acc\":%d,\"mtp_att\":%d"
+                ",\"dspark_acc\":%d,\"dspark_att\":%d,\"ctx_used\":%d,\"ctx_max\":%d}\n\n",
+                stats->pp_tok, stats->pp_tps, stats->tg_tok, stats->tg_tps,
+                stats->ngram_acc, stats->ngram_att, stats->mtp_acc, stats->mtp_att,
+                stats->dspark_acc, stats->dspark_att, stats->ctx_used, stats->ctx_max);
     int rc = xellm_serve_send_all(fd, b.data, b.len);
     sbuf_free(&b);
     return rc;

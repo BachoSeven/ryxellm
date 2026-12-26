@@ -107,4 +107,37 @@ int           xellm_server_steer_pending(xellm_server *srv);
 char         *xellm_server_pop_steer(xellm_server *srv); /* caller frees */
 void          xellm_server_snapshot_cfg(xellm_server *srv, xellm_serve_cfg *out_cfg);
 
+/* Opt-in SSE telemetry helpers (emitted only when X-Xellm-Events: 1 / "xellm_events": true). */
+typedef struct xellm_serve_pp_img_info {
+    int index;
+    int grid_w;
+    int grid_h;
+    int tiles_done;
+    int tiles_total;
+} xellm_serve_pp_img_info;
+
+typedef struct xellm_serve_turn_stats {
+    int    pp_tok;
+    double pp_tps;
+    int    tg_tok;
+    double tg_tps;
+    int    ngram_acc;
+    int    ngram_att;
+    int    mtp_acc;
+    int    mtp_att;
+    int    dspark_acc;
+    int    dspark_att;
+    int    ctx_used;
+    int    ctx_max;
+} xellm_serve_turn_stats;
+
+int xellm_serve_send_progress_warmup(int fd, size_t done_mb, size_t total_mb);
+int xellm_serve_send_progress_vis(int fd, int img_idx, int orig_w, int orig_h,
+                                  int scaled_w, int scaled_h, int grid_w, int grid_h,
+                                  int tokens, int layer, int layers, int elapsed_ms);
+int xellm_serve_send_progress_pp(int fd, const char *reason, int done, int total,
+                                 double tok_s, const xellm_serve_pp_img_info *img_info);
+int xellm_serve_send_steered(int fd, const char *text, int tokens);
+int xellm_serve_send_stats(int fd, const xellm_serve_turn_stats *stats);
+
 #endif

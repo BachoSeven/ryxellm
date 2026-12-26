@@ -1,6 +1,7 @@
 #include "serve_int.h"
 #include "serve_openai.h"
 #include "vendor/stb_ds.h"
+#include <math.h>
 
 static int check_stop_seqs(const char *buf, size_t len, const stop_list *sl,
                            size_t *matched_pos, size_t *safe_len) {
@@ -45,9 +46,117 @@ static int check_stop_seqs(const char *buf, size_t len, const stop_list *sl,
     return 0;
 }
 
-#include "serve_openai.h"
+/* ---------- prefix cache lookup, vision & unified prefill ---------- */
 
-/* ---------- prefix cache lookup & prefill ---------- */
+typedef struct {
+    int index;
+    int orig_w, orig_h;
+    int scaled_w, scaled_h;
+    int grid_w, grid_h;
+    int n_vis;
+    int tok_start;
+    int tok_end;
+} serve_img_span;
+
+typedef struct {
+    xellm_server         *srv;
+    int                   fd;
+    const char           *req_id;
+    const char           *reason;       /* "prompt" or "steer" */
+    int                   emit_sse;     /* 1 when stream && xellm_events */
+    double                t0;
+    int                   total_pp;
+    int                   done_base;
+    int                   chunk_n;
+    int                   seg_end;
+    int                   max_sub_chunk;
+    int                   prev_layer;
+    int                   last_emitted_done;
+    const serve_img_span *imgs;
+    int                   n_imgs;
+    int                   client_closed;
+} serve_pp_ctx;
+
+typedef struct {
+    int    fd;
+    int    emit_sse;
+    int    img_idx;
+    int    orig_w, orig_h;
+    int    scaled_w, scaled_h;
+    int    grid_w, grid_h;
+    int    tokens;
+    double t0;
+    int    last_layer;
+    int    client_closed;
+} serve_vis_ctx;
+
+static void on_serve_vis_progress(void *user, int step, int total) {
+    serve_vis_ctx *vc = (serve_vis_ctx *)user;
+    if (!vc || !vc->emit_sse || vc->client_closed || total <= 0) return;
+    if (step <= vc->last_layer && step < total) return;
+    vc->last_layer = step;
+    int elapsed_ms = (int)((xellm_serve_now() - vc->t0) * 1000.0);
+    if (elapsed_ms < 0) elapsed_ms = 0;
+    if (xellm_serve_send_progress_vis(vc->fd, vc->img_idx,
+                                      vc->orig_w, vc->orig_h,
+                                      vc->scaled_w, vc->scaled_h,
+                                      vc->grid_w, vc->grid_h,
+                                      vc->tokens, step, total, elapsed_ms) != 0) {
+        vc->client_closed = 1;
+    }
+}
+
+static const xellm_serve_pp_img_info *serve_pp_find_image(const serve_pp_ctx *pp, int done,
+                                                          xellm_serve_pp_img_info *out) {
+    if (!pp || !pp->imgs || pp->n_imgs <= 0 || !out) return NULL;
+    for (int i = 0; i < pp->n_imgs; i++) {
+        const serve_img_span *im = &pp->imgs[i];
+        if (im->n_vis <= 0) continue;
+        if (done > im->tok_start && done <= im->tok_end) {
+            int tiles_done = done - im->tok_start;
+            int tiles_total = (im->grid_w > 0 && im->grid_h > 0) ? (im->grid_w * im->grid_h) : im->n_vis;
+            if (tiles_done > tiles_total) tiles_done = tiles_total;
+            out->index = im->index;
+            out->grid_w = im->grid_w;
+            out->grid_h = im->grid_h;
+            out->tiles_done = tiles_done;
+            out->tiles_total = tiles_total;
+            return out;
+        }
+    }
+    return NULL;
+}
+
+static void serve_pp_emit_progress(serve_pp_ctx *pp, int done, int force) {
+    if (!pp || !pp->emit_sse || pp->client_closed || pp->total_pp <= 0) return;
+    if (done < 0) done = 0;
+    if (done > pp->total_pp) done = pp->total_pp;
+    if (!force && done <= pp->last_emitted_done) return;
+    pp->last_emitted_done = done;
+    double dt = xellm_serve_now() - pp->t0;
+    double tok_s = (dt > 1e-6 && done > 0) ? ((double)done / dt) : 0.0;
+    xellm_serve_pp_img_info img_info;
+    const xellm_serve_pp_img_info *img_ptr = serve_pp_find_image(pp, done, &img_info);
+    if (xellm_serve_send_progress_pp(pp->fd, pp->reason, done, pp->total_pp, tok_s, img_ptr) != 0) {
+        pp->client_closed = 1;
+    }
+}
+
+static void on_serve_pp_layer(void *user, int cur_layer, int n_layers) {
+    serve_pp_ctx *pp = (serve_pp_ctx *)user;
+    if (!pp || !pp->emit_sse || pp->client_closed || n_layers <= 0) return;
+    if (pp->prev_layer > 0 && cur_layer <= pp->prev_layer) {
+        pp->done_base += pp->chunk_n;
+        int rem = pp->seg_end - pp->done_base;
+        if (rem < 0) rem = 0;
+        pp->chunk_n = (pp->max_sub_chunk > 0 && rem > pp->max_sub_chunk) ? pp->max_sub_chunk : rem;
+    }
+    pp->prev_layer = cur_layer;
+    double exact = (double)pp->done_base + ((double)pp->chunk_n * (double)cur_layer) / (double)n_layers;
+    int cur_done = (int)(exact + 0.5);
+    if (cur_done > pp->seg_end) cur_done = pp->seg_end;
+    serve_pp_emit_progress(pp, cur_done, cur_layer == n_layers);
+}
 
 int xellm_serve_tokenize_prompt(const xellm_tok *tk, const char *text, size_t text_len,
                            int add_bos, int32_t **ids_out) {
@@ -68,32 +177,73 @@ int xellm_serve_tokenize_prompt(const xellm_tok *tk, const char *text, size_t te
 }
 
 static int forward_range_chunked(xellm_server *srv, const int32_t *ids, int from, int to,
-                                 float *final_logits, const char *req_id, double t0,
-                                 int total_prompt, int start_off) {
+                                 float *final_logits, serve_pp_ctx *pp) {
     if (from >= to) return 0;
     int chunk_size = xellm_session_batch(srv->session);
     if (chunk_size <= 0) chunk_size = 256;
     for (int off = from; off < to; off += chunk_size) {
+        if (xellm_server_is_cancelled(srv)) return -3;
         int cn = (to - off < chunk_size) ? (to - off) : chunk_size;
         float *cur_lg = (off + cn == to) ? final_logits : NULL;
-        int rc = xellm_forward(srv->session, ids + off, cn, cur_lg);
-        if (rc != 0) return rc;
-        if (srv->cfg.verbose && (total_prompt - start_off) > chunk_size) {
-            int done = off + cn - start_off;
-            int total = total_prompt - start_off;
-            double now_t = xellm_serve_now();
-            double speed = (now_t > t0 && done > 0) ? done / (now_t - t0) : 0.0;
-            fprintf(stderr, "[serve] %s prefill: %d/%d tokens (%.1f%%) @ %.1f tok/s [pos %d/%d]\n",
-                    req_id, done, total, (100.0 * done) / total, speed,
-                    xellm_session_pos(srv->session), srv->ctx);
+        int base_before = pp ? pp->done_base : 0;
+        if (pp && pp->emit_sse && cn > 1) {
+            pp->chunk_n = cn;
+            pp->seg_end = base_before + cn;
+            pp->max_sub_chunk = chunk_size;
+            pp->prev_layer = 0;
+            xellm_session_set_layer_cb(srv->session, on_serve_pp_layer, pp);
         }
+        int rc = xellm_forward(srv->session, ids + off, cn, cur_lg);
+        if (pp && pp->emit_sse && cn > 1) {
+            xellm_session_set_layer_cb(srv->session, NULL, NULL);
+        }
+        if (rc != 0) return rc;
+        if (pp) {
+            pp->done_base = base_before + cn;
+            serve_pp_emit_progress(pp, pp->done_base, pp->done_base == pp->total_pp);
+            if (srv->cfg.verbose && pp->total_pp > chunk_size) {
+                double now_t = xellm_serve_now();
+                double speed = (now_t > pp->t0 && pp->done_base > 0) ? pp->done_base / (now_t - pp->t0) : 0.0;
+                fprintf(stderr, "[serve] %s prefill (%s): %d/%d tokens (%.1f%%) @ %.1f tok/s [pos %d/%d]\n",
+                        pp->req_id, pp->reason ? pp->reason : "prompt",
+                        pp->done_base, pp->total_pp, (100.0 * pp->done_base) / pp->total_pp, speed,
+                        xellm_session_pos(srv->session), srv->ctx);
+            }
+        }
+    }
+    return 0;
+}
+
+static int forward_image_with_pp(xellm_server *srv, const float *embd, int nv, int gw, int gh,
+                                 serve_pp_ctx *pp) {
+    if (nv <= 0) return 0;
+    if (xellm_server_is_cancelled(srv)) return -3;
+    int sub_batch = xellm_session_ensure_batch(srv->session, nv);
+    if (sub_batch < 1) sub_batch = nv;
+    int first_cn = (nv > sub_batch) ? sub_batch : nv;
+    int base_before = pp ? pp->done_base : 0;
+    if (pp && pp->emit_sse && first_cn > 1) {
+        pp->chunk_n = first_cn;
+        pp->seg_end = base_before + nv;
+        pp->max_sub_chunk = sub_batch;
+        pp->prev_layer = 0;
+        xellm_session_set_layer_cb(srv->session, on_serve_pp_layer, pp);
+    }
+    int rc = xellm_session_forward_image(srv->session, embd, nv, gw, gh);
+    if (pp && pp->emit_sse && first_cn > 1) {
+        xellm_session_set_layer_cb(srv->session, NULL, NULL);
+    }
+    if (rc != 0) return rc;
+    if (pp) {
+        pp->done_base = base_before + nv;
+        serve_pp_emit_progress(pp, pp->done_base, 1);
     }
     return 0;
 }
 
 static int prefill_with_cache(xellm_server *srv, const int32_t *ids, int n_ids,
                               int prefix_tok_len, xellm_sampler *sp, int *reused_out,
-                              const char *req_id, double t0) {
+                              serve_pp_ctx *pp) {
     int best_slot = -1;
     int best_match = 0;
 
@@ -130,10 +280,16 @@ static int prefill_with_cache(xellm_server *srv, const int32_t *ids, int n_ids,
 
     xellm_sampler_accept_many(sp, ids, n_ids);
 
+    if (pp) {
+        pp->total_pp = n_ids - start_off;
+        pp->done_base = 0;
+        pp->last_emitted_done = -1;
+    }
+
     if (srv->disk_cache && start_off < n_ids - 1) {
         int split = xellm_kv_cache_split_hint(srv->disk_cache, srv->session, ids, n_ids - 1, start_off);
         if (split > start_off && split < n_ids - 1 && split != prefix_tok_len) {
-            int rcs = forward_range_chunked(srv, ids, start_off, split, NULL, req_id, t0, n_ids, start_off);
+            int rcs = forward_range_chunked(srv, ids, start_off, split, NULL, pp);
             if (rcs != 0) return rcs;
             xellm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, split);
             start_off = split;
@@ -141,21 +297,18 @@ static int prefill_with_cache(xellm_server *srv, const int32_t *ids, int n_ids,
     }
 
     if (prefix_tok_len > start_off && prefix_tok_len < n_ids) {
-        int rc0 = forward_range_chunked(srv, ids, start_off, prefix_tok_len, NULL,
-                                        req_id, t0, n_ids, start_off);
+        int rc0 = forward_range_chunked(srv, ids, start_off, prefix_tok_len, NULL, pp);
         if (rc0 != 0) return rc0;
         int target_slot = (srv->cache[0].ckpt == NULL) ? 0 : 1;
         xellm_serve_cache_slot_save(&srv->cache[target_slot], srv->session, ids, prefix_tok_len, sp);
         if (srv->disk_cache) xellm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, prefix_tok_len);
-        int rc1 = forward_range_chunked(srv, ids, prefix_tok_len, n_ids, srv->logits,
-                                        req_id, t0, n_ids, start_off);
+        int rc1 = forward_range_chunked(srv, ids, prefix_tok_len, n_ids, srv->logits, pp);
         if (rc1 == 0 && srv->disk_cache) xellm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
         if (reused_out) *reused_out = start_off;
         return rc1;
     }
 
-    int rc = forward_range_chunked(srv, ids, start_off, n_ids, srv->logits,
-                                   req_id, t0, n_ids, start_off);
+    int rc = forward_range_chunked(srv, ids, start_off, n_ids, srv->logits, pp);
     if (rc == 0 && srv->disk_cache) xellm_kv_cache_save_tok(srv->disk_cache, srv->session, srv->tok, ids, n_ids);
     if (reused_out) *reused_out = start_off;
     return rc;
@@ -212,6 +365,8 @@ typedef struct {
     uint64_t           cur_seq;
     int                is_chat;
     int                stream;
+    int                xellm_events;
+    int                display_spec;
     int                parse_tags;
     int                limit;
     const json_val        *root;
@@ -219,8 +374,10 @@ typedef struct {
     size_t             tool_yield_len;
     const stop_list   *stops;
     xellm_sampler       *sampler;
+    xellm_gen_runner  *runner;
     int32_t           *all_ids;
     int                n_all;
+    int                all_cap;
     double             gen_start;
     double             t_first_tok;
     double             last_prog_t;
@@ -228,11 +385,17 @@ typedef struct {
     int                in_think;
     int                in_tool_call;
     int                strip_post_think_ws;
+    int                steer_armed;
+    int                steered;
+    int                steer_pp_toks;
     tool_stream_state  tc_st;
     int                gen;
     int                think_toks;
     int                content_toks;
     int                tool_call_toks;
+    int                ngram_acc, ngram_att;
+    int                mtp_acc, mtp_att;
+    int                dspark_acc, dspark_att;
     const char        *finish_reason;
     int                client_closed;
     int                hit_eos;
@@ -246,14 +409,71 @@ typedef struct {
     xellm_stream_parser  parser;
 } serve_gen_state;
 
-static void serve_emit_content_slice(serve_gen_state *gs, const char *p, size_t len) {
+static const char *serve_spec_src_name(uint8_t src) {
+    switch (src) {
+    case XELLM_GEN_SRC_NGRAM:  return "ngram";
+    case XELLM_GEN_SRC_MTP:    return "mtp";
+    case XELLM_GEN_SRC_DSPARK: return "dspark";
+    default:                   return NULL;
+    }
+}
+
+static void serve_emit_content_slice_ex(serve_gen_state *gs, const char *p, size_t len, const char *spec_name) {
     if (len == 0 || gs->client_closed) return;
     sbuf_append(&gs->content_buf, p, len);
     if (gs->stream) {
+        const char *sp = (gs->xellm_events && gs->display_spec) ? spec_name : NULL;
         int rc = gs->is_chat
-            ? xellm_serve_send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, gs->srv->model_id, NULL, NULL, 0, p, len, NULL)
-            : xellm_serve_send_text_sse_chunk(gs->fd, gs->req_id, gs->created, gs->srv->model_id, p, len, NULL);
+            ? xellm_serve_send_chat_sse_chunk_ex(gs->fd, gs->req_id, gs->created, gs->srv->model_id,
+                                                 NULL, NULL, 0, p, len, NULL, sp)
+            : xellm_serve_send_text_sse_chunk_ex(gs->fd, gs->req_id, gs->created, gs->srv->model_id,
+                                                 p, len, NULL, sp);
         if (rc != 0) gs->client_closed = 1;
+    }
+}
+
+static void serve_emit_content_slice(serve_gen_state *gs, const char *p, size_t len) {
+    serve_emit_content_slice_ex(gs, p, len, NULL);
+}
+
+static void serve_emit_content_runs(serve_gen_state *gs, const char *p, const uint8_t *src, size_t len) {
+    if (len == 0 || gs->client_closed) return;
+    if (!gs->stream || !gs->xellm_events || !gs->display_spec || !src) {
+        serve_emit_content_slice_ex(gs, p, len, NULL);
+        return;
+    }
+    size_t i = 0;
+    while (i < len && !gs->client_closed) {
+        uint8_t cur = src[i];
+        size_t j = i + 1;
+        while (j < len && src[j] == cur) j++;
+        serve_emit_content_slice_ex(gs, p + i, j - i, serve_spec_src_name(cur));
+        i = j;
+    }
+}
+
+static void serve_emit_think_runs(serve_gen_state *gs, const char *p, const uint8_t *src, size_t len) {
+    if (len == 0 || gs->client_closed) return;
+    sbuf_append(&gs->think_buf, p, len);
+    if (!gs->stream) return;
+    if (!gs->xellm_events || !gs->display_spec || !src) {
+        if (xellm_serve_send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, gs->srv->model_id,
+                                            NULL, p, len, NULL, 0, NULL) != 0) {
+            gs->client_closed = 1;
+        }
+        return;
+    }
+    size_t i = 0;
+    while (i < len && !gs->client_closed) {
+        uint8_t cur = src[i];
+        size_t j = i + 1;
+        while (j < len && src[j] == cur) j++;
+        if (xellm_serve_send_chat_sse_chunk_ex(gs->fd, gs->req_id, gs->created, gs->srv->model_id,
+                                               NULL, p + i, j - i, NULL, 0, NULL,
+                                               serve_spec_src_name(cur)) != 0) {
+            gs->client_closed = 1;
+        }
+        i = j;
     }
 }
 
@@ -298,11 +518,7 @@ static void serve_parse_sink(void *ctx, const xellm_parse_event *ev) {
         break;
     case XELLM_PEV_THINK_TEXT:
         if (ev->len > 0) {
-            sbuf_append(&gs->think_buf, ev->text, (size_t)ev->len);
-            if (gs->stream && xellm_serve_send_chat_sse_chunk(gs->fd, gs->req_id, gs->created, srv->model_id, NULL,
-                                                  ev->text, (size_t)ev->len, NULL, 0, NULL) != 0) {
-                gs->client_closed = 1;
-            }
+            serve_emit_think_runs(gs, ev->text, ev->src, (size_t)ev->len);
         }
         break;
     case XELLM_PEV_THINK_END:
@@ -350,11 +566,13 @@ static void serve_parse_sink(void *ctx, const xellm_parse_event *ev) {
         break;
     case XELLM_PEV_TEXT: {
         const char *txt = ev->text;
+        const uint8_t *src = ev->src;
         size_t len = (size_t)ev->len;
         if (gs->strip_post_think_ws) {
             size_t ws = 0;
             while (ws < len && (txt[ws] == '\n' || txt[ws] == '\r')) ws++;
             txt += ws;
+            if (src) src += ws;
             len -= ws;
             if (len > 0) gs->strip_post_think_ws = 0;
             if (len == 0) break;
@@ -376,16 +594,54 @@ static void serve_parse_sink(void *ctx, const xellm_parse_event *ev) {
                 if (gs->stop_buf.data) gs->stop_buf.data[0] = '\0';
             }
         } else {
-            serve_emit_content_slice(gs, txt, len);
+            serve_emit_content_runs(gs, txt, src, len);
         }
         break;
     }
     }
 }
 
+static int serve_is_steer_boundary(const char *piece, int len, int in_think) {
+    if (!in_think) return 1;
+    if (!piece || len <= 0) return 0;
+    for (int i = len - 1; i >= 0; i--) {
+        char c = piece[i];
+        if (c == ' ' || c == '\t' || c == '\r') continue;
+        return (c == '\n' || c == '.' || c == '!' || c == '?' || c == ';');
+    }
+    return 0;
+}
+
+static void serve_all_ids_push(serve_gen_state *gs, const int32_t *ids, int n) {
+    if (!gs->all_ids || !ids || n <= 0) return;
+    if (gs->n_all + n > gs->all_cap) {
+        int new_cap = gs->all_cap ? gs->all_cap * 2 : 512;
+        while (new_cap < gs->n_all + n) new_cap *= 2;
+        int32_t *nb = realloc(gs->all_ids, sizeof(int32_t) * (size_t)new_cap);
+        if (!nb) return;
+        gs->all_ids = nb;
+        gs->all_cap = new_cap;
+    }
+    memcpy(gs->all_ids + gs->n_all, ids, sizeof(int32_t) * (size_t)n);
+    gs->n_all += n;
+}
+
 static int serve_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
     serve_gen_state *gs = (serve_gen_state *)ctx;
     xellm_server *srv = gs->srv;
+    if (ev->kind == XELLM_GEN_EV_SPEC_ACCEPT) {
+        if (ev->u.spec.src == XELLM_GEN_SRC_NGRAM) {
+            gs->ngram_att += ev->u.spec.drafted;
+            gs->ngram_acc += ev->u.spec.accepted;
+        } else if (ev->u.spec.src == XELLM_GEN_SRC_MTP) {
+            gs->mtp_att += ev->u.spec.drafted;
+            gs->mtp_acc += ev->u.spec.accepted;
+        } else if (ev->u.spec.src == XELLM_GEN_SRC_DSPARK) {
+            gs->dspark_att += ev->u.spec.drafted;
+            gs->dspark_acc += ev->u.spec.accepted;
+        }
+        return XELLM_GEN_CONT;
+    }
     if (ev->kind != XELLM_GEN_EV_TOKEN) return XELLM_GEN_CONT;
     if (xellm_server_is_cancelled(srv)) {
         gs->finish_reason = "cancelled";
@@ -405,10 +661,17 @@ static int serve_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
         return XELLM_GEN_STOP_EOS_ACT;
     }
     xellm_sampler_accept(gs->sampler, tok);
-    if (gs->all_ids) gs->all_ids[gs->n_all++] = tok;
+    serve_all_ids_push(gs, &tok, 1);
 
     if (ev->u.tok.piece_len > 0) {
-        xellm_stream_parser_feed(&gs->parser, ev->u.tok.piece, NULL, ev->u.tok.piece_len);
+        uint8_t src_buf[256];
+        int plen = ev->u.tok.piece_len;
+        if (plen <= (int)sizeof(src_buf)) {
+            memset(src_buf, (uint8_t)ev->u.tok.spec_src, (size_t)plen);
+            xellm_stream_parser_feed(&gs->parser, ev->u.tok.piece, src_buf, plen);
+        } else {
+            xellm_stream_parser_feed(&gs->parser, ev->u.tok.piece, NULL, plen);
+        }
     }
 
     if (srv->cfg.verbose) {
@@ -430,14 +693,86 @@ static int serve_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
         gs->finish_reason = "length";
         return XELLM_GEN_STOP_NOW;
     }
+
+    /* Mid-turn thinking-injection steering */
+    if (xellm_server_steer_pending(srv) > 0 &&
+        (gs->steer_armed || serve_is_steer_boundary(ev->u.tok.piece, ev->u.tok.piece_len, gs->in_think))) {
+        if (ev->u.tok.spec_src != XELLM_GEN_SRC_NONE) {
+            /* Break out of speculative verify batch so KV/conv roll back cleanly before injection */
+            gs->steer_armed = 1;
+            return XELLM_GEN_BREAK_SPEC;
+        }
+        gs->steer_armed = 0;
+        char *steer_text = xellm_server_pop_steer(srv);
+        if (steer_text) {
+            sbuf note;
+            sbuf_init(&note);
+            sbuf_printf(&note, "\n[User note: %s]\n", steer_text);
+            int32_t *steer_ids = NULL;
+            int n_steer = xellm_serve_tokenize_prompt(srv->tok, note.data, note.len, 0, &steer_ids);
+            sbuf_free(&note);
+
+            int pos_now = xellm_session_pos(srv->session);
+            if (n_steer > 0 && pos_now + 1 + n_steer < srv->ctx) {
+                int32_t *inject = malloc(sizeof(int32_t) * (size_t)(1 + n_steer));
+                if (inject) {
+                    inject[0] = tok;
+                    memcpy(inject + 1, steer_ids, sizeof(int32_t) * (size_t)n_steer);
+                    serve_pp_ctx steer_pp = {
+                        .srv = srv,
+                        .fd = gs->fd,
+                        .req_id = gs->req_id,
+                        .reason = "steer",
+                        .emit_sse = (gs->stream && gs->xellm_events),
+                        .t0 = xellm_serve_now(),
+                        .total_pp = 1 + n_steer,
+                        .done_base = 0,
+                        .last_emitted_done = -1,
+                    };
+                    int frc = forward_range_chunked(srv, inject, 0, 1 + n_steer, srv->logits, &steer_pp);
+                    if (steer_pp.client_closed) gs->client_closed = 1;
+                    if (frc == -3 || xellm_server_is_cancelled(srv)) {
+                        gs->finish_reason = "cancelled";
+                        free(inject);
+                        free(steer_ids);
+                        free(steer_text);
+                        return XELLM_GEN_STOP_NOW;
+                    }
+                    if (frc != 0) {
+                        free(inject);
+                        free(steer_ids);
+                        free(steer_text);
+                        return XELLM_GEN_STOP_NOW;
+                    }
+                    xellm_sampler_accept_many(gs->sampler, steer_ids, n_steer);
+                    serve_all_ids_push(gs, steer_ids, n_steer);
+                    if (gs->runner) xellm_gen_runner_push_hist(gs->runner, inject, 1 + n_steer);
+                    gs->steered = 1;
+                    gs->steer_pp_toks += n_steer;
+                    if (gs->stream && gs->xellm_events && !gs->client_closed) {
+                        if (xellm_serve_send_steered(gs->fd, steer_text, n_steer) != 0) {
+                            gs->client_closed = 1;
+                        }
+                    }
+                    free(inject);
+                    free(steer_ids);
+                    free(steer_text);
+                    return gs->client_closed ? XELLM_GEN_STOP_NOW : XELLM_GEN_TURN_RESET;
+                }
+            }
+            free(steer_ids);
+            free(steer_text);
+        }
+    }
+
     return XELLM_GEN_CONT;
 }
 
 int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_val *root,
                                           const xellm_serve_req_meta *meta, int is_chat) {
-    (void)meta;
     xellm_serve_cfg snap_cfg;
     xellm_server_snapshot_cfg(srv, &snap_cfg);
+    int xellm_events = (meta && meta->xellm_events) ? 1 : j_bool(j_get(root, "xellm_events"), 0);
 
     xellm_sampler sp;
     int max_tokens = 0, think = snap_cfg.think, stream = 0, include_usage = 0;
@@ -537,47 +872,144 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
         }
     }
 
+    int sse_headers_sent = 0;
+    if (stream && xellm_events) {
+        if (xellm_serve_send_sse_headers(fd) != 0) {
+            free(prompt_ids);
+            return -1;
+        }
+        sse_headers_sent = 1;
+    }
+
     double t0 = xellm_serve_now();
     int reused_toks = 0;
+    int actual_pp_toks = 0;
     int rc = 0;
+    serve_pp_ctx pp_ctx = {
+        .srv = srv,
+        .fd = fd,
+        .req_id = req_id,
+        .reason = "prompt",
+        .emit_sse = (stream && xellm_events),
+        .t0 = t0,
+        .total_pp = n_prompt,
+        .done_base = 0,
+        .last_emitted_done = -1,
+    };
+
     if (imgs.n > 0) {
         xellm_session_reset(srv->session);
         const xellm_chat_img_fmt *img_fmt = xellm_get_chat_img_fmt(xellm_model_chat_style(srv->model));
         int32_t img_tok = -1;
         xellm_tok_encode(srv->tok, img_fmt->img_placeholder, -1, 1, &img_tok, 1);
         float *embds[16] = { 0 };
-        int n_vis[16] = { 0 }, gw[16] = { 0 }, gh[16] = { 0 };
+        serve_img_span spans[16];
+        memset(spans, 0, sizeof spans);
+
+        xellm_vision_set_abort(srv->vision, &srv->abort_flag);
         for (int ii = 0; ii < imgs.n; ii++) {
-            xellm_image im;
-            if (xellm_image_load_data_url(imgs.urls[ii], &im) != 0 ||
-                xellm_vision_encode(srv->vision, &im, &embds[ii], &n_vis[ii], &gw[ii], &gh[ii]) != 0) {
+            if (xellm_server_is_cancelled(srv)) { rc = -3; break; }
+            xellm_image im = { 0 };
+            if (xellm_image_load_data_url(imgs.urls[ii], &im) != 0) {
                 xellm_image_free(&im);
                 rc = -1;
                 break;
             }
+            int sw = 0, sh = 0, est_vis = 0;
+            xellm_vision_target_size(srv->vision, im.width, im.height, &sw, &sh, &est_vis);
+            int est_gw = 0, est_gh = 0;
+            if (est_vis > 0 && sw > 0 && sh > 0) {
+                int align = (int)llround(sqrt(((double)sw * (double)sh) / (double)est_vis));
+                if (align > 0) {
+                    est_gw = sw / align;
+                    est_gh = sh / align;
+                }
+            }
+            serve_vis_ctx vctx = {
+                .fd = fd,
+                .emit_sse = (stream && xellm_events),
+                .img_idx = ii,
+                .orig_w = im.width,
+                .orig_h = im.height,
+                .scaled_w = sw,
+                .scaled_h = sh,
+                .grid_w = est_gw,
+                .grid_h = est_gh,
+                .tokens = est_vis,
+                .t0 = xellm_serve_now(),
+                .last_layer = -1,
+                .client_closed = 0,
+            };
+            if (vctx.emit_sse) xellm_vision_set_progress(srv->vision, on_serve_vis_progress, &vctx);
+            int n_vis = 0, gw = 0, gh = 0;
+            int vrc = xellm_vision_encode(srv->vision, &im, &embds[ii], &n_vis, &gw, &gh);
+            if (vctx.emit_sse) xellm_vision_set_progress(srv->vision, NULL, NULL);
+            spans[ii].index = ii;
+            spans[ii].orig_w = im.width;
+            spans[ii].orig_h = im.height;
+            spans[ii].scaled_w = sw;
+            spans[ii].scaled_h = sh;
+            spans[ii].grid_w = gw > 0 ? gw : est_gw;
+            spans[ii].grid_h = gh > 0 ? gh : est_gh;
+            spans[ii].n_vis = n_vis;
             xellm_image_free(&im);
+            if (vrc != 0) {
+                rc = xellm_server_is_cancelled(srv) ? -3 : -1;
+                break;
+            }
+            if (vctx.client_closed) {
+                pp_ctx.client_closed = 1;
+                rc = -1;
+                break;
+            }
         }
+        xellm_vision_set_abort(srv->vision, NULL);
+
         if (rc == 0) {
-            int seg_start = 0, img_i = 0;
+            /* Pre-compute exact [tok_start, tok_end) spans for tiled image progress */
+            int total_pp = 0, img_i = 0;
+            for (int k = 0; k < n_prompt; k++) {
+                if (prompt_ids[k] == img_tok && img_i < imgs.n) {
+                    spans[img_i].tok_start = total_pp;
+                    spans[img_i].tok_end = total_pp + spans[img_i].n_vis;
+                    total_pp += spans[img_i].n_vis;
+                    img_i++;
+                } else {
+                    total_pp++;
+                }
+            }
+            pp_ctx.t0 = xellm_serve_now();
+            t0 = pp_ctx.t0;
+            pp_ctx.total_pp = total_pp;
+            pp_ctx.imgs = spans;
+            pp_ctx.n_imgs = img_i;
+
+            int seg_start = 0;
+            img_i = 0;
             for (int k = 0; k < n_prompt && rc == 0; k++) {
                 if (prompt_ids[k] == img_tok && img_i < imgs.n) {
                     if (k > seg_start) {
                         xellm_sampler_accept_many(&sp, prompt_ids + seg_start, k - seg_start);
-                        rc = xellm_forward(srv->session, prompt_ids + seg_start, k - seg_start, NULL);
+                        rc = forward_range_chunked(srv, prompt_ids, seg_start, k, NULL, &pp_ctx);
                     }
-                    if (rc == 0) rc = xellm_session_forward_image(srv->session, embds[img_i], n_vis[img_i], gw[img_i], gh[img_i]);
+                    if (rc == 0) {
+                        rc = forward_image_with_pp(srv, embds[img_i], spans[img_i].n_vis,
+                                                   spans[img_i].grid_w, spans[img_i].grid_h, &pp_ctx);
+                    }
                     img_i++;
                     seg_start = k + 1;
                 }
             }
             if (rc == 0 && seg_start < n_prompt) {
                 xellm_sampler_accept_many(&sp, prompt_ids + seg_start, n_prompt - seg_start);
-                rc = xellm_forward(srv->session, prompt_ids + seg_start, n_prompt - seg_start, srv->logits);
+                rc = forward_range_chunked(srv, prompt_ids, seg_start, n_prompt, srv->logits, &pp_ctx);
             }
+            actual_pp_toks = total_pp;
         }
         for (int ii = 0; ii < imgs.n; ii++) free(embds[ii]);
     } else {
-        rc = prefill_with_cache(srv, prompt_ids, n_prompt, prefix_tok_len, &sp, &reused_toks, req_id, t0);
+        rc = prefill_with_cache(srv, prompt_ids, n_prompt, prefix_tok_len, &sp, &reused_toks, &pp_ctx);
+        actual_pp_toks = n_prompt - reused_toks;
     }
     double t1 = xellm_serve_now();
     xellm_engine_reset_profile(srv->engine);
@@ -586,14 +1018,15 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     if (rc == -3 || xellm_server_is_cancelled(srv)) {
         free(prompt_ids);
         if (stream) {
-            if (xellm_serve_send_sse_headers(fd) == 0) {
-                if (is_chat) {
-                    xellm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL, NULL, 0, NULL, 0, "cancelled");
-                } else {
-                    xellm_serve_send_text_sse_chunk(fd, req_id, created, srv->model_id, "", 0, "cancelled");
-                }
-                xellm_serve_send_all(fd, "data: [DONE]\n\n", 14);
+            if (!sse_headers_sent) {
+                if (xellm_serve_send_sse_headers(fd) != 0) return -1;
             }
+            if (is_chat) {
+                xellm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL, NULL, 0, NULL, 0, "cancelled");
+            } else {
+                xellm_serve_send_text_sse_chunk(fd, req_id, created, srv->model_id, "", 0, "cancelled");
+            }
+            xellm_serve_send_all(fd, "data: [DONE]\n\n", 14);
             return 0;
         }
         return xellm_serve_send_http_error(fd, 499, "Client Closed Request", "cancelled",
@@ -602,11 +1035,22 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
 
     if (rc != 0) {
         free(prompt_ids);
+        if (sse_headers_sent) {
+            if (!pp_ctx.client_closed) {
+                if (is_chat) {
+                    xellm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL, NULL, 0, NULL, 0, "stop");
+                } else {
+                    xellm_serve_send_text_sse_chunk(fd, req_id, created, srv->model_id, "", 0, "stop");
+                }
+                xellm_serve_send_all(fd, "data: [DONE]\n\n", 14);
+            }
+            return -1;
+        }
         return xellm_serve_send_http_error(fd, 500, "Internal Server Error", "server_error",
                                "Engine forward pass failed during prompt prefill");
     }
 
-    int pp_toks = n_prompt - reused_toks;
+    int pp_toks = actual_pp_toks;
 
     if (srv->cfg.verbose && reused_toks > 0) {
         fprintf(stderr, "[serve] %s prompt cache hit: %d/%d tokens (%.1f%%) reused, %d prefilled\n",
@@ -614,7 +1058,7 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     }
 
     if (stream) {
-        if (xellm_serve_send_sse_headers(fd) != 0) { free(prompt_ids); return -1; }
+        if (!sse_headers_sent && xellm_serve_send_sse_headers(fd) != 0) { free(prompt_ids); return -1; }
         if (is_chat) {
             if (xellm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, "assistant", NULL, 0, NULL, 0, NULL) != 0) {
                 free(prompt_ids);
@@ -635,6 +1079,8 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     gs.cur_seq = cur_seq;
     gs.is_chat = is_chat;
     gs.stream = stream;
+    gs.xellm_events = xellm_events;
+    gs.display_spec = snap_cfg.display_spec;
     gs.parse_tags = parse_tags;
     gs.limit = limit;
     gs.root = root;
@@ -642,7 +1088,8 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     gs.tool_yield_len = fmt.tool_resp_yield ? strlen(fmt.tool_resp_yield) : 0;
     gs.stops = &stops;
     gs.sampler = &sp;
-    gs.all_ids = malloc(sizeof(int32_t) * (size_t)(n_prompt + limit + 8));
+    gs.all_cap = n_prompt + limit + 16;
+    gs.all_ids = malloc(sizeof(int32_t) * (size_t)gs.all_cap);
     gs.n_all = n_prompt;
     if (gs.all_ids) memcpy(gs.all_ids, prompt_ids, sizeof(int32_t) * (size_t)n_prompt);
     gs.gen_start = t1;
@@ -675,6 +1122,7 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
         .vocab_size = V,
         .max_tokens = limit,
         .stop_on_eos = 0,
+        .ngram_on = snap_cfg.ngram,
         .mtp_on = use_mtp && !use_dspark,
         .dspark_on = use_dspark,
         .max_mtp = srv->max_mtp,
@@ -682,12 +1130,20 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
         .spec_lg = srv->spec_logits,
         .conv_snaps = srv->conv_snaps,
         .conv_bytes = srv->conv_bytes,
+        .init_hist = prompt_ids,
+        .init_hist_len = n_prompt,
+        .abort_flag = &srv->abort_flag,
         .on_ev = serve_gen_ev_cb,
         .ctx = &gs,
     };
     xellm_gen_runner runner;
     xellm_gen_runner_init(&runner, &gcfg);
+    gs.runner = &runner;
     xellm_gen_runner_run(&runner);
+    gs.runner = NULL;
+    if (runner.stop_reason == XELLM_GEN_STOP_ABORT || xellm_server_is_cancelled(srv)) {
+        gs.finish_reason = "cancelled";
+    }
     gs.gen = runner.gen;
     int mtp_drafted = runner.mtp_draft, mtp_accepted = runner.mtp_accept;
     int cycles = runner.cycles, full_cycles = runner.full_cycles;
@@ -806,6 +1262,23 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
             xellm_serve_send_usage_sse_chunk(fd, req_id, created, srv->model_id, is_chat,
                                  n_prompt, gen, reused_toks, think_toks,
                                  pp_tps, tg_tps, pp_dt, tg_dt);
+        }
+        if (xellm_events) {
+            xellm_serve_turn_stats st = {
+                .pp_tok = pp_toks + gs.steer_pp_toks,
+                .pp_tps = pp_tps,
+                .tg_tok = gen,
+                .tg_tps = tg_tps,
+                .ngram_acc = gs.ngram_acc,
+                .ngram_att = gs.ngram_att,
+                .mtp_acc = gs.mtp_acc,
+                .mtp_att = gs.mtp_att,
+                .dspark_acc = gs.dspark_acc,
+                .dspark_att = gs.dspark_att,
+                .ctx_used = xellm_session_pos(srv->session),
+                .ctx_max = srv->ctx,
+            };
+            xellm_serve_send_stats(fd, &st);
         }
         out_rc = xellm_serve_send_all(fd, "data: [DONE]\n\n", 14);
     } else if (!stream) {

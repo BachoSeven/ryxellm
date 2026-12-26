@@ -961,6 +961,123 @@ int main(void) {
         pthread_mutex_destroy(&mc.mu);
     }
 
+    /* 16. Opt-in SSE telemetry (X-Xellm-Events: 1 & JSON xellm_events: true),
+     *     standard OpenAI SSE purity when off, mid-turn steering on real engine,
+     *     raw mode, and wire-format helpers */
+    {
+        /* 16a. Standard OpenAI SSE (no X-Xellm-Events) MUST NOT contain xellm.* events */
+        const char *std_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":3,\"temperature\":0,\"stream\":true}";
+        char req[1024];
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(std_body), std_body);
+        char *r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "event: xellm.") == NULL);
+        CHECK(strstr(r, "data: [DONE]") != NULL);
+        free(r);
+
+        /* 16b. Opt-in via X-Xellm-Events: 1 emits xellm.progress (phase:pp, reason:prompt) and xellm.stats */
+        /* First reset session so prefill actually runs */
+        r = roundtrip_http(srv, "POST /v1/xellm/session/reset HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        free(r);
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "X-Xellm-Events: 1\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(std_body), std_body);
+        r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "event: xellm.progress\n") != NULL);
+        CHECK(strstr(r, "\"phase\":\"pp\",\"reason\":\"prompt\"") != NULL);
+        CHECK(strstr(r, "event: xellm.stats\n") != NULL);
+        CHECK(strstr(r, "\"pp_tok\":") != NULL);
+        CHECK(strstr(r, "\"tg_tok\":") != NULL);
+        CHECK(strstr(r, "\"ctx_max\":256") != NULL);
+        CHECK(strstr(r, "data: [DONE]") != NULL);
+        free(r);
+
+        /* 16c. Opt-in via JSON "xellm_events": true + mid-turn steering on real engine */
+        r = roundtrip_http(srv, "POST /v1/xellm/session/reset HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        free(r);
+        /* Disable think so steering fires immediately on first token */
+        const char *patch_no_think = "{\"think\":false,\"raw\":false}";
+        snprintf(req, sizeof req,
+                 "PATCH /v1/xellm/session HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(patch_no_think), patch_no_think);
+        r = roundtrip_http(srv, req);
+        free(r);
+
+        /* Enqueue steering note before starting turn */
+        const char *steer_body = "{\"text\":\"keep it short\"}";
+        snprintf(req, sizeof req,
+                 "POST /v1/xellm/steer HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(steer_body), steer_body);
+        r = roundtrip_http(srv, req);
+        CHECK(r != NULL && strstr(r, "HTTP/1.1 202 Accepted") != NULL);
+        free(r);
+
+        const char *ev_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":4,\"temperature\":0,\"stream\":true,\"xellm_events\":true}";
+        snprintf(req, sizeof req,
+                 "POST /v1/chat/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(ev_body), ev_body);
+        r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"phase\":\"pp\",\"reason\":\"prompt\"") != NULL);
+        CHECK(strstr(r, "\"phase\":\"pp\",\"reason\":\"steer\"") != NULL);
+        CHECK(strstr(r, "event: xellm.steered\n") != NULL);
+        CHECK(strstr(r, "\"text\":\"keep it short\"") != NULL);
+        CHECK(strstr(r, "event: xellm.stats\n") != NULL);
+        CHECK(strstr(r, "data: [DONE]") != NULL);
+        free(r);
+
+        /* 16d. Direct wire-format check of all 5 telemetry SSE helper functions */
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        CHECK(xellm_serve_send_progress_warmup(sv[0], 8192, 16384) == 0);
+        CHECK(xellm_serve_send_progress_vis(sv[0], 0, 1450, 590, 512, 224, 16, 7, 112, 12, 24, 180) == 0);
+        xellm_serve_pp_img_info ii = { .index = 0, .grid_w = 16, .grid_h = 7, .tiles_done = 96, .tiles_total = 112 };
+        CHECK(xellm_serve_send_progress_pp(sv[0], "prompt", 128, 512, 410.2, &ii) == 0);
+        CHECK(xellm_serve_send_progress_pp(sv[0], "steer", 8, 8, 250.0, NULL) == 0);
+        CHECK(xellm_serve_send_steered(sv[0], "be concise", 5) == 0);
+        xellm_serve_turn_stats st = {
+            .pp_tok = 512, .pp_tps = 410.2, .tg_tok = 40, .tg_tps = 28.5,
+            .ngram_acc = 4, .ngram_att = 8, .mtp_acc = 10, .mtp_att = 16,
+            .dspark_acc = 2, .dspark_att = 4, .ctx_used = 552, .ctx_max = 4096
+        };
+        CHECK(xellm_serve_send_stats(sv[0], &st) == 0);
+        shutdown(sv[0], SHUT_WR);
+        char wbuf[4096];
+        size_t wlen = 0;
+        for (;;) {
+            ssize_t nr = read(sv[1], wbuf + wlen, sizeof(wbuf) - 1 - wlen);
+            if (nr <= 0) break;
+            wlen += (size_t)nr;
+        }
+        wbuf[wlen] = '\0';
+        close(sv[0]);
+        close(sv[1]);
+
+        CHECK(strstr(wbuf, "event: xellm.progress\ndata: {\"phase\":\"warmup\",\"done_mb\":8192,\"total_mb\":16384}\n\n") != NULL);
+        CHECK(strstr(wbuf, "\"phase\":\"vis\",\"image_index\":0,\"orig_w\":1450,\"orig_h\":590,\"scaled_w\":512,\"scaled_h\":224,\"grid_w\":16,\"grid_h\":7,\"tokens\":112,\"layer\":12,\"layers\":24,\"elapsed_ms\":180") != NULL);
+        CHECK(strstr(wbuf, "\"phase\":\"pp\",\"reason\":\"prompt\",\"done\":128,\"total\":512,\"tok_s\":410.2,\"image\":{\"index\":0,\"grid_w\":16,\"grid_h\":7,\"tiles_done\":96,\"tiles_total\":112}") != NULL);
+        CHECK(strstr(wbuf, "\"phase\":\"pp\",\"reason\":\"steer\",\"done\":8,\"total\":8,\"tok_s\":250.0}\n\n") != NULL);
+        CHECK(strstr(wbuf, "event: xellm.steered\ndata: {\"text\":\"be concise\",\"tokens\":5}\n\n") != NULL);
+        CHECK(strstr(wbuf, "event: xellm.stats\ndata: {\"pp_tok\":512,\"pp_tps\":410.20,\"tg_tok\":40,\"tg_tps\":28.50,\"ngram_acc\":4,\"ngram_att\":8,\"mtp_acc\":10,\"mtp_att\":16,\"dspark_acc\":2,\"dspark_att\":4,\"ctx_used\":552,\"ctx_max\":4096}\n\n") != NULL);
+    }
+
     xellm_server_free(srv);
     xellm_engine_free(e);
     xellm_tok_free(tk);
