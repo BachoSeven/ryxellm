@@ -1,6 +1,6 @@
 # Developer guides and measurements
 
-Start with the [architecture overview](../ARCHITECTURE.md) for module boundaries and the [roadmap](../TODO.md) for current priorities.
+Start with the [architecture overview](../ARCHITECTURE.md) for module boundaries, the [CLI reference](CLI.md) for runtime flags, and the [roadmap](../TODO.md) for current priorities.
 
 - [Follow one inference request](INFERENCE.md) from model loading to streamed output, including ownership and teardown.
 - [Resumable Hugging Face downloads and GGUF compatibility survey](plan/HF_DOWNLOAD_PLAN.md)
