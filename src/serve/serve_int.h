@@ -154,6 +154,7 @@ struct xellm_server {
     int              dspark_on;
     xellm_dspark_model *dspark_model;
     int              max_mtp;
+    int              spec_alloc_slots;
     float           *spec_logits;
     float           *conv_snaps;
     size_t           conv_bytes;
@@ -214,6 +215,7 @@ typedef struct {
 extern volatile sig_atomic_t g_xellm_serve_stop;
 
 double xellm_serve_now(void);
+int  xellm_server_ensure_spec_bufs(xellm_server *srv, int need_slots);
 void xellm_serve_cache_slot_clear(cached_prefix *cp);
 void xellm_serve_cache_slot_save(cached_prefix *cp, const xellm_session *s, const int32_t *ids, int n_ids, const xellm_sampler *sp);
 int  xellm_serve_send_all(int fd, const void *buf, size_t len);

@@ -157,6 +157,24 @@ static const xellm_serve_backend g_engine_backend = {
     .destroy    = NULL,
 };
 
+int xellm_server_ensure_spec_bufs(xellm_server *srv, int need_slots) {
+    if (!srv || !srv->model || !srv->session || need_slots <= 0) return -1;
+    if (srv->spec_logits && srv->conv_snaps && srv->spec_alloc_slots >= need_slots) return 0;
+    const size_t V = (size_t)srv->model->cfg.n_vocab;
+    const size_t cb = xellm_session_conv_bytes(srv->session);
+    const size_t lg_sz = sizeof(float) * V * (size_t)need_slots;
+    const size_t cs_sz = cb > 0 ? cb * (size_t)need_slots : 64;
+    float *nlg = realloc(srv->spec_logits, lg_sz);
+    if (!nlg) return -1;
+    srv->spec_logits = nlg;
+    float *ncs = realloc(srv->conv_snaps, cs_sz);
+    if (!ncs) return -1;
+    srv->conv_snaps = ncs;
+    srv->conv_bytes = cb;
+    srv->spec_alloc_slots = need_slots;
+    return 0;
+}
+
 static void derive_model_id(const char *cfg_name, const char *path, char *out, size_t cap) {
     if (cfg_name && *cfg_name) {
         snprintf(out, cap, "%s", cfg_name);
@@ -208,6 +226,14 @@ xellm_server *xellm_server_new_with_backend(const xellm_serve_backend *backend, 
     srv->backend_ctx = backend_ctx;
     srv->mtp_on = cfg->mtp ? 1 : 0;
     srv->dspark_on = cfg->dspark ? 1 : 0;
+    if (srv->ngram_on) {
+        int ng_n = 0, ng_draft = 0;
+        xellm_resolve_spec_windows(srv->max_mtp, 0, 0, &ng_n, &ng_draft);
+        int max_verify = srv->max_mtp > ng_draft ? srv->max_mtp : ng_draft;
+        if (xellm_server_ensure_spec_bufs(srv, max_verify + 1) != 0) {
+            srv->ngram_on = 0;
+        }
+    }
     srv->spec_on = (srv->ngram_on || srv->mtp_on || srv->dspark_on) ? 1 : 0;
     return srv;
 }
@@ -262,18 +288,9 @@ xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok 
         } else {
             int max_ds = cfg->dspark_draft > 0 ? cfg->dspark_draft : xellm_dspark_default_draft(srv->session);
             if (max_ds > 15) max_ds = 15;
-            if (max_ds > 0) {
-                size_t cb = xellm_session_conv_bytes(srv->session);
-                srv->spec_logits = malloc(sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_ds + 1));
-                srv->conv_snaps = malloc(cb > 0 ? cb * (size_t)(max_ds + 1) : 64);
-                srv->conv_bytes = cb;
-                if (srv->spec_logits && srv->conv_snaps) {
-                    srv->dspark_on = 1;
-                    srv->max_mtp = max_ds;
-                } else {
-                    free(srv->spec_logits); srv->spec_logits = NULL;
-                    free(srv->conv_snaps); srv->conv_snaps = NULL;
-                }
+            if (max_ds > 0 && xellm_server_ensure_spec_bufs(srv, max_ds + 1) == 0) {
+                srv->dspark_on = 1;
+                srv->max_mtp = max_ds;
             }
         }
     }
@@ -295,23 +312,19 @@ xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok 
             if (xellm_session_has_mtp(srv->session)) {
                 int max_mtp = cfg->mtp_draft > 0 ? cfg->mtp_draft : xellm_mtp_default_draft(m);
                 if (max_mtp > 15) max_mtp = 15;
-                if (max_mtp > 0) {
-                    if (!srv->spec_logits || !srv->conv_snaps || max_mtp > srv->max_mtp) {
-                        size_t cb = xellm_session_conv_bytes(srv->session);
-                        float *nlg = realloc(srv->spec_logits, sizeof(float) * (size_t)m->cfg.n_vocab * (size_t)(max_mtp + 1));
-                        float *ncs = realloc(srv->conv_snaps, cb > 0 ? cb * (size_t)(max_mtp + 1) : 64);
-                        if (nlg && ncs) {
-                            srv->spec_logits = nlg;
-                            srv->conv_snaps = ncs;
-                            srv->conv_bytes = cb;
-                            srv->mtp_on = 1;
-                            if (max_mtp > srv->max_mtp) srv->max_mtp = max_mtp;
-                        }
-                    } else {
-                        srv->mtp_on = 1;
-                    }
+                if (max_mtp > 0 && xellm_server_ensure_spec_bufs(srv, max_mtp + 1) == 0) {
+                    srv->mtp_on = 1;
+                    if (max_mtp > srv->max_mtp) srv->max_mtp = max_mtp;
                 }
             }
+        }
+    }
+    if (srv->ngram_on) {
+        int ng_n = 0, ng_draft = 0;
+        xellm_resolve_spec_windows(srv->max_mtp, 0, 0, &ng_n, &ng_draft);
+        int max_verify = srv->max_mtp > ng_draft ? srv->max_mtp : ng_draft;
+        if (xellm_server_ensure_spec_bufs(srv, max_verify + 1) != 0) {
+            srv->ngram_on = 0;
         }
     }
     srv->spec_on = (srv->ngram_on || srv->mtp_on || srv->dspark_on) ? 1 : 0;
@@ -1691,25 +1704,30 @@ static int serve_handle_fd_ex(xellm_server *srv, int client_fd, int async_worker
         else if (!strcmp(method, "PATCH")) rc = handle_session_patch(srv, client_fd, body);
         else rc = xellm_serve_send_http_error(client_fd, 405, "Method Not Allowed", "invalid_request_error",
                                               "Supported methods: GET, POST, PATCH");
+        fprintf(stderr, "[serve] %s %s\n", method, path);
         sbuf_free(&req);
         return rc;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/v1/xellm/session/undo")) {
+        fprintf(stderr, "[serve] POST /v1/xellm/session/undo\n");
         int rc = handle_session_undo(srv, client_fd);
         sbuf_free(&req);
         return rc;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/v1/xellm/session/reset")) {
+        fprintf(stderr, "[serve] POST /v1/xellm/session/reset\n");
         int rc = handle_session_reset(srv, client_fd);
         sbuf_free(&req);
         return rc;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/v1/xellm/cancel")) {
+        fprintf(stderr, "[serve] POST /v1/xellm/cancel\n");
         int rc = handle_cancel(srv, client_fd);
         sbuf_free(&req);
         return rc;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/v1/xellm/steer")) {
+        fprintf(stderr, "[serve] POST /v1/xellm/steer (%zu bytes)\n", body_len);
         int rc = handle_steer(srv, client_fd, body);
         sbuf_free(&req);
         return rc;
@@ -1750,11 +1768,15 @@ static int serve_handle_fd_ex(xellm_server *srv, int client_fd, int async_worker
             pthread_mutex_lock(&srv->mu);
             if (srv->busy || srv->job_pending) {
                 pthread_mutex_unlock(&srv->mu);
+                fprintf(stderr, "[serve] POST %s 429 (server busy)\n", path);
                 jval_free(root);
                 sbuf_free(&req);
                 return xellm_serve_send_http_error(client_fd, 429, "Too Many Requests", "server_busy",
                                                    "Server is busy with an active inference request");
             }
+            fprintf(stderr, "[serve] -> POST %s (stream=%d, events=%d%s%s)\n",
+                    path, j_bool(j_get(root, "stream"), 0), meta.xellm_events,
+                    meta.session_id[0] ? ", session=" : "", meta.session_id);
             srv->job_fd = client_fd;
             srv->job_root = root;
             srv->job_meta = meta;
@@ -1976,19 +1998,24 @@ int xellm_serve_run_server(xellm_server *srv) {
     if (tcp_fd >= 0) {
         const char *host = (srv->cfg.host && *srv->cfg.host) ? srv->cfg.host : "127.0.0.1";
         fprintf(stderr,
-                "xellm serve listening on http://%s:%d/v1%s%s (model: %s, kernel: %s, %d threads, ctx: %d, think: %s%s%s)\n",
+                "xellm serve listening on http://%s:%d/v1%s%s (model: %s, kernel: %s, %d threads, ctx: %d, think: %s%s%s%s%s)\n",
                 host, bound_port,
                 unix_fd >= 0 ? " + unix://" : "",
                 unix_fd >= 0 ? srv->cfg.unix_socket : "",
                 srv->model_id, info.kernel ? info.kernel : "unknown", info.threads,
                 srv->ctx, srv->cfg.think ? "on" : "off",
+                srv->ngram_on ? ", ngram: on" : "",
                 srv->mtp_on ? ", mtp: on" : "",
+                srv->dspark_on ? ", dspark: on" : "",
                 srv->cfg.verbose ? ", verbose: on" : "");
     } else if (unix_fd >= 0) {
         fprintf(stderr,
-                "xellm serve listening on unix://%s (model: %s, kernel: %s, %d threads, ctx: %d)\n",
+                "xellm serve listening on unix://%s (model: %s, kernel: %s, %d threads, ctx: %d, think: %s%s%s%s)\n",
                 srv->cfg.unix_socket, srv->model_id, info.kernel ? info.kernel : "unknown",
-                info.threads, srv->ctx);
+                info.threads, srv->ctx, srv->cfg.think ? "on" : "off",
+                srv->ngram_on ? ", ngram: on" : "",
+                srv->mtp_on ? ", mtp: on" : "",
+                srv->dspark_on ? ", dspark: on" : "");
     }
 
     while (!g_xellm_serve_stop) {
