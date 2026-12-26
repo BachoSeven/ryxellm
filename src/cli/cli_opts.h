@@ -34,7 +34,7 @@ typedef struct xellm_cli_opts {
     const char *system, *tools, *display, *think_effort, *images[16];
     int think, think_budget, raw, tools_flags, memtree_mode, memtree_max_ctx;
     int n_images, image_max_size, has_image_max_size, ocr_dir, ocr_output_md;
-    const char *host, *model_name;
+    const char *host, *unix_socket, *model_name;
     int port, verbose;
 
     const char *depth;

@@ -16,13 +16,17 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -109,6 +113,7 @@ static inline const json_val *j_arr_get(const json_val *arr, int idx) {
 /* ---------- server state & prefix checkpoints ---------- */
 
 #define MAX_CACHED_CKPTS 3
+#define MAX_UNDO_CKPTS   16
 #define MAX_STOP_SEQS    8
 
 typedef struct {
@@ -118,7 +123,17 @@ typedef struct {
     xellm_sampler sp;
 } cached_prefix;
 
+typedef struct serve_steer_node {
+    char *text;
+    struct serve_steer_node *next;
+} serve_steer_node;
+
 struct xellm_server {
+    /* Pluggable backend vtable */
+    const xellm_serve_backend *backend;
+    void                      *backend_ctx;
+
+    /* Real engine state (NULL when running with a custom mock backend) */
     xellm_engine      *engine;
     const xellm_model *model;
     xellm_tok         *tok;
@@ -132,6 +147,8 @@ struct xellm_server {
     int32_t          think_end_ids[8];
     int              n_think_end;
     cached_prefix    cache[MAX_CACHED_CKPTS];
+    xellm_ckpt      *undo_ckpts[MAX_UNDO_CKPTS];
+    int              n_undo_ckpts;
     xellm_kv_cache    *disk_cache;
     int              mtp_on;
     int              dspark_on;
@@ -140,6 +157,35 @@ struct xellm_server {
     float           *spec_logits;
     float           *conv_snaps;
     size_t           conv_bytes;
+
+    /* Session & live control state (guarded by mu) */
+    char             session_id[64];
+    uint64_t         session_seq;
+    int              spec_on;
+    int              ngram_on;
+    int              display_spec;
+    int              reasoning_budget;
+
+    /* Two-thread concurrency & steering queue */
+    pthread_mutex_t      mu;
+    pthread_cond_t       job_cv;
+    pthread_cond_t       ready_cv;
+    int                  worker_started;
+    int                  worker_stop;
+    int                  busy;
+    int                  job_pending;
+    int                  job_fd;
+    json_val            *job_root;
+    xellm_serve_req_meta job_meta;
+    int                  job_is_chat;
+    _Atomic int          cancel_req;
+    volatile sig_atomic_t abort_flag;
+    serve_steer_node    *steer_head;
+    serve_steer_node    *steer_tail;
+    int                  steer_count;
+    int                  stop_pipe[2];
+    int                  bound_port;
+    int                  listening;
 };
 
 
@@ -193,6 +239,7 @@ int  xellm_serve_send_usage_sse_chunk(int fd, const char *req_id, long created, 
                                     int cached_tokens, int reasoning_tokens,
                                     double pp_tps, double tg_tps, double pp_dt, double tg_dt);
 int  xellm_serve_tokenize_prompt(const xellm_tok *tk, const char *text, size_t text_len, int add_bos, int32_t **out_ids);
-int  xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_val *root, int is_chat);
+int  xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_val *root,
+                                           const xellm_serve_req_meta *meta, int is_chat);
 
 #endif /* XELLM_SERVE_INT_H */

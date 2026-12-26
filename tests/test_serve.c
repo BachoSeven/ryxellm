@@ -4,11 +4,15 @@
 #include "serve_openai.h"
 #include "synth.h"
 #include "check.h"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 static void w32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
@@ -113,6 +117,184 @@ static char *roundtrip_http(xellm_server *srv, const char *req_str) {
     }
     resp[len] = '\0';
     close(sv[0]);
+    return resp;
+}
+
+static char *socket_http_req(int fd, const char *req_str) {
+    size_t req_len = strlen(req_str);
+    size_t off = 0;
+    while (off < req_len) {
+        ssize_t nw = write(fd, req_str + off, req_len - off);
+        if (nw <= 0) break;
+        off += (size_t)nw;
+    }
+    shutdown(fd, SHUT_WR);
+
+    size_t cap = 8192, len = 0;
+    char *resp = malloc(cap);
+    for (;;) {
+        if (len + 1024 >= cap) {
+            cap *= 2;
+            resp = realloc(resp, cap);
+        }
+        ssize_t nr = read(fd, resp + len, cap - len - 1);
+        if (nr <= 0) break;
+        len += (size_t)nr;
+    }
+    resp[len] = '\0';
+    return resp;
+}
+
+static int connect_tcp(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int connect_unix(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof un);
+    un.sun_family = AF_UNIX;
+    snprintf(un.sun_path, sizeof un.sun_path, "%s", path);
+    if (connect(fd, (struct sockaddr *)&un, sizeof un) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             started;
+    int             saw_events;
+    char            saw_session[64];
+    char            saw_steer[128];
+    int             kv_pos;
+    int             undo_depth;
+    int             reset_calls;
+} mock_backend_ctx;
+
+static void mock_get_info(void *ctx, xellm_serve_backend_info *out) {
+    mock_backend_ctx *mc = (mock_backend_ctx *)ctx;
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&mc->mu);
+    out->kernel = "mock-vnni+xmx";
+    out->threads = 4;
+    out->gpu_active = 1;
+    out->ctx_max = 1024;
+    out->kv_pos = mc->kv_pos;
+    out->has_vision = 1;
+    out->has_mtp = 1;
+    out->has_dspark = 0;
+    out->undo_depth = mc->undo_depth;
+    out->kv_state_bytes = 4096;
+    out->mem.ram_trunk_bytes = 1024 * 1024;
+    out->mem.ram_total_bytes = 1024 * 1024;
+    out->mem.mmap_embd_bytes = 512 * 1024;
+    out->mem.mmap_total_bytes = 512 * 1024;
+    pthread_mutex_unlock(&mc->mu);
+}
+
+static int mock_reset(void *ctx) {
+    mock_backend_ctx *mc = (mock_backend_ctx *)ctx;
+    pthread_mutex_lock(&mc->mu);
+    mc->kv_pos = 0;
+    mc->undo_depth = 0;
+    mc->reset_calls++;
+    pthread_mutex_unlock(&mc->mu);
+    return 0;
+}
+
+static int mock_undo(void *ctx, int *new_pos_out) {
+    mock_backend_ctx *mc = (mock_backend_ctx *)ctx;
+    pthread_mutex_lock(&mc->mu);
+    if (mc->undo_depth <= 0) {
+        pthread_mutex_unlock(&mc->mu);
+        return -1;
+    }
+    mc->undo_depth--;
+    mc->kv_pos = mc->undo_depth * 10;
+    if (new_pos_out) *new_pos_out = mc->kv_pos;
+    pthread_mutex_unlock(&mc->mu);
+    return 0;
+}
+
+static int mock_complete(void *ctx, xellm_server *srv, int fd, const void *json_root,
+                         const xellm_serve_req_meta *meta, int is_chat) {
+    (void)json_root;
+    (void)is_chat;
+    mock_backend_ctx *mc = (mock_backend_ctx *)ctx;
+
+    const char *hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Connection: close\r\n\r\n";
+    ssize_t w = write(fd, hdr, strlen(hdr));
+    (void)w;
+
+    pthread_mutex_lock(&mc->mu);
+    mc->saw_events = meta ? meta->xellm_events : 0;
+    snprintf(mc->saw_session, sizeof mc->saw_session, "%s", meta ? meta->session_id : "");
+    mc->started = 1;
+    mc->undo_depth++;
+    mc->kv_pos += 10;
+    pthread_cond_broadcast(&mc->cv);
+    pthread_mutex_unlock(&mc->mu);
+
+    /* Wait until cancelled (or timeout ~2s), picking up any steering note along the way. */
+    for (int i = 0; i < 200; i++) {
+        char *st = xellm_server_pop_steer(srv);
+        if (st) {
+            pthread_mutex_lock(&mc->mu);
+            snprintf(mc->saw_steer, sizeof mc->saw_steer, "%s", st);
+            pthread_mutex_unlock(&mc->mu);
+            free(st);
+        }
+        if (xellm_server_is_cancelled(srv)) break;
+        usleep(10000);
+    }
+
+    const char *fin = xellm_server_is_cancelled(srv)
+        ? "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"cancelled\"}]}\n\ndata: [DONE]\n\n"
+        : "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    w = write(fd, fin, strlen(fin));
+    (void)w;
+    return 0;
+}
+
+static void *run_server_thread(void *arg) {
+    xellm_serve_run_server((xellm_server *)arg);
+    return NULL;
+}
+
+static void *stream_client_thread(void *arg) {
+    int port = *(int *)arg;
+    int fd = connect_tcp(port);
+    if (fd < 0) return NULL;
+    const char *body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true}";
+    char req[512];
+    snprintf(req, sizeof req,
+             "POST /v1/chat/completions HTTP/1.1\r\n"
+             "Host: localhost\r\n"
+             "x-xellm-events: 1\r\n"
+             "X-XELLM-SESSION: my-sess\r\n"
+             "Content-Type: application/json\r\n"
+             "Content-Length: %zu\r\n\r\n%s",
+             strlen(body), body);
+    char *resp = socket_http_req(fd, req);
+    close(fd);
     return resp;
 }
 
@@ -587,6 +769,196 @@ int main(void) {
             sbuf_free(&p);
             free(root);
         }
+    }
+
+    /* 13. CORS headers include PATCH, X-Xellm-Events, X-Xellm-Session */
+    {
+        char *r = roundtrip_http(srv, "OPTIONS /v1/xellm/session HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 204 No Content") != NULL);
+        CHECK(strstr(r, "PATCH") != NULL);
+        CHECK(strstr(r, "X-Xellm-Events") != NULL);
+        CHECK(strstr(r, "X-Xellm-Session") != NULL);
+        free(r);
+    }
+
+    /* 14. Session endpoints on real engine: GET, PATCH, POST, undo, reset */
+    {
+        char *r = roundtrip_http(srv, "GET /v1/xellm/session HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"session_id\":\"default\"") != NULL);
+        CHECK(strstr(r, "\"memory\":{\"ram_total_bytes\":") != NULL);
+        CHECK(strstr(r, "\"backend\":{\"kernel\":") != NULL);
+        CHECK(strstr(r, "\"flags\":{\"spec\":") != NULL);
+        free(r);
+
+        /* PATCH runtime knobs */
+        const char *pbody = "{\"spec\":true,\"think\":true,\"reasoning_budget\":256,\"raw\":true,\"display_spec\":true,\"temperature\":0.7}";
+        char req[512];
+        snprintf(req, sizeof req,
+                 "PATCH /v1/xellm/session HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(pbody), pbody);
+        r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"spec\":true") != NULL);
+        CHECK(strstr(r, "\"ngram\":true") != NULL);
+        CHECK(strstr(r, "\"reasoning_budget\":256") != NULL);
+        CHECK(strstr(r, "\"raw\":true") != NULL);
+        CHECK(strstr(r, "\"display_spec\":true") != NULL);
+        CHECK(strstr(r, "\"temperature\":0.7") != NULL);
+        free(r);
+
+        /* Reset & undo on real engine */
+        r = roundtrip_http(srv, "POST /v1/xellm/session/reset HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"pos\":0") != NULL);
+        free(r);
+
+        /* Undo when empty -> 400 */
+        r = roundtrip_http(srv, "POST /v1/xellm/session/undo HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 400 Bad Request") != NULL);
+        free(r);
+
+        /* Run one completion turn (pushes undo checkpoint at pos 0), then undo back to 0 */
+        const char *cbody = "{\"prompt\":\"Hello world\",\"max_tokens\":2,\"temperature\":0}";
+        snprintf(req, sizeof req,
+                 "POST /v1/completions HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(cbody), cbody);
+        r = roundtrip_http(srv, req);
+        CHECK(r != NULL && strstr(r, "HTTP/1.1 200 OK") != NULL);
+        free(r);
+
+        r = roundtrip_http(srv, "POST /v1/xellm/session/undo HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"pos\":0") != NULL);
+        free(r);
+
+        /* Create/select named session via POST /v1/xellm/session */
+        const char *sbody = "{\"session_id\":\"agent-42\"}";
+        snprintf(req, sizeof req,
+                 "POST /v1/xellm/session HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(sbody), sbody);
+        r = roundtrip_http(srv, req);
+        CHECK(r != NULL);
+        CHECK(strstr(r, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(r, "\"session_id\":\"agent-42\"") != NULL);
+        free(r);
+    }
+
+    /* 15. 2-thread E2E socket test with mock backend over TCP + Unix socket:
+     *     concurrent control endpoints, steer (202), busy conflict (409), and cancel */
+    {
+        const char *sock_path = "build/test-serve-e2e.sock";
+        mock_backend_ctx mc;
+        memset(&mc, 0, sizeof mc);
+        pthread_mutex_init(&mc.mu, NULL);
+        pthread_cond_init(&mc.cv, NULL);
+
+        xellm_serve_backend mb = {
+            .get_info = mock_get_info,
+            .reset    = mock_reset,
+            .undo     = mock_undo,
+            .complete = mock_complete,
+        };
+        xellm_serve_cfg mcfg = cfg;
+        mcfg.host = "127.0.0.1";
+        mcfg.port = 0; /* ephemeral TCP port */
+        mcfg.unix_socket = sock_path;
+        mcfg.model_name = "mock-model";
+
+        xellm_server *msrv = xellm_server_new_with_backend(&mb, &mc, 1024, &mcfg);
+        CHECK(msrv != NULL);
+
+        pthread_t srv_tid;
+        CHECK(pthread_create(&srv_tid, NULL, run_server_thread, msrv) == 0);
+        int port = xellm_server_wait_ready(msrv, 2000);
+        CHECK(port > 0);
+
+        /* Start active streaming completion on TCP */
+        pthread_t cli_tid;
+        CHECK(pthread_create(&cli_tid, NULL, stream_client_thread, &port) == 0);
+
+        /* Wait for mock worker to enter completion */
+        pthread_mutex_lock(&mc.mu);
+        while (!mc.started) pthread_cond_wait(&mc.cv, &mc.mu);
+        pthread_mutex_unlock(&mc.mu);
+
+        /* While inference is busy: GET /health via Unix socket responds immediately with busy:true */
+        int ufd = connect_unix(sock_path);
+        CHECK(ufd >= 0);
+        char *hr = socket_http_req(ufd, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        close(ufd);
+        CHECK(hr != NULL);
+        CHECK(strstr(hr, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(hr, "\"busy\":true") != NULL);
+        free(hr);
+
+        /* While busy: POST /v1/xellm/session/reset returns 409 Conflict immediately */
+        int tfd = connect_tcp(port);
+        CHECK(tfd >= 0);
+        char *rr = socket_http_req(tfd, "POST /v1/xellm/session/reset HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        close(tfd);
+        CHECK(rr != NULL);
+        CHECK(strstr(rr, "HTTP/1.1 409 Conflict") != NULL);
+        free(rr);
+
+        /* While busy: POST /v1/xellm/steer returns 202 Accepted immediately */
+        const char *st_body = "{\"text\":\"focus on tests\"}";
+        char st_req[256];
+        snprintf(st_req, sizeof st_req,
+                 "POST /v1/xellm/steer HTTP/1.1\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(st_body), st_body);
+        tfd = connect_tcp(port);
+        CHECK(tfd >= 0);
+        char *sr = socket_http_req(tfd, st_req);
+        close(tfd);
+        CHECK(sr != NULL);
+        CHECK(strstr(sr, "HTTP/1.1 202 Accepted") != NULL);
+        CHECK(strstr(sr, "\"queued\":1") != NULL);
+        free(sr);
+
+        /* Give worker a brief tick to pop steer, then cancel */
+        usleep(30000);
+        tfd = connect_tcp(port);
+        CHECK(tfd >= 0);
+        char *cr = socket_http_req(tfd, "POST /v1/xellm/cancel HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        close(tfd);
+        CHECK(cr != NULL);
+        CHECK(strstr(cr, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(cr, "\"cancelled\":true") != NULL);
+        CHECK(strstr(cr, "\"was_busy\":true") != NULL);
+        free(cr);
+
+        void *stream_res = NULL;
+        pthread_join(cli_tid, &stream_res);
+        char *sresp = (char *)stream_res;
+        CHECK(sresp != NULL);
+        CHECK(strstr(sresp, "\"finish_reason\":\"cancelled\"") != NULL);
+        CHECK(strstr(sresp, "data: [DONE]") != NULL);
+        free(sresp);
+
+        CHECK(mc.saw_events == 1);
+        CHECK(strcmp(mc.saw_session, "my-sess") == 0);
+        CHECK(strcmp(mc.saw_steer, "focus on tests") == 0);
+
+        xellm_server_request_stop(msrv);
+        pthread_join(srv_tid, NULL);
+        xellm_server_free(msrv);
+        pthread_cond_destroy(&mc.cv);
+        pthread_mutex_destroy(&mc.mu);
     }
 
     xellm_server_free(srv);

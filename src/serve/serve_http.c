@@ -1,5 +1,7 @@
 #include "serve_int.h"
 #include "serve_openai.h"
+#include "vendor/picohttpparser.h"
+#include <fcntl.h>
 
 volatile sig_atomic_t g_xellm_serve_stop = 0;
 
@@ -14,6 +16,39 @@ double xellm_serve_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+static void steer_queue_clear_locked(xellm_server *srv) {
+    serve_steer_node *n = srv->steer_head;
+    while (n) {
+        serve_steer_node *next = n->next;
+        free(n->text);
+        free(n);
+        n = next;
+    }
+    srv->steer_head = NULL;
+    srv->steer_tail = NULL;
+    srv->steer_count = 0;
+}
+
+static void undo_stack_clear(xellm_server *srv) {
+    for (int i = 0; i < srv->n_undo_ckpts; i++) {
+        xellm_ckpt_free(srv->undo_ckpts[i]);
+        srv->undo_ckpts[i] = NULL;
+    }
+    srv->n_undo_ckpts = 0;
+}
+
+static void undo_stack_push(xellm_server *srv) {
+    if (!srv->session) return;
+    xellm_ckpt *ck = xellm_ckpt_save(srv->session);
+    if (!ck) return;
+    if (srv->n_undo_ckpts >= MAX_UNDO_CKPTS) {
+        xellm_ckpt_free(srv->undo_ckpts[0]);
+        memmove(&srv->undo_ckpts[0], &srv->undo_ckpts[1],
+                sizeof(srv->undo_ckpts[0]) * (size_t)(MAX_UNDO_CKPTS - 1));
+        srv->n_undo_ckpts = MAX_UNDO_CKPTS - 1;
+    }
+    srv->undo_ckpts[srv->n_undo_ckpts++] = ck;
+}
 
 void xellm_serve_cache_slot_clear(cached_prefix *cp) {
     if (!cp) return;
@@ -37,6 +72,91 @@ void xellm_serve_cache_slot_save(cached_prefix *cp, const xellm_session *s,
     if (sp) cp->sp = *sp;
 }
 
+/* ---------- default engine backend vtable ---------- */
+
+static void engine_backend_get_info(void *ctx, xellm_serve_backend_info *out) {
+    xellm_server *srv = (xellm_server *)ctx;
+    memset(out, 0, sizeof *out);
+    if (!srv) return;
+    out->kernel = srv->engine ? xellm_engine_kernel(srv->engine) : "unknown";
+    out->threads = srv->engine ? xellm_engine_threads(srv->engine) : 0;
+    out->gpu_active = srv->engine ? xellm_engine_gpu_active(srv->engine) : 0;
+    out->ctx_max = srv->ctx;
+    out->kv_pos = srv->session ? xellm_session_pos(srv->session) : 0;
+    out->n_vocab = srv->model ? srv->model->cfg.n_vocab : 0;
+    out->has_vision = srv->vision != NULL;
+    out->has_mtp = srv->session ? xellm_session_has_mtp(srv->session) : 0;
+    out->has_dspark = srv->session ? xellm_session_has_dspark(srv->session) : 0;
+    out->undo_depth = srv->n_undo_ckpts;
+    out->chat_style = srv->model ? (int)xellm_model_chat_style(srv->model) : 0;
+    out->kv_state_bytes = srv->session ? xellm_session_state_bytes(srv->session) : 0;
+    if (srv->model) {
+        xellm_model_mem_breakdown(srv->model, &out->mem);
+    }
+}
+
+static int engine_backend_reset(void *ctx) {
+    xellm_server *srv = (xellm_server *)ctx;
+    if (!srv || !srv->session) return -1;
+    for (int i = 0; i < MAX_CACHED_CKPTS; i++) {
+        xellm_serve_cache_slot_clear(&srv->cache[i]);
+    }
+    undo_stack_clear(srv);
+    xellm_session_reset(srv->session);
+    return 0;
+}
+
+static int engine_backend_undo(void *ctx, int *new_pos_out) {
+    xellm_server *srv = (xellm_server *)ctx;
+    if (!srv || !srv->session || srv->n_undo_ckpts <= 0) return -1;
+    xellm_ckpt *ck = srv->undo_ckpts[--srv->n_undo_ckpts];
+    srv->undo_ckpts[srv->n_undo_ckpts] = NULL;
+    int rc = xellm_ckpt_restore(srv->session, ck);
+    xellm_ckpt_free(ck);
+    if (rc != 0) return -1;
+    int new_pos = xellm_session_pos(srv->session);
+    for (int i = 0; i < MAX_CACHED_CKPTS; i++) {
+        if (srv->cache[i].n_ids > new_pos) {
+            xellm_serve_cache_slot_clear(&srv->cache[i]);
+        }
+    }
+    if (new_pos_out) *new_pos_out = new_pos;
+    return 0;
+}
+
+static int engine_backend_tokenize(void *ctx, const char *text, size_t len, int add_bos, int32_t **out_ids) {
+    xellm_server *srv = (xellm_server *)ctx;
+    if (!srv || !srv->tok) return -1;
+    int real_add_bos = (add_bos < 0) ? xellm_tok_add_bos(srv->tok) : add_bos;
+    return xellm_serve_tokenize_prompt(srv->tok, text, len, real_add_bos, out_ids);
+}
+
+static int engine_backend_detokenize(void *ctx, int32_t id, char *buf, size_t cap) {
+    xellm_server *srv = (xellm_server *)ctx;
+    if (!srv || !srv->tok) return -1;
+    return xellm_tok_decode(srv->tok, id, 0, buf, (int)cap);
+}
+
+static int engine_backend_complete(void *ctx, xellm_server *srv, int fd, const void *json_root,
+                                   const xellm_serve_req_meta *meta, int is_chat) {
+    (void)ctx;
+    undo_stack_push(srv);
+    xellm_session_set_abort(srv->session, &srv->abort_flag);
+    int rc = xellm_serve_handle_completions_common(srv, fd, (const json_val *)json_root, meta, is_chat);
+    xellm_session_set_abort(srv->session, NULL);
+    return rc;
+}
+
+static const xellm_serve_backend g_engine_backend = {
+    .get_info   = engine_backend_get_info,
+    .reset      = engine_backend_reset,
+    .undo       = engine_backend_undo,
+    .tokenize   = engine_backend_tokenize,
+    .detokenize = engine_backend_detokenize,
+    .complete   = engine_backend_complete,
+    .destroy    = NULL,
+};
+
 static void derive_model_id(const char *cfg_name, const char *path, char *out, size_t cap) {
     if (cfg_name && *cfg_name) {
         snprintf(out, cap, "%s", cfg_name);
@@ -55,16 +175,53 @@ static void derive_model_id(const char *cfg_name, const char *path, char *out, s
     }
 }
 
+static void server_init_common(xellm_server *srv, int ctx, const xellm_serve_cfg *cfg) {
+    srv->ctx = ctx;
+    srv->cfg = *cfg;
+    derive_model_id(cfg->model_name, NULL, srv->model_id, sizeof srv->model_id);
+    snprintf(srv->session_id, sizeof srv->session_id, "default");
+    srv->ngram_on = cfg->ngram ? 1 : 0;
+    srv->display_spec = cfg->display_spec ? 1 : 0;
+    if (!cfg->think) {
+        srv->reasoning_budget = 0;
+    } else if (cfg->reasoning_budget != 0) {
+        srv->reasoning_budget = cfg->reasoning_budget;
+    } else {
+        srv->reasoning_budget = -1;
+    }
+    srv->stop_pipe[0] = -1;
+    srv->stop_pipe[1] = -1;
+    atomic_init(&srv->cancel_req, 0);
+    srv->abort_flag = 0;
+    pthread_mutex_init(&srv->mu, NULL);
+    pthread_cond_init(&srv->job_cv, NULL);
+    pthread_cond_init(&srv->ready_cv, NULL);
+}
+
+xellm_server *xellm_server_new_with_backend(const xellm_serve_backend *backend, void *backend_ctx,
+                                            int ctx, const xellm_serve_cfg *cfg) {
+    if (!backend || !cfg) return NULL;
+    xellm_server *srv = calloc(1, sizeof(xellm_server));
+    if (!srv) return NULL;
+    server_init_common(srv, ctx > 0 ? ctx : 4096, cfg);
+    srv->backend = backend;
+    srv->backend_ctx = backend_ctx;
+    srv->mtp_on = cfg->mtp ? 1 : 0;
+    srv->dspark_on = cfg->dspark ? 1 : 0;
+    srv->spec_on = (srv->ngram_on || srv->mtp_on || srv->dspark_on) ? 1 : 0;
+    return srv;
+}
+
 xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok *tk, int ctx, const xellm_serve_cfg *cfg) {
     if (!e || !m || !tk || !cfg) return NULL;
     xellm_server *srv = calloc(1, sizeof(xellm_server));
     if (!srv) return NULL;
+    server_init_common(srv, ctx > 0 ? ctx : m->cfg.n_ctx, cfg);
+    srv->backend = &g_engine_backend;
+    srv->backend_ctx = srv;
     srv->engine = e;
     srv->model = m;
     srv->tok = tk;
-    srv->ctx = ctx > 0 ? ctx : m->cfg.n_ctx;
-    srv->cfg = *cfg;
-    derive_model_id(cfg->model_name, NULL, srv->model_id, sizeof srv->model_id);
     srv->session = xellm_session_new(e, srv->ctx);
     srv->logits = malloc(sizeof(float) * (size_t)m->cfg.n_vocab);
     if (cfg->mmproj_path && *cfg->mmproj_path) {
@@ -157,14 +314,25 @@ xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok 
             }
         }
     }
+    srv->spec_on = (srv->ngram_on || srv->mtp_on || srv->dspark_on) ? 1 : 0;
     return srv;
 }
 
 void xellm_server_free(xellm_server *srv) {
     if (!srv) return;
+    if (srv->backend && srv->backend->destroy) {
+        srv->backend->destroy(srv->backend_ctx);
+    }
     for (int i = 0; i < MAX_CACHED_CKPTS; i++) {
         xellm_serve_cache_slot_clear(&srv->cache[i]);
     }
+    undo_stack_clear(srv);
+    steer_queue_clear_locked(srv);
+    if (srv->stop_pipe[0] >= 0) close(srv->stop_pipe[0]);
+    if (srv->stop_pipe[1] >= 0) close(srv->stop_pipe[1]);
+    pthread_cond_destroy(&srv->ready_cv);
+    pthread_cond_destroy(&srv->job_cv);
+    pthread_mutex_destroy(&srv->mu);
     xellm_kv_cache_close(srv->disk_cache);
     free(srv->spec_logits);
     free(srv->conv_snaps);
@@ -173,6 +341,87 @@ void xellm_server_free(xellm_server *srv) {
     xellm_session_free(srv->session);
     xellm_dspark_free(srv->dspark_model);
     free(srv);
+}
+
+/* ---------- thread-safe server control & steering helpers ---------- */
+
+int xellm_server_is_cancelled(const xellm_server *srv) {
+    if (!srv) return 0;
+    return atomic_load_explicit(&srv->cancel_req, memory_order_acquire) != 0;
+}
+
+int xellm_server_steer_pending(xellm_server *srv) {
+    if (!srv) return 0;
+    pthread_mutex_lock(&srv->mu);
+    int n = srv->steer_count;
+    pthread_mutex_unlock(&srv->mu);
+    return n;
+}
+
+char *xellm_server_pop_steer(xellm_server *srv) {
+    if (!srv) return NULL;
+    pthread_mutex_lock(&srv->mu);
+    serve_steer_node *n = srv->steer_head;
+    if (!n) {
+        pthread_mutex_unlock(&srv->mu);
+        return NULL;
+    }
+    srv->steer_head = n->next;
+    if (!srv->steer_head) srv->steer_tail = NULL;
+    if (srv->steer_count > 0) srv->steer_count--;
+    pthread_mutex_unlock(&srv->mu);
+    char *text = n->text;
+    free(n);
+    return text;
+}
+
+void xellm_server_snapshot_cfg(xellm_server *srv, xellm_serve_cfg *out_cfg) {
+    if (!srv || !out_cfg) return;
+    pthread_mutex_lock(&srv->mu);
+    *out_cfg = srv->cfg;
+    out_cfg->ngram = srv->ngram_on;
+    out_cfg->display_spec = srv->display_spec;
+    out_cfg->reasoning_budget = srv->reasoning_budget;
+    pthread_mutex_unlock(&srv->mu);
+}
+
+void xellm_server_request_stop(xellm_server *srv) {
+    if (!srv) return;
+    atomic_store_explicit(&srv->cancel_req, 1, memory_order_release);
+    srv->abort_flag = 1;
+    pthread_mutex_lock(&srv->mu);
+    srv->worker_stop = 1;
+    int wfd = srv->stop_pipe[1];
+    pthread_cond_broadcast(&srv->job_cv);
+    pthread_mutex_unlock(&srv->mu);
+    if (wfd >= 0) {
+        char b = 1;
+        ssize_t r = write(wfd, &b, 1);
+        (void)r;
+    }
+}
+
+int xellm_server_wait_ready(xellm_server *srv, int timeout_ms) {
+    if (!srv) return -1;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&srv->mu);
+    while (!srv->listening && !srv->worker_stop) {
+        if (pthread_cond_timedwait(&srv->ready_cv, &srv->mu, &ts) == ETIMEDOUT) break;
+    }
+    int ok = srv->listening ? srv->bound_port : -1;
+    pthread_mutex_unlock(&srv->mu);
+    return ok;
+}
+
+int xellm_server_bound_port(const xellm_server *srv) {
+    return srv ? srv->bound_port : 0;
 }
 
 /* ---------- socket write helpers ---------- */
@@ -201,8 +450,8 @@ int xellm_serve_send_http_json(int fd, int status, const char *status_text, cons
         "Content-Type: application/json; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
         "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Xellm-Events, X-Xellm-Session\r\n"
         "Connection: close\r\n\r\n",
         status, status_text, body_len);
     int rc = xellm_serve_send_all(fd, hdr.data, hdr.len);
@@ -233,8 +482,8 @@ int xellm_serve_send_sse_headers(int fd) {
         "Content-Type: text/event-stream; charset=utf-8\r\n"
         "Cache-Control: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Xellm-Events, X-Xellm-Session\r\n"
         "Connection: close\r\n\r\n";
     return xellm_serve_send_all(fd, hdr, strlen(hdr));
 }
@@ -747,33 +996,333 @@ static int handle_models(xellm_server *srv, int fd) {
 }
 
 static int handle_health(xellm_server *srv, int fd) {
+    pthread_mutex_lock(&srv->mu);
+    int busy = srv->busy;
+    pthread_mutex_unlock(&srv->mu);
     sbuf b;
     sbuf_init(&b);
     sbuf_puts(&b, "{\"status\":\"ok\",\"model\":");
     sbuf_puts_json_str(&b, srv->model_id);
-    sbuf_puts(&b, "}\n");
+    sbuf_printf(&b, ",\"busy\":%s}\n", busy ? "true" : "false");
     int rc = xellm_serve_send_http_json(fd, 200, "OK", b.data, b.len);
     sbuf_free(&b);
     return rc;
 }
 
+/* ---------- xellm session & live control endpoints ---------- */
 
-static long parse_content_length(const char *hdr, size_t hdr_len) {
-    const char *p = hdr;
-    const char *end = hdr + hdr_len;
-    while (p < end) {
-        const char *nl = memchr(p, '\n', (size_t)(end - p));
-        size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        if (line_len >= 15 && !strncasecmp(p, "Content-Length:", 15)) {
-            return strtol(p + 15, NULL, 10);
-        }
-        if (!nl) break;
-        p = nl + 1;
+static void serialize_session_json(xellm_server *srv, sbuf *b) {
+    xellm_serve_backend_info info;
+    memset(&info, 0, sizeof info);
+    if (srv->backend && srv->backend->get_info) {
+        srv->backend->get_info(srv->backend_ctx, &info);
     }
-    return 0;
+
+    pthread_mutex_lock(&srv->mu);
+    char sid[64];
+    snprintf(sid, sizeof sid, "%s", srv->session_id);
+    int busy = srv->busy;
+    int steer_q = srv->steer_count;
+    int spec_on = srv->spec_on;
+    int ngram_on = srv->ngram_on;
+    int mtp_on = srv->cfg.mtp ? 1 : 0;
+    int dspark_on = srv->cfg.dspark ? 1 : 0;
+    int think_on = srv->cfg.think ? 1 : 0;
+    int reasoning_budget = srv->reasoning_budget;
+    int raw_on = srv->cfg.raw ? 1 : 0;
+    int display_spec = srv->display_spec ? 1 : 0;
+    xellm_serve_cfg scfg = srv->cfg;
+    pthread_mutex_unlock(&srv->mu);
+
+    const xellm_model_mem_stats *mem = &info.mem;
+
+    sbuf_puts(b, "{\"session_id\":");
+    sbuf_puts_json_str(b, sid);
+    sbuf_printf(b, ",\"busy\":%s", busy ? "true" : "false");
+    sbuf_printf(b, ",\"kv\":{\"pos\":%d,\"ctx\":%d,\"state_bytes\":%zu}",
+                info.kv_pos, info.ctx_max > 0 ? info.ctx_max : srv->ctx, info.kv_state_bytes);
+    sbuf_printf(b, ",\"undo_depth\":%d,\"steer_queued\":%d", info.undo_depth, steer_q);
+
+    sbuf_puts(b, ",\"model\":{\"id\":");
+    sbuf_puts_json_str(b, srv->model_id);
+    sbuf_printf(b, ",\"vision\":%s,\"has_mtp\":%s,\"has_dspark\":%s}",
+                info.has_vision ? "true" : "false",
+                info.has_mtp ? "true" : "false",
+                info.has_dspark ? "true" : "false");
+
+    sbuf_puts(b, ",\"backend\":{\"kernel\":");
+    sbuf_puts_json_str(b, info.kernel ? info.kernel : "unknown");
+    sbuf_printf(b, ",\"threads\":%d,\"gpu\":%s}", info.threads, info.gpu_active ? "true" : "false");
+
+    sbuf_printf(b,
+        ",\"memory\":{\"ram_total_bytes\":%zu,\"ram_trunk_bytes\":%zu,\"ram_head_bytes\":%zu"
+        ",\"ram_moe_bytes\":%zu,\"ram_mtp_bytes\":%zu"
+        ",\"mmap_total_bytes\":%zu,\"mmap_embd_bytes\":%zu,\"mmap_ple_bytes\":%zu"
+        ",\"mmap_moe_bytes\":%zu,\"mmap_other_bytes\":%zu"
+        ",\"moe_total_bytes\":%zu,\"moe_active_bytes\":%zu,\"mmap_moe_active_bytes\":%zu"
+        ",\"moe_n_expert\":%d,\"moe_n_active\":%d,\"gguf_weight_bytes\":%zu}",
+        mem->ram_total_bytes, mem->ram_trunk_bytes, mem->ram_head_bytes,
+        mem->ram_moe_bytes, mem->ram_mtp_bytes,
+        mem->mmap_total_bytes, mem->mmap_embd_bytes, mem->mmap_ple_bytes,
+        mem->mmap_moe_bytes, mem->mmap_other_bytes,
+        mem->moe_total_bytes, mem->moe_active_bytes, mem->mmap_moe_active_bytes,
+        mem->moe_n_expert, mem->moe_n_active, mem->gguf_weight_bytes);
+
+    sbuf_printf(b,
+        ",\"flags\":{\"spec\":%s,\"ngram\":%s,\"mtp\":%s,\"dspark\":%s"
+        ",\"think\":%s,\"reasoning_budget\":%d,\"raw\":%s,\"display_spec\":%s}",
+        spec_on ? "true" : "false",
+        ngram_on ? "true" : "false",
+        mtp_on ? "true" : "false",
+        dspark_on ? "true" : "false",
+        think_on ? "true" : "false",
+        reasoning_budget,
+        raw_on ? "true" : "false",
+        display_spec ? "true" : "false");
+
+    sbuf_printf(b,
+        ",\"sampling\":{\"temperature\":%.4g,\"top_k\":%d,\"top_p\":%.4g,\"min_p\":%.4g"
+        ",\"repeat_penalty\":%.4g,\"repeat_last_n\":%d,\"seed\":%llu,\"max_tokens\":%d}}\n",
+        (double)scfg.temp, scfg.top_k, (double)scfg.top_p, (double)scfg.min_p,
+        (double)scfg.repeat_penalty, scfg.penalty_last_n,
+        (unsigned long long)scfg.seed, scfg.max_tokens);
+}
+
+static int handle_session_get(xellm_server *srv, int fd) {
+    sbuf b;
+    sbuf_init(&b);
+    serialize_session_json(srv, &b);
+    int rc = xellm_serve_send_http_json(fd, 200, "OK", b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+static int handle_session_post(xellm_server *srv, int fd, const char *body, size_t body_len) {
+    char req_id[64] = { 0 };
+    if (body && body_len > 0) {
+        json_val *root = j_parse(body);
+        if (!root || root->type != json_type_object) {
+            jval_free(root);
+            return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                                               "Invalid JSON request body");
+        }
+        const json_val *sid_v = j_get(root, "session_id");
+        if (!sid_v) sid_v = j_get(root, "id");
+        const char *sid_s = j_str(sid_v, NULL);
+        if (sid_s && *sid_s) {
+            snprintf(req_id, sizeof req_id, "%s", sid_s);
+        }
+        jval_free(root);
+    }
+
+    pthread_mutex_lock(&srv->mu);
+    if (srv->busy) {
+        pthread_mutex_unlock(&srv->mu);
+        return xellm_serve_send_http_error(fd, 409, "Conflict", "server_busy",
+                                           "Cannot create or switch session while inference is active");
+    }
+    if (req_id[0] == '\0') {
+        snprintf(req_id, sizeof req_id, "sess-%llu", (unsigned long long)(++srv->session_seq));
+    }
+    int changed = strcmp(srv->session_id, req_id) != 0;
+    if (changed) {
+        snprintf(srv->session_id, sizeof srv->session_id, "%s", req_id);
+        steer_queue_clear_locked(srv);
+    }
+    pthread_mutex_unlock(&srv->mu);
+
+    if (changed && srv->backend && srv->backend->reset) {
+        srv->backend->reset(srv->backend_ctx);
+    }
+    return handle_session_get(srv, fd);
+}
+
+static void apply_sampling_patch(xellm_serve_cfg *cfg, const json_val *obj) {
+    if (!obj || obj->type != json_type_object) return;
+    const json_val *v;
+    if ((v = j_get(obj, "temperature")) || (v = j_get(obj, "temp"))) {
+        if (v->type == json_type_number) {
+            float t = (float)j_num(v, cfg->temp);
+            if (t < 0.0f) t = 0.0f;
+            cfg->temp = t;
+        }
+    }
+    if ((v = j_get(obj, "top_k")) && v->type == json_type_number) cfg->top_k = j_int(v, cfg->top_k);
+    if ((v = j_get(obj, "top_p")) && v->type == json_type_number) cfg->top_p = (float)j_num(v, cfg->top_p);
+    if ((v = j_get(obj, "min_p")) && v->type == json_type_number) cfg->min_p = (float)j_num(v, cfg->min_p);
+    if ((v = j_get(obj, "repeat_penalty")) && v->type == json_type_number)
+        cfg->repeat_penalty = (float)j_num(v, cfg->repeat_penalty);
+    if ((v = j_get(obj, "repeat_last_n")) || (v = j_get(obj, "penalty_last_n"))) {
+        if (v->type == json_type_number) cfg->penalty_last_n = j_int(v, cfg->penalty_last_n);
+    }
+    if ((v = j_get(obj, "seed")) && v->type == json_type_number) cfg->seed = (uint64_t)j_num(v, (double)cfg->seed);
+    if ((v = j_get(obj, "max_tokens")) && v->type == json_type_number) cfg->max_tokens = j_int(v, cfg->max_tokens);
+}
+
+static int handle_session_patch(xellm_server *srv, int fd, const char *body) {
+    json_val *root = j_parse(body);
+    if (!root || root->type != json_type_object) {
+        jval_free(root);
+        return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                                           "Invalid JSON request body");
+    }
+
+    pthread_mutex_lock(&srv->mu);
+    const json_val *v;
+    if ((v = j_get(root, "spec")) != NULL) {
+        int b = j_bool(v, srv->spec_on);
+        srv->spec_on = b;
+        srv->ngram_on = b;
+        srv->cfg.mtp = b;
+        srv->cfg.dspark = b;
+    }
+    if ((v = j_get(root, "ngram")) != NULL) srv->ngram_on = j_bool(v, srv->ngram_on);
+    if ((v = j_get(root, "mtp")) != NULL) srv->cfg.mtp = j_bool(v, srv->cfg.mtp);
+    if ((v = j_get(root, "dspark")) != NULL) srv->cfg.dspark = j_bool(v, srv->cfg.dspark);
+    srv->spec_on = (srv->ngram_on || srv->cfg.mtp || srv->cfg.dspark) ? 1 : 0;
+
+    if ((v = j_get(root, "think")) != NULL) {
+        int b = j_bool(v, srv->cfg.think);
+        srv->cfg.think = b;
+        if (!b) srv->reasoning_budget = 0;
+        else if (srv->reasoning_budget == 0) srv->reasoning_budget = -1;
+    }
+    if ((v = j_get(root, "reasoning_budget")) != NULL && v->type == json_type_number) {
+        int rb = j_int(v, srv->reasoning_budget);
+        srv->reasoning_budget = rb;
+        srv->cfg.think = (rb == 0) ? 0 : 1;
+    }
+    if ((v = j_get(root, "raw")) != NULL) srv->cfg.raw = j_bool(v, srv->cfg.raw);
+    if ((v = j_get(root, "display_spec")) != NULL) srv->display_spec = j_bool(v, srv->display_spec);
+
+    apply_sampling_patch(&srv->cfg, root);
+    const json_val *samp = j_get(root, "sampling");
+    if (samp) apply_sampling_patch(&srv->cfg, samp);
+    pthread_mutex_unlock(&srv->mu);
+
+    jval_free(root);
+    return handle_session_get(srv, fd);
+}
+
+static int handle_session_undo(xellm_server *srv, int fd) {
+    pthread_mutex_lock(&srv->mu);
+    if (srv->busy) {
+        pthread_mutex_unlock(&srv->mu);
+        return xellm_serve_send_http_error(fd, 409, "Conflict", "server_busy",
+                                           "Cannot undo while inference is active");
+    }
+    pthread_mutex_unlock(&srv->mu);
+
+    int new_pos = 0;
+    if (!srv->backend || !srv->backend->undo || srv->backend->undo(srv->backend_ctx, &new_pos) != 0) {
+        return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                                           "Nothing to undo");
+    }
+    xellm_serve_backend_info info;
+    memset(&info, 0, sizeof info);
+    if (srv->backend->get_info) srv->backend->get_info(srv->backend_ctx, &info);
+
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_printf(&b, "{\"status\":\"ok\",\"pos\":%d,\"undo_depth\":%d}\n", new_pos, info.undo_depth);
+    int rc = xellm_serve_send_http_json(fd, 200, "OK", b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+static int handle_session_reset(xellm_server *srv, int fd) {
+    pthread_mutex_lock(&srv->mu);
+    if (srv->busy) {
+        pthread_mutex_unlock(&srv->mu);
+        return xellm_serve_send_http_error(fd, 409, "Conflict", "server_busy",
+                                           "Cannot reset session while inference is active");
+    }
+    steer_queue_clear_locked(srv);
+    char sid[64];
+    snprintf(sid, sizeof sid, "%s", srv->session_id);
+    pthread_mutex_unlock(&srv->mu);
+
+    if (srv->backend && srv->backend->reset) {
+        srv->backend->reset(srv->backend_ctx);
+    }
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_puts(&b, "{\"status\":\"ok\",\"session_id\":");
+    sbuf_puts_json_str(&b, sid);
+    sbuf_puts(&b, ",\"pos\":0}\n");
+    int rc = xellm_serve_send_http_json(fd, 200, "OK", b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+static int handle_cancel(xellm_server *srv, int fd) {
+    atomic_store_explicit(&srv->cancel_req, 1, memory_order_release);
+    srv->abort_flag = 1;
+    pthread_mutex_lock(&srv->mu);
+    int was_busy = srv->busy;
+    pthread_mutex_unlock(&srv->mu);
+
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_printf(&b, "{\"status\":\"ok\",\"cancelled\":true,\"was_busy\":%s}\n",
+                was_busy ? "true" : "false");
+    int rc = xellm_serve_send_http_json(fd, 200, "OK", b.data, b.len);
+    sbuf_free(&b);
+    return rc;
+}
+
+static int handle_steer(xellm_server *srv, int fd, const char *body) {
+    json_val *root = j_parse(body);
+    if (!root || root->type != json_type_object) {
+        jval_free(root);
+        return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                                           "Invalid JSON request body");
+    }
+    const json_val *tv = j_get(root, "text");
+    const char *text = j_str(tv, NULL);
+    size_t tlen = j_slen(tv);
+    if (!text || tlen == 0) {
+        jval_free(root);
+        return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
+                                           "Missing or empty 'text' field");
+    }
+
+    serve_steer_node *node = calloc(1, sizeof *node);
+    char *copy = malloc(tlen + 1);
+    if (!node || !copy) {
+        free(node);
+        free(copy);
+        jval_free(root);
+        return xellm_serve_send_http_error(fd, 500, "Internal Server Error", "server_error",
+                                           "Out of memory");
+    }
+    memcpy(copy, text, tlen);
+    copy[tlen] = '\0';
+    node->text = copy;
+    jval_free(root);
+
+    pthread_mutex_lock(&srv->mu);
+    if (srv->steer_tail) srv->steer_tail->next = node;
+    else srv->steer_head = node;
+    srv->steer_tail = node;
+    srv->steer_count++;
+    int queued = srv->steer_count;
+    pthread_mutex_unlock(&srv->mu);
+
+    sbuf b;
+    sbuf_init(&b);
+    sbuf_printf(&b, "{\"status\":\"accepted\",\"queued\":%d}\n", queued);
+    int rc = xellm_serve_send_http_json(fd, 202, "Accepted", b.data, b.len);
+    sbuf_free(&b);
+    return rc;
 }
 
 static int handle_tokens_endpoint(xellm_server *srv, int fd, const char *path, const json_val *root) {
+    if (!srv->backend || !srv->backend->tokenize) {
+        return xellm_serve_send_http_error(fd, 501, "Not Implemented", "server_error",
+                                           "Tokenizer not available on this backend");
+    }
+
     const json_val *msgs = j_get(root, "messages");
     if (!msgs) {
         const json_val *inp = j_get(root, "input");
@@ -783,16 +1332,20 @@ static int handle_tokens_endpoint(xellm_server *srv, int fd, const char *path, c
         }
     }
 
+    xellm_serve_backend_info info;
+    memset(&info, 0, sizeof info);
+    if (srv->backend->get_info) srv->backend->get_info(srv->backend_ctx, &info);
+
     sbuf text_buf;
     sbuf_init(&text_buf);
-    int add_bos = xellm_tok_add_bos(srv->tok);
+    int add_bos = -1;
     const json_val *as = j_get(root, "add_special");
     if (!as) as = j_get(root, "add_bos");
-    if (as) add_bos = j_bool(as, add_bos);
+    if (as) add_bos = j_bool(as, 1);
 
     int has_input = 0;
     if (j_arr_len(msgs) > 0) {
-        if (build_chatml_prompt(srv->cfg.system_prompt, xellm_model_chat_style(srv->model), root, msgs, srv->cfg.think, &text_buf, NULL) != 0) {
+        if (build_chatml_prompt(srv->cfg.system_prompt, (xellm_chat_style)info.chat_style, root, msgs, srv->cfg.think, &text_buf, NULL) != 0) {
             sbuf_free(&text_buf);
             return xellm_serve_send_http_error(fd, 400, "Bad Request", "invalid_request_error",
                                    "Failed to build chat prompt from 'messages'");
@@ -827,7 +1380,7 @@ static int handle_tokens_endpoint(xellm_server *srv, int fd, const char *path, c
     }
 
     int32_t *ids = NULL;
-    int n_toks = xellm_serve_tokenize_prompt(srv->tok, text_buf.data ? text_buf.data : "", text_buf.len, add_bos, &ids);
+    int n_toks = srv->backend->tokenize(srv->backend_ctx, text_buf.data ? text_buf.data : "", text_buf.len, add_bos, &ids);
     sbuf_free(&text_buf);
 
     if (n_toks < 0) {
@@ -856,7 +1409,8 @@ static int handle_tokens_endpoint(xellm_server *srv, int fd, const char *path, c
             for (int i = 0; i < n_toks; i++) {
                 if (i > 0) sbuf_puts(&resp, ",");
                 char piece[256];
-                int pl = xellm_tok_decode(srv->tok, ids[i], 0, piece, sizeof piece);
+                int pl = srv->backend->detokenize
+                    ? srv->backend->detokenize(srv->backend_ctx, ids[i], piece, sizeof piece) : 0;
                 sbuf_append_json_str(&resp, pl > 0 ? piece : "", pl > 0 ? (size_t)pl : 0);
             }
             sbuf_puts(&resp, "]");
@@ -880,15 +1434,40 @@ static int handle_tokens_endpoint(xellm_server *srv, int fd, const char *path, c
     return rc;
 }
 
-int xellm_server_handle_fd(xellm_server *srv, int client_fd) {
+/* ---------- picohttpparser HTTP request reader & router ---------- */
+
+static int hdr_name_eq(const struct phr_header *h, const char *name) {
+    size_t nlen = strlen(name);
+    return h->name_len == nlen && strncasecmp(h->name, name, nlen) == 0;
+}
+
+static int parse_hdr_bool(const char *v, size_t len) {
+    while (len > 0 && (*v == ' ' || *v == '\t')) { v++; len--; }
+    while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+    if (len == 1 && v[0] == '1') return 1;
+    if (len == 4 && !strncasecmp(v, "true", 4)) return 1;
+    if (len == 3 && !strncasecmp(v, "yes", 3)) return 1;
+    if (len == 2 && !strncasecmp(v, "on", 2)) return 1;
+    return 0;
+}
+
+static int serve_handle_fd_ex(xellm_server *srv, int client_fd, int async_worker, int *fd_handed_off) {
+    if (fd_handed_off) *fd_handed_off = 0;
     if (!srv || client_fd < 0) return -1;
 
     sbuf req;
     sbuf_init(&req);
-    size_t hdr_end = 0;
     char tmp[4096];
 
-    while (hdr_end == 0) {
+    const char *phr_method = NULL, *phr_path = NULL;
+    size_t phr_method_len = 0, phr_path_len = 0;
+    int minor_version = 1;
+    struct phr_header headers[64];
+    size_t num_headers = 0;
+    size_t prev_len = 0;
+    int pret = -2;
+
+    while (pret == -2) {
         ssize_t n = recv(client_fd, tmp, sizeof tmp, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -899,17 +1478,59 @@ int xellm_server_handle_fd(xellm_server *srv, int client_fd) {
             sbuf_free(&req);
             return -1;
         }
+        prev_len = req.len;
         if (sbuf_append(&req, tmp, (size_t)n) != 0 || req.len > (16u << 20)) {
             sbuf_free(&req);
             return -1;
         }
-        const char *sep = memmem(req.data, req.len, "\r\n\r\n", 4);
-        if (sep) {
-            hdr_end = (size_t)(sep - req.data) + 4;
+        num_headers = sizeof(headers) / sizeof(headers[0]);
+        pret = phr_parse_request(req.data, req.len,
+                                 &phr_method, &phr_method_len,
+                                 &phr_path, &phr_path_len,
+                                 &minor_version, headers, &num_headers, prev_len);
+        if (pret == -1) {
+            sbuf_free(&req);
+            return xellm_serve_send_http_error(client_fd, 400, "Bad Request", "invalid_request_error",
+                                               "Malformed HTTP request");
         }
     }
 
-    long content_len = parse_content_length(req.data, hdr_end);
+    size_t hdr_end = (size_t)pret;
+
+    /* Copy method, path, and parsed headers before reading body (sbuf may realloc). */
+    char method[16] = { 0 };
+    char path[256] = { 0 };
+    size_t mcopy = phr_method_len < sizeof(method) - 1 ? phr_method_len : sizeof(method) - 1;
+    size_t pcopy = phr_path_len < sizeof(path) - 1 ? phr_path_len : sizeof(path) - 1;
+    memcpy(method, phr_method, mcopy);
+    memcpy(path, phr_path, pcopy);
+
+    char *q = strchr(path, '?');
+    if (q) *q = '\0';
+
+    long content_len = 0;
+    xellm_serve_req_meta meta;
+    memset(&meta, 0, sizeof meta);
+
+    for (size_t i = 0; i < num_headers; i++) {
+        if (hdr_name_eq(&headers[i], "Content-Length")) {
+            char clbuf[32] = { 0 };
+            size_t cl = headers[i].value_len < sizeof(clbuf) - 1 ? headers[i].value_len : sizeof(clbuf) - 1;
+            memcpy(clbuf, headers[i].value, cl);
+            content_len = strtol(clbuf, NULL, 10);
+        } else if (hdr_name_eq(&headers[i], "X-Xellm-Events")) {
+            meta.xellm_events = parse_hdr_bool(headers[i].value, headers[i].value_len);
+        } else if (hdr_name_eq(&headers[i], "X-Xellm-Session")) {
+            size_t sl = headers[i].value_len < sizeof(meta.session_id) - 1 ? headers[i].value_len : sizeof(meta.session_id) - 1;
+            memcpy(meta.session_id, headers[i].value, sl);
+            meta.session_id[sl] = '\0';
+        } else if (hdr_name_eq(&headers[i], "Authorization")) {
+            size_t al = headers[i].value_len < sizeof(meta.authorization) - 1 ? headers[i].value_len : sizeof(meta.authorization) - 1;
+            memcpy(meta.authorization, headers[i].value, al);
+            meta.authorization[al] = '\0';
+        }
+    }
+
     if (content_len < 0 || content_len > (16L << 20)) {
         sbuf_free(&req);
         return xellm_serve_send_http_error(client_fd, 413, "Payload Too Large", "invalid_request_error",
@@ -931,23 +1552,15 @@ int xellm_server_handle_fd(xellm_server *srv, int client_fd) {
         }
     }
 
-    char method[16] = { 0 };
-    char path[256] = { 0 };
-    if (sscanf(req.data, "%15s %255s", method, path) != 2) {
-        sbuf_free(&req);
-        return xellm_serve_send_http_error(client_fd, 400, "Bad Request", "invalid_request_error",
-                               "Malformed HTTP request line");
-    }
-
-    char *q = strchr(path, '?');
-    if (q) *q = '\0';
+    const char *body = req.data + hdr_end;
+    size_t body_len = req.len >= hdr_end ? req.len - hdr_end : 0;
 
     if (!strcmp(method, "OPTIONS")) {
         const char *resp =
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization, X-Xellm-Events, X-Xellm-Session\r\n"
             "Content-Length: 0\r\n"
             "Connection: close\r\n\r\n";
         int rc = xellm_serve_send_all(client_fd, resp, strlen(resp));
@@ -967,6 +1580,38 @@ int xellm_server_handle_fd(xellm_server *srv, int client_fd) {
         return rc;
     }
 
+    /* xellm session & live control endpoints (always handled on control thread) */
+    if (!strcmp(path, "/v1/xellm/session")) {
+        int rc;
+        if (!strcmp(method, "GET")) rc = handle_session_get(srv, client_fd);
+        else if (!strcmp(method, "POST")) rc = handle_session_post(srv, client_fd, body, body_len);
+        else if (!strcmp(method, "PATCH")) rc = handle_session_patch(srv, client_fd, body);
+        else rc = xellm_serve_send_http_error(client_fd, 405, "Method Not Allowed", "invalid_request_error",
+                                              "Supported methods: GET, POST, PATCH");
+        sbuf_free(&req);
+        return rc;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/v1/xellm/session/undo")) {
+        int rc = handle_session_undo(srv, client_fd);
+        sbuf_free(&req);
+        return rc;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/v1/xellm/session/reset")) {
+        int rc = handle_session_reset(srv, client_fd);
+        sbuf_free(&req);
+        return rc;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/v1/xellm/cancel")) {
+        int rc = handle_cancel(srv, client_fd);
+        sbuf_free(&req);
+        return rc;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/v1/xellm/steer")) {
+        int rc = handle_steer(srv, client_fd, body);
+        sbuf_free(&req);
+        return rc;
+    }
+
     int is_chat_ep = (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/chat/completions"));
     int is_cmpl_ep = (!strcmp(path, "/v1/completions") || !strcmp(path, "/completions"));
     int is_tokens_ep = (!strcmp(path, "/v1/responses/input_tokens") || !strcmp(path, "/responses/input_tokens") ||
@@ -975,7 +1620,6 @@ int xellm_server_handle_fd(xellm_server *srv, int client_fd) {
                         !strcmp(path, "/v1/token_count") || !strcmp(path, "/token_count"));
 
     if (!strcmp(method, "POST") && (is_chat_ep || is_cmpl_ep || is_tokens_ep)) {
-        const char *body = req.data + hdr_end;
         json_val *root = j_parse(body);
         if (!root || root->type != json_type_object) {
             jval_free(root);
@@ -983,12 +1627,58 @@ int xellm_server_handle_fd(xellm_server *srv, int client_fd) {
             return xellm_serve_send_http_error(client_fd, 400, "Bad Request", "invalid_request_error",
                                    "Invalid JSON request body");
         }
-        int rc = 0;
         if (is_tokens_ep) {
-            rc = handle_tokens_endpoint(srv, client_fd, path, root);
-        } else {
-            rc = xellm_serve_handle_completions_common(srv, client_fd, root, is_chat_ep);
+            int rc = handle_tokens_endpoint(srv, client_fd, path, root);
+            jval_free(root);
+            sbuf_free(&req);
+            return rc;
         }
+
+        if (!meta.xellm_events) {
+            const json_val *ev_v = j_get(root, "xellm_events");
+            if (ev_v) meta.xellm_events = j_bool(ev_v, 0);
+        }
+        if (meta.session_id[0] == '\0') {
+            const char *sid_j = j_str(j_get(root, "xellm_session"), NULL);
+            if (sid_j && *sid_j) snprintf(meta.session_id, sizeof meta.session_id, "%s", sid_j);
+        }
+
+        if (async_worker) {
+            pthread_mutex_lock(&srv->mu);
+            if (srv->busy || srv->job_pending) {
+                pthread_mutex_unlock(&srv->mu);
+                jval_free(root);
+                sbuf_free(&req);
+                return xellm_serve_send_http_error(client_fd, 429, "Too Many Requests", "server_busy",
+                                                   "Server is busy with an active inference request");
+            }
+            srv->job_fd = client_fd;
+            srv->job_root = root;
+            srv->job_meta = meta;
+            srv->job_is_chat = is_chat_ep;
+            srv->job_pending = 1;
+            pthread_cond_signal(&srv->job_cv);
+            pthread_mutex_unlock(&srv->mu);
+            if (fd_handed_off) *fd_handed_off = 1;
+            sbuf_free(&req);
+            return 0;
+        }
+
+        /* Synchronous single-fd mode (used by unit tests calling xellm_server_handle_fd). */
+        pthread_mutex_lock(&srv->mu);
+        srv->busy = 1;
+        atomic_store_explicit(&srv->cancel_req, 0, memory_order_release);
+        srv->abort_flag = 0;
+        pthread_mutex_unlock(&srv->mu);
+
+        int rc = (srv->backend && srv->backend->complete)
+            ? srv->backend->complete(srv->backend_ctx, srv, client_fd, root, &meta, is_chat_ep)
+            : xellm_serve_send_http_error(client_fd, 501, "Not Implemented", "server_error", "No completion backend");
+
+        pthread_mutex_lock(&srv->mu);
+        srv->busy = 0;
+        pthread_mutex_unlock(&srv->mu);
+
         jval_free(root);
         sbuf_free(&req);
         return rc;
@@ -996,21 +1686,56 @@ int xellm_server_handle_fd(xellm_server *srv, int client_fd) {
 
     sbuf_free(&req);
     return xellm_serve_send_http_error(client_fd, 404, "Not Found", "invalid_request_error",
-                           "Unknown endpoint (supported: GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/responses/input_tokens, POST /tokenize, POST /count_tokens, GET /health)");
+                           "Unknown endpoint");
 }
 
-/* ---------- main TCP accept loop ---------- */
+int xellm_server_handle_fd(xellm_server *srv, int client_fd) {
+    return serve_handle_fd_ex(srv, client_fd, 0, NULL);
+}
 
-int xellm_serve_run(xellm_engine *e, const xellm_model *m, xellm_tok *tk, int ctx, const xellm_serve_cfg *cfg) {
-    xellm_server *srv = xellm_server_new(e, m, tk, ctx, cfg);
-    if (!srv) {
-        fprintf(stderr, "error: out of memory initializing server session\n");
-        return 1;
+/* ---------- inference worker thread ---------- */
+
+static void *serve_worker_main(void *arg) {
+    xellm_server *srv = (xellm_server *)arg;
+    for (;;) {
+        pthread_mutex_lock(&srv->mu);
+        while (!srv->job_pending && !srv->worker_stop) {
+            pthread_cond_wait(&srv->job_cv, &srv->mu);
+        }
+        if (srv->worker_stop && !srv->job_pending) {
+            pthread_mutex_unlock(&srv->mu);
+            break;
+        }
+        int fd = srv->job_fd;
+        json_val *root = srv->job_root;
+        xellm_serve_req_meta meta = srv->job_meta;
+        int is_chat = srv->job_is_chat;
+        srv->job_fd = -1;
+        srv->job_root = NULL;
+        srv->job_pending = 0;
+        srv->busy = 1;
+        atomic_store_explicit(&srv->cancel_req, 0, memory_order_release);
+        srv->abort_flag = 0;
+        pthread_mutex_unlock(&srv->mu);
+
+        if (srv->backend && srv->backend->complete) {
+            srv->backend->complete(srv->backend_ctx, srv, fd, root, &meta, is_chat);
+        } else {
+            xellm_serve_send_http_error(fd, 501, "Not Implemented", "server_error", "No completion backend");
+        }
+        close(fd);
+        jval_free(root);
+
+        pthread_mutex_lock(&srv->mu);
+        srv->busy = 0;
+        pthread_mutex_unlock(&srv->mu);
     }
+    return NULL;
+}
 
-    const char *host = (cfg->host && *cfg->host) ? cfg->host : "127.0.0.1";
-    int port = cfg->port > 0 ? cfg->port : 8080;
+/* ---------- 2-thread TCP + Unix socket poll() loop ---------- */
 
+static int open_tcp_listener(const char *host, int port, int *bound_port_out) {
     char port_str[16];
     snprintf(port_str, sizeof port_str, "%d", port);
 
@@ -1021,8 +1746,7 @@ int xellm_serve_run(xellm_engine *e, const xellm_model *m, xellm_tok *tk, int ct
 
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
         fprintf(stderr, "error: could not resolve bind address '%s:%d'\n", host, port);
-        xellm_server_free(srv);
-        return 1;
+        return -1;
     }
 
     int listen_fd = -1;
@@ -1039,14 +1763,224 @@ int xellm_serve_run(xellm_engine *e, const xellm_model *m, xellm_tok *tk, int ct
 
     if (listen_fd < 0) {
         fprintf(stderr, "error: failed to bind to %s:%d (%s)\n", host, port, strerror(errno));
-        xellm_server_free(srv);
+        return -1;
+    }
+    if (listen(listen_fd, 32) != 0) {
+        fprintf(stderr, "error: listen() failed on %s:%d (%s)\n", host, port, strerror(errno));
+        close(listen_fd);
+        return -1;
+    }
+
+    if (bound_port_out) {
+        struct sockaddr_storage ss;
+        socklen_t slen = sizeof ss;
+        if (getsockname(listen_fd, (struct sockaddr *)&ss, &slen) == 0) {
+            if (ss.ss_family == AF_INET) {
+                *bound_port_out = ntohs(((struct sockaddr_in *)&ss)->sin_port);
+            } else if (ss.ss_family == AF_INET6) {
+                *bound_port_out = ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+            }
+        }
+    }
+    return listen_fd;
+}
+
+static int open_unix_listener(const char *path) {
+    if (!path || !*path) return -1;
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof un);
+    if (strlen(path) >= sizeof(un.sun_path)) {
+        fprintf(stderr, "error: unix socket path too long: '%s'\n", path);
+        return -1;
+    }
+    un.sun_family = AF_UNIX;
+    snprintf(un.sun_path, sizeof un.sun_path, "%s", path);
+
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        fprintf(stderr, "error: socket(AF_UNIX) failed (%s)\n", strerror(errno));
+        return -1;
+    }
+    if (bind(fd, (struct sockaddr *)&un, sizeof un) != 0) {
+        fprintf(stderr, "error: failed to bind unix socket '%s' (%s)\n", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 32) != 0) {
+        fprintf(stderr, "error: listen() failed on unix socket '%s' (%s)\n", path, strerror(errno));
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
+int xellm_serve_run_server(xellm_server *srv) {
+    if (!srv) return 1;
+
+    int tcp_fd = -1;
+    int unix_fd = -1;
+    int bound_port = 0;
+
+    if (srv->cfg.port >= 0) {
+        const char *host = (srv->cfg.host && *srv->cfg.host) ? srv->cfg.host : "127.0.0.1";
+        tcp_fd = open_tcp_listener(host, srv->cfg.port, &bound_port);
+        if (tcp_fd < 0) return 1;
+    }
+    if (srv->cfg.unix_socket && *srv->cfg.unix_socket) {
+        unix_fd = open_unix_listener(srv->cfg.unix_socket);
+        if (unix_fd < 0) {
+            if (tcp_fd >= 0) close(tcp_fd);
+            return 1;
+        }
+    }
+    if (tcp_fd < 0 && unix_fd < 0) {
+        fprintf(stderr, "error: no TCP or Unix socket listener configured\n");
         return 1;
     }
 
-    if (listen(listen_fd, 16) != 0) {
-        fprintf(stderr, "error: listen() failed on %s:%d (%s)\n", host, port, strerror(errno));
-        close(listen_fd);
-        xellm_server_free(srv);
+    if (pipe(srv->stop_pipe) == 0) {
+        fcntl(srv->stop_pipe[0], F_SETFL, O_NONBLOCK);
+        fcntl(srv->stop_pipe[1], F_SETFL, O_NONBLOCK);
+    }
+
+    pthread_mutex_lock(&srv->mu);
+    srv->worker_stop = 0;
+    srv->job_pending = 0;
+    srv->busy = 0;
+    srv->bound_port = bound_port;
+    srv->listening = 1;
+    pthread_cond_broadcast(&srv->ready_cv);
+    pthread_mutex_unlock(&srv->mu);
+
+    pthread_t worker_tid;
+    if (pthread_create(&worker_tid, NULL, serve_worker_main, srv) != 0) {
+        fprintf(stderr, "error: failed to start inference worker thread\n");
+        if (tcp_fd >= 0) close(tcp_fd);
+        if (unix_fd >= 0) {
+            close(unix_fd);
+            unlink(srv->cfg.unix_socket);
+        }
+        return 1;
+    }
+    srv->worker_started = 1;
+
+    xellm_serve_backend_info info;
+    memset(&info, 0, sizeof info);
+    if (srv->backend && srv->backend->get_info) srv->backend->get_info(srv->backend_ctx, &info);
+
+    if (tcp_fd >= 0) {
+        const char *host = (srv->cfg.host && *srv->cfg.host) ? srv->cfg.host : "127.0.0.1";
+        fprintf(stderr,
+                "xellm serve listening on http://%s:%d/v1%s%s (model: %s, kernel: %s, %d threads, ctx: %d, think: %s%s%s)\n",
+                host, bound_port,
+                unix_fd >= 0 ? " + unix://" : "",
+                unix_fd >= 0 ? srv->cfg.unix_socket : "",
+                srv->model_id, info.kernel ? info.kernel : "unknown", info.threads,
+                srv->ctx, srv->cfg.think ? "on" : "off",
+                srv->mtp_on ? ", mtp: on" : "",
+                srv->cfg.verbose ? ", verbose: on" : "");
+    } else if (unix_fd >= 0) {
+        fprintf(stderr,
+                "xellm serve listening on unix://%s (model: %s, kernel: %s, %d threads, ctx: %d)\n",
+                srv->cfg.unix_socket, srv->model_id, info.kernel ? info.kernel : "unknown",
+                info.threads, srv->ctx);
+    }
+
+    while (!g_xellm_serve_stop) {
+        pthread_mutex_lock(&srv->mu);
+        int stopping = srv->worker_stop;
+        pthread_mutex_unlock(&srv->mu);
+        if (stopping) break;
+
+        struct pollfd pfds[3];
+        int nfds = 0;
+        int idx_stop = -1, idx_tcp = -1, idx_unix = -1;
+        if (srv->stop_pipe[0] >= 0) {
+            idx_stop = nfds;
+            pfds[nfds].fd = srv->stop_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (tcp_fd >= 0) {
+            idx_tcp = nfds;
+            pfds[nfds].fd = tcp_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (unix_fd >= 0) {
+            idx_unix = nfds;
+            pfds[nfds].fd = unix_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int prc = poll(pfds, (nfds_t)nfds, 250);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            perror("poll");
+            break;
+        }
+        if (prc == 0) continue;
+
+        if (idx_stop >= 0 && (pfds[idx_stop].revents & POLLIN)) {
+            char drain[16];
+            while (read(srv->stop_pipe[0], drain, sizeof drain) > 0) {}
+            break;
+        }
+
+        if (idx_tcp >= 0 && (pfds[idx_tcp].revents & POLLIN)) {
+            struct sockaddr_storage ss;
+            socklen_t slen = sizeof ss;
+            int cfd = accept(tcp_fd, (struct sockaddr *)&ss, &slen);
+            if (cfd >= 0) {
+                int one = 1;
+                setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                int handed_off = 0;
+                serve_handle_fd_ex(srv, cfd, 1, &handed_off);
+                if (!handed_off) close(cfd);
+            }
+        }
+
+        if (idx_unix >= 0 && (pfds[idx_unix].revents & POLLIN)) {
+            int cfd = accept(unix_fd, NULL, NULL);
+            if (cfd >= 0) {
+                int handed_off = 0;
+                serve_handle_fd_ex(srv, cfd, 1, &handed_off);
+                if (!handed_off) close(cfd);
+            }
+        }
+    }
+
+    atomic_store_explicit(&srv->cancel_req, 1, memory_order_release);
+    srv->abort_flag = 1;
+    pthread_mutex_lock(&srv->mu);
+    srv->worker_stop = 1;
+    srv->listening = 0;
+    pthread_cond_broadcast(&srv->job_cv);
+    pthread_mutex_unlock(&srv->mu);
+
+    pthread_join(worker_tid, NULL);
+    srv->worker_started = 0;
+
+    if (tcp_fd >= 0) close(tcp_fd);
+    if (unix_fd >= 0) {
+        close(unix_fd);
+        unlink(srv->cfg.unix_socket);
+    }
+    return 0;
+}
+
+int xellm_serve_run(xellm_engine *e, const xellm_model *m, xellm_tok *tk, int ctx, const xellm_serve_cfg *cfg) {
+    xellm_serve_cfg run_cfg = *cfg;
+    if (run_cfg.port == 0) run_cfg.port = 8080;
+    xellm_server *srv = xellm_server_new(e, m, tk, ctx, &run_cfg);
+    if (!srv) {
+        fprintf(stderr, "error: out of memory initializing server session\n");
         return 1;
     }
 
@@ -1057,30 +1991,8 @@ int xellm_serve_run(xellm_engine *e, const xellm_model *m, xellm_tok *tk, int ct
     signal(SIGPIPE, SIG_IGN);
     g_xellm_serve_stop = 0;
 
-    fprintf(stderr,
-            "xellm serve listening on http://%s:%d/v1 (model: %s, kernel: %s, %d threads, ctx: %d, think: %s%s%s)\n",
-            host, port, srv->model_id, xellm_engine_kernel(e), xellm_engine_threads(e),
-            srv->ctx, srv->cfg.think ? "on" : "off",
-            srv->mtp_on ? ", mtp: on" : "",
-            srv->cfg.verbose ? ", verbose: on" : "");
-
-    while (!g_xellm_serve_stop) {
-        struct sockaddr_storage ss;
-        socklen_t slen = sizeof ss;
-        int cfd = accept(listen_fd, (struct sockaddr *)&ss, &slen);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
-            perror("accept");
-            break;
-        }
-        int one = 1;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        xellm_server_handle_fd(srv, cfd);
-        close(cfd);
-    }
-
+    int rc = xellm_serve_run_server(srv);
     fprintf(stderr, "\nxellm serve shutting down.\n");
-    close(listen_fd);
     xellm_server_free(srv);
-    return 0;
+    return rc;
 }

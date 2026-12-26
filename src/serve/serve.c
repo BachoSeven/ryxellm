@@ -164,28 +164,28 @@ static int prefill_with_cache(xellm_server *srv, const int32_t *ids, int n_ids,
 /* ---------- SSE chunk emitters ---------- */
 
 
-static void parse_sampling_params(const xellm_server *srv, const json_val *root,
+static void parse_sampling_params(const xellm_serve_cfg *cfg, const json_val *root,
                                   xellm_sampler *sp, int *max_tokens_out, int *think_out,
                                   int *stream_out, int *include_usage_out) {
-    float temp = (float)j_num(j_get(root, "temperature"), srv->cfg.temp);
+    float temp = (float)j_num(j_get(root, "temperature"), cfg->temp);
     if (temp < 0.0f) temp = 0.0f;
-    float top_p = (float)j_num(j_get(root, "top_p"), srv->cfg.top_p);
-    int top_k = j_int(j_get(root, "top_k"), srv->cfg.top_k);
-    float min_p = (float)j_num(j_get(root, "min_p"), srv->cfg.min_p);
-    float repeat_pen = (float)j_num(j_get(root, "repeat_penalty"), srv->cfg.repeat_penalty);
-    int pen_last_n = j_int(j_get(root, "repeat_last_n"), srv->cfg.penalty_last_n);
+    float top_p = (float)j_num(j_get(root, "top_p"), cfg->top_p);
+    int top_k = j_int(j_get(root, "top_k"), cfg->top_k);
+    float min_p = (float)j_num(j_get(root, "min_p"), cfg->min_p);
+    float repeat_pen = (float)j_num(j_get(root, "repeat_penalty"), cfg->repeat_penalty);
+    int pen_last_n = j_int(j_get(root, "repeat_last_n"), cfg->penalty_last_n);
     const json_val *seed_v = j_get(root, "seed");
-    uint64_t seed = (seed_v && seed_v->type == json_type_number) ? (uint64_t)j_num(seed_v, 0.0) : srv->cfg.seed;
+    uint64_t seed = (seed_v && seed_v->type == json_type_number) ? (uint64_t)j_num(seed_v, 0.0) : cfg->seed;
 
     xellm_sampler_init(sp, temp, top_k, top_p, min_p, repeat_pen, pen_last_n, seed);
 
-    int max_toks = srv->cfg.max_tokens;
+    int max_toks = cfg->max_tokens;
     const json_val *mt = j_get(root, "max_completion_tokens");
     if (!mt) mt = j_get(root, "max_tokens");
     if (mt && mt->type == json_type_number) max_toks = j_int(mt, max_toks);
     *max_tokens_out = max_toks;
 
-    int think = srv->cfg.think;
+    int think = cfg->think;
     const json_val *th_v = j_get(root, "think");
     if (!th_v) th_v = j_get(root, "enable_thinking");
     if (th_v) think = j_bool(th_v, think);
@@ -387,6 +387,10 @@ static int serve_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
     serve_gen_state *gs = (serve_gen_state *)ctx;
     xellm_server *srv = gs->srv;
     if (ev->kind != XELLM_GEN_EV_TOKEN) return XELLM_GEN_CONT;
+    if (xellm_server_is_cancelled(srv)) {
+        gs->finish_reason = "cancelled";
+        return XELLM_GEN_STOP_NOW;
+    }
     if (g_xellm_serve_stop) return XELLM_GEN_STOP_NOW;
 
     int32_t tok = ev->u.tok.id;
@@ -429,10 +433,15 @@ static int serve_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
     return XELLM_GEN_CONT;
 }
 
-int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_val *root, int is_chat) {
+int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_val *root,
+                                          const xellm_serve_req_meta *meta, int is_chat) {
+    (void)meta;
+    xellm_serve_cfg snap_cfg;
+    xellm_server_snapshot_cfg(srv, &snap_cfg);
+
     xellm_sampler sp;
-    int max_tokens = 0, think = srv->cfg.think, stream = 0, include_usage = 0;
-    parse_sampling_params(srv, root, &sp, &max_tokens, &think, &stream, &include_usage);
+    int max_tokens = 0, think = snap_cfg.think, stream = 0, include_usage = 0;
+    parse_sampling_params(&snap_cfg, root, &sp, &max_tokens, &think, &stream, &include_usage);
 
     stop_list stops;
     xellm_serve_parse_stop_list(root, &stops);
@@ -574,6 +583,23 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     xellm_engine_reset_profile(srv->engine);
     xellm_engine_set_profile(srv->engine, srv->cfg.profile);
 
+    if (rc == -3 || xellm_server_is_cancelled(srv)) {
+        free(prompt_ids);
+        if (stream) {
+            if (xellm_serve_send_sse_headers(fd) == 0) {
+                if (is_chat) {
+                    xellm_serve_send_chat_sse_chunk(fd, req_id, created, srv->model_id, NULL, NULL, 0, NULL, 0, "cancelled");
+                } else {
+                    xellm_serve_send_text_sse_chunk(fd, req_id, created, srv->model_id, "", 0, "cancelled");
+                }
+                xellm_serve_send_all(fd, "data: [DONE]\n\n", 14);
+            }
+            return 0;
+        }
+        return xellm_serve_send_http_error(fd, 499, "Client Closed Request", "cancelled",
+                               "Generation cancelled");
+    }
+
     if (rc != 0) {
         free(prompt_ids);
         return xellm_serve_send_http_error(fd, 500, "Internal Server Error", "server_error",
@@ -598,7 +624,8 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     }
 
     const int V = srv->model->cfg.n_vocab;
-    int parse_tags = (is_chat && !srv->cfg.raw) ? 1 : 0;
+    int raw_mode = j_bool(j_get(root, "raw"), snap_cfg.raw);
+    int parse_tags = (is_chat && !raw_mode) ? 1 : 0;
     serve_gen_state gs;
     memset(&gs, 0, sizeof gs);
     gs.srv = srv;
@@ -633,9 +660,9 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     gs.parser.parse_tools = parse_tags;
     gs.parser.strip_inkling_tags = 0;
 
-    const int use_dspark = (srv->dspark_on && xellm_session_has_dspark(srv->session) &&
+    const int use_dspark = (snap_cfg.dspark && srv->dspark_on && xellm_session_has_dspark(srv->session) &&
                             srv->spec_logits && srv->conv_snaps && srv->max_mtp > 0);
-    const int use_mtp = use_dspark || (srv->mtp_on && xellm_session_has_mtp(srv->session) &&
+    const int use_mtp = use_dspark || (snap_cfg.mtp && srv->mtp_on && xellm_session_has_mtp(srv->session) &&
                                        srv->spec_logits && srv->conv_snaps && srv->max_mtp > 0);
     const float mtp_p_min = srv->cfg.mtp_p_min >= 0.0f
         ? srv->cfg.mtp_p_min : xellm_mtp_auto_p_min(srv->max_mtp);

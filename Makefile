@@ -26,11 +26,12 @@ endif
 UI_COMMON = src/ui/term.c src/ui/md.c src/ui/md_terminal.c src/ui/md_think.c src/ui/tool_card.c src/ui/streamer.c
 SRC = $(filter-out src/core/synth.c,$(wildcard src/core/*.c)) \
       $(wildcard src/gpu/*.c src/models/*.c src/models/*/*.c src/vision/*.c) \
-      $(wildcard src/agent/*.c src/agent/tools/*.c src/serve/*.c) $(UI_COMMON)
+      $(wildcard src/agent/*.c src/agent/tools/*.c src/serve/*.c) \
+      src/vendor/picohttpparser.c $(UI_COMMON)
 CLI_SRC = $(filter-out $(UI_COMMON),$(wildcard src/ui/*.c src/cli/*.c))
 CLI_LDLIBS = -lpng
 ifeq ($(USE_HF),1)
-CLI_SRC += $(wildcard src/hf/*.c) src/vendor/picohttpparser.c
+CLI_SRC += $(wildcard src/hf/*.c)
 CLI_LDLIBS += -lssl -lcrypto
 else
 CLI_SRC := $(filter-out src/cli/cmd_download.c src/cli/download_picker.c src/ui/download_ui.c,$(CLI_SRC))
@@ -41,7 +42,7 @@ GPU_OBJ   = $(filter build/gpu/%,$(OBJ))
 MODELS_OBJ = $(filter build/models/%,$(OBJ))
 VISION_OBJ = $(filter build/vision/%,$(OBJ))
 AGENT_OBJ = $(filter build/agent/%,$(OBJ))
-SERVE_OBJ = $(filter build/serve/%,$(OBJ))
+SERVE_OBJ = $(filter build/serve/%,$(OBJ)) build/vendor/picohttpparser.o
 UI_OBJ    = $(filter build/ui/%,$(OBJ))
 ENGINE_OBJ = $(CORE_OBJ) $(GPU_OBJ) $(MODELS_OBJ)
 SYNTH_OBJ = build/core/synth.o
