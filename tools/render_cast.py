@@ -401,6 +401,7 @@ class CastRenderer:
         margin_top: int = 24,
         margin_bottom: int = 60,
         margin_x: int = 32,
+        flat: bool = False,
     ) -> None:
         self.cols = cols
         self.rows = rows
@@ -418,9 +419,18 @@ class CastRenderer:
         self.ch = ascent + descent + 4
         self.pad_x = 18
         self.pad_y = 14
+        self.pad_bottom = margin_bottom if flat else 14
 
         self.term_w = self.cols * self.cw + 2 * self.pad_x
-        self.term_h = self.rows * self.ch + 2 * self.pad_y
+        self.term_h = self.rows * self.ch + self.pad_y + self.pad_bottom
+        if flat:
+            self.img_w = (self.term_w + 1) & ~1
+            self.img_h = (self.term_h + 1) & ~1
+            self.ox, self.oy = 0, 0
+            self.base_img = Image.new("RGB", (self.img_w, self.img_h), GH_LIGHT_BG)
+            self._row_cache: dict[int, tuple[tuple, Image.Image]] = {}
+            return
+
         # Ensure even dimensions for H.264 yuv420p; pad horizontally to target aspect ratio
         min_w = self.term_w + 2 * margin_x
         min_h = self.term_h + margin_top + margin_bottom
@@ -608,6 +618,7 @@ def main() -> int:
     ap.add_argument("--font-size", type=int, default=22)
     ap.add_argument("--aspect", default="16:10", help="Target aspect ratio W:H (e.g. 16:10, 16:9, or none)")
     ap.add_argument("--margin-bottom", type=int, default=64, help="Bottom canvas margin in px (clears scrubber)")
+    ap.add_argument("--flat", action="store_true", help="Edge-to-edge terminal with no outer margin, border, or shadow")
     ap.add_argument("--max-idle", type=float, default=1.5, help="Cap idle pauses (s); 0 disables")
     ap.add_argument("--png-at", type=float, action="append", default=[], help="Save PNG still at video time (s)")
     args = ap.parse_args()
@@ -644,7 +655,7 @@ def main() -> int:
     screen = TrueColorScreen(cols, rows)
     stream = pyte.Stream(screen)
     kitty = KittyStreamFilter(screen, stream)
-    renderer = CastRenderer(cols, rows, font_size=args.font_size, aspect=aspect, margin_bottom=args.margin_bottom)
+    renderer = CastRenderer(cols, rows, font_size=args.font_size, aspect=aspect, margin_bottom=args.margin_bottom, flat=args.flat)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
