@@ -654,7 +654,10 @@ def main() -> int:
         "-s", f"{renderer.img_w}x{renderer.img_h}",
         "-r", str(args.fps),
         "-i", "-",
+        "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+        "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "iec61966-2-1", "-color_range", "tv",
         "-preset", "fast", "-movflags", "+faststart",
         str(out_path),
     ]
