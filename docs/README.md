@@ -27,5 +27,6 @@ The plans below include open ideas and past experiments. Check the research log 
 - [Bonsai performance](plan/BONSAI_PERF_PLAN.md), [exact speculative decoding](plan/BONSAI_MTP_EXACT_PLAN.md) and [follow-up experiments](plan/BONSAI_MTP_NEXT_PLAN.md)
 - [Terminal UI and recording proposal](plan/TUI_TEST_AND_MP4_PLAN.md)
 - [Swap/eviction detection and re-warmup](plan/MEM_WATCH_PLAN.md)
+- [HTTP server sessions, telemetry, tiled progress and steering](plan/SERVE_PROTOCOL_PLAN.md)
 
 The [original LFM3-VL implementation plan](archive/VISION_PLAN.md) preserves the directory names and milestones from the first vision implementation.
