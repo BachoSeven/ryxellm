@@ -35,6 +35,7 @@ Working directives, project boundaries, and experimentation rules for agents col
 
 ## 5. Performance, Roofline Ceilings & Benchmarking
 
+- **Hardware Baseline & Porting to Other Machines**: Default kernels, thread counts, and native `ngen` paths are tuned for **Intel Core Ultra 7 255H (Arrow Lake-H) + Arc 140T iGPU**. When tuning or porting to another laptop/GPU generation (Meteor Lake, Lunar Lake, discrete Arc, or other AVX2 CPUs), check `xellm doctor`, `docs/plan/MULTI_DEVICE_PLAN.md`, and `RESEARCH.md` before changing dispatch thresholds, tile shapes, or `ngen` guards.
 - **Compute Hardware Ceilings First**: Before optimizing a kernel or adding an architecture, compute the roofline ceiling (`tg`: `sustained_DRAM_BW / active_weight_bytes_per_token`; `pp`: `sustained_TFLOPS / FLOPs_per_token`) and check `--profile` phase shares + `RESEARCH.md` dead ends.
 - **Serialize All Benchmarks with `flock`**: Wrap real-model and micro-benchmarks in `flock /tmp/xellm-bench.lock <cmd>`. Warm the page cache (`--reps >= 2`, report median) and log package temperature (`coretemp`) when tuning CPU threading, wait modes, or sustained thermals.
 
