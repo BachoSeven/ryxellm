@@ -12,6 +12,19 @@
 
 Tuned for **Intel Core Ultra 7 255H (Arrow Lake-H) + Arc 140T iGPU** (`AVX-VNNI` + Level Zero XMX, with optional native `ngen` kernels on Arc 140T), with automatic fallback to any AVX2 x86-64 CPU (`make GPU=0` for CPU-only builds).
 
+<details>
+<summary>How is shared CPU + iGPU inference different from <code>llama.cpp</code> <code>-ngl 0</code> / <code>-ngl 99</code>?</summary>
+
+Using Intel Level Zero USM (`zeMemAllocShared`), `xellm` allocates model weights once in shared memory at a single pointer visible to both CPU and iGPU—no copies or duplicated buffers—and dispatches dynamically per batch size:
+
+| Mode | Weights in memory | Token generation (`n=1`) | Prompt processing (`n>=4`) |
+| --- | --- | --- | --- |
+| `llama.cpp -ngl 0` | Host CPU RAM | CPU | CPU (or copies weights to GPU via `op_offload` for `n>=32`) |
+| `llama.cpp -ngl 99` | GPU device buffers | iGPU (driver/dispatch overhead on `n=1`) | iGPU (Vulkan / SYCL) |
+| **`xellm`** | **Single zero-copy USM buffer** | **CPU (`AVX2`/`AVX-VNNI`)** | **iGPU (`Level Zero` XMX / `ngen`, from `n>=4`)** |
+
+</details>
+
 [Quick start](#quick-start) · [Terminal harness](#terminal-chat--harness) · [Benchmarks](#benchmarks) · [Usage & features](#usage--features) · [Supported models](#model-and-hardware-reference) · [CLI reference](docs/CLI.md)
 
 ## Quick start
