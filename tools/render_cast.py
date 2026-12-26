@@ -392,7 +392,16 @@ def draw_special_glyph(
 
 
 class CastRenderer:
-    def __init__(self, cols: int, rows: int, font_size: int = 24) -> None:
+    def __init__(
+        self,
+        cols: int,
+        rows: int,
+        font_size: int = 24,
+        aspect: tuple[int, int] | None = (16, 10),
+        margin_top: int = 24,
+        margin_bottom: int = 60,
+        margin_x: int = 32,
+    ) -> None:
         self.cols = cols
         self.rows = rows
         reg_path = "/usr/share/fonts/TTF/Iosevka-Regular.ttc"
@@ -404,26 +413,33 @@ class CastRenderer:
         self.font_ital = ImageFont.truetype(reg_path, font_size, index=9)
         self.font_bi = ImageFont.truetype(bold_path, font_size, index=9)
 
-        bbox = self.font_reg.getbbox("M")
         self.cw = max(1, int(round(self.font_reg.getlength("M"))))
         ascent, descent = self.font_reg.getmetrics()
         self.ch = ascent + descent + 4
         self.pad_x = 18
         self.pad_y = 14
-        self.outer_margin = 22
 
         self.term_w = self.cols * self.cw + 2 * self.pad_x
         self.term_h = self.rows * self.ch + 2 * self.pad_y
-        # Ensure even dimensions for H.264 yuv420p
-        self.img_w = (self.term_w + 2 * self.outer_margin + 1) & ~1
-        self.img_h = (self.term_h + 2 * self.outer_margin + 1) & ~1
+        # Ensure even dimensions for H.264 yuv420p; pad horizontally to target aspect ratio
+        min_w = self.term_w + 2 * margin_x
+        min_h = self.term_h + margin_top + margin_bottom
+        if aspect is not None:
+            aw, ah = aspect
+            target_w = int(round(min_h * aw / ah))
+            img_w = max(min_w, target_w)
+            img_h = min_h
+        else:
+            img_w, img_h = min_w, min_h
+        self.img_w = (img_w + 1) & ~1
+        self.img_h = (img_h + 1) & ~1
 
         # Pre-render static clean white canvas + minimal soft shadow + crisp 1px border
         base = Image.new("RGBA", (self.img_w, self.img_h), (255, 255, 255, 255))
         shadow = Image.new("RGBA", (self.img_w, self.img_h), (0, 0, 0, 0))
         sd = ImageDraw.Draw(shadow)
         ox = (self.img_w - self.term_w) // 2
-        oy = (self.img_h - self.term_h) // 2
+        oy = margin_top
         self.ox, self.oy = ox, oy
         sd.rectangle([ox, oy + 4, ox + self.term_w - 1, oy + self.term_h - 1 + 4], fill=(15, 23, 42, 26))
         shadow = shadow.filter(ImageFilter.GaussianBlur(radius=9))
@@ -590,6 +606,8 @@ def main() -> int:
     ap.add_argument("-o", "--out", required=True, help="Output .mp4 path")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--font-size", type=int, default=22)
+    ap.add_argument("--aspect", default="16:10", help="Target aspect ratio W:H (e.g. 16:10, 16:9, or none)")
+    ap.add_argument("--margin-bottom", type=int, default=64, help="Bottom canvas margin in px (clears scrubber)")
     ap.add_argument("--max-idle", type=float, default=1.5, help="Cap idle pauses (s); 0 disables")
     ap.add_argument("--png-at", type=float, action="append", default=[], help="Save PNG still at video time (s)")
     args = ap.parse_args()
@@ -618,10 +636,15 @@ def main() -> int:
     total_dur = (events[-1][0] if events else 1.0) + 0.8
     total_frames = max(1, int(round(total_dur * args.fps)))
 
+    aspect: tuple[int, int] | None = None
+    if args.aspect and args.aspect.lower() != "none" and ":" in args.aspect:
+        aw, ah = args.aspect.split(":", 1)
+        aspect = (int(aw), int(ah))
+
     screen = TrueColorScreen(cols, rows)
     stream = pyte.Stream(screen)
     kitty = KittyStreamFilter(screen, stream)
-    renderer = CastRenderer(cols, rows, font_size=args.font_size)
+    renderer = CastRenderer(cols, rows, font_size=args.font_size, aspect=aspect, margin_bottom=args.margin_bottom)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
