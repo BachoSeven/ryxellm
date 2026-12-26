@@ -1,6 +1,6 @@
 # SERVE_PROTOCOL_PLAN.md — HTTP Server Sessions, Telemetry, Tiled Progress & Steering
 
-Status: **plan only, not implemented.**
+Status: **implemented.**
 
 ## Goal
 

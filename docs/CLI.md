@@ -127,3 +127,15 @@ CPU runs token generation; the GPU handles prompt processing once a batch reache
 ### Persistent Prompt Cache Budget
 
 Each cache directory starts with a **1 GiB** budget shared across models. Passing a positive `--kv-cache-max` (e.g., `xellm chat <model> --kv-cache-max 2G` or `xellm cache list --kv-cache-max 2G`) saves that limit in `index.bin` for future runs. Use `xellm cache list` / `xellm cache clear` to inspect or clear cached prefixes, and `--no-kv-cache` or `--kv-cache-max 0` to bypass disk caching for a single session.
+
+---
+
+## Server Options & Extensions
+
+`xellm serve` exposes standard OpenAI endpoints (`/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/responses/input_tokens`, `/tokenize`, `/health`) over TCP (`--host`/`--port`) and optionally a local Unix domain socket (`--unix-socket PATH`). Standard OpenAI SSE streams remain untouched unless opted in:
+
+- **`--unix-socket PATH`**: Listen on a Unix domain socket in addition to (or alongside) TCP.
+- **`X-Xellm-Events: 1`** (or `"xellm_events": true` in request JSON): Opt-in named SSE telemetry on `/v1/chat/completions` — `xellm.progress` (`warmup`, `vis` resize/layer progress, `pp` with row-major image tile counts and `reason: "prompt"|"steer"`), `xellm.steered`, `xellm.stats`, plus per-delta `xellm_spec` tags when `display_spec` is enabled.
+- **`GET`/`POST`/`PATCH /v1/xellm/session`**: Inspect startup RAM vs. `mmap` breakdown, backend info, and live-toggle runtime knobs (`spec`, `ngram`, `mtp`, `dspark`, `think`, `reasoning_budget`, `raw`, `display_spec`, sampling defaults); `POST /v1/xellm/session/undo` and `POST /v1/xellm/session/reset` rewind or clear the KV session.
+- **`POST /v1/xellm/steer`** (`{"text": "..."}`): Queue a mid-turn steering note (`202 Accepted`) injected onto the live KV cache at the next safe boundary.
+- **`POST /v1/xellm/cancel`**: Cancel an active generation cleanly (`finish_reason: "cancelled"` + `data: [DONE]`).

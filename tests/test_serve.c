@@ -298,6 +298,308 @@ static void *stream_client_thread(void *arg) {
     return resp;
 }
 
+enum {
+    RICH_MODE_NORMAL = 0,
+    RICH_MODE_WAIT_CANCEL = 1,
+    RICH_MODE_WAIT_STEER = 2,
+};
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             mode;
+    int             started;
+    int             kv_pos;
+    int             undo_depth;
+    int             reset_calls;
+    int             last_events;
+    char            last_session[64];
+    char            last_steer[128];
+} rich_mock_ctx;
+
+static void rich_mock_get_info(void *ctx, xellm_serve_backend_info *out) {
+    rich_mock_ctx *rc = (rich_mock_ctx *)ctx;
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&rc->mu);
+    out->kernel = "vnni+xmx-f16a";
+    out->threads = 8;
+    out->gpu_active = 1;
+    out->ctx_max = 4096;
+    out->kv_pos = rc->kv_pos;
+    out->n_vocab = 32000;
+    out->has_vision = 1;
+    out->has_mtp = 1;
+    out->has_dspark = 1;
+    out->undo_depth = rc->undo_depth;
+    out->chat_style = XELLM_CHAT_CHATML;
+    out->kv_state_bytes = 65536;
+    out->mem.ram_trunk_bytes = 1024 * 1024;
+    out->mem.ram_head_bytes = 256 * 1024;
+    out->mem.ram_moe_bytes = 512 * 1024;
+    out->mem.ram_mtp_bytes = 128 * 1024;
+    out->mem.ram_total_bytes = out->mem.ram_trunk_bytes + out->mem.ram_head_bytes +
+                               out->mem.ram_moe_bytes + out->mem.ram_mtp_bytes;
+    out->mem.mmap_embd_bytes = 384 * 1024;
+    out->mem.mmap_ple_bytes = 64 * 1024;
+    out->mem.mmap_moe_bytes = 2048 * 1024;
+    out->mem.mmap_other_bytes = 32 * 1024;
+    out->mem.mmap_total_bytes = out->mem.mmap_embd_bytes + out->mem.mmap_ple_bytes +
+                                out->mem.mmap_moe_bytes + out->mem.mmap_other_bytes;
+    out->mem.moe_total_bytes = out->mem.ram_moe_bytes + out->mem.mmap_moe_bytes;
+    out->mem.moe_active_bytes = 512 * 1024;
+    out->mem.mmap_moe_active_bytes = 256 * 1024;
+    out->mem.moe_n_expert = 128;
+    out->mem.moe_n_active = 8;
+    out->mem.gguf_weight_bytes = out->mem.ram_total_bytes + out->mem.mmap_total_bytes;
+    pthread_mutex_unlock(&rc->mu);
+}
+
+static int rich_mock_reset(void *ctx) {
+    rich_mock_ctx *rc = (rich_mock_ctx *)ctx;
+    pthread_mutex_lock(&rc->mu);
+    rc->kv_pos = 0;
+    rc->undo_depth = 0;
+    rc->reset_calls++;
+    pthread_mutex_unlock(&rc->mu);
+    return 0;
+}
+
+static int rich_mock_undo(void *ctx, int *new_pos_out) {
+    rich_mock_ctx *rc = (rich_mock_ctx *)ctx;
+    pthread_mutex_lock(&rc->mu);
+    if (rc->undo_depth <= 0) {
+        pthread_mutex_unlock(&rc->mu);
+        return -1;
+    }
+    rc->undo_depth--;
+    rc->kv_pos = rc->undo_depth * 16;
+    if (new_pos_out) *new_pos_out = rc->kv_pos;
+    pthread_mutex_unlock(&rc->mu);
+    return 0;
+}
+
+static int rich_mock_tokenize(void *ctx, const char *text, size_t len, int add_bos, int32_t **out_ids) {
+    (void)ctx;
+    int cap = (int)len + 4;
+    int32_t *ids = malloc((size_t)cap * sizeof(int32_t));
+    if (!ids) return -1;
+    int n = 0;
+    if (add_bos > 0) ids[n++] = 1;
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && text[i] == ' ') i++;
+        if (i >= len) break;
+        size_t start = i;
+        while (i < len && text[i] != ' ') i++;
+        ids[n++] = 100 + (int32_t)(i - start);
+    }
+    if (n == 0) ids[n++] = 100;
+    *out_ids = ids;
+    return n;
+}
+
+static int rich_mock_detokenize(void *ctx, int32_t id, char *buf, size_t cap) {
+    (void)ctx;
+    return snprintf(buf, cap, "tok_%d", (int)id);
+}
+
+static int rich_json_bool(const json_val *root, const char *key, int def) {
+    if (!root || root->type != json_type_object) return def;
+    const struct json_object_s *o = (const struct json_object_s *)root->payload;
+    for (const struct json_object_element_s *e = o->start; e; e = e->next) {
+        if (e->name && strcmp(e->name->string, key) == 0) {
+            if (e->value->type == json_type_true) return 1;
+            if (e->value->type == json_type_false) return 0;
+        }
+    }
+    return def;
+}
+
+static int rich_write_all(int fd, const char *s) {
+    size_t len = strlen(s), off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, s + off, len - off);
+        if (w <= 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int rich_mock_complete(void *ctx, xellm_server *srv, int fd, const void *json_root,
+                              const xellm_serve_req_meta *meta, int is_chat) {
+    rich_mock_ctx *rc = (rich_mock_ctx *)ctx;
+    const json_val *root = (const json_val *)json_root;
+    int stream = rich_json_bool(root, "stream", 0);
+    int ev = (meta && meta->xellm_events) || rich_json_bool(root, "xellm_events", 0);
+
+    xellm_serve_cfg scfg;
+    xellm_server_snapshot_cfg(srv, &scfg);
+
+    pthread_mutex_lock(&rc->mu);
+    int mode = rc->mode;
+    rc->last_events = ev;
+    snprintf(rc->last_session, sizeof rc->last_session, "%s", meta ? meta->session_id : "");
+    rc->undo_depth++;
+    rc->kv_pos += 16;
+    pthread_mutex_unlock(&rc->mu);
+
+    if (!is_chat) {
+        if (!stream) {
+            const char *body =
+                "{\"id\":\"cmpl-mock\",\"object\":\"text_completion\",\"model\":\"rich-mock\","
+                "\"choices\":[{\"index\":0,\"text\":\"mock completion\",\"finish_reason\":\"stop\"}],"
+                "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n";
+            char hdr[256];
+            snprintf(hdr, sizeof hdr,
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                     strlen(body));
+            rich_write_all(fd, hdr);
+            rich_write_all(fd, body);
+            return 0;
+        }
+        rich_write_all(fd,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n"
+            "data: {\"id\":\"cmpl-mock\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"mock \",\"finish_reason\":null}]}\n\n"
+            "data: {\"id\":\"cmpl-mock\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"stream\",\"finish_reason\":null}]}\n\n"
+            "data: {\"id\":\"cmpl-mock\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n");
+        return 0;
+    }
+
+    rich_write_all(fd,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n");
+
+    if (ev) {
+        xellm_serve_send_progress_warmup(fd, 4096, 8192);
+        xellm_serve_send_progress_vis(fd, 0, 1450, 590, 512, 224, 16, 7, 112, 12, 24, 180);
+        xellm_serve_pp_img_info ii = {
+            .index = 0, .grid_w = 16, .grid_h = 7, .tiles_done = 96, .tiles_total = 112
+        };
+        xellm_serve_send_progress_pp(fd, "prompt", 128, 512, 410.2, &ii);
+    }
+
+    if (mode == RICH_MODE_NORMAL) {
+        const char *toks[3] = { "alpha", "beta", "gamma" };
+        const char *specs[3] = { "ngram", "mtp", "dspark" };
+        for (int i = 0; i < 3; i++) {
+            char line[256];
+            if (scfg.display_spec) {
+                snprintf(line, sizeof line,
+                         "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\","
+                         "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"xellm_spec\":\"%s\",\"finish_reason\":null}]}\n\n",
+                         toks[i], specs[i]);
+            } else {
+                snprintf(line, sizeof line,
+                         "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\","
+                         "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
+                         toks[i]);
+            }
+            rich_write_all(fd, line);
+        }
+        rich_write_all(fd,
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\","
+            "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+        if (ev) {
+            xellm_serve_turn_stats st = {
+                .pp_tok = 512, .pp_tps = 410.2, .tg_tok = 3, .tg_tps = 45.0,
+                .ngram_acc = 1, .ngram_att = 2, .mtp_acc = 1, .mtp_att = 2,
+                .dspark_acc = 1, .dspark_att = 2, .ctx_used = 515, .ctx_max = 4096
+            };
+            xellm_serve_send_stats(fd, &st);
+        }
+        rich_write_all(fd, "data: [DONE]\n\n");
+        return 0;
+    }
+
+    if (mode == RICH_MODE_WAIT_CANCEL) {
+        rich_write_all(fd,
+            "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"},\"finish_reason\":null}]}\n\n");
+        pthread_mutex_lock(&rc->mu);
+        rc->started = 1;
+        pthread_cond_broadcast(&rc->cv);
+        pthread_mutex_unlock(&rc->mu);
+
+        for (int i = 0; i < 200; i++) {
+            if (xellm_server_is_cancelled(srv)) break;
+            usleep(10000);
+        }
+        const char *fin = xellm_server_is_cancelled(srv)
+            ? "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"cancelled\"}]}\n\n"
+            : "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        rich_write_all(fd, fin);
+        rich_write_all(fd, "data: [DONE]\n\n");
+        return 0;
+    }
+
+    /* RICH_MODE_WAIT_STEER */
+    rich_write_all(fd,
+        "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"before\"},\"finish_reason\":null}]}\n\n");
+    pthread_mutex_lock(&rc->mu);
+    rc->started = 1;
+    pthread_cond_broadcast(&rc->cv);
+    pthread_mutex_unlock(&rc->mu);
+
+    char *steered = NULL;
+    for (int i = 0; i < 200; i++) {
+        steered = xellm_server_pop_steer(srv);
+        if (steered) break;
+        if (xellm_server_is_cancelled(srv)) break;
+        usleep(10000);
+    }
+    if (steered) {
+        pthread_mutex_lock(&rc->mu);
+        snprintf(rc->last_steer, sizeof rc->last_steer, "%s", steered);
+        pthread_mutex_unlock(&rc->mu);
+        if (ev) {
+            xellm_serve_send_progress_pp(fd, "steer", 6, 6, 320.5, NULL);
+            xellm_serve_send_steered(fd, steered, 6);
+        }
+        free(steered);
+    }
+    rich_write_all(fd,
+        "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"after-steer\"},\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+    if (ev) {
+        xellm_serve_turn_stats st = {
+            .pp_tok = 518, .pp_tps = 390.0, .tg_tok = 2, .tg_tps = 30.0,
+            .ctx_used = 520, .ctx_max = 4096
+        };
+        xellm_serve_send_stats(fd, &st);
+    }
+    rich_write_all(fd, "data: [DONE]\n\n");
+    return 0;
+}
+
+typedef struct {
+    int         use_unix;
+    int         port;
+    const char *sock_path;
+    const char *req;
+} rich_cli_arg;
+
+static void *rich_client_thread(void *arg) {
+    rich_cli_arg *a = (rich_cli_arg *)arg;
+    int fd = a->use_unix ? connect_unix(a->sock_path) : connect_tcp(a->port);
+    if (fd < 0) return NULL;
+    char *resp = socket_http_req(fd, a->req);
+    close(fd);
+    return resp;
+}
+
+static char *rich_http_call(int use_unix, int port, const char *sock_path, const char *req) {
+    int fd = use_unix ? connect_unix(sock_path) : connect_tcp(port);
+    CHECK(fd >= 0);
+    if (fd < 0) return NULL;
+    char *resp = socket_http_req(fd, req);
+    close(fd);
+    return resp;
+}
+
 int main(void) {
     mkdir("build", 0777);
     const char *mpath = "build/test-serve-model.gguf";
@@ -1076,6 +1378,272 @@ int main(void) {
         CHECK(strstr(wbuf, "\"phase\":\"pp\",\"reason\":\"steer\",\"done\":8,\"total\":8,\"tok_s\":250.0}\n\n") != NULL);
         CHECK(strstr(wbuf, "event: xellm.steered\ndata: {\"text\":\"be concise\",\"tokens\":5}\n\n") != NULL);
         CHECK(strstr(wbuf, "event: xellm.stats\ndata: {\"pp_tok\":512,\"pp_tps\":410.20,\"tg_tok\":40,\"tg_tps\":28.50,\"ngram_acc\":4,\"ngram_att\":8,\"mtp_acc\":10,\"mtp_att\":16,\"dspark_acc\":2,\"dspark_att\":4,\"ctx_used\":552,\"ctx_max\":4096}\n\n") != NULL);
+    }
+
+    /* 17. Comprehensive mock-backed real-socket E2E suite over BOTH TCP loopback
+     *     and Unix domain socket (--unix-socket), zero GGUF needed */
+    {
+        const char *sock_path = "build/test-serve-rich-e2e.sock";
+        rich_mock_ctx rc;
+        memset(&rc, 0, sizeof rc);
+        pthread_mutex_init(&rc.mu, NULL);
+        pthread_cond_init(&rc.cv, NULL);
+
+        xellm_serve_backend rb = {
+            .get_info   = rich_mock_get_info,
+            .reset      = rich_mock_reset,
+            .undo       = rich_mock_undo,
+            .tokenize   = rich_mock_tokenize,
+            .detokenize = rich_mock_detokenize,
+            .complete   = rich_mock_complete,
+        };
+        xellm_serve_cfg rcfg = cfg;
+        rcfg.host = "127.0.0.1";
+        rcfg.port = 0; /* ephemeral TCP port */
+        rcfg.unix_socket = sock_path;
+        rcfg.model_name = "rich-mock";
+        rcfg.display_spec = 0;
+        rcfg.raw = 0;
+
+        xellm_server *rsrv = xellm_server_new_with_backend(&rb, &rc, 4096, &rcfg);
+        CHECK(rsrv != NULL);
+
+        pthread_t srv_tid;
+        CHECK(pthread_create(&srv_tid, NULL, run_server_thread, rsrv) == 0);
+        int port = xellm_server_wait_ready(rsrv, 2000);
+        CHECK(port > 0);
+        CHECK(xellm_server_bound_port(rsrv) == port);
+
+        /* Run full endpoint matrix over both TCP (t=0) and Unix domain socket (t=1) */
+        for (int t = 0; t < 2; t++) {
+            char req[1024];
+            char *r = NULL;
+
+            /* 17a. GET /health, GET /v1/models, OPTIONS CORS */
+            r = rich_http_call(t, port, sock_path, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"status\":\"ok\"") && strstr(r, "\"model\":\"rich-mock\""));
+            free(r);
+
+            r = rich_http_call(t, port, sock_path, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"id\":\"rich-mock\"") && strstr(r, "\"object\":\"list\""));
+            free(r);
+
+            r = rich_http_call(t, port, sock_path, "OPTIONS /v1/xellm/session HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r && strstr(r, "HTTP/1.1 204 No Content") &&
+                  strstr(r, "PATCH") && strstr(r, "X-Xellm-Events") && strstr(r, "X-Xellm-Session"));
+            free(r);
+
+            /* 17b. POST /v1/responses/input_tokens and POST /tokenize */
+            const char *inptok_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hello world from mock\"}]}";
+            snprintf(req, sizeof req,
+                     "POST /v1/responses/input_tokens HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(inptok_body), inptok_body);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"object\":\"response.input_tokens\"") && strstr(r, "\"input_tokens\":"));
+            free(r);
+
+            const char *tok_body = "{\"content\":\"hello world mock\",\"with_pieces\":true}";
+            snprintf(req, sizeof req,
+                     "POST /tokenize HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(tok_body), tok_body);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"tokens\":[") &&
+                  strstr(r, "\"count\":3") && strstr(r, "\"pieces\":[\"tok_") && strstr(r, "\"max_model_len\":4096"));
+            free(r);
+
+            /* 17c. POST /v1/completions (non-streaming + streaming) */
+            const char *cmpl_ns = "{\"prompt\":\"Hi\",\"max_tokens\":2,\"stream\":false}";
+            snprintf(req, sizeof req,
+                     "POST /v1/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(cmpl_ns), cmpl_ns);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"object\":\"text_completion\"") && strstr(r, "\"mock completion\""));
+            free(r);
+
+            const char *cmpl_st = "{\"prompt\":\"Hi\",\"max_tokens\":2,\"stream\":true}";
+            snprintf(req, sizeof req,
+                     "POST /v1/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(cmpl_st), cmpl_st);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "Content-Type: text/event-stream") &&
+                  strstr(r, "\"mock \"") && strstr(r, "\"stream\"") && strstr(r, "data: [DONE]\n\n"));
+            free(r);
+
+            /* 17d. POST /v1/chat/completions standard SSE (zero xellm.* leak) */
+            const char *chat_std = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true}";
+            snprintf(req, sizeof req,
+                     "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(chat_std), chat_std);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"alpha\"") &&
+                  strstr(r, "event: xellm.") == NULL && strstr(r, "xellm_spec") == NULL && strstr(r, "data: [DONE]\n\n"));
+            free(r);
+
+            /* 17e. GET / POST / PATCH /v1/xellm/session (full memory breakdown, backend, flags, sampling) */
+            r = rich_http_call(t, port, sock_path, "GET /v1/xellm/session HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") &&
+                  strstr(r, "\"kernel\":\"vnni+xmx-f16a\"") && strstr(r, "\"threads\":8") && strstr(r, "\"gpu\":true") &&
+                  strstr(r, "\"ram_trunk_bytes\":1048576") && strstr(r, "\"ram_head_bytes\":262144") &&
+                  strstr(r, "\"ram_moe_bytes\":524288") && strstr(r, "\"ram_mtp_bytes\":131072") &&
+                  strstr(r, "\"mmap_embd_bytes\":393216") && strstr(r, "\"mmap_ple_bytes\":65536") &&
+                  strstr(r, "\"mmap_moe_bytes\":2097152") && strstr(r, "\"moe_n_expert\":128") && strstr(r, "\"moe_n_active\":8"));
+            free(r);
+
+            const char *post_sess = t == 0 ? "{\"session_id\":\"tcp-sess\"}" : "{\"session_id\":\"unix-sess\"}";
+            snprintf(req, sizeof req,
+                     "POST /v1/xellm/session HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(post_sess), post_sess);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, t == 0 ? "\"session_id\":\"tcp-sess\"" : "\"session_id\":\"unix-sess\""));
+            free(r);
+
+            const char *patch_all =
+                "{\"spec\":true,\"ngram\":true,\"mtp\":true,\"dspark\":true,"
+                "\"think\":true,\"reasoning_budget\":512,\"raw\":true,\"display_spec\":true,"
+                "\"temperature\":0.6,\"top_k\":40,\"top_p\":0.9,\"min_p\":0.05,"
+                "\"repeat_penalty\":1.1,\"repeat_last_n\":32,\"seed\":42,\"max_tokens\":128}";
+            snprintf(req, sizeof req,
+                     "PATCH /v1/xellm/session HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(patch_all), patch_all);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") &&
+                  strstr(r, "\"spec\":true") && strstr(r, "\"ngram\":true") &&
+                  strstr(r, "\"mtp\":true") && strstr(r, "\"dspark\":true") &&
+                  strstr(r, "\"think\":true") && strstr(r, "\"reasoning_budget\":512") &&
+                  strstr(r, "\"raw\":true") && strstr(r, "\"display_spec\":true") &&
+                  strstr(r, "\"temperature\":0.6") && strstr(r, "\"top_k\":40") &&
+                  strstr(r, "\"top_p\":0.9") && strstr(r, "\"min_p\":0.05") &&
+                  strstr(r, "\"repeat_penalty\":1.1") && strstr(r, "\"repeat_last_n\":32") &&
+                  strstr(r, "\"seed\":42") && strstr(r, "\"max_tokens\":128"));
+            free(r);
+
+            /* 17f. POST /v1/chat/completions with X-Xellm-Events: 1 (full event lifecycle + display_spec) */
+            snprintf(req, sizeof req,
+                     "POST /v1/chat/completions HTTP/1.1\r\n"
+                     "X-Xellm-Events: 1\r\n"
+                     "X-Xellm-Session: %s\r\n"
+                     "Content-Type: application/json\r\n"
+                     "Content-Length: %zu\r\n\r\n%s",
+                     t == 0 ? "tcp-sess" : "unix-sess", strlen(chat_std), chat_std);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") &&
+                  strstr(r, "event: xellm.progress\ndata: {\"phase\":\"warmup\",\"done_mb\":4096,\"total_mb\":8192}\n\n") &&
+                  strstr(r, "\"phase\":\"vis\",\"image_index\":0,\"orig_w\":1450,\"orig_h\":590,\"scaled_w\":512,\"scaled_h\":224,\"grid_w\":16,\"grid_h\":7,\"tokens\":112,\"layer\":12,\"layers\":24,\"elapsed_ms\":180") &&
+                  strstr(r, "\"phase\":\"pp\",\"reason\":\"prompt\",\"done\":128,\"total\":512,\"tok_s\":410.2,\"image\":{\"index\":0,\"grid_w\":16,\"grid_h\":7,\"tiles_done\":96,\"tiles_total\":112}") &&
+                  strstr(r, "\"xellm_spec\":\"ngram\"") &&
+                  strstr(r, "\"xellm_spec\":\"mtp\"") &&
+                  strstr(r, "\"xellm_spec\":\"dspark\"") &&
+                  strstr(r, "event: xellm.stats\n") &&
+                  strstr(r, "data: [DONE]\n\n"));
+            free(r);
+
+            /* Also verify JSON "xellm_events": true opt-in without header */
+            const char *chat_ev_json = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true,\"xellm_events\":true}";
+            snprintf(req, sizeof req,
+                     "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(chat_ev_json), chat_ev_json);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "event: xellm.progress\n") && strstr(r, "event: xellm.stats\n") && strstr(r, "data: [DONE]\n\n"));
+            free(r);
+
+            /* 17g. POST /v1/xellm/session/undo and POST /v1/xellm/session/reset */
+            r = rich_http_call(t, port, sock_path, "POST /v1/xellm/session/undo HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"status\":\"ok\"") && strstr(r, "\"undo_depth\":"));
+            free(r);
+
+            r = rich_http_call(t, port, sock_path, "POST /v1/xellm/session/reset HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"pos\":0"));
+            free(r);
+
+            /* Reset display_spec off before next transport iteration */
+            const char *patch_off = "{\"display_spec\":false,\"raw\":false}";
+            snprintf(req, sizeof req,
+                     "PATCH /v1/xellm/session HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(patch_off), patch_off);
+            r = rich_http_call(t, port, sock_path, req);
+            CHECK(r && strstr(r, "\"display_spec\":false"));
+            free(r);
+
+            /* 17h. Concurrent mid-stream POST /v1/xellm/cancel */
+            pthread_mutex_lock(&rc.mu);
+            rc.mode = RICH_MODE_WAIT_CANCEL;
+            rc.started = 0;
+            pthread_mutex_unlock(&rc.mu);
+
+            snprintf(req, sizeof req,
+                     "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(chat_std), chat_std);
+            rich_cli_arg ca = { .use_unix = t, .port = port, .sock_path = sock_path, .req = req };
+            pthread_t ctid;
+            CHECK(pthread_create(&ctid, NULL, rich_client_thread, &ca) == 0);
+
+            pthread_mutex_lock(&rc.mu);
+            while (!rc.started) pthread_cond_wait(&rc.cv, &rc.mu);
+            pthread_mutex_unlock(&rc.mu);
+
+            /* Cancel from the opposite transport to prove cross-transport control works */
+            r = rich_http_call(1 - t, port, sock_path, "POST /v1/xellm/cancel HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            CHECK(r && strstr(r, "HTTP/1.1 200 OK") && strstr(r, "\"cancelled\":true") && strstr(r, "\"was_busy\":true"));
+            free(r);
+
+            void *cres = NULL;
+            pthread_join(ctid, &cres);
+            char *cresp = (char *)cres;
+            CHECK(cresp && strstr(cresp, "\"start\"") &&
+                  strstr(cresp, "\"finish_reason\":\"cancelled\"") && strstr(cresp, "data: [DONE]\n\n"));
+            free(cresp);
+
+            /* 17i. Concurrent mid-stream POST /v1/xellm/steer with X-Xellm-Events: 1 */
+            pthread_mutex_lock(&rc.mu);
+            rc.mode = RICH_MODE_WAIT_STEER;
+            rc.started = 0;
+            rc.last_steer[0] = '\0';
+            pthread_mutex_unlock(&rc.mu);
+
+            snprintf(req, sizeof req,
+                     "POST /v1/chat/completions HTTP/1.1\r\n"
+                     "X-Xellm-Events: 1\r\n"
+                     "Content-Type: application/json\r\n"
+                     "Content-Length: %zu\r\n\r\n%s",
+                     strlen(chat_std), chat_std);
+            rich_cli_arg sa = { .use_unix = t, .port = port, .sock_path = sock_path, .req = req };
+            pthread_t stid;
+            CHECK(pthread_create(&stid, NULL, rich_client_thread, &sa) == 0);
+
+            pthread_mutex_lock(&rc.mu);
+            while (!rc.started) pthread_cond_wait(&rc.cv, &rc.mu);
+            pthread_mutex_unlock(&rc.mu);
+
+            const char *steer_json = "{\"text\":\"pivot to summary\"}";
+            char sreq[256];
+            snprintf(sreq, sizeof sreq,
+                     "POST /v1/xellm/steer HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(steer_json), steer_json);
+            r = rich_http_call(1 - t, port, sock_path, sreq);
+            CHECK(r && strstr(r, "HTTP/1.1 202 Accepted") && strstr(r, "\"queued\":1"));
+            free(r);
+
+            void *sres = NULL;
+            pthread_join(stid, &sres);
+            char *sresp = (char *)sres;
+            CHECK(sresp && strstr(sresp, "\"before\"") &&
+                  strstr(sresp, "event: xellm.progress\ndata: {\"phase\":\"pp\",\"reason\":\"steer\",\"done\":6,\"total\":6,\"tok_s\":320.5}\n\n") &&
+                  strstr(sresp, "event: xellm.steered\ndata: {\"text\":\"pivot to summary\",\"tokens\":6}\n\n") &&
+                  strstr(sresp, "\"after-steer\"") &&
+                  strstr(sresp, "event: xellm.stats\n") &&
+                  strstr(sresp, "data: [DONE]\n\n"));
+            free(sresp);
+
+            pthread_mutex_lock(&rc.mu);
+            rc.mode = RICH_MODE_NORMAL;
+            pthread_mutex_unlock(&rc.mu);
+        }
+
+        xellm_server_request_stop(rsrv);
+        pthread_join(srv_tid, NULL);
+        xellm_server_free(rsrv);
+        pthread_cond_destroy(&rc.cv);
+        pthread_mutex_destroy(&rc.mu);
     }
 
     xellm_server_free(srv);

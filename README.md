@@ -229,7 +229,7 @@ Benchmarks run sequentially with warm page caches via [`tools/bench_compare.py`]
 xellm serve <model> --port 8080
 ```
 
-Exposes OpenAI-compatible `/v1/models`, `/v1/completions`, and `/v1/chat/completions` with streaming, reasoning output, vision inputs, and prefix caching.
+Exposes OpenAI-compatible `/v1/models`, `/v1/completions`, and `/v1/chat/completions` with streaming, reasoning output, vision inputs, and prefix caching. Also supports `--unix-socket` and opt-in `X-Xellm-Events` / `/v1/xellm/*` session, telemetry, and mid-turn steering extensions (see [docs/CLI.md](docs/CLI.md#server-options--extensions)).
 
 ### Memory and caching
 
