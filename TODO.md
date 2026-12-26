@@ -15,4 +15,4 @@
 - [ ] Port the AVX2 4×8 register transpose + prefetch (`nvfp4_transpose_8rows`) from `dot8/16_nvfp4` to `gemm8_nvfp4` / `gemm16_nvfp4` (`src/core/quant_gemm.c`) so CPU `B=4` DSpark verification on `NVFP4` recovers past `10.8+ tok/s`.
 
 ## Local Search & Grounding
-- [ ] Explore a ~5 GB lossless, highly compressed, curated web snapshot (e.g., indexed offline corpus) for fast local search grounding without network access.
+- [ ] Explore a ~5 GB lossless, compressed exact-search web snapshot (curated Stack Exchange + Wikipedia + arXiv + FineWeb-Edu) for fast offline search grounding — e.g., an infini-gram–style `O(m)` backward-search self-index using an FM-Index / run-length BWT (`r`-index) over Re-Pair/BPE phrase IDs (~0.15–0.4× raw text, fitting ~15–30+ GB of clean text into ~5 GB).
