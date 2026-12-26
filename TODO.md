@@ -14,6 +14,7 @@
 - [ ] Evaluate FP32 post-scaling of `d` in `ngen` `Q4_0`/`Q4_1` kernels to tighten logits parity toward `0/128` argmax mismatches across all models.
 - [ ] Port the AVX2 4×8 register transpose + prefetch (`nvfp4_transpose_8rows`) from `dot8/16_nvfp4` to `gemm8_nvfp4` / `gemm16_nvfp4` (`src/core/quant_gemm.c`) so CPU `B=4` DSpark verification on `NVFP4` recovers past `10.8+ tok/s`.
 - [ ] Explore RAM-constrained MoE optimizations (e.g., bounded auto-sized expert LRU cache + async SSD expert and per-layer-embedding prefetching) so large MoE models (`Qwen4-35B-A3B`, `Inkling-2 Mini`) run gracefully on 8–16 GB laptops without thrashing the OS page cache.
+- [ ] Implement weight warmup & page-cache/swap eviction detection ([`docs/plan/MEM_WATCH_PLAN.md`](docs/plan/MEM_WATCH_PLAN.md)): optionally pre-warm `mmap`-ped shards on load, detect when file-backed weights are evicted or anonymous slabs are swapped out, show a dim notice in chat, and re-warm before `pp`/`tg` resumes.
 
 ## Coding Agent & Harness
 - [ ] Decide whether to port the terminal coding agent/TUI to Go (`bubbletea` + `lipgloss`) instead of maintaining the current fragile C TUI long-term.
