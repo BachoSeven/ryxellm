@@ -108,7 +108,7 @@ Public, ungated models need no login. Set `HF_TOKEN` for restricted repositories
 
 Chat shows a RAM vs. disk-mmap weight breakdown on load, streams Markdown, supports collapsible reasoning (`Ctrl+O` cycles compact/standard/full views), and reuses prompt prefixes across sessions. Use `/help` to see the commands available for your model, `/undo` to retry a turn, and `/quit` to leave.
 
-https://github.com/user-attachments/assets/ee6b785a-3461-40c0-a878-1a05be04a287
+https://github.com/user-attachments/assets/9b16f610-57aa-4c9e-9d33-543187378d90
 
 <p align="center"><em>Procedurally rendered from a real <code>1.0×</code> PTY session (<code>tools/record_tui.py</code> + <code>tools/render_cast.py</code>) for reproducibility, backed by real <code>Qwen4-35B-A3B</code> (<code>UD-IQ4_XS</code>) with vision, <code>--spec</code> (MTP + n-gram), and workspace tools.</em></p>
 
