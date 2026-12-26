@@ -492,7 +492,20 @@ static int build_gemma4_prompt(const char *sys_prompt, const json_val *tools, co
     return 0;
 }
 
-static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, const json_val *messages, int think,
+static const char *req_reasoning_effort(const json_val *root) {
+    if (!root) return NULL;
+    const char *eff = j_str(j_get(root, "reasoning_effort"), NULL);
+    if (eff && *eff) return eff;
+    const json_val *r = j_get(root, "reasoning");
+    if (r && r->type == json_type_object) {
+        eff = j_str(j_get(r, "effort"), NULL);
+        if (eff && *eff) return eff;
+    }
+    return NULL;
+}
+
+static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, const json_val *messages,
+                                 const char *effort_val,
                                  sbuf *prompt_out, size_t *prefix_chars_out, serve_images *imgs,
                                  int *gen_in_think_out) {
     int n_msgs = j_arr_len(messages);
@@ -555,7 +568,7 @@ static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, 
 
         if (!effort_emitted && strcmp(role, "system") != 0) {
             sbuf_printf(prompt_out, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>",
-                        think ? "0.9" : "0");
+                        (effort_val && *effort_val) ? effort_val : "0");
             effort_emitted = 1;
         }
 
@@ -651,7 +664,7 @@ static int build_inkling2_prompt(const char *sys_prompt, const json_val *tools, 
     }
     if (!effort_emitted) {
         sbuf_printf(prompt_out, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>",
-                    think ? "0.9" : "0");
+                    (effort_val && *effort_val) ? effort_val : "0");
     }
     sbuf_puts(prompt_out, "<|message_model|>");
     return 0;
@@ -664,12 +677,16 @@ int build_chatml_prompt_ex(const char *sys_prompt, xellm_chat_style style, const
     if (n_msgs == 0) return -1;
     if (prefix_chars_out) *prefix_chars_out = 0;
 
+    xellm_think_cfg tcfg;
+    xellm_think_init(&tcfg, style, think, req_reasoning_effort(root), -1);
+    think = tcfg.enabled;
+
     const json_val *tools = root ? j_get(root, "tools") : NULL;
     if (style == XELLM_CHAT_GEMMA4) {
         return build_gemma4_prompt(sys_prompt, tools, messages, think, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
     }
     if (style == XELLM_CHAT_INKLING2) {
-        return build_inkling2_prompt(sys_prompt, tools, messages, think, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
+        return build_inkling2_prompt(sys_prompt, tools, messages, tcfg.effort_val, prompt_out, prefix_chars_out, imgs, gen_in_think_out);
     }
     if (gen_in_think_out) *gen_in_think_out = think ? 1 : 0;
 
@@ -683,13 +700,8 @@ int build_chatml_prompt_ex(const char *sys_prompt, xellm_chat_style style, const
     }
 
     if (style == XELLM_CHAT_QWEN4) {
-        const char *req_eff = root ? j_str(j_get(root, "reasoning_effort"), NULL) : NULL;
-        xellm_think_cfg q4_tcfg;
-        xellm_think_init(&q4_tcfg, XELLM_CHAT_QWEN4, think, req_eff, -1);
-        think = q4_tcfg.enabled;
-        if (gen_in_think_out) *gen_in_think_out = think ? 1 : 0;
         sbuf_puts(prompt_out, "<|im_start|>system\n");
-        sbuf_puts(prompt_out, xellm_qwen4_effort_marker(q4_tcfg.effort_val));
+        sbuf_puts(prompt_out, xellm_qwen4_effort_marker(tcfg.effort_val));
         if (has_req_tools) {
             sbuf_puts(prompt_out, "\n\n");
             append_tools_schema(prompt_out, tools, style);

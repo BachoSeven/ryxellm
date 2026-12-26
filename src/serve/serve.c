@@ -354,6 +354,17 @@ static void parse_sampling_params(const xellm_serve_cfg *cfg, const json_val *ro
     const json_val *th_v = j_get(root, "think");
     if (!th_v) th_v = j_get(root, "enable_thinking");
     if (th_v) think = j_bool(th_v, think);
+    const char *req_eff = j_str(j_get(root, "reasoning_effort"), NULL);
+    if (!req_eff || !*req_eff) {
+        const json_val *rv = j_get(root, "reasoning");
+        if (rv && rv->type == json_type_object) req_eff = j_str(j_get(rv, "effort"), NULL);
+    }
+    if (req_eff && *req_eff) {
+        if (!strcasecmp(req_eff, "off") || !strcasecmp(req_eff, "none") || !strcmp(req_eff, "0") || !strcmp(req_eff, "0%"))
+            think = 0;
+        else
+            think = 1;
+    }
     *think_out = think;
 
     *stream_out = j_bool(j_get(root, "stream"), 0);
