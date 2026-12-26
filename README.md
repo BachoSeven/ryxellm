@@ -147,6 +147,112 @@ uv run tools/refine_ocr_layout.py page.png page.md --method layout --output-dir 
 
 Start `xellm chat <model> --tools read,memtree` to let the model checkpoint a conversation, revisit an earlier turn and explore another branch. Use `/tree` to inspect the branches. Ordinary chat already supports `/undo` without enabling these tools.
 
+<details>
+<summary><strong>CLI options reference (<code>xellm chat</code>)</strong></summary>
+
+Boolean flags support paired `--flag` / `--no-flag` (and `--flag=true|false`) forms. Run `xellm <command> --help` for subcommand-specific flags (`run`, `serve`, `ocr`, `download`, `bench`).
+
+#### Vision & images
+
+Passing `--image` or `--with-vision` automatically resolves the matching vision projector (`mmproj`) from the model's directory or Hugging Face repo (overridable with `--mmproj` or `--hf-mmproj`). Before encoding, `--image-max-size` scales larger images down to fit inside an `N×N` bounding box while preserving aspect ratio (never upscaling): the default is `512` in `chat`/`run`/`serve` to keep vision token count and encode latency low, and `2048` in `ocr` to preserve fine text; pass `none` or `0` to disable resizing.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--with-vision` | off | Download/include the matching vision projector from Hub |
+| `--mmproj FILE` | auto | Local vision encoder GGUF (auto-detected next to model if omitted) |
+| `--image FILE` | — | Attach an image file at startup (repeatable in `chat`/`run`) |
+| `--image-max-size N\|none` | `512` (`2048` in `ocr`) | Resize images to fit `N×N` preserving aspect ratio (`none`/`0` disables) |
+
+#### Chat, tools & reasoning
+
+`--tools` accepts a comma-separated list of `read`, `write` (staged edits reviewed via `/diff`, `/approve`, `/discard`), and `memtree` (branching checkpoints via `/tree`). `--display` sets the initial verbosity (also cycled live with `Ctrl+O`). `--think` is a unified shorthand that accepts `off`, `on`/`unlimited`, an effort level (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `0%`–`100%`), or a token budget (e.g. `512`, `2k`).
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-s`, `--system TEXT` | — | Prepend a custom system prompt |
+| `--tools MODES` | off | Enable workspace tools: `read`, `write`, `memtree` (comma-separated) |
+| `--memtree-mode MODE` | `normal` | Memory tree policy: `normal`, `task`, `compact`, `explore` |
+| `--memtree-max-ctx N\|Nk\|off` | `off` | Force rewind compaction once context reaches `N` tokens |
+| `--display MODE` | `standard` | Tool/thinking display density: `compact`, `standard`, `full` |
+| `--think [VAL]` / `--no-think` | model default | Toggle reasoning or set effort / token budget |
+| `--reasoning-effort LEVEL` | model default | Set reasoning effort (`off\|minimal\|low\|medium\|high\|xhigh\|max\|0%..100%`) |
+| `--reasoning-budget N` | `-1` | Max thinking tokens per reasoning block (`-1` = unlimited, `0` = off) |
+| `--raw` | off | Stream raw model tokens without Markdown rendering or `<think>` extraction |
+
+#### Speculative decoding
+
+`--spec` is a convenience umbrella that implies `--ngram`, `--mtp`, and `--dspark` together and enables automatic companion-drafter discovery (local `mtp-*.gguf` / `dspark-*.gguf` or matching Hub extras). At runtime, n-gram prompt lookup tries first, followed by DSpark, then MTP. Passing `--mtp-path` or `--dspark-path` automatically enables `--mtp` or `--dspark`, respectively; `--no-spec` disables all three.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--spec` | off | Enable all available speculative methods (`--ngram` + `--mtp` + `--dspark`) |
+| `--ngram` | off | Prompt-lookup n-gram drafting from token history (works on any model) |
+| `--ngram-n INT` | `max(4, 2×K)` | N-gram match length (`K` = active drafter limit) |
+| `--ngram-draft INT` | `max(4, ⌊1.5×K⌋)` | Max n-gram draft tokens per step (capped at 15) |
+| `--mtp` | off | Enable Multi-Token Prediction (embedded NextN or companion `mtp-*.gguf`) |
+| `--mtp-path FILE` | auto | Explicit companion MTP GGUF (implies `--mtp`) |
+| `--mtp-draft INT` | `0` (model default) | Max MTP draft tokens per step |
+| `--mtp-p-min FLOAT` | `-1` (auto) | Minimum top-1 probability to continue MTP drafting |
+| `--dspark` | off | Enable DSpark DFlash drafting (auto-discovers `dspark-*.gguf`) |
+| `--dspark-path FILE` | auto | Explicit companion DSpark GGUF (implies `--dspark`) |
+| `--dspark-draft INT` | `0` (model default) | Max DSpark draft tokens per step |
+| `--display-spec` | off | Highlight accepted speculative tokens in terminal output |
+
+#### Sampling
+
+Sampling options default to `inherit`, which uses the model's GGUF metadata / recommended presets. Pass `off` to disable an individual cutoff (`--temp off` or `--temp 0` selects deterministic greedy argmax).
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--temp inherit\|off\|FLOAT` | `inherit` | Sampling temperature (`off`/`0` = greedy argmax) |
+| `--top-k inherit\|off\|INT` | `inherit` | Top-K cutoff (`off`/`0` = disabled) |
+| `--top-p inherit\|off\|FLOAT` | `inherit` | Nucleus Top-P cumulative probability (`off`/`1.0` = disabled) |
+| `--min-p inherit\|off\|FLOAT` | `inherit` | Min-P probability threshold (`off`/`0.0` = disabled) |
+| `--repeat-penalty inherit\|off\|FLOAT` | `inherit` | Repetition penalty (`off`/`1.0` = disabled) |
+| `--repeat-last-n inherit\|off\|INT` | `inherit` | Window of recent tokens to penalize (`off`/`0` = disabled) |
+| `--seed UINT64` | `1` | RNG seed for stochastic sampling |
+
+#### Engine, GPU & KV cache
+
+By default, xellm pins worker threads to the CPU's fast cores (`-t 0 --pin`) for token generation and dispatches prompt-processing batches of at least `--gpu-min-n` tokens to the Intel Arc GPU (`--gpu --act-f16`). MoE models automatically choose whether to pre-repack expert weights into RAM/USM (`--repack-exps auto`). Attention KV defaults to FP16 (`--kv-f16`) with persistent on-disk prefix caching enabled in `chat`/`serve`; switch to `--kv-tq4` for 4-bit TurboQuant compression (~3.9× smaller KV).
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--ctx inherit\|TOKENS` | `inherit` | Maximum context length |
+| `-t THREADS` | `0` (auto) | CPU worker threads (`0` = auto fast cores) |
+| `--batch TOKENS` | `0` (auto) | Prefill micro-batch chunk size (alias: `--chunk-size`) |
+| `--pin` | on | Pin worker threads to logical CPUs |
+| `--cpu-list LIST` | auto | Pin workers to explicit CPU IDs/ranges (e.g. `0-5,6,10`) |
+| `--gpu` | on | Intel Level Zero XMX GPU acceleration for prompt processing & vision |
+| `--gpu-min-n N` | `4` | Minimum batch size for automatic GPU dispatch (`CLI > XELLM_GPU_MIN_N > 4`) |
+| `--gpu-head` | off | Experimental GPU output projection head |
+| `--gpu-tg` | off | Experimental GPU `n=1` MoE GEMV offload |
+| `--repack-exps [auto\|off\|core\|all]` | `auto` | Pre-repack MoE expert weights into RAM/USM |
+| `--kv-f16` | on | Store attention KV cache in FP16 |
+| `--kv-tq4` | off | Store attention KV cache in 4-bit TurboQuant (FWHT + Lloyd-Max) |
+| `--kv-cache` | on (`chat`/`serve`) | Persistent on-disk prefix-trie KV cache (`off` by default in `run`) |
+| `--kv-cache-dir PATH` | `$XDG_CACHE_HOME/xellm/kv` | Directory for persistent prefix cache |
+| `--kv-cache-max SIZE` | `1G` (persisted) | Disk budget per cache directory (`0` disables caching for this run) |
+| `--fp16` | off | Use unquantized float CPU activations instead of Q8 |
+| `--act-f16` | on | GPU XMX FP16 activations with on-the-fly weight dequant |
+| `--act-q8` | off | GPU XMX INT8 (`Q8_0`) DPAS activations |
+| `--act-f32` | off | GPU XMX split-FP16 F32 activations |
+
+#### Hugging Face Hub & offline mode
+
+Positional `OWNER/REPO[:QUANT]` arguments resolve against Hugging Face when no matching local path exists; `--hf-model` (`--hf`) forces Hub lookup. `--hf-draft` and `--hf-mmproj` override the companion repos otherwise inferred by `--spec`, `--mtp`, `--dspark`, `--image`, or `--with-vision`.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--hf-model`, `--hf REPO[:QUANT]` | — | Force Hub repo lookup and optional quantization variant |
+| `--hf-draft REPO[:QUANT]` | auto | Override Hub repo for MTP or DSpark drafter |
+| `--hf-mmproj REPO[:QUANT]` | auto | Override Hub repo for vision projector |
+| `--hf-file PATH` | auto | Exact GGUF filename inside the Hub repository |
+| `--revision REV` | `main` | Hub branch, tag, or commit |
+| `--offline` | off | Use cached Hugging Face files only (no network access) |
+
+</details>
+
 ## Benchmarks
 
 Measured on an Intel Core Ultra 7 255H laptop with Arc 140T integrated graphics (`xellm` TG at `33f4b57`, `xellm` PP from the latest `ngen`/`q4-pp` sweep, vs `llama.cpp` `15dd330d` Vulkan and SYCL). **Standard** decodes one token per step. **With speculation** uses multi-token prediction (MTP) or a DSpark drafter to propose several tokens at once. Each speed links to its recorded CSV.
