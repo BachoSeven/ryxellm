@@ -788,6 +788,7 @@ void xellm_serve_stream_tool_call_progress(xellm_server *srv, int fd, const char
 
                     st->param_count++;
                     st->in_param = 1;
+                    st->param_lead_done = 0;
                     st->param_val_sent = 0;
                     st->scan_off = (size_t)(kgt + 1 - body);
                 }
@@ -809,6 +810,25 @@ void xellm_serve_stream_tool_call_progress(xellm_server *srv, int fd, const char
                         term = next_p;
                         if (!term || (fn_c && fn_c < term)) term = fn_c;
                         if (!term || (tc_c && tc_c < term)) term = tc_c;
+                    }
+
+                    /* Strip single structural leading \n (or \r\n) after <parameter=...> */
+                    if (!st->param_lead_done) {
+                        if (rem == 0) break;
+                        if (vstart[0] == '\r') {
+                            if (rem == 1 && !term) break;
+                            if (rem >= 2 && vstart[1] == '\n') {
+                                st->scan_off += 2;
+                                vstart += 2;
+                                rem -= 2;
+                            }
+                        } else if (vstart[0] == '\n') {
+                            st->scan_off += 1;
+                            vstart += 1;
+                            rem -= 1;
+                        }
+                        st->param_lead_done = 1;
+                        if (term && term < vstart) term = vstart;
                     }
 
                     if (!st->param_type_decided) {
@@ -841,6 +861,11 @@ void xellm_serve_stream_tool_call_progress(xellm_server *srv, int fd, const char
                             }
                         } else {
                             size_t val_total = (size_t)(term - vstart);
+                            /* Strip single structural trailing \n (or \r\n) before </parameter> */
+                            if (val_total > st->param_val_sent && vstart[val_total - 1] == '\n') {
+                                val_total--;
+                                if (val_total > st->param_val_sent && vstart[val_total - 1] == '\r') val_total--;
+                            }
                             if (val_total > st->param_val_sent) {
                                 size_t emit_bytes = val_total - st->param_val_sent;
                                 sbuf chunk_buf;
@@ -874,6 +899,13 @@ void xellm_serve_stream_tool_call_progress(xellm_server *srv, int fd, const char
                         size_t hold2 = prefix_hold_len(vstart, rem, "</", 2);
                         if (hold2 > hold) hold = hold2;
                         size_t safe_len = rem > hold ? rem - hold : 0;
+                        /* Hold back one trailing \r\n / \n in case </parameter> follows immediately */
+                        if (safe_len > 0 && vstart[safe_len - 1] == '\n') {
+                            safe_len--;
+                            if (safe_len > 0 && vstart[safe_len - 1] == '\r') safe_len--;
+                        } else if (safe_len > 0 && vstart[safe_len - 1] == '\r') {
+                            safe_len--;
+                        }
                         if (safe_len > 0) {
                             size_t inc = xellm_utf8_incomplete_tail(vstart, safe_len);
                             safe_len -= inc;

@@ -203,6 +203,7 @@ typedef struct {
     int args_opened;
     int args_closed;
     int in_param;
+    int param_lead_done;
     int param_is_str;
     int param_type_decided;
     int param_count;
