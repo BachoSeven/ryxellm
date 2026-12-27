@@ -1,0 +1,17 @@
+mode,task,tokens,elapsed_s,tg_tps
+Standard,Prose (open-ended),1024,12.504,81.81
+Standard,Code (from scratch),1024,12.604,81.17
+Standard,Code (refactor / edit),1024,12.761,80.17
+Standard,Structured JSON,1024,12.707,80.5
+n-gram,Prose (open-ended),1024,11.746,87.09
+n-gram,Code (from scratch),1024,11.332,90.28
+n-gram,Code (refactor / edit),1024,10.609,96.43
+n-gram,Structured JSON,1024,12.169,84.06
+DSpark,Prose (open-ended),1024,12.754,80.21
+DSpark,Code (from scratch),1024,11.054,92.54
+DSpark,Code (refactor / edit),1024,10.9,93.85
+DSpark,Structured JSON,1024,11.146,91.79
+n-gram + DSpark,Prose (open-ended),1024,12.7,80.55
+n-gram + DSpark,Code (from scratch),1024,10.738,95.27
+n-gram + DSpark,Code (refactor / edit),1024,10.78,94.89
+n-gram + DSpark,Structured JSON,1024,11.731,87.21

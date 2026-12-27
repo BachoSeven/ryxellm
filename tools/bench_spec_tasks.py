@@ -8,7 +8,8 @@
 # ///
 """
 Task-segmented speculative decoding benchmark for xellm:
-compares Standard vs n-gram vs DSpark vs n-gram + DSpark across 1,024-token tasks.
+compares Standard vs n-gram vs DSpark vs n-gram + DSpark across 1,024-token tasks,
+recording per-token traces and plotting smooth round-normalized tok/s over context.
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ import argparse
 import csv
 import json
 import subprocess
-import sys
 import time
 import urllib.request
 from datetime import datetime
@@ -149,6 +149,50 @@ def git_short_rev() -> str:
     ).strip()
 
 
+def distribute_rounds(raw_dts: list[float], burst_thresh_ms: float = 2.0) -> list[float]:
+    """Spread each speculative round's wall time evenly across its accepted burst tokens.
+
+    In SSE streaming, a speculative round accepting k tokens emits 1 token after
+    T_round ms followed by k-1 burst tokens at ~0.05 ms each. Distributing T_round
+    evenly (T_round / k per token) preserves exact total elapsed time and exact
+    per-round throughput while removing artificial burst spikes.
+    """
+    if not raw_dts:
+        return []
+    out = [0.0] * len(raw_dts)
+    i = 0
+    n = len(raw_dts)
+    while i < n:
+        j = i + 1
+        total = raw_dts[i]
+        while j < n and raw_dts[j] < burst_thresh_ms:
+            total += raw_dts[j]
+            j += 1
+        per_tok = total / (j - i)
+        for k in range(i, j):
+            out[k] = per_tok
+        i = j
+    return out
+
+
+def compute_series(raw_dts: list[float], window: int = 64) -> tuple[list[float], list[float], list[float]]:
+    """Return (dt_eff_ms, rolling_tps, avg_tps) for each generated token."""
+    eff = distribute_rounds(raw_dts)
+    rolling: list[float] = []
+    avg: list[float] = []
+    cum_ms = 0.0
+    win_ms = 0.0
+    for idx, dt in enumerate(eff):
+        cum_ms += dt
+        win_ms += dt
+        if idx >= window:
+            win_ms -= eff[idx - window]
+        w_len = min(idx + 1, window)
+        rolling.append((w_len * 1000.0 / win_ms) if win_ms > 0 else 0.0)
+        avg.append(((idx + 1) * 1000.0 / cum_ms) if cum_ms > 0 else 0.0)
+    return eff, rolling, avg
+
+
 def run_mode(
     xellm_bin: str,
     model_spec: str,
@@ -157,7 +201,7 @@ def run_mode(
     max_tokens: int,
     port: int,
     extra_args: list[str],
-) -> list[dict]:
+) -> tuple[list[dict], list[dict]]:
     cmd = [
         xellm_bin,
         "serve",
@@ -171,7 +215,8 @@ def run_mode(
     srv = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
-    rows: list[dict] = []
+    summary_rows: list[dict] = []
+    trace_rows: list[dict] = []
     try:
         for _ in range(120):
             try:
@@ -185,7 +230,6 @@ def run_mode(
         else:
             raise RuntimeError("xellm serve did not become ready in time")
 
-        # Short warm-up request (8 tokens) so GPU kernels/caches are warm
         warm_body = json.dumps({
             "model": "xellm",
             "messages": [{"role": "user", "content": "Say ok."}],
@@ -215,9 +259,10 @@ def run_mode(
                 data=body,
                 headers={"Content-Type": "application/json"},
             )
-            n_tok = 0
+            raw_dts: list[float] = []
+            phases: list[str] = []
+            t_prev = None
             t_first = None
-            t_last = None
             with urllib.request.urlopen(req, timeout=180) as resp:
                 for raw in resp:
                     line = raw.decode("utf-8", "replace").strip()
@@ -231,21 +276,44 @@ def run_mode(
                     now = time.perf_counter()
                     if t_first is None:
                         t_first = now
-                    t_last = now
-                    n_tok += 1
-            elapsed = (t_last - t_first) if (t_first and t_last and t_last > t_first) else 1.0
+                        dt_ms = 0.0
+                    else:
+                        dt_ms = (now - t_prev) * 1000.0
+                    t_prev = now
+                    phase = "think" if delta.get("reasoning_content") else "answer"
+                    raw_dts.append(dt_ms)
+                    phases.append(phase)
+
+            n_tok = len(raw_dts)
+            elapsed = (t_prev - t_first) if (t_first and t_prev and t_prev > t_first) else 1.0
             tg_tps = (n_tok - 1) / elapsed if n_tok > 1 else 0.0
+            # Replace token 0's 0.0 ms with the mean token time so cumulative avg matches tg_tps
+            if n_tok > 1:
+                raw_dts[0] = (elapsed * 1000.0) / (n_tok - 1)
+            eff_dts, rolling_tps, avg_tps = compute_series(raw_dts, window=64)
+
             print(
                 f"[{mode_name:15s}] {task_name:22s}: {tg_tps:6.2f} tok/s ({n_tok} tok in {elapsed:.2f}s)",
                 flush=True,
             )
-            rows.append({
+            summary_rows.append({
                 "mode": mode_name,
                 "task": task_name,
                 "tokens": n_tok,
                 "elapsed_s": round(elapsed, 3),
                 "tg_tps": round(tg_tps, 2),
             })
+            for i in range(n_tok):
+                trace_rows.append({
+                    "mode": mode_name,
+                    "task": task_name,
+                    "gen_tok": i + 1,
+                    "dt_ms": round(raw_dts[i], 3),
+                    "dt_eff_ms": round(eff_dts[i], 3),
+                    "rolling_tps": round(rolling_tps[i], 2),
+                    "avg_tps": round(avg_tps[i], 2),
+                    "phase": phases[i],
+                })
     finally:
         srv.terminate()
         try:
@@ -253,84 +321,156 @@ def run_mode(
         except subprocess.TimeoutExpired:
             srv.kill()
             srv.wait(timeout=5)
-    return rows
+    return summary_rows, trace_rows
 
 
-def render_chart(rows: list[dict], out_png: Path, title: str, subtitle: str) -> None:
-    task_order = [t[0] for t in TASKS]
+def _deoverlap_labels(items: list[dict], min_gap: float) -> list[dict]:
+    """Nudge end-of-line label y-positions apart so close series stay readable."""
+    ordered = sorted(items, key=lambda d: d["y"])
+    placed = [dict(d, y_lbl=d["y"]) for d in ordered]
+    for i in range(1, len(placed)):
+        if placed[i]["y_lbl"] - placed[i - 1]["y_lbl"] < min_gap:
+            placed[i]["y_lbl"] = placed[i - 1]["y_lbl"] + min_gap
+    return placed
+
+
+def render_chart(
+    trace_rows: list[dict],
+    out_png: Path,
+    title: str,
+    subtitle: str,
+    max_tokens: int,
+) -> None:
     mode_order = [m[0] for m in MODES]
+    color_scale = alt.Scale(domain=mode_order, range=[MODE_COLORS[m] for m in mode_order])
 
-    std_by_task = {r["task"]: r["tg_tps"] for r in rows if r["mode"] == "Standard"}
-    plot_rows = []
-    for r in rows:
-        base = std_by_task.get(r["task"], 0.0)
-        ratio = r["tg_tps"] / base if base > 0 else 1.0
-        lbl = f"{r['tg_tps']:.1f}" if r["mode"] == "Standard" else f"{r['tg_tps']:.1f} ({ratio:.2f}×)"
-        plot_rows.append({**r, "label": lbl})
+    # Downsample plotted points every 4 tokens (keeping first and last) for crisp rendering
+    by_task: dict[str, list[dict]] = {t[0]: [] for t in TASKS}
+    for r in trace_rows:
+        by_task[r["task"]].append(r)
 
-    max_tps = max(r["tg_tps"] for r in plot_rows) if plot_rows else 100.0
-    x_max = max(120.0, ((int(max_tps) // 25) + 2) * 25.0)
+    panels: list[alt.Chart] = []
+    for task_name, _ in TASKS:
+        rows = by_task[task_name]
+        # Skip initial warmup wobble (<16 tokens) for rolling line y-axis scaling
+        steady_vals = [
+            float(r["rolling_tps"]) for r in rows if int(r["gen_tok"]) >= 32
+        ] + [float(r["avg_tps"]) for r in rows if int(r["gen_tok"]) >= 32]
+        y_top = max(steady_vals) if steady_vals else 140.0
+        y_max = max(120.0, ((int(y_top) // 20) + 1) * 20.0)
+        y_min = 40.0
 
-    color_scale = alt.Scale(
-        domain=mode_order,
-        range=[MODE_COLORS[m] for m in mode_order],
-    )
+        sampled = [
+            r
+            for r in rows
+            if int(r["gen_tok"]) >= 16
+            and (int(r["gen_tok"]) % 4 == 0 or int(r["gen_tok"]) == max_tokens)
+        ]
 
-    base = alt.Chart(alt.Data(values=plot_rows)).encode(
-        y=alt.Y(
-            "mode:N",
-            sort=mode_order,
-            title=None,
-            axis=alt.Axis(labelFont=FONT_SANS, labelFontSize=11, labelColor="#334155", ticks=False),
-        ),
-        x=alt.X(
-            "tg_tps:Q",
-            title="Decode Throughput (tok/s, ~1,024 tokens, temp=0)",
-            scale=alt.Scale(domain=[0, x_max]),
+        # Build right-side end labels
+        end_items = []
+        for mode_name in mode_order:
+            m_rows = [r for r in rows if r["mode"] == mode_name]
+            if not m_rows:
+                continue
+            last = m_rows[-1]
+            final_tps = float(last["avg_tps"])
+            end_items.append({
+                "mode": mode_name,
+                "x": int(last["gen_tok"]) + 14,
+                "y": final_tps,
+                "label": f"{mode_name} · {final_tps:.1f}",
+            })
+        end_labels = _deoverlap_labels(end_items, min_gap=(y_max - y_min) * 0.085)
+
+        x_enc = alt.X(
+            "gen_tok:Q",
+            title="Generated Tokens",
+            scale=alt.Scale(domain=[0, max_tokens + 240]),
+            axis=alt.Axis(
+                values=[0, 200, 400, 600, 800, 1000],
+                labelFont=FONT_MONO,
+                labelFontSize=10,
+                titleFont=FONT_SANS,
+                titleFontSize=10,
+                titleColor="#475569",
+                gridColor="#f1f5f9",
+            ),
+        )
+        y_enc = alt.Y(
+            "avg_tps:Q",
+            title="Decode (tok/s)",
+            scale=alt.Scale(domain=[y_min, y_max], clamp=True),
             axis=alt.Axis(
                 labelFont=FONT_MONO,
-                labelFontSize=11,
+                labelFontSize=10,
                 titleFont=FONT_SANS,
-                titleFontSize=11,
-                titleColor="#334155",
+                titleFontSize=10,
+                titleColor="#475569",
                 gridColor="#e2e8f0",
             ),
-        ),
-    )
+        )
 
-    bars = base.mark_bar(cornerRadiusEnd=3, height=18).encode(
-        color=alt.Color("mode:N", scale=color_scale, legend=None),
-    )
+        # Faint 64-token round-normalized rolling throughput
+        rolling_line = (
+            alt.Chart(alt.Data(values=sampled))
+            .mark_line(strokeWidth=1.1, opacity=0.28)
+            .encode(
+                x=x_enc,
+                y=alt.Y("rolling_tps:Q", scale=alt.Scale(domain=[y_min, y_max], clamp=True)),
+                color=alt.Color("mode:N", scale=color_scale, legend=None),
+            )
+        )
 
-    labels = base.mark_text(
-        align="left",
-        baseline="middle",
-        dx=6,
-        font=FONT_MONO,
-        fontSize=11,
-        fontWeight="bold",
-        color="#0f172a",
-    ).encode(text="label:N")
+        # Bold cumulative average throughput
+        avg_line = (
+            alt.Chart(alt.Data(values=sampled))
+            .mark_line(strokeWidth=2.2)
+            .encode(
+                x=x_enc,
+                y=y_enc,
+                color=alt.Color("mode:N", scale=color_scale, legend=None),
+            )
+        )
 
-    chart = (
-        (bars + labels)
-        .properties(width=620, height=100)
-        .facet(
-            row=alt.Row(
-                "task:N",
-                sort=task_order,
-                title=None,
-                header=alt.Header(
-                    labelOrient="top",
-                    labelAnchor="start",
-                    labelFont=FONT_SANS,
-                    labelFontSize=12,
-                    labelFontWeight="bold",
-                    labelColor="#0f172a",
-                    labelPadding=4,
-                ),
+        # Direct right-hand labels
+        lbl_layer = (
+            alt.Chart(alt.Data(values=end_labels))
+            .mark_text(
+                align="left",
+                baseline="middle",
+                font=FONT_SANS,
+                fontSize=10.5,
+                fontWeight="bold",
+            )
+            .encode(
+                x=alt.X("x:Q", scale=alt.Scale(domain=[0, max_tokens + 240])),
+                y=alt.Y("y_lbl:Q", scale=alt.Scale(domain=[y_min, y_max])),
+                text="label:N",
+                color=alt.Color("mode:N", scale=color_scale, legend=None),
+            )
+        )
+
+        panel = (rolling_line + avg_line + lbl_layer).properties(
+            width=430,
+            height=205,
+            title=alt.Title(
+                text=task_name,
+                anchor="start",
+                font=FONT_SANS,
+                fontSize=12.5,
+                fontWeight="bold",
+                color="#0f172a",
+                offset=6,
             ),
-            spacing=14,
+        )
+        panels.append(panel)
+
+    grid = (
+        alt.vconcat(
+            alt.hconcat(panels[0], panels[1], spacing=24),
+            alt.hconcat(panels[2], panels[3], spacing=24),
+            spacing=22,
         )
         .properties(
             title=alt.Title(
@@ -351,7 +491,7 @@ def render_chart(rows: list[dict], out_png: Path, title: str, subtitle: str) -> 
         .configure_axis(domainColor="#cbd5e1")
     )
 
-    chart.save(str(out_png), scale_factor=2.0)
+    grid.save(str(out_png), scale_factor=2.0)
 
 
 def main() -> int:
@@ -362,6 +502,7 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--port", type=int, default=19933)
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    ap.add_argument("--replot-trace", type=Path, default=None)
     ap.add_argument("--extra-arg", action="append", default=[])
     args = ap.parse_args()
 
@@ -370,36 +511,68 @@ def main() -> int:
     slug = args.label.replace(" ", "_")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    all_rows: list[dict] = []
-    for mode_name, flags in MODES:
-        all_rows.extend(
-            run_mode(
-                args.xellm,
-                args.model,
-                mode_name,
-                flags,
-                args.max_tokens,
-                args.port,
-                args.extra_arg,
-            )
+    if args.replot_trace is not None:
+        with open(args.replot_trace) as f:
+            trace_rows = list(csv.DictReader(f))
+        png_path = args.replot_trace.with_suffix(".png")
+        render_chart(
+            trace_rows,
+            png_path,
+            title=f"Speculative Decoding Over Context — {args.label} (xellm)",
+            subtitle=(
+                f"Bold: cumulative avg tok/s · Faint: 64-tok round-normalized rolling tok/s "
+                f"({args.max_tokens} tok, temp=0, commit {commit})"
+            ),
+            max_tokens=args.max_tokens,
         )
+        print(f"Replotted PNG: {png_path}")
+        return 0
 
-    csv_path = args.out_dir / f"{ts}_spec_tasks_{slug}_{commit}.csv"
+    summary_rows: list[dict] = []
+    trace_rows: list[dict] = []
+    for mode_name, flags in MODES:
+        s_rows, t_rows = run_mode(
+            args.xellm,
+            args.model,
+            mode_name,
+            flags,
+            args.max_tokens,
+            args.port,
+            args.extra_arg,
+        )
+        summary_rows.extend(s_rows)
+        trace_rows.extend(t_rows)
+
+    summary_csv = args.out_dir / f"{ts}_spec_tasks_{slug}_{commit}.csv"
+    trace_csv = args.out_dir / f"{ts}_spec_tasks_trace_{slug}_{commit}.csv"
     png_path = args.out_dir / f"{ts}_spec_tasks_{slug}_{commit}.png"
 
-    with open(csv_path, "w", newline="") as f:
+    with open(summary_csv, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["mode", "task", "tokens", "elapsed_s", "tg_tps"])
         w.writeheader()
-        w.writerows(all_rows)
+        w.writerows(summary_rows)
+
+    with open(trace_csv, "w", newline="") as f:
+        w = csv.DictWriter(
+            f,
+            fieldnames=["mode", "task", "gen_tok", "dt_ms", "dt_eff_ms", "rolling_tps", "avg_tps", "phase"],
+        )
+        w.writeheader()
+        w.writerows(trace_rows)
 
     render_chart(
-        all_rows,
+        trace_rows,
         png_path,
-        title=f"Speculative Decoding by Task — {args.label} (xellm)",
-        subtitle=f"Standard vs n-gram vs DSpark vs n-gram + DSpark ({args.max_tokens} tok, temp=0, commit {commit})",
+        title=f"Speculative Decoding Over Context — {args.label} (xellm)",
+        subtitle=(
+            f"Bold: cumulative avg tok/s · Faint: 64-tok round-normalized rolling tok/s "
+            f"({args.max_tokens} tok, temp=0, commit {commit})"
+        ),
+        max_tokens=args.max_tokens,
     )
-    print(f"\nSaved CSV: {csv_path}")
-    print(f"Saved PNG: {png_path}")
+    print(f"\nSaved summary CSV: {summary_csv}")
+    print(f"Saved trace CSV:   {trace_csv}")
+    print(f"Saved PNG:         {png_path}")
     return 0
 
 
