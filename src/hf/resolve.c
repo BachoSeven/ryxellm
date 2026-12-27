@@ -155,7 +155,7 @@ static int role_of(const char *path) {
         return -1;
     if (strcasestr(base, "mmproj")) return HF_VISION;
     if (!strncasecmp(base, "mtp-", 4) || strcasestr(base, "-assistant-")) return HF_MTP;
-    if (!strncasecmp(base, "dspark-", 7)) return HF_DSPARK;
+    if (!strncasecmp(base, "dspark-", 7) || strcasestr(base, "-dspark-")) return HF_DSPARK;
     return HF_MODEL;
 }
 

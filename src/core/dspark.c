@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "dspark.h"
 #include "engine_int.h"
+#include "ops_mm_dispatch.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <math.h>
@@ -100,10 +101,23 @@ static void dspark_rope_neox(float *vec, int n_heads, int head_dim, int rope_dim
 
 /* ---------- GGUF loading ---------- */
 
+static int dspark_is_repacked_type(int type) {
+    return type == GT_Q4_0 || type == GT_Q8_0 || type == GT_Q4_K || type == GT_Q6_K;
+}
+
+static int dspark_is_markov_type(int type) {
+    return type == GT_BF16 || type == GT_F32 ||
+           type == GT_Q4_0 || type == GT_Q8_0 || type == GT_Q4_K || type == GT_Q6_K;
+}
+
+static int dspark_is_shape(const gguf_tensor *t, int64_t ne0, int64_t ne1) {
+    return t && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == 1 && t->ne[3] == 1;
+}
+
 static int load_dspark_mat(const gguf_file *g, const char *name, int in, int out,
                            dspark_mat *m, char *err, size_t errcap) {
     const gguf_tensor *t = gguf_find_tensor(g, name);
-    if (!t || t->n_dims != 2 || t->ne[0] != in || t->ne[1] != out) {
+    if (!dspark_is_shape(t, in, out)) {
         snprintf(err, errcap, "dspark: missing or bad shape for %s (want %dx%d)", name, in, out);
         return -1;
     }
@@ -113,21 +127,31 @@ static int load_dspark_mat(const gguf_file *g, const char *name, int in, int out
     m->raw = t->data;
     m->qs = NULL;
     m->d = NULL;
-    if (t->type == GT_Q8_0) {
-        if ((in % QK) != 0) {
-            snprintf(err, errcap, "dspark: Q8_0 tensor %s in=%d not divisible by %d", name, in, QK);
+    if (dspark_is_repacked_type(t->type)) {
+        int align = (t->type == GT_Q4_K || t->type == GT_Q6_K) ? 256 : QK;
+        if ((in % align) != 0) {
+            snprintf(err, errcap, "dspark: tensor %s type %d in=%d not divisible by %d", name, t->type, in, align);
             return -1;
         }
         int nb = in / QK;
         size_t groups = (size_t)(out + 7) / 8;
-        m->qs = malloc(groups * (size_t)nb * 256);
-        m->d  = malloc(groups * (size_t)nb * 8 * sizeof(uint16_t));
-        if (!m->qs || !m->d) {
+        size_t qs_step = 0, d_step = 0;
+        mm_repack_steps(t->type, nb, &qs_step, &d_step);
+        m->qs = malloc(groups * qs_step);
+        m->d  = d_step > 0 ? malloc(groups * d_step * sizeof(uint16_t)) : NULL;
+        if (!m->qs || (d_step > 0 && !m->d)) {
+            free(m->qs); free(m->d); m->qs = NULL; m->d = NULL;
             snprintf(err, errcap, "dspark: OOM repacking %s", name);
             return -1;
         }
-        repack_q8_0((const block_q8_0 *)t->data, nb, out, m->qs, m->d);
-    } else if (t->type != GT_F32) {
+        switch (t->type) {
+        case GT_Q4_0: repack_q4_0((const block_q4_0 *)t->data, nb, out, m->qs, m->d); break;
+        case GT_Q8_0: repack_q8_0((const block_q8_0 *)t->data, nb, out, m->qs, m->d); break;
+        case GT_Q4_K: repack_q4_K((const block_q4_K *)t->data, nb, out, m->qs, m->d); break;
+        case GT_Q6_K: repack_q6_K((const block_q6_K *)t->data, nb, out, m->qs, m->d); break;
+        default: break;
+        }
+    } else if (t->type != GT_F32 && t->type != GT_F16 && t->type != GT_BF16) {
         snprintf(err, errcap, "dspark: unsupported tensor type %d for %s", t->type, name);
         return -1;
     }
@@ -142,9 +166,7 @@ static const float *load_dspark_f32(const gguf_file *g, const char *name, int64_
         snprintf(err, errcap, "dspark: missing tensor %s", name);
         return NULL;
     }
-    int want_dims = ne1 > 1 ? 2 : 1;
-    if (t->type != GT_F32 || t->n_dims != want_dims || t->ne[0] != ne0 ||
-        (want_dims == 2 && t->ne[1] != ne1)) {
+    if (t->type != GT_F32 || !dspark_is_shape(t, ne0, ne1)) {
         snprintf(err, errcap, "dspark: bad shape/type for %s", name);
         return NULL;
     }
@@ -230,6 +252,12 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
     dm->sample_from_anchor = gguf_get_bool(g, "dflash.sample_from_anchor", &bv) ? bv : 1;
     dm->has_confidence_head = gguf_get_bool(g, "dflash.has_confidence_head", &bv) ? bv : 0;
     dm->has_markov_context = gguf_get_bool(g, "dflash.has_markov_context", &bv) ? bv : 0;
+    dm->is_dflash_fc = (gguf_find_tensor(g, "fc.weight") != NULL &&
+                        gguf_find_tensor(g, "enc.output_norm.weight") != NULL) ? 1 : 0;
+    if (gguf_get_u32(g, "tokenizer.ggml.mask_token_id", &u))
+        dm->mask_token_id = (int32_t)u;
+    else
+        dm->mask_token_id = -1;
 
     int32_t swa_pat[XELLM_DSPARK_MAX_LAYERS] = { 0 };
     int n_swa_pat = gguf_get_i32_arr(g, "dflash.attention.sliding_window_pattern", swa_pat, XELLM_DSPARK_MAX_LAYERS);
@@ -252,13 +280,13 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
     /* Determine n_vocab and markov_rank from markov_w1.weight */
     const gguf_tensor *tw1 = gguf_find_tensor(g, "markov_w1.weight");
     const gguf_tensor *tw2 = gguf_find_tensor(g, "markov_w2.weight");
-    if (!tw1 || tw1->n_dims != 2 || !tw2 || tw2->n_dims != 2) {
+    if (!tw1 || !tw2 || tw1->ne[2] != 1 || tw1->ne[3] != 1 ||
+        tw2->ne[2] != 1 || tw2->ne[3] != 1 || tw1->ne[1] <= 1) {
         snprintf(err, errcap, "dspark: missing markov_w1.weight / markov_w2.weight");
         goto fail;
     }
-    if ((tw1->type != GT_BF16 && tw1->type != GT_F32) ||
-        (tw2->type != GT_BF16 && tw2->type != GT_F32)) {
-        snprintf(err, errcap, "dspark: markov_w1/w2 must be BF16 or F32");
+    if (!dspark_is_markov_type(tw1->type) || !dspark_is_markov_type(tw2->type)) {
+        snprintf(err, errcap, "dspark: unsupported markov_w1/w2 tensor type (%d, %d)", tw1->type, tw2->type);
         goto fail;
     }
     if (tw1->ne[0] != tw2->ne[0] || tw1->ne[1] != tw2->ne[1]) {
@@ -281,10 +309,20 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
 
     dm->token_embd_norm = load_dspark_f32(g, "token_embd_norm.weight", E, 1, 1, err, errcap);
     if (err[0]) goto fail;
-    dm->mask_embd = load_dspark_f32(g, "mask_embd.weight", E, dm->block_size - 1, 0, err, errcap);
-    if (!dm->mask_embd) goto fail;
+    dm->mask_embd = load_dspark_f32(g, "mask_embd.weight", E, dm->block_size - 1, 1, err, errcap);
+    if (err[0]) goto fail;
+    if (!dm->mask_embd && dm->mask_token_id < 0) {
+        snprintf(err, errcap, "dspark: missing mask_embd.weight and tokenizer.ggml.mask_token_id");
+        goto fail;
+    }
     dm->output_norm = load_dspark_f32(g, "output_norm.weight", E, 1, 0, err, errcap);
     if (!dm->output_norm) goto fail;
+
+    if (dm->is_dflash_fc) {
+        if (load_dspark_mat(g, "fc.weight", n_tl * E, E, &dm->fc, err, errcap) != 0) goto fail;
+        dm->enc_output_norm = load_dspark_f32(g, "enc.output_norm.weight", E, 1, 0, err, errcap);
+        if (!dm->enc_output_norm) goto fail;
+    }
 
     if (dm->has_markov_context) {
         dm->markov_ctx_mix = load_dspark_f32(g, "markov_ctx_mix.weight", n_tl, 1, 0, err, errcap);
@@ -294,7 +332,7 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
 
         const gguf_tensor *tjp = gguf_find_tensor(g, "joint_proj.weight");
         int n_joint = 2 * E + 2 * R;
-        if (!tjp || tjp->n_dims != 2 || tjp->ne[0] != n_joint || tjp->ne[1] != 3 * R ||
+        if (!dspark_is_shape(tjp, n_joint, 3 * R) ||
             (tjp->type != GT_BF16 && tjp->type != GT_F32)) {
             snprintf(err, errcap, "dspark: missing or bad joint_proj.weight");
             goto fail;
@@ -303,6 +341,15 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
         dm->joint_proj_type = tjp->type;
         dm->joint_proj_b = load_dspark_f32(g, "joint_proj.bias", 3 * R, 1, 0, err, errcap);
         if (!dm->joint_proj_b) goto fail;
+    }
+
+    const gguf_tensor *tcp = gguf_find_tensor(g, "conf_proj.weight");
+    if (dspark_is_shape(tcp, E + R, 1) &&
+        (tcp->type == GT_BF16 || tcp->type == GT_F32)) {
+        dm->conf_proj_w = tcp->data;
+        dm->conf_proj_type = tcp->type;
+        dm->conf_proj_b = load_dspark_f32(g, "conf_proj.bias", 1, 1, 1, err, errcap);
+        err[0] = '\0';
     }
 
     for (int l = 0; l < dm->n_layer; l++) {
@@ -325,17 +372,19 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
         L->ffn_norm = load_dspark_f32(g, nm, E, 1, 0, err, errcap);
         if (!L->ffn_norm) goto fail;
 
-        snprintf(nm, sizeof(nm), "blk.%d.ctx_mix.weight", l);
-        L->ctx_mix = load_dspark_f32(g, nm, n_tl, 1, 0, err, errcap);
-        if (!L->ctx_mix) goto fail;
+        if (!dm->is_dflash_fc) {
+            snprintf(nm, sizeof(nm), "blk.%d.ctx_mix.weight", l);
+            L->ctx_mix = load_dspark_f32(g, nm, n_tl, 1, 0, err, errcap);
+            if (!L->ctx_mix) goto fail;
 
-        snprintf(nm, sizeof(nm), "blk.%d.ctx_norm.weight", l);
-        L->ctx_norm = load_dspark_f32(g, nm, E, 1, 0, err, errcap);
-        if (!L->ctx_norm) goto fail;
+            snprintf(nm, sizeof(nm), "blk.%d.ctx_norm.weight", l);
+            L->ctx_norm = load_dspark_f32(g, nm, E, 1, 0, err, errcap);
+            if (!L->ctx_norm) goto fail;
 
-        snprintf(nm, sizeof(nm), "blk.%d.attn_k_ctx_norm.weight", l);
-        L->attn_k_ctx_norm = load_dspark_f32(g, nm, dm->head_dim, 1, 0, err, errcap);
-        if (!L->attn_k_ctx_norm) goto fail;
+            snprintf(nm, sizeof(nm), "blk.%d.attn_k_ctx_norm.weight", l);
+            L->attn_k_ctx_norm = load_dspark_f32(g, nm, dm->head_dim, 1, 0, err, errcap);
+            if (!L->attn_k_ctx_norm) goto fail;
+        }
 
         snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", l);
         if (load_dspark_mat(g, nm, E, HD, &L->wq, err, errcap) != 0) goto fail;
@@ -346,10 +395,12 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
         snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", l);
         if (load_dspark_mat(g, nm, HD, E, &L->wo, err, errcap) != 0) goto fail;
 
-        snprintf(nm, sizeof(nm), "blk.%d.attn_k_ctx.weight", l);
-        if (load_dspark_mat(g, nm, E, KVD, &L->wk_ctx, err, errcap) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "blk.%d.attn_v_ctx.weight", l);
-        if (load_dspark_mat(g, nm, E, KVD, &L->wv_ctx, err, errcap) != 0) goto fail;
+        if (!dm->is_dflash_fc) {
+            snprintf(nm, sizeof(nm), "blk.%d.attn_k_ctx.weight", l);
+            if (load_dspark_mat(g, nm, E, KVD, &L->wk_ctx, err, errcap) != 0) goto fail;
+            snprintf(nm, sizeof(nm), "blk.%d.attn_v_ctx.weight", l);
+            if (load_dspark_mat(g, nm, E, KVD, &L->wv_ctx, err, errcap) != 0) goto fail;
+        }
 
         snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", l);
         if (load_dspark_mat(g, nm, E, FF, &L->ffn_gate, err, errcap) != 0) goto fail;
@@ -375,6 +426,7 @@ static void free_dspark_mat(dspark_mat *m) {
 
 void xellm_dspark_free(xellm_dspark_model *dm) {
     if (!dm) return;
+    free_dspark_mat(&dm->fc);
     for (int l = 0; l < dm->n_layer; l++) {
         dspark_layer *L = &dm->layers[l];
         free_dspark_mat(&L->wq);
@@ -428,6 +480,7 @@ xellm_dspark_state *xellm_dspark_state_new(const xellm_dspark_model *dm, int ctx
 
     ds->act_x = malloc((size_t)B * E * sizeof(float));
     int max_w = imax_d(E, imax_d(FF, HD));
+    if (dm->is_dflash_fc) max_w = imax_d(max_w, dm->n_target_layers * E);
     ds->qkv_tmp_floats = (size_t)B * (size_t)(HD + 2 * KVD + 2 * FF + 2 * E);
     ds->qkv_tmp = malloc(ds->qkv_tmp_floats * sizeof(float));
     int max_nb = (max_w + QK - 1) / QK;
@@ -504,6 +557,7 @@ int xellm_dspark_ensure_tap(xellm_dspark_state *ds, int n_tok) {
 /* ---------- Parallel matmul helpers ---------- */
 
 typedef struct {
+    const xellm_engine *engine;
     const dspark_mat *mat;
     const block_q8 *act_q8;
     const float *act_f32;
@@ -517,47 +571,56 @@ static void dsp_mm_job(void *arg, int tid, int nth) {
     const dspark_mat *m = j->mat;
     const int out = m->out, in = m->in, n = j->n_tok;
 
-    if (m->type == GT_Q8_0) {
+    if (dspark_is_repacked_type(m->type)) {
         int nb = in / QK;
         int ng = (out + 7) / 8;
         int lo_g = (ng * tid) / nth;
         int hi_g = (ng * (tid + 1)) / nth;
-        size_t g_qs_b = (size_t)nb * 256;
-        size_t g_d_b  = (size_t)nb * 8;
+        size_t g_qs_b = 0, g_d_b = 0;
+        mm_repack_steps(m->type, nb, &g_qs_b, &g_d_b);
         int g = lo_g;
         for (; g + 2 <= hi_g && (g + 2) * 8 <= out; g += 2) {
-            gemm16_q8_0(nb,
-                        m->qs + (size_t)g * g_qs_b, m->d + (size_t)g * g_d_b,
-                        m->qs + (size_t)(g + 1) * g_qs_b, m->d + (size_t)(g + 1) * g_d_b,
-                        j->act_q8, j->ld_a, n, j->out + g * 8, j->ld_y);
+            mm_gemm16(j->engine, m->type, nb,
+                      m->qs + (size_t)g * g_qs_b, m->d + (size_t)g * g_d_b,
+                      m->qs + (size_t)(g + 1) * g_qs_b, m->d + (size_t)(g + 1) * g_d_b,
+                      j->act_q8, j->ld_a, n, j->out + g * 8, j->ld_y);
         }
         for (; g < hi_g; g++) {
             int nout = imin_d(8, out - g * 8);
-            gemm8_q8_0(nb, m->qs + (size_t)g * g_qs_b, m->d + (size_t)g * g_d_b,
-                       j->act_q8, j->ld_a, n, j->out + g * 8, j->ld_y, 0, nout);
+            mm_gemm8(j->engine, m->type, nb,
+                     m->qs + (size_t)g * g_qs_b, m->d + (size_t)g * g_d_b,
+                     j->act_q8, j->ld_a, n, j->out + g * 8, j->ld_y, 0, nout);
         }
     } else {
         int lo = (out * tid) / nth;
         int hi = (out * (tid + 1)) / nth;
-        const float *w = (const float *)m->raw;
         for (int r = lo; r < hi; r++) {
-            const float *wr = w + (size_t)r * in;
-            for (int t = 0; t < n; t++)
-                j->out[(size_t)t * j->ld_y + r] = dot_f32(wr, j->act_f32 + (size_t)t * j->ld_a, in);
+            for (int t = 0; t < n; t++) {
+                const float *at = j->act_f32 + (size_t)t * j->ld_a;
+                float val = 0.0f;
+                if (m->type == GT_BF16)
+                    val = dot_bf16_f32(in, (const uint16_t *)m->raw + (size_t)r * in, at);
+                else if (m->type == GT_F16)
+                    val = dot_f16_f32(in, (const uint16_t *)m->raw + (size_t)r * in, at);
+                else
+                    val = dot_f32((const float *)m->raw + (size_t)r * in, at, in);
+                j->out[(size_t)t * j->ld_y + r] = val;
+            }
         }
     }
 }
 
-static void dspark_mm(pool *p, const dspark_mat *m, const float *fa, block_q8 *qa,
+static void dspark_mm(const xellm_engine *e, const dspark_mat *m, const float *fa, block_q8 *qa,
                       int n, float *y, int ld_y) {
     int nb = (m->in + QK - 1) / QK;
-    if (m->type == GT_Q8_0) {
+    int ld_a = m->in;
+    if (dspark_is_repacked_type(m->type)) {
         for (int t = 0; t < n; t++)
             quantize_q8(fa + (size_t)t * m->in, qa + (size_t)t * nb, m->in);
+        ld_a = nb;
     }
-    dspark_mm_job j = { m, qa, fa, n, nb, y, ld_y };
-    if (m->type == GT_F32) j.ld_a = m->in;
-    pool_run(p, dsp_mm_job, &j);
+    dspark_mm_job j = { e, m, qa, fa, n, ld_a, y, ld_y };
+    pool_run(e->pool, dsp_mm_job, &j);
 }
 
 /* ---------- Target hidden-state ingestion ---------- */
@@ -587,7 +650,7 @@ int xellm_dspark_ingest_hidden(xellm_session *s, const float *feats, int n_tok, 
     double t0 = s->engine->prof_on ? dsp_now() : 0.0;
     xellm_dspark_state *ds = s->dspark;
     const xellm_dspark_model *dm = ds->model;
-    pool *p = s->engine->pool;
+    const xellm_engine *e = s->engine;
     const int E = dm->n_embd, n_taps = dm->n_target_layers;
     const int KV = dm->n_kv_head, D = dm->head_dim, KVD = KV * D;
 
@@ -609,16 +672,29 @@ int xellm_dspark_ingest_hidden(xellm_session *s, const float *feats, int n_tok, 
 
     for (int off = 0; off < n_tok; off += chunk_max) {
         int cn = imin_d(chunk_max, n_tok - off);
+        if (dm->is_dflash_fc) {
+            const float *ft = feats + (size_t)off * n_taps * E;
+            dspark_mm(e, &dm->fc, ft, ds->act_q8, cn, cur_buf, E);
+            for (int t = 0; t < cn; t++)
+                dspark_rmsnorm(cur_buf + (size_t)t * E, dm->enc_output_norm,
+                               cur_buf + (size_t)t * E, E, dm->eps);
+        }
         for (int l = 0; l < dm->n_layer; l++) {
             const dspark_layer *L = &dm->layers[l];
-            for (int t = 0; t < cn; t++) {
-                const float *ft = feats + (size_t)(off + t) * n_taps * E;
-                dspark_mix_feats(ft, L->ctx_mix, L->ctx_norm, n_taps, E, dm->eps,
-                                 cur_buf + (size_t)t * E);
+            if (!dm->is_dflash_fc) {
+                for (int t = 0; t < cn; t++) {
+                    const float *ft = feats + (size_t)(off + t) * n_taps * E;
+                    dspark_mix_feats(ft, L->ctx_mix, L->ctx_norm, n_taps, E, dm->eps,
+                                     cur_buf + (size_t)t * E);
+                }
+                dspark_mm(e, &L->wk_ctx, cur_buf, ds->act_q8, cn, k_buf, KVD);
+                dspark_mm(e, &L->wv_ctx, cur_buf, ds->act_q8, cn, v_buf, KVD);
+            } else {
+                dspark_mm(e, &L->wk, cur_buf, ds->act_q8, cn, k_buf, KVD);
+                dspark_mm(e, &L->wv, cur_buf, ds->act_q8, cn, v_buf, KVD);
             }
-            dspark_mm(p, &L->wk_ctx, cur_buf, ds->act_q8, cn, k_buf, KVD);
-            dspark_mm(p, &L->wv_ctx, cur_buf, ds->act_q8, cn, v_buf, KVD);
 
+            const float *kn = dm->is_dflash_fc ? L->attn_k_norm : L->attn_k_ctx_norm;
             int cap = ds->cap_l[l];
             for (int t = 0; t < cn; t++) {
                 int pos = pos0 + off + t;
@@ -626,7 +702,7 @@ int xellm_dspark_ingest_hidden(xellm_session *s, const float *feats, int n_tok, 
                 float *kt = k_buf + (size_t)t * KVD;
                 const float *vt = v_buf + (size_t)t * KVD;
                 for (int h = 0; h < KV; h++)
-                    dspark_rmsnorm(kt + (size_t)h * D, L->attn_k_ctx_norm, kt + (size_t)h * D, D, dm->eps);
+                    dspark_rmsnorm(kt + (size_t)h * D, kn, kt + (size_t)h * D, D, dm->eps);
                 dspark_rope_neox(kt, KV, D, dm->rope_dim, pos, ds->inv_freq);
 
                 uint16_t *kd = ds->k_cache[l] + (size_t)slot * KVD;
@@ -876,12 +952,15 @@ static void dspark_target_head(xellm_session *s, const float *hidden, int n_tok,
     if (xk && xk != (block_q8K *)e->head_q8 && xk != (block_q8K *)s->dspark->act_q8) free(xk);
 }
 
-/* ---------- BF16/F32 Markov head kernels ---------- */
+/* ---------- BF16/F32/Quantized Markov head kernels ---------- */
 
 typedef struct {
+    const xellm_engine *engine;
     const void *weights;
     int type;
     const float *in;
+    const block_q8 *in_q8;
+    const block_q8K *in_q8k;
     const float *bias;
     const float *base;
     float *out;
@@ -894,16 +973,65 @@ static void dsp_bf16_job(void *arg, int tid, int nth) {
     int lo = (j->out_dim * tid) / nth;
     int hi = (j->out_dim * (tid + 1)) / nth;
     const int K = j->in_dim;
+    const int nb = K / QK, nbk = K / 256;
     const float sc = j->softcap, inv_sc = sc > 0.0f ? 1.0f / sc : 0.0f;
 
     for (int r = lo; r < hi; r++) {
-        float val = (j->type == GT_BF16)
-            ? dot_bf16_f32(K, (const uint16_t *)j->weights + (size_t)r * K, j->in)
-            : dot_f32((const float *)j->weights + (size_t)r * K, j->in, K);
+        float val = 0.0f;
+        switch (j->type) {
+        case GT_BF16:
+            val = dot_bf16_f32(K, (const uint16_t *)j->weights + (size_t)r * K, j->in);
+            break;
+        case GT_F32:
+            val = dot_f32((const float *)j->weights + (size_t)r * K, j->in, K);
+            break;
+        case GT_Q4_0:
+            val = j->engine->dot(nb, (const block_q4_0 *)j->weights + (size_t)r * nb, j->in_q8);
+            break;
+        case GT_Q8_0:
+            val = dot_q8_0_q8(nb, (const block_q8_0 *)j->weights + (size_t)r * nb, j->in_q8);
+            break;
+        case GT_Q4_K:
+            val = dot_q4_K_q8(nb, (const block_q4_K *)j->weights + (size_t)r * nbk, j->in_q8);
+            break;
+        case GT_Q6_K:
+            val = dot_q6_K_q8K(nbk, (const block_q6_K *)j->weights + (size_t)r * nbk, j->in_q8k);
+            break;
+        default:
+            break;
+        }
         if (j->bias) val += j->bias[r];
         if (j->base) val += j->base[r];
         if (sc > 0.0f) val = sc * tanhf(val * inv_sc);
         j->out[r] = val;
+    }
+}
+
+static void dspark_markov_row_dequant(int type, const void *w, int row, int R, float *out) {
+    switch (type) {
+    case GT_BF16: {
+        const uint16_t *src = (const uint16_t *)w + (size_t)row * R;
+        for (int r = 0; r < R; r++) out[r] = bf16_to_f32(src[r]);
+        break;
+    }
+    case GT_F32:
+        memcpy(out, (const float *)w + (size_t)row * R, (size_t)R * sizeof(float));
+        break;
+    case GT_Q4_0:
+        dequant_row_q4_0((const block_q4_0 *)w + (size_t)row * (R / QK), out, R);
+        break;
+    case GT_Q8_0:
+        dequant_row_q8_0((const block_q8_0 *)w + (size_t)row * (R / QK), out, R);
+        break;
+    case GT_Q4_K:
+        dequant_row_q4_K((const block_q4_K *)w + (size_t)row * (R / 256), out, R);
+        break;
+    case GT_Q6_K:
+        dequant_row_q6_K((const block_q6_K *)w + (size_t)row * (R / 256), out, R);
+        break;
+    default:
+        memset(out, 0, (size_t)R * sizeof(float));
+        break;
     }
 }
 
@@ -913,8 +1041,9 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
     if (!s || !s->dspark || !draft_out || max_draft <= 0) return 0;
     xellm_dspark_state *ds = s->dspark;
     const xellm_dspark_model *dm = ds->model;
-    const xellm_model *m = s->engine->model;
-    pool *p = s->engine->pool;
+    const xellm_engine *e = s->engine;
+    const xellm_model *m = e->model;
+    pool *p = e->pool;
 
     if (ds->pos != s->pos || s->pos <= 0) return 0;
     if (last_tok < 0 || last_tok >= m->cfg.n_vocab) return 0;
@@ -939,11 +1068,21 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
     double t0 = pr ? dsp_now() : 0.0;
 
     /* 1. Build block input [anchor, mask_1 .. mask_{B-1}] */
-    ops_embed_raw_to(m, &last_tok, 1, m->cfg.embd_scale != 0.0f ? m->cfg.embd_scale : 1.0f, ds->act_x, E);
+    float escale = m->cfg.embd_scale != 0.0f ? m->cfg.embd_scale : 1.0f;
+    ops_embed_raw_to(m, &last_tok, 1, escale, ds->act_x, E);
     if (dm->token_embd_norm)
         dspark_rmsnorm(ds->act_x, dm->token_embd_norm, ds->act_x, E, dm->eps);
-    for (int i = 1; i < B; i++)
-        memcpy(ds->act_x + (size_t)i * E, dm->mask_embd + (size_t)(i - 1) * E, (size_t)E * sizeof(float));
+    if (dm->mask_embd) {
+        for (int i = 1; i < B; i++)
+            memcpy(ds->act_x + (size_t)i * E, dm->mask_embd + (size_t)(i - 1) * E, (size_t)E * sizeof(float));
+    } else {
+        int32_t mid = dm->mask_token_id;
+        ops_embed_raw_to(m, &mid, 1, escale, ds->act_x + E, E);
+        if (dm->token_embd_norm)
+            dspark_rmsnorm(ds->act_x + E, dm->token_embd_norm, ds->act_x + E, E, dm->eps);
+        for (int i = 2; i < B; i++)
+            memcpy(ds->act_x + (size_t)i * E, ds->act_x + E, (size_t)E * sizeof(float));
+    }
 
     float *norm_buf = ds->qkv_tmp;
     float *q_buf    = norm_buf + (size_t)B * E;
@@ -953,15 +1092,15 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
     float *ffn_g    = q_buf;
     float *ffn_u    = ffn_g    + (size_t)B * FF;
 
-    /* 2. Run 3-layer DFlash backbone */
+    /* 2. Run DFlash backbone */
     for (int l = 0; l < dm->n_layer; l++) {
         const dspark_layer *L = &dm->layers[l];
         for (int t = 0; t < B; t++)
             dspark_rmsnorm(ds->act_x + (size_t)t * E, L->attn_norm, norm_buf + (size_t)t * E, E, dm->eps);
 
-        dspark_mm(p, &L->wq, norm_buf, ds->act_q8, B, q_buf, HD);
-        dspark_mm(p, &L->wk, norm_buf, ds->act_q8, B, k_buf, KVD);
-        dspark_mm(p, &L->wv, norm_buf, ds->act_q8, B, v_buf, KVD);
+        dspark_mm(e, &L->wq, norm_buf, ds->act_q8, B, q_buf, HD);
+        dspark_mm(e, &L->wk, norm_buf, ds->act_q8, B, k_buf, KVD);
+        dspark_mm(e, &L->wv, norm_buf, ds->act_q8, B, v_buf, KVD);
 
         for (int t = 0; t < B; t++) {
             float *qt = q_buf + (size_t)t * HD;
@@ -985,29 +1124,30 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
         dspark_attn_job aj = { ds, l, pos0, B, q_buf, ao_buf };
         pool_run(p, dsp_attn_job, &aj);
 
-        dspark_mm(p, &L->wo, ao_buf, ds->act_q8, B, norm_buf, E);
+        dspark_mm(e, &L->wo, ao_buf, ds->act_q8, B, norm_buf, E);
         for (int i = 0; i < B * E; i++) ds->act_x[i] += norm_buf[i];
 
         for (int t = 0; t < B; t++)
             dspark_rmsnorm(ds->act_x + (size_t)t * E, L->ffn_norm, norm_buf + (size_t)t * E, E, dm->eps);
 
-        dspark_mm(p, &L->ffn_gate, norm_buf, ds->act_q8, B, ffn_g, FF);
-        dspark_mm(p, &L->ffn_up,   norm_buf, ds->act_q8, B, ffn_u, FF);
+        dspark_mm(e, &L->ffn_gate, norm_buf, ds->act_q8, B, ffn_g, FF);
+        dspark_mm(e, &L->ffn_up,   norm_buf, ds->act_q8, B, ffn_u, FF);
         for (int i = 0; i < B * FF; i++) {
             float g = ffn_g[i];
             ffn_g[i] = (g / (1.0f + expf(-g))) * ffn_u[i];
         }
-        dspark_mm(p, &L->ffn_down, ffn_g, ds->act_q8, B, norm_buf, E);
+        dspark_mm(e, &L->ffn_down, ffn_g, ds->act_q8, B, norm_buf, E);
         for (int i = 0; i < B * E; i++) ds->act_x[i] += norm_buf[i];
     }
 
-    for (int t = 1; t <= n_draft; t++)
+    const int head_off = dm->sample_from_anchor ? 0 : 1;
+    for (int t = head_off; t < head_off + n_draft; t++)
         dspark_rmsnorm(ds->act_x + (size_t)t * E, dm->output_norm, ds->act_x + (size_t)t * E, E, dm->eps);
 
     double t1 = pr ? dsp_now() : 0.0;
     if (pr) s->engine->mtp_prof.dspark_backbone += t1 - t0;
 
-    /* 3. Batched target LM head on positions 1..n_draft */
+    /* 3. Batched target LM head on draft positions */
     int V_eff = imin_d(dm->n_vocab, m->cfg.n_vocab);
     size_t need_logits = (size_t)n_draft * V_eff;
     if (need_logits > ds->base_logits_floats) {
@@ -1016,34 +1156,29 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
         ds->base_logits = nb;
         ds->base_logits_floats = need_logits;
     }
-    dspark_target_head(s, ds->act_x + E, n_draft, V_eff, ds->base_logits);
+    dspark_target_head(s, ds->act_x + (size_t)head_off * E, n_draft, V_eff, ds->base_logits);
 
     double t2 = pr ? dsp_now() : 0.0;
     if (pr) s->engine->mtp_prof.dspark_head += t2 - t1;
 
-    /* 4. Sequential Markov context RNN head over i = 1..n_draft */
+    /* 4. Sequential Markov context RNN / bigram head over i = 0..n_draft-1 */
     const int R = dm->markov_rank;
     memset(ds->markov_state, 0, (size_t)R * sizeof(float));
     int32_t prev = last_tok;
 
-    for (int i = 1; i <= n_draft; i++) {
+    for (int i = 0; i < n_draft; i++) {
         float *w1_prev = ds->markov_joint_in + R;
-        if (dm->markov_w1_type == GT_BF16) {
-            const uint16_t *row = (const uint16_t *)dm->markov_w1_w + (size_t)prev * R;
-            for (int r = 0; r < R; r++) w1_prev[r] = bf16_to_f32(row[r]);
-        } else {
-            const float *row = (const float *)dm->markov_w1_w + (size_t)prev * R;
-            memcpy(w1_prev, row, (size_t)R * sizeof(float));
-        }
+        dspark_markov_row_dequant(dm->markov_w1_type, dm->markov_w1_w, prev, R, w1_prev);
 
+        const float *w2_in = w1_prev;
         if (dm->has_markov_context) {
             memcpy(ds->markov_joint_in, ds->markov_state, (size_t)R * sizeof(float));
-            memcpy(ds->markov_joint_in + 2 * R, ds->act_x + (size_t)i * E, (size_t)E * sizeof(float));
+            memcpy(ds->markov_joint_in + 2 * R, ds->act_x + (size_t)(head_off + i) * E, (size_t)E * sizeof(float));
             memcpy(ds->markov_joint_in + 2 * R + E, f_rnn, (size_t)E * sizeof(float));
 
             dspark_bf16_job jj = {
-                dm->joint_proj_w, dm->joint_proj_type,
-                ds->markov_joint_in, dm->joint_proj_b, NULL,
+                e, dm->joint_proj_w, dm->joint_proj_type,
+                ds->markov_joint_in, NULL, NULL, dm->joint_proj_b, NULL,
                 ds->markov_joint_out, 2 * R + 2 * E, 3 * R, 0.0f
             };
             pool_run(p, dsp_bf16_job, &jj);
@@ -1055,21 +1190,25 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
                 ds->markov_state[r] = c + g * (ds->markov_state[r] - c);
                 markov[r] = tanhf(markov[r]);
             }
-
-            dspark_bf16_job w2j = {
-                dm->markov_w2_w, dm->markov_w2_type,
-                markov, dm->markov_w2_b, ds->base_logits + (size_t)(i - 1) * V_eff,
-                ds->markov_logits, R, V_eff, dm->final_logit_softcap
-            };
-            pool_run(p, dsp_bf16_job, &w2j);
-        } else {
-            dspark_bf16_job w2j = {
-                dm->markov_w2_w, dm->markov_w2_type,
-                w1_prev, dm->markov_w2_b, ds->base_logits + (size_t)(i - 1) * V_eff,
-                ds->markov_logits, R, V_eff, dm->final_logit_softcap
-            };
-            pool_run(p, dsp_bf16_job, &w2j);
+            w2_in = markov;
         }
+
+        block_q8 *mq8 = NULL;
+        block_q8K *mq8k = NULL;
+        if (dm->markov_w2_type == GT_Q4_0 || dm->markov_w2_type == GT_Q8_0 || dm->markov_w2_type == GT_Q4_K) {
+            mq8 = ds->act_q8;
+            quantize_q8(w2_in, mq8, R);
+        } else if (dm->markov_w2_type == GT_Q6_K) {
+            mq8k = (block_q8K *)ds->act_q8;
+            quantize_q8K(w2_in, mq8k, R);
+        }
+
+        dspark_bf16_job w2j = {
+            e, dm->markov_w2_w, dm->markov_w2_type,
+            w2_in, mq8, mq8k, dm->markov_w2_b, ds->base_logits + (size_t)i * V_eff,
+            ds->markov_logits, R, V_eff, dm->final_logit_softcap
+        };
+        pool_run(p, dsp_bf16_job, &w2j);
 
         int best = 0;
         float best_v = ds->markov_logits[0];
@@ -1080,7 +1219,7 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
             }
         }
         prev = best;
-        draft_out[i - 1] = prev;
+        draft_out[i] = prev;
     }
 
     if (pr) {

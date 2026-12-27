@@ -960,6 +960,22 @@ static void run_layer_ffn(xellm_fwd_ctx *f, gpu_act_state *st, int ffn_fused_ptq
     prof_tick(f, st->sync, &st->pt, &e->prof[st->pm].mm_ffn);
 }
 
+static void dspark_tap_default(xellm_fwd_ctx *f, int layer_idx, int gpu_sync) {
+    if (!f->dspark_tap) return;
+    const int n_taps = f->dspark_n_taps;
+    const int E = f->cfg->n_embd, n = f->n_tok;
+    int synced = 0;
+    for (int k = 0; k < n_taps; k++) {
+        if (f->dspark_target_layers[k] == layer_idx) {
+            if (gpu_sync && !synced) { xellm_gpu_sync(f->engine->gpu); synced = 1; }
+            for (int t = 0; t < n; t++) {
+                memcpy(f->dspark_tap + ((size_t)t * n_taps + k) * E,
+                       f->engine->act_x + (size_t)t * E, (size_t)E * sizeof(float));
+            }
+        }
+    }
+}
+
 int run_chunk_default(xellm_fwd_ctx *f, const int32_t *tok, const float *embd, float *logits) {
     xellm_engine *e = f->engine;
     const xellm_config *c = f->cfg;
@@ -1036,6 +1052,7 @@ int run_chunk_default(xellm_fwd_ctx *f, const int32_t *tok, const float *embd, f
             norm_q_ready = 0;
             if (st.trace_on) trace_emit_q8(f, ops->is_pipe, l, "norm_q8", e->act_q8 + (size_t)st.tt * f->qstride, E);
         }
+        dspark_tap_default(f, l, st.sync);
 
         float *res;
         if (c->kind[l] == L_CONV)     res = run_layer_conv(f, &st);
