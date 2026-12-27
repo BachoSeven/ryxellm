@@ -97,7 +97,7 @@ Measured on an Intel Core Ultra 7 255H laptop with Arc 140T iGPU (`xellm` TG at 
 | unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS        |           256 |    [409.22](docs/bench/20261220_2112_pp_xellm_ngen.csv) |  [23.59](docs/bench/20261220_1502_tg256_summary_xellm_33f4b57.csv) |  [24.48 MTP](docs/bench/20261220_1502_tg256_summary_xellm-mtp_33f4b57.csv) |
 | prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PTQ1_0 |         1,024 | [242.11](docs/bench/20261225_1306_pp_xellm_bfe38ca.csv) | [12.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [22.89 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
 | ggml-org/Inkling-2-Mini-GGUF:IQ4_NL         |           256 | [148.87](docs/bench/20261225_1306_pp_xellm_bfe38ca.csv) |  [19.84](docs/bench/20261225_1306_tg256_summary_xellm_bfe38ca.csv) |                                                                          — |
-| LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0            |         1,024 |  [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |     [task-dependent](docs/bench/20261227_1747_spec_tasks_LFM3-1.7B_Q4_0_a254261.csv) |
+| LiquidAI/LFM3-1.7B-GGUF:QAD-Q4_0            |         1,024 |  [2,461.77](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [80.40](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) |     [task-dependent](docs/bench/20261227_1849_spec_tasks_LFM3-1.7B_Q4_0_906d546.csv) |
 | unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL  |         1,024 |    [336.08](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [13.43](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [18.60 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
 | unsloth/Qwen3.5-9B-MTP-GGUF:Q4_0            |         1,024 |    [511.28](docs/bench/20261220_2112_pp_xellm_ngen.csv) | [18.29](docs/bench/20261220_1502_tg1024_summary_xellm_33f4b57.csv) | [23.54 MTP](docs/bench/20261220_1502_tg1024_summary_xellm-mtp_33f4b57.csv) |
 
@@ -181,9 +181,9 @@ Measured on an Intel Core Ultra 7 255H laptop with Arc 140T iGPU (`xellm` TG at 
 <details>
 <summary><strong>Speculative decoding by task</strong> (<code>Standard</code> vs <code>n-gram</code> vs <code>DSpark</code> vs <code>n-gram + DSpark</code>, 1,024 tokens)</summary>
 
-DSpark's ~34 ms/round cost needs >2.8 accepted tokens/round to beat standard CPU decode: `n-gram` alone wins on open-ended prose (`87.1` vs `80.2 tok/s`), while DSpark adds +14–18% on code generation and structured JSON where `n-gram` has less prompt text to copy ([summary CSV](docs/bench/20261227_1747_spec_tasks_LFM3-1.7B_Q4_0_a254261.csv), [trace CSV](docs/bench/20261227_1747_spec_tasks_trace_LFM3-1.7B_Q4_0_a254261.csv), `tools/bench_spec_tasks.py`).
+DSpark's ~34 ms/round cost needs >2.8 accepted tokens/round to beat standard CPU decode: `n-gram` alone wins on open-ended prose (`89.2` vs `82.1–82.7 tok/s`), while `n-gram + DSpark` reaches `98.7` on code from scratch (+23%), `97.3` on code refactoring (+24%), and `92.6` on structured JSON (+13%) ([summary CSV](docs/bench/20261227_1849_spec_tasks_LFM3-1.7B_Q4_0_906d546.csv), [trace CSV](docs/bench/20261227_1849_spec_tasks_trace_LFM3-1.7B_Q4_0_906d546.csv), `tools/bench_spec_tasks.py`).
 
-![LFM3 speculative decoding over context by task](docs/bench/20261227_1747_spec_tasks_LFM3-1.7B_Q4_0_a254261.png)
+![LFM3 speculative decoding over context by task](docs/bench/20261227_1849_spec_tasks_LFM3-1.7B_Q4_0_906d546.png)
 
 </details>
 

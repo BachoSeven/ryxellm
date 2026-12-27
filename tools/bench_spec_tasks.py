@@ -367,19 +367,19 @@ def render_chart(
             and (int(r["gen_tok"]) % 4 == 0 or int(r["gen_tok"]) == max_tokens)
         ]
 
-        # Build right-side end labels
+        # Build right-side end labels ordered by overall mean tok/s
         end_items = []
         for mode_name in mode_order:
             m_rows = [r for r in rows if r["mode"] == mode_name]
             if not m_rows:
                 continue
             last = m_rows[-1]
-            final_tps = float(last["avg_tps"])
+            final_avg = float(last["avg_tps"])
             end_items.append({
                 "mode": mode_name,
                 "x": int(last["gen_tok"]) + 14,
-                "y": final_tps,
-                "label": f"{mode_name} · {final_tps:.1f}",
+                "y": min(max(final_avg, y_min + 4.0), y_max - 4.0),
+                "label": f"{mode_name} · {final_avg:.1f}",
             })
         end_labels = _deoverlap_labels(end_items, min_gap=(y_max - y_min) * 0.085)
 
@@ -398,7 +398,7 @@ def render_chart(
             ),
         )
         y_enc = alt.Y(
-            "avg_tps:Q",
+            "rolling_tps:Q",
             title="Decode (tok/s)",
             scale=alt.Scale(domain=[y_min, y_max], clamp=True),
             axis=alt.Axis(
@@ -411,21 +411,10 @@ def render_chart(
             ),
         )
 
-        # Faint 64-token round-normalized rolling throughput
+        # 64-token round-normalized rolling throughput (no cumulative average line)
         rolling_line = (
             alt.Chart(alt.Data(values=sampled))
-            .mark_line(strokeWidth=1.1, opacity=0.28)
-            .encode(
-                x=x_enc,
-                y=alt.Y("rolling_tps:Q", scale=alt.Scale(domain=[y_min, y_max], clamp=True)),
-                color=alt.Color("mode:N", scale=color_scale, legend=None),
-            )
-        )
-
-        # Bold cumulative average throughput
-        avg_line = (
-            alt.Chart(alt.Data(values=sampled))
-            .mark_line(strokeWidth=2.2)
+            .mark_line(strokeWidth=1.8, opacity=0.9)
             .encode(
                 x=x_enc,
                 y=y_enc,
@@ -433,7 +422,7 @@ def render_chart(
             )
         )
 
-        # Direct right-hand labels
+        # Direct right-hand labels (showing overall run tok/s)
         lbl_layer = (
             alt.Chart(alt.Data(values=end_labels))
             .mark_text(
@@ -451,7 +440,7 @@ def render_chart(
             )
         )
 
-        panel = (rolling_line + avg_line + lbl_layer).properties(
+        panel = (rolling_line + lbl_layer).properties(
             width=430,
             height=205,
             title=alt.Title(
@@ -520,7 +509,7 @@ def main() -> int:
             png_path,
             title=f"Speculative Decoding Over Context — {args.label} (xellm)",
             subtitle=(
-                f"Bold: cumulative avg tok/s · Faint: 64-tok round-normalized rolling tok/s "
+                f"64-tok round-normalized rolling tok/s · right labels show overall mean "
                 f"({args.max_tokens} tok, temp=0, commit {commit})"
             ),
             max_tokens=args.max_tokens,
@@ -565,7 +554,7 @@ def main() -> int:
         png_path,
         title=f"Speculative Decoding Over Context — {args.label} (xellm)",
         subtitle=(
-            f"Bold: cumulative avg tok/s · Faint: 64-tok round-normalized rolling tok/s "
+            f"64-tok round-normalized rolling tok/s · right labels show overall mean "
             f"({args.max_tokens} tok, temp=0, commit {commit})"
         ),
         max_tokens=args.max_tokens,
