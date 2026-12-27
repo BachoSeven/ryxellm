@@ -18,8 +18,8 @@
 
 ## Coding Agent & Harness
 - [ ] Decide whether to port the terminal coding agent/TUI to Go (`bubbletea` + `lipgloss`) instead of maintaining the current fragile C TUI long-term.
-- [ ] Add an embedded sandboxed Python tool (`--tools read,write,python`, optional `PY=1` build) wired directly to `tools_vfs` (all writes staged for `/diff` + `/approve`, no subprocess spawning), reusing upstream CPython/`micropython-lib` pure-Python stdlib modules (`difflib`, `csv`, `textwrap`, `statistics`, `base64`, `urllib.parse`, `html.parser`, `pathlib`), `libpcre2-8` for 1-to-1 Python `re` parity, and opt-in `--net` HTTPS (`urllib.request` + `requests`-compatible shim over `src/hf/http.c`).
-- [ ] Add richer sandboxed tools (e.g., `maki.sh`-style sandboxed Python interpreter and safer shell execution—much easier in Go using `mvdan/sh` for shell AST parsing and lightweight sandboxing like `turtle`).
+- [ ] Add a sandboxed Python tool (`--tools read,write,python`) using `bwrap` (`--overlay-src` + `--overlay` copy-on-write) + host `python3` wired directly to `tools_vfs` (all writes staged for `/diff` + `/approve`, real workspace untouched, full CPython stdlib + opt-in network, `/home` & `/etc/passwd` hidden, `--unshare-pid` + `RLIMIT_AS`/`RLIMIT_NPROC` + timeout).
+- [ ] Add richer sandboxed tools (e.g., safer shell execution—easier in Go using `mvdan/sh` for shell AST parsing and lightweight sandboxing like `turtle`).
 - [ ] Add ACP (Agent Client Protocol) support after integrating the upgraded coding agent.
 - [ ] Explore low-latency **thinking-injection steering** paired with a final **recap checklist** so the agent doesn't miss earlier points, enabling a fluid 1-to-1 conversational workflow where users can send follow-up steering messages while the agent is still responding.
 
