@@ -38,7 +38,7 @@ static const gpu_mm_entry g_mm_f16_tbl[] = {
     MM_F16_3(GT_Q4_1,   krn_q4_1_f16_8,   krn_q4_1_f16_16,   krn_q4_1_f16_64,   1),
     MM_F16_3(GT_Q4_K,   krn_q4_1_f16_8,   krn_q4_1_f16_16,   krn_q4_1_f16_64,   1),
     MM_E(GT_Q5_K,   INT32_MAX, krn_q5_k_f16_64,   256, 64, 0, 1),
-    MM_E(GT_Q6_K,   INT32_MAX, krn_q6_k_f16_64,   256, 64, 0, 1),
+    MM_F16_3(GT_Q6_K,   krn_q6_k_f16_8,     krn_q6_k_f16_16,     krn_q6_k_f16_64,     1),
     MM_F16_3(GT_Q8_0,   krn_q8_f16_8,     krn_q8_f16_16,     krn_q8_f16_64,     1),
     MM_F16_3(GT_IQ4_NL, krn_iq4_nl_f16_8, krn_iq4_nl_f16_16, krn_iq4_nl_f16_64, 1),
     MM_F16_3(GT_IQ4_XS, krn_iq4_nl_f16_8, krn_iq4_nl_f16_16, krn_iq4_nl_f16_64, 1),

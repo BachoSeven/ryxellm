@@ -122,3 +122,15 @@ Why `xellm` is built the way it is. **Part 1** states project intent and merge b
     3. Vectorizing `dsp_attn_job` with AVX2/F16C (`_mm256_cvtph_ps` + `_mm256_fmadd_ps`) cut backbone latency **-42.6%** (`5.85 → 3.36 ms/rnd` at `d=3`, `12.45 → 6.92 ms/rnd` at `d=8`).
     4. Enabling `conf_proj` early cutoff (`0.45f`, override `XELLM_DSPARK_CONF`) with default `draft=8` (`block_size-1`) raised structured/code `tg1024` (quicksort, `temp=0`, `--no-ngram`) from `69.78 tok/s` (`37.2%`) to **`100.40–102.37 tok/s`** (`62.7–68.8%` acceptance, **+24% over `80.96 tok/s` standard**, 100% greedy match). On open-ended `bench_compare.py` `tg1024`, DSpark peaks at `165–350 tok/s` on predictable stretches and averages `77.68 tok/s` overall (vs `80.40` standard) because 1.7B standard CPU decode is already `12.3 ms/tok`.
   - **What would reopen**: GPU-offloading `dspark_target_head` (`6.87 ms/rnd` on 128K-vocab `Q6_K`) or adaptive `conf_proj` thresholding so low-acceptance prose stretches fall back to `n=1` automatically.
+
+- **2026-12-27 — `LFM3-1.7B` DSpark GPU offload: keep `Q6_K` target head on GPU (zero-copy), reject GPU `backbone`/`ingest`/`verify` `B<=9` (Decision / Landed on `perf/dspark-gpu`)**:
+  - Added `gemm_q6_k_f16_xmx_slm8`/`slm16` (`tools/gen_cl.py`, `src/gpu/gpu_int.h`, `src/gpu/gpu_dispatch.c`), enabled `GT_Q6_K` with zero-copy `e->head_logits` return in `dspark_target_head` (`src/core/dspark.c`, toggle `XELLM_DSPARK_HEAD_GPU=0|1`), and added opt-in `--gpu-head` `GT_Q6_K` support for `all_logits` (`src/core/ops_mm.c`).
+  - **Measured A/B (`LFM3-1.7B-QAD-Q4_0` + `DSpark-Q4_0`, `tg1024`, `--no-ngram`, `temp=0`, `flock /tmp/xellm-bench.lock`, median of 3)**:
+    - `code` (`774/1209 = 64.0%`): `head 7.01 → 5.79 ms/rnd (-17.4%)`, **`108.48 → 111.60 tok/s (+2.9%)`**.
+    - `DEFAULT_TG_PROMPT` (`904/911 = 99.2%`): `head 6.79 → 5.71 ms/rnd (-15.9%)`, **`197.05 → 200.91 tok/s (+2.0%)`**.
+  - **Dead ends / kept off**:
+    - `dspark_backbone` on GPU (`5L Q4_0`, `B=9`, `135.7 MB`): `9.56–10.95 ms/rnd` vs `6.31–6.46 ms/rnd` CPU (even with fused `silu_mul_quant`, 10 syncs/call); `dspark_ingest` on GPU: `1.32–1.45 ms/rnd` vs `0.49–0.52 ms/rnd` CPU. Interestingly, keeping the iGPU warm dropped `dspark_target_head` to **`4.11–4.18 ms/rnd` (`-41%` vs CPU `6.99 ms`)**.
+    - Lowering `LFM2` `gpu_min_n` (`32 → 4` or `2`) for `verify`: regressed `111.49 → 71.22 tok/s` (`--act-f16`) / `67.54` (`--act-q8`) / `64.31` (`min_n=2 --act-q8`). Keep `gpu_min_n=32`.
+    - `--gpu-head` for `verify` `Q6_K`: `5.46 → 5.14 ms/rnd` but caused a tie flip (`774/1209 → 742/1273`, `99.61 tok/s`); kept opt-in.
+  - **Parity & builds**: `n=256` and `n=512` greedy match (`EXACT MATCH` vs `--no-dspark`); `make GPU=0 bin/xellm`, `make HF=0 bin/xellm`, `make bin/xellm`, and `make check` pass (0 warnings, 0 failures).
+  - **What would reopen**: a single-launch fused GPU DSpark backbone (0 intermediate syncs across all 5 layers, including bidirectional attention) that keeps the iGPU warm so `head` runs at `~4.1 ms/rnd` without the `9.6 ms` backbone sync penalty.

@@ -526,6 +526,8 @@ ACT_F16_SPECS = [
     ("gemm_q4_1_f16_xmx_slm16",    "q4_1",   16, False),
     ("gemm_q4_1_f16_xmx_slm64",    "q4_1",   64, False),
     ("gemm_q5_k_f16_xmx_slm64",    "q5_k",   64, False),
+    ("gemm_q6_k_f16_xmx_slm8",     "q6_k",   8,  False),
+    ("gemm_q6_k_f16_xmx_slm16",    "q6_k",   16, False),
     ("gemm_q6_k_f16_xmx_slm64",    "q6_k",   64, False),
     ("gemm_q8_f16_xmx_slm8",       "q8",     8,  False),
     ("gemm_q8_f16_xmx_slm16",      "q8",     16, False),

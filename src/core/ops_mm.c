@@ -954,6 +954,32 @@ void ops_head(xellm_fwd_ctx *f, float *logits) {
         }
     }
     if (e->gpu_head && !qm->had_block && f->all_logits && f->n_tok > 1 && !f->head_w && !e->fp16 &&
+        e->act_f16 && etype == GT_Q6_K && xellm_engine_gpu_active(e) &&
+        e->x_is_gpu && e->ha_is_gpu && f->model->repack_is_gpu && qm->qs && qm->d &&
+        qm->in == E && qm->out == f->cfg->n_vocab && n_toks <= e->max_batch && E <= e->maxk) {
+        const size_t count = (size_t)n_toks * f->cfg->n_vocab;
+        if (reserve_gpu_head_logits(e, count)) {
+            uint16_t *ha = (uint16_t *)e->act_f16_buf;
+            for (int t = 0; t < n_toks; t++) {
+                float *hl = e->hlast + (size_t)t * E;
+                if (f->cfg->arch == ARCH_QWEN4EXP && !norm_w)
+                    memcpy(hl, e->act_x + (size_t)t * E, (size_t)E * sizeof(float));
+                else
+                    rmsnorm(e->act_x + (size_t)t * E, norm_w, hl, E, f->cfg->eps);
+                q4_pack_ha_f16(hl, E, 1, E, ha + (size_t)t * E);
+            }
+            mm_task task = { qm, e->head_logits, f->cfg->n_vocab };
+            if (xellm_gpu_mm_q_f16_async(e->gpu, &task, 1, e->act_f16_buf, E, n_toks) == 0 &&
+                (f->cfg->final_logit_softcap <= 0.0f ||
+                 xellm_gpu_softcap(e->gpu, e->head_logits, n_toks, f->cfg->n_vocab,
+                                   f->cfg->final_logit_softcap) == 0) &&
+                xellm_gpu_sync(e->gpu) == 0) {
+                memcpy(logits, e->head_logits, count * sizeof(float));
+                return;
+            }
+        }
+    }
+    if (e->gpu_head && !qm->had_block && f->all_logits && f->n_tok > 1 && !f->head_w && !e->fp16 &&
         xellm_engine_gpu_active(e) && (e->gpu_mode == 2 || f->n_tok >= e->gpu_min_n) &&
         e->x_is_gpu && e->hlast_is_gpu && e->hq_is_gpu && f->model->vec_is_gpu &&
         f->model->repack_is_gpu && qm->qs && qm->d && qm->in == E && qm->out == f->cfg->n_vocab &&

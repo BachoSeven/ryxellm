@@ -942,19 +942,30 @@ static void dsp_head_job(void *arg, int tid, int nth) {
     }
 }
 
-static void dspark_target_head(xellm_session *s, const float *hidden, int n_tok, int V_out, float *y) {
+static int dspark_gpu_head_enabled(const xellm_engine *e) {
+    static int init = 0, val = 1;
+    if (!init) {
+        const char *env = getenv("XELLM_DSPARK_HEAD_GPU");
+        if (env && env[0] == '0') val = 0;
+        init = 1;
+    }
+    return val && xellm_engine_gpu_active(e);
+}
+
+static const float *dspark_target_head(xellm_session *s, const float *hidden, int n_tok, int V_out, float *y) {
     xellm_engine *e = s->engine;
     const xellm_model *m = e->model;
     const int E = m->cfg.n_embd, nb = E / QK, nbk = E / 256;
     const int etype = m->output_w ? m->output_type : m->embd_type;
     const qmat *qm = &m->output_qm;
 
-    if (xellm_engine_gpu_active(e) && e->act_f16 && !e->fp16 && !qm->had_block &&
+    if (dspark_gpu_head_enabled(e) && e->act_f16 && !e->fp16 && !qm->had_block &&
         e->ha_is_gpu && m->repack_is_gpu && qm->qs && qm->d &&
         qm->in == E && qm->out >= V_out &&
         n_tok <= e->max_batch && E <= e->maxk &&
         (etype == GT_Q4_0 || etype == GT_Q4_1 || etype == GT_Q5_K ||
-         etype == GT_Q8_0 || etype == GT_IQ4_NL || etype == GT_NVFP4 || etype == GT_PTQ1_0)) {
+         etype == GT_Q6_K || etype == GT_Q8_0 || etype == GT_IQ4_NL ||
+         etype == GT_NVFP4 || etype == GT_PTQ1_0)) {
         const size_t count = (size_t)n_tok * qm->out;
         if (count <= SIZE_MAX / sizeof(float) && count > e->head_logits_cap) {
             int is_gpu = 0;
@@ -975,12 +986,11 @@ static void dspark_target_head(xellm_session *s, const float *hidden, int n_tok,
             if (xellm_gpu_mm_q_f16_async(e->gpu, &task, 1, e->act_f16_buf, E, n_tok) == 0 &&
                 xellm_gpu_sync(e->gpu) == 0) {
                 if (V_out == qm->out) {
-                    memcpy(y, e->head_logits, (size_t)n_tok * V_out * sizeof(float));
-                } else {
-                    for (int t = 0; t < n_tok; t++)
-                        memcpy(y + (size_t)t * V_out, e->head_logits + (size_t)t * qm->out, (size_t)V_out * sizeof(float));
+                    return e->head_logits;
                 }
-                return;
+                for (int t = 0; t < n_tok; t++)
+                    memcpy(y + (size_t)t * V_out, e->head_logits + (size_t)t * qm->out, (size_t)V_out * sizeof(float));
+                return y;
             }
         }
     }
@@ -1008,6 +1018,7 @@ static void dspark_target_head(xellm_session *s, const float *hidden, int n_tok,
     dspark_head_job j = { m, e, hidden, xq, xk, n_tok, E, V_out, V_out, y };
     pool_run(e->pool, dsp_head_job, &j);
     if (xk && xk != (block_q8K *)e->head_q8 && xk != (block_q8K *)s->dspark->act_q8) free(xk);
+    return y;
 }
 
 /* ---------- BF16/F32/Quantized Markov head kernels ---------- */
@@ -1214,7 +1225,7 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
         ds->base_logits = nb;
         ds->base_logits_floats = need_logits;
     }
-    dspark_target_head(s, ds->act_x + (size_t)head_off * E, n_draft, V_eff, ds->base_logits);
+    const float *base_logits = dspark_target_head(s, ds->act_x + (size_t)head_off * E, n_draft, V_eff, ds->base_logits);
 
     double t2 = pr ? dsp_now() : 0.0;
     if (pr) s->engine->mtp_prof.dspark_head += t2 - t1;
@@ -1278,7 +1289,7 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
 
         dspark_bf16_job w2j = {
             e, dm->markov_w2_w, dm->markov_w2_type,
-            w2_in, mq8, mq8k, dm->markov_w2_b, ds->base_logits + (size_t)i * V_eff,
+            w2_in, mq8, mq8k, dm->markov_w2_b, base_logits + (size_t)i * V_eff,
             ds->markov_logits, R, V_eff, dm->final_logit_softcap
         };
         pool_run(p, dsp_bf16_job, &w2j);

@@ -154,6 +154,8 @@ enum { MOD_STD = 0, MOD_FAST = 1 };
     X(krn_q4_1_f16_16, "gemm_q4_1_f16_xmx_slm16", 64, MOD_STD, 1) \
     X(krn_q4_1_f16_64, "gemm_q4_1_f16_xmx_slm64", 128, MOD_STD, 1) \
     X(krn_q5_k_f16_64, "gemm_q5_k_f16_xmx_slm64", 128, MOD_STD, 1) \
+    X(krn_q6_k_f16_8, "gemm_q6_k_f16_xmx_slm8", 32, MOD_STD, 1) \
+    X(krn_q6_k_f16_16, "gemm_q6_k_f16_xmx_slm16", 64, MOD_STD, 1) \
     X(krn_q6_k_f16_64, "gemm_q6_k_f16_xmx_slm64", 128, MOD_STD, 1) \
     X(krn_q6_k_compact, "gemv_q6_k_compact", 64, MOD_STD, 0) \
     X(krn_q6_k_two_rows, "gemv_q6_k_two_rows", 64, MOD_STD, 0) \
