@@ -40,6 +40,7 @@ typedef struct xellm_dspark_model {
     int n_kv_head;
     int head_dim;
     int rope_dim;
+    int rope_is_neox;
     float rope_base;
     float eps;
     int swa_window;
@@ -74,6 +75,7 @@ typedef struct xellm_dspark_model {
     const void  *conf_proj_w;      /* [n_embd + markov_rank] BF16 or F32 (optional) */
     int          conf_proj_type;
     const float *conf_proj_b;      /* [1] (optional) */
+    float        conf_threshold;   /* early cutoff threshold (0 = disabled) */
 
     dspark_layer layers[XELLM_DSPARK_MAX_LAYERS];
 } xellm_dspark_model;

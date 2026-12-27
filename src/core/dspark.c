@@ -99,6 +99,27 @@ static void dspark_rope_neox(float *vec, int n_heads, int head_dim, int rope_dim
     }
 }
 
+static void dspark_rope_norm(float *vec, int n_heads, int head_dim, int rope_dim,
+                             int pos, const double *inv_freq) {
+    int half = rope_dim / 2;
+    for (int h = 0; h < n_heads; h++) {
+        float *vh = vec + (size_t)h * head_dim;
+        for (int j = 0; j < half; j++) {
+            double ang = (double)pos * inv_freq[j];
+            float cs = (float)cos(ang), sn = (float)sin(ang);
+            float x0 = vh[2 * j], x1 = vh[2 * j + 1];
+            vh[2 * j]     = x0 * cs - x1 * sn;
+            vh[2 * j + 1] = x0 * sn + x1 * cs;
+        }
+    }
+}
+
+static void dspark_rope(float *vec, int n_heads, int head_dim, int rope_dim,
+                        int pos, const double *inv_freq, int is_neox) {
+    if (is_neox) dspark_rope_neox(vec, n_heads, head_dim, rope_dim, pos, inv_freq);
+    else         dspark_rope_norm(vec, n_heads, head_dim, rope_dim, pos, inv_freq);
+}
+
 /* ---------- GGUF loading ---------- */
 
 static int dspark_is_repacked_type(int type) {
@@ -254,6 +275,22 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
     dm->has_markov_context = gguf_get_bool(g, "dflash.has_markov_context", &bv) ? bv : 0;
     dm->is_dflash_fc = (gguf_find_tensor(g, "fc.weight") != NULL &&
                         gguf_find_tensor(g, "enc.output_norm.weight") != NULL) ? 1 : 0;
+    {
+        int is_neox = 1;
+        char rtype[32] = "";
+        if (gguf_get_bool(g, "dflash.rope.is_neox", &bv)) {
+            is_neox = bv ? 1 : 0;
+        } else if (gguf_get_str(g, "dflash.rope.type", rtype, sizeof(rtype))) {
+            if (strcasecmp(rtype, "norm") == 0 || strcasecmp(rtype, "interleaved") == 0)
+                is_neox = 0;
+            else if (strcasecmp(rtype, "neox") == 0)
+                is_neox = 1;
+        } else if (gguf_get_u32(g, "dflash.rope.type", &u)) {
+            if (u == 0) is_neox = 0;
+            else if (u == 2) is_neox = 1;
+        }
+        dm->rope_is_neox = is_neox;
+    }
     if (gguf_get_u32(g, "tokenizer.ggml.mask_token_id", &u))
         dm->mask_token_id = (int32_t)u;
     else
@@ -350,6 +387,11 @@ xellm_dspark_model *xellm_dspark_load(const char *path, char *err, size_t errcap
         dm->conf_proj_type = tcp->type;
         dm->conf_proj_b = load_dspark_f32(g, "conf_proj.bias", 1, 1, 1, err, errcap);
         err[0] = '\0';
+    }
+    dm->conf_threshold = 0.0f;
+    if (dm->conf_proj_w) {
+        const char *ce = getenv("XELLM_DSPARK_CONF");
+        dm->conf_threshold = (ce && ce[0]) ? (float)atof(ce) : 0.45f;
     }
 
     for (int l = 0; l < dm->n_layer; l++) {
@@ -703,7 +745,7 @@ int xellm_dspark_ingest_hidden(xellm_session *s, const float *feats, int n_tok, 
                 const float *vt = v_buf + (size_t)t * KVD;
                 for (int h = 0; h < KV; h++)
                     dspark_rmsnorm(kt + (size_t)h * D, kn, kt + (size_t)h * D, D, dm->eps);
-                dspark_rope_neox(kt, KV, D, dm->rope_dim, pos, ds->inv_freq);
+                dspark_rope(kt, KV, D, dm->rope_dim, pos, ds->inv_freq, dm->rope_is_neox);
 
                 uint16_t *kd = ds->k_cache[l] + (size_t)slot * KVD;
                 uint16_t *vd = ds->v_cache[l] + (size_t)slot * KVD;
@@ -728,6 +770,22 @@ typedef struct {
     const float *query;
     float *out;
 } dspark_attn_job;
+
+static inline void dsp_attn_accum(float *acc, const uint16_t *vh, int D, float w_old, float w_new) {
+    int d = 0;
+#if defined(__AVX2__) && defined(__F16C__)
+    __m256 vwo = _mm256_set1_ps(w_old);
+    __m256 vwn = _mm256_set1_ps(w_new);
+    for (; d + 8 <= D; d += 8) {
+        __m256 va = _mm256_loadu_ps(acc + d);
+        __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vh + d)));
+        va = _mm256_fmadd_ps(vwn, vv, _mm256_mul_ps(va, vwo));
+        _mm256_storeu_ps(acc + d, va);
+    }
+#endif
+    for (; d < D; d++)
+        acc[d] = acc[d] * w_old + w_new * lf_f16_to_f32(vh[d]);
+}
 
 static void dsp_attn_job(void *arg, int tid, int nth) {
     const dspark_attn_job *j = arg;
@@ -773,8 +831,7 @@ static void dsp_attn_job(void *arg, int tid, int nth) {
             float w_new = expf(s - m_new);
             l_sum = l_sum * w_old + w_new;
             m_max = m_new;
-            for (int d = 0; d < D; d++)
-                acc[d] = acc[d] * w_old + w_new * lf_f16_to_f32(vh[d]);
+            dsp_attn_accum(acc, vh, D, w_old, w_new);
         }
 
         /* 2. Bidirectional block KV [0 .. B - 1] */
@@ -787,8 +844,7 @@ static void dsp_attn_job(void *arg, int tid, int nth) {
             float w_new = expf(s - m_new);
             l_sum = l_sum * w_old + w_new;
             m_max = m_new;
-            for (int d = 0; d < D; d++)
-                acc[d] = acc[d] * w_old + w_new * lf_f16_to_f32(vh[d]);
+            dsp_attn_accum(acc, vh, D, w_old, w_new);
         }
 
         float inv = l_sum > 0.0f ? 1.0f / l_sum : 0.0f;
@@ -818,30 +874,27 @@ static void dsp_head_job(void *arg, int tid, int nth) {
     const void *w_raw = m->output_w ? m->output_w : m->embd;
     const int nb = E / QK, nbk = E / 256;
 
-    if (qm->qs && !qm->had_block && !e->fp16 &&
-        ((etype == GT_Q4_0 && e->gemm16 && e->gemm8) || etype == GT_Q8_0)) {
+    if (qm->qs && qm->d && !qm->had_block && !e->fp16 && qm->in == E && qm->out >= V &&
+        ((etype == GT_Q4_0 && e->gemm16 && e->gemm8) ||
+         etype == GT_Q8_0 || etype == GT_Q6_K || etype == GT_Q4_K ||
+         etype == GT_Q5_K || etype == GT_Q4_1 || etype == GT_IQ4_NL ||
+         etype == GT_NVFP4 || etype == GT_PTQ1_0)) {
         int ng = (V + 7) / 8;
         int lo_g = (ng * tid) / nth, hi_g = (ng * (tid + 1)) / nth;
-        size_t g_qs_b = (size_t)nb * (etype == GT_Q8_0 ? 256u : 128u), g_d_b = (size_t)nb * 8u;
+        size_t g_qs_b = 0, g_d_b = 0;
+        mm_repack_steps(etype, nb, &g_qs_b, &g_d_b);
         int g = lo_g;
         for (; g + 2 <= hi_g && (g + 2) * 8 <= V; g += 2) {
-            if (etype == GT_Q8_0)
-                gemm16_q8_0(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
-                            qm->qs + (size_t)(g + 1) * g_qs_b, qm->d + (size_t)(g + 1) * g_d_b,
-                            j->input_q8, nb, n, j->out + g * 8, j->stride_y);
-            else
-                e->gemm16(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
-                          qm->qs + (size_t)(g + 1) * g_qs_b, qm->d + (size_t)(g + 1) * g_d_b,
-                          j->input_q8, nb, n, j->out + g * 8, j->stride_y);
+            mm_gemm16(e, etype, nb,
+                      qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
+                      qm->qs + (size_t)(g + 1) * g_qs_b, qm->d + (size_t)(g + 1) * g_d_b,
+                      j->input_q8, nb, n, j->out + g * 8, j->stride_y);
         }
         for (; g < hi_g; g++) {
             int nout = imin_d(8, V - g * 8);
-            if (etype == GT_Q8_0)
-                gemm8_q8_0(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
-                           j->input_q8, nb, n, j->out + g * 8, j->stride_y, 0, nout);
-            else
-                e->gemm8(nb, qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
-                         j->input_q8, nb, n, j->out + g * 8, j->stride_y, 0, nout);
+            mm_gemm8(e, etype, nb,
+                     qm->qs + (size_t)g * g_qs_b, qm->d + (size_t)g * g_d_b,
+                     j->input_q8, nb, n, j->out + g * 8, j->stride_y, 0, nout);
         }
         return;
     }
@@ -934,8 +987,13 @@ static void dspark_target_head(xellm_session *s, const float *hidden, int n_tok,
 
     block_q8 *xq = NULL;
     block_q8K *xk = NULL;
+    const int use_qm = (qm->qs && qm->d && !qm->had_block && !e->fp16 && qm->in == E && qm->out >= V_out &&
+                        ((etype == GT_Q4_0 && e->gemm16 && e->gemm8) ||
+                         etype == GT_Q8_0 || etype == GT_Q6_K || etype == GT_Q4_K ||
+                         etype == GT_Q5_K || etype == GT_Q4_1 || etype == GT_IQ4_NL ||
+                         etype == GT_NVFP4 || etype == GT_PTQ1_0));
     if (!e->fp16 && etype != GT_F32) {
-        if (etype == GT_Q6_K) {
+        if (etype == GT_Q6_K && !use_qm) {
             xk = (block_q8K *)e->head_q8; /* Note: e->head_q8 is 1 token, allocate or use ds->qa if fits */
             if ((size_t)n_tok * nbk * sizeof(block_q8K) <= s->dspark->qa_blocks * sizeof(block_q8))
                 xk = (block_q8K *)s->dspark->act_q8;
@@ -1110,8 +1168,8 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
                 dspark_rmsnorm(qt + (size_t)h * D, L->attn_q_norm, qt + (size_t)h * D, D, dm->eps);
             for (int h = 0; h < KV; h++)
                 dspark_rmsnorm(kt + (size_t)h * D, L->attn_k_norm, kt + (size_t)h * D, D, dm->eps);
-            dspark_rope_neox(qt, H,  D, dm->rope_dim, pos0 + t, ds->inv_freq);
-            dspark_rope_neox(kt, KV, D, dm->rope_dim, pos0 + t, ds->inv_freq);
+            dspark_rope(qt, H,  D, dm->rope_dim, pos0 + t, ds->inv_freq, dm->rope_is_neox);
+            dspark_rope(kt, KV, D, dm->rope_dim, pos0 + t, ds->inv_freq, dm->rope_is_neox);
 
             uint16_t *bk = ds->blk_k + (size_t)t * KVD;
             uint16_t *bv = ds->blk_v + (size_t)t * KVD;
@@ -1165,10 +1223,25 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
     const int R = dm->markov_rank;
     memset(ds->markov_state, 0, (size_t)R * sizeof(float));
     int32_t prev = last_tok;
+    int drafted = 0;
 
     for (int i = 0; i < n_draft; i++) {
         float *w1_prev = ds->markov_joint_in + R;
         dspark_markov_row_dequant(dm->markov_w1_type, dm->markov_w1_w, prev, R, w1_prev);
+
+        if (i > 0 && dm->conf_proj_w && dm->conf_threshold > 0.0f) {
+            const float *hi = ds->act_x + (size_t)(head_off + i) * E;
+            float clog = dm->conf_proj_b ? dm->conf_proj_b[0] : 0.0f;
+            if (dm->conf_proj_type == GT_BF16) {
+                const uint16_t *cw = (const uint16_t *)dm->conf_proj_w;
+                clog += dot_bf16_f32(E, cw, hi) + dot_bf16_f32(R, cw + E, w1_prev);
+            } else {
+                const float *cw = (const float *)dm->conf_proj_w;
+                clog += dot_f32(cw, hi, E) + dot_f32(cw + E, w1_prev, R);
+            }
+            float conf = 1.0f / (1.0f + expf(-clog));
+            if (conf < dm->conf_threshold) break;
+        }
 
         const float *w2_in = w1_prev;
         if (dm->has_markov_context) {
@@ -1220,13 +1293,14 @@ int xellm_dspark_draft(xellm_session *s, int32_t last_tok, int max_draft, int32_
         }
         prev = best;
         draft_out[i] = prev;
+        drafted = i + 1;
     }
 
     if (pr) {
         s->engine->mtp_prof.dspark_markov += dsp_now() - t2;
         s->engine->mtp_prof.dspark_rounds++;
     }
-    return n_draft;
+    return drafted;
 }
 
 static int has_ci_q8(const char *s, size_t len) {
@@ -1325,7 +1399,9 @@ int xellm_session_has_dspark(const xellm_session *s) {
 
 int xellm_dspark_default_draft(const xellm_session *s) {
     if (!s || !s->dspark || !s->dspark->model) return 0;
-    int d = s->dspark->model->block_size - 1;
+    const xellm_dspark_model *dm = s->dspark->model;
+    int d = dm->block_size - 1;
+    if (dm->conf_proj_w) return d > 8 ? 8 : d;
     return d > 3 ? 3 : d;
 }
 
