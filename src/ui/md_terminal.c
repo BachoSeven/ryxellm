@@ -253,7 +253,8 @@ int streamer_build_live_footer(const chat_streamer *st, int gen, double tn,
     int pos = (st->get_pos_fn && st->session_ptr) ? st->get_pos_fn(st->session_ptr) : 0;
     streamer_format_footer(fbuf, fcap, st->pp_toks, st->pp_speed, gen, tps,
                            st->spec_accept, st->spec_draft,
-                           st->mtp_accept, st->mtp_draft, pos, st->ctx);
+                           st->mtp_accept, st->mtp_draft,
+                           st->dspark ? "dspark" : "mtp", pos, st->ctx);
     if (st->stopping) {
         size_t flen = strlen(fbuf);
         if (flen > 0 && fbuf[flen - 1] == ']') {

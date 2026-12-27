@@ -37,7 +37,7 @@ typedef struct {
         struct { char *text; int dim; uint8_t *img_rgb; int img_w, img_h; } notice;
         struct {
             int pp_toks; double pp_speed; int gen_toks; double tg_speed;
-            int spec_draft, spec_accept, mtp_draft, mtp_accept, ctx_pos, max_ctx;
+            int spec_draft, spec_accept, mtp_draft, mtp_accept, dspark, ctx_pos, max_ctx;
         } stats;
         struct { tools_vfs_diff_item *items; int n_items; } diff;
     } u;
@@ -259,7 +259,7 @@ void log_add_think(chat_log *log, const char *text, int len, double duration);
 chat_block *chat_log_active_tool(chat_log *log);
 void log_add_notice(chat_log *log, const char *text, int dim);
 void log_add_stats(chat_log *log, int pp_toks, double pp_speed, int gen_toks, double tg_speed,
-                   int spec_draft, int spec_accept, int mtp_draft, int mtp_accept,
+                   int spec_draft, int spec_accept, int mtp_draft, int mtp_accept, int dspark,
                    int ctx_pos, int max_ctx);
 void log_add_diff(chat_log *log, tools_vfs_diff_item *items, int n_items);
 void chat_update_pp_calibration(chat_state *cs, int toks, int ctx_pos, double dt);

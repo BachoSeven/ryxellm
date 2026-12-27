@@ -691,12 +691,12 @@ static int chat_finish_turn(const chat_turn_worker_args *wargs, chat_ui_turn_sta
         char sbuf[256];
         streamer_format_footer(sbuf, sizeof sbuf, stat_pp_toks, stat_pp_speed, final_gen, tg_spd,
                                wargs->spec_accept, wargs->spec_draft, wargs->mtp_accept, wargs->mtp_draft,
-                               wargs->final_ctx_pos, ctx);
+                               wargs->dspark_on ? "dspark" : "mtp", wargs->final_ctx_pos, ctx);
         fprintf(stdout, "\033[2m%s\033[0m\n", sbuf); fflush(stdout);
         line_tracker_push(&cs->renderer.lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
         log_add_stats(&cs->log, stat_pp_toks, stat_pp_speed, final_gen, tg_spd,
                       wargs->spec_draft, wargs->spec_accept, wargs->mtp_draft, wargs->mtp_accept,
-                      wargs->final_ctx_pos, ctx);
+                      wargs->dspark_on, wargs->final_ctx_pos, ctx);
     }
     if (tty && tools_vfs_count() > 0) {
         int pvc = tools_vfs_count();

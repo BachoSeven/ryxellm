@@ -150,6 +150,7 @@ typedef struct {
     int spec_accept;
     int mtp_draft;
     int mtp_accept;
+    int dspark;
     int (*get_pos_fn)(const void *);
     const void *session_ptr;
     char pending[32];
@@ -243,7 +244,8 @@ void streamer_render_think(chat_streamer *st);
 
 void streamer_format_footer(char *buf, size_t cap, int pp_toks, double pp_speed,
                                           int gen, double tg_speed, int spec_accept, int spec_draft,
-                                          int mtp_accept, int mtp_draft, int ctx_pos, int max_ctx);
+                                          int mtp_accept, int mtp_draft, const char *spec_label,
+                                          int ctx_pos, int max_ctx);
 
 void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line);
 

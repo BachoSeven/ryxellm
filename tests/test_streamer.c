@@ -1090,22 +1090,26 @@ static void test_footer_spec_stats(void) {
     char fbuf[256];
 
     /* 1. When both ngram and mtp are inactive, omit both sections */
-    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 0, 0, 0, 0, 82, 2048);
+    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 0, 0, 0, 0, NULL, 82, 2048);
     CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | ctx 82/2048]"));
     CHECK(strstr(fbuf, "ngram") == NULL);
     CHECK(strstr(fbuf, "mtp") == NULL);
 
     /* 2. Ngram-only drafts */
-    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 14, 20, 0, 0, 82, 2048);
+    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 14, 20, 0, 0, NULL, 82, 2048);
     CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | ngram 14/20 (70.0%) | ctx 82/2048]"));
 
     /* 3. MTP-only drafts: 0 accepted out of 5 drafted */
-    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 0, 0, 0, 5, 82, 2048);
+    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 0, 0, 0, 5, "mtp", 82, 2048);
     CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | mtp 0/5 (0.0%) | ctx 82/2048]"));
 
     /* 4. Combined ngram and mtp drafts */
-    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 8, 8, 6, 12, 82, 2048);
+    streamer_format_footer(fbuf, sizeof fbuf, 32, 1200.0, 50, 75.0, 8, 8, 6, 12, "mtp", 82, 2048);
     CHECK(!strcmp(fbuf, "[pp 32 @ 1200.0 tok/s | tg 50 @ 75.0 tok/s | ngram 8/8 (100.0%) | mtp 6/12 (50.0%) | ctx 82/2048]"));
+
+    /* 4b. DSpark label when active */
+    streamer_format_footer(fbuf, sizeof fbuf, 16, 514.6, 605, 85.8, 0, 0, 389, 743, "dspark", 622, 262144);
+    CHECK(!strcmp(fbuf, "[pp 16 @ 514.6 tok/s | tg 605 @ 85.8 tok/s | dspark 389/743 (52.4%) | ctx 622/262144]"));
 
     /* 5. Live streamer_draw_footer rendering with separated ngram and mtp stats */
     char *buf = NULL;

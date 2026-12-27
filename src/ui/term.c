@@ -326,7 +326,8 @@ int term_clamp_bar_width(int term_cols, const char *prefix, const char *suffix, 
 
 void streamer_format_footer(char *buf, size_t cap, int pp_toks, double pp_speed,
                             int gen, double tg_speed, int spec_accept, int spec_draft,
-                            int mtp_accept, int mtp_draft, int ctx_pos, int max_ctx) {
+                            int mtp_accept, int mtp_draft, const char *spec_label,
+                            int ctx_pos, int max_ctx) {
     char ngram_part[64] = { 0 };
     char mtp_part[64] = { 0 };
     if (spec_draft > 0) {
@@ -334,8 +335,9 @@ void streamer_format_footer(char *buf, size_t cap, int pp_toks, double pp_speed,
         snprintf(ngram_part, sizeof ngram_part, " | ngram %d/%d (%.1f%%)", spec_accept, spec_draft, pct);
     }
     if (mtp_draft > 0) {
+        const char *lbl = (spec_label && *spec_label) ? spec_label : "mtp";
         double pct = (100.0 * mtp_accept) / mtp_draft;
-        snprintf(mtp_part, sizeof mtp_part, " | mtp %d/%d (%.1f%%)", mtp_accept, mtp_draft, pct);
+        snprintf(mtp_part, sizeof mtp_part, " | %s %d/%d (%.1f%%)", lbl, mtp_accept, mtp_draft, pct);
     }
     snprintf(buf, cap, "[pp %d @ %.1f tok/s | tg %d @ %.1f tok/s%s%s | ctx %d/%d]",
              pp_toks, pp_speed, gen, tg_speed, ngram_part, mtp_part, ctx_pos, max_ctx);

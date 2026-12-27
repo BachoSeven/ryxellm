@@ -192,7 +192,7 @@ void log_add_notice(chat_log *log, const char *text, int dim) {
 }
 
 void log_add_stats(chat_log *log, int pp_toks, double pp_speed, int gen_toks, double tg_speed,
-                   int spec_draft, int spec_accept, int mtp_draft, int mtp_accept,
+                   int spec_draft, int spec_accept, int mtp_draft, int mtp_accept, int dspark,
                    int ctx_pos, int max_ctx) {
     chat_block *b = chat_log_alloc_block(log, BLK_STATS);
     if (!b) return;
@@ -200,6 +200,7 @@ void log_add_stats(chat_log *log, int pp_toks, double pp_speed, int gen_toks, do
     b->u.stats.gen_toks = gen_toks; b->u.stats.tg_speed = tg_speed;
     b->u.stats.spec_draft = spec_draft; b->u.stats.spec_accept = spec_accept;
     b->u.stats.mtp_draft = mtp_draft; b->u.stats.mtp_accept = mtp_accept;
+    b->u.stats.dspark = dspark;
     b->u.stats.ctx_pos = ctx_pos; b->u.stats.max_ctx = max_ctx;
 }
 
@@ -883,6 +884,7 @@ void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
                                    b->u.stats.gen_toks, b->u.stats.tg_speed,
                                    b->u.stats.spec_accept, b->u.stats.spec_draft,
                                    b->u.stats.mtp_accept, b->u.stats.mtp_draft,
+                                   b->u.stats.dspark ? "dspark" : "mtp",
                                    b->u.stats.ctx_pos, b->u.stats.max_ctx);
             fprintf(stdout, "\033[2m%s\033[0m\n", sbuf);
             line_tracker_push(&r->lines, utf8_visible_cols(sbuf, (int)strlen(sbuf)));
@@ -940,6 +942,7 @@ void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             new_st.gen = (ui->footer.type == FOOTER_GEN) ? ui->footer.u.gen.gen : 0;
             new_st.spec_draft = r->streamer.spec_draft; new_st.spec_accept = r->streamer.spec_accept;
             new_st.mtp_draft = r->streamer.mtp_draft; new_st.mtp_accept = r->streamer.mtp_accept;
+            new_st.dspark = r->dspark;
             new_st.on_think_finish_cb = r->streamer.on_think_finish_cb;
             new_st.on_think_finish_src_cb = r->streamer.on_think_finish_src_cb;
             new_st.think_finish_user = r->streamer.think_finish_user;
@@ -1095,7 +1098,7 @@ void ui_handle_event(chat_ui_turn_state *ui, const chat_event_node *ev) {
         streamer_init_ex(&r->streamer, stdout, ui->tty, init_think, ui->raw,
                          ui->fmt->think_open, ui->fmt->think_close,
                          ui->pp_toks, pp_speed0, ui->ctx, ui_get_pos, &ui->ui_ctx_pos, ui->gen_start);
-        r->streamer.disp_mode = r->mode; r->streamer.display_spec = r->display_spec;
+        r->streamer.disp_mode = r->mode; r->streamer.display_spec = r->display_spec; r->streamer.dspark = r->dspark;
         r->streamer.lines = &r->lines; r->streamer.conv_lines = r->conv_lines;
         r->streamer.on_think_finish_src_cb = on_log_think_finish_src; r->streamer.think_finish_user = log;
         if (ui->tty && !ui->raw) { r->streamer.on_text_src_cb = on_log_text_src_append; r->streamer.text_user = log; }
