@@ -1,2 +1,2 @@
 backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
-xellm,1785d0a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,106,1024,1207.51,78.87,12.98,1024,5120,1
+xellm,63fe40b,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,106,1024,1165.85,82.36,12.43,1024,5120,1
