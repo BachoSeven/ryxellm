@@ -285,16 +285,36 @@ int xellm_prompt_lookup_draft(const int32_t *tokens, int n, int ngram, int max_d
     return cnt;
 }
 
+/* Default (ngram_n, ngram_draft) pairs indexed by neural drafter window spec_k.
+ * Entries are matched in order on spec_k <= max_spec_k. */
+typedef struct {
+    int max_spec_k;
+    int ngram_n;
+    int ngram_draft;
+} ngram_window_row;
+
+static const ngram_window_row g_ngram_window_table[] = {
+    {  0,  4,  4 }, /* n-gram only (no neural drafter)                    */
+    {  2,  4,  4 }, /* short MTP (k=1..2: Qwen4 / Qwen3.5 / Gemma-4)      */
+    {  3,  6,  4 }, /* medium MTP (k=3)                                   */
+    {  4,  8,  6 }, /* multi-token MTP / NextN (Bonsai-2.5-27B, k=4)      */
+    { 15,  8,  8 }, /* DSpark / long-block drafters (LFM3 / Inkling, k=8) */
+};
+
 void xellm_resolve_spec_windows(int spec_k, int opt_ngram_n, int opt_ngram_draft,
                               int *ngram_n_out, int *ngram_draft_out) {
     if (spec_k < 0) spec_k = 0;
     if (spec_k > 15) spec_k = 15;
-    int def_n = 2 * spec_k;
-    if (def_n < 4) def_n = 4;
+    int def_n = 4, def_d = 4;
+    for (size_t i = 0; i < sizeof(g_ngram_window_table) / sizeof(g_ngram_window_table[0]); i++) {
+        if (spec_k <= g_ngram_window_table[i].max_spec_k) {
+            def_n = g_ngram_window_table[i].ngram_n;
+            def_d = g_ngram_window_table[i].ngram_draft;
+            break;
+        }
+    }
     int ngram_n = opt_ngram_n > 0 ? opt_ngram_n : def_n;
     if (ngram_n < 2) ngram_n = 2;
-    int def_d = (spec_k * 3) / 2;
-    if (def_d < 4) def_d = 4;
     int ngram_draft = opt_ngram_draft > 0 ? opt_ngram_draft : def_d;
     if (ngram_draft < 1) ngram_draft = 1;
     if (ngram_draft > 15) ngram_draft = 15;

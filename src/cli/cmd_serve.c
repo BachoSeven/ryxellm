@@ -89,6 +89,8 @@ int cmd_serve(xellm_model *m, const xellm_cli_opts *o) {
         .penalty_last_n = penalty_last_n,
         .seed = o->seed,
         .ngram = o->ngram,
+        .ngram_n = o->ngram_n,
+        .ngram_draft = o->ngram_draft,
         .display_spec = o->display_spec,
         .mtp = mtp_on,
         .mtp_explicit = o->mtp_explicit,

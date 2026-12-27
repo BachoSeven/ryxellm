@@ -1147,7 +1147,7 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
     int use_ngram = snap_cfg.ngram ? 1 : 0;
     if (use_ngram || use_mtp || use_dspark) {
         int ng_n = 0, ng_draft = 0;
-        xellm_resolve_spec_windows(srv->max_mtp, 0, 0, &ng_n, &ng_draft);
+        xellm_resolve_spec_windows(srv->max_mtp, srv->cfg.ngram_n, srv->cfg.ngram_draft, &ng_n, &ng_draft);
         int max_verify = (use_mtp || use_dspark) ? srv->max_mtp : 0;
         if (use_ngram && ng_draft > max_verify) max_verify = ng_draft;
         if (max_verify > 0 && xellm_server_ensure_spec_bufs(srv, max_verify + 1) != 0) {
@@ -1168,6 +1168,8 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
         .max_tokens = limit,
         .stop_on_eos = 0,
         .ngram_on = use_ngram,
+        .ngram_n = srv->cfg.ngram_n,
+        .ngram_draft = srv->cfg.ngram_draft,
         .mtp_on = use_mtp && !use_dspark,
         .dspark_on = use_dspark,
         .max_mtp = srv->max_mtp,

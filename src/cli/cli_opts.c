@@ -481,8 +481,8 @@ static const cli_opt_def g_cli_opts[] = {
     /* Speculative Decoding Options */
     { "spec",             NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DOWNLOAD, SEC_SPEC, 0, CUST_SPEC, NULL, "Enable available speculative decoding methods" },
     { "ngram",            NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, ngram), 0, NULL, "Try token-history lookup before DSpark or MTP on any model (default: off)" },
-    { "ngram-n",          NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram_n), 0, "INT", "N-gram length for prompt-lookup matching (default: max(4, 2*spec-draft))" },
-    { "ngram-draft",      NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT, SEC_SPEC, offsetof(xellm_cli_opts, ngram_draft), 0, "INT", "Max prompt-lookup draft tokens per step (default: max(4, 3*spec-draft/2))" },
+    { "ngram-n",          NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, ngram_n), 0, "INT", "N-gram length for prompt-lookup matching (default: table by spec-draft)" },
+    { "ngram-draft",      NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, ngram_draft), 0, "INT", "Max prompt-lookup draft tokens per step (default: table by spec-draft)" },
     { "mtp",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DOWNLOAD, SEC_SPEC, 0, CUST_MTP, NULL, "Enable Multi-Token Prediction speculative decoding (default: --no-mtp)" },
     { "mtp-path",         NULL,{"mtp-file", NULL},      OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP_PATH, "FILE", "Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)" },
     { "mtp-draft",        NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, mtp_draft), 0, "INT", "Max MTP draft tokens; 0 = model default (default: 0)" },

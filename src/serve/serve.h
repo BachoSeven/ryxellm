@@ -28,6 +28,8 @@ typedef struct {
     int         penalty_last_n;
     uint64_t    seed;
     int         ngram;
+    int         ngram_n;
+    int         ngram_draft;
     int         display_spec;
     int         mtp;
     int         mtp_explicit;

@@ -134,3 +134,7 @@ Why `xellm` is built the way it is. **Part 1** states project intent and merge b
     - `--gpu-head` for `verify` `Q6_K`: `5.46 → 5.14 ms/rnd` but caused a tie flip (`774/1209 → 742/1273`, `99.61 tok/s`); kept opt-in.
   - **Parity & builds**: `n=256` and `n=512` greedy match (`EXACT MATCH` vs `--no-dspark`); `make GPU=0 bin/xellm`, `make HF=0 bin/xellm`, `make bin/xellm`, and `make check` pass (0 warnings, 0 failures).
   - **What would reopen**: a single-launch fused GPU DSpark backbone (0 intermediate syncs across all 5 layers, including bidirectional attention) that keeps the iGPU warm so `head` runs at `~4.1 ms/rnd` without the `9.6 ms` backbone sync penalty.
+
+- **2026-12-27 — Decision: declarative `g_ngram_window_table[]` capping DSpark `n-gram` at `(8, 8)` (`src/core/gen_stream.c`)**:
+  - **Reason & numbers**: The old `def_n = 2*spec_k, def_d = 3*spec_k/2` formula inflated DSpark (`spec_k=8`) to `(16, 12)`, starving n-gram hits on prose and overshooting into diverging JSON fields. Sweeping `(ngram_n, ngram_draft)` paired with `LFM3-1.7B-DSpark` across 4 1,024-token tasks (`Prose / Code / Refactor / JSON`, `temp=0`): old `(16, 12)` averaged `89.48 tok/s` (`80.5 / 95.3 / 94.9 / 87.2`), `(4, 4)` regressed to `85.49` (stealing good DSpark rounds), `(6, 6)` reached `92.31`, `(8, 12)` reached `91.25`, and **`(8, 8)` won every task at `92.65 tok/s` (`82.1 / 98.7 / 97.6 / 92.2`)**.
+  - **What would reopen**: adaptive online n-gram window sizing driven by recent acceptance rate, or longer-horizon drafters (`spec_k > 12`) with lower verify cost.

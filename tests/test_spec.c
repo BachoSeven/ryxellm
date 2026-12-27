@@ -644,13 +644,13 @@ static void test_resolve_spec_windows(void) {
     CHECK(n == 8 && d == 6);
 
     xellm_resolve_spec_windows(7, 0, 0, &n, &d);
-    CHECK(n == 14 && d == 10);
+    CHECK(n == 8 && d == 8);
 
     xellm_resolve_spec_windows(7, 3, 8, &n, &d);
     CHECK(n == 3 && d == 8);
 
     xellm_resolve_spec_windows(12, 0, 0, &n, &d);
-    CHECK(n == 24 && d == 15);
+    CHECK(n == 8 && d == 8);
 
     xellm_resolve_spec_windows(0, 1, 20, &n, &d);
     CHECK(n == 2 && d == 15);

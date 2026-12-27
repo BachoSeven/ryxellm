@@ -228,7 +228,7 @@ xellm_server *xellm_server_new_with_backend(const xellm_serve_backend *backend, 
     srv->dspark_on = cfg->dspark ? 1 : 0;
     if (srv->ngram_on) {
         int ng_n = 0, ng_draft = 0;
-        xellm_resolve_spec_windows(srv->max_mtp, 0, 0, &ng_n, &ng_draft);
+        xellm_resolve_spec_windows(srv->max_mtp, cfg->ngram_n, cfg->ngram_draft, &ng_n, &ng_draft);
         int max_verify = srv->max_mtp > ng_draft ? srv->max_mtp : ng_draft;
         if (xellm_server_ensure_spec_bufs(srv, max_verify + 1) != 0) {
             srv->ngram_on = 0;
@@ -321,7 +321,7 @@ xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok 
     }
     if (srv->ngram_on) {
         int ng_n = 0, ng_draft = 0;
-        xellm_resolve_spec_windows(srv->max_mtp, 0, 0, &ng_n, &ng_draft);
+        xellm_resolve_spec_windows(srv->max_mtp, cfg->ngram_n, cfg->ngram_draft, &ng_n, &ng_draft);
         int max_verify = srv->max_mtp > ng_draft ? srv->max_mtp : ng_draft;
         if (xellm_server_ensure_spec_bufs(srv, max_verify + 1) != 0) {
             srv->ngram_on = 0;
