@@ -67,11 +67,58 @@ const char *resolve_mmproj(const xellm_cli_opts *o, char *buf, size_t cap) {
     return NULL;
 }
 
+#include <dirent.h>
+
+static int find_hf_companion_dspark(const char *model_path, char *buf, size_t cap) {
+    /* Map .../models--ORG--NAME-GGUF/snapshots/... -> .../models--ORG--NAME-DSpark-GGUF/snapshots/<rev>/<dspark>.gguf */
+    const char *mseg = strstr(model_path, "/models--");
+    const char *sseg = mseg ? strstr(mseg, "/snapshots/") : NULL;
+    if (!mseg || !sseg) return -1;
+    size_t repo_len = (size_t)(sseg - mseg);
+    if (repo_len < 6 || strncasecmp(sseg - 5, "-GGUF", 5) != 0) return -1;
+    char snaps_dir[1024];
+    int n = snprintf(snaps_dir, sizeof snaps_dir, "%.*s-DSpark-GGUF/snapshots",
+                     (int)(sseg - 5 - model_path), model_path);
+    if (n <= 0 || (size_t)n >= sizeof snaps_dir) return -1;
+    DIR *sd = opendir(snaps_dir);
+    if (!sd) return -1;
+    char best[1024] = { 0 };
+    int best_prio = -1;
+    struct dirent *sde;
+    while ((sde = readdir(sd)) != NULL) {
+        if (sde->d_name[0] == '.') continue;
+        char rev_dir[1024];
+        int rn = snprintf(rev_dir, sizeof rev_dir, "%s/%s", snaps_dir, sde->d_name);
+        if (rn <= 0 || (size_t)rn >= sizeof rev_dir) continue;
+        DIR *rd = opendir(rev_dir);
+        if (!rd) continue;
+        struct dirent *fde;
+        while ((fde = readdir(rd)) != NULL) {
+            size_t fl = strlen(fde->d_name);
+            if (fl < 6 || strcasecmp(fde->d_name + fl - 5, ".gguf") != 0) continue;
+            if (!strcasestr(fde->d_name, "dspark")) continue;
+            int prio = strcasestr(fde->d_name, "q4_0") ? 3 :
+                       (strcasestr(fde->d_name, "q4_k") ? 2 :
+                       (strcasestr(fde->d_name, "q8_0") ? 1 : 0));
+            if (prio > best_prio) {
+                int fn = snprintf(best, sizeof best, "%s/%s", rev_dir, fde->d_name);
+                if (fn > 0 && (size_t)fn < sizeof best) best_prio = prio;
+            }
+        }
+        closedir(rd);
+    }
+    closedir(sd);
+    if (best_prio < 0) return -1;
+    if (strlen(best) + 1 > cap) return -1;
+    strcpy(buf, best);
+    return 0;
+}
+
 const char *resolve_dspark_file(const xellm_cli_opts *o, char *buf, size_t cap) {
     if (o && o->dspark_file && *o->dspark_file) return o->dspark_file;
-    if (o && o->model_path && *o->model_path &&
-        xellm_find_spec_gguf(o->model_path, "dspark-", buf, cap) == 0) {
-        return buf;
+    if (o && o->model_path && *o->model_path) {
+        if (xellm_find_spec_gguf(o->model_path, "dspark-", buf, cap) == 0) return buf;
+        if (find_hf_companion_dspark(o->model_path, buf, cap) == 0) return buf;
     }
     return NULL;
 }
