@@ -18,8 +18,7 @@
 
 ## Coding Agent & Harness
 - [ ] Decide whether to port the terminal coding agent/TUI to Go (`bubbletea` + `lipgloss`) instead of maintaining the current fragile C TUI long-term.
-- [ ] Add a sandboxed Python tool (`--tools read,write,python`) using `bwrap` (`--overlay-src` + `--overlay` copy-on-write) + host `python3` wired directly to `tools_vfs` (all writes staged for `/diff` + `/approve`, real workspace untouched, full CPython stdlib + opt-in network, `/home` & `/etc/passwd` hidden, `--unshare-pid` + `RLIMIT_AS`/`RLIMIT_NPROC` + timeout).
-- [ ] Add richer sandboxed tools (e.g., safer shell execution—easier in Go using `mvdan/sh` for shell AST parsing and lightweight sandboxing like `turtle`).
+- [ ] Add a sandboxed `bash` tool (`--tools read,write,bash`) using `bwrap` (`--overlay-src` + `--overlay` copy-on-write) wired directly to `tools_vfs` (sees prior staged edits, runs `python3`/`make`/`pytest`/etc. safely with real workspace untouched, syncs modified text files back into `tools_vfs` for `/diff` + `/approve`, hides `/home` & `/etc/passwd`, `--unshare-pid` + `--unshare-net` by default with opt-in `--bash-net`, `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_FSIZE` + timeout).
 - [ ] Add ACP (Agent Client Protocol) support after integrating the upgraded coding agent.
 - [ ] Explore low-latency **thinking-injection steering** paired with a final **recap checklist** so the agent doesn't miss earlier points, enabling a fluid 1-to-1 conversational workflow where users can send follow-up steering messages while the agent is still responding.
 
