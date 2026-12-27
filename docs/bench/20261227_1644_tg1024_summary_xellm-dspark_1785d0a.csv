@@ -1,2 +1,2 @@
 backend,commit,model,model_file,prompt_tokens,gen_tokens,pp_tps,tg_tps,wall_s,tg_target,ctx_size,think
-xellm-dspark,50ac2b4,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,106,1024,982.87,77.97,13.13,1024,5120,1
+xellm-dspark,1785d0a,LFM3-1.7B Q4_0,LFM3-1.7B-QAD-Q4_0.gguf,106,1024,925.48,77.68,13.18,1024,5120,1
