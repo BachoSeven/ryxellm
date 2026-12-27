@@ -28,5 +28,6 @@ The plans below include open ideas and past experiments. Check the research log 
 - [Terminal UI and recording proposal](plan/TUI_TEST_AND_MP4_PLAN.md)
 - [Swap/eviction detection and re-warmup](plan/MEM_WATCH_PLAN.md)
 - [HTTP server sessions, telemetry, tiled progress and steering](plan/SERVE_PROTOCOL_PLAN.md)
+- [Userspace low-level OS and microkernel tuning](plan/LOW_LEVEL_OS_TUNING_PLAN.md)
 
 The [original LFM3-VL implementation plan](archive/VISION_PLAN.md) preserves the directory names and milestones from the first vision implementation.
