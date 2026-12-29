@@ -46,7 +46,8 @@ static float kv_f32(const gguf_file *gf, const char *k, float def) {
 }
 
 
-static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int expect_arch) {
+static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int expect_arch,
+                                 void (*load_cb)(void *user, int step, int total), void *load_user) {
     if (!mmproj_path) return NULL;
     xellm_vision *v = calloc(1, sizeof *v);
     if (!v) return NULL;
@@ -322,7 +323,11 @@ static xellm_vision *vision_open(const char *mmproj_path, int nthreads, int expe
     int nt = nthreads <= 0 ? pool_default_threads() : nthreads;
     v->pool = pool_create(nt, 0);
     if (!v->pool) { xellm_vision_close(v); return NULL; }
+    v->prog_cb = load_cb;
+    v->prog_user = load_user;
     xellm_vision_gpu_init(v);
+    v->prog_cb = NULL;
+    v->prog_user = NULL;
     return v;
 }
 
@@ -352,11 +357,16 @@ void xellm_vision_set_abort(xellm_vision *v, const volatile sig_atomic_t *abort_
 }
 
 xellm_vision *xellm_vision_open(const char *mmproj_path, int nthreads) {
-    return vision_open(mmproj_path, nthreads, -1);
+    return vision_open(mmproj_path, nthreads, -1, NULL, NULL);
+}
+
+xellm_vision *xellm_vision_open_ex(const char *mmproj_path, int nthreads,
+                                   void (*load_cb)(void *user, int step, int total), void *load_user) {
+    return vision_open(mmproj_path, nthreads, -1, load_cb, load_user);
 }
 
 xellm_vision *xellm_vision_open_qwen(const char *mmproj_path, int nthreads) {
-    return vision_open(mmproj_path, nthreads, VIS_ARCH_QWEN3VL);
+    return vision_open(mmproj_path, nthreads, VIS_ARCH_QWEN3VL, NULL, NULL);
 }
 
 int xellm_vision_uses_mrope(const xellm_vision *v) {

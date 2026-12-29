@@ -752,7 +752,6 @@ static void chat_print_resume(const xellm_chat_cfg *cfg, const chat_state *cs) {
         fputc(' ', stdout);
         print_shell_arg(stdout, arg);
     }
-    if (cfg->resume_vision) fputs(" --with-vision", stdout);
     if (cs->ngram && (cs->mtp || cs->dspark)) {
         fputs(" --spec", stdout);
     } else {
@@ -764,6 +763,14 @@ static void chat_print_resume(const xellm_chat_cfg *cfg, const chat_state *cs) {
     print_shell_arg(stdout, cfg->resume_model);
     fputs("\n\n", stdout);
     fflush(stdout);
+}
+
+static void chat_vision_load_cb(void *user, int step, int total) {
+    chat_load_bar *lb = (chat_load_bar *)user;
+    if (!lb || total <= 0) return;
+    char lbl[48];
+    snprintf(lbl, sizeof lbl, "vision %d/%d", step, total);
+    chat_load_bar_update_ex(lb, 79.0, 6.0, step, total, lbl);
 }
 
 int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
@@ -809,7 +816,7 @@ int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
     char mm_buf[1024] = { 0 };
     const char *mm_path = cfg->resolve_mmproj ? cfg->resolve_mmproj(cfg->host_ctx, mm_buf, sizeof mm_buf) : NULL;
     if (mm_path) chat_load_bar_update(lb, 79, "vision encoder");
-    xellm_vision *vis = mm_path ? xellm_vision_open(mm_path, cfg->threads) : NULL;
+    xellm_vision *vis = mm_path ? xellm_vision_open_ex(mm_path, cfg->threads, chat_vision_load_cb, lb) : NULL;
     if (mm_path && !vis && cfg->mmproj) {
         if (lb && lb->enabled) { fputs("\r\033[2K", stdout); fflush(stdout); }
         char sp_mm[512];

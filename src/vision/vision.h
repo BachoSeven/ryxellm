@@ -23,6 +23,8 @@ int  xellm_image_write_ppm(const xellm_image *img, const char *path);
 void xellm_image_free(xellm_image *img);
 
 xellm_vision *xellm_vision_open(const char *mmproj_path, int nthreads);
+xellm_vision *xellm_vision_open_ex(const char *mmproj_path, int nthreads,
+                                   void (*load_cb)(void *user, int step, int total), void *load_user);
 xellm_vision *xellm_vision_open_qwen(const char *mmproj_path, int nthreads);
 void        xellm_vision_close(xellm_vision *v);
 int         xellm_vision_uses_mrope(const xellm_vision *v);

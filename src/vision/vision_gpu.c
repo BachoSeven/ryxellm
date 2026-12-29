@@ -1,5 +1,6 @@
 #include "vision_int.h"
 #include "model.h"
+#include <stdatomic.h>
 #include <strings.h>
 
 static size_t align64(size_t n) { return (n + 63u) & ~(size_t)63u; }
@@ -117,10 +118,13 @@ typedef struct {
     vis_mat **mats;
     int n_mats;
     pool *pool;
+    atomic_int done;
+    void (*prog_cb)(void *user, int step, int total);
+    void *prog_user;
 } vis_repack_job;
 
 static void vis_repack_worker(void *arg, int tid, int nt) {
-    (void)tid; (void)nt;
+    (void)nt;
     vis_repack_job *j = arg;
     int lo, hi;
     while (pool_next(j->pool, j->n_mats, 1, &lo, &hi)) {
@@ -135,6 +139,8 @@ static void vis_repack_worker(void *arg, int tid, int nt) {
             } else {
                 repack_vis_f16_b(m, (uint32_t *)(void *)m->qm.fp16_b);
             }
+            int d = atomic_fetch_add(&j->done, 1) + 1;
+            if (tid == 0 && j->prog_cb) j->prog_cb(j->prog_user, d, j->n_mats);
         }
     }
 }
@@ -213,8 +219,10 @@ void xellm_vision_gpu_init(xellm_vision *v) {
     wa = xellm_arena_init(w_buf, w_bytes);
     vis_stage_weights(&wa, mats, nm);
 
-    vis_repack_job rj = { mats, nm, v->pool };
+    vis_repack_job rj = { mats, nm, v->pool, 0, v->prog_cb, v->prog_user };
+    if (v->prog_cb) v->prog_cb(v->prog_user, 0, nm);
     pool_run(v->pool, vis_repack_worker, &rj);
+    if (v->prog_cb) v->prog_cb(v->prog_user, nm, nm);
     free(mats);
 
     va = xellm_arena_init(vec_buf, vec_bytes);
