@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "cli_commands.h"
+#include "model_spec.h"
 #include "tok.h"
 #include "serve.h"
 #include <string.h>
@@ -35,8 +36,12 @@ int cmd_serve(xellm_model *m, const xellm_cli_opts *o) {
     }
 
     char dspark_buf[1024] = { 0 };
-    const char *dspark_file = o->dspark ? resolve_dspark_file(o, dspark_buf, sizeof dspark_buf) : o->dspark_file;
     int dspark_on = o->dspark;
+    if (dspark_on && !o->dspark_explicit && !(o->dspark_file && *o->dspark_file) &&
+        !xellm_arch_profile_for(m)->prefer_dspark) {
+        dspark_on = 0;
+    }
+    const char *dspark_file = dspark_on ? resolve_dspark_file(o, dspark_buf, sizeof dspark_buf) : o->dspark_file;
     if (dspark_on && !dspark_file) {
         if (o->dspark_explicit)
             fprintf(stderr, "warning: --dspark requested but no companion dspark-*.gguf found; disabling DSpark\n");

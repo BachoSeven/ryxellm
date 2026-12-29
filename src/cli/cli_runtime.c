@@ -144,8 +144,12 @@ int model_has_dspark_available(const xellm_model *m, const xellm_cli_opts *o) {
 
 int init_dspark_for_session(xellm_model *m, xellm_session *s, const xellm_cli_opts *o,
                             xellm_dspark_model **dm_out, int *dspark_enabled, int warn_if_missing) {
-    (void)m;
     if (!dspark_enabled || !*dspark_enabled) return 0;
+    if (!warn_if_missing && !(o && o->dspark_file && *o->dspark_file) &&
+        m && !xellm_arch_profile_for(m)->prefer_dspark) {
+        *dspark_enabled = 0;
+        return 0;
+    }
     if (xellm_session_has_dspark(s)) return 1;
     if (dm_out && *dm_out) {
         if (xellm_session_attach_dspark(s, *dm_out) != 0) {

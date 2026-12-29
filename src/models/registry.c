@@ -18,6 +18,7 @@ static const xellm_model_spec g_model_specs[] = {
             .repack_exps_auto   = XELLM_REPACK_EXPS_OFF,
             .has_embedded_nextn = 0,
             .mtp_default_draft  = 0,
+            .prefer_dspark      = 1,
         },
         .run_chunk = run_chunk_default,
         .mtp_run   = NULL,

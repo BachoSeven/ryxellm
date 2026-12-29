@@ -19,6 +19,7 @@ typedef struct xellm_arch_profile {
     int repack_exps_auto;
     int has_embedded_nextn;
     int mtp_default_draft;
+    int prefer_dspark;
 } xellm_arch_profile;
 
 typedef struct xellm_model_spec {

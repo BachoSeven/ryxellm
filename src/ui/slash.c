@@ -99,7 +99,7 @@ static void chat_toggle_spec_cmd(const char *cmd, const char *arg,
         }
         chat_sync_spec_windows(m, s, cfg, cs, max_mtp, ngram, max_draft, max_verify);
         if (val && cfg->ensure_spec_bufs) cfg->ensure_spec_bufs(s, V, *max_verify + 1, spec_lg, conv_snaps, conv_bytes, spec_alloc_slots);
-        if (has_dspark_avail && (cs->dspark || !has_mtp_avail))
+        if (has_dspark_avail && (cs->dspark || (xellm_arch_profile_for(m)->prefer_dspark && !has_mtp_avail)))
             snprintf(msg, sizeof msg, "[speculative decoding: ngram %s, dspark %s]", cs->ngram ? "on" : "off", cs->dspark ? "on" : "off");
         else if (has_mtp_avail)
             snprintf(msg, sizeof msg, "[speculative decoding: ngram %s, mtp %s]", cs->ngram ? "on" : "off", cs->mtp ? "on" : "off");
