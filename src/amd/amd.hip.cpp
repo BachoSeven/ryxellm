@@ -391,6 +391,8 @@ typedef float f4 __attribute__((ext_vector_type(4)));
 typedef f4 f4u __attribute__((aligned(4)));
 typedef uint32_t u4 __attribute__((ext_vector_type(4)));
 typedef u4 u4u __attribute__((aligned(4)));
+typedef uint32_t u2 __attribute__((ext_vector_type(2)));
+typedef u2 u2u __attribute__((aligned(4)));
 typedef uint32_t u16x __attribute__((ext_vector_type(16)));
 typedef half h2 __attribute__((ext_vector_type(2)));
 #define SCALAR_MEM __attribute__((address_space(4)))   /* constant memory: loads go to scalar registers */
@@ -584,6 +586,42 @@ template <int T, int WG> KERNEL(WG) void k_gemm4(Mats m, int K, const uint32_t *
         block({ q.y, q.z, q.w, z }, q.x >> 16, a + L);
     }
     for (int t = 0; t < T; t++) m.y[i][((size_t)blockIdx.x * T + t) * m.ld[i] + r + threadIdx.x] = acc[t];
+}
+
+/* One token, by teams as in k_team: wave j owns a slice of the inputs, 128 of them (72 bytes per row) are fetched while
+ * the 128 before are used */
+template <int C> KERNEL(C * 64) void k_team4(Mats m, int K, const uint32_t *A) {
+    constexpr int L = q4_lines(1) * 16; __shared__ float part[2][64][C];
+    struct Chunk { u4 a, b, c, d; u2 e; }; auto load = [](const uint32_t *p) -> Chunk { return { *(const u4u *)p, *(const u4u *)(p + 4), *(const u4u *)(p + 8), *(const u4u *)(p + 12), *(const u2u *)(p + 16) }; };
+    const int lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), g = blockIdx.x, NG = gridDim.x, rw = K / 64 * 9, U = K / 128 / C;
+    const SCALAR_MEM uint32_t *a = (const SCALAR_MEM uint32_t *)(uintptr_t)(A + wv * U * 4 * L);
+    auto half64 = [](const u4 p, const u4 q, uint32_t z, const SCALAR_MEM uint32_t *a) {     /* two blocks of 32 inputs in 9 words */
+        const uint32_t x[4] = { __builtin_amdgcn_alignbit(p.y, p.x, 16), __builtin_amdgcn_alignbit(p.z, p.y, 16), __builtin_amdgcn_alignbit(p.w, p.z, 16), __builtin_amdgcn_alignbit(q.x, p.w, 16) }, y[4] = { q.y, q.z, q.w, z };
+        int s = (int)a[0], t = (int)a[L];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            s = __builtin_amdgcn_sudot4(false, (k < 4 ? x[k] : x[k - 4] >> 4) & 0x0f0f0f0fu, true, a[1 + k], s, false);
+            t = __builtin_amdgcn_sudot4(false, (k < 4 ? y[k] : y[k - 4] >> 4) & 0x0f0f0f0fu, true, a[L + 1 + k], t, false);
+        }
+        return (float)as<h2>(p.x).x * (float)s * as<float>((uint32_t)a[9]) + (float)as<h2>(q.x).y * (float)t * as<float>((uint32_t)a[L + 9]);
+    };
+    for (int i = 0; i < 3; i++) {
+        const int before = i ? m.end[i - 1] / 64 : 0, blocks = m.end[i] / 64 - before, b0 = (g + NG - before % NG) % NG, n = (blocks - b0 + NG - 1) / NG; if (blocks <= 0 || n <= 0) continue;
+        const uint32_t *w = (const uint32_t *)m.w[i] + ((size_t)b0 * 64 + lane) * rw + wv * U * 18; const size_t step = (size_t)NG * 64 * rw; float *y = m.y[i] + b0 * 64 + lane;
+        Chunk c = load(w);
+        for (int r = 0; r < n; r++, w += step, y += NG * 64) {
+            float acc = 0;
+            for (int u = 0; u < U; u++) {
+                Chunk d; if (u + 1 < U) d = load(w + (u + 1) * 18); else if (r + 1 < n) d = load(w + step); else d = c;
+                acc += half64(c.a, c.b, c.c.x, a + u * 4 * L);
+                acc += half64(u4{ c.c.y, c.c.z, c.c.w, c.d.x }, u4{ c.d.y, c.d.z, c.d.w, c.e.x }, c.e.y, a + (u * 4 + 2) * L);
+                c = d;
+            }
+            part[r & 1][lane][wv] = acc; __syncthreads();
+            if (wv == 0) { float s = 0; for (int j = 0; j < C; j++) s += part[r & 1][lane][j]; *y = s; }
+        }
+        __syncthreads();
+    }
 }
 
 /* decay and write gates of the delta net from the normalized input; 16 of the 2*HV rows per wave */
@@ -788,6 +826,10 @@ template <bool HAD> static void gemm(amd_engine *e, const char *what, int n, con
         switch (n) { case 1: team<1>(e, m, K, A); break; case 2: team<2>(e, m, K, A); break; case 3: team<3>(e, m, K, A); break; case 4: team<4>(e, m, K, A); break; case 5: team<5>(e, m, K, A); }
         e->tick(what); return;
     }
+    if (!HAD && n == 1) {
+        if (K % 5120 == 0) k_team4<5><<<e->ncu, 5 * 64, 0, e->q>>>(m, K, A); else if (K == 6144) k_team4<6><<<e->ncu, 6 * 64, 0, e->q>>>(m, K, A); else k_team4<8><<<e->ncu, 8 * 64, 0, e->q>>>(m, K, A);
+        e->tick(what); return;
+    }
 #define CASE(t, wg) case t: if constexpr (HAD) k_gemm<t, wg><<<dim3(tiles, end / wg), dim3(wg), 0, e->q>>>(m, K, A); else k_gemm4<t, wg><<<dim3(tiles, end / wg), dim3(wg), 0, e->q>>>(m, K, A); break
     switch (T) { CASE(1, 128); CASE(2, 128); CASE(4, 128); CASE(8, 128); default: if constexpr (HAD) k_gemm<16, 256><<<dim3(tiles, end / 256), dim3(256), 0, e->q>>>(m, K, A); }
 #undef CASE
@@ -937,18 +979,23 @@ static void pass(amd_engine *e, amd_state *s, int n) {
 /* Draft layer over n rows starting at cache row p0: tokens in mtok, hidden states in hid. Leaves the logits of
  * the last row's first `vocab` tokens in logits and its own hidden state in e->hid; or only fills the cache. */
 static void draft_pass(amd_engine *e, amd_state *s, const float *hid, int p0, int n, int vocab) {
-    const amd_model &m = e->m; const amd_layer &L = m.layer[m.n_layer]; const int T = tile_size<false>(n, E);
+    const amd_model &m = e->m; const amd_layer &L = m.layer[m.n_layer]; const int T = tile_size<false>(n, 2 * E), fill = vocab ? n - 1 : n;
     rope(e, e->mrot, p0, n);
     RUN(e, k_embed, E / 1024, n, 64, e->mtok, e->at((const uint8_t *)m.embd), e->sg_e, e->y);
     RUN(e, k_prep<false>, n, 1, E / 16, T, e->y, nullptr, e->at(m.mtp_enorm), m.eps, nullptr, nullptr, e->A, 2 * E, 0);
     RUN(e, k_prep<false>, n, 1, E / 16, T, (float *)hid, nullptr, e->at(m.mtp_hnorm), m.eps, nullptr, nullptr, e->A, 2 * E, E / 1024);
     gemm<false>(e, "draft gemm in", n, e->A, { &m.mtp_proj }, { e->x });
-    RUN(e, k_prep<false>, n, 1, E / 16, T, e->x, nullptr, e->at(L.norm), m.eps, nullptr, nullptr, e->A, E, 0);
-    attention<false>(e, s, L, m.n_layer, n, p0, e->mrot, !vocab);
+    if (fill) {                                  /* rows that only need keys and values */
+        RUN(e, k_prep<false>, fill, 1, E / 16, tile_size<false>(fill, E), e->x, nullptr, e->at(L.norm), m.eps, nullptr, nullptr, e->A, E, 0);
+        attention<false>(e, s, L, m.n_layer, fill, p0, e->mrot, true);
+    }
     if (!vocab) return;
-    RUN(e, k_prep<false>, n, 1, E / 16, T, e->x, e->res, e->at(L.ffn_norm), m.eps, nullptr, nullptr, e->A, E, 0);
-    ffn<false>(e, L, n);
-    RUN(e, k_prep<true>, 1, 1, E / 16, 1, e->x + (size_t)(n - 1) * E, e->res + (size_t)(n - 1) * E, e->at(m.mtp_norm), m.eps, e->sg_e, e->hid, e->A, E, 0);
+    float *x = e->x + (size_t)fill * E;
+    RUN(e, k_prep<false>, 1, 1, E / 16, 1, x, nullptr, e->at(L.norm), m.eps, nullptr, nullptr, e->A, E, 0);
+    attention<false>(e, s, L, m.n_layer, 1, p0 + fill, e->mrot + (size_t)fill * RD2 * 2);
+    RUN(e, k_prep<false>, 1, 1, E / 16, 1, x, e->res, e->at(L.ffn_norm), m.eps, nullptr, nullptr, e->A, E, 0);
+    ffn<false>(e, L, 1);
+    RUN(e, k_prep<true>, 1, 1, E / 16, 1, x, e->res, e->at(m.mtp_norm), m.eps, e->sg_e, e->hid, e->A, E, 0);
     gemm<true>(e, "draft gemm head", 1, e->A, { &m.head }, { e->logits }, vocab);
 }
 /* brings the draft layer's cache up to row pos-2 and leaves the last hidden state alone in mh */
@@ -956,6 +1003,20 @@ static void draft_settle(amd_engine *e, amd_state *s) {
     const int n = s->pos - 1 - s->mpos;
     if (n > 0) { e->wait(); for (int i = 0; i < n; i++) e->mtok[i] = s->toks[s->mpos + 1 + i]; draft_pass(e, s, s->mh + (size_t)(s->mpos - s->mbase) * E, s->mpos, n, 0); s->mpos += n; }
     const int r = s->pos - 1 - s->mbase; if (r > 0) { (void)hipMemcpyAsync(s->mh, s->mh + (size_t)r * E, E * 4, hipMemcpyDeviceToDevice, e->q); s->mbase += r; }
+}
+/* index of the largest value (the first one), and its softmax probability; written so that the compiler vectorizes it */
+static int argmax(const float *l, int n) {
+    float m[16]; for (int j = 0; j < 16; j++) m[j] = l[j];
+    for (int i = 16; i + 16 <= n; i += 16) for (int j = 0; j < 16; j++) m[j] = l[i + j] > m[j] ? l[i + j] : m[j];
+    float top = *std::max_element(m, m + 16); for (int i = n & ~15; i < n; i++) top = std::max(top, l[i]);
+    int i = 0; for (; i + 16 <= n; i += 16) { int hit = 0; for (int j = 0; j < 16; j++) hit |= l[i + j] == top; if (hit) break; }
+    while (i < n - 1 && l[i] != top) i++;
+    return i;
+}
+static float softmax_at(const float *l, int n, int best) {
+    double sum = 0; const float low = l[best] - 16;
+    for (int i = 0; i < n; i += 256) { const int c = std::min(256, n - i); int any = 0; for (int j = 0; j < c; j++) any |= l[i + j] > low; if (any) for (int j = 0; j < c; j++) if (l[i + j] > low) sum += exp((double)l[i + j] - l[best]); }
+    return (float)(1 / sum);
 }
 int amd_draft(amd_engine *e, amd_state *s, int32_t next, int k, int vocab, float p_min, int32_t *out, float *prob) {
     if (!e->m.mtp || s->pos < 1 || s->mpos < s->mbase || !grow_kv(s, std::min(s->ctx, s->pos + k))) return 0;
@@ -967,11 +1028,10 @@ int amd_draft(amd_engine *e, amd_state *s, int32_t next, int k, int vocab, float
     while (cnt < k) {
         if (e->prof) { e->wait(); e->t_last = now(); }
         draft_pass(e, s, hid, p0, n, vocab); if (!e->wait()) break;
-        const float *l = e->logits; int best = 0; for (int i = 1; i < vocab; i++) if (l[i] > l[best]) best = i;
-        double sum = 0; for (int i = 0; i < vocab; i++) if (l[i] > l[best] - 16) sum += exp((double)l[i] - l[best]);
+        const int best = argmax(e->logits, vocab); const float p = p_min > 0 || prob ? softmax_at(e->logits, vocab, best) : 1;
         if (cnt == 0) s->mpos = s->pos;
-        if (1 / sum < p_min) break;
-        if (prob) prob[cnt] = (float)(1 / sum);
+        if (p < p_min) break;
+        if (prob) prob[cnt] = p;
         out[cnt++] = best; e->mtok[0] = best; p0 += n; n = 1; hid = e->hid;
     }
     s->mnext = next; return cnt;
@@ -1087,7 +1147,7 @@ static std::string text(const Gguf &g, int id) {
 }
 /* greedy generation, with k drafted tokens per pass */
 static void generate(const Gguf &g, amd_engine *e, amd_state *s, const std::vector<int32_t> &prompt, int count, int k, int vocab, float p_min, bool show) {
-    const int V = e->m.n_vocab; auto top = [&](const float *l) { return (int32_t)(std::max_element(l, l + V) - l); };
+    const int V = e->m.n_vocab; auto top = [&](const float *l) { return (int32_t)argmax(l, V); };
     double a = now(); if (amd_forward(e, s, prompt.data(), (int)prompt.size(), nullptr, 1)) { fprintf(stderr, "forward failed\n"); exit(1); }
     int32_t next = top(amd_logits(e)); double b = now(), td = 0, tv = 0; printf("prompt %zu tokens: %.1f tok/s\n", prompt.size(), prompt.size() / (b - a));
     std::vector<int32_t> out; std::vector<long> tried(k + 1), hit(k + 1); long passes = 0; a = b;
