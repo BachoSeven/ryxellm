@@ -203,9 +203,8 @@ template <int T> struct Ptq {
                     if ((8 * q + 8) % PER) continue;
                     const int k = (8 * q + 7) / PER;
                     for (int t = 0; t < T; t++) cvt(IA + t);
-                    const bool near = group(blk * LPB + item_scale(0) / IPL) == group(blk * LPB + ITEM_BIAS / IPL); int s = sreg(blk, item_scale(k));
+                    int s = sreg(blk, item_scale(k));       /* no fused add of the bias: it can be in another bank, and all T must round alike */
                     if (k) for (int t = 0; t < T; t++) fmac(BA + t, "s", s + t, IA + t);
-                    else if (near) { const int b = sreg(blk, ITEM_BIAS); for (int t = 0; t < T; t++) fma(BA + t, "s", s + t, IA + t, b + t); }
                     else {
                         for (int t = 0; t < T; t++) { v("v_mul_f32_e32", BA + t); o << "s" << s + t << ", v" << IA + t << "\n"; }
                         s = sreg(blk, ITEM_BIAS); for (int t = 0; t < T; t++) { v("v_add_f32_e32", BA + t); o << "s" << s + t << ", v" << BA + t << "\n"; }
@@ -237,12 +236,13 @@ template <int T> struct Ptq {
  * share of a row is in use while the other half is in flight. More reads in flight are slower: they push each other
  * out of the 2 MB cache.
  * The activations of these blocks stream through scalar loads as in the plain loop, over and over.
- * Partial sums meet in local memory: two buffers of [T][64 rows][C waves], added in a fixed order by the first T waves.
+ * Partial sums meet in local memory: two buffers of [T][64 rows][PS = blocks of a row / 4], added in a fixed order by the first T waves. Each covers 4 blocks,
+ * so that a token gets the same result, bit by bit, whatever the number of tokens.
  *   v0 = weight offset, v1, v2 = local write and read address, v3 = result offset, v5 = weight step after the row,
  *   v6 = result step, v7 = 1 if the wave adds up a token, v8, v9 = sum of the two local addresses of each kind;
  *   s[96:97] = activations, s[98:99] = weights, s[104:105] = results, s100 = steps */
 template <int T, int C, int NB_> struct Team {
-    static constexpr int NB = NB_, GB = NB / 2, NW = 7 * GB, BW = block_words(T, 5120), LINES = (NB * BW + 15) / 16;
+    static constexpr int NB = NB_, PS = C * NB / 4, GB = NB / 2, NW = 7 * GB, BW = block_words(T, 5120), LINES = (NB * BW + 15) / 16;
     static constexpr int groups() { int g = (LINES + 2) / 3; g += g & 1; return g < 2 ? 2 : g; }
     static constexpr int G = groups(), W0 = 10, EO = W0 + 2 * NW, D0 = EO + 20, ACC = D0 + 1, BA = ACC + T, IA = BA + T, NV = IA + T;
     static_assert(T <= C && NV <= 168);
@@ -291,14 +291,15 @@ template <int T, int C, int NB_> struct Team {
                 }
                 for (int t = 0; t < T; t++) g.fmac(ACC + t, "v", D0, BA + t);
             }
+            if (NB == 8 && c == 0) for (int t = 0; t < T; t++) { o << "ds_store_b32 v1, v" << ACC + t << " offset:" << t * 64 * PS * 4 << "\n"; g.zero(ACC + t); }
         }
         while (g.cur < G - 1) (void)g.sreg(g.from[g.cur + 1] * 16, g.from[g.cur + 1] * 16);
         g.refill();
-        for (int t = 0; t < T; t++) o << "ds_store_b32 v1, v" << ACC + t << " offset:" << t * 64 * C * 4 << "\n";
+        for (int t = 0; t < T; t++) o << "ds_store_b32 v1, v" << ACC + t << " offset:" << t * 64 * PS * 4 + (NB == 8) * 4 << "\n";
         o << "v_readfirstlane_b32 s48, v7\ns_waitcnt lgkmcnt(0)\ns_barrier\ns_cmp_eq_i32 s48, 0\ns_cbranch_scc1 .Lteamn%=\n";
-        for (int i = 0; i < C; i++) o << "ds_load_b32 v" << EO + i << ", v2 offset:" << i * 4 << "\n";
+        for (int i = 0; i < PS; i++) o << "ds_load_b32 v" << EO + i << ", v2 offset:" << i * 4 << "\n";
         o << "s_waitcnt lgkmcnt(0)\n";
-        for (int i = 1; i < C; i++) o << "v_add_f32_e32 v" << EO << ", v" << EO << ", v" << EO + i << "\n";
+        for (int i = 1; i < PS; i++) o << "v_add_f32_e32 v" << EO << ", v" << EO << ", v" << EO + i << "\n";
         o << "global_store_b32 v3, v" << EO << ", s[104:105]\n.Lteamn%=:\nv_sub_nc_u32_e32 v1, v8, v1\nv_sub_nc_u32_e32 v2, v9, v2\nv_add_nc_u32_e32 v3, v6, v3\n";
         for (int t = 0; t < T; t++) g.zero(ACC + t);
         o << "s_add_i32 s100, s100, -1\ns_cmp_lg_i32 s100, 0\ns_cbranch_scc1 .Lteam%=\ns_waitcnt vmcnt(0) lgkmcnt(0)\n";
@@ -568,11 +569,11 @@ template <int T, int WG> KERNEL(WG) void k_gemm(Mats m, int K, const uint32_t *A
 
 /* The same by teams of C waves; NG = gridDim.x groups that run side by side take the row blocks in turn */
 template <int T, int C, int NB> KERNEL(C * 64) void k_team(Mats m, int K, const uint32_t *A) {
-    typedef Team<T, C, NB> P; __shared__ float part[2][T][64][C];
+    typedef Team<T, C, NB> P; __shared__ float part[2][T][64][P::PS];
     const int lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), g = blockIdx.x, NG = gridDim.x, rb = K / 128 * 28, sums = (int)lds(part), buf = sizeof(part) / 2;
     for (int i = 0; i < 3; i++) {
         const int before = i ? m.end[i - 1] / 64 : 0, blocks = m.end[i] / 64 - before, b0 = (g + NG - before % NG) % NG; int n = (blocks - b0 + NG - 1) / NG; if (blocks <= 0 || n <= 0) continue;
-        const int a1 = sums + (lane * C + wv) * 4, a2 = sums + ((wv < T ? wv : 0) * 64 + lane) * C * 4;
+        const int a1 = sums + (lane * P::PS + wv * NB / 4) * 4, a2 = sums + ((wv < T ? wv : 0) * 64 + lane) * P::PS * 4;
         uint64_t w = (uint64_t)m.w[i], a = (uint64_t)(A + wv * P::NB * P::BW); unsigned v0 = (b0 * 64 + lane) * rb + wv * P::NB * 28, v1 = a1, v2 = a2, v3 = (wv * m.ld[i] + b0 * 64 + lane) * 4;
         asm volatile((LOOP_ASM<P>) : "+{s[96:97]}"(a), "+{s[98:99]}"(w), "+{s100}"(n), "+{v0}"(v0), "+{v1}"(v1), "+{v2}"(v2), "+{v3}"(v3)
                      : "{v5}"(NG * 64 * rb), "{v6}"(NG * 64 * 4), "{v7}"((int)(wv < T)), "{v8}"(2 * a1 + buf), "{v9}"(2 * a2 + buf), "{s[104:105]}"((uint64_t)m.y[i])
@@ -736,7 +737,8 @@ KERNEL(64) void k_qk(const float *qg, const float *k, const float *v, const floa
     }
 }
 /* Softmax attention for one key head and one tile of queries. Goes over the cache in segments with a running
- * maximum, so the scores never leave local memory. */
+ * maximum, so the scores never leave local memory. A single query also takes a tile of two: another tile size would
+ * be compiled differently and round differently. */
 static constexpr int SEG = 512;
 template <int TT> KERNEL(256) void k_attn(const uint32_t *qs, const half *kc, const half *vc, float *o, int pos, int ntok, int tiles) {
     constexpr int NC = TT * QH;
@@ -945,11 +947,11 @@ static void rope(const amd_engine *e, float *r, int pos, int n) {
 }
 /* softmax attention: quantized input in A, output in res */
 template <bool HAD> static void attention(amd_engine *e, amd_state *s, const amd_layer &L, int l, int n, int pos, const float *rot, bool cache_only = false) {
-    const int T = tile_size<HAD>(n, H * D), TT = n > 1 ? 2 : 1, at = (n + TT - 1) / TT;
+    const int T = tile_size<HAD>(n, H * D), TT = 2, at = (n + TT - 1) / TT;
     if (cache_only) gemm<HAD>(e, "gemm k+v", n, e->A, { &L.k, &L.v }, { e->y, e->z }); else gemm<HAD>(e, "gemm q+k+v", n, e->A, { &L.q, &L.k, &L.v }, { e->raw, e->y, e->z });
     RUN(e, k_qk, (cache_only ? 0 : H) + 2 * HKV, n, 64, e->raw, e->y, e->z, e->at(L.qnorm), e->at(L.knorm), e->m.eps, rot, s->k[l], s->v[l], e->qs, pos, TT, at, cache_only ? H : 0);
     if (cache_only) return;
-    if (TT == 1) RUN(e, k_attn<1>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, pos, n, at); else RUN(e, k_attn<2>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, pos, n, at);
+    RUN(e, k_attn<2>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, pos, n, at);
     e->see("attn_pregate", l, e->o, n, H * D, H * D);
     RUN(e, k_attn_out<HAD>, H * D / HAD_N, n, HWG, T, e->o, e->raw, e->sg_i, e->B);
     gemm<HAD>(e, "gemm out", n, e->B, { &L.o }, { e->res });
@@ -1184,7 +1186,7 @@ static void generate(const Gguf &g, amd_engine *e, amd_state *s, const std::vect
     b = now(); printf("generated %zu tokens in %.2f s: %.2f tok/s; %ld passes, draft %.1f ms, check %.1f ms, %.2f tokens per pass; accepted", out.size(), b - a, out.size() / (b - a), passes, td / passes * 1e3, tv / passes * 1e3, (double)out.size() / passes);
     for (int i = 0; i < k; i++) printf(" %.0f%%", tried[i] ? 100.0 * hit[i] / tried[i] : 0); printf("\n");
     if (show) { std::string x; for (int32_t i : out) x += text(g, i); printf("----\n%s\n----\n", x.c_str()); }
-    unsigned h = 0; for (int32_t i : out) h = h * 1000003u + (unsigned)i; printf("output hash %08x\n", h);
+    out.resize(std::min<size_t>(out.size(), count)); unsigned h = 0; for (int32_t i : out) h = h * 1000003u + (unsigned)i; printf("output hash %08x\n", h);
 }
 
 struct Trace { std::string dir; int from = 0; std::map<std::string, int> seen; };
