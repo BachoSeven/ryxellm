@@ -71,7 +71,7 @@ constexpr __host__ __device__ int tile_lines(int T) { return (ITEMS + 16 / T - 1
 /* Up to TEAM tokens go to the teams (below) in one tile of any size, without padding. Not the widest matrix. */
 static constexpr int TEAM = 5;
 constexpr __host__ __device__ bool by_team(int n, int K) { return n <= TEAM && K <= 6144; }
-constexpr __host__ __device__ int block_words(int T, int K) { return by_team(T, K) ? ITEMS * T : tile_lines(T) * 16; }
+constexpr __host__ __device__ int block_words(int T, int K) { return by_team(T, K) ? (ITEMS * T + 1) & ~1 : tile_lines(T) * 16; }
 
 /* Ternary matrix product: 64 weight rows in the lanes, T tokens broadcast to all lanes. This part turns the
  * 28 bytes of a block into 32 registers of 4 digits. Bytes are spread over 16-bit lanes; multiplying by 9 moves the
@@ -87,7 +87,7 @@ struct PtqGen {
         int i = 0;
         auto end = [&](int i) { o << "], v0, s[" << sg << ":" << sg + 1 << "] offset:" << off + i * 4 << "\n"; };
         for (; i + 4 <= n; i += 4) { o << "global_load_b128 v[" << buf + i << ":" << buf + i + 3; end(i); }
-        if (n - i > 1) { o << (n - i == 3 ? "global_load_b96 v[" : "global_load_b64 v[") << buf + i << ":" << buf + n - 1; end(i); }
+        if (n - i == 1) { o << "global_load_b32 v" << buf + i << ", v0, s[" << sg << ":" << sg + 1 << "] offset:" << off + i * 4 << "\n"; } else if (n > i) { o << (n - i == 3 ? "global_load_b96 v[" : "global_load_b64 v[") << buf + i << ":" << buf + n - 1; end(i); }
     }
     constexpr void split(int i, int raw) { v("v_and_b32_e32", eo[i]); o << "0x00ff00ff, v" << raw << "\n"; v("v_perm_b32", eo[4 + i]); o << "0, v" << raw << ", 0x0c030c01\n"; }
     constexpr void mul(int r, int by) { v("v_mul_u32_u24_e32", r); o << by << ", v" << r << "\n"; }
@@ -225,76 +225,79 @@ template <int T> struct Ptq {
 };
 
 /* Small batches are limited by memory, and there it matters which reads happen at the same time. Here a team of
- * C waves shares 128 rows: every wave owns 8 blocks of the row, and all move to the next 128 rows together, so
- * the team reads one contiguous piece of memory after the other (70 instead of 53 GB/s).
- * A wave always needs the same activations. They stay in vector registers and are read lane by lane into scalar
- * ones, 8 steps at a time; two sets of 64 rows use each of them, because a lane read costs as much as a dot product.
- * The loop covers half of the 8 blocks (all of them would not fit the instruction cache), then the two halves of
- * the activation table are swapped.
- * Partial sums meet in local memory: two buffers of [2 T][64 rows][C waves], added in a fixed order.
- *   v0 = weight offset of the lane, v1, v2 = local write and read address, v3 = result offset, s[98:99] = weights,
- *   s100 = steps to do, s91 = bytes to the next 128 rows, s93 = bytes of 64 rows, s[96:97] = activations,
- *   s[94:95] = results, s89 = step of the result offset, s90 = wave, s76.. = offsets of the units it adds up */
-template <int T, int C, int R = 2> struct Team {
-    static constexpr int NB = 8, GB = 2, NW = 7 * GB, TV = (NB / 2 * ITEMS * T + 63) / 64, BUF = R * T * 64 * C * 4;
-    static constexpr int W0 = 4, EO = W0 + 2 * R * NW, D0 = EO + R * 20, ACC = D0 + R, BA = ACC + R * T, IA = BA + R * T, TAB = IA + R * T, NV = TAB + 2 * TV;
-    static_assert(T <= 6 && NV <= 168);
+ * C waves shares 64 rows: every wave owns 8 blocks of the row, and all move to the next 64 rows together, so the
+ * team reads one contiguous piece of memory after the other (load-only tests: 72 instead of 55 GB/s). Half a wave's
+ * share of a row is in use while the other half is in flight. More reads in flight are slower: they push each other
+ * out of the 2 MB cache.
+ * The activations of 8 blocks stream through scalar loads as in the plain loop, over and over.
+ * Partial sums meet in local memory: two buffers of [T][64 rows][C waves], added in a fixed order by the first T waves.
+ *   v0 = weight offset, v1, v2 = local write and read address, v3 = result offset, v5 = weight step after the row,
+ *   v6 = result step, v7 = 1 if the wave adds up a token, v8, v9 = sum of the two local addresses of each kind;
+ *   s[96:97] = activations, s[98:99] = weights, s[104:105] = results, s100 = steps */
+template <int T, int C> struct Team {
+    static constexpr int NB = 8, GB = NB / 2, NW = 7 * GB, BW = block_words(T, 5120), LINES = (NB * BW + 15) / 16;
+    static constexpr int groups() { int g = (LINES + 2) / 3; g += g & 1; return g < 2 ? 2 : g; }
+    static constexpr int G = groups(), W0 = 10, EO = W0 + 2 * NW, D0 = EO + 20, ACC = D0 + 1, BA = ACC + T, IA = BA + T, NV = IA + T;
+    static_assert(T <= C && NV <= 168);
+    struct Gen : PtqGen {
+        int cur = -1, from[G + 1]{}, bank[LINES]{}; bool due = false;
+        constexpr Gen() { for (int i = 0; i < 8; i++) eo[i] = EO + i; for (int i = 0; i < 12; i++) dg[i] = EO + 8 + i; for (int g = 0; g < G; g++) { from[g + 1] = from[g] + LINES / G + (g >= G - LINES % G); for (int i = from[g]; i < from[g + 1]; i++) bank[i] = g; } }
+        constexpr int group(int w) const { return bank[w / 16]; }
+        constexpr void load(int g) {
+            for (int i = 0; i < from[g + 1] - from[g]; i++) { const int r = (g & 1) * 48 + i * 16; o << "s_load_b512 s[" << r << ":" << r + 15 << "], s[96:97], " << (from[g] + i) * 64 << "\n"; }
+        }
+        constexpr void refill() {
+            if (!due) return;
+            due = false;
+            load(cur + 1 < G ? cur + 1 : 0);
+        }
+        /* scalar register of word w; words up to `last` are used together with it. A bank is refilled once nothing reads it any more */
+        constexpr int sreg(int w, int last) {
+            if (cur < 0 || group(w) >= cur) refill();
+            while (cur < group(last)) { refill(); o << "s_waitcnt lgkmcnt(0)\n"; cur++; due = true; if (group(w) >= cur) refill(); }
+            return where(w);
+        }
+        constexpr int where(int w) const { return (group(w) & 1) * 48 + w - from[group(w)] * 16; }
+    };
     static constexpr Txt make() {
-        PtqGen g; Txt &o = g.o;
-        auto rows = [&](int r) { for (int i = 0; i < 8; i++) g.eo[i] = EO + r * 20 + i; for (int i = 0; i < 12; i++) g.dg[i] = EO + r * 20 + 8 + i; };
-        auto word = [&](int sg, int w) { o << "v_readlane_b32 s" << sg << ", v" << TAB + w / 64 << ", " << w % 64 << "\n"; };
-        auto wload = [&](int buf, int off) { g.wload(W0 + buf * R * NW, NW, off, 98); g.wload(W0 + (buf * R + 1) * NW, NW, off, 84); };
-        g.consts();
-        o << "v_mbcnt_lo_u32_b32 v" << EO << ", -1, 0\nv_mbcnt_hi_u32_b32 v" << EO << ", -1, v" << EO << "\nv_lshlrev_b32_e32 v" << EO << ", 2, v" << EO << "\n";
-        for (int h = 0; h < 2; h++) {
-            for (int i = 0; i < TV; i++) { if (i == 16) o << "s_add_u32 s96, s96, 4096\ns_addc_u32 s97, s97, 0\n"; o << "global_load_b32 v" << TAB + h * TV + i << ", v" << EO << ", s[96:97] offset:" << i % 16 * 256 << "\n"; }
-            if (h == 0) o << "s_add_u32 s96, s96, " << NB / 2 * ITEMS * T * 4 - (TV > 16 ? 4096 : 0) << "\ns_addc_u32 s97, s97, 0\n";
-        }
-        o << "s_add_u32 s84, s98, s93\ns_addc_u32 s85, s99, 0\n"; wload(0, 0);
-        for (int i = 0; i < R * T; i++) g.zero(ACC + i);
-        o << "s_mov_b32 s86, 0\ns_mov_b32 s87, " << BUF << "\ns_waitcnt vmcnt(0)\n.p2align 6\n.Lteam%=:\n";
-        for (int k = 0; k < 2; k++) {            /* 2 x 2 blocks; two passes make the 8 blocks of the wave */
+        Gen g; Txt &o = g.o; g.consts();
+        g.wload(W0, NW, 0); g.load(0);
+        for (int t = 0; t < T; t++) g.zero(ACC + t);
+        o << ".p2align 6\n.Lteam%=:\n";
+        for (int c = 0; c < 2; c++) {
+            const int X = W0 + c * NW, Y = W0 + (1 - c) * NW;
             o << "s_waitcnt vmcnt(0)\n";
-            if (k == 0) wload(1, GB * 28);
-            else {                               /* next two blocks, or first ones of the next rows, if any */
-                o << "s_xor_b32 s86, s86, 1\ns_cselect_b32 s82, " << 2 * GB * 28 << ", s91\ns_cselect_b32 s83, 2, s100\ns_cmp_lt_i32 s83, 2\ns_cbranch_scc1 .Lteaml%=\n";
-                o << "s_add_u32 s98, s98, s82\ns_addc_u32 s99, s99, 0\ns_add_u32 s84, s98, s93\ns_addc_u32 s85, s99, 0\n"; wload(0, 0); o << ".Lteaml%=:\n";
-            }
+            if (c == 0) g.wload(Y, NW, NW * 4);
+            else { o << "s_cmp_lt_i32 s100, 2\ns_cbranch_scc1 .Lteaml%=\nv_add_nc_u32_e32 v0, v0, v5\n"; g.wload(Y, NW, 0); o << ".Lteaml%=:\n"; }
             for (int b = 0; b < GB; b++) {
-                const int base = (k * GB + b) * ITEMS * T; auto X = [&](int r) { return W0 + (k * R + r) * NW + 7 * b; };
-                for (int r = 0; r < R; r++) g.block_scale(D0 + r, X(r));
+                const int XB = X + 7 * b, base = (c * GB + b) * BW;
+                g.block_scale(D0, XB);
                 for (int q = 0; q < 4; q++) {
-                    const bool end = (8 * q + 8) % PER == 0; const int z = (8 * q + 7) / PER;
-                    for (int i = 0; i < 8; i++) for (int t = 0; t < T; t++) word(i * T + t, base + item_step(8 * q + i) * T + t);
-                    if (end) for (int t = 0; t < T; t++) { word(8 * T + t, base + item_scale(z) * T + t); if (z == 0) word(9 * T + t, base + ITEM_BIAS * T + t); }
-                    for (int r = 0; r < R; r++) {
-                        const int ia = IA + r * T, ba = BA + r * T; rows(r); g.digits(q, X(r));
-                        for (int i = 0; i < 8; i++) for (int t = 0; t < T; t++) g.dot(ia + t, g.d[i], "s", i * T + t, (8 * q + i) % PER == 0);
-                        if (!end) continue;
-                        for (int t = 0; t < T; t++) g.cvt(ia + t);
-                        for (int t = 0; t < T; t++) if (z) g.fmac(ba + t, "s", 8 * T + t, ia + t); else g.fma(ba + t, "s", 8 * T + t, ia + t, 9 * T + t);
-                    }
+                    g.digits(q, XB);
+                    for (int i = 0; i < 8; i++) for (int t = 0; t < T; t++) { const int w = base + item_step(8 * q + i) * T + t; g.dot(IA + t, g.d[i], "s", g.sreg(w, w), (8 * q + i) % PER == 0); }
+                    if ((8 * q + 8) % PER) continue;
+                    const int k = (8 * q + 7) / PER, ws = base + item_scale(k) * T, wb = base + ITEM_BIAS * T;
+                    for (int t = 0; t < T; t++) g.cvt(IA + t);
+                    for (int t = 0; t < T; t++)
+                        if (k) g.fmac(BA + t, "s", g.sreg(ws + t, ws + t), IA + t);
+                        else { const int a = g.sreg(ws + t, wb + t); g.fma(BA + t, "s", a, IA + t, g.where(wb + t)); }
                 }
-                for (int r = 0; r < R; r++) for (int t = 0; t < T; t++) g.fmac(ACC + r * T + t, "v", D0 + r, BA + r * T + t);
+                for (int t = 0; t < T; t++) g.fmac(ACC + t, "v", D0, BA + t);
             }
         }
-        for (int i = 0; i < TV; i++) o << "v_swap_b32 v" << TAB + i << ", v" << TAB + TV + i << "\n";
-        o << "s_cmp_lg_u32 s86, 0\ns_cbranch_scc1 .Lteam%=\n";
-        for (int u = 0; u < R * T; u++) o << "ds_store_b32 v1, v" << ACC + u << " offset:" << u * 64 * C * 4 << "\n";
-        o << "s_waitcnt lgkmcnt(0)\ns_barrier\n";
-        for (int p = 0; p * C < R * T; p++) {    /* wave w adds up units w, w + C, ...; unit = row set * T + token */
-            o << "s_cmp_ge_i32 s90, " << R * T - p * C << "\ns_cbranch_scc1 .Lteamn%=\n";
-            for (int i = 0; i < C; i++) o << "ds_load_b32 v" << EO + i << ", v2 offset:" << p * C * 64 * C * 4 + i * 4 << "\n";
-            o << "s_waitcnt lgkmcnt(0)\n";
-            for (int i = 1; i < C; i++) o << "v_add_f32_e32 v" << EO << ", v" << EO << ", v" << EO + i << "\n";
-            o << "v_add_nc_u32_e32 v" << EO + 7 << ", s" << 76 + p << ", v3\nglobal_store_b32 v" << EO + 7 << ", v" << EO << ", s[94:95]\n";
-        }
-        o << ".Lteamn%=:\nv_add_nc_u32_e32 v1, s87, v1\nv_add_nc_u32_e32 v2, s87, v2\ns_sub_i32 s87, 0, s87\nv_add_nc_u32_e32 v3, s89, v3\n";
-        for (int i = 0; i < R * T; i++) g.zero(ACC + i);
-        o << "s_add_i32 s100, s100, -1\ns_cmp_lg_i32 s100, 0\ns_cbranch_scc1 .Lteam%=\ns_waitcnt vmcnt(0)\n";
+        while (g.cur < G - 1) (void)g.sreg(g.from[g.cur + 1] * 16, g.from[g.cur + 1] * 16);
+        g.refill();
+        for (int t = 0; t < T; t++) o << "ds_store_b32 v1, v" << ACC + t << " offset:" << t * 64 * C * 4 << "\n";
+        o << "v_readfirstlane_b32 s48, v7\ns_waitcnt lgkmcnt(0)\ns_barrier\ns_cmp_eq_i32 s48, 0\ns_cbranch_scc1 .Lteamn%=\n";
+        for (int i = 0; i < C; i++) o << "ds_load_b32 v" << EO + i << ", v2 offset:" << i * 4 << "\n";
+        o << "s_waitcnt lgkmcnt(0)\n";
+        for (int i = 1; i < C; i++) o << "v_add_f32_e32 v" << EO << ", v" << EO << ", v" << EO + i << "\n";
+        o << "global_store_b32 v3, v" << EO << ", s[104:105]\n.Lteamn%=:\nv_sub_nc_u32_e32 v1, v8, v1\nv_sub_nc_u32_e32 v2, v9, v2\nv_add_nc_u32_e32 v3, v6, v3\n";
+        for (int t = 0; t < T; t++) g.zero(ACC + t);
+        o << "s_add_i32 s100, s100, -1\ns_cmp_lg_i32 s100, 0\ns_cbranch_scc1 .Lteam%=\ns_waitcnt vmcnt(0) lgkmcnt(0)\n";
         return o;
     }
-    static constexpr bool scratch(int v) { return v >= 4 && v < NV; }
+    static constexpr bool scratch(int v) { return v == 4 || (v >= W0 && v < NV); }
 };
 template <class P> inline constexpr Txt LOOP_ASM = P::make();
 /* entry V of the clobber list; registers that are operands or unused are replaced by v4, which every loop overwrites */
@@ -546,16 +549,16 @@ template <int T, int WG> KERNEL(WG) void k_gemm(Mats m, int K, const uint32_t *A
 }
 
 /* The same by teams of C waves; NG = gridDim.x groups that run side by side take the row blocks in turn */
-template <int T, int C, int R = 2> KERNEL(C * 64) void k_team(Mats m, int K, const uint32_t *A) {
-    typedef Team<T, C, R> P; constexpr int BR = R * 64; __shared__ float part[2][R * T][64][C];
-    const int lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), g = blockIdx.x, NG = gridDim.x, rb = K / 128 * 28; const unsigned sums = lds(part);
+template <int T, int C> KERNEL(C * 64) void k_team(Mats m, int K, const uint32_t *A) {
+    typedef Team<T, C> P; __shared__ float part[2][T][64][C];
+    const int lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), g = blockIdx.x, NG = gridDim.x, rb = K / 128 * 28, sums = (int)lds(part), buf = sizeof(part) / 2;
     for (int i = 0; i < 3; i++) {
-        const int before = i ? m.end[i - 1] / BR : 0, blocks = m.end[i] / BR - before, b0 = (g + NG - before % NG) % NG; int n = (blocks - b0 + NG - 1) / NG; if (blocks <= 0 || n <= 0) continue;
-        uint64_t w = (uint64_t)(m.w[i] + (size_t)b0 * BR * rb + wv * P::NB * 28), a = (uint64_t)(A + wv * P::NB * ITEMS * T); unsigned a1 = sums + (lane * C + wv) * 4, a2 = sums + (wv * 64 + lane) * C * 4, a3 = (b0 * BR + lane) * 4;
-        auto unit = [&](int u) { return (u % T * m.ld[i] + u / T * 64) * 4; };
-        asm volatile((LOOP_ASM<P>) : "+{s[96:97]}"(a), "+{s[98:99]}"(w), "+{s100}"(n), "+{v1}"(a1), "+{v2}"(a2), "+{v3}"(a3)
-                     : "{v0}"(lane * rb), "{s76}"(unit(wv)), "{s77}"(unit(wv + C)), "{s78}"(unit(wv + 2 * C)), "{s89}"(NG * BR * 4), "{s90}"(wv), "{s91}"(NG * BR * rb - 112), "{s93}"(64 * rb), "{s[94:95]}"((uint64_t)m.y[i])
-                     : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", S10(1), S10(2), "s30", "s31", "s33", "s34", "s35", "s36", "s37", "s38", "s39", S10(4), S10(5), "s82", "s83", "s84", "s85", "s86", "s87", "s101", "s102", "s103", "vcc", "scc", "memory", CLOB_VGPRS(P));
+        const int before = i ? m.end[i - 1] / 64 : 0, blocks = m.end[i] / 64 - before, b0 = (g + NG - before % NG) % NG; int n = (blocks - b0 + NG - 1) / NG; if (blocks <= 0 || n <= 0) continue;
+        const int a1 = sums + (lane * C + wv) * 4, a2 = sums + ((wv < T ? wv : 0) * 64 + lane) * C * 4;
+        uint64_t w = (uint64_t)m.w[i], a = (uint64_t)(A + wv * P::NB * P::BW); unsigned v0 = (b0 * 64 + lane) * rb + wv * P::NB * 28, v1 = a1, v2 = a2, v3 = (wv * m.ld[i] + b0 * 64 + lane) * 4;
+        asm volatile((LOOP_ASM<P>) : "+{s[96:97]}"(a), "+{s[98:99]}"(w), "+{s100}"(n), "+{v0}"(v0), "+{v1}"(v1), "+{v2}"(v2), "+{v3}"(v3)
+                     : "{v5}"(NG * 64 * rb), "{v6}"(NG * 64 * 4), "{v7}"((int)(wv < T)), "{v8}"(2 * a1 + buf), "{v9}"(2 * a2 + buf), "{s[104:105]}"((uint64_t)m.y[i])
+                     : CLOB_SBANKS, "s101", "s102", "s103", "vcc", "scc", "memory", CLOB_VGPRS(P));
         __syncthreads();
     }
 }
