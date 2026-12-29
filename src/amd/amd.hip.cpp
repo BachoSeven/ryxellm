@@ -1,0 +1,1010 @@
+/* AMD iGPU backend (HIP, RDNA3, wave64) for Hadamard-folded ternary Qwen3.5 models, in one file.
+ *
+ *  1. assembly loops, generated at compile time: ternary matrix product and delta-net recurrence
+ *  2. kernels
+ *  3. host side: buffers, session state, forward pass
+ *  4. with -DAMD_MAIN: a small GGUF reader and a program that tests and times the backend by itself
+ *
+ * Weights are used in their native PTQ1_0 layout, straight from the mapped file: 28 bytes per 128 inputs,
+ * qs[24] + qh[2] base-3 digits (byte = ceil(v*256/243), first digit = most significant), FP16 scale.
+ */
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <sys/mman.h>
+#include "amd.h"
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+
+#ifndef AMD_SB
+#define AMD_SB 32                /* activations per Q8 scale: 32 as in llama.cpp, or 128 */
+#endif
+static constexpr int SB = AMD_SB, NSC = 128 / SB;
+/* model geometry the kernels are built for */
+static constexpr int E = 5120, S = 128, HK = 16, HV = 48, DI = HV * S, CC = (2 * HK + HV) * S, KC = 4;
+static constexpr int H = 24, HKV = 4, D = 256, RD2 = 32;
+static constexpr int RS = CC + 2 * HV + 32;      /* row of recurrent inputs: q, k, v, {decay, beta} per head */
+static_assert(RS % 16 == 0);
+
+/* ------------------------------------------------------------------------------------------------
+ * 1. Assembly loops
+ * ---------------------------------------------------------------------------------------------- */
+struct Txt {
+    char s[260000]{}; size_t n = 0;
+    constexpr void c(char x) { s[n++] = x; }
+    constexpr Txt &operator<<(const char *p) { while (*p) c(*p++); return *this; }
+    constexpr Txt &operator<<(int v) {
+        if (v < 0) { c('-'); v = -v; }
+        char b[12]{}; int k = 0;
+        do { b[k++] = char('0' + v % 10); v /= 10; } while (v);
+        while (k) c(b[--k]);
+        return *this;
+    }
+    constexpr const char *data() const { return s; }
+    constexpr size_t size() const { return n; }
+};
+struct Reg { char s[16]{}; size_t n = 0; constexpr const char *data() const { return s; } constexpr size_t size() const { return n; } };
+constexpr Reg mkreg(const char *pre, int a, int b = -1) {
+    Txt t; t << pre;
+    if (b >= 0) t << "{v[" << a << ":" << b << "]}"; else if (*pre == '=') t << "{v" << a << "}"; else t << a;
+    Reg r; for (size_t i = 0; i < t.n; i++) r.s[i] = t.s[i];
+    r.n = t.n; return r;
+}
+
+/* Activation stream of one token tile (T tokens), per block of 128 inputs, padded to 64-byte lines.
+ * Items of T words each: bias, then steps of 4 x i8 with one FP32 scale after every SB inputs.
+ *   acc += d0 * (bias + sum_k d_k * isum_k),  bias = -sum_k d_k * (sum of the activations)
+ * because the digits are used as 0..2 instead of -1..1. */
+constexpr int ITEMS = 33 + NSC;
+constexpr __host__ __device__ int item_step(int s) { return 1 + s + s / (SB / 4); }
+constexpr __host__ __device__ int item_scale(int k) { return (k + 1) * (SB / 4 + 1); }
+constexpr __host__ __device__ int tile_lines(int T) { return (ITEMS + 16 / T - 1) / (16 / T); }
+
+/* Ternary matrix product: 64 weight rows in the lanes, T tokens broadcast from scalar registers.
+ * Scalar loads return out of order, so two banks of 48 SGPRs alternate: one is consumed while the
+ * other is in flight. For T < 16 four blocks (112 bytes per row) are fetched at a time, which keeps
+ * the pass limited by memory bandwidth. */
+template <int T> struct Ptq {
+    static constexpr int GB = T == 16 ? 1 : 4, PER = SB / 4, IPL = 16 / T, LPB = tile_lines(T), LINES = LPB * GB;
+    static constexpr int groups() { int g = (LINES + 2) / 3; g += g & 1; return g < 2 ? 2 : g; }
+    static constexpr int G = groups();
+    static constexpr int NW = 7 * GB, W0 = 1, EO = W0 + NW * (GB > 1 ? 2 : 1), TR = EO + 8, D0 = TR + 1, ACC = (TR + 5) & ~3, BA = ACC + T, IA = BA + T, NV = IA + T;
+    struct Gen {
+        Txt o; int cur = -1, lab = 0;
+        constexpr int gfirst(int g) const { return g * (LINES / G) + (g < LINES % G ? g : LINES % G); }
+        constexpr int gsize(int g) const { return LINES / G + (g < LINES % G); }
+        constexpr void load(int g, bool wrap) {
+            for (int i = 0; i < gsize(g); i++) {
+                int r = (g & 1) * 48 + i * 16;
+                o << "s_load_b512 s[" << r << ":" << r + 15 << "], s[96:97], " << (gfirst(g) + i) * 64 + (wrap ? LINES * 64 : 0) << "\n";
+            }
+        }
+        constexpr void open() { cur++; o << "s_waitcnt lgkmcnt(0)\n"; if (cur + 1 < G) load(cur + 1, false); else load(0, true); }
+        constexpr int sreg(int blk, int idx) {
+            int ln = blk * LPB + idx / IPL, g = 0;
+            while (ln >= gfirst(g) + gsize(g)) g++;
+            while (cur < g) open();
+            return (g & 1) * 48 + (ln - gfirst(g)) * 16 + (idx % IPL) * T;
+        }
+        constexpr void wload(int buf) {
+            int i = 0;
+            for (; i + 4 <= NW; i += 4) o << "global_load_b128 v[" << buf + i << ":" << buf + i + 3 << "], v0, s[98:99] offset:" << i * 4 << "\n";
+            if (NW - i == 3) o << "global_load_b96 v[" << buf + i << ":" << buf + i + 2 << "], v0, s[98:99] offset:" << i * 4 << "\n";
+        }
+        constexpr void split(int ev, int ov, int raw) { o << "v_perm_b32 v" << ov << ", 0, v" << raw << ", s103\nv_and_b32_e32 v" << ev << ", s101, v" << raw << "\n"; }
+        /* digits of inputs 4*step .. 4*step+3 as bytes 0..2 in v[TR] */
+        constexpr void digits(int st, int X) {
+            int a, b; bool last;
+            if (st < 20) { int p = st / 4, i = st % 4; a = EO + i; b = EO + 4 + i; last = p == 4; if (p == 0) split(a, b, X + i); }
+            else if (st < 30) { int p = (st - 20) / 2, i = (st - 20) % 2; a = EO + i; b = EO + 4 + i; last = p == 4; if (p == 0) split(a, b, X + 4 + i); }
+            else {
+                int q = EO + 2, t = EO + 3;
+                if (st == 30) o << "v_perm_b32 v" << q << ", 0, v" << X + 6 << ", vcc_lo\n";
+                o << "v_mul_u32_u24_e32 v" << t << ", 3, v" << q << "\nv_and_b32_e32 v" << q << ", s101, v" << t << "\nv_mul_u32_u24_e32 v" << q << ", 3, v" << q << "\n";
+                o << "v_perm_b32 v" << TR << ", v" << q << ", v" << t << ", vcc_hi\n";
+                if (st == 30) o << "v_and_b32_e32 v" << q << ", s101, v" << q << "\n";
+                return;
+            }
+            o << "v_mul_u32_u24_e32 v" << a << ", 3, v" << a << "\nv_mul_u32_u24_e32 v" << b << ", 3, v" << b << "\n";
+            o << "v_perm_b32 v" << TR << ", v" << b << ", v" << a << ", s102\n";
+            if (!last) o << "v_and_b32_e32 v" << a << ", s101, v" << a << "\nv_and_b32_e32 v" << b << ", s101, v" << b << "\n";
+        }
+        constexpr void prefetch(int Y) {         /* next weights; skipped after the last ones, so nothing past the row is read */
+            o << "s_cmp_lt_i32 s100, 2\ns_cbranch_scc1 .Lptqs" << lab << "%=\n";
+            o << "s_add_u32 s98, s98, " << 28 * GB << "\ns_addc_u32 s99, s99, 0\n"; wload(Y);
+            o << ".Lptqs" << lab << "%=:\n"; lab++;
+        }
+        constexpr void body(int X, int Y) {
+            cur = -1;
+            for (int blk = 0; blk < GB; blk++) {
+                int XB = X + 7 * blk, s = sreg(blk, 0);
+                if (blk == 0) { o << "s_waitcnt vmcnt(0)\n"; if (GB > 1) prefetch(Y); }
+                o << "v_lshrrev_b32_e32 v" << D0 << ", 16, v" << XB + 6 << "\nv_cvt_f32_f16_e32 v" << D0 << ", v" << D0 << "\n";
+                for (int t = 0; t < T; t++) o << "v_mov_b32_e32 v" << BA + t << ", s" << s + t << "\n";
+                for (int st = 0; st < 32; st++) {
+                    s = sreg(blk, item_step(st));
+                    digits(st, XB);
+                    if (st == 31 && GB == 1) prefetch(Y);
+                    for (int t = 0; t < T; t++) {
+                        o << "v_dot4_i32_iu8 v" << IA + t << ", v" << TR << ", s" << s + t << ", ";
+                        if (st % PER == 0) o << "0"; else o << "v" << IA + t;
+                        o << " neg_lo:[0,1,0]\n";
+                    }
+                    if (st % PER != PER - 1) continue;
+                    s = sreg(blk, item_scale(st / PER));
+                    for (int t = 0; t < T; t++) o << "v_cvt_f32_i32_e32 v" << IA + t << ", v" << IA + t << "\n";
+                    for (int t = 0; t < T; t++) o << "v_fmac_f32_e32 v" << BA + t << ", s" << s + t << ", v" << IA + t << "\n";
+                }
+                for (int t = 0; t < T; t++) o << "v_fmac_f32_e32 v" << ACC + t << ", v" << D0 << ", v" << BA + t << "\n";
+            }
+            while (cur < G - 1) open();
+            o << "s_add_u32 s96, s96, " << LINES * 64 << "\ns_addc_u32 s97, s97, 0\ns_add_i32 s100, s100, -1\ns_cmp_eq_i32 s100, 0\n";
+        }
+    };
+    static constexpr Txt make() {
+        Gen g;
+        g.o << "s_mov_b32 s101, 0x00ff00ff\ns_mov_b32 s102, 0x07030501\ns_mov_b32 s103, 0x0c030c01\ns_mov_b32 vcc_lo, 0x0c010c00\ns_mov_b32 vcc_hi, 0x07050301\n";
+        g.wload(W0);
+        for (int t = 0; t < T; t++) g.o << "v_mov_b32_e32 v" << ACC + t << ", 0\n";
+        g.load(0, false);
+        g.o << ".p2align 6\n.Lptq%=:\n";
+        if (GB > 1) { g.body(W0, W0 + NW); g.o << "s_cbranch_scc1 .Lptqe%=\n"; g.body(W0 + NW, W0); }
+        else g.body(W0, W0);
+        g.o << "s_cbranch_scc0 .Lptq%=\n.Lptqe%=:\ns_waitcnt vmcnt(0) lgkmcnt(0)\n";
+        return g.o;
+    }
+    static constexpr bool scratch(int v) { return (v >= 1 && v < ACC) || (v >= ACC + T && v < NV); }
+};
+template <int T> inline constexpr Txt PTQ_ASM = Ptq<T>::make();
+template <int T> inline constexpr Reg PTQ_OUT = T == 1 ? mkreg("=", Ptq<T>::ACC) : mkreg("=", Ptq<T>::ACC, Ptq<T>::ACC + T - 1);
+template <int T, int V> inline constexpr Reg PTQ_CLB = mkreg("v", Ptq<T>::scratch(V) ? V : 1);
+
+#define S10(d) "s" #d "0", "s" #d "1", "s" #d "2", "s" #d "3", "s" #d "4", "s" #d "5", "s" #d "6", "s" #d "7", "s" #d "8", "s" #d "9"
+#define CLOB_SBANKS "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", S10(1), S10(2), "s30", "s31", "s33", "s34", "s35", "s36", "s37", "s38", "s39", S10(4), S10(5), S10(6), S10(7), S10(8), "s90", "s91", "s92", "s93", "s94", "s95"
+#define V10(T, d) (PTQ_CLB<T, d##0>), (PTQ_CLB<T, d##1>), (PTQ_CLB<T, d##2>), (PTQ_CLB<T, d##3>), (PTQ_CLB<T, d##4>), (PTQ_CLB<T, d##5>), (PTQ_CLB<T, d##6>), (PTQ_CLB<T, d##7>), (PTQ_CLB<T, d##8>), (PTQ_CLB<T, d##9>)
+#define CLOB_V100(T) (PTQ_CLB<T, 1>), (PTQ_CLB<T, 2>), (PTQ_CLB<T, 3>), (PTQ_CLB<T, 4>), (PTQ_CLB<T, 5>), (PTQ_CLB<T, 6>), (PTQ_CLB<T, 7>), (PTQ_CLB<T, 8>), (PTQ_CLB<T, 9>), \
+    V10(T, 1), V10(T, 2), V10(T, 3), V10(T, 4), V10(T, 5), V10(T, 6), V10(T, 7), V10(T, 8), V10(T, 9)
+
+/* Gated delta net, one head: 64 of its 128 state rows in the lanes, the row in 128 VGPRs, q and k broadcast.
+ *   d = (v - dec * M k) * beta;  M = dec * M + d k;  out = M q
+ * M k for the next token is accumulated while M is updated, so every token is one sweep over the state.
+ * Runs n1 pending tokens, stores the state if asked, runs n2 tokens, stores the state if asked.
+ * Reads up to two rows past the last one. s[96:97] = row + 512*k_head, s98 = offset of {dec, beta} */
+struct Rec {
+    static constexpr int M = 8, MK = 136, OUT = 138, DJ = 140, V = 141, NV = 142, RB = RS * 4, KO = HK * S * 4;
+    struct Gen {
+        Txt o; int lab = 0;
+        constexpr void line(int r, int off) { o << "s_load_b512 s[" << r << ":" << r + 15 << "], s[96:97], " << off << "\n"; }
+        constexpr void bank(int g, int tok) { int b = (g & 1) * 48; line(b, tok * RB + g * 64); line(b + 16, tok * RB + KO + g * 64); line(b + 32, (tok + 1) * RB + KO + g * 64); }
+        constexpr void state(bool store) {
+            for (int i = 0; i < 128; i += 4)
+                if (store) o << "global_store_b128 v[2:3], v[" << M + i << ":" << M + i + 3 << "], off offset:" << i * 4 << "\n";
+                else o << "global_load_b128 v[" << M + i << ":" << M + i + 3 << "], v[2:3], off offset:" << i * 4 << "\n";
+        }
+        constexpr void tokens(int cnt) {         /* loop over v_readfirstlane(v[cnt]) tokens */
+            int L = lab++;
+            o << "v_readfirstlane_b32 s99, v" << cnt << "\ns_cmp_eq_i32 s99, 0\ns_cbranch_scc1 .Lrece" << L << "%=\n.p2align 6\n.Lrec" << L << "%=:\ns_waitcnt vmcnt(0) lgkmcnt(0)\n";
+            o << "v_fma_f32 v" << DJ << ", -s100, v" << MK << ", v" << V << "\nv_mul_f32_e32 v" << DJ << ", s101, v" << DJ << "\n";
+            o << "s_load_b64 s[102:103], s[96:97], s98 offset:" << RB << "\nglobal_load_b32 v" << V << ", v1, s[96:97]\n";
+            for (int i = 0; i < 4; i++) o << "v_mov_b32_e32 v" << MK + i << ", 0\n";
+            for (int g = 0; g < 8; g++) {
+                int b = (g & 1) * 48, m = M + g * 16;
+                if (g) o << "s_waitcnt lgkmcnt(0)\n";
+                if (g < 7) bank(g + 1, 0); else bank(0, 1);
+                for (int i = 0; i < 16; i++) o << "v_mul_f32_e32 v" << m + i << ", s100, v" << m + i << "\n";
+                for (int i = 0; i < 16; i++) o << "v_fmac_f32_e32 v" << m + i << ", s" << b + 16 + i << ", v" << DJ << "\n";
+                for (int i = 0; i < 16; i++) o << "v_fmac_f32_e32 v" << OUT + (i & 1) << ", s" << b + i << ", v" << m + i << "\nv_fmac_f32_e32 v" << MK + (i & 1) << ", s" << b + 32 + i << ", v" << m + i << "\n";
+            }
+            o << "v_add_f32_e32 v" << OUT << ", v" << OUT << ", v" << OUT + 1 << "\nv_add_f32_e32 v" << MK << ", v" << MK << ", v" << MK + 1 << "\n";
+            o << "global_store_b32 v6, v" << OUT << ", s[104:105]\ns_add_u32 s104, s104, " << DI * 4 << "\ns_addc_u32 s105, s105, 0\n";
+            o << "s_mov_b64 s[100:101], s[102:103]\ns_add_u32 s96, s96, " << RB << "\ns_addc_u32 s97, s97, 0\n";
+            o << "s_add_i32 s99, s99, -1\ns_cmp_lg_i32 s99, 0\ns_cbranch_scc1 .Lrec" << L << "%=\n.Lrece" << L << "%=:\n";
+        }
+        constexpr void commit(int flag) {
+            int L = lab++;
+            o << "v_readfirstlane_b32 s99, v" << flag << "\ns_cmp_eq_i32 s99, 0\ns_cbranch_scc1 .Lrecc" << L << "%=\n"; state(true); o << ".Lrecc" << L << "%=:\n";
+        }
+    };
+    /* v0 = offset of v[token 0], v1 = same for the next token, v[2:3] = state row, v4, v5 = n1, n2, v6 = output offset, v7 = commit bits */
+    static constexpr Txt make() {
+        Gen g; Txt &o = g.o;
+        g.state(false);
+        o << "s_load_b64 s[100:101], s[96:97], s98\nglobal_load_b32 v" << V << ", v0, s[96:97]\n";
+        for (int i = 0; i < 6; i++) g.line(i * 16, KO + i * 64);
+        o << "s_waitcnt vmcnt(0) lgkmcnt(0)\nv_mov_b32_e32 v" << MK << ", 0\nv_mov_b32_e32 v" << MK + 1 << ", 0\n";
+        for (int i = 0; i < 96; i++) o << "v_fmac_f32_e32 v" << MK + (i & 1) << ", s" << i << ", v" << M + i << "\n";
+        g.line(0, KO + 6 * 64); g.line(16, KO + 7 * 64);
+        o << "s_waitcnt lgkmcnt(0)\n";
+        for (int i = 0; i < 32; i++) o << "v_fmac_f32_e32 v" << MK + (i & 1) << ", s" << i << ", v" << M + 96 + i << "\n";
+        o << "v_add_f32_e32 v" << MK << ", v" << MK << ", v" << MK + 1 << "\n";
+        g.bank(0, 0);
+        g.tokens(4);
+        o << "v_and_b32_e32 v0, 1, v7\n"; g.commit(0);
+        g.tokens(5);
+        o << "v_and_b32_e32 v0, 2, v7\n"; g.commit(0);
+        o << "s_waitcnt vmcnt(0) lgkmcnt(0)\n";
+        return o;
+    }
+};
+inline constexpr Txt REC_ASM = Rec::make();
+template <int V> inline constexpr Reg REC_CLB = mkreg("v", V < Rec::NV ? V : 8);
+#define R10(d) (REC_CLB<d##0>), (REC_CLB<d##1>), (REC_CLB<d##2>), (REC_CLB<d##3>), (REC_CLB<d##4>), (REC_CLB<d##5>), (REC_CLB<d##6>), (REC_CLB<d##7>), (REC_CLB<d##8>), (REC_CLB<d##9>)
+
+/* ------------------------------------------------------------------------------------------------
+ * 2. Kernels
+ * ---------------------------------------------------------------------------------------------- */
+#define DEV __device__ __forceinline__
+#define KERNEL(wg) __global__ __attribute__((amdgpu_flat_work_group_size(wg, wg)))
+typedef _Float16 half;
+typedef float f4 __attribute__((ext_vector_type(4)));
+typedef f4 f4u __attribute__((aligned(4)));
+typedef uint32_t u4 __attribute__((ext_vector_type(4)));
+typedef u4 u4u __attribute__((aligned(4)));
+typedef uint32_t u16x __attribute__((ext_vector_type(16)));
+typedef half h2 __attribute__((ext_vector_type(2)));
+#define SCALAR_MEM __attribute__((address_space(4)))   /* constant memory: loads go to scalar registers */
+
+template <class A, class B> DEV A as(B x) { return __builtin_bit_cast(A, x); }
+/* value held by lane ^ X */
+template <int X> DEV uint32_t xl(uint32_t v) {
+    if constexpr (X < 16) return __builtin_amdgcn_update_dpp(v, v, 0x160 | X, 0xf, 0xf, 1);
+    else if constexpr (X == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, 1, 0);
+    else return __builtin_amdgcn_permlane64(v);
+}
+template <int X> DEV float xl(float v) { return as<float>(xl<X>(as<uint32_t>(v))); }
+template <int X> DEV int xl(int v) { return (int)xl<X>((uint32_t)v); }
+DEV float wsum(float v) { v += xl<1>(v); v += xl<2>(v); v += xl<4>(v); v += xl<8>(v); v += xl<16>(v); return v + xl<32>(v); }
+DEV float wmax(float v) { v = fmaxf(v, xl<1>(v)); v = fmaxf(v, xl<2>(v)); v = fmaxf(v, xl<4>(v)); v = fmaxf(v, xl<8>(v)); v = fmaxf(v, xl<16>(v)); return fmaxf(v, xl<32>(v)); }
+DEV void ld16(const float *p, float (&v)[16]) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) { f4 q = *(const f4u *)(p + i * 4); v[i * 4] = q.x; v[i * 4 + 1] = q.y; v[i * 4 + 2] = q.z; v[i * 4 + 3] = q.w; }
+}
+DEV void st16(float *p, const float (&v)[16]) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) *(f4u *)(p + i * 4) = f4{ v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3] };
+}
+DEV float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+DEV float silu(float x) { return x * sigmoid(x); }
+
+/* normalized Walsh-Hadamard transform of 1024 values, 16 consecutive ones per lane */
+template <int X> DEV void butterfly(float (&v)[16], int lane) {
+    const float s = (lane & X) ? -1.0f : 1.0f;
+#pragma unroll
+    for (int i = 0; i < 16; i++) v[i] = fmaf(s, v[i], xl<X>(v[i]));
+}
+DEV void had1024(float (&v)[16], int lane) {
+#pragma unroll
+    for (int h = 1; h < 16; h *= 2)
+#pragma unroll
+        for (int i = 0; i < 16; i += 2 * h)
+#pragma unroll
+            for (int j = i; j < i + h; j++) { float a = v[j], b = v[j + h]; v[j] = a + b; v[j + h] = a - b; }
+    butterfly<1>(v, lane); butterfly<2>(v, lane); butterfly<4>(v, lane); butterfly<8>(v, lane); butterfly<16>(v, lane); butterfly<32>(v, lane);
+#pragma unroll
+    for (int i = 0; i < 16; i++) v[i] *= 0.03125f;
+}
+DEV void flip(float (&v)[16], uint32_t bits) {   /* bit j set: negate value j */
+#pragma unroll
+    for (int i = 0; i < 16; i++) v[i] = as<float>(as<uint32_t>(v[i]) ^ ((bits << (31 - i)) & 0x80000000u));
+}
+/* Q8 in the format of the ternary product; dst = first word of the 1024-input block for this token column */
+DEV void put_ptq(const float (&v)[16], int lane, uint32_t *dst, int T) {
+    float m = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) m = fmaxf(m, fabsf(v[i]));
+    m = fmaxf(m, xl<1>(m));
+    if constexpr (SB == 128) { m = fmaxf(m, xl<2>(m)); m = fmaxf(m, xl<4>(m)); }
+    const float id = m > 0 ? 127.0f / m : 0.0f, d = m * (1.0f / 127.0f);
+    dst += (lane >> 3) * tile_lines(T) * 16;
+    const int l8 = lane & 7; int sum = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        uint32_t w = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) w |= ((uint32_t)(int)rintf(v[i * 4 + j] * id) & 255u) << (8 * j);
+        sum = __builtin_amdgcn_sudot4(true, w, false, 0x01010101u, sum, false);
+        dst[item_step(l8 * 4 + i) * T] = w;
+    }
+    sum += xl<1>(sum);
+    if constexpr (SB == 128) { sum += xl<2>(sum); sum += xl<4>(sum); }
+    float bias = -d * (float)sum;
+    if constexpr (SB == 32) { bias += xl<2>(bias); bias += xl<4>(bias); }
+    if (l8 % (SB / 16) == 0) dst[item_scale(l8 / (SB / 16)) * T] = as<uint32_t>(d);
+    if (l8 == 0) dst[0] = as<uint32_t>(bias);
+}
+/* Q8 for Q4_0 rows. Per 32 inputs, T words each: -8 * sum (the weights are used as 0..15), 8 steps of 4 x i8,
+ * FP32 scale; padded to 64-byte lines */
+constexpr __host__ __device__ int q4_lines(int T) { return (10 + 16 / T - 1) / (16 / T); }
+DEV void put_q4(const float (&v)[16], int lane, uint32_t *dst, int T) {
+    float m = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) m = fmaxf(m, fabsf(v[i]));
+    m = fmaxf(m, xl<1>(m));
+    const float id = m > 0 ? 127.0f / m : 0.0f; int sum = 0;
+    dst += (lane >> 1) * q4_lines(T) * 16;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        uint32_t w = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) w |= ((uint32_t)(int)rintf(v[i * 4 + j] * id) & 255u) << (8 * j);
+        sum = __builtin_amdgcn_sudot4(true, w, false, 0x01010101u, sum, false);
+        dst[(1 + (lane & 1) * 4 + i) * T] = w;
+    }
+    sum += xl<1>(sum);
+    if (lane & 1) dst[9 * T] = as<uint32_t>(m * (1.0f / 127.0f)); else dst[0] = (uint32_t)(-8 * sum);
+}
+/* Quantized input of the next matrix. HAD: sign flips, transform, ternary format; otherwise Q4_0 format */
+template <bool HAD> DEV void put(float (&v)[16], int lane, const uint16_t *sign, uint32_t *A, int K, int n, int T, int block1024) {
+    if constexpr (HAD) { flip(v, sign[block1024 * 64 + lane]); had1024(v, lane); put_ptq(v, lane, A + ((size_t)(n / T) * (K / 128) + block1024 * 8) * tile_lines(T) * 16 + n % T, T); }
+    else put_q4(v, lane, A + ((size_t)(n / T) * (K / 32) + block1024 * 32) * q4_lines(T) * 16 + n % T, T);
+}
+
+KERNEL(64) void k_embed(const int *tok, const uint8_t *embd, const uint16_t *sign, float *x) {
+    const int n = blockIdx.y, b = blockIdx.x, lane = threadIdx.x, base = (lane & 7) * 16;
+    const uint8_t *q = embd + (size_t)tok[n] * (E / 128 * 28) + (b * 8 + (lane >> 3)) * 28;
+    const float d = (float)*(const half *)(q + 26);
+    float v[16];
+    for (int j = 0; j < 16; j++) {
+        const int i = base + j; int p, c;
+        if (i < 80) { p = i / 16; c = i % 16; } else if (i < 120) { p = (i - 80) / 8; c = 16 + (i - 80) % 8; } else { p = (i - 120) / 2; c = 24 + (i - 120) % 2; }
+        const uint32_t m = p == 0 ? 1 : p == 1 ? 3 : p == 2 ? 9 : p == 3 ? 27 : 81;
+        v[j] = d * (float)((int)((((q[c] * m) & 255u) * 3u) >> 8) - 1);
+    }
+    had1024(v, lane); flip(v, sign[b * 64 + lane]);
+    st16(x + (size_t)n * E + b * 1024 + lane * 16, v);
+}
+
+/* x += res; y = rmsnorm(x) * w; A = quantized y as inputs [1024*b0, +E) of a matrix with K inputs */
+template <bool HAD> KERNEL(E / 16) void k_prep(int T, float *x, const float *res, const float *w, float eps, const uint16_t *sign, float *y, uint32_t *A, int K, int b0) {
+    const int n = blockIdx.x, id = threadIdx.x, lane = id & 63, b = id >> 6;
+    __shared__ float part[E / 1024];
+    float v[16]; float *px = x + (size_t)n * E + id * 16;
+    ld16(px, v);
+    if (res) { float r[16]; ld16(res + (size_t)n * E + id * 16, r); for (int i = 0; i < 16; i++) v[i] += r[i]; st16(px, v); }
+    float s = 0;
+    for (int i = 0; i < 16; i++) s = fmaf(v[i], v[i], s);
+    s = wsum(s);
+    if (lane == 0) part[b] = s;
+    __syncthreads();
+    s = 0; for (int i = 0; i < E / 1024; i++) s += part[i];
+    const float k = 1.0f / sqrtf(s / E + eps);
+    float g[16]; ld16(w + id * 16, g);
+    for (int i = 0; i < 16; i++) v[i] = v[i] * k * g[i];
+    if (y) st16(y + (size_t)n * E + id * 16, v);
+    if (A) put<HAD>(v, lane, sign, A, K, n, T, b0 + b);
+}
+
+struct Mats { const uint8_t *w[3]; float *y[3]; int ld[3], end[3]; };    /* up to three matrices with the same input; end = running row count */
+template <int T> struct vecT { typedef float type __attribute__((ext_vector_type(T))); };
+template <> struct vecT<1> { typedef float type; };
+template <int T, int WG> KERNEL(WG) void k_gemm(Mats m, int K, const uint32_t *A) {
+    const int r0 = blockIdx.y * WG, i = r0 < m.end[0] ? 0 : r0 < m.end[1] ? 1 : 2, r = r0 - (i ? m.end[i - 1] : 0), nb = K / 128, rb = nb * 28;
+    uint64_t a = (uint64_t)(A + (size_t)blockIdx.x * nb * tile_lines(T) * 16), w = (uint64_t)(m.w[i] + (size_t)r * rb);
+    unsigned off = threadIdx.x * rb; int cnt = nb / Ptq<T>::GB; typename vecT<T>::type acc;
+    asm volatile((PTQ_ASM<T>) : (PTQ_OUT<T>)(acc), "+{s[96:97]}"(a), "+{s[98:99]}"(w), "+{s100}"(cnt) : "{v0}"(off)
+                 : CLOB_SBANKS, "s101", "s102", "s103", "vcc", "scc", CLOB_V100(T));
+    float *y = m.y[i] + (size_t)blockIdx.x * T * m.ld[i] + r + threadIdx.x;
+    if constexpr (T == 1) *y = acc;
+    else for (int t = 0; t < T; t++) y[(size_t)t * m.ld[i]] = acc[t];
+}
+
+/* The same for Q4_0 rows (draft layer): 18 bytes per 32 inputs, FP16 scale, low nibbles first */
+template <int T, int WG> KERNEL(WG) void k_gemm4(Mats m, int K, const uint32_t *A) {
+    constexpr int L = q4_lines(T) * 16;
+    const int r0 = blockIdx.y * WG, i = r0 < m.end[0] ? 0 : r0 < m.end[1] ? 1 : 2, r = r0 - (i ? m.end[i - 1] : 0), rw = K / 64 * 9;
+    const uint32_t *w = (const uint32_t *)m.w[i] + (size_t)r * rw + threadIdx.x * rw;
+    const SCALAR_MEM uint32_t *a = (const SCALAR_MEM uint32_t *)(uintptr_t)(A + (size_t)blockIdx.x * (K / 32) * L);
+    float acc[T] = {};
+    auto block = [&](const uint32_t (&x)[4], uint32_t scale, const SCALAR_MEM uint32_t *p) {
+        int s[T]; const float d = (float)as<h2>(scale).x;
+#pragma unroll
+        for (int t = 0; t < T; t++) s[t] = (int)p[t];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t q = (k < 4 ? x[k] : x[k - 4] >> 4) & 0x0f0f0f0fu;
+#pragma unroll
+            for (int t = 0; t < T; t++) s[t] = __builtin_amdgcn_sudot4(false, q, true, p[(1 + k) * T + t], s[t], false);
+        }
+#pragma unroll
+        for (int t = 0; t < T; t++) acc[t] = fmaf(d, (float)s[t] * as<float>((uint32_t)p[9 * T + t]), acc[t]);
+    };
+    for (int k = 0; k < K / 64; k++, w += 9, a += 2 * L) {
+        const u4 p = *(const u4u *)w, q = *(const u4u *)(w + 4); const uint32_t z = w[8];
+        block({ __builtin_amdgcn_alignbit(p.y, p.x, 16), __builtin_amdgcn_alignbit(p.z, p.y, 16), __builtin_amdgcn_alignbit(p.w, p.z, 16), __builtin_amdgcn_alignbit(q.x, p.w, 16) }, p.x, a);
+        block({ q.y, q.z, q.w, z }, q.x >> 16, a + L);
+    }
+    for (int t = 0; t < T; t++) m.y[i][((size_t)blockIdx.x * T + t) * m.ld[i] + r + threadIdx.x] = acc[t];
+}
+
+/* decay and write gates of the delta net from the normalized input; 16 of the 2*HV rows per wave */
+KERNEL(64) void k_gates(const float *y, const float *alpha, const float *beta, const float *dt, const float *a, float *rows) {
+    const int n = blockIdx.x, g = blockIdx.y, lane = threadIdx.x;
+    f4 v[E / 256]; for (int m = 0; m < E / 256; m++) v[m] = *(const f4u *)(y + (size_t)n * E + m * 256 + lane * 4);
+    for (int r = 0; r < 16; r++) {
+        const int row = g * 16 + r, h = row % HV; const float *w = (row < HV ? alpha : beta) + (size_t)h * E + lane * 4;
+        float s = 0;
+#pragma unroll
+        for (int m = 0; m < E / 256; m++) { f4 q = *(const f4u *)(w + m * 256); s = fmaf(q.x, v[m].x, s); s = fmaf(q.y, v[m].y, s); s = fmaf(q.z, v[m].z, s); s = fmaf(q.w, v[m].w, s); }
+        s = wsum(s);
+        if (lane != r) continue;
+        float out;
+        if (row < HV) { const float z = s + dt[h]; out = expf((z > 20.0f ? z : log1pf(expf(z))) * a[h]); } else out = sigmoid(s);
+        rows[(size_t)n * RS + CC + 2 * h + (row >= HV)] = out;
+    }
+}
+
+/* causal convolution over tokens, SiLU, and unit-length q and k (q also gets the 1/sqrt(S) output scale) */
+KERNEL(64) void k_conv(const float *win, const float *in, float *out, float *tail, const float *w, float eps, int N) {
+    const int g = blockIdx.x, lane = threadIdx.x, ch = g * S + lane * 2;
+    const f4 w0 = *(const f4u *)(w + ch * KC), w1 = *(const f4u *)(w + ch * KC + 4);
+    float a0 = win[ch], a1 = win[ch + 1], b0 = win[CC + ch], b1 = win[CC + ch + 1], c0 = win[2 * CC + ch], c1 = win[2 * CC + ch + 1];
+    for (int t = 0; t < N; t++) {
+        const float d0 = in[(size_t)t * CC + ch], d1 = in[(size_t)t * CC + ch + 1];
+        float y0 = silu(w0.x * a0 + w0.y * b0 + w0.z * c0 + w0.w * d0), y1 = silu(w1.x * a1 + w1.y * b1 + w1.z * c1 + w1.w * d1);
+        if (g < 2 * HK) { const float k = (g < HK ? 0.08838834764831845f : 1.0f) / sqrtf(wsum(y0 * y0 + y1 * y1) + eps); y0 *= k; y1 *= k; }
+        out[(size_t)t * RS + ch] = y0; out[(size_t)t * RS + ch + 1] = y1;
+        a0 = b0; a1 = b1; b0 = c0; b1 = c1; c0 = d0; c1 = d1;
+    }
+    if (tail) { tail[ch] = a0; tail[ch + 1] = a1; tail[CC + ch] = b0; tail[CC + ch + 1] = b1; tail[2 * CC + ch] = c0; tail[2 * CC + ch + 1] = c1; }
+}
+
+KERNEL(64) void k_recur(float *M, const float *rows, float *out, int n1, int n2, int commit) {
+    const int hv = blockIdx.y, hk = hv % HK, r = blockIdx.x * 64 + threadIdx.x;
+    uint64_t p = (uint64_t)(rows + hk * S), o = (uint64_t)out; unsigned db = (CC + 2 * hv - hk * S) * 4;
+    uint64_t st = (uint64_t)(M + (size_t)hv * S * S + r * S); unsigned v0 = ((2 * HK + hv - hk) * S + r) * 4, v1 = v0 + RS * 4, vo = (hv * S + r) * 4;
+    asm volatile((REC_ASM) : "+{s[96:97]}"(p), "+{s[104:105]}"(o), "+{v0}"(v0) : "{s98}"(db), "{v1}"(v1), "{v[2:3]}"(st), "{v4}"(n1), "{v5}"(n2), "{v6}"(vo), "{v7}"(commit)
+                 : CLOB_SBANKS, "s99", "s100", "s101", "s102", "s103", "scc", "memory", "v8", "v9", R10(1), R10(2), R10(3), R10(4), R10(5), R10(6), R10(7), R10(8), R10(9), R10(10), R10(11), R10(12), R10(13), R10(14));
+}
+
+/* per-head RMS norm, SiLU gate, head order of the folded weight, transform and Q8 */
+KERNEL(64) void k_gdn_out(int T, const float *o, const float *z, const float *w, float eps, const uint16_t *sign, uint32_t *A) {
+    const int b = blockIdx.x, n = blockIdx.y, lane = threadIdx.x, p = b * 8 + (lane >> 3), src = (p % (HV / HK)) * HK + p / (HV / HK), d0 = (lane & 7) * 16;
+    float v[16], g[16], q[16]; ld16(o + (size_t)n * DI + src * S + d0, v); ld16(z + (size_t)n * DI + src * S + d0, g); ld16(w + d0, q);
+    float s = 0; for (int i = 0; i < 16; i++) s = fmaf(v[i], v[i], s);
+    s += xl<1>(s); s += xl<2>(s); s += xl<4>(s);
+    const float k = 1.0f / sqrtf(s / S + eps);
+    for (int i = 0; i < 16; i++) v[i] = v[i] * k * q[i] * silu(g[i]);
+    put<true>(v, lane, sign, A, DI, n, T, b);
+}
+template <bool HAD> KERNEL(64) void k_ffn_act(int T, int K, const float *g, const float *u, const uint16_t *sign, uint32_t *A) {
+    const int b = blockIdx.x, n = blockIdx.y, lane = threadIdx.x; const size_t i0 = (size_t)n * K + b * 1024 + lane * 16;
+    float v[16], q[16]; ld16(g + i0, v); ld16(u + i0, q);
+    for (int i = 0; i < 16; i++) v[i] = silu(v[i]) * q[i];
+    put<HAD>(v, lane, sign, A, K, n, T, b);
+}
+template <bool HAD> KERNEL(64) void k_attn_out(int T, const float *o, const float *qg, const uint16_t *sign, uint32_t *A) {
+    const int b = blockIdx.x, n = blockIdx.y, lane = threadIdx.x, i0 = b * 1024 + lane * 16;
+    float v[16], g[16]; ld16(o + (size_t)n * H * D + i0, v); ld16(qg + (size_t)n * 2 * H * D + (i0 / D) * 2 * D + D + i0 % D, g);
+    for (int i = 0; i < 16; i++) v[i] *= sigmoid(g[i]);
+    put<HAD>(v, lane, sign, A, H * D, n, T, b);
+}
+
+/* q and k norm, rotary positions, FP16 cache rows. Queries go to tiles of QC columns that share a key head:
+ * qs[key head][tile][D/2 steps][16 words], one FP16 pair per word */
+static constexpr int QH = H / HKV;                /* query heads per key head */
+KERNEL(64) void k_qk(const float *qg, const float *k, const float *v, const float *qn, const float *kn, float eps, const float *rot, half *kc, half *vc, uint32_t *qs, int pos, int TT, int tiles, int first) {
+    const int n = blockIdx.y, hh = first + blockIdx.x, lane = threadIdx.x, d0 = lane * 4;
+    if (hh >= H + HKV) {
+        const int h = hh - H - HKV; const f4 q = *(const f4u *)(v + (size_t)n * HKV * D + h * D + d0); half *o = vc + ((size_t)(pos + n) * HKV + h) * D + d0;
+        for (int i = 0; i < 4; i++) o[i] = (half)q[i];
+        return;
+    }
+    const bool isq = hh < H; const int h = isq ? hh : hh - H;
+    f4 x = *(const f4u *)(isq ? qg + (size_t)n * 2 * H * D + h * 2 * D + d0 : k + (size_t)n * HKV * D + h * D + d0);
+    const f4 w = *(const f4u *)((isq ? qn : kn) + d0);
+    x = x * w * (1.0f / sqrtf(wsum(x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w) / D + eps));
+    f4 y; for (int i = 0; i < 4; i++) y[i] = xl<RD2 / 4>(x[i]);
+    if (lane < 2 * RD2 / 4) {
+        const float *r = rot + ((size_t)n * RD2 + (d0 & (RD2 - 1))) * 2;
+        for (int i = 0; i < 4; i++) x[i] = lane < RD2 / 4 ? x[i] * r[2 * i] - y[i] * r[2 * i + 1] : y[i] * r[2 * i + 1] + x[i] * r[2 * i];
+    }
+    if (isq) {
+        uint32_t *o = qs + ((size_t)((h / QH) * tiles + n / TT) * (D / 2) + lane * 2) * 16 + (n % TT) * QH + h % QH;
+        o[0] = as<uint32_t>(h2{ (half)x.x, (half)x.y }); o[16] = as<uint32_t>(h2{ (half)x.z, (half)x.w });
+    } else {
+        half *o = kc + ((size_t)(pos + n) * HKV + h) * D + d0;
+        for (int i = 0; i < 4; i++) o[i] = (half)x[i];
+    }
+}
+/* Softmax attention for one key head and one tile of queries. Goes over the cache in segments with a running
+ * maximum, so the scores never leave local memory. */
+static constexpr int SEG = 512;
+template <int TT> KERNEL(256) void k_attn(const uint32_t *qs, const half *kc, const half *vc, float *o, int pos, int ntok, int tiles) {
+    constexpr int NC = TT * QH;
+    const int kh = blockIdx.x, tile = blockIdx.y, id = threadIdx.x, lane = id & 63, wv = id >> 6, last = pos + min(ntok, (tile + 1) * TT) - 1;
+    __shared__ float sc[SEG][NC], wm[4][NC]; __shared__ uint32_t wt[SEG / 2][NC];
+    const SCALAR_MEM u16x *q = (const SCALAR_MEM u16x *)(uintptr_t)(qs + (size_t)(kh * tiles + tile) * (D / 2) * 16);
+    float acc[NC], sum[NC], top[NC];
+    for (int c = 0; c < NC; c++) acc[c] = 0, sum[c] = 0, top[c] = -1e30f;
+    for (int seg = 0; seg <= last; seg += SEG) {
+        float mx[NC]; for (int c = 0; c < NC; c++) mx[c] = -1e30f;
+        for (int part = 0; part < 2; part++) {
+            const int p0 = seg + (part * 4 + wv) * 64, p = p0 + lane; float s[NC]; for (int c = 0; c < NC; c++) s[c] = 0;
+            if (p0 <= last) {
+                const uint32_t *kp = (const uint32_t *)(kc + ((size_t)min(p, last) * HKV + kh) * D);
+                for (int i = 0; i < D / 2; i += 4) {
+                    const u4 k4 = *(const u4u *)(kp + i);
+#pragma unroll
+                    for (int j = 0; j < 4; j++) { const u16x l = q[i + j];
+#pragma unroll
+                        for (int c = 0; c < NC; c++) s[c] = __builtin_amdgcn_fdot2(as<h2>((uint32_t)k4[j]), as<h2>((uint32_t)l[c]), s[c], false); }
+                }
+            }
+            for (int c = 0; c < NC; c++) { const bool ok = p <= pos + tile * TT + c / QH && p <= last; s[c] = ok ? s[c] * 0.0625f : -1e30f; mx[c] = fmaxf(mx[c], s[c]); sc[(part * 4 + wv) * 64 + lane][c] = s[c]; }
+        }
+        for (int c = 0; c < NC; c++) { mx[c] = wmax(mx[c]); if (lane == 0) wm[wv][c] = mx[c]; }
+        __syncthreads();
+        for (int c = 0; c < NC; c++) {
+            const float m = fmaxf(top[c], fmaxf(fmaxf(wm[0][c], wm[1][c]), fmaxf(wm[2][c], wm[3][c]))), r = expf(top[c] - m);
+            acc[c] *= r; sum[c] *= r; top[c] = m;
+            const h2 a = { (half)expf(sc[id * 2][c] - m), (half)expf(sc[id * 2 + 1][c] - m) };
+            wt[id][c] = as<uint32_t>(a); mx[c] = wsum((float)a.x + (float)a.y);
+        }
+        __syncthreads();
+        for (int c = 0; c < NC; c++) if (lane == 0) wm[wv][c] = mx[c];
+        __syncthreads();
+        for (int c = 0; c < NC; c++) sum[c] += wm[0][c] + wm[1][c] + wm[2][c] + wm[3][c];
+        const half *vp = vc + ((size_t)seg * HKV + kh) * D + id;
+        const int np = min(SEG, last - seg + 1);
+        for (int i = 0; i < np; i += 2) {
+            const h2 v = { vp[(size_t)i * HKV * D], i + 1 < np ? vp[(size_t)(i + 1) * HKV * D] : (half)0 };
+#pragma unroll
+            for (int c = 0; c < NC; c++) acc[c] = __builtin_amdgcn_fdot2(v, as<h2>(wt[i / 2][c]), acc[c], false);
+        }
+        __syncthreads();
+    }
+    for (int c = 0; c < NC; c++) { const int n = tile * TT + c / QH; if (n < ntok) o[((size_t)n * H + kh * QH + c % QH) * D + id] = acc[c] / sum[c]; }
+}
+/* moves the live rows of the small-batch history to its front */
+KERNEL(64) void k_compact(float *raw, float *rows, int from, int nraw, int nrows) {
+    const int ch = blockIdx.x * 64 + threadIdx.x; float v[KC - 1 + AMD_MAX_PEND];
+    if (ch < CC) { for (int i = 0; i < nraw; i++) v[i] = raw[(size_t)(from + i) * CC + ch]; for (int i = 0; i < nraw; i++) raw[(size_t)i * CC + ch] = v[i]; }
+    for (int i = 0; i < nrows; i++) v[i] = rows[(size_t)(from + i) * RS + ch];
+    for (int i = 0; i < nrows; i++) rows[(size_t)i * RS + ch] = v[i];
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * 3. Host side
+ * ---------------------------------------------------------------------------------------------- */
+static constexpr int PEND = AMD_MAX_PEND;
+static constexpr int HROWS = 24, HSPARE = 2;     /* rows of small-batch history per layer; the recurrence reads two rows ahead */
+static constexpr int MROWS = 24;                 /* hidden states kept for the draft layer */
+static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+struct amd_engine {
+    amd_model m; int nmax = 0; hipStream_t q = nullptr; bool registered = false; const uint8_t *dev = nullptr; double huge = 0;
+    uint16_t *sg_e = nullptr, *sg_i = nullptr, *sg_f = nullptr;
+    int *tok = nullptr, *mtok = nullptr; float *rot = nullptr, *mrot = nullptr, *logits = nullptr;     /* host visible */
+    float *x = nullptr, *y = nullptr, *res = nullptr, *raw = nullptr, *rows = nullptr, *z = nullptr, *o = nullptr, *g = nullptr, *u = nullptr, *hid = nullptr;
+    uint32_t *A = nullptr, *B = nullptr, *qs = nullptr;
+    std::vector<void *> dmem, hmem;
+    bool prof = false; double t_last = 0; struct P { const char *k; double t; long n; }; std::vector<P> ps;
+    void (*trace)(void *, const char *, int, const float *, int, int, int) = nullptr; void *trace_arg = nullptr;
+
+    template <class V> V *at(V *p) const { return p ? (V *)(dev + ((const uint8_t *)p - (const uint8_t *)m.map)) : nullptr; }
+    template <class V> bool dalloc(V *&p, size_t n) { void *v = nullptr; if (hipMalloc(&v, n * sizeof(V)) != hipSuccess) return false; dmem.push_back(v); p = (V *)v; return true; }
+    template <class V> bool halloc(V *&p, size_t n) { void *v = nullptr; if (hipHostMalloc(&v, n * sizeof(V), 0) != hipSuccess) return false; hmem.push_back(v); p = (V *)v; return true; }
+    bool wait() { return hipStreamSynchronize(q) == hipSuccess; }
+    void tick(const char *k) {
+        if (!prof) return;
+        wait(); const double t = now(); size_t i = 0;
+        while (i < ps.size() && strcmp(ps[i].k, k)) i++;
+        if (i == ps.size()) ps.push_back({ k, 0, 0 });
+        ps[i].t += t - t_last; ps[i].n++; t_last = t;
+    }
+    void see(const char *k, int l, const float *p, int n, int cols, int stride) { if (trace) { wait(); trace(trace_arg, k, l, p, n, cols, stride); } }
+};
+struct amd_state {
+    amd_engine *e; int ctx = 0, cap = 0, pos = 0;
+    int h = KC - 1, pend = 0;                    /* next history row; tokens at the end of the history that M does not hold yet */
+    float *M[AMD_MAX_LAYERS]{}, *raw[AMD_MAX_LAYERS]{}, *rows[AMD_MAX_LAYERS]{}; half *k[AMD_MAX_LAYERS]{}, *v[AMD_MAX_LAYERS]{};
+    /* draft layer: row i of its cache holds token i+1 with the hidden state of token i. mpos rows are valid;
+     * mh = hidden states from position mbase on */
+    float *mh = nullptr; int mbase = 0, mpos = 0, mnext = -1; std::vector<int32_t> toks;
+};
+#define RUN(e, name, gx, gy, wg, ...) do { name<<<dim3(gx, gy), dim3(wg), 0, (e)->q>>>(__VA_ARGS__); (e)->tick(#name); } while (0)
+
+/* tokens per tile: one tile for small batches; Q4_0 rows (HAD = false) stop at 8 */
+template <bool HAD> static int tile_size(int n) { return n == 1 ? 1 : n == 2 ? 2 : n <= 4 ? 4 : n <= 8 || !HAD ? 8 : 16; }
+template <bool HAD> static void gemm(amd_engine *e, const char *what, int n, const uint32_t *A, std::initializer_list<const amd_mat *> ms, std::initializer_list<float *> ys, int rows = 0) {
+    Mats m{}; int end = 0, i = 0; const int T = tile_size<HAD>(n), tiles = (n + T - 1) / T, K = (*ms.begin())->in;
+    for (const amd_mat *a : ms) { m.w[i] = e->at((const uint8_t *)a->w); m.y[i] = ys.begin()[i]; m.ld[i] = a->out; m.end[i] = end += rows ? rows : a->out; i++; }
+    for (; i < 3; i++) m.end[i] = end;
+#define CASE(t, wg) case t: if constexpr (HAD) k_gemm<t, wg><<<dim3(tiles, end / wg), dim3(wg), 0, e->q>>>(m, K, A); else k_gemm4<t, wg><<<dim3(tiles, end / wg), dim3(wg), 0, e->q>>>(m, K, A); break
+    switch (T) { CASE(1, 128); CASE(2, 128); CASE(4, 128); CASE(8, 128); default: if constexpr (HAD) k_gemm<16, 256><<<dim3(tiles, end / 256), dim3(256), 0, e->q>>>(m, K, A); }
+#undef CASE
+    e->tick(what);
+}
+
+/* Rebuilds the page cache of the mapped file from 2 MB pages, in place. With 4 KB pages the GPU spends most of its
+ * time on address translation: products run 2 to 3 times slower. Returns the share of the file that is huge. */
+static double huge_pages(const void *map, size_t len) {
+    constexpr size_t P = 2 << 20; const uintptr_t a = ((uintptr_t)map + P - 1) & ~(P - 1), b = ((uintptr_t)map + len) & ~(P - 1); size_t ok = 0;
+    for (uintptr_t p = a; p < b; p += P) ok += madvise((void *)p, P, MADV_COLLAPSE) == 0;
+    return b > a ? (double)ok * P / (b - a) : 0;
+}
+
+amd_engine *amd_open(const amd_model *m, int max_batch, char *err, size_t cap) {
+    auto fail = [&](amd_engine *e, const char *msg) -> amd_engine * { snprintf(err, cap, "AMD backend: %s", msg); amd_close(e); return nullptr; };
+    if (m->n_embd != E || m->head_dim != D || m->rope_dim != 2 * RD2 || m->n_head != H || m->n_kv_head != HKV || m->k_heads != HK || m->v_heads != HV || m->d_state != S || m->conv_k != KC ||
+        m->had_block != 1024 || m->n_ff % 1024 || m->n_vocab % 256 || m->n_layer >= AMD_MAX_LAYERS) return fail(nullptr, "built for the Qwen3.5 27B geometry with 1024-point Hadamard blocks");
+    int nd = 0; if (hipGetDeviceCount(&nd) != hipSuccess || nd < 1) return fail(nullptr, "no HIP device");
+    amd_engine *e = new amd_engine; e->m = *m; e->nmax = std::max(16, (max_batch + 15) / 16 * 16);
+    if (hipStreamCreate(&e->q) != hipSuccess) return fail(e, "cannot create a stream");
+    void *d = nullptr; e->huge = getenv("AMD_NOHUGE") ? 0 : huge_pages(m->map, m->map_len);
+    if (hipHostRegister((void *)m->map, m->map_len, getenv("AMD_REG") ? atoi(getenv("AMD_REG")) : hipExtHostRegisterCoarseGrained) != hipSuccess) return fail(e, "cannot map the model file for the GPU");
+    e->registered = true;
+    if (hipHostGetDevicePointer(&d, (void *)m->map, 0) != hipSuccess) return fail(e, "no device address for the model file");
+    e->dev = (const uint8_t *)d;
+    const size_t N = e->nmax, F = m->n_ff, W = tile_lines(16) * 16;
+    bool ok = e->halloc(e->sg_e, E / 16) && e->halloc(e->sg_i, DI / 16) && e->halloc(e->sg_f, F / 16) && e->halloc(e->tok, N) && e->halloc(e->mtok, N) && e->halloc(e->rot, N * RD2 * 2) && e->halloc(e->mrot, N * RD2 * 2)
+        && e->halloc(e->logits, (size_t)16 * m->n_vocab)
+        && e->dalloc(e->x, N * E) && e->dalloc(e->y, N * E) && e->dalloc(e->res, N * E) && e->dalloc(e->raw, N * std::max(CC, 2 * H * D)) && e->dalloc(e->rows, (N + HSPARE) * RS) && e->dalloc(e->z, N * DI)
+        && e->dalloc(e->o, std::max<size_t>(N, 2 * PEND) * DI) && e->dalloc(e->g, N * F) && e->dalloc(e->u, N * F) && e->dalloc(e->hid, (N + 1) * E)
+        && e->dalloc(e->A, (N / 16 * (E / 128) + 4) * W * 2) && e->dalloc(e->B, (N / 16 * (std::max<size_t>(F, DI) / 128) + 4) * W * 2) && e->dalloc(e->qs, (size_t)HKV * N * (D / 2) * 16);
+    if (!ok) return fail(e, "out of memory");
+    auto bits = [](uint16_t *o, const int8_t *s, int n) { for (int i = 0; i < n; i += 16) { unsigned b = 0; for (int j = 0; j < 16; j++) b |= (unsigned)(s[i + j] < 0) << j; o[i / 16] = (uint16_t)b; } };
+    bits(e->sg_e, m->sign_embd, E); bits(e->sg_i, m->sign_inner, DI); bits(e->sg_f, m->sign_ff, (int)F);
+    return e;
+}
+void amd_close(amd_engine *e) {
+    if (!e) return;
+    if (e->q) { e->wait(); (void)hipStreamDestroy(e->q); }
+    for (void *p : e->dmem) (void)hipFree(p);
+    for (void *p : e->hmem) (void)hipHostFree(p);
+    if (e->registered) (void)hipHostUnregister((void *)e->m.map);
+    delete e;
+}
+int amd_max_batch(const amd_engine *e) { return e->nmax; }
+const float *amd_logits(const amd_engine *e) { return e->logits; }
+
+static bool has_kv(const amd_model &m, int l) { return l < m.n_layer ? m.layer[l].attn : l == m.n_layer && m.mtp; }
+static bool grow_kv(amd_state *s, int need) {
+    if (need > s->ctx) return false;
+    if (need <= s->cap) return true;
+    int cap = std::max(s->cap, 2048); while (cap < need) cap *= 2;
+    cap = std::min(cap, s->ctx); const size_t row = (size_t)HKV * D * sizeof(half);
+    for (int l = 0; l <= s->e->m.n_layer; l++) if (has_kv(s->e->m, l)) for (half **p : { &s->k[l], &s->v[l] }) {
+        half *n = nullptr; if (hipMalloc(&n, cap * row) != hipSuccess) return false;
+        if (*p) { if (s->pos && hipMemcpy(n, *p, s->pos * row, hipMemcpyDeviceToDevice) != hipSuccess) return false; (void)hipFree(*p); }
+        *p = n;
+    }
+    s->cap = cap; return true;
+}
+void amd_state_reset(amd_state *s) {
+    s->pos = 0; s->h = KC - 1; s->pend = 0; s->mbase = s->mpos = 0; s->toks.clear();
+    for (int l = 0; l < s->e->m.n_layer; l++) if (s->M[l]) { (void)hipMemsetAsync(s->M[l], 0, (size_t)HV * S * S * 4, s->e->q); (void)hipMemsetAsync(s->raw[l], 0, (size_t)(KC - 1) * CC * 4, s->e->q); }
+    s->e->wait();
+}
+amd_state *amd_state_new(amd_engine *e, int ctx) {
+    amd_state *s = new amd_state; s->e = e; s->ctx = ctx; bool ok = hipMalloc(&s->mh, (size_t)MROWS * E * 4) == hipSuccess;
+    for (int l = 0; l < e->m.n_layer && ok; l++) if (!e->m.layer[l].attn)
+        ok = hipMalloc(&s->M[l], (size_t)HV * S * S * 4) == hipSuccess && hipMalloc(&s->raw[l], (size_t)HROWS * CC * 4) == hipSuccess && hipMalloc(&s->rows[l], (size_t)(HROWS + HSPARE) * RS * 4) == hipSuccess;
+    if (!ok || !grow_kv(s, std::min(ctx, 2048))) { amd_state_free(s); return nullptr; }
+    amd_state_reset(s); return s;
+}
+void amd_state_free(amd_state *s) {
+    if (!s) return;
+    if (s->mh) (void)hipFree(s->mh);
+    for (int l = 0; l < AMD_MAX_LAYERS; l++) for (void *p : { (void *)s->M[l], (void *)s->raw[l], (void *)s->rows[l], (void *)s->k[l], (void *)s->v[l] }) if (p) (void)hipFree(p);
+    delete s;
+}
+int amd_state_pos(const amd_state *s) { return s->pos; }
+int amd_undoable(const amd_state *s) { return s->pend; }
+int amd_rollback(amd_state *s, int pos) {
+    const int back = s->pos - pos; if (back < 0 || back > s->pend) return -1;
+    s->pos = pos; s->h -= back; s->pend -= back; s->toks.resize(pos); s->mpos = std::min(s->mpos, std::max(0, pos - 1)); return 0;
+}
+
+static void rope(const amd_engine *e, float *r, int pos, int n) {
+    for (int t = 0; t < n; t++) for (int j = 0; j < RD2; j++) { const double a = (pos + t) * pow(e->m.rope_base, -2.0 * j / (2 * RD2)); r[(t * RD2 + j) * 2] = (float)cos(a); r[(t * RD2 + j) * 2 + 1] = (float)sin(a); }
+}
+/* softmax attention: quantized input in A, output in res */
+template <bool HAD> static void attention(amd_engine *e, amd_state *s, const amd_layer &L, int l, int n, int pos, const float *rot, bool cache_only = false) {
+    const int T = tile_size<HAD>(n), TT = n > 1 ? 2 : 1, at = (n + TT - 1) / TT;
+    if (cache_only) gemm<HAD>(e, "gemm k+v", n, e->A, { &L.k, &L.v }, { e->y, e->z }); else gemm<HAD>(e, "gemm q+k+v", n, e->A, { &L.q, &L.k, &L.v }, { e->raw, e->y, e->z });
+    RUN(e, k_qk, (cache_only ? 0 : H) + 2 * HKV, n, 64, e->raw, e->y, e->z, e->at(L.qnorm), e->at(L.knorm), e->m.eps, rot, s->k[l], s->v[l], e->qs, pos, TT, at, cache_only ? H : 0);
+    if (cache_only) return;
+    if (TT == 1) RUN(e, k_attn<1>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, pos, n, at); else RUN(e, k_attn<2>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, pos, n, at);
+    e->see("attn_pregate", l, e->o, n, H * D, H * D);
+    RUN(e, k_attn_out<HAD>, H * D / 1024, n, 64, T, e->o, e->raw, e->sg_i, e->B);
+    gemm<HAD>(e, "gemm out", n, e->B, { &L.o }, { e->res });
+}
+template <bool HAD> static void ffn(amd_engine *e, const amd_layer &L, int n) {
+    gemm<HAD>(e, "gemm ffn in", n, e->A, { &L.gate, &L.up }, { e->g, e->u });
+    RUN(e, k_ffn_act<HAD>, e->m.n_ff / 1024, n, 64, tile_size<HAD>(n), e->m.n_ff, e->g, e->u, e->sg_f, e->B);
+    gemm<HAD>(e, "gemm ffn out", n, e->B, { &L.down }, { e->res });
+}
+
+/* One pass over at most nmax tokens; leaves the residual stream in x and the last layer's output in res.
+ * Up to 8 tokens: their recurrent inputs stay in the history and the delta-net state is brought up to date
+ * lazily, a few tokens behind, so taking tokens back only moves two integers. More tokens: state written at once. */
+static void pass(amd_engine *e, amd_state *s, int n) {
+    const amd_model &m = e->m; const int T = tile_size<true>(n); const bool small = n <= PEND;
+    const int h0 = s->h, pend = s->pend; const bool compact = small && h0 + T > HROWS, settle = pend && (!small || pend + n > PEND);
+    const int h = compact ? KC - 1 + pend : h0; const float *res = nullptr;
+    RUN(e, k_embed, E / 1024, n, 64, e->tok, e->at((const uint8_t *)m.embd), e->sg_e, e->x);
+    e->see("model.input_embed", -1, e->x, n, E, E);
+    for (int l = 0; l < m.n_layer; l++) {
+        const amd_layer &L = m.layer[l];
+        RUN(e, k_prep<true>, n, 1, E / 16, T, e->x, res, e->at(L.norm), m.eps, e->sg_e, L.attn ? nullptr : e->y, e->A, E, 0);
+        if (l) e->see("l_out", l - 1, e->x, n, E, E);
+        if (!L.attn) {
+            e->see("attn_norm", l, e->y, n, E, E);
+            if (compact) RUN(e, k_compact, RS / 64, 1, 64, s->raw[l], s->rows[l], h0 - pend - (KC - 1), KC - 1 + pend, KC - 1 + pend);
+            float *raw = small ? s->raw[l] + (size_t)h * CC : e->raw, *rows = small ? s->rows[l] + (size_t)h * RS : e->rows, *old = s->rows[l] + (size_t)(h - pend) * RS, *o = e->o;
+            gemm<true>(e, "gemm qkv+z", n, e->A, { &L.qkv, &L.z }, { raw, e->z });
+            RUN(e, k_gates, n, 2 * HV / 16, 64, e->y, e->at(L.alpha), e->at(L.beta), e->at(L.dt), e->at(L.a), rows);
+            RUN(e, k_conv, CC / S, 1, 64, s->raw[l] + (size_t)(h - (KC - 1)) * CC, raw, rows, small ? nullptr : s->raw[l], e->at(L.conv), m.eps, n);
+            if (small) { RUN(e, k_recur, S / 64, HV, 64, s->M[l], old, o, pend, n, settle ? 1 : 0); o += (size_t)pend * DI; }
+            else {
+                if (settle) RUN(e, k_recur, S / 64, HV, 64, s->M[l], old, o, pend, 0, 1);
+                RUN(e, k_recur, S / 64, HV, 64, s->M[l], rows, o, 0, n, 2);
+            }
+            e->see("linear_attn_qkv_mixed", l, raw, n, CC, CC); e->see("z", l, e->z, n, DI, DI); e->see("rows", l, rows, n, CC + 2 * HV, RS); e->see("attn_output", l, o, n, DI, DI);
+            RUN(e, k_gdn_out, DI / 1024, n, 64, T, o, e->z, e->at(L.onorm), m.eps, e->sg_i, e->B);
+            gemm<true>(e, "gemm out", n, e->B, { &L.out }, { e->res });
+            e->see("linear_attn_out", l, e->res, n, E, E);
+        } else { attention<true>(e, s, L, l, n, s->pos, e->rot); e->see("attn_output", l, e->res, n, E, E); }
+        RUN(e, k_prep<true>, n, 1, E / 16, T, e->x, e->res, e->at(L.ffn_norm), m.eps, e->sg_e, e->trace ? e->y : nullptr, e->A, E, 0);
+        e->see("attn_residual", l, e->x, n, E, E); e->see("attn_post_norm", l, e->y, n, E, E);
+        ffn<true>(e, L, n); res = e->res;
+        e->see("ffn_out", l, e->res, n, E, E);
+    }
+    if (small) { s->h = h + n; s->pend = settle ? n : pend + n; } else { s->h = KC - 1; s->pend = 0; }
+}
+
+/* Draft layer over n rows starting at cache row p0: tokens in mtok, hidden states in hid. Leaves the logits of
+ * the last row's first `vocab` tokens in logits and its own hidden state in e->hid; or only fills the cache. */
+static void draft_pass(amd_engine *e, amd_state *s, const float *hid, int p0, int n, int vocab) {
+    const amd_model &m = e->m; const amd_layer &L = m.layer[m.n_layer]; const int T = tile_size<false>(n);
+    rope(e, e->mrot, p0, n);
+    RUN(e, k_embed, E / 1024, n, 64, e->mtok, e->at((const uint8_t *)m.embd), e->sg_e, e->y);
+    RUN(e, k_prep<false>, n, 1, E / 16, T, e->y, nullptr, e->at(m.mtp_enorm), m.eps, nullptr, nullptr, e->A, 2 * E, 0);
+    RUN(e, k_prep<false>, n, 1, E / 16, T, (float *)hid, nullptr, e->at(m.mtp_hnorm), m.eps, nullptr, nullptr, e->A, 2 * E, E / 1024);
+    gemm<false>(e, "draft gemm in", n, e->A, { &m.mtp_proj }, { e->x });
+    RUN(e, k_prep<false>, n, 1, E / 16, T, e->x, nullptr, e->at(L.norm), m.eps, nullptr, nullptr, e->A, E, 0);
+    attention<false>(e, s, L, m.n_layer, n, p0, e->mrot, !vocab);
+    if (!vocab) return;
+    RUN(e, k_prep<false>, n, 1, E / 16, T, e->x, e->res, e->at(L.ffn_norm), m.eps, nullptr, nullptr, e->A, E, 0);
+    ffn<false>(e, L, n);
+    RUN(e, k_prep<true>, 1, 1, E / 16, 1, e->x + (size_t)(n - 1) * E, e->res + (size_t)(n - 1) * E, e->at(m.mtp_norm), m.eps, e->sg_e, e->hid, e->A, E, 0);
+    gemm<true>(e, "draft gemm head", 1, e->A, { &m.head }, { e->logits }, vocab);
+}
+/* brings the draft layer's cache up to row pos-2 and leaves the last hidden state alone in mh */
+static void draft_settle(amd_engine *e, amd_state *s) {
+    const int n = s->pos - 1 - s->mpos;
+    if (n > 0) { e->wait(); for (int i = 0; i < n; i++) e->mtok[i] = s->toks[s->mpos + 1 + i]; draft_pass(e, s, s->mh + (size_t)(s->mpos - s->mbase) * E, s->mpos, n, 0); s->mpos += n; }
+    const int r = s->pos - 1 - s->mbase; if (r > 0) { (void)hipMemcpyAsync(s->mh, s->mh + (size_t)r * E, E * 4, hipMemcpyDeviceToDevice, e->q); s->mbase += r; }
+}
+int amd_draft(amd_engine *e, amd_state *s, int32_t next, int k, int vocab, float p_min, int32_t *out, float *prob) {
+    if (!e->m.mtp || s->pos < 1 || s->mpos < s->mbase || !grow_kv(s, std::min(s->ctx, s->pos + k))) return 0;
+    k = std::min(k, s->ctx - s->pos + 1); vocab = vocab <= 0 ? e->m.n_vocab : std::min(e->m.n_vocab, (vocab + 255) / 256 * 256);
+    if (s->pos - s->mpos > 8) draft_settle(e, s);
+    int p0 = s->mpos, n = s->pos - p0, cnt = 0; const float *hid = s->mh + (size_t)(p0 - s->mbase) * E;
+    for (int i = 0; i < n - 1; i++) e->mtok[i] = s->toks[p0 + 1 + i];
+    e->mtok[n - 1] = next;
+    while (cnt < k) {
+        if (e->prof) { e->wait(); e->t_last = now(); }
+        draft_pass(e, s, hid, p0, n, vocab); if (!e->wait()) break;
+        const float *l = e->logits; int best = 0; for (int i = 1; i < vocab; i++) if (l[i] > l[best]) best = i;
+        double sum = 0; for (int i = 0; i < vocab; i++) if (l[i] > l[best] - 16) sum += exp((double)l[i] - l[best]);
+        if (cnt == 0) s->mpos = s->pos;
+        if (1 / sum < p_min) break;
+        if (prob) prob[cnt] = (float)(1 / sum);
+        out[cnt++] = best; e->mtok[0] = best; p0 += n; n = 1; hid = e->hid;
+    }
+    s->mnext = next; return cnt;
+}
+int amd_forward(amd_engine *e, amd_state *s, const int32_t *tok, int n, float *logits, int n_logits) {
+    if (n < 1 || !grow_kv(s, s->pos + n)) return -1;
+    const amd_model &m = e->m; n_logits = std::min(n_logits, n); if (!logits && n_logits > 16) return -1;
+    if (e->prof) { e->wait(); e->t_last = now(); }
+    if (m.mtp && s->mpos == s->pos && s->pos && tok[0] != s->mnext) s->mpos--;          /* the guess that filled the last row was not taken */
+    for (int i = 0; i < n;) {
+        const int c = std::min(n - i, e->nmax), nl = std::max(0, i + c - (n - n_logits)), p = s->pos, T = tile_size<true>(c); const bool small = c <= PEND;
+        if (m.mtp && p && (!small || p + c - s->mbase > MROWS)) draft_settle(e, s);
+        memcpy(e->tok, tok + i, c * sizeof *tok); rope(e, e->rot, p, c);
+        pass(e, s, c); s->pos += c; s->toks.insert(s->toks.end(), tok + i, tok + i + c);
+        float *res = e->res;
+        if (m.mtp) {                             /* final norm of every token, for the draft layer */
+            float *h = small ? s->mh + (size_t)(p - s->mbase) * E : e->hid + E;
+            RUN(e, k_prep<true>, c, 1, E / 16, T, e->x, res, e->at(m.out_norm), m.eps, e->sg_e, h, nullptr, E, 0); res = nullptr;
+        }
+        for (int t = c - nl; t < c; t += 16) {
+            const int k = std::min(16, c - t);
+            RUN(e, k_prep<true>, k, 1, E / 16, tile_size<true>(k), e->x + (size_t)t * E, res ? res + (size_t)t * E : nullptr, e->at(m.out_norm), m.eps, e->sg_e, e->trace ? e->y : nullptr, e->A, E, 0);
+            e->see("result_norm", t, e->y, k, E, E);
+            gemm<true>(e, "gemm head", k, e->A, { &m.head }, { e->logits });
+            if (!e->wait()) return -1;
+            if (logits) memcpy(logits + (size_t)(i + t - (n - n_logits)) * m.n_vocab, e->logits, (size_t)k * m.n_vocab * sizeof(float));
+        }
+        if (m.mtp && !small) {                   /* fill the draft layer's cache while the hidden states are here */
+            const int from = p ? p - 1 : 0, rows = s->pos - 1 - from; e->wait();
+            if (p) (void)hipMemcpyAsync(e->hid, s->mh, E * 4, hipMemcpyDeviceToDevice, e->q);
+            for (int j = 0; j < rows; j++) e->mtok[j] = s->toks[from + 1 + j];
+            draft_pass(e, s, e->hid + (p ? 0 : E), from, rows, 0);
+            (void)hipMemcpyAsync(s->mh, e->hid + (size_t)c * E, E * 4, hipMemcpyDeviceToDevice, e->q); s->mbase = s->mpos = s->pos - 1;
+        }
+        if (!e->wait()) return -1;
+        i += c;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * 4. Stand-alone program
+ * ---------------------------------------------------------------------------------------------- */
+#ifdef AMD_MAIN
+#include <fcntl.h>
+#include <map>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct Gguf {
+    const uint8_t *map = nullptr; size_t len = 0, p = 0; struct T { uint32_t type; std::vector<uint64_t> dim; const void *data; }; std::map<std::string, T> t; std::map<std::string, double> num; std::vector<int64_t> widths, signs; std::vector<std::string> vocab;
+    template <class V> V rd() { V v; memcpy(&v, map + p, sizeof v); p += sizeof v; return v; }
+    std::string str() { uint64_t n = rd<uint64_t>(); std::string s((const char *)map + p, n); p += n; return s; }
+    double scalar(uint32_t ty) {
+        switch (ty) { case 0: return rd<uint8_t>(); case 1: return rd<int8_t>(); case 2: return rd<uint16_t>(); case 3: return rd<int16_t>(); case 4: return rd<uint32_t>(); case 5: return rd<int32_t>();
+        case 6: return rd<float>(); case 7: return rd<uint8_t>(); case 10: return (double)rd<uint64_t>(); case 11: return (double)rd<int64_t>(); case 12: return rd<double>(); }
+        fprintf(stderr, "bad GGUF value type %u\n", ty); exit(1);
+    }
+    bool open(const char *path) {
+        int fd = ::open(path, O_RDONLY); struct stat st; if (fd < 0 || fstat(fd, &st)) { perror(path); return false; }
+        len = st.st_size; void *v = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0); close(fd); if (v == MAP_FAILED) { perror("mmap"); return false; }
+        map = (const uint8_t *)v; if (memcmp(map, "GGUF", 4)) { fprintf(stderr, "%s: not a GGUF file\n", path); return false; }
+        p = 8; const uint64_t nt = rd<uint64_t>(), nk = rd<uint64_t>();
+        for (uint64_t i = 0; i < nk; i++) {
+            const std::string k = str(); const uint32_t ty = rd<uint32_t>();
+            if (ty == 8) { str(); continue; }
+            if (ty != 9) { num[k] = scalar(ty); continue; }
+            const uint32_t et = rd<uint32_t>(); const uint64_t n = rd<uint64_t>(); auto *dst = k == "prism.hadamard.sign_widths" ? &widths : k == "prism.hadamard.sign_values" ? &signs : nullptr;
+            for (uint64_t j = 0; j < n; j++) if (et == 8) { if (k == "tokenizer.ggml.tokens") vocab.push_back(str()); else str(); } else { const double x = scalar(et); if (dst) dst->push_back((int64_t)x); }
+        }
+        std::vector<std::pair<std::string, uint64_t>> off;
+        for (uint64_t i = 0; i < nt; i++) { const std::string k = str(); T x; x.dim.resize(rd<uint32_t>()); for (auto &d : x.dim) d = rd<uint64_t>(); x.type = rd<uint32_t>(); off.push_back({ k, rd<uint64_t>() }); t[k] = x; }
+        const size_t base = (p + 31) / 32 * 32; for (auto &[k, o] : off) t[k].data = map + base + o;
+        return true;
+    }
+    const T &get(const std::string &k) { auto i = t.find(k); if (i == t.end()) { fprintf(stderr, "missing tensor %s\n", k.c_str()); exit(1); } return i->second; }
+    const float *f(const std::string &k) { return (const float *)get(k).data; }
+    amd_mat mat(const std::string &k, uint32_t type = 143) { const T &x = get(k); if (x.type != type) { fprintf(stderr, "%s: unexpected type %u\n", k.c_str(), x.type); exit(1); } return { x.data, (int)x.dim[0], (int)x.dim[1] }; }
+};
+static std::vector<int8_t> g_sign;
+static amd_model load(Gguf &g) {
+    amd_model m{}; auto n = [&](const char *k) { return g.num[std::string("qwen35.") + k]; };
+    m.n_embd = (int)n("embedding_length"); m.n_ff = (int)n("feed_forward_length"); m.n_vocab = (int)g.get("output.weight").dim[1]; m.n_layer = (int)(n("block_count") - n("nextn_predict_layers"));
+    m.n_head = (int)n("attention.head_count"); m.n_kv_head = (int)n("attention.head_count_kv"); m.head_dim = (int)n("attention.key_length"); m.rope_dim = (int)n("rope.dimension_count");
+    m.k_heads = (int)n("ssm.group_count"); m.v_heads = (int)n("ssm.time_step_rank"); m.d_state = (int)n("ssm.state_size"); m.conv_k = (int)n("ssm.conv_kernel"); m.had_block = (int)g.num["prism.hadamard.block_size"];
+    m.rope_base = (float)n("rope.freq_base"); m.eps = (float)n("attention.layer_norm_rms_epsilon");
+    m.embd = g.get("token_embd.weight").data; m.head = g.mat("output.weight"); m.out_norm = g.f("output_norm.weight"); m.map = g.map; m.map_len = g.len;
+    g_sign.assign(g.signs.begin(), g.signs.end()); size_t o = 0;
+    for (int64_t w : g.widths) { if (w == m.n_embd) m.sign_embd = &g_sign[o]; if (w == m.v_heads * m.d_state) m.sign_inner = &g_sign[o]; if (w == m.n_ff) m.sign_ff = &g_sign[o]; o += w; }
+    m.mtp = n("nextn_predict_layers") == 1;
+    if (m.mtp) { const std::string b = "blk." + std::to_string(m.n_layer) + ".nextn."; m.mtp_proj = g.mat(b + "eh_proj.weight", 2); m.mtp_enorm = g.f(b + "enorm.weight"); m.mtp_hnorm = g.f(b + "hnorm.weight"); m.mtp_norm = g.f(b + "shared_head_norm.weight"); }
+    for (int l = 0; l < m.n_layer + m.mtp; l++) {
+        const uint32_t ty = l < m.n_layer ? 143 : 2; amd_layer &L = m.layer[l]; const std::string b = "blk." + std::to_string(l) + "."; L.attn = g.t.count(b + "attn_q.weight");
+        L.norm = g.f(b + "attn_norm.weight"); L.ffn_norm = g.f(b + "post_attention_norm.weight"); L.gate = g.mat(b + "ffn_gate.weight", ty); L.up = g.mat(b + "ffn_up.weight", ty); L.down = g.mat(b + "ffn_down.weight", ty);
+        if (L.attn) { L.q = g.mat(b + "attn_q.weight", ty); L.k = g.mat(b + "attn_k.weight", ty); L.v = g.mat(b + "attn_v.weight", ty); L.o = g.mat(b + "attn_output.weight", ty); L.qnorm = g.f(b + "attn_q_norm.weight"); L.knorm = g.f(b + "attn_k_norm.weight"); continue; }
+        L.qkv = g.mat(b + "attn_qkv.weight"); L.z = g.mat(b + "attn_gate.weight"); L.out = g.mat(b + "ssm_out.weight"); L.alpha = g.f(b + "ssm_alpha.weight"); L.beta = g.f(b + "ssm_beta.weight");
+        L.dt = g.f(b + "ssm_dt.bias"); L.a = g.f(b + "ssm_a"); L.onorm = g.f(b + "ssm_norm.weight"); L.conv = g.f(b + "ssm_conv1d.weight");
+    }
+    return m;
+}
+
+/* text of a token: the vocabulary stores bytes as printable code points (GPT-2 style) */
+static std::string text(const Gguf &g, int id) {
+    static std::map<int, int> inv; if (inv.empty()) { int n = 0; for (int b = 0; b < 256; b++) { const bool keep = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174; inv[keep ? b : 256 + n++] = b; } }
+    std::string o; const std::string &t = g.vocab[id];
+    for (size_t i = 0; i < t.size();) { const unsigned char c = t[i]; int cp = c, k = 1; if (c >= 0xf0) { cp = c & 7; k = 4; } else if (c >= 0xe0) { cp = c & 15; k = 3; } else if (c >= 0xc0) { cp = c & 31; k = 2; }
+        for (int j = 1; j < k; j++) cp = cp << 6 | (t[i + j] & 63);
+        auto f = inv.find(cp); if (f != inv.end()) o += (char)f->second; else o += t.substr(i, k);
+        i += k; }
+    return o;
+}
+/* greedy generation, with k drafted tokens per pass */
+static void generate(const Gguf &g, amd_engine *e, amd_state *s, const std::vector<int32_t> &prompt, int count, int k, int vocab, float p_min, bool show) {
+    const int V = e->m.n_vocab; auto top = [&](const float *l) { return (int32_t)(std::max_element(l, l + V) - l); };
+    double a = now(); if (amd_forward(e, s, prompt.data(), (int)prompt.size(), nullptr, 1)) { fprintf(stderr, "forward failed\n"); exit(1); }
+    int32_t next = top(amd_logits(e)); double b = now(), td = 0, tv = 0; printf("prompt %zu tokens: %.1f tok/s\n", prompt.size(), prompt.size() / (b - a));
+    std::vector<int32_t> out; std::vector<long> tried(k + 1), hit(k + 1); long passes = 0; a = b;
+    while ((int)out.size() < count && next != 248046) {
+        int32_t t[AMD_MAX_PEND]; t[0] = next; double t0 = now(); const int d = k ? amd_draft(e, s, next, k, vocab, p_min, t + 1, nullptr) : 0, p = s->pos; double t1 = now();
+        if (amd_forward(e, s, t, d + 1, nullptr, d + 1)) { fprintf(stderr, "forward failed\n"); exit(1); }
+        const float *l = amd_logits(e); int ok = 0; out.push_back(next);
+        for (;; ok++) { next = top(l + (size_t)ok * V); if (ok < d) tried[ok]++; if (ok == d || next != t[ok + 1]) break; hit[ok]++; out.push_back(next); }
+        if (ok < d && amd_rollback(s, p + 1 + ok)) { fprintf(stderr, "rollback failed\n"); exit(1); }
+        td += t1 - t0; tv += now() - t1; passes++;
+    }
+    b = now(); printf("generated %zu tokens in %.2f s: %.2f tok/s; %ld passes, draft %.1f ms, check %.1f ms, %.2f tokens per pass; accepted", out.size(), b - a, out.size() / (b - a), passes, td / passes * 1e3, tv / passes * 1e3, (double)out.size() / passes);
+    for (int i = 0; i < k; i++) printf(" %.0f%%", tried[i] ? 100.0 * hit[i] / tried[i] : 0); printf("\n");
+    if (show) { std::string x; for (int32_t i : out) x += text(g, i); printf("----\n%s\n----\n", x.c_str()); }
+    unsigned h = 0; for (int32_t i : out) h = h * 1000003u + (unsigned)i; printf("output hash %08x\n", h);
+}
+
+struct Trace { std::string dir; int from = 0; std::map<std::string, int> seen; };
+static void compare(const char *name, int layer, const float *a, const float *b, size_t n) {
+    double ab = 0, aa = 0, bb = 0, mx = 0; for (size_t i = 0; i < n; i++) { ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; mx = std::max(mx, fabs((double)a[i] - b[i])); }
+    double d = aa + bb - 2 * ab; printf("  %-24s %3d  cos %.7f  rel.err %.2e  max.err %.3g  rms %.3g\n", name, layer, ab / sqrt(aa * bb), sqrt(std::max(0.0, d) / bb), mx, sqrt(bb / n));
+}
+static void on_trace(void *arg, const char *name, int l, const float *p, int n, int cols, int stride) {
+    Trace &t = *(Trace *)arg; if (strcmp(name, "l_out") && strcmp(name, "result_norm") && l > 3) return;
+    std::vector<float> a((size_t)n * stride); (void)hipMemcpy(a.data(), p, ((size_t)(n - 1) * stride + cols) * 4, hipMemcpyDeviceToHost);
+    auto cmp = [&](const std::string &file, int at, int c, auto f) {
+        FILE *fp = fopen((t.dir + "/" + file + ".f32").c_str(), "rb"); if (!fp) return;
+        std::vector<float> r((size_t)n * c), g((size_t)n * c); fseek(fp, (long)t.from * c * 4, SEEK_SET); const size_t k = fread(r.data(), 4, r.size(), fp); fclose(fp); if (k != r.size()) return;
+        for (int i = 0; i < n; i++) for (int j = 0; j < c; j++) g[(size_t)i * c + j] = f(a[(size_t)i * stride + at + j]);
+        compare(file.c_str(), l, g.data(), r.data(), g.size());
+    };
+    auto id = [](float v) { return v; }; const std::string sfx = l < 0 || !strcmp(name, "result_norm") ? "" : "-" + std::to_string(l);
+    if (!strcmp(name, "rows")) { cmp("q_conv_predelta" + sfx, 0, HK * S, [](float v) { return v * 11.313708498984761f; }); cmp("k_conv_predelta" + sfx, HK * S, HK * S, id); return; }
+    if (!strcmp(name, "result_norm")) { t.from += l; cmp(name, 0, cols, id); t.from -= l; return; }
+    cmp(name + sfx, 0, cols, id);
+}
+static std::vector<int32_t> read_tokens(const char *f) { std::vector<int32_t> v; FILE *fp = fopen(f, "r"); int x; if (!fp) { perror(f); exit(1); } while (fscanf(fp, "%d", &x) == 1) v.push_back(x); fclose(fp); return v; }
+static long meminfo(const char *key) { FILE *f = fopen("/proc/meminfo", "r"); char k[64]; long v, r = 0; while (fscanf(f, "%63s %ld kB", k, &v) >= 2) if (!strncmp(k, key, strlen(key))) { r = v; break; } fclose(f); return r / 1024; }
+
+/* one matrix pair (gate + up of a layer) read from the mapped file and from a private copy */
+static void lab(amd_engine *e) {
+    const amd_mat gate = e->m.layer[0].gate, up = e->m.layer[0].up; const size_t rb = gate.in / 128 * 28, bytes = rb * gate.out; float *y = nullptr; void *w = nullptr;
+    if (hipMalloc(&y, (size_t)64 * 2 * gate.out * 4) != hipSuccess || hipMalloc(&w, 2 * bytes) != hipSuccess) return;
+    (void)hipMemcpy(w, gate.w, bytes, hipMemcpyHostToDevice); (void)hipMemcpy((uint8_t *)w + bytes, up.w, bytes, hipMemcpyHostToDevice);
+    for (int copy = 0; copy < 2; copy++) for (int T : { 1, 4, 8, 16 }) {
+        Mats m{}; m.w[0] = copy ? (uint8_t *)w : e->at((const uint8_t *)gate.w); m.w[1] = copy ? (uint8_t *)w + bytes : e->at((const uint8_t *)up.w); m.y[0] = y; m.y[1] = y + (size_t)64 * gate.out; m.ld[0] = m.ld[1] = gate.out; m.end[0] = gate.out; m.end[1] = m.end[2] = 2 * gate.out;
+        const int tiles = T == 16 ? 4 : 1, wg = T == 16 ? 256 : 128; std::vector<double> t; const double t0 = now();
+        while (t.size() < 40 || now() - t0 < 0.4) { const double a = now(); const dim3 g(tiles, 2 * gate.out / wg), l(wg);
+            switch (T) { case 1: k_gemm<1, 128><<<g, l, 0, e->q>>>(m, gate.in, e->A); break; case 4: k_gemm<4, 128><<<g, l, 0, e->q>>>(m, gate.in, e->A); break; case 8: k_gemm<8, 128><<<g, l, 0, e->q>>>(m, gate.in, e->A); break; case 16: k_gemm<16, 256><<<g, l, 0, e->q>>>(m, gate.in, e->A); }
+            e->wait(); t.push_back(now() - a); }
+        std::sort(t.begin(), t.end()); const double md = t[t.size() / 2]; printf("%s T=%-2d %8.1f us  %5.1f GB/s  %6.2f TMAC/s\n", copy ? "copy       " : "mapped file", T, md * 1e6, 2 * bytes * tiles / md / 1e9, 2.0 * gate.out * gate.in * T * tiles / md / 1e12);
+    }
+    (void)hipFree(y); (void)hipFree(w);
+}
+int main(int argc, char **argv) {
+    const char *model = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; int batch = 256, ctx = 4096, nbench = 0, chunk = 0, layers = 0, gen = 0, vocab = 0; float p_min = 0; bool prof = false, show = false, do_lab = false; std::vector<int> drafts;
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i]; auto next = [&] { if (++i >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(1); } return argv[i]; };
+        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next());
+        else if (a == "--ctx") ctx = atoi(next()); else if (a == "--bench") nbench = atoi(next()); else if (a == "--prof") prof = true; else if (a == "--layers") layers = atoi(next()); else if (a == "--gen") gen = atoi(next()); else if (a == "--draft") drafts.push_back(atoi(next())); else if (a == "--vocab") vocab = atoi(next()); else if (a == "--pmin") p_min = (float)atof(next()); else if (a == "--show") show = true; else if (a == "--lab") do_lab = true; else model = argv[i];
+    }
+    if (!model) { printf("usage: %s MODEL.gguf [--batch N] [--ctx N] [--tokens FILE [--trace DIR] [--logits FILE] [--chunk N] | [--gen N [--draft K].. [--vocab N] [--pmin P] [--show]]] [--bench PROMPT_TOKENS] [--prof]\n", argv[0]); return 1; }
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    Gguf g; if (!g.open(model)) return 1;
+    amd_model m = load(g); if (layers) m.n_layer = layers;
+    const long av0 = meminfo("MemAvailable"); double t0 = now(); char err[256] = "";
+    amd_engine *e = amd_open(&m, batch, err, sizeof err); if (!e) { fprintf(stderr, "%s\n", err); return 1; }
+    const double t1 = now(); amd_state *s = amd_state_new(e, ctx); if (!s) { fprintf(stderr, "out of memory\n"); return 1; }
+    printf("opened in %.2f s, %.1f%% of the file in 2 MB pages, state in %.2f s; available memory %ld -> %ld MiB\n", t1 - t0, e->huge * 100, now() - t1, av0, meminfo("MemAvailable"));
+    if (do_lab) lab(e);
+    if (tokens && gen) {
+        const std::vector<int32_t> t = read_tokens(tokens); if (drafts.empty()) drafts = { 0, 3 };
+        for (int k : drafts) { amd_state_reset(s); printf("== draft %d\n", k); generate(g, e, s, t, gen, k, vocab, p_min, show); }
+    } else if (tokens) {
+        std::vector<int32_t> t = read_tokens(tokens); const int n = (int)t.size(), c = chunk ? chunk : n; std::vector<float> lg((size_t)n * m.n_vocab); Trace tr{ trace ? trace : "", 0, {} };
+        if (trace) { e->trace = on_trace; e->trace_arg = &tr; }
+        for (int i = 0; i < n; i += c) { tr.from = i; if (amd_forward(e, s, &t[i], std::min(c, n - i), &lg[(size_t)i * m.n_vocab], std::min(c, n - i))) { fprintf(stderr, "forward failed\n"); return 1; } }
+        e->trace = nullptr;
+        if (out) { FILE *f = fopen(out, "wb"); fwrite(lg.data(), 4, lg.size(), f); fclose(f); printf("logits of %d tokens -> %s\n", n, out); }
+    }
+    if (nbench) {
+        std::vector<int32_t> t(nbench); for (int i = 0; i < nbench; i++) t[i] = 1000 + (i * 7919) % 50000;
+        std::vector<float> lg((size_t)AMD_MAX_PEND * m.n_vocab);
+        amd_forward(e, s, t.data(), std::min(nbench, 64), lg.data(), 1); amd_state_reset(s);              /* warm up */
+        double a = now(); amd_forward(e, s, t.data(), nbench, lg.data(), 1); double b = now(); printf("prompt %d tokens: %.1f tok/s\n", nbench, nbench / (b - a));
+        for (int k : { 1, 2, 4, 8 }) { a = now(); int r = 0; for (; r < 24 && (r < 4 || now() - a < 2.5); r++) amd_forward(e, s, t.data(), k, lg.data(), k); b = now(); printf("batches of %d: %.1f ms per pass, %.2f tok/s\n", k, (b - a) / r * 1e3, k * r / (b - a)); }
+        if (prof) for (int k : { nbench, 1, 4 }) {
+            amd_state_reset(s); e->prof = true; e->ps.clear(); a = now(); amd_forward(e, s, t.data(), k, lg.data(), 1); b = now(); e->prof = false; std::sort(e->ps.begin(), e->ps.end(), [](auto &x, auto &y) { return x.t > y.t; });
+            printf("%d tokens, one kernel at a time: %.1f ms\n", k, (b - a) * 1e3); for (auto &p : e->ps) printf("  %-14s %5ld x %8.1f us = %8.2f ms\n", p.k, p.n, p.t / p.n * 1e6, p.t * 1e3);
+        }
+    }
+    amd_state_free(s); amd_close(e); return 0;
+}
+#endif
