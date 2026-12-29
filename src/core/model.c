@@ -433,6 +433,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
         m->n_repack_slabs = n_slabs + 1;
         tot_alloc += alloc_b;
         n_slabs++;
+        LOAD_PROG("alloc", l1, n_phys);
         l0 = l1;
     }
     m->repack_bytes = tot_alloc;
@@ -793,6 +794,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
                     m->n_exp_rp_slabs = n_eslabs + 1;
                     m->exp_rp_bytes += alloc_b;
                 }
+                LOAD_PROG("alloc_exps", l1, n_phys);
                 n_eslabs++;
                 l0 = l1;
             }
@@ -853,7 +855,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
         }
     }
 
-    LOAD_PROG("vectors", 0, 1);
+    LOAD_PROG("vectors", 0, n_phys > 0 ? n_phys : 1);
 
     {
         const int E = m->cfg.n_embd, K = m->cfg.conv_k;
@@ -949,6 +951,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
                             COPY_VEC(y->loop_ctrl_forget[k], rank * E);
                         }
                     }
+                    LOAD_PROG("vectors", l + 1, n_phys);
                 }
             } else if (is_q4) {
                 const int hc_dim = m->cfg.hc_count * E;
@@ -981,6 +984,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
                     }
                     COPY_VEC(y->ffn_gate_inp, E * NE);
                     COPY_VEC(y->ffn_gate_inp_shexp, E);
+                    LOAD_PROG("vectors", l + 1, n_phys);
                 }
             } else {
                 for (int l = 0; l < n_phys; l++) {
@@ -1003,12 +1007,13 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
                         COPY_VEC(y->q_norm, dl);
                         COPY_VEC(y->k_norm, dl);
                     }
+                    LOAD_PROG("vectors", l + 1, n_phys);
                 }
             }
             #undef COPY_VEC
         }
     }
-    LOAD_PROG("vectors", 1, 1);
+    LOAD_PROG("vectors", n_phys > 0 ? n_phys : 1, n_phys > 0 ? n_phys : 1);
     for (int il = n_phys; il < m->cfg.n_layer; il++) {
         m->layer[il] = m->layer[xellm_layer_phys(&m->cfg, il)];
     }

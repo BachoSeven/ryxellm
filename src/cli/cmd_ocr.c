@@ -14,8 +14,14 @@ int ocr_terminal(int fd, const xellm_cli_opts *o) {
     return !o->raw && isatty(fd) && (!term || strcmp(term, "dumb"));
 }
 
+static void ocr_projector_progress(void *opaque, int step, int total) {
+    char lbl[48];
+    snprintf(lbl, sizeof lbl, "projector %d/%d", step, total);
+    chat_load_bar_update_ex(opaque, 66.0, 6.0, step, total, lbl);
+}
+
 static void ocr_vision_progress(void *opaque, int step, int total) {
-    chat_load_bar_update_ex(opaque, 66, 24, step, total, "encoding image");
+    chat_load_bar_update_ex(opaque, 72, 18, step, total, "encoding image");
 }
 
 static int ocr_session_pos(const void *session) {
@@ -33,7 +39,7 @@ int cmd_ocr(xellm_model *m, const xellm_cli_opts *o, chat_load_bar *progress) {
     chat_load_bar_update(progress, 66, "loading projector");
     char mm_buf[1024];
     const char *mm = resolve_mmproj(o, mm_buf, sizeof mm_buf);
-    xellm_vision *vision = mm ? xellm_vision_open_qwen(mm, o->threads) : NULL;
+    xellm_vision *vision = mm ? xellm_vision_open_qwen_ex(mm, o->threads, ocr_projector_progress, progress) : NULL;
     xellm_image image = {0};
     xellm_tok *tok = NULL;
     xellm_engine *engine = NULL;

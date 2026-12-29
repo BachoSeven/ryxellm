@@ -491,7 +491,7 @@ void chat_load_bar_update_ex(chat_load_bar *lb, double base_pct, double span_pct
 
     const char *lbl = (label && *label) ? label : "loading";
     double tn = streamer_now();
-    int stage_changed = (strncmp(lb->last_label, lbl, 6) != 0);
+    int stage_changed = (strncmp(lb->last_label, lbl, 12) != 0);
     if (pct != 100 && !stage_changed && lb->t_last > 0.0 && (tn - lb->t_last) < 0.04) return;
 
     double elapsed = tn - lb->t0;
@@ -546,14 +546,30 @@ void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total)
     if (!strcmp(stage, "gguf")) {
         chat_load_bar_update_ex(lb, frac * 6.0, 0.0, 0, 0, "reading gguf");
     } else if (!strcmp(stage, "alloc")) {
-        chat_load_bar_update_ex(lb, 6.0 + frac * 6.0, 0.0, 0, 0, "allocating slabs");
+        char lbl[64];
+        if (total > 1) snprintf(lbl, sizeof lbl, "allocating slabs %zu/%zu", cur, total);
+        else           snprintf(lbl, sizeof lbl, "allocating slabs");
+        chat_load_bar_update_ex(lb, 6.0 + frac * 6.0, 0.0, 0, 0, lbl);
     } else if (!strcmp(stage, "repack")) {
         char lbl[64];
         if (total > 1) snprintf(lbl, sizeof lbl, "repacking weights %zu/%zu", cur, total);
         else           snprintf(lbl, sizeof lbl, "repacking weights");
-        chat_load_bar_update_ex(lb, 12.0 + frac * 48.0, 0.0, 0, 0, lbl);
+        chat_load_bar_update_ex(lb, 12.0 + frac * 36.0, 0.0, 0, 0, lbl);
+    } else if (!strcmp(stage, "alloc_exps")) {
+        char lbl[64];
+        if (total > 1) snprintf(lbl, sizeof lbl, "allocating experts %zu/%zu", cur, total);
+        else           snprintf(lbl, sizeof lbl, "allocating experts");
+        chat_load_bar_update_ex(lb, 48.0 + frac * 2.0, 0.0, 0, 0, lbl);
+    } else if (!strcmp(stage, "repack_exps")) {
+        char lbl[64];
+        if (total > 1) snprintf(lbl, sizeof lbl, "repacking experts %zu/%zu", cur, total);
+        else           snprintf(lbl, sizeof lbl, "repacking experts");
+        chat_load_bar_update_ex(lb, 50.0 + frac * 12.0, 0.0, 0, 0, lbl);
     } else if (!strcmp(stage, "vectors")) {
-        chat_load_bar_update_ex(lb, 60.0 + frac * 4.0, 0.0, 0, 0, "copying vectors");
+        char lbl[64];
+        if (total > 1) snprintf(lbl, sizeof lbl, "copying vectors %zu/%zu", cur, total);
+        else           snprintf(lbl, sizeof lbl, "copying vectors");
+        chat_load_bar_update_ex(lb, 62.0 + frac * 3.0, 0.0, 0, 0, lbl);
     }
 }
 

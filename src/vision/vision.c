@@ -369,6 +369,11 @@ xellm_vision *xellm_vision_open_qwen(const char *mmproj_path, int nthreads) {
     return vision_open(mmproj_path, nthreads, VIS_ARCH_QWEN3VL, NULL, NULL);
 }
 
+xellm_vision *xellm_vision_open_qwen_ex(const char *mmproj_path, int nthreads,
+                                        void (*load_cb)(void *user, int step, int total), void *load_user) {
+    return vision_open(mmproj_path, nthreads, VIS_ARCH_QWEN3VL, load_cb, load_user);
+}
+
 int xellm_vision_uses_mrope(const xellm_vision *v) {
     return v && v->arch == VIS_ARCH_QWEN3VL;
 }
