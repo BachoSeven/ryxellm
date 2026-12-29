@@ -119,6 +119,7 @@ CPU runs token generation; the GPU handles prompt processing once a batch reache
 | `--kv-cache` | on (`chat`/`serve`) | Persistent on-disk prefix-trie KV cache (`off` by default in `run`) |
 | `--kv-cache-dir PATH` | `$XDG_CACHE_HOME/xellm/kv` | Directory for persistent prefix cache |
 | `--kv-cache-max SIZE` | `1G` (persisted) | Disk budget per cache directory (`0` disables caching for this run) |
+| `--mem-watch` | on (Linux) | Monitor weight residency via `mincore()` and selectively re-warm evicted weights (`--no-mem-watch` / `XELLM_MEM_WATCH=0` disables) |
 | `--fp16` | off | Use unquantized float CPU activations instead of Q8 |
 | `--act-f16` | on | GPU XMX FP16 activations with on-the-fly weight dequant |
 | `--act-q8` | off | GPU XMX INT8 (`Q8_0`) DPAS activations |

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "cli_opts.h"
+#include "mem_watch.h"
 #include "model_spec.h"
 #include "kv_cache.h"
 #include "memtree.h"
@@ -473,6 +474,7 @@ static const cli_opt_def g_cli_opts[] = {
     { "kv-cache",         NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_ENGINE, offsetof(xellm_cli_opts, kv_cache), 0, NULL, "Enable persistent on-disk prefix-trie KV cache (default: on in chat/serve, off in run)" },
     { "kv-cache-dir",     NULL,{NULL, NULL},            OPT_STR,    OPT_F_NO_CLEARS, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_ENGINE, offsetof(xellm_cli_opts, kv_cache_dir), 0, "PATH", "On-disk KV cache directory (default: $XDG_CACHE_HOME/xellm/kv)" },
     { "kv-cache-max",     NULL,{NULL, NULL},            OPT_STR,    OPT_F_NO_CLEARS, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_ENGINE, offsetof(xellm_cli_opts, kv_cache_max), 0, "SIZE", "Remember disk budget per cache directory (initially 1G, 0 disables this run)" },
+    { "mem-watch",        NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_CHAT | CMD_SERVE | CMD_RUN, SEC_ENGINE, offsetof(xellm_cli_opts, mem_watch), 0, NULL, "Monitor weight residency & auto-warm cold/evicted weights (default: --mem-watch)" },
     { "fp16",             NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_ENGINE, SEC_ENGINE, offsetof(xellm_cli_opts, fp16), 0, NULL, "Use unquantized float activations instead of Q8 (default: --no-fp16)" },
     { "act-f16",          NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_ENGINE, SEC_ENGINE, 0, CUST_ACT_F16, NULL, "Use GPU XMX FP16 activations with on-the-fly dequant (default: --act-f16)" },
     { "act-q8",           NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_ENGINE, SEC_ENGINE, 0, CUST_ACT_Q8, NULL, "Use quantized INT8 Q8_0 GPU XMX DPAS activations (default: --no-act-q8)" },
@@ -587,6 +589,7 @@ int cli_parse_model_opts(unsigned cmd_mask, int argc, char **argv, xellm_cli_opt
         .gpu = -1, .gpu_min_n = 0, .gpu_head = 0, .gpu_tg = -1, .repack_exps = XELLM_REPACK_EXPS_AUTO,
         .think = 1, .think_budget = -1, .think_effort = NULL, .raw = 0, .verbose = 0,
         .fp16 = 0, .act_f16 = -1, .act_f32 = -1, .kv_f16 = -1, .kv_tq4 = 0, .kv_cache = -1, .kv_cache_dir = NULL,
+        .mem_watch = memw_env_default(),
         .has_temp = 0, .temp = -1.0f, .topp = -1.0f, .minp = -1.0f,
         .repeat_penalty = -1.0f, .penalty_last_n = -1, .seed = 1,
         .image_max_size = 512, .dump_tokens = 0, .all_pos = 1, .gen = 0,

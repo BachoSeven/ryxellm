@@ -44,6 +44,7 @@ typedef struct {
     int         kv_cache;       /* -1/1 = enabled (default), 0 = disabled */
     const char *kv_cache_dir;
     const char *kv_cache_max;
+    int         mem_watch;      /* 1 = monitor residency & auto-warm, 0 = disabled */
 } xellm_serve_cfg;
 
 typedef struct xellm_server xellm_server;

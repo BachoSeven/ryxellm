@@ -219,6 +219,28 @@ void push_ev_memtree_marker(chat_event_queue *q, const char *raw_turn, int len, 
     chat_ev_q_push(q, n);
 }
 
+void push_ev_warmup(chat_event_queue *q, const uint8_t *pieces, int n_pieces,
+                    size_t done_bytes, size_t total_bytes) {
+    if (!q) return;
+    PUSH_EV_NEW(q, CEV_WARMUP);
+    if (n_pieces < 0) n_pieces = 0;
+    if (n_pieces > MEMW_MAX_PIECES) n_pieces = MEMW_MAX_PIECES;
+    if (pieces && n_pieces > 0) memcpy(n->pieces, pieces, (size_t)n_pieces);
+    n->n_pieces = n_pieces;
+    n->done_bytes = done_bytes;
+    n->total_bytes = total_bytes;
+    chat_ev_q_push(q, n);
+}
+
+void push_ev_notice(chat_event_queue *q, const char *msg, int dim) {
+    if (!q || !msg || !*msg) return;
+    PUSH_EV_NEW(q, CEV_NOTICE);
+    int len = (int)strlen(msg);
+    ev_set_slice(&n->text, &n->text_len, msg, len);
+    n->arg0 = dim;
+    chat_ev_q_push(q, n);
+}
+
 void push_ev_turn_done(chat_event_queue *q, turn_outcome outcome, int rc,
                               int pp_toks, int gen, int hit_eos, int ctx_pos,
                               double t0, double t1) {

@@ -21,7 +21,7 @@ The [inference walkthrough](docs/INFERENCE.md) follows a request through these m
 | Directory | Entry points and responsibilities |
 |---|---|
 | `src/core/` | `gguf.c` maps files. `model.c`, `model_plan.c` and `model_repack.c` bind weights. `quant*.c`, `ops_*.c` and `pool.c` implement compute. `arena.h` shares scratch sizing and allocation. |
-| `src/core/` runtime | `engine.c` owns execution, `engine_config.c` resolves settings and `engine_profile.c` reports timings. `session.c` owns sequence state and checkpoints. `mtp.c`, `dspark.c` and `gen_stream.c` handle speculative decoding and generation. |
+| `src/core/` runtime | `engine.c` owns execution, `engine_config.c` resolves settings and `engine_profile.c` reports timings. `session.c` owns sequence state and checkpoints. `mtp.c`, `dspark.c` and `gen_stream.c` handle speculative decoding and generation. `mem_watch.c` monitors weight residency (`mincore`) and selectively re-warms evicted weights. |
 | `src/core/` cache | `kv_cache.c` matches and splits prefixes and evicts least-recently-used leaves. `kv_cache_io.c` encodes node payloads. `kv_cache_store.c` owns locking, paths and manifest persistence. `kv_tq4.c` implements optional 4-bit key/value storage. |
 | `src/models/` | `registry.c` binds architecture profiles to forward and prediction hooks. `common/` shares chat formatting and GPU expert dispatch. `gemma4/`, `qwen35/`, `inkling2/` and `qwen4/` contain model code. Qwen4 separates residual mixing and embeddings (`qwen4_ops.c`), sparse attention (`qwen4_qsa.c`) and mixture of experts (`qwen4_moe.c`). |
 | `src/gpu/` | `gpu_core.c` manages Level Zero, shared memory and synchronization. `gpu_dispatch*.c` launch kernels from `cl/`. Generated OpenCL sources and CPU stubs go in `build/gen/`. |

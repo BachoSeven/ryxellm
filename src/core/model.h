@@ -180,12 +180,14 @@ typedef struct {
     gguf_file gguf;
     int owns_gguf;
     void *repack_slabs[18];
+    size_t repack_slab_bytes[18];
     int repack_slab_gpu[18];
     int n_repack_slabs;
     size_t repack_bytes;
     size_t output_repack_bytes;
     int repack_is_gpu;
     void *exp_rp_slabs[32];
+    size_t exp_rp_slab_bytes[32];
     int exp_rp_slab_gpu[32];
     int n_exp_rp_slabs;
     size_t exp_rp_bytes;

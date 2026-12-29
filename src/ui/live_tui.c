@@ -218,6 +218,11 @@ void log_add_diff(chat_log *log, tools_vfs_diff_item *items, int n_items) {
 void live_footer_render(const live_footer *lf, chat_streamer *st) {
     if (!lf || !st || !st->tty || lf->type == FOOTER_NONE) return;
     st->stopping = lf->stopping;
+    if (lf->type == FOOTER_WARMUP) {
+        streamer_draw_warmup_progress(st, lf->u.warmup.pieces, lf->u.warmup.n_pieces,
+                                      lf->u.warmup.done_bytes, lf->u.warmup.total_bytes, 0);
+        return;
+    }
     if (lf->type == FOOTER_PP) {
         st->pp_est_tps = lf->u.pp.est_tps;
         streamer_draw_pp_progress_ex(st, lf->u.pp.cur, lf->u.pp.total, lf->u.pp.t0,
@@ -959,7 +964,8 @@ void chat_renderer_redraw(chat_state *cs, chat_ui_turn_state *ui) {
             if (ui->footer.type == FOOTER_NONE) streamer_clear_footer(&r->streamer);
             else live_footer_render(&ui->footer, &r->streamer);
         }
-    } else if (ui && ui->footer.type == FOOTER_PP && ui->footer.u.pp.drawn) {
+    } else if (ui && ((ui->footer.type == FOOTER_PP && ui->footer.u.pp.drawn) ||
+                      (ui->footer.type == FOOTER_WARMUP && ui->footer.u.warmup.drawn))) {
         live_footer_render(&ui->footer, &r->streamer);
     }
 
@@ -1338,6 +1344,56 @@ void ui_handle_event(chat_ui_turn_state *ui, const chat_event_node *ev) {
                                     ui->tty, ui->tty ? "\033[35m" : NULL, ui->tty ? "\033[0m" : NULL);
             if (ev->arg0) ui_emit_raw_asst_continue(&r->streamer, ui->fmt, ui->think, ui->tty);
             fflush(stdout);
+        }
+        break;
+    }
+    case CEV_WARMUP:
+        if (ui->in_gen_phase && ui->warmup_pause_t0 <= 0.0) ui->warmup_pause_t0 = streamer_now();
+        ui->footer.type = FOOTER_WARMUP;
+        ui->footer.u.warmup.n_pieces = ev->n_pieces;
+        if (ev->n_pieces > 0) memcpy(ui->footer.u.warmup.pieces, ev->pieces, (size_t)ev->n_pieces);
+        ui->footer.u.warmup.done_bytes = ev->done_bytes;
+        ui->footer.u.warmup.total_bytes = ev->total_bytes;
+        ui->footer.u.warmup.drawn = 1;
+        live_footer_render(&ui->footer, &r->streamer);
+        if (ui->tty) fflush(stdout);
+        break;
+    case CEV_NOTICE: {
+        if (ui->footer.type == FOOTER_WARMUP) {
+            if (ui->tty && ui->footer.u.warmup.drawn) streamer_clear_footer(&r->streamer);
+            ui->footer.u.warmup.drawn = 0;
+            if (ui->in_gen_phase) {
+                if (ui->warmup_pause_t0 > 0.0) {
+                    ui->footer.u.gen.t_start += (streamer_now() - ui->warmup_pause_t0);
+                    r->streamer.t_start = ui->footer.u.gen.t_start;
+                    ui->warmup_pause_t0 = 0.0;
+                }
+                ui->footer.type = FOOTER_GEN;
+            } else {
+                ui->footer.type = FOOTER_NONE;
+            }
+        }
+        if (ev->text && ev->text[0]) {
+            log_add_notice(log, ev->text, ev->arg0);
+            if (ui->tty) {
+                if (!ui->in_gen_phase) {
+                    if (ev->arg0) fprintf(stdout, "\r\033[2K\033[2m%s\033[0m\n\r\n\033[A\r", ev->text);
+                    else          fprintf(stdout, "\r\033[2K%s\n\r\n\033[A\r", ev->text);
+                    fflush(stdout);
+                    line_tracker_add_text(&r->lines, ev->text, 0, r->cols);
+                    r->conv_lines = line_tracker_phys_rows(&r->lines, r->cols);
+                } else if (!ui->raw) {
+                    chat_renderer_redraw(ui->state, ui);
+                } else {
+                    streamer_clear_footer(&r->streamer);
+                    ui_raw_account_and_emit(&r->streamer, "\n", 1, 1, NULL, NULL);
+                    ui_raw_account_and_emit(&r->streamer, ev->text, ev->text_len, 1,
+                                            ev->arg0 ? "\033[2m" : NULL, ev->arg0 ? "\033[0m" : NULL);
+                    ui_raw_account_and_emit(&r->streamer, "\n", 1, 1, NULL, NULL);
+                    if (ui->footer.type == FOOTER_GEN) live_footer_render(&ui->footer, &r->streamer);
+                    fflush(stdout);
+                }
+            }
         }
         break;
     }

@@ -19,6 +19,8 @@ typedef struct {
     double t_last_tc_stream;
     size_t tc_raw_sent_len;
     int forced_compact_done, ngram_match_pushed;
+    double last_tok_t;
+    int memw_tok_seen;
 } chat_ui_gen_ctx;
 
 /* Prefill and turn transitions. */
@@ -69,6 +71,9 @@ void push_ev_memtree_rewind(chat_event_queue *q, const char *from_path, const ch
                                    int saved_toks, int ctx_pos,
                                    const char *raw_turn, int raw_turn_len);
 void push_ev_memtree_marker(chat_event_queue *q, const char *raw_turn, int len, int emit_asst);
+void push_ev_warmup(chat_event_queue *q, const uint8_t *pieces, int n_pieces,
+                    size_t done_bytes, size_t total_bytes);
+void push_ev_notice(chat_event_queue *q, const char *msg, int dim);
 void push_ev_turn_done(chat_event_queue *q, turn_outcome outcome, int rc,
                               int pp_toks, int gen, int hit_eos, int ctx_pos,
                               double t0, double t1);

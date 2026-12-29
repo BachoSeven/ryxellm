@@ -575,6 +575,12 @@ static void chat_poll_turn(active_turn *turn, chat_ui_turn_state *ui, chat_state
                         batch = nxt;
                         nxt = batch->next;
                     }
+                } else if (tty && batch->type == CEV_WARMUP) {
+                    while (nxt && nxt->type == CEV_WARMUP) {
+                        chat_ev_node_free(batch);
+                        batch = nxt;
+                        nxt = batch->next;
+                    }
                 } else if (tty && batch->type == CEV_PP_PROGRESS) {
                     while (nxt && nxt->type == CEV_PP_PROGRESS &&
                            (batch->n_layers < 0) == (nxt->n_layers < 0)) {
@@ -917,6 +923,21 @@ int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
         cs.renderer.conv_lines = line_tracker_phys_rows(&cs.renderer.lines, cs.renderer.cols);
     }
 
+    if (cfg->mem_watch != 0) {
+        if (memw_init_model(&cs.mem_watch, m, 0) == 0) {
+            cs.mem_watch.nthreads = cfg->threads;
+            cs.mem_watch_on = 1;
+            memw_status mst;
+            memw_result mr = memw_sample(&cs.mem_watch, &mst);
+            if (mr == MEMW_LOW_HEADROOM) {
+                char wmsg[160];
+                snprintf(wmsg, sizeof wmsg, "[low RAM headroom — weights %d%% resident; will warm before prefill]",
+                         mst.res_pct);
+                chat_emit_notice(&cs, wmsg, 1, 1);
+            }
+        }
+    }
+
     int32_t tc_start_tok = -1, tc_end_tok = -1, tc_yield_tok = -1;
     if (has_tools) {
         if (xellm_tok_encode(tk, fmt.tool_open, (int)strlen(fmt.tool_open), 1, &tc_start_tok, 1) != 1) tc_start_tok = -1;
@@ -1053,6 +1074,7 @@ int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
         turn->wargs.pre_turn_sampler = sp; turn->wargs.pre_turn_hist_len = cs.tok_hist_len;
         turn->wargs.memtree = mt; turn->wargs.pre_turn_mt_node = mt ? memtree_cur_node(mt) : -1;
         turn->wargs.abort_flag = &turn->abort_flag; turn->wargs.ev_queue = &turn->evq;
+        turn->wargs.mem_watch = cs.mem_watch_on ? &cs.mem_watch : NULL;
 
         int thr_err = pthread_create(&turn->thr, NULL, chat_worker_fn, &turn->wargs);
         if (thr_err != 0) {
@@ -1088,6 +1110,7 @@ int cmd_chat(xellm_model *m, const xellm_chat_cfg *cfg, chat_load_bar *lb) {
     }
 
     join_pending_turn(&pending_turn, s, &cs, &n_staged, &history, &n_hist, &cap_hist, 0);
+    if (cs.mem_watch_on) memw_free(&cs.mem_watch);
     chat_log_free(&cs.log);
     line_tracker_free(&cs.renderer.lines);
     g_chat_ctx = NULL;

@@ -328,11 +328,32 @@ xellm_server *xellm_server_new(xellm_engine *e, const xellm_model *m, xellm_tok 
         }
     }
     srv->spec_on = (srv->ngram_on || srv->mtp_on || srv->dspark_on) ? 1 : 0;
+    if (cfg->mem_watch && m) {
+        if (memw_init_model(&srv->mem_watch, m, 0) == 0) {
+            srv->mem_watch.nthreads = xellm_engine_threads(e);
+            srv->mem_watch_on = 1;
+            memw_status mst;
+            memw_result mr = memw_sample(&srv->mem_watch, &mst);
+            if (mr == MEMW_EVICTED || mr == MEMW_LOW_HEADROOM) {
+                fprintf(stderr, "[serve] weights evicted (%d%% resident) — re-warming…\n", mst.res_pct);
+                memw_rewarm_stats ws;
+                memw_rewarm(&srv->mem_watch, NULL, NULL, &ws);
+                char sz[32];
+                memw_format_size(ws.warmed_bytes, sz, sizeof sz);
+                fprintf(stderr, "[serve] weights warmed: +%s in %.1fs (%d%% resident)\n",
+                        sz, ws.elapsed_sec, ws.after.res_pct);
+            }
+        }
+    }
     return srv;
 }
 
 void xellm_server_free(xellm_server *srv) {
     if (!srv) return;
+    if (srv->mem_watch_on) {
+        memw_free(&srv->mem_watch);
+        srv->mem_watch_on = 0;
+    }
     if (srv->backend && srv->backend->destroy) {
         srv->backend->destroy(srv->backend_ctx);
     }

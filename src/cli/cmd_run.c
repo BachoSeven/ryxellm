@@ -3,6 +3,7 @@
 #include "tok.h"
 #include "gen_stream.h"
 #include "kv_cache.h"
+#include "mem_watch.h"
 #include "model_spec.h"
 #include "streamer.h"
 #include "vision.h"
@@ -128,6 +129,27 @@ int cmd_run(xellm_model *m, const xellm_cli_opts *o) {
     }
     xellm_sampler sp; xellm_sampler_init(&sp, temp, topk, topp, minp, repeat_penalty, penalty_last_n, o->seed);
     if (n > 0) xellm_sampler_accept_many(&sp, ids, n);
+
+    if (o->mem_watch) {
+        memw_state mw;
+        if (memw_init_model(&mw, m, 0) == 0) {
+            mw.nthreads = o->threads;
+            memw_status mst;
+            memw_result mr = memw_sample(&mw, &mst);
+            if (mr == MEMW_EVICTED || mr == MEMW_LOW_HEADROOM) {
+                memw_rewarm_stats ws;
+                memw_rewarm(&mw, NULL, NULL, &ws);
+                if (tk) {
+                    char sz[32];
+                    memw_format_size(ws.warmed_bytes, sz, sizeof sz);
+                    fprintf(stderr, "[weights warmed: +%s in %.1fs (%d%% resident)]\n",
+                            sz, ws.elapsed_sec, ws.after.res_pct);
+                }
+            }
+            memw_free(&mw);
+        }
+    }
+
     double t0 = cli_now();
     int rc = 0;
     if (o->n_images > 0) {

@@ -28,7 +28,7 @@ typedef struct xellm_chat_cfg {
     int mtp, mtp_explicit, mtp_draft;
     int dspark, dspark_explicit, dspark_draft;
     int tools_flags, memtree_mode, memtree_max_ctx;
-    int kv_cache, image_max_size, n_images;
+    int kv_cache, mem_watch, image_max_size, n_images;
     uint64_t seed;
     float mtp_p_min;
     const char *model_path, *resume_model, *system, *display, *mmproj;

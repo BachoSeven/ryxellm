@@ -211,6 +211,37 @@ static int chat_ui_filter_draft(void *ctx, const int32_t *drafts, int K) {
     return K;
 }
 
+static void worker_warmup_progress_cb(void *user, const uint8_t *pieces, int n_pieces,
+                                      size_t done_bytes, size_t total_bytes) {
+    chat_turn_worker_args *w = (chat_turn_worker_args *)user;
+    if (!w || !w->tty || !w->ev_queue) return;
+    push_ev_warmup(w->ev_queue, pieces, n_pieces, done_bytes, total_bytes);
+}
+
+static int worker_check_and_rewarm(chat_turn_worker_args *w) {
+    if (!w || !w->mem_watch || !memw_rewarm_allowed(w->mem_watch)) return 0;
+    memw_status st;
+    memw_result mr = memw_sample(w->mem_watch, &st);
+    if (mr == MEMW_OK) return 0;
+
+    memw_rewarm_stats ws;
+    memw_rewarm(w->mem_watch, worker_warmup_progress_cb, w, &ws);
+    if (mr == MEMW_LOW_HEADROOM) memw_mark_cooldown(w->mem_watch);
+
+    char msg[160];
+    char sz[32];
+    memw_format_size(ws.warmed_bytes, sz, sizeof sz);
+    if (ws.after.res_pct < MEMW_RESIDENT_THRESH_PCT) {
+        snprintf(msg, sizeof msg, "[weights warmed: +%s in %.1fs (%d%% resident, low RAM headroom)]",
+                 sz, ws.elapsed_sec, ws.after.res_pct);
+    } else {
+        snprintf(msg, sizeof msg, "[weights warmed: +%s in %.1fs (%d%% resident)]",
+                 sz, ws.elapsed_sec, ws.after.res_pct);
+    }
+    push_ev_notice(w->ev_queue, msg, 1);
+    return 1;
+}
+
 static int chat_ui_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
     chat_ui_gen_ctx *gc = (chat_ui_gen_ctx *)ctx;
     chat_turn_worker_args *w = gc->worker;
@@ -230,6 +261,23 @@ static int chat_ui_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
 
     int32_t tok = ev->u.tok.id;
     int gen = ev->u.tok.gen_idx;
+
+    if (w->mem_watch) {
+        double now = streamer_now();
+        int spike = 0;
+        if (ev->u.tok.spec_src == XELLM_GEN_SRC_NONE) {
+            if (gc->memw_tok_seen > 0 && gc->last_tok_t > 0.0) {
+                spike = memw_observe_tok_ms(w->mem_watch, (now - gc->last_tok_t) * 1000.0);
+            }
+            gc->last_tok_t = now;
+        }
+        gc->memw_tok_seen++;
+        if (spike || (gc->memw_tok_seen % 64) == 0) {
+            if (worker_check_and_rewarm(w)) {
+                gc->last_tok_t = streamer_now();
+            }
+        }
+    }
 
     if (ev->u.tok.spec_src != XELLM_GEN_SRC_NONE) {
         chat_push_token(w->state, tok);
@@ -315,6 +363,9 @@ void *chat_worker_fn(void *arg) {
     if (w->vision) xellm_vision_set_abort(w->vision, w->abort_flag);
     tools_set_abort(w->abort_flag);
 
+    /* Pre-turn residency check & re-warm before prefill starts. */
+    if (!*w->abort_flag) worker_check_and_rewarm(w);
+
     int pos0 = xellm_session_pos(w->session);
     w->t_start = streamer_now();
     int rc = worker_run_initial_prefill(w);
@@ -343,7 +394,9 @@ void *chat_worker_fn(void *arg) {
     chat_ui_gen_ctx gc = {
         .worker = w,
         .think_tail.in_think = (w->fmt->style == XELLM_CHAT_GEMMA4 || w->fmt->style == XELLM_CHAT_INKLING2) ? 0 : w->think,
+        .last_tok_t = streamer_now(),
     };
+    if (w->mem_watch) memw_reset_watchdog(w->mem_watch);
     xellm_sbuf_init(&gc.tc_buf);
     xellm_sbuf_puts(&gc.tc_buf, "");
     gc.ink.await_content = (w->fmt->style == XELLM_CHAT_INKLING2) ? 1 : 0;

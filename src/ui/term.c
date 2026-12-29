@@ -313,6 +313,47 @@ void streamer_format_vbar_smooth(char *out, size_t cap, int bar_width, double fr
     streamer_format_vbar(out, cap, bar_width, solid_frac, active_end_frac, lv);
 }
 
+static void piece_bar_append(char *out, size_t *pos, size_t cap, const char *s) {
+    size_t slen = strlen(s);
+    if (*pos + slen >= cap) return;
+    memcpy(out + *pos, s, slen);
+    *pos += slen;
+}
+
+void streamer_format_piece_bar(char *out, size_t cap, int bar_width,
+                               const uint8_t *pieces, int n_pieces, int use_ansi) {
+    (void)use_ansi;
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (bar_width <= 0) return;
+
+    size_t pos = 0;
+    for (int c = 0; c < bar_width; c++) {
+        int val = 0;
+        if (pieces && n_pieces > 0) {
+            int p0 = (c * n_pieces) / bar_width;
+            int p1 = ((c + 1) * n_pieces) / bar_width;
+            if (p1 <= p0) p1 = p0 + 1;
+            if (p1 > n_pieces) p1 = n_pieces;
+            int sum = 0;
+            for (int p = p0; p < p1; p++) sum += pieces[p];
+            int cnt = p1 - p0;
+            val = (cnt > 0) ? ((sum + cnt / 2) / cnt) : 0;
+        }
+        const char *glyph;
+        if (val >= 100)     glyph = "\xe2\x96\x88"; /* █ (100% resident) */
+        else if (val >= 66) glyph = "\xe2\x96\x93"; /* ▓ (66-99%)        */
+        else if (val >= 33) glyph = "\xe2\x96\x92"; /* ▒ (33-65%)        */
+        else if (val >= 15) glyph = "\xe2\x96\x91"; /* ░ (15-32%)        */
+        else                glyph = " ";            /* empty (<15%)      */
+
+        size_t need = strlen(glyph) + 1u;
+        if (pos + need > cap) break;
+        piece_bar_append(out, &pos, cap, glyph);
+    }
+    out[pos] = '\0';
+}
+
 int term_clamp_bar_width(int term_cols, const char *prefix, const char *suffix, int want_width) {
     int bar_width = want_width;
     if (term_cols > 0) {

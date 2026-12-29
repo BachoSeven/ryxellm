@@ -8,6 +8,7 @@
 #include "dspark.h"
 #include "kv_cache.h"
 #include "engine.h"
+#include "mem_watch.h"
 #include "memtree.h"
 #include "model_spec.h"
 #include "sbuf.h"
@@ -50,7 +51,7 @@ typedef struct {
     int n_turns, cap_turns;
 } chat_log;
 
-typedef enum { FOOTER_NONE = 0, FOOTER_PP, FOOTER_GEN } live_footer_type;
+typedef enum { FOOTER_NONE = 0, FOOTER_PP, FOOTER_GEN, FOOTER_WARMUP } live_footer_type;
 
 typedef struct {
     live_footer_type type;
@@ -64,6 +65,12 @@ typedef struct {
             int pp_toks; double pp_speed; int gen; double t_start;
             int spec_draft, spec_accept, mtp_draft, mtp_accept, ctx_pos, max_ctx, on_cur_line;
         } gen;
+        struct {
+            uint8_t pieces[MEMW_MAX_PIECES];
+            int n_pieces;
+            size_t done_bytes, total_bytes;
+            int drawn;
+        } warmup;
     } u;
 } live_footer;
 
@@ -91,6 +98,8 @@ typedef struct {
     const xellm_model *model;
     const xellm_engine *engine;
     xellm_kv_cache *kv_cache;
+    memw_state mem_watch;
+    int mem_watch_on;
     double pp_speed_scale;
     char active_ink_effort_val[16];
 } chat_state;
@@ -102,7 +111,7 @@ typedef struct {
     live_footer footer;
     int in_gen_phase, in_tool_call, turn_block0, n_pending_tools;
     int pp_toks, pp_chunk_off, pp_chunk_n;
-    double prefill_start, gen_start, tool_pause_t0, t_last_tool_render;
+    double prefill_start, gen_start, tool_pause_t0, warmup_pause_t0, t_last_tool_render;
     int ui_ctx_pos, worker_done;
     int tok_lens[16];
     int tok_lens_head, tok_lens_count;
@@ -113,7 +122,7 @@ typedef enum {
     CEV_PP_PROGRESS = 0, CEV_GEN_BEGIN, CEV_THINK_FORCE_CLOSE, CEV_TOKEN_TEXT,
     CEV_NGRAM_MATCH, CEV_STATS_TICK, CEV_TOOL_START, CEV_TOOL_STREAM, CEV_TOOL_DONE,
     CEV_TOOL_PREFILL_BEGIN, CEV_TOOL_PREFILL_END, CEV_MEMTREE_REWIND,
-    CEV_MEMTREE_MARKER, CEV_TURN_DONE
+    CEV_MEMTREE_MARKER, CEV_WARMUP, CEV_NOTICE, CEV_TURN_DONE
 } chat_event_type;
 
 typedef struct { tool_call call; char *resp; } chat_event_tool_result;
@@ -130,6 +139,9 @@ typedef struct chat_event_node {
     chat_event_tool_result *tools;
     int n_tools;
     spec_src_t spec_src;
+    uint8_t pieces[MEMW_MAX_PIECES];
+    int n_pieces;
+    size_t done_bytes, total_bytes;
     struct chat_event_node *next;
 } chat_event_node;
 
@@ -176,6 +188,7 @@ typedef struct {
     int pre_turn_mt_node, memtree_max_ctx, forced_rewind_active, deferred_user_prompt;
     const volatile sig_atomic_t *abort_flag;
     chat_event_queue *ev_queue;
+    memw_state *mem_watch;
     turn_outcome outcome;
     int err_rc, pp_toks, gen_toks, hit_eos;
     double t_start, t_prefill_end, t_gen_end;

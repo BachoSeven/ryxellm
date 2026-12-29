@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "serve.h"
 #include "kv_cache.h"
+#include "mem_watch.h"
 #include "model_spec.h"
 #include "chat_fmt.h"
 #include "gen_stream.h"
@@ -150,6 +151,8 @@ struct xellm_server {
     xellm_ckpt      *undo_ckpts[MAX_UNDO_CKPTS];
     int              n_undo_ckpts;
     xellm_kv_cache    *disk_cache;
+    memw_state       mem_watch;
+    int              mem_watch_on;
     int              mtp_on;
     int              dspark_on;
     xellm_dspark_model *dspark_model;

@@ -428,6 +428,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
         void *slab = xellm_gpu_alloc_host(alloc_b, align, &is_gpu);
         if (!slab) { xellm_model_close(m); ERR("out of memory repacking weights"); }
         m->repack_slabs[n_slabs] = slab;
+        m->repack_slab_bytes[n_slabs] = alloc_b;
         m->repack_slab_gpu[n_slabs] = is_gpu;
         m->n_repack_slabs = n_slabs + 1;
         tot_alloc += alloc_b;
@@ -565,6 +566,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
         void *slab = xellm_gpu_alloc_host(alloc_b, align, &is_gpu);
         if (!slab) { xellm_model_close(m); ERR("out of memory repacking weights"); }
         m->repack_slabs[n_slabs] = slab;
+        m->repack_slab_bytes[n_slabs] = alloc_b;
         m->repack_slab_gpu[n_slabs] = is_gpu;
         m->n_repack_slabs = n_slabs + 1;
         m->repack_bytes += alloc_b;
@@ -786,6 +788,7 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
                     void *slab = xellm_gpu_alloc_host(alloc_b, align, &is_gpu);
                     if (!slab) { xellm_model_close(m); ERR("out of memory repacking expert weights"); }
                     m->exp_rp_slabs[n_eslabs] = slab;
+                    m->exp_rp_slab_bytes[n_eslabs] = alloc_b;
                     m->exp_rp_slab_gpu[n_eslabs] = is_gpu;
                     m->n_exp_rp_slabs = n_eslabs + 1;
                     m->exp_rp_bytes += alloc_b;

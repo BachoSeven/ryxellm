@@ -303,3 +303,58 @@ void streamer_draw_footer_ex(chat_streamer *st, int gen, int on_cur_line) {
 void streamer_draw_footer(chat_streamer *st, int gen) {
     streamer_draw_footer_ex(st, gen, 0);
 }
+
+void streamer_draw_warmup_progress(chat_streamer *st, const uint8_t *pieces, int n_pieces,
+                                   size_t done_bytes, size_t total_bytes, int on_cur_line) {
+    if (!st || !st->tty) return;
+    int pct = 100;
+    if (total_bytes > 0) {
+        if (done_bytes > total_bytes) done_bytes = total_bytes;
+        pct = (int)(((unsigned __int128)done_bytes * 100u + total_bytes / 2u) / total_bytes);
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+    }
+
+    char size_part[64];
+    if (total_bytes >= (size_t)1ULL << 30) {
+        double d_gib = (double)done_bytes / (1024.0 * 1024.0 * 1024.0);
+        double t_gib = (double)total_bytes / (1024.0 * 1024.0 * 1024.0);
+        snprintf(size_part, sizeof size_part, "%.1f/%.1f GiB", d_gib, t_gib);
+    } else {
+        double d_mib = (double)done_bytes / (1024.0 * 1024.0);
+        double t_mib = (double)total_bytes / (1024.0 * 1024.0);
+        snprintf(size_part, sizeof size_part, "%.1f/%.1f MiB", d_mib, t_mib);
+    }
+
+    const char *prefix = "warming weights ";
+    char suffix[96];
+    snprintf(suffix, sizeof suffix, " %d%% (%s)", pct, size_part);
+
+    int term_cols = st->cols > 0 ? st->cols : streamer_get_terminal_cols();
+    int bar_width = term_clamp_bar_width(term_cols, prefix, suffix, 32);
+
+    const char *bar_bg = streamer_vbar_bg(st->is_light);
+    char bar[512];
+    bar[0] = '\0';
+    if (bar_width > 0) {
+        streamer_format_piece_bar(bar, sizeof bar, bar_width, pieces, n_pieces, 0);
+    }
+
+    streamer_sync_begin(st);
+    if (on_cur_line) {
+        if (bar_width > 0)
+            fprintf(st->out, "\r\033[2K\033[2m%s%s%s\033[49m%s\033[0m", prefix, bar_bg, bar, suffix);
+        else
+            fprintf(st->out, "\r\033[2K\033[2mwarming weights %d%% (%s)\033[0m", pct, size_part);
+        fflush(st->out);
+    } else {
+        if (bar_width > 0)
+            fprintf(st->out, "\033[0m\r\n\033[2K\033[2m%s%s%s\033[49m%s\033[0m", prefix, bar_bg, bar, suffix);
+        else
+            fprintf(st->out, "\033[0m\r\n\033[2K\033[2mwarming weights %d%% (%s)\033[0m", pct, size_part);
+        term_move_back_up(st->out, st->col, st->cols);
+        streamer_reapply_styles(st);
+    }
+    streamer_sync_end(st);
+    st->t_last_stat = streamer_now();
+}

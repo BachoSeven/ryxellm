@@ -100,6 +100,7 @@ int cmd_serve(xellm_model *m, const xellm_cli_opts *o) {
         .kv_cache = o->kv_cache,
         .kv_cache_dir = o->kv_cache_dir,
         .kv_cache_max = o->kv_cache_max,
+        .mem_watch = o->mem_watch,
         .dspark_explicit = o->dspark_explicit,
         .dspark_draft = o->dspark_draft,
         .profile = o->profile,

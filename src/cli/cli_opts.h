@@ -17,7 +17,7 @@ typedef struct xellm_cli_opts {
     int hf_offline, hf_vision, hf_dry_run, resume_vision;
     int threads, ctx, batch, pin, profile, repack_exps;
     int gpu, gpu_min_n, gpu_head, gpu_tg, fp16, act_f16, act_f32;
-    int kv_f16, kv_tq4, kv_cache;
+    int kv_f16, kv_tq4, kv_cache, mem_watch;
     const char *kv_cache_dir, *kv_cache_max;
 
     const char *prompt, *prompt_file, *prompts[64], *ids, *ids_file, *out_path;

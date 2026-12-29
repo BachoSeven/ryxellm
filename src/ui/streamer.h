@@ -235,6 +235,12 @@ void streamer_format_vbar(char *out, size_t cap, int bar_width, double solid_fra
 
 void streamer_format_vbar_smooth(char *out, size_t cap, int bar_width, double frac);
 
+void streamer_format_piece_bar(char *out, size_t cap, int bar_width,
+                               const uint8_t *pieces, int n_pieces, int use_ansi);
+
+void streamer_draw_warmup_progress(chat_streamer *st, const uint8_t *pieces, int n_pieces,
+                                   size_t done_bytes, size_t total_bytes, int on_cur_line);
+
 void streamer_draw_pp_progress(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx);
 
 void streamer_draw_pp_progress_ex(chat_streamer *st, int cur, int total, double t0, int ctx_pos, int max_ctx,

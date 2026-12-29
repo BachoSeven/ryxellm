@@ -3413,6 +3413,74 @@ static void test_pp_progress_monotonicity_and_vis_separation(void) {
     free(buf);
 }
 
+static void test_streamer_format_piece_bar(void) {
+    char out[512];
+
+    /* 1. All-0 pieces (<15% -> empty space) */
+    uint8_t zeros[16] = { 0 };
+    streamer_format_piece_bar(out, sizeof out, 8, zeros, 16, 0);
+    CHECK(strstr(out, "\033") == NULL);
+    CHECK(strcmp(out, "        ") == 0);
+    CHECK(utf8_visible_cols(out, (int)strlen(out)) == 8);
+
+    /* 2. All-100 pieces (100% -> █, no green ANSI) */
+    uint8_t full[12];
+    memset(full, 100, sizeof full);
+    streamer_format_piece_bar(out, sizeof out, 10, full, 12, 1);
+    CHECK(strstr(out, "\033[0;32m") == NULL);
+    CHECK(count_substr(out, "\xe2\x96\x88") == 10); /* █ */
+    CHECK(utf8_visible_cols(out, (int)strlen(out)) == 10);
+
+    /* 3. Mixed thresholds: 100 -> █, 66-99 -> ▓, 33-65 -> ▒, 15-32 -> ░, <15 -> ' ' */
+    uint8_t mixed[5] = { 100, 95, 50, 20, 0 };
+    streamer_format_piece_bar(out, sizeof out, 5, mixed, 5, 0);
+    CHECK(strcmp(out, "\xe2\x96\x88\xe2\x96\x93\xe2\x96\x92\xe2\x96\x91 ") == 0);
+    CHECK(utf8_visible_cols(out, (int)strlen(out)) == 5);
+
+    /* Upsampling (5 pieces -> 10 cells) doubles each cell cleanly */
+    streamer_format_piece_bar(out, sizeof out, 10, mixed, 5, 0);
+    CHECK(strcmp(out, "\xe2\x96\x88\xe2\x96\x88\xe2\x96\x93\xe2\x96\x93"
+                      "\xe2\x96\x92\xe2\x96\x92\xe2\x96\x91\xe2\x96\x91  ") == 0);
+
+    /* 4. Zero width & small cap safety */
+    streamer_format_piece_bar(out, sizeof out, 0, full, 12, 1);
+    CHECK(out[0] == '\0');
+    char tiny[8];
+    streamer_format_piece_bar(tiny, sizeof tiny, 10, full, 12, 0);
+    CHECK(strlen(tiny) < sizeof tiny);
+    CHECK(count_substr(tiny, "\xe2\x96\x88") == 2); /* 2 * 3 bytes + NUL = 7 <= 8 */
+
+    /* 5. Width clamping & PP-bar styling in streamer_draw_warmup_progress */
+    char *buf = NULL;
+    size_t sz = 0;
+    FILE *mem = open_memstream(&buf, &sz);
+    CHECK(mem != NULL);
+    chat_streamer st;
+    memset(&st, 0, sizeof st);
+    st.out = mem;
+    st.tty = 1;
+    st.cols = 80;
+    streamer_draw_warmup_progress(&st, mixed, 5, (size_t)1800u << 20, (size_t)2700u << 20, 1);
+    fflush(mem);
+    CHECK(strstr(buf, "warming weights ") != NULL);
+    CHECK(strstr(buf, "\033[49m") != NULL);
+    CHECK(strstr(buf, "\033[0;32m") == NULL);
+    CHECK(strstr(buf, "67%") != NULL);
+    CHECK(strstr(buf, "GiB)") != NULL);
+    CHECK(utf8_visible_cols(buf, (int)strlen(buf)) < 80);
+
+    /* Very narrow terminal omits bar cleanly instead of overflowing */
+    rewind(mem); if (buf && sz > 0) memset(buf, 0, sz);
+    st.cols = 34;
+    streamer_draw_warmup_progress(&st, mixed, 4, (size_t)1800u << 20, (size_t)2700u << 20, 1);
+    fflush(mem);
+    CHECK(strstr(buf, "warming weights 67%") != NULL);
+    CHECK(strstr(buf, "warming weights [") == NULL);
+
+    fclose(mem);
+    free(buf);
+}
+
 int main(void) {
     test_markdown_formatting();
     test_dark_code_style();
@@ -3442,6 +3510,7 @@ int main(void) {
     test_pp_progress_two_tone_and_layers();
     test_pp_progress_monotonicity_and_vis_separation();
     test_streamer_format_vbar();
+    test_streamer_format_piece_bar();
     test_live_edit_and_write_diff_preview();
     test_themed_tool_rerender_and_refresh();
     test_inkling2_post_tool_think_no_leak();

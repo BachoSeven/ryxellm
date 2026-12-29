@@ -308,6 +308,7 @@ void cli_build_chat_cfg(const xellm_cli_opts *o, xellm_chat_cfg *cfg) {
     cfg->memtree_mode = o->memtree_mode;
     cfg->memtree_max_ctx = o->memtree_max_ctx;
     cfg->kv_cache = o->kv_cache;
+    cfg->mem_watch = o->mem_watch;
     cfg->image_max_size = o->image_max_size;
     cfg->n_images = o->n_images;
     cfg->seed = o->seed;

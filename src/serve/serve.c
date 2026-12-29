@@ -795,6 +795,28 @@ static int serve_gen_ev_cb(void *ctx, const xellm_gen_ev *ev) {
     return XELLM_GEN_CONT;
 }
 
+typedef struct {
+    int    fd;
+    int    emit_sse;
+    size_t last_done_mb;
+    int    client_closed;
+} serve_warmup_ctx;
+
+static void on_serve_warmup_progress(void *user, const uint8_t *pieces, int n_pieces,
+                                     size_t done_bytes, size_t total_bytes) {
+    (void)pieces; (void)n_pieces;
+    serve_warmup_ctx *wc = (serve_warmup_ctx *)user;
+    if (!wc || !wc->emit_sse || wc->client_closed) return;
+    size_t done_mb = done_bytes / (1024u * 1024u);
+    size_t total_mb = (total_bytes + 1024u * 1024u - 1u) / (1024u * 1024u);
+    if (done_mb > total_mb) done_mb = total_mb;
+    if (done_mb == wc->last_done_mb && done_bytes < total_bytes) return;
+    wc->last_done_mb = done_mb;
+    if (xellm_serve_send_progress_warmup(wc->fd, done_mb, total_mb) != 0) {
+        wc->client_closed = 1;
+    }
+}
+
 int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_val *root,
                                           const xellm_serve_req_meta *meta, int is_chat) {
     xellm_serve_cfg snap_cfg;
@@ -912,6 +934,30 @@ int xellm_serve_handle_completions_common(xellm_server *srv, int fd, const json_
             return -1;
         }
         sse_headers_sent = 1;
+    }
+
+    if (srv->mem_watch_on && memw_rewarm_allowed(&srv->mem_watch)) {
+        memw_status mst;
+        memw_result mr = memw_sample(&srv->mem_watch, &mst);
+        if (mr == MEMW_EVICTED || mr == MEMW_LOW_HEADROOM) {
+            fprintf(stderr, "[serve] weights evicted (%d%% resident) — re-warming…\n", mst.res_pct);
+            serve_warmup_ctx wctx = {
+                .fd = fd,
+                .emit_sse = (stream && xellm_events),
+                .last_done_mb = (size_t)-1,
+                .client_closed = 0,
+            };
+            memw_rewarm_stats ws;
+            memw_rewarm(&srv->mem_watch, wctx.emit_sse ? on_serve_warmup_progress : NULL, &wctx, &ws);
+            char sz[32];
+            memw_format_size(ws.warmed_bytes, sz, sizeof sz);
+            fprintf(stderr, "[serve] weights warmed: +%s in %.1fs (%d%% resident)\n",
+                    sz, ws.elapsed_sec, ws.after.res_pct);
+            if (wctx.client_closed) {
+                free(prompt_ids);
+                return -1;
+            }
+        }
     }
 
     double t0 = xellm_serve_now();
