@@ -27,11 +27,17 @@
 #define AMD_SB 32                /* activations per Q8 scale: 32 as in llama.cpp, or 128 */
 #endif
 static constexpr int SB = AMD_SB, NSC = 128 / SB;
-/* model geometry the kernels are built for */
-static constexpr int E = 5120, S = 128, HK = 16, HV = 48, DI = HV * S, CC = (2 * HK + HV) * S, KC = 4;
-static constexpr int H = 24, HKV = 4, D = 256, RD2 = 32;
-static constexpr int RS = CC + 2 * HV + 32;      /* row of recurrent inputs: q, k, v, {decay, beta} per head */
-static_assert(RS % 16 == 0);
+/* model geometry the kernels are built for: Qwen3.5 27B, or 9B with -DAMD_9B. HAD = points of the Hadamard transform */
+#ifdef AMD_9B
+static constexpr int E = 4096, HV = 32, H = 16, HAD_N = 4096;
+#else
+static constexpr int E = 5120, HV = 48, H = 24, HAD_N = 1024;
+#endif
+static constexpr int S = 128, HK = 16, DI = HV * S, CC = (2 * HK + HV) * S, KC = 4;
+static constexpr int HKV = 4, D = 256, RD2 = 32;
+static constexpr int RS = CC + 128;      /* row of recurrent inputs: q, k, v, {decay, beta} per head */
+static_assert(RS % 64 == 0 && 2 * HV < 128);
+static constexpr int HB = HAD_N / 1024, HWG = 64 * HB;     /* 1024-value blocks per transform (one wave each), and the group that computes one */
 
 /* ------------------------------------------------------------------------------------------------
  * 1. Assembly loops
@@ -69,8 +75,8 @@ constexpr __host__ __device__ int item_step(int s) { return s + s / PER + (s >= 
 constexpr __host__ __device__ int item_scale(int k) { return k * (PER + 1) + PER + (k > 0); }
 constexpr __host__ __device__ int tile_lines(int T) { return (ITEMS + 16 / T - 1) / (16 / T); }
 /* Up to TEAM tokens go to the teams (below) in one tile of any size, without padding. Not the widest matrix. */
-static constexpr int TEAM = 5;
-constexpr __host__ __device__ bool by_team(int n, int K) { return n <= TEAM && K <= 6144; }
+static constexpr int TEAM = AMD_MAX_PEND;
+constexpr __host__ __device__ bool by_team(int n, int K) { return n <= TEAM && K <= (n < 8 ? 6144 : 5120); }     /* 12 waves with 8 tokens need too many registers */
 constexpr __host__ __device__ int block_words(int T, int K) { return by_team(T, K) ? (ITEMS * T + 1) & ~1 : tile_lines(T) * 16; }
 
 /* Ternary matrix product: 64 weight rows in the lanes, T tokens broadcast to all lanes. This part turns the
@@ -225,17 +231,18 @@ template <int T> struct Ptq {
 };
 
 /* Small batches are limited by memory, and there it matters which reads happen at the same time. Here a team of
- * C waves shares 64 rows: every wave owns 8 blocks of the row, and all move to the next 64 rows together, so the
+ * C waves shares 64 rows: every wave owns 8 blocks of the row (4 if
+ * there are more tokens than waves to add them up), and all move to the next 64 rows together, so the
  * team reads one contiguous piece of memory after the other (load-only tests: 72 instead of 55 GB/s). Half a wave's
  * share of a row is in use while the other half is in flight. More reads in flight are slower: they push each other
  * out of the 2 MB cache.
- * The activations of 8 blocks stream through scalar loads as in the plain loop, over and over.
+ * The activations of these blocks stream through scalar loads as in the plain loop, over and over.
  * Partial sums meet in local memory: two buffers of [T][64 rows][C waves], added in a fixed order by the first T waves.
  *   v0 = weight offset, v1, v2 = local write and read address, v3 = result offset, v5 = weight step after the row,
  *   v6 = result step, v7 = 1 if the wave adds up a token, v8, v9 = sum of the two local addresses of each kind;
  *   s[96:97] = activations, s[98:99] = weights, s[104:105] = results, s100 = steps */
-template <int T, int C> struct Team {
-    static constexpr int NB = 8, GB = NB / 2, NW = 7 * GB, BW = block_words(T, 5120), LINES = (NB * BW + 15) / 16;
+template <int T, int C, int NB_> struct Team {
+    static constexpr int NB = NB_, GB = NB / 2, NW = 7 * GB, BW = block_words(T, 5120), LINES = (NB * BW + 15) / 16;
     static constexpr int groups() { int g = (LINES + 2) / 3; g += g & 1; return g < 2 ? 2 : g; }
     static constexpr int G = groups(), W0 = 10, EO = W0 + 2 * NW, D0 = EO + 20, ACC = D0 + 1, BA = ACC + T, IA = BA + T, NV = IA + T;
     static_assert(T <= C && NV <= 168);
@@ -440,6 +447,17 @@ DEV void had1024(float (&v)[16], int lane) {
 #pragma unroll
     for (int i = 0; i < 16; i++) v[i] *= 0.03125f;
 }
+/* the same for blocks of HAD_N values: HB waves, wave b holds the 1024 values of block b */
+typedef float Mix[HB > 1 ? HB : 1][HB > 1 ? 1024 : 1];
+DEV void hadamard(float (&v)[16], int lane, int b, Mix &mix) {
+    had1024(v, lane);
+    if constexpr (HB == 4) {
+        b &= 3; for (int i = 0; i < 16; i++) mix[b][lane * 16 + i] = v[i];
+        __syncthreads();
+        const float s1 = b & 1 ? -0.5f : 0.5f, s2 = b & 2 ? -0.5f : 0.5f, s3 = (b == 1 || b == 2) ? -0.5f : 0.5f;
+        for (int i = 0; i < 16; i++) { const int k = lane * 16 + i; v[i] = 0.5f * mix[0][k] + s1 * mix[1][k] + s2 * mix[2][k] + s3 * mix[3][k]; }
+    }
+}
 DEV void flip(float (&v)[16], uint32_t bits) {   /* bit j set: negate value j */
 #pragma unroll
     for (int i = 0; i < 16; i++) v[i] = as<float>(as<uint32_t>(v[i]) ^ ((bits << (31 - i)) & 0x80000000u));
@@ -494,13 +512,13 @@ DEV void put_q4(const float (&v)[16], int lane, uint32_t *dst, int T) {
     if (lane & 1) dst[9 * T] = as<uint32_t>(m * (1.0f / 127.0f)); else dst[0] = (uint32_t)(-8 * sum);
 }
 /* Quantized input of the next matrix. HAD: sign flips, transform, ternary format; otherwise Q4_0 format */
-template <bool HAD> DEV void put(float (&v)[16], int lane, const uint16_t *sign, uint32_t *A, int K, int n, int T, int block1024) {
-    if constexpr (HAD) { flip(v, sign[block1024 * 64 + lane]); had1024(v, lane); put_ptq(v, lane, A + ((size_t)(n / T) * (K / 128) + block1024 * 8) * block_words(T, K) + n % T, T, block_words(T, K)); }
+template <bool HAD> DEV void put(float (&v)[16], int lane, const uint16_t *sign, uint32_t *A, int K, int n, int T, int block1024, Mix &mix) {
+    if constexpr (HAD) { flip(v, sign[block1024 * 64 + lane]); hadamard(v, lane, block1024, mix); put_ptq(v, lane, A + ((size_t)(n / T) * (K / 128) + block1024 * 8) * block_words(T, K) + n % T, T, block_words(T, K)); }
     else put_q4(v, lane, A + ((size_t)(n / T) * (K / 32) + block1024 * 32) * q4_lines(T) * 16 + n % T, T);
 }
 
-KERNEL(64) void k_embed(const int *tok, const uint8_t *embd, const uint16_t *sign, float *x) {
-    const int n = blockIdx.y, b = blockIdx.x, lane = threadIdx.x, base = (lane & 7) * 16;
+KERNEL(HWG) void k_embed(const int *tok, const uint8_t *embd, const uint16_t *sign, float *x) {
+    const int n = blockIdx.y, b = blockIdx.x * HB + (threadIdx.x >> 6), lane = threadIdx.x & 63, base = (lane & 7) * 16;
     const uint8_t *q = embd + (size_t)tok[n] * (E / 128 * 28) + (b * 8 + (lane >> 3)) * 28;
     const float d = (float)*(const half *)(q + 26);
     float v[16];
@@ -510,14 +528,14 @@ KERNEL(64) void k_embed(const int *tok, const uint8_t *embd, const uint16_t *sig
         const uint32_t m = p == 0 ? 1 : p == 1 ? 3 : p == 2 ? 9 : p == 3 ? 27 : 81;
         v[j] = d * (float)((int)((((q[c] * m) & 255u) * 3u) >> 8) - 1);
     }
-    had1024(v, lane); flip(v, sign[b * 64 + lane]);
+    __shared__ Mix mix; hadamard(v, lane, b, mix); flip(v, sign[b * 64 + lane]);
     st16(x + (size_t)n * E + b * 1024 + lane * 16, v);
 }
 
 /* x += res; y = rmsnorm(x) * w; A = quantized y as inputs [1024*b0, +E) of a matrix with K inputs */
 template <bool HAD> KERNEL(E / 16) void k_prep(int T, float *x, const float *res, const float *w, float eps, const uint16_t *sign, float *y, uint32_t *A, int K, int b0) {
     const int n = blockIdx.x, id = threadIdx.x, lane = id & 63, b = id >> 6;
-    __shared__ float part[E / 1024];
+    __shared__ float part[E / 1024]; __shared__ Mix mix;
     float v[16]; float *px = x + (size_t)n * E + id * 16;
     ld16(px, v);
     if (res) { float r[16]; ld16(res + (size_t)n * E + id * 16, r); for (int i = 0; i < 16; i++) v[i] += r[i]; st16(px, v); }
@@ -531,7 +549,7 @@ template <bool HAD> KERNEL(E / 16) void k_prep(int T, float *x, const float *res
     float g[16]; ld16(w + id * 16, g);
     for (int i = 0; i < 16; i++) v[i] = v[i] * k * g[i];
     if (y) st16(y + (size_t)n * E + id * 16, v);
-    if (A) put<HAD>(v, lane, sign, A, K, n, T, b0 + b);
+    if (A) put<HAD>(v, lane, sign, A, K, n, T, b0 + b, mix);
 }
 
 struct Mats { const uint8_t *w[3]; float *y[3]; int ld[3], end[3]; };    /* up to three matrices with the same input; end = running row count */
@@ -549,8 +567,8 @@ template <int T, int WG> KERNEL(WG) void k_gemm(Mats m, int K, const uint32_t *A
 }
 
 /* The same by teams of C waves; NG = gridDim.x groups that run side by side take the row blocks in turn */
-template <int T, int C> KERNEL(C * 64) void k_team(Mats m, int K, const uint32_t *A) {
-    typedef Team<T, C> P; __shared__ float part[2][T][64][C];
+template <int T, int C, int NB> KERNEL(C * 64) void k_team(Mats m, int K, const uint32_t *A) {
+    typedef Team<T, C, NB> P; __shared__ float part[2][T][64][C];
     const int lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), g = blockIdx.x, NG = gridDim.x, rb = K / 128 * 28, sums = (int)lds(part), buf = sizeof(part) / 2;
     for (int i = 0; i < 3; i++) {
         const int before = i ? m.end[i - 1] / 64 : 0, blocks = m.end[i] / 64 - before, b0 = (g + NG - before % NG) % NG; int n = (blocks - b0 + NG - 1) / NG; if (blocks <= 0 || n <= 0) continue;
@@ -668,26 +686,26 @@ KERNEL(64) void k_recur(float *M, const float *rows, float *out, int n1, int n2,
 }
 
 /* per-head RMS norm, SiLU gate, head order of the folded weight, transform and Q8 */
-KERNEL(64) void k_gdn_out(int T, const float *o, const float *z, const float *w, float eps, const uint16_t *sign, uint32_t *A) {
-    const int b = blockIdx.x, n = blockIdx.y, lane = threadIdx.x, p = b * 8 + (lane >> 3), src = (p % (HV / HK)) * HK + p / (HV / HK), d0 = (lane & 7) * 16;
+KERNEL(HWG) void k_gdn_out(int T, const float *o, const float *z, const float *w, float eps, const uint16_t *sign, uint32_t *A) {
+    const int b = blockIdx.x * HB + (threadIdx.x >> 6), n = blockIdx.y, lane = threadIdx.x & 63, p = b * 8 + (lane >> 3), src = (p % (HV / HK)) * HK + p / (HV / HK), d0 = (lane & 7) * 16;
     float v[16], g[16], q[16]; ld16(o + (size_t)n * DI + src * S + d0, v); ld16(z + (size_t)n * DI + src * S + d0, g); ld16(w + d0, q);
     float s = 0; for (int i = 0; i < 16; i++) s = fmaf(v[i], v[i], s);
     s += xl<1>(s); s += xl<2>(s); s += xl<4>(s);
     const float k = 1.0f / sqrtf(s / S + eps);
     for (int i = 0; i < 16; i++) v[i] = v[i] * k * q[i] * silu(g[i]);
-    put<true>(v, lane, sign, A, DI, n, T, b);
+    __shared__ Mix mix; put<true>(v, lane, sign, A, DI, n, T, b, mix);
 }
-template <bool HAD> KERNEL(64) void k_ffn_act(int T, int K, const float *g, const float *u, const uint16_t *sign, uint32_t *A) {
-    const int b = blockIdx.x, n = blockIdx.y, lane = threadIdx.x; const size_t i0 = (size_t)n * K + b * 1024 + lane * 16;
+template <bool HAD> KERNEL(HWG) void k_ffn_act(int T, int K, const float *g, const float *u, const uint16_t *sign, uint32_t *A) {
+    const int b = blockIdx.x * HB + (threadIdx.x >> 6), n = blockIdx.y, lane = threadIdx.x & 63; const size_t i0 = (size_t)n * K + b * 1024 + lane * 16;
     float v[16], q[16]; ld16(g + i0, v); ld16(u + i0, q);
     for (int i = 0; i < 16; i++) v[i] = silu(v[i]) * q[i];
-    put<HAD>(v, lane, sign, A, K, n, T, b);
+    __shared__ Mix mix; put<HAD>(v, lane, sign, A, K, n, T, b, mix);
 }
-template <bool HAD> KERNEL(64) void k_attn_out(int T, const float *o, const float *qg, const uint16_t *sign, uint32_t *A) {
-    const int b = blockIdx.x, n = blockIdx.y, lane = threadIdx.x, i0 = b * 1024 + lane * 16;
+template <bool HAD> KERNEL(HWG) void k_attn_out(int T, const float *o, const float *qg, const uint16_t *sign, uint32_t *A) {
+    const int b = blockIdx.x * HB + (threadIdx.x >> 6), n = blockIdx.y, lane = threadIdx.x & 63, i0 = b * 1024 + lane * 16;
     float v[16], g[16]; ld16(o + (size_t)n * H * D + i0, v); ld16(qg + (size_t)n * 2 * H * D + (i0 / D) * 2 * D + D + i0 % D, g);
     for (int i = 0; i < 16; i++) v[i] *= sigmoid(g[i]);
-    put<HAD>(v, lane, sign, A, H * D, n, T, b);
+    __shared__ Mix mix; put<HAD>(v, lane, sign, A, H * D, n, T, b, mix);
 }
 
 /* q and k norm, rotary positions, FP16 cache rows. Queries go to tiles of QC columns that share a key head:
@@ -819,18 +837,19 @@ struct amd_state {
  * tokens (Q4_0 rows, HAD = false: up to 8) */
 template <bool HAD> static int tile_size(int n, int K) { return HAD && by_team(n, K) ? n : n == 1 ? 1 : n == 2 ? 2 : n <= 4 ? 4 : n <= 8 || !HAD ? 8 : 16; }
 template <int T> static void team(amd_engine *e, const Mats &m, int K, const uint32_t *A) {
-    if (K == 5120) k_team<T, 5><<<e->ncu, 5 * 64, 0, e->q>>>(m, K, A); else k_team<T, 6><<<e->ncu, 6 * 64, 0, e->q>>>(m, K, A);
+    constexpr int NB = T <= E / 1024 ? 8 : 4, C1 = E / 128 / NB, C2 = DI / 128 / NB;
+    if (K == E) k_team<T, C1, NB><<<e->ncu, C1 * 64, 0, e->q>>>(m, K, A); else if constexpr (by_team(T, DI)) k_team<T, C2, NB><<<e->ncu, C2 * 64, 0, e->q>>>(m, K, A);
 }
 template <bool HAD> static void gemm(amd_engine *e, const char *what, int n, const uint32_t *A, std::initializer_list<const amd_mat *> ms, std::initializer_list<float *> ys, int rows = 0) {
     Mats m{}; int end = 0, i = 0; const int K = (*ms.begin())->in, T = tile_size<HAD>(n, K), tiles = (n + T - 1) / T;
     for (const amd_mat *a : ms) { m.w[i] = e->at((const uint8_t *)a->w); m.y[i] = ys.begin()[i]; m.ld[i] = a->out; m.end[i] = end += rows ? rows : a->out; i++; }
     for (; i < 3; i++) m.end[i] = end;
     if (HAD && by_team(n, K)) {
-        switch (n) { case 1: team<1>(e, m, K, A); break; case 2: team<2>(e, m, K, A); break; case 3: team<3>(e, m, K, A); break; case 4: team<4>(e, m, K, A); break; case 5: team<5>(e, m, K, A); }
+        switch (n) { case 1: team<1>(e, m, K, A); break; case 2: team<2>(e, m, K, A); break; case 3: team<3>(e, m, K, A); break; case 4: team<4>(e, m, K, A); break; case 5: team<5>(e, m, K, A); break; case 6: team<6>(e, m, K, A); break; case 7: team<7>(e, m, K, A); break; case 8: team<8>(e, m, K, A); }
         e->tick(what); return;
     }
     if (!HAD && n == 1) {
-        if (K % 5120 == 0) k_team4<5><<<e->ncu, 5 * 64, 0, e->q>>>(m, K, A); else if (K == 6144) k_team4<6><<<e->ncu, 6 * 64, 0, e->q>>>(m, K, A); else k_team4<8><<<e->ncu, 8 * 64, 0, e->q>>>(m, K, A);
+        if (K % E == 0) k_team4<E / 1024><<<e->ncu, E / 16, 0, e->q>>>(m, K, A); else if (K == DI) k_team4<DI / 1024><<<e->ncu, DI / 16, 0, e->q>>>(m, K, A); else k_team4<8><<<e->ncu, 8 * 64, 0, e->q>>>(m, K, A);
         e->tick(what); return;
     }
 #define CASE(t, wg) case t: if constexpr (HAD) k_gemm<t, wg><<<dim3(tiles, end / wg), dim3(wg), 0, e->q>>>(m, K, A); else k_gemm4<t, wg><<<dim3(tiles, end / wg), dim3(wg), 0, e->q>>>(m, K, A); break
@@ -850,7 +869,7 @@ static double huge_pages(const void *map, size_t len) {
 amd_engine *amd_open(const amd_model *m, int max_batch, char *err, size_t cap) {
     auto fail = [&](amd_engine *e, const char *msg) -> amd_engine * { snprintf(err, cap, "AMD backend: %s", msg); amd_close(e); return nullptr; };
     if (m->n_embd != E || m->head_dim != D || m->rope_dim != 2 * RD2 || m->n_head != H || m->n_kv_head != HKV || m->k_heads != HK || m->v_heads != HV || m->d_state != S || m->conv_k != KC ||
-        m->had_block != 1024 || m->n_ff % 1024 || m->n_vocab % 256 || m->n_layer >= AMD_MAX_LAYERS) return fail(nullptr, "built for the Qwen3.5 27B geometry with 1024-point Hadamard blocks");
+        m->had_block != HAD_N || m->n_ff % HAD_N || m->n_vocab % 256 || m->n_layer >= AMD_MAX_LAYERS) return fail(nullptr, "this build is for a model of another size");
     int nd = 0; if (hipGetDeviceCount(&nd) != hipSuccess || nd < 1) return fail(nullptr, "no HIP device");
     amd_engine *e = new amd_engine; e->m = *m; e->nmax = std::max(16, (max_batch + 15) / 16 * 16);
     if (hipStreamCreate(&e->q) != hipSuccess) return fail(e, "cannot create a stream");
@@ -932,12 +951,12 @@ template <bool HAD> static void attention(amd_engine *e, amd_state *s, const amd
     if (cache_only) return;
     if (TT == 1) RUN(e, k_attn<1>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, pos, n, at); else RUN(e, k_attn<2>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, pos, n, at);
     e->see("attn_pregate", l, e->o, n, H * D, H * D);
-    RUN(e, k_attn_out<HAD>, H * D / 1024, n, 64, T, e->o, e->raw, e->sg_i, e->B);
+    RUN(e, k_attn_out<HAD>, H * D / HAD_N, n, HWG, T, e->o, e->raw, e->sg_i, e->B);
     gemm<HAD>(e, "gemm out", n, e->B, { &L.o }, { e->res });
 }
 template <bool HAD> static void ffn(amd_engine *e, const amd_layer &L, int n) {
     gemm<HAD>(e, "gemm ffn in", n, e->A, { &L.gate, &L.up }, { e->g, e->u });
-    RUN(e, k_ffn_act<HAD>, e->m.n_ff / 1024, n, 64, tile_size<HAD>(n, e->m.n_ff), e->m.n_ff, e->g, e->u, e->sg_f, e->B);
+    RUN(e, k_ffn_act<HAD>, e->m.n_ff / HAD_N, n, HWG, tile_size<HAD>(n, e->m.n_ff), e->m.n_ff, e->g, e->u, e->sg_f, e->B);
     gemm<HAD>(e, "gemm ffn out", n, e->B, { &L.down }, { e->res });
 }
 
@@ -948,7 +967,7 @@ static void pass(amd_engine *e, amd_state *s, int n) {
     const amd_model &m = e->m; const int T = tile_size<true>(n, E); const bool small = n <= PEND;
     const int h0 = s->h, pend = s->pend; const bool compact = small && h0 + T > HROWS, settle = pend && (!small || pend + n > PEND);
     const int h = compact ? KC - 1 + pend : h0; const float *res = nullptr;
-    RUN(e, k_embed, E / 1024, n, 64, e->tok, e->at((const uint8_t *)m.embd), e->sg_e, e->x);
+    RUN(e, k_embed, E / HAD_N, n, HWG, e->tok, e->at((const uint8_t *)m.embd), e->sg_e, e->x);
     e->see("model.input_embed", -1, e->x, n, E, E);
     for (int l = 0; l < m.n_layer; l++) {
         const amd_layer &L = m.layer[l];
@@ -967,7 +986,7 @@ static void pass(amd_engine *e, amd_state *s, int n) {
                 RUN(e, k_recur, S / 64, HV, 64, s->M[l], rows, o, 0, n, 2);
             }
             e->see("linear_attn_qkv_mixed", l, raw, n, CC, CC); e->see("z", l, e->z, n, DI, DI); e->see("rows", l, rows, n, CC + 2 * HV, RS); e->see("attn_output", l, o, n, DI, DI);
-            RUN(e, k_gdn_out, DI / 1024, n, 64, tile_size<true>(n, DI), o, e->z, e->at(L.onorm), m.eps, e->sg_i, e->B);
+            RUN(e, k_gdn_out, DI / HAD_N, n, HWG, tile_size<true>(n, DI), o, e->z, e->at(L.onorm), m.eps, e->sg_i, e->B);
             gemm<true>(e, "gemm out", n, e->B, { &L.out }, { e->res });
             e->see("linear_attn_out", l, e->res, n, E, E);
         } else { attention<true>(e, s, L, l, n, s->pos, e->rot); e->see("attn_output", l, e->res, n, E, E); }
@@ -984,7 +1003,7 @@ static void pass(amd_engine *e, amd_state *s, int n) {
 static void draft_pass(amd_engine *e, amd_state *s, const float *hid, int p0, int n, int vocab) {
     const amd_model &m = e->m; const amd_layer &L = m.layer[m.n_layer]; const int T = tile_size<false>(n, 2 * E), fill = vocab ? n - 1 : n;
     rope(e, e->mrot, p0, n);
-    RUN(e, k_embed, E / 1024, n, 64, e->mtok, e->at((const uint8_t *)m.embd), e->sg_e, e->y);
+    RUN(e, k_embed, E / HAD_N, n, HWG, e->mtok, e->at((const uint8_t *)m.embd), e->sg_e, e->y);
     RUN(e, k_prep<false>, n, 1, E / 16, T, e->y, nullptr, e->at(m.mtp_enorm), m.eps, nullptr, nullptr, e->A, 2 * E, 0);
     RUN(e, k_prep<false>, n, 1, E / 16, T, (float *)hid, nullptr, e->at(m.mtp_hnorm), m.eps, nullptr, nullptr, e->A, 2 * E, E / 1024);
     gemm<false>(e, "draft gemm in", n, e->A, { &m.mtp_proj }, { e->x });
@@ -1247,10 +1266,10 @@ static bool selftest(amd_engine *e) {
     for (size_t i = 0; i + 28 <= wcap; i += 28) { for (int k = 0; k < 26; k++) w[i + k] = (uint8_t)(((k < 24 ? rnd() % 243 : rnd() % 81 * 3) * 256 + 242) / 243); const half d = (half)(rnd.sym() * 0.1f); memcpy(w + i + 26, &d, 2); }
     for (int i = 0; i < NM * 17408; i++) x[i] = rnd.sym() * (float)(1 << (i / 640 % 5)) * (i % 97 == 0 ? 4.0f : 1.0f);
     auto host = [&](const void *p) { return (const void *)((const uint8_t *)e->m.map + ((const uint8_t *)p - e->dev)); };     /* so that at() gives p back */
-    for (int K : { 5120, 6144, 17408 }) {
+    for (int K : { E, DI, e->m.n_ff }) {
         std::vector<double> ref; ref_ternary(w, K, rows, x, NM, ref); const size_t rb = K / 128 * 28;
         const amd_mat a = { host(w), K, R[0] }, b = { host(w + R[0] * rb), K, R[1] }, c = { host(w + (R[0] + R[1]) * rb), K, R[2] };
-        for (int n : { 1, 2, 3, 4, 5, 6, 8, 16, 32 }) {
+        for (int n : { 1, 2, 3, 4, 5, 6, 7, 8, 16, 32 }) {
             const int T = tile_size<true>(n, K), pad = (n + T - 1) / T * T; k_test_put<<<dim3(K / 1024, pad), dim3(64), 0, e->q>>>(x, e->A, K, T);
             memset(y, 0xff, (size_t)NM * rows * 4); float *y1 = y + (size_t)NM * R[0], *y2 = y1 + (size_t)NM * R[1]; gemm<true>(e, "", n, e->A, { &a, &b, &c }, { y, y1, y2 }); e->wait();
             std::vector<float> got((size_t)n * rows); for (int t = 0; t < n; t++) { float *o = &got[(size_t)t * rows]; memcpy(o, y + (size_t)t * R[0], R[0] * 4); memcpy(o + R[0], y1 + (size_t)t * R[1], R[1] * 4); memcpy(o + R[0] + R[1], y2 + (size_t)t * R[2], R[2] * 4); }
