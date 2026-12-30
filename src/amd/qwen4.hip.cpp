@@ -352,28 +352,93 @@ KERNEL(64) void k_ple_conv(float *x, const float *hist, const uint16_t *w) {    
 /* ------------------------------------------------------------------------------------------------
  * 3. Host side
  * ---------------------------------------------------------------------------------------------- */
+#include <atomic>
+#include <map>
+#include <thread>
 static constexpr int PEND = AMD_MAX_PEND, HROWS = 24, HSPARE = 2;      /* as in amd.hip.cpp: history rows of small batches */
 static constexpr int PH = 9;                     /* rows before the current one that the n-gram convolution reads */
 struct q4_engine {
     q4_model m; int nmax = 0; bool pin = false, registered = false; const uint8_t *dev = nullptr; double huge = 0; hipStream_t q = nullptr;
     uint8_t *stage = nullptr; size_t stage_cap = 0, stage_at = 0;                    /* pin = 0: copies of the weights in use */
+    bool keep = false, frozen = false; std::map<const void *, const void *> kept;                               /* benchmarks: copies stay; frozen = every expert in use is there already */
     uint16_t *sg256 = nullptr, *sg512 = nullptr, *sg2048 = nullptr, *sg4096 = nullptr; float *grid = nullptr; Expert *ex = nullptr;
     int *tok = nullptr; float *rot = nullptr, *emb = nullptr, *logits = nullptr;     /* host visible */
     float *x = nullptr, *y = nullptr, *lo = nullptr, *gate = nullptr, *mixed = nullptr, *inject = nullptr, *res = nullptr, *jres = nullptr, *jin = nullptr, *jw = nullptr, *raw = nullptr, *rows = nullptr, *z = nullptr, *o = nullptr, *ba = nullptr, *kq = nullptr;
     int *ids = nullptr; uint32_t *A = nullptr, *B = nullptr, *qs = nullptr; std::vector<void *> dmem, hmem;
-    bool prof = false; double t_last = 0; struct P { const char *k; double t; long n; }; std::vector<P> ps;
+    bool prof = false; double t_last = 0, t_fwd = 0; struct P { const char *k; double t; long n; }; std::vector<P> ps;
     void (*trace)(void *, const char *, int, const float *, int, int, int) = nullptr; void *trace_arg = nullptr;
     void (*force)(void *, int, float *, int) = nullptr;      /* tests: replaces the streams before layer l */
 
-    /* device address of a weight; the copy is good until the next release() */
+    /* keep: weights are copied when first used, into areas of 2 MB pages that grow while at least 2 GB of memory stay free.
+     * Experts have their own areas. */
+    struct Area { uint8_t *p; size_t cap, at; }; std::vector<Area> fixed, moving; std::vector<uint8_t> have; long dropped = 0, loaded = 0;
+    static size_t available() { FILE *f = fopen("/proc/meminfo", "r"); char k[64]; long v = 0; while (f && fscanf(f, "%63s %ld kB", k, &v) >= 1) if (!strcmp(k, "MemAvailable:")) break; if (f) fclose(f); return (size_t)v << 10; }
+    bool grow(std::vector<Area> &to, size_t bytes) {
+        constexpr size_t P = 2 << 20; const size_t cap = (std::max<size_t>(bytes, 128 << 20) + P - 1) / P * P; if (available() < cap + ((size_t)2300 << 20)) return false;
+        void *v = nullptr; if (posix_memalign(&v, P, cap)) return false;
+        (void)madvise(v, cap, MADV_HUGEPAGE); for (size_t i = 0; i < cap; i += 4096) ((volatile uint8_t *)v)[i] = 0;
+        if (hipHostRegister(v, cap, hipExtHostRegisterCoarseGrained) != hipSuccess) { free(v); return false; }
+        to.push_back({ (uint8_t *)v, cap, 0 }); return true;
+    }
+    static const uint8_t *place(Area &a, const void *p, size_t bytes) { uint8_t *d = a.p + a.at; void *g = nullptr; memcpy(d, p, bytes); a.at += (bytes + 255) & ~(size_t)255; return hipHostGetDevicePointer(&g, d, 0) == hipSuccess ? (const uint8_t *)g : nullptr; }
+    const uint8_t *keep_fixed(const void *p, size_t bytes) {
+        for (Area &a : fixed) if (a.cap - a.at >= bytes + 256) return place(a, p, bytes);
+        if (!grow(fixed, bytes + 256)) { fprintf(stderr, "AMD backend: not enough free memory for the weights\n"); exit(1); }
+        return place(fixed.back(), p, bytes);
+    }
+    /* An expert's three matrices lie together. An expert that finds no room takes the place of the one of the same size
+     * that was not used for the longest time; this happens after wait(), so only the experts of this call are in use. */
+    std::vector<uint32_t> used; uint32_t clock = 0;
+    size_t expert_bytes(int l, int x, int k) const { const q4_layer &L = m.layer[l]; const q4_mat &w = k == 0 ? L.gate[x] : k == 1 ? L.up[x] : L.down[x]; return ((size_t)w.out * row_bytes(w.type, w.in) + 255) & ~(size_t)255; }
+    size_t expert_bytes(int l, int x) const { return expert_bytes(l, x, 0) + expert_bytes(l, x, 1) + expert_bytes(l, x, 2); }
+    const uint8_t *room(size_t bytes) {
+        for (size_t i = moving.size() > 2 ? moving.size() - 2 : 0; i < moving.size(); i++) if (moving[i].cap - moving[i].at >= bytes) { const uint8_t *p = moving[i].p + moving[i].at; moving[i].at += bytes; return p; }
+        if (full || !grow(moving, bytes)) { full = true; return nullptr; }
+        moving.back().at = bytes; return moving.back().p;
+    }
+    bool full = false; std::vector<const uint8_t *> host;        /* where each expert was copied to */
+    void fill(int l, int x, const uint8_t *to) {
+        const q4_layer &L = m.layer[l]; const q4_mat *w[3] = { &L.gate[x], &L.up[x], &L.down[x] }; const int i = l * (NX + 1) + x; void *g = nullptr; host[i] = to;
+        if (hipHostGetDevicePointer(&g, (void *)to, 0) != hipSuccess) { fprintf(stderr, "AMD backend: no device address\n"); exit(1); }
+        for (int k = 0; k < 3; k++) { memcpy((void *)to, w[k]->w, (size_t)w[k]->out * row_bytes(w[k]->type, w[k]->in)); ex[i].w[k] = (const uint8_t *)g; ex[i].type[k] = w[k]->type; const size_t n = expert_bytes(l, x, k); to += n; g = (uint8_t *)g + n; }
+        have[i] = 1;
+    }
+    void experts(int l, const int *ids, int count) {     /* makes the experts of layer l named in ids available */
+        clock++; for (int j = 0; j < count; j++) used[l * (NX + 1) + ids[j]] = clock;
+        for (int j = 0; j < count; j++) {
+            const int i = l * (NX + 1) + ids[j]; if (have[i]) continue;
+            const size_t n = expert_bytes(l, ids[j]); const uint8_t *p = room(n);
+            if (!p) {
+                int old = -1; for (int v = 0; v < (int)have.size(); v++) if (have[v] && used[v] != clock && (old < 0 || used[v] < used[old]) && expert_bytes(v / (NX + 1), v % (NX + 1)) == n) old = v;
+                if (old < 0) { fprintf(stderr, "AMD backend: not enough free memory for the experts of one layer\n"); exit(1); }
+                have[old] = 0; p = host[old]; dropped++;
+            }
+            fill(l, ids[j], p); loaded++;
+        }
+    }
+    /* loads all experts, or as many as fit, and the other weights; returns the share of the experts */
+    double preload() {
+        for (int l = 0; l < m.n_layer; l++) { const q4_layer &L = m.layer[l]; for (const q4_mat *w : { &L.mix[0].down_inject, &L.mix[0].up, &L.mix[1].down_inject, &L.mix[1].up, &L.qkvz, &L.beta_alpha, &L.out, &L.q, &L.k, &L.v, &L.o }) if (w->w) (void)at(*w); }
+        (void)at(m.embd); (void)at(m.head_hi); (void)at(m.head_lo);
+        struct Job { int l, x; const uint8_t *to; }; std::vector<Job> jobs; const int all = m.n_layer * (NX + 1);
+        for (int x = NX; x >= 0; x--) for (int l = 0; l < m.n_layer; l++) if (!have[l * (NX + 1) + x]) if (const uint8_t *p = room(expert_bytes(l, x))) jobs.push_back({ l, x, p });
+        std::sort(jobs.begin(), jobs.end(), [&](const Job &a, const Job &b) { return m.layer[a.l].gate[a.x].w < m.layer[b.l].gate[b.x].w; });
+        std::vector<std::thread> th; std::atomic<size_t> next{ 0 }; for (int t = 0; t < 6; t++) th.emplace_back([&] { for (size_t i; (i = next++) < jobs.size();) fill(jobs[i].l, jobs[i].x, jobs[i].to); });
+        for (auto &t : th) t.join();
+        int n = 0; for (uint8_t h : have) n += h; return (double)n / all;
+    }
+
+    /* device address of a weight; without pin or keep the copy is good until the next release() */
     template <class V> const V *at(const V *p, size_t bytes) {
         if (!p) return nullptr;
         if (pin) return (const V *)(dev + ((const uint8_t *)p - (const uint8_t *)m.map));
+        if (keep) { auto i = kept.find(p); if (i != kept.end()) return (const V *)i->second; }
+        if (keep) return (const V *)(kept[p] = keep_fixed(p, bytes));
         if (stage_at + bytes > stage_cap) { fprintf(stderr, "AMD backend: copy area too small\n"); exit(1); }
         uint8_t *d = stage + stage_at; memcpy(d, p, bytes); stage_at += (bytes + 255) & ~(size_t)255; return (const V *)d;
     }
     const uint8_t *at(const q4_mat &w) { return at((const uint8_t *)w.w, (size_t)w.out * row_bytes(w.type, w.in)); }
-    void release() { if (!pin) { wait(); stage_at = 0; } }
+    void release() { if (!pin && !keep) { wait(); stage_at = 0; } }
     template <class V> bool dalloc(V *&p, size_t n) { void *v = nullptr; if (hipMalloc(&v, n * sizeof(V)) != hipSuccess) return false; dmem.push_back(v); p = (V *)v; return true; }
     template <class V> bool halloc(V *&p, size_t n) { void *v = nullptr; if (hipHostMalloc(&v, n * sizeof(V), 0) != hipSuccess) return false; hmem.push_back(v); p = (V *)v; return true; }
     bool wait() { return hipStreamSynchronize(q) == hipSuccess; }
@@ -411,32 +476,34 @@ static void product(q4_engine *e, const char *what, int type, int K, int n, cons
 q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t cap) {
     auto fail = [&](q4_engine *e, const char *msg) -> q4_engine * { snprintf(err, cap, "AMD backend: %s", msg); q4_close(e); return nullptr; };
     int nd = 0; if (hipGetDeviceCount(&nd) != hipSuccess || nd < 1) return fail(nullptr, "no HIP device");
-    q4_engine *e = new q4_engine; e->m = *m; e->pin = pin; e->nmax = std::max(8, (max_batch + 7) / 8 * 8);
+    q4_engine *e = new q4_engine; e->m = *m; e->pin = pin > 0; e->nmax = std::max(8, (max_batch + 7) / 8 * 8);
     if (hipStreamCreate(&e->q) != hipSuccess) return fail(e, "cannot create a stream");
-    if (pin) {
+    if (pin > 0) {
         void *d = nullptr; e->huge = huge_pages(m->map, m->map_len);
         if (hipHostRegister((void *)m->map, m->map_len, hipExtHostRegisterCoarseGrained) != hipSuccess) return fail(e, "cannot map the model file for the GPU");
         e->registered = true; if (hipHostGetDevicePointer(&d, (void *)m->map, 0) != hipSuccess) return fail(e, "no device address for the model file");
         e->dev = (const uint8_t *)d;
-    } else { e->stage_cap = (size_t)512 << 20; if (!e->halloc(e->stage, e->stage_cap)) return fail(e, "out of memory"); }
+    } else { e->keep = pin < 0; for (size_t c = (size_t)m->n_layer * (NX + 1); e->have.empty();) { e->have.assign(c, 0); e->used.assign(c, 0); e->host.assign(c, nullptr); } e->stage_cap = (size_t)512 << 20; if (!e->keep && !e->halloc(e->stage, e->stage_cap)) return fail(e, "out of memory"); }
     const size_t N = e->nmax, W = chunk_words(1), V = m->n_vocab;
     bool ok = e->halloc(e->sg256, 16) && e->halloc(e->sg512, 32) && e->halloc(e->sg2048, 128) && e->halloc(e->sg4096, 256) && e->halloc(e->grid, 256) && e->halloc(e->ex, (size_t)(m->n_layer) * (NX + 1)) && e->halloc(e->tok, N) && e->halloc(e->rot, N * RD2 * 2) && e->halloc(e->emb, N * E)
         && e->halloc(e->logits, PEND * (V + 128)) && e->dalloc(e->x, N * HD) && e->dalloc(e->y, N * HD) && e->dalloc(e->lo, N * (LR + HC)) && e->dalloc(e->gate, N * HD) && e->dalloc(e->mixed, N * E) && e->dalloc(e->inject, N * HC) && e->dalloc(e->res, N * E)
         && e->dalloc(e->jres, N * NJ * E) && e->dalloc(e->jin, N * NJ * 2 * FF) && e->dalloc(e->jw, N * NJ) && e->dalloc(e->raw, N * CC) && e->dalloc(e->rows, (N + HSPARE) * RS) && e->dalloc(e->z, N * DI) && e->dalloc(e->o, std::max<size_t>(N, 2 * PEND) * DI)
-        && e->dalloc(e->ba, N * 64) && e->dalloc(e->kq, N * 2 * HKV * D) && e->dalloc(e->ids, N * NJ) && e->dalloc(e->A, (N + 8) * (HD / 32) * W) && e->dalloc(e->B, (N + 8) * NJ * (FF / 32) * W) && e->dalloc(e->qs, (size_t)HKV * (N + 2) * (D / 2) * 16);
+        && e->dalloc(e->ba, N * 64) && e->dalloc(e->kq, N * 2 * HKV * D) && e->halloc(e->ids, N * NJ) && e->dalloc(e->A, (N + 8) * (HD / 32) * W) && e->dalloc(e->B, (N + 8) * NJ * (FF / 32) * W) && e->dalloc(e->qs, (size_t)HKV * (N + 2) * (D / 2) * 16);
     if (!ok) return fail(e, "out of memory");
     auto bits = [](uint16_t *o, const int8_t *s, int n) { for (int i = 0; i < n; i += 16) { unsigned b = 0; for (int j = 0; j < 16; j++) b |= (unsigned)(s[i + j] < 0) << j; o[i / 16] = (uint16_t)b; } };
     bits(e->sg256, m->sign256, 256); bits(e->sg512, m->sign512, 512); bits(e->sg2048, m->sign2048, 2048); bits(e->sg4096, m->sign4096, 4096);
     for (int k = 0; k < 256; k++) e->grid[k] = t3_grid(k);
-    if (pin) for (int l = 0; l < m->n_layer; l++) for (int x = 0; x <= NX; x++) { const q4_layer &L = m->layer[l]; const q4_mat *w[3] = { &L.gate[x], &L.up[x], &L.down[x] }; for (int i = 0; i < 3; i++) { e->ex[l * (NX + 1) + x].w[i] = e->at(*w[i]); e->ex[l * (NX + 1) + x].type[i] = w[i]->type; } }
+    if (pin > 0) for (int l = 0; l < m->n_layer; l++) for (int x = 0; x <= NX; x++) { const q4_layer &L = m->layer[l]; const q4_mat *w[3] = { &L.gate[x], &L.up[x], &L.down[x] }; for (int i = 0; i < 3; i++) { e->ex[l * (NX + 1) + x].w[i] = e->at(*w[i]); e->ex[l * (NX + 1) + x].type[i] = w[i]->type; } }
     return e;
 }
+double q4_preload(q4_engine *e) { return e->keep ? e->preload() : 1; }
 void q4_close(q4_engine *e) {
     if (!e) return;
     if (e->q) { e->wait(); (void)hipStreamDestroy(e->q); }
     for (void *p : e->dmem) (void)hipFree(p);
     for (void *p : e->hmem) (void)hipHostFree(p);
     if (e->registered) (void)hipHostUnregister((void *)e->m.map);
+    for (auto *v : { &e->fixed, &e->moving }) for (auto &a : *v) { (void)hipHostUnregister(a.p); free(a.p); }
     delete e;
 }
 static bool grow_kv(q4_state *s, int need) {
@@ -506,7 +573,7 @@ static Pending pass(q4_engine *e, q4_state *s, int n) {
     const q4_model &m = e->m; const int T = tile_size(n); const bool small = n <= PEND;
     const int h0 = s->h, pend = s->pend; const bool compact = small && h0 + 8 > HROWS, settle = pend && (!small || pend + n > PEND); const int h = compact ? KC - 1 + pend : h0; Pending p;
     if (s->ph + n > PH + HROWS + e->nmax) { (void)hipMemcpyAsync(s->ple, s->ple + (size_t)(s->ph - PH) * HD, (size_t)PH * HD * 4, hipMemcpyDeviceToDevice, e->q); s->ph = PH; }
-    if (e->pin) RUN(e, k_embed4, n, 1, 128, e->tok, e->at(m.embd), e->x);
+    if (e->pin || e->keep) RUN(e, k_embed4, n, 1, 128, e->tok, e->at(m.embd), e->x);
     else {                                       /* only the rows in use */
         const size_t rb = row_bytes(Q4_U27_1, E); std::vector<uint8_t> r(n * rb); for (int i = 0; i < n; i++) { memcpy(&r[i * rb], (const uint8_t *)m.embd.w + e->tok[i] * rb, rb); e->tok[i] = i; }
         RUN(e, k_embed4, n, 1, 128, e->tok, e->at(r.data(), r.size()), e->x);
@@ -555,9 +622,10 @@ static Pending pass(q4_engine *e, q4_state *s, int n) {
         if (L.router_f16) RUN(e, k_router<half>, n, 1, 1024, e->mixed, e->at((const half *)L.router, NX * E * 2), e->at(L.shared_gate, E * 4), e->ids, e->jw);
         else RUN(e, k_router<float>, n, 1, 1024, e->mixed, e->at((const float *)L.router, NX * E * 4), e->at(L.shared_gate, E * 4), e->ids, e->jw);
         Expert *ex = e->ex + l * (NX + 1);
-        if (!e->pin) {                           /* copy the experts that were chosen */
-            std::vector<int> id(n * NJ); (void)hipMemcpy(id.data(), e->ids, id.size() * 4, hipMemcpyDeviceToHost); std::vector<bool> have(NX + 1);
-            for (int i : id) if (!have[i]) { have[i] = true; const q4_mat *w[3] = { &L.gate[i], &L.up[i], &L.down[i] }; for (int k = 0; k < 3; k++) { ex[i].w[k] = e->at(*w[k]); ex[i].type[k] = w[k]->type; } }
+        if (e->keep && !e->frozen) { e->wait(); e->experts(l, e->ids, n * NJ); }
+        if (!e->pin && !e->keep) {               /* copy the experts that were chosen */
+            e->wait(); std::vector<bool> have(NX + 1);
+            for (int j = 0; j < n * NJ; j++) if (const int i = e->ids[j]; !have[i]) { have[i] = true; const q4_mat *w[3] = { &L.gate[i], &L.up[i], &L.down[i] }; for (int k = 0; k < 3; k++) { ex[i].w[k] = e->at(*w[k]); ex[i].type[k] = w[k]->type; } }
         }
         RUN(e, k_expert_in, n * NJ, 2 * FF / 64, 256, ex, e->ids, e->A, e->jin, e->grid);
         RUN(e, k_expert_act, (n * NJ + 1) / 2, 1, 64, e->jin, e->sg512, e->B, n * NJ);
@@ -573,7 +641,7 @@ int q4_forward(q4_engine *e, q4_state *s, const int32_t *tok, int n, float *logi
     if (e->prof) { e->wait(); e->t_last = now(); }
     for (int i = 0; i < n;) {
         const int c = std::min(n - i, e->nmax), nl = std::max(0, i + c - (n - n_logits));
-        memcpy(e->tok, tok + i, c * sizeof *tok); s->toks.insert(s->toks.end(), tok + i, tok + i + c); rope(e, e->rot, s->pos, c); if (!ngram_rows(e, s, s->pos, c, e->emb)) return -1;
+        memcpy(e->tok, tok + i, c * sizeof *tok); s->toks.insert(s->toks.end(), tok + i, tok + i + c); rope(e, e->rot, s->pos, c); { const double t = now(); if (!ngram_rows(e, s, s->pos, c, e->emb)) return -1; e->t_fwd += now() - t; }
         Pending p = pass(e, s, c); s->pos += c;
         if (nl) {                                /* the mixer runs for all tokens of the pass, the output matrix for the last ones */
             mixer<0>(e, m.head_mix, c, p, 1, true, true); e->see("l_last", m.n_layer - 1, e->x, c, HD, HD); e->see("result_norm", -1, e->mixed, c, E, E);
@@ -582,7 +650,9 @@ int q4_forward(q4_engine *e, q4_state *s, const int32_t *tok, int n, float *logi
                 RUN(e, k_ple_in, k, 1, 128, e->mixed + (size_t)t * E, e->A, T);
                 product(e, "head, 81 levels", m.head_hi.type, E, k, e->A, { { e->at(m.head_hi), hi, yh, hi } }); product(e, "head, 27 levels", m.head_lo.type, E, k, e->A, { { e->at(m.head_lo), lo, yl, lo } });
                 if (!e->wait()) return -1;
+                const double t0 = now();
                 for (int j = 0; j < k && logits; j++) { float *o = logits + (size_t)(i + t + j - (n - n_logits)) * V; for (int v = 0; v < V; v++) { const int r = m.head_row[v]; o[v] = r < hi ? yh[(size_t)j * hi + r] : yl[(size_t)j * lo + r - hi]; } }
+                e->t_fwd += now() - t0;
                 e->release();
             }
         }
@@ -711,10 +781,10 @@ static bool selftest(q4_engine *e) {
     return ok;
 }
 int main(int argc, char **argv) {
-    const char *model = nullptr, *table = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; int batch = 128, ctx = 4096, chunk = 0, pin = 1; bool test = false, force = false;
+    const char *model = nullptr, *table = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; int batch = 128, ctx = 4096, chunk = 0, pin = 1; bool test = false, force = false, bench = false, live = false, pre = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i]; auto next = [&] { if (++i >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(1); } return argv[i]; };
-        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next()); else if (a == "--ctx") ctx = atoi(next()); else if (a == "--test") test = true; else if (a == "--copy") pin = 0; else if (a == "--force") force = true; else if (!model) model = argv[i]; else table = argv[i];
+        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next()); else if (a == "--ctx") ctx = atoi(next()); else if (a == "--test") test = true; else if (a == "--copy") pin = 0; else if (a == "--force") force = true; else if (a == "--keep") pin = -1; else if (a == "--bench") bench = true; else if (a == "--live") live = true; else if (a == "--preload") pre = true; else if (!model) model = argv[i]; else table = argv[i];
     }
     if (!model || !table) { printf("usage: %s MODEL.gguf TABLE.gguf [--test] [--copy] [--batch N] [--ctx N] [--tokens FILE [--trace DIR] [--logits FILE] [--chunk N]]\n", argv[0]); return 1; }
     setvbuf(stdout, nullptr, _IOLBF, 0); Gguf g, t; if (!g.open(model) || !t.open(table)) return 1;
@@ -722,11 +792,24 @@ int main(int argc, char **argv) {
     q4_engine *e = q4_open(&m, batch, pin, err, sizeof err); if (!e) { fprintf(stderr, "%s\n", err); return 1; }
     q4_state *s = q4_state_new(e, ctx); if (!s) { fprintf(stderr, "out of memory\n"); return 1; }
     printf("opened in %.2f s, %.1f%% of the file in 2 MB pages; available memory %ld -> %ld MiB\n", now() - t0, e->huge * 100, av0, meminfo("MemAvailable"));
+    if (pre) { const double a = now(), f = q4_preload(e); printf("loaded %.1f%% of the experts in %.1f s; available memory %ld MiB\n", f * 100, now() - a, meminfo("MemAvailable")); }
     if (test && !selftest(e)) { printf("self-test FAILED\n"); return 1; }
-    if (tokens) {
+    if (tokens && !bench) {
         std::vector<int32_t> v = read_tokens(tokens); const int n = (int)v.size(), c = chunk ? chunk : n; std::vector<float> lg((size_t)n * m.n_vocab); Trace tr{ trace ? trace : "", 0 }; if (trace) { e->trace = on_trace; e->trace_arg = &tr; if (force) e->force = on_force; }
         for (int i = 0; i < n; i += c) { tr.from = i; if (q4_forward(e, s, &v[i], std::min(c, n - i), &lg[(size_t)i * m.n_vocab], std::min(c, n - i))) { fprintf(stderr, "forward failed\n"); return 1; } }
         if (out) { FILE *f = fopen(out, "wb"); fwrite(lg.data(), 4, lg.size(), f); fclose(f); printf("logits of %d tokens -> %s\n", n, out); }
+    }
+    if (bench) {                                 /* the same tokens every time; in copy mode the first round collects their weights */
+        const std::vector<int32_t> v = tokens ? read_tokens(tokens) : std::vector<int32_t>{ 760, 23117, 308, 552, 5000, 314, 264, 4471, 628, 381, 23424, 303, 1925, 440, 307, 1433 }; std::vector<float> lg((size_t)PEND * m.n_vocab);
+        const int total = 8; for (int k : { 1, 2, 4, 8 }) {
+            std::vector<double> ms; double fwd = 0;
+            for (int r = 0; r < 14; r++) { q4_state_reset(s); e->frozen = e->keep && r > 0 && !live; e->t_fwd = 0; const double a = now(); for (int i = 0; i < total; i += k) if (q4_forward(e, s, &v[i], k, lg.data(), k)) return 1; if (r > 3) { ms.push_back((now() - a) * 1e3 / (total / k)); fwd += e->t_fwd; } }
+            std::sort(ms.begin(), ms.end()); printf("batches of %d: %.2f ms per pass (fastest %.2f; host work in it %.2f) = %.1f tok/s\n", k, ms[ms.size() / 2], ms[0], fwd * 1e3 / ms.size() / (total / k), k * 1e3 / ms[ms.size() / 2]);
+            if (k == 2 || k == 8) continue;
+            q4_state_reset(s); e->prof = true; e->ps.clear(); const double a = now(); q4_forward(e, s, v.data(), k, lg.data(), k); const double b = now(); e->prof = false; std::sort(e->ps.begin(), e->ps.end(), [](auto &x, auto &y) { return x.t > y.t; });
+            printf("  one kernel at a time, %d tokens: %.1f ms\n", k, (b - a) * 1e3); for (auto &p : e->ps) printf("    %-18s %5ld x %8.1f us = %7.2f ms\n", p.k, p.n, p.t / p.n * 1e6, p.t * 1e3);
+        }
+        size_t b = 0; for (auto *v : { &e->fixed, &e->moving }) for (auto &a : *v) b += a.at; printf("weights in use: %.2f GB, %ld experts\n", b / 1e9, e->loaded);
     }
     q4_state_free(s); q4_close(e); return 0;
 }

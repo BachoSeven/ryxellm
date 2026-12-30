@@ -38,8 +38,10 @@ typedef struct {
 
 typedef struct q4_engine q4_engine;
 typedef struct q4_state q4_state;
-/* pin = 1: the whole file is mapped for the GPU. pin = 0: every layer is copied when it is needed (slow; for tests with little free memory) */
+/* pin = 1: the whole file is mapped for the GPU. pin = 0: every layer is copied when it is needed (slow; for tests with
+ * little free memory). pin = -1: weights are copied when first used, as many as fit with 2 GB of memory left free. */
 q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t cap);
+double     q4_preload(q4_engine *e);           /* with pin = -1: loads what fits now; returns the share of the experts */
 void       q4_close(q4_engine *e);
 q4_state  *q4_state_new(q4_engine *e, int ctx);
 void       q4_state_free(q4_state *s);
