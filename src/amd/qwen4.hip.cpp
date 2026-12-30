@@ -568,9 +568,10 @@ struct q4_engine {
     /* keep: weights are copied when first used, into areas of 2 MB pages that grow while at least 2 GB of memory stay free.
      * Experts have their own areas. */
     struct Area { uint8_t *p; size_t cap, at; }; std::vector<Area> fixed, moving; std::vector<uint8_t> have; long dropped = 0, loaded = 0;
-    static size_t available() { FILE *f = fopen("/proc/meminfo", "r"); char k[64]; long v = 0; while (f && fscanf(f, "%63s %ld kB", k, &v) >= 1) if (!strcmp(k, "MemAvailable:")) break; if (f) fclose(f); return (size_t)v << 10; }
-    bool grow(std::vector<Area> &to, size_t bytes) {
-        constexpr size_t P = 2 << 20; const size_t cap = (std::max<size_t>(bytes, 128 << 20) + P - 1) / P * P; if (available() < cap + ((size_t)2450 << 20)) return false;
+    static inline size_t pretend = 0;      /* tests: available memory */
+    static size_t available() { if (pretend) return pretend; FILE *f = fopen("/proc/meminfo", "r"); char k[64]; long v = 0; while (f && fscanf(f, "%63s %ld kB", k, &v) >= 1) if (!strcmp(k, "MemAvailable:")) break; if (f) fclose(f); return (size_t)v << 10; }
+    bool grow(std::vector<Area> &to, size_t bytes, size_t margin = (size_t)2450 << 20) {
+        constexpr size_t P = 2 << 20; const size_t cap = (std::max<size_t>(bytes, 128 << 20) + P - 1) / P * P; if (available() < cap + margin) return false;
         void *v = nullptr; if (posix_memalign(&v, P, cap)) return false;
         (void)madvise(v, cap, MADV_HUGEPAGE); for (size_t i = 0; i < cap; i += 4096) ((volatile uint8_t *)v)[i] = 0;
         if (hipHostRegister(v, cap, hipExtHostRegisterCoarseGrained) != hipSuccess) { free(v); return false; }
@@ -606,16 +607,26 @@ struct q4_engine {
         for (int k = 0; k < 3; k++) { jobs.push_back({ (uint8_t *)to, (const uint8_t *)w[k]->w, (size_t)w[k]->out * row_bytes(w[k]->type, w[k]->in) }); ex[i].w[k] = (const uint8_t *)g; ex[i].type[k] = w[k]->type; const size_t n = expert_bytes(l, x, k); to += n; g = (uint8_t *)g + n; }
         have[i] = 1;
     }
-    /* gives up the area of experts that has been idle for the longest time */
-    bool shed() {
+    /* empties the area of experts that has been idle for the longest time and holds at least bytes; its number, or -1. The
+     * experts of the current call are never touched. */
+    int empty_area(size_t bytes) {
         int best = -1; uint32_t when = clock;
-        for (int a = 0; a < (int)moving.size(); a++) { uint32_t last = 0; for (size_t i = 0; i < have.size(); i++) if (have[i] && host[i] >= moving[a].p && host[i] < moving[a].p + moving[a].cap) last = std::max(last, used[i]); if (last < when) { when = last; best = a; } }
-        if (best < 0) return false;
-        wait(); const Area a = moving[best]; for (size_t i = 0; i < have.size(); i++) if (have[i] && host[i] >= a.p && host[i] < a.p + a.cap) { have[i] = 0; here--; dropped++; }
-        (void)hipHostUnregister(a.p); free(a.p); moving.erase(moving.begin() + best); return true;
+        for (int a = 0; a < (int)moving.size(); a++) { if (moving[a].cap < bytes) continue; uint32_t last = 0; for (size_t i = 0; i < have.size(); i++) if (have[i] && host[i] >= moving[a].p && host[i] < moving[a].p + moving[a].cap) last = std::max(last, used[i]); if (last < when) { when = last; best = a; } }
+        if (best < 0) return -1;
+        wait(); const Area &a = moving[best]; for (size_t i = 0; i < have.size(); i++) if (have[i] && host[i] >= a.p && host[i] < a.p + a.cap) { have[i] = 0; here--; dropped++; }
+        return best;
     }
-    /* makes room for bytes of other data */
-    void reserve(size_t bytes) { while (keep && available() < bytes + ((size_t)2100 << 20) && shed()) full = true; }
+    /* gives the memory of such an area back */
+    bool shed() { const int a = empty_area(0); if (a < 0) return false; (void)hipHostUnregister(moving[a].p); free(moving[a].p); moving.erase(moving.begin() + a); return true; }
+    /* room for an expert whose size has none to replace: an idle area starts anew, which needs no new memory. When every
+     * area is in use by this layer, the layer comes before the margin for other programs. */
+    const uint8_t *make_room(size_t bytes) {
+        if (const int a = empty_area(bytes); a >= 0) { Area r = moving[a]; r.at = bytes; moving.erase(moving.begin() + a); moving.push_back(r); return r.p; }
+        if (!grow(moving, bytes, (size_t)600 << 20)) return nullptr;
+        moving.back().at = bytes; return moving.back().p;
+    }
+    /* makes room for bytes of other data; three areas stay, enough for all experts of any layer */
+    void reserve(size_t bytes) { while (keep && moving.size() > 3 && available() < bytes + ((size_t)2100 << 20) && shed()) full = true; }
     void experts(int l, const int *ids, int count) {     /* makes the experts of layer l named in ids available */
         clock++; for (int j = 0; j < count; j++) { used[l * (NX + 1) + ids[j]] = clock; hits[l * (NX + 1) + ids[j]]++; }
         if (here == (int)have.size()) return;
@@ -626,7 +637,7 @@ struct q4_engine {
             if (!p) {
                 int old = -1; for (int v = 0; v < (int)have.size(); v++) if (have[v] && used[v] != clock && (old < 0 || used[v] < used[old]) && expert_bytes(v / (NX + 1), v % (NX + 1)) == n) old = v;
                 if (old >= 0) { have[old] = 0; here--; p = host[old]; dropped++; }
-                else { if (shed()) full = false; p = room(n); }
+                else p = make_room(n);
                 if (!p) { fprintf(stderr, "AMD backend: not enough free memory for the experts of one layer\n"); exit(1); }
             }
             fill(l, ids[j], p, jobs); here++; loaded++;
@@ -1192,10 +1203,10 @@ static void generate(const Gguf &g, q4_engine *e, q4_state *s, const std::vector
     out.resize(std::min<size_t>(out.size(), count)); unsigned h = 0; for (int32_t i : out) h = h * 1000003u + (unsigned)i; printf("output hash %08x\n", h);
 }
 int main(int argc, char **argv) {
-    const char *model = nullptr, *table = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; const char *usage = nullptr; int group = 8, batch = 128, ctx = 4096, chunk = 0, pin = 1, gen = 0, last = 0, reps = 1; std::vector<int> draft; float p_min = 0; int pick = 0; bool show = false, test = false, force = false, bench = false, live = false, pre = false;
+    const char *model = nullptr, *table = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; const char *usage = nullptr; int group = 8, starve = -1, batch = 128, ctx = 4096, chunk = 0, pin = 1, gen = 0, last = 0, reps = 1; std::vector<int> draft; float p_min = 0; int pick = 0; bool show = false, test = false, force = false, bench = false, live = false, pre = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i]; auto next = [&] { if (++i >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(1); } return argv[i]; };
-        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--group") group = atoi(next()); else if (a == "--usage") usage = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next()); else if (a == "--ctx") ctx = atoi(next()); else if (a == "--test") test = true; else if (a == "--gen") gen = atoi(next()); else if (a == "--draft") draft.push_back(atoi(next())); else if (a == "--pmin") p_min = atof(next()); else if (a == "--show") show = true; else if (a == "--pick") pick = 1; else if (a == "--dense") pick = -1; else if (a == "--last") last = atoi(next()); else if (a == "--repeat") reps = atoi(next()); else if (a == "--copy") pin = 0; else if (a == "--force") force = true; else if (a == "--keep") pin = -1; else if (a == "--bench") bench = true; else if (a == "--live") live = true; else if (a == "--preload") pre = true; else if (!model) model = argv[i]; else table = argv[i];
+        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--group") group = atoi(next()); else if (a == "--starve") starve = atoi(next()); else if (a == "--usage") usage = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next()); else if (a == "--ctx") ctx = atoi(next()); else if (a == "--test") test = true; else if (a == "--gen") gen = atoi(next()); else if (a == "--draft") draft.push_back(atoi(next())); else if (a == "--pmin") p_min = atof(next()); else if (a == "--show") show = true; else if (a == "--pick") pick = 1; else if (a == "--dense") pick = -1; else if (a == "--last") last = atoi(next()); else if (a == "--repeat") reps = atoi(next()); else if (a == "--copy") pin = 0; else if (a == "--force") force = true; else if (a == "--keep") pin = -1; else if (a == "--bench") bench = true; else if (a == "--live") live = true; else if (a == "--preload") pre = true; else if (!model) model = argv[i]; else table = argv[i];
     }
     if (!model || !table) { printf("usage: %s MODEL.gguf TABLE.gguf [--test] [--copy] [--batch N] [--ctx N] [--tokens FILE [--trace DIR] [--logits FILE [--last N]] [--chunk N] [--gen N [--draft K]... [--pmin P] [--show]]] [--bench]\n", argv[0]); return 1; }
     setvbuf(stdout, nullptr, _IOLBF, 0); Gguf g, t; if (!g.open(model) || !t.open(table)) return 1;
@@ -1206,6 +1217,10 @@ int main(int argc, char **argv) {
     e->group = group; std::vector<uint32_t> hits((size_t)q4_usage(e, nullptr, 0));
     if (usage) if (FILE *f = fopen(usage, "rb")) { if (fread(hits.data(), 4, hits.size(), f) == hits.size()) q4_usage(e, hits.data(), 1); fclose(f); }
     if (pre) { const double a = now(), f = q4_preload(e, nullptr, nullptr); printf("loaded %.1f%% of the experts in %.1f s; available memory %ld MiB\n", f * 100, now() - a, meminfo("MemAvailable")); }
+    if (starve >= 0) {      /* only this many areas of experts stay, and no memory can be had beyond the last reserve */
+        while ((int)e->moving.size() > starve) { e->clock++; if (!e->shed()) break; }
+        e->full = true; q4_engine::pretend = (size_t)2300 << 20; printf("%zu areas of experts, %d experts left\n", e->moving.size(), e->here);
+    }
     if (test && !selftest(e)) { printf("self-test FAILED\n"); return 1; }
     e->pick = pick;
     if (gen) {

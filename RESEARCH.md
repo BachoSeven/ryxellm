@@ -172,3 +172,9 @@ Why `xellm` is built the way it is. **Part 1** states project intent and merge b
   - Counts that never decay, or that keep the counts of earlier chats, miss 1.2 to 6 times as many as LRU: they hold on to the experts of the previous topic.
   - Knowing the future would still miss `45-59%` fewer, but the gain within reach is at most 7%, and only when memory is very short.
   - **What would reopen**: a predictor of the experts of the next layer, so that their reads overlap the GPU's work.
+
+**2026-12-30, AMD backend: running short of memory no longer ends the chat.** When free memory was low and no idle expert of
+the needed size was left, the engine freed a 128 MB area and then refused to allocate it again because of its own margin for
+other programs, and quit. It now reuses the idle area in place. Making room for context keeps at least three areas, enough
+for every expert of one layer. With all areas taken away the old rule quits and the new one gives the same bits as a run with
+enough memory; with only three areas left a 65-token answer is identical, at 9.2 instead of 33.7 tok/s.
