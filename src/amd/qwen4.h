@@ -31,6 +31,7 @@ typedef struct {
     q4_mixer head_mix;                                          /* .down_inject has no inject rows */
     int ple_layer, eos; q4_mat ple_key, ple_value; const float *ple_norm_key, *ple_norm_query, *ple_norm_conv; const uint16_t *ple_conv;   /* BF16 [8192][4] */
     uint64_t ple_mult[3]; int64_t ple_vocab[16], ple_offset[16]; int table_fd; uint64_t table_off;      /* IQ4_NL rows of 128, read with pread */
+    int mtp; q4_mat mtp_proj; const float *mtp_enorm, *mtp_hnorm; q4_mixer mtp_mix;      /* draft layer: layer[n_layer]; its weights are not folded */
     q4_layer layer[Q4_MAX_LAYERS];
     const int8_t *sign256, *sign512, *sign2048, *sign4096;
     const void *map; size_t map_len;                            /* mapping that holds every pointer above */
@@ -43,12 +44,21 @@ typedef struct q4_state q4_state;
 q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t cap);
 double     q4_preload(q4_engine *e);           /* with pin = -1: loads what fits now; returns the share of the experts */
 void       q4_close(q4_engine *e);
-q4_state  *q4_state_new(q4_engine *e, int ctx);
+/* ctx = most tokens; the memory for them grows with the text. draft = 1: also runs the draft layer (q4_draft). */
+q4_state  *q4_state_new(q4_engine *e, int ctx, int draft);
 void       q4_state_free(q4_state *s);
 void       q4_state_reset(q4_state *s);
 int        q4_state_pos(const q4_state *s);
-/* Feeds n tokens and computes the logits of the last n_logits into logits. 0, or -1 on failure. */
+/* Feeds n tokens and computes the logits of the last n_logits into logits; with logits = NULL, for up to 8 of them,
+ * they stay in the engine (q4_logits, [n_logits][n_vocab]) until the next call. 0, or -1 on failure. */
 int        q4_forward(q4_engine *e, q4_state *s, const int32_t *tok, int n, float *logits, int n_logits);
+const float *q4_logits(const q4_engine *e);
+/* Guesses up to k tokens after next (the token that will be fed next). Stops before a guess with a probability under
+ * p_min. Returns the number of guesses; prob may be NULL. */
+int        q4_draft(q4_engine *e, q4_state *s, int32_t next, int k, float p_min, int32_t *out, float *prob);
+/* Takes back tokens so that pos remain. Only the last q4_undoable() tokens can be taken back. 0, or -1. */
+int        q4_undoable(const q4_state *s);
+int        q4_rollback(q4_state *s, int pos);
 
 #ifdef __cplusplus
 }

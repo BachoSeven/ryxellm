@@ -6,6 +6,7 @@
  *  4. with -DAMD_MAIN: a program that tests and times the backend by itself
  */
 #include "qwen4.h"
+#include <unistd.h>
 #define AMD_MAX_PEND 8
 static constexpr int E = 2048, HC = 4, HD = HC * E, LR = 256, FF = 512, NX = Q4_EXPERTS, NU = 8, NJ = NU + 1;     /* width, residual streams, mixer rank, expert width, experts, used, jobs per token */
 static constexpr int HV = 32, H = 16, S = 128, HK = 16, DI = HV * S, CC = (2 * HK + HV) * S, KC = 4;
@@ -25,7 +26,7 @@ static constexpr int RS = CC + 128;              /* row of recurrent inputs: q, 
 constexpr __host__ __device__ int lines(int T) { return (10 + 16 / T - 1) / (16 / T); }
 constexpr __host__ __device__ int chunk_words(int T) { return lines(T) * 16; }
 constexpr __host__ __device__ int row_bytes(int type, int K) { return type == Q4_T3_2 ? K / 512 * 108 : type == Q4_P5_1 ? K / 128 * 40 : type == Q4_U27_1 ? K / 128 * 80 : type == Q4_U81_1 ? K / 128 * 108 : K / 32 * 34; }
-static int tile_size(int n) { return n == 1 ? 1 : n == 2 ? 2 : n <= 4 ? 4 : 8; }
+static int tile_size(int n) { return n <= 4 ? n : 8; }
 static float t3_grid(int k) { return k ? (float)exp2((k - 328) / 32.0) : 0.0f; }          /* scales of T3_2 */
 
 DEV uint32_t mul24(uint32_t a, uint32_t b) { return (a & 0xffffffu) * (b & 0xffffffu); }      /* becomes v_mul_u32_u24 */
@@ -192,15 +193,19 @@ DEV uint32_t *column(uint32_t *A, int K, int T, int n, int i0) { return A + ((si
 /* ------------------------------------------------------------------------------------------------
  * 2. Kernels
  * ---------------------------------------------------------------------------------------------- */
-/* Matrix product: a group of C waves computes 64 rows for one tile of T tokens; every wave takes a slice of the inputs */
-struct Rows { const uint8_t *w[3]; float *y[3]; int ld[3], end[3], rows[3]; };     /* up to three matrices of one format with the same input; end = running count of row blocks */
-template <int F, int T, int C> KERNEL(C * 64) void k_mat(Rows m, int K, const uint32_t *A, const float *grid) {
+/* Matrix product: a group of C waves computes 64 rows for one tile of T tokens; every wave takes a slice of the inputs.
+ * With parts > 1 the inputs are split over that many groups, whose sums go to y + part * ps and are added by the
+ * reader: a group of 16 waves would leave each wave too few registers. */
+#define MAXM 5
+struct Rows { const uint8_t *w[MAXM]; float *y[MAXM]; int ld[MAXM], end[MAXM], rows[MAXM]; };     /* matrices of one format with the same input; end = running count of row blocks */
+template <int F, int T, int C> KERNEL(C * 64) void k_mat(Rows m, int K, const uint32_t *A, int parts, size_t ps) {
     __shared__ float part[C][T][64];
-    const int rb = blockIdx.y, i = rb < m.end[0] ? 0 : rb < m.end[1] ? 1 : 2, lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), nb = K / 128 / C;
+    int i = 0; const int rb = blockIdx.y; while (rb >= m.end[i]) i++;
+    const int lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), nb = K / 128 / parts / C, tile = blockIdx.x / parts, pt = blockIdx.x % parts, b0 = (pt * C + wv) * nb;
     const int r = (rb - (i ? m.end[i - 1] : 0)) * 64 + lane, rc = min(r, m.rows[i] - 1);
-    const SCALAR_MEM uint32_t *a = (const SCALAR_MEM uint32_t *)(uintptr_t)(A + ((size_t)blockIdx.x * (K / 32) + (size_t)wv * nb * 4) * chunk_words(T));
-    Sums<T> s; s.zero(); row_part<F, T>(s, m.w[i] + (size_t)rc * row_bytes(F, K), wv * nb, nb, a, grid);
-    float *y = m.y[i] + (size_t)blockIdx.x * T * m.ld[i] + r;
+    const SCALAR_MEM uint32_t *a = (const SCALAR_MEM uint32_t *)(uintptr_t)(A + ((size_t)tile * (K / 32) + (size_t)b0 * 4) * chunk_words(T));
+    Sums<T> s; s.zero(); row_part<F, T>(s, m.w[i] + (size_t)rc * row_bytes(F, K), b0, nb, a, nullptr);
+    float *y = m.y[i] + pt * ps + (size_t)tile * T * m.ld[i] + r;
     if constexpr (C == 1) { if (r < m.rows[i]) for (int t = 0; t < T; t++) y[(size_t)t * m.ld[i]] = s.acc[t]; }
     else {
         for (int t = 0; t < T; t++) part[wv][t][lane] = s.acc[t];
@@ -254,10 +259,10 @@ template <int W> DEV float group_sum(float s, float (&part)[W]) {
     __syncthreads(); s = part[0]; for (int i = 1; i < W; i++) s += part[i];
     return s;
 }
-/* x += output of the last block, weighted for each stream; y = rmsnorm(x) * w per stream; A = quantized y.
+/* xo = x + output of the last block, weighted for each stream (MODE 0: xo is not written); y = rmsnorm(x) * w per stream; A = quantized y.
  * MODE 0: nothing to add, 1: res = one row per token, 2: res = one row per expert job, weights in jw */
-template <int MODE> KERNEL(128) void k_mix_in(float *x, const float *res, const float *inject, const float *jw, const float *w, float eps, float *y, uint32_t *A, int T) {
-    const int s = blockIdx.x, n = blockIdx.y, id = threadIdx.x, lane = id & 63, i0 = id * 16; __shared__ float part[2]; float v[16], *px = x + ((size_t)n * HC + s) * E + i0; ld16(px, v);
+template <int MODE> KERNEL(128) void k_mix_in(const float *x, float *xo, const float *res, const float *inject, const float *jw, const float *w, float eps, float *y, uint32_t *A, int T) {
+    const int s = blockIdx.x, n = blockIdx.y, id = threadIdx.x, lane = id & 63, i0 = id * 16; __shared__ float part[2]; float v[16], *px = xo + ((size_t)n * HC + s) * E + i0; ld16(x + ((size_t)n * HC + s) * E + i0, v);
     if constexpr (MODE != 0) {
         float r[16]; const float g = inject[n * HC + s];
         if constexpr (MODE == 1) ld16(res + (size_t)n * E + i0, r);
@@ -270,13 +275,22 @@ template <int MODE> KERNEL(128) void k_mix_in(float *x, const float *res, const 
     for (int i = 0; i < 16; i++) v[i] = v[i] * k * g[i];
     st16(y + ((size_t)n * HC + s) * E + i0, v); put(v, lane, column(A, HD, T, n, s * E + (id >> 6) * 1024), T);
 }
-/* mixer bottleneck (four tokens per wave) and the weights of the block's output for each stream */
-KERNEL(64) void k_mix_mid(const float *lo, int ld, int N, const uint16_t *sign, float *inject, uint32_t *A, int T) {
-    const int lane = threadIdx.x & 15, n = blockIdx.x * 4 + (threadIdx.x >> 4), m = min(n, N - 1); float v[16]; ld16(lo + (size_t)m * ld + lane * 16, v);
+/* Mixer bottleneck (first groups, four tokens each) and the weights of the block's output for each stream (the other
+ * groups: one row of the matrix `down`, one block of 128 inputs per lane, for a tile of T tokens) */
+static constexpr int MP = 4;                     /* parts of the products with HD inputs */
+template <int F, int T> KERNEL(64) void k_mix_mid(const float *lo, size_t ps, int N, const uint16_t *sign, uint32_t *B, const uint8_t *down, const uint32_t *A, float *inject) {
+    const int M = (N + 3) / 4;
+    if ((int)blockIdx.x >= M) {
+        const int u = blockIdx.x - M, tile = u / HC, s = u % HC, lane = threadIdx.x; Sums<T> r; r.zero();
+        row_part<F, T>(r, down + (size_t)(LR + s) * row_bytes(F, HD), lane, 1, (const SCALAR_MEM uint32_t *)(uintptr_t)(A + ((size_t)tile * (HD / 32) + lane * 4) * chunk_words(T)), nullptr);
+        for (int t = 0; t < T; t++) { const float v = wsum(r.acc[t]); if (lane == 0 && tile * T + t < N) inject[(tile * T + t) * HC + s] = 2.0f * sigmoid(v * (1.0f / HC)); }
+        return;
+    }
+    const int lane = threadIdx.x & 15, n = min((int)(blockIdx.x * 4 + (threadIdx.x >> 4)), N - 1); float v[16];      /* spare lanes repeat the last token */
+    for (int p = 0; p < MP; p++) { float q[16]; ld16(lo + p * ps + (size_t)n * LR + lane * 16, q); for (int i = 0; i < 16; i++) v[i] = p ? v[i] + q[i] : q[i]; }
     for (int i = 0; i < 16; i++) v[i] = silu(v[i] * (1.0f / HC));
-    flip(v, sign[lane]); had<256>(v, lane);
-    uint32_t *a = column(A, LR, T, m, 0);
-    if (n < N) { put(v, lane, a, T); if (ld > LR && lane < HC) inject[n * HC + lane] = 2.0f * sigmoid(lo[(size_t)n * ld + LR + lane] * (1.0f / HC)); } else put(v, lane, a, T);      /* the spare lanes repeat the last token */
+    if (sign) { flip(v, sign[lane]); had<256>(v, lane); }
+    put(v, lane, column(B, LR, T, n, 0), T);
 }
 /* mean of the gated streams; the result as input of matrices folded with an N-point transform (0 = none) */
 template <int N> KERNEL(128) void k_mix_out(const float *y, const float *gate, float *mixed, const uint16_t *sign, uint32_t *A, int T) {
@@ -288,27 +302,38 @@ template <int N> KERNEL(128) void k_mix_out(const float *y, const float *gate, f
     put(v, lane, column(A, E, T, n, id / 64 * 1024), T);
 }
 
-/* expert choice: the NU largest of 256 scores, their softmax weights relative to each other, and the gate of the shared expert */
-template <class W> KERNEL(1024) void k_router(const float *x, const W *w, const float *shared, int *ids, float *jw) {
-    const int n = blockIdx.x, id = threadIdx.x, lane = id & 63, wv = id >> 6; __shared__ float score[NX], top[NU];
-    float v[32]; const float *p = x + (size_t)n * E + lane * 32; for (int i = 0; i < 32; i++) v[i] = p[i];
-    for (int e = 0; e < 16; e++) {
-        const W *q = w + (size_t)(wv * 16 + e) * E + lane * 32; float s = 0;
+/* Expert choice: the NU largest of 256 scores, their softmax weights relative to each other, and the gate of the shared
+ * expert. Eight groups per token compute 32 scores each; the one that finishes last sorts them. */
+template <class W> KERNEL(256) void k_router(const float *x, const W *w, const float *shared, int *ids, float *jw, float *scores, int *done) {
+    const int g = blockIdx.x, n = blockIdx.y, id = threadIdx.x, lane = id & 63, wv = id >> 6; __shared__ float score[NX], top[NU]; __shared__ int before;
+    float v[32], s[8]; const float *p = x + (size_t)n * E + lane * 32; for (int i = 0; i < 32; i += 4) { const f4 q = *(const f4u *)(p + i); v[i] = q.x; v[i + 1] = q.y; v[i + 2] = q.z; v[i + 3] = q.w; }
+    typedef W w8 __attribute__((ext_vector_type(8), aligned(sizeof(W))));
 #pragma unroll
-        for (int i = 0; i < 32; i++) s = __builtin_fmaf((float)q[i], v[i], s);
-        s = wsum(s); if (lane == 0) score[wv * 16 + e] = s;
+    for (int e = 0; e < 8; e++) {
+        const W *q = w + (size_t)(g * 32 + wv * 8 + e) * E + lane * 32; s[e] = 0;
+#pragma unroll
+        for (int i = 0; i < 32; i += 8) { const w8 r = *(const w8 *)(q + i);
+#pragma unroll
+            for (int j = 0; j < 8; j++) s[e] = __builtin_fmaf((float)r[j], v[i + j], s[e]); }
     }
-    if (wv == 0) { float s = 0; for (int i = 0; i < 32; i++) s = __builtin_fmaf(shared[lane * 32 + i], v[i], s); s = wsum(s); if (lane == 0) { ids[n * NJ + NU] = NX; jw[n * NJ + NU] = sigmoid(s); } }
-    __syncthreads();
-    int rank = NU;
-    if (id < NX) { const float me = score[id]; rank = 0; for (int i = 0; i < NX; i++) rank += score[i] > me || (score[i] == me && i < id); if (rank < NU) { top[rank] = me; ids[n * NJ + rank] = id; } }
+#pragma unroll
+    for (int e = 0; e < 8; e++) { s[e] = wsum(s[e]); if (lane == 0) scores[n * NX + g * 32 + wv * 8 + e] = s[e]; }
+    if (g == 0 && wv == 0) { float r = 0; for (int i = 0; i < 32; i++) r = __builtin_fmaf(shared[lane * 32 + i], v[i], r); r = wsum(r); if (lane == 0) { ids[n * NJ + NU] = NX; jw[n * NJ + NU] = sigmoid(r); } }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE); __syncthreads();
+    if (id == 0) before = __scoped_atomic_fetch_add(&done[n], 1, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+    __syncthreads(); if (before != 7) return;
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE); if (id == 0) done[n] = 0;
+    const float me = scores[n * NX + id]; score[id] = me; __syncthreads(); int rank = 0;
+    for (int i = 0; i < NX; i += 4) { const f4 q = *(const f4 *)(score + i); for (int j = 0; j < 4; j++) rank += q[j] > me || (q[j] == me && i + j < id); }
+    if (rank < NU) { top[rank] = me; ids[n * NJ + rank] = id; }
     __syncthreads();
     if (id < NU) { float sum = 0; for (int i = 0; i < NU; i++) sum += expf(top[i] - top[0]); jw[n * NJ + id] = expf(top[id] - top[0]) / sum; }
 }
 KERNEL(64) void k_expert_act(const float *y, const uint16_t *sign, uint32_t *B, int jobs) {      /* two jobs per wave */
     const int lane = threadIdx.x & 31, job = min((int)(blockIdx.x * 2 + (threadIdx.x >> 5)), jobs - 1); const float *p = y + (size_t)job * 2 * FF + lane * 16; float v[16], u[16]; ld16(p, v); ld16(p + FF, u);
     for (int i = 0; i < 16; i++) v[i] = silu(v[i]) * u[i];
-    flip(v, sign[lane]); had<512>(v, lane); put(v, lane, B + (size_t)job * (FF / 32) * chunk_words(1), 1);
+    if (sign) { flip(v, sign[lane]); had<512>(v, lane); }
+    put(v, lane, B + (size_t)job * (FF / 32) * chunk_words(1), 1);
 }
 
 /* decay and write gates of the delta net; ba = 32 beta rows, 32 alpha rows */
@@ -327,7 +352,116 @@ KERNEL(64) void k_gdn_out4(const float *o, const float *z, const float *w, float
 KERNEL(64) void k_attn_out4(const float *o, const float *qg, const uint16_t *sign, uint32_t *A, int T) {
     const int b = blockIdx.x, n = blockIdx.y, lane = threadIdx.x, i0 = b * 1024 + lane * 16; float v[16], g[16]; ld16(o + (size_t)n * H * D + i0, v); ld16(qg + (size_t)n * 2 * H * D + (i0 / D) * 2 * D + D + i0 % D, g);
     for (int i = 0; i < 16; i++) v[i] *= sigmoid(g[i]);
-    flip(v, sign[b * 64 + lane]); had<1024>(v, lane); put(v, lane, column(A, H * D, T, n, b * 1024), T);
+    if (sign) { flip(v, sign[b * 64 + lane]); had<1024>(v, lane); }
+    put(v, lane, column(A, H * D, T, n, b * 1024), T);
+}
+
+/* Block selection. Every IB tokens of the cache form a block with one key: the mean of their raw keys, normed and turned
+ * to the position of its first token. A token attends to the ITOP blocks that score best, and to the unfinished block. */
+KERNEL(64) void k_index(const float *kin, const float *qin, const float *kn, const float *qn, float eps, const float *rot, half *raw, half *pool, float *iq, int pos) {
+    const int n = blockIdx.y, u = blockIdx.x, lane = threadIdx.x & 31, d0 = lane * 4, p = pos + n; if (threadIdx.x > 31) return;      /* rot = row of token 0, with IB - 1 rows before it */
+    f4 x; int at = n;
+    if (u == 0) {
+        x = *(const f4u *)(kin + (size_t)n * ID + d0); half *r = raw + (size_t)p * ID + d0; for (int i = 0; i < 4; i++) r[i] = (half)x[i];
+        if ((p + 1) % IB) return;
+        for (int j = 1; j < IB; j++) { const int o = p - j; if (o >= pos) x += *(const f4u *)(kin + (size_t)(o - pos) * ID + d0); else { const half *h = raw + (size_t)o * ID + d0; x += f4{ (float)h[0], (float)h[1], (float)h[2], (float)h[3] }; } }
+        x *= 1.0f / IB; at = n - (IB - 1);
+    } else x = *(const f4u *)(qin + ((size_t)n * IH + u - 1) * ID + d0);
+    float s = x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; s += xl<1>(s); s += xl<2>(s); s += xl<4>(s); s += xl<8>(s); s += xl<16>(s);
+    x = x * *(const f4u *)((u ? qn : kn) + d0) * (1.0f / sqrtf(s / ID + eps));
+    f4 y; for (int i = 0; i < 4; i++) y[i] = xl<RD2 / 4>(x[i]);
+    if (lane < 2 * RD2 / 4) { const float *r = rot + ((ptrdiff_t)at * RD2 + (d0 & (RD2 - 1))) * 2; for (int i = 0; i < 4; i++) x[i] = lane < RD2 / 4 ? x[i] * r[2 * i] - y[i] * r[2 * i + 1] : y[i] * r[2 * i + 1] + x[i] * r[2 * i]; }
+    if (u) *(f4u *)(iq + ((size_t)n * IH + u - 1) * ID + d0) = x; else { half *o = pool + (size_t)(p / IB) * ID + d0; for (int i = 0; i < 4; i++) o[i] = (half)x[i]; }
+}
+KERNEL(64) void k_index_score(const float *iq, const half *pool, float *score, int pos, int stride) {
+    const int n = blockIdx.y, b = blockIdx.x * 64 + threadIdx.x, blocks = (pos + n + 1) / IB; if ((int)blockIdx.x * 64 >= blocks) return;
+    const SCALAR_MEM u16x *q = (const SCALAR_MEM u16x *)(uintptr_t)(iq + (size_t)n * IH * ID); const u4u *p = (const u4u *)(pool + (size_t)min(b, blocks - 1) * ID); float s[IH] = {};
+    for (int i = 0; i < ID / 16; i++) {
+        const u4 x = p[2 * i], y = p[2 * i + 1]; float v[16];
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const h2 a = as<h2>((uint32_t)x[j]), c = as<h2>((uint32_t)y[j]); v[2 * j] = a.x; v[2 * j + 1] = a.y; v[8 + 2 * j] = c.x; v[9 + 2 * j] = c.y; }
+#pragma unroll
+        for (int h = 0; h < IH; h++) { const u16x l = q[h * (ID / 16) + i];
+#pragma unroll
+            for (int j = 0; j < 16; j++) s[h] = __builtin_fmaf(as<float>((uint32_t)l[j]), v[j], s[h]); }
+    }
+    float t = 0; for (int h = 0; h < IH; h++) t += fmaxf(s[h], 0.0f);
+    if (b < blocks) score[(size_t)n * stride + b] = t * 0.08838834764831845f;
+}
+/* the ITOP best blocks of one token in rising order: finds the ITOP-th largest score 8 bits at a time (scores are >= 0,
+ * so they sort like integers); among equal ones the earliest are taken */
+KERNEL(256) void k_index_pick(const uint32_t *score, int *list, int pos, int stride) {
+    const int n = blockIdx.x, id = threadIdx.x, P = (pos + n + 1) / IB; const uint32_t *s = score + (size_t)n * stride; int *out = list + (size_t)n * ITOP;
+    if (P <= ITOP) { for (int i = id; i < P; i += 256) out[i] = i; return; }
+    __shared__ uint32_t hist[256]; __shared__ int gt[256], eq[256]; __shared__ uint32_t edge; __shared__ int left; uint32_t top = 0; int need = ITOP;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        hist[id] = 0; __syncthreads();
+        for (int i = id; i < P; i += 256) { const uint32_t v = s[i]; if (sh == 24 || v >> (sh + 8) == top >> (sh + 8)) __hip_atomic_fetch_add(&hist[(v >> sh) & 255u], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); }
+        __syncthreads();
+        if (id == 0) { int k = need, b = 255; while (b > 0 && (int)hist[b] < k) k -= hist[b--]; edge = top | (uint32_t)b << sh; left = k; }
+        __syncthreads(); top = edge; need = left; __syncthreads();
+    }
+    const int c = (P + 255) / 256, a = id * c, z = min(a + c, P); int g = 0, q = 0; for (int i = a; i < z; i++) { g += s[i] > top; q += s[i] == top; }
+    gt[id] = g; eq[id] = q; __syncthreads(); int go = 0, qo = 0; for (int i = 0; i < id; i++) { go += gt[i]; qo += eq[i]; }
+    int at = go + min(qo, need); for (int i = a; i < z; i++) { if (s[i] > top) out[at++] = i; else if (s[i] == top && qo++ < need) out[at++] = i; }
+}
+/* k_attn for one token over the chosen blocks and the unfinished one */
+KERNEL(256) void k_attn_sel(const uint32_t *qs, const half *kc, const half *vc, const int *list, float *o, int pos, int tiles) {
+    constexpr int NC = QH; const int kh = blockIdx.x, n = blockIdx.y, id = threadIdx.x, lane = id & 63, wv = id >> 6, P = (pos + n + 1) / IB, B = min(P, ITOP) * IB, M = B + (pos + n + 1) % IB; const int *ls = list + (size_t)n * ITOP;
+    auto place = [&](int j) { return j < B ? ls[j / IB] * IB + j % IB : P * IB + j - B; };
+    __shared__ float sc[SEG][NC], wm[4][NC]; __shared__ uint32_t wt[SEG / 2][NC];
+    const SCALAR_MEM uint32_t *q = (const SCALAR_MEM uint32_t *)(uintptr_t)(qs + (size_t)(kh * tiles + n / 2) * (D / 2) * 16 + (n & 1) * QH); typedef uint32_t u8x __attribute__((ext_vector_type(8), aligned(4)));
+    float acc[NC], sum[NC], top[NC]; for (int c = 0; c < NC; c++) acc[c] = 0, sum[c] = 0, top[c] = -1e30f;
+    for (int seg = 0; seg < M; seg += SEG) {
+        float mx[NC]; for (int c = 0; c < NC; c++) mx[c] = -1e30f;
+        for (int part = 0; part < 2; part++) {
+            const int j0 = seg + (part * 4 + wv) * 64, j = j0 + lane; float s[NC]; for (int c = 0; c < NC; c++) s[c] = 0;
+            if (j0 < M) {
+                const uint32_t *kp = (const uint32_t *)(kc + ((size_t)place(min(j, M - 1)) * HKV + kh) * D);
+                for (int i = 0; i < D / 2; i += 4) {
+                    const u4 k4 = *(const u4u *)(kp + i);
+#pragma unroll
+                    for (int w = 0; w < 4; w++) { const u8x l = *(const SCALAR_MEM u8x *)(q + (i + w) * 16);
+#pragma unroll
+                        for (int c = 0; c < NC; c++) s[c] = __builtin_amdgcn_fdot2(as<h2>((uint32_t)k4[w]), as<h2>((uint32_t)l[c]), s[c], false); }
+                }
+            }
+            for (int c = 0; c < NC; c++) { s[c] = j < M ? s[c] * 0.0625f : -1e30f; mx[c] = fmaxf(mx[c], s[c]); sc[(part * 4 + wv) * 64 + lane][c] = s[c]; }
+        }
+        for (int c = 0; c < NC; c++) { mx[c] = wmax(mx[c]); if (lane == 0) wm[wv][c] = mx[c]; }
+        __syncthreads();
+        for (int c = 0; c < NC; c++) {
+            const float m = fmaxf(top[c], fmaxf(fmaxf(wm[0][c], wm[1][c]), fmaxf(wm[2][c], wm[3][c]))), r = expf(top[c] - m);
+            acc[c] *= r; sum[c] *= r; top[c] = m;
+            const h2 a = { (half)expf(sc[id * 2][c] - m), (half)expf(sc[id * 2 + 1][c] - m) }; wt[id][c] = as<uint32_t>(a); mx[c] = wsum((float)a.x + (float)a.y);
+        }
+        __syncthreads();
+        for (int c = 0; c < NC; c++) if (lane == 0) wm[wv][c] = mx[c];
+        __syncthreads();
+        for (int c = 0; c < NC; c++) sum[c] += wm[0][c] + wm[1][c] + wm[2][c] + wm[3][c];
+        const int np = min(SEG, M - seg); const half *vp = vc + (size_t)kh * D + id;
+        for (int i = 0; i < np; i += 2) {
+            const h2 v = { vp[(size_t)place(seg + i) * HKV * D], i + 1 < np ? vp[(size_t)place(seg + i + 1) * HKV * D] : (half)0 };
+#pragma unroll
+            for (int c = 0; c < NC; c++) acc[c] = __builtin_amdgcn_fdot2(v, as<h2>(wt[i / 2][c]), acc[c], false);
+        }
+        __syncthreads();
+    }
+    for (int c = 0; c < NC; c++) o[((size_t)n * H + kh * QH + c) * D + id] = acc[c] / sum[c];
+}
+
+/* input of the draft layer: for each stream one column [normed embedding | normed hidden state], HC columns per token */
+KERNEL(128) void k_draft_in(const float *emb, const float *hid, const float *we, const float *wh, float eps, uint32_t *A, int T) {
+    const int u = blockIdx.x, n = blockIdx.y, id = threadIdx.x, i0 = id * 16; __shared__ float part[2]; float v[16], g[16];
+    ld16(u == HC ? emb + (size_t)n * HD + i0 : hid + ((size_t)n * HC + u) * E + i0, v); ld16(u == HC ? we + i0 : wh + u * E + i0, g);
+    float t = 0; for (int i = 0; i < 16; i++) t = __builtin_fmaf(v[i], v[i], t);
+    const float k = 1.0f / sqrtf(group_sum(t, part) / E + eps); for (int i = 0; i < 16; i++) v[i] = v[i] * k * g[i];
+    if (u == HC) for (int s = 0; s < HC; s++) put(v, id & 63, column(A, 2 * E, T, n * HC + s, id / 64 * 1024), T); else put(v, id & 63, column(A, 2 * E, T, n * HC + u, E + id / 64 * 1024), T);
+}
+/* scores in vocabulary order */
+KERNEL(256) void k_scores(const float *hi, const float *lo, const int *row, float *out, int nh, int nl) {
+    const int v = blockIdx.x * 256 + threadIdx.x, n = blockIdx.y; if (v >= nh + nl) return;
+    const int r = row[v]; out[(size_t)n * (nh + nl) + v] = r < nh ? hi[(size_t)n * nh + r] : lo[(size_t)n * nl + r - nh];
 }
 
 /* n-gram memory: input rows from the table; then key and value of each stream, gate, and the normed value for the convolution */
@@ -363,8 +497,10 @@ struct q4_engine {
     bool keep = false, frozen = false; std::map<const void *, const void *> kept;                               /* benchmarks: copies stay; frozen = every expert in use is there already */
     uint16_t *sg256 = nullptr, *sg512 = nullptr, *sg2048 = nullptr, *sg4096 = nullptr; float *grid = nullptr; Expert *ex = nullptr;
     int *tok = nullptr; float *rot = nullptr, *emb = nullptr, *logits = nullptr;     /* host visible */
+    float *scores = nullptr, *yh = nullptr, *yl = nullptr, *iq = nullptr, *kin = nullptr, *qin = nullptr, *hid = nullptr, *dlog = nullptr, *mrot = nullptr; int *done = nullptr, *list = nullptr, *mtok = nullptr; std::vector<int32_t> token_at;      /* token_at = token of each output row */
     float *x = nullptr, *y = nullptr, *lo = nullptr, *gate = nullptr, *mixed = nullptr, *inject = nullptr, *res = nullptr, *jres = nullptr, *jin = nullptr, *jw = nullptr, *raw = nullptr, *rows = nullptr, *z = nullptr, *o = nullptr, *ba = nullptr, *kq = nullptr;
     int *ids = nullptr; uint32_t *A = nullptr, *B = nullptr, *qs = nullptr; std::vector<void *> dmem, hmem;
+    int pick = 0;                  /* tests: 1 = block selection for short texts too, -1 = never */
     bool prof = false; double t_last = 0, t_fwd = 0; struct P { const char *k; double t; long n; }; std::vector<P> ps;
     void (*trace)(void *, const char *, int, const float *, int, int, int) = nullptr; void *trace_arg = nullptr;
     void (*force)(void *, int, float *, int) = nullptr;      /* tests: replaces the streams before layer l */
@@ -383,12 +519,14 @@ struct q4_engine {
     static const uint8_t *place(Area &a, const void *p, size_t bytes) { uint8_t *d = a.p + a.at; void *g = nullptr; memcpy(d, p, bytes); a.at += (bytes + 255) & ~(size_t)255; return hipHostGetDevicePointer(&g, d, 0) == hipSuccess ? (const uint8_t *)g : nullptr; }
     const uint8_t *keep_fixed(const void *p, size_t bytes) {
         for (Area &a : fixed) if (a.cap - a.at >= bytes + 256) return place(a, p, bytes);
-        if (!grow(fixed, bytes + 256)) { fprintf(stderr, "AMD backend: not enough free memory for the weights\n"); exit(1); }
+        bool ok = grow(fixed, bytes + 256); while (!ok && shed()) { full = true; ok = grow(fixed, bytes + 256); }      /* idle experts make room */
+        if (!ok) { fprintf(stderr, "AMD backend: not enough free memory for the weights\n"); exit(1); }
         return place(fixed.back(), p, bytes);
     }
     /* An expert's three matrices lie together. An expert that finds no room takes the place of the one of the same size
      * that was not used for the longest time; this happens after wait(), so only the experts of this call are in use. */
-    std::vector<uint32_t> used; uint32_t clock = 0;
+    std::vector<uint32_t> used; uint32_t clock = 0; int here = 0;      /* here = experts in memory */
+    int layers() const { return m.n_layer + (m.mtp ? 1 : 0); }
     size_t expert_bytes(int l, int x, int k) const { const q4_layer &L = m.layer[l]; const q4_mat &w = k == 0 ? L.gate[x] : k == 1 ? L.up[x] : L.down[x]; return ((size_t)w.out * row_bytes(w.type, w.in) + 255) & ~(size_t)255; }
     size_t expert_bytes(int l, int x) const { return expert_bytes(l, x, 0) + expert_bytes(l, x, 1) + expert_bytes(l, x, 2); }
     const uint8_t *room(size_t bytes) {
@@ -403,29 +541,44 @@ struct q4_engine {
         for (int k = 0; k < 3; k++) { memcpy((void *)to, w[k]->w, (size_t)w[k]->out * row_bytes(w[k]->type, w[k]->in)); ex[i].w[k] = (const uint8_t *)g; ex[i].type[k] = w[k]->type; const size_t n = expert_bytes(l, x, k); to += n; g = (uint8_t *)g + n; }
         have[i] = 1;
     }
+    /* gives up the area of experts that has been idle for the longest time */
+    bool shed() {
+        int best = -1; uint32_t when = clock;
+        for (int a = 0; a < (int)moving.size(); a++) { uint32_t last = 0; for (size_t i = 0; i < have.size(); i++) if (have[i] && host[i] >= moving[a].p && host[i] < moving[a].p + moving[a].cap) last = std::max(last, used[i]); if (last < when) { when = last; best = a; } }
+        if (best < 0) return false;
+        wait(); const Area a = moving[best]; for (size_t i = 0; i < have.size(); i++) if (have[i] && host[i] >= a.p && host[i] < a.p + a.cap) { have[i] = 0; here--; dropped++; }
+        (void)hipHostUnregister(a.p); free(a.p); moving.erase(moving.begin() + best); return true;
+    }
+    /* makes room for bytes of other data */
+    void reserve(size_t bytes) { while (keep && available() < bytes + ((size_t)2100 << 20) && shed()) full = true; }
     void experts(int l, const int *ids, int count) {     /* makes the experts of layer l named in ids available */
         clock++; for (int j = 0; j < count; j++) used[l * (NX + 1) + ids[j]] = clock;
+        if (here == (int)have.size()) return;
+        for (int j = 0; j < count; j++) if (!have[l * (NX + 1) + ids[j]]) { const q4_mat *w[3] = { &m.layer[l].gate[ids[j]], &m.layer[l].up[ids[j]], &m.layer[l].down[ids[j]] }; for (const q4_mat *x : w) { const uintptr_t a = (uintptr_t)x->w & ~(uintptr_t)4095; (void)madvise((void *)a, (uintptr_t)x->w + (size_t)x->out * row_bytes(x->type, x->in) - a, MADV_WILLNEED); } }      /* starts all reads at once */
         for (int j = 0; j < count; j++) {
             const int i = l * (NX + 1) + ids[j]; if (have[i]) continue;
             const size_t n = expert_bytes(l, ids[j]); const uint8_t *p = room(n);
             if (!p) {
                 int old = -1; for (int v = 0; v < (int)have.size(); v++) if (have[v] && used[v] != clock && (old < 0 || used[v] < used[old]) && expert_bytes(v / (NX + 1), v % (NX + 1)) == n) old = v;
-                if (old < 0) { fprintf(stderr, "AMD backend: not enough free memory for the experts of one layer\n"); exit(1); }
-                have[old] = 0; p = host[old]; dropped++;
+                if (old >= 0) { have[old] = 0; here--; p = host[old]; dropped++; }
+                else { if (shed()) full = false; p = room(n); }
+                if (!p) { fprintf(stderr, "AMD backend: not enough free memory for the experts of one layer\n"); exit(1); }
             }
-            fill(l, ids[j], p); loaded++;
+            fill(l, ids[j], p); here++; loaded++;
         }
     }
     /* loads all experts, or as many as fit, and the other weights; returns the share of the experts */
     double preload() {
-        for (int l = 0; l < m.n_layer; l++) { const q4_layer &L = m.layer[l]; for (const q4_mat *w : { &L.mix[0].down_inject, &L.mix[0].up, &L.mix[1].down_inject, &L.mix[1].up, &L.qkvz, &L.beta_alpha, &L.out, &L.q, &L.k, &L.v, &L.o }) if (w->w) (void)at(*w); }
+        for (int l = 0; l < layers(); l++) { const q4_layer &L = m.layer[l]; for (const q4_mat *w : { &L.idx_q, &L.idx_k, &L.mix[0].down_inject, &L.mix[0].up, &L.mix[1].down_inject, &L.mix[1].up, &L.qkvz, &L.beta_alpha, &L.out, &L.q, &L.k, &L.v, &L.o }) if (w->w) (void)at(*w); }
         (void)at(m.embd); (void)at(m.head_hi); (void)at(m.head_lo);
-        struct Job { int l, x; const uint8_t *to; }; std::vector<Job> jobs; const int all = m.n_layer * (NX + 1);
-        for (int x = NX; x >= 0; x--) for (int l = 0; l < m.n_layer; l++) if (!have[l * (NX + 1) + x]) if (const uint8_t *p = room(expert_bytes(l, x))) jobs.push_back({ l, x, p });
+        if (fixed.empty() || fixed.back().cap - fixed.back().at < (size_t)110 << 20) (void)grow(fixed, (size_t)110 << 20);      /* for the norms and routers, copied when first used */
+        reserve((size_t)300 << 20);
+        struct Job { int l, x; const uint8_t *to; }; std::vector<Job> jobs; const int all = (int)have.size();
+        for (int x = NX; x >= 0; x--) for (int l = 0; l < layers(); l++) if (!have[l * (NX + 1) + x]) if (const uint8_t *p = room(expert_bytes(l, x))) jobs.push_back({ l, x, p });
         std::sort(jobs.begin(), jobs.end(), [&](const Job &a, const Job &b) { return m.layer[a.l].gate[a.x].w < m.layer[b.l].gate[b.x].w; });
         std::vector<std::thread> th; std::atomic<size_t> next{ 0 }; for (int t = 0; t < 6; t++) th.emplace_back([&] { for (size_t i; (i = next++) < jobs.size();) fill(jobs[i].l, jobs[i].x, jobs[i].to); });
         for (auto &t : th) t.join();
-        int n = 0; for (uint8_t h : have) n += h; return (double)n / all;
+        here = 0; for (uint8_t h : have) here += h; return (double)here / all;
     }
 
     /* device address of a weight; without pin or keep the copy is good until the next release() */
@@ -451,25 +604,30 @@ struct q4_engine {
     }
     void see(const char *k, int l, const float *p, int n, int cols, int stride) { if (trace) { wait(); trace(trace_arg, k, l, p, n, cols, stride); } }
 };
+static constexpr int MROWS = 32;
 struct q4_state {
     q4_engine *e; int ctx = 0, cap = 0, pos = 0, h = KC - 1, pend = 0, ph = PH;      /* h, pend: see amd_state; ph = next row of the n-gram history */
     float *M[Q4_MAX_LAYERS]{}, *raw[Q4_MAX_LAYERS]{}, *rows[Q4_MAX_LAYERS]{}, *ple = nullptr; half *k[Q4_MAX_LAYERS]{}, *v[Q4_MAX_LAYERS]{}; std::vector<int32_t> toks;
+    half *ik[Q4_MAX_LAYERS]{}, *ip[Q4_MAX_LAYERS]{}; float *score = nullptr;         /* block selection: raw key of each token, key of each block */
+    /* draft layer: row i of its cache holds token i+1 with the streams of token i. mpos rows are valid; mh = streams
+     * from position mbase on */
+    float *mh = nullptr; int mbase = 0, mpos = 0, mnext = -1; bool draft = false;
 };
 #define RUN(e, name, gx, gy, wg, ...) do { name<<<dim3(gx, gy), dim3(wg), 0, (e)->q>>>(__VA_ARGS__); (e)->tick(#name); } while (0)
 
-/* product of up to three matrices of one format with the quantized input A; the wave count per group follows the row length */
-template <int F, int C> static void product_t(q4_engine *e, int n, const Rows &m, int K, const uint32_t *A) {
-    const int T = tile_size(n); const dim3 g((n + T - 1) / T, m.end[2]);
-    switch (T) { case 1: k_mat<F, 1, C><<<g, dim3(C * 64), 0, e->q>>>(m, K, A, nullptr); break; case 2: k_mat<F, 2, C><<<g, dim3(C * 64), 0, e->q>>>(m, K, A, nullptr); break;
-    case 4: k_mat<F, 4, C><<<g, dim3(C * 64), 0, e->q>>>(m, K, A, nullptr); break; default: k_mat<F, 8, C><<<g, dim3(C * 64), 0, e->q>>>(m, K, A, nullptr); }
+/* product of up to MAXM matrices of one format with the quantized input A; the wave count per group follows the row
+ * length. Rows of HD inputs are split into MP parts: the result is the sum of the MP arrays y, y + ps, ... */
+template <int F, int C> static void product_t(q4_engine *e, int n, const Rows &m, int K, const uint32_t *A, size_t ps) {
+    const int T = tile_size(n), parts = K == HD ? MP : 1; const dim3 g((n + T - 1) / T * parts, m.end[MAXM - 1]), wg(C * 64);
+    switch (T) { case 1: k_mat<F, 1, C><<<g, wg, 0, e->q>>>(m, K, A, parts, ps); break; case 2: k_mat<F, 2, C><<<g, wg, 0, e->q>>>(m, K, A, parts, ps); break; case 3: k_mat<F, 3, C><<<g, wg, 0, e->q>>>(m, K, A, parts, ps); break;
+    case 4: k_mat<F, 4, C><<<g, wg, 0, e->q>>>(m, K, A, parts, ps); break; default: k_mat<F, 8, C><<<g, wg, 0, e->q>>>(m, K, A, parts, ps); }
 }
 struct Part { const uint8_t *w; int rows; float *y; int ld; };
-static void product(q4_engine *e, const char *what, int type, int K, int n, const uint32_t *A, std::initializer_list<Part> ps) {
-    Rows m{}; int end = 0, i = 0; for (const Part &p : ps) { m.w[i] = p.w; m.y[i] = p.y; m.ld[i] = p.ld; m.rows[i] = p.rows; m.end[i++] = end += (p.rows + 63) / 64; }
-    for (; i < 3; i++) m.end[i] = end;
-    if (type == Q4_U81_1) product_t<Q4_U81_1, 4>(e, n, m, K, A);
-    else if (type == Q4_Q8_0) { if (K == LR) product_t<Q4_Q8_0, 1>(e, n, m, K, A); else if (K == E) product_t<Q4_Q8_0, 4>(e, n, m, K, A); else if (K == DI) product_t<Q4_Q8_0, 8>(e, n, m, K, A); else product_t<Q4_Q8_0, 16>(e, n, m, K, A); }
-    else { if (K == LR) product_t<Q4_U27_1, 1>(e, n, m, K, A); else if (K == E) product_t<Q4_U27_1, 4>(e, n, m, K, A); else if (K == DI) product_t<Q4_U27_1, 8>(e, n, m, K, A); else product_t<Q4_U27_1, 16>(e, n, m, K, A); }
+static void product(q4_engine *e, const char *what, int type, int K, int n, const uint32_t *A, std::initializer_list<Part> ps, size_t part = 0) {
+    Rows m{}; int end = 0, i = 0; for (const Part &p : ps) if (p.w) { m.w[i] = p.w; m.y[i] = p.y; m.ld[i] = p.ld; m.rows[i] = p.rows; m.end[i++] = end += (p.rows + 63) / 64; }
+    for (; i < MAXM; i++) m.end[i] = end;
+    auto run = [&]<int F> { if (K == LR) product_t<F, 1>(e, n, m, K, A, 0); else if (K == DI) product_t<F, 8>(e, n, m, K, A, 0); else product_t<F, 4>(e, n, m, K, A, part); };
+    if (type == Q4_U81_1) product_t<Q4_U81_1, 4>(e, n, m, K, A, 0); else if (type == Q4_Q8_0) run.operator()<Q4_Q8_0>(); else run.operator()<Q4_U27_1>();
     e->tick(what);
 }
 
@@ -483,17 +641,18 @@ q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t 
         if (hipHostRegister((void *)m->map, m->map_len, hipExtHostRegisterCoarseGrained) != hipSuccess) return fail(e, "cannot map the model file for the GPU");
         e->registered = true; if (hipHostGetDevicePointer(&d, (void *)m->map, 0) != hipSuccess) return fail(e, "no device address for the model file");
         e->dev = (const uint8_t *)d;
-    } else { e->keep = pin < 0; for (size_t c = (size_t)m->n_layer * (NX + 1); e->have.empty();) { e->have.assign(c, 0); e->used.assign(c, 0); e->host.assign(c, nullptr); } e->stage_cap = (size_t)512 << 20; if (!e->keep && !e->halloc(e->stage, e->stage_cap)) return fail(e, "out of memory"); }
+    } else { e->keep = pin < 0; for (size_t c = (size_t)e->layers() * (NX + 1); e->have.empty();) { e->have.assign(c, 0); e->used.assign(c, 0); e->host.assign(c, nullptr); } e->stage_cap = (size_t)512 << 20; if (!e->keep && !e->halloc(e->stage, e->stage_cap)) return fail(e, "out of memory"); }
     const size_t N = e->nmax, W = chunk_words(1), V = m->n_vocab;
-    bool ok = e->halloc(e->sg256, 16) && e->halloc(e->sg512, 32) && e->halloc(e->sg2048, 128) && e->halloc(e->sg4096, 256) && e->halloc(e->grid, 256) && e->halloc(e->ex, (size_t)(m->n_layer) * (NX + 1)) && e->halloc(e->tok, N) && e->halloc(e->rot, N * RD2 * 2) && e->halloc(e->emb, N * E)
-        && e->halloc(e->logits, PEND * (V + 128)) && e->dalloc(e->x, N * HD) && e->dalloc(e->y, N * HD) && e->dalloc(e->lo, N * (LR + HC)) && e->dalloc(e->gate, N * HD) && e->dalloc(e->mixed, N * E) && e->dalloc(e->inject, N * HC) && e->dalloc(e->res, N * E)
+    bool ok = e->halloc(e->sg256, 16) && e->halloc(e->sg512, 32) && e->halloc(e->sg2048, 128) && e->halloc(e->sg4096, 256) && e->halloc(e->grid, 256) && e->halloc(e->ex, (size_t)e->layers() * (NX + 1)) && e->halloc(e->tok, N) && e->halloc(e->rot, (N + IB) * RD2 * 2) && e->halloc(e->mrot, (N + IB) * RD2 * 2) && e->halloc(e->mtok, N) && e->dalloc(e->hid, (N + 1) * HD) && e->halloc(e->dlog, V + 256) && e->dalloc(e->yh, PEND * (size_t)(m->head_hi.out + 64)) && e->dalloc(e->yl, PEND * (size_t)(m->head_lo.out + 64)) && e->dalloc(e->scores, N * NX) && e->dalloc(e->done, N) && e->dalloc(e->list, N * ITOP) && e->dalloc(e->iq, N * IH * ID) && e->dalloc(e->kin, N * ID) && e->dalloc(e->qin, N * IH * ID) && e->halloc(e->emb, N * E)
+        && e->halloc(e->logits, PEND * (V + 128)) && e->dalloc(e->x, N * HD) && e->dalloc(e->y, N * HD) && e->dalloc(e->lo, N * LR * MP) && e->dalloc(e->gate, N * HD) && e->dalloc(e->mixed, N * E) && e->dalloc(e->inject, N * HC) && e->dalloc(e->res, N * E)
         && e->dalloc(e->jres, N * NJ * E) && e->dalloc(e->jin, N * NJ * 2 * FF) && e->dalloc(e->jw, N * NJ) && e->dalloc(e->raw, N * CC) && e->dalloc(e->rows, (N + HSPARE) * RS) && e->dalloc(e->z, N * DI) && e->dalloc(e->o, std::max<size_t>(N, 2 * PEND) * DI)
-        && e->dalloc(e->ba, N * 64) && e->dalloc(e->kq, N * 2 * HKV * D) && e->halloc(e->ids, N * NJ) && e->dalloc(e->A, (N + 8) * (HD / 32) * W) && e->dalloc(e->B, (N + 8) * NJ * (FF / 32) * W) && e->dalloc(e->qs, (size_t)HKV * (N + 2) * (D / 2) * 16);
+        && e->dalloc(e->ba, N * 64) && e->dalloc(e->kq, N * 2 * HKV * D) && e->halloc(e->ids, N * NJ) && e->dalloc(e->A, (N + 8) * (2 * HD / 32) * W) && e->dalloc(e->B, (N + 8) * NJ * (FF / 32) * W) && e->dalloc(e->qs, (size_t)HKV * (N + 2) * (D / 2) * 16);
     if (!ok) return fail(e, "out of memory");
+    (void)hipMemset(e->done, 0, N * 4); e->token_at.resize(V); for (size_t v = 0; v < V; v++) e->token_at[m->head_row[v]] = (int32_t)v;
     auto bits = [](uint16_t *o, const int8_t *s, int n) { for (int i = 0; i < n; i += 16) { unsigned b = 0; for (int j = 0; j < 16; j++) b |= (unsigned)(s[i + j] < 0) << j; o[i / 16] = (uint16_t)b; } };
     bits(e->sg256, m->sign256, 256); bits(e->sg512, m->sign512, 512); bits(e->sg2048, m->sign2048, 2048); bits(e->sg4096, m->sign4096, 4096);
     for (int k = 0; k < 256; k++) e->grid[k] = t3_grid(k);
-    if (pin > 0) for (int l = 0; l < m->n_layer; l++) for (int x = 0; x <= NX; x++) { const q4_layer &L = m->layer[l]; const q4_mat *w[3] = { &L.gate[x], &L.up[x], &L.down[x] }; for (int i = 0; i < 3; i++) { e->ex[l * (NX + 1) + x].w[i] = e->at(*w[i]); e->ex[l * (NX + 1) + x].type[i] = w[i]->type; } }
+    if (pin > 0) for (int l = 0; l < e->layers(); l++) for (int x = 0; x <= NX; x++) { const q4_layer &L = m->layer[l]; const q4_mat *w[3] = { &L.gate[x], &L.up[x], &L.down[x] }; for (int i = 0; i < 3; i++) { e->ex[l * (NX + 1) + x].w[i] = e->at(*w[i]); e->ex[l * (NX + 1) + x].type[i] = w[i]->type; } }
     return e;
 }
 double q4_preload(q4_engine *e) { return e->keep ? e->preload() : 1; }
@@ -509,22 +668,22 @@ void q4_close(q4_engine *e) {
 static bool grow_kv(q4_state *s, int need) {
     if (need > s->ctx) return false;
     if (need <= s->cap) return true;
-    int cap = std::max(s->cap, 1024); while (cap < need) cap *= 2;
-    cap = std::min(cap, s->ctx); const size_t row = (size_t)HKV * D * sizeof(half);
-    for (int l = 0; l < s->e->m.n_layer; l++) if (s->e->m.layer[l].attn) for (half **p : { &s->k[l], &s->v[l] }) {
-        half *n = nullptr; if (hipMalloc(&n, cap * row) != hipSuccess) return false;
-        if (*p) { if (s->pos && hipMemcpy(n, *p, s->pos * row, hipMemcpyDeviceToDevice) != hipSuccess) return false; (void)hipFree(*p); }
-        *p = n;
-    }
+    q4_engine *e = s->e; const int cap = std::min(s->ctx, need <= 1024 ? 1024 : (need + 4095) / 4096 * 4096 + (need % 4096 > 4032 ? 4096 : 0)), blocks = cap / IB + 64; const size_t row = HKV * D; size_t bytes = 0;
+    for (int l = 0; l < e->layers(); l++) if (e->m.layer[l].attn) bytes += (cap * (2 * row + ID) + (size_t)blocks * ID) * sizeof(half);
+    e->wait(); e->reserve(bytes);
+    auto move = [&](auto *&p, size_t to, size_t used) { std::remove_reference_t<decltype(p)> n = nullptr; if (hipMalloc(&n, to * sizeof *p) != hipSuccess) return false; if (p) { if (used && hipMemcpy(n, p, used * sizeof *p, hipMemcpyDeviceToDevice) != hipSuccess) return false; (void)hipFree(p); } p = n; return true; };
+    for (int l = 0; l < e->layers(); l++) if (e->m.layer[l].attn)
+        if (!move(s->k[l], cap * row, s->pos * row) || !move(s->v[l], cap * row, s->pos * row) || !move(s->ik[l], (size_t)cap * ID, (size_t)s->pos * ID) || !move(s->ip[l], (size_t)blocks * ID, (size_t)(s->pos / IB) * ID)) return false;
+    if (!move(s->score, (size_t)e->nmax * blocks, 0)) return false;
     s->cap = cap; return true;
 }
 void q4_state_reset(q4_state *s) {
-    s->pos = 0; s->h = KC - 1; s->pend = 0; s->ph = PH; s->toks.clear(); (void)hipMemsetAsync(s->ple, 0, (size_t)PH * HD * 4, s->e->q);
+    s->pos = 0; s->h = KC - 1; s->pend = 0; s->ph = PH; s->mbase = s->mpos = 0; s->mnext = -1; s->toks.clear(); (void)hipMemsetAsync(s->ple, 0, (size_t)PH * HD * 4, s->e->q);
     for (int l = 0; l < s->e->m.n_layer; l++) if (s->M[l]) { (void)hipMemsetAsync(s->M[l], 0, (size_t)HV * S * S * 4, s->e->q); (void)hipMemsetAsync(s->raw[l], 0, (size_t)(KC - 1) * CC * 4, s->e->q); }
     s->e->wait();
 }
-q4_state *q4_state_new(q4_engine *e, int ctx) {
-    q4_state *s = new q4_state; s->e = e; s->ctx = ctx; bool ok = hipMalloc(&s->ple, (size_t)(PH + HROWS + e->nmax) * HD * 4) == hipSuccess;
+q4_state *q4_state_new(q4_engine *e, int ctx, int draft) {
+    q4_state *s = new q4_state; s->e = e; s->ctx = ctx; s->draft = draft && e->m.mtp; bool ok = hipMalloc(&s->ple, (size_t)(PH + 2 * PEND + HROWS + e->nmax) * HD * 4) == hipSuccess && hipMalloc(&s->mh, (size_t)MROWS * HD * 4) == hipSuccess;
     for (int l = 0; l < e->m.n_layer && ok; l++) if (!e->m.layer[l].attn)
         ok = hipMalloc(&s->M[l], (size_t)HV * S * S * 4) == hipSuccess && hipMalloc(&s->raw[l], (size_t)HROWS * CC * 4) == hipSuccess && hipMalloc(&s->rows[l], (size_t)(HROWS + HSPARE) * RS * 4) == hipSuccess;
     if (!ok || !grow_kv(s, std::min(ctx, 1024))) { q4_state_free(s); return nullptr; }
@@ -532,9 +691,14 @@ q4_state *q4_state_new(q4_engine *e, int ctx) {
 }
 void q4_state_free(q4_state *s) {
     if (!s) return;
-    if (s->ple) (void)hipFree(s->ple);
-    for (int l = 0; l < Q4_MAX_LAYERS; l++) for (void *p : { (void *)s->M[l], (void *)s->raw[l], (void *)s->rows[l], (void *)s->k[l], (void *)s->v[l] }) if (p) (void)hipFree(p);
+    s->e->wait(); for (void *p : { (void *)s->ple, (void *)s->mh, (void *)s->score }) if (p) (void)hipFree(p);
+    for (int l = 0; l < Q4_MAX_LAYERS; l++) for (void *p : { (void *)s->M[l], (void *)s->raw[l], (void *)s->rows[l], (void *)s->k[l], (void *)s->v[l], (void *)s->ik[l], (void *)s->ip[l] }) if (p) (void)hipFree(p);
     delete s;
+}
+int q4_undoable(const q4_state *s) { return s->pend; }
+int q4_rollback(q4_state *s, int pos) {
+    const int back = s->pos - pos; if (back < 0 || back > s->pend) return -1;
+    s->pos = pos; s->h -= back; s->pend -= back; s->ph -= back; s->toks.resize(pos); s->mpos = std::min(s->mpos, std::max(0, pos - 1)); return 0;
 }
 int q4_state_pos(const q4_state *s) { return s->pos; }
 
@@ -553,36 +717,89 @@ static bool ngram_rows(const q4_engine *e, const q4_state *s, int p, int n, floa
     return ok;
 }
 
-struct Pending { int mode = 0; const float *res = nullptr; };      /* block output that still has to be added to the streams */
-/* mixer: adds the pending output, leaves the mixed row in mixed (if asked) and as matrix input in A; last = the one before the output matrix */
-template <int HAD> static void mixer(q4_engine *e, const q4_mixer &X, int n, Pending &p, int T, bool last, bool keep) {
-    const float *norm = e->at(X.norm, HD * 4); const uint8_t *down = e->at(X.down_inject), *up = e->at(X.up); const int T0 = tile_size(n), ld = LR + (last ? 0 : HC);
-    if (p.mode == 0) RUN(e, k_mix_in<0>, HC, n, 128, e->x, nullptr, nullptr, nullptr, norm, e->m.eps, e->y, e->A, T0);
-    else if (p.mode == 1) RUN(e, k_mix_in<1>, HC, n, 128, e->x, p.res, e->inject, nullptr, norm, e->m.eps, e->y, e->A, T0);
-    else RUN(e, k_mix_in<2>, HC, n, 128, e->x, p.res, e->inject, e->jw, norm, e->m.eps, e->y, e->A, T0);
-    product(e, "mixer down", X.down_inject.type, HD, n, e->A, { { down, ld, e->lo, ld } });
-    RUN(e, k_mix_mid, (n + 3) / 4, 1, 64, e->lo, ld, n, e->sg256, e->inject, e->B, T0);
-    product(e, "mixer up", X.up.type, LR, n, e->B, { { up, HD, e->gate, HD } });
-    RUN(e, k_mix_out<HAD>, n, 1, 128, e->y, e->gate, keep || e->trace ? e->mixed : nullptr, e->sg2048, e->A, T);
+/* block output that still has to be added to the streams; from(t) = the same for the tokens from t on */
+struct Pending { int mode = 0; const float *res = nullptr, *inject = nullptr, *jw = nullptr; Pending from(int t) const { return mode ? Pending{ mode, res + (size_t)t * (mode == 1 ? 1 : NJ) * E, inject + t * HC, jw + t * NJ } : *this; } };
+/* xo = x + pending output; also the normed streams as matrix input in A, for tiles of T */
+static void add_pending(q4_engine *e, const float *norm, int n, const Pending &p, const float *x, float *xo, int T) {
+    if (p.mode == 0) RUN(e, k_mix_in<0>, HC, n, 128, x, xo, nullptr, nullptr, nullptr, norm, e->m.eps, e->y, e->A, T);
+    else if (p.mode == 1) RUN(e, k_mix_in<1>, HC, n, 128, x, xo, p.res, p.inject, nullptr, norm, e->m.eps, e->y, e->A, T);
+    else RUN(e, k_mix_in<2>, HC, n, 128, x, xo, p.res, p.inject, p.jw, norm, e->m.eps, e->y, e->A, T);
 }
-static void rope(const q4_engine *e, float *r, int pos, int n) {
-    for (int t = 0; t < n; t++) for (int j = 0; j < RD2; j++) { const double a = (pos + t) * pow(e->m.rope_base, -2.0 * j / (2 * RD2)); r[(t * RD2 + j) * 2] = (float)cos(a); r[(t * RD2 + j) * 2 + 1] = (float)sin(a); }
+template <int F, int T> static void mix_mid(q4_engine *e, int n, const uint8_t *down, bool inject, bool fold) {
+    k_mix_mid<F, T><<<dim3((n + 3) / 4 + (inject ? (n + T - 1) / T * HC : 0)), dim3(64), 0, e->q>>>(e->lo, (size_t)((n + 7) / 8 * 8) * LR, n, fold ? e->sg256 : nullptr, e->B, down, e->A, e->inject);
+}
+/* mixer: adds the pending output, leaves the mixed row as matrix input in A for tiles of T, and in mixed if asked;
+ * last = the one before the output matrix, HAD = block size of the transform (0: weights that are not folded) */
+template <int HAD> static void mixer(q4_engine *e, const q4_mixer &X, int n, const Pending &p, const float *x, float *xo, int T, bool last, bool fold, float *mixed) {
+    const float *norm = e->at(X.norm, HD * 4); const uint8_t *down = e->at(X.down_inject), *up = e->at(X.up); const int T0 = tile_size(n);
+    add_pending(e, norm, n, p, x, xo, T0);
+    product(e, "mixer down", X.down_inject.type, HD, n, e->A, { { down, LR, e->lo, LR } }, (size_t)((n + 7) / 8 * 8) * LR);
+    auto mid = [&]<int F> { switch (T0) { case 1: mix_mid<F, 1>(e, n, down, !last, fold); break; case 2: mix_mid<F, 2>(e, n, down, !last, fold); break; case 3: mix_mid<F, 3>(e, n, down, !last, fold); break; case 4: mix_mid<F, 4>(e, n, down, !last, fold); break; default: mix_mid<F, 8>(e, n, down, !last, fold); } };
+    if (X.down_inject.type == Q4_Q8_0) mid.template operator()<Q4_Q8_0>(); else mid.template operator()<Q4_U27_1>();
+    e->tick("k_mix_mid");
+    product(e, "mixer up", X.up.type, LR, n, e->B, { { up, HD, e->gate, HD } });
+    RUN(e, k_mix_out<HAD>, n, 1, 128, e->y, e->gate, mixed, e->sg2048, e->A, T);
+}
+/* rows for positions pos - (IB - 1) .. pos + n - 1; returns the one of pos */
+static const float *rope(const q4_engine *e, float *r, int pos, int n) {
+    for (int t = 0; t < n + IB - 1; t++) for (int j = 0; j < RD2; j++) { const double a = (pos + t - (IB - 1)) * pow(e->m.rope_base, -2.0 * j / (2 * RD2)); r[(t * RD2 + j) * 2] = (float)cos(a); r[(t * RD2 + j) * 2 + 1] = (float)sin(a); }
+    return r + (IB - 1) * RD2 * 2;
+}
+/* softmax attention of layer l: input in A, output in res; fill = only the caches are written */
+static void attention(q4_engine *e, q4_state *s, int l, int n, int pos, const float *rot, bool fold, bool fill) {
+    const q4_layer &L = e->m.layer[l]; const int T = tile_size(n), at = (n + 1) / 2, blocks = (pos + n) / IB; const bool pick = !fill && e->pick >= 0 && (blocks > ITOP || e->pick);      /* up to ITOP blocks: every token is attended to */
+    const Part q = { fill ? nullptr : e->at(L.q), 2 * H * D, e->raw, 2 * H * D }, k = { e->at(L.k), HKV * D, e->kq, HKV * D }, v = { e->at(L.v), HKV * D, e->z, HKV * D }, ik = { e->at(L.idx_k), ID, e->kin, ID }, iq = { pick ? e->at(L.idx_q) : nullptr, IH * ID, e->qin, IH * ID };
+    if (L.idx_k.type == L.q.type && L.idx_q.type == L.q.type) product(e, "attention in", L.q.type, E, n, e->A, { q, k, v, ik, iq });
+    else { product(e, "attention in", L.q.type, E, n, e->A, { q, k, v }); product(e, "attention index", L.idx_k.type, E, n, e->A, { ik }); if (pick) product(e, "attention index", L.idx_q.type, E, n, e->A, { iq }); }
+    RUN(e, k_index, pick ? 1 + IH : 1, n, 64, e->kin, e->qin, e->at(L.idx_knorm, ID * 4), e->at(L.idx_qnorm, ID * 4), e->m.eps, rot, s->ik[l], s->ip[l], e->iq, pos);
+    RUN(e, k_qk, (fill ? 0 : H) + 2 * HKV, n, 64, e->raw, e->kq, e->z, e->at(L.qnorm, D * 4), e->at(L.knorm, D * 4), e->m.eps, rot, s->k[l], s->v[l], e->qs, pos, 2, at, fill ? H : 0);
+    if (fill) return;
+    if (pick) {
+        const int stride = s->cap / IB + 64;
+        RUN(e, k_index_score, (blocks + 63) / 64, n, 64, e->iq, s->ip[l], s->score, pos, stride);
+        RUN(e, k_index_pick, n, 1, 256, (const uint32_t *)s->score, e->list, pos, stride);
+        e->see("indexer_score", l, s->score, n, blocks, stride); e->see("indexer_list", l, (const float *)e->list, n, ITOP, ITOP);
+        RUN(e, k_attn_sel, HKV, n, 256, e->qs, s->k[l], s->v[l], e->list, e->o, pos, at);
+    } else RUN(e, k_attn<2>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, pos, n, at);
+    e->see("attn_pregate", l, e->o, n, H * D, H * D);
+    RUN(e, k_attn_out4, H * D / 1024, n, 64, e->o, e->raw, fold ? e->sg4096 : nullptr, e->B, T);
+    product(e, "attention out", L.o.type, H * D, n, e->B, { { e->at(L.o), E, e->res, E } });
+    e->see("attn_output", l, e->res, n, E, E);
+}
+/* experts of layer l: input in mixed, and in A for one token per tile */
+static Pending experts(q4_engine *e, int l, int n, bool fold) {
+    const q4_layer &L = e->m.layer[l];
+    if (L.router_f16) RUN(e, k_router<half>, 8, n, 256, e->mixed, e->at((const half *)L.router, NX * E * 2), e->at(L.shared_gate, E * 4), e->ids, e->jw, e->scores, e->done);
+    else RUN(e, k_router<float>, 8, n, 256, e->mixed, e->at((const float *)L.router, NX * E * 4), e->at(L.shared_gate, E * 4), e->ids, e->jw, e->scores, e->done);
+    Expert *ex = e->ex + l * (NX + 1);
+    if (e->keep && !e->frozen && e->here < (int)e->have.size()) { e->wait(); e->experts(l, e->ids, n * NJ); }
+    if (!e->pin && !e->keep) {                   /* copy the experts that were chosen */
+        e->wait(); std::vector<bool> have(NX + 1);
+        for (int j = 0; j < n * NJ; j++) if (const int i = e->ids[j]; !have[i]) { have[i] = true; const q4_mat *w[3] = { &L.gate[i], &L.up[i], &L.down[i] }; for (int k = 0; k < 3; k++) { ex[i].w[k] = e->at(*w[k]); ex[i].type[k] = w[k]->type; } }
+    }
+    RUN(e, k_expert_in, n * NJ, 2 * FF / 64, 256, ex, e->ids, e->A, e->jin, e->grid);
+    RUN(e, k_expert_act, (n * NJ + 1) / 2, 1, 64, e->jin, fold ? e->sg512 : nullptr, e->B, n * NJ);
+    RUN(e, k_expert_out, n * NJ, E / 64, 64, ex, e->ids, e->B, e->jres, e->grid);
+    e->release(); return { 2, e->jres, e->inject, e->jw };
+}
+static void embed(q4_engine *e, int *tok, int n, float *x) {
+    const q4_mat &w = e->m.embd;
+    if (e->pin || e->keep) RUN(e, k_embed4, n, 1, 128, tok, e->at(w), x);
+    else {                                       /* only the rows in use */
+        const size_t rb = row_bytes(Q4_U27_1, E); std::vector<uint8_t> r(n * rb); for (int i = 0; i < n; i++) { memcpy(&r[i * rb], (const uint8_t *)w.w + tok[i] * rb, rb); tok[i] = i; }
+        RUN(e, k_embed4, n, 1, 128, tok, e->at(r.data(), r.size()), x); e->wait();
+    }
 }
 /* one pass over at most nmax tokens; leaves the streams in x, and the last experts' output still to be added */
-static Pending pass(q4_engine *e, q4_state *s, int n) {
-    const q4_model &m = e->m; const int T = tile_size(n); const bool small = n <= PEND;
+static Pending pass(q4_engine *e, q4_state *s, int n, const float *rot) {
+    const q4_model &m = e->m; const int T = tile_size(n); const bool small = n <= PEND; float *mixed = e->trace ? e->mixed : nullptr;
     const int h0 = s->h, pend = s->pend; const bool compact = small && h0 + 8 > HROWS, settle = pend && (!small || pend + n > PEND); const int h = compact ? KC - 1 + pend : h0; Pending p;
-    if (s->ph + n > PH + HROWS + e->nmax) { (void)hipMemcpyAsync(s->ple, s->ple + (size_t)(s->ph - PH) * HD, (size_t)PH * HD * 4, hipMemcpyDeviceToDevice, e->q); s->ph = PH; }
-    if (e->pin || e->keep) RUN(e, k_embed4, n, 1, 128, e->tok, e->at(m.embd), e->x);
-    else {                                       /* only the rows in use */
-        const size_t rb = row_bytes(Q4_U27_1, E); std::vector<uint8_t> r(n * rb); for (int i = 0; i < n; i++) { memcpy(&r[i * rb], (const uint8_t *)m.embd.w + e->tok[i] * rb, rb); e->tok[i] = i; }
-        RUN(e, k_embed4, n, 1, 128, e->tok, e->at(r.data(), r.size()), e->x);
-    }
-    e->see("hc_init", -1, e->x, n, HD, HD);
+    if (s->ph + n > PH + 2 * PEND + HROWS + e->nmax) { (void)hipMemcpyAsync(s->ple, s->ple + (size_t)(s->ph - PH - PEND) * HD, (size_t)(PH + PEND) * HD * 4, hipMemcpyDeviceToDevice, e->q); s->ph = PH + PEND; }
+    embed(e, e->tok, n, e->x); e->see("hc_init", -1, e->x, n, HD, HD);
     for (int l = 0; l < m.n_layer; l++) {
         const q4_layer &L = m.layer[l];
         if (l == m.ple_layer || (e->force && l)) {
-            if (p.mode) { RUN(e, k_mix_in<2>, HC, n, 128, e->x, p.res, e->inject, e->jw, e->at(L.mix[0].norm, HD * 4), m.eps, e->y, e->A, T); p.mode = 0; e->see("l_last", l - 1, e->x, n, HD, HD); }      /* only for the sum */
+            if (p.mode) { add_pending(e, e->at(L.mix[0].norm, HD * 4), n, p, e->x, e->x, T); p.mode = 0; e->see("l_last", l - 1, e->x, n, HD, HD); }      /* only for the sum */
             if (e->force) { e->wait(); e->force(e->trace_arg, l, e->x, n); }
         }
         if (l == m.ple_layer) {
@@ -592,7 +809,7 @@ static Pending pass(q4_engine *e, q4_state *s, int n) {
             RUN(e, k_ple_gate, HC, n, 128, e->x, e->gate, e->mixed, e->at(m.ple_norm_key, HD * 4), e->at(m.ple_norm_query, HD * 4), e->at(m.ple_norm_conv, HD * 4), m.eps, hist);
             RUN(e, k_ple_conv, HD / 64, n, 64, e->x, hist, e->at(m.ple_conv, HD * 8));
         }
-        mixer<1024>(e, L.mix[0], n, p, T, false, false);
+        mixer<1024>(e, L.mix[0], n, p, e->x, e->x, T, false, true, mixed);
         if (l && l != m.ple_layer && !e->force) e->see("l_last", l - 1, e->x, n, HD, HD);
         e->see("hc_inject*", l, e->inject, n, HC, HC); e->see("hc_mixed", l, e->mixed, n, E, E);
         if (!L.attn) {
@@ -606,55 +823,91 @@ static Pending pass(q4_engine *e, q4_state *s, int n) {
             RUN(e, k_gdn_out4, DI / 1024, n, 64, o, e->z, e->at(L.onorm, S * 4), m.eps, e->sg4096, e->B, T);
             product(e, "delta-net out", L.out.type, DI, n, e->B, { { e->at(L.out), E, e->res, E } });
             e->see("linear_attn_out", l, e->res, n, E, E);
-        } else {
-            product(e, "attention in", L.q.type, E, n, e->A, { { e->at(L.q), 2 * H * D, e->raw, 2 * H * D }, { e->at(L.k), HKV * D, e->kq, HKV * D }, { e->at(L.v), HKV * D, e->z, HKV * D } });
-            const int at = (n + 1) / 2;
-            RUN(e, k_qk, H + 2 * HKV, n, 64, e->raw, e->kq, e->z, e->at(L.qnorm, D * 4), e->at(L.knorm, D * 4), m.eps, e->rot, s->k[l], s->v[l], e->qs, s->pos, 2, at, 0);
-            RUN(e, k_attn<2>, HKV, at, 256, e->qs, s->k[l], s->v[l], e->o, s->pos, n, at);
-            e->see("attn_pregate", l, e->o, n, H * D, H * D);
-            RUN(e, k_attn_out4, H * D / 1024, n, 64, e->o, e->raw, e->sg4096, e->B, T);
-            product(e, "attention out", L.o.type, H * D, n, e->B, { { e->at(L.o), E, e->res, E } });
-            e->see("attn_output", l, e->res, n, E, E);
-        }
-        p = { 1, e->res };
-        mixer<512>(e, L.mix[1], n, p, 1, false, true);
+        } else attention(e, s, l, n, s->pos, rot, true, false);
+        mixer<512>(e, L.mix[1], n, { 1, e->res, e->inject, nullptr }, e->x, e->x, 1, false, true, e->mixed);
         e->see("hc_mixed*2", l, e->mixed, n, E, E);
-        if (L.router_f16) RUN(e, k_router<half>, n, 1, 1024, e->mixed, e->at((const half *)L.router, NX * E * 2), e->at(L.shared_gate, E * 4), e->ids, e->jw);
-        else RUN(e, k_router<float>, n, 1, 1024, e->mixed, e->at((const float *)L.router, NX * E * 4), e->at(L.shared_gate, E * 4), e->ids, e->jw);
-        Expert *ex = e->ex + l * (NX + 1);
-        if (e->keep && !e->frozen) { e->wait(); e->experts(l, e->ids, n * NJ); }
-        if (!e->pin && !e->keep) {               /* copy the experts that were chosen */
-            e->wait(); std::vector<bool> have(NX + 1);
-            for (int j = 0; j < n * NJ; j++) if (const int i = e->ids[j]; !have[i]) { have[i] = true; const q4_mat *w[3] = { &L.gate[i], &L.up[i], &L.down[i] }; for (int k = 0; k < 3; k++) { ex[i].w[k] = e->at(*w[k]); ex[i].type[k] = w[k]->type; } }
-        }
-        RUN(e, k_expert_in, n * NJ, 2 * FF / 64, 256, ex, e->ids, e->A, e->jin, e->grid);
-        RUN(e, k_expert_act, (n * NJ + 1) / 2, 1, 64, e->jin, e->sg512, e->B, n * NJ);
-        RUN(e, k_expert_out, n * NJ, E / 64, 64, ex, e->ids, e->B, e->jres, e->grid);
-        p = { 2, e->jres }; e->release();
+        p = experts(e, l, n, true);
     }
     if (small) { s->h = h + n; s->pend = settle ? n : pend + n; } else { s->h = KC - 1; s->pend = 0; }
     s->ph += n; return p;
 }
+
+/* Draft layer over n rows that start at row p0 of its cache: tokens in mtok, streams in hid. Leaves the scores of the
+ * last row in dlog, in the order of the output rows (all = also the rare tokens), and its streams in e->hid; or, with
+ * want = false, only fills the cache. */
+static void draft_pass(q4_engine *e, q4_state *s, const float *hid, int p0, int n, bool want, bool all) {
+    const q4_model &m = e->m; const int l = m.n_layer, fill = want ? n - 1 : n; const q4_layer &L = m.layer[l]; const float *rot = rope(e, e->mrot, p0, n);
+    embed(e, e->mtok, n, e->y);
+    RUN(e, k_draft_in, HC + 1, n, 128, e->y, hid, e->at(m.mtp_enorm, E * 4), e->at(m.mtp_hnorm, HD * 4), m.eps, e->A, tile_size(n * HC));
+    product(e, "draft in", m.mtp_proj.type, 2 * E, n * HC, e->A, { { e->at(m.mtp_proj), E, e->x, E } });
+    if (fill) { mixer<0>(e, L.mix[0], fill, {}, e->x, e->x, tile_size(fill), false, false, nullptr); attention(e, s, l, fill, p0, rot, false, true); }
+    if (want) {
+        float *x = e->x + (size_t)fill * HD;
+        mixer<0>(e, L.mix[0], 1, {}, x, x, 1, false, false, nullptr); attention(e, s, l, 1, p0 + fill, rot + (size_t)fill * RD2 * 2, false, false);
+        mixer<0>(e, L.mix[1], 1, { 1, e->res, e->inject, nullptr }, x, x, 1, false, false, e->mixed);
+        mixer<0>(e, m.mtp_mix, 1, experts(e, l, 1, false), x, e->hid, 1, true, false, nullptr);
+        product(e, "draft head", m.head_hi.type, E, 1, e->A, { { e->at(m.head_hi), m.head_hi.out, e->dlog, m.head_hi.out } });
+        if (all) product(e, "draft head", m.head_lo.type, E, 1, e->A, { { e->at(m.head_lo), m.head_lo.out, e->dlog + m.head_hi.out, m.head_lo.out } });
+    }
+    e->release();
+}
+/* brings the draft layer's cache up to row pos-2 and leaves the last token's streams alone in mh */
+static void draft_settle(q4_engine *e, q4_state *s) {
+    const int n = s->pos - 1 - s->mpos;
+    if (n > 0) { e->wait(); for (int i = 0; i < n; i++) e->mtok[i] = s->toks[s->mpos + 1 + i]; draft_pass(e, s, s->mh + (size_t)(s->mpos - s->mbase) * HD, s->mpos, n, false, false); s->mpos += n; }
+    const int r = s->pos - 1 - s->mbase; if (r > 0) { (void)hipMemcpyAsync(s->mh, s->mh + (size_t)r * HD, HD * 4, hipMemcpyDeviceToDevice, e->q); s->mbase += r; }
+}
+int q4_draft(q4_engine *e, q4_state *s, int32_t next, int k, float p_min, int32_t *out, float *prob) {
+    k = std::min(k, s->ctx - s->pos + 1); if (!s->draft || s->pos < 1 || k < 1 || !grow_kv(s, std::min(s->ctx, s->pos + k))) return 0;
+    if (s->pos - s->mpos > 8) draft_settle(e, s);
+    e->wait(); int p0 = s->mpos, n = s->pos - p0, cnt = 0; const float *hid = s->mh + (size_t)(p0 - s->mbase) * HD; const int hi = e->m.head_hi.out;
+    for (int i = 0; i < n - 1; i++) e->mtok[i] = s->toks[p0 + 1 + i];
+    e->mtok[n - 1] = next; int32_t last = next;
+    while (cnt < k) {
+        if (e->prof) { e->wait(); e->t_last = now(); }
+        const bool all = e->m.head_row[last] >= hi; const int V = all ? e->m.n_vocab : hi;      /* text of rare tokens tends to go on with them */
+        draft_pass(e, s, hid, p0, n, true, all); if (!e->wait()) break;
+        const int best = argmax(e->dlog, V); const float p = p_min > 0 || prob ? softmax_at(e->dlog, V, best) : 1;
+        if (cnt == 0) s->mpos = s->pos;
+        if (p < p_min) break;
+        if (prob) prob[cnt] = p;
+        out[cnt++] = last = e->token_at[best]; e->mtok[0] = last; p0 += n; n = 1; hid = e->hid;
+    }
+    s->mnext = next; return cnt;
+}
+const float *q4_logits(const q4_engine *e) { return e->logits; }
 int q4_forward(q4_engine *e, q4_state *s, const int32_t *tok, int n, float *logits, int n_logits) {
     if (n < 1 || !grow_kv(s, s->pos + n)) return -1;
-    const q4_model &m = e->m; n_logits = std::min(n_logits, n); const int hi = m.head_hi.out, lo = m.head_lo.out, V = m.n_vocab;
+    const q4_model &m = e->m; n_logits = std::min(n_logits, n); if (!logits && n_logits > PEND) return -1;
+    const int hi = m.head_hi.out, lo = m.head_lo.out, V = m.n_vocab;
     if (e->prof) { e->wait(); e->t_last = now(); }
+    if (s->draft && s->mpos == s->pos && s->pos && tok[0] != s->mnext) s->mpos--;       /* the guess that filled the last row was not taken */
     for (int i = 0; i < n;) {
-        const int c = std::min(n - i, e->nmax), nl = std::max(0, i + c - (n - n_logits));
-        memcpy(e->tok, tok + i, c * sizeof *tok); s->toks.insert(s->toks.end(), tok + i, tok + i + c); rope(e, e->rot, s->pos, c); { const double t = now(); if (!ngram_rows(e, s, s->pos, c, e->emb)) return -1; e->t_fwd += now() - t; }
-        Pending p = pass(e, s, c); s->pos += c;
-        if (nl) {                                /* the mixer runs for all tokens of the pass, the output matrix for the last ones */
-            mixer<0>(e, m.head_mix, c, p, 1, true, true); e->see("l_last", m.n_layer - 1, e->x, c, HD, HD); e->see("result_norm", -1, e->mixed, c, E, E);
-            for (int t = c - nl; t < c; t += PEND) {
-                const int k = std::min(PEND, c - t), T = tile_size(k); float *yh = e->logits, *yl = e->logits + (size_t)PEND * hi;
-                RUN(e, k_ple_in, k, 1, 128, e->mixed + (size_t)t * E, e->A, T);
-                product(e, "head, 81 levels", m.head_hi.type, E, k, e->A, { { e->at(m.head_hi), hi, yh, hi } }); product(e, "head, 27 levels", m.head_lo.type, E, k, e->A, { { e->at(m.head_lo), lo, yl, lo } });
-                if (!e->wait()) return -1;
-                const double t0 = now();
-                for (int j = 0; j < k && logits; j++) { float *o = logits + (size_t)(i + t + j - (n - n_logits)) * V; for (int v = 0; v < V; v++) { const int r = m.head_row[v]; o[v] = r < hi ? yh[(size_t)j * hi + r] : yl[(size_t)j * lo + r - hi]; } }
-                e->t_fwd += now() - t0;
-                e->release();
-            }
+        int c = std::min(n - i, e->nmax); const int p = s->pos;
+        if (!logits && n_logits > 1 && c < n - i) c = std::min(c, std::max(1, n - i - n_logits));      /* the scores that are asked for come from one pass */
+        const int nl = std::max(0, i + c - (n - n_logits)); const bool small = c <= PEND;
+        if (s->draft && p && (!small || p + c - s->mbase > MROWS)) draft_settle(e, s);
+        memcpy(e->tok, tok + i, c * sizeof *tok); s->toks.insert(s->toks.end(), tok + i, tok + i + c); const float *rot = rope(e, e->rot, p, c); { const double t = now(); if (!ngram_rows(e, s, p, c, e->emb)) return -1; e->t_fwd += now() - t; }
+        Pending w = pass(e, s, c, rot); s->pos += c; float *x = e->x;
+        if (s->draft || e->trace) {              /* the draft layer reads the streams of every token */
+            float *to = !s->draft ? x : small ? s->mh + (size_t)(p - s->mbase) * HD : e->hid + HD;
+            add_pending(e, e->at(m.head_mix.norm, HD * 4), c, w, x, to, tile_size(c)); w.mode = 0; x = to; e->see("l_last", m.n_layer - 1, x, c, HD, HD);
+        }
+        for (int t = c - nl; t < c; t += PEND) {
+            const int k = std::min(PEND, c - t); float *xt = x + (size_t)t * HD;
+            mixer<0>(e, m.head_mix, k, w.from(t), xt, xt, tile_size(k), true, true, e->trace ? e->mixed : nullptr); if (t == 0) e->see("result_norm", -1, e->mixed, k, E, E);
+            product(e, "head, 81 levels", m.head_hi.type, E, k, e->A, { { e->at(m.head_hi), hi, e->yh, hi } }); product(e, "head, 27 levels", m.head_lo.type, E, k, e->A, { { e->at(m.head_lo), lo, e->yl, lo } });
+            RUN(e, k_scores, (V + 255) / 256, k, 256, e->yh, e->yl, (const int *)e->at(m.head_row, (size_t)V * 4), e->logits, hi, lo);
+            if (!e->wait()) return -1;
+            if (logits) memcpy(logits + (size_t)(i + t - (n - n_logits)) * V, e->logits, (size_t)k * V * sizeof(float));
+            e->release();
+        }
+        if (s->draft && !small) {                /* fill the draft layer's cache while the streams are here */
+            const int from = p ? p - 1 : 0, rows = s->pos - 1 - from; e->wait();
+            if (p) (void)hipMemcpyAsync(e->hid, s->mh, HD * 4, hipMemcpyDeviceToDevice, e->q);
+            for (int j = 0; j < rows; j++) e->mtok[j] = s->toks[from + 1 + j];
+            draft_pass(e, s, e->hid + (p ? 0 : HD), from, rows, false, false);
+            (void)hipMemcpyAsync(s->mh, e->hid + (size_t)c * HD, HD * 4, hipMemcpyDeviceToDevice, e->q); s->mbase = s->mpos = s->pos - 1;
         }
         if (!e->wait()) return -1;
         e->release(); i += c;
@@ -675,6 +928,7 @@ static q4_model load(Gguf &g, Gguf &table, const char *table_file) {
         || n("ssm.group_count") != HK || n("ssm.time_step_rank") != HV || n("ssm.state_size") != S || n("ssm.conv_kernel") != KC || n("attention.indexer.head_count") != IH || n("attention.indexer.key_length") != ID || n("attention.indexer.top_k") != ITOP * IB || n("ple.ngram_size") != 3 || n("ple.heads_per_ngram") != 8 || n("ple.conv_kernel") != 4) { fprintf(stderr, "not a Qwen4-35B-A3B file\n"); exit(1); }
     m.n_layer = (int)(n("block_count") - n("nextn_predict_layers")); m.rope_base = (float)n("rope.freq_base"); m.eps = (float)n("attention.layer_norm_rms_epsilon"); m.map = g.map; m.map_len = g.len;
     m.embd = mat(g, "token_embd.weight"); m.head_hi = mat(g, "output_hi.weight"); m.head_lo = mat(g, "output_lo.weight"); m.head_row = (const int32_t *)g.get("output_inv_perm").data; m.n_vocab = m.embd.out; m.head_mix = mix(g, "output_hc_", "down.weight");
+    m.mtp = n("nextn_predict_layers") == 1; if (m.mtp) { const std::string b = "blk." + std::to_string(m.n_layer) + ".nextn."; m.mtp_proj = mat(g, b + "eh_proj.weight"); m.mtp_enorm = g.f(b + "enorm.weight"); m.mtp_hnorm = g.f(b + "hnorm.weight"); m.mtp_mix = mix(g, b + "hc_head_", "down.weight"); }
     m.ple_layer = (int)arr("ple.layers")[0]; const std::string pb = "blk." + std::to_string(m.ple_layer) + ".ple_"; m.eos = (int)n("ple.eos_token_id"); m.ple_key = mat(g, pb + "key.weight"); m.ple_value = mat(g, pb + "value.weight");
     m.ple_norm_key = g.f(pb + "norm_key.weight"); m.ple_norm_query = g.f(pb + "norm_query.weight"); m.ple_norm_conv = g.f(pb + "norm_conv.weight"); m.ple_conv = (const uint16_t *)g.get(pb + "conv1d.weight").data;
     for (int i = 0; i < 3; i++) m.ple_mult[i] = (uint64_t)arr("ple.layer_multipliers")[i];
@@ -682,7 +936,7 @@ static q4_model load(Gguf &g, Gguf &table, const char *table_file) {
     const Gguf::T &t = table.get("per_layer_token_embd.weight"); if (t.type != 20 || t.dim[0] != 128) { fprintf(stderr, "n-gram table: expected IQ4_NL rows of 128\n"); exit(1); }
     m.table_fd = ::open(table_file, O_RDONLY); m.table_off = (uint64_t)((const uint8_t *)t.data - table.map);
     g_sign.assign(g.signs.begin(), g.signs.end()); size_t o = 0; for (int64_t w : g.widths) { (w == 256 ? m.sign256 : w == 512 ? m.sign512 : w == 2048 ? m.sign2048 : m.sign4096) = &g_sign[o]; o += w; }
-    for (int l = 0; l < m.n_layer; l++) {
+    for (int l = 0; l < m.n_layer + m.mtp; l++) {
         q4_layer &L = m.layer[l]; const std::string b = "blk." + std::to_string(l) + "."; L.attn = g.t.count(b + "attn_q.weight"); L.mix[0] = mix(g, b + "hc_attn_", "down_inject.weight"); L.mix[1] = mix(g, b + "hc_ffn_", "down_inject.weight");
         if (L.attn) { L.q = mat(g, b + "attn_q.weight"); L.k = mat(g, b + "attn_k.weight"); L.v = mat(g, b + "attn_v.weight"); L.o = mat(g, b + "attn_output.weight"); L.idx_q = mat(g, b + "indexer.q_proj.weight"); L.idx_k = mat(g, b + "indexer.k_proj.weight");
             L.qnorm = g.f(b + "attn_q_norm.weight"); L.knorm = g.f(b + "attn_k_norm.weight"); L.idx_qnorm = g.f(b + "indexer.q_norm.weight"); L.idx_knorm = g.f(b + "indexer.k_norm.weight"); }
@@ -702,6 +956,9 @@ struct Trace { std::string dir; int from = 0; };
 static void on_trace(void *arg, const char *name, int l, const float *p, int n, int cols, int stride) {
     const Trace &t = *(Trace *)arg; std::string f = name; std::string tail; const bool scaled = !f.empty() && f.back() == '*'; if (scaled) f.pop_back(); if (f.size() > 2 && f.substr(f.size() - 2) == "*2") { f.resize(f.size() - 2); tail = ".2"; }
     if (l >= 0) f += "-" + std::to_string(l);
+    if (!strncmp(name, "indexer", 7)) {       /* saved as they are, for tools/oracle/blocks.py */
+        std::vector<float> a((size_t)n * stride); (void)hipMemcpy(a.data(), p, a.size() * 4, hipMemcpyDeviceToHost); FILE *o = fopen((t.dir + "/ours_" + f + ".bin").c_str(), "wb"); if (o) { for (int i = 0; i < n; i++) fwrite(&a[(size_t)i * stride], 4, cols, o); fclose(o); } return;
+    }
     f += tail; FILE *fp = fopen((t.dir + "/" + f + ".f32").c_str(), "rb"); if (!fp) return;
     std::vector<float> a((size_t)n * stride), g((size_t)n * cols), r((size_t)n * cols); (void)hipMemcpy(a.data(), p, ((size_t)(n - 1) * stride + cols) * 4, hipMemcpyDeviceToHost); fseek(fp, (long)t.from * cols * 4, SEEK_SET); const size_t k = fread(r.data(), 4, r.size(), fp); fclose(fp); if (k != r.size()) return;
     if (scaled) for (float &v : r) v = 2 / (1 + expf(-v));      /* the reference dumps the weights before the sigmoid */
@@ -749,7 +1006,7 @@ static void random_row(int type, uint8_t *row, int K, Rng &rnd) {
 }
 static bool selftest(q4_engine *e) {
     bool ok = true; Rng rnd; const int R0 = 200, R1 = 64, NM = 8, KM = HD; float *x = nullptr, *y = nullptr; uint8_t *w = nullptr; int *ids = nullptr; Expert *ex = nullptr;
-    if (hipHostMalloc(&w, (size_t)2048 * row_bytes(Q4_Q8_0, KM), 0) != hipSuccess || hipHostMalloc(&x, NM * KM * 4, 0) != hipSuccess || hipHostMalloc(&y, (size_t)NM * NJ * E * 4, 0) != hipSuccess || hipHostMalloc(&ids, 64 * 4, 0) != hipSuccess || hipHostMalloc(&ex, sizeof(Expert) * 4, 0) != hipSuccess) return false;
+    if (hipHostMalloc(&w, (size_t)2048 * row_bytes(Q4_Q8_0, KM), 0) != hipSuccess || hipHostMalloc(&x, NM * KM * 4, 0) != hipSuccess || hipHostMalloc(&y, (size_t)NM * (NJ * E + 1100) * 4, 0) != hipSuccess || hipHostMalloc(&ids, 64 * 4, 0) != hipSuccess || hipHostMalloc(&ex, sizeof(Expert) * 4, 0) != hipSuccess) return false;
     for (int i = 0; i < NM * KM; i++) x[i] = rnd.sym() * (float)(1 << (i / 640 % 5)) * (i % 97 == 0 ? 4.0f : 1.0f);
     auto reference = [&](int type, int K, int rows, int n, const float *in, int stride, std::vector<double> &ref) {
         ref.assign((size_t)n * rows, 0); std::vector<float> v(K);
@@ -760,8 +1017,9 @@ static bool selftest(q4_engine *e) {
         const int rb = row_bytes(type, K); for (int r = 0; r < R0 + R1; r++) random_row(type, w + (size_t)r * rb, K, rnd);
         std::vector<double> ref; reference(type, K, R0 + R1, NM, x, KM, ref); std::vector<float> first;
         for (int n = 1; n <= NM; n++) {
-            float *xk = y + (size_t)NM * 1024; for (int t = 0; t < NM; t++) memcpy(xk + (size_t)t * K, x + (size_t)t * KM, K * 4);
-            const int T = tile_size(n); k_test_put<<<dim3(K / 256, NM), dim3(64), 0, e->q>>>(xk, e->A, K, T); memset(y, 0xff, (size_t)NM * 1024 * 4); product(e, "", type, K, n, e->A, { { w, R0, y, R0 }, { w + (size_t)R0 * rb, R1, y + NM * R0, R1 } }); e->wait();
+            float *xk = y + (size_t)NM * 1100; for (int t = 0; t < NM; t++) memcpy(xk + (size_t)t * K, x + (size_t)t * KM, K * 4);
+            const int T = tile_size(n); k_test_put<<<dim3(K / 256, NM), dim3(64), 0, e->q>>>(xk, e->A, K, T); const size_t ps = NM * (R0 + R1); const int np = K == HD ? MP : 1; memset(y, 0xff, (size_t)NM * 1100 * 4); product(e, "", type, K, n, e->A, { { w, R0, y, R0 }, { w + (size_t)R0 * rb, R1, y + NM * R0, R1 } }, ps); e->wait();
+            for (int p = 1; p < np; p++) for (size_t i = 0; i < ps; i++) y[i] += y[p * ps + i];
             std::vector<float> got((size_t)n * (R0 + R1)); for (int t = 0; t < n; t++) { memcpy(&got[(size_t)t * (R0 + R1)], y + (size_t)t * R0, R0 * 4); memcpy(&got[(size_t)t * (R0 + R1) + R0], y + NM * R0 + (size_t)t * R1, R1 * 4); }
             if (n == 1) first = got; else if (memcmp(first.data(), got.data(), first.size() * 4)) { printf("type %d, %d inputs: %d tokens round differently from 1\n", type, K, n); ok = false; }
             char name[64]; snprintf(name, sizeof name, "type %d, %d inputs, %d tokens", type, K, n); const double err = distance(got.data(), ref.data(), got.size()); if (n == 1 || n == 3 || n == 8 || err > 3e-6) ok &= report(name, err, 3e-6);
@@ -780,33 +1038,58 @@ static bool selftest(q4_engine *e) {
     for (void *p : { (void *)w, (void *)x, (void *)y, (void *)ids, (void *)ex }) (void)hipHostFree(p);
     return ok;
 }
+/* greedy generation, with k drafted tokens per pass */
+static void generate(const Gguf &g, q4_engine *e, q4_state *s, const std::vector<int32_t> &prompt, int count, int k, float p_min, bool show) {
+    const int V = e->m.n_vocab; double a = now(); auto must = [](int rc) { if (rc) { fprintf(stderr, "engine error\n"); exit(1); } }; must(q4_forward(e, s, prompt.data(), (int)prompt.size(), nullptr, 1));
+    int32_t next = argmax(q4_logits(e), V); double b = now(), td = 0, tv = 0; printf("prompt %zu tokens: %.1f tok/s\n", prompt.size(), prompt.size() / (b - a)); std::vector<int32_t> out; std::vector<long> tried(k + 1), hit(k + 1); long passes = 0, read = e->loaded; a = b;
+    while ((int)out.size() < count && next != 248046) {
+        int32_t t[PEND]; t[0] = next; const double t0 = now(); const int d = k ? q4_draft(e, s, next, k, p_min, t + 1, nullptr) : 0, p = s->pos; const double t1 = now();
+        must(q4_forward(e, s, t, d + 1, nullptr, d + 1)); const float *l = q4_logits(e); int ok = 0; out.push_back(next);
+        for (;; ok++) { next = argmax(l + (size_t)ok * V, V); if (ok < d) tried[ok]++; if (ok == d || next != t[ok + 1]) break; hit[ok]++; out.push_back(next); }
+        if (ok < d) must(q4_rollback(s, p + 1 + ok));
+        td += t1 - t0; tv += now() - t1; passes++;
+    }
+    b = now(); printf("generated %zu tokens in %.2f s: %.2f tok/s; %ld passes, draft %.1f ms, check %.1f ms, %.2f tokens per pass; %ld experts read; accepted", out.size(), b - a, out.size() / (b - a), passes, td / passes * 1e3, tv / passes * 1e3, (double)out.size() / passes, e->loaded - read);
+    for (int i = 0; i < k; i++) printf(" %.0f%%", tried[i] ? 100.0 * hit[i] / tried[i] : 0); printf("\n");
+    if (show) { std::string x; for (int32_t i : out) x += text(g, i); printf("----\n%s\n----\n", x.c_str()); }
+    out.resize(std::min<size_t>(out.size(), count)); unsigned h = 0; for (int32_t i : out) h = h * 1000003u + (unsigned)i; printf("output hash %08x\n", h);
+}
 int main(int argc, char **argv) {
-    const char *model = nullptr, *table = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; int batch = 128, ctx = 4096, chunk = 0, pin = 1; bool test = false, force = false, bench = false, live = false, pre = false;
+    const char *model = nullptr, *table = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; int batch = 128, ctx = 4096, chunk = 0, pin = 1, gen = 0, last = 0, reps = 1; std::vector<int> draft; float p_min = 0; int pick = 0; bool show = false, test = false, force = false, bench = false, live = false, pre = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i]; auto next = [&] { if (++i >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(1); } return argv[i]; };
-        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next()); else if (a == "--ctx") ctx = atoi(next()); else if (a == "--test") test = true; else if (a == "--copy") pin = 0; else if (a == "--force") force = true; else if (a == "--keep") pin = -1; else if (a == "--bench") bench = true; else if (a == "--live") live = true; else if (a == "--preload") pre = true; else if (!model) model = argv[i]; else table = argv[i];
+        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next()); else if (a == "--ctx") ctx = atoi(next()); else if (a == "--test") test = true; else if (a == "--gen") gen = atoi(next()); else if (a == "--draft") draft.push_back(atoi(next())); else if (a == "--pmin") p_min = atof(next()); else if (a == "--show") show = true; else if (a == "--pick") pick = 1; else if (a == "--dense") pick = -1; else if (a == "--last") last = atoi(next()); else if (a == "--repeat") reps = atoi(next()); else if (a == "--copy") pin = 0; else if (a == "--force") force = true; else if (a == "--keep") pin = -1; else if (a == "--bench") bench = true; else if (a == "--live") live = true; else if (a == "--preload") pre = true; else if (!model) model = argv[i]; else table = argv[i];
     }
-    if (!model || !table) { printf("usage: %s MODEL.gguf TABLE.gguf [--test] [--copy] [--batch N] [--ctx N] [--tokens FILE [--trace DIR] [--logits FILE] [--chunk N]]\n", argv[0]); return 1; }
+    if (!model || !table) { printf("usage: %s MODEL.gguf TABLE.gguf [--test] [--copy] [--batch N] [--ctx N] [--tokens FILE [--trace DIR] [--logits FILE [--last N]] [--chunk N] [--gen N [--draft K]... [--pmin P] [--show]]] [--bench]\n", argv[0]); return 1; }
     setvbuf(stdout, nullptr, _IOLBF, 0); Gguf g, t; if (!g.open(model) || !t.open(table)) return 1;
     const q4_model m = load(g, t, table); const long av0 = meminfo("MemAvailable"); const double t0 = now(); char err[256] = "";
     q4_engine *e = q4_open(&m, batch, pin, err, sizeof err); if (!e) { fprintf(stderr, "%s\n", err); return 1; }
-    q4_state *s = q4_state_new(e, ctx); if (!s) { fprintf(stderr, "out of memory\n"); return 1; }
+    q4_state *s = q4_state_new(e, ctx, gen > 0); if (!s) { fprintf(stderr, "out of memory\n"); return 1; }
     printf("opened in %.2f s, %.1f%% of the file in 2 MB pages; available memory %ld -> %ld MiB\n", now() - t0, e->huge * 100, av0, meminfo("MemAvailable"));
     if (pre) { const double a = now(), f = q4_preload(e); printf("loaded %.1f%% of the experts in %.1f s; available memory %ld MiB\n", f * 100, now() - a, meminfo("MemAvailable")); }
     if (test && !selftest(e)) { printf("self-test FAILED\n"); return 1; }
-    if (tokens && !bench) {
+    e->pick = pick;
+    if (gen) {
+        const std::vector<int32_t> v = read_tokens(tokens); if (draft.empty()) draft = { 0 };
+        for (int r = 0; r < reps; r++) for (int k : draft) { q4_state_reset(s); s->draft = k > 0 && m.mtp; printf("-- %d drafted tokens per pass\n", k); generate(g, e, s, v, gen, std::min(k, PEND - 1), p_min, show); }
+    } else if (tokens && last) {                 /* long texts: only the last scores */
+        const std::vector<int32_t> v = read_tokens(tokens); const int n = (int)v.size(), c = chunk ? chunk : last, rest = n - last; std::vector<float> lg((size_t)last * m.n_vocab); const double a = now(); if (rest && q4_forward(e, s, v.data(), rest, nullptr, 1)) return 1;
+        printf("%d tokens in %.1f s\n", rest, now() - a); Trace tr{ trace ? trace : "", 0 }; if (trace) { e->trace = on_trace; e->trace_arg = &tr; if (force) e->force = on_force; }
+        for (int i = 0; i < last; i += c) if (tr.from = i, q4_forward(e, s, &v[rest + i], std::min(c, last - i), &lg[(size_t)i * m.n_vocab], std::min(c, last - i))) return 1;
+        if (out) { FILE *f = fopen(out, "wb"); fwrite(lg.data(), 4, lg.size(), f); fclose(f); printf("logits of the last %d of %d tokens -> %s\n", last, n, out); }
+    } else if (tokens && !bench) {
         std::vector<int32_t> v = read_tokens(tokens); const int n = (int)v.size(), c = chunk ? chunk : n; std::vector<float> lg((size_t)n * m.n_vocab); Trace tr{ trace ? trace : "", 0 }; if (trace) { e->trace = on_trace; e->trace_arg = &tr; if (force) e->force = on_force; }
         for (int i = 0; i < n; i += c) { tr.from = i; if (q4_forward(e, s, &v[i], std::min(c, n - i), &lg[(size_t)i * m.n_vocab], std::min(c, n - i))) { fprintf(stderr, "forward failed\n"); return 1; } }
         if (out) { FILE *f = fopen(out, "wb"); fwrite(lg.data(), 4, lg.size(), f); fclose(f); printf("logits of %d tokens -> %s\n", n, out); }
     }
     if (bench) {                                 /* the same tokens every time; in copy mode the first round collects their weights */
-        const std::vector<int32_t> v = tokens ? read_tokens(tokens) : std::vector<int32_t>{ 760, 23117, 308, 552, 5000, 314, 264, 4471, 628, 381, 23424, 303, 1925, 440, 307, 1433 }; std::vector<float> lg((size_t)PEND * m.n_vocab);
-        const int total = 8; for (int k : { 1, 2, 4, 8 }) {
-            std::vector<double> ms; double fwd = 0;
-            for (int r = 0; r < 14; r++) { q4_state_reset(s); e->frozen = e->keep && r > 0 && !live; e->t_fwd = 0; const double a = now(); for (int i = 0; i < total; i += k) if (q4_forward(e, s, &v[i], k, lg.data(), k)) return 1; if (r > 3) { ms.push_back((now() - a) * 1e3 / (total / k)); fwd += e->t_fwd; } }
+        const std::vector<int32_t> v = tokens ? read_tokens(tokens) : std::vector<int32_t>{ 760, 23117, 308, 552, 5000, 314, 264, 4471, 628, 381, 23424, 303, 1925, 440, 307, 1433 };
+        for (int k : { 1, 2, 3, 4, 8 }) {
+            const int total = k == 3 ? 9 : 8; std::vector<double> ms; double fwd = 0;
+            for (int r = 0; r < 14; r++) { q4_state_reset(s); e->frozen = e->keep && r > 0 && !live; e->t_fwd = 0; const double a = now(); for (int i = 0; i < total; i += k) if (q4_forward(e, s, &v[i], k, nullptr, k)) return 1; if (r > 3) { ms.push_back((now() - a) * 1e3 / (total / k)); fwd += e->t_fwd; } }
             std::sort(ms.begin(), ms.end()); printf("batches of %d: %.2f ms per pass (fastest %.2f; host work in it %.2f) = %.1f tok/s\n", k, ms[ms.size() / 2], ms[0], fwd * 1e3 / ms.size() / (total / k), k * 1e3 / ms[ms.size() / 2]);
-            if (k == 2 || k == 8) continue;
-            q4_state_reset(s); e->prof = true; e->ps.clear(); const double a = now(); q4_forward(e, s, v.data(), k, lg.data(), k); const double b = now(); e->prof = false; std::sort(e->ps.begin(), e->ps.end(), [](auto &x, auto &y) { return x.t > y.t; });
+            if (k == 2 || k == 3 || k == 8) continue;
+            q4_state_reset(s); e->prof = true; e->ps.clear(); const double a = now(); q4_forward(e, s, v.data(), k, nullptr, k); const double b = now(); e->prof = false; std::sort(e->ps.begin(), e->ps.end(), [](auto &x, auto &y) { return x.t > y.t; });
             printf("  one kernel at a time, %d tokens: %.1f ms\n", k, (b - a) * 1e3); for (auto &p : e->ps) printf("    %-18s %5ld x %8.1f us = %7.2f ms\n", p.k, p.n, p.t / p.n * 1e6, p.t * 1e3);
         }
         size_t b = 0; for (auto *v : { &e->fixed, &e->moving }) for (auto &a : *v) b += a.at; printf("weights in use: %.2f GB, %ld experts\n", b / 1e9, e->loaded);
