@@ -119,6 +119,7 @@ void xellm_session_set_mtp(xellm_session *s, int enable) {
     const xellm_model *m = s->engine->model;
     const xellm_mtp *mtp = &m->mtp;
     if (!enable || mtp->kind == XELLM_MTP_NONE) { s->mtp_on = 0; return; }
+    if (s->amd) { s->mtp_on = 1; return; }      /* its draft layer always follows the text */
     const int H = xellm_mtp_h_dim(m);
     if (!s->mtp_pending_h) s->mtp_pending_h = calloc((size_t)H, sizeof(float));
     if (!s->mtp_pending_h || xellm_mtp_ensure_h_buf(s, s->engine->max_batch + 32)) return;
@@ -166,6 +167,7 @@ int xellm_session_has_mtp(const xellm_session *s) {
 
 int xellm_mtp_default_draft(const xellm_model *m) {
     if (!m || m->mtp.kind == XELLM_MTP_NONE) return 0;
+    if (m->amd_only) return 2;
     const xellm_arch_profile *prof = xellm_arch_profile_for(m);
     if (m->had_block > 0 && m->mtp.kind == XELLM_MTP_QWEN35_NEXTN) return prof->mtp_default_draft;
     if (m->mtp.predict_layers > 0) return m->mtp.predict_layers;
@@ -177,6 +179,8 @@ float xellm_mtp_auto_p_min(int max_mtp) {
 }
 
 static int xellm_mtp_draft_impl(xellm_session *s, int32_t last_tok, int max_draft, float p_min, int32_t *draft_out) {
+    if (xellm_session_has_mtp(s) && s->amd && draft_out && s->pos < s->ctx)
+        return last_tok >= 0 && last_tok < s->engine->model->cfg.n_vocab ? xellm_amd_draft(s->amd, last_tok, max_draft, p_min, draft_out) : 0;
     if (!xellm_session_has_mtp(s) || !s->mtp_has_pending || s->pos <= 0 || !draft_out || max_draft <= 0) return 0;
     const xellm_model *m = s->engine->model;
     const int V = m->cfg.n_vocab, H = xellm_mtp_h_dim(m);

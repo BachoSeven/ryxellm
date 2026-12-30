@@ -201,6 +201,7 @@ static void rv_collect_layer_mmap(range_vec *v, const xellm_layer *y) {
 int memw_init_model(memw_state *s, const xellm_model *m, int n_pieces) {
     if (!s) return -1;
     if (!m) return memw_init(s, NULL, 0, n_pieces);
+    if (m->amd_only) return -1;      /* the backend copies the weights and frees memory itself */
 
     range_vec rv = { 0 };
 

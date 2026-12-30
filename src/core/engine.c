@@ -127,6 +127,7 @@ void xellm_engine_ensure_batch(xellm_engine *e, int need) {
 }
 
 xellm_engine *xellm_engine_create(const xellm_model *m, const xellm_engine_cfg *cfg) {
+    if (m && m->amd_only) return xellm_amd_engine_create(m, cfg);
     if (!m) return NULL;
     xellm_engine_cfg def;
     if (!cfg) { def = xellm_engine_cfg_default(); cfg = &def; }
@@ -233,6 +234,7 @@ xellm_engine *xellm_engine_new(const xellm_model *m, int nthreads, int max_batch
 
 void xellm_engine_free(xellm_engine *e) {
     if (!e) return;
+    xellm_amd_close(e->amd);
     if (e->pool) pool_destroy(e->pool);
     free_scratch_buffers(e->act_x, e->x_is_gpu, e->act_q8, e->qa_is_gpu, e->act_f16_buf, e->ha_is_gpu,
                          e->act_f16_buf_b, e->hb_is_gpu, e->scratch_b, e->b_is_gpu, e->act_f32_buf, e->fa_is_gpu, e->hlast, e->hlast_is_gpu, e->head_q8, e->hq_is_gpu);
@@ -304,6 +306,7 @@ static double interp_pp4(int n, double t128, double t256, double t512, double t1
 
 double xellm_estimate_pp_tps(const xellm_model *m, const xellm_engine *e, int pp_toks, int depth) {
     if (!m) return 500.0;
+    if (m->amd_only) return 150.0;      /* T-Qwen4 on a Radeon 760M, Framework 13 */
     const xellm_config *c = &m->cfg;
     if (pp_toks < 1) pp_toks = 1;
     if (depth < 0) depth = 0;
@@ -1134,6 +1137,7 @@ static int xellm_forward_impl(xellm_session *s, const int32_t *tokens, int n, fl
     if (n < 1 || !tokens) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= c->n_vocab) return -1;
     if (n > s->ctx - s->pos) return -2;
+    if (s->amd) return xellm_amd_core_forward(s, tokens, n, logits, 0);
     xellm_gdn_verify_commit(s);
     if (s->mtp_pend_n > 0) xellm_mtp_flush_pending(s);
     xellm_engine_ensure_batch(e, n);
@@ -1218,7 +1222,7 @@ int xellm_forward(xellm_session *s, const int32_t *tokens, int n, float *logits)
 }
 
 int xellm_forward_embd(xellm_session *s, const float *embd, int n, float *logits) {
-    if (!s || !embd || n < 1) return -1;
+    if (!s || !embd || n < 1 || s->amd) return -1;      /* the AMD backend takes text only */
     xellm_engine *e = s->engine; const xellm_model *m = e->model; const xellm_config *c = &m->cfg;
     if (n > s->ctx - s->pos) return -2;
     xellm_engine_ensure_batch(e, n);
@@ -1245,7 +1249,7 @@ int xellm_forward_embd(xellm_session *s, const float *embd, int n, float *logits
 }
 
 int xellm_session_forward_image(xellm_session *s, const float *embd, int nv, int gw, int gh) {
-    if (!s || !embd || nv <= 0) return -1;
+    if (!s || !embd || nv <= 0 || s->amd) return -1;
     const xellm_config *c = &s->engine->model->cfg;
     if ((c->arch == ARCH_QWEN35 || c->arch == ARCH_QWEN4EXP) && c->mrope_sections[0] > 0) {
         if (gw <= 0 || gh <= 0 || gw * gh != nv) return -1;
@@ -1260,6 +1264,7 @@ static int xellm_forward_spec_impl(xellm_session *s, const int32_t *tokens, int 
     if (n < 1 || !tokens) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= c->n_vocab) return -1;
     if (n > s->ctx - s->pos) return -2;
+    if (s->amd) return xellm_amd_core_forward(s, tokens, n, logits, 1);
     xellm_gdn_verify_commit(s);
     if (s->mtp_pend_n > 0) xellm_mtp_flush_pending(s);
     xellm_engine_ensure_batch(e, n);

@@ -293,7 +293,7 @@ int xellm_kv_cache_budget(const char *dir_override, uint64_t *bytes) {
 
 static xellm_kv_cache *open_cache(const xellm_model *model, xellm_kv_fmt kv_format,
                                   uint32_t precision_flags, const char *dir_override, uint64_t max_bytes) {
-    if (!model) return NULL;
+    if (!model || model->amd_only) return NULL;      /* the AMD backend keeps its state on the GPU */
     xellm_kv_cache *cache = kv_cache_open_dir_only(dir_override);
     if (!cache) return NULL;
     if (mkdir_recursive(cache->nodes_dir) != 0 ||

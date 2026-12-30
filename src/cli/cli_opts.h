@@ -27,6 +27,7 @@ typedef struct xellm_cli_opts {
     uint64_t seed;
 
     int ngram, ngram_n, ngram_draft, display_spec;
+    int spec_chosen;                /* --spec, --mtp or their --no- forms were given */
     int mtp, mtp_explicit, mtp_draft, dspark, dspark_explicit, dspark_draft;
     float mtp_p_min;
     const char *mtp_file, *dspark_file;

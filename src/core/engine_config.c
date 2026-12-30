@@ -48,7 +48,8 @@ xellm_engine_cfg xellm_engine_cfg_default(void) {
 
 void xellm_engine_refresh_kernel_desc(xellm_engine *e) {
     if (!e) return;
-    if (e->fp16) snprintf(e->kernel_desc, sizeof e->kernel_desc, "fp16");
+    if (e->amd) snprintf(e->kernel_desc, sizeof e->kernel_desc, "amd igpu");
+    else if (e->fp16) snprintf(e->kernel_desc, sizeof e->kernel_desc, "fp16");
     else if (xellm_engine_gpu_active(e)) snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s+xmx%s",
                                                 e->kernel, e->act_f32 ? "-f32a" : (e->act_f16 ? "-f16a" : ""));
     else snprintf(e->kernel_desc, sizeof e->kernel_desc, "%s", e->kernel);

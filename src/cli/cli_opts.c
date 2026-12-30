@@ -367,13 +367,13 @@ static int apply_custom_opt(xellm_cli_opts *o, int id, int neg, const char *v, i
     }
     case CUST_SPEC: {
         int b = v ? parse_bool(v) : 1; if (neg) b = !b;
-        o->ngram = b; o->mtp = b; o->dspark = b;
+        o->ngram = b; o->mtp = b; o->dspark = b; o->spec_chosen = 1;
         if (!b) { o->mtp_explicit = 0; o->dspark_explicit = 0; }
         return 0;
     }
     case CUST_MTP: {
         int b = v ? parse_bool(v) : 1; if (neg) b = !b;
-        o->mtp = b; o->mtp_explicit = b; return 0;
+        o->mtp = b; o->mtp_explicit = b; o->spec_chosen = 1; return 0;
     }
     case CUST_MTP_PATH:    o->mtp_file = v; o->mtp = 1; o->mtp_explicit = 1; return 0;
     case CUST_DSPARK: {
@@ -485,7 +485,7 @@ static const cli_opt_def g_cli_opts[] = {
     { "ngram",            NULL,{NULL, NULL},            OPT_BOOL_PAIR, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, ngram), 0, NULL, "Try token-history lookup before DSpark or MTP on any model (default: off)" },
     { "ngram-n",          NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, ngram_n), 0, "INT", "N-gram length for prompt-lookup matching (default: table by spec-draft)" },
     { "ngram-draft",      NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, ngram_draft), 0, "INT", "Max prompt-lookup draft tokens per step (default: table by spec-draft)" },
-    { "mtp",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DOWNLOAD, SEC_SPEC, 0, CUST_MTP, NULL, "Enable Multi-Token Prediction speculative decoding (default: --no-mtp)" },
+    { "mtp",              NULL,{NULL, NULL},            OPT_CUSTOM, OPT_F_BOOL_PAIR, CMD_RUN | CMD_CHAT | CMD_SERVE | CMD_DOWNLOAD, SEC_SPEC, 0, CUST_MTP, NULL, "Enable Multi-Token Prediction speculative decoding (default: only for T-Qwen4 on AMD)" },
     { "mtp-path",         NULL,{"mtp-file", NULL},      OPT_CUSTOM, 0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, 0, CUST_MTP_PATH, "FILE", "Companion MTP GGUF (e.g. mtp-*.gguf; auto-detected if omitted)" },
     { "mtp-draft",        NULL,{NULL, NULL},            OPT_INT,    0, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, mtp_draft), 0, "INT", "Max MTP draft tokens; 0 = model default (default: 0)" },
     { "mtp-p-min",        NULL,{NULL, NULL},            OPT_FLOAT,  OPT_F_INHERIT_NEG1 | OPT_F_PROBABILITY, CMD_RUN | CMD_CHAT | CMD_SERVE, SEC_SPEC, offsetof(xellm_cli_opts, mtp_p_min), 0, "FLOAT", "Min top-1 prob to continue MTP drafting; -1 = auto (default: -1)" },

@@ -6,6 +6,7 @@
 #include "check.h"
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static uint8_t *slurp(const char *p, size_t *n) {
     FILE *f = fopen(p, "rb"); if (!f) return NULL;
@@ -284,6 +285,31 @@ static void test_split_gguf(void) {
     remove(p1); remove(p2);
 }
 
+/* T-Qwen4 weight types, and its n-gram table: NAME-engram-TYPE.gguf stands in for a missing last shard */
+static void test_t_qwen4_files(void) {
+    CHECK(gguf_row_bytes(GT_P5_1, 2048) == 640 && gguf_row_bytes(GT_U27_1, 2048) == 1280);
+    CHECK(gguf_row_bytes(GT_T3_2, 2048) == 432 && gguf_row_bytes(GT_U81_1, 2048) == 1728);
+    CHECK(gguf_row_bytes(GT_I32, 3) == 12 && gguf_type_block(GT_T3_2) == 512 && gguf_type_block(GT_P5_1) == 128);
+
+    const char *dir = "build/engram", *main_file = "build/engram/T-Net-9B-2GB-00001-of-00002.gguf",
+               *table = "build/engram/T-Net-9B-engram-IQ4_NL.gguf", *second = "build/engram/T-Net-9B-engram-Q8_0.gguf",
+               *other = "build/engram/Other-9B-engram-IQ4_NL.gguf";
+    float va[8], vb[8]; char err[256] = ""; gguf_file g;
+    for (int i = 0; i < 8; i++) { va[i] = (float)i; vb[i] = (float)(i + 50); }
+    mkdir(dir, 0777); remove(table); remove(second);
+    write_split_shard(main_file, 0, 2, "a.weight", va, 8);
+    write_split_shard(other, 1, 2, "b.weight", vb, 8);
+    CHECK_MSG(gguf_open(&g, main_file, err, sizeof err) != 0, "the table of another model was accepted");
+    write_split_shard(table, 1, 2, "b.weight", vb, 8);
+    CHECK_MSG(gguf_open(&g, main_file, err, sizeof err) == 0, "n-gram table not found: %s", err);
+    const gguf_tensor *t = gguf_find_tensor(&g, "b.weight");
+    CHECK(g.n_shards == 2 && t && t->shard == 1 && memcmp(t->data, vb, sizeof vb) == 0);
+    gguf_close(&g);
+    write_split_shard(second, 1, 2, "b.weight", vb, 8);
+    CHECK_MSG(gguf_open(&g, main_file, err, sizeof err) != 0, "one of two possible tables was picked silently");
+    remove(main_file); remove(table); remove(second); remove(other); rmdir(dir);
+}
+
 static void add_t(gguf_tensor *arr, int *cnt, const char *name, int type, int nd, int64_t ne0, int64_t ne1, int64_t ne2) {
     gguf_tensor *t = &arr[(*cnt)++];
     memset(t, 0, sizeof *t);
@@ -484,6 +510,7 @@ int main(void) {
     test_gguf_kv_extras(bad);
     test_grouped_gdn_out_proj_div(bad);
     test_split_gguf();
+    test_t_qwen4_files();
     test_quant_plan_unlocks();
     remove(good); remove(bad);
     DONE("test_gguf");

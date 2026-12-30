@@ -734,6 +734,31 @@ int xellm_plan_from_tensors(const gguf_tensor *t, int n, xellm_config *c, char *
     return plan_standard(t, n, c, err, cap);
 }
 
+#define AMD_DEFAULT_CTX 32768     /* a longer context has to be asked for: it takes 25 KB per token from the weights */
+int xellm_plan_amd_only(const gguf_file *g, xellm_config *c, char *err, size_t cap) {
+    memset(c, 0, sizeof *c);
+    const gguf_tensor *emb = gguf_find_tensor(g, "token_embd.weight");
+    uint32_t blocks = 0, next = 0, heads = 0, kv_heads = 0;
+    if (!emb || emb->n_dims != 2 || emb->ne[0] <= 0 || emb->ne[0] > 32768 || emb->ne[1] <= 0 || emb->ne[1] > (1 << 24)) ERR("bad token_embd.weight");
+    if (!gguf_get_u32(g, "qwen4exp.block_count", &blocks) || !gguf_get_u32(g, "qwen4exp.attention.head_count", &heads) ||
+        !gguf_get_u32(g, "qwen4exp.attention.head_count_kv", &kv_heads)) ERR("missing qwen4exp metadata");
+    gguf_get_u32(g, "qwen4exp.nextn_predict_layers", &next);
+    if (next > 1 || blocks <= next || blocks - next > XELLM_MAX_LAYERS) ERR("layer count %u out of range", blocks);
+    c->arch = ARCH_QWEN4EXP;
+    c->n_embd = (int)emb->ne[0]; c->n_vocab = c->n_vocab_padded = (int)emb->ne[1];
+    c->n_layer = c->n_phys_layer = (int)(blocks - next); c->nextn_layer = next ? c->n_layer : -1;
+    c->n_head = (int)heads; c->n_kv_head = (int)kv_heads;
+    c->n_ctx = AMD_DEFAULT_CTX; c->eps = 1e-6f; c->rope_base = 10000000.0f; c->rope_base_swa = 10000.0f; c->ple_layer = -1;
+    for (int l = 0; l < c->n_layer; l++) {
+        char nm[96]; snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", l);
+        c->kind[l] = gguf_find_tensor(g, nm) ? L_ATTN : L_GDN;
+    }
+    xellm_config_apply_metadata(c, g);
+    c->ssm_conv_channels = (2 * c->ssm_n_group + c->ssm_dt_rank) * c->ssm_d_state;
+    if (c->n_ctx > AMD_DEFAULT_CTX) c->n_ctx = AMD_DEFAULT_CTX;
+    return 0;
+}
+
 void xellm_config_apply_metadata(xellm_config *c, const gguf_file *g) {
     char arch[64] = "";
     if (!gguf_get_str(g, "general.architecture", arch, sizeof arch)) return;

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "gguf.h"
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,22 +38,24 @@ static void skip_value(gguf_cursor *c, int t) {
 
 int gguf_type_block(int t) {
     switch (t) {
-    case GT_F32: case GT_F16: case GT_BF16: return 1;
+    case GT_F32: case GT_F16: case GT_BF16: case GT_I32: return 1;
     case GT_Q4_0: case GT_Q4_1: case GT_Q5_0: case GT_Q5_1: case GT_Q8_0: case GT_IQ4_NL: return 32;
     case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: case GT_IQ4_XS: return 256;
     case GT_NVFP4: return 64;
-    case GT_PTQ1_0: return 128;
+    case GT_PTQ1_0: case GT_P5_1: case GT_U27_1: case GT_U81_1: return 128;
+    case GT_T3_2: return 512;
     }
     return 0;
 }
 static size_t type_bytes(int t) {
     switch (t) {
-    case GT_F32: return 4; case GT_F16: case GT_BF16: return 2;
+    case GT_F32: case GT_I32: return 4; case GT_F16: case GT_BF16: return 2;
     case GT_Q4_0: case GT_IQ4_NL: return 18; case GT_Q4_1: return 20; case GT_Q5_0: return 22; case GT_Q5_1: return 24; case GT_Q8_0: return 34;
     case GT_Q4_K: return 144; case GT_Q5_K: return 176; case GT_Q6_K: return 210;
     case GT_IQ4_XS: return 136;
     case GT_NVFP4: return 36;
     case GT_PTQ1_0: return 28;
+    case GT_P5_1: return 40; case GT_U27_1: return 80; case GT_T3_2: case GT_U81_1: return 108;
     }
     return 0;
 }
@@ -70,7 +73,8 @@ const char *gguf_type_name(int t) {
     case GT_Q4_K: return "Q4_K"; case GT_Q5_K: return "Q5_K"; case GT_Q6_K: return "Q6_K";
     case GT_IQ4_NL: return "IQ4_NL"; case GT_IQ4_XS: return "IQ4_XS";
     case GT_NVFP4: return "NVFP4";
-    case GT_PTQ1_0: return "PTQ1_0";
+    case GT_PTQ1_0: return "PTQ1_0"; case GT_I32: return "I32";
+    case GT_P5_1: return "P5_1"; case GT_U27_1: return "U27_1"; case GT_T3_2: return "T3_2"; case GT_U81_1: return "U81_1";
     }
     return "?";
 }
@@ -231,6 +235,25 @@ static int parse_tensors_section(gguf_cursor *c, gguf_tensor *tensors, uint64_t 
     return 0;
 }
 
+/* T-Qwen4 ships the n-gram table as NAME-engram-TYPE.gguf instead of the last shard; the main file's name starts with
+ * NAME as well. Writes the path of the only such file in the folder. */
+static int find_engram_file(const char *shard, char *out, size_t cap) {
+    const char *slash = strrchr(shard, '/'), *base = slash ? slash + 1 : shard;
+    char dir[4096];
+    if ((size_t)(base - shard) >= sizeof dir) return -1;
+    memcpy(dir, shard, (size_t)(base - shard)); dir[base - shard] = 0;
+    DIR *d = opendir(dir[0] ? dir : ".");
+    if (!d) return -1;
+    int found = 0;
+    for (struct dirent *f; (f = readdir(d));) {
+        const char *tag = strstr(f->d_name, "-engram-"); const size_t len = strlen(f->d_name);
+        if (!tag || strncmp(f->d_name, base, (size_t)(tag - f->d_name) + 1) || strcmp(f->d_name + len - 5, ".gguf")) continue;
+        if (found++ || snprintf(out, cap, "%s%s", dir, f->d_name) >= (int)cap) { found = 2; break; }
+    }
+    closedir(d);
+    return found == 1 ? 0 : -1;
+}
+
 static int valid_split_metadata(const gguf_kv *kv, int count, int index) {
     uint64_t expected, value = 0;
     if (kv->key_len == 11 && !memcmp(kv->key, "split.count", 11))
@@ -365,6 +388,9 @@ static int open_shards(gguf_file *g, const char *path, const char *const *paths,
                      (int)prefix_len, path, s + 1, split_cnt);
         }
         gguf_shard *sh = &g->shards[s];
+        char engram[4096];
+        if (!paths && s == split_cnt - 1 && access(current_path, F_OK) != 0 && find_engram_file(current_path, engram, sizeof engram) == 0)
+            current_path = engram;
         if (mmap_shard(current_path, sh, full_size, err, errcap) != 0) {
             free(shard_path); gguf_close(g); return 1;
         }

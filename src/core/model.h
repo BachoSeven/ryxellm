@@ -193,6 +193,9 @@ typedef struct {
     size_t exp_rp_bytes;
     int exp_rp_is_gpu;
     int repack_exps_mode;
+    int amd_only;                     /* 1 = the weights stay in the GGUF for the AMD backend; no layer is bound */
+    void (*load_progress)(void *user, const char *stage, size_t cur, size_t total);   /* amd_only: weights load with the engine */
+    void *load_progress_user;
     uint32_t *fp16_b_buf;
     size_t fp16_b_bytes;
     int fp16_b_is_gpu;
@@ -215,6 +218,8 @@ typedef struct {
 /* Derive config from a tensor list and validate every expected tensor, shape and type.
  * Does not touch file contents. Returns 0 or fills err. */
 int xellm_plan_from_tensors(const gguf_tensor *t, int n, xellm_config *cfg, char *err, size_t cap);
+/* Config of a file that only the AMD backend can run; the backend itself checks the tensors. */
+int xellm_plan_amd_only(const gguf_file *g, xellm_config *cfg, char *err, size_t cap);
 /* Optional metadata overrides (eps, rope base, window length). Which attention layers are
  * sliding-window vs global is NOT stored in tensor shapes; see model.c for the guess. */
 void xellm_config_apply_metadata(xellm_config *cfg, const gguf_file *g);

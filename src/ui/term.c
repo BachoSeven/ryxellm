@@ -545,6 +545,8 @@ void chat_load_model_cb(void *user, const char *stage, size_t cur, size_t total)
     if (frac > 1.0) frac = 1.0;
     if (!strcmp(stage, "gguf")) {
         chat_load_bar_update_ex(lb, frac * 6.0, 0.0, 0, 0, "reading gguf");
+    } else if (!strcmp(stage, "gpu weights")) {      /* comes after the model is open, while the engine is created */
+        chat_load_bar_update_ex(lb, 70.0 + frac * 5.0, 0.0, 0, 0, "loading weights to the GPU");
     } else if (!strcmp(stage, "alloc")) {
         char lbl[64];
         if (total > 1) snprintf(lbl, sizeof lbl, "allocating slabs %zu/%zu", cur, total);

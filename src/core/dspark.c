@@ -1395,6 +1395,7 @@ int xellm_session_attach_dspark(xellm_session *s, const xellm_dspark_model *dm) 
     s->dspark_tap_pos0 = 0;
     s->dspark_tap_n = 0;
     if (!dm) return 0;
+    if (s->amd) return -1;
     const xellm_config *c = &s->engine->model->cfg;
     if (dm->n_embd != c->n_embd) return -1;
     for (int k = 0; k < dm->n_target_layers; k++) {

@@ -1,3 +1,4 @@
+#include "backend.h"
 #include "model_int.h"
 
 size_t xellm_mem_available_bytes(void) {
@@ -139,6 +140,15 @@ int xellm_model_open_ex2(xellm_model *m, const char *path, char *err, size_t cap
     LOAD_PROG("gguf", 0, 1);
     if (gguf_open(&m->gguf, path, err, cap)) return 1;
     m->owns_gguf = 1;
+    if (xellm_amd_only(&m->gguf)) {
+        if (xellm_plan_amd_only(&m->gguf, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
+        const gguf_tensor *ngrams = gguf_find_tensor(&m->gguf, "per_layer_token_embd.weight");
+        if (ngrams) { m->ple_tok_embd_rows = ngrams->ne[1]; m->ple_tok_embd_type = ngrams->type; }
+        m->mtp.kind = m->cfg.nextn_layer >= 0 ? XELLM_MTP_QWEN4EXP_NEXTN : XELLM_MTP_NONE;
+        m->amd_only = 1; m->load_progress = progress_cb; m->load_progress_user = progress_user;
+        LOAD_PROG("gguf", 1, 1);
+        return 0;
+    }
     if (xellm_plan_from_tensors(m->gguf.tensors, (int)m->gguf.n_tensors, &m->cfg, err, cap)) { gguf_close(&m->gguf); return 1; }
     xellm_config_apply_metadata(&m->cfg, &m->gguf);
     size_t avail = xellm_mem_available_bytes();

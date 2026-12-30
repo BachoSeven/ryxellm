@@ -1,5 +1,5 @@
 CC      ?= gcc
-INC_FLAGS = -Isrc -Isrc/core -Isrc/models -Isrc/models/common -Isrc/gpu -Isrc/vision -Isrc/agent -Isrc/agent/tools -Isrc/ui -Isrc/serve -Isrc/cli
+INC_FLAGS = -Isrc -Isrc/core -Isrc/models -Isrc/models/common -Isrc/gpu -Isrc/amd -Isrc/vision -Isrc/agent -Isrc/agent/tools -Isrc/ui -Isrc/serve -Isrc/cli
 # -ffp-contract=off: fma only where written explicitly (fmaf / intrinsics), so results are reproducible
 CFLAGS  ?= -O3 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread
 override CFLAGS += $(INC_FLAGS)
@@ -25,7 +25,7 @@ endif
 # Keep the interactive UI and command handlers out of the standalone engine.
 UI_COMMON = src/ui/term.c src/ui/md.c src/ui/md_terminal.c src/ui/md_think.c src/ui/tool_card.c src/ui/streamer.c
 SRC = $(filter-out src/core/synth.c,$(wildcard src/core/*.c)) \
-      $(wildcard src/gpu/*.c src/models/*.c src/models/*/*.c src/vision/*.c) \
+      $(wildcard src/gpu/*.c src/amd/*.c src/models/*.c src/models/*/*.c src/vision/*.c) \
       $(wildcard src/agent/*.c src/agent/tools/*.c src/serve/*.c) \
       src/vendor/picohttpparser.c $(UI_COMMON)
 CLI_SRC = $(filter-out $(UI_COMMON),$(wildcard src/ui/*.c src/cli/*.c))
@@ -44,13 +44,36 @@ VISION_OBJ = $(filter build/vision/%,$(OBJ))
 AGENT_OBJ = $(filter build/agent/%,$(OBJ))
 SERVE_OBJ = $(filter build/serve/%,$(OBJ)) build/vendor/picohttpparser.o
 UI_OBJ    = $(filter build/ui/%,$(OBJ))
-ENGINE_OBJ = $(CORE_OBJ) $(GPU_OBJ) $(MODELS_OBJ)
+AMD_OBJ   = $(filter build/amd/%,$(OBJ))
+ENGINE_OBJ = $(CORE_OBJ) $(GPU_OBJ) $(AMD_OBJ) $(MODELS_OBJ)
 SYNTH_OBJ = build/core/synth.o
 CLI_OBJ   = $(CLI_SRC:src/%.c=build/%.o)
 TESTS   = tests/test_layout tests/test_pool tests/test_quant tests/test_gguf tests/test_tok tests/test_engine tests/test_kv_cache tests/test_mem_watch tests/test_reference tests/test_tools tests/test_memtree tests/test_streamer tests/test_chat_prefill tests/test_serve tests/test_spec tests/test_vision tests/test_qwen4
 BENCHES = bench/bench_bonsai_mtp bench/bench_ptq bench/bench_kernels bench/bench_attn_flash bench/bench_spec_decode bench/bench_long_ctx bench/bench_qwen4_quants bench/bench_qwen4_layers bench/bench_gate_up
 
 all: bin/xellm tools/mkgguf
+
+# AMD iGPU engine: a shared library that xellm loads when a model needs it. Built when ROCm is found at ROCM_PATH.
+AMD       ?= auto
+AMD_ARCH  ?= gfx1103
+ROCM_PATH ?= /opt/rocm
+HIP_DEVICE_LIB_PATH ?= $(ROCM_PATH)/amdgcn/bitcode
+ROCM_CXX  ?= $(ROCM_PATH)/lib/llvm/bin/clang++
+ifeq ($(AMD),auto)
+  USE_AMD := $(shell test -x $(ROCM_CXX) && test -f $(ROCM_PATH)/include/hip/hip_runtime.h && echo 1 || echo 0)
+else
+  USE_AMD := $(AMD)
+endif
+ifeq ($(USE_AMD),1)
+all: bin/libxellm_amd.so
+endif
+HIPFLAGS = -x hip --offload-arch=$(AMD_ARCH) --rocm-path=$(ROCM_PATH) --rocm-device-lib-path=$(HIP_DEVICE_LIB_PATH) \
+           -O3 -std=c++20 -march=native -mwavefrontsize64 -mcumode -fconstexpr-steps=400000000 -fPIC -Wall -Wextra
+# RPATH, not RUNPATH: it also has to find the libraries that ROCm's own libraries need
+AMD_RPATH = $(foreach d,$(wildcard $(ROCM_PATH)/lib $(ROCM_PATH)/lib/llvm/lib $(ROCM_PATH)/../../usr/lib),-Wl,-rpath,$(realpath $(d)))
+bin/libxellm_amd.so: src/amd/qwen4.hip.cpp src/amd/amd_common.hip.h src/amd/amd.h src/amd/qwen4.h
+	@mkdir -p bin
+	$(ROCM_CXX) $(HIPFLAGS) -shared $< -o $@ -L$(ROCM_PATH)/lib -lamdhip64 -lpthread -Wl,--disable-new-dtags $(AMD_RPATH)
 
 GEN_GPU_STUBS = build/gen/gpu_stubs.inc
 
@@ -192,6 +215,8 @@ tests/test_streamer: $(ENGINE_OBJ) $(AGENT_OBJ) $(UI_OBJ) $(SYNTH_OBJ)
 tests/test_chat_prefill: $(ENGINE_OBJ) $(VISION_OBJ) $(AGENT_OBJ) $(UI_OBJ) build/ui/chat_prefill.o build/ui/chat_events.o $(SYNTH_OBJ)
 tests/test_serve: $(ENGINE_OBJ) $(VISION_OBJ) $(AGENT_OBJ) $(SERVE_OBJ) $(SYNTH_OBJ)
 
+tests/amd/test_backend: $(ENGINE_OBJ)
+
 tests/%: tests/%.c tests/check.h
 	$(CC) $(CFLAGS) -MMD -MP -MF build/$(@F).d -o $@ $< $(filter %.o,$^) $(LDLIBS)
 
@@ -216,6 +241,11 @@ check-all:
 	@rm -rf build/test-stamps
 	@$(MAKE) check
 
+# AMD backend on a real model (not part of check: needs the GPU and a T-Qwen4 file): make check-amd MODEL=FILE.gguf [TOKENS=FILE]
+check-amd: tests/amd/test_backend bin/libxellm_amd.so
+	@test -f "$(MODEL)" || { echo "usage: make check-amd MODEL=T-Qwen4.gguf"; exit 2; }
+	flock /tmp/xellm-bench.lock env XELLM_AMD_LIB=$(CURDIR)/bin/libxellm_amd.so ./$< "$(MODEL)" $(TOKENS)
+
 # Same tests under ASan+UBSan (slower; uses the tiny synthetic model)
 check-asan: $(GEN_GPU_STUBS)
 	@mkdir -p build-asan
@@ -231,7 +261,7 @@ bench: $(BENCHES) bin/xellm tools/mkgguf
 	flock /tmp/xellm-bench.lock ./bin/xellm bench build/synth-full.gguf --pp 128 --tg 32 --depth 0,1024,4096 -t 2 --batch 128
 
 clean:
-	rm -rf build build-asan build-cov bin xellm tools/mkgguf tools/sycl_diverge $(TESTS) $(BENCHES)
+	rm -rf build build-asan build-cov bin xellm tools/mkgguf tools/sycl_diverge tests/amd/test_backend $(TESTS) $(BENCHES)
 
 COV_CFLAGS = -O2 -march=native -ffp-contract=off -std=gnu11 -Wall -Wextra -pthread $(INC_FLAGS) --coverage -fprofile-abs-path
 COV_OBJ    = $(SRC:src/%.c=$(COV_DIR)/%.o)
@@ -260,4 +290,4 @@ check-cov: bin/xellm-cov
 		$(CC) $(COV_CFLAGS) -o $(COV_DIR)/tests/$$t tests/$$t.c $(COV_OBJ) $$extra $(LDLIBS); \
 		./$(COV_DIR)/tests/$$t; done
 
-.PHONY: all check check-all check-asan bench clean coverage-bin coverage-reset check-cov
+.PHONY: all check check-all check-amd check-asan bench clean coverage-bin coverage-reset check-cov

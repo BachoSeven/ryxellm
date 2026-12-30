@@ -14,6 +14,7 @@ tools/sycl_diverge
 tests/test_*
 !tests/test_*.c
 !tests/test_*.py
+tests/amd/test_backend
 
 bench/bench_*
 !bench/bench_*.c

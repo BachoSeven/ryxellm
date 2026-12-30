@@ -263,9 +263,14 @@ template <int TT> KERNEL(256) void k_attn(const uint32_t *qs, const half *kc, co
         const half *vp = vc + ((size_t)seg * HKV + kh) * D + id;
         const int np = min(SEG, last - seg + 1);
         for (int i = 0; i < np; i += 2) {
-            const h2 v = { vp[(size_t)i * HKV * D], i + 1 < np ? vp[(size_t)(i + 1) * HKV * D] : (half)0 };
+            /* a value after the token has weight 0, but fdot2 rounds differently next to 0 * value than next to 0 * 0 */
+            const half v0 = vp[(size_t)i * HKV * D], v1 = i + 1 < np ? vp[(size_t)(i + 1) * HKV * D] : (half)0;
 #pragma unroll
-            for (int c = 0; c < NC; c++) acc[c] = __builtin_amdgcn_fdot2(v, as<h2>(wt[i / 2][c]), acc[c], false);
+            for (int t = 0; t < TT; t++) {
+                const int own = pos + tile * TT + t - seg - i; const h2 v = { own >= 0 ? v0 : (half)0, own >= 1 ? v1 : (half)0 };
+#pragma unroll
+                for (int c = t * QH; c < (t + 1) * QH; c++) acc[c] = __builtin_amdgcn_fdot2(v, as<h2>(wt[i / 2][c]), acc[c], false);
+            }
         }
         __syncthreads();
     }
@@ -322,9 +327,10 @@ struct Gguf {
         case 6: return rd<float>(); case 7: return rd<uint8_t>(); case 10: return (double)rd<uint64_t>(); case 11: return (double)rd<int64_t>(); case 12: return rd<double>(); }
         fprintf(stderr, "bad GGUF value type %u\n", ty); exit(1);
     }
+    int fd = -1;      /* stays open: weights are also read from it */
     bool open(const char *path) {
-        int fd = ::open(path, O_RDONLY); struct stat st; if (fd < 0 || fstat(fd, &st)) { perror(path); return false; }
-        len = st.st_size; void *v = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0); close(fd); if (v == MAP_FAILED) { perror("mmap"); return false; }
+        fd = ::open(path, O_RDONLY); struct stat st; if (fd < 0 || fstat(fd, &st)) { perror(path); return false; }
+        len = st.st_size; void *v = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0); if (v == MAP_FAILED) { perror("mmap"); return false; }
         map = (const uint8_t *)v; if (memcmp(map, "GGUF", 4)) { fprintf(stderr, "%s: not a GGUF file\n", path); return false; }
         p = 8; const uint64_t nt = rd<uint64_t>(), nk = rd<uint64_t>();
         for (uint64_t i = 0; i < nk; i++) {

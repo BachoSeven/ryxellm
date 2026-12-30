@@ -1,5 +1,6 @@
 #ifndef XELLM_ENGINE_INT_H
 #define XELLM_ENGINE_INT_H
+#include "backend.h"
 #include "engine.h"
 #include "gpu.h"
 #include "pool.h"
@@ -8,6 +9,7 @@ struct xellm_engine {
     const xellm_model *model;
     pool *pool;
     xellm_gpu *gpu;
+    xellm_amd_engine *amd;     /* set when the whole model runs on the AMD backend; most fields below are then unused */
     int n_threads, max_batch, B_auto, B_cap; /* threads, active batch, auto dynamic flag, max power-of-2 batch */
     size_t hq_row;
     int mtp_fused_ffn;         /* experimental CPU assistant fusion, opt-in */
@@ -109,6 +111,7 @@ typedef struct {
 
 struct xellm_session {
     xellm_engine *engine;
+    xellm_amd_session *amd;    /* sequence state of the AMD backend; the arrays below then stay NULL */
     int n_images;
     xellm_image_span images[XELLM_MAX_IMAGES];
     int ctx, cap, pos;         /* ctx = max allowed context, cap = currently allocated global capacity */
@@ -274,5 +277,13 @@ size_t xellm_conv_state_bytes(const xellm_session *s);
 size_t xellm_gdn_conv_bytes(const xellm_session *s);
 size_t xellm_gdn_mat_bytes(const xellm_session *s);
 size_t xellm_ple_conv_bytes(const xellm_session *s);
+
+/* amd_session.c: the same steps for models that run on the AMD backend */
+xellm_engine *xellm_amd_engine_create(const xellm_model *m, const xellm_engine_cfg *cfg);
+xellm_session *xellm_amd_core_session_new(xellm_engine *e, int ctx);
+int xellm_amd_core_forward(xellm_session *s, const int32_t *tokens, int n, float *logits, int all_logits);
+xellm_ckpt *xellm_amd_ckpt_save(const xellm_session *s);
+int xellm_amd_ckpt_restore(xellm_session *s, const xellm_ckpt *k);
+void xellm_amd_fake_fill(xellm_session *s, int n, uint32_t seed);
 
 #endif

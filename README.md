@@ -268,7 +268,7 @@ xellm chat <model> --ngram                 # Prompt-lookup only (works on any mo
 xellm chat <model> --spec --display-spec   # Auto-discover drafter + n-gram, highlight accepted drafts
 ```
 
-Drafting is opt-in. `--spec` pairs n-gram lookup with the model's drafter (`n-gram → MTP | DSpark`): n-gram runs first because lookup is near-zero cost and proposes longer draft windows on repeated passages (such as code edits or copied structure), falling back to MTP or DSpark whenever no history match exists. See [docs/CLI.md](docs/CLI.md#speculative-decoding) for adaptive window sizing and individual flags.
+Drafting is opt-in, except for T-Qwen4 on AMD, where MTP is on unless you pass `--no-mtp`. `--spec` pairs n-gram lookup with the model's drafter (`n-gram → MTP | DSpark`): n-gram runs first because lookup is near-zero cost and proposes longer draft windows on repeated passages (such as code edits or copied structure), falling back to MTP or DSpark whenever no history match exists. See [docs/CLI.md](docs/CLI.md#speculative-decoding) for adaptive window sizing and individual flags.
 
 ## Model and hardware reference
 
@@ -277,6 +277,7 @@ Drafting is opt-in. `--spec` pairs n-gram lookup with the model's drafter (`n-gr
 | Family                         | Image input                                   | Additional drafter (beyond n-gram)   |
 | ------------------------------ | --------------------------------------------- | ------------------------------------ |
 | Qwen4-35B-A3B                  | With matching `mmproj` (`--with-vision`)      | MTP (embedded NextN)                 |
+| Qwen4-35B-A3B, T-Qwen4 weights | — ([AMD iGPU only](#amd-igpu-build))          | MTP (embedded NextN, on by default)  |
 | Ternary Bonsai 2.5 27B         | —                                             | MTP (embedded NextN)                 |
 | Inkling-2 Mini                 | With matching `mmproj` (`--with-vision`)      | DSpark drafter (`dspark-*.gguf`)     |
 | LiquidAI LFM2 / LFM3           | LFM3-VL and LFM3-Omni with matching projector | DSpark drafter (`LFM3-1.7B-DSpark-GGUF`) |
@@ -294,6 +295,17 @@ Drafting is opt-in. `--spec` pairs n-gram lookup with the model's drafter (`n-gr
 ### CPU and Intel GPU builds
 
 The build auto-detects Intel Level Zero + `ocloc` (for GPU acceleration, falling back to CPU when no compatible GPU is present) and OpenSSL (`HF=0` disables Hub downloads, `GPU=0` builds CPU-only). Run `xellm doctor` or `xellm --version` to check active build features, and `xellm info <model>` to inspect a GGUF.
+
+### AMD iGPU build
+
+T-Qwen4 files (Qwen4-35B-A3B with mostly 1.7 to 6.8 bits per weight, about 9 GB) run entirely on a Radeon iGPU through a HIP engine, on a machine with 16 GB of memory:
+
+```sh
+make ROCM_PATH=/opt/rocm                                  # builds bin/libxellm_amd.so when ROCm is found; AMD=0 leaves it out
+xellm chat T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf      # keep T-Qwen4-35B-A3B-engram-IQ4_NL.gguf in the same folder
+```
+
+`AMD_ARCH` selects the GPU (default `gfx1103`, Radeon 740M to 780M, the only one tested). `xellm` itself does not link to ROCm. Weights are loaded into free memory, leaving 2 GB for other programs; experts that do not fit are read from the SSD when needed, so close large programs first. The default context is 32,768 tokens (`--ctx` changes it). Images, embeddings and the persistent KV cache are not available for these files.
 
 ## Documentation
 

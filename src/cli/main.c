@@ -220,7 +220,9 @@ static int run_model_command(const cli_command *cmd, const xellm_cli_opts *o) {
         fprintf(stderr, "error: %s\n", err);
         return 1;
     }
-    int rc = cmd->with_progress ? cmd->with_progress(&m, o, &lb) : cmd->model(&m, o);
+    xellm_cli_opts opts = *o;
+    if (m.amd_only && !o->spec_chosen) opts.mtp = 1;      /* its draft layer is always loaded: drafting costs no memory */
+    int rc = cmd->with_progress ? cmd->with_progress(&m, &opts, &lb) : cmd->model(&m, &opts);
     xellm_model_close(&m);
     return rc;
 }

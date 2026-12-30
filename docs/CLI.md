@@ -67,7 +67,7 @@ Write edits stay staged until `/diff`, `/approve`, or `/discard`; `--display` ca
 | `--ngram` | off | Prompt-lookup n-gram drafting from token history (works on any model) |
 | `--ngram-n INT` | `max(4, 2×K)` | N-gram match length (`K` = active drafter limit) |
 | `--ngram-draft INT` | `max(4, ⌊1.5×K⌋)` | Max n-gram draft tokens per step (capped at 15) |
-| `--mtp` | off | Enable Multi-Token Prediction (embedded NextN or companion `mtp-*.gguf`) |
+| `--mtp` | off (on for T-Qwen4 on AMD) | Enable Multi-Token Prediction (embedded NextN or companion `mtp-*.gguf`) |
 | `--mtp-path FILE` | auto | Explicit companion MTP GGUF (implies `--mtp`) |
 | `--mtp-draft INT` | `0` (model default) | Max MTP draft tokens per step |
 | `--mtp-p-min FLOAT` | `-1` (auto) | Minimum top-1 probability to continue MTP drafting |

@@ -6,6 +6,8 @@
  *  4. with -DAMD_MAIN: a program that tests and times the backend by itself
  */
 #include "qwen4.h"
+#include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 #define AMD_MAX_PEND 8
 static constexpr int E = 2048, HC = 4, HD = HC * E, LR = 256, FF = 512, NX = Q4_EXPERTS, NU = 8, NJ = NU + 1;     /* width, residual streams, mixer rank, expert width, experts, used, jobs per token */
@@ -487,11 +489,41 @@ KERNEL(64) void k_ple_conv(float *x, const float *hist, const uint16_t *w) {    
  * 3. Host side
  * ---------------------------------------------------------------------------------------------- */
 #include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <thread>
 static constexpr int PEND = AMD_MAX_PEND, HROWS = 24, HSPARE = 2;      /* as in amd.hip.cpp: history rows of small batches */
 static constexpr int PH = 9;                     /* rows before the current one that the n-gram convolution reads */
+/* Copies weights from the file with a few threads, past the page cache (O_DIRECT): with it, a second copy of everything
+ * passes through memory, which makes the kernel swap out the first. Falls back to the mapping if the file system refuses. */
+struct Reader {
+    struct Job { uint8_t *to; const uint8_t *from; size_t n; };
+    const uint8_t *map = nullptr; int fd = -1; std::vector<std::thread> th; std::mutex mu; std::condition_variable work, idle; const Job *jobs = nullptr; size_t count = 0, busy = 0; bool stop = false; std::atomic<size_t> next{ 0 }, ready{ 0 };
+    static constexpr size_t PART = 1 << 20, AL = 4096;
+    void open(const q4_model &m, int threads) {
+        char path[64]; snprintf(path, sizeof path, "/proc/self/fd/%d", m.map_fd); map = (const uint8_t *)m.map; if (m.map_fd >= 0) fd = ::open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+        for (int i = 0; i < threads; i++) th.emplace_back([this] { size_t seen = 0; std::unique_lock<std::mutex> l(mu); for (;;) { work.wait(l, [&] { return stop || (jobs && turn != seen); }); if (stop) return; seen = turn; busy++; l.unlock(); run(); l.lock(); if (!--busy) idle.notify_all(); } });
+    }
+    size_t turn = 0;
+    void copy(const Job &j) {
+        thread_local struct Buf { void *p = nullptr; ~Buf() { free(p); } } b; if (!b.p && posix_memalign(&b.p, AL, PART + 2 * AL)) b.p = nullptr;
+        for (size_t at = 0; at < j.n; at += PART) {
+            const size_t n = std::min(PART, j.n - at), off = (size_t)(j.from + at - map), skip = off % AL, want = (skip + n + AL - 1) / AL * AL; ssize_t got = -1;
+            if (fd >= 0 && b.p) do got = pread(fd, b.p, want, (off_t)(off - skip)); while (got < 0 && errno == EINTR);
+            memcpy(j.to + at, got >= (ssize_t)(skip + n) ? (const uint8_t *)b.p + skip : j.from + at, n);
+        }
+    }
+    void run() { for (size_t i; (i = next++) < count; ready++) copy(jobs[i]); }
+    /* starts copying; the jobs must stay until finish(), which helps and then waits */
+    void start(const std::vector<Job> &v) { std::lock_guard<std::mutex> l(mu); jobs = v.data(); count = v.size(); next = 0; ready = 0; turn++; work.notify_all(); }
+    void finish() { run(); std::unique_lock<std::mutex> l(mu); idle.wait(l, [&] { return !busy; }); jobs = nullptr; }
+    void read(const std::vector<Job> &v) { if (v.size() == 1) copy(v[0]); else if (!v.empty()) { start(v); finish(); } }
+    ~Reader() { { std::lock_guard<std::mutex> l(mu); stop = true; } work.notify_all(); for (auto &t : th) t.join(); if (fd >= 0) close(fd); }
+};
+
 struct q4_engine {
+    Reader reader;
     q4_model m; int nmax = 0; bool pin = false, registered = false; const uint8_t *dev = nullptr; double huge = 0; hipStream_t q = nullptr;
     uint8_t *stage = nullptr; size_t stage_cap = 0, stage_at = 0;                    /* pin = 0: copies of the weights in use */
     bool keep = false, frozen = false; std::map<const void *, const void *> kept;                               /* benchmarks: copies stay; frozen = every expert in use is there already */
@@ -501,7 +533,7 @@ struct q4_engine {
     float *x = nullptr, *y = nullptr, *lo = nullptr, *gate = nullptr, *mixed = nullptr, *inject = nullptr, *res = nullptr, *jres = nullptr, *jin = nullptr, *jw = nullptr, *raw = nullptr, *rows = nullptr, *z = nullptr, *o = nullptr, *ba = nullptr, *kq = nullptr;
     int *ids = nullptr; uint32_t *A = nullptr, *B = nullptr, *qs = nullptr; std::vector<void *> dmem, hmem;
     int pick = 0;                  /* tests: 1 = block selection for short texts too, -1 = never */
-    bool prof = false; double t_last = 0, t_fwd = 0; struct P { const char *k; double t; long n; }; std::vector<P> ps;
+    bool prof = false; double t_last = 0, t_fwd = 0, t_read = 0; struct P { const char *k; double t; long n; }; std::vector<P> ps;
     void (*trace)(void *, const char *, int, const float *, int, int, int) = nullptr; void *trace_arg = nullptr;
     void (*force)(void *, int, float *, int) = nullptr;      /* tests: replaces the streams before layer l */
 
@@ -510,13 +542,17 @@ struct q4_engine {
     struct Area { uint8_t *p; size_t cap, at; }; std::vector<Area> fixed, moving; std::vector<uint8_t> have; long dropped = 0, loaded = 0;
     static size_t available() { FILE *f = fopen("/proc/meminfo", "r"); char k[64]; long v = 0; while (f && fscanf(f, "%63s %ld kB", k, &v) >= 1) if (!strcmp(k, "MemAvailable:")) break; if (f) fclose(f); return (size_t)v << 10; }
     bool grow(std::vector<Area> &to, size_t bytes) {
-        constexpr size_t P = 2 << 20; const size_t cap = (std::max<size_t>(bytes, 128 << 20) + P - 1) / P * P; if (available() < cap + ((size_t)2300 << 20)) return false;
+        constexpr size_t P = 2 << 20; const size_t cap = (std::max<size_t>(bytes, 128 << 20) + P - 1) / P * P; if (available() < cap + ((size_t)2450 << 20)) return false;
         void *v = nullptr; if (posix_memalign(&v, P, cap)) return false;
         (void)madvise(v, cap, MADV_HUGEPAGE); for (size_t i = 0; i < cap; i += 4096) ((volatile uint8_t *)v)[i] = 0;
         if (hipHostRegister(v, cap, hipExtHostRegisterCoarseGrained) != hipSuccess) { free(v); return false; }
         to.push_back({ (uint8_t *)v, cap, 0 }); return true;
     }
-    static const uint8_t *place(Area &a, const void *p, size_t bytes) { uint8_t *d = a.p + a.at; void *g = nullptr; memcpy(d, p, bytes); a.at += (bytes + 255) & ~(size_t)255; return hipHostGetDevicePointer(&g, d, 0) == hipSuccess ? (const uint8_t *)g : nullptr; }
+    const uint8_t *place(Area &a, const void *p, size_t bytes) {
+        uint8_t *d = a.p + a.at; void *g = nullptr; std::vector<Reader::Job> v;
+        if (bytes < 1 << 16) memcpy(d, p, bytes); else for (size_t i = 0; i < bytes; i += 4 << 20) v.push_back({ d + i, (const uint8_t *)p + i, std::min<size_t>(4 << 20, bytes - i) });
+        reader.read(v); a.at += (bytes + 255) & ~(size_t)255; return hipHostGetDevicePointer(&g, d, 0) == hipSuccess ? (const uint8_t *)g : nullptr;
+    }
     const uint8_t *keep_fixed(const void *p, size_t bytes) {
         for (Area &a : fixed) if (a.cap - a.at >= bytes + 256) return place(a, p, bytes);
         bool ok = grow(fixed, bytes + 256); while (!ok && shed()) { full = true; ok = grow(fixed, bytes + 256); }      /* idle experts make room */
@@ -535,10 +571,11 @@ struct q4_engine {
         moving.back().at = bytes; return moving.back().p;
     }
     bool full = false; std::vector<const uint8_t *> host;        /* where each expert was copied to */
-    void fill(int l, int x, const uint8_t *to) {
+    /* gives an expert its place; its three copies are added to jobs */
+    void fill(int l, int x, const uint8_t *to, std::vector<Reader::Job> &jobs) {
         const q4_layer &L = m.layer[l]; const q4_mat *w[3] = { &L.gate[x], &L.up[x], &L.down[x] }; const int i = l * (NX + 1) + x; void *g = nullptr; host[i] = to;
         if (hipHostGetDevicePointer(&g, (void *)to, 0) != hipSuccess) { fprintf(stderr, "AMD backend: no device address\n"); exit(1); }
-        for (int k = 0; k < 3; k++) { memcpy((void *)to, w[k]->w, (size_t)w[k]->out * row_bytes(w[k]->type, w[k]->in)); ex[i].w[k] = (const uint8_t *)g; ex[i].type[k] = w[k]->type; const size_t n = expert_bytes(l, x, k); to += n; g = (uint8_t *)g + n; }
+        for (int k = 0; k < 3; k++) { jobs.push_back({ (uint8_t *)to, (const uint8_t *)w[k]->w, (size_t)w[k]->out * row_bytes(w[k]->type, w[k]->in) }); ex[i].w[k] = (const uint8_t *)g; ex[i].type[k] = w[k]->type; const size_t n = expert_bytes(l, x, k); to += n; g = (uint8_t *)g + n; }
         have[i] = 1;
     }
     /* gives up the area of experts that has been idle for the longest time */
@@ -554,7 +591,7 @@ struct q4_engine {
     void experts(int l, const int *ids, int count) {     /* makes the experts of layer l named in ids available */
         clock++; for (int j = 0; j < count; j++) used[l * (NX + 1) + ids[j]] = clock;
         if (here == (int)have.size()) return;
-        for (int j = 0; j < count; j++) if (!have[l * (NX + 1) + ids[j]]) { const q4_mat *w[3] = { &m.layer[l].gate[ids[j]], &m.layer[l].up[ids[j]], &m.layer[l].down[ids[j]] }; for (const q4_mat *x : w) { const uintptr_t a = (uintptr_t)x->w & ~(uintptr_t)4095; (void)madvise((void *)a, (uintptr_t)x->w + (size_t)x->out * row_bytes(x->type, x->in) - a, MADV_WILLNEED); } }      /* starts all reads at once */
+        std::vector<Reader::Job> jobs;
         for (int j = 0; j < count; j++) {
             const int i = l * (NX + 1) + ids[j]; if (have[i]) continue;
             const size_t n = expert_bytes(l, ids[j]); const uint8_t *p = room(n);
@@ -564,20 +601,21 @@ struct q4_engine {
                 else { if (shed()) full = false; p = room(n); }
                 if (!p) { fprintf(stderr, "AMD backend: not enough free memory for the experts of one layer\n"); exit(1); }
             }
-            fill(l, ids[j], p); here++; loaded++;
+            fill(l, ids[j], p, jobs); here++; loaded++;
         }
+        reader.read(jobs);
     }
     /* loads all experts, or as many as fit, and the other weights; returns the share of the experts */
-    double preload() {
+    double preload(void (*progress)(void *, size_t, size_t), void *arg) {
         for (int l = 0; l < layers(); l++) { const q4_layer &L = m.layer[l]; for (const q4_mat *w : { &L.idx_q, &L.idx_k, &L.mix[0].down_inject, &L.mix[0].up, &L.mix[1].down_inject, &L.mix[1].up, &L.qkvz, &L.beta_alpha, &L.out, &L.q, &L.k, &L.v, &L.o }) if (w->w) (void)at(*w); }
         (void)at(m.embd); (void)at(m.head_hi); (void)at(m.head_lo);
         if (fixed.empty() || fixed.back().cap - fixed.back().at < (size_t)110 << 20) (void)grow(fixed, (size_t)110 << 20);      /* for the norms and routers, copied when first used */
         reserve((size_t)300 << 20);
-        struct Job { int l, x; const uint8_t *to; }; std::vector<Job> jobs; const int all = (int)have.size();
-        for (int x = NX; x >= 0; x--) for (int l = 0; l < layers(); l++) if (!have[l * (NX + 1) + x]) if (const uint8_t *p = room(expert_bytes(l, x))) jobs.push_back({ l, x, p });
-        std::sort(jobs.begin(), jobs.end(), [&](const Job &a, const Job &b) { return m.layer[a.l].gate[a.x].w < m.layer[b.l].gate[b.x].w; });
-        std::vector<std::thread> th; std::atomic<size_t> next{ 0 }; for (int t = 0; t < 6; t++) th.emplace_back([&] { for (size_t i; (i = next++) < jobs.size();) fill(jobs[i].l, jobs[i].x, jobs[i].to); });
-        for (auto &t : th) t.join();
+        std::vector<Reader::Job> jobs; const int all = (int)have.size();
+        for (int x = NX; x >= 0; x--) for (int l = 0; l < layers(); l++) if (!have[l * (NX + 1) + x]) if (const uint8_t *p = room(expert_bytes(l, x))) fill(l, x, p, jobs);
+        std::sort(jobs.begin(), jobs.end(), [](const Reader::Job &a, const Reader::Job &b) { return a.from < b.from; });      /* in file order */
+        reader.start(jobs); while (progress && reader.ready < jobs.size()) { progress(arg, reader.ready, jobs.size()); std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+        reader.finish();
         here = 0; for (uint8_t h : have) here += h; return (double)here / all;
     }
 
@@ -636,6 +674,7 @@ q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t 
     int nd = 0; if (hipGetDeviceCount(&nd) != hipSuccess || nd < 1) return fail(nullptr, "no HIP device");
     q4_engine *e = new q4_engine; e->m = *m; e->pin = pin > 0; e->nmax = std::max(8, (max_batch + 7) / 8 * 8);
     if (hipStreamCreate(&e->q) != hipSuccess) return fail(e, "cannot create a stream");
+    if (pin < 0) e->reader.open(*m, 6);
     if (pin > 0) {
         void *d = nullptr; e->huge = huge_pages(m->map, m->map_len);
         if (hipHostRegister((void *)m->map, m->map_len, hipExtHostRegisterCoarseGrained) != hipSuccess) return fail(e, "cannot map the model file for the GPU");
@@ -655,7 +694,7 @@ q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t 
     if (pin > 0) for (int l = 0; l < e->layers(); l++) for (int x = 0; x <= NX; x++) { const q4_layer &L = m->layer[l]; const q4_mat *w[3] = { &L.gate[x], &L.up[x], &L.down[x] }; for (int i = 0; i < 3; i++) { e->ex[l * (NX + 1) + x].w[i] = e->at(*w[i]); e->ex[l * (NX + 1) + x].type[i] = w[i]->type; } }
     return e;
 }
-double q4_preload(q4_engine *e) { return e->keep ? e->preload() : 1; }
+double q4_preload(q4_engine *e, void (*progress)(void *, size_t, size_t), void *arg) { return e->keep ? e->preload(progress, arg) : 1; }
 void q4_close(q4_engine *e) {
     if (!e) return;
     if (e->q) { e->wait(); (void)hipStreamDestroy(e->q); }
@@ -697,20 +736,29 @@ void q4_state_free(q4_state *s) {
 }
 int q4_undoable(const q4_state *s) { return s->pend; }
 int q4_rollback(q4_state *s, int pos) {
-    const int back = s->pos - pos; if (back < 0 || back > s->pend) return -1;
+    const int back = s->pos - pos; if (back < 0 || back > s->pend || (s->draft && std::max(0, pos - 1) < s->mbase)) return -1;
     s->pos = pos; s->h -= back; s->pend -= back; s->ph -= back; s->toks.resize(pos); s->mpos = std::min(s->mpos, std::max(0, pos - 1)); return 0;
 }
 int q4_state_pos(const q4_state *s) { return s->pos; }
+static size_t kv_bytes(int cap) { return ((size_t)cap * (2 * HKV * D + ID) + (size_t)(cap / IB + 64) * ID) * sizeof(half); }      /* of one attention layer */
+size_t q4_state_bytes(const q4_state *s) { size_t n = 0; for (int l = 0; l < s->e->layers(); l++) n += s->M[l] ? ((size_t)HV * S * S + (size_t)HROWS * CC + (size_t)(HROWS + HSPARE) * RS) * 4 : kv_bytes(s->cap); return n; }
 
 /* rows of the n-gram table for tokens [p, p + n) of s->toks, unpacked (IQ4_NL: FP16 scale, 32 x 4 bits that index 16 values) */
 static bool ngram_rows(const q4_engine *e, const q4_state *s, int p, int n, float *out) {
     static const int8_t val[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 }; const q4_model &m = e->m; bool ok = true;
+    std::vector<int64_t> rows((size_t)n * 16);
     for (int t = 0; t < n; t++) {
         uint64_t c[3] = { (uint64_t)s->toks[p + t], (uint64_t)m.eos, (uint64_t)m.eos };
         for (int j = 1; j < 3 && p + t - j >= 0 && s->toks[p + t - j] != m.eos; j++) c[j] = (uint64_t)s->toks[p + t - j];
         const uint64_t two = c[0] * m.ple_mult[0] ^ c[1] * m.ple_mult[1], three = two ^ c[2] * m.ple_mult[2];
         for (int h = 0; h < 16; h++) {
-            const int64_t row = (int64_t)((h < 8 ? two : three) % (uint64_t)m.ple_vocab[h]) + m.ple_offset[h]; uint8_t b[72]; ok = pread(m.table_fd, b, 72, (off_t)(m.table_off + (uint64_t)row * 72)) == 72 && ok;
+            rows[(size_t)t * 16 + h] = (int64_t)((h < 8 ? two : three) % (uint64_t)m.ple_vocab[h]) + m.ple_offset[h];
+            (void)posix_fadvise(m.table_fd, (off_t)(m.table_off + (uint64_t)rows[(size_t)t * 16 + h] * 72), 72, POSIX_FADV_WILLNEED);      /* the disk then reads them at the same time */
+        }
+    }
+    for (int t = 0; t < n; t++) {
+        for (int h = 0; h < 16; h++) {
+            uint8_t b[72]; ok = pread(m.table_fd, b, 72, (off_t)(m.table_off + (uint64_t)rows[(size_t)t * 16 + h] * 72)) == 72 && ok;
             for (int g = 0; g < 4; g++) { half d; memcpy(&d, b + g * 18, 2); float *o = out + ((size_t)t * 16 + h) * 128 + g * 32; for (int j = 0; j < 16; j++) { o[j] = (float)d * val[b[g * 18 + 2 + j] & 15]; o[16 + j] = (float)d * val[b[g * 18 + 2 + j] >> 4]; } }
         }
     }
@@ -772,7 +820,7 @@ static Pending experts(q4_engine *e, int l, int n, bool fold) {
     if (L.router_f16) RUN(e, k_router<half>, 8, n, 256, e->mixed, e->at((const half *)L.router, NX * E * 2), e->at(L.shared_gate, E * 4), e->ids, e->jw, e->scores, e->done);
     else RUN(e, k_router<float>, 8, n, 256, e->mixed, e->at((const float *)L.router, NX * E * 4), e->at(L.shared_gate, E * 4), e->ids, e->jw, e->scores, e->done);
     Expert *ex = e->ex + l * (NX + 1);
-    if (e->keep && !e->frozen && e->here < (int)e->have.size()) { e->wait(); e->experts(l, e->ids, n * NJ); }
+    if (e->keep && !e->frozen && e->here < (int)e->have.size()) { e->wait(); const double t = now(); e->experts(l, e->ids, n * NJ); e->t_read += now() - t; e->tick("(expert reads)"); }
     if (!e->pin && !e->keep) {                   /* copy the experts that were chosen */
         e->wait(); std::vector<bool> have(NX + 1);
         for (int j = 0; j < n * NJ; j++) if (const int i = e->ids[j]; !have[i]) { have[i] = true; const q4_mat *w[3] = { &L.gate[i], &L.up[i], &L.down[i] }; for (int k = 0; k < 3; k++) { ex[i].w[k] = e->at(*w[k]); ex[i].type[k] = w[k]->type; } }
@@ -876,6 +924,29 @@ int q4_draft(q4_engine *e, q4_state *s, int32_t next, int k, float p_min, int32_
     s->mnext = next; return cnt;
 }
 const float *q4_logits(const q4_engine *e) { return e->logits; }
+
+/* A saved state holds what later tokens overwrite: delta-net matrices, the last rows of the histories, and the last
+ * token's streams for the draft layer. The attention caches keep their rows, so they are not copied. */
+struct Saved { int pos, pend, mpos; };
+template <class F> static bool saved_parts(q4_state *s, int h, int ph, const F &copy) {      /* copy(device address, bytes) for each part */
+    const size_t rows = KC - 1 + s->pend, from = h - rows; bool ok = true;
+    for (int l = 0; l < s->e->m.n_layer; l++) if (s->M[l]) ok = ok && copy(s->M[l], (size_t)HV * S * S * 4) && copy(s->raw[l] + from * CC, rows * CC * 4) && copy(s->rows[l] + from * RS, rows * RS * 4);
+    return ok && copy(s->ple + (size_t)(ph - PH - s->pend) * HD, (size_t)(PH + s->pend) * HD * 4) && (!s->draft || copy(s->mh, (size_t)HD * 4));
+}
+void q4_reserve(q4_engine *e, size_t bytes) { e->wait(); e->reserve(bytes); }
+void q4_reads(const q4_engine *e, long *experts, double *expert_s, double *ngram_s) { *experts = e->loaded; *expert_s = e->t_read; *ngram_s = e->t_fwd; }
+size_t q4_save_bytes(q4_state *s) { size_t n = sizeof(Saved); saved_parts(s, s->h, s->ph, [&](float *, size_t b) { n += b; return true; }); return n; }
+int q4_save(q4_state *s, void *to) {
+    q4_engine *e = s->e; if (s->draft && s->pos) draft_settle(e, s);
+    if (!e->wait()) return -1;
+    const Saved v{ s->pos, s->pend, std::min(s->mpos, std::max(0, s->pos - 1)) }; memcpy(to, &v, sizeof v); uint8_t *p = (uint8_t *)to + sizeof v;
+    return saved_parts(s, s->h, s->ph, [&](float *d, size_t b) { const bool ok = hipMemcpy(p, d, b, hipMemcpyDeviceToHost) == hipSuccess; p += b; return ok; }) ? 0 : -1;
+}
+int q4_restore(q4_state *s, const void *from) {
+    Saved v; memcpy(&v, from, sizeof v); if (v.pos > s->pos || !s->e->wait()) return -1;
+    s->pos = v.pos; s->pend = v.pend; s->h = KC - 1 + v.pend; s->ph = PH + v.pend; s->mpos = v.mpos; s->mbase = std::max(0, v.pos - 1); s->mnext = -1; s->toks.resize(v.pos); const uint8_t *p = (const uint8_t *)from + sizeof v;
+    return saved_parts(s, s->h, s->ph, [&](float *d, size_t b) { const bool ok = hipMemcpy(d, p, b, hipMemcpyHostToDevice) == hipSuccess; p += b; return ok; }) ? 0 : -1;
+}
 int q4_forward(q4_engine *e, q4_state *s, const int32_t *tok, int n, float *logits, int n_logits) {
     if (n < 1 || !grow_kv(s, s->pos + n)) return -1;
     const q4_model &m = e->m; n_logits = std::min(n_logits, n); if (!logits && n_logits > PEND) return -1;
@@ -915,6 +986,11 @@ int q4_forward(q4_engine *e, q4_state *s, const int32_t *tok, int n, float *logi
     return 0;
 }
 
+const q4_api *q4_get_api(void) {
+    static const q4_api api = { Q4_API_VERSION, q4_open, q4_preload, q4_close, q4_state_new, q4_state_free, q4_state_reset, q4_forward, q4_draft, q4_rollback, q4_save_bytes, q4_save, q4_restore, q4_state_bytes, q4_reserve, q4_reads };
+    return &api;
+}
+
 /* ------------------------------------------------------------------------------------------------
  * 4. Stand-alone program
  * ---------------------------------------------------------------------------------------------- */
@@ -926,7 +1002,7 @@ static q4_model load(Gguf &g, Gguf &table, const char *table_file) {
     static q4_model m; auto n = [&](const char *k) { return g.num[std::string("qwen4exp.") + k]; }; auto arr = [&](const char *k) -> std::vector<int64_t> & { return g.ints[std::string("qwen4exp.") + k]; };
     if (n("embedding_length") != E || n("hyper_connection.count") != HC || n("hyper_connection.low_rank") != LR || n("expert_count") != NX || n("expert_used_count") != NU || n("expert_feed_forward_length") != FF || n("attention.head_count") != H || n("attention.head_count_kv") != HKV || n("attention.key_length") != D || n("rope.dimension_count") != 2 * RD2
         || n("ssm.group_count") != HK || n("ssm.time_step_rank") != HV || n("ssm.state_size") != S || n("ssm.conv_kernel") != KC || n("attention.indexer.head_count") != IH || n("attention.indexer.key_length") != ID || n("attention.indexer.top_k") != ITOP * IB || n("ple.ngram_size") != 3 || n("ple.heads_per_ngram") != 8 || n("ple.conv_kernel") != 4) { fprintf(stderr, "not a Qwen4-35B-A3B file\n"); exit(1); }
-    m.n_layer = (int)(n("block_count") - n("nextn_predict_layers")); m.rope_base = (float)n("rope.freq_base"); m.eps = (float)n("attention.layer_norm_rms_epsilon"); m.map = g.map; m.map_len = g.len;
+    m.n_layer = (int)(n("block_count") - n("nextn_predict_layers")); m.rope_base = (float)n("rope.freq_base"); m.eps = (float)n("attention.layer_norm_rms_epsilon"); m.map = g.map; m.map_len = g.len; m.map_fd = g.fd;
     m.embd = mat(g, "token_embd.weight"); m.head_hi = mat(g, "output_hi.weight"); m.head_lo = mat(g, "output_lo.weight"); m.head_row = (const int32_t *)g.get("output_inv_perm").data; m.n_vocab = m.embd.out; m.head_mix = mix(g, "output_hc_", "down.weight");
     m.mtp = n("nextn_predict_layers") == 1; if (m.mtp) { const std::string b = "blk." + std::to_string(m.n_layer) + ".nextn."; m.mtp_proj = mat(g, b + "eh_proj.weight"); m.mtp_enorm = g.f(b + "enorm.weight"); m.mtp_hnorm = g.f(b + "hnorm.weight"); m.mtp_mix = mix(g, b + "hc_head_", "down.weight"); }
     m.ple_layer = (int)arr("ple.layers")[0]; const std::string pb = "blk." + std::to_string(m.ple_layer) + ".ple_"; m.eos = (int)n("ple.eos_token_id"); m.ple_key = mat(g, pb + "key.weight"); m.ple_value = mat(g, pb + "value.weight");
@@ -1066,15 +1142,15 @@ int main(int argc, char **argv) {
     q4_engine *e = q4_open(&m, batch, pin, err, sizeof err); if (!e) { fprintf(stderr, "%s\n", err); return 1; }
     q4_state *s = q4_state_new(e, ctx, gen > 0); if (!s) { fprintf(stderr, "out of memory\n"); return 1; }
     printf("opened in %.2f s, %.1f%% of the file in 2 MB pages; available memory %ld -> %ld MiB\n", now() - t0, e->huge * 100, av0, meminfo("MemAvailable"));
-    if (pre) { const double a = now(), f = q4_preload(e); printf("loaded %.1f%% of the experts in %.1f s; available memory %ld MiB\n", f * 100, now() - a, meminfo("MemAvailable")); }
+    if (pre) { const double a = now(), f = q4_preload(e, nullptr, nullptr); printf("loaded %.1f%% of the experts in %.1f s; available memory %ld MiB\n", f * 100, now() - a, meminfo("MemAvailable")); }
     if (test && !selftest(e)) { printf("self-test FAILED\n"); return 1; }
     e->pick = pick;
     if (gen) {
         const std::vector<int32_t> v = read_tokens(tokens); if (draft.empty()) draft = { 0 };
         for (int r = 0; r < reps; r++) for (int k : draft) { q4_state_reset(s); s->draft = k > 0 && m.mtp; printf("-- %d drafted tokens per pass\n", k); generate(g, e, s, v, gen, std::min(k, PEND - 1), p_min, show); }
     } else if (tokens && last) {                 /* long texts: only the last scores */
-        const std::vector<int32_t> v = read_tokens(tokens); const int n = (int)v.size(), c = chunk ? chunk : last, rest = n - last; std::vector<float> lg((size_t)last * m.n_vocab); const double a = now(); if (rest && q4_forward(e, s, v.data(), rest, nullptr, 1)) return 1;
-        printf("%d tokens in %.1f s\n", rest, now() - a); Trace tr{ trace ? trace : "", 0 }; if (trace) { e->trace = on_trace; e->trace_arg = &tr; if (force) e->force = on_force; }
+        const std::vector<int32_t> v = read_tokens(tokens); const int n = (int)v.size(), c = chunk ? chunk : last, rest = n - last; std::vector<float> lg((size_t)last * m.n_vocab); e->prof = bench; const long read = e->loaded; e->t_read = e->t_fwd = 0; const double a = now(); if (rest && q4_forward(e, s, v.data(), rest, nullptr, 1)) return 1;
+        printf("%d tokens in %.1f s, %ld experts read in %.2f s, n-gram rows in %.2f s\n", rest, now() - a, e->loaded - read, e->t_read, e->t_fwd); if (bench) { e->prof = false; std::sort(e->ps.begin(), e->ps.end(), [](auto &x, auto &y) { return x.t > y.t; }); for (auto &p : e->ps) printf("    %-18s %5ld x %8.1f us = %8.1f ms\n", p.k, p.n, p.t / p.n * 1e6, p.t * 1e3); } Trace tr{ trace ? trace : "", 0 }; if (trace) { e->trace = on_trace; e->trace_arg = &tr; if (force) e->force = on_force; }
         for (int i = 0; i < last; i += c) if (tr.from = i, q4_forward(e, s, &v[rest + i], std::min(c, last - i), &lg[(size_t)i * m.n_vocab], std::min(c, last - i))) return 1;
         if (out) { FILE *f = fopen(out, "wb"); fwrite(lg.data(), 4, lg.size(), f); fclose(f); printf("logits of the last %d of %d tokens -> %s\n", last, n, out); }
     } else if (tokens && !bench) {
