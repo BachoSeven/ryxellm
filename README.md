@@ -305,7 +305,7 @@ make ROCM_PATH=/opt/rocm                                  # builds bin/libxellm_
 xellm chat T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf      # keep T-Qwen4-35B-A3B-engram-IQ4_NL.gguf in the same folder
 ```
 
-`AMD_ARCH` selects the GPU (default `gfx1103`, Radeon 740M to 780M, the only one tested). `xellm` itself does not link to ROCm. Weights are loaded into free memory, leaving 2 GB for other programs; experts that do not fit are read from the SSD when needed, so close large programs first. The default context is 32,768 tokens (`--ctx` changes it). Images, embeddings and the persistent KV cache are not available for these files.
+`AMD_ARCH` selects the GPU (default `gfx1103`, Radeon 740M to 780M, the only one tested). `xellm` itself does not link to ROCm. Weights are loaded into free memory, leaving 2 GB for other programs; experts that do not fit are read from the SSD when needed, so close large programs first. How often each expert is used is kept in `MODEL.gguf.experts` next to the model, and the next start loads the most used ones first (`XELLM_AMD_USAGE=0` turns this off). The default context is 32,768 tokens (`--ctx` changes it). Images, embeddings and the persistent KV cache are not available for these files.
 
 ## Documentation
 

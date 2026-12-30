@@ -189,9 +189,38 @@ int xellm_amd_only(const gguf_file *g) {
 /* ---------- engine ---------- */
 enum { T_PROMPT, T_REPLY, T_DRAFT, T_MARK, T_REWIND, T_KINDS };
 typedef struct { double s; long calls, tokens; } timer;
-struct xellm_amd_engine { const q4_api *api; q4_engine *q; q4_model model; int8_t signs[E + DI + LR + FF]; int stats; long preloaded; timer t[T_KINDS]; };
+struct xellm_amd_engine { const q4_api *api; q4_engine *q; q4_model model; int8_t signs[E + DI + LR + FF]; int stats; char *usage; long preloaded; timer t[T_KINDS]; };
 static double seconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 
+/* MODEL.gguf.experts, next to the model: how often each expert was used, so that the next start loads those first. Only a
+ * hint: a missing, foreign or read-only file changes nothing but speed. $XELLM_AMD_USAGE names another file, or 0 for none. */
+#define USAGE_MAGIC 0x31585058u
+static char *usage_path(const gguf_file *g) {
+    const char *v = getenv("XELLM_AMD_USAGE"); char link[64], path[4096];
+    if (v && *v) return strcmp(v, "0") ? strdup(v) : NULL;
+    snprintf(link, sizeof link, "/proc/self/fd/%d", g->shards[0].fd);
+    const ssize_t n = readlink(link, path, sizeof path - 16);
+    if (n <= 0 || path[0] != '/') return NULL;
+    strcpy(path + n, ".experts");
+    return strdup(path);
+}
+static void load_usage(xellm_amd_engine *e) {
+    const int n = e->api->usage(e->q, NULL, 0); uint32_t *hits = malloc(((size_t)n + 2) * sizeof *hits); FILE *f = fopen(e->usage, "rb");
+    if (hits && f && fread(hits, sizeof *hits, (size_t)n + 2, f) == (size_t)n + 2 && fgetc(f) == EOF && hits[0] == USAGE_MAGIC && hits[1] == (uint32_t)n) e->api->usage(e->q, hits + 2, 1);
+    if (f) fclose(f);
+    free(hits);
+}
+static void save_usage(const xellm_amd_engine *e) {
+    const int n = e->api->usage(e->q, NULL, 0); uint32_t *hits = malloc(((size_t)n + 2) * sizeof *hits); char tmp[4200]; uint64_t sum = 0;
+    if (!hits) return;
+    hits[0] = USAGE_MAGIC; hits[1] = (uint32_t)n; e->api->usage(e->q, hits + 2, 0);
+    for (int i = 0; i < n; i++) sum += hits[i + 2];
+    if (sum > 1u << 25) for (int i = 0; i < n; i++) hits[i + 2] /= 2;      /* about 90,000 tokens: older habits fade */
+    snprintf(tmp, sizeof tmp, "%s.%ld", e->usage, (long)getpid());
+    FILE *f = sum ? fopen(tmp, "wb") : NULL;
+    if (f) { const int ok = fwrite(hits, sizeof *hits, (size_t)n + 2, f) == (size_t)n + 2; if (fclose(f) || !ok || rename(tmp, e->usage)) remove(tmp); }
+    free(hits);
+}
 xellm_amd_engine *xellm_amd_open(const gguf_file *g, int max_batch, void (*progress)(void *, size_t, size_t), void *arg, char *err, size_t cap) {
     const q4_api *api = load_api(err, cap);
     if (!api) return NULL;
@@ -200,6 +229,7 @@ xellm_amd_engine *xellm_amd_open(const gguf_file *g, int max_batch, void (*progr
     e->api = api;
     if (load_model(g, &e->model, e->signs, err, cap) || !(e->q = api->open(&e->model, max_batch, -1, err, cap))) { free(e); return NULL; }
     const char *v = getenv("XELLM_AMD_STATS"); double s[2];
+    if ((e->usage = usage_path(g))) load_usage(e);
     api->preload(e->q, progress, arg); e->stats = v && *v && strcmp(v, "0"); api->reads(e->q, &e->preloaded, &s[0], &s[1]);
     return e;
 }
@@ -211,7 +241,7 @@ static void print_stats(const xellm_amd_engine *e) {
         fprintf(stderr, "[amd] %-15s %5ld calls %6ld tokens %8.2f s %7.1f ms each\n", name[k], e->t[k].calls, e->t[k].tokens, e->t[k].s, e->t[k].s * 1e3 / (double)e->t[k].calls);
     fprintf(stderr, "[amd] in those: %ld experts read in %.2f s, n-gram rows in %.2f s\n", experts - e->preloaded, expert_s, ngram_s);
 }
-void xellm_amd_close(xellm_amd_engine *e) { if (e) { if (e->stats) print_stats(e); e->api->close(e->q); free(e); } }
+void xellm_amd_close(xellm_amd_engine *e) { if (e) { if (e->stats) print_stats(e); if (e->usage) save_usage(e); e->api->close(e->q); free(e->usage); free(e); } }
 
 /* ---------- session ---------- */
 #define MARKS 4

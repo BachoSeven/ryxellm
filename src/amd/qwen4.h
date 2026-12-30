@@ -71,6 +71,10 @@ void       q4_reserve(q4_engine *e, size_t bytes);
 /* Experts read from disk after the preload, the seconds that took, and the seconds spent on n-gram table rows. */
 void       q4_reads(const q4_engine *e, long *experts, double *expert_s, double *ngram_s);
 
+/* How often each expert was chosen: copies the counts to hits, or takes them from there (set, before q4_preload, which
+ * then loads the most used ones first). Returns how many counts there are; hits may be NULL. */
+int        q4_usage(q4_engine *e, uint32_t *hits, int set);
+
 /* The engine as a shared library (built by the Makefile, loaded by backend.c): the only symbol it needs is q4_get_api. */
 #define Q4_API_VERSION 1
 typedef struct {
@@ -90,6 +94,7 @@ typedef struct {
     size_t (*state_bytes)(const q4_state *s);
     void (*reserve)(q4_engine *e, size_t bytes);
     void (*reads)(const q4_engine *e, long *experts, double *expert_s, double *ngram_s);
+    int (*usage)(q4_engine *e, uint32_t *hits, int set);
 } q4_api;
 const q4_api *q4_get_api(void);
 

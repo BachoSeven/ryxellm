@@ -20,6 +20,7 @@ bench/bench_*
 !bench/bench_*.c
 !bench/bench_*.py
 *.gguf
+*.gguf.experts
 __pycache__/
 *.pyc
 docs/bench/logs/

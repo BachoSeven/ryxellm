@@ -241,6 +241,33 @@ KERNEL(64) void k_expert_out(const Expert *ex, const int *ids, const uint32_t *B
     y[(size_t)job * E + r] = s.acc[0];
 }
 
+/* The same for tiles of T jobs that use one expert, so that its weights are unpacked once for all of them. slots[tile * T + t]
+ * = job of column t (a job may fill two columns); inputs are gathered into tiles of T columns first. Same bits as above. */
+template <int F, int T, int K> DEV void expert_rows(Sums<T> &s, const uint8_t *w, int r, int b0, const SCALAR_MEM uint32_t *a, const float *grid) { row_part<F, T>(s, w + r * row_bytes(F, K), b0, 4, a, grid); }
+#define EXPERT_ROWS(K, b0) do { if (ty == Q4_T3_2) expert_rows<Q4_T3_2, T, K>(s, w, r, b0, a, grid); else if (ty == Q4_P5_1) expert_rows<Q4_P5_1, T, K>(s, w, r, b0, a, grid); \
+    else if (ty == Q4_U27_1) expert_rows<Q4_U27_1, T, K>(s, w, r, b0, a, grid); else expert_rows<Q4_Q8_0, T, K>(s, w, r, b0, a, grid); } while (0)
+template <int T> KERNEL(64) void k_gather(const uint32_t *from, const int *slots, int per, int chunks, uint32_t *to) {      /* per = jobs per column of from */
+    const int i = blockIdx.x * 64 + threadIdx.x, tile = i / chunks, c = i % chunks; const int *sl = slots + (size_t)tile * T;
+    uint32_t *o = to + ((size_t)tile * chunks + c) * chunk_words(T);
+    for (int t = 0; t < T; t++) { const uint32_t *q = from + ((size_t)(sl[t] / per) * chunks + c) * chunk_words(1); const u4 a = load4(q), b = load4(q + 4); const uint32_t v[10] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, q[8], q[9] }; for (int k = 0; k < 10; k++) o[k * T + t] = v[k]; }
+}
+template <int T> KERNEL(256) void k_group_in(const Expert *ex, const int *ids, const int *slots, const uint32_t *A, float *y, const float *grid) {
+    __shared__ float part[4][T][64];
+    const int tile = blockIdx.x, which = blockIdx.y >> 3, lane = threadIdx.x & 63, r = (blockIdx.y & 7) * 64 + lane, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6); const int *sl = slots + (size_t)tile * T;
+    const Expert &e = ex[ids[sl[0]]]; const uint8_t *w = e.w[which]; const int ty = __builtin_amdgcn_readfirstlane(e.type[which]);
+    const SCALAR_MEM uint32_t *a = (const SCALAR_MEM uint32_t *)(uintptr_t)(A + ((size_t)tile * (E / 32) + wv * 16) * chunk_words(T));
+    Sums<T> s; s.zero(); EXPERT_ROWS(E, wv * 4);
+    for (int t = 0; t < T; t++) part[wv][t][lane] = s.acc[t];
+    __syncthreads();
+    for (int t = 0; t < T; t++) if (t % 4 == wv) y[((size_t)sl[t] * 2 + which) * FF + r] = part[0][t][lane] + part[1][t][lane] + part[2][t][lane] + part[3][t][lane];
+}
+template <int T> KERNEL(64) void k_group_out(const Expert *ex, const int *ids, const int *slots, const uint32_t *B, float *y, const float *grid) {
+    const int tile = blockIdx.x, r = blockIdx.y * 64 + threadIdx.x; const int *sl = slots + (size_t)tile * T; const Expert &e = ex[ids[sl[0]]]; const uint8_t *w = e.w[2]; const int ty = __builtin_amdgcn_readfirstlane(e.type[2]);
+    const SCALAR_MEM uint32_t *a = (const SCALAR_MEM uint32_t *)(uintptr_t)(B + (size_t)tile * (FF / 32) * chunk_words(T));
+    Sums<T> s; s.zero(); EXPERT_ROWS(FF, 0);
+    for (int t = 0; t < T; t++) y[(size_t)sl[t] * E + r] = s.acc[t];
+}
+
 /* weight j of a 128-weight ternary part, -1..1 (qs = 24 bytes, qh = 2 bytes); one at a time, for lookups and tests */
 __host__ __device__ __forceinline__ int trit(const uint8_t *qs, const uint8_t *qh, int j) {
     const int c = j >> 5, i = (j >> 2) & 7, k = j & 3; int b, digit;
@@ -531,7 +558,8 @@ struct q4_engine {
     int *tok = nullptr; float *rot = nullptr, *emb = nullptr, *logits = nullptr;     /* host visible */
     float *scores = nullptr, *yh = nullptr, *yl = nullptr, *iq = nullptr, *kin = nullptr, *qin = nullptr, *hid = nullptr, *dlog = nullptr, *mrot = nullptr; int *done = nullptr, *list = nullptr, *mtok = nullptr; std::vector<int32_t> token_at;      /* token_at = token of each output row */
     float *x = nullptr, *y = nullptr, *lo = nullptr, *gate = nullptr, *mixed = nullptr, *inject = nullptr, *res = nullptr, *jres = nullptr, *jin = nullptr, *jw = nullptr, *raw = nullptr, *rows = nullptr, *z = nullptr, *o = nullptr, *ba = nullptr, *kq = nullptr;
-    int *ids = nullptr; uint32_t *A = nullptr, *B = nullptr, *qs = nullptr; std::vector<void *> dmem, hmem;
+    int group = 8;                 /* passes of this many tokens or more compute the jobs of an expert together */
+    int *ids = nullptr, *slots = nullptr; uint32_t *G = nullptr, *A = nullptr, *B = nullptr, *qs = nullptr; std::vector<void *> dmem, hmem;
     int pick = 0;                  /* tests: 1 = block selection for short texts too, -1 = never */
     bool prof = false; double t_last = 0, t_fwd = 0, t_read = 0; struct P { const char *k; double t; long n; }; std::vector<P> ps;
     void (*trace)(void *, const char *, int, const float *, int, int, int) = nullptr; void *trace_arg = nullptr;
@@ -589,7 +617,7 @@ struct q4_engine {
     /* makes room for bytes of other data */
     void reserve(size_t bytes) { while (keep && available() < bytes + ((size_t)2100 << 20) && shed()) full = true; }
     void experts(int l, const int *ids, int count) {     /* makes the experts of layer l named in ids available */
-        clock++; for (int j = 0; j < count; j++) used[l * (NX + 1) + ids[j]] = clock;
+        clock++; for (int j = 0; j < count; j++) { used[l * (NX + 1) + ids[j]] = clock; hits[l * (NX + 1) + ids[j]]++; }
         if (here == (int)have.size()) return;
         std::vector<Reader::Job> jobs;
         for (int j = 0; j < count; j++) {
@@ -606,13 +634,16 @@ struct q4_engine {
         reader.read(jobs);
     }
     /* loads all experts, or as many as fit, and the other weights; returns the share of the experts */
+    std::vector<uint32_t> hits;      /* how often each expert was chosen, as far as the CPU saw; decides which are loaded first */
     double preload(void (*progress)(void *, size_t, size_t), void *arg) {
         for (int l = 0; l < layers(); l++) { const q4_layer &L = m.layer[l]; for (const q4_mat *w : { &L.idx_q, &L.idx_k, &L.mix[0].down_inject, &L.mix[0].up, &L.mix[1].down_inject, &L.mix[1].up, &L.qkvz, &L.beta_alpha, &L.out, &L.q, &L.k, &L.v, &L.o }) if (w->w) (void)at(*w); }
         (void)at(m.embd); (void)at(m.head_hi); (void)at(m.head_lo);
         if (fixed.empty() || fixed.back().cap - fixed.back().at < (size_t)110 << 20) (void)grow(fixed, (size_t)110 << 20);      /* for the norms and routers, copied when first used */
         reserve((size_t)300 << 20);
         std::vector<Reader::Job> jobs; const int all = (int)have.size();
-        for (int x = NX; x >= 0; x--) for (int l = 0; l < layers(); l++) if (!have[l * (NX + 1) + x]) if (const uint8_t *p = room(expert_bytes(l, x))) fill(l, x, p, jobs);
+        std::vector<int> order; for (int x = NX; x >= 0; x--) for (int l = 0; l < layers(); l++) order.push_back(l * (NX + 1) + x);
+        std::stable_sort(order.begin() + layers(), order.end(), [&](int a, int b) { return hits[a] > hits[b]; });      /* the shared experts come first */
+        for (int i : order) if (const int l = i / (NX + 1), x = i % (NX + 1); !have[i]) if (const uint8_t *p = room(expert_bytes(l, x))) fill(l, x, p, jobs);
         std::sort(jobs.begin(), jobs.end(), [](const Reader::Job &a, const Reader::Job &b) { return a.from < b.from; });      /* in file order */
         reader.start(jobs); while (progress && reader.ready < jobs.size()) { progress(arg, reader.ready, jobs.size()); std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
         reader.finish();
@@ -680,12 +711,12 @@ q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t 
         if (hipHostRegister((void *)m->map, m->map_len, hipExtHostRegisterCoarseGrained) != hipSuccess) return fail(e, "cannot map the model file for the GPU");
         e->registered = true; if (hipHostGetDevicePointer(&d, (void *)m->map, 0) != hipSuccess) return fail(e, "no device address for the model file");
         e->dev = (const uint8_t *)d;
-    } else { e->keep = pin < 0; for (size_t c = (size_t)e->layers() * (NX + 1); e->have.empty();) { e->have.assign(c, 0); e->used.assign(c, 0); e->host.assign(c, nullptr); } e->stage_cap = (size_t)512 << 20; if (!e->keep && !e->halloc(e->stage, e->stage_cap)) return fail(e, "out of memory"); }
+    } else { e->keep = pin < 0; for (size_t c = (size_t)e->layers() * (NX + 1); e->have.empty();) { e->have.assign(c, 0); e->used.assign(c, 0); e->hits.assign(c, 0); e->host.assign(c, nullptr); } e->stage_cap = (size_t)512 << 20; if (!e->keep && !e->halloc(e->stage, e->stage_cap)) return fail(e, "out of memory"); }
     const size_t N = e->nmax, W = chunk_words(1), V = m->n_vocab;
     bool ok = e->halloc(e->sg256, 16) && e->halloc(e->sg512, 32) && e->halloc(e->sg2048, 128) && e->halloc(e->sg4096, 256) && e->halloc(e->grid, 256) && e->halloc(e->ex, (size_t)e->layers() * (NX + 1)) && e->halloc(e->tok, N) && e->halloc(e->rot, (N + IB) * RD2 * 2) && e->halloc(e->mrot, (N + IB) * RD2 * 2) && e->halloc(e->mtok, N) && e->dalloc(e->hid, (N + 1) * HD) && e->halloc(e->dlog, V + 256) && e->dalloc(e->yh, PEND * (size_t)(m->head_hi.out + 64)) && e->dalloc(e->yl, PEND * (size_t)(m->head_lo.out + 64)) && e->dalloc(e->scores, N * NX) && e->dalloc(e->done, N) && e->dalloc(e->list, N * ITOP) && e->dalloc(e->iq, N * IH * ID) && e->dalloc(e->kin, N * ID) && e->dalloc(e->qin, N * IH * ID) && e->halloc(e->emb, N * E)
         && e->halloc(e->logits, PEND * (V + 128)) && e->dalloc(e->x, N * HD) && e->dalloc(e->y, N * HD) && e->dalloc(e->lo, N * LR * MP) && e->dalloc(e->gate, N * HD) && e->dalloc(e->mixed, N * E) && e->dalloc(e->inject, N * HC) && e->dalloc(e->res, N * E)
         && e->dalloc(e->jres, N * NJ * E) && e->dalloc(e->jin, N * NJ * 2 * FF) && e->dalloc(e->jw, N * NJ) && e->dalloc(e->raw, N * CC) && e->dalloc(e->rows, (N + HSPARE) * RS) && e->dalloc(e->z, N * DI) && e->dalloc(e->o, std::max<size_t>(N, 2 * PEND) * DI)
-        && e->dalloc(e->ba, N * 64) && e->dalloc(e->kq, N * 2 * HKV * D) && e->halloc(e->ids, N * NJ) && e->dalloc(e->A, (N + 8) * (2 * HD / 32) * W) && e->dalloc(e->B, (N + 8) * NJ * (FF / 32) * W) && e->dalloc(e->qs, (size_t)HKV * (N + 2) * (D / 2) * 16);
+        && e->dalloc(e->ba, N * 64) && e->dalloc(e->kq, N * 2 * HKV * D) && e->halloc(e->ids, N * NJ) && e->halloc(e->slots, N * NJ + 2 * (NX + 1)) && e->dalloc(e->G, (N * NJ + 2 * (NX + 1)) * (E / 32) * W) && e->dalloc(e->A, (N + 8) * (2 * HD / 32) * W) && e->dalloc(e->B, (N + 8) * NJ * (FF / 32) * W) && e->dalloc(e->qs, (size_t)HKV * (N + 2) * (D / 2) * 16);
     if (!ok) return fail(e, "out of memory");
     (void)hipMemset(e->done, 0, N * 4); e->token_at.resize(V); for (size_t v = 0; v < V; v++) e->token_at[m->head_row[v]] = (int32_t)v;
     auto bits = [](uint16_t *o, const int8_t *s, int n) { for (int i = 0; i < n; i += 16) { unsigned b = 0; for (int j = 0; j < 16; j++) b |= (unsigned)(s[i + j] < 0) << j; o[i / 16] = (uint16_t)b; } };
@@ -695,6 +726,7 @@ q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t 
     return e;
 }
 double q4_preload(q4_engine *e, void (*progress)(void *, size_t, size_t), void *arg) { return e->keep ? e->preload(progress, arg) : 1; }
+int q4_usage(q4_engine *e, uint32_t *hits, int set) { const int n = (int)e->hits.size(); if (hits) { if (set) e->hits.assign(hits, hits + n); else std::copy(e->hits.begin(), e->hits.end(), hits); } return n; }
 void q4_close(q4_engine *e) {
     if (!e) return;
     if (e->q) { e->wait(); (void)hipStreamDestroy(e->q); }
@@ -814,6 +846,23 @@ static void attention(q4_engine *e, q4_state *s, int l, int n, int pos, const fl
     product(e, "attention out", L.o.type, H * D, n, e->B, { { e->at(L.o), E, e->res, E } });
     e->see("attn_output", l, e->res, n, E, E);
 }
+/* The products of n tokens with their experts ex: input in A (one token per tile), output in jres by job. With group, jobs
+ * that share an expert are computed together; the CPU sorts them, so the GPU must have finished writing ids. */
+static void expert_products(q4_engine *e, const Expert *ex, int n, bool fold, bool group) {
+    const uint16_t *sign = fold ? e->sg512 : nullptr; const int jobs = n * NJ;
+    if (!group) { RUN(e, k_expert_in, jobs, 2 * FF / 64, 256, ex, e->ids, e->A, e->jin, e->grid); RUN(e, k_expert_act, (jobs + 1) / 2, 1, 64, e->jin, sign, e->B, jobs); RUN(e, k_expert_out, jobs, E / 64, 64, ex, e->ids, e->B, e->jres, e->grid); return; }
+    std::vector<int> of[NX + 1], tiles[4]; for (int j = 0; j < jobs; j++) of[e->ids[j]].push_back(j);      /* tiles of 1, 2, 4, 8 */
+    for (auto &v : of) for (size_t i = 0; i < v.size();) {
+        const size_t left = v.size() - i; const int k = left >= 7 ? 3 : left >= 3 ? 2 : left == 2 ? 1 : 0, T = 1 << k;
+        for (int t = 0; t < T; t++) tiles[k].push_back(v[std::min(i + t, v.size() - 1)]);
+        i += T;
+    }
+    int *slots[4], *sl = e->slots; for (int k = 0; k < 4; k++) { slots[k] = sl; std::copy(tiles[k].begin(), tiles[k].end(), sl); sl += tiles[k].size(); }
+    auto each = [&](auto run) { uint32_t *to = e->G; auto one = [&]<int T>(int k) { const int c = (int)tiles[k].size() / T; if (c) run.template operator()<T>(slots[k], c, to); }; one.template operator()<8>(3); one.template operator()<4>(2); one.template operator()<2>(1); one.template operator()<1>(0); };
+    each([&]<int T>(int *s, int c, uint32_t *&to) { k_gather<T><<<dim3(c * (E / 32 / 64)), dim3(64), 0, e->q>>>(e->A, s, NJ, E / 32, to); e->tick("k_gather"); k_group_in<T><<<dim3(c, 2 * FF / 64), dim3(256), 0, e->q>>>(ex, e->ids, s, to, e->jin, e->grid); to += (size_t)c * (E / 32) * chunk_words(T); e->tick(T == 8 ? "experts in, 8" : T == 4 ? "experts in, 4" : T == 2 ? "experts in, 2" : "experts in, 1"); });
+    RUN(e, k_expert_act, (jobs + 1) / 2, 1, 64, e->jin, sign, e->B, jobs);
+    each([&]<int T>(int *s, int c, uint32_t *&to) { k_gather<T><<<dim3((c * (FF / 32) + 63) / 64), dim3(64), 0, e->q>>>(e->B, s, 1, FF / 32, to); e->tick("k_gather"); k_group_out<T><<<dim3(c, E / 64), dim3(64), 0, e->q>>>(ex, e->ids, s, to, e->jres, e->grid); to += (size_t)c * (FF / 32) * chunk_words(T); e->tick(T == 8 ? "experts out, 8" : T == 4 ? "experts out, 4" : T == 2 ? "experts out, 2" : "experts out, 1"); });
+}
 /* experts of layer l: input in mixed, and in A for one token per tile */
 static Pending experts(q4_engine *e, int l, int n, bool fold) {
     const q4_layer &L = e->m.layer[l];
@@ -825,9 +874,8 @@ static Pending experts(q4_engine *e, int l, int n, bool fold) {
         e->wait(); std::vector<bool> have(NX + 1);
         for (int j = 0; j < n * NJ; j++) if (const int i = e->ids[j]; !have[i]) { have[i] = true; const q4_mat *w[3] = { &L.gate[i], &L.up[i], &L.down[i] }; for (int k = 0; k < 3; k++) { ex[i].w[k] = e->at(*w[k]); ex[i].type[k] = w[k]->type; } }
     }
-    RUN(e, k_expert_in, n * NJ, 2 * FF / 64, 256, ex, e->ids, e->A, e->jin, e->grid);
-    RUN(e, k_expert_act, (n * NJ + 1) / 2, 1, 64, e->jin, fold ? e->sg512 : nullptr, e->B, n * NJ);
-    RUN(e, k_expert_out, n * NJ, E / 64, 64, ex, e->ids, e->B, e->jres, e->grid);
+    const bool group = n >= e->group; if (group) e->wait();
+    expert_products(e, ex, n, fold, group);
     e->release(); return { 2, e->jres, e->inject, e->jw };
 }
 static void embed(q4_engine *e, int *tok, int n, float *x) {
@@ -987,7 +1035,7 @@ int q4_forward(q4_engine *e, q4_state *s, const int32_t *tok, int n, float *logi
 }
 
 const q4_api *q4_get_api(void) {
-    static const q4_api api = { Q4_API_VERSION, q4_open, q4_preload, q4_close, q4_state_new, q4_state_free, q4_state_reset, q4_forward, q4_draft, q4_rollback, q4_save_bytes, q4_save, q4_restore, q4_state_bytes, q4_reserve, q4_reads };
+    static const q4_api api = { Q4_API_VERSION, q4_open, q4_preload, q4_close, q4_state_new, q4_state_free, q4_state_reset, q4_forward, q4_draft, q4_rollback, q4_save_bytes, q4_save, q4_restore, q4_state_bytes, q4_reserve, q4_reads, q4_usage };
     return &api;
 }
 
@@ -1111,6 +1159,19 @@ static bool selftest(q4_engine *e) {
         reference(type, FF, E, 1, x, KM, ref); for (int j = 0; j < NJ; j++) k_test_put<<<dim3(FF / 256, 1), dim3(64), 0, e->q>>>(x, e->B + (size_t)j * (FF / 32) * chunk_words(1), FF, 1);
         k_expert_out<<<dim3(NJ, E / 64), dim3(64), 0, e->q>>>(ex, ids, e->B, y, e->grid); e->wait(); snprintf(name, sizeof name, "expert out, type %d", type); for (int j = 0; j < NJ; j += NJ - 1) ok &= report(name, distance(y + (size_t)j * E, ref.data(), E), 3e-6);
     }
+    {   /* jobs grouped by expert give the same bits as one by one: 13 tokens, 9 experts of 4 formats, used by 1 to 30 jobs */
+        const int n = 13, types[4] = { Q4_T3_2, Q4_P5_1, Q4_U27_1, Q4_Q8_0 }; std::vector<float> a((size_t)n * NJ * E), b(a.size());
+        const size_t in = (size_t)row_bytes(Q4_Q8_0, E) * 2 * FF, one = in + (size_t)row_bytes(Q4_Q8_0, FF) * E; void *v = nullptr; if (hipHostMalloc(&v, 9 * one, 0) != hipSuccess) return false;
+        for (int i = 0; i < 9; i++) {
+            const int ty = types[i % 4]; uint8_t *q = (uint8_t *)v + i * one; ex[i] = { { q, q + (size_t)FF * row_bytes(ty, E), q + in }, { ty, ty, ty }, 0 };
+            for (int r = 0; r < 2 * FF; r++) random_row(ty, q + (size_t)r * row_bytes(ty, E), E, rnd);
+            for (int r = 0; r < E; r++) random_row(ty, q + in + (size_t)r * row_bytes(ty, FF), FF, rnd);
+        }
+        for (int j = 0; j < n * NJ; j++) e->ids[j] = j % 4 == 3 ? 0 : (int)(rnd() % 9);
+        for (int t = 0; t < n; t++) k_test_put<<<dim3(E / 256, 1), dim3(64), 0, e->q>>>(x + (size_t)(t % NM) * KM + t / NM, e->A + (size_t)t * (E / 32) * chunk_words(1), E, 1);
+        for (int g = 0; g < 2; g++) { (void)hipMemsetAsync(e->jres, 0xff, a.size() * 4, e->q); e->wait(); expert_products(e, ex, n, true, g); e->wait(); if (hipMemcpy(g ? b.data() : a.data(), e->jres, a.size() * 4, hipMemcpyDeviceToHost) != hipSuccess) ok = false; }
+        double sum = 0; for (float v : a) sum += fabs((double)v); const bool same = !memcmp(a.data(), b.data(), a.size() * 4) && std::isfinite(sum) && sum > 0; ok &= same; printf("%-44s %s\n", "experts grouped, same bits as one by one", same ? "ok" : "DIFFERENT"); (void)hipHostFree(v);
+    }
     for (void *p : { (void *)w, (void *)x, (void *)y, (void *)ids, (void *)ex }) (void)hipHostFree(p);
     return ok;
 }
@@ -1131,10 +1192,10 @@ static void generate(const Gguf &g, q4_engine *e, q4_state *s, const std::vector
     out.resize(std::min<size_t>(out.size(), count)); unsigned h = 0; for (int32_t i : out) h = h * 1000003u + (unsigned)i; printf("output hash %08x\n", h);
 }
 int main(int argc, char **argv) {
-    const char *model = nullptr, *table = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; int batch = 128, ctx = 4096, chunk = 0, pin = 1, gen = 0, last = 0, reps = 1; std::vector<int> draft; float p_min = 0; int pick = 0; bool show = false, test = false, force = false, bench = false, live = false, pre = false;
+    const char *model = nullptr, *table = nullptr, *trace = nullptr, *tokens = nullptr, *out = nullptr; const char *usage = nullptr; int group = 8, batch = 128, ctx = 4096, chunk = 0, pin = 1, gen = 0, last = 0, reps = 1; std::vector<int> draft; float p_min = 0; int pick = 0; bool show = false, test = false, force = false, bench = false, live = false, pre = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i]; auto next = [&] { if (++i >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(1); } return argv[i]; };
-        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next()); else if (a == "--ctx") ctx = atoi(next()); else if (a == "--test") test = true; else if (a == "--gen") gen = atoi(next()); else if (a == "--draft") draft.push_back(atoi(next())); else if (a == "--pmin") p_min = atof(next()); else if (a == "--show") show = true; else if (a == "--pick") pick = 1; else if (a == "--dense") pick = -1; else if (a == "--last") last = atoi(next()); else if (a == "--repeat") reps = atoi(next()); else if (a == "--copy") pin = 0; else if (a == "--force") force = true; else if (a == "--keep") pin = -1; else if (a == "--bench") bench = true; else if (a == "--live") live = true; else if (a == "--preload") pre = true; else if (!model) model = argv[i]; else table = argv[i];
+        if (a == "--trace") trace = next(); else if (a == "--tokens") tokens = next(); else if (a == "--logits") out = next(); else if (a == "--group") group = atoi(next()); else if (a == "--usage") usage = next(); else if (a == "--batch") batch = atoi(next()); else if (a == "--chunk") chunk = atoi(next()); else if (a == "--ctx") ctx = atoi(next()); else if (a == "--test") test = true; else if (a == "--gen") gen = atoi(next()); else if (a == "--draft") draft.push_back(atoi(next())); else if (a == "--pmin") p_min = atof(next()); else if (a == "--show") show = true; else if (a == "--pick") pick = 1; else if (a == "--dense") pick = -1; else if (a == "--last") last = atoi(next()); else if (a == "--repeat") reps = atoi(next()); else if (a == "--copy") pin = 0; else if (a == "--force") force = true; else if (a == "--keep") pin = -1; else if (a == "--bench") bench = true; else if (a == "--live") live = true; else if (a == "--preload") pre = true; else if (!model) model = argv[i]; else table = argv[i];
     }
     if (!model || !table) { printf("usage: %s MODEL.gguf TABLE.gguf [--test] [--copy] [--batch N] [--ctx N] [--tokens FILE [--trace DIR] [--logits FILE [--last N]] [--chunk N] [--gen N [--draft K]... [--pmin P] [--show]]] [--bench]\n", argv[0]); return 1; }
     setvbuf(stdout, nullptr, _IOLBF, 0); Gguf g, t; if (!g.open(model) || !t.open(table)) return 1;
@@ -1142,6 +1203,8 @@ int main(int argc, char **argv) {
     q4_engine *e = q4_open(&m, batch, pin, err, sizeof err); if (!e) { fprintf(stderr, "%s\n", err); return 1; }
     q4_state *s = q4_state_new(e, ctx, gen > 0); if (!s) { fprintf(stderr, "out of memory\n"); return 1; }
     printf("opened in %.2f s, %.1f%% of the file in 2 MB pages; available memory %ld -> %ld MiB\n", now() - t0, e->huge * 100, av0, meminfo("MemAvailable"));
+    e->group = group; std::vector<uint32_t> hits((size_t)q4_usage(e, nullptr, 0));
+    if (usage) if (FILE *f = fopen(usage, "rb")) { if (fread(hits.data(), 4, hits.size(), f) == hits.size()) q4_usage(e, hits.data(), 1); fclose(f); }
     if (pre) { const double a = now(), f = q4_preload(e, nullptr, nullptr); printf("loaded %.1f%% of the experts in %.1f s; available memory %ld MiB\n", f * 100, now() - a, meminfo("MemAvailable")); }
     if (test && !selftest(e)) { printf("self-test FAILED\n"); return 1; }
     e->pick = pick;
@@ -1170,6 +1233,7 @@ int main(int argc, char **argv) {
         }
         size_t b = 0; for (auto *v : { &e->fixed, &e->moving }) for (auto &a : *v) b += a.at; printf("weights in use: %.2f GB, %ld experts\n", b / 1e9, e->loaded);
     }
+    if (usage) if (FILE *f = fopen(usage, "wb")) { q4_usage(e, hits.data(), 0); fwrite(hits.data(), 4, hits.size(), f); fclose(f); }
     q4_state_free(s); q4_close(e); return 0;
 }
 #endif

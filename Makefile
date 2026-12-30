@@ -244,7 +244,7 @@ check-all:
 # AMD backend on a real model (not part of check: needs the GPU and a T-Qwen4 file): make check-amd MODEL=FILE.gguf [TOKENS=FILE]
 check-amd: tests/amd/test_backend bin/libxellm_amd.so
 	@test -f "$(MODEL)" || { echo "usage: make check-amd MODEL=T-Qwen4.gguf"; exit 2; }
-	flock /tmp/xellm-bench.lock env XELLM_AMD_LIB=$(CURDIR)/bin/libxellm_amd.so ./$< "$(MODEL)" $(TOKENS)
+	flock /tmp/xellm-bench.lock env XELLM_AMD_USAGE=0 XELLM_AMD_LIB=$(CURDIR)/bin/libxellm_amd.so ./$< "$(MODEL)" $(TOKENS)
 
 # Same tests under ASan+UBSan (slower; uses the tiny synthetic model)
 check-asan: $(GEN_GPU_STUBS)
