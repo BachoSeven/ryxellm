@@ -147,3 +147,15 @@ Why `xellm` is built the way it is. **Part 1** states project intent and merge b
   - **A test that does not work**: comparing scores with and without the selection at 2,674 tokens. Only the weakest quarter of the blocks is dropped, so both agree with the reference equally well. Compare the lists.
   - **Mixer products (8,192 inputs)**: a 1,024-thread group leaves 64 registers per wave and spills; four groups of 256 threads with partial sums do not.
   - **What would reopen**: a draft layer in fewer bits (its Q8_0 experts take 0.86 GB that other experts could use).
+
+- **2026-12-30 — T-Qwen4 in `xellm chat` through a loadable HIP engine; weights read with `O_DIRECT` (Landed on `amd-qwen4`, `src/amd/backend.c`, `src/core/amd_session.c`)**:
+  - **Why a shared library**: `xellm` stays free of ROCm. `bin/libxellm_amd.so` exports one function and is opened only for T-Qwen4 files.
+  - **Loading through the page cache was the main cost of a first answer.** The second copy of every weight made the kernel swap out about 1.3 GB, and missing experts came in as 4 KB faults. Same question, temp 0, 275 tokens, fresh start, one run each:
+    - `mmap` + `memcpy`: ready after `22.9-25.0` s, first answer `7.8` and `20.4` tok/s, 1,494 experts read in `6.30` s; same answer again without reads: `42.0` tok/s.
+    - `O_DIRECT`, 6 threads: ready after `12.5` s, first answer `40.4` tok/s, the same 1,494 experts in `0.60` s, no swapping.
+  - **N-gram table**: `posix_fadvise(WILLNEED)` for all rows of a pass before reading them: `2.96` to `0.48` s for 2,673 tokens (cold cache).
+  - **Prompts**: 1,023 tokens `15.6` to `6.3` s (`162` tok/s); 2,673 tokens `24.9` to `20.4` s (`131` tok/s).
+  - **Exactness**: `v_dot2_f32_f16` rounds `x*0` and `0*0` differently, so attention results depended in the last bit on how many tokens shared a pass, and the model amplifies that. Values after a token's own position are now zeroed first; all pass sizes from 1 to 128 give the same bits. `make check-amd`: 447 passed. Against the CPU reference: top-1 differs at 3 of 128 (margins up to `0.13`), cosine mean `0.9957`.
+  - **CPU + iGPU split for prompts: not built.** 1,023-token prompt next to a synthetic int8 load on 6 threads (`balanced` power profile): a load that stays in the L2 cache slows the iGPU to `59%` and itself to `77%` (shared power); one that reads memory, to `41%` and `81%` (shared bandwidth). With `131` tok/s for the iGPU and `146` for the CPU reference on the 2,673-token text, that bounds a perfect split at about `170-190` tok/s, before any synchronisation, and needs AVX-512 kernels for four more formats.
+  - **CPU threads that fetch experts while the iGPU works: no longer worth it.** All expert reads are `6-7%` of a prompt now.
+  - **What would reopen the split**: a higher shared power limit, or prompt products grouped by expert that leave the iGPU waiting for memory less.
