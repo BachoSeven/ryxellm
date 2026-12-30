@@ -1,0 +1,54 @@
+/* AMD iGPU backend for Qwen4-35B-A3B with ternary, 5-, 27- and 81-level weights (T-Qwen4): plain C interface.
+ * The backend is src/amd/qwen4.hip.cpp (and amd_common.hip.h). It reads the weights in place from the mapped GGUF. */
+#ifndef XELLM_AMD_QWEN4_H
+#define XELLM_AMD_QWEN4_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { Q4_Q8_0 = 8, Q4_P5_1 = 64, Q4_U27_1 = 66, Q4_T3_2 = 67, Q4_U81_1 = 68 };     /* GGUF type numbers */
+typedef struct { const void *w; int in, out, type; } q4_mat;                       /* out = rows (for experts: of one expert) */
+typedef struct { const float *norm; q4_mat down_inject, up; } q4_mixer;             /* mixer of the residual streams */
+#define Q4_EXPERTS 256
+typedef struct {
+    int attn;                                   /* 1 = softmax attention, 0 = gated delta net */
+    q4_mixer mix[2];                            /* before the token mixer, before the experts */
+    q4_mat qkvz, beta_alpha, out;               /* gated delta net */
+    const float *dt, *a, *onorm, *conv;
+    q4_mat q, k, v, o, idx_q, idx_k;            /* attention, and the indexer that picks blocks of the cache */
+    const float *qnorm, *knorm, *idx_qnorm, *idx_knorm;
+    const void *router; int router_f16;         /* [256][2048] */
+    const float *shared_gate;
+    q4_mat gate[Q4_EXPERTS + 1], up[Q4_EXPERTS + 1], down[Q4_EXPERTS + 1];      /* the last one is the shared expert */
+} q4_layer;
+
+#define Q4_MAX_LAYERS 41
+typedef struct {
+    int n_vocab, n_layer; float rope_base, eps;
+    q4_mat embd, head_hi, head_lo; const int32_t *head_row;     /* row of each token in [hi | lo] */
+    q4_mixer head_mix;                                          /* .down_inject has no inject rows */
+    int ple_layer, eos; q4_mat ple_key, ple_value; const float *ple_norm_key, *ple_norm_query, *ple_norm_conv; const uint16_t *ple_conv;   /* BF16 [8192][4] */
+    uint64_t ple_mult[3]; int64_t ple_vocab[16], ple_offset[16]; int table_fd; uint64_t table_off;      /* IQ4_NL rows of 128, read with pread */
+    q4_layer layer[Q4_MAX_LAYERS];
+    const int8_t *sign256, *sign512, *sign2048, *sign4096;
+    const void *map; size_t map_len;                            /* mapping that holds every pointer above */
+} q4_model;
+
+typedef struct q4_engine q4_engine;
+typedef struct q4_state q4_state;
+/* pin = 1: the whole file is mapped for the GPU. pin = 0: every layer is copied when it is needed (slow; for tests with little free memory) */
+q4_engine *q4_open(const q4_model *m, int max_batch, int pin, char *err, size_t cap);
+void       q4_close(q4_engine *e);
+q4_state  *q4_state_new(q4_engine *e, int ctx);
+void       q4_state_free(q4_state *s);
+void       q4_state_reset(q4_state *s);
+int        q4_state_pos(const q4_state *s);
+/* Feeds n tokens and computes the logits of the last n_logits into logits. 0, or -1 on failure. */
+int        q4_forward(q4_engine *e, q4_state *s, const int32_t *tok, int n, float *logits, int n_logits);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
