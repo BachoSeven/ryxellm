@@ -169,6 +169,6 @@ Why `xellm` is built the way it is. **Part 1** states project intent and merge b
 
 - **2026-12-30 — T-Qwen4 on AMD: eviction by use count rejected, LRU stays (Decision)**:
   - Recorded the expert requests of two chats (code, 1,012 tokens; Italian and English prose, 658 tokens) and replayed them offline, each started from the counts of the other. Experts missing with room for 60% / 72% / 85% of the bytes: code, LRU `17260 / 7647 / 2715`, best decaying count `16496 / 7094 / 2701`; prose, LRU `6080 / 3655 / 1526`, best decaying count `6243 / 3654 / 1526`.
-  - Counts that never decay, or that keep the counts of earlier chats, are 1.3 to 7 times worse than LRU: they hold on to the experts of the previous topic.
-  - Knowing the future would still read `42-59%` less, but the gain within reach is at most 7%, and only when memory is very short.
+  - Counts that never decay, or that keep the counts of earlier chats, miss 1.2 to 6 times as many as LRU: they hold on to the experts of the previous topic.
+  - Knowing the future would still miss `45-59%` fewer, but the gain within reach is at most 7%, and only when memory is very short.
   - **What would reopen**: a predictor of the experts of the next layer, so that their reads overlap the GPU's work.
